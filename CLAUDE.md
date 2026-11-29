@@ -47,7 +47,8 @@ writes and relaunches, checking that what the app shows is what is on disk,
 that an action undone at once leaves the files as they were, and that each
 thumbnail shows the edits it's filed under. Run it with
 `NEGS_LIBRARY_SEEDS=25` when changing sidecar writes, library undo or
-thumbnail filing.
+thumbnail filing, and again with `NEGS_LIBRARY_MATCH=1` (brightness match
+on, so background thumbnails solve and store matches).
 
 # Windows PC
 

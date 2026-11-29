@@ -48,7 +48,9 @@ private let paths = EnginePaths(helper: root.appendingPathComponent("target/rele
             let cleared = ["advanceAfterRating", LibraryFilter.defaultsKey, EditorModel.newPhotoFilmKey, EditorModel.newPhotoPaperKey]
             let saved = (["autoPlaceNewImages", "sidecars", "recentFiles"] + cleared).map { ($0, defaults.object(forKey: $0)) }
             restoreDefaults.append { for (key, value) in saved { defaults.set(value, forKey: key) } }
-            defaults.set(false, forKey: "autoPlaceNewImages")
+            // NEGS_LIBRARY_MATCH=1: new photographs match their brightness,
+            // so pastes carry matches that thumbnails solve and store.
+            defaults.set(ProcessInfo.processInfo.environment["NEGS_LIBRARY_MATCH"] == "1", forKey: "autoPlaceNewImages")
             defaults.set(true, forKey: "sidecars")
             for key in cleared { defaults.removeObject(forKey: key) }
         }
@@ -130,10 +132,32 @@ private let paths = EnginePaths(helper: root.appendingPathComponent("target/rele
         }
     }
 
+    /// With matches on (NEGS_LIBRARY_MATCH), a match a thumbnail solves in
+    /// the background is stored at any time, also between an action and its
+    /// undo: the files are compared without it. Only the match sets the
+    /// exposure here.
+    private static func withoutSolvedMatches(_ sidecar: JSONValue) -> JSONValue {
+        guard ProcessInfo.processInfo.environment["NEGS_LIBRARY_MATCH"] == "1", case .object(var top) = sidecar,
+              case .array(let variants)? = top["variants"] else { return sidecar }
+        top["variants"] = .array(variants.map { variant in
+            guard case .object(var fields) = variant, case .object(var edits)? = fields["edits"],
+                  case .object(let match)? = edits["brightnessMatch"] else { return variant }
+            edits["brightnessMatch"] = .object(match.filter { $0.key == "highlightLimited" })
+            if case .object(var params)? = edits["params"], case .object(var prep)? = params["prep"] {
+                prep["exposure_ev"] = nil
+                params["prep"] = prep.isEmpty ? nil : .object(prep)
+                edits["params"] = params.isEmpty ? nil : .object(params)
+            }
+            fields["edits"] = .object(edits)
+            return .object(fields)
+        })
+        return .object(top)
+    }
+
     private static func snapshot(_ model: EditorModel, folder: URL) -> Snapshot {
         let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".png") }
         var photos: [String: JSONValue?] = [:]
-        for name in names { photos[name] = .some(stored(folder.appendingPathComponent(name))) }
+        for name in names { photos[name] = .some(stored(folder.appendingPathComponent(name)).map(withoutSolvedMatches)) }
         let items = model.library.items.map { model.library.name(of: $0.url) }
         var summaries: [String: String] = [:]
         for item in model.library.items {
@@ -322,7 +346,9 @@ private let paths = EnginePaths(helper: root.appendingPathComponent("target/rele
     }
 
     /// NEGS_LIBRARY_SEEDS (default 3) runs, NEGS_LIBRARY_STEPS (default 60)
-    /// actions each, NEGS_LIBRARY_SEED a single seed.
+    /// actions each, NEGS_LIBRARY_SEED a single seed. NEGS_LIBRARY_MATCH=1
+    /// turns the brightness match on for new photographs, so pastes carry
+    /// matches that background thumbnails solve and store.
     func testRandomActionSequencesKeepSidecarsAndTheLibraryInStep() async throws {
         let environment = ProcessInfo.processInfo.environment
         let seeds: [UInt64] = environment["NEGS_LIBRARY_SEED"].flatMap(UInt64.init).map { [$0] }

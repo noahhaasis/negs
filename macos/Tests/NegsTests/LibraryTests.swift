@@ -1133,6 +1133,56 @@ final class LibraryFormatTests: XCTestCase {
         await model.flushSidecars()
     }
 
+    /// Edits pasted onto a photograph while its background thumbnail solves
+    /// its match: the solved match isn't stored over them, and the thumbnail
+    /// of the edits it was developed with isn't filed under the new ones.
+    /// 0.20.3 filed it under the new edits' look and never redeveloped them,
+    /// so the grid kept a colour thumbnail of a photograph pasted onto Tri-X.
+    func testEditsChangedWhileABackgroundMatchIsSolvedGetTheirOwnThumbnail() async throws {
+        let dir = try folder(), thumbnails = try folder()
+        defer { try? FileManager.default.removeItem(at: dir); try? FileManager.default.removeItem(at: thumbnails) }
+        let a = try fixture(in: dir, "a.png"), b = try fixture(in: dir, "b.png")
+        // b as a paste leaves it: the match on, not solved for these edits.
+        try write(#"{"negs": 1, "defaultsVersion": 1, "variants": [{"id": "b1", "edits": {"film": "kodak_portra_400", "paper": "kodak_portra_endura", "params": {"prep": {"lift": 5}}, "brightnessMatch": {"highlightLimited": false}}}]}"#, sidecarOf: b)
+        let store = SidecarStore()
+        let model = try await model(store: store)
+        let edited = EditedThumbnailStore(directory: thumbnails)
+        model.editedThumbnails = edited
+        var saved: [(item: URL, look: String, film: String)] = []
+        model.thumbnailSaved = { item, look, edits, _ in saved.append((item, look, edits.film)) }
+        model.open(a)
+        let watching = Task { await model.library.watch(dir) }
+        defer { watching.cancel() }
+        try await waitUntil { model.library.summariesLoaded && model.library.files.count == 2 && model.previewCurrent }
+        let colourLook = try XCTUnwrap(model.library.looks[b])
+
+        // a on Tri-X, copied; pasted onto b just as b's match is solved.
+        model.chooseFilm("kodak_trix")
+        XCTAssertEqual(model.film, "kodak_trix")
+        model.copyEdits(from: a)
+        var pasted = false
+        model.thumbnailMatchSolved = { item in
+            guard item == b, !pasted else { return }
+            pasted = true
+            model.pasteEdits(onto: [b])
+        }
+        try await waitUntil { pasted }
+        XCTAssertEqual(try store.read(photo: b)?.variants.first?.edits?["film"], .string("kodak_trix"), "the paste stays")
+
+        // b's thumbnail for the pasted edits, developed with them.
+        func made(_ url: URL) -> Bool {
+            guard let file = model.library.items.first(where: { $0.url == url }), let look = model.library.looks[url],
+                  let key = edited.key(for: file, look: look) else { return false }
+            return edited.contains(key)
+        }
+        try await waitUntil { model.library.looks[b] != colourLook && made(b) && saved.contains { $0.item == b && $0.look == model.library.looks[b] } }
+        XCTAssertEqual(try store.read(photo: b)?.variants.first?.edits?["film"], .string("kodak_trix"))
+        let wrong = saved.filter { $0.item == b && $0.look != colourLook && $0.film != "kodak_trix" }
+        XCTAssertEqual(wrong.map(\.film), [], "a thumbnail of b's earlier edits filed under the pasted ones")
+        XCTAssertTrue(saved.contains { $0.item == b && $0.look == model.library.looks[b] && $0.film == "kodak_trix" })
+        await model.flushSidecars()
+    }
+
     /// Photographs without edits get thumbnails developed as they'd open:
     /// the default film and paper, their match solved for the thumbnail
     /// only, nothing written beside them. A new default film redevelops

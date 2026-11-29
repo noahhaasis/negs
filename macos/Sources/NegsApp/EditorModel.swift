@@ -383,6 +383,8 @@ import UserNotifications
     /// Each edited thumbnail or kept develop saved: the item, the look it's
     /// filed under, and the edits it shows (`userEdits`), for tests.
     @ObservationIgnored var thumbnailSaved: ((_ item: URL, _ look: String, _ edits: EditState, _ kind: String) -> Void)?
+    /// A background thumbnail solved its match and is about to store it, for tests.
+    @ObservationIgnored var thumbnailMatchSolved: ((_ item: URL) async -> Void)?
     #endif
     @ObservationIgnored private var renderID = 0
     /// The last render is at export size: saving it gives the same file as
@@ -2919,6 +2921,9 @@ import UserNotifications
                         matchCache.store(cacheKey, ev: solved.exposure, limited: solved.limited)
                     }
                     state = matched
+                    #if DEBUG
+                    await thumbnailMatchSolved?(item)
+                    #endif
                     if let storeMatch { finalLook = storeMatch(state) ?? look }
                 }
             }
@@ -2956,6 +2961,11 @@ import UserNotifications
     private func storeSolvedMatch(_ state: EditState, item: URL, variant: String, stored: JSONValue, sidecar: PhotoSidecar, table: SidecarDefaults) -> String? {
         let photo = item.photoFile
         guard sidecarsEnabled, let sidecars, sidecars.writes, PhotoLibrary.canWrite(beside: photo) else { return nil }
+        // Edited meanwhile (a paste, an undo, another app): the solved match
+        // isn't theirs, nor is the thumbnail, which stays filed under the
+        // edits it was developed with. Reading the edits after a skipped
+        // write gave their look, and the thumbnail was filed under it.
+        guard let current = try? sidecars.read(photo: photo), current.variants.first(where: { $0.id == variant })?.edits == stored else { return nil }
         let edits = PhotoSidecar.encodeEdits(state, matchSolved: true, table: table)
         sidecars.enqueue(SidecarPatch(variant: variant, edits: .some(edits), known: known(table), onlyIfEdits: .some(stored),
                                       defaultsVersion: sidecar.defaultsVersion, app: Self.appVersion), for: photo)
