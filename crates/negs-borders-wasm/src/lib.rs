@@ -16,6 +16,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, RgbImage};
 use serde::Deserialize;
+use spektrafilm_io::crop::Crop;
 use spektrafilm_io::border::{
     self, BorderOptions, BorderStyle, FilmFormat, Rgb, film_geometry, keyline_width, margin,
 };
@@ -275,17 +276,86 @@ pub fn preview(rgba: &[u8], w: u32, h: u32, settings: &str, frame: u32) -> Resul
     Ok(Image { width: ow, height: oh, bytes })
 }
 
-/// The finished JPEG for the JPEG file `bytes`.
+/// The finished JPEG for the JPEG file `bytes`, with `edit` (an [`Edit`]
+/// as JSON, or empty for none).
 #[wasm_bindgen(js_name = exportJpeg)]
-pub fn export_jpeg(bytes: &[u8], settings: &str, frame: u32) -> Result<Image, JsError> {
+pub fn export_jpeg(bytes: &[u8], settings: &str, frame: u32, edit: &str) -> Result<Image, JsError> {
     let settings: Settings = serde_json::from_str(settings)?;
-    let (jpeg, width, height) = export(bytes, &settings, frame).map_err(js_error)?;
+    let edit: Edit = if edit.trim().is_empty() { Edit::default() } else { serde_json::from_str(edit)? };
+    let (jpeg, width, height) = export(bytes, &settings, frame, &edit).map_err(js_error)?;
     Ok(Image { width, height, bytes: jpeg })
 }
 
-/// Decode, scale, border and encode one photo.
-pub fn export(bytes: &[u8], settings: &Settings, frame: u32) -> Result<(Vec<u8>, u32, u32)> {
+/// One photo's own crop, straightening and quarter turns, as the page's
+/// crop.js keeps them: the rectangle and angle in the upright photo
+/// (EXIF orientation applied), then `turns` quarter turns clockwise.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub struct Edit {
+    #[serde(default)]
+    pub crop: Option<Crop>,
+    #[serde(default)]
+    pub turns: i32,
+}
+
+impl Edit {
+    /// `photo` cropped, straightened and turned.
+    pub fn apply(&self, photo: RgbImage) -> Result<RgbImage> {
+        let photo = match self.crop {
+            Some(crop) => {
+                crop.validate()?;
+                if crop.angle != 0.0 {
+                    straighten(&photo, &crop)
+                } else {
+                    let (x, y, w, h) = crop.pixels(photo.width(), photo.height());
+                    if (x, y, w, h) == (0, 0, photo.width(), photo.height()) {
+                        photo
+                    } else {
+                        imageops::crop_imm(&photo, x, y, w, h).to_image()
+                    }
+                }
+            }
+            None => photo,
+        };
+        Ok(match self.turns.rem_euclid(4) {
+            1 => imageops::rotate90(&photo),
+            2 => imageops::rotate180(&photo),
+            3 => imageops::rotate270(&photo),
+            _ => photo,
+        })
+    }
+}
+
+/// The straightened crop of `image`, sampled bilinearly as
+/// `spektrafilm_io::crop::Crop::apply` samples it (edge pixels repeat).
+fn straighten(image: &RgbImage, crop: &Crop) -> RgbImage {
+    let (width, height) = image.dimensions();
+    let (cw, ch) = crop.straightened_size(width, height);
+    let (iw, ih) = (width as f64, height as f64);
+    let (cx, cy) = (iw / 2.0, ih / 2.0);
+    let (origin_x, origin_y) = (crop.x * iw, crop.y * ih);
+    let (sin, cos) = crop.angle.to_radians().sin_cos();
+    let (max_x, max_y) = (width - 1, height - 1);
+    let src = image.as_raw();
+    RgbImage::from_fn(cw, ch, |u, v| {
+        let (dx, dy) = (origin_x + u as f64 + 0.5 - cx, origin_y + v as f64 + 0.5 - cy);
+        let sx = (cx + dx * cos + dy * sin - 0.5).clamp(0.0, max_x as f64);
+        let sy = (cy - dx * sin + dy * cos - 0.5).clamp(0.0, max_y as f64);
+        let (x0, y0) = (sx.floor() as u32, sy.floor() as u32);
+        let (x1, y1) = ((x0 + 1).min(max_x), (y0 + 1).min(max_y));
+        let (fx, fy) = (sx - x0 as f64, sy - y0 as f64);
+        let at = |x: u32, y: u32, c: usize| src[(y as usize * width as usize + x as usize) * 3 + c] as f64;
+        image::Rgb(std::array::from_fn(|c| {
+            let top = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
+            let bottom = at(x0, y1, c) * (1.0 - fx) + at(x1, y1, c) * fx;
+            (top * (1.0 - fy) + bottom * fy).round_ties_even().clamp(0.0, 255.0) as u8
+        }))
+    })
+}
+
+/// Decode, edit, scale, border and encode one photo.
+pub fn export(bytes: &[u8], settings: &Settings, frame: u32, edit: &Edit) -> Result<(Vec<u8>, u32, u32)> {
     let (photo, icc, metadata) = decode(bytes)?;
+    let photo = edit.apply(photo)?;
     let (pw, ph) = settings.photo_size(photo.width(), photo.height())?;
     let photo = if (pw, ph) == photo.dimensions() {
         photo
@@ -366,6 +436,25 @@ mod tests {
     }
 
     #[test]
+    fn edits_crop_straighten_and_turn() {
+        let photo = RgbImage::from_fn(600, 400, |x, y| image::Rgb([(x / 3) as u8, (y / 2) as u8, 0]));
+        let crop = |x, y, width, height, angle| Some(Crop { x, y, width, height, angle });
+        let size = |e: Edit| e.apply(photo.clone()).unwrap().dimensions();
+        assert_eq!(size(Edit::default()), (600, 400));
+        assert_eq!(size(Edit { crop: None, turns: 1 }), (400, 600));
+        assert_eq!(size(Edit { crop: None, turns: -1 }), (400, 600));
+        assert_eq!(size(Edit { crop: crop(0.25, 0.0, 0.5, 1.0, 0.0), turns: 0 }), (300, 400));
+        assert_eq!(size(Edit { crop: crop(0.1, 0.1, 0.8, 0.8, 3.0), turns: 3 }), (320, 480));
+        // A quarter turn clockwise puts the bottom-left corner top left.
+        let turned = Edit { crop: None, turns: 1 }.apply(photo.clone()).unwrap();
+        assert_eq!(turned.get_pixel(0, 0), photo.get_pixel(0, 399));
+        // Straightening by nothing samples the pixels themselves.
+        let same = Edit { crop: crop(0.0, 0.0, 1.0, 1.0, 1e-12), turns: 0 }.apply(photo.clone()).unwrap();
+        assert_eq!(same.get_pixel(123, 45), photo.get_pixel(123, 45));
+        assert!(Edit { crop: crop(0.5, 0.0, 0.9, 1.0, 0.0), turns: 0 }.apply(photo.clone()).is_err());
+    }
+
+    #[test]
     fn exif_survives_and_rotation_is_baked_in() {
         // A 3 × 2 JPEG tagged Orientation 6 (turn a quarter clockwise).
         let mut src = Vec::new();
@@ -386,7 +475,7 @@ mod tests {
         }
 
         let s: Settings = serde_json::from_value(serde_json::json!({ "style": "solid", "width": 0.0, "longEdge": 300 })).unwrap();
-        let (jpeg, w, h) = export(&src, &s, 1).unwrap();
+        let (jpeg, w, h) = export(&src, &s, 1, &Edit::default()).unwrap();
         assert_eq!((w, h), (200, 300));
         let out = spektrafilm_io::metadata::read_metadata_bytes(&jpeg).expect("metadata");
         assert_eq!(out.make.as_deref(), Some("Negs"));

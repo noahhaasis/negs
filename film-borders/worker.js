@@ -26,7 +26,7 @@ const ops = {
   stocks: () => JSON.parse(wasm.stocks()),
   size: ({ w, h, settings }) => [...wasm.outputSize(w, h, settings)],
   preview: ({ rgba, w, h, settings, frame }) => image(wasm.preview(rgba, w, h, settings, frame)),
-  export: ({ bytes, settings, frame }) => image(wasm.exportJpeg(bytes, settings, frame)),
+  export: ({ bytes, settings, frame, edit }) => image(wasm.exportJpeg(bytes, settings, frame, edit ?? "")),
 };
 
 onmessage = async ({ data: { id, op, args } }) => {
