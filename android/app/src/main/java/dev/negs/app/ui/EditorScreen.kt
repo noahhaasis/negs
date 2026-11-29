@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -51,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -87,10 +90,13 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** The editor on a phone: the photograph above, the inspector's sheet below. */
+/**
+ * The editor: on a phone held upright the photograph above and the
+ * inspector's sheet below; held sideways, or on a tablet, the inspector in a
+ * column beside it, as in the web app.
+ */
 @Composable
 fun EditorScreen(editor: Editor) {
-    val context = LocalContext.current
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(editor::open)
     }
@@ -100,38 +106,75 @@ fun EditorScreen(editor: Editor) {
     }
     val exportLut = { saveLut.launch(editor.lutName()) }
 
+    // Kept here, not in the sheet or column, so turning the phone keeps them.
+    val snap = rememberSaveable { mutableStateOf(Snap.Mid) }
+    val tab = rememberSaveable { mutableStateOf("Stock") }
+    // A preset arrived from another app: show it among the presets.
+    var presetsSeen by rememberSaveable { mutableStateOf(0) }
+    LaunchedEffect(editor.presetsShown) {
+        if (editor.presetsShown != presetsSeen) {
+            presetsSeen = editor.presetsShown
+            tab.value = "Presets"
+            if (snap.value == Snap.Low) snap.value = Snap.Mid
+        }
+    }
+
     androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides Palette.fg) {
-    Column(Modifier.fillMaxSize().background(Palette.bg)) {
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            PhotoView(editor, Modifier.fillMaxSize())
-            if (editor.photo == null) EmptyState(editor, open, Modifier.align(Alignment.Center))
-            if (editor.busy || editor.exporting) {
-                LinearProgressIndicator(
-                    Modifier.fillMaxWidth().height(2.dp).statusBarsPadding().align(Alignment.TopCenter),
-                    color = Palette.accent, trackColor = Color.Transparent,
-                )
+    BoxWithConstraints(Modifier.fillMaxSize().background(Palette.bg)) {
+        // The web app's query: the sheet only where a column beside the
+        // photograph doesn't fit (web/app.js SHEET).
+        val sheet = (maxWidth < 900.dp && maxHeight > maxWidth) || maxWidth < 640.dp
+        if (!sheet) {
+            val column = 360.dp
+            Row(Modifier.fillMaxSize()) {
+                Stage(editor, open, exportLut, Modifier.weight(1f).fillMaxHeight())
+                Surface(color = Palette.panel, modifier = Modifier.width(column).fillMaxHeight()) {
+                    Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
+                        InspectorBody(editor, tab, onTab = { tab.value = it })
+                    }
+                }
             }
-            val session = editor.cropSession
-            if (session != null) {
-                StraightenDial(session, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
-                CropBar(editor, Modifier.align(Alignment.TopCenter).statusBarsPadding())
-            } else {
-                TopBar(editor, open, exportLut, Modifier.align(Alignment.TopCenter).statusBarsPadding())
-            }
-            editor.message?.let { message ->
-                MessageCard(message, onDismiss = editor::dismissMessage, onShare = { uri ->
-                    context.startActivity(editor.shareIntent(uri))
-                }, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp))
-            }
-            if (editor.status.isNotEmpty() && editor.cropSession == null) {
-                Text(
-                    editor.status, color = Palette.faint, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
-                    modifier = Modifier.align(Alignment.BottomStart).padding(horizontal = 12.dp, vertical = 6.dp),
-                )
+        } else {
+            Column(Modifier.fillMaxSize()) {
+                Stage(editor, open, exportLut, Modifier.weight(1f).fillMaxWidth())
+                Sheet(editor, snap, tab)
             }
         }
-        Sheet(editor)
     }
+    }
+}
+
+/** The photograph and what floats over it. */
+@Composable
+private fun Stage(editor: Editor, open: () -> Unit, exportLut: () -> Unit, modifier: Modifier) {
+    val context = LocalContext.current
+    BoxWithConstraints(modifier) {
+        PhotoView(editor, Modifier.fillMaxSize())
+        if (editor.photo == null) EmptyState(editor, open, Modifier.align(Alignment.Center))
+        if (editor.busy || editor.exporting) {
+            LinearProgressIndicator(
+                Modifier.fillMaxWidth().height(2.dp).statusBarsPadding().align(Alignment.TopCenter),
+                color = Palette.accent, trackColor = Color.Transparent,
+            )
+        }
+        val session = editor.cropSession
+        if (session != null) {
+            StraightenDial(session, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
+            CropBar(editor, Modifier.align(Alignment.TopCenter).statusBarsPadding())
+        } else {
+            TopBar(editor, open, exportLut, Modifier.align(Alignment.TopCenter).statusBarsPadding())
+        }
+        editor.message?.let { message ->
+            MessageCard(message, onDismiss = editor::dismissMessage, onShare = { uri ->
+                context.startActivity(editor.shareIntent(uri))
+            }, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp))
+        }
+        if (editor.status.isNotEmpty() && editor.cropSession == null) {
+            Text(
+                editor.status, color = Palette.faint, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
+                modifier = Modifier.align(Alignment.BottomStart).padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        }
     }
 }
 
@@ -349,18 +392,8 @@ private enum class Snap { Low, Mid, High }
  * heights. Drag the grabber between them, or tap it to step.
  */
 @Composable
-private fun Sheet(editor: Editor) {
-    var snap by rememberSaveable { mutableStateOf(Snap.Mid) }
-    var tab by rememberSaveable { mutableStateOf("Stock") }
-    // A preset arrived from another app: show it among the presets.
-    var presetsSeen by rememberSaveable { mutableStateOf(0) }
-    LaunchedEffect(editor.presetsShown) {
-        if (editor.presetsShown != presetsSeen) {
-            presetsSeen = editor.presetsShown
-            tab = "Presets"
-            if (snap == Snap.Low) snap = Snap.Mid
-        }
-    }
+private fun Sheet(editor: Editor, snapState: MutableState<Snap>, tab: MutableState<String>) {
+    var snap by snapState
     var dragged by remember { mutableFloatStateOf(0f) }
     BoxWithConstraints {
         val screen = maxHeight
@@ -399,29 +432,35 @@ private fun Sheet(editor: Editor) {
                 ) {
                     Box(Modifier.size(36.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(Palette.line))
                 }
-                val cropping = editor.cropSession
-                if (cropping != null) {
-                    LaunchedEffect(Unit) { if (snap == Snap.Low) snap = Snap.Mid }
-                    CropInspector(editor, cropping, Modifier.weight(1f))
-                    return@Column
-                }
-                val tabs = Inspector.tabs(editor)
-                if (tab !in tabs) tab = "Stock"
-                ScrollableTabRow(
-                    selectedTabIndex = tabs.indexOf(tab).coerceAtLeast(0),
-                    containerColor = Palette.panel, contentColor = Palette.fg, edgePadding = 8.dp,
-                    divider = { HorizontalDivider(color = Palette.line) },
-                ) {
-                    tabs.forEach { t ->
-                        Tab(
-                            selected = t == tab,
-                            onClick = { tab = t; if (snap == Snap.Low) snap = Snap.Mid },
-                            text = { Text(tr(t), color = if (t == tab) Palette.fg else Palette.muted) },
-                        )
-                    }
-                }
-                Inspector.Content(editor, tab, Modifier.weight(1f))
+                if (editor.cropSession != null) LaunchedEffect(Unit) { if (snap == Snap.Low) snap = Snap.Mid }
+                InspectorBody(editor, tab, onTab = { tab.value = it; if (snap == Snap.Low) snap = Snap.Mid })
             }
         }
     }
+}
+
+/** The inspector's tabs and the chosen one's controls, or the crop's while cropping. */
+@Composable
+private fun ColumnScope.InspectorBody(editor: Editor, tab: MutableState<String>, onTab: (String) -> Unit) {
+    val cropping = editor.cropSession
+    if (cropping != null) {
+        CropInspector(editor, cropping, Modifier.weight(1f))
+        return
+    }
+    val tabs = Inspector.tabs(editor)
+    if (tab.value !in tabs) tab.value = "Stock"
+    ScrollableTabRow(
+        selectedTabIndex = tabs.indexOf(tab.value).coerceAtLeast(0),
+        containerColor = Palette.panel, contentColor = Palette.fg, edgePadding = 8.dp,
+        divider = { HorizontalDivider(color = Palette.line) },
+    ) {
+        tabs.forEach { t ->
+            Tab(
+                selected = t == tab.value,
+                onClick = { onTab(t) },
+                text = { Text(tr(t), color = if (t == tab.value) Palette.fg else Palette.muted) },
+            )
+        }
+    }
+    Inspector.Content(editor, tab.value, Modifier.weight(1f))
 }

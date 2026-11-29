@@ -286,7 +286,7 @@ object Inspector {
                 )
                 if (resettable) {
                     Text(
-                        tr("Reset"), color = Palette.faint, fontSize = 11.sp,
+                        tr("Reset"), color = Palette.faint, fontSize = 11.sp, lineHeight = 14.sp,
                         modifier = Modifier.alpha(if (modified) 1f else 0f)
                             .clickable(enabled = modified, onClick = onReset)
                             .padding(horizontal = 8.dp, vertical = 6.dp),

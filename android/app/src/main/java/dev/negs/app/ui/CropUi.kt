@@ -230,7 +230,7 @@ fun CropInspector(editor: Editor, session: CropSession, modifier: Modifier) {
                     )
                     val modified = s.angle != 0.0
                     Text(
-                        tr("Reset"), color = Palette.faint, fontSize = 11.sp,
+                        tr("Reset"), color = Palette.faint, fontSize = 11.sp, lineHeight = 14.sp,
                         modifier = Modifier.alpha(if (modified) 1f else 0f)
                             .clickable(enabled = modified) { session.straighten(0.0); session.endStraighten() }
                             .padding(horizontal = 8.dp, vertical = 6.dp),
