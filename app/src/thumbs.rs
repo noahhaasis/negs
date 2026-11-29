@@ -312,6 +312,9 @@ pub struct Thumbs {
     on_disk: HashSet<String>,
     developing: HashSet<String>,
     failed: HashSet<String>,
+    /// Shown when the cache was emptied: they stay on screen until each is
+    /// developed again (`emptyThumbnailCache`).
+    redo: HashSet<String>,
     helpers: Vec<Arc<EngineClient>>,
     busy: usize,
     generation: Arc<AtomicU64>,
@@ -343,6 +346,7 @@ impl Default for Thumbs {
             on_disk: HashSet::new(),
             developing: HashSet::new(),
             failed: HashSet::new(),
+            redo: HashSet::new(),
             helpers: vec![],
             busy: 0,
             generation: Arc::default(),
@@ -394,6 +398,17 @@ impl Thumbs {
         if let Some(queue) = &self.queue {
             queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        self.revision += 1;
+    }
+
+    /// The thumbnail cache was emptied on disk: nothing is found there any
+    /// more, and the open folder's are developed again; those on screen
+    /// stay until each arrives.
+    pub fn emptied(&mut self) {
+        self.on_disk.clear();
+        self.failed.clear();
+        self.looked_up.clear();
+        self.redo = self.edited.keys().cloned().collect();
         self.revision += 1;
     }
 
@@ -478,6 +493,7 @@ impl Thumbs {
             Arrived::Developed { key, thumb, found, epoch } => {
                 self.busy = self.busy.saturating_sub(1);
                 self.developing.remove(&key);
+                self.redo.remove(&key);
                 match thumb {
                     Some(thumb) => {
                         self.stats.developed += 1;
@@ -602,7 +618,7 @@ impl Thumbs {
                 on_screen: on_screen.contains(&i),
                 open: open == Some(i),
                 done: w.key.as_ref().is_some_and(|k| {
-                    self.edited.peek(k).is_some_and(|t| !t.stale)
+                    self.edited.peek(k).is_some_and(|t| !t.stale && !self.redo.contains(k))
                         || self.on_disk.contains(k)
                         || self.developing.contains(k)
                         || self.failed.contains(k)
@@ -979,6 +995,22 @@ mod tests {
         thumbs.set_folder(Some(PathBuf::from("/elsewhere")));
         assert!(pending_drops() >= mid + 120, "closing the folder releases the rest");
         assert!(thumbs.shown(&want(129), ThumbSize::Strip).is_none());
+    }
+
+    #[test]
+    fn an_emptied_cache_keeps_showing_its_thumbnails_until_each_is_developed_again() {
+        let _serial = serial();
+        let mut thumbs = Thumbs::default();
+        let path = PathBuf::from("/nonexistent/negs-test/DSC_0002.NEF");
+        thumbs.arrived(Arrived::Edited { key: "k2".into(), thumb: make_thumb(vec![5; 16], 2, 2, false, None).unwrap(), read: None, epoch: display_epoch() });
+        assert!(thumbs.on_disk.contains("k2"));
+        thumbs.emptied();
+        let want = Want { item: Item::photo(&path), key: Some("k2".into()), loose: None };
+        assert!(thumbs.shown(&want, ThumbSize::Strip).is_some(), "still shown");
+        assert!(!thumbs.on_disk.contains("k2") && thumbs.redo.contains("k2"), "and due again");
+        thumbs.busy = 1;
+        thumbs.arrived(Arrived::Developed { key: "k2".into(), thumb: make_thumb(vec![6; 16], 2, 2, false, None), found: false, epoch: display_epoch() });
+        assert!(!thumbs.redo.contains("k2") && thumbs.on_disk.contains("k2"), "developed again");
     }
 
     #[test]

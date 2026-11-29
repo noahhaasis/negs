@@ -20,6 +20,32 @@ pub fn cache_dir() -> PathBuf {
     crate::platform::cache_dir()
 }
 
+/// Settings › App data: removes the settings folder (preferences, presets,
+/// the editing session) and the cache folder (thumbnails, kept develops,
+/// the catalog). Photographs, their sidecars and exports are elsewhere and
+/// stay. Call once nothing writes there any more. Returns what couldn't be
+/// removed, so the caller can offer to try again.
+pub fn remove_app_data() -> Vec<String> {
+    remove_profile(&settings_dir(), &cache_dir())
+}
+
+fn remove_profile(settings: &Path, cache: &Path) -> Vec<String> {
+    let mut failures = vec![];
+    let mut folders = vec![settings.to_path_buf()];
+    // With `NEGS_PROFILE_DIR` the cache is inside the settings folder.
+    if !cache.starts_with(settings) {
+        folders.push(cache.to_path_buf());
+    }
+    for folder in folders {
+        match std::fs::remove_dir_all(&folder) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failures.push(format!("{}: {e}", folder.display())),
+        }
+    }
+    failures
+}
+
 /// Writes `data` to a sibling temporary file and renames it over `path`, so a
 /// crash never leaves half a file.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
@@ -459,6 +485,24 @@ mod tests {
     use super::*;
     use crate::crop::Rect;
     use serde_json::json;
+
+    #[test]
+    fn removing_app_data_takes_both_folders_and_nothing_beside_them() {
+        let root = std::env::temp_dir().join(format!("negs-remove-app-data-{}", std::process::id()));
+        let (settings, cache, photos) = (root.join("Support/Negs"), root.join("Caches/Negs"), root.join("Photos"));
+        for dir in [settings.join("Presets"), cache.join("Thumbnails"), photos.clone()] {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        std::fs::write(settings.join("settings.json"), b"{}").unwrap();
+        std::fs::write(cache.join("Thumbnails/a.jpg"), b"jpeg").unwrap();
+        std::fs::write(photos.join("DSC_1.NEF"), b"raw").unwrap();
+        assert!(remove_profile(&settings, &cache).is_empty());
+        assert!(!settings.exists() && !cache.exists());
+        assert!(photos.join("DSC_1.NEF").exists(), "photographs stay");
+        // Again, with nothing left: not a failure.
+        assert!(remove_profile(&settings, &cache).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     fn session() -> EditorSession {
         #[cfg(windows)]

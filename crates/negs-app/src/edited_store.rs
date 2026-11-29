@@ -141,6 +141,23 @@ impl Store {
         Ok(())
     }
 
+    /// The bytes the folder's files take (Settings › Thumbnails).
+    pub fn size(&self) -> u64 {
+        let Ok(read) = std::fs::read_dir(&self.directory) else { return 0 };
+        read.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+    }
+
+    /// Removes every file (Empty Thumbnail Cache). A develop still under
+    /// way may file its thumbnail after; that one is current.
+    pub fn remove_all(&self) {
+        let Ok(read) = std::fs::read_dir(&self.directory) else { return };
+        for entry in read.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     /// Removes the least recently used while there are more than the limit's
     /// bytes, down to three quarters of it; then the links to what's gone.
     pub fn prune(&self) {
@@ -260,4 +277,23 @@ pub fn jpeg(rgba: &[u8], width: u32, height: u32, longest: u32) -> Option<Vec<u8
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode_image(&image).ok()?;
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_measures_and_empties_its_folder() {
+        let dir = std::env::temp_dir().join(format!("negs-store-empty-{}", std::process::id()));
+        let store = Store::new(dir.clone(), 1 << 20);
+        assert_eq!(store.size(), 0, "no folder yet");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.jpg"), [0u8; 300]).unwrap();
+        std::fs::write(dir.join("b.latest"), b"a").unwrap();
+        assert_eq!(store.size(), 301);
+        store.remove_all();
+        assert_eq!(store.size(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

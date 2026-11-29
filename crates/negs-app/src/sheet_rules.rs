@@ -533,6 +533,11 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         self.map.get(key).map(|e| &e.0)
     }
 
+    /// The keys held, in no order.
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.map.keys()
+    }
+
     /// The value without making it recent.
     pub fn peek(&self, key: &K) -> Option<&V> {
         self.map.get(key).map(|e| &e.0)
