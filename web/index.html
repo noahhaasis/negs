@@ -214,7 +214,10 @@
   .tip { position: fixed; inset: auto; margin: 0; max-width: min(280px, calc(100vw - 16px)); padding: 8px 10px; border: 1px solid var(--line);
     border-radius: 8px; background: #2b2b2b; color: var(--fg); font-size: 12px; line-height: 1.45; box-shadow: 0 6px 24px rgb(0 0 0 / .45); }
   .ctl.changed .head .label, .ctl.changed > label > span { color: var(--fg); }
-  .ctl.choice select { width: auto; max-width: 60%; padding: 3px 6px; }
+  /* A dropdown too wide to share its row (Athanor 2026 (Beta 1)) wraps
+     onto its own, right-aligned, instead of widening the sidebar. */
+  .ctl.choice > label { flex-wrap: wrap; row-gap: 4px; }
+  .ctl.choice select { width: auto; max-width: 100%; margin-left: auto; padding: 3px 6px; }
   .ctl.action { display: flex; justify-content: flex-end; }
   .ctl.off { opacity: .45; }
   .ctl.color input { width: 44px; height: 24px; padding: 0 2px; border: 1px solid var(--line); border-radius: 4px; background: var(--field); cursor: pointer; }
@@ -351,7 +354,6 @@
     .switch { width: 44px; height: 26px; border-radius: 13px; }
     .switch::after { width: 22px; height: 22px; }
     .switch:checked::after { transform: translateX(18px); }
-    .ctl.choice select { max-width: 65%; }
     .style { min-height: 64px; font-size: 13px; }
     .ctl.color input { width: 56px; height: 34px; }
     .link, .dismiss { min-height: 32px; }
