@@ -466,14 +466,6 @@ impl Render for SettingsView {
         let (paper, label, dim, line) = (theme.paper, theme.label, theme.dim, theme.line);
         let (value_font, value_size) = theme.serif_spec(14.5, 400.0, false);
 
-        // The page fits the window, its top edge kept (`fit(contentHeight:)`).
-        if self.measured > 0.0 {
-            let want = (self.measured + BAND).ceil();
-            let have = f32::from(window.viewport_size().height);
-            if (want - have).abs() > 0.5 {
-                window.resize(size(px(WIDTH), px(want)));
-            }
-        }
 
         // The title band: "Settings" in serif 15 600 after the traffic
         // lights (off the Mac a strip to drag by, with Close).
@@ -520,7 +512,7 @@ impl Render for SettingsView {
 
         let app_data_wait = app.app_data_busy().then_some("Wait for the current save or export to finish before removing app data.");
         let shown_kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| self.lightroom_shown(&kinds, *k)).collect();
-        let mut page = div().relative().flex().flex_col().w(px(WIDTH));
+        let mut page = div().relative().flex().flex_col().flex_none().w(px(WIDTH));
         let mut in_section = false;
         for (i, row) in rows(tab).into_iter().enumerate() {
             let shown = match row {
@@ -797,14 +789,20 @@ impl Render for SettingsView {
         let entity = cx.entity();
         page = page.child(
             gpui::canvas(
-                move |b, _w, cx| {
+                // The window fits the page, its top edge kept
+                // (`fit(contentHeight:)`): resized as the page is laid out,
+                // not at the next render, which waits for another event.
+                move |b, window, cx| {
                     let h = f32::from(b.size.height) + 50.0;
-                    entity.update(cx, |view, cx| {
-                        if (view.measured - h).abs() > 0.5 {
-                            view.measured = h;
-                            cx.notify();
-                        }
+                    let changed = entity.update(cx, |view, _| {
+                        let changed = (view.measured - h).abs() > 0.5;
+                        view.measured = h;
+                        changed
                     });
+                    let want = (h + BAND).ceil();
+                    if changed && (want - f32::from(window.viewport_size().height)).abs() > 0.5 {
+                        window.resize(size(px(WIDTH), px(want)));
+                    }
                 },
                 |_, _, _, _| {},
             )
@@ -832,7 +830,9 @@ impl Render for SettingsView {
             .font_family(theme.ui_family.clone())
             .child(band)
             .child(tabs)
-            .child(div().id("settings-body").flex_1().min_h_0().overflow_y_scroll().child(page))
+            // A column, the page `flex_none`: it keeps its own height, so the window
+            // shrinks to a shorter page as well as growing to a taller one.
+            .child(div().id("settings-body").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().child(page))
     }
 }
 
