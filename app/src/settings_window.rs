@@ -81,6 +81,7 @@ const NEW_PHOTOS: &str = "A photo you haven’t edited opens with this film and 
 const NEW_PHOTOS_SLIDE: &str = "Not printed: scanning the film. A photo you haven’t edited opens with this film, and its thumbnail shows it. Photos you’ve edited keep their own.";
 const SEPARATE_JPEGS: &str = "A RAW and the camera’s JPEG of the same name, such as IMG_0412.CR3 and IMG_0412.JPG, are two photos.";
 const PAIRED_JPEGS: &str = "A RAW and the camera’s JPEG of the same name, such as IMG_0412.CR3 and IMG_0412.JPG, are one photo: the RAW develops, the JPEG goes to the Trash with it, and Original can show it. A JPEG you’ve already rated or edited stays a photo of its own.";
+const PAIRED_JPEGS_WINDOWS: &str = "A RAW and the camera’s JPEG of the same name, such as IMG_0412.CR3 and IMG_0412.JPG, are one photo: the RAW develops, the JPEG goes to the Recycle Bin with it, and Original can show it. A JPEG you’ve already rated or edited stays a photo of its own.";
 const SIDECARS_ON: &str = "Each photo remembers its own edits in a small file beside it, such as IMG_0412.CR3.negs, which travels with the folder. A photo you haven’t edited starts with the film and paper above, default Prep and Lab settings and no border; the Image Size and output colour stay.";
 const SIDECARS_OFF: &str = "Ratings and edits won’t be saved. Reopening a photo starts from the defaults.";
 const LIGHTROOM_CLOUD: &str = "Open in Lightroom sends full-size 16-bit TIFFs. Each is deleted once Lightroom has copied it into its library, or after a week.";
@@ -185,6 +186,7 @@ pub fn hint_text(model: &negs_app::model::Model, theme: ThemeName, hint: Hint) -
         Hint::NewPhotos if model.new_photo_film_is_slide() => NEW_PHOTOS_SLIDE,
         Hint::NewPhotos => NEW_PHOTOS,
         Hint::Pairing if model.prefs.library.separate_camera_jpegs => SEPARATE_JPEGS,
+        Hint::Pairing if cfg!(target_os = "windows") => PAIRED_JPEGS_WINDOWS,
         Hint::Pairing => PAIRED_JPEGS,
         Hint::Sidecars if model.prefs.library.sidecars() => SIDECARS_ON,
         Hint::Sidecars => SIDECARS_OFF,
@@ -349,7 +351,7 @@ impl Render for SettingsView {
             }
             let el: AnyElement = match row {
                 Row::Section(title) => div().pt(px(20.0)).pb(px(6.0)).font_family(theme.ui_family.clone()).text_size(px(10.5)).font_weight(gpui::FontWeight(600.0)).text_color(dim).child(title.to_uppercase()).into_any_element(),
-                Row::Hint(hint) => div().w_full().min_w_0().pb(px(6.0)).text_size(px(11.5)).text_color(dim).child(hint_text(model, theme.name, hint)).into_any_element(),
+                Row::Hint(hint) => div().w_full().min_w_0().pb(px(6.0)).text_size(px(11.5)).text_color(if hint == Hint::Lightroom(Kind::Classic) { theme.warn } else { dim }).child(hint_text(model, theme.name, hint)).into_any_element(),
                 Row::Tick(title, tick) => {
                     let on = ticked(model, tick);
                     div()
@@ -384,7 +386,11 @@ impl Render for SettingsView {
                 }
                 Row::List(title, list) => {
                     let (choices, chosen, enabled): (Vec<(String, String)>, String, bool) = match list {
-                        List::NewFilm => (model.new_photo_film_choices(), model.new_photo_stocks().0, true),
+                        List::NewFilm => {
+                            let films = model.new_photo_film_choices();
+                            let any = !films.is_empty();
+                            (films, model.new_photo_stocks().0, any)
+                        }
                         List::NewPaper => (model.new_photo_paper_choices(), model.new_photo_stocks().1, !model.new_photo_film_is_slide()),
                         List::Sheet => (ViewerSheet::ALL.iter().map(|s| (s.key().to_string(), s.title().to_string())).collect(), crate::sheet::from_prefs(&model.prefs).key().to_string(), true),
                     };
@@ -481,7 +487,7 @@ impl Render for SettingsView {
                         Some(bytes) => format!("{} sent", byte_count(bytes)),
                         None => "Nothing sent".into(),
                     };
-                    let can = !self.deleting && self.sent[kind as usize].is_some_and(|b| b > 0);
+                    let can = !self.deleting && !model.batch_running() && self.sent[kind as usize].is_some_and(|b| b > 0);
                     div()
                         .flex()
                         .items_center()
@@ -500,7 +506,7 @@ impl Render for SettingsView {
                                 .text_color(label)
                                 .when(!can, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
                                 .when(can, |d| d.cursor_pointer().on_click(cx.listener(move |view, _, window, cx| view.delete_sent(kind, window, cx))))
-                                .child(if self.deleting { "Deleting…" } else { "Delete Sent Copies" }),
+                                .child(if self.deleting { "Deleting…" } else if kind == Kind::Classic { "Delete Copies…" } else { "Delete Sent Copies" }),
                         )
                         .into_any_element()
                 }

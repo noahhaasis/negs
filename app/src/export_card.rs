@@ -332,13 +332,20 @@ pub fn confirm(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
     .detach();
 }
 
+/// The LUT's suggested name: film and paper, or "direct_scan" when the
+/// film is scanned (Win32's `export_lut`).
+pub fn lut_name(state: &negs_app::state::EditState) -> String {
+    let scanned = negs_app::json::boolean(&state.params["io"]["scan_film"]);
+    format!("{}_{}.cube", state.film, if scanned { "direct_scan" } else { state.paper.as_str() })
+}
+
 /// File › Export LUT…: a 33³ `.cube` of the film and paper as set.
 pub fn export_lut(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     if !app.model.can_export_lut() {
         return;
     }
     let folder = app.model.prefs.save_folder().map(Path::to_path_buf).unwrap_or_else(negs_app::platform::pictures_dir);
-    let name = format!("{}_{}.cube", app.model.state.film, app.model.state.paper);
+    let name = lut_name(&app.model.state);
     let receiver = cx.prompt_for_new_path(&folder, Some(&name));
     cx.spawn(async move |this, cx| {
         let Ok(Ok(Some(chosen))) = receiver.await else { return };

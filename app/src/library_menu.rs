@@ -358,7 +358,7 @@ pub fn render_menu(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) ->
             .gap(px(6.0))
             .text_size(px(12.5))
             .text_color(color)
-            .child(div().w(px(12.0)).text_color(theme.accent).child(if e.checked { "✓" } else { "" }))
+            .child(div().w(px(12.0)).text_color(theme.label).child(if e.checked { "✓" } else { "" }))
             .child(div().flex_1().min_w_0().truncate().child(e.label.clone()))
             .when_some(e.hint.clone(), |el, h| el.child(div().text_size(px(11.0)).text_color(theme.dim).child(h)))
             .when(e.enabled, |el| {

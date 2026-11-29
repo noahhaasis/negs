@@ -105,6 +105,9 @@ enum Step {
     Pane(negs_app::model::Pane),
     /// Applies the `n`th preset.
     ApplyPreset(usize),
+    /// A small state for its picture: 1 Updating, 2 a failed develop,
+    /// 3 the empty window (the photograph only hidden), 0 back to normal.
+    Small(u8),
     Write,
 }
 
@@ -113,6 +116,8 @@ pub struct Bench {
     shots: Option<PathBuf>,
     steps: Vec<Step>,
     at: usize,
+    /// The photograph hidden for the empty window's picture.
+    hidden_source: Option<PathBuf>,
     step_started: Instant,
     step_frames: u32,
     /// The phase frames are being measured for, and the last frame's time.
@@ -179,6 +184,9 @@ impl Bench {
                 }
                 if want("crop") {
                     steps.extend([Crop(None), Hold(800), Shot(name("crop")), Crop(Some(false)), WaitDeveloped, Hold(200)]);
+                }
+                if want("states") {
+                    steps.extend([Small(1), Hold(400), Shot(name("updating")), Small(0), Small(2), Hold(400), Shot(name("failed")), Small(0), WaitDeveloped, Small(3), Hold(500), Shot(name("empty")), Small(0), Hold(400)]);
                 }
                 if want("settings") {
                     use crate::settings_window::Tab;
@@ -286,6 +294,7 @@ impl Bench {
             shots,
             steps,
             at: 0,
+            hidden_source: None,
             step_started: now,
             step_frames: 0,
             phase: None,
@@ -661,6 +670,29 @@ impl Bench {
                     None => {
                         if app.model.tray_shown().is_some() {
                             app.model.end_tray(false);
+                        }
+                    }
+                }
+                app.after_model_update(cx);
+                cx.notify();
+                self.next();
+            }
+            Step::Small(n) => {
+                let m = &mut app.model;
+                match n {
+                    1 => m.shows_activity = true,
+                    2 => {
+                        m.render_failed = true;
+                        m.develop_error = Some("The RAW file couldn’t be read: it ends early.".to_string());
+                    }
+                    3 => self.hidden_source = m.source.take(),
+                    _ => {
+                        m.shows_activity = false;
+                        if let Some(source) = self.hidden_source.take() {
+                            m.source = Some(source);
+                        }
+                        if m.render_failed {
+                            m.retry_develop();
                         }
                     }
                 }
