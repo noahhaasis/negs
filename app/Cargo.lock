@@ -3644,6 +3644,7 @@ dependencies = [
 name = "negs-gpui"
 version = "0.21.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "async-channel 2.5.0",
  "gpui",

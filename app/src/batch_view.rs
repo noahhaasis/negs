@@ -214,18 +214,29 @@ pub fn render_popover(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyEle
     }
     let view = View::of(app.model.batch.as_ref()?);
     let theme = &app.theme;
-    let serif = theme.serif_family.clone();
     let (paper, label, dim, accent, track) = (theme.paper, theme.label, theme.dim, theme.accent, theme.track);
+    let (title_font, title_size) = theme.serif_spec(17.0, 600.0, false);
+    let (line_font, line_size) = theme.serif_spec(14.0, 400.0, true);
+    let (failed_font, failed_size) = theme.serif_spec(15.0, 600.0, false);
+    let (reason_font, reason_size) = theme.serif_spec(13.5, 400.0, true);
     let (done, failed) = view.rule;
+    // `BatchRule`: a track line, 2 of accent for what's exported, 1 of dim
+    // for what failed or was skipped; square ends.
     let rule = div()
-        .flex()
+        .relative()
         .w_full()
-        .h(px(3.0))
-        .my(px(8.0))
-        .rounded(px(2.0))
-        .bg(track)
-        .child(div().h_full().bg(accent).w(relative(done as f32)))
-        .child(div().h_full().bg(dim).w(relative(failed as f32)));
+        .h(px(2.0))
+        .mt(px(10.0))
+        .child(div().absolute().left_0().right_0().top(px(0.5)).h(px(1.0)).bg(track))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .child(div().h(px(2.0)).bg(accent).w(relative(done as f32)))
+                .child(div().h(px(1.0)).bg(dim).w(relative(failed as f32))),
+        );
     let mut card = div()
         .id("batch-popover")
         .absolute()
@@ -247,44 +258,45 @@ pub fn render_popover(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyEle
                 cx.notify();
             }
         }))
-        .child(div().font_family(serif.clone()).font_weight(gpui::FontWeight(600.0)).text_size(px(17.0)).text_color(paper).child(view.title.clone()))
+        .child(div().font(title_font).text_size(px(title_size)).text_color(paper).child(view.title.clone()))
         .child(rule)
-        .child(div().font_family(serif.clone()).italic().text_size(px(14.0)).text_color(label).truncate().child(view.line.clone()));
+        .child(div().pt(px(8.0)).font(line_font).text_size(px(line_size)).text_color(label).map(crate::theme_gpui::one_line).child(view.line.clone()));
     if !view.failures.is_empty() {
-        card = card.child(div().pt(px(10.0)).font_family(serif.clone()).font_weight(gpui::FontWeight(600.0)).text_size(px(15.0)).text_color(paper).child(format!("{} failed", view.failures.len() + view.more)));
+        let count = view.failures.len() + view.more;
+        card = card
+            .child(div().my(px(10.0)).h(px(1.0)).bg(theme.line))
+            .child(div().font(failed_font).text_size(px(failed_size)).text_color(paper).child(if count == 1 { "1 failed".to_string() } else { format!("{count} failed") }));
+        let mut list = div().flex().flex_col().gap(px(7.0)).pt(px(6.0));
         for (name, reason) in &view.failures {
-            card = card
-                .child(div().pt(px(4.0)).text_size(px(12.5)).text_color(label).truncate().child(name.clone()))
-                .child(div().font_family(serif.clone()).italic().text_size(px(13.5)).text_color(dim).child(reason.clone()));
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(div().text_size(px(12.5)).text_color(label).map(crate::theme_gpui::one_line).child(name.clone()))
+                    .child(div().font(reason_font.clone()).text_size(px(reason_size)).text_color(dim).overflow_hidden().text_ellipsis().line_clamp(3).child(reason.clone())),
+            );
         }
         if view.more > 0 {
-            card = card.child(div().pt(px(4.0)).font_family(serif.clone()).italic().text_size(px(13.5)).text_color(dim).child(format!("and {} more", view.more)));
+            list = list.child(div().font(reason_font.clone()).text_size(px(reason_size)).text_color(dim).child(format!("and {} more", view.more)));
         }
+        card = card.child(list);
     }
     if view.skipped > 0 {
-        card = card.child(div().pt(px(6.0)).font_family(serif.clone()).italic().text_size(px(13.5)).text_color(dim).child(format!("{} skipped: a file of that name was there", view.skipped)));
+        let words = if view.skipped == 1 { "1 skipped: a file of its name exists.".to_string() } else { format!("{} skipped: files of their names exist.", view.skipped) };
+        card = card.child(div().pt(px(8.0)).font(reason_font).text_size(px(reason_size)).text_color(dim).child(words));
     }
-    let mut buttons = div().flex().justify_end().gap(px(8.0)).pt(px(12.0));
-    for (i, button) in view.buttons().into_iter().enumerate() {
-        buttons = buttons.child(
-            div()
-                .id(("batch-button", i))
-                .px(px(10.0))
-                .py(px(3.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(track)
-                .cursor_pointer()
-                .font_family(serif.clone())
-                .text_size(px(13.5))
-                .text_color(label)
-                .hover(move |s| s.text_color(paper))
-                .child(button.title())
-                .on_click(cx.listener(move |this, _, _w, cx| {
-                    press(this, button, cx);
-                    cx.notify();
-                })),
-        );
+    // Cancel or Retry Failed at the left, Show at the right; outlined.
+    let mut buttons = div().flex().items_center().justify_between().pt(px(14.0));
+    let all = view.buttons();
+    if all.len() == 1 {
+        buttons = buttons.child(div());
+    }
+    for (i, button) in all.into_iter().enumerate() {
+        buttons = buttons.child(crate::widgets::controls::render_outlined_button(format!("batch-button-{i}"), button.title(), true, None, theme, cx, move |this: &mut NegsApp, _w, cx| {
+            press(this, button, cx);
+            cx.notify();
+        }));
     }
     Some(card.child(buttons).into_any_element())
 }

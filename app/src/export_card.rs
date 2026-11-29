@@ -14,6 +14,7 @@ use negs_app::model::{Edge, ExportSize, Model, PIXEL_RANGE, SaveSettings};
 use negs_app::session::Preferences;
 
 use crate::NegsApp;
+use crate::widgets::controls::render_outlined_button;
 use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextInputStyle, render_text_input};
 
 /// What the card is for.
@@ -332,13 +333,20 @@ pub fn confirm(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
     .detach();
 }
 
+/// The LUT's suggested name: film and paper, or "direct_scan" when the
+/// film is scanned (Win32's `export_lut`).
+pub fn lut_name(state: &negs_app::state::EditState) -> String {
+    let scanned = negs_app::json::boolean(&state.params["io"]["scan_film"]);
+    format!("{}_{}.cube", state.film, if scanned { "direct_scan" } else { state.paper.as_str() })
+}
+
 /// File › Export LUT…: a 33³ `.cube` of the film and paper as set.
 pub fn export_lut(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     if !app.model.can_export_lut() {
         return;
     }
     let folder = app.model.prefs.save_folder().map(Path::to_path_buf).unwrap_or_else(negs_app::platform::pictures_dir);
-    let name = format!("{}_{}.cube", app.model.state.film, app.model.state.paper);
+    let name = lut_name(&app.model.state);
     let receiver = cx.prompt_for_new_path(&folder, Some(&name));
     cx.spawn(async move |this, cx| {
         let Ok(Ok(Some(chosen))) = receiver.await else { return };
@@ -389,7 +397,8 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
     let choices = card.choices.clone();
     let job = card.job.clone();
     let message = choices.message(&job, &card.extras, &card.preview_space);
-    let serif = theme.serif_family.clone();
+    let (word_font, word_size) = theme.serif_spec(14.5, 400.0, false);
+    let (italic_font, italic_size) = theme.serif_spec(13.5, 400.0, true);
 
     // A row: its label, then words to choose from (the chosen one in paper,
     // underlined), each `(title, chosen, enabled, on_click)`.
@@ -415,8 +424,11 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
                             cx.notify();
                         }))
                     })
-                    .child(div().font_family(serif.clone()).text_size(px(14.5)).text_color(if chosen { theme.paper } else { theme.dim }).child(title))
-                    .child(div().h(px(2.0)).w_full().when(chosen, |d| d.bg(theme.accent))),
+                    .relative()
+                    .pb(px(2.0))
+                    // Under the word, so Light Table's highlighter doesn't cover it.
+                    .when(chosen, |d| d.child(crate::crop_view::pencil_underline(&theme, 5.0, 1.0)))
+                    .child(div().font(word_font.clone()).text_size(px(word_size)).text_color(if chosen { theme.paper } else { theme.dim }).hover(|s| s.text_color(theme.label)).child(title)),
             );
         }
         if let Some(extra) = extra {
@@ -427,7 +439,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
             .items_start()
             .gap(px(12.0))
             .py(px(5.0))
-            .child(div().w(px(96.0)).flex_shrink_0().pt(px(2.0)).text_size(px(12.0)).text_color(theme.label).child(label))
+            .child(div().w(px(96.0)).flex_shrink_0().pt(px(3.0)).font(theme.ui_font(gpui::FontWeight::NORMAL)).text_size(px(12.0)).text_color(theme.label).child(label))
             .child(line)
             .into_any_element()
     };
@@ -530,7 +542,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
             })
             .collect();
         body = body.child(row("export-naming", "File name", namings, custom, cx));
-        body = body.child(div().pl(px(108.0)).pb(px(4.0)).font_family(theme.serif_family.clone()).italic().text_size(px(13.0)).text_color(theme.dim).child(choices.example(first)));
+        body = body.child(div().pl(px(108.0)).pb(px(4.0)).font(italic_font.clone()).text_size(px(italic_size)).text_color(theme.dim).child(choices.example(first)));
         let existing = Existing::ALL
             .into_iter()
             .map(|e| {
@@ -541,18 +553,32 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         body = body.child(row("export-existing", "If a file exists", existing, None, cx));
     }
 
-    let button = |id: &'static str, title: &'static str, primary: bool| {
-        div()
-            .id(id)
-            .px(px(16.0))
-            .py(px(6.0))
-            .rounded(px(5.0))
-            .cursor_pointer()
-            .text_size(px(13.0))
-            .when(primary, |d| d.bg(theme.fill).text_color(theme.on_fill))
-            .when(!primary, |d| d.border_1().border_color(theme.track).text_color(theme.label).hover(|s| s.bg(theme.subtle_hover)))
-            .child(title)
-    };
+    // The alert sheet's dress (`AlertSheet`): r 10, padding 22/26/20/26,
+    // the title in serif 20 600, outlined capsules at the right; the
+    // default one in 650 with a `dim` border and ↩.
+    let (title_font, title_size) = theme.serif_spec(20.0, 600.0, false);
+    let (go_font, go_size) = theme.serif_spec(13.5, 650.0, false);
+    let (hover_bg, press_bg) = (theme.paper.opacity(0.04), theme.paper.opacity(0.09));
+    let go = div()
+        .id("export-go")
+        .h(px(23.0))
+        .min_w(px(52.0))
+        .px(px(12.0))
+        .pt(px(1.5))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .border_1()
+        .border_color(theme.dim)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(press_bg))
+        .whitespace_nowrap()
+        .child(div().font(go_font).text_size(px(go_size)).text_color(theme.paper).child(job.button()))
+        .child(div().font(theme.ui_font(gpui::FontWeight::NORMAL)).text_size(px(10.5)).text_color(theme.dim).child("↩"))
+        .on_click(cx.listener(|this, _, w, cx| confirm(this, w, cx)));
     let card_el = div()
         .id("export-card")
         .w(px(520.0))
@@ -564,33 +590,37 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         .border_color(theme.line)
         .rounded(px(10.0))
         .shadow_lg()
-        .px(px(24.0))
-        .pt(px(18.0))
-        .pb(px(18.0))
+        .pl(px(26.0))
+        .pr(px(26.0))
+        .pt(px(22.0))
+        .pb(px(20.0))
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(div().font_family(theme.serif_family.clone()).text_size(px(21.0)).text_color(theme.paper).pb(px(10.0)).child(job.title()))
+        .child(div().font(title_font).text_size(px(title_size)).text_color(theme.paper).pb(px(12.0)).child(job.title()))
         .child(body)
-        .child(div().w_full().min_w_0().pt(px(12.0)).font_family(theme.serif_family.clone()).italic().text_size(px(13.5)).text_color(theme.label).child(message))
+        .child(div().w_full().min_w_0().pt(px(12.0)).font(italic_font).text_size(px(italic_size)).text_color(theme.label).child(message))
         .child(
             div()
                 .flex()
                 .justify_end()
                 .gap(px(10.0))
-                .pt(px(18.0))
-                .child(button("export-cancel", "Cancel", false).on_click(cx.listener(|this, _, _w, cx| close(this, cx))))
-                .child(button("export-go", job.button(), true).on_click(cx.listener(|this, _, w, cx| confirm(this, w, cx)))),
+                .pt(px(20.0))
+                .child(render_outlined_button("export-cancel", "Cancel", true, None, &theme, cx, |this: &mut NegsApp, _w, cx| close(this, cx)))
+                .child(go),
         );
+    // The theme's dimming under the title band, as under an alert.
+    let (dim_hex, dim_alpha) = theme.tokens.dimming();
     Some(
         div()
             .id("export-scrim")
             .absolute()
-            .top_0()
+            .top(px(crate::titlebar::TITLEBAR_HEIGHT))
             .left_0()
-            .size_full()
+            .right_0()
+            .bottom_0()
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.35))
+            .bg(crate::theme_gpui::hex_alpha(dim_hex, dim_alpha))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _w, cx| close(this, cx)))
             .child(card_el)
             .into_any_element(),

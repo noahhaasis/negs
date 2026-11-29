@@ -102,7 +102,7 @@ pub fn render_outlined_button<V: 'static>(
     enabled: bool,
     tooltip: Option<SharedString>,
     theme: &GpuiTheme,
-    cx: &mut Context<V>,
+    cx: &Context<V>,
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> AnyElement {
     let (font, sz) = theme.serif_spec(scale::OUTLINED_BUTTON, 500.0, false);
@@ -146,7 +146,7 @@ pub fn render_tick_box<V: 'static>(
     checked: bool,
     enabled: bool,
     theme: &GpuiTheme,
-    cx: &mut Context<V>,
+    cx: &Context<V>,
     on_toggle: impl Fn(&mut V, bool, &mut Window, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
     let border_col = if checked { theme.dim } else { theme.track };
@@ -559,6 +559,27 @@ pub fn render_toggle_row<V: 'static>(
         ))
 }
 
+/// The vector `⌄` after a choice's value, 9 × 12, for an `items_center` row.
+pub fn render_caret(color: gpui::Hsla) -> impl IntoElement {
+    canvas(
+        |_b, _w, _cx| {},
+        move |bounds: Bounds<Pixels>, (), window, _cx| {
+            let cx_p = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+            let cy_p = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5 - 0.5;
+            let mut b = PathBuilder::stroke(px(1.2));
+            b.move_to(point(px(cx_p - 3.5), px(cy_p - 1.5)));
+            b.line_to(point(px(cx_p), px(cy_p + 2.0)));
+            b.line_to(point(px(cx_p + 3.5), px(cy_p - 1.5)));
+            if let Ok(path) = b.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(9.0))
+    .h(px(12.0))
+    .flex_shrink_0()
+}
+
 /// Renders a borderless inline choice row (`Kind::Choice`, `FilmFormat`,
 /// `PreviewSpace`, `SizeMode`, `FilterLink`, `DevTime`, `L20`):
 /// `29 px` tall, `22 px` gutter, UI `12 pt` label on left, borderless
@@ -590,23 +611,7 @@ pub fn render_choice_row<V: 'static>(
     let highlighter_ink = theme.highlighter_ink;
     let caret_col = theme.dim;
 
-    let caret_canvas = canvas(
-        |_b, _w, _cx| {},
-        move |bounds: Bounds<Pixels>, (), window, _cx| {
-            let cx_p = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
-            let cy_p = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5 - 0.5;
-            let mut b = PathBuilder::stroke(px(1.2));
-            b.move_to(point(px(cx_p - 3.5), px(cy_p - 1.5)));
-            b.line_to(point(px(cx_p), px(cy_p + 2.0)));
-            b.line_to(point(px(cx_p + 3.5), px(cy_p - 1.5)));
-            if let Ok(path) = b.build() {
-                window.paint_path(path, caret_col);
-            }
-        },
-    )
-    .w(px(9.0))
-    .h(px(12.0))
-    .flex_shrink_0();
+    let caret_canvas = render_caret(caret_col);
 
     div()
         .id(SharedString::from(format!("choice-row-{row_id}")))

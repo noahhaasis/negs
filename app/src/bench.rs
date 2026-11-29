@@ -99,6 +99,15 @@ enum Step {
     MenuBar(Option<(&'static str, Option<usize>)>),
     /// Tiles off and the film's stock menu open, or tiles back on.
     StockMenu(bool),
+    /// The film (false) or paper (true) tray opened, or closed (None).
+    Tray(Option<bool>),
+    /// The inspector's Adjustments or Presets pane.
+    Pane(negs_app::model::Pane),
+    /// Applies the `n`th preset.
+    ApplyPreset(usize),
+    /// A small state for its picture: 1 Updating, 2 a failed develop,
+    /// 3 the empty window (the photograph only hidden), 0 back to normal.
+    Small(u8),
     Write,
 }
 
@@ -107,6 +116,8 @@ pub struct Bench {
     shots: Option<PathBuf>,
     steps: Vec<Step>,
     at: usize,
+    /// The photograph hidden for the empty window's picture.
+    hidden_source: Option<PathBuf>,
     step_started: Instant,
     step_frames: u32,
     /// The phase frames are being measured for, and the last frame's time.
@@ -135,6 +146,64 @@ impl Bench {
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "hold") {
             // The window idle for 20 s, for checks from outside (hit tests).
             return Some(Bench::with_steps(out, shots, vec![WaitLoaded, WaitDeveloped, Hold(20_000), Write]));
+        }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "look") {
+            // The look-parity states in every theme (`NEGS_BENCH_THEMES`,
+            // comma-separated keys, or all six): the photograph, both trays,
+            // Presets, the grid, Compare and Crop.
+            use negs_app::compare::Layout;
+            use negs_app::model::Pane;
+            let themes: Vec<ThemeName> = match std::env::var("NEGS_BENCH_THEMES") {
+                Ok(list) => list.split(',').filter_map(|k| ThemeName::parse(k.trim())).collect(),
+                Err(_) => ThemeName::ALL.to_vec(),
+            };
+            let only: Option<Vec<String>> = std::env::var("NEGS_BENCH_STATES").ok().map(|l| l.split(',').map(|s| s.trim().to_string()).collect());
+            let want = |state: &str| only.as_ref().is_none_or(|o| o.iter().any(|s| s == state));
+            let mut steps = vec![WaitLoaded, WaitDeveloped, WaitThumbs(30.0), Hold(400)];
+            for theme in themes {
+                let key = theme.key();
+                let name = |state: &str| -> &'static str { Box::leak(format!("{state}-{key}").into_boxed_str()) };
+                steps.extend([Theme(theme), Hold(400)]);
+                if want("photo") {
+                    steps.extend([Shot(name("photo"))]);
+                }
+                if want("tray-film") {
+                    steps.extend([Tray(Some(false)), WaitThumbs(20.0), Hold(800), Shot(name("tray-film")), Tray(None), Hold(200)]);
+                }
+                if want("tray-paper") {
+                    steps.extend([Tray(Some(true)), WaitThumbs(20.0), Hold(800), Shot(name("tray-paper")), Tray(None), Hold(200)]);
+                }
+                if want("presets") {
+                    steps.extend([Pane(Pane::Presets), WaitThumbs(20.0), Hold(600), Shot(name("presets")), ApplyPreset(1), WaitDeveloped, Hold(600), Shot(name("presets-applied")), Pane(Pane::Adjustments), Hold(200)]);
+                }
+                if want("grid") {
+                    steps.extend([OpenGrid(None), WaitFlight, Select, WaitThumbs(20.0), Hold(500), Shot(name("grid")), CloseGrid(None), WaitFlight, Hold(300)]);
+                }
+                if want("compare") {
+                    steps.extend([Compare(Some((false, Layout::SideBySide))), Hold(2500), Shot(name("compare")), Compare(None), Compare(Some((false, Layout::Slider))), Hold(1500), Shot(name("compare-slider")), Compare(None), Hold(300)]);
+                }
+                if want("crop") {
+                    steps.extend([Crop(None), Hold(800), Shot(name("crop")), Crop(Some(false)), WaitDeveloped, Hold(200)]);
+                }
+                if want("states") {
+                    steps.extend([Small(1), Hold(400), Shot(name("updating")), Small(0), Small(2), Hold(400), Shot(name("failed")), Small(0), WaitDeveloped, Small(3), Hold(500), Shot(name("empty")), Small(0), Hold(400)]);
+                }
+                if want("settings") {
+                    use crate::settings_window::Tab;
+                    for (tab, t) in [(Tab::Photographs, "settings-photographs"), (Tab::Speed, "settings-speed"), (Tab::Upkeep, "settings-upkeep"), (Tab::Look, "settings-look")] {
+                        steps.extend([Settings(Some(tab)), Hold(700), Shot(name(t))]);
+                    }
+                    steps.extend([Settings(Some(Tab::Photographs)), Settings(None), Hold(400)]);
+                }
+                if want("export") {
+                    steps.extend([Card(true), Hold(500), Shot(name("export-card")), Card(false), Hold(200)]);
+                }
+            }
+            steps.extend([Theme(ThemeName::Darkroom), Hold(200), Write]);
+            if shots.is_none() {
+                steps.retain(|s| !matches!(s, Shot(_)));
+            }
+            return Some(Bench::with_steps(out, shots, steps));
         }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "settings") {
             // Settings' four pages, two themes on Look, and (off the Mac)
@@ -225,6 +294,7 @@ impl Bench {
             shots,
             steps,
             at: 0,
+            hidden_source: None,
             step_started: now,
             step_frames: 0,
             phase: None,
@@ -586,6 +656,61 @@ impl Bench {
                             let _ = handle.update(cx, |_, window, _| window.remove_window());
                         }
                     }
+                }
+                cx.notify();
+                self.next();
+            }
+            Step::Tray(how) => {
+                match how {
+                    Some(paper) => {
+                        if app.model.tray_shown() != Some(paper) {
+                            app.model.open_tray(paper);
+                        }
+                    }
+                    None => {
+                        if app.model.tray_shown().is_some() {
+                            app.model.end_tray(false);
+                        }
+                    }
+                }
+                app.after_model_update(cx);
+                cx.notify();
+                self.next();
+            }
+            Step::Small(n) => {
+                let m = &mut app.model;
+                match n {
+                    1 => m.shows_activity = true,
+                    2 => {
+                        m.render_failed = true;
+                        m.develop_error = Some("The RAW file couldn’t be read: it ends early.".to_string());
+                    }
+                    3 => self.hidden_source = m.source.take(),
+                    _ => {
+                        m.shows_activity = false;
+                        if let Some(source) = self.hidden_source.take() {
+                            m.source = Some(source);
+                        }
+                        if m.render_failed {
+                            m.retry_develop();
+                        }
+                    }
+                }
+                app.after_model_update(cx);
+                cx.notify();
+                self.next();
+            }
+            Step::ApplyPreset(n) => {
+                if let Some(file) = app.model.presets.get(n).cloned() {
+                    app.model.apply_preset(&file);
+                }
+                app.after_model_update(cx);
+                cx.notify();
+                self.next();
+            }
+            Step::Pane(pane) => {
+                if app.model.pane() != pane {
+                    app.toggle_pane(pane, cx);
                 }
                 cx.notify();
                 self.next();

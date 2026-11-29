@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    BoxShadow, Bounds, ContentMask, Context, Corners, CursorStyle, ExternalPaths, HitboxBehavior, MouseButton, MouseDownEvent,
+    BoxShadow, Bounds, ContentMask, Context, Corners, CursorStyle, DragMoveEvent, ExternalPaths, HitboxBehavior, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent,
     Window, canvas, div, fill, point, prelude::*, px, size,
 };
@@ -26,7 +26,6 @@ use crate::color_display::{
     oriented_cropped_dimensions, prepare_exact_fit, prepare_zoomed_tile,
 };
 use crate::crop_view::{self, CropDrag, CropImages, CropTarget};
-use crate::marks_gpui::marks_overlay_badge;
 use crate::print::{self, PrintWords, Target};
 use crate::sheet::{self, SheetInk, ViewerSheet};
 use crate::theme_gpui::{hex, hex_alpha};
@@ -149,6 +148,8 @@ pub struct CanvasState {
     /// arrows were last drawn, and the print itself (window DIPs).
     pub targets: Vec<(Target, Rect)>,
     pub print_rect: Option<Rect>,
+    /// Files are being dragged over the canvas (`dropping`).
+    pub dropping: bool,
     /// The target under the pointer, and whether it's over the print.
     pub hot: Option<Target>,
     pub over_print: bool,
@@ -194,6 +195,7 @@ impl Default for CanvasState {
             sheet: ViewerSheet::Theme,
             targets: Vec::new(),
             print_rect: None,
+            dropping: false,
             hot: None,
             over_print: false,
             pressed: None,
@@ -536,30 +538,27 @@ pub fn render_canvas(
     let ink = sheet::ink(app.canvas.sheet, &theme.tokens);
 
     if app.model.source.is_none() {
-        return render_empty_state(app, &ink, cx).into_any_element();
+        return render_empty_state(app, &ink, window, cx).into_any_element();
     }
 
     if app.model.comparison().is_some() {
         return render_compare(app, ink, cx).into_any_element();
     }
 
-    // Current rating & flag for the vector `negs-marks` overlay.
-    let (photo_name, rating, flag) = app.current_marks();
-    let marks_badge = marks_overlay_badge(photo_name, rating, flag, &theme);
+    let (photo_name, _, _) = app.current_marks();
 
     let entity = cx.entity().clone();
     let accent = theme.accent;
     let badge_bg = theme.badge_bg;
-    let on_photo = theme.on_photo;
     let canvas_bg = hex(ink.sheet);
-    let split_mode = app.canvas.split_mode;
-    let before_after = app.canvas.before_after;
-    let has_original = app.model.original.is_some();
-    let loading_original = (split_mode || before_after) && !has_original;
-    let develop_error = app.model.develop_error.clone();
+    // A develop that failed says so where the photograph would be.
+    let failure = app.model.render_failed.then(|| app.model.develop_error.clone().unwrap_or_else(|| "The develop stopped.".to_string()));
+    let dropping = app.canvas.dropping;
+    let canvas_origin = rect_of(app.canvas.last_canvas_bounds);
+    let shown_print = app.canvas.print_rect.map(|r| Rect::new(r.x - canvas_origin.x, r.y - canvas_origin.y, r.width, r.height));
     let hide_photo = app.canvas.hide_photo;
     let cropping = app.model.crop_session.clone();
-    let badge = app.model.badge().filter(|_| cropping.is_none());
+    let badge = app.model.badge().filter(|_| cropping.is_none() && !dropping);
     let picking = app.model.negative_pick().is_some();
     let cursor = if let Some(_) = &cropping {
         crop_view::cursor_for(app.canvas.crop_hover)
@@ -978,6 +977,11 @@ pub fn render_canvas(
                     } else if let Some(prim) = &prepared_primary {
                         paint_prepared(window, prim);
                     }
+                    // Couldn't develop: the last develop all but gone under
+                    // the sheet (SwiftUI greys it at 0.12).
+                    if scene.failed && !hide_photo {
+                        window.paint_quad(fill(photo_bounds, hex_alpha(scene.ink.sheet, 0.88)));
+                    }
                 });
 
                 // The caption over the print, the label under it, the trim marks.
@@ -1015,8 +1019,9 @@ pub fn render_canvas(
         .min_h_0()
         .bg(canvas_bg)
         .overflow_hidden()
-        .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_2().border_color(accent))
+        .on_drag_move::<ExternalPaths>(cx.listener(track_drop))
         .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+            this.canvas.dropping = false;
             this.open_dropped_paths(paths.paths(), cx);
         }))
         .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
@@ -1081,77 +1086,166 @@ pub fn render_canvas(
             }
         }))
         .child(photo_canvas)
-        // Developing, Updating or Loading original, at the top centre.
+        // Couldn't develop: said where the photograph would be.
+        .when_some(failure.filter(|_| !dropping), |el, reason| el.child(develop_failure(&photo_name, reason, &ink, &theme, cx)))
+        // Files over the canvas: the photograph gives way to where it'd go.
+        .when(dropping, |el| {
+            let place = shown_print.unwrap_or_else(|| print::fit_rect(Rect::new(0.0, 0.0, canvas_origin.width, canvas_origin.height), Some(1.5)).unwrap_or_default());
+            el.child(div().absolute().inset_0().bg(canvas_bg)).child(drop_target(place, &ink, &theme))
+        })
+        // Developing, Updating or Loading original, 16 below the top of
+        // the photograph's visible part, centred on it.
         .when_some(badge, |el, title| {
-            el.child(
-                div().absolute().top(px(print::CAPTION_BAND as f32 + 16.0)).left_0().right_0().flex().justify_center().child(
-                    div()
-                        .px(px(14.0))
-                        .py(px(5.0))
-                        .rounded(px(5.0))
-                        .bg(hex_alpha(theme.tokens.hex.bg, 0.78))
-                        .border_1()
-                        .border_color(theme.paper.opacity(0.12))
-                        .font_family(theme.serif_family.clone())
-                        .italic()
-                        .text_size(px(17.0))
-                        .text_color(theme.paper)
-                        .child(title),
-                ),
-            )
-        })
-        // Before / After or Split overlay badge
-        .when(split_mode || before_after, |el| {
-            let text = if loading_original {
-                "Loading original…"
-            } else if split_mode {
-                "Original  |  Developed"
-            } else {
-                "Original"
-            };
+            let canvas = Rect::new(0.0, 0.0, canvas_origin.width, canvas_origin.height);
+            let visible = shown_print.map(|p| p.intersection(&canvas)).filter(|v| v.width > 0.0).unwrap_or(Rect::new(0.0, print::CAPTION_BAND, canvas.width, 0.0));
             el.child(
                 div()
                     .absolute()
-                    .top(px(14.0))
-                    .left(px(16.0))
-                    .px_3()
-                    .py(px(5.0))
-                    .rounded(px(5.0))
-                    .bg(badge_bg)
-                    .text_xs()
-                    .text_color(on_photo)
-                    .child(text),
-            )
-        })
-        // Vector `negs-marks` overlay badge in top-right corner when rated/flagged
-        .when_some(marks_badge, |el, badge| {
-            el.child(
-                div()
-                    .absolute()
-                    .top(px(14.0))
-                    .right(px(16.0))
-                    .child(badge),
-            )
-        })
-        // Develop error card on canvas if rendering failed
-        .when_some(develop_error, |el, err| {
-            el.child(
-                div()
-                    .absolute()
-                    .bottom(px(18.0))
-                    .left(px(18.0))
-                    .max_w(px(520.0))
-                    .p_3()
-                    .rounded(px(6.0))
-                    .bg(badge_bg)
-                    .border_1()
-                    .border_color(theme.warn)
-                    .text_xs()
-                    .text_color(theme.warn)
-                    .child(format!("Could not develop photograph: {err}")),
+                    .top(px((visible.y + 16.0) as f32))
+                    .left(px(visible.x as f32))
+                    .w(px(visible.width.max(1.0) as f32))
+                    .flex()
+                    .justify_center()
+                    .child(develop_tag(title, &theme, window)),
             )
         })
         .into_any_element()
+}
+
+/// Files dragged over the canvas: whether they're over it now.
+fn track_drop(this: &mut NegsApp, event: &DragMoveEvent<ExternalPaths>, _window: &mut Window, cx: &mut Context<NegsApp>) {
+    let inside = event.bounds.contains(&event.event.position);
+    if this.canvas.dropping != inside {
+        this.canvas.dropping = inside;
+        cx.notify();
+    }
+}
+
+/// Where a dropped file goes (`EmptyCanvas`, dropping): an accent outline
+/// 12 outside the print's place, r 4, and "drop to open it" in it.
+fn drop_target(place: Rect, ink: &SheetInk, theme: &crate::theme_gpui::GpuiTheme) -> impl IntoElement {
+    let ring = Rect::new(place.x - 12.0, place.y - 12.0, place.width + 24.0, place.height + 24.0);
+    let (font, size_) = theme.serif_spec(22.0, 400.0, true);
+    div()
+        .absolute()
+        .left(px(ring.x as f32))
+        .top(px(ring.y as f32))
+        .w(px(ring.width as f32))
+        .h(px(ring.height as f32))
+        .rounded(px(4.0))
+        .border(px(1.5))
+        .border_color(hex(ink.accent))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font(font)
+        .text_size(px(size_))
+        .text_color(hex(ink.paper))
+        .child("drop to open it")
+}
+
+/// `DevelopTag`: the word in serif 17 italic over a short accent mark
+/// running along a line, on the theme's ground at 0.78.
+fn develop_tag(title: impl Into<gpui::SharedString>, theme: &crate::theme_gpui::GpuiTheme, window: &mut Window) -> impl IntoElement {
+    let (font, size_) = theme.serif_spec(17.0, 400.0, true);
+    let still = crate::motion::reduced();
+    if !still {
+        window.request_animation_frame();
+    }
+    let (track, accent) = (theme.track, theme.accent);
+    let line = canvas(
+        |_b, _w, _cx| {},
+        move |b: Bounds<Pixels>, (), window, _cx| {
+            let w = f32::from(b.size.width);
+            let seg = w * 0.3;
+            // From just off the left end to the right end every 1.1 s, or
+            // standing a third along with Reduce Motion.
+            let x = if still {
+                w * 0.3
+            } else {
+                let t = (running_epoch().elapsed().as_secs_f32() % 1.1) / 1.1;
+                -seg + t * (w + seg)
+            };
+            window.paint_quad(fill(b, track));
+            window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
+                window.paint_quad(fill(Bounds { origin: point(b.origin.x + px(x), b.origin.y), size: size(px(seg), px(1.0)) }, accent));
+            });
+        },
+    )
+    .w(px(64.0))
+    .h(px(1.0));
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(5.0))
+        .pt(px(7.0))
+        .pb(px(9.0))
+        .px(px(16.0))
+        .rounded(px(3.0))
+        .bg(hex_alpha(theme.tokens.hex.bg, 0.78))
+        .border_1()
+        .border_color(theme.paper.opacity(0.08))
+        .shadow(vec![BoxShadow { color: gpui::black().opacity(0.4 * theme.tokens.shadow_strength()), offset: point(px(0.0), px(4.0)), blur_radius: px(8.0), spread_radius: px(0.0) }])
+        .child(div().font(font).text_size(px(size_)).text_color(theme.paper).whitespace_nowrap().child(title.into()))
+        .child(line)
+}
+
+fn running_epoch() -> &'static std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now)
+}
+
+/// `DevelopFailure`: "DSC_2650.NEF couldn't be developed" in serif 24 600,
+/// the reason in serif 16 italic, and Try Again, centred between the
+/// caption's and the label's bands in the sheet's inks.
+fn develop_failure(name: &str, reason: String, ink: &SheetInk, theme: &crate::theme_gpui::GpuiTheme, cx: &mut Context<NegsApp>) -> impl IntoElement {
+    let (head_font, head_size) = theme.serif_spec(24.0, 600.0, false);
+    let (reason_font, reason_size) = theme.serif_spec(16.0, 400.0, true);
+    let (button_font, button_size) = theme.serif_spec(crate::theme_gpui::scale::OUTLINED_BUTTON, 500.0, false);
+    let name = if name.is_empty() { "The photograph".to_string() } else { name.to_string() };
+    let (track, dim, paper) = (hex(ink.track), hex(ink.dim), hex(ink.paper));
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(print::CAPTION_BAND as f32))
+        .bottom(px(print::LABEL_BAND as f32))
+        .px(px(60.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(10.0))
+        .text_center()
+        .child(div().font(head_font).text_size(px(head_size)).text_color(paper).child(format!("{name} couldn\u{2019}t be developed")))
+        .child(div().font(reason_font).text_size(px(reason_size)).line_height(px(reason_size * 1.25 + 4.0)).text_color(hex(ink.label)).child(reason))
+        .child(
+            div()
+                .id("develop-retry")
+                .tooltip(crate::tooltip::tip("Develop the photograph again", theme))
+                .mt(px(12.0))
+                .h(px(23.0))
+                .px(px(12.0))
+                .pt(px(1.5))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(track)
+                .cursor_pointer()
+                .hover(move |s| s.bg(paper.opacity(0.04)).border_color(dim))
+                .active(move |s| s.bg(paper.opacity(0.09)).border_color(dim))
+                .font(button_font)
+                .text_size(px(button_size))
+                .text_color(paper)
+                .on_click(cx.listener(|this, _, _w, cx| {
+                    this.model.retry_develop();
+                    this.after_model_update(cx);
+                    cx.notify();
+                }))
+                .child("Try Again"),
+        )
 }
 
 fn xy(p: Point<Pixels>) -> (f64, f64) {
@@ -1380,16 +1474,11 @@ fn render_compare(app: &mut NegsApp, ink: SheetInk, cx: &mut Context<NegsApp>) -
 /// marks where the print will go, "Open a photograph" with Open the word
 /// to click, a line about the app, where to drop a file, and the recent
 /// photographs where the label goes.
-fn render_empty_state(app: &NegsApp, ink: &SheetInk, cx: &mut Context<NegsApp>) -> impl IntoElement {
+fn render_empty_state(app: &NegsApp, ink: &SheetInk, window: &mut Window, cx: &mut Context<NegsApp>) -> impl IntoElement {
     let theme = &app.theme;
     let canvas = rect_of(app.canvas.last_canvas_bounds);
-    let local = Rect::new(0.0, 0.0, canvas.width.max(1.0), canvas.height.max(1.0));
-    let place = print::fit_rect(local, Some(1.5)).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
-    let marks = print::trim_marks(place);
-    let recent: Vec<std::path::PathBuf> = app.model.prefs.recent_files.iter().take(5).cloned().collect();
     let entity = cx.entity().clone();
-    let measure = canvas_probe(entity);
-    let accent = hex(ink.accent);
+    let dropping = app.canvas.dropping;
     let mut root = div()
         .id("empty-canvas")
         .relative()
@@ -1398,56 +1487,74 @@ fn render_empty_state(app: &NegsApp, ink: &SheetInk, cx: &mut Context<NegsApp>) 
         .min_h_0()
         .bg(hex(ink.sheet))
         .overflow_hidden()
-        .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_2().border_color(accent))
+        .on_drag_move::<ExternalPaths>(cx.listener(track_drop))
         .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+            this.canvas.dropping = false;
             this.open_dropped_paths(paths.paths(), cx);
         }))
-        .child(measure);
-    for (m, _) in marks {
+        .child(canvas_probe(entity));
+    // Nothing until the canvas has its size: no first frame laid out on 0 × 0.
+    if canvas.width < 1.0 || canvas.height < 1.0 {
+        return root;
+    }
+    let local = Rect::new(0.0, 0.0, canvas.width, canvas.height);
+    let place = print::fit_rect(local, Some(1.5)).unwrap_or_default();
+    if dropping {
+        return root.child(drop_target(place, ink, theme));
+    }
+    for (m, _) in print::trim_marks(place) {
         root = root.child(div().absolute().left(px(m.x as f32)).top(px(m.y as f32)).w(px(m.width as f32)).h(px(m.height as f32)).bg(hex(ink.track)));
     }
+    let (head_font, head_size) = theme.serif_spec(26.0, 600.0, false);
+    let (tag_font, tag_size) = theme.serif_spec(16.0, 400.0, true);
+    let (drop_font, drop_size) = theme.serif_spec(14.0, 400.0, true);
+    let (track, dim) = (hex(ink.track), hex(ink.dim));
+    let open_help = if cfg!(target_os = "macos") { "Open a photograph or a folder (⌘O)" } else { "Open a photograph or a folder (Ctrl+O)" };
+    // The words, centred on the whole canvas, 24 in from its sides.
     root = root.child(
         div()
             .absolute()
-            .left(px(place.x as f32))
-            .top(px(place.y as f32))
-            .w(px(place.width as f32))
-            .h(px(place.height as f32))
+            .inset_0()
+            .px(px(24.0))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.0))
+            .text_center()
             .child(
                 div()
                     .flex()
-                    .font_family(theme.serif_family.clone())
-                    .font_weight(gpui::FontWeight(600.0))
-                    .text_size(px(26.0))
+                    .items_baseline()
+                    .whitespace_nowrap()
+                    .font(head_font)
+                    .text_size(px(head_size))
                     .text_color(hex(ink.paper))
                     .child(
                         div()
                             .id("empty-open")
+                            .relative()
                             .cursor_pointer()
-                            .border_b(px(1.5))
-                            .border_color(hex(ink.track))
-                            .hover(|s| s.border_color(hex(ink.dim)))
+                            .tooltip(crate::tooltip::tip(open_help, theme))
+                            .group("empty-open")
                             .on_click(cx.listener(|this, _, window, cx| this.prompt_open_photo(window, cx)))
+                            .child(div().absolute().left_0().right_0().bottom(px(-1.0)).h(px(1.5)).bg(track).group_hover("empty-open", move |s| s.bg(dim)))
                             .child("Open"),
                     )
-                    .child(div().child("\u{a0}a photograph")),
+                    .child(div().child("\u{a0}a photograph or a folder")),
             )
-            .child(
-                div()
-                    .font_family(theme.serif_family.clone())
-                    .italic()
-                    .text_size(px(16.0))
-                    .text_color(hex(ink.label))
-                    .child("Explore film stocks, shape the print, and make it your own."),
-            )
-            .child(div().pt(px(6.0)).text_size(px(13.0)).text_color(hex(ink.dim)).child("or drop a RAW, TIFF, PNG or JPEG file, or a folder, here")),
+            .child(div().pt(px(10.0)).font(tag_font).text_size(px(tag_size)).text_color(hex(ink.label)).child("Explore film stocks, shape the print, and make it your own."))
+            .child(div().pt(px(16.0)).font(drop_font.clone()).text_size(px(drop_size)).text_color(dim).child("or drop a RAW, TIFF, PNG or JPEG file, or a folder of them, here")),
     );
+    // The recent photographs where the label goes: as many as fit whole.
+    let recent: Vec<std::path::PathBuf> = app.model.prefs.recent_files.iter().take(5).cloned().collect();
     if !recent.is_empty() {
+        let (name_font, name_size) = theme.serif_spec(17.5, 400.0, false);
+        let room = (canvas.width - place.x - print::MARGIN) as f32;
+        let measure = |window: &mut Window, text: &str, font: &gpui::Font, size_: f32| {
+            let run = gpui::TextRun { len: text.len(), font: font.clone(), color: dim, background_color: None, underline: None, strikethrough: None };
+            f32::from(window.text_system().shape_line(text.to_string().into(), px(size_), &[run], None).width)
+        };
+        let mut used = measure(window, "Recent", &drop_font, drop_size);
         let mut row = div()
             .absolute()
             .left(px(place.x as f32))
@@ -1455,16 +1562,26 @@ fn render_empty_state(app: &NegsApp, ink: &SheetInk, cx: &mut Context<NegsApp>) 
             .flex()
             .items_baseline()
             .gap(px(18.0))
-            .child(div().font_family(theme.serif_family.clone()).italic().text_size(px(14.0)).text_color(hex(ink.dim)).child("Recent"));
+            .whitespace_nowrap()
+            .child(div().font(drop_font).text_size(px(drop_size)).text_color(dim).child("Recent"));
         for (i, path) in recent.into_iter().enumerate() {
             let name = negs_app::model::file_name(&path);
+            used += 18.0 + measure(window, &name, &name_font, name_size);
+            if used > room {
+                break;
+            }
             let (paper, label) = (hex(ink.paper), hex(ink.label));
+            let group: gpui::SharedString = format!("recent-{i}").into();
+            let full = path.display().to_string();
             row = row.child(
                 div()
                     .id(("recent", i))
+                    .group(group.clone())
+                    .relative()
                     .cursor_pointer()
-                    .font_family(theme.serif_family.clone())
-                    .text_size(px(14.0))
+                    .tooltip(crate::tooltip::tip(full, theme))
+                    .font(name_font.clone())
+                    .text_size(px(name_size))
                     .text_color(label)
                     .hover(move |s| s.text_color(paper))
                     .on_click(cx.listener(move |this, _, _window, cx| {
@@ -1472,6 +1589,7 @@ fn render_empty_state(app: &NegsApp, ink: &SheetInk, cx: &mut Context<NegsApp>) 
                         this.after_model_update(cx);
                         cx.notify();
                     }))
+                    .child(div().absolute().left_0().right_0().bottom(px(-1.0)).h(px(1.0)).group_hover(group, move |s| s.bg(track)))
                     .child(name),
             );
         }

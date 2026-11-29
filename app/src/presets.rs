@@ -1,8 +1,8 @@
 //! Presets Sidebar (`PresetsState` + `render_presets`).
 //!
-//! Two-column darkroom editorial grid of presets with color-managed live
-//! thumbnails (`TileImageCache`), Newsreader typography, active grease-pencil
-//! accent ring, inline rename with live `negs_app::presets::name::problem`
+//! The Presets pane as SwiftUI draws it (`PresetInspector.swift`): two columns
+//! of square 3:2 pictures in the 22 pt gutters, the one applied last ringed in
+//! pencil; inline rename underlined in pencil with live `name::problem`
 //! validation, pointer drag-to-reorder, external `.json` file drag-and-drop,
 //! right-click context menu, and empty state.
 
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gpui::{
-    Bounds, ClipboardItem, ContentMask, Context, Corners, ExternalPaths, FocusHandle, FontWeight,
+    Bounds, ClipboardItem, ContentMask, Context, Corners, DragMoveEvent, ExternalPaths, FocusHandle,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathPromptOptions, Pixels, Point, SharedString, Window, canvas, div, fill, prelude::*, px,
 };
@@ -20,15 +20,20 @@ use negs_app::previews::Target;
 use negs_app::state::Stock;
 
 use crate::NegsApp;
-use crate::theme_gpui::GpuiTheme;
+use crate::theme_gpui::{GpuiTheme, one_line};
 use crate::tile_cache::{TileImageCache, cover_bounds};
 
 /// Recommended width for the right-hand Presets sidebar in DIPs.
 pub const PRESETS_SIDEBAR_WIDTH: f32 = 332.0;
 
 const COLUMN_GAP: f32 = 14.0;
-const ROW_GAP: f32 = 18.0;
-const SIDE_GUTTER: f32 = 16.0;
+const ROW_GAP: f32 = 20.0;
+const SIDE_GUTTER: f32 = 22.0;
+/// The loose ring round the pane while files are over it (`presets.css`).
+const DROP_RING: negs_marks::Radii = negs_marks::Radii { horizontal: [18.0, 26.0, 16.0, 24.0], vertical: [22.0, 14.0, 26.0, 16.0], relative: false };
+const PRESETS_EMPTY_TEXT: &str = "Save this photograph’s film, paper and Lab settings with New, or import presets made in Negs or spektrafilm. You can also drop them here.";
+/// Where "New" is in it, upright in `label`.
+const PRESETS_EMPTY_NEW: std::ops::Range<usize> = 59..62;
 const FOOT_HEIGHT: f32 = 34.0;
 const DRAG_THRESHOLD_PX: f32 = 6.0;
 const CONTEXT_MENU_WIDTH: f32 = 184.0;
@@ -114,9 +119,9 @@ pub fn validate_preset_name(draft: &str) -> Option<String> {
 /// Footer bar copy: normal hint vs drop-target highlight.
 pub fn footer_hint(drop_active: bool) -> &'static str {
     if drop_active {
-        "Drop .json files to import"
+        "drop to import"
     } else {
-        "Drag to reorder · Right-click for options"
+        "click to apply · drag to sort · drop files to import"
     }
 }
 
@@ -266,6 +271,8 @@ pub struct PresetsState {
     selected_index: Option<usize>,
     drop_active: bool,
     last_pane_bounds: Bounds<Pixels>,
+    /// The tile under the pointer (its name brightens to `paper`).
+    hovered: Option<usize>,
 }
 
 impl PresetsState {
@@ -280,6 +287,7 @@ impl PresetsState {
             selected_index: None,
             drop_active: false,
             last_pane_bounds: Bounds::default(),
+            hovered: None,
         }
     }
 
@@ -655,52 +663,53 @@ pub fn render_presets(
     .absolute()
     .inset_0();
 
+    // The tiles' width: two columns in the gutters, 14 apart; pictures 3:2.
+    let pane_w = f32::from(pane_bounds.size.width);
+    let pane_w = if pane_w > 1.0 { pane_w } else { PRESETS_SIDEBAR_WIDTH };
+    let tile_w = ((pane_w - 2.0 * SIDE_GUTTER - COLUMN_GAP) / 2.0).max(40.0);
+    let picture_h = (tile_w * 2.0 / 3.0).round();
+
+    // While a tile is dragged the others make room as it goes (SwiftUI's
+    // drag order): shown in the order it would land in.
+    let order: Vec<usize> = match &drag_state {
+        Some(d) if d.from != d.over && d.from < files.len() && d.over < files.len() => {
+            let ids: Vec<usize> = (0..files.len()).collect();
+            reorder_presets(&ids, d.from, d.over)
+        }
+        _ => (0..files.len()).collect(),
+    };
+
     let body = if files.is_empty() {
         render_empty_state(&theme, enabled, cx).into_any_element()
     } else {
         let mut rows = Vec::new();
-        for row_idx in (0..files.len()).step_by(2) {
-            let left_tile = render_preset_tile(
-                app,
-                row_idx,
-                &files[row_idx],
-                &details[row_idx],
-                tile_images[row_idx].clone(),
-                applied_path.as_ref() == Some(&files[row_idx].path),
-                show_previews,
-                enabled,
-                drag_state.as_ref(),
-                &theme,
-                cx,
-            );
-            let right_tile = if row_idx + 1 < files.len() {
-                render_preset_tile(
-                    app,
-                    row_idx + 1,
-                    &files[row_idx + 1],
-                    &details[row_idx + 1],
-                    tile_images[row_idx + 1].clone(),
-                    applied_path.as_ref() == Some(&files[row_idx + 1].path),
-                    show_previews,
-                    enabled,
-                    drag_state.as_ref(),
-                    &theme,
-                    cx,
-                )
-                .into_any_element()
-            } else {
-                div().flex_1().min_w_0().into_any_element()
-            };
-
-            rows.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .gap(px(COLUMN_GAP))
-                    .child(left_tile)
-                    .child(right_tile),
-            );
+        for row in order.chunks(2) {
+            let mut cells = vec![];
+            for (slot, &i) in row.iter().enumerate() {
+                let position = rows.len() * 2 + slot;
+                cells.push(
+                    render_preset_tile(
+                        app,
+                        i,
+                        position,
+                        &files[i],
+                        &details[i],
+                        tile_images[i].clone(),
+                        applied_path.as_ref() == Some(&files[i].path),
+                        show_previews,
+                        enabled,
+                        drag_state.as_ref(),
+                        (tile_w, picture_h),
+                        &theme,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+            if cells.len() == 1 {
+                cells.push(div().w(px(tile_w)).into_any_element());
+            }
+            rows.push(div().flex().flex_row().items_start().gap(px(COLUMN_GAP)).children(cells));
         }
 
         div()
@@ -710,8 +719,8 @@ pub fn render_presets(
             .min_h_0()
             .overflow_y_scroll()
             .px(px(SIDE_GUTTER))
-            .pt(px(16.0))
-            .pb(px(20.0))
+            .pt(px(18.0))
+            .pb(px(22.0))
             .flex()
             .flex_col()
             .gap(px(ROW_GAP))
@@ -719,25 +728,37 @@ pub fn render_presets(
             .into_any_element()
     };
 
+    // "click to apply · drag to sort · drop files to import", 34 tall under a rule.
+    let (foot_font, foot_size) = theme.serif_spec(13.0, 400.0, true);
     let footer = div()
         .flex()
         .items_center()
         .justify_center()
         .w_full()
         .h(px(FOOT_HEIGHT))
-        .px(px(12.0))
+        .flex_shrink_0()
         .border_t_1()
-        .border_color(if drop_active {
-            theme.accent
-        } else {
-            theme.line
-        })
-        .bg(theme.panel)
-        .font_family(theme.serif_family.clone())
-        .italic()
-        .text_size(px(12.5))
+        .border_color(theme.line)
+        .font(foot_font)
+        .text_size(px(foot_size))
         .text_color(if drop_active { theme.paper } else { theme.dim })
+        .overflow_hidden()
+        .whitespace_nowrap()
         .child(footer_hint(drop_active));
+
+    // The loose ring round the pane while files are over it, 9 in.
+    let drop_ring = {
+        let theme = theme.clone();
+        canvas(|_b, _w, _cx| {}, move |bounds: Bounds<Pixels>, (), window, _cx| {
+            let r = Bounds {
+                origin: gpui::point(bounds.origin.x + px(9.0), bounds.origin.y + px(9.0)),
+                size: gpui::size(bounds.size.width - px(18.0), bounds.size.height - px(18.0)),
+            };
+            crate::marks_gpui::paint_ink_ring(window, r, DROP_RING, 0.0, &theme);
+        })
+        .absolute()
+        .inset_0()
+    };
 
     div()
         .id("presets-sidebar-root")
@@ -748,21 +769,24 @@ pub fn render_presets(
         .w_full()
         .min_h_0()
         .bg(theme.panel)
-        .when(drop_active, |el| {
-            el.border_2().border_color(theme.accent)
-        })
-        .drag_over::<ExternalPaths>({
-            let accent = theme.accent;
-            move |style, _, _, _| style.border_2().border_color(accent)
-        })
+        // `InkRule` under the pane's header.
+        .border_t_1()
+        .border_color(theme.line)
+        .on_drag_move::<ExternalPaths>(cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _window, cx| {
+            let inside = event.bounds.contains(&event.event.position) && this.model.can_change_presets();
+            if this.presets.drop_active != inside {
+                this.presets.drop_active = inside;
+                cx.notify();
+            }
+        }))
         .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
             this.presets.drop_active = false;
             let json_paths = filter_json_paths(paths.paths());
             if !json_paths.is_empty() {
                 this.model.import_presets(json_paths, None);
                 let _ = this.model.pump_previews();
-                cx.notify();
             }
+            cx.notify();
         }))
         .on_mouse_down(
             MouseButton::Left,
@@ -792,6 +816,7 @@ pub fn render_presets(
         .child(bounds_tracker)
         .child(body)
         .when(!files.is_empty(), |el| el.child(footer))
+        .when(drop_active, |el| el.child(drop_ring))
         .when_some(context_menu, |el, menu| {
             el.child(render_context_menu(
                 &menu,
@@ -803,10 +828,15 @@ pub fn render_presets(
         })
 }
 
+/// One preset (`PresetTile`): the photograph developed through it at 3:2,
+/// square and borderless, ringed in pencil when applied last; its name in
+/// serif 15 (600 applied) and its film and paper on two serif 12.5 lines,
+/// each cut rather than wrapped.
 #[allow(clippy::too_many_arguments)]
 fn render_preset_tile(
     app: &NegsApp,
     index: usize,
+    position: usize,
     file: &PresetFile,
     detail: &PresetDetail,
     thumb: Option<(std::sync::Arc<gpui::RenderImage>, u32, u32, bool)>,
@@ -814,6 +844,7 @@ fn render_preset_tile(
     show_previews: bool,
     enabled: bool,
     drag_state: Option<&DragReorder>,
+    (tile_w, picture_h): (f32, f32),
     theme: &GpuiTheme,
     cx: &mut Context<NegsApp>,
 ) -> impl IntoElement + use<> {
@@ -825,16 +856,13 @@ fn render_preset_tile(
         .as_ref()
         .is_some_and(|r| r.file.path == file.path);
     let is_drag_source = drag_state.is_some_and(|d| d.from == index);
-    let is_drag_target = drag_state.is_some_and(|d| d.from != index && d.over == index);
+    let hovering = app.presets.hovered == Some(index);
 
     let blank = theme.blank;
-    let accent = theme.accent;
     let dim = theme.dim;
     let paper = theme.paper;
     let label = theme.label;
     let warn = theme.warn;
-    let hover_bg = theme.subtle_hover;
-    let serif = theme.serif_family.clone();
 
     let file_click = file.clone();
     let file_ctx = file.clone();
@@ -861,34 +889,42 @@ fn render_preset_tile(
             )
             .size_full()
         });
+        let (cant_font, cant_size) = theme.serif_spec(13.0, 400.0, true);
 
         div()
             .relative()
-            .w_full()
-            .h(px(92.0))
-            .rounded(px(4.0))
+            .w(px(tile_w))
+            .h(px(picture_h))
             .overflow_hidden()
             .bg(blank)
-            .when(applied, |el| el.border_2().border_color(accent))
-            .when(!applied, |el| {
-                el.border_1().border_color(theme.line.opacity(0.75))
-            })
-            .when_some(thumb_canvas, |el, c| el.child(c))
+            .when_some(thumb_canvas.filter(|_| !is_invalid), |el, c| el.child(c))
             .when(is_invalid, |el| {
                 el.flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        div()
-                            .font_family(serif.clone())
-                            .italic()
-                            .text_size(px(13.0))
-                            .text_color(dim)
-                            .child("Unreadable"),
-                    )
+                    .child(div().font(cant_font).text_size(px(cant_size)).text_color(dim).child("can’t be read"))
             })
     });
 
+    // The ring round the picture (6 out above and below, 7 at the sides,
+    // tilted −1°), over the clip.
+    let ring = (applied && show_previews).then(|| {
+        let theme = theme.clone();
+        canvas(|_b, _w, _cx| {}, move |bounds: Bounds<Pixels>, (), window, _cx| {
+            let r = Bounds {
+                origin: gpui::point(bounds.origin.x - px(7.0), bounds.origin.y - px(6.0)),
+                size: gpui::size(px(tile_w + 14.0), px(picture_h + 12.0)),
+            };
+            crate::marks_gpui::paint_ink_ring(window, r, negs_marks::Radii::BOX, -1.0, &theme);
+        })
+        .absolute()
+        .left_0()
+        .top_0()
+        .w(px(tile_w))
+        .h(px(picture_h))
+    });
+
+    let (name_font, name_size) = theme.serif_spec(15.0, if applied { 600.0 } else { 400.0 }, false);
     let name_block = if is_renaming {
         let rename = app.presets.renaming.as_ref().unwrap();
         let (before, after) = rename.before_and_after_cursor();
@@ -897,7 +933,26 @@ fn render_preset_tile(
         let select_all = rename.select_all;
         let error = rename.error.clone();
         let focus = app.presets.rename_focus.clone();
+        let (field_font, field_size) = theme.serif_spec(15.0, 400.0, false);
+        let (warn_font, warn_size) = theme.serif_spec(12.5, 400.0, true);
+        let pencil = {
+            let theme = theme.clone();
+            canvas(|_b, _w, _cx| {}, move |bounds: Bounds<Pixels>, (), window, _cx| {
+                if theme.tokens.highlighter {
+                    crate::marks_gpui::paint_highlighter(window, bounds, theme.tokens.plain, 5.0, theme.highlighter_ink);
+                } else {
+                    crate::marks_gpui::paint_pencil(window, bounds, theme.tokens.plain, negs_marks::PENCIL_WIDTH as f32, theme.accent);
+                }
+            })
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(-2.0))
+            .h(px(5.0))
+        };
 
+        // A borderless field as wide as the name, underlined in pencil,
+        // with a `paper` caret (`NameField` + `namingUnderline`).
         div()
             .id("preset-rename-input")
             .track_focus(&focus)
@@ -905,7 +960,6 @@ fn render_preset_tile(
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(2.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_this, _event: &MouseDownEvent, _window, cx| {
@@ -919,38 +973,37 @@ fn render_preset_tile(
             }))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .items_center()
-                    .w_full()
-                    .min_h(px(20.0))
-                    .px(px(3.0))
-                    .py(px(1.0))
-                    .bg(theme.canvas.opacity(0.6))
-                    .border_b_2()
-                    .border_color(if error.is_some() { warn } else { accent })
-                    .font_family(serif.clone())
-                    .text_size(px(15.0))
+                    .max_w_full()
+                    .pb(px(3.0))
+                    .pr(px(8.0))
+                    .font(field_font)
+                    .text_size(px(field_size))
+                    .line_height(px((field_size * 1.25).round()))
                     .text_color(paper)
                     .overflow_hidden()
+                    .whitespace_nowrap()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .when(select_all, |el| {
-                                el.bg(accent.opacity(0.32)).rounded(px(2.0))
-                            })
+                            .when(select_all, |el| el.bg(paper.opacity(0.22)))
                             .child(before)
                             .when(!select_all, |el| {
-                                el.child(div().w(px(1.5)).h(px(15.0)).bg(accent))
+                                el.child(div().w(px(1.0)).h(px(field_size + 1.0)).bg(paper))
                             })
                             .child(after),
-                    ),
+                    )
+                    .child(pencil),
             )
             .when_some(error, |el, msg| {
                 el.child(
                     div()
-                        .font_family(theme.ui_family.clone())
-                        .text_size(px(11.0))
+                        .mt(px(4.0))
+                        .font(warn_font)
+                        .text_size(px(warn_size))
                         .text_color(warn)
                         .child(msg),
                 )
@@ -959,22 +1012,26 @@ fn render_preset_tile(
     } else {
         let name_color = if is_invalid {
             dim
-        } else if applied {
+        } else if applied || hovering {
             paper
         } else {
             label
         };
         div()
             .w_full()
-            .font_family(serif.clone())
-            .text_size(px(15.0))
-            .when(applied, |el| el.font_weight(FontWeight::SEMIBOLD))
+            .font(name_font)
+            .text_size(px(name_size))
+            // SwiftUI's caption is tight: baselines 14.7 then 13.4 apart.
+            .line_height(px(17.0))
             .text_color(name_color)
-            .truncate()
+            .map(one_line)
             .child(file.name())
             .into_any_element()
     };
 
+    let (line_font, line_size) = theme.serif_spec(12.5, 400.0, false);
+    let (lead_font, _) = theme.serif_spec(12.5, 400.0, true);
+    let line_h = 13.5;
     let detail_block = match detail {
         PresetDetail::Valid {
             film,
@@ -984,61 +1041,55 @@ fn render_preset_tile(
             .flex()
             .flex_col()
             .w_full()
-            .font_family(serif.clone())
-            .text_size(px(12.5))
+            .font(line_font.clone())
+            .text_size(px(line_size))
+            .line_height(px(line_h))
             .text_color(dim)
-            .child(div().truncate().child(film.clone()))
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(4.0))
-                    .overflow_hidden()
-                    .child(div().italic().child(*paper_lead))
-                    .when(!paper_name.is_empty(), |el| {
-                        el.child(div().truncate().child(paper_name.clone()))
-                    }),
-            )
+            .child(div().map(one_line).child(film.clone()))
+            .child({
+                // The lead in italic, the paper upright, cut as one line.
+                let text = if paper_name.is_empty() { paper_lead.to_string() } else { format!("{paper_lead} {paper_name}") };
+                let lead = 0..paper_lead.len();
+                let italic = lead_font.style;
+                div().map(one_line).child(gpui::StyledText::new(text).with_highlights([(
+                    lead,
+                    gpui::HighlightStyle { font_style: Some(italic), ..Default::default() },
+                )]))
+            })
             .into_any_element(),
         PresetDetail::Invalid(reason) => div()
             .w_full()
-            .font_family(serif.clone())
-            .italic()
-            .text_size(px(12.5))
+            .font(line_font)
+            .text_size(px(line_size))
+            .line_height(px(line_h))
             .text_color(dim)
-            .overflow_hidden()
-            .max_h(px(34.0))
             .child(reason.clone())
             .into_any_element(),
-        PresetDetail::Checking => div()
-            .w_full()
-            .h(px(32.0))
-            .font_family(serif.clone())
-            .italic()
-            .text_size(px(12.0))
-            .text_color(dim.opacity(0.65))
-            .child("Checking…")
-            .into_any_element(),
+        // Not checked yet: the two lines keep their place.
+        PresetDetail::Checking => div().w_full().h(px(line_h * 2.0)).into_any_element(),
+    };
+
+    let tip = match detail {
+        PresetDetail::Invalid(reason) => reason.clone(),
+        _ => file.name().to_string(),
     };
 
     div()
         .id(SharedString::from(format!("preset-tile-{index}")))
         .relative()
-        .flex_1()
-        .min_w_0()
+        .w(px(tile_w))
         .flex()
         .flex_col()
-        .gap(px(5.0))
-        .p(px(4.0))
-        .rounded(px(6.0))
         .when(is_drag_source, |el| el.opacity(0.45))
-        .when(!enabled, |el| el.opacity(0.38))
-        .when(is_drag_target, |el| {
-            el.border_l_2().border_color(accent)
-        })
-        .when(enabled && !is_renaming, |el| {
-            el.cursor_pointer().hover(move |s| s.bg(hover_bg))
-        })
+        .when(!enabled, |el| el.opacity(negs_app::theme::DISABLED_OPACITY as f32))
+        .tooltip(crate::tooltip::tip(tip, theme))
+        .on_hover(cx.listener(move |this, inside: &bool, _w, cx| {
+            let now = if *inside { Some(index) } else if this.presets.hovered == Some(index) { None } else { this.presets.hovered };
+            if now != this.presets.hovered {
+                this.presets.hovered = now;
+                cx.notify();
+            }
+        }))
         .on_drop(cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
             cx.stop_propagation();
             this.presets.drop_active = false;
@@ -1046,8 +1097,8 @@ fn render_preset_tile(
             if !json_paths.is_empty() {
                 this.model.import_presets(json_paths, Some(index));
                 let _ = this.model.pump_previews();
-                cx.notify();
             }
+            cx.notify();
         }))
         .on_mouse_down(
             MouseButton::Left,
@@ -1069,8 +1120,9 @@ fn render_preset_tile(
         )
         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
             if let Some(drag) = this.presets.drag.as_mut() {
-                if drag.over != index {
-                    drag.over = index;
+                // Where it's held: the place it would land in.
+                if drag.over != position {
+                    drag.over = position;
                     cx.notify();
                 }
                 return;
@@ -1079,7 +1131,7 @@ fn render_preset_tile(
                 let dx = f32::from(event.position.x - start.x).abs();
                 let dy = f32::from(event.position.y - start.y).abs();
                 if dx >= DRAG_THRESHOLD_PX || dy >= DRAG_THRESHOLD_PX {
-                    this.presets.drag = Some(DragReorder { from, over: index });
+                    this.presets.drag = Some(DragReorder { from, over: position });
                     cx.notify();
                 }
             }
@@ -1116,16 +1168,31 @@ fn render_preset_tile(
             }),
         )
         .when_some(thumb_well, |el, well| el.child(well))
-        .child(name_block)
-        .child(detail_block)
+        // Over the picture, under the words (Light Table's highlighter
+        // multiplies in SwiftUI: the name stays dark on it).
+        .when_some(ring, |el, ring| el.child(ring))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .when(show_previews, |el| el.pt(px(6.0)))
+                .child(name_block)
+                .child(detail_block),
+        )
 }
 
+/// No presets (`PresetsEmpty`): what they are and how to make some, and
+/// Import Presets….
 fn render_empty_state(
     theme: &GpuiTheme,
     enabled: bool,
     cx: &mut Context<NegsApp>,
 ) -> impl IntoElement {
-    let hover = theme.subtle_hover;
+    let (title_font, title_size) = theme.serif_spec(21.0, 500.0, false);
+    let (body_font, body_size) = theme.serif_spec(14.0, 400.0, true);
+    let (new_font, _) = theme.serif_spec(14.0, 400.0, false);
+    let shortcut = if cfg!(target_os = "macos") { "⇧⌘O" } else { "Ctrl+Shift+O" };
     div()
         .flex_1()
         .w_full()
@@ -1133,52 +1200,41 @@ fn render_empty_state(
         .flex_col()
         .items_center()
         .justify_center()
-        .px(px(32.0))
-        .pb(px(36.0))
-        .gap(px(12.0))
+        .pl(px(44.0))
+        .pr(px(44.0))
+        .pb(px(40.0))
+        .gap(px(10.0))
         .child(
             div()
-                .font_family(theme.serif_family.clone())
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(21.0))
+                .font(title_font)
+                .text_size(px(title_size))
                 .text_color(theme.paper)
                 .child("No presets yet"),
         )
         .child(
+            // Italic but for "New", the word of the button it names.
             div()
-                .font_family(theme.serif_family.clone())
-                .italic()
-                .text_size(px(14.0))
-                .line_height(px(20.0))
+                .w_full()
+                .font(body_font)
+                .text_size(px(body_size))
+                // Measured on SwiftUI: 17.5 apart (its lineSpacing doesn't add here).
+                .line_height(px(body_size * 1.25))
                 .text_color(theme.dim)
                 .text_center()
-                .child(
-                    "Save this photograph’s film, paper and Lab settings with New, or import presets made in Negs or spektrafilm. You can also drop them here.",
-                ),
+                .child(gpui::StyledText::new(PRESETS_EMPTY_TEXT).with_highlights([(
+                    PRESETS_EMPTY_NEW,
+                    gpui::HighlightStyle { color: Some(theme.label), font_style: Some(new_font.style), font_weight: Some(new_font.weight), ..Default::default() },
+                )])),
         )
-        .child(
-            div()
-                .id("presets-empty-import")
-                .tooltip(crate::tooltip::tip("Import presets (Ctrl+Shift+O)", theme))
-                .mt(px(6.0))
-                .px(px(14.0))
-                .py(px(6.0))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(theme.track)
-                .font_family(theme.ui_family.clone())
-                .text_size(px(12.5))
-                .text_color(if enabled { theme.paper } else { theme.dim })
-                .when(enabled, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(|_this, _, window, cx| {
-                            PresetsState::prompt_import_presets(window, cx);
-                        }))
-                })
-                .when(!enabled, |el| el.opacity(0.45))
-                .child("Import Presets…"),
-        )
+        .child(div().mt(px(6.0)).child(crate::widgets::controls::render_outlined_button(
+            "presets-empty-import",
+            "Import Presets…",
+            enabled,
+            Some(format!("Import presets ({shortcut})").into()),
+            theme,
+            cx,
+            |_this, window, cx| PresetsState::prompt_import_presets(window, cx),
+        )))
 }
 
 fn render_context_menu(
@@ -1449,6 +1505,7 @@ mod tests {
     #[test]
     fn footer_hint_changes_on_drop_active() {
         assert_ne!(footer_hint(false), footer_hint(true));
-        assert!(footer_hint(true).contains("Drop"));
+        assert!(footer_hint(true).contains("drop"));
+        assert_eq!(&PRESETS_EMPTY_TEXT[PRESETS_EMPTY_NEW], "New");
     }
 }

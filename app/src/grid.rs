@@ -38,7 +38,7 @@ use negs_app::sheet_rules::{self as rules, Part, Rect, SheetLayout, ThumbSize};
 use negs_library::{Filter, Flag, Item, Selection};
 
 use crate::NegsApp;
-use crate::marks_gpui::{BoxInk, paint_pencil};
+use crate::marks_gpui::{BoxInk, paint_highlighter, paint_pencil};
 use crate::strip::{self, Cell, FramePaint, Inks};
 use crate::thumbs::{Thumb, Want};
 use crate::tile_cache::cover_bounds;
@@ -54,7 +54,7 @@ const BOXES_FROM: f64 = 0.35;
 const FOLD_FADE: f64 = 180.0;
 const MASK_REACH: f64 = 0.25;
 /// The Size slider's track at the foot's right.
-const SLIDER: f64 = 72.0;
+const SLIDER: f64 = 96.0;
 
 fn ease(p: f64) -> f64 {
     rules::cubic_bezier(0.22, 0.8, 0.24, 1.0, p)
@@ -598,8 +598,9 @@ pub fn set_size(app: &mut NegsApp, size: f64) {
 }
 
 fn slide(app: &mut NegsApp, x: f64) {
-    let left = app.grid.width() - 18.0 - SLIDER;
-    set_size(app, rules::size_at((x - left) / SLIDER));
+    // The track, 5 inside the slider at each end.
+    let left = app.grid.width() - 18.0 - SLIDER + 5.0;
+    set_size(app, rules::size_at((x - left) / (SLIDER - 10.0)));
 }
 
 pub fn scroll_by(app: &mut NegsApp, delta: f64) {
@@ -800,8 +801,11 @@ struct SheetPaint {
     track: Hsla,
     paper: Hsla,
     accent: Hsla,
-    serif: SharedString,
     ui: SharedString,
+    /// The sentence's serif 17, italic and upright (`serif_spec`).
+    italic: (Font, f32),
+    upright: (Font, f32),
+    highlighter: Option<Hsla>,
     places: Rc<RefCell<Vec<(Rect, Act)>>>,
 }
 
@@ -809,6 +813,11 @@ fn shape(window: &mut Window, text: &str, family: &SharedString, italic: bool, s
     let font = Font { style: if italic { FontStyle::Italic } else { FontStyle::Normal }, weight: FontWeight::NORMAL, ..font(family.clone()) };
     let run = TextRun { len: text.len(), font, color, background_color: None, underline: None, strikethrough: None };
     window.text_system().shape_line(SharedString::from(text.to_string()), px(size_), &[run], None)
+}
+
+fn shape_font(window: &mut Window, text: &str, (font, size_): &(Font, f32), color: Hsla) -> gpui::ShapedLine {
+    let run = TextRun { len: text.len(), font: font.clone(), color, background_color: None, underline: None, strikethrough: None };
+    window.text_system().shape_line(SharedString::from(text.to_string()), px(*size_), &[run], None)
 }
 
 /// Paints `line` with its baseline at `baseline`.
@@ -877,33 +886,40 @@ impl SheetPaint {
             window.paint_quad(fill(r, self.paper.opacity(0.5 * opacity)).corner_radii(px(width / 2.0)));
         }
         let mut places = vec![];
-        // The sentence: dim italic words, the filter's words in the label's
-        // ink with the pencil under them while filtered, the × to clear.
-        let baseline = oy + 30.0;
-        let mut x = ox + 18.0;
+        // The sentence (`SheetSentence`): serif 17 italic in dim, the filter's
+        // words upright in paper over a track rule, or the pencil while
+        // filtered, each with its ⌄; the × to clear.
+        let baseline = oy + 29.0;
+        let mut x = ox + 22.0;
         for part in &self.parts {
             match part {
                 Part::Words(words) => {
-                    let line = shape(window, words, &self.serif, true, 17.0, self.dim);
+                    let line = shape_font(window, words, &self.italic, self.dim);
                     paint_text(window, cx, &line, x, baseline);
                     x += f32::from(line.width);
                 }
                 Part::Filter { word, on } => {
-                    let line = shape(window, word, &self.serif, true, 17.0, self.label);
+                    let line = shape_font(window, word, &self.upright, self.paper);
                     let tw = f32::from(line.width);
-                    paint_text(window, cx, &line, x, baseline);
+                    let descent = f32::from(line.descent);
                     if *on {
-                        let r = Bounds { origin: point(px(x), px(baseline + 1.0)), size: size(px(tw), px(5.0)) };
-                        paint_pencil(window, r, self.inks.plain, negs_marks::PENCIL_WIDTH as f32 * 0.7, self.accent);
+                        // 5 tall, its foot 5 under the word's box.
+                        let r = Bounds { origin: point(px(x), px(baseline + descent)), size: size(px(tw), px(5.0)) };
+                        match self.highlighter {
+                            Some(ink) => paint_highlighter(window, r, self.inks.plain, 5.0, ink),
+                            None => paint_pencil(window, r, self.inks.plain, negs_marks::PENCIL_WIDTH as f32, self.accent),
+                        }
                     } else {
-                        window.paint_quad(fill(Bounds { origin: point(px(x), px(baseline + 2.0)), size: size(px(tw), px(1.0)) }, self.dim));
+                        window.paint_quad(fill(Bounds { origin: point(px(x), px(baseline + descent + 2.0)), size: size(px(tw), px(1.0)) }, self.track));
                     }
-                    // The chevron, 7 × 3.5, drawn: Newsreader has no ⌄.
-                    let (cx_, cy) = (x + tw + 8.0, baseline - 4.0);
-                    stroke_line(window, (cx_ - 3.5, cy - 1.75), (cx_, cy + 1.75), 1.2, self.dim);
-                    stroke_line(window, (cx_, cy + 1.75), (cx_ + 3.5, cy - 1.75), 1.2, self.dim);
+                    paint_text(window, cx, &line, x, baseline);
+                    // The ⌄ (UI 12, dim, 4 after the word, raised 2), drawn:
+                    // 7 × 3.5.
+                    let (cx_, cy) = (x + tw + 4.0 + 3.5, baseline - 3.5);
+                    stroke_line(window, (cx_ - 3.0, cy - 1.5), (cx_, cy + 1.5), 1.1, self.dim);
+                    stroke_line(window, (cx_, cy + 1.5), (cx_ + 3.0, cy - 1.5), 1.1, self.dim);
                     places.push((Rect::new((x - ox) as f64 - 4.0, 0.0, tw as f64 + 20.0, rules::SENTENCE), Act::Filter));
-                    x += tw + 14.0;
+                    x += tw + 11.0;
                 }
                 Part::Clear => {
                     // In the UI face: the subsetted serif has no ×.
@@ -914,21 +930,23 @@ impl SheetPaint {
                 }
             }
         }
-        // The foot: the count at the left, Size and its slider at the right.
+        // The foot (`SheetFoot`, UI 11 dim, 18 in): the count at the left,
+        // Size and its 96-wide InkSlider at the right.
         let foot_h = rules::FOOT as f32;
         let foot_y = oy + h - foot_h;
-        let foot_base = foot_y + (foot_h / 2.0 + 12.0 * 0.36).round();
-        let count = shape(window, &self.foot, &self.ui, false, 12.0, self.dim);
-        paint_text(window, cx, &count, ox + 14.0, foot_base);
-        let track = Rect::new((w - 18.0) as f64 - SLIDER, (foot_y - oy + foot_h / 2.0) as f64, SLIDER, 1.0);
+        let foot_base = foot_y + (foot_h / 2.0 + 11.0 * 0.36).round();
+        let count = shape(window, &self.foot, &self.ui, false, 11.0, self.dim);
+        paint_text(window, cx, &count, ox + 18.0, foot_base);
+        let slider_x = (w - 18.0) as f64 - SLIDER;
+        // The track inside the slider's 5 each side, so the knob never clips.
+        let track = Rect::new(slider_x + 5.0, (foot_y - oy + foot_h / 2.0).round() as f64 - 0.5, SLIDER - 10.0, 1.0);
         window.paint_quad(fill(at(&track), self.track));
         let knob = (ox as f64 + track.x + track.w * rules::size_fraction(self.size)) as f32;
-        let ky = oy + track.y as f32;
-        for (r, color) in [(5.5, self.label), (4.0, self.ground)] {
-            window.paint_quad(fill(Bounds { origin: point(px(knob - r), px(ky - r)), size: size(px(2.0 * r), px(2.0 * r)) }, color).corner_radii(px(r)));
-        }
-        let label = shape(window, "Size", &self.ui, false, 12.0, self.dim);
-        paint_text(window, cx, &label, ox + track.x as f32 - 14.0 - f32::from(label.width), foot_base);
+        let ky = oy + track.y as f32 + 0.5;
+        let kb = Bounds { origin: point(px(knob - 4.5), px(ky - 4.5)), size: size(px(9.0), px(9.0)) };
+        window.paint_quad(gpui::quad(kb, px(4.5), self.ground, px(1.5), self.label, Default::default()));
+        let label = shape(window, "Size", &self.ui, false, 11.0, self.dim);
+        paint_text(window, cx, &label, ox + slider_x as f32 - 14.0 - f32::from(label.width), foot_base);
         places.push((Rect::new(track.x - 6.0, (foot_y - oy) as f64, track.w + 12.0, rules::FOOT), Act::Size));
         *self.places.borrow_mut() = places;
     }
@@ -1007,8 +1025,10 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
         track: theme.track,
         paper: theme.paper,
         accent: theme.accent,
-        serif: theme.serif_family.clone(),
         ui: theme.ui_family.clone(),
+        italic: theme.serif_spec(17.0, 400.0, true),
+        upright: theme.serif_spec(17.0, 400.0, false),
+        highlighter: theme.tokens.highlighter.then_some(theme.highlighter_ink),
         places: grid.places.clone(),
     };
 

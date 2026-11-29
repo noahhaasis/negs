@@ -176,7 +176,8 @@ impl StripState {
 
 /// The strip shows: a photograph open, the strip on (F6), no tray open.
 pub fn shown(app: &NegsApp) -> bool {
-    app.model.prefs.filmstrip_visible && app.model.source.is_some() && app.model.tray_shown().is_none()
+    // Compare has no strip: its height goes to the photographs.
+    app.model.prefs.filmstrip_visible && app.model.source.is_some() && app.model.tray_shown().is_none() && (app.model.comparison().is_none() || app.grid.covers())
 }
 
 /// Explorer's / Finder's order: `IMG_2` before `IMG_10`, case folded.
@@ -631,6 +632,7 @@ pub fn render_strip_leader(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<A
     if app.model.source.is_none()
         || app.model.tray_shown().is_some()
         || app.model.cropping()
+        || app.model.comparison().is_some()
         || app.canvas.image_only
         || app.grid.covers()
     {

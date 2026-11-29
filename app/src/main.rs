@@ -41,6 +41,7 @@ mod tile_cache;
 mod titlebar;
 mod tooltip;
 mod tray;
+mod turned_text;
 mod widgets;
 
 use std::io::Write;
@@ -1091,11 +1092,6 @@ impl gpui::Render for NegsApp {
             render_inspector_column(self, window, cx)
         };
         let strip_el = if image_only { None } else { strip_el };
-        // Comparing: "Editing ③ the left one" over the panel.
-        let inspector_el = match (inspector_el, compare_view::note_words(self)) {
-            (Some(panel), Some(words)) if !covered => Some(compare_note(self, words, panel, cx)),
-            (panel, _) => panel,
-        };
         let menu_el = library_menu::render_menu(self, window, cx);
         let card_el = export_card::render(self, window, cx);
         let menu_scrim = menu_bar::render_scrim(self, cx);
@@ -1563,69 +1559,54 @@ impl gpui::Render for NegsApp {
     }
 }
 
-/// The panel under Compare's note (`CompareEditingNote`): "Editing ③ the
-/// left one", or against the original, "The original can't be edited." and
-/// Edit 3.
-fn compare_note(app: &NegsApp, (original, number, place): (bool, String, String), panel: AnyElement, cx: &mut Context<NegsApp>) -> AnyElement {
+/// Compare's note under the pane header (`CompareEditingNote`): "Editing
+/// ③ the left one", or against the original, "The original can't be
+/// edited." and Edit 3.
+pub(crate) fn compare_note(app: &NegsApp, (original, number, place): (bool, String, String), cx: &mut Context<NegsApp>) -> AnyElement {
     let theme = &app.theme;
-    let note = div()
+    let (italic, italic_size) = theme.serif_spec(14.0, 400.0, true);
+    let note = div().flex().items_center().gap(px(8.0)).h(px(36.0)).px(px(22.0)).flex_shrink_0();
+    if original {
+        return note
+            .child(div().flex_1().font(italic).text_size(px(italic_size)).text_color(theme.label).child("The original can\u{2019}t be edited."))
+            .child(crate::widgets::controls::render_word_button("compare-edit", format!("Edit {number}"), 14.0, true, None, theme, cx, |this: &mut NegsApp, _w, cx| {
+                if let Some(first) = this.model.comparison().map(|c| !c.active_first) {
+                    this.model.activate_compared(first);
+                }
+                this.after_model_update(cx);
+                cx.notify();
+            }))
+            .into_any_element();
+    }
+    let (number_font, number_size) = theme.serif_spec(14.0, 600.0, false);
+    let (plain, accent) = (theme.tokens.plain, theme.accent);
+    // `CompareRing`, active: the number in the pencil ring.
+    let ring = div()
+        .relative()
+        .min_w(px(28.0))
+        .h(px(25.0))
+        .px(px(6.0))
         .flex()
         .items_center()
-        .justify_between()
-        .h(px(36.0))
-        .px(px(22.0))
-        .bg(theme.panel)
-        .border_t_1()
-        .border_l_1()
-        .border_b_1()
-        .border_color(theme.line)
-        .when(original, |d| {
-            d.child(div().font_family(theme.serif_family.clone()).italic().text_size(px(14.0)).text_color(theme.label).child("The original can\u{2019}t be edited."))
-                .child(
-                    div()
-                        .id("compare-edit")
-                        .cursor_pointer()
-                        .text_size(px(12.0))
-                        .text_color(theme.label)
-                        .hover(|s| s.text_color(theme.paper))
-                        .on_click(cx.listener(|this, _, _w, cx| {
-                            if let Some(first) = this.model.comparison().map(|c| !c.active_first) {
-                                this.model.activate_compared(first);
-                            }
-                            this.after_model_update(cx);
-                            cx.notify();
-                        }))
-                        .child(format!("Edit {number}")),
-                )
-        })
-        .when(!original, |d| {
-            d.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(div().text_size(px(12.0)).text_color(theme.dim).child("Editing"))
-                    .child(
-                        div()
-                            .min_w(px(28.0))
-                            .h(px(24.0))
-                            .px(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(12.0))
-                            .border_2()
-                            .border_color(theme.accent)
-                            .font_family(theme.serif_family.clone())
-                            .font_weight(gpui::FontWeight(600.0))
-                            .text_size(px(14.0))
-                            .text_color(theme.paper)
-                            .child(number),
-                    )
-                    .child(div().font_family(theme.serif_family.clone()).italic().text_size(px(14.0)).text_color(theme.label).child(place)),
+        .justify_center()
+        .font(number_font)
+        .text_size(px(number_size))
+        .text_color(theme.paper)
+        .child(number)
+        .child(
+            gpui::canvas(
+                |_b, _w, _cx| {},
+                move |bounds: gpui::Bounds<Pixels>, (), window, _cx| {
+                    crate::marks_gpui::paint_ring_width(window, bounds, negs_marks::Radii::NUMBER, -6.0, plain, 1.8, accent);
+                },
             )
-        });
-    div().flex().flex_col().h_full().flex_shrink_0().child(note).child(div().flex_1().min_h_0().child(panel)).into_any_element()
+            .absolute()
+            .inset_0(),
+        );
+    note.child(div().font(theme.ui_font(gpui::FontWeight::NORMAL)).text_size(px(12.0)).text_color(theme.dim).child("Editing"))
+        .child(ring)
+        .child(div().font(italic).text_size(px(italic_size)).text_color(theme.label).child(place))
+        .into_any_element()
 }
 
 fn bind_shortcuts(cx: &mut App) {
