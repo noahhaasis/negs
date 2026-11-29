@@ -80,7 +80,13 @@ class Editor(app: Application) : AndroidViewModel(app) {
     var status by mutableStateOf(""); private set
     var message by mutableStateOf<Message?>(null); private set
     var exporting by mutableStateOf(false); private set
-    var advanced by mutableStateOf(false)
+    /** ⋮ › Show advanced controls, remembered across launches (web `advanced`). */
+    var advanced by mutableStateOf(prefs.getBoolean("advanced", false)); private set
+
+    fun chooseAdvanced(on: Boolean) {
+        advanced = on
+        prefs.edit().putBoolean("advanced", on).apply()
+    }
     /** The Stock tab's search. */
     var stockQuery by mutableStateOf("")
     /** The photograph's size as decoded, once the engine has read it. */

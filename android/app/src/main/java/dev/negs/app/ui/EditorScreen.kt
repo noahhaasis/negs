@@ -183,7 +183,7 @@ private fun TopBar(editor: Editor, open: () -> Unit, exportLut: () -> Unit, modi
             DropdownMenu(menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(
                     text = { Text(tr(if (editor.advanced) "Hide advanced controls" else "Show advanced controls")) },
-                    onClick = { editor.advanced = !editor.advanced; menu = false },
+                    onClick = { editor.chooseAdvanced(!editor.advanced); menu = false },
                 )
                 DropdownMenuItem(text = { Text(tr("Reset adjustments")) }, onClick = { editor.resetAdjustments(); menu = false })
                 DropdownMenuItem(
