@@ -1462,6 +1462,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "negs-borders-wasm"
+version = "0.20.3"
+dependencies = [
+ "anyhow",
+ "console_error_panic_hook",
+ "getrandom 0.3.4",
+ "image",
+ "serde",
+ "serde_json",
+ "spektrafilm-io",
+ "uuid",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "negs-library"
 version = "0.20.3"
 

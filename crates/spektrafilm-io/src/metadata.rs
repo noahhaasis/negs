@@ -206,6 +206,17 @@ pub fn read_metadata_bytes(bytes: &[u8]) -> Option<ImageMetadata> {
         .filter(|m| !m.is_empty())
 }
 
+/// Read camera metadata from a JPEG's or PNG's EXIF block (the payload of
+/// its `APP1 Exif` segment, as `image`'s decoders hand it out). Unlike
+/// [`read_metadata_bytes`] this never looks for a RAW decoder, so a
+/// browser build that only reads JPEGs doesn't link them all.
+pub fn read_exif_blob(blob: &[u8]) -> Option<ImageMetadata> {
+    std::panic::catch_unwind(|| parse_tiff_metadata(&mut Cursor::new(blob)))
+        .ok()
+        .flatten()
+        .filter(|m| !m.is_empty())
+}
+
 fn read_metadata_bytes_impl(bytes: &[u8]) -> Option<ImageMetadata> {
     if !crate::raw::is_dng(bytes) {
         if let Ok(reader) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format() {

@@ -256,13 +256,19 @@ pub fn add_border_rgb8_with(
             let format = FilmFormat::of(w, h).with_context(|| {
                 format!("The 35mm border needs a 3:2 or 3:4 photograph, not {w} × {h}")
             })?;
-            let strip = Strip::load_with(load, film, format)?;
-            let (cw, ch) = strip.canvas(w, h);
-            let mut out = centered_rgb8(rgb, w, h, cw, ch, Rgb::BLACK.0);
-            overlay_strip_rgb8(&mut out, cw, ch, &strip.renderer(cw, ch, strip.turned(w, h)));
-            (out, cw, ch)
+            add_strip_rgb8(rgb, w, h, &Strip::load_with(load, film, format)?)
         }
     })
+}
+
+/// The 35mm border of [`add_border_rgb8_with`] with a `strip` set up by
+/// the caller (its frame number or edge text); the photograph has the
+/// strip's format.
+pub fn add_strip_rgb8(rgb: &[u8], w: u32, h: u32, strip: &Strip) -> (Vec<u8>, u32, u32) {
+    let (cw, ch) = strip.canvas(w, h);
+    let mut out = centered_rgb8(rgb, w, h, cw, ch, Rgb::BLACK.0);
+    overlay_strip_rgb8(&mut out, cw, ch, &strip.renderer(cw, ch, strip.turned(w, h)));
+    (out, cw, ch)
 }
 
 fn centered_rgb8(src: &[u8], w: u32, h: u32, cw: u32, ch: u32, fill: [u8; 3]) -> Vec<u8> {
