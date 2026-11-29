@@ -163,6 +163,7 @@ function drawScreen() {
     return;
   }
   if (cropping) {
+    canvas.style.boxShadow = "";
     if (!view.contains(canvas)) view.replaceChildren(canvas);
     drawCrop();
     return;
@@ -176,6 +177,20 @@ function drawScreen() {
   }
   if (!view.contains(canvas)) view.replaceChildren(canvas);
   preview();
+}
+
+// A soft light under the print when its outer edge would sink into the
+// black screen (a 120 or 35mm frame, a dark mat), as the macOS app's
+// LightTable.swift: it comes on below a WCAG contrast of 1.5.
+const SCREEN = "#000000";
+function luminance(hex) {
+  const v = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+}
+const contrast = (a, b) => { const [x, y] = [luminance(a), luminance(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+function lightTable() {
+  const edge = s.style === "solid" || s.style === "keyline" ? s.color : s.instagram ? "#ffffff" : "#000000";
+  return contrast(edge, SCREEN) < 1.5 ? "0 0 36px 14px rgba(232, 222, 200, .13)" : "";
 }
 
 // One preview at a time; settings changed meanwhile draw once it's done.
@@ -200,6 +215,7 @@ async function preview() {
       canvas.width = img.width;
       canvas.height = img.height;
       canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(img.bytes.buffer), img.width, img.height), 0, 0);
+      canvas.style.boxShadow = lightTable();
       const [w, h, pw] = size;
       const up = pw > Math.max(w0, h0) ? ` · enlarged from ${w0} × ${h0}` : "";
       const left = `${esc(f.name)}${s.style === "35mm" ? ` · frame ${frameOf(f)}` : ""}`;

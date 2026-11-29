@@ -56,7 +56,7 @@ a{color:inherit}
 .status span,.foot span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .status b{color:#fff;font-weight:600}
 .foot{color:var(--muted);border-top:1px solid #1a1a1a;min-height:39px}
-.view{display:grid;place-items:center;padding:8px 18px;min-height:300px;position:relative}
+.view{display:grid;place-items:center;padding:22px 24px;min-height:300px;position:relative}
 .view canvas{max-width:100%;max-height:min(52vh,520px);width:auto;height:auto;display:block}
 .view.loading canvas{opacity:.6;transition:opacity .2s .15s}
 .refusal{text-align:center;display:grid;gap:8px;max-width:380px;color:var(--muted);justify-items:center}
