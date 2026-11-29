@@ -1,0 +1,23 @@
+[package]
+name = "negs-borders-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Film Borders (getnegs.com/film-borders): Negs' presentation borders around JPEGs, in the browser."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+spektrafilm-io.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+anyhow.workspace = true
+wasm-bindgen = "0.2.121"
+console_error_panic_hook = "0.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+# rawler (via spektrafilm-io's metadata reader) generates UUIDs.
+uuid = { version = "1", features = ["js"] }

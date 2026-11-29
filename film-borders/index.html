@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Film Borders · Negs</title>
+<meta name="description" content="Put a 35mm film strip, a 120 frame or a mat around your JPEGs, with the film's edge print and your own frame numbers. Free, in your browser; your photos never leave your device.">
+<meta name="theme-color" content="#121212">
+<link rel="icon" href="/img/favicon.png" type="image/png">
+<link rel="apple-touch-icon" href="/img/apple-touch-icon.png">
+<link rel="preload" href="fonts/inter-tight-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/barlow-condensed-600-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<input type="file" id="files" accept="image/jpeg,.jpg,.jpeg" multiple hidden>
+
+<div class="plate">
+  <label class="knob" for="files" title="Load JPEGs">
+    <svg width="58" height="58" viewBox="0 0 58 58" id="rewind" aria-hidden="true"></svg>
+    <span class="engr">Load</span>
+  </label>
+  <div class="name"><h1>Film Borders</h1><a href="/">Negs</a></div>
+  <div class="counter">
+    <div class="row"><button class="tiny" data-frame="-1" aria-label="Lower the frame number">−</button><div class="win" id="win" aria-live="polite"></div><button class="tiny" data-frame="1" aria-label="Raise the frame number">+</button></div>
+    <span class="cap engr">Frame</span>
+  </div>
+  <div class="dialwrap"><svg id="dial" viewBox="-62 -62 124 124" role="radiogroup" aria-label="Border style"></svg></div>
+  <div class="knob"><button class="release" id="save" aria-label="Save" disabled></button><span class="engr" id="savecap">Save</span></div>
+</div>
+
+<main class="body">
+  <div class="back">
+    <section class="screen" aria-label="Preview">
+      <div class="status" id="status"></div>
+      <div class="view" id="view"></div>
+      <div class="foot" id="foot"></div>
+    </section>
+    <section class="menu" aria-label="Settings">
+      <div class="mhead" id="mhead"></div>
+      <div class="mlist" id="mlist"></div>
+    </section>
+  </div>
+  <div class="rollhead" id="rollhead"></div>
+  <div class="rollwrap"><div class="roll" id="roll"></div></div>
+  <footer>
+    <p>Your photos never leave this device: the borders are drawn in your browser. Made with <a href="/">Negs</a>, the film simulator.</p>
+    <p>120 frame from <a href="https://github.com/romnn/film-borders">romnn/film-borders</a> (<a href="data/borders/LICENSE-film-borders">MIT</a>). 35mm film texture from “135 film. Konica VX 10. DX encoding” by Dmitry Makeev (<a href="https://commons.wikimedia.org/wiki/File:135_film._Konica_VX_10._DX_encoding.jpg">CC BY-SA 4.0</a>). Fonts: <a href="fonts/OFL-Archivo.txt">Archivo</a>, <a href="fonts/OFL-InterTight.txt">Inter Tight</a> and <a href="fonts/OFL-Barlow.txt">Barlow Condensed</a> (SIL Open Font License).</p>
+  </footer>
+</main>
+<div class="toast" id="toast" role="status" hidden></div>
+<div class="drop" id="drop" hidden><span class="engr">Drop JPEGs to load them</span></div>
+</body>
+</html>
