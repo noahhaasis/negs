@@ -415,7 +415,7 @@ const PATHS: &[(&str, &str)] = &[
     ),
     (
         "settings.rgb_to_raw_method",
-        "How each colour is turned into the spectrum of light the film is exposed to. Hanatos 2025 covers every visible colour; Mallett 2019 only sRGB, clipping the rest; Arctic 2026 is a newer method in testing.",
+        "How each colour is turned into the spectrum of light the film is exposed to. Hanatos 2025 covers every visible colour; Mallett 2019 only sRGB, clipping the rest; Arctic 2026 is a newer method in testing; Athanor 2026, also in testing, is built from measured colour charts and skin.",
     ),
 ];
 

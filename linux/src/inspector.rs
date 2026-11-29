@@ -877,7 +877,7 @@ pub fn build(ui: &Rc<Editor>) {
         ui,
         &color,
         "Spectral upsampling",
-        &["Hanatos 2025", "Arctic 2026 (Beta)", "Mallett 2019"],
+        &["Hanatos 2025", "Arctic 2026 (Beta)", "Mallett 2019", "Athanor 2026 (Beta 1)"],
     );
     // The preview space is the app's, not the edit's: no undo, no session.
     let spaces = gtk::StringList::new(&crate::preferences::COLOR_SPACES);
