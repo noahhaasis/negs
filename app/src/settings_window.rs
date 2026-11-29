@@ -191,13 +191,28 @@ pub fn hint_text(model: &negs_app::model::Model, theme: ThemeName, hint: Hint) -
         Hint::Pairing => PAIRED_JPEGS,
         Hint::Sidecars if model.prefs.library.sidecars() => SIDECARS_ON,
         Hint::Sidecars => SIDECARS_OFF,
-        Hint::Theme => theme.hint(),
+        Hint::Theme => theme_hint(theme),
         Hint::Lightroom(Kind::Cloud) => LIGHTROOM_CLOUD,
         Hint::Lightroom(Kind::Classic) => LIGHTROOM_CLASSIC,
     }
 }
 
 /// "4.9 MB", as the Mac's `ByteCountFormatter` in its file style.
+/// The line under the swatches: on the Mac, SwiftUI's (`AppTheme.hint`),
+/// where Darkroom is the default; elsewhere the Windows app's.
+pub fn theme_hint(theme: ThemeName) -> &'static str {
+    if cfg!(target_os = "macos") {
+        match theme {
+            ThemeName::Darkroom => "Warm black, cream ink and the yellow pencil. The default.",
+            ThemeName::Plain => "Black on light grey in the system font, with plain blue marks. The easiest to read.",
+            ThemeName::PlainDark => "Plain in macOS’s dark greys: light words in the system font, blue marks.",
+            other => other.hint(),
+        }
+    } else {
+        theme.hint()
+    }
+}
+
 pub fn byte_count(bytes: u64) -> String {
     let units = ["bytes", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -424,7 +439,8 @@ impl Render for SettingsView {
             .children(crate::titlebar::caption_buttons(&theme, window, true));
 
         // The tabs: the inspector's serif words, the pencil under the chosen one.
-        let mut tabs = div().flex().items_baseline().gap(px(24.0)).px(px(GUTTER)).pt(px(8.0)).h(px(50.0)).flex_none().border_b_1().border_color(line);
+        // 5 over them, not SwiftUI's 8: GPUI's taller line puts the words 3 lower.
+        let mut tabs = div().flex().items_baseline().gap(px(24.0)).px(px(GUTTER)).pt(px(5.0)).h(px(50.0)).flex_none().border_b_1().border_color(line);
         for t in Tab::ALL {
             tabs = tabs.child(
                 div()
@@ -442,7 +458,7 @@ impl Render for SettingsView {
         }
 
         let shown_kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| self.lightroom_shown(&kinds, *k)).collect();
-        let mut page = div().relative().flex().flex_col().w_full();
+        let mut page = div().relative().flex().flex_col().w(px(WIDTH));
         let mut in_section = false;
         for (i, row) in rows(tab).into_iter().enumerate() {
             let shown = match row {
@@ -541,15 +557,15 @@ impl Render for SettingsView {
                             .h(px(ROW_HEIGHT))
                             .px(px(GUTTER))
                             .when(!enabled, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
-                            .child(row_label(title, open, &theme).flex_1().group_hover(group.clone(), move |s| s.text_color(paper)))
+                            .child(row_label(title, open, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)))
                             .child(
                                 div()
                                     .flex()
-                                    .items_baseline()
+                                    .items_center()
                                     .gap(px(6.0))
                                     .min_w_0()
                                     .child(div().min_w_0().font(value_font.clone()).text_size(px(value_size)).text_color(paper).map(crate::theme_gpui::one_line).child(shown_name))
-                                    .child(div().text_size(px(11.0)).text_color(if open { paper } else { dim }).group_hover(group, move |s| s.text_color(paper)).child("⌄")),
+                                    .child(crate::widgets::controls::render_caret(if open { paper } else { dim })),
                             )
                             .when(enabled, |d| {
                                 d.cursor_pointer().on_click(cx.listener(move |view, _, _w, cx| {
@@ -646,7 +662,7 @@ impl Render for SettingsView {
                                     .flex_col()
                                     .gap(px(7.0))
                                     .cursor_pointer()
-                                    .tooltip(crate::tooltip::tip(name.hint(), &theme))
+                                    .tooltip(crate::tooltip::tip(theme_hint(name), &theme))
                                     .child(div().relative().child(theme_miniature(&t)).when(on, |d| {
                                         d.child(
                                             gpui::canvas(
@@ -666,6 +682,8 @@ impl Render for SettingsView {
                                         div()
                                             .font(name_font)
                                             .text_size(px(name_size))
+                                            // SwiftUI's line, not GPUI's 1.618.
+                                            .line_height(px(name_size * 1.25))
                                             .text_color(if on { paper } else { dim })
                                             .when(!on, |d| d.group_hover(group, move |s| s.text_color(label)))
                                             .child(name.title()),

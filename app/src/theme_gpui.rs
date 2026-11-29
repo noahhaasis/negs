@@ -17,6 +17,12 @@ const NEWSREADER_600: &[u8] = include_bytes!("../fonts/Newsreader-Negs-600.ttf")
 const NEWSREADER_700: &[u8] = include_bytes!("../fonts/Newsreader-Negs-700.ttf");
 pub(crate) const NEWSREADER_ITALIC_400: &[u8] = include_bytes!("../fonts/Newsreader-Negs-Italic-400.ttf");
 const NEWSREADER_ITALIC_700: &[u8] = include_bytes!("../fonts/Newsreader-Negs-Italic-700.ttf");
+// The same weights cut at `opsz` 21 (fontTools' instancer) for the large
+// words: SwiftUI sets `opsz` to the size, and the 16 pt cut set at 21 pt
+// came out ~7% wider than SwiftUI's tabs (L41).
+const NEWSREADER_500_DISPLAY: &[u8] = include_bytes!("../fonts/Newsreader-Negs-500-Display.ttf");
+const NEWSREADER_600_DISPLAY: &[u8] = include_bytes!("../fonts/Newsreader-Negs-600-Display.ttf");
+const NEWSREADER_700_DISPLAY: &[u8] = include_bytes!("../fonts/Newsreader-Negs-700-Display.ttf");
 
 /// Distinct family names per static Newsreader weight so CoreText / DirectWrite
 /// never collide PostScript names across weights.
@@ -24,6 +30,22 @@ pub const NEWSREADER_FAMILY: &str = "Newsreader Negs 400";
 pub const NEWSREADER_500_FAMILY: &str = "Newsreader Negs 500";
 pub const NEWSREADER_600_FAMILY: &str = "Newsreader Negs 600";
 pub const NEWSREADER_700_FAMILY: &str = "Newsreader Negs 700";
+
+/// From this size up, upright 500–700 words take the `opsz` 21 cut.
+pub const DISPLAY_FROM: f32 = 19.0;
+
+/// The `opsz` 21 family for `weight`, if one was cut (500, 600, 700).
+pub fn newsreader_display_family(weight: f32) -> Option<&'static str> {
+    if weight >= 650.0 {
+        Some("Newsreader Negs 700 Display")
+    } else if weight >= 550.0 {
+        Some("Newsreader Negs 600 Display")
+    } else if weight >= 450.0 {
+        Some("Newsreader Negs 500 Display")
+    } else {
+        None
+    }
+}
 
 /// Picks the static Newsreader family name matching `weight` (400/500/600/700).
 pub fn newsreader_family_for_weight(weight: f32) -> &'static str {
@@ -100,6 +122,9 @@ pub fn register_fonts(cx: &App) -> anyhow::Result<()> {
         Cow::Borrowed(NEWSREADER_700),
         Cow::Borrowed(NEWSREADER_ITALIC_400),
         Cow::Borrowed(NEWSREADER_ITALIC_700),
+        Cow::Borrowed(NEWSREADER_500_DISPLAY),
+        Cow::Borrowed(NEWSREADER_600_DISPLAY),
+        Cow::Borrowed(NEWSREADER_700_DISPLAY),
     ]);
     #[cfg(target_os = "windows")]
     {
@@ -197,6 +222,8 @@ pub fn serif_font_spec(
     } else {
         let family = if italic && weight < 650.0 {
             NEWSREADER_FAMILY
+        } else if let Some(display) = (!italic && size >= DISPLAY_FROM).then(|| newsreader_display_family(weight)).flatten() {
+            display
         } else {
             newsreader_family_for_weight(weight)
         };

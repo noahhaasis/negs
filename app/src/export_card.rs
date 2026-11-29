@@ -426,8 +426,9 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
                     })
                     .relative()
                     .pb(px(2.0))
-                    .child(div().font(word_font.clone()).text_size(px(word_size)).text_color(if chosen { theme.paper } else { theme.dim }).hover(|s| s.text_color(theme.label)).child(title))
-                    .when(chosen, |d| d.child(crate::crop_view::pencil_underline(&theme, 5.0, 1.0))),
+                    // Under the word, so Light Table's highlighter doesn't cover it.
+                    .when(chosen, |d| d.child(crate::crop_view::pencil_underline(&theme, 5.0, 1.0)))
+                    .child(div().font(word_font.clone()).text_size(px(word_size)).text_color(if chosen { theme.paper } else { theme.dim }).hover(|s| s.text_color(theme.label)).child(title)),
             );
         }
         if let Some(extra) = extra {

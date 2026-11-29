@@ -329,6 +329,19 @@ SwiftUI captures; Windows is best effort, for the PC pass.
 - **GPUI:** the OS's prompt.
 - **Decision:** keep native prompts for now (they take keyboard focus and screen readers for free); the export card shows the sheet's dress if this is revisited.
 
+### L41 — Large serif words (optical size)
+- **SwiftUI & Win32:** Newsreader's `opsz` follows the size, so the 21 pt tab words are set in a tighter cut.
+- **GPUI:** one static 16 pt cut for every size (L5). At 21 pt the tabs came out ~7% wider than SwiftUI's (Settings' "Photographs" 122 pt against 113).
+- **Decision:** three more static cuts at `opsz` 21 (`Newsreader-Negs-{500,600,700}-Display.ttf`, fontTools' instancer from `macos/Fonts/Newsreader-Negs.ttf`, families "Newsreader Negs N Display"), taken by upright 500–700 words from 19 pt up: the inspector's and Settings' tabs, the export card's title. Measured after: within 1–2 px of SwiftUI. Hints (13 pt italic) keep the 16 pt cut and set ~3% narrower than SwiftUI's, so they wrap a word later; left as is.
+
+### L42 — Settings, checked against SwiftUI
+- Section rules came out short (a percentage width inside the scroll view): the page is now 440 wide, and the rules run full width as in SwiftUI.
+- ⌄ hung below the value: now the inspector's vector caret (`controls::render_caret`), centred on the value.
+- Tab words sat 3 pt low (GPUI's taller line): the row's top inset is 5, not SwiftUI's 8.
+- Theme names took GPUI's 1.618 line and pushed the second row 8 pt down: now 1.25 of the size.
+- The theme hint is the Mac's on the Mac ("… The default." under Darkroom; Plain without the Windows default sentences).
+- Upkeep holds Updates and Lightroom only. SwiftUI's Thumbnails (cache size, Empty Thumbnail Cache) and App Data (Remove All App Data and Quit…) are features the GPUI app doesn't have yet, as on Windows: a feature gap for the cutover list, not a look case.
+- The export card's highlighter (Light Table) was painted over the chosen word: it now goes under it, as in Crop.
+
 ### Still to check
-- Settings and the export card were built while the Mac's screen was locked: compiled and tested, not yet compared with SwiftUI captures.
 - Everything on Windows (the PC pass).

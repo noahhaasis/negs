@@ -15,22 +15,35 @@ See [gpui-app-plan.md](gpui-app-plan.md) and [gpui-app-coordinator.md](gpui-app-
 | 4 | Library, Filmstrip, Grid & Flight | **Done** (Smoothness Proof reviewed 2026-11-25) | `9c1020ed` | Colour-managed background thumbnails, virtualized filmstrip + contact-sheet grid with hand-drawn marks (cached sprites), library menus, `SheetFlight` Photo↔Grid flight, `NEGS_FRAME_BENCH`. PC 60.0–60.8 fps, 0 dropped frames. |
 | 5 | Compare, Crop, Negative, Export, Batch & Settings | **Done** (5a + 5b) | 5a `200def15`, 5b `7720b5ca` | Print on its sheet, crop, negative pick, Compare; export card → native dialog, batch, Settings window, full menus (in-window menu bar + caption buttons off the Mac), Lightroom. Exports byte-identical to `windows/` and SwiftUI. |
 | 6 | Windows Cutover & Packaging | **Parity merged; cutover deferred** (look first) | `5bc98c59` | ABBA vs Win32 `Negs.exe` (GPUI ahead on grid, strip, tabs, RAM; behind on startup and size), Windows parity (menu keys/ticks, TaskDialog errors, taskbar, WinSparkle, end-session, single instance, tooltips), packaging plan prepared, not applied. |
-| 6L | Look parity (before the cutover) | **Areas 1–10 built on macOS**; Settings/export card shots and the PC pass pending | branch `gpui-look-states` | Every area restyled after SwiftUI (Win32 where they agree), decisions L1–L40 in [gpui-look-cases.md](gpui-look-cases.md); see [gpui-app-handoff-look.md](gpui-app-handoff-look.md). |
+| 6L | Look parity (before the cutover) | **Areas 1–10 done on macOS**; the PC pass pending | merged from `gpui-look-states` | Every area restyled after SwiftUI (Win32 where they agree), decisions L1–L42 in [gpui-look-cases.md](gpui-look-cases.md); see [gpui-app-handoff-look.md](gpui-app-handoff-look.md). |
 | 7 | Linux Adoption & macOS Polish | Pending | — | 7a Linux (T2 parity, retire GTK4), 7b macOS (HIG polish, Go/No-Go before retiring SwiftUI). |
 
 ---
 
-## 2026-11-30 — Phase 6L: Look parity, Areas 5–10 (branch `gpui-look-states`, not merged)
+## 2026-11-30 — Phase 6L: Look parity, Areas 5–10 (branch `gpui-look-states`, merged into local `main`)
 
 ### What landed
-- Five commits on `gpui-look-states` (`8371153b` … `338d6a82`), under `app/` and `docs/` only (plus `ab_glyph` in `app/Cargo.toml`). Nothing under `crates/`, `vendor/`, `web/`, `windows/`, `macos/`; exports cannot change. `app/` tests 111/111.
-- Area 5 tray, Area 6 Presets, Areas 7–8 grid, Compare and Crop, Areas 9–10 canvas states, batch popover, Settings and export card. Cases and decisions L29–L40 in [gpui-look-cases.md](gpui-look-cases.md).
+- Six commits on `gpui-look-states` (from `8371153b`), under `app/` and `docs/` only (plus `ab_glyph` in `app/Cargo.toml` and three Newsreader cuts in `app/fonts/`). Nothing under `crates/`, `vendor/`, `web/`, `windows/`, `macos/`; exports cannot change. `app/` tests 111/111.
+- Area 5 tray, Area 6 Presets, Areas 7–8 grid, Compare and Crop, Areas 9–10 canvas states, batch popover, Settings and export card. Cases and decisions L29–L42 in [gpui-look-cases.md](gpui-look-cases.md).
 - Shared: `theme_gpui::one_line()` (GPUI 0.2.2's `truncate()` clips without "…"); `crop_view`'s `section`, `ink_rule`, `row_label`, `hint`, `pencil_underline` are now shared with Settings; `render_outlined_button` and `render_tick_box` take `&Context`.
 - Bench look tour: `presets-applied`, `compare-slider`, `states` (updating, failed, empty).
 
 ### Verification
 - macOS shots against SwiftUI captures for Areas 5–10 up to the canvas states, in `~/.negs/gpui-look/2026-11-30-area5-10/` (`swiftui/`, `gpui-v4` … `gpui-v10`, `gpui-states`).
-- **Pending:** Settings and the export card were written while the Mac's screen was locked (GPUI windows don't draw then): built and tested, not shot. Then the `NEGS_FRAME_BENCH` speed check, the merge into local `main`, and the Windows pass.
+- Settings (four tabs, Darkroom and Light Table) and the export card shot against SwiftUI's Settings window: `settings-swiftui/`, `settings-gpui-before/`, `settings-gpui/` in the same folder. Fixes and the opsz 21 cuts in L41–L42. SwiftUI's export is the native save panel (`settings-swiftui/export-sheet.png`), so the card has no pixel reference (L39).
+- **`NEGS_FRAME_BENCH`, ABBA** against `main` (`d5e2bdaa`), same build profile, 10 photographs, `bench-abba/`. The Mac was busy (load 12–14), so both sides ran at ~75 fps instead of 120:
+
+  | phase | base 1 | head 2 | head 3 | base 4 |
+  |---|---|---|---|---|
+  | strip fps / p99 | 71.7 / 19.7 ms | 74.0 / 20.8 | 75.4 / 20.3 | 73.4 / 19.8 |
+  | grid | 76.2 / 20.0 | 74.7 / 20.9 | 87.7 / 20.9 | 72.7 / 20.3 |
+  | flight open | 73.6 / 23.0 | 74.4 / 21.2 | 81.2 / 19.9 | 74.3 / 19.7 |
+  | flight fold | 74.1 / 21.6 | 74.7 / 20.6 | 79.8 / 18.2 | 74.4 / 20.8 |
+
+  Frames over 25 ms: 0, 0, 0, 1 (the last base run). No regression; load 2.1–2.3 s on both.
+- **Exports:** the branch changes nothing the engine reads: outside `app/src` and `docs` only `ab_glyph` and three font files; in `app/src` the export path is untouched (only File › Export LUT…'s suggested name). Not re-exported.
+- `app/` tests 111/111.
+- **Pending:** the Windows pass (~2026-12-07).
 
 ---
 
