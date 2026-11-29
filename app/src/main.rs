@@ -903,6 +903,67 @@ impl NegsApp {
         self.model.shutdown();
     }
 
+    /// Settings › App data waits while a save, an export or a batch runs.
+    pub fn app_data_busy(&self) -> bool {
+        self.model.saving || self.model.exporting || self.model.batch_running()
+    }
+
+    /// Remove All App Data and Quit… (`removeAllAppData`): asks, stops
+    /// everything that writes to the profile without saving, removes it,
+    /// and quits. Original photographs, sidecars and exports stay.
+    pub fn remove_app_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shut_down || self.app_data_busy() {
+            return;
+        }
+        let after = if cfg!(target_os = "macos") {
+            "Negs remains installed. You can move it to the Trash after it quits."
+        } else {
+            "Negs remains installed. You can uninstall it after it quits."
+        };
+        let detail = format!(
+            "This removes your settings, presets, saved editing session and caches. Your current adjustments will be discarded. Original photographs and exported images are kept.\n\n{after}"
+        );
+        let answer = window.prompt(gpui::PromptLevel::Warning, "Remove all Negs app data and quit?", Some(&detail), &["Cancel", "Remove App Data and Quit"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(1) {
+                return;
+            }
+            // Anything started while it was asking keeps the data.
+            let go = this
+                .update(cx, |app, _| {
+                    if app.shut_down || app.app_data_busy() {
+                        return false;
+                    }
+                    // Nothing writes the session, the window's place or the
+                    // preferences after this (`shutdown_cleanly` is skipped).
+                    app.shut_down = true;
+                    updates::stop();
+                    app.thumbs.shutdown();
+                    app.model.shutdown();
+                    true
+                })
+                .unwrap_or(false);
+            if !go {
+                return;
+            }
+            loop {
+                let failures = cx.background_executor().spawn(async { negs_app::session::remove_app_data() }).await;
+                if failures.is_empty() {
+                    break;
+                }
+                let retry = this.update_in(cx, |_, window, cx| {
+                    window.prompt(gpui::PromptLevel::Critical, "Some app data could not be removed.", Some(&failures.join("\n\n")), &["Retry", "Quit"], cx)
+                });
+                let Ok(answer) = retry else { break };
+                if answer.await != Ok(0) {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |_, cx| cx.quit());
+        })
+        .detach();
+    }
+
     /// F6: the strip shows or hides (remembered).
     pub fn toggle_filmstrip(&mut self, cx: &mut Context<Self>) {
         self.model.prefs.filmstrip_visible = !self.model.prefs.filmstrip_visible;

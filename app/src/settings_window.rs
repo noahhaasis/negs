@@ -66,7 +66,9 @@ pub enum Row {
     List(&'static str, List),
     Hint(Hint),
     Updates,
+    Thumbnails,
     Lightroom(Kind),
+    AppData,
     Themes,
 }
 
@@ -78,6 +80,8 @@ pub enum Hint {
     Sidecars,
     Theme,
     Lightroom(Kind),
+    /// Why Remove All App Data waits, while it does.
+    AppDataBusy,
 }
 
 const NEW_PHOTOS: &str = "A photo you haven’t edited opens with this film and paper, and its thumbnail shows them. Photos you’ve edited keep their own.";
@@ -133,11 +137,22 @@ pub fn rows(tab: Tab) -> Vec<Row> {
             } else {
                 vec![Row::Section("Updates"), Row::Updates, Row::Hint(Hint::Text("Install a release build to receive updates."))]
             };
+            rows.extend([
+                Row::Section("Thumbnails"),
+                Row::Thumbnails,
+                Row::Hint(Hint::Text("The strip and grid show each photograph as developed; the least recently shown are removed first. Emptied, the open folder’s are developed again in the background.")),
+            ]);
             rows.push(Row::Section("Lightroom"));
             for kind in Kind::ALL {
                 rows.push(Row::Lightroom(kind));
                 rows.push(Row::Hint(Hint::Lightroom(kind)));
             }
+            rows.extend([
+                Row::Section("App data"),
+                Row::AppData,
+                Row::Hint(Hint::AppDataBusy),
+                Row::Hint(Hint::Text("Removes settings, the saved editing session, and caches. Your original photographs and exported images are kept.")),
+            ]);
             rows
         }
         Tab::Look => vec![
@@ -194,6 +209,7 @@ pub fn hint_text(model: &negs_app::model::Model, theme: ThemeName, hint: Hint) -
         Hint::Theme => theme_hint(theme),
         Hint::Lightroom(Kind::Cloud) => LIGHTROOM_CLOUD,
         Hint::Lightroom(Kind::Classic) => LIGHTROOM_CLASSIC,
+        Hint::AppDataBusy => "",
     }
 }
 
@@ -236,6 +252,9 @@ pub struct SettingsView {
     /// The bytes each Lightroom's sent copies take, once measured.
     sent: [Option<u64>; 2],
     deleting: bool,
+    /// The thumbnail cache's bytes, once measured, and while it empties.
+    thumbnail_bytes: Option<u64>,
+    emptying: bool,
     /// The page's height under the band, for the window to fit it.
     measured: f32,
 }
@@ -243,8 +262,9 @@ pub struct SettingsView {
 impl SettingsView {
     fn new(app: Entity<NegsApp>, cx: &mut Context<Self>) -> Self {
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        let mut view = SettingsView { app, focus: cx.focus_handle(), open: None, sent: [None, None], deleting: false, measured: 0.0 };
+        let mut view = SettingsView { app, focus: cx.focus_handle(), open: None, sent: [None, None], deleting: false, thumbnail_bytes: None, emptying: false, measured: 0.0 };
         view.measure_sent(cx);
+        view.measure_thumbnails(cx);
         view
     }
 
@@ -255,6 +275,47 @@ impl SettingsView {
             let _ = this.update(cx, |view, cx| {
                 view.sent = sizes;
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Thumbnails and kept develops together (`thumbnailCacheSize`).
+    fn measure_thumbnails(&mut self, cx: &mut Context<Self>) {
+        use negs_app::edited_store::{renders, thumbnails};
+        let task = cx.background_executor().spawn(async { thumbnails().size() + renders().size() });
+        cx.spawn(async move |this, cx| {
+            let bytes = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.thumbnail_bytes = Some(bytes);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Empty Thumbnail Cache (`emptyThumbnailCache`): the files go, and the
+    /// open folder's are developed again; those on screen stay till then.
+    fn empty_thumbnails(&mut self, cx: &mut Context<Self>) {
+        use negs_app::edited_store::{renders, thumbnails};
+        if self.emptying {
+            return;
+        }
+        self.emptying = true;
+        cx.notify();
+        let task = cx.background_executor().spawn(async {
+            thumbnails().remove_all();
+            renders().remove_all();
+        });
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.change(cx, |app, _| {
+                    app.thumbs.emptied();
+                    app.model.dirty |= negs_app::model::dirty::STRIP;
+                });
+                view.emptying = false;
+                view.measure_thumbnails(cx);
             });
         })
         .detach();
@@ -405,14 +466,6 @@ impl Render for SettingsView {
         let (paper, label, dim, line) = (theme.paper, theme.label, theme.dim, theme.line);
         let (value_font, value_size) = theme.serif_spec(14.5, 400.0, false);
 
-        // The page fits the window, its top edge kept (`fit(contentHeight:)`).
-        if self.measured > 0.0 {
-            let want = (self.measured + BAND).ceil();
-            let have = f32::from(window.viewport_size().height);
-            if (want - have).abs() > 0.5 {
-                window.resize(size(px(WIDTH), px(want)));
-            }
-        }
 
         // The title band: "Settings" in serif 15 600 after the traffic
         // lights (off the Mac a strip to drag by, with Close).
@@ -457,12 +510,14 @@ impl Render for SettingsView {
             );
         }
 
+        let app_data_wait = app.app_data_busy().then_some("Wait for the current save or export to finish before removing app data.");
         let shown_kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| self.lightroom_shown(&kinds, *k)).collect();
-        let mut page = div().relative().flex().flex_col().w(px(WIDTH));
+        let mut page = div().relative().flex().flex_col().flex_none().w(px(WIDTH));
         let mut in_section = false;
         for (i, row) in rows(tab).into_iter().enumerate() {
             let shown = match row {
                 Row::Section("Lightroom") => !shown_kinds.is_empty(),
+                Row::Hint(Hint::AppDataBusy) => app_data_wait.is_some(),
                 Row::Lightroom(k) | Row::Hint(Hint::Lightroom(k)) => shown_kinds.contains(&k),
                 _ => true,
             };
@@ -475,7 +530,33 @@ impl Render for SettingsView {
                     in_section = true;
                     head
                 }
+                Row::Hint(Hint::AppDataBusy) => {
+                    // A reason, in `label` (`HintText(reason:)`).
+                    let (font, size_) = theme.serif_spec(13.0, 400.0, true);
+                    div().w_full().px(px(GUTTER)).pb(px(7.0)).font(font).text_size(px(size_)).line_height(px(13.5)).text_color(label).child(app_data_wait.unwrap_or_default()).into_any_element()
+                }
                 Row::Hint(h) => hint(hint_text(model, theme.name, h), h == Hint::Lightroom(Kind::Classic), &theme),
+                Row::Thumbnails => button_row(
+                    figure_text(None, self.thumbnail_bytes.map_or_else(|| "…".to_string(), byte_count), Some("of 1 GB"), &theme),
+                    render_outlined_button(
+                        "settings-empty-thumbnails",
+                        "Empty Thumbnail Cache",
+                        !self.emptying && self.thumbnail_bytes.is_some_and(|b| b > 0),
+                        None,
+                        &theme,
+                        cx,
+                        |view: &mut SettingsView, _w, cx| view.empty_thumbnails(cx),
+                    ),
+                ),
+                Row::AppData => {
+                    let app_entity = self.app.clone();
+                    button_row(
+                        div().into_any_element(),
+                        render_outlined_button("settings-remove-app-data", "Remove All App Data and Quit…", app_data_wait.is_none(), None, &theme, cx, move |_: &mut SettingsView, window, cx| {
+                            app_entity.update(cx, |app, cx| app.remove_app_data(window, cx));
+                        }),
+                    )
+                }
                 Row::Tick(title, tick) => {
                     let on = ticked(model, tick);
                     let group: SharedString = format!("settings-tick-{i}").into();
@@ -708,14 +789,20 @@ impl Render for SettingsView {
         let entity = cx.entity();
         page = page.child(
             gpui::canvas(
-                move |b, _w, cx| {
+                // The window fits the page, its top edge kept
+                // (`fit(contentHeight:)`): resized as the page is laid out,
+                // not at the next render, which waits for another event.
+                move |b, window, cx| {
                     let h = f32::from(b.size.height) + 50.0;
-                    entity.update(cx, |view, cx| {
-                        if (view.measured - h).abs() > 0.5 {
-                            view.measured = h;
-                            cx.notify();
-                        }
+                    let changed = entity.update(cx, |view, _| {
+                        let changed = (view.measured - h).abs() > 0.5;
+                        view.measured = h;
+                        changed
                     });
+                    let want = (h + BAND).ceil();
+                    if changed && (want - f32::from(window.viewport_size().height)).abs() > 0.5 {
+                        window.resize(size(px(WIDTH), px(want)));
+                    }
                 },
                 |_, _, _, _| {},
             )
@@ -743,7 +830,9 @@ impl Render for SettingsView {
             .font_family(theme.ui_family.clone())
             .child(band)
             .child(tabs)
-            .child(div().id("settings-body").flex_1().min_h_0().overflow_y_scroll().child(page))
+            // A column, the page `flex_none`: it keeps its own height, so the window
+            // shrinks to a shorter page as well as growing to a taller one.
+            .child(div().id("settings-body").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().child(page))
     }
 }
 
@@ -786,7 +875,7 @@ mod tests {
         let sections = |tab| rows(tab).into_iter().filter_map(|r| if let Row::Section(s) = r { Some(s) } else { None }).collect::<Vec<_>>();
         assert_eq!(sections(Tab::Photographs), ["New photographs", "Films", "RAW + JPEG", "Edits"]);
         assert_eq!(sections(Tab::Speed), ["Previews", "Export"]);
-        assert_eq!(sections(Tab::Upkeep), ["Updates", "Lightroom"]);
+        assert_eq!(sections(Tab::Upkeep), ["Updates", "Thumbnails", "Lightroom", "App data"]);
         assert_eq!(sections(Tab::Look), ["Theme", "Viewer"]);
         assert_eq!(Tab::parse("Look"), Tab::Look);
         assert_eq!(Tab::parse("nonsense"), Tab::Photographs);

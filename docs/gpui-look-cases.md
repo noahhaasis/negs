@@ -340,8 +340,13 @@ SwiftUI captures; Windows is best effort, for the PC pass.
 - Tab words sat 3 pt low (GPUI's taller line): the row's top inset is 5, not SwiftUI's 8.
 - Theme names took GPUI's 1.618 line and pushed the second row 8 pt down: now 1.25 of the size.
 - The theme hint is the Mac's on the Mac ("… The default." under Darkroom; Plain without the Windows default sentences).
-- Upkeep holds Updates and Lightroom only. SwiftUI's Thumbnails (cache size, Empty Thumbnail Cache) and App Data (Remove All App Data and Quit…) are features the GPUI app doesn't have yet, as on Windows: a feature gap for the cutover list, not a look case.
+- Upkeep lacked SwiftUI's Thumbnails and App data sections: added (L43).
 - The export card's highlighter (Light Table) was painted over the chosen word: it now goes under it, as in Crop.
+
+### L43 — Upkeep: Thumbnails and App data (Noah, 2026-11-30)
+- **SwiftUI:** Thumbnails ("1,5 MB *of 1 GB*", Empty Thumbnail Cache) and App data (Remove All App Data and Quit…). **Win32:** neither.
+- **GPUI, both platforms:** as SwiftUI. Emptying removes the developed thumbnails and kept develops; those on screen stay until each is developed again (`Thumbs::emptied`). Removal asks (native prompt), stops the helpers, updater and thumbnails without saving the session, window place or preferences, removes the settings and cache folders (`session::remove_app_data`; `%APPDATA%\Negs` and `%LOCALAPPDATA%\Negs` on Windows), offers Retry if something stays, and quits. It waits, with SwiftUI's reason in `label`, while a save, an export or a batch runs. WinSparkle's own registry state on Windows is left.
+- Found on the way: switching to a shorter tab never shrank the window (the page took the scroll area's height), and a taller one fitted one event late. The page now keeps its own height and the window is resized as the page is laid out.
 
 ### Still to check
 - Everything on Windows (the PC pass).
