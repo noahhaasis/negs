@@ -682,8 +682,8 @@ window.NEGS_I18N.dict = {
     "把照片中超出人眼可见范围的颜色（广色域 RAW 中可能出现）拉回可见范围，再转换成光谱。关闭则原样通过。",
   "Adapts the photograph’s white to the light the film was characterised in, with CAT16. Off uses CAT02.":
     "用 CAT16 把照片的白点适配到胶片标定时所处的光源。关闭则用 CAT02。",
-  "How each colour is turned into the spectrum of light the film is exposed to. Hanatos 2025 covers every visible colour; Mallett 2019 only sRGB, clipping the rest; Arctic 2026 is a newer method in testing.":
-    "每种颜色如何转换成照射胶片的光谱。Hanatos 2025 覆盖所有可见色；Mallett 2019 仅覆盖 sRGB，其余被裁切；Arctic 2026 是测试中的新方法。",
+  "How each colour is turned into the spectrum of light the film is exposed to. Hanatos 2025 covers every visible colour; Mallett 2019 only sRGB, clipping the rest; Arctic 2026 is a newer method in testing; Athanor 2026, also in testing, is built from measured colour charts and skin.":
+    "每种颜色如何转换成照射胶片的光谱。Hanatos 2025 覆盖所有可见色；Mallett 2019 仅覆盖 sRGB，其余被裁切；Arctic 2026 是测试中的新方法；Athanor 2026 同样处于测试中，基于实测色卡与肤色数据构建。",
   "The filter’s grade, as sold: 1/8, 1/4, 1/2, 1 and 2. More spreads more light into the halo, which also lifts shadows and lowers contrast.":
     "滤镜的市售规格：1/8、1/4、1/2、1 和 2。数值越大散入光晕的光越多，同时提亮阴影、降低对比。",
   "Meters the photograph and exposes the film so the metered area lands on mid-grey, as a camera's meter does. Exposure adds to it.":

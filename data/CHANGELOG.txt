@@ -24,6 +24,11 @@ differ from upstream, as that license asks.
 
 Negs-only data, not from spektrafilm:
 
+- luts/spectral_upsampling/athanor2026beta1_reflectance_xy_tc.npy is
+  Athanor 2026 beta 1 by Paulo Cunha Martins - Alchemy Color
+  (https://github.com/alchemy-color/athanor, commit a7c369e), CC BY-SA 4.0,
+  verbatim. Its .toml is the project's, with Negs' descriptor comments added.
+
 - profiles/kodak_trix400_d76_8min.json and
   profiles/ilford_mgrc_deluxe_grade2.json are new preparations from Kodak and
   Ilford datasheets, in spektrafilm's profile format. Sources and method:

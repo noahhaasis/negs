@@ -74,9 +74,10 @@ pub struct UpsamplingMethod {
 }
 
 /// The methods Negs ships: experimental 28bf883's default and its two GUI
-/// options. The descriptors are hard-coded; a test checks them against the
+/// options, and Athanor 2026 beta 1 (Paulo Cunha Martins, Alchemy Color),
+/// which uses Arctic's format. The descriptors are hard-coded; a test checks them against the
 /// `.toml` sidecars shipped next to each `.npy`.
-pub const UPSAMPLING_METHODS: [UpsamplingMethod; 3] = [
+pub const UPSAMPLING_METHODS: [UpsamplingMethod; 4] = [
     UpsamplingMethod {
         identifier: "hanatos2025",
         file: "hanatos2025_irradiance_xy_tc.npy",
@@ -92,6 +93,11 @@ pub const UPSAMPLING_METHODS: [UpsamplingMethod; 3] = [
         file: "mallett2019_reflectance_xy_tc.npy",
         kind: LutKind::Reflectance { scene_illuminant: "D65" },
     },
+    UpsamplingMethod {
+        identifier: "athanor2026beta1",
+        file: "athanor2026beta1_reflectance_xy_tc.npy",
+        kind: LutKind::Reflectance { scene_illuminant: "D65" },
+    },
 ];
 
 /// Look up a method by its `settings.rgb_to_raw_method` identifier.
@@ -101,6 +107,8 @@ pub const UPSAMPLING_METHODS: [UpsamplingMethod; 3] = [
 pub fn upsampling_method(identifier: &str) -> Result<&'static UpsamplingMethod, String> {
     let identifier = match identifier {
         "arctic2026alpha02" => "arctic2026beta04",
+        // Athanor's name before its first public rename; same table.
+        "athanor_beta1" => "athanor2026beta1",
         other => other,
     };
     UPSAMPLING_METHODS
