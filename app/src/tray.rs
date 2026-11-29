@@ -1,7 +1,7 @@
 //! Film & Paper Stock Preview Tray (`TrayState` + `render_tray`).
 //!
 //! Driven directly by `negs_app::tray_rules` and `Model::tray_*`:
-//! - `186 px` total height (`ROW` 158 px on `theme.film` + `FOOT` 28 px on `theme.panel`)
+//! - `186 px` tall on the film (`ROW` 158 + `FOOT` 28), one surface with no rules, film inks
 //! - Exact horizontal layout using `tray_rules::{starts, tile_left, content_width, reveal, jump, glide, current}`
 //! - Color-managed stock tiles via `TileImageCache` with automatic VRAM cleanup when the tray closes
 //! - Favourite star overlay (`20 × 20` at top-right corner, 5 px inset) drawn as crisp GPUI vector paths
@@ -21,6 +21,7 @@ use negs_app::previews::Target;
 use negs_app::tray_rules::{self as rules, Key, Section, TrayKey};
 
 use crate::NegsApp;
+use crate::print;
 use crate::theme_gpui::{GpuiTheme, hex};
 use crate::tile_cache::{TileImageCache, cover_bounds};
 
@@ -98,6 +99,11 @@ pub struct TrayState {
     search_cursor: usize,
     search_select_all: bool,
     hovered_tile: Option<(usize, usize)>,
+    /// The groups' names, turned up their sides.
+    turned: std::rc::Rc<std::cell::RefCell<crate::turned_text::TurnedText>>,
+    /// The foot's index word under the pointer, and whether the lock's is.
+    hovered_index: Option<usize>,
+    hovered_keep: bool,
 }
 
 impl TrayState {
@@ -116,6 +122,9 @@ impl TrayState {
             search_cursor: 0,
             search_select_all: false,
             hovered_tile: None,
+            turned: Default::default(),
+            hovered_index: None,
+            hovered_keep: false,
         }
     }
 
@@ -129,6 +138,7 @@ impl TrayState {
 
     pub fn clear_cache(&mut self, window: &mut Window) {
         self.tile_cache.clear(window);
+        self.turned.borrow_mut().clear();
     }
 
     /// Steps an active smooth glide animation. Returns `true` if still animating.
@@ -512,60 +522,48 @@ pub fn render_tray(
     let keep_paper = app.model.prefs.keep_paper;
     let theme = app.theme.clone();
 
-    // Film-surface tokens (stay high-contrast dark on Contact Sheet's black film ground).
+    // The tray is film: its inks are the film's (`Theme.Film`), dark on
+    // Contact Sheet's black film as on the strip.
     let f = theme.tokens.film;
     let film_bg = theme.film;
     let film_blank = hex(f.blank);
-    let film_line = hex(f.line);
     let film_paper = hex(f.paper);
     let film_label = hex(f.label);
     let film_dim = hex(f.dim);
     let film_accent = hex(f.accent);
+    let plain = theme.tokens.plain;
+    let scale = window.scale_factor();
 
     // Resolve visible tile RenderImages through the VRAM-safe TileImageCache.
     app.tray.tile_cache.begin_frame();
     let visible = visible_tile_indices(&sections, scroll_x, viewport_w);
 
-    let mut tile_elements: Vec<AnyElement> = Vec::with_capacity(visible.len() + sections.len());
+    let mut tile_elements: Vec<AnyElement> = Vec::with_capacity(visible.len());
 
-    // Section headers & subtle vertical dividers aligned with `tray_rules::starts`.
-    for (si, (section, &start)) in sections.iter().zip(&starts).enumerate() {
-        let sec_x = start - scroll_x;
-        let sec_w = rules::width(section);
-        if sec_x + sec_w < -rules::TILE || sec_x > viewport_w + rules::TILE {
-            continue;
+    // Each group's name written up its left side, centred on the pictures
+    // (`TrayTiles`: serif 13.5 italic `Film.label`, framed `TITLE × PICTURE`).
+    let mut titles = vec![];
+    {
+        let mut turned = app.tray.turned.borrow_mut();
+        for (section, &start) in sections.iter().zip(&starts) {
+            let x = start - scroll_x;
+            if x + rules::TITLE < 0.0 || x > viewport_w {
+                continue;
+            }
+            let word = turned.get(&section.title, 13.5, plain, scale, film_label);
+            let origin = crate::turned_text::centred_origin(&word, x as f32, rules::TITLE as f32, rules::TOP as f32, rules::PICTURE as f32);
+            titles.push((word, origin));
         }
-        let title_x = rules::tile_left(start, 0) - scroll_x;
-        // Vertical group separator hairline at the start of each group (except the first).
-        if si > 0 {
-            tile_elements.push(
-                div()
-                    .absolute()
-                    .left(px((sec_x + 4.0) as f32))
-                    .top(px(18.0))
-                    .w(px(1.0))
-                    .h(px(rules::PICTURE as f32))
-                    .bg(film_line.opacity(0.7))
-                    .into_any_element(),
-            );
-        }
-        // Editorial section title above the group's first tile.
-        tile_elements.push(
-            div()
-                .absolute()
-                .left(px(title_x as f32))
-                .top(px(2.0))
-                .h(px(15.0))
-                .font_family(theme.serif_family.clone())
-                .italic()
-                .text_size(px(11.5))
-                .text_color(film_label.opacity(0.85))
-                .child(section.title.clone())
-                .into_any_element(),
-        );
     }
+    // The ring round the stock being tried: `PencilRing`, 7 out at the
+    // sides, 6 above, 1 below, tilted −1° (over the clipped picture).
+    let mut rings = vec![];
 
-    // Visible tiles (exact `TILE = 212` × `PICTURE = 118` geometry).
+    let (name_font, name_size) = theme.serif_spec(14.0, 400.0, false);
+    let (name_sel_font, _) = theme.serif_spec(14.0, 600.0, false);
+    let (before_font, before_size) = theme.serif_spec(13.0, 400.0, true);
+    let (words_font, words_size) = theme.serif_spec(15.0, 400.0, true);
+
     for (si, i, screen_x) in visible {
         let section = &sections[si];
         let entry = &section.stocks[i];
@@ -575,6 +573,9 @@ pub fn render_tray(
         let is_fav = !is_your_negative && app.model.prefs.is_favorite(&entry.id, paper);
         let is_hot = hovered == Some((si, i));
         let in_favourites = section.favourites;
+        if is_selected {
+            rings.push((screen_x as f32, rules::TOP as f32));
+        }
 
         let thumb_info = if is_your_negative {
             None
@@ -597,30 +598,27 @@ pub fn render_tray(
         let stock_id_star = entry.id.clone();
         let on_photo = theme.on_photo;
 
+        // Square-cornered, borderless: the photograph developed with the
+        // stock, or a blank until it is (an older edit's dimmed).
         let picture_box = div()
             .relative()
             .w(px(rules::TILE as f32))
             .h(px(rules::PICTURE as f32))
-            .rounded(px(3.0))
             .overflow_hidden()
             .bg(film_blank)
-            .when(is_selected, |el| el.border_2().border_color(film_accent))
-            .when(!is_selected, |el| {
-                el.border_1().border_color(film_line.opacity(0.55))
-            })
             .when(is_your_negative, |el| {
                 el.flex()
                     .items_center()
                     .justify_center()
-                    .px(px(16.0))
+                    .px(px(18.0))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .font_family(theme.serif_family.clone())
-                            .italic()
-                            .text_size(px(13.5))
-                            .line_height(px(18.0))
+                            .font(words_font.clone())
+                            .text_size(px(words_size))
+                            // SwiftUI's multiline Text: lines 15 pt apart.
+                            .line_height(px(words_size))
                             .text_center()
                             .text_color(film_label)
                             .child(negs_app::negative::TILE_TEXT),
@@ -658,6 +656,7 @@ pub fn render_tray(
                     on_photo,
                     stock_id_star,
                     paper,
+                    &theme,
                     cx,
                 ))
             });
@@ -675,14 +674,17 @@ pub fn render_tray(
             .items_baseline()
             .gap(px(6.0))
             .w(px(rules::TILE as f32))
-            .h(px(18.0))
-            .mt(px(2.0))
+            .h(px(rules::NAME_LINE as f32))
+            // SwiftUI stacks the name 4 pt under the picture at its own
+            // line height: its baseline sits 3.5 pt above a 20 pt line's.
+            .mt(px(rules::NAME_GAP as f32 - 3.5))
             .overflow_hidden()
             .child(
                 div()
-                    .font_family(theme.serif_family.clone())
-                    .text_size(px(13.5))
-                    .when(is_selected, |el| el.font_weight(FontWeight::SEMIBOLD))
+                    .min_w_0()
+                    .font(if is_selected { name_sel_font.clone() } else { name_font.clone() })
+                    .text_size(px(name_size))
+                    .line_height(px(rules::NAME_LINE as f32))
                     .text_color(name_color)
                     .truncate()
                     .child(entry.name.clone()),
@@ -690,25 +692,25 @@ pub fn render_tray(
             .when(is_before, |el| {
                 el.child(
                     div()
-                        .font_family(theme.serif_family.clone())
-                        .italic()
-                        .text_size(px(12.0))
+                        .font(before_font.clone())
+                        .text_size(px(before_size))
                         .text_color(film_dim)
                         .flex_shrink_0()
                         .child("before"),
                 )
             });
 
+        let tip = if is_your_negative { negs_app::negative::TILE_TEXT.to_string() } else { entry.name.clone() };
         tile_elements.push(
             div()
                 .id(SharedString::from(format!("tray-tile-{si}-{i}")))
                 .absolute()
                 .left(px(screen_x as f32))
-                .top(px(18.0))
+                .top(px(rules::TOP as f32))
                 .w(px(rules::TILE as f32))
                 .flex()
                 .flex_col()
-                .cursor_pointer()
+                .tooltip(crate::tooltip::tip(tip, &theme))
                 .on_hover(cx.listener(move |this, hovering: &bool, _window, cx| {
                     if *hovering {
                         this.tray.hovered_tile = Some((si, i));
@@ -759,14 +761,33 @@ pub fn render_tray(
     .absolute()
     .inset_0();
 
+    // Titles and the ring, over the tiles (the ring reaches past the
+    // picture's clip).
+    let marks = canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds: Bounds<Pixels>, (), window, _cx| {
+            let o = bounds.origin;
+            for (word, at) in &titles {
+                word.paint(window, point(o.x + at.x, o.y + at.y));
+            }
+            for &(x, y) in &rings {
+                let r = Bounds {
+                    origin: point(o.x + px(x - 7.0), o.y + px(y - 6.0)),
+                    size: gpui::size(px(rules::TILE as f32 + 14.0), px(rules::PICTURE as f32 + 7.0)),
+                };
+                crate::marks_gpui::paint_ring(window, r, negs_marks::Radii::BOX, -1.0, plain, film_accent);
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+
+    let (none_font, none_size) = theme.serif_spec(16.0, 400.0, true);
     let tile_row = div()
         .id("tray-tile-row")
         .relative()
         .w_full()
         .h(px(rules::ROW as f32))
-        .bg(film_bg)
-        .border_t_1()
-        .border_color(theme.line)
         .overflow_hidden()
         .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
             let (dx, dy) = match event.delta {
@@ -782,16 +803,19 @@ pub fn render_tray(
         }))
         .child(width_tracker)
         .when(sections.is_empty(), |el| {
-            el.flex().items_center().justify_center().child(
+            // "No films match …", at the row's top left.
+            el.child(
                 div()
-                    .font_family(theme.serif_family.clone())
-                    .italic()
-                    .text_size(px(15.0))
+                    .absolute()
+                    .left(px(30.0))
+                    .top(px(46.0))
+                    .font(none_font)
+                    .text_size(px(none_size))
                     .text_color(film_dim)
                     .child(rules::no_match(&visit.query, paper)),
             )
         })
-        .when(!sections.is_empty(), |el| el.children(tile_elements));
+        .when(!sections.is_empty(), |el| el.children(tile_elements).child(marks));
 
     let foot_bar = render_foot_bar(
         app,
@@ -807,6 +831,7 @@ pub fn render_tray(
         cx,
     );
 
+    // One surface, the film, from the tiles through the foot: no rules.
     Some(
         div()
             .id("stock-preview-tray")
@@ -815,6 +840,7 @@ pub fn render_tray(
             .w_full()
             .h(px(rules::HEIGHT as f32))
             .flex_shrink_0()
+            .bg(film_bg)
             .child(tile_row)
             .child(foot_bar)
             .into_any_element(),
@@ -830,6 +856,7 @@ fn render_star_button(
     on_photo: Hsla,
     stock_id: String,
     paper: bool,
+    theme: &GpuiTheme,
     cx: &mut Context<NegsApp>,
 ) -> impl IntoElement {
     let star_canvas = canvas(
@@ -847,7 +874,7 @@ fn render_star_button(
         .right(px(rules::STAR_INSET as f32))
         .w(px(rules::STAR as f32))
         .h(px(rules::STAR as f32))
-        .cursor_pointer()
+        .tooltip(crate::tooltip::tip(rules::star_help(favourite), theme))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _event: &MouseDownEvent, window, cx| {
@@ -900,8 +927,10 @@ fn paint_favourite_star(
     };
 
     // Soft dark halo so the star stays legible over bright highlight skies.
-    if let Some(shadow) = build_star(Some(3.0)) {
-        window.paint_path(shadow, Hsla::black().opacity(0.5));
+    // (`StarShape` 15 pt with a 1.5 pt black shadow at 0.8: a thin dark
+    // edge, not a rim.)
+    if let Some(shadow) = build_star(Some(2.0)) {
+        window.paint_path(shadow, Hsla::black().opacity(0.35));
     }
     if favourite {
         if let Some(filled) = build_star(None) {
@@ -915,6 +944,47 @@ fn paint_favourite_star(
     }
 }
 
+/// A line's width in `font` at `size` DIPs.
+fn text_width(window: &Window, text: &str, font: &gpui::Font, size: f32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let run = gpui::TextRun { len: text.len(), font: font.clone(), color: Hsla::black(), background_color: None, underline: None, strikethrough: None };
+    f32::from(window.text_system().shape_line(SharedString::from(text.to_string()), px(size), &[run], None).width)
+}
+
+/// The pencil under a word on the film (`PencilStroke().pencil(onFilm:)`):
+/// Light Table's highlighter, else the film's accent; `rect` is the 5-DIP
+/// band the stroke runs along.
+fn film_pencil(theme: &GpuiTheme) -> impl Fn(Bounds<Pixels>, &mut Window) + 'static {
+    let plain = theme.tokens.plain;
+    let highlighter = theme.tokens.highlighter;
+    let ink = theme.highlighter_ink;
+    let accent = hex(theme.tokens.film.accent);
+    move |r, window| {
+        if highlighter {
+            crate::marks_gpui::paint_highlighter(window, r, plain, 5.0, ink);
+        } else {
+            crate::marks_gpui::paint_pencil(window, r, plain, negs_marks::PENCIL_WIDTH as f32, accent);
+        }
+    }
+}
+
+/// A band along the foot of its parent, `height` tall, `drop` below it,
+/// with the film's pencil in it.
+fn pencil_under(theme: &GpuiTheme, height: f32, drop: f32) -> impl IntoElement {
+    let paint = film_pencil(theme);
+    canvas(|_b, _w, _cx| {}, move |bounds: Bounds<Pixels>, (), window, _cx| paint(bounds, window))
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(px(-drop))
+        .h(px(height))
+}
+
+/// The tray's foot (`TrayFoot`): the group index (the count while
+/// searching), the hint, Search (films) or the paper lock's switch
+/// (papers), and Done; all serif 13 italic on the film but Done.
 #[allow(clippy::too_many_arguments)]
 fn render_foot_bar(
     app: &NegsApp,
@@ -930,44 +1000,73 @@ fn render_foot_bar(
     cx: &mut Context<NegsApp>,
 ) -> impl IntoElement {
     let searching = rules::searching(query);
-    let hover = theme.subtle_hover;
+    let f = theme.tokens.film;
+    let (film_paper, film_label, film_dim, film_accent) = (hex(f.paper), hex(f.label), hex(f.dim), hex(f.accent));
+    let (words_font, words_size) = theme.serif_spec(13.0, 400.0, true);
+    let (done_font, done_size) = theme.serif_spec(14.0, 600.0, false);
+    const PAD: f32 = 18.0;
+    const SPACING: f32 = 12.0;
+    const INDEX_SPACING: f32 = 14.0;
+    const SEARCH_W: f32 = 130.0;
 
-    // Left: Group index (or match count while searching).
+    // From the right: Done, then the switch or Search.
+    let done_w = text_width(window, "Done", &done_font, done_size);
+    let mut right_w = done_w + 10.0;
+    let keep_words = rules::keep_paper_words(keep_paper);
+    let shows_keep = paper && !read_as;
+    let shows_search = !paper && !read_as;
+    if shows_keep {
+        right_w += SPACING + 6.0 + print::LOCK.0 as f32 + 5.0 + text_width(window, keep_words, &words_font, words_size);
+    } else if shows_search {
+        right_w += SPACING + 6.0 + SEARCH_W;
+    }
+    let width = app.tray.viewport_width as f32;
+    let room = width - 2.0 * PAD - right_w - SPACING;
+
+    // The index (as many words as fit, `tray.rs`), or the count.
+    let mut used = 0.0;
     let left = if searching {
         let count: usize = sections.iter().map(|s| s.stocks.len()).sum();
+        let words = rules::matches(count);
+        used = text_width(window, &words, &words_font, words_size);
         div()
-            .font_family(theme.serif_family.clone())
-            .italic()
-            .text_size(px(12.5))
-            .text_color(theme.label)
-            .child(rules::matches(count))
+            .min_w_0()
+            .font(words_font.clone())
+            .text_size(px(words_size))
+            .text_color(film_label)
+            .truncate()
+            .child(words)
             .into_any_element()
     } else {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(14.0))
-            .overflow_hidden()
-            .children(sections.iter().enumerate().map(|(i, sec)| {
-                let is_active = i == active_group;
-                let color = if is_active { theme.paper } else { theme.dim };
+        let mut words = vec![];
+        for (i, sec) in sections.iter().enumerate() {
+            let w = text_width(window, &sec.title, &words_font, words_size);
+            let next = used + if i == 0 { 0.0 } else { INDEX_SPACING } + w;
+            if next > room {
+                break;
+            }
+            used = next;
+            let is_active = i == active_group;
+            let hot = app.tray.hovered_index == Some(i);
+            let color = if is_active { film_paper } else if hot { film_label } else { film_dim };
+            words.push(
                 div()
                     .id(SharedString::from(format!("tray-group-idx-{i}")))
-                    .h(px(rules::FOOT as f32))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .when(is_active, |el| {
-                        el.border_b_2().border_color(theme.accent)
-                    })
-                    .font_family(theme.serif_family.clone())
-                    .italic()
-                    .text_size(px(12.5))
+                    .relative()
+                    .pb(px(3.0))
+                    .font(words_font.clone())
+                    .text_size(px(words_size))
+                    // Text's own line height, as SwiftUI's: the pencil's
+                    // band is the 5 pt at its foot.
+                    .line_height(px((words_size * 1.25).round()))
                     .text_color(color)
-                    .hover({
-                        let paper_col = theme.paper;
-                        move |s| s.text_color(paper_col)
-                    })
+                    .on_hover(cx.listener(move |this, inside: &bool, _w, cx| {
+                        let now = if *inside { Some(i) } else if this.tray.hovered_index == Some(i) { None } else { this.tray.hovered_index };
+                        if now != this.tray.hovered_index {
+                            this.tray.hovered_index = now;
+                            cx.notify();
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
@@ -977,70 +1076,61 @@ fn render_foot_bar(
                             cx.notify();
                         }),
                     )
-                    .child(sec.title.clone())
-            }))
+                    .when(is_active, |el| el.child(pencil_under(theme, 5.0, 0.0)))
+                    .child(sec.title.clone()),
+            );
+        }
+        div()
+            .flex()
+            .items_baseline()
+            .gap(px(INDEX_SPACING))
+            .flex_shrink_0()
+            .children(words)
             .into_any_element()
     };
 
-    // Center: Hint text (render arrow glyphs in ui_family because the subsetted
-    // Newsreader-Negs-Italic font does not include U+2190/U+2192).
+    // The hint, against Search or the switch; only whole (Win32: a stub
+    // like "clic…" says nothing). The arrows are in the UI face: the
+    // Newsreader subset lacks them.
     let hint_text = rules::hint(before_name);
-    let center = if let Some((before_arrows, after_arrows)) = hint_text.split_once("← →") {
-        div()
-            .flex()
-            .items_center()
-            .text_size(px(12.5))
-            .text_color(theme.dim)
-            .child(
-                div()
-                    .font_family(theme.serif_family.clone())
-                    .italic()
-                    .child(before_arrows.to_string()),
-            )
-            .child(
-                div()
-                    .font_family(theme.ui_family.clone())
-                    .text_size(px(11.5))
-                    .child("← →"),
-            )
-            .child(
-                div()
-                    .font_family(theme.serif_family.clone())
-                    .italic()
-                    .child(after_arrows.to_string()),
-            )
-    } else {
-        div()
-            .font_family(theme.serif_family.clone())
-            .italic()
-            .text_size(px(12.5))
-            .text_color(theme.dim)
-            .truncate()
-            .child(hint_text)
+    let (arrow_font, arrow_size) = (theme.ui_font(FontWeight::NORMAL), words_size * 0.9);
+    let hint_w = match hint_text.split_once("← →") {
+        Some((a, b)) => text_width(window, a, &words_font, words_size) + text_width(window, "← →", &arrow_font, arrow_size) + text_width(window, b, &words_font, words_size),
+        None => text_width(window, &hint_text, &words_font, words_size),
     };
+    let hint_fits = used + SPACING + hint_w <= room + SPACING;
+    let hint = div()
+        .flex()
+        .items_baseline()
+        .flex_shrink_0()
+        .font(words_font.clone())
+        .text_size(px(words_size))
+        .text_color(film_dim)
+        .when(hint_fits, |el| match hint_text.split_once("← →") {
+            Some((a, b)) => el
+                .child(a.to_string())
+                .child(div().font(arrow_font.clone()).text_size(px(arrow_size)).child("← →"))
+                .child(b.to_string()),
+            None => el.child(hint_text.clone()),
+        });
 
-    // Right: Film Search box or Paper Lock toggle, plus Done button.
-    let mut right = div().flex().items_center().gap(px(12.0)).flex_shrink_0();
-
-    if paper {
-        let lock_words = rules::keep_paper_words(keep_paper);
-        let lock_color = if keep_paper { theme.paper } else { theme.dim };
-        let dot_color = if keep_paper {
-            theme.accent
-        } else {
-            theme.track
-        };
+    let mut right = div().flex().items_center().flex_shrink_0();
+    if shows_keep {
+        let hot = app.tray.hovered_keep;
+        let (lock_ink, word_ink) = if keep_paper { (film_accent, film_paper) } else if hot { (film_label, film_label) } else { (film_dim, film_dim) };
+        let help = if keep_paper { negs_app::help::PAPER_KEPT } else { negs_app::help::PAPER_LOCK };
         right = right.child(
             div()
                 .id("tray-keep-paper")
+                .ml(px(SPACING + 6.0))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
+                .gap(px(5.0))
+                .tooltip(crate::tooltip::tip(help, theme))
+                .on_hover(cx.listener(|this, inside: &bool, _w, cx| {
+                    this.tray.hovered_keep = *inside;
+                    cx.notify();
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
@@ -1052,37 +1142,27 @@ fn render_foot_bar(
                     }),
                 )
                 .child(
-                    div()
-                        .w(px(7.0))
-                        .h(px(7.0))
-                        .rounded(px(4.0))
-                        .bg(dot_color),
+                    canvas(|_b, _w, _cx| {}, move |bounds: Bounds<Pixels>, (), window, _cx| {
+                        let o = bounds.origin;
+                        print::paint_lock(window, keep_paper, f32::from(o.x) as f64, f32::from(o.y) as f64, lock_ink);
+                    })
+                    .w(px(print::LOCK.0 as f32))
+                    .h(px(print::LOCK.1 as f32))
+                    .mb(px(2.0)),
                 )
-                .child(
-                    div()
-                        .font_family(theme.serif_family.clone())
-                        .italic()
-                        .text_size(px(12.5))
-                        .text_color(lock_color)
-                        .child(lock_words),
-                ),
+                .child(div().font(words_font.clone()).text_size(px(words_size)).text_color(word_ink).child(keep_words)),
         );
-    } else if !read_as {
-        right = right.child(render_search_box(app, query, theme, window, cx));
+    } else if shows_search {
+        right = right.child(div().ml(px(SPACING + 6.0)).child(render_search_box(app, query, theme, window, cx)));
     }
-
     right = right.child(
         div()
             .id("tray-done-btn")
-            .px(px(8.0))
-            .py(px(2.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .font_family(theme.serif_family.clone())
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(13.5))
-            .text_color(theme.paper)
+            .ml(px(SPACING + 10.0))
+            .font(done_font)
+            .text_size(px(done_size))
+            .text_color(film_paper)
+            .tooltip(crate::tooltip::tip(rules::done_help(paper), theme))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event: &MouseDownEvent, window, cx| {
@@ -1098,19 +1178,19 @@ fn render_foot_bar(
     div()
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(12.0))
         .w_full()
         .h(px(rules::FOOT as f32))
-        .px(px(16.0))
-        .bg(theme.panel)
-        .border_t_1()
-        .border_color(theme.line)
+        .pl(px(PAD))
+        .pr(px(PAD))
+        .pb(px(2.0))
         .child(left)
-        .child(center)
+        .child(div().flex_1().min_w(px(SPACING)))
+        .child(hint)
         .child(right)
 }
 
+/// Search (`TraySearchField`): a word on a rule, serif 13.5 italic, no
+/// bezel; a `paper` caret; the pencil under it while typing.
 fn render_search_box(
     app: &NegsApp,
     query: &str,
@@ -1128,22 +1208,22 @@ fn render_search_box(
     let before = query[..split].to_string();
     let after = query[split..].to_string();
     let select_all = app.tray.search_select_all && !query.is_empty();
-    let accent = theme.accent;
+    let f = theme.tokens.film;
+    let (film_paper, film_dim, film_line) = (hex(f.paper), hex(f.dim), hex(f.line));
+    let (font, size) = theme.serif_spec(13.5, 400.0, true);
 
     div()
         .id("tray-search-box")
         .track_focus(&focus_handle)
         .key_context("TextInput")
+        .relative()
         .flex()
         .items_center()
-        .justify_between()
-        .w(px(148.0))
-        .h(px(20.0))
-        .px(px(4.0))
-        .border_b_1()
-        .border_color(if focused { accent } else { theme.track })
-        .font_family(theme.ui_family.clone())
-        .text_size(px(12.0))
+        .w(px(130.0))
+        .h(px(18.0))
+        .mb(px(1.0))
+        .font(font)
+        .text_size(px(size))
         .cursor_text()
         .on_mouse_down(
             MouseButton::Left,
@@ -1160,7 +1240,7 @@ fn render_search_box(
         }))
         .child(if query.is_empty() && !focused {
             div()
-                .text_color(theme.dim.opacity(0.8))
+                .text_color(film_dim)
                 .child("Search films")
                 .into_any_element()
         } else {
@@ -1170,51 +1250,26 @@ fn render_search_box(
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .text_color(theme.paper)
+                .text_color(film_paper)
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .when(select_all, |el| {
-                            el.bg(accent.opacity(0.32)).rounded(px(2.0))
-                        })
+                        .when(select_all, |el| el.bg(film_paper.opacity(0.22)))
                         .child(before)
                         .when(focused && !select_all, |el| {
-                            el.child(div().w(px(1.5)).h(px(13.0)).bg(accent))
+                            el.child(div().w(px(1.0)).h(px(size + 1.0)).bg(film_paper))
                         })
                         .child(after),
                 )
+                .when(query.is_empty(), |el| el.child(div().text_color(film_dim).child("Search films")))
                 .into_any_element()
         })
-        .when(!query.is_empty(), |el| {
-            el.child(
-                div()
-                    .id("tray-search-clear")
-                    .pl(px(4.0))
-                    .cursor_pointer()
-                    .text_size(px(12.0))
-                    .text_color(theme.dim)
-                    .hover({
-                        let p = theme.paper;
-                        move |s| s.text_color(p)
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.model.set_tray_query("");
-                            this.tray.search_cursor = 0;
-                            this.tray.search_select_all = false;
-                            this.tray.sync_from_model(&this.model, window);
-                            let _ = this.model.pump_previews();
-                            cx.notify();
-                        }),
-                    )
-                    .child("×"),
-            )
+        .when(focused, |el| el.child(pencil_under(theme, 5.0, 3.0)))
+        .when(!focused, |el| {
+            el.child(div().absolute().left_0().right_0().bottom_0().h(px(1.0)).bg(film_line))
         })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

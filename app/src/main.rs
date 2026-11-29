@@ -41,6 +41,7 @@ mod tile_cache;
 mod titlebar;
 mod tooltip;
 mod tray;
+mod turned_text;
 mod widgets;
 
 use std::io::Write;

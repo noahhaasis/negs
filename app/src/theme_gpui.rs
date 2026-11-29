@@ -11,11 +11,11 @@ use negs_app::theme::{HIGHLIGHTER_INK, HIGHLIGHTER_OPACITY, ThemeName, Tokens, m
 // Static Newsreader optical-16pt weight instances generated with `hb-subset`
 // from `assets/fonts/newsreader/` (GPUI 0.2.2's font_kit/DirectWrite loaders
 // pick static faces by weight rather than varying the `wght` axis).
-const NEWSREADER_400: &[u8] = include_bytes!("../fonts/Newsreader-Negs-400.ttf");
+pub(crate) const NEWSREADER_400: &[u8] = include_bytes!("../fonts/Newsreader-Negs-400.ttf");
 const NEWSREADER_500: &[u8] = include_bytes!("../fonts/Newsreader-Negs-500.ttf");
 const NEWSREADER_600: &[u8] = include_bytes!("../fonts/Newsreader-Negs-600.ttf");
 const NEWSREADER_700: &[u8] = include_bytes!("../fonts/Newsreader-Negs-700.ttf");
-const NEWSREADER_ITALIC_400: &[u8] = include_bytes!("../fonts/Newsreader-Negs-Italic-400.ttf");
+pub(crate) const NEWSREADER_ITALIC_400: &[u8] = include_bytes!("../fonts/Newsreader-Negs-Italic-400.ttf");
 const NEWSREADER_ITALIC_700: &[u8] = include_bytes!("../fonts/Newsreader-Negs-Italic-700.ttf");
 
 /// Distinct family names per static Newsreader weight so CoreText / DirectWrite
