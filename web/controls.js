@@ -205,7 +205,7 @@ export const SECTIONS = [
     { title: "Color Management", controls: [
       choice("Output gamut", "io.output_gamut_compress.algorithm", ["off", "oklch", "oklrab", "cam16ucs", "aces_rgc"]),
       choice("Input gamut", "io.input_gamut_compress.algorithm", ["off", "xy"]),
-      choice("Spectral upsampling", "settings.rgb_to_raw_method", ["hanatos2025", "arctic2026beta04", "mallett2019", "athanor2026beta1"]),
+      choice("Spectral upsampling", "settings.rgb_to_raw_method", ["hanatos2025", "arctic2026beta04", "mallett2019", "athanor2026beta2"]),
     ] },
   ] },
 ];
@@ -240,7 +240,7 @@ export const TITLES = {
   as_shot: "As Shot", daylight: "Daylight", tungsten: "Tungsten (2850 K)", custom: "Custom",
   black_pro_mist: "Black Pro-Mist", glimmerglass: "Glimmerglass", pro_mist: "Pro-Mist", cinebloom: "CineBloom",
   off: "Off", oklch: "OKLCh", oklrab: "OKLrab", cam16ucs: "CAM16-UCS", aces_rgc: "ACES RGC", xy: "xy Chromaticity",
-  hanatos2025: "Hanatos 2025", arctic2026beta04: "Arctic 2026 (Beta 04)", mallett2019: "Mallett 2019", athanor2026beta1: "Athanor 2026 (Beta 1)",
+  hanatos2025: "Hanatos 2025", arctic2026beta04: "Arctic 2026 (Beta 04)", mallett2019: "Mallett 2019", athanor2026beta2: "Athanor 2026 (Beta 2)",
 };
 export const optionTitle = (option) => TITLES[option] ?? option.replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
 

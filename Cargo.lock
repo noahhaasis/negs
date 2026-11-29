@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "negs-borders-wasm"
-version = "0.20.3"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -1478,11 +1478,11 @@ dependencies = [
 
 [[package]]
 name = "negs-library"
-version = "0.20.3"
+version = "0.21.0"
 
 [[package]]
 name = "negs-libraw"
-version = "0.20.3"
+version = "0.21.0"
 dependencies = [
  "cc",
 ]
@@ -2201,7 +2201,7 @@ checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 
 [[package]]
 name = "spektrafilm-cli"
-version = "0.20.3"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2221,7 +2221,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-core"
-version = "0.20.3"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "blas-src",
@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-gpu"
-version = "0.20.3"
+version = "0.21.0"
 dependencies = [
  "accelerate-src",
  "blas-src",
@@ -2267,7 +2267,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-io"
-version = "0.20.3"
+version = "0.21.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-math"
-version = "0.20.3"
+version = "0.21.0"
 dependencies = [
  "byteorder",
  "half",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-model"
-version = "0.20.3"
+version = "0.21.0"
 dependencies = [
  "rand",
  "rand_distr",
@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-native"
-version = "0.20.3"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "image",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-wasm"
-version = "0.20.3"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",

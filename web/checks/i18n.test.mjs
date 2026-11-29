@@ -98,7 +98,7 @@ const notTranslated = new Set([ // brand, model and ratio names, shown as they a
   "WebGPU", "CPU", "English", "简体中文", "negs", "35mm", "16:9", "3:2 · 35mm", "4:3 · 645",
   "5:4 · 4×5", "7:5 · 5×7", "OKLCh", "OKLrab", "CAM16-UCS", "ACES RGC", "xy Chromaticity",
   "Black Pro-Mist", "Glimmerglass", "Pro-Mist", "CineBloom", "Hanatos 2025",
-  "Arctic 2026 (Beta 04)", "Mallett 2019", "Athanor 2026 (Beta 1)",
+  "Arctic 2026 (Beta 04)", "Mallett 2019", "Athanor 2026 (Beta 2)",
 ]);
 
 test("every English string the app can show is translated", () => {
