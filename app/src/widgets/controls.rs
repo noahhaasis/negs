@@ -102,7 +102,7 @@ pub fn render_outlined_button<V: 'static>(
     enabled: bool,
     tooltip: Option<SharedString>,
     theme: &GpuiTheme,
-    cx: &mut Context<V>,
+    cx: &Context<V>,
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> AnyElement {
     let (font, sz) = theme.serif_spec(scale::OUTLINED_BUTTON, 500.0, false);
@@ -146,7 +146,7 @@ pub fn render_tick_box<V: 'static>(
     checked: bool,
     enabled: bool,
     theme: &GpuiTheme,
-    cx: &mut Context<V>,
+    cx: &Context<V>,
     on_toggle: impl Fn(&mut V, bool, &mut Window, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
     let border_col = if checked { theme.dim } else { theme.track };

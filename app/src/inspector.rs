@@ -963,7 +963,7 @@ fn render_pane_header(
 /// `21 pt` (`700 paper` chosen / `500 dim` inactive) with `tab_tracking` so
 /// switching tabs never shifts neighbors, and `6 px` `PencilStroke` / Light
 /// Table highlighter painted behind/under the chosen word (`L17`).
-fn render_tab_word(
+pub(crate) fn render_tab_word(
     title: &'static str,
     chosen: bool,
     theme: &GpuiTheme,

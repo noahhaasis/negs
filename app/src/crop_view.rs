@@ -445,7 +445,7 @@ pub fn size_words(model: &negs_app::model::Model, session: &CropSession) -> (Str
 
 /// An `InkSection`'s head (serif 11 700, tracked), after the rule that
 /// closes the section before it unless it's the first; untitled, 8 of air.
-fn section(title: &str, first: bool, theme: &GpuiTheme, window: &Window) -> AnyElement {
+pub(crate) fn section(title: &str, first: bool, theme: &GpuiTheme, window: &Window) -> AnyElement {
     let row = negs_app::inspector_view::RowView { title: title.to_string().into(), ..Default::default() };
     div()
         .flex()
@@ -457,7 +457,7 @@ fn section(title: &str, first: bool, theme: &GpuiTheme, window: &Window) -> AnyE
 }
 
 /// The rule under an `InkSection`, 9 below its last row.
-fn ink_rule(theme: &GpuiTheme) -> impl IntoElement {
+pub(crate) fn ink_rule(theme: &GpuiTheme) -> impl IntoElement {
     // Stretched, not `w_full`: in the scroll view a percentage resolves
     // against the content's width and the rule comes out short.
     div().flex().flex_col().pt(px(9.0)).child(div().h(px(1.0)).bg(theme.line))
@@ -465,12 +465,12 @@ fn ink_rule(theme: &GpuiTheme) -> impl IntoElement {
 
 /// A row's label in the UI font 12 (`RowLabel`): `label`, or `paper` when
 /// changed or pointed at.
-fn row_label(title: &'static str, bright: bool, theme: &GpuiTheme) -> gpui::Div {
+pub(crate) fn row_label(title: &'static str, bright: bool, theme: &GpuiTheme) -> gpui::Div {
     div().flex_shrink_0().font(theme.ui_font(gpui::FontWeight::NORMAL)).text_size(px(12.0)).text_color(if bright { theme.paper } else { theme.label }).child(title)
 }
 
 /// A hint under a row (`HintText`): serif 13 italic, `dim` or `warn`.
-fn hint(text: impl Into<gpui::SharedString>, warning: bool, theme: &GpuiTheme) -> AnyElement {
+pub(crate) fn hint(text: impl Into<gpui::SharedString>, warning: bool, theme: &GpuiTheme) -> AnyElement {
     let (font, size) = theme.serif_spec(13.0, 400.0, true);
     div()
         .w_full()
@@ -488,7 +488,7 @@ fn hint(text: impl Into<gpui::SharedString>, warning: bool, theme: &GpuiTheme) -
 
 /// The pencil under a word (`pencilUnderline`): a band `height` tall whose
 /// foot sits `offset` below the word's; Light Table's highlighter.
-fn pencil_underline(theme: &GpuiTheme, height: f32, offset: f32) -> impl IntoElement {
+pub(crate) fn pencil_underline(theme: &GpuiTheme, height: f32, offset: f32) -> impl IntoElement {
     let (plain, highlighter, ink, accent) = (theme.tokens.plain, theme.tokens.highlighter, theme.highlighter_ink, theme.accent);
     gpui::canvas(
         |_b, _w, _cx| {},

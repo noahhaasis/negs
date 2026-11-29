@@ -263,7 +263,72 @@ Live inventory of every visible difference between **Win32** (`windows/src/ui/`)
 
 ---
 
-## Upcoming Batches
-- **Batch 3 — Areas 5 & 6:** Film/Paper Tray & Presets Sidebar.
-- **Batch 4 — Areas 7 & 8:** Contact-Sheet Grid, SheetFlight, Compare & Crop.
-- **Batch 5 — Areas 9 & 10:** Settings, Export & Batch dialogs, Alerts, Menus/Tooltips, Empty & Small states.
+## Batches 3–5 (Areas 5–10), 2026-11-30
+
+Policy (Noah, 2026-11-30): follow the authentic look, SwiftUI first and
+Win32 where they agree, fixing the originals' visual bugs; no per-case
+approval. Decisions below are under that policy. macOS was checked against
+SwiftUI captures; Windows is best effort, for the PC pass.
+
+### L29 — Tray tiles, rings and foot
+- **SwiftUI & Win32:** turned section titles, sharp tiles, tilted pencil rings, film-coloured foot with the pencil index, paper lock, ruled Search, Done.
+- **GPUI:** rounded tiles, flat accent borders, a plain foot.
+- **Decision:** match SwiftUI. The tray hint shows only when it fits whole (SwiftUI clips it mid-word).
+
+### L30 — Long names in the tray and Presets
+- **SwiftUI & Win32:** one line ending in "…".
+- **GPUI:** `truncate()` clipped without "…" (GPUI 0.2.2 caches the no-wrap measurement).
+- **Decision:** `theme_gpui::one_line()` (`overflow_hidden + text_ellipsis + line_clamp(1)`) everywhere a name is cut.
+
+### L31 — Presets pane
+- **SwiftUI:** cards with the name, film and an italic-led paper line; the last applied ringed.
+- **GPUI:** different spacing, paper line clipped, ring over the name in Light Table.
+- **Decision:** match SwiftUI; the ring (Light Table's highlighter) is drawn under the caption. Rename keeps its live "a preset of that name exists" warning.
+
+### L32 — Grid sentence and foot
+- **SwiftUI:** "Showing all ⌄" at x 22, the filter word upright over a track rule (pencil when filtered); foot with Size slider 96 wide, knob 9.
+- **GPUI:** different type and slider geometry.
+- **Decision:** match SwiftUI.
+
+### L33 — Compare
+- **SwiftUI:** strip hidden while comparing; "Editing ① the left one" under the pane header, the number in a tilted pencil ring; the original's pane dimmed with "Edit N".
+- **GPUI:** strip shown; note above the inspector.
+- **Decision:** match SwiftUI.
+
+### L34 — Crop inspector
+- **SwiftUI:** `CropInspector` (aspect dots, ruled ratio fields, orientation words, angle slider, Flip TickRow, hints, Cancel ⅓ / Done ⅔ foot).
+- **GPUI:** a plain panel.
+- **Decision:** match SwiftUI. Its slider columns follow SwiftUI's 132/46; the adjustments inspector keeps its 144.
+
+### L35 — Canvas states
+- **SwiftUI & Win32:** DevelopTag with its RunningLine below the print's top; DevelopFailure between the bands with Try Again; the drop target outline; the empty state's heading, tagline and Recent.
+- **GPUI:** an "Original" pill, a floating marks badge, a bottom-left error toast, no drop target, a first frame at 0 × 0.
+- **Decision:** match SwiftUI; the GPUI-only pill and badge are removed. The failed photo's grey-out is approximated with a `sheet @ 0.88` overlay.
+
+### L36 — Batch popover
+- **SwiftUI:** BatchRule 2/1 square, a rule before the failures, all failures in a 160-high scroll view, reasons 3 lines, outlined Cancel/Retry left and Show right.
+- **Win32:** the same, but failures capped at 6 + "and N more".
+- **Decision:** SwiftUI's look with Win32's cap of 6 (no nested scroll view in a 300-wide popover).
+
+### L37 — Accent is never a text colour
+- **GPUI:** the context menu's ✓ and other spots used `accent` for words.
+- **Decision:** `label` (the pencil only marks).
+
+### L38 — Settings window
+- **SwiftUI & Win32:** 440 wide, height fitted to the page; the 38 title band; tab words at 21 with the pencil; section heads and rules; TickBox at the right; ChoiceRows; serif hints (Classic's in warn); outlined capsules; theme miniatures ringed in the pencil.
+- **GPUI:** 520 × 640 resizable, scrolling; sans type, filled check boxes, combo boxes, flat bars.
+- **Decision:** match SwiftUI. Choices list under their row (GPUI has no native pop-up menu). Fixed on the way: "Recycle Bin" wording on Windows, Film disabled with no films, "Delete Copies…" for Classic, delete disabled during a batch. Upkeep's Thumbnails and App data sections stay macOS-only (as Win32).
+
+### L39 — Export card
+- **SwiftUI & Win32:** native save panels with accessory controls.
+- **GPUI:** an in-window card (GPUI's panels take no accessories), fixed black scrim over the whole window, UI-font buttons.
+- **Decision:** keep the card, in the alert sheet's dress (r 10, 22/26/20/26, title serif 20 600, pencil under chosen words, outlined Cancel, default button 650 with ↩), over the theme's dimming below the title band. Export LUT suggests `film_direct_scan.cube` when scanning film (Win32).
+
+### L40 — Alerts
+- **SwiftUI & Win32:** a custom AlertSheet card.
+- **GPUI:** the OS's prompt.
+- **Decision:** keep native prompts for now (they take keyboard focus and screen readers for free); the export card shows the sheet's dress if this is revisited.
+
+### Still to check
+- Settings and the export card were built while the Mac's screen was locked: compiled and tested, not yet compared with SwiftUI captures.
+- Everything on Windows (the PC pass).
