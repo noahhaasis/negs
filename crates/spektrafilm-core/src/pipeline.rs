@@ -601,7 +601,7 @@ impl Pipeline {
         // RGB → film raw upsampler, mirroring Python `_rgb_to_film_raw`: every
         // method builds a tc → raw LUT. `hanatos2025` integrates irradiance
         // spectra (optionally windowed); the reflectance methods
-        // (`arctic2026beta04`, `mallett2019`, `athanor2026beta1`) relight their surfaces by the
+        // (`arctic2026beta04`, `mallett2019`, `athanor2026beta2`) relight their surfaces by the
         // film reference illuminant, and the runtime projects chromaticity
         // under their scene illuminant instead.
         let method = spectral_service::upsampling_method(&params.settings.rgb_to_raw_method)?;

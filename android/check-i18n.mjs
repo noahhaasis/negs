@@ -69,7 +69,7 @@ function english() {
 
 // Names and symbols every language shows as they are.
 const KEPT = new Set(["Black Pro-Mist", "Glimmerglass", "Pro-Mist", "CineBloom", "OKLCh", "OKLrab", "CAM16-UCS", "ACES RGC",
-  "Hanatos 2025", "Arctic 2026 (Beta 04)", "Mallett 2019", "Athanor 2026 (Beta 1)", "35mm", "16:9", "3:2 · 35mm", "4:3 · 645", "5:4 · 4×5", "7:5 · 5×7"]);
+  "Hanatos 2025", "Arctic 2026 (Beta 04)", "Mallett 2019", "Athanor 2026 (Beta 2)", "35mm", "16:9", "3:2 · 35mm", "4:3 · 645", "5:4 · 4×5", "7:5 · 5×7"]);
 const holes = (s) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join(",");
 let failed = false;
 const fail = (message) => { failed = true; console.error(message); };
