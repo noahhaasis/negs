@@ -686,7 +686,7 @@ pub fn render_tray(
                     .text_size(px(name_size))
                     .line_height(px(rules::NAME_LINE as f32))
                     .text_color(name_color)
-                    .truncate()
+                    .map(crate::theme_gpui::one_line)
                     .child(entry.name.clone()),
             )
             .when(is_before, |el| {

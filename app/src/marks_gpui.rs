@@ -395,6 +395,22 @@ pub fn paint_box(window: &mut Window, kind: BoxInk, frame: Bounds<Pixels>, name:
 /// A pencil ring round `rect` (`negs_marks::ring`), turned `tilt` degrees
 /// about its centre (upright in Plain), `RING_LINE_WIDTH` wide.
 pub fn paint_ring(window: &mut Window, rect: Bounds<Pixels>, radii: negs_marks::Radii, tilt: f64, plain: bool, color: Hsla) {
+    paint_ring_width(window, rect, radii, tilt, plain, negs_marks::RING_LINE_WIDTH as f32, color);
+}
+
+/// A ring drawn as `PencilRing().pencil()`: Light Table's highlighter
+/// (8.5 wide, `#ffd23f @ 0.85`), else the pencil in `accent`.
+pub fn paint_ink_ring(window: &mut Window, rect: Bounds<Pixels>, radii: negs_marks::Radii, tilt: f64, theme: &crate::theme_gpui::GpuiTheme) {
+    let plain = theme.tokens.plain;
+    if theme.tokens.highlighter {
+        paint_ring_width(window, rect, radii, tilt, plain, negs_marks::HIGHLIGHTER_WIDTH as f32, theme.highlighter_ink);
+    } else {
+        paint_ring(window, rect, radii, tilt, plain, theme.accent);
+    }
+}
+
+/// `paint_ring` with its line `width` wide.
+pub fn paint_ring_width(window: &mut Window, rect: Bounds<Pixels>, radii: negs_marks::Radii, tilt: f64, plain: bool, width: f32, color: Hsla) {
     let (w, h) = (f32::from(rect.size.width) as f64, f32::from(rect.size.height) as f64);
     let path = negs_marks::ring(negs_marks::Rect::new(0.0, 0.0, w, h), radii, plain);
     let (s, c) = negs_marks::ring_tilt(tilt, plain).to_radians().sin_cos();
@@ -413,5 +429,5 @@ pub fn paint_ring(window: &mut Window, rect: Bounds<Pixels>, radii: negs_marks::
             })
             .collect(),
     );
-    paint_marks_path(window, &turned, rect.origin, Some(negs_marks::RING_LINE_WIDTH as f32), color);
+    paint_marks_path(window, &turned, rect.origin, Some(width), color);
 }

@@ -116,6 +116,14 @@ pub fn register_fonts(cx: &App) -> anyhow::Result<()> {
     res
 }
 
+/// One line cut with "…" where it doesn't fit (`lineLimit(1)` +
+/// `.truncationMode(.tail)`). Not GPUI's `truncate()`: with `nowrap` its
+/// text keeps the width it measured before its box had one (0.2.2's text
+/// layout cache), so it clips without the ellipsis.
+pub fn one_line<E: gpui::Styled>(element: E) -> E {
+    element.overflow_hidden().text_ellipsis().line_clamp(1)
+}
+
 /// Converts a packed `0xRRGGBB` sRGB token into a GPUI `Hsla` color.
 pub fn hex(value: u32) -> Hsla {
     rgb(value).into()

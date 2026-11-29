@@ -103,6 +103,8 @@ enum Step {
     Tray(Option<bool>),
     /// The inspector's Adjustments or Presets pane.
     Pane(negs_app::model::Pane),
+    /// Applies the `n`th preset.
+    ApplyPreset(usize),
     Write,
 }
 
@@ -167,7 +169,7 @@ impl Bench {
                     steps.extend([Tray(Some(true)), WaitThumbs(20.0), Hold(800), Shot(name("tray-paper")), Tray(None), Hold(200)]);
                 }
                 if want("presets") {
-                    steps.extend([Pane(Pane::Presets), WaitThumbs(20.0), Hold(600), Shot(name("presets")), Pane(Pane::Adjustments), Hold(200)]);
+                    steps.extend([Pane(Pane::Presets), WaitThumbs(20.0), Hold(600), Shot(name("presets")), ApplyPreset(1), WaitDeveloped, Hold(600), Shot(name("presets-applied")), Pane(Pane::Adjustments), Hold(200)]);
                 }
                 if want("grid") {
                     steps.extend([OpenGrid(None), WaitFlight, Select, WaitThumbs(20.0), Hold(500), Shot(name("grid")), CloseGrid(None), WaitFlight, Hold(300)]);
@@ -661,6 +663,14 @@ impl Bench {
                             app.model.end_tray(false);
                         }
                     }
+                }
+                app.after_model_update(cx);
+                cx.notify();
+                self.next();
+            }
+            Step::ApplyPreset(n) => {
+                if let Some(file) = app.model.presets.get(n).cloned() {
+                    app.model.apply_preset(&file);
                 }
                 app.after_model_update(cx);
                 cx.notify();
