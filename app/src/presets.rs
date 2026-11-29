@@ -1021,7 +1021,8 @@ fn render_preset_tile(
             .w_full()
             .font(name_font)
             .text_size(px(name_size))
-            .line_height(px((name_size * 1.25).round()))
+            // SwiftUI's caption is tight: baselines 14.7 then 13.4 apart.
+            .line_height(px(17.0))
             .text_color(name_color)
             .map(one_line)
             .child(file.name())
@@ -1030,7 +1031,7 @@ fn render_preset_tile(
 
     let (line_font, line_size) = theme.serif_spec(12.5, 400.0, false);
     let (lead_font, _) = theme.serif_spec(12.5, 400.0, true);
-    let line_h = (line_size * 1.25 + 1.0).round();
+    let line_h = 13.5;
     let detail_block = match detail {
         PresetDetail::Valid {
             film,
@@ -1176,7 +1177,6 @@ fn render_preset_tile(
                 .flex_col()
                 .w_full()
                 .when(show_previews, |el| el.pt(px(6.0)))
-                .gap(px(1.0))
                 .child(name_block)
                 .child(detail_block),
         )

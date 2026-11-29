@@ -30,7 +30,13 @@ use crate::color_display::{DisplayColorProfile, bgra_to_render_image, color_mana
 use crate::print;
 use crate::sheet::SheetInk;
 use crate::theme_gpui::{GpuiTheme, hex, hex_alpha};
+use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_section_header, render_tick_box, render_word_button};
 use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextInputStyle, render_text_input};
+
+/// `LabeledSlider`'s label and value columns (`Theme.Size.sliderLabel`,
+/// `valueWidth`); the inspector's own are wider (L18).
+const SLIDER_LABEL: f32 = 132.0;
+const SLIDER_VALUE: f32 = 46.0;
 
 /// What a press while cropping takes hold of.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -437,16 +443,64 @@ pub fn size_words(model: &negs_app::model::Model, session: &CropSession) -> (Str
     (format!("{} × {} px", size.0.round() as i64, size.1.round() as i64), note, warn)
 }
 
-fn section(title: &str, theme: &GpuiTheme) -> AnyElement {
+/// An `InkSection`'s head (serif 11 700, tracked), after the rule that
+/// closes the section before it unless it's the first; untitled, 8 of air.
+fn section(title: &str, first: bool, theme: &GpuiTheme, window: &Window) -> AnyElement {
+    let row = negs_app::inspector_view::RowView { title: title.to_string().into(), ..Default::default() };
     div()
-        .pt(px(18.0))
-        .pb(px(6.0))
-        .font_family(theme.ui_family.clone())
-        .text_size(px(10.5))
-        .font_weight(gpui::FontWeight(600.0))
-        .text_color(theme.dim)
-        .child(title.to_string())
+        .flex()
+        .flex_col()
+        .w_full()
+        .when(!first, |d| d.child(ink_rule(theme)))
+        .child(render_section_header(&row, true, theme, window))
         .into_any_element()
+}
+
+/// The rule under an `InkSection`, 9 below its last row.
+fn ink_rule(theme: &GpuiTheme) -> impl IntoElement {
+    // Stretched, not `w_full`: in the scroll view a percentage resolves
+    // against the content's width and the rule comes out short.
+    div().flex().flex_col().pt(px(9.0)).child(div().h(px(1.0)).bg(theme.line))
+}
+
+/// A row's label in the UI font 12 (`RowLabel`): `label`, or `paper` when
+/// changed or pointed at.
+fn row_label(title: &'static str, bright: bool, theme: &GpuiTheme) -> gpui::Div {
+    div().flex_shrink_0().font(theme.ui_font(gpui::FontWeight::NORMAL)).text_size(px(12.0)).text_color(if bright { theme.paper } else { theme.label }).child(title)
+}
+
+/// A hint under a row (`HintText`): serif 13 italic, `dim` or `warn`.
+fn hint(text: impl Into<gpui::SharedString>, warning: bool, theme: &GpuiTheme) -> AnyElement {
+    let (font, size) = theme.serif_spec(13.0, 400.0, true);
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(GUTTER))
+        .pb(px(7.0))
+        .font(font)
+        .text_size(px(size))
+        // Measured on SwiftUI: 13.3 apart (`lineSpacing(13 * 0.25 - 3)`).
+        .line_height(px(13.5))
+        .text_color(if warning { theme.warn } else { theme.dim })
+        .child(text.into())
+        .into_any_element()
+}
+
+/// The pencil under a word (`pencilUnderline`): a band `height` tall whose
+/// foot sits `offset` below the word's; Light Table's highlighter.
+fn pencil_underline(theme: &GpuiTheme, height: f32, offset: f32) -> impl IntoElement {
+    let (plain, highlighter, ink, accent) = (theme.tokens.plain, theme.tokens.highlighter, theme.highlighter_ink, theme.accent);
+    gpui::canvas(
+        |_b, _w, _cx| {},
+        move |bounds: Bounds<Pixels>, (), window, _cx| {
+            crate::marks_gpui::paint_word_underline(window, bounds, plain, highlighter, accent, ink, 5.0);
+        },
+    )
+    .absolute()
+    .left_0()
+    .right_0()
+    .bottom(px(-offset))
+    .h(px(height))
 }
 
 /// Replaces the adjustments while cropping (`CropInspector`).
@@ -471,19 +525,24 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
     let (size_text, note, warn) = size_words(&app.model, &session);
     let portrait = session.orientation_portrait();
     let turns = session.aspect.turns();
+    let (format_font, format_size) = theme.serif_spec(13.5, 400.0, true);
+    let (word_font, word_size) = theme.serif_spec(14.5, 400.0, false);
 
-    let mut rows = div().flex().flex_col().w_full().px(px(22.0));
-    rows = rows.child(section("ASPECT RATIO", &theme));
+    let mut rows = div().flex().flex_col().w_full();
+    rows = rows.child(section("Aspect Ratio", true, &theme, window));
     for (i, aspect) in CropAspect::ALL.into_iter().enumerate() {
         let chosen = aspect == session.aspect;
+        let group: gpui::SharedString = format!("crop-aspect-{i}").into();
+        let (paper, dim) = (theme.paper, theme.dim);
         let mut row = div()
             .id(("crop-aspect", i))
+            .group(group.clone())
             .flex()
             .items_center()
-            .h(px(26.0))
+            .h(px(ROW_HEIGHT - 3.0))
+            .px(px(GUTTER))
             .gap(px(10.0))
             .cursor_pointer()
-            .hover(|s| s.bg(theme.subtle_hover))
             .on_click(cx.listener(move |this, _, _w, cx| {
                 if let Some(s) = this.model.crop_session.as_mut() {
                     s.choose(aspect);
@@ -492,32 +551,34 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 this.after_model_update(cx);
                 cx.notify();
             }))
-            .child(div().size(px(6.0)).rounded(px(3.0)).when(chosen, |d| d.bg(theme.accent)).when(!chosen, |d| d.border_1().border_color(theme.track)))
             .child(
                 div()
-                    .flex_1()
-                    .font_family(theme.serif_family.clone())
-                    .text_size(px(15.0))
-                    .text_color(if chosen { theme.paper } else { theme.label })
-                    .child(aspect.title().to_string()),
-            );
+                    .size(px(9.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border(px(1.2))
+                    .border_color(if chosen { theme.paper } else { theme.track })
+                    .when(chosen, |d| d.bg(theme.paper))
+                    .group_hover(group.clone(), move |s| s.border_color(if chosen { paper } else { dim })),
+            )
+            .child(row_label(aspect.title(), chosen, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)));
         if let Some(format) = aspect.format() {
-            row = row.child(div().font_family(theme.serif_family.clone()).italic().text_size(px(13.5)).text_color(theme.dim).child(format.to_string()));
+            row = row.child(div().font(format_font.clone()).text_size(px(format_size)).text_color(theme.dim).child(format.to_string()));
         }
         rows = rows.child(row);
     }
     if session.aspect == CropAspect::Custom {
-        let style = TextInputStyle { width: 70.0, height: 24.0, font_size: 13.0, align_right: true, ..Default::default() };
+        let style = TextInputStyle { width: 44.0, height: 20.0, font_size: 14.5, align_right: true, ruled: true, serif: true, ..Default::default() };
         rows = rows.child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .pl(px(16.0))
-                .py(px(4.0))
-                .child(div().text_size(px(12.0)).text_color(theme.label).child("Ratio"))
+                .px(px(GUTTER))
+                .h(px(ROW_HEIGHT))
+                .child(row_label("Ratio", false, &theme).flex_1())
                 .child(render_text_input("crop-ratio-w", &app.crop_panel.width, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, _w, cx| ratio_key(this, e, true, cx), |this, w, _cx| this.crop_panel.width.focus_handle.focus(w)))
-                .child(div().text_size(px(12.0)).text_color(theme.dim).child("×"))
+                .child(div().font(word_font.clone()).text_size(px(word_size)).text_color(theme.dim).child("×"))
                 .child(render_text_input("crop-ratio-h", &app.crop_panel.height, style, &theme, window, cx, |this, e: &KeyDownEvent, _w, cx| ratio_key(this, e, false, cx), |this, w, _cx| this.crop_panel.height.focus_handle.focus(w))),
         );
     }
@@ -526,10 +587,8 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
         let chosen = portrait == is_portrait;
         div()
             .id(id)
-            .flex()
-            .flex_col()
+            .relative()
             .when(turns, |d| d.cursor_pointer())
-            .when(!turns, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
             .on_click(cx.listener(move |this, _, _w, cx| {
                 if let Some(s) = this.model.crop_session.as_mut()
                     && s.aspect.turns()
@@ -539,20 +598,23 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 this.model.crop_changed();
                 cx.notify();
             }))
-            .child(div().font_family(theme.serif_family.clone()).text_size(px(14.5)).text_color(if chosen { theme.paper } else { theme.dim }).child(title))
-            .child(div().h(px(2.0)).w_full().when(chosen && turns, |d| d.bg(theme.accent)))
+            .when(chosen, |d| d.child(pencil_underline(&theme, 5.0, 3.0)))
+            .child(div().font(word_font.clone()).text_size(px(word_size)).line_height(px(word_size * 1.25)).text_color(if chosen { theme.paper } else { theme.dim }).child(title))
     };
     rows = rows.child(
         div()
             .flex()
             .items_center()
-            .gap(px(16.0))
-            .pt(px(10.0))
-            .child(div().w(px(84.0)).text_size(px(12.0)).text_color(theme.label).when(!turns, |d| d.opacity(negs_app::theme::DISABLED_OPACITY)).child("Orientation"))
-            .child(orientation_word("crop-landscape", "Landscape", false, cx))
-            .child(orientation_word("crop-portrait", "Portrait", true, cx)),
+            .h(px(ROW_HEIGHT + 4.0))
+            .px(px(GUTTER))
+            .gap(px(8.0))
+            .when(!turns, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
+            .child(row_label("Orientation", false, &theme).flex_1())
+            .child(div().flex().items_center().gap(px(14.0)).child(orientation_word("crop-landscape", "Landscape", false, cx)).child(orientation_word("crop-portrait", "Portrait", true, cx))),
     );
-    // Straighten: the angle as a slider with its value and a reset.
+    // Straighten: a LabeledSlider (label, hairline, value, ↺ in the gutter).
+    let modified = session.angle != 0.0;
+    let dragging = app.crop_panel.slider.is_some();
     let fraction = ((session.angle + crop::MAX_ANGLE) / (2.0 * crop::MAX_ANGLE)).clamp(0.0, 1.0) as f32;
     let entity = cx.entity().clone();
     let track = gpui::canvas(
@@ -560,13 +622,26 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
         {
             let theme = theme.clone();
             move |bounds: Bounds<Pixels>, _: Bounds<Pixels>, window, cx| {
-                let (l, w) = (f32::from(bounds.origin.x), f32::from(bounds.size.width));
-                let mid = f32::from(bounds.origin.y) + f32::from(bounds.size.height) / 2.0;
+                // Inset so the knob never clips.
+                let (l, w) = (f32::from(bounds.origin.x) + 5.0, f32::from(bounds.size.width) - 10.0);
+                let mid = (f32::from(bounds.origin.y) + f32::from(bounds.size.height) / 2.0).round();
                 window.paint_quad(gpui::fill(print::bounds(Rect::new(l as f64, mid as f64 - 0.5, w as f64, 1.0)), theme.track));
                 let zero = l + w / 2.0;
-                window.paint_quad(gpui::fill(print::bounds(Rect::new(zero as f64 - 0.5, mid as f64 - 4.0, 1.0, 8.0)), theme.dim));
+                window.paint_quad(gpui::fill(print::bounds(Rect::new(zero as f64 - 0.5, mid as f64 - 4.5, 1.0, 9.0)), theme.dim));
                 let x = l + w * fraction;
-                window.paint_quad(gpui::fill(print::bounds(Rect::new(x as f64 - 5.0, mid as f64 - 5.0, 10.0, 10.0)), theme.paper).corner_radii(px(5.0)));
+                if modified {
+                    let (a, b) = (zero.min(x), zero.max(x));
+                    window.paint_quad(gpui::fill(print::bounds(Rect::new(a as f64, mid as f64 - 1.0, (b - a) as f64, 2.0)), theme.accent));
+                }
+                let knob = print::bounds(Rect::new(x as f64 - 4.5, mid as f64 - 4.5, 9.0, 9.0));
+                let (fill, stroke) = if dragging {
+                    (theme.paper, theme.paper)
+                } else if modified {
+                    (theme.accent, theme.accent)
+                } else {
+                    (theme.panel, theme.label)
+                };
+                window.paint_quad(gpui::quad(knob, px(4.5), fill, px(1.5), stroke, Default::default()));
                 entity.update(cx, |this, _| {
                     if let Some(s) = this.crop_panel.slider.as_mut() {
                         *s = (l, w);
@@ -576,19 +651,23 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             }
         },
     )
-    .w_full()
-    .h(px(20.0));
-    rows = rows.child(section("STRAIGHTEN", &theme)).child(
+    .size_full();
+    let (value_font, value_size) = theme.serif_spec(14.5, if modified { 700.0 } else { 400.0 }, false);
+    let angle_help = "Turns the photograph to level a crooked horizon. The crop shrinks to stay on the photograph.";
+    rows = rows.child(section("Straighten", false, &theme, window)).child(
         div()
             .flex()
             .items_center()
-            .gap(px(10.0))
-            .child(div().w(px(50.0)).text_size(px(12.0)).text_color(if session.angle != 0.0 { theme.paper } else { theme.label }).child("Angle"))
+            .h(px(ROW_HEIGHT))
+            .pl(px(GUTTER))
+            .pr(px(GUTTER - 10.0))
+            .child(div().id("crop-angle-label").w(px(SLIDER_LABEL)).tooltip(crate::tooltip::tip(angle_help, &theme)).child(row_label("Angle", modified, &theme)))
             .child(
                 div()
                     .id("crop-angle")
-                    .tooltip(crate::tooltip::tip("Turns the photograph to level a crooked horizon. The crop shrinks to stay on the photograph.", &theme))
+                    .tooltip(crate::tooltip::tip(angle_help, &theme))
                     .flex_1()
+                    .h(px(ROW_HEIGHT))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, e: &gpui::MouseDownEvent, _w, cx| {
@@ -604,17 +683,28 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                     )
                     .child(track),
             )
-            .child(div().w(px(44.0)).text_size(px(12.0)).text_color(theme.paper).child(format!("{}°", ratio_text_tenths(session.angle, decimal))))
+            .child(
+                div().w(px(SLIDER_VALUE)).flex().justify_end().child(
+                    div()
+                        .relative()
+                        .when(modified, |d| d.child(pencil_underline(&theme, 5.0, 4.0)))
+                        .font(value_font)
+                        .text_size(px(value_size))
+                        .text_color(if modified { theme.paper } else { theme.dim })
+                        .child(format!("{}°", angle_text(session.angle, decimal))),
+                ),
+            )
             .child(
                 div()
                     .id("crop-angle-reset")
-                    .tooltip(crate::tooltip::tip("Straighten to 0°", &theme))
-                    .w(px(16.0))
-                    .font_family(theme.ui_family.clone())
-                    .text_size(px(13.0))
+                    .w(px(18.0))
+                    .flex()
+                    .justify_center()
+                    .font(theme.ui_font(gpui::FontWeight::NORMAL))
+                    .text_size(px(12.0))
                     .text_color(theme.dim)
-                    .when(session.angle != 0.0, |d| {
-                        d.cursor_pointer().child("↺").on_click(cx.listener(|this, _, _w, cx| {
+                    .when(modified, |d| {
+                        d.tooltip(crate::tooltip::tip("Reset to 0°", &theme)).cursor_pointer().child("↺").on_click(cx.listener(|this, _, _w, cx| {
                             if let Some(s) = this.model.crop_session.as_mut() {
                                 s.begin_straightening();
                                 s.straighten(0.0);
@@ -626,13 +716,17 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                     }),
             ),
     );
-    // Flip left to right: the edit's, kept with the crop on Done.
-    rows = rows.child(section("FLIP", &theme)).child(
+    // Flip left to right (a TickRow): the edit's, kept with the crop on Done.
+    let paper = theme.paper;
+    rows = rows.child(section("Flip", false, &theme, window)).child(
         div()
             .id("crop-flip")
+            .group("crop-flip")
             .tooltip(crate::tooltip::tip("Mirrors the photograph, as a negative photographed from its base side needs. With a half turn it mirrors top to bottom.", &theme))
             .flex()
             .items_center()
+            .h(px(ROW_HEIGHT))
+            .px(px(GUTTER))
             .gap(px(8.0))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _w, cx| {
@@ -640,95 +734,94 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 this.after_model_update(cx);
                 cx.notify();
             }))
-            .child(
-                div()
-                    .size(px(13.0))
-                    .rounded(px(2.0))
-                    .border_1()
-                    .border_color(if session.flip { theme.accent } else { theme.track })
-                    .when(session.flip, |d| d.bg(theme.accent)),
-            )
-            .child(div().text_size(px(12.5)).text_color(if session.flip { theme.paper } else { theme.label }).child("Flip left to right")),
+            .child(row_label("Flip left to right", session.flip, &theme).flex_1().group_hover("crop-flip", move |s| s.text_color(paper)))
+            .child(render_tick_box("crop-flip-box".into(), session.flip, false, &theme, cx, |_: &mut NegsApp, _, _, _| {})),
     );
+    let (readout_font, readout_size) = theme.serif_spec(14.5, 400.0, false);
     rows = rows
+        .child(section("", false, &theme, window))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
-                .pt(px(18.0))
-                .child(div().w(px(50.0)).text_size(px(12.0)).text_color(theme.label).child("Size"))
-                .child(div().text_size(px(12.5)).text_color(theme.paper).child(size_text)),
+                .min_h(px(ROW_HEIGHT))
+                .px(px(GUTTER))
+                .gap(px(8.0))
+                .child(row_label("Size", false, &theme).flex_1())
+                .child(div().font(readout_font).text_size(px(readout_size)).text_color(theme.paper).child(size_text)),
         )
-        .child(div().pt(px(2.0)).text_size(px(11.0)).text_color(theme.dim).w_full().min_w_0().child("The exported photograph’s size, before the border."))
-        .when(!note.is_empty(), |d| d.child(div().pt(px(4.0)).text_size(px(11.0)).text_color(if warn { theme.warn } else { theme.dim }).w_full().min_w_0().child(note)))
-        .child(
-            div()
-                .pt(px(16.0))
-                .text_size(px(11.0))
-                .text_color(theme.dim)
-                .w_full()
-                .min_w_0()
-                .child("Drag the corners or edges to crop, or inside to move it. Drag the dial under the photograph to straighten it; the arrows at its ends turn it a quarter. The border is added after cropping."),
-        );
+        .child(hint("The exported photograph’s size, before the border.", false, &theme))
+        .when(!note.is_empty(), |d| d.child(hint(note, warn, &theme)))
+        .child(hint("Drag the corners or edges to crop, or inside to move it. Drag the dial under the photograph to straighten it; the arrows at its ends turn it a quarter. The border is added after cropping.", false, &theme))
+        .child(ink_rule(&theme));
 
-    let modified = session.modified();
     let header = div()
         .flex()
-        .items_center()
+        .items_baseline()
         .justify_between()
-        .px(px(22.0))
-        .h(px(52.0))
+        .px(px(GUTTER))
+        .pt(px(13.0))
+        .h(px(crate::inspector::PANE_HEADER_HEIGHT))
         .border_b_1()
         .border_color(theme.line)
-        .child(div().font_family(theme.serif_family.clone()).text_size(px(20.0)).text_color(theme.paper).child("Crop"))
-        .child(
-            div()
-                .id("crop-reset")
-                .tooltip(crate::tooltip::tip("Show the whole, unturned photograph again.", &theme))
-                .text_size(px(12.0))
-                .text_color(if modified { theme.label } else { theme.dim })
-                .when(!modified, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
-                .when(modified, |d| d.cursor_pointer().hover(|s| s.text_color(theme.paper)))
-                .on_click(cx.listener(|this, _, _w, cx| {
-                    if let Some(s) = this.model.crop_session.as_mut() {
-                        s.reset();
-                    }
-                    this.model.crop_changed();
-                    cx.notify();
-                }))
-                .child("Reset Crop"),
-        );
+        .child(div().font(theme.ui_font(gpui::FontWeight::MEDIUM)).text_size(px(12.0)).text_color(theme.paper).child("Crop"))
+        .child(render_word_button(
+            "crop-reset",
+            "Reset Crop",
+            14.0,
+            session.modified(),
+            Some("Show the whole, unturned photograph again.".into()),
+            &theme,
+            cx,
+            |this: &mut NegsApp, _w, cx| {
+                if let Some(s) = this.model.crop_session.as_mut() {
+                    s.reset();
+                }
+                this.model.crop_changed();
+                cx.notify();
+            },
+        ));
+    // Done is twice Cancel's width.
+    let third = ((app.inspector_width - 2.0 * GUTTER - 10.0) / 3.0).max(1.0);
+    let (hint_font, hint_size) = theme.serif_spec(14.0, 400.0, true);
+    let (cancel_font, cancel_size) = theme.serif_spec(16.0, 500.0, false);
+    let (done_font, done_size) = theme.serif_spec(18.0, 700.0, false);
+    let (hover_bg, press_bg, hover_border) = (theme.paper.opacity(0.04), theme.paper.opacity(0.09), theme.dim);
     let foot = div()
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .px(px(22.0))
-        .py(px(16.0))
+        .items_center()
+        .gap(px(8.0))
+        .px(px(GUTTER))
+        .pt(px(11.0))
+        .pb(px(16.0))
         .border_t_1()
         .border_color(theme.line)
-        .child(div().font_family(theme.serif_family.clone()).italic().text_size(px(14.0)).text_color(theme.dim).child("return applies · esc cancels"))
+        .child(div().font(hint_font).text_size(px(hint_size)).text_color(theme.label).whitespace_nowrap().child("return applies · esc cancels"))
         .child(
             div()
                 .flex()
                 .gap(px(10.0))
+                .h(px(36.0))
                 .child(
                     div()
                         .id("crop-cancel")
                         .tooltip(crate::tooltip::tip("Discard the crop (Esc)", &theme))
-                        .flex_1()
-                        .h(px(34.0))
+                        .w(px(third))
+                        .h_full()
+                        .pb(px(1.0))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(4.0))
+                        .rounded(px(3.0))
                         .border_1()
                         .border_color(theme.track)
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme.subtle_hover))
-                        .font_family(theme.serif_family.clone())
-                        .text_size(px(15.0))
-                        .text_color(theme.label)
+                        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                        .active(move |s| s.bg(press_bg).border_color(hover_border))
+                        .font(cancel_font)
+                        .text_size(px(cancel_size))
+                        .text_color(theme.paper)
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.model.end_crop(false);
                             this.after_model_update(cx);
@@ -740,19 +833,19 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                     div()
                         .id("crop-done")
                         .tooltip(crate::tooltip::tip("Apply the crop (Return)", &theme))
-                        .flex_grow()
-                        .flex_basis(px(180.0))
-                        .h(px(34.0))
+                        .w(px(third * 2.0))
+                        .h_full()
+                        .pb(px(2.0))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(4.0))
+                        .rounded(px(3.0))
                         .bg(theme.fill)
                         .cursor_pointer()
-                        .hover(|s| s.opacity(0.92))
-                        .font_family(theme.serif_family.clone())
-                        .font_weight(gpui::FontWeight(600.0))
-                        .text_size(px(15.0))
+                        .hover(|s| s.opacity(0.94))
+                        .active(|s| s.opacity(0.82))
+                        .font(done_font)
+                        .text_size(px(done_size))
                         .text_color(theme.on_fill)
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.model.end_crop(true);
@@ -776,15 +869,16 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .border_color(theme.line)
             .font_family(theme.ui_family.clone())
             .child(header)
-            .child(div().id("crop-rows").flex_1().min_h_0().overflow_y_scroll().pb(px(12.0)).child(rows))
+            .child(div().id("crop-rows").flex_1().min_h_0().flex().flex_col().overflow_y_scroll().child(rows))
             .child(foot)
             .into_any_element(),
     )
 }
 
-fn ratio_text_tenths(v: f64, decimal: char) -> String {
-    let v = if v == 0.0 { 0.0 } else { v };
-    format!("{v:.1}").replace('.', &decimal.to_string())
+/// The angle as `LabeledSlider` writes it: up to one decimal ("0°", "2,5°").
+fn angle_text(v: f64, decimal: char) -> String {
+    let v = if v == 0.0 { 0.0 } else { (v * 10.0).round() / 10.0 };
+    if v == v.trunc() { format!("{}", v as i64) } else { format!("{v:.1}").replace('.', &decimal.to_string()) }
 }
 
 /// A key in a ratio field: Enter commits the number, Esc puts it back.
@@ -898,6 +992,10 @@ mod tests {
         assert_eq!(slider_angle(0.0, 0.0, 100.0), -45.0);
         assert_eq!(slider_angle(50.0, 0.0, 100.0), 0.0);
         assert_eq!(slider_angle(75.0, 0.0, 100.0), 22.5);
+        assert_eq!(angle_text(0.0, ','), "0");
+        assert_eq!(angle_text(-0.0, ','), "0");
+        assert_eq!(angle_text(2.5, ','), "2,5");
+        assert_eq!(angle_text(-3.04, '.'), "-3");
     }
 
     #[test]

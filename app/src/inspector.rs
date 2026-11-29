@@ -1799,6 +1799,9 @@ pub fn render_inspector_column(
     };
 
     let pane_header = render_pane_header(app, &view, &theme, cx);
+    let compare_words = if app.grid.covers() { None } else { crate::compare_view::note_words(app) };
+    let original_active = compare_words.as_ref().is_some_and(|w| w.0);
+    let compare_note = compare_words.map(|words| crate::compare_note(app, words, cx));
 
     let body = if is_presets {
         crate::presets::render_presets(app, window, cx).into_any_element()
@@ -1996,7 +1999,10 @@ pub fn render_inspector_column(
                 }),
             )
             .child(pane_header)
-            .child(body)
+            // Comparing: "Editing ③ the left one" under the header; against
+            // the original nothing on the panel applies, so it dims.
+            .when_some(compare_note, |el, note| el.child(note))
+            .child(div().flex_1().min_h_0().flex().flex_col().when(original_active, |d| d.opacity(0.45)).child(body))
             .when(any_popover, |el| {
                 el.child(
                     div()
