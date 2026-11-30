@@ -74,7 +74,7 @@ pub struct UpsamplingMethod {
 }
 
 /// The methods Negs ships: experimental 28bf883's default and its two GUI
-/// options, and Athanor 2026 beta 2 (Paulo Cunha Martins, Alchemy Color),
+/// options, and Athanor 2026 beta 2.1 (Paulo Cunha Martins, Alchemy Color),
 /// which uses Arctic's format. The descriptors are hard-coded; a test checks them against the
 /// `.toml` sidecars shipped next to each `.npy`.
 pub const UPSAMPLING_METHODS: [UpsamplingMethod; 4] = [
@@ -94,21 +94,30 @@ pub const UPSAMPLING_METHODS: [UpsamplingMethod; 4] = [
         kind: LutKind::Reflectance { scene_illuminant: "D65" },
     },
     UpsamplingMethod {
-        identifier: "athanor2026beta2",
-        file: "athanor2026beta2_reflectance_xy_tc.npy",
+        identifier: "athanor2026beta2_1",
+        file: "athanor2026beta2_1_reflectance_xy_tc.npy",
         kind: LutKind::Reflectance { scene_illuminant: "D65" },
     },
 ];
 
+/// The identifier saved settings mean by `identifier`: a table that was
+/// replaced resolves to its successor. Apps rewrite restored edits with it so
+/// their pickers show the table that renders.
+pub fn canonical_upsampling_identifier(identifier: &str) -> &str {
+    match identifier {
+        "arctic2026alpha02" => "arctic2026beta04",
+        "athanor2026beta2" => "athanor2026beta2_1",
+        other => other,
+    }
+}
+
 /// Look up a method by its `settings.rgb_to_raw_method` identifier.
 ///
 /// `arctic2026alpha02`, which upstream deleted along with its LUT, resolves
-/// to its successor `arctic2026beta04` so saved settings keep rendering.
+/// to its successor `arctic2026beta04` so saved settings keep rendering, and
+/// Athanor beta 2 (Negs 0.21.0) to beta 2.1, which replaced it.
 pub fn upsampling_method(identifier: &str) -> Result<&'static UpsamplingMethod, String> {
-    let identifier = match identifier {
-        "arctic2026alpha02" => "arctic2026beta04",
-        other => other,
-    };
+    let identifier = canonical_upsampling_identifier(identifier);
     UPSAMPLING_METHODS
         .iter()
         .find(|m| m.identifier == identifier)
@@ -517,6 +526,10 @@ mod tests {
         assert_eq!(
             upsampling_method("arctic2026alpha02").unwrap().identifier,
             "arctic2026beta04"
+        );
+        assert_eq!(
+            upsampling_method("athanor2026beta2").unwrap().identifier,
+            "athanor2026beta2_1"
         );
         assert!(upsampling_method("jakob2019").is_err());
     }

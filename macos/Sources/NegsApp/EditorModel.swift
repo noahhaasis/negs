@@ -1651,6 +1651,10 @@ import UserNotifications
         // The inspector no longer edits Post tone or colour; an older session's
         // Post edits would otherwise stay applied with no control to undo them.
         if defaults["post"] != .null { restored.params["post"] = defaults["post"] }
+        // Athanor beta 2 (0.21.0) was replaced by beta 2.1, which its edits now develop with.
+        if restored.params[Self.upsamplingPath] == .string("athanor2026beta2") {
+            restored.params[Self.upsamplingPath] = .string("athanor2026beta2_1")
+        }
         // Sessions from before it was a preference carried it per photograph.
         if legacy, UserDefaults.standard.object(forKey: "limitPreview") == nil, restored.limitPreview {
             adoptingPreference = true; limitsPreview = true; adoptingPreference = false
@@ -3245,6 +3249,7 @@ import UserNotifications
     }
 
     static let lensCorrectionPath = "io.lens_correction.enabled"
+    static let upsamplingPath = "settings.rgb_to_raw_method"
     /// The original is framed like the developed image only with the same lens correction.
     @ObservationIgnored private var originalLensCorrection = false
     /// The decoded original is the camera JPEG.

@@ -274,7 +274,7 @@ object Controls {
             Group("Color Management", basic = 0, controls = listOf(
                 Choice("Output gamut", "io.output_gamut_compress.algorithm", listOf("off", "oklch", "oklrab", "cam16ucs", "aces_rgc")),
                 Choice("Input gamut", "io.input_gamut_compress.algorithm", listOf("off", "xy")),
-                Choice("Spectral upsampling", "settings.rgb_to_raw_method", listOf("hanatos2025", "arctic2026beta04", "mallett2019", "athanor2026beta2")),
+                Choice("Spectral upsampling", "settings.rgb_to_raw_method", listOf("hanatos2025", "arctic2026beta04", "mallett2019", "athanor2026beta2_1")),
             )),
         )),
     )
@@ -303,7 +303,7 @@ object Controls {
         "as_shot" to "As Shot", "daylight" to "Daylight", "tungsten" to "Tungsten (2850 K)", "custom" to "Custom",
         "black_pro_mist" to "Black Pro-Mist", "glimmerglass" to "Glimmerglass", "pro_mist" to "Pro-Mist", "cinebloom" to "CineBloom",
         "off" to "Off", "oklch" to "OKLCh", "oklrab" to "OKLrab", "cam16ucs" to "CAM16-UCS", "aces_rgc" to "ACES RGC", "xy" to "xy Chromaticity",
-        "hanatos2025" to "Hanatos 2025", "arctic2026beta04" to "Arctic 2026 (Beta 04)", "mallett2019" to "Mallett 2019", "athanor2026beta2" to "Athanor 2026 (Beta 2)",
+        "hanatos2025" to "Hanatos 2025", "arctic2026beta04" to "Arctic 2026 (Beta 04)", "mallett2019" to "Mallett 2019", "athanor2026beta2_1" to "Athanor 2026 (Beta 2.1)",
     )
 
     fun optionTitle(option: String) = TITLES[option]

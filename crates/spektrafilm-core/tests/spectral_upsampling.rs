@@ -148,7 +148,7 @@ fn reflectance_methods_gpu_resident_matches_cpu() {
         eprintln!("no GPU adapter available; skipping");
         return;
     };
-    for method in ["arctic2026beta04", "mallett2019", "athanor2026beta2"] {
+    for method in ["arctic2026beta04", "mallett2019", "athanor2026beta2_1"] {
         let mut params = RuntimeParams::default();
         params.settings.rgb_to_raw_method = method.into();
         params.camera.auto_exposure = false;

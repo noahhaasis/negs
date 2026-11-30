@@ -194,13 +194,19 @@ pub const SIZE_FACTOR: &str = "io.upscale_factor";
 /// Reset, kept when a preset is applied (the engine's `presets::KEPT`).
 pub const LENS_CORRECTION: &str = "io.lens_correction.enabled";
 
+pub const UPSAMPLING: &str = "settings.rgb_to_raw_method";
+
 /// A saved edit's params on today's defaults. A session from before lens
 /// corrections was developed without them, so they stay off and its crop
-/// keeps its place.
+/// keeps its place. Athanor beta 2 (0.21.0) was replaced by beta 2.1, which
+/// its edits now develop with.
 pub fn restored_params(defaults: &Value, saved: &Value, nullable: &[String]) -> Value {
     let mut params = json::restoring(defaults, saved, nullable);
     if json::get(saved, LENS_CORRECTION).is_null() {
         json::set(&mut params, LENS_CORRECTION, Value::Bool(false));
+    }
+    if json::get(&params, UPSAMPLING).as_str() == Some("athanor2026beta2") {
+        json::set(&mut params, UPSAMPLING, Value::String("athanor2026beta2_1".into()));
     }
     params
 }
@@ -636,7 +642,7 @@ pub fn option_title(option: &str) -> String {
         "hanatos2025" => "Hanatos 2025",
         "arctic2026beta04" => "Arctic 2026 (Beta 04)",
         "mallett2019" => "Mallett 2019",
-        "athanor2026beta2" => "Athanor 2026 (Beta 2)",
+        "athanor2026beta2_1" => "Athanor 2026 (Beta 2.1)",
         _ => {
             return option
                 .split('_')
@@ -911,7 +917,7 @@ pub const ADJUSTMENT_GROUPS: &[AdjustmentGroup] = &[
             choice("Output gamut", "io.output_gamut_compress.algorithm", &["off", "oklch", "oklrab", "cam16ucs", "aces_rgc"]),
             choice("Input gamut", "io.input_gamut_compress.algorithm", &["off", "xy"]),
             toggle("CAT16 adaptation", "settings.use_cat16"),
-            choice("Spectral upsampling", "settings.rgb_to_raw_method", &["hanatos2025", "arctic2026beta04", "mallett2019", "athanor2026beta2"]),
+            choice("Spectral upsampling", "settings.rgb_to_raw_method", &["hanatos2025", "arctic2026beta04", "mallett2019", "athanor2026beta2_1"]),
         ],
     },
 ];
@@ -986,6 +992,13 @@ mod tests {
             let current = serde_json::json!({"io": {"lens_correction": {"enabled": saved}, "rotate_cw": 1}});
             assert_eq!(json::get(&restored_params(&defaults, &current, &[]), LENS_CORRECTION), &Value::Bool(saved));
         }
+    }
+
+    #[test]
+    fn athanor_beta2_edits_get_beta2_1() {
+        let defaults = serde_json::json!({"settings": {"rgb_to_raw_method": "hanatos2025"}});
+        let old = serde_json::json!({"settings": {"rgb_to_raw_method": "athanor2026beta2"}});
+        assert_eq!(json::get(&restored_params(&defaults, &old, &[]), UPSAMPLING), "athanor2026beta2_1");
     }
     use serde_json::json;
 
