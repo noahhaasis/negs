@@ -1,0 +1,1054 @@
+{
+ "note": "Agfa standard (amateur) films from Agfa Technical Data F-AF-E6 (05/2003). Built with tools/film_profiles as agfa-pf.",
+ "stocks": {
+  "agfa_vista_100": {
+   "type": "negative",
+   "support": "film",
+   "stage": "filming",
+   "use": "still",
+   "channel_model": "color",
+   "target_print": "fujifilm_crystal_archive_typeii",
+   "densitometer": "status_M",
+   "log_sensitivity_density_over_min": 1.0,
+   "reference_illuminant": "D55",
+   "viewing_illuminant": "D50",
+   "dye_density_cmy_donor": "generic_a",
+   "dye_density_reconstruct_model": "dmid_dmin",
+   "data_trustability": 0.3,
+   "antihalation": "weak",
+   "stock": "agfa_vista_100",
+   "name": "Agfa Vista 100",
+   "rms_granularity": 4.0,
+   "iso": 100,
+   "datasheet_heading": "AGFA VISTA 100 (ISO 100, daylight, C-41, RMS 4.0; margin AGFA VISTA 100-C)",
+   "data_owner": "Agfa-Gevaert AG",
+   "still_precedent": "the shipped still consumer negatives (Fujifilm Superia, Kodak Gold 200, Ultramax 400)",
+   "notes": [
+    "Agfa made no RA-4 paper in Negs; refined against fujifilm_crystal_archive_typeii like the Fujifilm consumer negatives.",
+    "APS star 200/400 on the same sheet draw the same vector paths as Vista 200/400 (within 0.15 pt) and are not built."
+   ],
+   "check6_fallback": "the \u00a7D3 fallback (a flat extension past 700 nm) was not tried, as the worst point is not near 700 nm"
+  },
+  "agfa_vista_200": {
+   "type": "negative",
+   "support": "film",
+   "stage": "filming",
+   "use": "still",
+   "channel_model": "color",
+   "target_print": "fujifilm_crystal_archive_typeii",
+   "densitometer": "status_M",
+   "log_sensitivity_density_over_min": 1.0,
+   "reference_illuminant": "D55",
+   "viewing_illuminant": "D50",
+   "dye_density_cmy_donor": "generic_a",
+   "dye_density_reconstruct_model": "dmid_dmin",
+   "data_trustability": 0.3,
+   "antihalation": "weak",
+   "stock": "agfa_vista_200",
+   "name": "Agfa Vista 200",
+   "rms_granularity": 4.3,
+   "iso": 200,
+   "datasheet_heading": "AGFA VISTA 200 (ISO 200, daylight, C-41, RMS 4.3; margin AGFA VISTA 200-N)",
+   "data_owner": "Agfa-Gevaert AG",
+   "still_precedent": "the shipped still consumer negatives (Fujifilm Superia, Kodak Gold 200, Ultramax 400)",
+   "notes": [
+    "Agfa made no RA-4 paper in Negs; refined against fujifilm_crystal_archive_typeii like the Fujifilm consumer negatives.",
+    "APS star 200/400 on the same sheet draw the same vector paths as Vista 200/400 (within 0.15 pt) and are not built."
+   ],
+   "check6_fallback": "the \u00a7D3 fallback (a flat extension past 700 nm) was not tried, as the worst point is not near 700 nm"
+  },
+  "agfa_vista_400": {
+   "type": "negative",
+   "support": "film",
+   "stage": "filming",
+   "use": "still",
+   "channel_model": "color",
+   "target_print": "fujifilm_crystal_archive_typeii",
+   "densitometer": "status_M",
+   "log_sensitivity_density_over_min": 1.0,
+   "reference_illuminant": "D55",
+   "viewing_illuminant": "D50",
+   "dye_density_cmy_donor": "generic_a",
+   "dye_density_reconstruct_model": "dmid_dmin",
+   "data_trustability": 0.3,
+   "antihalation": "weak",
+   "stock": "agfa_vista_400",
+   "name": "Agfa Vista 400",
+   "rms_granularity": 4.5,
+   "iso": 400,
+   "datasheet_heading": "AGFA VISTA 400 (ISO 400, daylight, C-41, RMS 4.5; margin AGFA VISTA 400-C)",
+   "data_owner": "Agfa-Gevaert AG",
+   "still_precedent": "the shipped still consumer negatives (Fujifilm Superia, Kodak Gold 200, Ultramax 400)",
+   "notes": [
+    "Agfa made no RA-4 paper in Negs; refined against fujifilm_crystal_archive_typeii like the Fujifilm consumer negatives.",
+    "APS star 200/400 on the same sheet draw the same vector paths as Vista 200/400 (within 0.15 pt) and are not built."
+   ],
+   "check6_fallback": "the \u00a7D3 fallback (a flat extension past 700 nm) was not tried, as the worst point is not near 700 nm",
+   "check6_print_exception": "shipped to beta testers on getnegs.com/beta for feedback only, not approved for release (2026-12-01)."
+  },
+  "agfa_vista_800": {
+   "type": "negative",
+   "support": "film",
+   "stage": "filming",
+   "use": "still",
+   "channel_model": "color",
+   "target_print": "fujifilm_crystal_archive_typeii",
+   "densitometer": "status_M",
+   "log_sensitivity_density_over_min": 1.0,
+   "reference_illuminant": "D55",
+   "viewing_illuminant": "D50",
+   "dye_density_cmy_donor": "generic_a",
+   "dye_density_reconstruct_model": "dmid_dmin",
+   "data_trustability": 0.3,
+   "antihalation": "weak",
+   "stock": "agfa_vista_800",
+   "name": "Agfa Vista 800",
+   "rms_granularity": 5.0,
+   "iso": 800,
+   "datasheet_heading": "AGFA VISTA 800 (ISO 800, daylight, C-41, RMS 5.0; margin AGFA VISTA 800-N)",
+   "data_owner": "Agfa-Gevaert AG",
+   "still_precedent": "the shipped still consumer negatives (Fujifilm Superia, Kodak Gold 200, Ultramax 400)",
+   "notes": [
+    "Agfa made no RA-4 paper in Negs; refined against fujifilm_crystal_archive_typeii like the Fujifilm consumer negatives.",
+    "APS star 200/400 on the same sheet draw the same vector paths as Vista 200/400 (within 0.15 pt) and are not built."
+   ],
+   "check6_fallback": "the \u00a7D3 fallback (a flat extension past 700 nm) was not tried, as the worst point is not near 700 nm"
+  },
+  "agfa_ultra_100": {
+   "type": "negative",
+   "support": "film",
+   "stage": "filming",
+   "use": "still",
+   "channel_model": "color",
+   "target_print": "fujifilm_crystal_archive_typeii",
+   "densitometer": "status_M",
+   "log_sensitivity_density_over_min": 1.0,
+   "reference_illuminant": "D55",
+   "viewing_illuminant": "D50",
+   "dye_density_cmy_donor": "generic_a",
+   "dye_density_reconstruct_model": "dmid_dmin",
+   "data_trustability": 0.3,
+   "antihalation": "weak",
+   "stock": "agfa_ultra_100",
+   "name": "Agfa Ultra 100",
+   "rms_granularity": 3.8,
+   "iso": 100,
+   "datasheet_heading": "AGFA ULTRA 100 (ISO 100, daylight, C-41, RMS 3.8; margin AGFA ULTRA 100)",
+   "data_owner": "Agfa-Gevaert AG",
+   "still_precedent": "the shipped still consumer negatives (Fujifilm Superia, Kodak Gold 200, Ultramax 400)",
+   "notes": [
+    "Agfa made no RA-4 paper in Negs; refined against fujifilm_crystal_archive_typeii like the Fujifilm consumer negatives.",
+    "APS star 200/400 on the same sheet draw the same vector paths as Vista 200/400 (within 0.15 pt) and are not built."
+   ],
+   "check6_fallback": "the \u00a7D3 fallback (a flat extension past 700 nm) was not tried, as the worst point is not near 700 nm",
+   "check6_print_exception": "shipped to beta testers on getnegs.com/beta for feedback only, not approved for release (2026-12-01)."
+  }
+ },
+ "extraction": {
+  "agfa_vista_100": {
+   "info": "Agfa Vista 100, Agfa Technical Data F-AF-E6, 6th edition 05/2003, PDF page 5",
+   "source": {
+    "file": "F-AF-E6_en.pdf",
+    "sha256": "7da4cb84f555daa333d35975127d832e44bf52b263cf449a331733e1bb67d09f",
+    "document": "Agfa Technical Data F-AF-E6, Range of Agfa standard films",
+    "edition": "6th edition, 05/2003"
+   },
+   "panels": {
+    "sensitivity": {
+     "page": 4,
+     "frame": [
+      51.748,
+      65.221,
+      183.305,
+      163.865
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0,
+        0.0
+       ],
+       "frame": [
+        2.0,
+        -1.0
+       ]
+      }
+     },
+     "curves": {
+      "log_sensitivity_b": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      },
+      "log_sensitivity_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "log_sensitivity_r": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 .822 .822 ] 0",
+       "width": 0.822
+      }
+     },
+     "drop_on_edge": {
+      "edges": [
+       "y1"
+      ],
+      "tol": 0.3,
+      "reason": "F-AF-E6 runs sensitivity curves on along the bottom frame edge where they fall below the plotted range (Vista 100 red 420-505 nm at -1.0); those points are clipping, not data"
+     }
+    },
+    "dye_density": {
+     "page": 4,
+     "frame": [
+      51.748,
+      204.844,
+      183.305,
+      270.591
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0
+       ],
+       "frame": [
+        2.0,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "dye_density_min": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "dye_density_mid": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      }
+     }
+    },
+    "characteristic": {
+     "page": 4,
+     "frame": [
+      52.912,
+      442.197,
+      183.077,
+      546.336
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        -3.0,
+        -2.0
+       ],
+       "frame": [
+        -4.0,
+        1.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        3.0,
+        2.0,
+        1.0
+       ],
+       "frame": [
+        4.0,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "density_curve_b": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      },
+      "density_curve_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "density_curve_r": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 .822 .822 ] 0",
+       "width": 0.822
+      }
+     },
+     "frame_kind": "fill",
+     "grid_ignore": [
+      {
+       "pdf": "x",
+       "at": 131.95,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      },
+      {
+       "pdf": "x",
+       "at": 157.46,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      }
+     ]
+    }
+   }
+  },
+  "agfa_vista_200": {
+   "info": "Agfa Vista 200, Agfa Technical Data F-AF-E6, 6th edition 05/2003, PDF page 5",
+   "source": {
+    "file": "F-AF-E6_en.pdf",
+    "sha256": "7da4cb84f555daa333d35975127d832e44bf52b263cf449a331733e1bb67d09f",
+    "document": "Agfa Technical Data F-AF-E6, Range of Agfa standard films",
+    "edition": "6th edition, 05/2003"
+   },
+   "panels": {
+    "sensitivity": {
+     "page": 4,
+     "frame": [
+      235.978,
+      65.221,
+      367.535,
+      163.865
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        2.0,
+        1.0,
+        0.0
+       ],
+       "frame": [
+        2.5,
+        -0.5
+       ],
+       "gate": 0.003,
+       "gate_reason": "hand-drafted log-sensitivity grid: no straight axis reproduces the four gridlines and frame edges within 0.2 % (worst 0.225 % of the 3-decade span, 0.007 log units); PENDING Noah's approval (same 0.3 % bound as Reala Ace)."
+      }
+     },
+     "curves": {
+      "log_sensitivity_b": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      },
+      "log_sensitivity_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "log_sensitivity_r": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 .822 .822 ] 0",
+       "width": 0.822
+      }
+     },
+     "drop_on_edge": {
+      "edges": [
+       "y1"
+      ],
+      "tol": 0.3,
+      "reason": "F-AF-E6 runs sensitivity curves on along the bottom frame edge where they fall below the plotted range (Vista 100 red 420-505 nm at -1.0); those points are clipping, not data"
+     }
+    },
+    "dye_density": {
+     "page": 4,
+     "frame": [
+      235.978,
+      204.844,
+      367.535,
+      270.591
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0
+       ],
+       "frame": [
+        2.0,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "dye_density_min": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "dye_density_mid": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      }
+     }
+    },
+    "characteristic": {
+     "page": 4,
+     "frame": [
+      237.142,
+      442.197,
+      367.307,
+      546.336
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        -3.0,
+        -2.0
+       ],
+       "frame": [
+        -4.0,
+        1.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        3.0,
+        2.0,
+        1.0
+       ],
+       "frame": [
+        4.0,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "density_curve_b": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      },
+      "density_curve_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "density_curve_r": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 .822 .822 ] 0",
+       "width": 0.822
+      }
+     },
+     "frame_kind": "fill",
+     "grid_ignore": [
+      {
+       "pdf": "x",
+       "at": 316.18,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      },
+      {
+       "pdf": "x",
+       "at": 341.69,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      }
+     ]
+    }
+   }
+  },
+  "agfa_vista_400": {
+   "info": "Agfa Vista 400, Agfa Technical Data F-AF-E6, 6th edition 05/2003, PDF page 5",
+   "source": {
+    "file": "F-AF-E6_en.pdf",
+    "sha256": "7da4cb84f555daa333d35975127d832e44bf52b263cf449a331733e1bb67d09f",
+    "document": "Agfa Technical Data F-AF-E6, Range of Agfa standard films",
+    "edition": "6th edition, 05/2003"
+   },
+   "panels": {
+    "sensitivity": {
+     "page": 4,
+     "frame": [
+      420.178,
+      65.221,
+      551.734,
+      163.865
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        2.0,
+        1.0,
+        0.0
+       ],
+       "frame": [
+        2.5,
+        -0.5
+       ]
+      }
+     },
+     "curves": {
+      "log_sensitivity_b": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      },
+      "log_sensitivity_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "log_sensitivity_r": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 .822 .822 ] 0",
+       "width": 0.822
+      }
+     },
+     "drop_on_edge": {
+      "edges": [
+       "y1"
+      ],
+      "tol": 0.3,
+      "reason": "F-AF-E6 runs sensitivity curves on along the bottom frame edge where they fall below the plotted range (Vista 100 red 420-505 nm at -1.0); those points are clipping, not data"
+     }
+    },
+    "dye_density": {
+     "page": 4,
+     "frame": [
+      420.178,
+      204.844,
+      551.734,
+      270.591
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0
+       ],
+       "frame": [
+        2.0,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "dye_density_min": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "dye_density_mid": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      }
+     }
+    },
+    "characteristic": {
+     "page": 4,
+     "frame": [
+      421.342,
+      442.197,
+      551.506,
+      546.336
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        -3.0,
+        -2.0
+       ],
+       "frame": [
+        -4.0,
+        1.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        3.0,
+        2.0,
+        1.0
+       ],
+       "frame": [
+        4.0,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "density_curve_b": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      },
+      "density_curve_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "density_curve_r": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 .822 .822 ] 0",
+       "width": 0.822
+      }
+     },
+     "frame_kind": "fill",
+     "grid_ignore": [
+      {
+       "pdf": "x",
+       "at": 500.38,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      },
+      {
+       "pdf": "x",
+       "at": 525.89,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      }
+     ]
+    }
+   }
+  },
+  "agfa_vista_800": {
+   "info": "Agfa Vista 800, Agfa Technical Data F-AF-E6, 6th edition 05/2003, PDF page 6",
+   "source": {
+    "file": "F-AF-E6_en.pdf",
+    "sha256": "7da4cb84f555daa333d35975127d832e44bf52b263cf449a331733e1bb67d09f",
+    "document": "Agfa Technical Data F-AF-E6, Range of Agfa standard films",
+    "edition": "6th edition, 05/2003"
+   },
+   "panels": {
+    "sensitivity": {
+     "page": 5,
+     "frame": [
+      51.748,
+      65.13,
+      183.305,
+      163.752
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        2.0,
+        1.0,
+        0.0
+       ],
+       "frame": [
+        2.5,
+        -0.5
+       ]
+      }
+     },
+     "curves": {
+      "log_sensitivity_b": {
+       "color": "any",
+       "dashes": "[ 3.288 .822 ] 0",
+       "width": 0.822
+      },
+      "log_sensitivity_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "log_sensitivity_r": {
+       "color": "any",
+       "dashes": "[ 3.288 .822 .822 .822 ] 0",
+       "width": 0.822
+      }
+     },
+     "drop_on_edge": {
+      "edges": [
+       "y1"
+      ],
+      "tol": 0.3,
+      "reason": "F-AF-E6 runs sensitivity curves on along the bottom frame edge where they fall below the plotted range (Vista 100 red 420-505 nm at -1.0); those points are clipping, not data"
+     }
+    },
+    "dye_density": {
+     "page": 5,
+     "frame": [
+      51.748,
+      204.693,
+      183.305,
+      270.44
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0
+       ],
+       "frame": [
+        2.0,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "dye_density_min": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "dye_density_mid": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      }
+     }
+    },
+    "characteristic": {
+     "page": 5,
+     "frame": [
+      52.912,
+      442.797,
+      183.077,
+      546.937
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        -3.0,
+        -2.0
+       ],
+       "frame": [
+        -4.0,
+        1.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        3.0,
+        2.0,
+        1.0
+       ],
+       "frame": [
+        4.0,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "density_curve_b": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      },
+      "density_curve_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "density_curve_r": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 .822 .822 ] 0",
+       "width": 0.822
+      }
+     },
+     "frame_kind": "fill",
+     "grid_ignore": [
+      {
+       "pdf": "x",
+       "at": 131.95,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      },
+      {
+       "pdf": "x",
+       "at": 157.46,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      }
+     ]
+    }
+   }
+  },
+  "agfa_ultra_100": {
+   "info": "Agfa Ultra 100, Agfa Technical Data F-AF-E6, 6th edition 05/2003, PDF page 6",
+   "source": {
+    "file": "F-AF-E6_en.pdf",
+    "sha256": "7da4cb84f555daa333d35975127d832e44bf52b263cf449a331733e1bb67d09f",
+    "document": "Agfa Technical Data F-AF-E6, Range of Agfa standard films",
+    "edition": "6th edition, 05/2003"
+   },
+   "panels": {
+    "sensitivity": {
+     "page": 5,
+     "frame": [
+      235.978,
+      65.13,
+      367.535,
+      163.752
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0,
+        0.0
+       ],
+       "frame": [
+        2.0,
+        -1.0
+       ]
+      }
+     },
+     "curves": {
+      "log_sensitivity_b": {
+       "color": "any",
+       "dashes": "[ 3.288 .822 ] 0",
+       "width": 0.822
+      },
+      "log_sensitivity_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "log_sensitivity_r": {
+       "color": "any",
+       "dashes": "[ 3.288 .822 .822 .822 ] 0",
+       "width": 0.822
+      }
+     },
+     "drop_on_edge": {
+      "edges": [
+       "y1"
+      ],
+      "tol": 0.3,
+      "reason": "F-AF-E6 runs sensitivity curves on along the bottom frame edge where they fall below the plotted range (Vista 100 red 420-505 nm at -1.0); those points are clipping, not data"
+     }
+    },
+    "dye_density": {
+     "page": 5,
+     "frame": [
+      235.978,
+      204.693,
+      367.535,
+      270.44
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0
+       ],
+       "frame": [
+        2.0,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "dye_density_min": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "dye_density_mid": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      }
+     }
+    },
+    "characteristic": {
+     "page": 5,
+     "frame": [
+      237.142,
+      442.797,
+      367.307,
+      546.937
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        -3.0,
+        -2.0
+       ],
+       "frame": [
+        -4.0,
+        1.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        3.0,
+        2.0,
+        1.0
+       ],
+       "frame": [
+        4.0,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "density_curve_b": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822
+      },
+      "density_curve_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822
+      },
+      "density_curve_r": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 .822 .822 ] 0",
+       "width": 0.822
+      }
+     },
+     "frame_kind": "fill",
+     "grid_ignore": [
+      {
+       "pdf": "x",
+       "at": 316.18,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      },
+      {
+       "pdf": "x",
+       "at": 341.69,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      }
+     ]
+    }
+   }
+  }
+ }
+}

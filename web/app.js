@@ -4,6 +4,10 @@
 // it stops, the settled frame at the canvas's device resolution.
 const $ = (id) => document.getElementById(id);
 const query = new URLSearchParams(location.search);
+// The app's path namespace (as web/sw.js): /try and /beta share one origin,
+// so their caches and channels carry it. "" for /try/ and the dev server.
+const NS = ((seg) => (seg && seg !== "try" ? `${seg}:` : ""))(new URL("./", location.href).pathname.split("/")[1]);
+const BETA = NS === "beta:";
 
 import { PREP_SECTIONS, SECTIONS, OUTPUT_SECTIONS, optionTitle, snap, formatValue } from "./controls.js";
 import { createView } from "./view.js";
@@ -85,7 +89,7 @@ function startHost(engineKind) {
   worker.onerror = (ev) => fail(Object.assign(new Error(ev.message || tr("the engine stopped")), { crashed: true }));
   // A panic on one of rayon's threads leaves the engine waiting forever;
   // the engine reports every panic here.
-  const panics = new BroadcastChannel("negs-engine-panic");
+  const panics = new BroadcastChannel(`${NS}negs-engine-panic`);
   panics.onmessage = ({ data }) => {
     if (data.instance !== instance) return;
     worker.terminate();
@@ -905,7 +909,7 @@ let fotufilmFilms = FOTUFILM_FILMS.find((choice) => choice === remembered("fotuf
 // Settings › Show Negs-built films (macOS NegsBuiltFilms): the films and
 // print films Negs prepared itself from datasheets stay out of the lists
 // until shown.
-let showNegsBuilt = remembered("showNegsBuiltFilms", false) === true;
+let showNegsBuilt = remembered("showNegsBuiltFilms", BETA) === true; // shown by default in the beta
 const listsFotufilm = (s) => !s.fotufilm || fotufilmFilms === "all" || (fotufilmFilms === "datasheets" && s.manufacturer_data !== false);
 const listsFilm = (s) => listsFotufilm(s) && (showNegsBuilt || s.negs_built !== true);
 const listedFilms = () => films().filter((s) => listsFilm(s) || s.id === state.film);
@@ -1266,7 +1270,7 @@ function startDecoder(useThreads = threads) {
 function decodeKeptWith(bytes, maxPixels, whiteBalance, worker) {
   // A panic on one of its rayon threads says so here, as the engine's do;
   // its instance is 0, which no engine is.
-  const panics = new BroadcastChannel("negs-engine-panic");
+  const panics = new BroadcastChannel(`${NS}negs-engine-panic`);
   return new Promise((resolve, reject) => {
     worker.onmessage = ({ data: { result, error } }) => error ? reject(new Error(error)) : resolve(result);
     worker.onerror = (ev) => reject(new Error(ev.message || "the decoder stopped"));
@@ -2644,7 +2648,7 @@ async function exportFullTiled() {
   if (previewsOn) await host.call("releaseThumbnails").catch(() => {});
 
   const worker = new Worker("exporter.js", { type: "module" });
-  const panics = new BroadcastChannel("negs-engine-panic");
+  const panics = new BroadcastChannel(`${NS}negs-engine-panic`);
   return new Promise((resolve, reject) => {
     worker.onmessage = ({ data: { progress, result, error } }) => {
       if (progress) {
@@ -2860,7 +2864,7 @@ async function startOffline() {
     controlled = true;
     offlineStatus();
   });
-  new BroadcastChannel("negs-offline").onmessage = ({ data }) => {
+  new BroadcastChannel(`${NS}negs-offline`).onmessage = ({ data }) => {
     if (data.type === "failed") {
       $("offline-text").textContent = controlled ? tr("The new version couldn't be downloaded") : tr("Couldn't save Negs for offline use");
       $("offline-all").hidden = $("offline-clear").hidden = true;
@@ -2935,7 +2939,7 @@ async function offlineStatus() {
 
 async function clearOffline() {
   for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
-  for (const name of await caches.keys()) if (name.startsWith("negs-")) await caches.delete(name);
+  for (const name of await caches.keys()) if (name.startsWith(`${NS}negs-`)) await caches.delete(name);
   $("offline").hidden = $("update").hidden = true;
   showMessage(tr("Removed what Negs saved for offline use. It's saved again the next time Negs opens."), false, 6000);
 }

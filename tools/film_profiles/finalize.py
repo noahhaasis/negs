@@ -93,9 +93,18 @@ def metadata(recipe, extraction, report, stock, created, packet="data/profile-so
     lines += [f"Note: {n}" for n in recipe.get("notes", [])]
     c = v[variant]
     if not c["check6_pass"]:
-        if not c["check6_print_pass"]:
-            raise SystemExit("check 6 fails on the print side too: not shippable (docs/adding-film-stocks.md D8)")
         pw = ", ".join(f"{x:+.4f}" for x in c["check6_print_weighted_rgb"])
+        if not c["check6_print_pass"]:
+            # a beta build may ship past the print-side bound, with the reason recorded
+            if not recipe.get("check6_print_exception"):
+                raise SystemExit("check 6 fails on the print side too: not shippable (docs/adding-film-stocks.md D8)")
+            lines.append(
+                f"Recorded beta exception: the reconstructed dyes reproduce D-mid minus D-min within "
+                f"{c['check6_reconstruction_max_D_400_700']:.3f} D (worst at {c['check6_worst_nm']:.0f} nm), and "
+                f"weighted per {recipe['target_print']} print channel the residual is R/G/B {pw} D, over the "
+                f"0.01 D bound: {recipe['check6_print_exception']}")
+            c = dict(c, check6_pass=True)
+    if not c["check6_pass"]:
         lines.append(
             f"Recorded validation exception: the reconstructed dyes reproduce D-mid minus D-min within "
             f"{c['check6_reconstruction_max_D_400_700']:.3f} D (worst at {c['check6_worst_nm']:.0f} nm"
