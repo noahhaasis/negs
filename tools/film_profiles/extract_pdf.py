@@ -24,6 +24,9 @@ the earlier recipes extract exactly as before:
   * axis "relative_reason": a relative axis (e.g. "Relative Sensitivity (log)" with a
     one-unit scale bar) may be fitted through two gridlines; its offset is arbitrary and
     the reason must say what fixes the scale and why the offset does not matter;
+  * panel "drop_on_edge": {"edges": ["y1", ...], "tol": pt (default 0.3), "reason": ...} drops
+    curve points lying on those frame edges: F-AF-E6 draws sensitivity curves on along the
+    bottom edge where they leave the plot, which is clipping, not data;
   * curve "color": "any"; "dashes": the exact dash string, instead of "dashed"; "width":
     the stroke width (to 0.005 pt), where a chart repeats a line in another weight;
   * curve "select": {"sort": "x_mid"|"y_mid", "index": k, "of": n}: the paths are split
@@ -54,6 +57,9 @@ Options for Kodak's technical data sheets (E-190), also opt-in:
   * curve "polyline": true accepts curves drawn as runs of line segments only (no Beziers).
     It needs "width", so gridlines are never taken for curves, and a run needs at least
     "min_items" segments (default 10).
+  * curve "select" "sort": "min_y" orders the subpaths by the PDF y of their highest point
+    on an unrotated page (E-163's E100VS characteristic curves cross in mid-scale, so
+    neither mean orders them; their D-max does: B over G over R).
 
 Writes, per stock, <out>/<stock>/<curve>.csv (two columns, no header, as spektrafilm's
 loader reads them), trace/<curve>.csv (data x, data y, pdf x, pdf y), extraction.json
@@ -115,9 +121,21 @@ def split_subpaths(items, tol=1e-3):
     return runs
 
 
+def straight_curve(it):
+    """A Bezier item whose control points lie on its chord's axis-parallel line, as a line."""
+    if it[0] != "c":
+        return it
+    p = [it[1], it[2], it[3], it[4]]
+    if all(abs(q.x - p[0].x) < 0.01 for q in p) or all(abs(q.y - p[0].y) < 0.01 for q in p):
+        return ("l", p[0], p[3])
+    return it
+
+
 def quad_rect(items):
     """Four nearly axis-parallel lines closing a rectangle (a plot area filled as a polygon;
-    the Data Guide's are hand-drafted, one corner up to 0.25 pt off). Its bounding box."""
+    the Data Guide's are hand-drafted, one corner up to 0.25 pt off). Its bounding box.
+    A side drawn as a straight Bezier (F-AF-E6's characteristic panels) counts as a line."""
+    items = [straight_curve(it) for it in items]
     if len(items) != 4 or any(it[0] != "l" for it in items):
         return None
     if not all(abs(it[1].x - it[2].x) < 0.5 or abs(it[1].y - it[2].y) < 0.5 for it in items):
@@ -310,6 +328,8 @@ def select_subpath(drawings, frame, name, cs):
         raise ValueError(f"{name}: found {len(cands)} matching subpaths {[k for k, _ in cands]}, expected {sel['of']}")
     if sel["sort"] == "x_at_min_y":
         cands.sort(key=lambda c: c[1][np.argmin(c[1][:, 1]), 0])
+    elif sel["sort"] == "min_y":
+        cands.sort(key=lambda c: c[1][:, 1].min())
     else:
         axis = {"x_mid": 0, "y_mid": 1}[sel["sort"]]
         cands.sort(key=lambda c: c[1][:, axis].mean())
@@ -392,6 +412,16 @@ def extract_panel(page, drawings, panel):
         else:
             paths = select_paths(drawings, frame, name, cs)
         pdf = np.concatenate([p for _, p in paths])
+        drop = panel.get("drop_on_edge")
+        if drop:  # a curve drawn on along the frame where it leaves the plot (clipped, not data)
+            if not drop.get("reason"):
+                raise ValueError("drop_on_edge needs a reason")
+            tol = drop.get("tol", 0.3)
+            on = np.zeros(len(pdf), bool)
+            for e in drop["edges"]:
+                k, v = {"x0": (0, frame.x0), "x1": (0, frame.x1), "y0": (1, frame.y0), "y1": (1, frame.y1)}[e]
+                on |= np.abs(pdf[:, k] - v) <= tol
+            pdf = pdf[~on]
         x = axes["x"]["slope"] * pdf[:, 0 if axes["x"]["pdf"] == "x" else 1] + axes["x"]["offset"]
         y = axes["y"]["slope"] * pdf[:, 0 if axes["y"]["pdf"] == "x" else 1] + axes["y"]["offset"]
         order = np.argsort(x, kind="stable")

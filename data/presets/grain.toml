@@ -315,3 +315,13 @@ rms_granularity = [5.0, 7.9, 10.0]
 rms_granularity = [3.5, 3.5, 3.5]
 [konica_professional_160]
 rms_granularity = [4.0, 4.0, 4.0]
+# --- Negs only, not upstream, beta: Agfa consumer colour negatives prepared
+# from Agfa's technical data F-AF-E6 (05/2003; tools/film_profiles,
+# data/profile-sources/agfa-standard). Diffuse RMS granularity on every layer
+# as printed, like Agfa Portrait XPS 160 above.
+[agfa_ultra_100]
+rms_granularity = [3.8, 3.8, 3.8]
+[agfa_vista_400]
+rms_granularity = [4.5, 4.5, 4.5]
+[agfa_vista_800]
+rms_granularity = [5.0, 5.0, 5.0]

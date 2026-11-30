@@ -2,7 +2,7 @@
 
 Takes the neutralised profile and its neutralise.json (neutralise_positive.py), the
 build's report.json (build_positive.py) and the stock's coupler table, writes the
-metadata (CC BY-SA 4.0, Negs preparation, Volpato's method credited, the Fujifilm
+metadata (CC BY-SA 4.0, Negs preparation, Volpato's method credited, the manufacturer's
 document, code, edition and hash, every Negs choice, the neutralisation and its effect,
 and every recorded gate exception), checks the profile's shape, and writes
 data/profiles/<stock>.json.
@@ -43,6 +43,8 @@ def illuminant(name):
 
 def metadata(recipe, extraction, report, neut, couplers, stock, created, packet):
     src = extraction["source"]
+    owner = recipe.get("data_owner", "FUJIFILM Corporation")
+    maker = {"FUJIFILM Corporation": "Fujifilm", "Eastman Kodak Company": "Kodak"}[owner]
     pages = sorted({p["page"] for p in extraction["panels"].values()})
     page = ", ".join(f"PDF page {i + 1}" for i in pages)
     w = report["window"]["params"]
@@ -52,12 +54,12 @@ def metadata(recipe, extraction, report, neut, couplers, stock, created, packet)
     lines = [
         f"Prepared for Negs from the manufacturer's datasheet: {src['document']}, {src['edition']}, {page} "
         f"(spectral sensitivity, per-dye spectral density, characteristic curves; RMS granularity "
-        f"{recipe['rms_granularity_datasheet']}). PDF sha256 {src['sha256']}. Data (c) FUJIFILM Corporation. "
+        f"{recipe['rms_granularity_datasheet']}). PDF sha256 {src['sha256']}. Data (c) {owner}. "
         f"The curves were read from the PDF's vector paths (tools/film_profiles/extract_pdf.py); the points and "
         f"axis calibration are in {packet}/{stock}/.",
         "Method: spektrafilm's public-era profile creator by Andrea Volpato (commit b2c7fe6), its steps for "
         "positive films: D-min removed (base synthesised from the curves' D-min), log E zero where green is 0.735 "
-        "over D-min, Fujifilm's own per-dye spectra scaled so equal amounts view as an 18.4 % neutral under the "
+        f"over D-min, {maker}'s own per-dye spectra scaled so equal amounts view as an 18.4 % neutral under the "
         "viewing illuminant, status-A unmixing, a 3 norm_cdfs curve fit, sensitivity balance, densitometer "
         "normalisation. Then Negs's steps: sensitivity scaled so an 18.4 % grey gives raw exposure 1 per channel "
         "under the reference illuminant, each channel aligned so log E 0 develops its metameric-neutral amount, "
@@ -92,7 +94,7 @@ def metadata(recipe, extraction, report, neut, couplers, stock, created, packet)
     return {
         "version": "negs-datasheet-1",
         "copyright": "Copyright (c) 2026 Noah Haasis (Negs preparation). Method by Andrea Volpato (spektrafilm). "
-                     "Measurement data (c) FUJIFILM Corporation.",
+                     f"Measurement data (c) {owner}.",
         "created": created,
         "license": "Negs film profile, licensed under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/). "
                    "Prepared with the profile-creation method of spektrafilm by Andrea Volpato "

@@ -1,0 +1,473 @@
+{
+ "note": "Agfa colour reversal films from Agfa Technical Data F-AF-E6 (05/2003), procedure D11.",
+ "stocks": {
+  "agfa_ctprecisa_100": {
+   "stock": "agfa_ctprecisa_100",
+   "name": "Agfa CTprecisa 100",
+   "type": "positive",
+   "support": "film",
+   "stage": "filming",
+   "use": "still",
+   "antihalation": "strong",
+   "target_print": null,
+   "channel_model": "color",
+   "densitometer": "status_A",
+   "log_sensitivity_density_over_min": 1.0,
+   "viewing_illuminant": "D50",
+   "data_trustability": 1.0,
+   "neutral_grey_Y": 0.184,
+   "reference_illuminant": "D55",
+   "ships": true,
+   "product_code": "CTprecisa 100",
+   "iso": 100,
+   "rms_granularity_datasheet": 10.0,
+   "rms_conditions": "Agfa 'Granularity (x 1000): RMS' (aperture not stated on F-AF-E6)",
+   "exposure_as_printed": "daylight 1/100 s (F-AF-E6 p. 4)",
+   "process": "E-6 (AP 44)",
+   "densitometry_as_printed": "Status A",
+   "sensitivity_as_printed": "lg sensitivity (F-AF-E6 p. 4: reciprocal exposure for a density above D-min; level not stated per chart)",
+   "dye_density_as_printed": "Yellow, Magenta, Cyan and Visual grey (normalised dyes; Visual grey kept as visual_neutral.csv)",
+   "edge_print": "AGFA CT PRECISA 100",
+   "data_owner": "Agfa-Gevaert AG",
+   "notes": []
+  },
+  "agfa_ctprecisa_200": {
+   "stock": "agfa_ctprecisa_200",
+   "name": "Agfa CTprecisa 200",
+   "type": "positive",
+   "support": "film",
+   "stage": "filming",
+   "use": "still",
+   "antihalation": "strong",
+   "target_print": null,
+   "channel_model": "color",
+   "densitometer": "status_A",
+   "log_sensitivity_density_over_min": 1.0,
+   "viewing_illuminant": "D50",
+   "data_trustability": 1.0,
+   "neutral_grey_Y": 0.184,
+   "reference_illuminant": "D55",
+   "ships": true,
+   "product_code": "CTprecisa 200",
+   "iso": 200,
+   "rms_granularity_datasheet": 12.0,
+   "rms_conditions": "Agfa 'Granularity (x 1000): RMS' (aperture not stated on F-AF-E6)",
+   "exposure_as_printed": "daylight 1/100 s (F-AF-E6 p. 4)",
+   "process": "E-6 (AP 44)",
+   "densitometry_as_printed": "Status A",
+   "sensitivity_as_printed": "lg sensitivity (F-AF-E6 p. 4: reciprocal exposure for a density above D-min; level not stated per chart)",
+   "dye_density_as_printed": "Yellow, Magenta, Cyan and Visual grey (normalised dyes; Visual grey kept as visual_neutral.csv)",
+   "edge_print": "AGFA CT PRECISA 200",
+   "data_owner": "Agfa-Gevaert AG",
+   "notes": []
+  }
+ },
+ "extraction": {
+  "agfa_ctprecisa_100": {
+   "info": "Agfa CTprecisa 100, Agfa Technical Data F-AF-E6, 6th edition 05/2003, PDF page 7",
+   "source": {
+    "file": "F-AF-E6_en.pdf",
+    "sha256": "7da4cb84f555daa333d35975127d832e44bf52b263cf449a331733e1bb67d09f",
+    "document": "Agfa Technical Data F-AF-E6, Range of Agfa standard films",
+    "edition": "6th edition, 05/2003"
+   },
+   "panels": {
+    "sensitivity": {
+     "page": 6,
+     "frame": [
+      235.978,
+      65.13,
+      367.535,
+      163.752
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0,
+        0.0
+       ],
+       "frame": [
+        2.0,
+        -1.0
+       ]
+      }
+     },
+     "drop_on_edge": {
+      "edges": [
+       "y1"
+      ],
+      "tol": 0.3,
+      "reason": "F-AF-E6 runs sensitivity curves on along the bottom frame edge where they fall below the plotted range (Vista 100 red 420-505 nm at -1.0); those points are clipping, not data"
+     },
+     "curves": {
+      "log_sensitivity_b": {
+       "color": "any",
+       "dashes": "[ 3.288 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "log_sensitivity_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "log_sensitivity_r": {
+       "color": "any",
+       "dashes": "[ 3.288 .822 .822 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      }
+     }
+    },
+    "dye_density": {
+     "page": 6,
+     "frame": [
+      235.978,
+      204.693,
+      367.535,
+      270.44
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0,
+        0.5
+       ],
+       "frame": [
+        1.5,
+        0.0
+       ],
+       "gate": 0.0035,
+       "gate_reason": "hand-drafted 0-1.5 D grid: no straight axis reproduces gridlines and frame within 0.2 % (worst 0.31 %, 0.005 D); PENDING Noah's approval (below the 0.41 % approved for the Fujifilm slides)."
+      }
+     },
+     "curves": {
+      "dye_density_y": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "dye_density_m": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "dye_density_c": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 .822 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "visual_neutral": {
+       "color": "any",
+       "dashes": "[ .822 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      }
+     }
+    },
+    "characteristic": {
+     "page": 6,
+     "frame": [
+      237.142,
+      442.797,
+      367.307,
+      546.937
+     ],
+     "frame_kind": "fill",
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        -3.0,
+        -2.0
+       ],
+       "frame": [
+        -4.0,
+        1.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        3.0,
+        2.0,
+        1.0
+       ],
+       "frame": [
+        4.0,
+        0.0
+       ]
+      }
+     },
+     "grid_ignore": [
+      {
+       "pdf": "x",
+       "at": 316.18,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      },
+      {
+       "pdf": "x",
+       "at": 341.69,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      }
+     ],
+     "curves": {
+      "density_curve_b": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "density_curve_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "density_curve_r": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 .822 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      }
+     }
+    }
+   }
+  },
+  "agfa_ctprecisa_200": {
+   "info": "Agfa CTprecisa 200, Agfa Technical Data F-AF-E6, 6th edition 05/2003, PDF page 7",
+   "source": {
+    "file": "F-AF-E6_en.pdf",
+    "sha256": "7da4cb84f555daa333d35975127d832e44bf52b263cf449a331733e1bb67d09f",
+    "document": "Agfa Technical Data F-AF-E6, Range of Agfa standard films",
+    "edition": "6th edition, 05/2003"
+   },
+   "panels": {
+    "sensitivity": {
+     "page": 6,
+     "frame": [
+      420.178,
+      65.13,
+      551.734,
+      163.752
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0,
+        0.0
+       ],
+       "frame": [
+        2.0,
+        -1.0
+       ]
+      }
+     },
+     "drop_on_edge": {
+      "edges": [
+       "y1"
+      ],
+      "tol": 0.3,
+      "reason": "F-AF-E6 runs sensitivity curves on along the bottom frame edge where they fall below the plotted range (Vista 100 red 420-505 nm at -1.0); those points are clipping, not data"
+     },
+     "curves": {
+      "log_sensitivity_b": {
+       "color": "any",
+       "dashes": "[ 3.288 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "log_sensitivity_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "log_sensitivity_r": {
+       "color": "any",
+       "dashes": "[ 3.288 .822 .822 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      }
+     }
+    },
+    "dye_density": {
+     "page": 6,
+     "frame": [
+      420.178,
+      204.693,
+      551.734,
+      270.44
+     ],
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        400,
+        500,
+        600,
+        700
+       ],
+       "frame": [
+        350.0,
+        750.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0,
+        0.5
+       ],
+       "frame": [
+        1.5,
+        0.0
+       ],
+       "gate": 0.0035,
+       "gate_reason": "hand-drafted 0-1.5 D grid: no straight axis reproduces gridlines and frame within 0.2 % (worst 0.31 %, 0.005 D); PENDING Noah's approval (below the 0.41 % approved for the Fujifilm slides)."
+      }
+     },
+     "curves": {
+      "dye_density_y": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "dye_density_m": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "dye_density_c": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 .822 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "visual_neutral": {
+       "color": "any",
+       "dashes": "[ .822 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      }
+     }
+    },
+    "characteristic": {
+     "page": 6,
+     "frame": [
+      421.342,
+      442.797,
+      551.506,
+      546.937
+     ],
+     "frame_kind": "fill",
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        -3.0,
+        -2.0
+       ],
+       "frame": [
+        -4.0,
+        1.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        3.0,
+        2.0,
+        1.0
+       ],
+       "frame": [
+        4.0,
+        0.0
+       ]
+      }
+     },
+     "grid_ignore": [
+      {
+       "pdf": "x",
+       "at": 500.38,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      },
+      {
+       "pdf": "x",
+       "at": 525.89,
+       "reason": "hand-drafted: the axis labels are evenly spaced (26.04 pt) and sit on the frame edges (-4.0, +1.0) and the -3.0/-2.0 gridlines within 0.11 pt, but the -1.0 and 0 gridlines are drawn 0.89 and 0.37 pt right of their labels (0.68 % / 0.28 % of the axis); the scale is fitted through the frame edges and the two true gridlines"
+      }
+     ],
+     "curves": {
+      "density_curve_b": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "density_curve_g": {
+       "color": "any",
+       "dashes": "[] 0",
+       "width": 0.822,
+       "polyline": true
+      },
+      "density_curve_r": {
+       "color": "any",
+       "dashes": "[ 3.289 .822 .822 .822 ] 0",
+       "width": 0.822,
+       "polyline": true
+      }
+     }
+    }
+   }
+  }
+ }
+}
