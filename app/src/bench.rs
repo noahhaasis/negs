@@ -14,6 +14,16 @@
 //! intervals' and the render passes' median, p95, p99 and max (ms) and the
 //! frames over 1.5 refresh intervals of 60 Hz.
 //!
+//! `NEGS_BENCH_TOUR=large` is the pre-release check for large folders
+//! (`scripts/prerelease_bench.py`, issue #24): open a folder of thousands of
+//! photographs and, while their thumbnails are still being read and
+//! developed, it sits idle for 10 s without asking for frames, flings the
+//! strip, opens, flings and folds the grid, opens three photographs, and
+//! sits idle again. Per phase it adds the UI thread's CPU (% of one core)
+//! and its strip and grid syncs (count, median, p95, max ms) to the frame
+//! numbers: long syncs and a busy idle UI thread are what made the window
+//! sluggish and the CPU busy when nothing happened.
+//!
 //! `NEGS_BENCH_TOUR=print` instead walks the photograph view for its
 //! pictures (no timings): the print on its sheet in three themes, a black
 //! border on a black sheet (the light table), cropping and straightening,
@@ -44,7 +54,8 @@ enum Step {
     WaitThumbs(f64),
     Mark,
     Shot(&'static str),
-    StripFling(f64),
+    /// Flings the strip for `secs`, measured as `phase`.
+    StripFling(f64, &'static str),
     /// The strip back on the open photograph (where the fling left it is
     /// nowhere near the grid's cells, so nothing would fly).
     CentreStrip,
@@ -58,7 +69,12 @@ enum Step {
     Select,
     Filtered(bool),
     Theme(ThemeName),
-    GridFling(f64),
+    /// Flings the open grid for `secs`, measured as `phase`.
+    GridFling(f64, &'static str),
+    /// No frames asked for `secs`: the UI thread's own work, as `phase`.
+    Idle(f64, &'static str),
+    /// Frames measured as `phase` from here (None stops).
+    Measure(Option<&'static str>),
     /// Until the open photograph is developed and nothing's updating.
     WaitDeveloped,
     /// The viewer sheet, by its stored key ("" for the theme's own).
@@ -133,6 +149,89 @@ pub struct Bench {
     theme_before: Option<ThemeName>,
     /// The strip's scroll as a fling began.
     origin: f64,
+    /// The phase whose UI-thread CPU and syncs are being counted: since
+    /// when, and the thread's CPU seconds then.
+    window: Option<(&'static str, Instant, Option<f64>)>,
+    /// Per phase: seconds, the UI thread's CPU seconds, syncs.
+    windows: BTreeMap<&'static str, (f64, Option<f64>, Vec<Sync>)>,
+    /// The load average as the bench began.
+    load_before: Option<f64>,
+}
+
+/// A strip and grid sync: seconds of wall time and of the UI thread's CPU.
+/// The CPU is what the sync costs; the wall time also counts the thread
+/// waiting for a core when the machine is busy.
+#[derive(Clone, Copy)]
+struct Sync {
+    wall: f64,
+    cpu: f64,
+}
+
+thread_local! {
+    /// Strip and grid syncs since the counted phase began, while one is.
+    static SYNCS: std::cell::RefCell<Option<Vec<Sync>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether syncs are being counted (a bench phase is running).
+pub fn counting() -> bool {
+    SYNCS.with(|s| s.borrow().is_some())
+}
+
+/// A strip and grid sync took `wall` seconds, `cpu` of them on the CPU
+/// (`NegsApp::after_model_update`).
+pub fn note_sync(wall: f64, cpu: f64) {
+    SYNCS.with(|s| {
+        if let Some(syncs) = s.borrow_mut().as_mut() {
+            syncs.push(Sync { wall, cpu });
+        }
+    });
+}
+
+/// The one-minute load average (Mac and Linux).
+fn load_average() -> Option<f64> {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn getloadavg(loads: *mut f64, count: i32) -> i32;
+        }
+        let mut load = 0.0;
+        (unsafe { getloadavg(&mut load, 1) } == 1).then_some(load)
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// The calling thread's CPU time so far, seconds.
+pub fn thread_cpu() -> Option<f64> {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Timespec {
+            sec: i64,
+            nsec: i64,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+        }
+        #[cfg(target_os = "macos")]
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
+        #[cfg(not(target_os = "macos"))]
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        let mut t = Timespec { sec: 0, nsec: 0 };
+        (unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut t) } == 0).then(|| t.sec as f64 + t.nsec as f64 * 1e-9)
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+        let ticks = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 * 1e-7;
+        Some(ticks(kernel) + ticks(user))
+    }
+    #[cfg(not(any(unix, windows)))]
+    None
 }
 
 impl Bench {
@@ -270,13 +369,28 @@ impl Bench {
             }
             return Some(Bench::with_steps(out, shots, steps));
         }
-        let mut steps = vec![WaitLoaded, WaitThumbs(150.0), Mark, Hold(400), Shot("strip"), StripFling(4.0), CentreStrip, Hold(300)];
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "large") {
+            // Nothing waits for thumbnails: the point is how the window does
+            // while they're coming. Nothing is marked either.
+            let mut steps = vec![WaitLoaded, Hold(1000), Idle(10.0, "large_idle"), StripFling(4.0, "large_strip"), CentreStrip, Hold(300)];
+            // The first opening (unmeasured) lays the grid out; a measured
+            // fling, then a measured fold and opening.
+            steps.extend([OpenGrid(None), WaitFlight, Hold(300), GridFling(6.0, "large_grid"), CloseGrid(Some("large_flight_fold")), WaitFlight, Hold(300)]);
+            steps.extend([OpenGrid(Some("large_flight_open")), WaitFlight, Hold(300), CloseGrid(None), WaitFlight, Hold(300)]);
+            steps.push(Measure(Some("large_open")));
+            for n in [1, 2, 3] {
+                steps.extend([OpenItem(n), WaitDeveloped]);
+            }
+            steps.extend([Measure(None), Idle(10.0, "large_idle_after"), Write]);
+            return Some(Bench::with_steps(out, shots, steps));
+        }
+        let mut steps = vec![WaitLoaded, WaitThumbs(150.0), Mark, Hold(400), Shot("strip"), StripFling(4.0, "strip"), CentreStrip, Hold(300)];
         // A first opening to warm the grid's thumbnails, then settle.
         steps.extend([OpenGrid(None), WaitFlight, WaitThumbs(150.0), CloseGrid(None), WaitFlight, Hold(500)]);
         for _ in 0..5 {
             steps.extend([OpenGrid(Some("flight_open")), WaitFlight, Hold(250), CloseGrid(Some("flight_fold")), WaitFlight, Hold(250)]);
         }
-        steps.extend([OpenGrid(None), WaitFlight, Select, Hold(400), Shot("grid"), GridFling(6.0), Hold(300)]);
+        steps.extend([OpenGrid(None), WaitFlight, Select, Hold(400), Shot("grid"), GridFling(6.0, "grid"), Hold(300)]);
         steps.extend([Filtered(true), Hold(400), Shot("grid-filtered"), Filtered(false), Hold(200)]);
         steps.extend([Theme(ThemeName::ContactSheet), Hold(400), Shot("grid-contact-sheet"), Theme(ThemeName::LightTable), Hold(400), Shot("grid-light-table")]);
         steps.extend([Theme(ThemeName::Darkroom), Hold(300), CloseGrid(None), Freeze(0.45), Hold(300), Shot("fold-midflight"), Unfreeze, WaitFlight, Hold(300)]);
@@ -308,6 +422,9 @@ impl Bench {
             export_started: None,
             theme_before: None,
             origin: 0.0,
+            window: None,
+            windows: BTreeMap::new(),
+            load_before: load_average(),
         }
     }
 
@@ -331,6 +448,25 @@ impl Bench {
     fn measure(&mut self, phase: Option<&'static str>) {
         self.phase = phase;
         self.last_frame = phase.map(|_| Instant::now());
+        self.count(phase);
+    }
+
+    /// Ends the counted phase, if one is, and begins `phase`'s.
+    fn count(&mut self, phase: Option<&'static str>) {
+        let syncs = SYNCS.with(|s| s.borrow_mut().take()).unwrap_or_default();
+        if let Some((name, since, cpu)) = self.window.take() {
+            let entry = self.windows.entry(name).or_insert((0.0, Some(0.0), vec![]));
+            entry.0 += since.elapsed().as_secs_f64();
+            entry.1 = match (entry.1, cpu, thread_cpu()) {
+                (Some(sum), Some(then), Some(now)) => Some(sum + now - then),
+                _ => None,
+            };
+            entry.2.extend(syncs);
+        }
+        if let Some(name) = phase {
+            SYNCS.with(|s| *s.borrow_mut() = Some(vec![]));
+            self.window = Some((name, Instant::now(), thread_cpu()));
+        }
     }
 
     fn next(&mut self) {
@@ -342,10 +478,18 @@ impl Bench {
 
     /// Runs the current step; called at the start of every render.
     pub fn tick(&mut self, app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
-        window.request_animation_frame();
         self.step_frames += 1;
+        // Timed from the step's first frame, which may come late after an
+        // idle phase (a covered window draws nothing): a fling timed from
+        // the step before would end at once.
+        if self.step_frames == 1 {
+            self.step_started = Instant::now();
+        }
         let in_step = self.step_started.elapsed();
         let Some(step) = self.steps.get(self.at).cloned() else { return };
+        if !matches!(step, Step::Idle(..)) {
+            window.request_animation_frame();
+        }
         if self.step_frames % 120 == 1 {
             eprintln!(
                 "bench: step {} {:?} frame {} library {} source {} first_render {} failed {} strip {} outstanding {} in_grid {}",
@@ -411,10 +555,10 @@ impl Bench {
                     self.next();
                 }
             }
-            Step::StripFling(secs) => {
+            Step::StripFling(secs, phase) => {
                 if self.step_frames == 1 {
                     self.origin = app.strip.scroll;
-                    self.measure(Some("strip"));
+                    self.measure(Some(phase));
                 }
                 let t = in_step.as_secs_f64();
                 // Back and forth over the row at 2400 DIP/s.
@@ -463,6 +607,30 @@ impl Bench {
                 }
                 self.next();
             }
+            Step::Idle(secs, phase) => {
+                if self.step_frames == 1 {
+                    self.count(Some(phase));
+                    // Frames come only from the model's own updates now
+                    // (maybe none): a timer ends the phase and asks for one.
+                    let wait = Duration::from_secs_f64(secs);
+                    let at = self.at;
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(wait).await;
+                        let _ = this.update_in(cx, |app, window, _| {
+                            if let Some(bench) = app.bench.as_mut().filter(|b| b.at == at) {
+                                bench.count(None);
+                                bench.next();
+                            }
+                            window.refresh();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            Step::Measure(phase) => {
+                self.measure(phase);
+                self.next();
+            }
             Step::Hold(ms) => {
                 if in_step >= Duration::from_millis(ms) {
                     self.next();
@@ -483,9 +651,9 @@ impl Bench {
                 app.theme = crate::theme_gpui::GpuiTheme::from_name(name);
                 self.next();
             }
-            Step::GridFling(secs) => {
+            Step::GridFling(secs, phase) => {
                 if self.step_frames == 1 {
-                    self.measure(Some("grid"));
+                    self.measure(Some(phase));
                 }
                 let t = in_step.as_secs_f64();
                 let max = (app.grid.layout.height - app.grid.viewport()).max(0.0);
@@ -743,6 +911,7 @@ impl Bench {
         if let Some(theme) = self.theme_before.take() {
             app.theme = crate::theme_gpui::GpuiTheme::from_name(theme);
         }
+        self.count(None);
         let refresh = 1000.0 / 60.0;
         let mut phases = serde_json::Map::new();
         for (phase, values) in &self.intervals {
@@ -760,8 +929,29 @@ impl Bench {
                 }),
             );
         }
+        for (phase, (secs, cpu, syncs)) in &self.windows {
+            let mut wall: Vec<f64> = syncs.iter().map(|s| s.wall * 1000.0).collect();
+            let mut on_cpu: Vec<f64> = syncs.iter().map(|s| s.cpu * 1000.0).collect();
+            let counted = serde_json::json!({
+                "seconds": secs,
+                "ui_cpu_percent": cpu.map(|c| 100.0 * c / secs.max(1e-9)),
+                "syncs": syncs.len(),
+                "syncs_per_s": syncs.len() as f64 / secs.max(1e-9),
+                "sync_ms": summary(&mut wall),
+                "sync_cpu_ms": summary(&mut on_cpu),
+            });
+            let entry = phases.entry(phase.to_string()).or_insert_with(|| serde_json::json!({}));
+            if let (Some(entry), serde_json::Value::Object(counted)) = (entry.as_object_mut(), counted) {
+                entry.extend(counted);
+            }
+        }
         let report = serde_json::json!({
             "os": std::env::consts::OS,
+            "tour": std::env::var("NEGS_BENCH_TOUR").unwrap_or_default(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "thumbs_outstanding": app.thumbs.outstanding(),
+            "cores": crate::thumbs::machine::cores(),
+            "load_average": [self.load_before, load_average()],
             "photographs": app.strip.cells.len(),
             "grid_viewport_and_strip_width": [app.grid.viewport(), app.strip.visible_width()],
             "scale": f64::from(app.canvas.scale_factor),

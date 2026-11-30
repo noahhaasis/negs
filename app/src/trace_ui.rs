@@ -1,5 +1,6 @@
-//! `NEGS_TRACE_UI=<file>`: the UI thread's time per mouse-drag step and per
-//! render, in microseconds, one line each ("move 812", "render 2304"), to
+//! `NEGS_TRACE_UI=<file>`: the UI thread's time per mouse-drag step, per
+//! render and per strip and grid sync, in microseconds, one line each
+//! ("move 812", "render 2304", "sync 3100"), to
 //! find what holds a frame back. Nothing is written without the variable.
 
 use std::io::Write;

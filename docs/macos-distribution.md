@@ -104,6 +104,13 @@ renames. Keep the installed feed URL working if hosting changes.
 - `release/build-number` is a positive integer, incremented for every release.
   It becomes CFBundleVersion and Sparkle's ordering value. Do not reset it for
   a new product version or reuse a published number.
+- After large changes to the strip, grid, thumbnails or the UI thread, run
+  `scripts/prerelease_bench.py` on the Mac and the PC before tagging (about
+  five minutes each; not in CI, which has no GPU and noisy neighbours). It
+  opens 3000 hard links to one RAW while their thumbnails develop and fails
+  when the UI thread's CPU when idle or per strip and grid sync got clearly
+  worse than the last result in `release/bench/<machine>/`. Commit the new
+  result with the release.
 - Add `release/notes/VERSION.md`, then tag the reviewed commit `vVERSION`.
   CI rejects tag/version mismatches and missing update configuration.
 - Tags beginning with `v` run the release pipeline. Manual workflow dispatch
