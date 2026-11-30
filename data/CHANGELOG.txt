@@ -305,23 +305,3 @@ and (c) Konica Minolta Photo Imaging, Inc.):
   2383 stores at C0 M50 Y50 keep the same). Existing entries unchanged.
 - borders/35mm/: edge-print strips for agfa_print_cp30,
   crates/spektrafilm-io/src/film35.rs.
-
-2026-12-01: three Agfa colour negatives prepared from Agfa's datasheet
-(CC BY-SA 4.0; method and generic dye spectra from spektrafilm by Andrea
-Volpato; measurement data (c) Agfa-Gevaert AG), behind Settings › Show
-Negs-built films and first offered to beta testers at getnegs.com/beta:
-
-- profiles/: agfa_ultra_100, agfa_vista_400 and agfa_vista_800, built by
-  tools/film_profiles from Agfa's technical data F-AF-E6 (05/2003), refined
-  against fujifilm_crystal_archive_typeii. Ultra 100 and Vista 400 carry a
-  recorded beta exception: the print-weighted dye residual is 0.017 and
-  0.013 D, over the 0.01 D bound. Document, pages, SHA-256 and every choice
-  in each profile's datasource and in profile-sources/agfa-standard/. No
-  existing profile changed.
-- filters/neutral_print_filters.json: TH-KG3 entries for the 3 new films on
-  every colour paper and print film, from solve_neutral_filters. Existing
-  entries unchanged.
-- presets/grain.toml: the datasheet's RMS on every layer (3.8, 4.5, 5.0) in
-  a Negs-only block at the end. Existing sections unchanged.
-- borders/35mm/: edge-print strips for the 3 new films,
-  crates/spektrafilm-io/src/film35.rs.
