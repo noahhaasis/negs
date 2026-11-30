@@ -36,8 +36,6 @@ const PRESETS_EMPTY_TEXT: &str = "Save this photograph’s film, paper and Lab s
 const PRESETS_EMPTY_NEW: std::ops::Range<usize> = 59..62;
 const FOOT_HEIGHT: f32 = 34.0;
 const DRAG_THRESHOLD_PX: f32 = 6.0;
-const CONTEXT_MENU_WIDTH: f32 = 184.0;
-const CONTEXT_MENU_HEIGHT: f32 = 176.0;
 
 /// Formatted detail lines shown beneath a preset's name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,12 +251,6 @@ struct DragReorder {
     over: usize,
 }
 
-#[derive(Clone, Debug)]
-struct ContextMenuState {
-    file: PresetFile,
-    /// Position in window coordinates, converted to sidebar-local on render.
-    window_pos: Point<Pixels>,
-}
 
 /// Interactive state for the Presets sidebar.
 pub struct PresetsState {
@@ -267,7 +259,6 @@ pub struct PresetsState {
     renaming: Option<InlineRename>,
     press: Option<(usize, Point<Pixels>)>,
     drag: Option<DragReorder>,
-    context_menu: Option<ContextMenuState>,
     selected_index: Option<usize>,
     drop_active: bool,
     last_pane_bounds: Bounds<Pixels>,
@@ -283,7 +274,6 @@ impl PresetsState {
             renaming: None,
             press: None,
             drag: None,
-            context_menu: None,
             selected_index: None,
             drop_active: false,
             last_pane_bounds: Bounds::default(),
@@ -295,13 +285,6 @@ impl PresetsState {
         self.renaming.is_some()
     }
 
-    pub fn is_context_menu_open(&self) -> bool {
-        self.context_menu.is_some()
-    }
-
-    pub fn close_context_menu(&mut self) {
-        self.context_menu = None;
-    }
 
     /// Releases all cached preset thumbnail `RenderImage`s from GPUI's atlas.
     pub fn clear_cache(&mut self, window: &mut Window) {
@@ -315,7 +298,6 @@ impl PresetsState {
         window: &mut Window,
         cx: &mut Context<NegsApp>,
     ) {
-        self.context_menu = None;
         self.drag = None;
         self.press = None;
         self.renaming = Some(InlineRename::new(file.clone()));
@@ -386,11 +368,6 @@ impl PresetsState {
                 window.focus(&self.rename_focus);
             }
         }
-        if let Some(menu) = self.context_menu.as_ref() {
-            if !model.presets.contains(&menu.file) {
-                self.context_menu = None;
-            }
-        }
         if let Some(sel) = self.selected_index {
             if sel >= model.presets.len() {
                 self.selected_index = None;
@@ -410,11 +387,6 @@ impl PresetsState {
     ) -> bool {
         if self.renaming.is_some() {
             return false;
-        }
-        if event.keystroke.key == "escape" && self.context_menu.is_some() {
-            self.context_menu = None;
-            cx.notify();
-            return true;
         }
         if event.keystroke.key == "f2" && model.can_change_presets() {
             let target = self
@@ -614,7 +586,6 @@ pub fn render_presets(
     let files = app.model.presets.clone();
     let drag_state = app.presets.drag.clone();
     let drop_active = app.presets.drop_active;
-    let context_menu = app.presets.context_menu.clone();
     let pane_bounds = app.presets.last_pane_bounds;
 
     // Resolve thumbnails through the shared VRAM-safe TileImageCache.
@@ -791,10 +762,6 @@ pub fn render_presets(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _event: &MouseDownEvent, window, cx| {
-                if this.presets.context_menu.is_some() {
-                    this.presets.context_menu = None;
-                    cx.notify();
-                }
                 if this.presets.is_renaming() {
                     this.presets.commit_rename(&mut this.model, window, cx);
                 }
@@ -817,15 +784,7 @@ pub fn render_presets(
         .child(body)
         .when(!files.is_empty(), |el| el.child(footer))
         .when(drop_active, |el| el.child(drop_ring))
-        .when_some(context_menu, |el, menu| {
-            el.child(render_context_menu(
-                &menu,
-                pane_bounds,
-                &app.model,
-                &theme,
-                cx,
-            ))
-        })
+
 }
 
 /// One preset (`PresetTile`): the photograph developed through it at 3:2,
@@ -1104,9 +1063,6 @@ fn render_preset_tile(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                if this.presets.context_menu.is_some() {
-                    this.presets.context_menu = None;
-                }
                 if this.presets.is_renaming() {
                     this.presets.commit_rename(&mut this.model, window, cx);
                     return;
@@ -1160,11 +1116,8 @@ fn render_preset_tile(
             cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                 cx.stop_propagation();
                 this.presets.selected_index = Some(index);
-                this.presets.context_menu = Some(ContextMenuState {
-                    file: file_ctx.clone(),
-                    window_pos: event.position,
-                });
-                cx.notify();
+                let valid = matches!(this.model.preset_status.get(&file_ctx), Some(PresetStatus::Valid { .. }));
+                this.open_preset_menu(file_ctx.clone(), valid, event.position, cx);
             }),
         )
         .when_some(thumb_well, |el, well| el.child(well))
@@ -1235,124 +1188,6 @@ fn render_empty_state(
             cx,
             |_this, window, cx| PresetsState::prompt_import_presets(window, cx),
         )))
-}
-
-fn render_context_menu(
-    menu: &ContextMenuState,
-    pane_bounds: Bounds<Pixels>,
-    model: &Model,
-    theme: &GpuiTheme,
-    cx: &mut Context<NegsApp>,
-) -> impl IntoElement {
-    let pane_w = f32::from(pane_bounds.size.width).max(PRESETS_SIDEBAR_WIDTH);
-    let pane_h = f32::from(pane_bounds.size.height).max(320.0);
-    let rel_x = (f32::from(menu.window_pos.x) - f32::from(pane_bounds.origin.x))
-        .clamp(8.0, (pane_w - CONTEXT_MENU_WIDTH - 8.0).max(8.0));
-    let rel_y = (f32::from(menu.window_pos.y) - f32::from(pane_bounds.origin.y))
-        .clamp(8.0, (pane_h - CONTEXT_MENU_HEIGHT - 8.0).max(8.0));
-
-    let valid = matches!(
-        model.preset_status.get(&menu.file),
-        Some(PresetStatus::Valid { .. })
-    ) && model.can_change_presets();
-
-    let hover = theme.subtle_hover;
-    let file_apply = menu.file.clone();
-    let file_rename = menu.file.clone();
-    let file_export = menu.file.clone();
-    let file_folder = menu.file.clone();
-    let file_delete = menu.file.clone();
-
-    let item = |id: &'static str, label: &'static str, shortcut: Option<&'static str>, enabled: bool, warn_ink: bool| {
-        let color = if !enabled {
-            theme.dim.opacity(0.45)
-        } else if warn_ink {
-            theme.warn
-        } else {
-            theme.paper
-        };
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .px(px(12.0))
-            .py(px(6.0))
-            .font_family(theme.ui_family.clone())
-            .text_size(px(12.0))
-            .text_color(color)
-            .when(enabled, |el| el.cursor_pointer().hover(move |s| s.bg(hover)))
-            .child(label)
-            .when_some(shortcut, |el, sc| {
-                el.child(div().text_size(px(11.0)).text_color(theme.dim).child(sc))
-            })
-    };
-
-    div()
-        .id("preset-context-menu")
-        .absolute()
-        .left(px(rel_x))
-        .top(px(rel_y))
-        .w(px(CONTEXT_MENU_WIDTH))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .bg(theme.panel)
-        .border_1()
-        .border_color(theme.track)
-        .shadow_md()
-        .flex()
-        .flex_col()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_this, _event: &MouseDownEvent, _window, cx| {
-                cx.stop_propagation();
-            }),
-        )
-        .child(
-            item("preset-ctx-apply", "Apply", None, valid, false).when(valid, |el| {
-                el.on_click(cx.listener(move |this, _, _window, cx| {
-                    this.presets.context_menu = None;
-                    this.model.apply_preset(&file_apply);
-                    cx.notify();
-                }))
-            }),
-        )
-        .child(
-            item("preset-ctx-rename", "Rename", Some("F2"), true, false).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.presets.begin_rename(&file_rename, window, cx);
-                },
-            )),
-        )
-        .child(
-            item("preset-ctx-export", "Export…", None, true, false).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.presets.context_menu = None;
-                    PresetsState::prompt_export_preset(file_export.clone(), window, cx);
-                    cx.notify();
-                },
-            )),
-        )
-        .child(
-            item("preset-ctx-folder", "Show Presets Folder", None, true, false).on_click(
-                cx.listener(move |this, _, _window, cx| {
-                    this.presets.context_menu = None;
-                    PresetsState::show_presets_folder(Some(&file_folder.path));
-                    cx.notify();
-                }),
-            ),
-        )
-        .child(div().my(px(4.0)).w_full().h(px(1.0)).bg(theme.line))
-        .child(
-            item("preset-ctx-delete", "Delete", None, true, true).on_click(cx.listener(
-                move |this, _, _window, cx| {
-                    this.presets.context_menu = None;
-                    this.model.delete_preset(&file_delete);
-                    cx.notify();
-                },
-            )),
-        )
 }
 
 #[cfg(test)]

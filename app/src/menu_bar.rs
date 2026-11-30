@@ -173,7 +173,7 @@ fn rows_of(app: &NegsApp, items: &[OwnedMenuItem], window: &Window, cx: &mut App
             OwnedMenuItem::Submenu(menu) if menu.name.as_ref() == FILTER => {
                 let rows = library_menu::filter_entries(app)
                     .into_iter()
-                    .map(|e| match e.command {
+                    .map(|e| match e.command().cloned() {
                         None => Row::rule(),
                         Some(command) => Row { label: e.label.to_string(), hint: None, enabled: e.enabled, checked: e.checked, act: Act::Command(command) },
                     })
@@ -503,43 +503,38 @@ fn render_rows(app: &NegsApp, rows: Vec<Row>, open: Open, parent: Option<usize>,
     let theme = &app.theme;
     let top = parent.is_none();
     let hot = if top { open.hot } else { open.sub_hot };
-    let mut list = div()
+    // The context menus' dress (`widgets::menu`, L44).
+    use crate::widgets::menu as dress;
+    let mut list = dress::panel(theme)
         .id(if top { "menu-bar-items" } else { "menu-bar-sub" })
         .absolute()
         .when(top, |d| d.top(px(crate::titlebar::TITLEBAR_HEIGHT)).left(px(0.0)))
-        .when(!top, |d| d.top(px(-5.0)).left(px(244.0)))
-        .w(px(250.0))
-        .py(px(4.0))
-        .flex()
-        .flex_col()
-        .bg(theme.panel)
-        .border_1()
-        .border_color(theme.line)
-        .rounded(px(6.0))
-        .shadow_lg()
-        .occlude()
-        .text_size(px(12.5));
+        .when(!top, |d| d.top(px(-dress::PAD - 1.0)).left(px(250.0 - dress::BAND - dress::OVERLAP)))
+        .w(px(250.0));
     for (j, row) in rows.into_iter().enumerate() {
         let lit = hot == Some(j);
         let Row { label, hint, enabled, checked, act } = row;
         let el: AnyElement = match act {
-            Act::Rule => div().my(px(4.0)).h(px(1.0)).bg(theme.line).into_any_element(),
+            Act::Rule => dress::rule(theme).into_any_element(),
             Act::Sub(children) => {
                 let shown = top && open.sub == Some(j);
                 div()
                     .id(("menu-bar-submenu", j))
                     .relative()
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .pl(px(26.0))
-                    .pr(px(12.0))
-                    .py(px(4.0))
-                    .text_color(if enabled { theme.label } else { theme.dim })
+                    .h(px(dress::ROW))
+                    .mx(px(dress::BAND))
+                    .rounded(px(6.0))
+                    .pl(px(dress::TICKED - dress::BAND))
+                    .pr(px(dress::INSET - dress::BAND))
+                    .text_color(if enabled { theme.paper } else { theme.dim.opacity(0.55) })
                     .cursor_pointer()
                     .when(shown || lit, |d| d.bg(theme.subtle_hover))
                     .hover(|s| s.bg(theme.subtle_hover))
                     .child(div().flex_1().child(words(&label, cues)))
-                    .child(div().text_color(theme.dim).child("›"))
+                    .child(div().text_size(px(15.0)).text_color(theme.label).child("›"))
                     .when(enabled, |d| {
                         d.on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
                             if *hovered && let Some(o) = this.menu_bar.as_mut() {
@@ -558,17 +553,20 @@ fn render_rows(app: &NegsApp, rows: Vec<Row>, open: Open, parent: Option<usize>,
                 div()
                     .id(("menu-bar-item", j))
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .pl(px(8.0))
-                    .pr(px(12.0))
-                    .py(px(4.0))
-                    .text_color(if enabled { theme.label } else { theme.dim })
+                    .h(px(dress::ROW))
+                    .mx(px(dress::BAND))
+                    .rounded(px(6.0))
+                    .pl(px(6.0))
+                    .pr(px(dress::INSET - dress::BAND))
+                    .text_color(if enabled { theme.paper } else { theme.dim.opacity(0.55) })
                     .when(lit, |d| d.bg(theme.subtle_hover))
                     .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(theme.subtle_hover)))
                     // The tick, in its own column so the words line up.
-                    .child(div().w(px(18.0)).flex_none().font_weight(FontWeight::BOLD).when(checked, |d| d.child("✓")))
+                    .child(div().w(px(dress::TICKED - dress::BAND - 6.0)).flex_none().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).when(checked, |d| d.child("✓")))
                     .child(div().flex_1().child(words(&label, cues)))
-                    .when_some(hint, |d, k| d.child(div().text_color(theme.dim).child(k)))
+                    .when_some(hint, |d, k| d.child(div().pl(px(dress::GAP)).text_color(theme.dim).child(k)))
                     .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
                         if *hovered && let Some(o) = this.menu_bar.as_mut() {
                             if top {

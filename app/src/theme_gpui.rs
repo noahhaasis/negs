@@ -23,6 +23,12 @@ const NEWSREADER_ITALIC_700: &[u8] = include_bytes!("../fonts/Newsreader-Negs-It
 const NEWSREADER_500_DISPLAY: &[u8] = include_bytes!("../fonts/Newsreader-Negs-500-Display.ttf");
 const NEWSREADER_600_DISPLAY: &[u8] = include_bytes!("../fonts/Newsreader-Negs-600-Display.ttf");
 const NEWSREADER_700_DISPLAY: &[u8] = include_bytes!("../fonts/Newsreader-Negs-700-Display.ttf");
+// Regular and italic 400 cut at `opsz` 13 and 14.5 for the small words:
+// the 16 pt cut set hints at 13 pt ~8% narrower than SwiftUI's (L45).
+const NEWSREADER_400_SMALL13: &[u8] = include_bytes!("../fonts/Newsreader-Negs-400-Small13.ttf");
+const NEWSREADER_ITALIC_400_SMALL13: &[u8] = include_bytes!("../fonts/Newsreader-Negs-Italic-400-Small13.ttf");
+const NEWSREADER_400_SMALL14: &[u8] = include_bytes!("../fonts/Newsreader-Negs-400-Small14.ttf");
+const NEWSREADER_ITALIC_400_SMALL14: &[u8] = include_bytes!("../fonts/Newsreader-Negs-Italic-400-Small14.ttf");
 
 /// Distinct family names per static Newsreader weight so CoreText / DirectWrite
 /// never collide PostScript names across weights.
@@ -33,6 +39,20 @@ pub const NEWSREADER_700_FAMILY: &str = "Newsreader Negs 700";
 
 /// From this size up, upright 500–700 words take the `opsz` 21 cut.
 pub const DISPLAY_FROM: f32 = 19.0;
+
+/// Below this size, regular words take the `opsz` 13 or 14.5 cut.
+pub const SMALL_BELOW: f32 = 15.25;
+
+/// The small cut for regular words (upright 400, or italic, which has no
+/// 500 or 600) under `SMALL_BELOW`: the nearer of `opsz` 13 and 14.5, so
+/// every size from 12 to 15 is within about 1.5% of SwiftUI's width.
+pub fn newsreader_small_family(size: f32, weight: f32, italic: bool) -> Option<&'static str> {
+    let regular = if italic { weight < 650.0 } else { weight < 450.0 };
+    if !regular || size >= SMALL_BELOW {
+        return None;
+    }
+    Some(if size < 13.75 { "Newsreader Negs Small 13" } else { "Newsreader Negs Small 14" })
+}
 
 /// The `opsz` 21 family for `weight`, if one was cut (500, 600, 700).
 pub fn newsreader_display_family(weight: f32) -> Option<&'static str> {
@@ -125,6 +145,10 @@ pub fn register_fonts(cx: &App) -> anyhow::Result<()> {
         Cow::Borrowed(NEWSREADER_500_DISPLAY),
         Cow::Borrowed(NEWSREADER_600_DISPLAY),
         Cow::Borrowed(NEWSREADER_700_DISPLAY),
+        Cow::Borrowed(NEWSREADER_400_SMALL13),
+        Cow::Borrowed(NEWSREADER_ITALIC_400_SMALL13),
+        Cow::Borrowed(NEWSREADER_400_SMALL14),
+        Cow::Borrowed(NEWSREADER_ITALIC_400_SMALL14),
     ]);
     #[cfg(target_os = "windows")]
     {
@@ -220,7 +244,9 @@ pub fn serif_font_spec(
         };
         (font, size * PLAIN_SCALE)
     } else {
-        let family = if italic && weight < 650.0 {
+        let family = if let Some(small) = newsreader_small_family(size, weight, italic) {
+            small
+        } else if italic && weight < 650.0 {
             NEWSREADER_FAMILY
         } else if let Some(display) = (!italic && size >= DISPLAY_FROM).then(|| newsreader_display_family(weight)).flatten() {
             display
@@ -472,6 +498,18 @@ mod tests {
             cur = next_theme(cur);
         }
         assert_eq!(cur, ThemeName::Darkroom);
+    }
+
+    #[test]
+    fn small_regular_words_take_the_nearer_small_cut() {
+        assert_eq!(newsreader_small_family(13.0, 400.0, true), Some("Newsreader Negs Small 13"));
+        assert_eq!(newsreader_small_family(12.0, 400.0, false), Some("Newsreader Negs Small 13"));
+        assert_eq!(newsreader_small_family(14.5, 400.0, false), Some("Newsreader Negs Small 14"));
+        assert_eq!(newsreader_small_family(15.0, 600.0, true), Some("Newsreader Negs Small 14"), "italic has no 600");
+        assert_eq!(newsreader_small_family(14.0, 500.0, false), None, "no small 500 upright");
+        assert_eq!(newsreader_small_family(16.0, 400.0, true), None);
+        let (f, _) = GpuiTheme::from_name(ThemeName::Darkroom).serif_spec(13.0, 400.0, true);
+        assert_eq!((f.family.as_ref(), f.style), ("Newsreader Negs Small 13", FontStyle::Italic));
     }
 
     #[test]

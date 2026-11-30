@@ -15,7 +15,7 @@ See [gpui-app-plan.md](gpui-app-plan.md) and [gpui-app-coordinator.md](gpui-app-
 | 4 | Library, Filmstrip, Grid & Flight | **Done** (Smoothness Proof reviewed 2026-11-25) | `9c1020ed` | Colour-managed background thumbnails, virtualized filmstrip + contact-sheet grid with hand-drawn marks (cached sprites), library menus, `SheetFlight` Photo↔Grid flight, `NEGS_FRAME_BENCH`. PC 60.0–60.8 fps, 0 dropped frames. |
 | 5 | Compare, Crop, Negative, Export, Batch & Settings | **Done** (5a + 5b) | 5a `200def15`, 5b `7720b5ca` | Print on its sheet, crop, negative pick, Compare; export card → native dialog, batch, Settings window, full menus (in-window menu bar + caption buttons off the Mac), Lightroom. Exports byte-identical to `windows/` and SwiftUI. |
 | 6 | Windows Cutover & Packaging | **Parity merged; cutover deferred** (look first) | `5bc98c59` | ABBA vs Win32 `Negs.exe` (GPUI ahead on grid, strip, tabs, RAM; behind on startup and size), Windows parity (menu keys/ticks, TaskDialog errors, taskbar, WinSparkle, end-session, single instance, tooltips), packaging plan prepared, not applied. |
-| 6L | Look parity (before the cutover) | **Areas 1–10 done on macOS**; the PC pass pending | merged from `gpui-look-states` | Every area restyled after SwiftUI (Win32 where they agree), decisions L1–L43 in [gpui-look-cases.md](gpui-look-cases.md); see [gpui-app-handoff-look.md](gpui-app-handoff-look.md). |
+| 6L | Look parity (before the cutover) | **Areas 1–10 done on macOS**; the PC pass pending | merged from `gpui-look-states` | Every area restyled after SwiftUI (Win32 where they agree), decisions L1–L45 in [gpui-look-cases.md](gpui-look-cases.md); see [gpui-app-handoff-look.md](gpui-app-handoff-look.md). |
 | 7 | Linux Adoption & macOS Polish | Pending | — | 7a Linux (T2 parity, retire GTK4), 7b macOS (HIG polish, Go/No-Go before retiring SwiftUI). |
 
 ---
@@ -44,6 +44,7 @@ See [gpui-app-plan.md](gpui-app-plan.md) and [gpui-app-coordinator.md](gpui-app-
 - **Exports:** the branch changes nothing the engine reads: outside `app/src` and `docs` only `ab_glyph` and three font files; in `app/src` the export path is untouched (only File › Export LUT…'s suggested name). Not re-exported.
 - `app/` tests 111/111.
 - Settings › Upkeep's Thumbnails and App data added after the merge (L43): tried in the app on a scratch profile (38 thumbnail files → 0, the open folder's developed again; removal took the profile, kept the photographs and sidecars, quit). `negs-app` tests 270/270 with the current helper.
+- Context menus drawn as the Mac's with Rating/Flag submenus and type to select (L44), SwiftUI's alert card for every prompt (L40 revised), small optical-size cuts (L45); branch `gpui-menus-alerts`. Fixed on the way: a strip frame's menu acted on the open photograph; deleting a preset didn't ask. Tried in the app on a scratch copy of the photographs: the menu, a submenu from the keys and the pointer, "d" lighting Duplicate, Move to Trash… naming the frame clicked, Esc keeping it, Remove App Data asked on the editing window from Settings, a preset's Delete… asking. `app/` 118/118; `negs-app` 271/271 (on main's tree with a helper built from it). Exports: nothing the engine reads changed.
 - **Pending:** the Windows pass (~2026-12-07).
 
 ---

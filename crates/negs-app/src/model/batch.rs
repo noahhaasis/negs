@@ -94,6 +94,9 @@ impl Model {
     /// Export is a single export: the edit view's photograph, or the open
     /// one alone selected in the grid.
     pub fn exports_single(&self) -> bool {
+        if self.acting_on_others() {
+            return false;
+        }
         !self.shelf.in_grid || self.library_item().is_some_and(|open| self.export_targets() == [open])
     }
 

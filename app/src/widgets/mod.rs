@@ -2,6 +2,7 @@
 
 pub mod color_filter;
 pub mod controls;
+pub mod menu;
 pub mod scopes;
 pub mod slider;
 pub mod text_input;

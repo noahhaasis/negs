@@ -2532,6 +2532,49 @@ lifecycle_test! {
     }
 }
 
+// MARK: Context menu
+
+lifecycle_test! {
+    /// The Mac's `contextTargets`: in the edit view, a strip frame's menu
+    /// acts on that frame (or the selection it's in), not on the open
+    /// photograph, and leaves the selection as it was.
+    fn a_context_menu_acts_on_the_frame_clicked() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-context-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(120, 80, image::imageops::FilterType::Triangle);
+        let photos: Vec<std::path::PathBuf> = ["a", "b", "c"].iter().map(|n| dir.join(format!("{n}.png"))).collect();
+        for photo in &photos {
+            small.save(photo).unwrap();
+        }
+        h.model().shelf.enabled = true;
+        h.open(&photos[0]);
+        h.idle();
+        let item = |i: usize| negs_library::Item::photo(&photos[i]);
+        let rating = |h: &mut Harness, i: usize| h.model().shelf.library.as_ref().unwrap().summary(&item(i)).rating;
+
+        // a open and selected; c right-clicked: c alone, a untouched.
+        let targets = h.model().context_targets(&item(2));
+        assert_eq!(targets, vec![item(2)]);
+        h.edit(|m| m.acting_on(targets, |m| m.library_key(super::library_map::LibraryKey::Rate(4))));
+        h.idle();
+        assert_eq!((rating(&mut h, 0), rating(&mut h, 2)), (0, 4));
+        assert_eq!(h.model().library_item(), Some(item(0)));
+        assert!(!h.model().shelf.selection.contains(&item(2)), "the selection stays");
+        assert_eq!(h.model().delete_targets(), vec![item(0)], "the menu bar's commands keep the open photograph");
+
+        // b and c selected, c right-clicked: both.
+        h.edit(|m| {
+            m.shelf.selection.select(&item(1));
+            m.shelf.selection.toggle(&item(2), None);
+        });
+        assert_eq!(h.model().context_targets(&item(2)), vec![item(1), item(2)]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
 // MARK: Batch export
 
 lifecycle_test! {

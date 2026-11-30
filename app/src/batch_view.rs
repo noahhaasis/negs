@@ -150,15 +150,17 @@ pub fn render_words(app: &NegsApp, words: Words, cx: &mut Context<NegsApp>) -> A
 pub fn offer_resume(app: &mut NegsApp, window: &mut gpui::Window, cx: &mut Context<NegsApp>) {
     let Some(journal) = app.model.unfinished_batch() else { return };
     let title = resume_title(&journal);
-    let answer = window.prompt(
-        gpui::PromptLevel::Info,
-        &title,
-        Some("Negs quit before the export finished. Each photograph exports with its edits as they were when you chose Export."),
-        &["Resume", "Discard"],
+    let _ = window;
+    let answer = app.ask(
+        crate::alert::Alert::new(
+            title,
+            Some("Negs quit before the export finished. Each photograph exports with its edits as they were when you chose Export."),
+            vec![crate::alert::Button::new("Resume"), crate::alert::Button::new("Discard")],
+        ),
         cx,
     );
     cx.spawn(async move |this, cx| {
-        let resume = answer.await == Ok(0);
+        let resume = answer.recv().await.is_ok_and(|a| a.button == 0);
         let _ = this.update(cx, |app, cx| {
             app.model.resume_batch(journal, resume);
             app.after_model_update(cx);

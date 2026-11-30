@@ -1,12 +1,15 @@
 //! The library's commands at the pointer (`windows/src/ui/library.rs`,
 //! `MainMenu.swift`'s Photo menu): the strip's and grid's context menu
 //! (ratings, flags, copy/paste edits, duplicate, reset, Trash) and the grid
-//! sentence's filter menu, drawn as a darkroom popover over the window, and
-//! Delete's question (`Delete.swift`) as the platform's alert.
+//! sentence's filter menu and the preset menu, drawn as the Mac's own menus
+//! (`widgets::menu`, L44) with submenus and type to select, and Delete's
+//! question (`Delete.swift`) as SwiftUI's alert card (`alert`, L40).
+
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    PromptLevel, SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, prelude::FluentBuilder, px,
+    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use negs_app::model::LibraryKey;
 use negs_library::{EditsFilter, Filter, Flag, FlagFilter, Item, RatingFilter};
@@ -14,7 +17,7 @@ use negs_library::{EditsFilter, Filter, Flag, FlagFilter, Item, RatingFilter};
 use crate::NegsApp;
 
 /// One thing the menus can do.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// The menu's first item (ticket 46): "Compare 3 and 7", "Compare with
     /// 3" or "Compare with Original".
@@ -46,6 +49,20 @@ pub enum Command {
     Stock { paper: bool, read_as: bool, index: usize },
     /// The film menu's Your negative.
     Negative,
+    /// The grid's Edit Photograph: the photograph clicked opens.
+    Edit,
+    /// Show in Finder (Explorer): the targets' files.
+    Reveal,
+    /// The preset's menu (`PresetInspector`).
+    Preset(PresetAct, negs_app::presets::PresetFile),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PresetAct {
+    Apply,
+    Rename,
+    Export,
+    Delete,
 }
 
 #[derive(Clone, Debug)]
@@ -54,74 +71,209 @@ pub struct Entry {
     pub hint: Option<SharedString>,
     pub enabled: bool,
     pub checked: bool,
-    /// `None`: a rule between groups.
-    pub command: Option<Command>,
-}
-
-fn entry(label: impl Into<SharedString>, hint: Option<&str>, enabled: bool, checked: bool, command: Command) -> Entry {
-    Entry { label: label.into(), hint: hint.map(|h| SharedString::from(h.to_string())), enabled, checked, command: Some(command) }
-}
-
-fn rule() -> Entry {
-    Entry { label: SharedString::default(), hint: None, enabled: false, checked: false, command: None }
+    pub kind: Kind,
 }
 
 #[derive(Clone, Debug)]
+pub enum Kind {
+    /// A rule between groups.
+    Rule,
+    Do(Command),
+    /// A submenu (Rating, Flag), opened beside its row.
+    Sub(Vec<Entry>),
+}
+
+impl Entry {
+    pub fn command(&self) -> Option<&Command> {
+        match &self.kind {
+            Kind::Do(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn rule(&self) -> bool {
+        matches!(self.kind, Kind::Rule)
+    }
+
+    /// Can be lit and chosen.
+    fn live(&self) -> bool {
+        self.enabled && !self.rule()
+    }
+}
+
+fn entry(label: impl Into<SharedString>, hint: Option<&str>, enabled: bool, checked: bool, command: Command) -> Entry {
+    Entry { label: label.into(), hint: hint.map(|h| SharedString::from(h.to_string())), enabled, checked, kind: Kind::Do(command) }
+}
+
+fn sub(label: &str, enabled: bool, entries: Vec<Entry>) -> Entry {
+    Entry { label: label.to_string().into(), hint: None, enabled, checked: false, kind: Kind::Sub(entries) }
+}
+
+fn rule() -> Entry {
+    Entry { label: SharedString::default(), hint: None, enabled: false, checked: false, kind: Kind::Rule }
+}
+
+/// The open menu: where, what, and where the pointer or keyboard is.
 pub struct MenuState {
     /// Where it opened, in the window.
     pub at: Point<Pixels>,
     pub entries: Vec<Entry>,
     /// The photograph right-clicked (Copy Edits copies it, not the open one).
     pub from: Option<Item>,
+    /// What its commands act on (`contextTargets`): the clicked photograph,
+    /// or the selection it's in. None: what the menu bar's would.
+    pub targets: Option<Vec<Item>>,
+    /// The lit row of the menu, and of the open submenu.
+    pub hot: Option<usize>,
+    /// The row whose submenu shows.
+    pub sub: Option<usize>,
+    pub sub_hot: Option<usize>,
+    /// Type to select: the letters so far, and when the last came.
+    typed: String,
+    typed_at: Option<Instant>,
+    scroll: ScrollHandle,
 }
 
-const WIDTH: f32 = 236.0;
-const ROW: f32 = 26.0;
+impl MenuState {
+    pub fn new(at: Point<Pixels>, entries: Vec<Entry>) -> Self {
+        MenuState { at, entries, from: None, targets: None, hot: None, sub: None, sub_hot: None, typed: String::new(), typed_at: None, scroll: ScrollHandle::new() }
+    }
+
+    fn sub_entries(&self) -> Option<&[Entry]> {
+        match &self.entries.get(self.sub?)?.kind {
+            Kind::Sub(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    /// Keys go to the submenu once the keyboard is in it.
+    fn in_sub(&self) -> bool {
+        self.sub.is_some() && self.sub_hot.is_some()
+    }
+
+    /// ↑ or ↓: the next row that can be chosen, round the end.
+    fn step(&mut self, by: isize) {
+        let in_sub = self.in_sub();
+        let (rows, at) = if in_sub { (self.sub_entries().unwrap_or(&[]), self.sub_hot) } else { (&self.entries[..], self.hot) };
+        let n = rows.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let mut i = at.map_or(if by > 0 { -1 } else { n }, |i| i as isize);
+        for _ in 0..n {
+            i = (i + by).rem_euclid(n);
+            if rows[i as usize].live() {
+                break;
+            }
+        }
+        let found = rows.get(i as usize).filter(|e| e.live()).map(|_| i as usize);
+        if in_sub {
+            self.sub_hot = found.or(self.sub_hot);
+        } else {
+            self.hot = found.or(self.hot);
+            // A submenu shows only while its row is lit.
+            self.sub = None;
+            if let Some(i) = self.hot {
+                self.scroll.scroll_to_item(i);
+            }
+        }
+    }
+
+    /// → or Return on a submenu's row: it opens, its first row lit.
+    fn open_sub(&mut self, i: usize) {
+        self.hot = Some(i);
+        self.sub = Some(i);
+        self.sub_hot = self.sub_entries().and_then(|rows| rows.iter().position(Entry::live));
+    }
+
+    /// Type to select, as the Mac's menus: the letters typed within a second
+    /// of each other light the first row they begin (★ and spaces aside).
+    fn type_select(&mut self, ch: &str, now: Instant) {
+        if self.typed_at.is_none_or(|t| now.duration_since(t) > TYPE_PAUSE) {
+            self.typed.clear();
+        }
+        self.typed_at = Some(now);
+        self.typed.push_str(&ch.to_lowercase());
+        let typed = self.typed.clone();
+        let in_sub = self.in_sub();
+        let rows = if in_sub { self.sub_entries().unwrap_or(&[]) } else { &self.entries[..] };
+        let begins = |e: &Entry| e.live() && e.label.trim_start_matches(['★', ' ']).to_lowercase().starts_with(&typed);
+        if let Some(i) = rows.iter().position(begins) {
+            if in_sub {
+                self.sub_hot = Some(i);
+            } else {
+                self.hot = Some(i);
+                self.sub = None;
+                self.scroll.scroll_to_item(i);
+            }
+        }
+    }
+}
+
+/// How long type to select waits for the next letter.
+const TYPE_PAUSE: Duration = Duration::from_millis(1000);
 
 fn modifier() -> &'static str {
     if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" }
 }
 
-/// The Photo menu's library items, enabled and ticked as now.
-pub fn library_entries(app: &NegsApp) -> Vec<Entry> {
+/// Shortcuts at the right: the Windows app's context menu shows them, the
+/// Mac's (SwiftUI's) doesn't.
+fn hint(text: &str) -> Option<&str> {
+    (!cfg!(target_os = "macos")).then_some(text)
+}
+
+/// A photograph's context menu (`LibraryContextMenu`), for `targets`: in
+/// the grid Edit Photograph first, then the compare offer; Rating and Flag
+/// as submenus, ticked when all the targets agree; the edits; Export and
+/// Lightroom; Duplicate and Reset Edits; the Trash; Show in Finder.
+pub fn context_entries(app: &NegsApp, targets: &[Item], in_grid: bool, offer: &negs_app::compare::Offer) -> Vec<Entry> {
     let model = &app.model;
     let library = model.shelf.library.as_ref();
     let can = model.can_change_library();
-    let summary = library.zip(model.rating_targets().first().cloned()).map(|(l, i)| l.summary(&i));
     let m = modifier();
+    let count = targets.len();
+    let several = if count > 1 { format!(" to {count} Photographs") } else { String::new() };
+    let summaries: Vec<_> = library.map(|l| targets.iter().map(|i| l.summary(i)).collect()).unwrap_or_default();
+    let all = |f: &dyn Fn(&negs_library::Summary) -> bool| !summaries.is_empty() && summaries.iter().all(f);
     let mut out = vec![];
-    for stars in (0..=5i64).rev() {
-        let label = if stars == 0 { "No Rating".to_string() } else { "★".repeat(stars as usize) };
-        out.push(entry(label, Some(&stars.to_string()), can, summary.as_ref().is_some_and(|s| s.rating as i64 == stars), Command::Rate(stars)));
+    if in_grid {
+        out.push(entry("Edit Photograph", hint("E"), true, false, Command::Edit));
     }
+    out.push(entry(offer.title.clone(), hint("C"), offer.enabled, false, Command::CompareOffer));
     out.push(rule());
-    let flag = summary.as_ref().and_then(|s| s.flag);
-    out.push(entry("Pick", Some("P"), can, flag == Some(Flag::Pick), Command::Pick));
-    out.push(entry("Reject", Some("X"), can, flag == Some(Flag::Reject), Command::Reject));
-    out.push(entry("Unflagged", Some("U"), can, summary.is_some() && flag.is_none(), Command::Unflag));
+    let rating = (0..=5i64)
+        .map(|stars| {
+            let label = if stars == 0 { "None".to_string() } else { "★".repeat(stars as usize) };
+            entry(label, hint(&stars.to_string()), can, all(&|s| s.rating as i64 == stars), Command::Rate(stars))
+        })
+        .collect();
+    out.push(sub("Rating", can, rating));
+    let flag = vec![
+        entry("Pick", hint("P"), can, all(&|s| s.flag == Some(Flag::Pick)), Command::Pick),
+        entry("Reject", hint("X"), can, all(&|s| s.flag == Some(Flag::Reject)), Command::Reject),
+        entry("Unflagged", hint("U"), can, all(&|s| s.flag.is_none()), Command::Unflag),
+    ];
+    out.push(sub("Flag", can, flag));
     out.push(rule());
-    out.push(entry("Copy Edits", Some(&format!("{m}⇧C")), can, false, Command::CopyEdits));
-    out.push(entry("Paste Edits", Some(&format!("{m}⇧V")), model.can_paste_edits(), false, Command::PasteEdits));
-    out.push(entry("Paste from Previous", None, model.can_paste_from_previous(), false, Command::PastePrevious));
+    out.push(entry("Copy Edits", hint(&format!("{m}Shift+C")), can, false, Command::CopyEdits));
+    out.push(entry(format!("Paste Edits{several}"), hint(&format!("{m}Shift+V")), model.can_paste_edits(), false, Command::PasteEdits));
+    out.push(entry(format!("Paste from Previous{several}"), None, model.can_paste_from_previous(), false, Command::PastePrevious));
     out.push(rule());
-    // Export and each Lightroom installed, between the edits and Duplicate
-    // as on the Mac (`batch::export_items`).
-    let targets = model.export_targets().len();
-    out.push(entry(if targets > 1 { format!("Export {targets} Photographs…") } else { "Export…".into() }, None, model.can_export_any(), false, Command::Export));
+    // Ticket 48: the batch card for these, and Lightroom when installed.
+    out.push(entry(if count > 1 { format!("Export {count} Photographs…") } else { "Export…".into() }, None, model.can_export_any(), false, Command::Export));
     for kind in model.lightroom_kinds() {
-        out.push(entry(negs_app::lightroom::menu_title(kind, targets), None, model.can_open_in_lightroom(kind), false, Command::Lightroom(kind)));
+        out.push(entry(negs_app::lightroom::menu_title(kind, count), None, model.can_open_in_lightroom(kind), false, Command::Lightroom(kind)));
     }
     out.push(rule());
-    out.push(entry("Duplicate", Some(&format!("{m}D")), can, false, Command::Duplicate));
-    out.push(entry("Reset Edits", None, can, false, Command::ResetEdits));
+    out.push(entry(if count > 1 { format!("Duplicate {count} Photographs") } else { "Duplicate".into() }, hint(&format!("{m}D")), can, false, Command::Duplicate));
+    out.push(entry(if count > 1 { format!("Reset Edits of {count} Photographs") } else { "Reset Edits".into() }, None, can, false, Command::ResetEdits));
     out.push(rule());
-    let count = model.delete_targets().len();
     let trash = if cfg!(target_os = "macos") { "Trash" } else { "Recycle Bin" };
     let title = if count > 1 { format!("Move {count} Photographs to {trash}…") } else { format!("Move to {trash}…") };
-    out.push(entry(title, Some(if cfg!(target_os = "macos") { "⌫" } else { "Del" }), can && count > 0, false, Command::Trash));
-    out.push(entry("Delete Rejected Photographs…", None, can && !model.rejected().is_empty(), false, Command::TrashRejected));
+    out.push(entry(title, hint("Del"), can && count > 0, false, Command::Trash));
     out.push(rule());
-    out.push(entry("Advance After Rating", None, library.is_some(), model.prefs.library.advance_after_rating, Command::Advance));
+    out.push(entry(if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Explorer" }, None, count > 0, false, Command::Reveal));
     out
 }
 
@@ -187,29 +339,44 @@ pub fn filter_entries(app: &NegsApp) -> Vec<Entry> {
 }
 
 impl NegsApp {
-    /// Right click on a frame: it joins the selection (else it alone, as in
-    /// Finder and Explorer), and the library's menu opens at the pointer.
+    /// Right click on a frame: its menu, for it or the selection it's in
+    /// (`contextTargets`); the selection stays as it is, as on the Mac.
     pub fn open_library_menu(&mut self, item: Item, at: Point<Pixels>, cx: &mut Context<Self>) {
-        if !self.model.shelf.selection.contains(&item) {
-            self.model.shelf.selection.select(&item);
-        }
+        let targets = self.model.context_targets(&item);
         let offer = self.model.compare_offer(&item, self.grid.shown);
-        let mut entries = vec![entry(offer.title.clone(), Some("C"), offer.enabled, false, Command::CompareOffer), rule()];
+        let entries = context_entries(self, &targets, self.grid.shown, &offer);
         self.model.offer_compare(offer);
-        entries.extend(library_entries(self));
-        self.menu = Some(MenuState { at, entries, from: Some(item) });
+        let mut menu = MenuState::new(at, entries);
+        menu.from = Some(item);
+        menu.targets = Some(targets);
+        self.menu = Some(menu);
         self.after_model_update(cx);
         cx.notify();
     }
 
     /// With the tiles off, the film's or paper's stock menu at `at`.
     pub fn open_stock_menu(&mut self, paper: bool, read_as: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.menu = Some(MenuState { at, entries: stock_menu(&self.model, paper, read_as), from: None });
+        self.menu = Some(MenuState::new(at, stock_menu(&self.model, paper, read_as)));
         cx.notify();
     }
 
     pub fn open_filter_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.menu = Some(MenuState { at, entries: filter_entries(self), from: None });
+        self.menu = Some(MenuState::new(at, filter_entries(self)));
+        cx.notify();
+    }
+
+    /// A preset's menu: Apply, Rename, Export…, Delete… (`PresetInspector`).
+    pub fn open_preset_menu(&mut self, file: negs_app::presets::PresetFile, valid: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let can = self.model.can_change_presets();
+        let item = |label: &str, act: PresetAct, enabled: bool| entry(label.to_string(), None, enabled, false, Command::Preset(act, file.clone()));
+        let entries = vec![
+            item("Apply", PresetAct::Apply, valid && can),
+            entry("Rename".to_string(), hint("F2"), can, false, Command::Preset(PresetAct::Rename, file.clone())),
+            item("Export…", PresetAct::Export, true),
+            rule(),
+            item("Delete…", PresetAct::Delete, can),
+        ];
+        self.menu = Some(MenuState::new(at, entries));
         cx.notify();
     }
 
@@ -217,7 +384,43 @@ impl NegsApp {
         self.menu.take().is_some()
     }
 
+    /// A menu row chosen: its command, acting on the menu's targets.
+    fn choose(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.take() else { return };
+        self.model.set_acting_on(menu.targets);
+        self.run_command(command, menu.from, window, cx);
+        self.model.set_acting_on(None);
+    }
+
     pub fn run_command(&mut self, command: Command, from: Option<Item>, window: &mut Window, cx: &mut Context<Self>) {
+        match &command {
+            Command::Edit => {
+                if let Some(item) = from {
+                    self.model.shelf.selection.select(&item);
+                    crate::grid::close(self, true);
+                    self.after_model_update(cx);
+                    cx.notify();
+                }
+                return;
+            }
+            Command::Reveal => {
+                reveal(&self.model.rating_targets());
+                return;
+            }
+            Command::Preset(act, file) => {
+                let file = file.clone();
+                match act {
+                    PresetAct::Apply => self.model.apply_preset(&file),
+                    PresetAct::Rename => self.presets.begin_rename(&file, window, cx),
+                    PresetAct::Export => crate::presets::PresetsState::prompt_export_preset(file, window, cx),
+                    PresetAct::Delete => self.ask_delete_preset(file, window, cx),
+                }
+                self.after_model_update(cx);
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
         if command == Command::CompareOffer {
             crate::compare_view::take_offer(self);
             self.after_model_update(cx);
@@ -226,7 +429,7 @@ impl NegsApp {
         }
         let model = &mut self.model;
         match command {
-            Command::CompareOffer => {}
+            Command::CompareOffer | Command::Edit | Command::Reveal | Command::Preset(..) => {}
             Command::Export => return crate::export_card::open(self, true, cx),
             Command::Lightroom(kind) => model.open_in_lightroom(kind),
             Command::Negative => model.choose_negative(),
@@ -279,6 +482,26 @@ impl NegsApp {
         cx.notify();
     }
 
+    /// A preset's Delete…: asks first, as on the Mac (`deletePreset`).
+    fn ask_delete_preset(&mut self, file: negs_app::presets::PresetFile, _window: &mut Window, cx: &mut Context<Self>) {
+        let alert = crate::alert::Alert::new(
+            format!("Delete the preset “{}”?", file.name()),
+            Some("This can’t be undone. Photographs edited with it keep their settings."),
+            vec![crate::alert::Button::destructive("Delete"), crate::alert::Button::cancel("Cancel")],
+        );
+        let answer = self.ask(alert, cx);
+        cx.spawn(async move |this, cx| {
+            if answer.recv().await.is_ok_and(|a| a.button == 0) {
+                let _ = this.update(cx, |app, cx| {
+                    app.model.delete_preset(&file);
+                    app.after_model_update(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Deletes the rating targets, or `items`, asking first when `asking`
     /// or when their volume has no Trash (`requestDelete`). Undo puts them
     /// back.
@@ -294,9 +517,11 @@ impl NegsApp {
             cx.notify();
             return;
         }
-        let answer = window.prompt(PromptLevel::Warning, &question.message, Some(&question.information), &[question.button.as_str(), "Cancel"], cx);
+        let _ = window;
+        let alert = crate::alert::Alert::new(question.message.clone(), Some(&question.information), vec![crate::alert::Button::destructive(&question.button), crate::alert::Button::cancel("Cancel")]);
+        let answer = self.ask(alert, cx);
         cx.spawn(async move |this, cx| {
-            if answer.await == Ok(0) {
+            if answer.recv().await.is_ok_and(|a| a.button == 0) {
                 let _ = this.update(cx, |app, cx| {
                     app.model.delete_photos(plan);
                     app.after_model_update(cx);
@@ -308,68 +533,202 @@ impl NegsApp {
     }
 }
 
-/// The open menu, over everything, kept inside the window.
-pub fn render_menu(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
+/// Shows the photographs' files in Finder (Explorer): their folder with
+/// them selected.
+fn reveal(items: &[Item]) {
+    let files: Vec<std::path::PathBuf> = items.iter().map(|i| i.photo.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    if files.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").args(&files).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", files[0].display())).spawn();
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(folder) = files[0].parent() {
+            let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
+        }
+    }
+}
+
+/// The open menu over everything, and its submenu when one is open; a
+/// click anywhere else closes it (and goes no further, as on the Mac).
+pub fn render_menu(app: &NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
+    use crate::widgets::menu as dress;
     let menu = app.menu.as_ref()?;
     let theme = &app.theme;
     let viewport = window.viewport_size();
-    // A long menu (the stocks) scrolls inside the window.
-    let height = (menu.entries.iter().map(|e| if e.command.is_some() { ROW } else { 9.0 }).sum::<f32>() + 8.0).min(f32::from(viewport.height) - 16.0);
-    let x = f32::from(menu.at.x).min(f32::from(viewport.width) - WIDTH - 8.0).max(8.0);
-    let y = f32::from(menu.at.y).min(f32::from(viewport.height) - height - 8.0).max(8.0);
-    let hover = theme.subtle_hover;
-    let mut list = div()
-        .id("library-menu")
-        .absolute()
-        .left(px(x))
-        .top(px(y))
-        .w(px(WIDTH))
-        .max_h(px(height))
-        .overflow_y_scroll()
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .bg(theme.panel)
-        .border_1()
-        .border_color(theme.track)
-        .shadow_md()
-        .flex()
-        .flex_col()
-        .font_family(theme.ui_family.clone())
-        .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-            if this.close_menu() {
-                cx.notify();
-            }
-        }))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    let view = (dress::f(viewport.width), dress::f(viewport.height));
+    let ticked = |rows: &[Entry]| rows.iter().any(|e| e.checked);
+    let measure = |window: &mut Window, rows: &[Entry]| {
+        let w = dress::width(window, theme, rows.iter().filter(|e| !e.rule()).map(|e| (e.label.as_ref(), e.hint.as_ref().map(|h| h.as_ref()), matches!(e.kind, Kind::Sub(_)))), ticked(rows));
+        // A long menu (the stocks) scrolls inside the window.
+        let h = dress::height(rows.iter().map(Entry::rule)).min(view.1 - 16.0);
+        (w, h)
+    };
+    let (w, h) = measure(window, &menu.entries);
+    let (x, y) = dress::place((dress::f(menu.at.x), dress::f(menu.at.y)), (w, h), view);
+    let main_ticked = ticked(&menu.entries);
+    let mut list = dress::panel(theme).id("library-menu").absolute().left(px(x)).top(px(y)).w(px(w)).max_h(px(h)).overflow_y_scroll().track_scroll(&menu.scroll);
+    let mut sub_top = None;
+    let mut row_y = y + 1.0 + dress::PAD - f32::from(menu.scroll.offset().y);
     for (i, e) in menu.entries.iter().enumerate() {
-        let Some(command) = e.command else {
-            list = list.child(div().my(px(4.0)).w_full().h(px(1.0)).bg(theme.line));
+        if e.rule() {
+            list = list.child(dress::rule(theme));
+            row_y += dress::RULE;
             continue;
-        };
-        let color = if e.enabled { theme.paper } else { theme.dim.opacity(0.45) };
-        let from = menu.from.clone();
-        let row = div()
+        }
+        let is_sub = matches!(e.kind, Kind::Sub(_));
+        if menu.sub == Some(i) {
+            sub_top = Some(row_y);
+        }
+        let lit = menu.hot == Some(i) || menu.sub == Some(i);
+        let row = dress::row(theme, dress::Row { label: &e.label, hint: e.hint.as_ref().map(|h| h.as_ref()), enabled: e.enabled, checked: e.checked, sub: is_sub, lit, ticked: main_ticked })
             .id(("library-menu-row", i))
-            .flex()
-            .items_center()
-            .w_full()
-            .h(px(ROW))
-            .px(px(10.0))
-            .gap(px(6.0))
-            .text_size(px(12.5))
-            .text_color(color)
-            .child(div().w(px(12.0)).text_color(theme.label).child(if e.checked { "✓" } else { "" }))
-            .child(div().flex_1().min_w_0().truncate().child(e.label.clone()))
-            .when_some(e.hint.clone(), |el, h| el.child(div().text_size(px(11.0)).text_color(theme.dim).child(h)))
-            .when(e.enabled, |el| {
-                el.cursor_pointer().hover(move |s| s.bg(hover)).on_click(cx.listener(move |this, _, window, cx| {
-                    this.menu = None;
-                    this.run_command(command, from.clone(), window, cx);
-                }))
-            });
+            .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
+                let Some(menu) = this.menu.as_mut() else { return };
+                if !*hovered {
+                    // Off a row: the lit row stays only while its submenu shows.
+                    if menu.hot == Some(i) && menu.sub != Some(i) {
+                        menu.hot = None;
+                        cx.notify();
+                    }
+                    return;
+                }
+                let live = menu.entries[i].live();
+                menu.hot = live.then_some(i);
+                menu.sub = (live && matches!(menu.entries[i].kind, Kind::Sub(_))).then_some(i);
+                menu.sub_hot = None;
+                cx.notify();
+            }));
+        let row = match (&e.kind, e.enabled) {
+            (Kind::Do(command), true) => {
+                let command = command.clone();
+                row.on_click(cx.listener(move |this, _, window, cx| this.choose(command.clone(), window, cx)))
+            }
+            _ => row,
+        };
         list = list.child(row);
+        row_y += dress::ROW;
     }
-    Some(deferred(list).with_priority(10).into_any_element())
+    let mut layer = div()
+        .id("library-menu-layer")
+        .absolute()
+        .inset_0()
+        // What's under it neither lights nor shows its tooltip.
+        .occlude()
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _w, cx| {
+            this.close_menu();
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _w, cx| {
+            this.close_menu();
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        .child(list.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()));
+    if let (Some(rows), Some(top)) = (menu.sub_entries(), sub_top) {
+        let (sw, sh) = measure(window, rows);
+        let (sx, sy) = dress::place_sub(x, w, top, (sw, sh), view);
+        let sub_ticked = ticked(rows);
+        let mut panel = dress::panel(theme).id("library-submenu").absolute().left(px(sx)).top(px(sy)).w(px(sw));
+        for (j, e) in rows.iter().enumerate() {
+            if e.rule() {
+                panel = panel.child(dress::rule(theme));
+                continue;
+            }
+            let row = dress::row(theme, dress::Row { label: &e.label, hint: e.hint.as_ref().map(|h| h.as_ref()), enabled: e.enabled, checked: e.checked, sub: false, lit: menu.sub_hot == Some(j), ticked: sub_ticked })
+                .id(("library-submenu-row", j))
+                .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
+                    let Some(menu) = this.menu.as_mut() else { return };
+                    let live = menu.sub_entries().and_then(|r| r.get(j)).is_some_and(Entry::live);
+                    if *hovered && live {
+                        menu.sub_hot = Some(j);
+                    } else if !*hovered && menu.sub_hot == Some(j) {
+                        menu.sub_hot = None;
+                    }
+                    cx.notify();
+                }));
+            let row = match (&e.kind, e.enabled) {
+                (Kind::Do(command), true) => {
+                    let command = command.clone();
+                    row.on_click(cx.listener(move |this, _, window, cx| this.choose(command.clone(), window, cx)))
+                }
+                _ => row,
+            };
+            panel = panel.child(row);
+        }
+        layer = layer.child(panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()));
+    }
+    Some(deferred(layer).with_priority(10).into_any_element())
+}
+
+/// The open menu's keys, as the Mac's menus: ↑ ↓ move, → and ← into and
+/// out of a submenu, Return or Space chooses, Esc closes (a submenu first),
+/// letters select the row they begin. It takes every key while open; a
+/// shortcut with ⌘ or Ctrl closes it and goes on.
+pub fn menu_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<NegsApp>) -> bool {
+    let Some(menu) = app.menu.as_mut() else { return false };
+    let k = &event.keystroke;
+    if k.modifiers.platform || k.modifiers.control {
+        app.menu = None;
+        cx.notify();
+        return false;
+    }
+    let mut chosen = None;
+    match k.key.as_str() {
+        "escape" => {
+            if menu.in_sub() {
+                menu.sub_hot = None;
+                menu.sub = None;
+            } else {
+                app.menu = None;
+            }
+        }
+        "down" => menu.step(1),
+        "up" => menu.step(-1),
+        "right" => {
+            if !menu.in_sub()
+                && let Some(i) = menu.hot
+                && matches!(menu.entries[i].kind, Kind::Sub(_))
+            {
+                menu.open_sub(i);
+            }
+        }
+        "left" => {
+            if menu.in_sub() {
+                menu.sub_hot = None;
+                menu.sub = None;
+            }
+        }
+        "enter" | "space" => {
+            if menu.in_sub() {
+                chosen = menu.sub_entries().and_then(|r| r.get(menu.sub_hot?)).filter(|e| e.live()).and_then(|e| e.command().cloned());
+            } else if let Some(i) = menu.hot {
+                match &menu.entries[i].kind {
+                    Kind::Sub(_) => menu.open_sub(i),
+                    Kind::Do(c) if menu.entries[i].enabled => chosen = Some(c.clone()),
+                    _ => {}
+                }
+            }
+        }
+        _ => {
+            if let Some(ch) = k.key_char.as_deref().filter(|c| c.chars().count() == 1 && !c.chars().all(char::is_control)) {
+                menu.type_select(ch, Instant::now());
+            }
+        }
+    }
+    if let Some(command) = chosen {
+        app.choose(command, window, cx);
+    }
+    cx.notify();
+    true
 }
 
 #[cfg(test)]
@@ -411,7 +770,7 @@ mod stock_menu_tests {
         assert!(menu.iter().any(|e| e.checked && e.label.as_ref() == "Kodak Gold 200"));
         assert_eq!(menu.last().map(|e| e.label.to_string()), Some(negs_app::negative::NAME.to_string()));
         // Headings can't be chosen.
-        assert!(menu.iter().any(|e| !e.enabled && e.command.is_some()));
+        assert!(menu.iter().any(|e| !e.enabled && e.command().is_some()));
     }
 
     #[test]
@@ -422,5 +781,61 @@ mod stock_menu_tests {
         assert!(entries.iter().any(|(_, e)| e.as_ref().is_some_and(|(id, _)| id == "kodak_gold_200")));
         let papers = stock_entries(&model, true, false);
         assert!(papers.iter().any(|(_, e)| e.as_ref().is_some_and(|(id, _)| id == "kodak_portra_endura")));
+    }
+}
+
+#[cfg(test)]
+mod keys_tests {
+    use super::*;
+
+    fn menu() -> MenuState {
+        let rate = (0..=2).map(|n| entry(if n == 0 { "None".to_string() } else { "★".repeat(n) }, None, true, false, Command::Rate(n as i64))).collect();
+        let entries = vec![
+            entry("Compare with 1", None, false, false, Command::CompareOffer),
+            rule(),
+            sub("Rating", true, rate),
+            entry("Copy Edits", None, true, false, Command::CopyEdits),
+            entry("Paste Edits", None, false, false, Command::PasteEdits),
+            entry("Duplicate", None, true, false, Command::Duplicate),
+            entry("Delete", None, true, false, Command::Trash),
+        ];
+        MenuState::new(Point::default(), entries)
+    }
+
+    #[test]
+    fn arrows_skip_rules_and_dimmed_rows_and_go_into_a_submenu() {
+        let mut m = menu();
+        m.step(1);
+        assert_eq!(m.hot, Some(2), "Compare is dimmed, then a rule");
+        m.open_sub(2);
+        assert_eq!((m.sub, m.sub_hot), (Some(2), Some(0)));
+        m.step(1);
+        assert_eq!(m.sub_hot, Some(1));
+        m.step(-1);
+        m.step(-1);
+        assert_eq!(m.sub_hot, Some(2), "round the end");
+        m.sub = None;
+        m.sub_hot = None;
+        m.step(1);
+        assert_eq!(m.hot, Some(3));
+        m.step(1);
+        assert_eq!(m.hot, Some(5), "Paste Edits is dimmed");
+    }
+
+    #[test]
+    fn typing_lights_the_first_row_the_letters_begin() {
+        let mut m = menu();
+        let t = Instant::now();
+        m.type_select("d", t);
+        assert_eq!(m.hot, Some(5));
+        m.type_select("e", t + Duration::from_millis(200));
+        assert_eq!(m.hot, Some(6), "\"de\": Delete");
+        m.type_select("c", t + Duration::from_millis(2000));
+        assert_eq!(m.hot, Some(3), "after a pause a new word; Compare is dimmed");
+        m.type_select("p", t + Duration::from_millis(4000));
+        assert_eq!(m.hot, Some(3), "nothing live begins with p: stays");
+        m.open_sub(2);
+        m.type_select("n", t + Duration::from_millis(6000));
+        assert_eq!(m.sub_hot, Some(0), "in a submenu, its rows");
     }
 }

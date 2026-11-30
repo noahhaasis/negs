@@ -335,7 +335,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn delete_sent(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete_sent(&mut self, kind: Kind, _window: &mut Window, cx: &mut Context<Self>) {
         if self.deleting || self.app.read(cx).model.batch_running() {
             return;
         }
@@ -353,15 +353,14 @@ impl SettingsView {
             .detach();
         };
         if kind == Kind::Classic {
-            let answer = window.prompt(
-                gpui::PromptLevel::Warning,
+            let alert = crate::alert::Alert::new(
                 "Delete the TIFFs sent to Lightroom Classic?",
                 Some("Lightroom Classic may still use them: photos it added from “Negs for Lightroom” go missing there."),
-                &["Delete", "Cancel"],
-                cx,
+                vec![crate::alert::Button::destructive("Delete"), crate::alert::Button::cancel("Cancel")],
             );
+            let answer = self.app.update(cx, |app, cx| app.ask_front(alert, cx));
             cx.spawn(async move |this, cx| {
-                if answer.await == Ok(0) {
+                if answer.recv().await.is_ok_and(|a| a.button == 0) {
                     let _ = this.update(cx, |view, cx| go(view, cx));
                 }
             })
@@ -552,8 +551,8 @@ impl Render for SettingsView {
                     let app_entity = self.app.clone();
                     button_row(
                         div().into_any_element(),
-                        render_outlined_button("settings-remove-app-data", "Remove All App Data and Quit…", app_data_wait.is_none(), None, &theme, cx, move |_: &mut SettingsView, window, cx| {
-                            app_entity.update(cx, |app, cx| app.remove_app_data(window, cx));
+                        render_outlined_button("settings-remove-app-data", "Remove All App Data and Quit…", app_data_wait.is_none(), None, &theme, cx, move |_: &mut SettingsView, _window, cx| {
+                            app_entity.update(cx, |app, cx| app.remove_app_data(cx));
                         }),
                     )
                 }
