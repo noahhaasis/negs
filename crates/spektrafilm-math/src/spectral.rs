@@ -1178,6 +1178,8 @@ pub fn hanatos2025_rgb_to_raw_with_matrix(
     let size = tc_lut.size;
     let channels = tc_lut.channels;
     assert_eq!(channels, 3);
+    assert_eq!(tc_lut.data.len(), size * size * channels);
+    assert_eq!(image.data.len(), image.width as usize * image.height as usize * 3);
 
     let white = matrix_white(rgb_to_adapted_xyz);
     let mut output = ImageBuf::new(image.width, image.height);
@@ -1205,11 +1207,12 @@ pub fn hanatos2025_rgb_to_raw_with_matrix(
             // Python: `lut[tc[0]_idx, tc[1]_idx]` — first axis = tc.0.
             let lut_x = tc.0 * (size - 1) as f64;
             let lut_y = tc.1 * (size - 1) as f64;
-            let interp = lut::bicubic_2d_f64(&tc_lut.data, size, size, channels, lut_x, lut_y);
+            let interp = lut::bicubic_2d_f64_rgb(&tc_lut.data, size, size, lut_x, lut_y);
             out[0] = crate::precision::from_f64(interp[0] * b);
             out[1] = crate::precision::from_f64(interp[1] * b);
             out[2] = crate::precision::from_f64(interp[2] * b);
         });
+    assert_eq!(output.data.len(), image.data.len());
     output
 }
 
@@ -1252,6 +1255,8 @@ pub fn hanatos2025_rgb_to_raw_prepared(
     let size = tc_lut.size;
     let channels = tc_lut.channels;
     assert_eq!(channels, 3);
+    assert_eq!(tc_lut.data.len(), size * size * channels);
+    assert_eq!(image.data.len(), image.width as usize * image.height as usize * 3);
 
     let white = colorspace::mat3_vec_f64(adapt, matrix_white(rgb_to_xyz));
     let mut output = ImageBuf::new(image.width, image.height);
@@ -1285,13 +1290,13 @@ pub fn hanatos2025_rgb_to_raw_prepared(
             let lut_x = tc.0 * (size - 1) as f64;
             let lut_y = tc.1 * (size - 1) as f64;
 
-            let interp = lut::bicubic_2d_f64(&tc_lut.data, size, size, channels, lut_x, lut_y);
+            let interp = lut::bicubic_2d_f64_rgb(&tc_lut.data, size, size, lut_x, lut_y);
 
             out[0] = crate::precision::from_f64(interp[0] * brightness);
             out[1] = crate::precision::from_f64(interp[1] * brightness);
             out[2] = crate::precision::from_f64(interp[2] * brightness);
         });
-
+    assert_eq!(output.data.len(), image.data.len());
     output
 }
 
