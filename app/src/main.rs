@@ -589,8 +589,12 @@ impl NegsApp {
         let arrived = self.thumbs.drain();
         if self.model.dirty != 0 || arrived {
             let synced = Instant::now();
+            let cpu = bench::counting().then(bench::thread_cpu).flatten();
             strip::sync(self);
             grid::sync(self);
+            if let Some(cpu) = cpu {
+                bench::note_sync(synced.elapsed().as_secs_f64(), bench::thread_cpu().map_or(0.0, |now| now - cpu));
+            }
             if trace_ui::on() {
                 trace_ui::record("sync", synced);
             }

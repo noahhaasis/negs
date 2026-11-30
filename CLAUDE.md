@@ -51,3 +51,11 @@ the app is `C:\Users\Noah\Projects\negs\windows\target\release\Negs.exe`. A
 branch gets a worktree under `negs\worktrees\<name>` with
 `C:\Users\Noah\.negs\wt.cmd <name> <mac-branch> [build]`; remove it when done.
 Don't clone the repo into `.negs` or make other `Projects\negs-*` folders.
+
+# Before a release
+
+After large changes to the GPUI app's strip, grid, thumbnails or UI-thread
+scheduling, run `scripts/prerelease_bench.py run --app <Negs> --machine mac`
+and `scripts/prerelease_bench.py pc --exe <Negs.exe>` (issue #24: a large
+folder kept the UI thread busy). Not in the development loop: the counting
+tests in `app/src/thumbs.rs` cover the known causes cheaply.
