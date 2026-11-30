@@ -327,12 +327,13 @@ SwiftUI captures; Windows is best effort, for the PC pass.
 ### L40 — Alerts
 - **SwiftUI & Win32:** a custom AlertSheet card.
 - **GPUI:** the OS's prompt.
-- **Decision:** keep native prompts for now (they take keyboard focus and screen readers for free); the export card shows the sheet's dress if this is revisited.
+- **Decision (revised 2026-11-30, Noah):** SwiftUI's card on both platforms (`app/src/alert.rs`): it drops from under the title bar, 440 wide, over the theme's dimming; Newsreader 20 600 heading, italic 16 detail, tick boxes, outlined buttons with the default rightmost and ↩. Return is the default, Esc the Cancel one (or the only one); alerts queue one at a time. Asked from Settings, the editing window comes forward. Every system prompt went: Delete, Remove App Data (and Retry), quit while exporting, Resume a batch, About, Lightroom's Delete Sent Copies, and on Windows the errors and notices (Windows' task dialog is gone). Lost: VoiceOver doesn't read it out (GPUI 0.2.2 can't announce); the keys still work.
+- Fixed on the way: deleting a preset now asks, as SwiftUI's `deletePreset` does (GPUI deleted at once).
 
 ### L41 — Large serif words (optical size)
 - **SwiftUI & Win32:** Newsreader's `opsz` follows the size, so the 21 pt tab words are set in a tighter cut.
 - **GPUI:** one static 16 pt cut for every size (L5). At 21 pt the tabs came out ~7% wider than SwiftUI's (Settings' "Photographs" 122 pt against 113).
-- **Decision:** three more static cuts at `opsz` 21 (`Newsreader-Negs-{500,600,700}-Display.ttf`, fontTools' instancer from `macos/Fonts/Newsreader-Negs.ttf`, families "Newsreader Negs N Display"), taken by upright 500–700 words from 19 pt up: the inspector's and Settings' tabs, the export card's title. Measured after: within 1–2 px of SwiftUI. Hints (13 pt italic) keep the 16 pt cut and set ~3% narrower than SwiftUI's, so they wrap a word later; left as is.
+- **Decision:** three more static cuts at `opsz` 21 (`Newsreader-Negs-{500,600,700}-Display.ttf`, fontTools' instancer from `macos/Fonts/Newsreader-Negs.ttf`, families "Newsreader Negs N Display"), taken by upright 500–700 words from 19 pt up: the inspector's and Settings' tabs, the export card's title. Measured after: within 1–2 px of SwiftUI. Small words: see L45.
 
 ### L42 — Settings, checked against SwiftUI
 - Section rules came out short (a percentage width inside the scroll view): the page is now 440 wide, and the rules run full width as in SwiftUI.
@@ -348,5 +349,15 @@ SwiftUI captures; Windows is best effort, for the PC pass.
 - **GPUI, both platforms:** as SwiftUI. Emptying removes the developed thumbnails and kept develops; those on screen stay until each is developed again (`Thumbs::emptied`). Removal asks (native prompt), stops the helpers, updater and thumbnails without saving the session, window place or preferences, removes the settings and cache folders (`session::remove_app_data`; `%APPDATA%\Negs` and `%LOCALAPPDATA%\Negs` on Windows), offers Retry if something stays, and quits. It waits, with SwiftUI's reason in `label`, while a save, an export or a batch runs. WinSparkle's own registry state on Windows is left.
 - Found on the way: switching to a shorter tab never shrank the window (the page took the scroll area's height), and a taller one fitted one event late. The page now keeps its own height and the window is resized as the page is laid out.
 
+### L44 — Context menus (Noah, 2026-11-30)
+- **SwiftUI & Win32:** the system's menus. SwiftUI's photograph menu (`LibraryContextMenu`): Edit Photograph (grid), the compare offer; Rating › and Flag › as submenus; the edits ("to 3 Photographs"); Export and Lightroom; Duplicate and Reset Edits; Move to Trash…; Show in Finder. No shortcuts shown. It acts on the photograph clicked, or the selection it's in, and leaves the selection alone (`contextTargets`).
+- **GPUI:** a drawn popover: rounded 6, opaque, ratings and flags listed flat with their keys, twice as tall; Win32's Photo menu items (Delete Rejected, Advance After Rating). It selected the frame clicked, and in Photo view every command acted on the **open** photograph: right-click another frame › Move to Trash… asked to trash the open one.
+- **Decision (Noah: drawn, matched, with the submenus):** drawn as the Mac's own (`widgets/menu.rs`): 13 pt words in 24 pt rows, 5 above and below, rules 11, rounded 10, the lit row a rounded band inset 5, ticks in a column only when the menu has one, › for submenus, which open beside their row (left at the window's edge). SwiftUI's items and targets on both platforms ("Recycle Bin", "Show in Explorer", and Win32's shortcuts at the right on Windows). Keys as the Mac's menus: ↑ ↓ (skipping rules and dimmed rows), → ← into and out of a submenu, Return or Space, Esc (a submenu first), and type to select: letters typed within a second light the first row they begin. A click outside closes it and goes no further; it closes when the window goes to the back or an alert comes. No tooltips or hovering under it. The stock, filter and preset menus use it too (the preset menu is SwiftUI's: Apply, Rename, Export…, Delete…), and off the Mac the menu bar's menus take the same dress.
+- The model's commands take the menu's targets through `Model::set_acting_on` (`context_targets`); Export of another frame is a batch of it.
+
+### L45 — Small words (optical size)
+- **SwiftUI:** `opsz` = the size, so 13 pt hints are set in the 13 pt cut, ~8% wider than the 16 pt cut GPUI used for every size below 19. Measured: Output's "Resizes before film simulation, including halation" 549 px in SwiftUI, 507 in GPUI, so GPUI fitted "and" on the first line.
+- **Decision:** regular and italic 400 cut at `opsz` 13 and 14.5 (`Newsreader-Negs-[Italic-]400-Small{13,14}.ttf`, families "Newsreader Negs Small 13/14"), taken by regular words under 15.25 pt, the nearer cut by size; every size from 12 to 15 is within ~1.5% of SwiftUI. Measured after: the same line 549 px, wrapping as SwiftUI's.
+
 ### Still to check
-- Everything on Windows (the PC pass).
+- Everything on Windows (the PC pass), the menus and alert card included; the Windows build wasn't compiled here (no Windows SDK on the Mac).

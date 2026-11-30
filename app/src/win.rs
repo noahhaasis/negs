@@ -13,9 +13,8 @@
 //! - the taskbar button grouped with the Start menu's shortcut
 //!   (AppUserModelID `dev.negs.app`, as `installer.iss` gives it).
 //!
-//! Off Windows these do nothing, and errors use GPUI's prompt.
+//! Off Windows these do nothing.
 
-use gpui::Window;
 
 /// What the taskbar button shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,46 +115,6 @@ mod imp {
                 let _ = FlashWindowEx(&info);
             }
         }
-    }
-
-    /// A TaskDialog titled "Negs"; the index of the button pressed.
-    pub fn task_dialog(owner: isize, error: bool, instruction: &str, content: &str, details: Option<&str>, buttons: &[&str]) -> usize {
-        let title = HSTRING::from("Negs");
-        let instruction = HSTRING::from(instruction);
-        let content = HSTRING::from(content);
-        let details = details.map(HSTRING::from);
-        let labels: Vec<HSTRING> = buttons.iter().map(|b| HSTRING::from(*b)).collect();
-        let list: Vec<TASKDIALOG_BUTTON> = labels.iter().enumerate().map(|(i, l)| TASKDIALOG_BUTTON { nButtonID: 100 + i as i32, pszButtonText: PCWSTR(l.as_ptr()) }).collect();
-        let mut config = TASKDIALOGCONFIG {
-            cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
-            hwndParent: HWND(owner as *mut _),
-            dwFlags: TDF_POSITION_RELATIVE_TO_WINDOW | TDF_SIZE_TO_CONTENT | TDF_ALLOW_DIALOG_CANCELLATION,
-            pszWindowTitle: PCWSTR(title.as_ptr()),
-            pszMainInstruction: PCWSTR(instruction.as_ptr()),
-            pszContent: if content.is_empty() { PCWSTR::null() } else { PCWSTR(content.as_ptr()) },
-            cButtons: list.len() as u32,
-            pButtons: if list.is_empty() { std::ptr::null() } else { list.as_ptr() },
-            dwCommonButtons: if list.is_empty() { TDCBF_OK_BUTTON } else { TASKDIALOG_COMMON_BUTTON_FLAGS(0) },
-            ..Default::default()
-        };
-        config.Anonymous1.pszMainIcon = if error { TD_ERROR_ICON } else { TD_INFORMATION_ICON };
-        if let Some(d) = &details {
-            config.pszExpandedInformation = PCWSTR(d.as_ptr());
-            let see = HSTRING::from("See details");
-            let hide = HSTRING::from("Hide details");
-            config.pszCollapsedControlText = PCWSTR(see.as_ptr());
-            config.pszExpandedControlText = PCWSTR(hide.as_ptr());
-            let mut pressed = 0;
-            unsafe {
-                let _ = TaskDialogIndirect(&config, Some(&mut pressed), None, None);
-            }
-            return (pressed - 100).max(0) as usize;
-        }
-        let mut pressed = 0;
-        unsafe {
-            let _ = TaskDialogIndirect(&config, Some(&mut pressed), None, None);
-        }
-        (pressed - 100).max(0) as usize
     }
 
     unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
@@ -279,40 +238,6 @@ mod imp {
 }
 
 pub use imp::*;
-
-/// Shows an error: its first sentence as the instruction, the rest below
-/// it, an exporter's log as details.
-pub fn show_error(window: &mut Window, cx: &mut gpui::App, message: &str, error: bool) {
-    let (instruction, content, details) = split_error(message);
-    show_message(window, cx, &instruction, &content, details, error);
-}
-
-/// A dialog with one button that waits for nothing: it runs after the
-/// update that raised it.
-pub fn show_message(window: &mut Window, cx: &mut gpui::App, instruction: &str, content: &str, details: Option<String>, error: bool) {
-    #[cfg(windows)]
-    {
-        let owner = owner(window);
-        let (instruction, content) = (instruction.to_string(), content.to_string());
-        cx.foreground_executor()
-            .spawn(async move {
-                task_dialog(owner, error, &instruction, &content, details.as_deref(), &[]);
-            })
-            .detach();
-    }
-    #[cfg(not(windows))]
-    {
-        let mut detail = content.to_string();
-        if let Some(log) = details {
-            // The last lines of the log: the dialog has no details pane.
-            let tail: Vec<&str> = log.lines().rev().take(12).collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            detail = format!("{detail}\n\n{}", tail.join("\n")).trim().to_string();
-        }
-        let level = if error { gpui::PromptLevel::Critical } else { gpui::PromptLevel::Info };
-        let _ = window.prompt(level, instruction, (!detail.is_empty()).then_some(detail.as_str()), &["OK"], cx);
-    }
-}
 
 #[cfg(test)]
 mod tests {

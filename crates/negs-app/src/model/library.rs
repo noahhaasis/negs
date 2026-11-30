@@ -46,6 +46,9 @@ pub struct Shelf {
     pub enabled: bool,
     /// The grid shows: ratings, flags and edits act on its selection.
     pub in_grid: bool,
+    /// While a context menu's command runs: the photographs it was opened
+    /// on (`Model::acting_on`), which every command's targets become.
+    acting_on: Option<Vec<Item>>,
 }
 
 impl Default for Shelf {
@@ -66,6 +69,7 @@ impl Default for Shelf {
             serial: 0,
             enabled: !cfg!(test),
             in_grid: false,
+            acting_on: None,
         }
     }
 }
@@ -102,6 +106,9 @@ impl Model {
     /// Rating and flag commands act on the open photograph only, as in the
     /// Mac's edit view: a forgotten selection never rates twenty photographs.
     pub fn rating_targets(&self) -> Vec<Item> {
+        if let Some(targets) = &self.shelf.acting_on {
+            return targets.clone();
+        }
         if self.shelf.in_grid {
             let targets = self.shelf.selection.ordered(&self.shown_items());
             if !targets.is_empty() {
@@ -114,12 +121,49 @@ impl Model {
     /// Paste Edits, Paste from Previous, Reset Edits and Duplicate act on the
     /// strip's selection while it shows, else the open photograph.
     pub fn edit_targets(&self) -> Vec<Item> {
+        if let Some(targets) = &self.shelf.acting_on {
+            return targets.clone();
+        }
         let Some(open) = self.library_item() else { return vec![] };
         if !(self.prefs.filmstrip_visible || self.shelf.in_grid) || self.shelf.selection.selected().is_empty() {
             return vec![open];
         }
         let targets = self.shelf.selection.ordered(&self.shown_items());
         if targets.is_empty() { vec![open] } else { targets }
+    }
+
+    /// What a context menu opened on `item` acts on: the selection when the
+    /// item is in it, else the item alone; the selection stays as it was
+    /// (`contextTargets`).
+    pub fn context_targets(&self, item: &Item) -> Vec<Item> {
+        if self.shelf.selection.contains(item) {
+            let targets = self.shelf.selection.ordered(&self.shown_items());
+            if !targets.is_empty() {
+                return targets;
+            }
+        }
+        vec![item.clone()]
+    }
+
+    /// A context menu's command acting on other photographs than the open
+    /// one alone: Export is then a batch.
+    pub fn acting_on_others(&self) -> bool {
+        self.shelf.acting_on.as_ref().is_some_and(|t| self.library_item().is_none_or(|open| t.as_slice() != [open]))
+    }
+
+    /// Sets (None: clears) what every command's targets are, around a
+    /// context menu's command (`acting_on`).
+    pub fn set_acting_on(&mut self, targets: Option<Vec<Item>>) {
+        self.shelf.acting_on = targets;
+    }
+
+    /// Runs `f` with every command's targets (rating, edits, export,
+    /// Lightroom, delete) being `targets`: a context menu's command.
+    pub fn acting_on<R>(&mut self, targets: Vec<Item>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let before = self.shelf.acting_on.replace(targets);
+        let out = f(self);
+        self.shelf.acting_on = before;
+        out
     }
 
     /// Library commands wait for the library, and for a crop to be done.

@@ -8,6 +8,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alert;
 mod bench;
 mod canvas;
 mod color_display;
@@ -255,6 +256,10 @@ pub struct NegsApp {
     pub settings_window: Option<gpui::WindowHandle<settings_window::SettingsView>>,
     /// The library's context or filter menu, when open.
     pub menu: Option<MenuState>,
+    /// The alert sheet and the alerts waiting (L40).
+    pub alerts: alert::Alerts,
+    /// The editing window: an alert asked from Settings brings it forward.
+    pub main_window: gpui::AnyWindowHandle,
     /// Status-bar `Original ⌄` upward mode/reference menu (`L27`).
     pub original_menu_open: bool,
     /// `NEGS_FRAME_BENCH`: the app driving itself and timing its frames.
@@ -385,6 +390,10 @@ impl NegsApp {
         // Back from another app: the folder as it left it, and Lightroom
         // installed meanwhile or photos added there (`WM_ACTIVATEAPP`).
         cx.observe_window_activation(window, |this, window, cx| {
+            // A menu closes when the window goes to the back, as the Mac's.
+            if !window.is_window_active() && this.close_menu() {
+                cx.notify();
+            }
             // A profile chosen in the system's settings meanwhile.
             if window.is_window_active() {
                 this.recheck_display_profile(window, cx);
@@ -435,6 +444,8 @@ impl NegsApp {
             menu_lightroom: Vec::new(),
             menu_recent: Vec::new(),
             menu: None,
+            alerts: alert::Alerts::default(),
+            main_window: window.window_handle(),
             original_menu_open: false,
             bench: bench::Bench::from_env(),
             startup,
@@ -644,7 +655,7 @@ impl NegsApp {
 
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
         self.inspector.close_popovers();
-        self.presets.close_context_menu();
+        self.close_menu();
         self.model.toggle_inspector();
         self.after_model_update(cx);
         cx.notify();
@@ -652,7 +663,7 @@ impl NegsApp {
 
     pub fn toggle_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
         self.inspector.close_popovers();
-        self.presets.close_context_menu();
+        self.close_menu();
         self.model.toggle_pane(pane);
         self.after_model_update(cx);
         cx.notify();
@@ -791,7 +802,8 @@ impl NegsApp {
             "Version {}\n\nNegs is built on Andrea Volpato's spektrafilm, the spectral film simulation behind every stock, and turbasvin's spektrafilm-rs, the Rust port that runs it on the GPU.\n\nLicensed under the GNU General Public License, version 3.",
             env!("CARGO_PKG_VERSION")
         );
-        let _ = window.prompt(gpui::PromptLevel::Info, "Negs", Some(&detail), &["OK"], cx);
+        let _ = window;
+        self.tell(alert::Alert::note("Negs", Some(&detail)), cx);
     }
 
     /// Quitting cancels an export or a batch in flight, so it asks first
@@ -817,9 +829,13 @@ impl NegsApp {
         } else {
             ("An export is still in progress.", "Quitting cancels it. Any existing file at the destination is left unchanged.")
         };
-        let answer = window.prompt(gpui::PromptLevel::Warning, message, Some(detail), &["Continue Exporting", "Quit"], cx);
+        let _ = window;
+        if self.alerts.showing() {
+            return;
+        }
+        let answer = self.ask(alert::Alert::new(message, Some(detail), vec![alert::Button::cancel("Continue Exporting"), alert::Button::new("Quit")]), cx);
         cx.spawn(async move |this, cx| {
-            if answer.await == Ok(1) {
+            if answer.recv().await.is_ok_and(|a| a.button == 1) {
                 let _ = this.update(cx, |app, cx| {
                     app.shutdown_cleanly();
                     cx.quit();
@@ -863,12 +879,12 @@ impl NegsApp {
         if self.bench.is_none() {
             if cfg!(target_os = "windows") {
                 if let Some(error) = self.model.error.take() {
-                    win::show_error(window, cx, &error, true);
+                    self.tell(alert::Alert::error(&error), cx);
                 }
             }
             // A notice (presets imported) has nowhere else to show.
             if let Some((message, explanation)) = self.model.notice.take() {
-                win::show_message(window, cx, &message, &explanation, None, false);
+                self.tell(alert::Alert::note(message, Some(&explanation)), cx);
             }
         }
         let progress = match self.model.batch.as_ref().filter(|_| self.model.batch_running()) {
@@ -919,7 +935,7 @@ impl NegsApp {
     /// Remove All App Data and Quit… (`removeAllAppData`): asks, stops
     /// everything that writes to the profile without saving, removes it,
     /// and quits. Original photographs, sidecars and exports stay.
-    pub fn remove_app_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn remove_app_data(&mut self, cx: &mut Context<Self>) {
         if self.shut_down || self.app_data_busy() {
             return;
         }
@@ -931,9 +947,13 @@ impl NegsApp {
         let detail = format!(
             "This removes your settings, presets, saved editing session and caches. Your current adjustments will be discarded. Original photographs and exported images are kept.\n\n{after}"
         );
-        let answer = window.prompt(gpui::PromptLevel::Warning, "Remove all Negs app data and quit?", Some(&detail), &["Cancel", "Remove App Data and Quit"], cx);
-        cx.spawn_in(window, async move |this, cx| {
-            if answer.await != Ok(1) {
+        // Asked from Settings: the editing window comes forward to ask.
+        let answer = self.ask_front(
+            alert::Alert::new("Remove all Negs app data and quit?", Some(&detail), vec![alert::Button::cancel("Cancel"), alert::Button::destructive("Remove App Data and Quit")]),
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if !answer.recv().await.is_ok_and(|a| a.button == 1) {
                 return;
             }
             // Anything started while it was asking keeps the data.
@@ -959,11 +979,11 @@ impl NegsApp {
                 if failures.is_empty() {
                     break;
                 }
-                let retry = this.update_in(cx, |_, window, cx| {
-                    window.prompt(gpui::PromptLevel::Critical, "Some app data could not be removed.", Some(&failures.join("\n\n")), &["Retry", "Quit"], cx)
+                let retry = this.update(cx, |app, cx| {
+                    app.ask(alert::Alert::new("Some app data could not be removed.", Some(&failures.join("\n\n")), vec![alert::Button::new("Retry"), alert::Button::cancel("Quit")]), cx)
                 });
                 let Ok(answer) = retry else { break };
-                if answer.await != Ok(0) {
+                if !answer.recv().await.is_ok_and(|a| a.button == 0) {
                     break;
                 }
             }
@@ -1121,7 +1141,8 @@ impl gpui::Render for NegsApp {
             self.bench = Some(bench);
         }
         thumbs::flush_drops(window);
-        tooltip::set_quiet(self.inspector.active_slider_drag.is_some());
+        // None over an open menu or alert either.
+        tooltip::set_quiet(self.inspector.active_slider_drag.is_some() || self.menu.is_some() || self.alerts.showing());
         self.windows_chrome(window, cx);
         if std::mem::take(&mut self.resume_offer) && self.bench.is_none() {
             batch_view::offer_resume(self, window, cx);
@@ -1163,6 +1184,7 @@ impl gpui::Render for NegsApp {
         let strip_el = if image_only { None } else { strip_el };
         let menu_el = library_menu::render_menu(self, window, cx);
         let card_el = export_card::render(self, window, cx);
+        let alert_el = alert::render(self, window, cx);
         let menu_scrim = menu_bar::render_scrim(self, cx);
         let batch_el = batch_view::render_popover(self, cx);
         self.stamp_startup("inspector_shown");
@@ -1180,7 +1202,7 @@ impl gpui::Render for NegsApp {
         div()
             .id("negs-app-root")
             .track_focus(&self.focus_handle)
-            .key_context(if self.export_card.is_some() {
+            .key_context(if self.export_card.is_some() || self.alerts.showing() || self.menu.is_some() {
                 "NegsApp Modal"
             } else if self.menu_bar.is_some() {
                 "NegsApp MenuBar"
@@ -1189,6 +1211,11 @@ impl gpui::Render for NegsApp {
             })
             // The menu bar's keys come first (off the Mac): Alt, F10, Alt+letter, and all keys while it has focus.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // An alert takes every key, then an open menu.
+                if alert::key(this, event.keystroke.key.as_str(), cx) || library_menu::menu_key(this, event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if menu_bar::key(this, event, window, cx) {
                     cx.stop_propagation();
                 }
@@ -1625,6 +1652,7 @@ impl gpui::Render for NegsApp {
             .when_some(menu_scrim, |el, scrim| el.child(scrim))
             .when_some(batch_el, |el, popover| el.child(popover))
             .when_some(card_el, |el, card| el.child(card))
+            .when_some(alert_el, |el, alert| el.child(alert))
     }
 }
 
