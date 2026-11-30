@@ -35,6 +35,105 @@
       "negs_built": true
     },
     {
+      "id": "agfa_ultra_100",
+      "name": "Agfa Ultra 100",
+      "paper": false,
+      "positive": false,
+      "bw": false,
+      "group": "Color Negative",
+      "target": "fujifilm_crystal_archive_typeii",
+      "times": [],
+      "grain": {
+        "density_min": [
+          0.03,
+          0.03,
+          0.03
+        ],
+        "particle_scale_sublayers": [
+          1.0,
+          0.4,
+          0.25
+        ],
+        "rms_granularity": [
+          3.8,
+          3.8,
+          3.8
+        ],
+        "uniformity": [
+          0.97,
+          0.97,
+          0.97
+        ]
+      },
+      "negs_built": true
+    },
+    {
+      "id": "agfa_vista_400",
+      "name": "Agfa Vista 400",
+      "paper": false,
+      "positive": false,
+      "bw": false,
+      "group": "Color Negative",
+      "target": "fujifilm_crystal_archive_typeii",
+      "times": [],
+      "grain": {
+        "density_min": [
+          0.03,
+          0.03,
+          0.03
+        ],
+        "particle_scale_sublayers": [
+          1.0,
+          0.4,
+          0.25
+        ],
+        "rms_granularity": [
+          4.5,
+          4.5,
+          4.5
+        ],
+        "uniformity": [
+          0.97,
+          0.97,
+          0.97
+        ]
+      },
+      "negs_built": true
+    },
+    {
+      "id": "agfa_vista_800",
+      "name": "Agfa Vista 800",
+      "paper": false,
+      "positive": false,
+      "bw": false,
+      "group": "Color Negative",
+      "target": "fujifilm_crystal_archive_typeii",
+      "times": [],
+      "grain": {
+        "density_min": [
+          0.03,
+          0.03,
+          0.03
+        ],
+        "particle_scale_sublayers": [
+          1.0,
+          0.4,
+          0.25
+        ],
+        "rms_granularity": [
+          5.0,
+          5.0,
+          5.0
+        ],
+        "uniformity": [
+          0.97,
+          0.97,
+          0.97
+        ]
+      },
+      "negs_built": true
+    },
+    {
       "id": "cinestill_400d",
       "name": "CineStill 400D",
       "paper": false,
