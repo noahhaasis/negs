@@ -588,8 +588,12 @@ impl NegsApp {
         self.thumbs.set_folder(folder);
         let arrived = self.thumbs.drain();
         if self.model.dirty != 0 || arrived {
+            let synced = Instant::now();
             strip::sync(self);
             grid::sync(self);
+            if trace_ui::on() {
+                trace_ui::record("sync", synced);
+            }
         }
 
         self.model.dirty = 0;

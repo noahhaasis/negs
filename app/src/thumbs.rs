@@ -30,6 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 
 use gpui::{RenderImage, Window};
 use negs_app::edited_store::{self, Store};
@@ -224,11 +225,51 @@ fn arrivals() -> &'static Mutex<Vec<Arrived>> {
     ARRIVALS.get_or_init(Mutex::default)
 }
 
-/// Hands a worker's result to the UI thread and wakes it.
+/// How long results gather before the UI thread is woken for them.
+const DELIVERY_WAIT: Duration = Duration::from_millis(50);
+
+/// Hands a worker's result to the UI thread, which is woken once for every
+/// result that arrives within `DELIVERY_WAIT`. Each wake syncs the strip and
+/// grid, which visits every cell, so one per thumbnail kept the UI thread
+/// busy while a large folder's thumbnails arrived (issue #24). The wake is a
+/// task posted from a thread of its own: a task posted at once would take the
+/// first result in alone, and `Host::after` only works on the UI thread.
+/// Anything else that updates the model takes waiting results in sooner.
 fn deliver(arrived: Arrived) {
-    arrivals().lock().unwrap_or_else(|e| e.into_inner()).push(arrived);
-    host::post(|model| model.dirty |= dirty::STRIP);
+    let mut waiting = arrivals().lock().unwrap_or_else(|e| e.into_inner());
+    waiting.push(arrived);
+    if waiting.len() == 1 {
+        drop(waiting);
+        wake_later();
+    }
 }
+
+/// Posts an empty task `DELIVERY_WAIT` after it's asked: the update after it
+/// drains the results (`NegsApp::after_model_update`).
+fn wake_later() {
+    static WAKER: OnceLock<Option<Mutex<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
+    let waker = WAKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let spawned = std::thread::Builder::new().name("negs-thumb-wake".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                std::thread::sleep(DELIVERY_WAIT);
+                while rx.try_recv().is_ok() {}
+                WAKES.fetch_add(1, Ordering::Relaxed);
+                host::post(|_| {});
+            }
+        });
+        spawned.ok().map(|_| Mutex::new(tx))
+    });
+    match waker {
+        Some(tx) => {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(());
+        }
+        None => host::post(|model| model.dirty |= dirty::STRIP),
+    }
+}
+
+/// Wakes posted for arrivals so far (the counting test).
+static WAKES: AtomicU64 = AtomicU64::new(0);
 
 /// `Host::thumbnail_filed`: the open photograph's thumbnail, filed from its
 /// preview as it was left; converted here, on the filing thread.
@@ -257,7 +298,43 @@ pub fn want(model: &Model, item: &Item, unedited: Option<&str>) -> Want {
     let Some(library) = &model.shelf.library else { return none };
     let Some(file) = library.file(item) else { return none };
     let Some(look) = library.look(item).or(unedited) else { return none };
-    Want { item: item.clone(), key: edited_store::thumbnails().key(file, item, look), loose: Store::loose_key(file, item, look) }
+    let engine = edited_store::thumbnails().engine();
+    KEYS.with(|keys| {
+        let mut keys = keys.borrow_mut();
+        let known = keys.get(item).filter(|k| k.size == file.size && k.modified == file.modified && k.look == look && k.engine == engine);
+        if let Some(known) = known {
+            return Want { item: item.clone(), key: known.key.clone(), loose: known.loose.clone() };
+        }
+        KEYS_MADE.with(|made| made.set(made.get() + 1));
+        let want = Want { item: item.clone(), key: edited_store::thumbnails().key(file, item, look), loose: Store::loose_key(file, item, look) };
+        if keys.len() >= KEYS_KEPT {
+            keys.clear();
+        }
+        let known = KnownKeys { size: file.size, modified: file.modified, look: look.to_owned(), engine, key: want.key.clone(), loose: want.loose.clone() };
+        keys.insert(item.clone(), known);
+        want
+    })
+}
+
+/// An item's keys and what they were made from. Every sync asks every
+/// cell's keys, and hashing them anew each time was most of a large
+/// folder's sync (issue #24).
+struct KnownKeys {
+    size: Option<u64>,
+    modified: Option<std::time::SystemTime>,
+    look: String,
+    engine: Option<String>,
+    key: Option<String>,
+    loose: Option<String>,
+}
+
+/// Enough for a few large folders; past it the keys are made again.
+const KEYS_KEPT: usize = 50_000;
+
+thread_local! {
+    static KEYS: std::cell::RefCell<HashMap<Item, KnownKeys>> = std::cell::RefCell::new(HashMap::new());
+    /// Keys made rather than remembered on this thread (the counting test).
+    static KEYS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The unedited look, once a library is open.
@@ -909,6 +986,97 @@ mod tests {
             curves: [srgb_curve.clone(), srgb_curve.clone(), srgb_curve],
         };
         profile.transform(Path::new("Display P3")).expect("Display P3 transform")
+    }
+
+    /// A folder of `count` small files that list as photographs.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(tag: &str, count: usize) -> Folder {
+            let dir = std::env::temp_dir().join(format!("negs-gpui-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("photos")).unwrap();
+            for i in 0..count {
+                std::fs::write(dir.join("photos").join(format!("DSC{i:05}.jpg")), b"jpg").unwrap();
+            }
+            Folder(dir)
+        }
+
+        fn model(&self) -> Model {
+            let config = negs_library::Config {
+                data: Path::new(env!("CARGO_MANIFEST_DIR")).join("../data"),
+                app: "test".into(),
+                bin: Box::new(negs_library::FolderBin::new(self.0.join("bin"))),
+                pairing: true,
+                sidecars: true,
+                id_seed: Some(7),
+            };
+            let mut model = Model::new(negs_app::session::Preferences::default());
+            model.shelf.library = Some(negs_library::Library::new(self.0.join("photos"), config).unwrap());
+            model
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Issue #24: every strip and grid sync asks every cell's keys. A large
+    /// folder's are hashed once, and again only when what they're made of
+    /// changes (here the engine), not once per sync.
+    #[test]
+    fn a_large_folders_keys_are_made_once_not_per_sync() {
+        let _serial = serial();
+        let folder = Folder::new("keys", 3000);
+        let model = folder.model();
+        let items = model.shown_items();
+        assert_eq!(items.len(), 3000);
+        let engine = edited_store::thumbnails().engine();
+        edited_store::thumbnails().set_engine(Some("engine-a".into()));
+        let made = || KEYS_MADE.with(|m| m.get());
+        // What a sync asks: the strip's cells (the grid shows the same).
+        let sync = || -> Vec<Want> { crate::strip::cells(&model, &[]).into_iter().map(|c| c.want).collect() };
+        let before = made();
+        let first = sync();
+        assert!(first.iter().all(|w| w.key.is_some() && w.loose.is_some()));
+        for _ in 0..10 {
+            assert_eq!(sync(), first, "remembered keys are the keys");
+        }
+        assert_eq!(made() - before, 3000, "made once for 11 syncs");
+        edited_store::thumbnails().set_engine(Some("engine-b".into()));
+        let changed = sync();
+        assert_eq!(made() - before, 6000, "made again under a new engine");
+        assert_ne!(changed[0].key, first[0].key);
+        assert_eq!(changed[0].loose, first[0].loose, "the loose key ignores the engine");
+        edited_store::thumbnails().set_engine(engine);
+    }
+
+    /// Issue #24: thumbnails arriving together wake the UI thread once, not
+    /// once each (every wake syncs the strip and grid).
+    #[test]
+    fn results_arriving_together_wake_the_ui_once() {
+        let _serial = serial();
+        let mut thumbs = Thumbs::default();
+        thumbs.drain();
+        let wakes = WAKES.load(Ordering::Relaxed);
+        let workers: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(|| (0..50).for_each(|_| deliver(Arrived::Headers { ratios: vec![] }))))
+            .collect();
+        workers.into_iter().for_each(|w| w.join().unwrap());
+        std::thread::sleep(DELIVERY_WAIT * 4);
+        // One, or a few on a busy machine; not one per result.
+        let woken = WAKES.load(Ordering::Relaxed) - wakes;
+        assert!((1..=3).contains(&woken), "200 results, {woken} wakes");
+        assert!(thumbs.drain(), "all waiting");
+        assert!(!thumbs.drain());
+        // Taken in early (another update drained them): the next result
+        // wakes the UI thread again.
+        deliver(Arrived::Headers { ratios: vec![] });
+        std::thread::sleep(DELIVERY_WAIT * 4);
+        assert_eq!(WAKES.load(Ordering::Relaxed) - wakes, woken + 1);
+        thumbs.drain();
     }
 
     #[test]
