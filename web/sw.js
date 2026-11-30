@@ -19,10 +19,13 @@
 // the cache is only the fallback, so a running server always wins.
 const BUILD = /*BUILD*/ { version: "unbuilt", dev: true, files: {} } /*END*/;
 
-const FILES = "negs-files", META = "negs-meta";
 const scope = self.registration.scope;
+// Caches and channels are named per app path: /try and /beta share one origin
+// and must never prune each other's files. "" for /try/ and the dev server.
+const NS = ((seg) => (seg && seg !== "try" ? `${seg}:` : ""))(new URL(scope).pathname.split("/")[1]);
+const FILES = `${NS}negs-files`, META = `${NS}negs-meta`;
 const key = (path, sha) => `${new URL(path, scope)}?sha256=${sha}`;
-const offline = new BroadcastChannel("negs-offline");
+const offline = new BroadcastChannel(`${NS}negs-offline`);
 
 // ---- Builds and the pages using them -----------------------------------------
 
@@ -81,7 +84,7 @@ async function cleanUp() {
   const files = await caches.open(FILES);
   for (const request of await files.keys()) if (!keep.has(request.url)) await files.delete(request);
   // Caches of any other name are an earlier scheme's.
-  for (const name of await caches.keys()) if (name.startsWith("negs-") && name !== FILES && name !== META) await caches.delete(name);
+  for (const name of await caches.keys()) if (name.startsWith(`${NS}negs-`) && name !== FILES && name !== META) await caches.delete(name);
 }
 
 // ---- Downloading -------------------------------------------------------------

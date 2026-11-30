@@ -1,0 +1,557 @@
+{
+ "note": "Kodak colour reversal films from Kodak's own technical data sheets: per stock, the build settings ('stocks') and the extraction spec ('extraction'). Procedure: docs/adding-film-stocks.md D11. Charts are vector polylines in one ink on tick-marked or gridded frames (extract_pdf.py options ticks, polyline, grid_width; select sort min_y).",
+ "stocks": {
+  "kodak_ektachrome_e100s": {
+   "stock": "kodak_ektachrome_e100s",
+   "name": "Kodak Ektachrome E100S",
+   "type": "positive",
+   "support": "film",
+   "stage": "filming",
+   "use": "still",
+   "antihalation": "strong",
+   "target_print": null,
+   "channel_model": "color",
+   "densitometer": "status_A",
+   "log_sensitivity_density_over_min": 1.0,
+   "viewing_illuminant": "D50",
+   "data_trustability": 1.0,
+   "neutral_grey_Y": 0.184,
+   "reference_illuminant": "D55",
+   "ships": true,
+   "product_code": "E100S",
+   "iso": 100,
+   "rms_granularity_datasheet": 10,
+   "rms_conditions": "diffuse RMS granularity x 1000, read at a gross diffuse visual density of 1.0, 48 um aperture, 12x magnification",
+   "exposure_as_printed": "Daylight, 1/100 s",
+   "process": "E-6",
+   "densitometry_as_printed": "Status A",
+   "sensitivity_as_printed": "sensitivity = reciprocal of exposure (ergs/cm2) required to produce the specified density; effective exposure 1/10 s, density 1.0, densitometry E.N.D. (shared by E100S and E100SW)",
+   "dye_density_as_printed": "Normalized dyes to form a visual neutral density of 1.0 for a viewing illuminant of 5000 K (the visual neutral is drawn too and kept as visual_neutral.csv for checking)",
+   "edge_print": "KODAK E100S",
+   "data_owner": "Eastman Kodak Company",
+   "notes": [
+    "E100S and E100SW share one spectral-sensitivity and one spectral-dye-density chart; only the characteristic curves differ (E100SW warmer)."
+   ]
+  },
+  "kodak_ektachrome_e100sw": {
+   "stock": "kodak_ektachrome_e100sw",
+   "name": "Kodak Ektachrome E100SW",
+   "type": "positive",
+   "support": "film",
+   "stage": "filming",
+   "use": "still",
+   "antihalation": "strong",
+   "target_print": null,
+   "channel_model": "color",
+   "densitometer": "status_A",
+   "log_sensitivity_density_over_min": 1.0,
+   "viewing_illuminant": "D50",
+   "data_trustability": 1.0,
+   "neutral_grey_Y": 0.184,
+   "reference_illuminant": "D55",
+   "ships": true,
+   "product_code": "E100SW",
+   "iso": 100,
+   "rms_granularity_datasheet": 10,
+   "rms_conditions": "diffuse RMS granularity x 1000, read at a gross diffuse visual density of 1.0, 48 um aperture, 12x magnification",
+   "exposure_as_printed": "Daylight, 1/100 s",
+   "process": "E-6",
+   "densitometry_as_printed": "Status A",
+   "sensitivity_as_printed": "sensitivity = reciprocal of exposure (ergs/cm2) required to produce the specified density; effective exposure 1/10 s, density 1.0, densitometry E.N.D. (shared by E100S and E100SW)",
+   "dye_density_as_printed": "Normalized dyes to form a visual neutral density of 1.0 for a viewing illuminant of 5000 K (the visual neutral is drawn too and kept as visual_neutral.csv for checking)",
+   "edge_print": "KODAK E100SW",
+   "data_owner": "Eastman Kodak Company",
+   "notes": [
+    "E100S and E100SW share one spectral-sensitivity and one spectral-dye-density chart; only the characteristic curves differ (E100SW warmer)."
+   ]
+  }
+ },
+ "extraction": {
+  "kodak_ektachrome_e100s": {
+   "info": "Kodak Ektachrome E100S, KODAK Publication No. E-164, September 2000, PDF pages 5-6",
+   "source": {
+    "file": "e164.pdf",
+    "sha256": "3f7dc48b576c38459badd4e00c64f230c293b34ca43fb6dbfdb5df3ed7897bcf",
+    "document": "KODAK PROFESSIONAL EKTACHROME Films E100S and E100SW, Technical Data / Color Reversal Film, KODAK Publication No. E-164",
+    "edition": "September 2000 (Minor Revision 9-00)"
+   },
+   "panels": {
+    "characteristic": {
+     "page": 4,
+     "frame": [
+      85.55,
+      137.85,
+      270.06,
+      322.36
+     ],
+     "ticks": true,
+     "grid_width": 0.432,
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        -2.0,
+        -1.0,
+        0.0
+       ],
+       "frame": [
+        -3.0,
+        1.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        3.0,
+        2.0,
+        1.0
+       ],
+       "frame": [
+        4.0,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "density_curve_b": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "polyline": true,
+       "select": {
+        "sort": "min_y",
+        "index": 0,
+        "of": 3
+       }
+      },
+      "density_curve_g": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "polyline": true,
+       "select": {
+        "sort": "min_y",
+        "index": 1,
+        "of": 3
+       }
+      },
+      "density_curve_r": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "polyline": true,
+       "select": {
+        "sort": "min_y",
+        "index": 2,
+        "of": 3
+       }
+      }
+     }
+    },
+    "sensitivity": {
+     "page": 5,
+     "frame": [
+      74.69,
+      102.8,
+      275.22,
+      254.27
+     ],
+     "grid_width": 0.504,
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        300,
+        350,
+        400,
+        450,
+        500,
+        550,
+        600,
+        650,
+        700
+       ],
+       "frame": [
+        250,
+        750
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0,
+        0.0,
+        -1.0
+       ],
+       "frame": [
+        2.0,
+        -2.0
+       ]
+      }
+     },
+     "curves": {
+      "log_sensitivity_b": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_mid",
+        "index": 0,
+        "of": 3
+       },
+       "polyline": true
+      },
+      "log_sensitivity_g": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_mid",
+        "index": 1,
+        "of": 3
+       },
+       "polyline": true
+      },
+      "log_sensitivity_r": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_mid",
+        "index": 2,
+        "of": 3
+       },
+       "polyline": true
+      }
+     },
+     "frame_any_re": true
+    },
+    "dye_density": {
+     "page": 5,
+     "frame": [
+      74.81,
+      346.36,
+      259.16,
+      530.71
+     ],
+     "ticks": true,
+     "grid_width": 0.504,
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        500,
+        600
+       ],
+       "frame": [
+        400,
+        700
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0,
+        0.5
+       ],
+       "frame": [
+        1.5,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "dye_density_y": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_at_min_y",
+        "index": 0,
+        "of": 4
+       },
+       "polyline": true
+      },
+      "dye_density_m": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_at_min_y",
+        "index": 1,
+        "of": 4
+       },
+       "polyline": true
+      },
+      "visual_neutral": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_at_min_y",
+        "index": 2,
+        "of": 4
+       },
+       "polyline": true
+      },
+      "dye_density_c": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_at_min_y",
+        "index": 3,
+        "of": 4
+       },
+       "polyline": true
+      }
+     },
+     "frame_any_re": true
+    }
+   }
+  },
+  "kodak_ektachrome_e100sw": {
+   "info": "Kodak Ektachrome E100SW, KODAK Publication No. E-164, September 2000, PDF pages 5-6",
+   "source": {
+    "file": "e164.pdf",
+    "sha256": "3f7dc48b576c38459badd4e00c64f230c293b34ca43fb6dbfdb5df3ed7897bcf",
+    "document": "KODAK PROFESSIONAL EKTACHROME Films E100S and E100SW, Technical Data / Color Reversal Film, KODAK Publication No. E-164",
+    "edition": "September 2000 (Minor Revision 9-00)"
+   },
+   "panels": {
+    "characteristic": {
+     "page": 4,
+     "frame": [
+      368.26,
+      135.15,
+      552.76,
+      319.66
+     ],
+     "ticks": true,
+     "grid_width": 0.432,
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        -2.0,
+        -1.0,
+        0.0
+       ],
+       "frame": [
+        -3.0,
+        1.0
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        3.0,
+        2.0,
+        1.0
+       ],
+       "frame": [
+        4.0,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "density_curve_b": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "polyline": true,
+       "select": {
+        "sort": "min_y",
+        "index": 0,
+        "of": 3
+       }
+      },
+      "density_curve_g": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "polyline": true,
+       "select": {
+        "sort": "min_y",
+        "index": 1,
+        "of": 3
+       }
+      },
+      "density_curve_r": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "polyline": true,
+       "select": {
+        "sort": "min_y",
+        "index": 2,
+        "of": 3
+       }
+      }
+     }
+    },
+    "sensitivity": {
+     "page": 5,
+     "frame": [
+      74.69,
+      102.8,
+      275.22,
+      254.27
+     ],
+     "grid_width": 0.504,
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        300,
+        350,
+        400,
+        450,
+        500,
+        550,
+        600,
+        650,
+        700
+       ],
+       "frame": [
+        250,
+        750
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0,
+        0.0,
+        -1.0
+       ],
+       "frame": [
+        2.0,
+        -2.0
+       ]
+      }
+     },
+     "curves": {
+      "log_sensitivity_b": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_mid",
+        "index": 0,
+        "of": 3
+       },
+       "polyline": true
+      },
+      "log_sensitivity_g": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_mid",
+        "index": 1,
+        "of": 3
+       },
+       "polyline": true
+      },
+      "log_sensitivity_r": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_mid",
+        "index": 2,
+        "of": 3
+       },
+       "polyline": true
+      }
+     },
+     "frame_any_re": true
+    },
+    "dye_density": {
+     "page": 5,
+     "frame": [
+      74.81,
+      346.36,
+      259.16,
+      530.71
+     ],
+     "ticks": true,
+     "grid_width": 0.504,
+     "axes": {
+      "x": {
+       "pdf": "x",
+       "gridlines": [
+        500,
+        600
+       ],
+       "frame": [
+        400,
+        700
+       ]
+      },
+      "y": {
+       "pdf": "y",
+       "gridlines": [
+        1.0,
+        0.5
+       ],
+       "frame": [
+        1.5,
+        0.0
+       ]
+      }
+     },
+     "curves": {
+      "dye_density_y": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_at_min_y",
+        "index": 0,
+        "of": 4
+       },
+       "polyline": true
+      },
+      "dye_density_m": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_at_min_y",
+        "index": 1,
+        "of": 4
+       },
+       "polyline": true
+      },
+      "visual_neutral": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_at_min_y",
+        "index": 2,
+        "of": 4
+       },
+       "polyline": true
+      },
+      "dye_density_c": {
+       "color": "any",
+       "dashed": false,
+       "width": 0.72,
+       "select": {
+        "sort": "x_at_min_y",
+        "index": 3,
+        "of": 4
+       },
+       "polyline": true
+      }
+     },
+     "frame_any_re": true
+    }
+   }
+  }
+ }
+}
