@@ -8,7 +8,20 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 struct CountingAllocator;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+// Allocation calls and bytes requested over the whole run, including
+// reallocs that grow: what static allocation (TigerStyle) would drive to zero
+// after start-up.
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+static TOTAL: AtomicUsize = AtomicUsize::new(0);
+// Calls of at least 1 MiB: the image-sized buffers.
+static LARGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+const LARGE_BYTES: usize = 1 << 20;
 fn add(bytes: usize) {
+    CALLS.fetch_add(1, Relaxed);
+    TOTAL.fetch_add(bytes, Relaxed);
+    if bytes >= LARGE_BYTES {
+        LARGE_CALLS.fetch_add(1, Relaxed);
+    }
     let live = LIVE.fetch_add(bytes, Relaxed) + bytes;
     PEAK.fetch_max(live, Relaxed);
 }
@@ -60,9 +73,12 @@ fn main() -> anyhow::Result<()> {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ) {
             eprintln!(
-                "heap live={} peak={}",
+                "heap live={} peak={} calls={} large_calls={} total_bytes={}",
                 LIVE.load(Relaxed),
-                PEAK.load(Relaxed)
+                PEAK.load(Relaxed),
+                CALLS.load(Relaxed),
+                LARGE_CALLS.load(Relaxed),
+                TOTAL.load(Relaxed)
             );
         }
     });
@@ -70,5 +86,11 @@ fn main() -> anyhow::Result<()> {
     let _ = tx.send(());
     let _ = sampler.join();
     eprintln!("heap final_peak={}", PEAK.load(Relaxed));
+    eprintln!(
+        "heap calls={} large_calls={} total_bytes={}",
+        CALLS.load(Relaxed),
+        LARGE_CALLS.load(Relaxed),
+        TOTAL.load(Relaxed)
+    );
     result
 }

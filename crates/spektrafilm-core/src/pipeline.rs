@@ -886,12 +886,17 @@ impl Pipeline {
         // the chosen resolution. pixel_size_um is derived per-stage from the
         // image dims, so it follows automatically.
         // Auto exposure meters the full frame before the resize.
+        image.assert_layout();
         let t = Instant::now();
         let autoexposure_ev = self.frame_autoexposure_ev(&image);
         print_stage_timing(stage_timings, "autoexposure", t);
         let t = Instant::now();
         let image = self.rescale_working(image)?;
         print_stage_timing(stage_timings, "rescale", t);
+        // Every stage after the rescale keeps this size; each output is
+        // checked against it.
+        let (work_w, work_h) = (image.width, image.height);
+        image.assert_layout();
         static CPU: spektrafilm_gpu::cpu_backend::CpuBackend = spektrafilm_gpu::cpu_backend::CpuBackend;
         let mut backend = backend;
         if !backend.is_healthy() {
@@ -928,6 +933,7 @@ impl Pipeline {
             match self.try_gpu_resident(&image, None, false, backend, &color_ref, autoexposure_ev, run) {
                 Ok(Some(out)) => {
                     tracing::info!("pipeline: gpu-resident fast path complete");
+                    out.assert_size(work_w, work_h);
                     return Ok((self.finish_resident(out, backend), backend.name()));
                 }
                 Err(reason) => {
@@ -960,6 +966,7 @@ impl Pipeline {
             self.prep_applied,
         );
         print_stage_timing(stage_timings, "filming_expose", t);
+        log_raw.assert_size(work_w, work_h);
         dump_if_env("SPEKTRAFILM_DUMP_FILM_LOG_RAW", &log_raw);
         let t = Instant::now();
         let filmed = stages::filming::develop_tiled(
@@ -971,6 +978,7 @@ impl Pipeline {
             self.grain_usm_sums,
         );
         print_stage_timing(stage_timings, "filming_develop", t);
+        filmed.assert_size(work_w, work_h);
         tracing::info!("pipeline: filming complete");
         dump_if_env("SPEKTRAFILM_DUMP_FILM_DENSITY", &filmed);
 
@@ -991,6 +999,7 @@ impl Pipeline {
         } else {
             self.print_and_scan(filmed, backend, &color_ref)
         };
+        result.assert_size(work_w, work_h);
         Ok((result, backend.name()))
     }
 
@@ -1055,6 +1064,8 @@ impl Pipeline {
         color_ref: &crate::color_reference::ColorReference,
     ) -> ImageBuf {
         let stage_timings = stage_timings_enabled();
+        let (work_w, work_h) = (filmed.width, filmed.height);
+        filmed.assert_layout();
         let t = Instant::now();
         let printed = stages::printing::process_with_calibration(
             filmed,
@@ -1068,6 +1079,7 @@ impl Pipeline {
             color_ref.printing_exposure_correction,
         );
         print_stage_timing(stage_timings, "printing", t);
+        printed.assert_size(work_w, work_h);
         tracing::info!("pipeline: printing complete");
         dump_if_env("SPEKTRAFILM_DUMP_PRINT_DENSITY", &printed);
         let t = Instant::now();
@@ -1081,6 +1093,7 @@ impl Pipeline {
             self.tile,
         );
         print_stage_timing(stage_timings, "scanning", t);
+        result.assert_size(work_w, work_h);
         tracing::info!("pipeline: scanning complete");
         result
     }
@@ -1099,8 +1112,11 @@ impl Pipeline {
     ) -> Result<(ImageBuf, &'a str), SizeError> {
         let stage_timings = stage_timings_enabled();
         let t = Instant::now();
+        image.assert_layout();
         let mut image = self.rescale_working(image)?;
         print_stage_timing(stage_timings, "rescale", t);
+        let (work_w, work_h) = (image.width, image.height);
+        image.assert_layout();
         static CPU: spektrafilm_gpu::cpu_backend::CpuBackend = spektrafilm_gpu::cpu_backend::CpuBackend;
         let mut backend = backend;
         if !backend.is_healthy() {
@@ -1123,6 +1139,7 @@ impl Pipeline {
         match self.try_gpu_resident(&image, None, false, backend, &color_ref, 0.0, run) {
             Ok(Some(out)) => {
                 tracing::info!("pipeline: gpu-resident convert path complete");
+                out.assert_size(work_w, work_h);
                 return Ok((self.finish_resident(out, backend), backend.name()));
             }
             Err(reason) => {
@@ -1139,6 +1156,7 @@ impl Pipeline {
         let t = Instant::now();
         self.convert_film(&mut image);
         print_stage_timing(stage_timings, "converting", t);
+        image.assert_size(work_w, work_h);
         dump_if_env("SPEKTRAFILM_DUMP_FILM_DENSITY", &image);
         tracing::info!("pipeline: converting complete");
         Ok((self.print_and_scan(image, backend, &color_ref), backend.name()))

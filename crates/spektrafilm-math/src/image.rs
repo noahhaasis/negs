@@ -29,6 +29,32 @@ impl ImageBuf {
         }
     }
 
+    /// Panics unless `data` holds exactly `width × height` RGB pixels. The
+    /// fields are public, so a struct literal or a `data` resize can break
+    /// what `from_data` checked; the pipeline asserts this at stage
+    /// boundaries, where a wrong length would otherwise misindex silently.
+    /// An empty image passes: that is an operating error (a photograph with
+    /// no pixels), which callers report rather than assert.
+    #[track_caller]
+    pub fn assert_layout(&self) {
+        assert_eq!(
+            self.data.len(),
+            self.pixel_count() * 3,
+            "ImageBuf {}×{} holds {} values",
+            self.width,
+            self.height,
+            self.data.len()
+        );
+    }
+
+    /// [`Self::assert_layout`], and the image is `width × height`: for a
+    /// stage that must keep the size it was given.
+    #[track_caller]
+    pub fn assert_size(&self, width: u32, height: u32) {
+        assert_eq!((self.width, self.height), (width, height), "stage changed the image size");
+        self.assert_layout();
+    }
+
     pub fn pixel_count(&self) -> usize {
         (self.width as usize) * (self.height as usize)
     }
@@ -192,6 +218,27 @@ impl std::fmt::Debug for ImageBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_assertions_accept_valid_and_empty_images() {
+        ImageBuf::new(3, 2).assert_size(3, 2);
+        // No pixels is an operating error the caller reports, not a broken invariant.
+        ImageBuf::new(0, 0).assert_layout();
+    }
+
+    #[test]
+    #[should_panic(expected = "holds 17 values")]
+    fn layout_assertion_catches_a_short_buffer() {
+        let mut image = ImageBuf::new(3, 2);
+        image.data.pop();
+        image.assert_layout();
+    }
+
+    #[test]
+    #[should_panic(expected = "stage changed the image size")]
+    fn size_assertion_catches_a_resized_stage_output() {
+        ImageBuf::new(3, 2).assert_size(2, 3);
+    }
     use crate::precision::from_f64;
 
     #[test]

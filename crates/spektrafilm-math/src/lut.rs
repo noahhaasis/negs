@@ -68,7 +68,25 @@ pub fn bicubic_2d_f64(
     x: f64,
     y: f64,
 ) -> Vec<f64> {
-    bicubic_2d_widened(data, first_dim, second_dim, channels, x, y)
+    let mut result = vec![0.0f64; channels];
+    bicubic_2d_widened_into(data, first_dim, second_dim, x, y, &mut result);
+    result
+}
+
+/// [`bicubic_2d_f64`] for a three-channel table, on the stack. The per-pixel
+/// samplers use it: a `Vec` per pixel was 24 million heap allocations for a
+/// 24 MP frame. Same arithmetic in the same order, so bit-identical.
+#[inline]
+pub fn bicubic_2d_f64_rgb(
+    data: &[f64],
+    first_dim: usize,
+    second_dim: usize,
+    x: f64,
+    y: f64,
+) -> [f64; 3] {
+    let mut result = [0.0f64; 3];
+    bicubic_2d_widened_into(data, first_dim, second_dim, x, y, &mut result);
+    result
 }
 
 /// [`bicubic_2d_f64`] on an f32 table (e.g. a float16 spectra LUT), with
@@ -82,17 +100,28 @@ pub fn bicubic_2d_f32_as_f64(
     x: f64,
     y: f64,
 ) -> Vec<f64> {
-    bicubic_2d_widened(data, first_dim, second_dim, channels, x, y)
+    let mut result = vec![0.0f64; channels];
+    bicubic_2d_widened_into(data, first_dim, second_dim, x, y, &mut result);
+    result
 }
 
-fn bicubic_2d_widened<T: Copy + Into<f64>>(
+/// Samples `lut[x, y, ..]` into `result`, whose length is the channel count.
+/// `result` must start zeroed: it is the accumulator.
+#[inline]
+fn bicubic_2d_widened_into<T: Copy + Into<f64>>(
     data: &[T],
     first_dim: usize,
     second_dim: usize,
-    channels: usize,
     x: f64,
     y: f64,
-) -> Vec<f64> {
+    result: &mut [f64],
+) {
+    let channels = result.len();
+    // The 4×4 stencil needs two samples per axis (`dim - 2` below).
+    assert!(first_dim >= 2);
+    assert!(second_dim >= 2);
+    assert!(channels > 0);
+    assert_eq!(data.len(), first_dim * second_dim * channels);
     let max_x = (first_dim - 1) as f64;
     let max_y = (second_dim - 1) as f64;
     let xf = x.clamp(0.0, max_x);
@@ -121,7 +150,6 @@ fn bicubic_2d_widened<T: Copy + Into<f64>>(
         mitchell_weight(fy - 1.0),
         mitchell_weight(fy - 2.0),
     ];
-    let mut result = vec![0.0f64; channels];
     let mut weight_sum = 0.0f64;
     for i in 0..4usize {
         let xi_idx = reflect_index(xi as isize + i as isize - 1, first_dim);
@@ -130,17 +158,17 @@ fn bicubic_2d_widened<T: Copy + Into<f64>>(
             let weight = wx[i] * wy[j];
             weight_sum += weight;
             let base = (xi_idx * second_dim + yj_idx) * channels;
-            for c in 0..channels {
-                result[c] += weight * data[base + c].into();
+            let texel = &data[base..base + channels];
+            for (acc, &value) in result.iter_mut().zip(texel) {
+                *acc += weight * value.into();
             }
         }
     }
     if weight_sum != 0.0 {
-        for c in 0..channels {
-            result[c] /= weight_sum;
+        for acc in result.iter_mut() {
+            *acc /= weight_sum;
         }
     }
-    result
 }
 
 /// Mitchell-Netravali bicubic 2D interpolation on a regular grid.
@@ -245,6 +273,29 @@ fn reflect_index(idx: isize, len: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stack sampler the per-pixel paths use gives the `Vec` sampler's
+    /// bits, at the edges (clamped, reflected) and inside.
+    #[test]
+    fn rgb_sampler_matches_vec_sampler_bit_for_bit() {
+        let size = 7;
+        let data: Vec<f64> = (0..size * size * 3).map(|i| ((i * 37 % 101) as f64).sin()).collect();
+        let max = (size - 1) as f64;
+        for (x, y) in [(0.0, 0.0), (max, max), (-1.5, 2.25), (3.3, 9.0), (2.5, 4.75), (f64::NAN, 1.0)] {
+            let expected = bicubic_2d_f64(&data, size, size, 3, x, y);
+            let got = bicubic_2d_f64_rgb(&data, size, size, x, y);
+            for c in 0..3 {
+                assert_eq!(got[c].to_bits(), expected[c].to_bits(), "({x}, {y}) channel {c}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn sampler_rejects_a_table_of_the_wrong_length() {
+        let data = vec![0.0f64; 4 * 4 * 3 - 1];
+        bicubic_2d_f64_rgb(&data, 4, 4, 1.0, 1.0);
+    }
 
     #[test]
     fn test_trilinear_corners() {
