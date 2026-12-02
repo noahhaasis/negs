@@ -15,10 +15,11 @@ impl Model {
         self.previews.tray.as_ref()
     }
 
-    /// The film's or the paper's tray can open: tiles are on (Settings),
-    /// a photograph is open and not being cropped, and for papers it's printed.
-    pub fn can_open_tray(&self, paper: bool) -> bool {
-        self.prefs.previews && self.source.is_some() && self.has_catalog() && !self.cropping() && !(paper && json::boolean(self.value("io.scan_film")))
+    /// The film's or the output/paper tray can open whenever tiles are on,
+    /// a photograph is open and not being cropped (lab scanners live in the
+    /// output tray alongside papers).
+    pub fn can_open_tray(&self, _paper: bool) -> bool {
+        self.prefs.previews && self.source.is_some() && self.has_catalog() && !self.cropping()
     }
 
     /// The open tray, film (false) or paper (true), while its tiles are on
@@ -49,11 +50,18 @@ impl Model {
         self.mark(dirty::TRAY | dirty::LAYOUT | dirty::PREVIEWS | dirty::CANVAS | dirty::INSPECTOR);
     }
 
-    /// The tile the tray rings: the paper, Your negative while the
-    /// photograph is read as one, else the film (or the film it's read as).
+    /// The tile the tray rings: for output (`paper == true`), the active lab
+    /// scanner, Raw negative, or paper stock; for film, Your negative while
+    /// read as one, else the film (or the film it's read as).
     pub fn tray_current(&self, paper: bool, read_as: bool) -> String {
         if paper {
-            self.state.paper.clone()
+            if state::lab_scan_active(&self.state.params) {
+                rules::tile_for_scanner(state::lab_scanner_id(&self.state.params)).into()
+            } else if json::boolean(self.value("io.scan_film")) && !self.film_is_positive() {
+                rules::SCANNER_RAW.into()
+            } else {
+                self.state.paper.clone()
+            }
         } else if self.is_negative() && !read_as {
             crate::negative::STOCK_ID.into()
         } else {
@@ -95,6 +103,34 @@ impl Model {
         let Some(source) = self.source.clone() else { return };
         if id == crate::negative::STOCK_ID && !paper && !read_as {
             return self.try_negative();
+        }
+        if paper && rules::is_scanner_tile(id) {
+            let next = if let Some(model) = rules::scanner_model_for_tile(id) {
+                state::choosing_lab_scanner(&self.state, model)
+            } else {
+                state::choosing_raw_negative(&self.state)
+            };
+            if next == self.state {
+                return;
+            }
+            let generation = self.source_generation;
+            let key = previews::Key::new(generation, &previews::scanner_command(&self.render_state(), id, &source, generation));
+            self.replace_state(next);
+            self.mark(dirty::TRAY);
+            if self.preview_current {
+                return;
+            }
+            let target = Target::Stock { id: id.to_owned(), paper: true };
+            let picture = self.previews.thumb(&target).filter(|t| t.shows(&key)).and_then(|t| t.image.as_ref()).and_then(|b| b.source.as_ref()).map(|s| {
+                let mut picture = crate::picture::Picture::new(s.rgba.clone(), s.width, s.height);
+                picture.wide = s.wide;
+                picture
+            });
+            if let Some(picture) = picture {
+                self.previews.trial = Some(Trial { picture, revision: self.revision, generation });
+                self.mark(dirty::CANVAS);
+            }
+            return;
         }
         // Only the tray's own kind: a film is never printed on as a paper.
         let Some(stock) = self.stocks.iter().find(|s| s.paper == paper && s.id == id) else { return };
@@ -193,7 +229,9 @@ impl Model {
         // Films listed only (Settings › Fotufilm films).
         let listed = if paper { &papers } else { &films };
         let favourites = self.favorite_stocks(paper).into_iter().filter(|s| listed.iter().any(|f| f.id == s.id)).map(entry).collect();
-        rules::with_scan(rules::sections(matched, favourites, &tray.query), paper, read_as, &tray.query, crate::negative::NAME)
+        let rows = rules::sections(matched, favourites, &tray.query);
+        let rows = rules::with_scan(rows, paper, read_as, &tray.query, crate::negative::NAME);
+        rules::with_scanners(rows, paper, self.film_is_positive(), &tray.query)
     }
 
     /// The name of the stock the tray opened on, once another is tried.
@@ -202,6 +240,9 @@ impl Model {
         let current = self.tray_current(tray.paper, tray.read_as);
         if tray.before_id == crate::negative::STOCK_ID {
             return tray.tried(&current).then(|| crate::negative::NAME.into());
+        }
+        if let Some(name) = rules::scanner_tile_name(&tray.before_id) {
+            return tray.tried(&current).then(|| name.into());
         }
         tray.tried(&current).then(|| self.stocks.iter().find(|s| s.paper == tray.paper && s.id == tray.before_id).map_or_else(|| tray.before_id.clone(), |s| s.name.clone()))
     }

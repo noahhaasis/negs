@@ -165,8 +165,10 @@ pub struct PrintWords {
     pub file: String,
     pub film: String,
     pub paper: String,
-    /// Scanning the film: the paper is struck and doesn't open.
+    /// Scanning the film directly (raw uninverted negative): paper is struck.
     pub scanning: bool,
+    /// Direct lab scanner output is active (`scanned on Frontier`, etc.).
+    pub lab_scan: bool,
     /// Holding Original: both names struck, "the original" after them.
     pub original: bool,
     /// The paper lock is closed: a new film keeps the paper.
@@ -184,7 +186,13 @@ pub struct PrintWords {
 /// The label's words in order (`kind` is "printed on", "always printed
 /// on" or the scanning note).
 pub fn label_kind(words: &PrintWords) -> &'static str {
-    if words.scanning {
+    if words.lab_scan {
+        if !words.original && words.keep_paper {
+            "always scanned on"
+        } else {
+            "scanned on"
+        }
+    } else if words.scanning {
         "not printed — scanning the film"
     } else if !words.original && words.keep_paper {
         "always printed on"
@@ -475,11 +483,11 @@ pub fn paint_label(p: &mut Painter, canvas: Rect, print: Rect, words: &PrintWord
     let right = print.max_x().min(canvas.max_x() - MARGIN);
     let width = (right - left).max(1.0);
     let canvas_width = (canvas.max_x() - MARGIN - left).max(width);
-    let (scanning, original) = (words.scanning, words.original);
+    let (scanning, original) = (words.scanning && !words.lab_scan, words.original);
     let lockable = !scanning && !original;
     let kind = label_kind(words);
     let opens = !original;
-    let paper_opens = !original && !scanning;
+    let paper_opens = !original;
     let film_m = p.measure(&words.film, &FILM);
     let paper_m = p.measure(&words.paper, &PAPER);
     if film_m.height <= 0.0 {
@@ -488,7 +496,11 @@ pub fn paint_label(p: &mut Painter, canvas: Rect, print: Rect, words: &PrintWord
     let caret = CARET.0 + 1.0;
     let film_width = film_m.width + INNER + caret;
     // Measured at its widest, so the lock never moves it between rows.
-    let widest_kind = if lockable { "always printed on" } else { kind };
+    let widest_kind = if lockable {
+        if words.lab_scan { "always scanned on" } else { "always printed on" }
+    } else {
+        kind
+    };
     let lock_width = if lockable { LOCK.0 + LOCK_SPACING } else { 0.0 };
     let kind_width = p.measure(widest_kind, &KIND).width;
     let paper_width = lock_width + kind_width + INNER + paper_m.width + INNER + caret;
@@ -709,6 +721,13 @@ mod tests {
         assert_eq!(label_kind(&w), "printed on");
         w.scanning = true;
         assert_eq!(label_kind(&w), "not printed — scanning the film");
+        // Lab Scanner takes precedence over raw scanning and respects the lock.
+        let mut lab = PrintWords { lab_scan: true, ..Default::default() };
+        assert_eq!(label_kind(&lab), "scanned on");
+        lab.keep_paper = true;
+        assert_eq!(label_kind(&lab), "always scanned on");
+        lab.original = true;
+        assert_eq!(label_kind(&lab), "scanned on");
     }
 
     #[test]

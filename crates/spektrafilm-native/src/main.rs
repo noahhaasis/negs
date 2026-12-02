@@ -371,6 +371,10 @@ struct Session {
     /// The metering frame's film exposure in stops for the tone graph's
     /// histogram, keyed by the source and the render pipeline.
     film_stops: Option<(String, Vec<[f32; 3]>)>,
+    /// Cached per-frame lab scanner meter (density, cast, HyperTone guide),
+    /// keyed by the source and film-side settings so key taps and scanner
+    /// switches never re-meter.
+    lab_meter: Option<(String, std::sync::Arc<spektrafilm_core::lab_scan::meter::LabMeter>)>,
     /// The source reduced for a negative's base and auto print
     /// (`negative::analysis_frame`), until the source changes.
     negative_frame: Option<ImageBuf>,
@@ -658,6 +662,7 @@ impl Session {
             self.thumbnail_source = None;
             self.thumbnail_wb_sources = Vec::new();
             self.film_stops = None;
+            self.lab_meter = None;
             self.negative_frame = None;
             self.source_loads += 1;
             if let Some(backend) = &self.backend {
@@ -1390,6 +1395,7 @@ impl Session {
                 self.negative_frame = None;
                 self.source = None;
                 self.metering = None;
+                self.lab_meter = None;
                 self.refresh_backend();
                 let backend = self.backend.get_or_insert_with(spektrafilm_gpu::select_backend);
                 backend.release_film_cache();
@@ -1603,6 +1609,32 @@ impl Session {
                     let counts = spektrafilm_core::tone_curve::film_histogram(&self.film_stops.as_ref().unwrap().1, ev, 128);
                     json!({"stops": spektrafilm_core::tone_curve::STOPS, "ev": ev, "counts": counts})
                 };
+                if params.lab_scan.active {
+                    let metering = self
+                        .metering
+                        .get_or_insert_with(|| spektrafilm_core::stages::filming::metering_preview(source));
+                    let ae = if !params.workflow.converts_film() && params.camera.auto_exposure {
+                        pipeline.metering_film_raw(metering).1
+                    } else {
+                        0.0
+                    };
+                    let meter_key = format!(
+                        "lab|{}|{source_generation}|{}|{}|{}|{}|{}",
+                        input.display(),
+                        film,
+                        params.workflow.route,
+                        serde_json::to_string(&params.prep)?,
+                        serde_json::to_string(&params.camera)?,
+                        serde_json::to_string(&params.film_render)?,
+                    );
+                    if self.lab_meter.as_ref().is_none_or(|(old, _)| old != &meter_key) {
+                        let m = std::sync::Arc::new(pipeline.meter_lab_scan(metering, ae));
+                        self.lab_meter = Some((meter_key, m));
+                    }
+                    if let Some((_, m)) = &self.lab_meter {
+                        pipeline = pipeline.with_lab_meter(std::sync::Arc::clone(m));
+                    }
+                }
                 self.refresh_backend();
                 let source_entry = self.source.as_ref().unwrap();
                 let source = &source_entry.image;
@@ -1624,7 +1656,7 @@ impl Session {
                     .backend
                     .get_or_insert_with(spektrafilm_gpu::select_backend);
                 let encoding = Encoding::new(&params.io.output_color_space, params.io.output_cctf_encoding);
-                let slide_scan = pipeline.params.io.scan_film && pipeline.film.is_positive();
+                let slide_scan = !pipeline.params.lab_scan.active && pipeline.params.io.scan_film && pipeline.film.is_positive();
 
                 // Preview-only sRGB renders that don't need a retained float
                 // scan read back 4 B/px RGBA8 directly from the GPU, skipping

@@ -229,6 +229,63 @@ pub fn scan(
     scan_tiled(density_cmy, profile, params, backend, color_ref, gamut, None)
 }
 
+/// Colorimetric film scan to unclamped linear Rec.709 (sRGB primaries, D65),
+/// with no glare, gamut compression, blur, sharpening, or output curve.
+/// Used for slides and B&W reversal films entering the lab-scanner back end.
+pub(crate) fn scan_film_linear_rec709(
+    density_cmy: ImageBuf,
+    film: &Profile,
+    params: &RuntimeParams,
+    backend: &dyn ComputeBackend,
+    color_ref: &crate::color_reference::ColorReference,
+) -> ImageBuf {
+    let channel_density: Vec<[f64; 3]> = film
+        .data
+        .channel_density
+        .iter()
+        .map(|row| {
+            [
+                row.first().copied().unwrap_or(0.0),
+                row.get(1).copied().unwrap_or(0.0),
+                row.get(2).copied().unwrap_or(0.0),
+            ]
+        })
+        .collect();
+    let base_density = crate::bases::film_base_density(film, params);
+    let illuminant: Vec<f64> =
+        crate::illuminants::select_illuminant_f64(&film.info.viewing_illuminant).into_owned();
+    let n_wl = illuminant
+        .len()
+        .min(channel_density.len())
+        .min(spectral::N_WAVELENGTHS);
+    let (normalization, viewing_white) = scan_normalization_and_white(&illuminant, n_wl);
+    let rec709 = RgbColourspace::output("sRGB");
+    let adapt = output_adaptation(viewing_white, rec709, params.settings.output_adaptation);
+    if color_ref.has_remap() {
+        scan_spectral_log_xyz(
+            density_cmy,
+            &channel_density,
+            &base_density,
+            &illuminant,
+            normalization,
+            &adapt,
+            &rec709.xyz_to_rgb,
+            None,
+            color_ref,
+        )
+    } else {
+        backend.scan_spectral(
+            &density_cmy,
+            &channel_density,
+            &base_density,
+            &illuminant,
+            normalization,
+            &adapt,
+            &rec709.xyz_to_rgb,
+        )
+    }
+}
+
 pub(crate) fn scan_tiled(
     density_cmy: ImageBuf,
     profile: &Profile,

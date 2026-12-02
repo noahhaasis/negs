@@ -58,6 +58,32 @@ pub const INPUT_PATHS: [&str; 5] =
     ["io.input_interpretation.mode", "io.input_interpretation.color_space", "io.input_interpretation.linear", "io.input_color_space", "io.input_cctf_decoding"];
 pub const FILM_DEVELOPMENT: &str = "film_render.development_time";
 pub const PRINT_DEVELOPMENT: &str = "print_render.development_time";
+
+/// Lab scanner parameter paths (counted in Lab when `lab_scan.active` is on).
+pub const LAB_SCAN_EDITS: &[(&str, &str)] = &[
+    ("Cyan key", "lab_scan.keys.c"),
+    ("Magenta key", "lab_scan.keys.m"),
+    ("Yellow key", "lab_scan.keys.y"),
+    ("Density key", "lab_scan.keys.d"),
+    ("Contrast", "lab_scan.contrast"),
+    ("Highlights", "lab_scan.highlights"),
+    ("Shadows", "lab_scan.shadows"),
+    ("HyperTone", "lab_scan.hypertone"),
+    ("Auto balance", "lab_scan.auto"),
+    ("Scanner gamma", "lab_scan.tuning.gamma"),
+    ("Scanner shoulder", "lab_scan.tuning.shoulder"),
+    ("Scanner toe", "lab_scan.tuning.toe"),
+    ("Scanner separation", "lab_scan.tuning.saturation"),
+    ("Scanner white", "lab_scan.tuning.white"),
+    ("Scanner black", "lab_scan.tuning.black"),
+];
+
+pub fn lab_scan_count(facts: &InspectorFacts) -> usize {
+    if !state::lab_scan_active(&facts.state().params) {
+        return 0;
+    }
+    LAB_SCAN_EDITS.iter().filter(|(_, p)| facts.is_modified(p)).count()
+}
 const CAMERA_LOOSE: [&str; 4] = ["camera.exposure_compensation_ev", "camera.film_format_mm", "camera.lens_blur_um", state::ColorFilter::PATH];
 
 fn control_modified(control: &Adjustment, facts: &InspectorFacts) -> bool {
@@ -86,7 +112,13 @@ pub fn section_count(section: Section, facts: &InspectorFacts) -> usize {
         + match section {
             Section::Camera => CAMERA_LOOSE.iter().filter(|p| facts.is_modified(p)).count(),
             Section::Film => facts.is_modified(FILM_DEVELOPMENT) as usize,
-            Section::Print => scan_film_modified(facts) as usize + facts.is_modified(PRINT_DEVELOPMENT) as usize,
+            Section::Print => {
+                if state::lab_scan_active(&facts.state().params) {
+                    lab_scan_count(facts)
+                } else {
+                    scan_film_modified(facts) as usize + facts.is_modified(PRINT_DEVELOPMENT) as usize
+                }
+            }
             Section::Scan => output_count(facts),
         }
 }
@@ -176,10 +208,16 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
                     }
                     Section::Film => path(&mut out, "Film development", FILM_DEVELOPMENT, " min"),
                     Section::Print => {
-                        if scan_film_modified(facts) {
-                            out.push(Edit { title: "Scan film directly".into(), value: on_off(json::boolean(facts.value("io.scan_film"))), target: Target::ScanFilm });
+                        if state::lab_scan_active(&facts.state().params) {
+                            for &(title, p) in LAB_SCAN_EDITS {
+                                path(&mut out, title, p, "");
+                            }
+                        } else {
+                            if scan_film_modified(facts) {
+                                out.push(Edit { title: "Scan film directly".into(), value: on_off(json::boolean(facts.value("io.scan_film"))), target: Target::ScanFilm });
+                            }
+                            path(&mut out, "Print development", PRINT_DEVELOPMENT, " min");
                         }
-                        path(&mut out, "Print development", PRINT_DEVELOPMENT, " min");
                     }
                     Section::Scan => {
                         if facts.preview_space() != COLOR_SPACES[0] {

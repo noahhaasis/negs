@@ -1057,6 +1057,169 @@ pub struct RuntimeParams {
     pub post: crate::post::PostParams,
     #[serde(default)]
     pub workflow: WorkflowParams,
+    /// Direct lab-scanner output (bypassing paper printing); see [`crate::lab_scan`].
+    #[serde(default)]
+    pub lab_scan: LabScanParams,
+}
+
+/// Which lab scanner look renders the developed film when `lab_scan.active` is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabScannerModel {
+    #[default]
+    Frontier,
+    Noritsu,
+    Neutral,
+}
+
+impl LabScannerModel {
+    pub const ALL: [Self; 3] = [Self::Frontier, Self::Noritsu, Self::Neutral];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Frontier => "frontier",
+            Self::Noritsu => "noritsu",
+            Self::Neutral => "neutral",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Frontier => "Frontier",
+            Self::Noritsu => "Noritsu",
+            Self::Neutral => "Neutral",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "frontier" => Some(Self::Frontier),
+            "noritsu" => Some(Self::Noritsu),
+            "neutral" => Some(Self::Neutral),
+            _ => None,
+        }
+    }
+}
+
+/// Per-frame auto metering mode for lab scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabAutoBalance {
+    /// Auto-meter frame density only; keep scene colour temperature and casts.
+    #[default]
+    Density,
+    /// Auto-meter both density and colour cast (foliage/sky-safe).
+    Color,
+    /// No automatic per-frame metering; render directly around mid-grey.
+    Off,
+}
+
+impl LabAutoBalance {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Density => "density",
+            Self::Color => "color",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "density" => Some(Self::Density),
+            "color" | "colour" => Some(Self::Color),
+            "off" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Minilab operator keypad offsets in clicks (stored as floats so neutral
+/// pickers and smooth scrubbing stay exact).
+///
+/// Sign matches a real minilab console (e.g. SP-3000): `+c/+m/+y` turns the
+/// photograph more cyan/magenta/yellow (removing red/green/blue light), and
+/// `+d` makes the photograph darker (more density).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct LabKeysParams {
+    #[serde(default)]
+    pub c: f32,
+    #[serde(default)]
+    pub m: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default)]
+    pub d: f32,
+}
+
+impl LabKeysParams {
+    pub fn is_zero(&self) -> bool {
+        self.c == 0.0 && self.m == 0.0 && self.y == 0.0 && self.d == 0.0
+    }
+}
+
+/// Optional per-parameter overrides on top of the selected scanner's look.
+/// `None` inherits the scanner's own value for the current film type.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LabTuningParams {
+    #[serde(default)]
+    pub gamma: Option<f32>,
+    #[serde(default)]
+    pub white: Option<f32>,
+    #[serde(default)]
+    pub black: Option<f32>,
+    #[serde(default)]
+    pub shoulder: Option<f32>,
+    #[serde(default)]
+    pub toe: Option<f32>,
+    /// Colour separation scale relative to the scanner's matrix (`1.0` = default).
+    #[serde(default)]
+    pub saturation: Option<f32>,
+    #[serde(default)]
+    pub shadow_tint: Option<[f32; 3]>,
+    #[serde(default)]
+    pub highlight_tint: Option<[f32; 3]>,
+}
+
+impl LabTuningParams {
+    pub fn is_modified(&self) -> bool {
+        self.gamma.is_some()
+            || self.white.is_some()
+            || self.black.is_some()
+            || self.shoulder.is_some()
+            || self.toe.is_some()
+            || self.saturation.is_some()
+            || self.shadow_tint.is_some()
+            || self.highlight_tint.is_some()
+    }
+}
+
+/// Direct lab-scanner output settings. When `active` is true, lab scanning
+/// takes precedence over `io.scan_film` and paper printing is skipped.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LabScanParams {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub scanner: LabScannerModel,
+    #[serde(default)]
+    pub keys: LabKeysParams,
+    /// Overall contrast clicks (Soft ↔ Hard, `1.08^contrast` on γ).
+    #[serde(default)]
+    pub contrast: f32,
+    /// Highlight shoulder clicks (Soft ↔ Hard, `1.25^highlights` on `p_s`).
+    #[serde(default)]
+    pub highlights: f32,
+    /// Shadow toe clicks (Soft ↔ Hard, `1.25^shadows` on `p_t`).
+    #[serde(default)]
+    pub shadows: f32,
+    /// Local dynamic-range compression strength (`0..=1`); `None` uses the
+    /// scanner's default for the film type.
+    #[serde(default)]
+    pub hypertone: Option<f32>,
+    #[serde(default)]
+    pub auto: LabAutoBalance,
+    #[serde(default)]
+    pub tuning: LabTuningParams,
 }
 
 impl Default for RuntimeParams {
@@ -1072,6 +1235,7 @@ impl Default for RuntimeParams {
             settings: SettingsParams::default(),
             post: crate::post::PostParams::default(),
             workflow: WorkflowParams::default(),
+            lab_scan: LabScanParams::default(),
         }
     }
 }

@@ -124,6 +124,9 @@ fn every_row_kind_shows() {
     f.tab = Tab::Lab;
     look(&f);
     f.set("io.scan_film", json!(false));
+    f.set("lab_scan.active", json!(true));
+    look(&f);
+    f.set("lab_scan.active", json!(false));
     f.custom_film_format = true;
     look(&f);
     // A B&W film: its colour filter.

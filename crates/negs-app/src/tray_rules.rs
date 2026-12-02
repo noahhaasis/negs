@@ -38,6 +38,49 @@ pub const FAVOURITES: &str = "Favourites";
 pub const SCAN: &str = "Scan";
 pub const YOUR_NEGATIVE: &str = "negs.your-negative";
 
+/// Lab scanners group at the top of the output/paper tray.
+pub const SCANNERS: &str = "Lab Scanners";
+pub const SCANNER_FRONTIER: &str = "negs.scanner.frontier";
+pub const SCANNER_NORITSU: &str = "negs.scanner.noritsu";
+pub const SCANNER_NEUTRAL: &str = "negs.scanner.neutral";
+pub const SCANNER_RAW: &str = "negs.scanner.raw";
+
+/// Returns the scanner model id (`"frontier"`, `"noritsu"`, `"neutral"`) if
+/// `tile_id` is a lab-scanner tile.
+pub fn scanner_model_for_tile(tile_id: &str) -> Option<&'static str> {
+    match tile_id {
+        SCANNER_FRONTIER => Some("frontier"),
+        SCANNER_NORITSU => Some("noritsu"),
+        SCANNER_NEUTRAL => Some("neutral"),
+        _ => None,
+    }
+}
+
+/// Tile id for a scanner model id.
+pub fn tile_for_scanner(model: &str) -> &'static str {
+    match model {
+        "noritsu" => SCANNER_NORITSU,
+        "neutral" => SCANNER_NEUTRAL,
+        _ => SCANNER_FRONTIER,
+    }
+}
+
+/// True if `tile_id` is any scanner tile (Frontier, Noritsu, Neutral, or Raw negative).
+pub fn is_scanner_tile(tile_id: &str) -> bool {
+    matches!(tile_id, SCANNER_FRONTIER | SCANNER_NORITSU | SCANNER_NEUTRAL | SCANNER_RAW)
+}
+
+/// Display name for a scanner tile id.
+pub fn scanner_tile_name(tile_id: &str) -> Option<&'static str> {
+    match tile_id {
+        SCANNER_FRONTIER => Some("Frontier"),
+        SCANNER_NORITSU => Some("Noritsu"),
+        SCANNER_NEUTRAL => Some("Neutral"),
+        SCANNER_RAW => Some("Raw negative"),
+        _ => None,
+    }
+}
+
 /// A stock as the tray lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -89,6 +132,31 @@ pub fn with_scan(sections: Vec<Section>, paper: bool, read_as: bool, query: &str
         return sections;
     }
     std::iter::once(Section::group(SCAN, vec![Entry::new(YOUR_NEGATIVE, name)])).chain(sections).collect()
+}
+
+/// The output/paper tray's row: Lab Scanners first (`Frontier`, `Noritsu`,
+/// `Neutral`, plus `Raw negative` for negative films), then favourites and
+/// photographic papers.
+pub fn with_scanners(sections: Vec<Section>, paper: bool, is_positive: bool, query: &str) -> Vec<Section> {
+    if !paper {
+        return sections;
+    }
+    let mut entries = vec![
+        Entry::new(SCANNER_FRONTIER, "Frontier"),
+        Entry::new(SCANNER_NORITSU, "Noritsu"),
+        Entry::new(SCANNER_NEUTRAL, "Neutral"),
+    ];
+    if !is_positive {
+        entries.push(Entry::new(SCANNER_RAW, "Raw negative"));
+    }
+    if searching(query) {
+        let q = query.trim().to_ascii_lowercase();
+        entries.retain(|e| e.name.to_ascii_lowercase().contains(&q) || "scanner".contains(&q));
+        if entries.is_empty() {
+            return sections;
+        }
+    }
+    std::iter::once(Section::group(SCANNERS, entries)).chain(sections).collect()
 }
 
 /// A tile in the row: its stock, and whether it's the favourites' copy.
@@ -834,5 +902,23 @@ mod tests {
         assert_eq!(stand_in_size((320, 213), (6016.0, 4016.0)), (6016.0, 213.0 * 6016.0 / 320.0));
         assert_eq!(stand_in_size((213, 320), (4016.0, 6016.0)), (213.0 * 6016.0 / 320.0, 6016.0));
         assert_eq!(stand_in_size((320, 160), (0.0, 0.0)), (2048.0, 1024.0));
+    }
+
+    #[test]
+    fn lab_scanners_section_prepends_output_tray_with_optional_raw_negative() {
+        let base = vec![Section::group("Color Paper", vec![Entry::new("endura", "Endura")])];
+        let with_raw = with_scanners(base.clone(), true, false, "");
+        assert_eq!(with_raw[0].title, SCANNERS);
+        let ids: Vec<&str> = with_raw[0].stocks.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, [SCANNER_FRONTIER, SCANNER_NORITSU, SCANNER_NEUTRAL, SCANNER_RAW]);
+        assert_eq!(with_raw[1].title, "Color Paper");
+
+        let without_raw = with_scanners(base.clone(), true, true, "");
+        let ids_no_raw: Vec<&str> = without_raw[0].stocks.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids_no_raw, [SCANNER_FRONTIER, SCANNER_NORITSU, SCANNER_NEUTRAL]);
+
+        let filtered = with_scanners(base, true, false, "fron");
+        let ids_filtered: Vec<&str> = filtered[0].stocks.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids_filtered, [SCANNER_FRONTIER]);
     }
 }

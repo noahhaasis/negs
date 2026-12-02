@@ -131,7 +131,7 @@ pub const PREP_EXPOSURE: &str = "prep.exposure_ev";
 pub fn match_inputs(state: &EditState) -> Value {
     let mut params = state.params.clone();
     for path in [
-        "prep", "enlarger.print_exposure", "post", "film_render.grain", "io.rotate_cw", "io.flip", "io.crop", "io.crop_center",
+        "prep", "enlarger.print_exposure", "lab_scan.keys", "post", "film_render.grain", "io.rotate_cw", "io.flip", "io.crop", "io.crop_center",
         "io.crop_size", "io.output_color_space", "io.output_cctf_encoding", "settings.serial_grain",
     ] {
         json::set(&mut params, path, Value::Null);
@@ -503,6 +503,9 @@ pub fn choosing(state: &EditState, id: &str, paper: bool, keep_paper: bool, stoc
     if paper {
         next.paper = id.into();
         json::set(&mut next.params, "print_render.development_time", Value::Null);
+        // Choosing a photographic paper switches back to paper printing.
+        json::set(&mut next.params, "lab_scan.active", Value::Bool(false));
+        json::set(&mut next.params, "io.scan_film", Value::Bool(false));
         return next;
     }
     next.film = id.into();
@@ -522,11 +525,106 @@ pub fn choosing(state: &EditState, id: &str, paper: bool, keep_paper: bool, stoc
 pub fn pair_film(state: &mut EditState, stocks: &[Stock], paper: bool) {
     let Some(film) = stocks.iter().find(|s| !s.paper && s.id == state.film) else { return };
     json::set(&mut state.params, "io.scan_film", Value::Bool(film.positive));
-    if paper && stocks.iter().any(|s| s.paper && s.id == film.target) && state.paper != film.target {
+    if paper && !lab_scan_active(&state.params) && stocks.iter().any(|s| s.paper && s.id == film.target) && state.paper != film.target {
         state.paper = film.target.clone();
         json::set(&mut state.params, "print_render.development_time", Value::Null);
     }
 }
+
+/// True when the edit renders through the direct lab-scanner route.
+pub fn lab_scan_active(params: &Value) -> bool {
+    json::boolean(json::get(params, "lab_scan.active"))
+}
+
+/// Active lab scanner id (`"frontier"`, `"noritsu"`, `"neutral"`).
+pub fn lab_scanner_id(params: &Value) -> &str {
+    match json::string(json::get(params, "lab_scan.scanner")) {
+        "noritsu" => "noritsu",
+        "neutral" => "neutral",
+        _ => "frontier",
+    }
+}
+
+/// Human-readable display name for a lab scanner id.
+pub fn lab_scanner_name(id: &str) -> &'static str {
+    match id {
+        "noritsu" => "Noritsu",
+        "neutral" => "Neutral",
+        _ => "Frontier",
+    }
+}
+
+/// True when any sparse override under `lab_scan.tuning` is set.
+pub fn lab_tuning_modified(params: &Value) -> bool {
+    LAB_TUNING_PATHS.iter().any(|p| !json::get(params, p).is_null())
+}
+
+/// Default HyperTone strength (`0..=1`) for a scanner on a film type, matching
+/// `spektrafilm_core::lab_scan::look::ScannerLook::base`.
+pub fn lab_default_hypertone(scanner: &str, positive: bool, bw: bool) -> f64 {
+    if bw {
+        if positive {
+            0.0
+        } else {
+            match scanner {
+                "frontier" => 0.25,
+                "noritsu" => 0.10,
+                _ => 0.0,
+            }
+        }
+    } else if positive {
+        match scanner {
+            "frontier" => 0.15,
+            "noritsu" => 0.05,
+            _ => 0.0,
+        }
+    } else {
+        match scanner {
+            "frontier" => 0.30,
+            "noritsu" => 0.10,
+            _ => 0.0,
+        }
+    }
+}
+
+/// Switch `state` onto lab scanner `scanner` (`"frontier"`, `"noritsu"`, `"neutral"`).
+pub fn choosing_lab_scanner(state: &EditState, scanner: &str) -> EditState {
+    let mut next = state.clone();
+    json::set(&mut next.params, "lab_scan.active", Value::Bool(true));
+    json::set(&mut next.params, "lab_scan.scanner", Value::String(scanner.into()));
+    next
+}
+
+/// Switch `state` to the raw uninverted film scan (`io.scan_film = true`, lab scan off).
+pub fn choosing_raw_negative(state: &EditState) -> EditState {
+    let mut next = state.clone();
+    json::set(&mut next.params, "lab_scan.active", Value::Bool(false));
+    json::set(&mut next.params, "io.scan_film", Value::Bool(true));
+    next
+}
+
+pub const LAB_SCANNERS: &[&str] = &["frontier", "noritsu", "neutral"];
+pub const LAB_AUTO_MODES: &[&str] = &["density", "color", "off"];
+
+pub const LAB_HYPERTONE: Adjustment = slider("HyperTone", "lab_scan.hypertone", 0.0, 1.0, 0.01);
+
+pub const LAB_TUNING_PATHS: &[&str] = &[
+    "lab_scan.tuning.gamma",
+    "lab_scan.tuning.shoulder",
+    "lab_scan.tuning.toe",
+    "lab_scan.tuning.saturation",
+    "lab_scan.tuning.white",
+    "lab_scan.tuning.black",
+];
+
+pub const LAB_TUNING_SLIDERS: &[Adjustment] = &[
+    slider("Gamma", "lab_scan.tuning.gamma", 0.6, 2.2, 0.02),
+    slider("Shoulder", "lab_scan.tuning.shoulder", 0.8, 5.0, 0.05),
+    slider("Toe", "lab_scan.tuning.toe", 0.8, 5.0, 0.05),
+    slider("Separation", "lab_scan.tuning.saturation", 0.5, 1.6, 0.02),
+    slider("White ceiling", "lab_scan.tuning.white", 0.85, 0.999, 0.005),
+    slider("Black floor", "lab_scan.tuning.black", 0.0005, 0.04, 0.0005),
+];
 
 /// Stocks of one kind, in catalog order, for sectioned stock menus.
 pub struct StockGroup<'a> {
@@ -634,6 +732,11 @@ pub fn option_title(option: &str) -> String {
         "arctic2026beta04" => "Arctic 2026 (Beta 04)",
         "mallett2019" => "Mallett 2019",
         "athanor2026beta2" => "Athanor 2026 (Beta 2)",
+        "frontier" => "Frontier",
+        "noritsu" => "Noritsu",
+        "neutral" => "Neutral",
+        "density" => "Density only",
+        "color" => "Density + Colour",
         _ => {
             return option
                 .split('_')
@@ -1210,5 +1313,41 @@ mod tests {
         assert!(!portra.is_empty() && portra.iter().all(|id| id.contains("portra")), "{portra:?}");
         assert!(ids("gold 400").is_empty());
         assert!(ids("slide").iter().all(|id| stocks.iter().any(|s| &s.id == id && s.positive)));
+    }
+
+    #[test]
+    fn lab_scanner_selection_and_mode_transitions() {
+        let mut s = EditState::default();
+        s.film = "kodak_gold_200".into();
+        s.paper = "kodak_portra_endura".into();
+        let stock = |id: &str, name: &str, paper: bool, positive: bool, bw: bool| Stock {
+            id: id.into(), name: name.into(), paper, positive, bw, target: String::new(), times: vec![], grain: Value::Null, fotufilm: false, manufacturer_data: true, negs_built: false, cine_print: false,
+        };
+        let stocks = vec![
+            stock("kodak_gold_200", "Gold 200", false, false, false),
+            stock("fujifilm_provia_100f", "Provia 100F", false, true, false),
+            stock("kodak_portra_endura", "Portra Endura", true, false, false),
+        ];
+
+        // Choosing a lab scanner activates lab_scan and turns off raw scan_film.
+        let scanned = choosing_lab_scanner(&s, "frontier");
+        assert!(json::boolean(scanned.value("lab_scan.active")));
+        assert_eq!(json::string(scanned.value("lab_scan.scanner")), "frontier");
+        assert!(!json::boolean(scanned.value("io.scan_film")));
+
+        // Switching to a slide film while in Lab Scanner keeps lab_scan active & scanner intact.
+        let slide_scanned = choosing(&scanned, "fujifilm_provia_100f", false, false, &stocks);
+        assert!(json::boolean(slide_scanned.value("lab_scan.active")));
+        assert_eq!(json::string(slide_scanned.value("lab_scan.scanner")), "frontier");
+
+        // Switching to a photographic paper exits Lab Scanner cleanly.
+        let printed = choosing(&slide_scanned, "kodak_portra_endura", true, false, &stocks);
+        assert!(!json::boolean(printed.value("lab_scan.active")));
+        assert!(!json::boolean(printed.value("io.scan_film")));
+
+        // Scanner display names.
+        assert_eq!(lab_scanner_name("frontier"), "Frontier");
+        assert_eq!(lab_scanner_name("noritsu"), "Noritsu");
+        assert_eq!(lab_scanner_name("neutral"), "Neutral");
     }
 }

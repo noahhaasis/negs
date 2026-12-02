@@ -489,12 +489,14 @@ pub fn print_words(app: &NegsApp) -> PrintWords {
     let model = &app.model;
     let Some(source) = model.source.clone() else { return PrintWords::default() };
     let decimal = negs_app::host::decimal_separator();
+    let lab_scan = model.lab_scan_active();
     PrintWords {
         facts: app.facts.get(&source).map(|f| f.items(decimal)).unwrap_or_default(),
         file: negs_app::model::file_name(&source),
         film: model.film_name(),
-        paper: model.paper_name(),
-        scanning: negs_app::json::boolean(model.value("io.scan_film")),
+        paper: if lab_scan { model.lab_scanner_label() } else { model.paper_name() },
+        scanning: !lab_scan && negs_app::json::boolean(model.value("io.scan_film")),
+        lab_scan,
         original: model.holding_original && model.original.is_some(),
         keep_paper: model.prefs.keep_paper,
         tray: model.tray_shown().filter(|_| !model.tray().is_some_and(|t| t.read_as)),

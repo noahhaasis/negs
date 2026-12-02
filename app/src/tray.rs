@@ -568,9 +568,10 @@ pub fn render_tray(
         let section = &sections[si];
         let entry = &section.stocks[i];
         let is_your_negative = entry.id == rules::YOUR_NEGATIVE;
+        let is_scanner = rules::is_scanner_tile(&entry.id);
         let is_selected = entry.id == current;
         let is_before = visit.shows_before(&entry.id, &current);
-        let is_fav = !is_your_negative && app.model.prefs.is_favorite(&entry.id, paper);
+        let is_fav = !is_your_negative && !is_scanner && app.model.prefs.is_favorite(&entry.id, paper);
         let is_hot = hovered == Some((si, i));
         let in_favourites = section.favourites;
         if is_selected {
@@ -647,7 +648,7 @@ pub fn render_tray(
                     .size_full(),
                 )
             })
-            .when(!is_your_negative && (is_fav || is_hot), |el| {
+            .when(!is_your_negative && !is_scanner && (is_fav || is_hot), |el| {
                 el.child(render_star_button(
                     si,
                     i,

@@ -1251,6 +1251,91 @@ impl Model {
         self.refind_negative(Some(&[path]));
     }
 
+    /// True if the currently selected film is a positive/slide stock.
+    pub fn film_is_positive(&self) -> bool {
+        self.stocks.iter().find(|s| !s.paper && s.id == self.state.film).is_some_and(|s| s.positive)
+    }
+
+    /// True when the active photograph renders through the direct lab scanner.
+    pub fn lab_scan_active(&self) -> bool {
+        state::lab_scan_active(&self.state.params)
+    }
+
+    /// Display label for the active lab scanner (e.g. `"Frontier"` or `"Frontier, tuned"`).
+    pub fn lab_scanner_label(&self) -> String {
+        let name = state::lab_scanner_name(state::lab_scanner_id(&self.state.params));
+        if state::lab_tuning_modified(&self.state.params) {
+            format!("{name}, tuned")
+        } else {
+            name.into()
+        }
+    }
+
+    /// Choose a lab scanner (`"frontier"`, `"noritsu"`, `"neutral"`) as one undo step.
+    pub fn choose_lab_scanner(&mut self, scanner: &str) {
+        self.end_tray(true);
+        let next = state::choosing_lab_scanner(&self.state, scanner);
+        if next != self.state {
+            let before = self.state.clone();
+            self.replace_state(next);
+            self.register_undo(before, "Change Scanner");
+            self.library_edited();
+        }
+    }
+
+    /// Switch to the raw uninverted film scan (`io.scan_film = true`, lab scan off).
+    pub fn choose_raw_negative(&mut self) {
+        self.end_tray(true);
+        let next = state::choosing_raw_negative(&self.state);
+        if next != self.state {
+            let before = self.state.clone();
+            self.replace_state(next);
+            self.register_undo(before, "Scan Film Directly");
+            self.library_edited();
+        }
+    }
+
+    /// Step one lab operator key (`lab_scan.keys.{c,m,y,d}`) by `delta` clicks,
+    /// clamped to `[-24, 24]`.
+    pub fn step_lab_key(&mut self, path: &str, delta: f64) {
+        let cur = json::number(self.value(path));
+        let next = ((cur + delta).clamp(-24.0, 24.0) * 100.0).round() / 100.0;
+        self.set(path, json::num(next));
+    }
+
+    /// Reset C, M, and Y lab keys to 0 (`COLOR KEY CANCEL`) as one undo step.
+    pub fn reset_lab_color_keys(&mut self) {
+        let mut next = self.state.clone();
+        for p in ["lab_scan.keys.c", "lab_scan.keys.m", "lab_scan.keys.y"] {
+            json::set(&mut next.params, p, json::num(0.0));
+        }
+        if next != self.state {
+            let before = self.state.clone();
+            self.replace_state(next);
+            self.register_undo(before, "Color Key Cancel");
+            self.library_edited();
+        }
+    }
+
+    /// Reset the lab density key (`N`) to 0.
+    pub fn reset_lab_density(&mut self) {
+        self.set("lab_scan.keys.d", json::num(0.0));
+    }
+
+    /// Reset all lab keys (C, M, Y, D) to 0 as one undo step.
+    pub fn reset_lab_all_keys(&mut self) {
+        let mut next = self.state.clone();
+        for p in ["lab_scan.keys.c", "lab_scan.keys.m", "lab_scan.keys.y", "lab_scan.keys.d"] {
+            json::set(&mut next.params, p, json::num(0.0));
+        }
+        if next != self.state {
+            let before = self.state.clone();
+            self.replace_state(next);
+            self.register_undo(before, "Reset Lab Keys");
+            self.library_edited();
+        }
+    }
+
     pub fn begin_interaction(&mut self) {
         if self.interaction_start.is_none() {
             self.interaction_start = Some(self.state.clone());
@@ -2552,6 +2637,12 @@ impl Model {
             let mut listed: Vec<String> = vec![];
             for entry in self.tray_sections().into_iter().flat_map(|s| s.stocks) {
                 if listed.contains(&entry.id) {
+                    continue;
+                }
+                if paper && crate::tray_rules::is_scanner_tile(&entry.id) {
+                    let command = previews::scanner_command(&state, &entry.id, source, generation);
+                    wanted.push((Target::Stock { id: entry.id.clone(), paper: true }, previews::Key::new(generation, &command), command));
+                    listed.push(entry.id);
                     continue;
                 }
                 let Some(stock) = self.stocks.iter().find(|s| s.paper == paper && s.id == entry.id) else { continue };
@@ -4222,13 +4313,21 @@ mod tests {
             model.set_tray_query(query);
             assert_eq!(wanted(&model, false), ["gold", "portra"]);
         }
-        // Papers have no search; one tray at a time.
+        // Papers have no search; one tray at a time. Lab Scanners lead the output tray.
         model.open_tray(true);
         assert!(model.previews.open(true) && !model.previews.open(false));
-        assert_eq!(wanted(&model, true), ["endura", "crystal"]);
+        let expected_output = [
+            crate::tray_rules::SCANNER_FRONTIER,
+            crate::tray_rules::SCANNER_NORITSU,
+            crate::tray_rules::SCANNER_NEUTRAL,
+            crate::tray_rules::SCANNER_RAW,
+            "endura",
+            "crystal",
+        ];
+        assert_eq!(wanted(&model, true), expected_output);
         assert!(wanted(&model, false).is_empty());
         model.set_tray_query("crystal");
-        assert_eq!(wanted(&model, true), ["endura", "crystal"]);
+        assert_eq!(wanted(&model, true), expected_output);
         assert_eq!((model.state.clone(), model.undo_title().map(str::to_owned)), (edit, undo));
     }
 

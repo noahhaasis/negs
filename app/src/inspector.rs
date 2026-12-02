@@ -230,6 +230,10 @@ pub fn apply_model_effect(model: &mut Model, effect: Effect) -> Option<Effect> {
             model.dirty |= dirty::STRUCTURE | dirty::INSPECTOR;
         }
         Effect::ResetEdits(targets, undo) => model.reset_edits(&targets, undo),
+        Effect::StepLabKey(path, delta) => model.step_lab_key(path, delta),
+        Effect::ResetLabColorKeys => model.reset_lab_color_keys(),
+        Effect::ResetLabDensity => model.reset_lab_density(),
+        Effect::ResetLabAllKeys => model.reset_lab_all_keys(),
         dialog @ (Effect::ChooseLightFrame | Effect::ChooseBorderColor { .. }) => {
             return Some(dialog);
         }
@@ -736,6 +740,51 @@ fn render_row(
             },
         )
         .into_any_element(),
+
+        Kind::LabKeypad => {
+            let vals = crate::widgets::lab_keypad::LabKeyValues {
+                c: negs_app::json::number(app.model.value("lab_scan.keys.c")),
+                m: negs_app::json::number(app.model.value("lab_scan.keys.m")),
+                y: negs_app::json::number(app.model.value("lab_scan.keys.y")),
+                d: negs_app::json::number(app.model.value("lab_scan.keys.d")),
+            };
+            crate::widgets::lab_keypad::render_lab_keypad(
+                row_id,
+                row,
+                vals,
+                theme,
+                cx,
+                move |this, idx, window, cx| {
+                    dispatch_row(this, row_id, RowAction::Press(idx), window, cx);
+                },
+                move |this, path, delta, _window, cx| {
+                    this.model.step_lab_key(path, delta);
+                    this.after_model_update(cx);
+                    cx.notify();
+                },
+                move |this, path, _window, cx| {
+                    this.model.reset_value(path);
+                    this.after_model_update(cx);
+                    cx.notify();
+                },
+                move |this, window, cx| {
+                    dispatch_row(this, row_id, RowAction::Reset { double_click: false }, window, cx);
+                },
+            )
+        }
+
+        Kind::LabStepper(..) => crate::widgets::lab_keypad::render_lab_stepper(
+            row_id,
+            row,
+            theme,
+            cx,
+            move |this, idx, window, cx| {
+                dispatch_row(this, row_id, RowAction::Press(idx), window, cx);
+            },
+            move |this, window, cx| {
+                dispatch_row(this, row_id, RowAction::Reset { double_click: false }, window, cx);
+            },
+        ),
 
         Kind::BalancePrint(..) => render_balance_print_row(row, theme, cx, move |this, win, cx| {
             dispatch_row(this, row_id, RowAction::Press(0), win, cx);
@@ -2239,6 +2288,8 @@ mod tests {
             Kind::ColorFilter => "ColorFilter",
             Kind::Actions(_) => "Actions",
             Kind::FlatField => "FlatField",
+            Kind::LabKeypad => "LabKeypad",
+            Kind::LabStepper(..) => "LabStepper",
         }
     }
 
@@ -2463,5 +2514,52 @@ mod tests {
         let eff_all = inspector_view::edit_list(Tab::Prep, &remaining, EditChoice::All).unwrap();
         assert_eq!(apply_model_effect(&mut m, eff_all), None);
         assert_eq!(edits::edits(Tab::Prep, &m.inspector_facts(), '.').len(), 0);
+    }
+
+    #[test]
+    fn lab_scanner_inspector_shows_keypad_and_dispatches_keys() {
+        let mut m = test_model();
+        m.source = Some(std::path::PathBuf::from("/tmp/test.nef"));
+        json::set(&mut m.state.params, "lab_scan.active", json!(true));
+        json::set(&mut m.state.params, "lab_scan.scanner", json!("frontier"));
+
+        let facts = m.inspector_facts();
+        let ui = InspectorUi {
+            tab: Tab::Lab,
+            expanded: Expanded::All,
+            decimal: '.',
+        };
+        let view = inspector_view::build(&facts, &ui);
+        assert!(
+            view.rows.iter().any(|r| r.visible && r.kind == Some(Kind::Section("Lab Scanner"))),
+            "Lab Scanner section should appear when lab_scan.active is true"
+        );
+        assert!(
+            view.rows.iter().any(|r| r.visible && r.kind == Some(Kind::LabKeypad)),
+            "LabKeypad should be visible in Lab Scanner mode"
+        );
+        assert!(
+            !view.rows.iter().any(|r| r.visible && r.kind == Some(Kind::Section("Print"))),
+            "Print section should be hidden while Lab Scanner is active"
+        );
+
+        let keypad_id = view.rows.iter().position(|r| r.visible && r.kind == Some(Kind::LabKeypad)).unwrap();
+        // Press +C (index 3) and +3D (index 10)
+        for eff in inspector_view::dispatch(&facts, &ui, keypad_id, RowAction::Press(3)) {
+            assert_eq!(apply_model_effect(&mut m, eff), None);
+        }
+        assert!((json::number(m.value("lab_scan.keys.c")) - 1.0).abs() < 1e-9);
+
+        for eff in inspector_view::dispatch(&m.inspector_facts(), &ui, keypad_id, RowAction::Press(10)) {
+            assert_eq!(apply_model_effect(&mut m, eff), None);
+        }
+        assert!((json::number(m.value("lab_scan.keys.d")) - 3.0).abs() < 1e-9);
+
+        // Press COLOR KEY CANCEL (index 11) -> zeroes C,M,Y but preserves D!
+        for eff in inspector_view::dispatch(&m.inspector_facts(), &ui, keypad_id, RowAction::Press(11)) {
+            assert_eq!(apply_model_effect(&mut m, eff), None);
+        }
+        assert!(json::number(m.value("lab_scan.keys.c")).abs() < 1e-9);
+        assert!((json::number(m.value("lab_scan.keys.d")) - 3.0).abs() < 1e-9);
     }
 }

@@ -71,6 +71,10 @@ pub enum When {
     Backlight,
     /// A frame of a roll with a filtration of its own.
     OwnFiltration,
+    /// Direct lab-scanner output is active (`lab_scan.active == true`).
+    LabScan,
+    /// Paper print or legacy direct scan (`lab_scan.active == false`).
+    NotLabScan,
 }
 
 /// What a row is, and so what it draws and does.
@@ -122,6 +126,10 @@ pub enum Kind {
     Actions(&'static [(&'static str, &'static str)]),
     /// Prep › Flat field: the light frame's name, Choose… and Off (`FlatFieldRow`).
     FlatField,
+    /// SP-3000-inspired minilab CMYD operator keypad (`lab_scan.keys.*`).
+    LabKeypad,
+    /// Stepped Soft ↔ Hard control: `(title, param path, low, high)`.
+    LabStepper(&'static str, &'static str, f64, f64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -329,7 +337,21 @@ fn build_rows() -> Vec<Row> {
     add(&mut rows, Kind::DevTime(false), lab, None, When::FilmTimes);
     groups(&mut rows, Section::Film);
     section_more(&mut rows, Section::Film);
-    add(&mut rows, Kind::Section("Print"), lab, None, When::Always);
+    add(&mut rows, Kind::Section("Lab Scanner"), lab, None, When::LabScan);
+    add(&mut rows, Kind::Choice("Scanner", "lab_scan.scanner", state::LAB_SCANNERS), lab, None, When::LabScan);
+    add(&mut rows, Kind::Choice("Auto balance", "lab_scan.auto", state::LAB_AUTO_MODES), lab, None, When::LabScan);
+    add(&mut rows, Kind::LabKeypad, lab, None, When::LabScan);
+    add(&mut rows, Kind::LabStepper("Contrast", "lab_scan.contrast", -5.0, 5.0), lab, None, When::LabScan);
+    add(&mut rows, Kind::Slider(state::LAB_HYPERTONE), lab, None, When::LabScan);
+    let lab_tuning = add(&mut rows, Kind::Group { title: "Tone & Tuning", enable: None }, lab, None, When::LabScan);
+    add(&mut rows, Kind::LabStepper("Highlights", "lab_scan.highlights", -4.0, 4.0), lab, Some(lab_tuning), When::LabScan);
+    add(&mut rows, Kind::LabStepper("Shadows", "lab_scan.shadows", -4.0, 4.0), lab, Some(lab_tuning), When::LabScan);
+    for slider in state::LAB_TUNING_SLIDERS {
+        let when = if slider.path() == "lab_scan.tuning.saturation" { When::ColorFilm } else { When::LabScan };
+        add(&mut rows, Kind::Slider(*slider), lab, Some(lab_tuning), when);
+    }
+
+    add(&mut rows, Kind::Section("Print"), lab, None, When::NotLabScan);
     add(&mut rows, Kind::DevTime(true), lab, None, When::PaperTimes);
     // Here rather than beside the stocks: few photographs want it.
     add(&mut rows, Kind::Toggle("Scan film directly", "io.scan_film"), lab, None, When::ScanToggle);
@@ -408,6 +430,8 @@ impl Kind {
                 }
             }
             Kind::FlatField => "Flat field",
+            Kind::LabKeypad => "Color & density keys",
+            Kind::LabStepper(title, ..) => title,
             Kind::ToneGraph => "Tone graph",
             Kind::Section(title) | Kind::Footer(title) => title,
             Kind::Group { title, .. } => title,

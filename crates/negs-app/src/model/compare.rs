@@ -792,21 +792,46 @@ impl Model {
         self.compare_with_original(layout);
     }
 
-    /// A photograph's film and paper ("Kodak Gold 200", "Kodak Professional
-    /// Portra Endura"), from its sidecar unless it's open; no paper when the
-    /// film is scanned.
+    /// A photograph's film and paper or lab scanner ("Kodak Gold 200",
+    /// "Kodak Professional Portra Endura" or "Frontier"), from its sidecar
+    /// unless it's open; no paper when the raw film is scanned.
     pub fn compared_stocks(&self, item: &Item) -> (String, Option<String>) {
         let name = |id: &str, paper: bool| self.stocks.iter().find(|s| s.paper == paper && s.id == id).map_or_else(|| id.to_string(), |s| s.name.clone());
-        let (film, paper, scanning) = if self.library_item().as_ref() == Some(item) {
-            (self.state.film.clone(), self.state.paper.clone(), json::boolean(self.value("io.scan_film")))
+        let (film, paper, scanning, lab_active, lab_scanner) = if self.library_item().as_ref() == Some(item) {
+            (
+                self.state.film.clone(),
+                self.state.paper.clone(),
+                json::boolean(self.value("io.scan_film")),
+                json::boolean(self.value("lab_scan.active")),
+                json::string(self.value("lab_scan.scanner")).to_string(),
+            )
         } else {
             let Some(library) = &self.shelf.library else { return Default::default() };
             let (stored, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state(), false));
             let Ok(state) = library_map::from_library(&stored, false) else { return Default::default() };
             let scanning = json::boolean(state.value("io.scan_film"));
-            (state.film, state.paper, scanning)
+            let lab_active = json::boolean(state.value("lab_scan.active"));
+            let lab_scanner = json::string(state.value("lab_scan.scanner")).to_string();
+            (state.film, state.paper, scanning, lab_active, lab_scanner)
         };
-        (name(&film, false), (!scanning).then(|| name(&paper, true)))
+        let output = if lab_active {
+            Some(state::lab_scanner_name(&lab_scanner).to_string())
+        } else if !scanning {
+            Some(name(&paper, true))
+        } else {
+            None
+        };
+        (name(&film, false), output)
+    }
+
+    /// True when `item` is developed in Lab Scanner mode (for "scanned on" wording).
+    pub fn compared_is_lab_scan(&self, item: &Item) -> bool {
+        if self.library_item().as_ref() == Some(item) {
+            return json::boolean(self.value("lab_scan.active"));
+        }
+        let Some(library) = &self.shelf.library else { return false };
+        let (stored, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state(), false));
+        library_map::from_library(&stored, false).is_ok_and(|s| json::boolean(s.value("lab_scan.active")))
     }
 
     /// The context menu's Compare for a right-click on `item`: the selection

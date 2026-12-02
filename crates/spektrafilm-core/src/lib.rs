@@ -15,6 +15,7 @@ pub mod gamut_compression;
 pub mod grain;
 pub mod image_size;
 pub mod input_gamut;
+pub mod lab_scan;
 pub mod lut_export;
 pub mod negative;
 pub mod neutral_filters;

@@ -451,6 +451,7 @@ fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffus
         scan_xyz_to_rgb: _,
         bw_xyz_remap: _,
         scan_film: _,
+        lab_scan: _,
         glare: _,
         gamut: _,
         unsharp: _,
@@ -1330,6 +1331,7 @@ impl WgpuBackend {
         // Effects share up to two full-image scratch buffers. Plan these
         // before taking the pool: a render already too large to retain must
         // evict old sizes BEFORE allocating its buffers, not after its peak.
+        let skip_print = p.scan_film || p.lab_scan.is_some();
         let scratch_count = if (film_side
             && (p.dir_couplers.is_some() || p.halation.is_some() || p.grain.is_some()))
             || p.unsharp.is_some()
@@ -1337,7 +1339,7 @@ impl WgpuBackend {
             2
         } else if p.glare.is_some()
             || (film_side && p.diffusion.is_some())
-            || (!p.scan_film && p.enlarger_diffusion.is_some())
+            || (!skip_print && p.enlarger_diffusion.is_some())
         {
             1
         } else {
@@ -1474,7 +1476,9 @@ impl WgpuBackend {
         // scan the developed film directly, so feed the film's spectral
         // densities; otherwise the print's. (print_spectral uses
         // sensitivity, not these — this buffer feeds only scan_spectral.)
-        let (scan_cd_src, scan_bd_src): (&[[f64; 3]], &[f64]) = if p.scan_film {
+        let use_film_for_scan =
+            p.scan_film || p.lab_scan.as_ref().is_some_and(|l| l.is_slide);
+        let (scan_cd_src, scan_bd_src): (&[[f64; 3]], &[f64]) = if use_film_for_scan {
             (film_channel_density, film_base_density)
         } else {
             (print_channel_density, print_base_density)
@@ -1906,7 +1910,7 @@ impl WgpuBackend {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: if p.scan_film { film_density } else { &buf_a }.as_entire_binding(),
+                    resource: if use_film_for_scan { film_density } else { &buf_a }.as_entire_binding(),
                 }, // density_print, or the film's
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -2149,7 +2153,7 @@ impl WgpuBackend {
         let enlarger_diffusion_state =
             p.enlarger_diffusion
                 .as_ref()
-                .filter(|_| !sums_only && !p.scan_film)
+                .filter(|_| !sums_only && !skip_print)
                 .map(|plan| {
                     build_diffusion_state(
                         &self.device,
@@ -2167,6 +2171,19 @@ impl WgpuBackend {
             .as_ref()
             .filter(|_| !sums_only)
             .map(|_| build_linear_to_log_state(&self.device, n_pixels, &buf_b, self));
+        let lab_scan_state = p.lab_scan.as_ref().filter(|_| !sums_only).map(|ls| {
+            let src_buf = if ls.is_slide { &buf_a } else { film_density };
+            build_lab_scan_state(
+                &self.device,
+                image.width,
+                image.height,
+                ls,
+                p.gamut.is_none(),
+                src_buf,
+                &buf_b,
+                self,
+            )
+        });
         let post_scan_state = (!sums_only && p.output_cctf_encoding).then(|| {
             build_post_scan_state(
                 &self.device,
@@ -2293,7 +2310,7 @@ impl WgpuBackend {
         //     density curve (buf_b → buf_a). Skipped for scan_film — the
         //     scan pass consumes the film density already in buf_a.
         //     Also skipped when `sums_only` (tiled export Pass 1).
-        if !sums_only && !p.scan_film {
+        if !sums_only && !skip_print {
             // 4. Print spectral: buf_a → buf_b (log_raw_print)
             dispatch(&mut encoder, &print_pipe, &bg_print, n_pixels);
             profiler.mark("print_spectral", &mut encoder);
@@ -2326,9 +2343,21 @@ impl WgpuBackend {
             profiler.mark("print_density", &mut encoder);
         }
         if !sums_only {
-            // 6. Scan spectral: buf_a → buf_b (linear rgb, unclamped)
-            dispatch(&mut encoder, &scan_pipe, &bg_scan, n_pixels);
-            profiler.mark("scan_spectral", &mut encoder);
+            // 6. Scanning: either lab scan (direct from film CMY, or after
+            //    colorimetric `scan_spectral` on slides) or standard `scan_spectral`.
+            if let Some(ls_state) = lab_scan_state.as_ref() {
+                if p.lab_scan.as_ref().is_some_and(|l| l.is_slide) {
+                    dispatch(&mut encoder, &scan_pipe, &bg_scan, n_pixels);
+                    profiler.mark("scan_spectral", &mut encoder);
+                    encoder.copy_buffer_to_buffer(&buf_b, 0, &buf_a, 0, img_bytes as u64);
+                }
+                ls_state.encode_passes(&mut encoder, n_pixels);
+                profiler.mark("lab_scan", &mut encoder);
+            } else {
+                // 6. Scan spectral: buf_a → buf_b (linear rgb, unclamped)
+                dispatch(&mut encoder, &scan_pipe, &bg_scan, n_pixels);
+                profiler.mark("scan_spectral", &mut encoder);
+            }
             #[cfg(target_os = "android")]
             if n_pixels >= 256 * 256 {
                 let finished = std::mem::replace(
@@ -4311,7 +4340,7 @@ impl ComputeBackend for WgpuBackend {
         // Camera and enlarger FFT states are prepared together and remain
         // alive through readback, even though their passes run sequentially.
         for plan in params.diffusion.iter().chain(
-            params.enlarger_diffusion.iter().filter(|_| !params.scan_film),
+            params.enlarger_diffusion.iter().filter(|_| !params.scan_film && params.lab_scan.is_none()),
         ) {
             let radius2 = plan.psf.radius.checked_mul(2).ok_or("FFT radius overflow")?;
             let padded = |dimension: u32| -> Result<u32, String> {
@@ -5977,6 +6006,120 @@ fn build_post_scan_state(
         ],
     });
     InplaceUnaryState {
+        job: DispatchJob {
+            _params_buf: params_buf,
+            pipeline: pipe,
+            bg,
+        },
+    }
+}
+
+#[cfg(feature = "wgpu-backend")]
+struct LabScanState {
+    _lut_buf: wgpu::Buffer,
+    _guide_buf: wgpu::Buffer,
+    job: DispatchJob,
+}
+
+#[cfg(feature = "wgpu-backend")]
+impl LabScanState {
+    fn encode_passes(&self, encoder: &mut wgpu::CommandEncoder, n_pixels: u32) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("lab_scan"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.job.pipeline.pipeline);
+        pass.set_bind_group(0, &self.job.bg, &[]);
+        dispatch_linear(&mut pass, n_pixels, self.job.pipeline.workgroup_size);
+    }
+}
+
+#[cfg(feature = "wgpu-backend")]
+#[allow(clippy::too_many_arguments)]
+fn build_lab_scan_state(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    ls: &crate::LabScanGpuParams<'_>,
+    clamp_output: bool,
+    src: &wgpu::Buffer,
+    dst: &wgpu::Buffer,
+    backend: &WgpuBackend,
+) -> LabScanState {
+    #[repr(C)]
+    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+    struct LabScanUniform {
+        dims: [u32; 4],
+        tile_flags: [u32; 4],
+        guide_dims: [u32; 4],
+        lut_min_mid: [f32; 4],
+        lut_inv_ht: [f32; 4],
+        offset_gamma: [f32; 4],
+        curve: [f32; 4],
+        matrix: [[f32; 4]; 3],
+        shadow_tint: [f32; 4],
+        highlight_tint: [f32; 4],
+        bw_tint: [f32; 4],
+        to_output: [[f32; 4]; 3],
+    }
+    let pad3 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
+    let flags = u32::from(ls.is_slide) | (u32::from(clamp_output) << 1);
+    let uniform = LabScanUniform {
+        dims: [width, height, ls.full_w, ls.full_h],
+        tile_flags: [ls.tile_ox, ls.tile_oy, ls.lut_steps.max(2), flags],
+        guide_dims: [ls.guide_w, ls.guide_h, 0, 0],
+        lut_min_mid: [ls.lut_min[0], ls.lut_min[1], ls.lut_min[2], ls.guide_mid],
+        lut_inv_ht: [ls.lut_inv[0], ls.lut_inv[1], ls.lut_inv[2], ls.hypertone],
+        offset_gamma: [ls.total_offset[0], ls.total_offset[1], ls.total_offset[2], ls.gamma],
+        curve: [ls.s_white, ls.s_black, ls.p_s, ls.p_t],
+        matrix: [pad3(ls.matrix[0]), pad3(ls.matrix[1]), pad3(ls.matrix[2])],
+        shadow_tint: pad3(ls.shadow_tint),
+        highlight_tint: pad3(ls.highlight_tint),
+        bw_tint: pad3(ls.bw_tint),
+        to_output: [pad3(ls.to_output[0]), pad3(ls.to_output[1]), pad3(ls.to_output[2])],
+    };
+
+    let pipe = backend.cached_pipeline(
+        include_str!("../../spektrafilm-shaders/wgsl/lab_scan.wgsl"),
+        &[
+            wgpu::BufferBindingType::Uniform,
+            wgpu::BufferBindingType::Storage { read_only: true },
+            wgpu::BufferBindingType::Storage { read_only: false },
+            wgpu::BufferBindingType::Storage { read_only: true },
+            wgpu::BufferBindingType::Storage { read_only: true },
+        ],
+    );
+    let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("lab_scan_params"),
+        contents: bytemuck::bytes_of(&uniform),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let lut_slice = if ls.lut_rgba.is_empty() { &[0.0f32; 4][..] } else { ls.lut_rgba };
+    let lut_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("lab_scan_lut"),
+        contents: bytemuck::cast_slice(lut_slice),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let guide_slice = if ls.guide.is_empty() { &[0.0f32; 1][..] } else { ls.guide };
+    let guide_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("lab_scan_guide"),
+        contents: bytemuck::cast_slice(guide_slice),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("lab_scan_bg"),
+        layout: &pipe.layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: src.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: dst.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: lut_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: guide_buf.as_entire_binding() },
+        ],
+    });
+    LabScanState {
+        _lut_buf: lut_buf,
+        _guide_buf: guide_buf,
         job: DispatchJob {
             _params_buf: params_buf,
             pipeline: pipe,
@@ -8177,6 +8320,7 @@ mod film_cache_tests {
             scan_xyz_to_rgb: leak([[3.2, -1.5, -0.5], [-1.0, 1.9, 0.0], [0.05, -0.2, 1.05]]),
             bw_xyz_remap: None,
             scan_film: false,
+            lab_scan: None,
             halation: Some(crate::HalationGpuParams {
                 scatter_amount: 1.0,
                 scatter_core_px: [1.0, 1.1, 1.2],

@@ -283,7 +283,17 @@ pub fn context_entries(app: &NegsApp, targets: &[Item], in_grid: bool, offer: &n
 pub fn stock_entries(model: &negs_app::model::Model, paper: bool, read_as: bool) -> Vec<(String, Option<(String, bool)>)> {
     let (films, papers) = (model.listed_films(), model.listed_papers());
     let groups = if paper { negs_app::state::paper_groups(&papers) } else { negs_app::state::film_groups(&films, &model.papers()) };
-    let mut entries: Vec<(String, Option<(String, bool)>)> = model.favorite_stocks(paper).iter().map(|s| (format!("★ {}", s.name), Some((s.id.clone(), true)))).collect();
+    let mut entries: Vec<(String, Option<(String, bool)>)> = Vec::new();
+    if paper {
+        entries.push((negs_app::tray_rules::SCANNERS.into(), None));
+        entries.push(("Frontier".into(), Some((negs_app::tray_rules::SCANNER_FRONTIER.into(), false))));
+        entries.push(("Noritsu".into(), Some((negs_app::tray_rules::SCANNER_NORITSU.into(), false))));
+        entries.push(("Neutral".into(), Some((negs_app::tray_rules::SCANNER_NEUTRAL.into(), false))));
+        if !model.film_is_positive() {
+            entries.push(("Raw negative".into(), Some((negs_app::tray_rules::SCANNER_RAW.into(), false))));
+        }
+    }
+    entries.extend(model.favorite_stocks(paper).iter().map(|s| (format!("★ {}", s.name), Some((s.id.clone(), true)))));
     for group in groups {
         entries.push((group.title.into(), None));
         entries.extend(group.stocks.iter().map(|s| (s.name.clone(), Some((s.id.clone(), false)))));
@@ -298,7 +308,7 @@ pub fn stock_entries(model: &negs_app::model::Model, paper: bool, read_as: bool)
 /// The stock menu as the library menu's rows: headings dimmed, the chosen
 /// stock ticked, and the film's ends with Your negative.
 pub fn stock_menu(model: &negs_app::model::Model, paper: bool, read_as: bool) -> Vec<Entry> {
-    let current = if paper { &model.state.paper } else { &model.state.film };
+    let current = model.tray_current(paper, read_as);
     let mut out: Vec<Entry> = stock_entries(model, paper, read_as)
         .into_iter()
         .enumerate()
@@ -306,7 +316,7 @@ pub fn stock_menu(model: &negs_app::model::Model, paper: bool, read_as: bool) ->
             let command = Command::Stock { paper, read_as, index };
             match e {
                 None => entry(label, None, false, false, command),
-                Some((id, favourite)) => entry(label, None, true, &id == current && !favourite, command),
+                Some((id, favourite)) => entry(label, None, true, id == current && !favourite, command),
             }
         })
         .collect();
@@ -436,7 +446,13 @@ impl NegsApp {
             Command::Stock { paper, read_as, index } => {
                 if let Some(Some((id, _))) = stock_entries(model, paper, read_as).get(index).map(|(_, e)| e.clone()) {
                     if paper {
-                        model.choose_paper(&id)
+                        if let Some(scanner) = negs_app::tray_rules::scanner_model_for_tile(&id) {
+                            model.choose_lab_scanner(scanner);
+                        } else if id == negs_app::tray_rules::SCANNER_RAW {
+                            model.choose_raw_negative();
+                        } else {
+                            model.choose_paper(&id);
+                        }
                     } else if read_as {
                         model.choose_negative_film(&id)
                     } else {

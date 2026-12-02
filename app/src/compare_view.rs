@@ -56,6 +56,7 @@ pub struct Words {
     pub facts: Option<negs_app::photo_facts::PhotoFacts>,
     pub film: String,
     pub paper: Option<String>,
+    pub lab_scan: bool,
     /// The open photograph's: its names open the tray, as the print label's.
     pub opens: Option<Opens>,
 }
@@ -266,9 +267,10 @@ pub fn sync(app: &mut NegsApp) {
         app.compare.shown[i] = shown;
         let item = side.item().clone();
         app.compare.words[i] = match side {
-            Side::Original(_) => Words { number: String::new(), facts: app.facts.get(&item.photo), film: app.model.original_word().to_string(), paper: None, opens: None },
+            Side::Original(_) => Words { number: String::new(), facts: app.facts.get(&item.photo), film: app.model.original_word().to_string(), paper: None, lab_scan: false, opens: None },
             Side::Photo(_) => {
                 let (mut film, paper) = app.model.compared_stocks(&item);
+                let lab_scan = app.model.compared_is_lab_scan(&item);
                 let model = &app.model;
                 let opens = (model.library_item().as_ref() == Some(&item)).then(|| {
                     let read_as = model.tray().is_some_and(|t| t.read_as);
@@ -279,7 +281,7 @@ pub fn sync(app: &mut NegsApp) {
                         read_as_open: model.tray_shown() == Some(false) && read_as,
                     }
                 });
-                Words { number: app.model.frame_number(&item), facts: app.facts.get(&item.photo), film, paper, opens }
+                Words { number: app.model.frame_number(&item), facts: app.facts.get(&item.photo), film, paper, lab_scan, opens }
             }
         };
     }
@@ -635,7 +637,12 @@ fn label(p: &mut Painter, ink: &SheetInk, words: &Words, edge: f64, top: f64, ri
     }
     let Some(paper) = words.paper.as_ref() else { return targets };
     let inline = inline && read_as.is_none();
-    let kind = if opens.is_some_and(|o| o.keep_paper) { "always printed on" } else { "printed on" };
+    let kind = match (words.lab_scan, opens.is_some_and(|o| o.keep_paper)) {
+        (true, true) => "always scanned on",
+        (true, false) => "scanned on",
+        (false, true) => "always printed on",
+        (false, false) => "printed on",
+    };
     let lock = if opens.is_some() { LOCK.0 + 5.0 } else { 0.0 };
     let km = p.measure(kind, &KIND);
     let pm = p.measure(paper, &PAPER);

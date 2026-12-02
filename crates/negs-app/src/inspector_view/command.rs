@@ -136,6 +136,11 @@ pub enum Effect {
     ChooseBorderColor { line: bool, current: BorderColor },
     /// `Model::reset_edits`: the edits a tab's list names, one undo step.
     ResetEdits(Vec<Target>, String),
+    /// Lab scanner operator keypad actions.
+    StepLabKey(&'static str, f64),
+    ResetLabColorKeys,
+    ResetLabDensity,
+    ResetLabAllKeys,
 }
 
 /// A slider set to `value`: snapped to its step (`set_slider`).
@@ -155,7 +160,8 @@ fn reset_row(kind: Kind, double_click: bool) -> Vec<Effect> {
         Kind::Slider(adjustment) if FilterLink::links(adjustment.path()) && double_click => vec![Effect::ResetFilterShiftAfterClick(adjustment.path())],
         Kind::Slider(adjustment) if FilterLink::links(adjustment.path()) => vec![Effect::ResetFilterShift(adjustment.path())],
         Kind::Slider(adjustment) => vec![Effect::ResetValue(adjustment.path())],
-        Kind::Toggle(_, path) | Kind::Choice(_, path, _) => vec![Effect::ResetValue(path)],
+        Kind::Toggle(_, path) | Kind::Choice(_, path, _) | Kind::LabStepper(_, path, _, _) => vec![Effect::ResetValue(path)],
+        Kind::LabKeypad => vec![Effect::ResetLabAllKeys],
         Kind::BorderSlider(_, field) => {
             let initial = field.get(&BorderSettings::default());
             vec![Effect::Border(BorderChange::Width(field, initial), CHANGE_BORDER)]
@@ -169,7 +175,8 @@ fn reset_row(kind: Kind, double_click: bool) -> Vec<Effect> {
 pub fn resettable(facts: &InspectorFacts, id: RowId) -> bool {
     match rows()[id].kind {
         Kind::Slider(a) => facts.is_modified(a.path()),
-        Kind::Toggle(_, path) | Kind::Choice(_, path, _) => facts.is_modified(path),
+        Kind::Toggle(_, path) | Kind::Choice(_, path, _) | Kind::LabStepper(_, path, _, _) => facts.is_modified(path),
+        Kind::LabKeypad => ["lab_scan.keys.c", "lab_scan.keys.m", "lab_scan.keys.y", "lab_scan.keys.d"].iter().any(|p| facts.is_modified(p)),
         Kind::BorderSlider(_, field) => (field.get(&facts.state().border) - field.get(&BorderSettings::default())).abs() > 1e-9,
         Kind::ExposureOffset => facts.exposure_offset_modified(),
         _ => false,
@@ -178,7 +185,7 @@ pub fn resettable(facts: &InspectorFacts, id: RowId) -> bool {
 
 /// Whether a row offers Reset to Default (its context menu).
 pub fn has_reset(id: RowId) -> bool {
-    matches!(rows()[id].kind, Kind::Slider(_) | Kind::BorderSlider(..) | Kind::ExposureOffset | Kind::Toggle(..) | Kind::Choice(..))
+    matches!(rows()[id].kind, Kind::Slider(_) | Kind::BorderSlider(..) | Kind::ExposureOffset | Kind::Toggle(..) | Kind::Choice(..) | Kind::LabKeypad | Kind::LabStepper(..))
 }
 
 /// What `action` on row `id` does.
@@ -234,6 +241,34 @@ pub fn dispatch(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, action: Row
         }
         (Kind::FilterLink(_), RowAction::Select(index)) => FilterLink::ALL.get(index as usize).map(|&link| Effect::SetFilterLink(link)).into_iter().collect(),
         (Kind::Choice(_, path, options), RowAction::Select(index)) => options.get(index as usize).map(|option| Effect::Set(path, Value::String(option.to_string()))).into_iter().collect(),
+        (Kind::LabStepper(_, path, low, high), RowAction::Press(n)) => {
+            let cur = json::number(facts.value(path));
+            let delta = if n == 0 { -1.0 } else { 1.0 };
+            let next = (cur + delta).clamp(low, high).round();
+            vec![Effect::Set(path, json::num(next))]
+        }
+        (Kind::LabKeypad, RowAction::Press(n)) => match n {
+            0 => vec![Effect::StepLabKey("lab_scan.keys.c", -1.0)],
+            1 => vec![Effect::StepLabKey("lab_scan.keys.m", -1.0)],
+            2 => vec![Effect::StepLabKey("lab_scan.keys.y", -1.0)],
+            3 => vec![Effect::StepLabKey("lab_scan.keys.c", 1.0)],
+            4 => vec![Effect::StepLabKey("lab_scan.keys.m", 1.0)],
+            5 => vec![Effect::StepLabKey("lab_scan.keys.y", 1.0)],
+            6 => vec![Effect::StepLabKey("lab_scan.keys.d", -3.0)],
+            7 => vec![Effect::StepLabKey("lab_scan.keys.d", -1.0)],
+            8 => vec![Effect::ResetLabDensity],
+            9 => vec![Effect::StepLabKey("lab_scan.keys.d", 1.0)],
+            10 => vec![Effect::StepLabKey("lab_scan.keys.d", 3.0)],
+            11 => vec![Effect::ResetLabColorKeys],
+            // Shift-click colour keys step by ±3 clicks.
+            12 => vec![Effect::StepLabKey("lab_scan.keys.c", -3.0)],
+            13 => vec![Effect::StepLabKey("lab_scan.keys.m", -3.0)],
+            14 => vec![Effect::StepLabKey("lab_scan.keys.y", -3.0)],
+            15 => vec![Effect::StepLabKey("lab_scan.keys.c", 3.0)],
+            16 => vec![Effect::StepLabKey("lab_scan.keys.m", 3.0)],
+            17 => vec![Effect::StepLabKey("lab_scan.keys.y", 3.0)],
+            _ => vec![],
+        },
         (Kind::DevTime(paper), RowAction::Select(index)) => {
             let times = facts.stock_times(paper);
             let path = if paper { crate::edits::PRINT_DEVELOPMENT } else { crate::edits::FILM_DEVELOPMENT };

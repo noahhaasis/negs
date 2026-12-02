@@ -352,6 +352,10 @@ impl EditGroup {
             },
             "prep" => EditGroup::Prep,
             "workflow" => EditGroup::FilmAndPaper,
+            "lab_scan" => match key {
+                "active" | "scanner" => EditGroup::FilmAndPaper,
+                _ => EditGroup::Lab,
+            },
             _ => EditGroup::Lab,
         }
     }
@@ -379,7 +383,7 @@ impl EditGroup {
         let Some(sections) = source.params.as_object() else { return merged };
         for (section, values) in sections {
             match values {
-                Json::Object(keys) if section == "io" || section == "prep" => {
+                Json::Object(keys) if section == "io" || section == "prep" || section == "lab_scan" => {
                     for (key, value) in keys {
                         if groups.contains(&EditGroup::of(section, key)) {
                             merged.params.set_at(&format!("{section}.{key}"), value.clone());

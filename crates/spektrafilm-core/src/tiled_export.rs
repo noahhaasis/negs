@@ -849,6 +849,12 @@ pub fn export_tiled_rgb8(
     } else {
         0.0
     };
+    let lab_meter = if params.lab_scan.active {
+        let preview = source.metering_preview()?;
+        Some(std::sync::Arc::new(pipeline.meter_lab_scan(&preview, ae_ev)))
+    } else {
+        None
+    };
     let converting = params.workflow.converts_film();
     let need_tiled_prep = !converting && !params.prep.is_identity() && !params.prep.is_exposure_only();
     let tiled_prep = if need_tiled_prep {
@@ -884,7 +890,7 @@ pub fn export_tiled_rgb8(
     let mut out_rgb = vec![0u8; out_len];
     let encoding = Encoding::new(&params.io.output_color_space, params.io.output_cctf_encoding);
     let post_cpu = (!post.is_identity()).then(|| PostProcess::new(post, encoding.encoded, encoding.space.name));
-    let slide_scan = params.io.scan_film && pipeline.film.is_positive();
+    let slide_scan = !params.lab_scan.active && params.io.scan_film && pipeline.film.is_positive();
 
     for idx in 0..total_tiles {
         let tile = grid.tile(idx);
@@ -893,6 +899,9 @@ pub fn export_tiled_rgb8(
             .clone()
             .with_autoexposure_ev(ae_ev)
             .with_tile(full_w, full_h, tile.ox, tile.oy);
+        if let Some(m) = &lab_meter {
+            tpipe = tpipe.with_lab_meter(std::sync::Arc::clone(m));
+        }
         if let Some(sums) = grain_usm_sums {
             tpipe = tpipe.with_grain_usm_sums(sums);
         }
@@ -1034,6 +1043,12 @@ pub fn export_tiled_to_file(
     } else {
         0.0
     };
+    let lab_meter = if params.lab_scan.active {
+        let preview = source.metering_preview()?;
+        Some(std::sync::Arc::new(pipeline.meter_lab_scan(&preview, ae_ev)))
+    } else {
+        None
+    };
     let converting = params.workflow.converts_film();
     let need_tiled_prep = !converting && !params.prep.is_identity() && !params.prep.is_exposure_only();
     let tiled_prep = if need_tiled_prep {
@@ -1068,7 +1083,7 @@ pub fn export_tiled_to_file(
     let pass1_ms = if two_pass_usm { t_pass1.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
     let t_ren = Instant::now();
-    let slide_scan = params.io.scan_film && pipeline.film.is_positive();
+    let slide_scan = !params.lab_scan.active && params.io.scan_film && pipeline.film.is_positive();
     let post_cpu = (!finish.post.is_identity())
         .then(|| PostProcess::new(&finish.post, encoding.encoded, encoding.space.name));
     let mut used_backend = backend.name().to_owned();
@@ -1097,6 +1112,9 @@ pub fn export_tiled_to_file(
                 .clone()
                 .with_autoexposure_ev(ae_ev)
                 .with_tile(work_w, work_h, tile.ox, tile.oy);
+            if let Some(m) = &lab_meter {
+                tpipe = tpipe.with_lab_meter(std::sync::Arc::clone(m));
+            }
             if let Some(sums) = grain_usm_sums {
                 tpipe = tpipe.with_grain_usm_sums(sums);
             }
@@ -1190,6 +1208,9 @@ pub fn export_tiled_to_file(
                 .clone()
                 .with_autoexposure_ev(ae_ev)
                 .with_tile(work_w, work_h, tile.ox, tile.oy);
+            if let Some(m) = &lab_meter {
+                tpipe = tpipe.with_lab_meter(std::sync::Arc::clone(m));
+            }
             if let Some(sums) = grain_usm_sums {
                 tpipe = tpipe.with_grain_usm_sums(sums);
             }
@@ -1243,6 +1264,9 @@ pub fn export_tiled_to_file(
                 .clone()
                 .with_autoexposure_ev(ae_ev)
                 .with_tile(work_w, work_h, tile.ox, tile.oy);
+            if let Some(m) = &lab_meter {
+                tpipe = tpipe.with_lab_meter(std::sync::Arc::clone(m));
+            }
             if let Some(sums) = grain_usm_sums {
                 tpipe = tpipe.with_grain_usm_sums(sums);
             }
@@ -1324,6 +1348,9 @@ pub fn export_tiled_to_file(
                 .clone()
                 .with_autoexposure_ev(ae_ev)
                 .with_tile(work_w, work_h, tile.ox, tile.oy);
+            if let Some(m) = &lab_meter {
+                tpipe = tpipe.with_lab_meter(std::sync::Arc::clone(m));
+            }
             if let Some(sums) = grain_usm_sums {
                 tpipe = tpipe.with_grain_usm_sums(sums);
             }

@@ -66,6 +66,22 @@ enum Commands {
         /// Scan film directly (skip printing stage).
         #[arg(long)]
         scan_film: bool,
+        /// Scan developed film through a simulated lab scanner instead of
+        /// printing on paper: frontier, noritsu, or neutral.
+        #[arg(long, value_parser = ["frontier", "noritsu", "neutral"], conflicts_with = "scan_film")]
+        lab_scan: Option<String>,
+        /// With --lab-scan: auto balance mode (density, color, off).
+        #[arg(long, requires = "lab_scan", value_parser = ["density", "color", "off"])]
+        lab_auto: Option<String>,
+        /// With --lab-scan: operator keypad clicks as C,M,Y,D (e.g. 0,2,-1,1).
+        #[arg(long, requires = "lab_scan")]
+        lab_keys: Option<String>,
+        /// With --lab-scan: contrast clicks (Soft ↔ Hard, e.g. -2..2).
+        #[arg(long, requires = "lab_scan", allow_hyphen_values = true)]
+        lab_contrast: Option<f32>,
+        /// With --lab-scan: HyperTone local dynamic-range compression (0..1).
+        #[arg(long, requires = "lab_scan")]
+        lab_hypertone: Option<f32>,
         /// The input is a scan of a real colour negative: read it back to
         /// --film's density (upstream's convert-film route) and print it.
         /// Detects the film base and balances the print first.
@@ -210,6 +226,11 @@ fn main() -> Result<()> {
             film,
             paper,
             scan_film,
+            lab_scan,
+            lab_auto,
+            lab_keys,
+            lab_contrast,
+            lab_hypertone,
             negative,
             scan_light,
             base_point,
@@ -263,6 +284,13 @@ fn main() -> Result<()> {
                 &film,
                 paper.as_deref(),
                 scan_film,
+                LabScanCliOptions {
+                    scanner: lab_scan,
+                    auto: lab_auto,
+                    keys: lab_keys,
+                    contrast: lab_contrast,
+                    hypertone: lab_hypertone,
+                },
                 NegativeOptions { on: negative, scan_light, base_point, auto_print, crop_to_picture, flat_field },
                 timings,
                 params_file.as_deref(),
@@ -327,6 +355,14 @@ fn parse_input_colour(spec: &str, linear: bool) -> Result<spektrafilm_io::InputI
     Ok(interpretation)
 }
 
+struct LabScanCliOptions {
+    scanner: Option<String>,
+    auto: Option<String>,
+    keys: Option<String>,
+    contrast: Option<f32>,
+    hypertone: Option<f32>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_process(
     input: &Path,
@@ -337,6 +373,7 @@ fn cmd_process(
     film_name: &str,
     paper_name: Option<&str>,
     scan_film: bool,
+    lab_opts: LabScanCliOptions,
     negative: NegativeOptions,
     show_timings: bool,
     params_file: Option<&Path>,
@@ -359,14 +396,14 @@ fn cmd_process(
     let film = profile::load_profile_by_name(data_dir, film_name)
         .with_context(|| format!("loading film profile: {film_name}"))?;
 
-    let print_stock = if scan_film {
-        film_name.to_string()
+    let print_stock = if scan_film || lab_opts.scanner.is_some() {
+        film.info.target_print.clone().unwrap_or_else(|| film_name.to_string())
     } else if let Some(p) = paper_name {
         p.to_string()
     } else if let Some(ref target) = film.info.target_print {
         target.clone()
     } else {
-        bail!("no paper specified and film has no target_print — use --paper or --scan-film");
+        bail!("no paper specified and film has no target_print — use --paper, --lab-scan, or --scan-film");
     };
 
     let print = profile::load_profile_by_name(data_dir, &print_stock)
@@ -380,6 +417,36 @@ fn cmd_process(
         RuntimeParams::default()
     };
     params.io.scan_film = scan_film;
+    if let Some(ref model_str) = lab_opts.scanner {
+        params.lab_scan.active = true;
+        params.lab_scan.scanner = spektrafilm_core::params::LabScannerModel::from_id(model_str)
+            .with_context(|| format!("unknown lab scanner: {model_str}"))?;
+        if let Some(ref auto_str) = lab_opts.auto {
+            params.lab_scan.auto = spektrafilm_core::params::LabAutoBalance::from_id(auto_str)
+                .with_context(|| format!("unknown lab auto mode: {auto_str}"))?;
+        }
+        if let Some(ref keys_str) = lab_opts.keys {
+            let parts: Vec<f32> = keys_str
+                .split(',')
+                .map(|s| s.trim().parse::<f32>())
+                .collect::<std::result::Result<_, _>>()
+                .with_context(|| format!("--lab-keys expects C,M,Y,D floats, got {keys_str:?}"))?;
+            if parts.len() != 4 {
+                bail!("--lab-keys expects 4 comma-separated values (C,M,Y,D), got {}", parts.len());
+            }
+            params.lab_scan.keys.c = parts[0];
+            params.lab_scan.keys.m = parts[1];
+            params.lab_scan.keys.y = parts[2];
+            params.lab_scan.keys.d = parts[3];
+        }
+        if let Some(c) = lab_opts.contrast {
+            params.lab_scan.contrast = c;
+        }
+        if let Some(h) = lab_opts.hypertone {
+            let norm = if h > 1.0 { h / 100.0 } else { h };
+            params.lab_scan.hypertone = Some(norm.clamp(0.0, 1.0));
+        }
+    }
     if negative.on {
         params.workflow.route = spektrafilm_core::params::ROUTE_CONVERT_PRINT.into();
         if let Some(light) = &negative.scan_light {

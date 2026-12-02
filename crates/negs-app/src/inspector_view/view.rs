@@ -213,16 +213,22 @@ fn output_changed(facts: &InspectorFacts) -> bool {
 /// Whether a row shows. `group_shown` says whether a row's group header is
 /// on screen and open.
 pub fn visible(row: &Row, facts: &InspectorFacts, group_shown: &dyn Fn(usize) -> bool) -> bool {
-    let scanning = json::boolean(facts.value("io.scan_film"));
+    let lab_scan = state::lab_scan_active(&facts.state().params);
+    let scanning = !lab_scan && json::boolean(facts.value("io.scan_film"));
     let border = facts.state().border;
     let negative = facts.is_negative();
     if row.scene && negative {
         return false;
     }
+    if row.print && lab_scan {
+        return false;
+    }
     let shown = match row.when {
         When::Always => true,
+        When::LabScan => lab_scan,
+        When::NotLabScan => !lab_scan,
         When::FilmTimes => facts.stock_times(false).len() > 1,
-        When::PaperTimes => !scanning && facts.stock_times(true).len() > 1,
+        When::PaperTimes => !lab_scan && !scanning && facts.stock_times(true).len() > 1,
         When::Raw => facts.is_raw,
         When::LensCorrection => facts.is_raw && facts.lens_supported,
         When::NotRaw => !facts.is_raw,
@@ -241,11 +247,11 @@ pub fn visible(row: &Row, facts: &InspectorFacts, group_shown: &dyn Fn(usize) ->
         When::Meter => facts.shows_meter(),
         When::MeterAuto => facts.shows_meter() && json::boolean(facts.value("camera.auto_exposure")),
         When::CustomFormat => facts.film_format_custom(),
-        When::Shows(section, path) => edits::shows_section(facts, section) || facts.is_modified(path),
-        When::ScanToggle => scanning || edits::shows_section(facts, Section::Print),
+        When::Shows(section, path) => (!lab_scan || section != Section::Print) && (edits::shows_section(facts, section) || facts.is_modified(path)),
+        When::ScanToggle => !lab_scan && (scanning || edits::shows_section(facts, Section::Print)),
         When::OutputGroup => output_changed(facts) || edits::shows_section(facts, Section::Scan),
-        When::More(more) => more_line(facts, more).is_some(),
-        When::Group(index) => edits::group_shows(facts, index),
+        When::More(more) => (!lab_scan || !matches!(more, More::Section(Section::Print))) && more_line(facts, more).is_some(),
+        When::Group(index) => (!lab_scan || ADJUSTMENT_GROUPS[index].section != Section::Print) && edits::group_shows(facts, index),
         When::Mat => matches!(border.style, BorderStyle::Solid | BorderStyle::Keyline),
         When::Keyline => border.style == BorderStyle::Keyline,
         When::FilmStyle => border.style == BorderStyle::Film,
@@ -372,13 +378,62 @@ fn group_summary(facts: &InspectorFacts, index: usize, decimal: char) -> Option<
 
 /// A slider row's value, default, range and step, as now: the Exposure's
 /// range follows the match.
+/// Effective scanner default for nullable `lab_scan.*` sliders (`hypertone`,
+/// `tuning.*`), so the slider thumb tracks the chosen scanner's own preset.
+fn lab_slider_default(facts: &InspectorFacts, path: &str) -> Option<f64> {
+    let scanner = state::lab_scanner_id(&facts.state().params);
+    let film = facts.stocks().iter().find(|s| !s.paper && s.id == facts.state().film);
+    let positive = film.is_some_and(|s| s.positive);
+    let bw = facts.film_is_bw();
+    match path {
+        "lab_scan.hypertone" => Some(state::lab_default_hypertone(scanner, positive, bw)),
+        "lab_scan.tuning.gamma" => Some(if bw {
+            if positive { 1.0 } else { match scanner { "frontier" => 1.30, "noritsu" => 1.10, _ => 1.15 } }
+        } else if positive {
+            match scanner { "frontier" => 1.06, "noritsu" => 0.98, _ => 1.0 }
+        } else {
+            match scanner { "frontier" => 1.35, "noritsu" => 1.15, _ => 1.20 }
+        }),
+        "lab_scan.tuning.shoulder" => Some(if positive && !bw {
+            match scanner { "frontier" => 2.2, "noritsu" => 2.8, _ => 3.0 }
+        } else {
+            match scanner { "frontier" => 1.6, "noritsu" => 2.4, _ => 2.0 }
+        }),
+        "lab_scan.tuning.toe" => Some(if positive && !bw {
+            match scanner { "frontier" => 2.8, "noritsu" => 2.2, _ => 3.0 }
+        } else {
+            match scanner { "frontier" => 2.6, "noritsu" => 1.5, _ => 2.0 }
+        }),
+        "lab_scan.tuning.saturation" => Some(1.0),
+        "lab_scan.tuning.white" => Some(if positive && !bw {
+            match scanner { "frontier" => 0.985, _ => 0.995 }
+        } else {
+            match scanner { "frontier" => 0.97, "noritsu" => 0.99, _ => 0.98 }
+        }),
+        "lab_scan.tuning.black" => Some(if positive && !bw {
+            match scanner { "frontier" => 0.0015, "noritsu" => 0.002, _ => 0.001 }
+        } else {
+            match scanner { "frontier" => 0.0025, "noritsu" => 0.006, _ => 0.004 }
+        }),
+        _ => None,
+    }
+}
+
 pub fn slider_value(facts: &InspectorFacts, kind: &Kind) -> Option<(f64, f64, f64, f64, f64)> {
     match *kind {
         Kind::ExposureOffset => {
             let (low, high) = facts.exposure_offset_range();
             Some((facts.exposure_offset(), 0.0, low, high, state::PREP_EXPOSURE_STEP))
         }
-        Kind::Slider(Adjustment::Slider { path, low, high, step, .. }) => Some((json::number(facts.value(path)), json::number(facts.default_value(path)), low, high, step)),
+        Kind::Slider(Adjustment::Slider { path, low, high, step, .. }) => {
+            if let Some(base_default) = lab_slider_default(facts, path) {
+                let raw = facts.value(path);
+                let val = if raw.is_null() { base_default } else { json::number(raw) };
+                Some((val, base_default, low, high, step))
+            } else {
+                Some((json::number(facts.value(path)), json::number(facts.default_value(path)), low, high, step))
+            }
+        }
         Kind::BorderSlider(_, field) => {
             let (low, high, step) = field.range();
             Some((field.get(&facts.state().border) * 100.0, field.get(&BorderSettings::default()) * 100.0, low, high, step))
@@ -400,8 +455,9 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
     let mut v = RowView { id, kind: Some(row.kind), visible: true, enabled: on, title: Cow::Borrowed(row.kind.label()), ..Default::default() };
     match row.kind {
         Kind::Section(title) => {
-            // The Lab's sections: the dot when edited, Print struck while scanning.
-            if let Some(s) = section_of(title) {
+            if title == "Lab Scanner" {
+                v.changed = edits::lab_scan_count(facts) > 0;
+            } else if let Some(s) = section_of(title) {
                 v.changed = edits::section_count(s, facts) > 0;
                 v.skipped = (s == Section::Print && scanning) || (s == Section::Camera && facts.is_negative());
             }
@@ -431,6 +487,11 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
                 (None, "Output") => output_changed(facts),
                 (None, "Input Colour") => edits::INPUT_PATHS.iter().any(|p| facts.is_modified(p)),
                 (None, "Color Filter") => facts.is_modified(state::ColorFilter::PATH),
+                (None, "Tone & Tuning") => {
+                    facts.is_modified("lab_scan.highlights")
+                        || facts.is_modified("lab_scan.shadows")
+                        || state::lab_tuning_modified(&facts.state().params)
+                }
                 _ => false,
             };
             v.off = switch.is_some_and(|path| !switch_on(facts, path));
@@ -517,6 +578,24 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
             v.changed = flat.is_on();
             v.enabled = catalog && !facts.negative_busy();
             v.buttons = vec![v.enabled, v.enabled && flat.is_on()];
+        }
+        Kind::LabKeypad => {
+            let keys = ["lab_scan.keys.c", "lab_scan.keys.m", "lab_scan.keys.y", "lab_scan.keys.d"];
+            v.changed = keys.iter().any(|p| facts.is_modified(p));
+            v.enabled = catalog;
+        }
+        Kind::LabStepper(_, path, low, high) => {
+            let val = json::number(facts.value(path));
+            let rounded = val.round();
+            v.value = if rounded == 0.0 {
+                "0".into()
+            } else {
+                format!("{:+.0}", rounded)
+            };
+            v.changed = facts.is_modified(path);
+            v.enabled = catalog;
+            v.buttons = vec![catalog && val > low + 1e-6, catalog && val < high - 1e-6];
+            v.help = Some(Cow::Borrowed("Soft ↔ Hard (reset to 0)"));
         }
         Kind::BalancePrint(title, _) => {
             v.title = Cow::Borrowed(if facts.balancing_print { "Balancing…" } else { title });

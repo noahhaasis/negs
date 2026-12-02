@@ -80,7 +80,7 @@ fn ratings_and_flags_are_written_and_undone_byte_for_byte() {
     let raw = folder.raw("a.jpg").unwrap();
     assert_eq!(raw.at("variants.0.rating").as_integer(), Some(4));
     assert_eq!(raw.get("negs").as_integer(), Some(1));
-    assert_eq!(raw.get("defaultsVersion").as_integer(), Some(3));
+    assert_eq!(raw.get("defaultsVersion").as_integer(), Some(sidecar::LATEST_DEFAULTS as i64));
     assert_eq!(raw.get("app").as_str(), Some("test"));
     assert!(folder.sidecar("a.jpg").unwrap().contains("\"rating\" : 4"), "the Mac's spacing");
 

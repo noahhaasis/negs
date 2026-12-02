@@ -188,6 +188,9 @@ pub struct Pipeline {
     /// The auto-exposure EV already metered for this frame by a caller that
     /// renders it repeatedly; see [`Self::with_autoexposure_ev`].
     autoexposure_ev: Option<f64>,
+    /// Pre-metered lab-scanner balance and HyperTone guide for this frame;
+    /// see [`Self::with_lab_meter`].
+    lab_meter: Option<std::sync::Arc<crate::lab_scan::meter::LabMeter>>,
     /// The caller's slot for this frame's Prep output; see
     /// [`Self::with_prepared_frame`].
     prepared_frame: Option<crate::prep::PreparedFrame>,
@@ -315,6 +318,88 @@ impl Pipeline {
     pub fn with_autoexposure_ev(mut self, ev: f64) -> Self {
         self.autoexposure_ev = Some(ev);
         self
+    }
+
+    /// Supply a pre-computed [`crate::lab_scan::meter::LabMeter`] (balance +
+    /// HyperTone guide) so preview, full-frame export, and tiled export share
+    /// the exact same per-frame metering.
+    pub fn with_lab_meter(mut self, meter: std::sync::Arc<crate::lab_scan::meter::LabMeter>) -> Self {
+        self.lab_meter = Some(meter);
+        self
+    }
+
+    /// Meter a frame's lab-scanner density, colour cast, and HyperTone guide
+    /// on the CPU (in f64, with grain and glare off) from a small metering
+    /// preview image (e.g. `stages::filming::metering_preview`).
+    pub fn meter_lab_scan(&self, preview: &ImageBuf, autoexposure_ev: f64) -> crate::lab_scan::meter::LabMeter {
+        static CPU: spektrafilm_gpu::cpu_backend::CpuBackend = spektrafilm_gpu::cpu_backend::CpuBackend;
+        let kind = crate::lab_scan::look::FilmKind::of(&self.film);
+        let mut params = self.params.clone();
+        params.film_render.grain.active = false;
+        params.film_render.glare.active = false;
+        params.io.photo_long_side_px = None;
+        params.io.upscale_factor = 1.0;
+        let meter_pipe = self.clone().with_params(params);
+
+        let color_ref = if meter_pipe.params.workflow.converts_film() {
+            crate::color_reference::ColorReference::identity()
+        } else {
+            crate::color_reference::ColorReference::compute(
+                &meter_pipe.film,
+                &meter_pipe.print,
+                &meter_pipe.params,
+                &meter_pipe.print_illuminant,
+                meter_pipe.print_exposure_factor,
+                meter_pipe.preflash_raw,
+            )
+        };
+        let filmed = if meter_pipe.params.workflow.converts_film() {
+            let mut img = preview.clone();
+            meter_pipe.convert_film(&mut img);
+            img
+        } else {
+            let log_raw = stages::filming::expose_tiled(
+                preview.clone(),
+                &meter_pipe.film,
+                &meter_pipe.params,
+                &CPU,
+                meter_pipe.tc_lut.as_ref(),
+                &select_illuminant(&meter_pipe.front_illuminant),
+                color_ref.filming_exposure_correction,
+                autoexposure_ev,
+                None,
+                false,
+            );
+            stages::filming::develop_tiled(log_raw, &meter_pipe.film, &meter_pipe.params, &CPU, None, None)
+        };
+
+        let stops = if kind.is_positive() {
+            let rgb = stages::scanning::scan_film_linear_rec709(
+                filmed,
+                &meter_pipe.film,
+                &meter_pipe.params,
+                &CPU,
+                &color_ref,
+            );
+            crate::lab_scan::to_stops_image(&rgb, None)
+        } else {
+            let lut = crate::lab_scan::lut::LabExposureLut::for_pipeline(self);
+            crate::lab_scan::to_stops_image(&filmed, Some(&lut))
+        };
+        crate::lab_scan::meter::LabMeter::from_stops_image(&stops, kind.is_bw())
+    }
+
+    /// Resolve the lab-scanner meter for `image`: pre-supplied if present,
+    /// otherwise metered on `metering_preview` or a downscaled copy of `image`.
+    pub fn frame_lab_meter(&self, image: &ImageBuf, autoexposure_ev: f64) -> std::sync::Arc<crate::lab_scan::meter::LabMeter> {
+        if let Some(m) = &self.lab_meter {
+            return std::sync::Arc::clone(m);
+        }
+        let preview = match &self.metering_preview {
+            Some(p) => p.clone(),
+            None => stages::filming::metering_preview(image),
+        };
+        std::sync::Arc::new(self.meter_lab_scan(&preview, autoexposure_ev))
     }
 
     /// Keep the GPU path's Prep output in `frame` and reuse it while nothing
@@ -504,6 +589,7 @@ impl Pipeline {
             output_gamut,
             metering_preview: None,
             autoexposure_ev: None,
+            lab_meter: None,
             prepared_frame: None,
             film_cache: None,
             tile: None,
@@ -701,6 +787,7 @@ impl Pipeline {
             output_gamut,
             metering_preview: None,
             autoexposure_ev: None,
+            lab_meter: None,
             prepared_frame: None,
             film_cache: None,
             tile: None,
@@ -951,6 +1038,7 @@ impl Pipeline {
             }
         }
 
+        let lab_meter_cpu = self.params.lab_scan.active.then(|| self.frame_lab_meter(&image, autoexposure_ev));
         let t = Instant::now();
         let phys_size = self.tile.map(|(fw, fh, _, _)| (fw, fh));
         let log_raw = stages::filming::expose_tiled(
@@ -982,7 +1070,25 @@ impl Pipeline {
         tracing::info!("pipeline: filming complete");
         dump_if_env("SPEKTRAFILM_DUMP_FILM_DENSITY", &filmed);
 
-        let result = if self.params.io.scan_film {
+        let result = if let Some(meter) = lab_meter_cpu {
+            let t = Instant::now();
+            let lab_input = if crate::lab_scan::look::FilmKind::of(&self.film).is_positive() {
+                stages::scanning::scan_film_linear_rec709(filmed, &self.film, &self.params, backend, &color_ref)
+            } else {
+                filmed
+            };
+            let result = crate::lab_scan::process_cpu(
+                lab_input,
+                self,
+                &meter,
+                backend,
+                &self.output_gamut,
+                self.tile,
+            );
+            print_stage_timing(stage_timings, "lab_scan", t);
+            tracing::info!("pipeline: lab scan complete");
+            result
+        } else if self.params.io.scan_film {
             let t = Instant::now();
             let result = stages::scanning::scan_tiled(
                 filmed,
@@ -1154,11 +1260,18 @@ impl Pipeline {
             }
         }
         let t = Instant::now();
+        let meter = self.params.lab_scan.active.then(|| self.frame_lab_meter(&image, 0.0));
         self.convert_film(&mut image);
         print_stage_timing(stage_timings, "converting", t);
         image.assert_size(work_w, work_h);
         dump_if_env("SPEKTRAFILM_DUMP_FILM_DENSITY", &image);
         tracing::info!("pipeline: converting complete");
+        if let Some(meter) = meter {
+            return Ok((
+                crate::lab_scan::process_cpu(image, self, &meter, backend, &self.output_gamut, self.tile),
+                backend.name(),
+            ));
+        }
         Ok((self.print_and_scan(image, backend, &color_ref), backend.name()))
     }
 
@@ -1251,6 +1364,16 @@ impl Pipeline {
             0.0,
         );
         let filmed = stages::filming::develop(log_film.clone(), &self.film, &self.params, backend);
+        if self.params.lab_scan.active {
+            let meter = crate::lab_scan::meter::LabMeter::identity();
+            let lab_input = if crate::lab_scan::look::FilmKind::of(&self.film).is_positive() {
+                stages::scanning::scan_film_linear_rec709(filmed, &self.film, &self.params, backend, &color_ref)
+            } else {
+                filmed
+            };
+            let scan = crate::lab_scan::process_cpu(lab_input, self, &meter, backend, &self.output_gamut, None);
+            return (log_film, None, scan);
+        }
         if self.params.io.scan_film {
             let scan = stages::scanning::process(filmed, &self.film, &self.params, backend, &color_ref, &self.output_gamut);
             return (log_film, None, scan);
@@ -1460,7 +1583,13 @@ impl Pipeline {
         // effects belong to, and the film is printed.
         let converting = self.params.workflow.converts_film();
         let film_effects = !converting;
-        let scan_film = self.params.io.scan_film && !converting;
+        let lab_scan_active = self.params.lab_scan.active;
+        let slide_lab = lab_scan_active && crate::lab_scan::look::FilmKind::of(&self.film).is_positive();
+        let scan_film = self.params.io.scan_film && !converting && !lab_scan_active;
+        let owned_lab_scan = lab_scan_active.then(|| {
+            let meter = self.frame_lab_meter(image, autoexposure_ev);
+            crate::lab_scan::OwnedLabScanGpu::build(self, &meter, image.width, image.height, self.tile)
+        });
         // The front pass expects linear RGB. Decoded pixels aren't the
         // caller's, so they have no key.
         let decoded;
@@ -1643,7 +1772,7 @@ impl Pipeline {
         // viewing illuminant and dye-density wavelength count come from the
         // film, not the print (mirrors the CPU scanning stage, which is
         // handed `self.film` as its profile when scan_film).
-        let scan_profile = if scan_film {
+        let scan_profile = if scan_film || slide_lab {
             &self.film
         } else {
             &self.print
@@ -1653,7 +1782,7 @@ impl Pipeline {
         let viewing_illu =
             select_illuminant_f64(&scan_profile.info.viewing_illuminant)
                 .into_owned();
-        let n_wl = if scan_film {
+        let n_wl = if scan_film || slide_lab {
             film_channel_density.len()
         } else {
             print_channel_density.len()
@@ -1662,9 +1791,16 @@ impl Pipeline {
         .min(spektrafilm_math::spectral::N_WAVELENGTHS);
         let (scan_norm, viewing_white) =
             stages::scanning::scan_normalization_and_white(&viewing_illu, n_wl);
-        let output = spektrafilm_math::colorspace::RgbColourspace::output(
-            &self.params.io.output_color_space,
-        );
+        // Slides entering lab_scan need colorimetric linear Rec.709 (sRGB
+        // primaries, D65); `lab_scan.wgsl` handles conversion to the final
+        // output colour space after applying the scanner look.
+        let output = if slide_lab {
+            spektrafilm_math::colorspace::RgbColourspace::output("sRGB")
+        } else {
+            spektrafilm_math::colorspace::RgbColourspace::output(
+                &self.params.io.output_color_space,
+            )
+        };
         let adapt = stages::scanning::output_adaptation(
             viewing_white,
             output,
@@ -1793,7 +1929,7 @@ impl Pipeline {
         } else {
             &self.params.print_render.glare
         };
-        let glare = if glare_params.active && glare_params.percent > 0.0 {
+        let glare = if !lab_scan_active && glare_params.active && glare_params.percent > 0.0 {
             let g = glare_params;
             // LogNormal parameters (same derivation as `compute_random_glare_amount`).
             let m = g.percent as f64;
@@ -1877,7 +2013,7 @@ impl Pipeline {
         };
 
         let enlarger_diffusion =
-            if !scan_film && self.params.enlarger.diffusion_filter.active {
+            if !scan_film && !lab_scan_active && self.params.enlarger.diffusion_filter.active {
                 spektrafilm_model::diffusion::diffusion_gpu_plan(
                     &self.params.enlarger.diffusion_filter.to_model(),
                     pix_um as f64,
@@ -1909,8 +2045,9 @@ impl Pipeline {
             viewing_illuminant: &viewing_illu,
             scan_normalization: scan_norm,
             scan_xyz_to_rgb: &scan_xyz_to_rgb,
-            bw_xyz_remap: color_ref.xyz_remap(),
+            bw_xyz_remap: if lab_scan_active { None } else { color_ref.xyz_remap() },
             scan_film,
+            lab_scan: owned_lab_scan.as_ref().map(|l| l.as_gpu()),
             halation,
             dir_couplers,
             grain,

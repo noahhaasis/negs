@@ -108,9 +108,9 @@ impl ColorReference {
         if !white_corr && !black_corr {
             return Self::identity();
         }
-        if params.io.scan_film && film.is_positive() {
+        if (params.io.scan_film || params.lab_scan.active) && film.is_positive() {
             Self::compute_slide(film, params, white_corr, black_corr)
-        } else if !params.io.scan_film && print.is_negative() {
+        } else if !params.io.scan_film && !params.lab_scan.active && print.is_negative() {
             Self::compute_print(
                 film,
                 print,

@@ -33,7 +33,7 @@ const NAN: &str = "\u{1}NaN";
 
 /// GUI-state sections whose keys are the Negs group's: params_mapper copies
 /// them whole.
-const SECTIONS: [(&str, &str); 14] = [
+const SECTIONS: [(&str, &str); 15] = [
     ("grain", "film_render.grain"),
     ("halation", "film_render.halation"),
     ("couplers", "film_render.dir_couplers"),
@@ -46,6 +46,7 @@ const SECTIONS: [(&str, &str); 14] = [
     ("enlarger_diffusion", "enlarger.diffusion_filter"),
     ("glare", "print_render.glare"),
     ("scanner", "scanner"),
+    ("lab_scan", "lab_scan"),
     ("input_gamut_compress", "io.input_gamut_compress"),
     ("output_gamut_compress", "io.output_gamut_compress"),
 ];
@@ -153,12 +154,13 @@ fn listed_time(stock: &Profile, time: Option<f64>) -> Option<f64> {
 /// interpretation in [`KEPT`], all that decides how the scan is read: a
 /// new white balance would need the base found again). A preset brings
 /// the look and the paper (the film it's read as is the caller's to keep).
-pub const KEPT_NEGATIVE: [&str; 6] = [
+pub const KEPT_NEGATIVE: [&str; 7] = [
     "io.raw_white_balance",
     "film_render.base",
     "enlarger.m_filter_shift",
     "enlarger.y_filter_shift",
     "enlarger.print_exposure",
+    "lab_scan.keys",
     "io.scan_film",
 ];
 
@@ -320,6 +322,10 @@ fn default_state() -> &'static Value {
             let value = get(&defaults, &path).expect("extensions are Negs params").clone();
             state[section].as_object_mut().expect("extension sections exist").insert(key.into(), value);
         }
+        state.as_object_mut().expect("GUI state is an object").insert(
+            "lab_scan".into(),
+            defaults["lab_scan"].clone(),
+        );
         state
     })
 }
@@ -847,6 +853,25 @@ mod tests {
         assert_eq!(p.scanner.chroma_noise_radius_um, RuntimeParams::default().scanner.chroma_noise_radius_um);
         let error = import(r#"{"scanner": {"chroma_noise_reduction": "lots"}}"#, &data).unwrap_err();
         assert!(error.contains("scanner.chroma_noise_reduction"), "{error}");
+    }
+
+    #[test]
+    fn lab_scan_travels_in_presets() {
+        let data = data_dir();
+        let mut params = RuntimeParams::default();
+        params.lab_scan.active = true;
+        params.lab_scan.scanner = crate::params::LabScannerModel::Frontier;
+        params.lab_scan.keys.d = 2.0;
+        params.lab_scan.hypertone = Some(40.0);
+        let text = export("kodak_gold_200", "kodak_portra_endura", &params, &data).unwrap();
+        let p = import(&text, &data).unwrap().params;
+        assert!(p.lab_scan.active);
+        assert_eq!(p.lab_scan.scanner, crate::params::LabScannerModel::Frontier);
+        assert_eq!(p.lab_scan.keys.d, 2.0);
+        assert_eq!(p.lab_scan.hypertone, Some(40.0));
+        // A Python file has no lab_scan section -> stays off.
+        let legacy = import(r#"{"scanner": {"lens_blur": 0.5}}"#, &data).unwrap().params;
+        assert!(!legacy.lab_scan.active);
     }
 
     #[test]

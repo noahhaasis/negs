@@ -323,6 +323,10 @@ pub struct FilmChainParams<'a> {
     /// `viewing_illuminant` / `scan_normalization` / `scan_xyz_to_rgb` from
     /// the film's viewing illuminant). Mirrors the CPU `scan_film` path.
     pub scan_film: bool,
+    /// Optional direct lab-scanner pass (Frontier / Noritsu / Neutral). When
+    /// `Some`, printing is skipped and `lab_scan.wgsl` runs after the kept
+    /// film side (taking precedence over `scan_film`).
+    pub lab_scan: Option<LabScanGpuParams<'a>>,
     /// Optional halation pass — when `Some`, inserted on the raw film
     /// exposure buffer between hanatos2025 and log10.
     pub halation: Option<HalationGpuParams>,
@@ -381,6 +385,36 @@ pub struct FilmChainParams<'a> {
     /// space to itself, the identity up to ~1e-5 because colour's sRGB
     /// matrices are rounded (`RgbColourspace::rgb_to_rgb_self`).
     pub output_encode_matrix: [[f64; 3]; 3],
+}
+
+/// GPU inputs for the resident `lab_scan.wgsl` pass.
+#[derive(Debug, Clone, Copy)]
+pub struct LabScanGpuParams<'a> {
+    pub is_slide: bool,
+    pub lut_rgba: &'a [f32],
+    pub lut_steps: u32,
+    pub lut_min: [f32; 3],
+    pub lut_inv: [f32; 3],
+    pub total_offset: [f32; 3],
+    pub gamma: f32,
+    pub s_white: f32,
+    pub s_black: f32,
+    pub p_s: f32,
+    pub p_t: f32,
+    pub matrix: [[f32; 3]; 3],
+    pub shadow_tint: [f32; 3],
+    pub highlight_tint: [f32; 3],
+    pub bw_tint: [f32; 3],
+    pub hypertone: f32,
+    pub guide: &'a [f32],
+    pub guide_w: u32,
+    pub guide_h: u32,
+    pub guide_mid: f32,
+    pub to_output: [[f32; 3]; 3],
+    pub full_w: u32,
+    pub full_h: u32,
+    pub tile_ox: u32,
+    pub tile_oy: u32,
 }
 
 impl FilmChainParams<'_> {

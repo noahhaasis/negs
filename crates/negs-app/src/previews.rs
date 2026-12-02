@@ -35,6 +35,23 @@ pub fn stock_command(state: &EditState, stock: &Stock, stocks: &[Stock], keep_pa
     command
 }
 
+/// Helper request for a lab-scanner or raw-negative tray tile.
+pub fn scanner_command(state: &EditState, tile_id: &str, source: &Path, generation: u64) -> Value {
+    let chosen = if let Some(model) = crate::tray_rules::scanner_model_for_tile(tile_id) {
+        state::choosing_lab_scanner(state, model)
+    } else {
+        state::choosing_raw_negative(state)
+    };
+    let mut command = json!({
+        "command": "thumbnail", "input": source, "source_generation": generation,
+        "film": chosen.film, "paper": chosen.paper, "params": chosen.params, "long_side": LONG_SIDE,
+    });
+    if let Some(crop) = crop(&chosen) {
+        command["crop"] = crop;
+    }
+    command
+}
+
 /// The helper request for a preset's tile, without its scratch file: the
 /// helper applies the preset over `state` as `preset_import` does.
 pub fn preset_command(text: &str, state: &EditState, source: &Path, generation: u64) -> Value {
