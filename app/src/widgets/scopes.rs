@@ -164,6 +164,7 @@ pub fn render_scopes<V: 'static>(
     cx: &mut Context<V>,
     on_select_mode: impl Fn(&mut V, &'static str, &mut Window, &mut Context<V>) + Clone + 'static,
     on_grip_down: impl Fn(&mut V, &MouseDownEvent, &mut Window, &mut Context<V>) + 'static,
+    wrap: crate::focus::WrapPart<'_>,
 ) -> gpui::AnyElement {
     let grid_line = theme.line;
     let on_hist = on_select_mode.clone();
@@ -309,7 +310,8 @@ pub fn render_scopes<V: 'static>(
                         .flex()
                         .items_center()
                         .gap(px(14.0))
-                        .child(
+                        .child(wrap(
+                            0,
                             div()
                                 .id("scope-mode-histogram")
                                 .cursor_pointer()
@@ -320,9 +322,11 @@ pub fn render_scopes<V: 'static>(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_hist(this, "Histogram", window, cx);
                                 }))
-                                .child("Histogram"),
-                        )
-                        .child(
+                                .child("Histogram")
+                                .into_any_element(),
+                        ))
+                        .child(wrap(
+                            1,
                             div()
                                 .id("scope-mode-waveform")
                                 .cursor_pointer()
@@ -333,8 +337,9 @@ pub fn render_scopes<V: 'static>(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_wave(this, "Waveform", window, cx);
                                 }))
-                                .child("Waveform"),
-                        ),
+                                .child("Waveform")
+                                .into_any_element(),
+                        )),
                 )
                 .child(
                     div()

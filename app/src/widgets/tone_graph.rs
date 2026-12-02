@@ -264,6 +264,7 @@ pub fn render_tone_graph<V: 'static>(
     on_channel: impl Fn(&mut V, RowId, RowAction, &mut Window, &mut Context<V>) + Clone + 'static,
     on_down: impl Fn(&mut V, &MouseDownEvent, bool, &mut Window, &mut Context<V>) + 'static,
     on_hover: impl Fn(&mut V, &MouseMoveEvent, bool, &mut Window, &mut Context<V>) + 'static,
+    wrap: crate::focus::WrapPart<'_>,
 ) -> impl IntoElement {
     let row_id = row.id;
     let enabled = row.enabled;
@@ -505,7 +506,8 @@ pub fn render_tone_graph<V: 'static>(
                                     .child(" · "),
                             )
                         })
-                        .child(
+                        .child(wrap(
+                            i,
                             div()
                                 .id(SharedString::from(format!("tg-ch-{row_id}-{i}")))
                                 .relative()
@@ -559,8 +561,9 @@ pub fn render_tone_graph<V: 'static>(
                                         .text_size(px(11.0))
                                         .text_color(if chosen { theme.paper } else { theme.dim })
                                         .child(*label),
-                                ),
-                        )
+                                )
+                                .into_any_element(),
+                        ))
                 })),
         )
         // Borderless 170 px well in `theme.canvas`

@@ -259,7 +259,7 @@ pub struct PresetsState {
     renaming: Option<InlineRename>,
     press: Option<(usize, Point<Pixels>)>,
     drag: Option<DragReorder>,
-    selected_index: Option<usize>,
+    pub(crate) selected_index: Option<usize>,
     drop_active: bool,
     last_pane_bounds: Bounds<Pixels>,
     /// The tile under the pointer (its name brightens to `paper`).
@@ -658,8 +658,10 @@ pub fn render_presets(
             let mut cells = vec![];
             for (slot, &i) in row.iter().enumerate() {
                 let position = rows.len() * 2 + slot;
-                cells.push(
-                    render_preset_tile(
+                let look = enabled.then(|| {
+                    app.inspector.focus.look(crate::focus::Stop::Preset(i), None, theme.paper, window, cx)
+                });
+                let tile = render_preset_tile(
                         app,
                         i,
                         position,
@@ -673,9 +675,11 @@ pub fn render_presets(
                         (tile_w, picture_h),
                         &theme,
                         cx,
-                    )
-                    .into_any_element(),
-                );
+                    );
+                cells.push(match look {
+                    Some(look) => look.wrap(tile),
+                    None => tile.into_any_element(),
+                });
             }
             if cells.len() == 1 {
                 cells.push(div().w(px(tile_w)).into_any_element());

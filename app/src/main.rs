@@ -17,6 +17,7 @@ mod compare_view;
 mod export_card;
 mod crop_view;
 mod facts;
+mod focus;
 mod grid;
 mod host_gpui;
 mod inspector;
@@ -1130,8 +1131,9 @@ impl NegsApp {
             return true;
         }
         let plain = !m.platform && !m.control && !m.alt && !m.shift;
-        // Comparing: Esc, ← →, S.
-        if plain && compare_view::key(self, key) {
+        // Comparing: Esc, ← →, S; not while a control in the inspector has the keys.
+        let control = window.context_stack().iter().any(|c| c.contains(focus::CONTEXT));
+        if plain && !control && compare_view::key(self, key) {
             self.after_model_update(cx);
             cx.notify();
             return true;
@@ -1262,6 +1264,7 @@ impl gpui::Render for NegsApp {
             self.inspector_width = inspector::clamp_inspector_width(self.inspector_width, viewport_w);
         }
         self.sprites.begin_frame();
+        self.inspector.focus.begin_frame();
         let titlebar_el = render_titlebar(self, window, cx).into_any_element();
         // The grid first: a flight that ends shows the photograph view again.
         let grid_el = grid::render_grid(self, window, cx);
@@ -1294,6 +1297,8 @@ impl gpui::Render for NegsApp {
         let menu_scrim = menu_bar::render_scrim(self, cx);
         let batch_el = batch_view::render_popover(self, cx);
         self.stamp_startup("inspector_shown");
+        // A focused control that isn't drawn now gives the keys back.
+        self.inspector.focus.settle(&self.focus_handle, window);
         let show_status = self.model.tray_shown().is_none() && !image_only;
         let status_el = if show_status { render_status_bar(self, cx) } else { None };
         let strip_leader_el = strip::render_strip_leader(self, cx);
@@ -1329,7 +1334,17 @@ impl gpui::Render for NegsApp {
             .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, window, cx| {
                 menu_bar::modifiers_changed(this, &event.modifiers, window, cx);
             }))
+            // Any press hides the focus box; a control that had the keys gives them back.
+            .capture_any_mouse_down(cx.listener(|this, _event: &gpui::MouseDownEvent, window, _cx| {
+                let root = this.focus_handle.clone();
+                this.inspector.focus.mouse_down(&root, window);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Tab into the inspector, and a focused control's own keys.
+                if focus::key(this, event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.tray.handle_key_down(event, &mut this.model, window, cx) {
                     this.after_model_update(cx);
                     return;
