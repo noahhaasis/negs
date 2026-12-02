@@ -1297,8 +1297,14 @@ impl gpui::Render for NegsApp {
         let menu_scrim = menu_bar::render_scrim(self, cx);
         let batch_el = batch_view::render_popover(self, cx);
         self.stamp_startup("inspector_shown");
-        // A focused control that isn't drawn now gives the keys back.
+        // A focused control that isn't drawn now gives the keys back, and a
+        // window left with nothing focused (a field blurred as it closed:
+        // a preset's rename) gives them to the root, or no key would reach
+        // the app until a click.
         self.inspector.focus.settle(&self.focus_handle, window);
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus_handle);
+        }
         let show_status = self.model.tray_shown().is_none() && !image_only;
         let status_el = if show_status { render_status_bar(self, cx) } else { None };
         let strip_leader_el = strip::render_strip_leader(self, cx);

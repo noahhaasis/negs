@@ -355,6 +355,11 @@ pub fn type_slider(app: &mut NegsApp, row_id: RowId, window: &mut Window, cx: &m
     begin_slider_edit(app, row_id, value, window, cx);
 }
 
+/// The border's colour row (`line`: the line's).
+pub fn color_row(model: &Model, line: bool) -> Option<RowId> {
+    build_inspector_view(model).rows.iter().find(|r| r.visible && r.kind == Some(Kind::Color(line))).map(|r| r.id)
+}
+
 /// How many options a choice's menu has.
 pub fn choice_count(model: &Model, row_id: RowId) -> usize {
     build_inspector_view(model).rows.get(row_id).map_or(0, |r| options_for_row(r).len())
@@ -1755,6 +1760,7 @@ fn render_choice_popover(
 
 /// Inline popover for picking border mat or keyline color (4 presets + custom hex).
 fn render_color_picker_popover(
+    app: &NegsApp,
     picker: &OpenColorPicker,
     theme: &GpuiTheme,
     window: &Window,
@@ -1763,6 +1769,7 @@ fn render_color_picker_popover(
     let line = picker.line;
     let current = picker.current;
     let title = if line { "Line color" } else { "Border color" };
+    let ring = &app.inspector.focus;
     let hover = theme.subtle_hover;
 
     div()
@@ -1815,9 +1822,10 @@ fn render_color_picker_popover(
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .children(BORDER_COLOR_PRESETS.into_iter().map(|(name, color)| {
+                .children(BORDER_COLOR_PRESETS.into_iter().enumerate().map(|(i, (name, color))| {
                     let active = color == current;
-                    div()
+                    let look = ring.look(Stop::Swatch(i as u8), None, theme.paper, window, cx);
+                    let swatch = div()
                         .id(SharedString::from(format!("bcol-preset-{name}")))
                         .flex_1()
                         .flex()
@@ -1850,7 +1858,8 @@ fn render_color_picker_popover(
                                 .border_1()
                                 .border_color(theme.track),
                         )
-                        .child(div().text_size(px(10.0)).text_color(theme.label).child(name))
+                        .child(div().text_size(px(10.0)).text_color(theme.label).child(name));
+                    look.wrapper(swatch, true).flex_1().flex().flex_col()
                 })),
         )
         // Custom hex input + Apply button
@@ -2157,7 +2166,7 @@ pub fn render_inspector_column(
         .inspector
         .open_color_picker
         .as_ref()
-        .map(|picker| render_color_picker_popover(picker, &theme, window, cx));
+        .map(|picker| render_color_picker_popover(app, picker, &theme, window, cx));
     let any_popover =
         tab_edits_popover.is_some() || choice_popover.is_some() || color_popover.is_some();
 

@@ -9,6 +9,7 @@ use negs_app::state::FotufilmFilms;
 use negs_app::theme::ThemeName;
 
 use crate::NegsApp;
+use crate::focus::{Ring, Stop};
 use crate::crop_view::{hint, ink_rule, row_label, section};
 use crate::theme_gpui::hex;
 use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_outlined_button, render_tick_box};
@@ -257,12 +258,18 @@ pub struct SettingsView {
     emptying: bool,
     /// The page's height under the band, for the window to fit it.
     measured: f32,
+    /// Keyboard focus among the page's controls (`focus.rs`).
+    ring: Ring,
+    /// The open list's option lit by ↑ ↓, when the keyboard opened it.
+    lit: Option<usize>,
+    /// The open list's scroll, to keep the lit option in view.
+    options_scroll: gpui::ScrollHandle,
 }
 
 impl SettingsView {
     fn new(app: Entity<NegsApp>, cx: &mut Context<Self>) -> Self {
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        let mut view = SettingsView { app, focus: cx.focus_handle(), open: None, sent: [None, None], deleting: false, thumbnail_bytes: None, emptying: false, measured: 0.0 };
+        let mut view = SettingsView { app, focus: cx.focus_handle(), open: None, sent: [None, None], deleting: false, thumbnail_bytes: None, emptying: false, measured: 0.0, ring: Ring::default(), lit: None, options_scroll: gpui::ScrollHandle::new() };
         view.measure_sent(cx);
         view.measure_thumbnails(cx);
         view
@@ -335,6 +342,139 @@ impl SettingsView {
         cx.notify();
     }
 
+/// One of a list's choices.
+    fn choose(&mut self, list: List, id: String, cx: &mut Context<Self>) {
+        self.open = None;
+        self.lit = None;
+        self.change(cx, move |app, cx| match list {
+            List::NewFilm => app.model.set_new_photo_film(&id),
+            List::NewPaper => app.model.set_new_photo_paper(&id),
+            List::Fotufilm => app.model.set_fotufilm_films(FotufilmFilms::from_key(&id)),
+            List::Sheet => {
+                if let Some(sheet) = ViewerSheet::ALL.into_iter().find(|s| s.key() == id) {
+                    app.choose_sheet(sheet, cx);
+                }
+            }
+        });
+    }
+
+    fn tab(&self, cx: &App) -> Tab {
+        Tab::parse(&self.app.read(cx).model.prefs.settings_tab)
+    }
+
+    fn show_tab(&mut self, t: Tab, cx: &mut Context<Self>) {
+        self.open = None;
+        self.lit = None;
+        self.change(cx, |app, _cx| {
+            app.model.prefs.settings_tab = t.title().into();
+            app.model.prefs.save();
+        });
+    }
+
+    /// The window's keys: Tab into the page and round it, as the inspector
+    /// (`Settings.swift`, `sendEvent`); Space or Return on a control; an
+    /// open list's ↑ ↓ and Return; Esc closes the list, then the window.
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((k, shift)) = crate::focus::plain_key(e) else { return };
+        let focused = self.ring.focused(window);
+        let tab = self.tab(cx);
+        // A list opened from the keyboard, its row focused.
+        if let (Some(list), Some(Stop::Setting(i, _))) = (self.open, focused)
+            && rows(tab).get(i) == Some(&Row::List(list_title(tab, list), list))
+        {
+            let (choices, ..) = list_choices(&self.app.read(cx).model, list);
+            match k {
+                "up" | "down" => {
+                    let n = choices.len() as isize;
+                    if n > 0 {
+                        let at = self.lit.map_or(0, |l| l as isize + if k == "down" { 1 } else { -1 });
+                        let lit = at.clamp(0, n - 1) as usize;
+                        self.lit = Some(lit);
+                        self.options_scroll.scroll_to_item(lit);
+                    }
+                    self.ring.mark_keyboard();
+                    cx.notify();
+                    return;
+                }
+                "space" | "enter" => {
+                    if let Some((id, _)) = self.lit.and_then(|l| choices.get(l)).cloned() {
+                        self.choose(list, id, cx);
+                    }
+                    return;
+                }
+                "tab" => {
+                    self.open = None;
+                    self.lit = None;
+                }
+                _ => {}
+            }
+        }
+        match k {
+            "escape" => {
+                self.lit = None;
+                if self.open.take().is_none() {
+                    window.remove_window();
+                }
+            }
+            "tab" | "up" | "down" | "left" | "right" => {
+                if focused.is_some() || k == "tab" {
+                    self.ring.navigate(focused, k, shift, window, cx);
+                }
+            }
+            "space" | "enter" => {
+                if let Some(stop) = focused {
+                    self.activate(stop, tab, window, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    /// Space or Return on a control: what a click on it does.
+    fn activate(&mut self, stop: Stop, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        match stop {
+            Stop::SettingsTab(i) => {
+                if let Some(&t) = Tab::ALL.get(usize::from(i)) {
+                    self.show_tab(t, cx);
+                }
+            }
+            Stop::Setting(i, part) => match rows(tab).get(i).copied() {
+                Some(Row::Tick(_, tick)) => {
+                    let on = ticked(&self.app.read(cx).model, tick);
+                    self.change(cx, move |app, _| set_tick(&mut app.model, tick, !on));
+                }
+                Some(Row::List(_, list)) => {
+                    if self.open == Some(list) {
+                        self.open = None;
+                        self.lit = None;
+                    } else {
+                        let (choices, chosen, _) = list_choices(&self.app.read(cx).model, list);
+                        self.open = Some(list);
+                        let lit = choices.iter().position(|(id, _)| *id == chosen).unwrap_or(0);
+                        self.lit = Some(lit);
+                        self.options_scroll.scroll_to_item(lit);
+                    }
+                }
+                Some(Row::Thumbnails) => self.empty_thumbnails(cx),
+                Some(Row::AppData) => {
+                    if !self.app.read(cx).app_data_busy() {
+                        self.app.update(cx, |app, cx| app.remove_app_data(cx));
+                    }
+                }
+                Some(Row::Updates) if crate::updates::configured() => crate::updates::check(true),
+                Some(Row::Lightroom(kind)) => self.delete_sent(kind, window, cx),
+                Some(Row::Themes) => {
+                    if let Some(&name) = ThemeName::ALL.get(usize::from(part)) {
+                        self.change(cx, move |app, cx| app.set_theme(name, cx));
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
     fn delete_sent(&mut self, kind: Kind, _window: &mut Window, cx: &mut Context<Self>) {
         if self.deleting || self.app.read(cx).model.batch_running() {
             return;
@@ -368,6 +508,44 @@ impl SettingsView {
         } else {
             go(self, cx);
         }
+    }
+}
+
+/// `el` as a stop, when it takes input.
+fn stop(look: Option<crate::focus::Look>, el: impl IntoElement) -> AnyElement {
+    match look {
+        Some(look) => look.wrap(el),
+        None => el.into_any_element(),
+    }
+}
+
+/// The title `list` has on page `tab`.
+fn list_title(tab: Tab, list: List) -> &'static str {
+    rows(tab).into_iter().find_map(|r| match r {
+        Row::List(title, l) if l == list => Some(title),
+        _ => None,
+    }).unwrap_or("")
+}
+
+/// A list's choices (id, name), the chosen id, and whether it takes input.
+fn list_choices(model: &negs_app::model::Model, list: List) -> (Vec<(String, String)>, String, bool) {
+    match list {
+        List::NewFilm => {
+            let films = model.new_photo_film_choices();
+            let any = !films.is_empty();
+            (films, model.new_photo_stocks().0, any)
+        }
+        List::NewPaper => {
+            let papers = model.new_photo_paper_choices();
+            let any = !papers.is_empty();
+            (papers, model.new_photo_stocks().1, any)
+        }
+        List::Fotufilm => (
+            FotufilmFilms::ALL.iter().map(|f| (f.key().to_string(), f.title().to_string())).collect(),
+            FotufilmFilms::from_key(&model.prefs.fotufilm_films).key().to_string(),
+            true,
+        ),
+        List::Sheet => (ViewerSheet::ALL.iter().map(|s| (s.key().to_string(), s.title().to_string())).collect(), crate::sheet::from_prefs(&model.prefs).key().to_string(), true),
     }
 }
 
@@ -457,6 +635,7 @@ fn theme_miniature(t: &crate::theme_gpui::GpuiTheme) -> AnyElement {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ring.begin_frame();
         let app = self.app.read(cx);
         let theme = app.theme.clone();
         let tab = Tab::parse(&app.model.prefs.settings_tab);
@@ -493,19 +672,16 @@ impl Render for SettingsView {
         // The tabs: the inspector's serif words, the pencil under the chosen one.
         // 5 over them, not SwiftUI's 8: GPUI's taller line puts the words 3 lower.
         let mut tabs = div().flex().items_baseline().gap(px(24.0)).px(px(GUTTER)).pt(px(5.0)).h(px(50.0)).flex_none().border_b_1().border_color(line);
-        for t in Tab::ALL {
+        for (ti, t) in Tab::ALL.into_iter().enumerate() {
+            let look = self.ring.look(Stop::SettingsTab(ti as u8), None, paper, window, cx);
             tabs = tabs.child(
-                div()
-                    .id(SharedString::from(format!("settings-tab-{}", t.title())))
-                    .cursor_pointer()
-                    .child(crate::inspector::render_tab_word(t.title(), t == tab, &theme, window))
-                    .on_click(cx.listener(move |view, _, _w, cx| {
-                        view.open = None;
-                        view.change(cx, |app, _cx| {
-                            app.model.prefs.settings_tab = t.title().into();
-                            app.model.prefs.save();
-                        });
-                    })),
+                look.wrap(
+                    div()
+                        .id(SharedString::from(format!("settings-tab-{}", t.title())))
+                        .cursor_pointer()
+                        .child(crate::inspector::render_tab_word(t.title(), t == tab, &theme, window))
+                        .on_click(cx.listener(move |view, _, _w, cx| view.show_tab(t, cx))),
+                ),
             );
         }
 
@@ -537,29 +713,31 @@ impl Render for SettingsView {
                 Row::Hint(h) => hint(hint_text(model, theme.name, h), h == Hint::Lightroom(Kind::Classic), &theme),
                 Row::Thumbnails => button_row(
                     figure_text(None, self.thumbnail_bytes.map_or_else(|| "…".to_string(), byte_count), Some("of 1 GB"), &theme),
-                    render_outlined_button(
-                        "settings-empty-thumbnails",
-                        "Empty Thumbnail Cache",
-                        !self.emptying && self.thumbnail_bytes.is_some_and(|b| b > 0),
-                        None,
-                        &theme,
-                        cx,
-                        |view: &mut SettingsView, _w, cx| view.empty_thumbnails(cx),
-                    ),
+                    {
+                        let can = !self.emptying && self.thumbnail_bytes.is_some_and(|b| b > 0);
+                        let look = can.then(|| self.ring.look(Stop::Setting(i, 0), None, paper, window, cx));
+                        let button = render_outlined_button("settings-empty-thumbnails", "Empty Thumbnail Cache", can, None, &theme, cx, |view: &mut SettingsView, _w, cx| view.empty_thumbnails(cx));
+                        stop(look, button)
+                    },
                 ),
                 Row::AppData => {
                     let app_entity = self.app.clone();
+                    let look = app_data_wait.is_none().then(|| self.ring.look(Stop::Setting(i, 0), None, paper, window, cx));
                     button_row(
                         div().into_any_element(),
-                        render_outlined_button("settings-remove-app-data", "Remove All App Data and Quit…", app_data_wait.is_none(), None, &theme, cx, move |_: &mut SettingsView, _window, cx| {
-                            app_entity.update(cx, |app, cx| app.remove_app_data(cx));
-                        }),
+                        stop(
+                            look,
+                            render_outlined_button("settings-remove-app-data", "Remove All App Data and Quit…", app_data_wait.is_none(), None, &theme, cx, move |_: &mut SettingsView, _window, cx| {
+                                app_entity.update(cx, |app, cx| app.remove_app_data(cx));
+                            }),
+                        ),
                     )
                 }
                 Row::Tick(title, tick) => {
                     let on = ticked(model, tick);
                     let group: SharedString = format!("settings-tick-{i}").into();
-                    div()
+                    let look = self.ring.look(Stop::Setting(i, 0), None, paper, window, cx);
+                    look.wrap(div()
                         .id(("settings-tick", i))
                         .group(group.clone())
                         .flex()
@@ -570,8 +748,7 @@ impl Render for SettingsView {
                         .cursor_pointer()
                         .child(row_label(title, false, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)))
                         .child(render_tick_box(format!("settings-box-{i}").into(), on, false, &theme, cx, |_: &mut SettingsView, _, _, _| {}))
-                        .on_click(cx.listener(move |view, _, _w, cx| view.change(cx, move |app, _| set_tick(&mut app.model, tick, !on))))
-                        .into_any_element()
+                        .on_click(cx.listener(move |view, _, _w, cx| view.change(cx, move |app, _| set_tick(&mut app.model, tick, !on)))))
                 }
                 Row::List(title, List::NewPaper) if model.new_photo_film_is_slide() => {
                     // A slide is scanned, without a paper: struck through.
@@ -605,29 +782,14 @@ impl Render for SettingsView {
                         .into_any_element()
                 }
                 Row::List(title, list) => {
-                    let (choices, chosen, enabled): (Vec<(String, String)>, String, bool) = match list {
-                        List::NewFilm => {
-                            let films = model.new_photo_film_choices();
-                            let any = !films.is_empty();
-                            (films, model.new_photo_stocks().0, any)
-                        }
-                        List::NewPaper => {
-                            let papers = model.new_photo_paper_choices();
-                            let any = !papers.is_empty();
-                            (papers, model.new_photo_stocks().1, any)
-                        }
-                        List::Fotufilm => (
-                            FotufilmFilms::ALL.iter().map(|f| (f.key().to_string(), f.title().to_string())).collect(),
-                            FotufilmFilms::from_key(&model.prefs.fotufilm_films).key().to_string(),
-                            true,
-                        ),
-                        List::Sheet => (ViewerSheet::ALL.iter().map(|s| (s.key().to_string(), s.title().to_string())).collect(), crate::sheet::from_prefs(&model.prefs).key().to_string(), true),
-                    };
+                    let (choices, chosen, enabled) = list_choices(model, list);
                     let shown_name = choices.iter().find(|(id, _)| *id == chosen).map(|(_, n)| n.clone()).unwrap_or_else(|| "—".into());
                     let open = self.open == Some(list);
                     let group: SharedString = format!("settings-list-{i}").into();
                     // `ChoiceRow`: the label, then the value in the serif and ⌄.
-                    let mut el = div().flex().flex_col().child(
+                    let look = enabled.then(|| self.ring.look(Stop::Setting(i, 0), None, paper, window, cx));
+                    let mut el = div().flex().flex_col().child(stop(
+                        look,
                         div()
                             .id(("settings-list", i))
                             .group(group.clone())
@@ -650,10 +812,11 @@ impl Render for SettingsView {
                             .when(enabled, |d| {
                                 d.cursor_pointer().on_click(cx.listener(move |view, _, _w, cx| {
                                     view.open = if view.open == Some(list) { None } else { Some(list) };
+                                    view.lit = None;
                                     cx.notify();
                                 }))
                             }),
-                    );
+                    ));
                     if open {
                         // The choices under the row, as a menu would list them.
                         let (option_font, option_size) = theme.serif_spec(14.0, 400.0, false);
@@ -664,6 +827,7 @@ impl Render for SettingsView {
                             .py(px(4.0))
                             .max_h(px(240.0))
                             .overflow_y_scroll()
+                            .track_scroll(&self.options_scroll)
                             .flex()
                             .flex_col()
                             .rounded(px(6.0))
@@ -673,6 +837,7 @@ impl Render for SettingsView {
                             .shadow_md();
                         for (j, (id, name)) in choices.into_iter().enumerate() {
                             let on = id == chosen;
+                            let lit = self.lit == Some(j);
                             options = options.child(
                                 div()
                                     .id(("settings-option", j))
@@ -682,23 +847,11 @@ impl Render for SettingsView {
                                     .h(px(24.0))
                                     .px(px(10.0))
                                     .cursor_pointer()
+                                    .when(lit, |d| d.bg(theme.subtle_hover))
                                     .hover(|s| s.bg(theme.subtle_hover))
                                     .child(div().w(px(10.0)).text_size(px(11.0)).text_color(label).child(if on { "✓" } else { "" }))
                                     .child(div().font(option_font.clone()).text_size(px(option_size)).text_color(if on { paper } else { label }).map(crate::theme_gpui::one_line).child(name))
-                                    .on_click(cx.listener(move |view, _, _w, cx| {
-                                        view.open = None;
-                                        let id = id.clone();
-                                        view.change(cx, move |app, cx| match list {
-                                            List::NewFilm => app.model.set_new_photo_film(&id),
-                                            List::NewPaper => app.model.set_new_photo_paper(&id),
-                                            List::Fotufilm => app.model.set_fotufilm_films(FotufilmFilms::from_key(&id)),
-                                            List::Sheet => {
-                                                if let Some(sheet) = ViewerSheet::ALL.into_iter().find(|s| s.key() == id) {
-                                                    app.choose_sheet(sheet, cx);
-                                                }
-                                            }
-                                        });
-                                    })),
+                                    .on_click(cx.listener(move |view, _, _w, cx| view.choose(list, id.clone(), cx))),
                             );
                         }
                         el = el.child(options);
@@ -707,7 +860,7 @@ impl Render for SettingsView {
                 }
                 Row::Updates if crate::updates::configured() => button_row(
                     crate::updates::last_check().map_or_else(|| div().into_any_element(), |when| figure_text(Some("Last checked"), when, None, &theme)),
-                    render_outlined_button("settings-check-updates", "Check for Updates…", true, None, &theme, cx, |_: &mut SettingsView, _w, _cx| crate::updates::check(true)),
+                    stop(Some(self.ring.look(Stop::Setting(i, 0), None, paper, window, cx)), render_outlined_button("settings-check-updates", "Check for Updates…", true, None, &theme, cx, |_: &mut SettingsView, _w, _cx| crate::updates::check(true))),
                 ),
                 Row::Updates => div().flex().items_center().min_h(px(ROW_HEIGHT)).px(px(GUTTER)).child(row_label("Updates are not configured for this build.", false, &theme)).into_any_element(),
                 Row::Lightroom(kind) => {
@@ -717,22 +870,27 @@ impl Render for SettingsView {
                     let title = if self.deleting { "Deleting…" } else if kind == Kind::Classic { "Delete Copies…" } else { "Delete Sent Copies" };
                     button_row(
                         figure_text(lead, bytes.map_or_else(|| "…".to_string(), byte_count), Some("sent"), &theme),
-                        render_outlined_button(format!("settings-delete-sent-{i}"), title, can, None, &theme, cx, move |view: &mut SettingsView, window, cx| view.delete_sent(kind, window, cx)),
+                        stop(
+                            can.then(|| self.ring.look(Stop::Setting(i, 0), None, paper, window, cx)),
+                            render_outlined_button(format!("settings-delete-sent-{i}"), title, can, None, &theme, cx, move |view: &mut SettingsView, window, cx| view.delete_sent(kind, window, cx)),
+                        ),
                     )
                 }
                 Row::Themes => {
                     // Three to a row, the chosen one ringed in the pencil.
                     let mut grid = div().flex().flex_col().gap(px(12.0)).px(px(GUTTER)).pt(px(12.0)).pb(px(8.0));
-                    for row_names in ThemeName::ALL.chunks(3) {
+                    for (line_no, row_names) in ThemeName::ALL.chunks(3).enumerate() {
                         let mut line_el = div().flex().items_start().gap(px(12.0));
-                        for name in row_names {
+                        for (k, name) in row_names.iter().enumerate() {
                             let name = *name;
+                            // The swatches of a line are a row of choices: ← → stay in it.
+                            let look = self.ring.look(Stop::Setting(i, (line_no * 3 + k) as u8), Some(line_no), paper, window, cx);
                             let t = crate::theme_gpui::GpuiTheme::from_name(name);
                             let on = name == theme.name;
                             let (name_font, name_size) = theme.serif_spec(14.0, if on { 700.0 } else { 400.0 }, false);
                             let group: SharedString = format!("settings-theme-{}", name.key()).into();
                             let (plain, accent) = (theme.tokens.plain, theme.accent);
-                            line_el = line_el.child(
+                            line_el = line_el.child(look.wrapper(
                                 div()
                                     .id(group.clone())
                                     .group(group.clone())
@@ -769,7 +927,8 @@ impl Render for SettingsView {
                                             .child(name.title()),
                                     )
                                     .on_click(cx.listener(move |view, _, _w, cx| view.change(cx, move |app, cx| app.set_theme(name, cx)))),
-                            );
+                                true,
+                            ).flex_1().min_w_0());
                         }
                         for _ in row_names.len()..3 {
                             line_el = line_el.child(div().flex_1());
@@ -809,17 +968,16 @@ impl Render for SettingsView {
             .inset_0(),
         );
 
+        // A focused control not drawn now (another page) gives the keys back.
+        self.ring.settle(&self.focus, window);
         div()
             .id("settings-root")
             .track_focus(&self.focus)
             .key_context("Settings")
-            .on_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| {
-                if e.keystroke.key == "escape" {
-                    if view.open.take().is_none() {
-                        window.remove_window();
-                    }
-                    cx.notify();
-                }
+            .on_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| view.key(e, window, cx)))
+            // Any press hides the focus box; a control that had the keys gives them back.
+            .capture_any_mouse_down(cx.listener(|view, _: &gpui::MouseDownEvent, window, _cx| {
+                view.ring.mouse_down(&view.focus, window);
             }))
             .size_full()
             .flex()

@@ -1,4 +1,4 @@
-# Handoff: keyboard focus order in the GPUI app
+# Keyboard focus order in the GPUI app (done; was a handoff)
 
 Prepared 2026-12-03, after the `gpui-shortcuts` merge (each platform's old
 keys, ⌘C/⌘V for edits, `\` following Original ⌄). Tab into the inspector is
@@ -95,24 +95,42 @@ clicks): Tab/⇧Tab enter and wrap; → ×3 and ⇧→ give 3 and 13, ⌘Z ×4 b
 a canvas click hides the box and Tab enters again; a slider click takes the
 keys with no box, → nudges and shows it; Space on Presets switches panes.
 
+### Also done (second pass, 2026-12-03)
+
+- **Crop panel** (`crop_view::render_panel`): Reset Crop, the aspect rows,
+  Custom's width and height (Space or Return types them), Landscape and
+  Portrait (when the ratio turns), Angle (← → a tenth of a degree, ⇧ one,
+  box round its track; a click focuses it) and Flip. Esc on a focused
+  control hands the keys back and also cancels the crop, as Esc reached the
+  window on the Mac. The rows scroll to follow focus.
+- **Settings window** (`settings_window.rs`): its own `Ring`; Tab enters at
+  the page words, then every tick, list and button of the page, and the
+  themes (each line of three a row: ← → stay in it). Space on a list opens
+  it with the chosen option lit; ↑ ↓ light (scrolled into view), Return
+  takes, Esc closes the list, then the window.
+- **Border colour popover**: Space on Color opens it with the swatch in use
+  focused; ← → ↑ ↓ Tab go round the four swatches, Return takes one, Esc
+  closes; both give the keys back to the Color row. The hex field is still
+  mouse-only.
+- **Presets grid** scrolls to a focused tile (`PresetsState.scroll`).
+- **Nothing focused**: the main window gives the keys back to its root when
+  nothing has focus. A preset's rename blurred the window as it ended, and
+  until a click no key (ratings, shortcuts, Tab) reached the app; that was
+  there before this work.
+
+Checked on the Mac 2026-12-03, as above: crop Tab/Space/angle nudges and Esc;
+Settings Tab, a list's ↑ ↓ with scrolling, theme rows stopping at the line's
+end; the colour popover's swatches and Return; a preset's ⌫ asking to delete.
+
 ## Left
 
 - **Windows**: build and try it on the PC (nothing platform-specific in the
-  change; the focus cue there should arguably follow `WM_QUERYUISTATE` too,
-  but our flag behaves the same way).
-- **Crop panel** (`crop_view::render_panel`): the Mac's aspect rows,
-  orientation words and ratio sides take focus (`Crop.swift` 879, 913, 958).
-  Not done: add stops there the same way.
-- **Settings window** (`settings_window.rs`): the Mac's Settings does the same
-  Tab loop (`Settings.swift` `sendEvent`, theme swatches as a row). Not done.
-- **Colour picker popover** (border colour): Space opens it, but its presets
-  aren't stops; Esc closes it only by giving the keys back.
-- **Presets grid** doesn't scroll to a focused tile (its scroll area has no
-  handle yet).
+  change).
 - The choice menu's top is clamped at 460 px (existing), so for rows low in a
   tall window it opens well above its row, by mouse or keyboard.
 - Not stops, as on the Mac: the colour filter's discs, the Lab keypad and
-  stepper, the longest-side field (a text field keeps Tab).
+  stepper, the longest-side field (a text field keeps Tab), Crop's Cancel
+  and Done (Esc and Return).
 
 ## Checks
 
