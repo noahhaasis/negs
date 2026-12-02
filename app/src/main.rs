@@ -24,6 +24,8 @@ mod library_menu;
 mod marks_gpui;
 mod marks_raster;
 mod motion;
+#[cfg(target_os = "macos")]
+mod pinch;
 mod place;
 mod presets;
 mod print;
@@ -357,6 +359,37 @@ impl NegsApp {
             }
         })
         .detach();
+
+        // A touchpad pinch sizes the grid's rows, or zooms the photograph
+        // (GPUI drops them).
+        #[cfg(target_os = "macos")]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = HasWindowHandle::window_handle(window)
+                && let RawWindowHandle::AppKit(view) = handle.as_raw()
+            {
+                let (sender, pinches) = async_channel::unbounded();
+                pinch::watch(view.ns_view.as_ptr(), sender);
+                cx.spawn(async move |this, cx| {
+                    while let Ok(first) = pinches.recv().await {
+                        let mut batch = vec![first];
+                        while let Ok(more) = pinches.try_recv() {
+                            batch.push(more);
+                        }
+                        let updated = this.update(cx, |app, cx| {
+                            let changed = |app: &mut NegsApp, p| grid::pinch(app, p) | canvas::pinch(app, p);
+                            if batch.into_iter().fold(false, |any, p| changed(app, p) | any) {
+                                cx.notify();
+                            }
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+        }
 
         // Spawn foreground task driving `Host::after` UI-thread timers.
         let timer_rx = channels.timers;

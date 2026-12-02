@@ -227,6 +227,18 @@ pub struct GridState {
     wake: Option<Instant>,
     pub flight: Option<Flight>,
     synced: u64,
+    /// A touchpad pinch under way: the size it began at, how far it has
+    /// scaled that, where the fingers are (window DIPs), and when it last
+    /// moved.
+    pinch: Option<Pinching>,
+}
+
+#[derive(Clone, Copy)]
+struct Pinching {
+    start: f64,
+    scale: f64,
+    at: (f64, f64),
+    moved: Instant,
 }
 
 impl GridState {
@@ -332,7 +344,12 @@ fn relayout(app: &mut NegsApp) -> bool {
     if layout == grid.layout {
         return false;
     }
-    let (ax, ay) = (width / 2.0, grid.scroll + viewport / 3.0);
+    // A pinch keeps the photograph under the fingers; otherwise the one a
+    // third of the way down stays.
+    let (ax, ay) = match grid.pinch.filter(|p| p.moved.elapsed() < Duration::from_millis(500)) {
+        Some(p) => (p.at.0.clamp(0.0, width), grid.scroll + (p.at.1 - TOP - rules::SENTENCE).clamp(0.0, viewport)),
+        None => (width / 2.0, grid.scroll + viewport / 3.0),
+    };
     let anchor = grid.layout.hit(ax, ay).or_else(|| grid.layout.nearest(ax, ay));
     if let (Some(index), true) = (anchor, grid.layout.frames.len() == layout.frames.len()) {
         let f = grid.layout.frames[index];
@@ -595,6 +612,30 @@ pub fn set_size(app: &mut NegsApp, size: f64) {
     app.model.prefs.save();
     relayout(app);
     request(app);
+}
+
+/// A touchpad pinch over the open grid sizes its rows, as the foot's Size
+/// does, keeping the photograph under the fingers where it was. True if
+/// it changed anything.
+#[cfg(target_os = "macos")]
+pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
+    if !app.grid.covers() || event.ended {
+        app.grid.pinch = None;
+        return false;
+    }
+    let now = Instant::now();
+    let size = app.model.prefs.grid_size;
+    // A new pinch, or one whose end went astray and has been still a moment.
+    let fresh = |p: &Pinching| event.began || now.duration_since(p.moved) > Duration::from_millis(500);
+    let mut p = app.grid.pinch.filter(|p| !fresh(p)).unwrap_or(Pinching { start: size, scale: 1.0, at: event.at, moved: now });
+    // Held at the ends, so turning back resizes at once.
+    let (low, high) = rules::GRID_SIZES;
+    p.scale = (p.scale * (1.0 + event.magnification)).clamp(low / p.start, high / p.start);
+    p.at = event.at;
+    p.moved = now;
+    app.grid.pinch = Some(p);
+    set_size(app, p.start * p.scale);
+    (app.model.prefs.grid_size - size).abs() >= 0.5
 }
 
 fn slide(app: &mut NegsApp, x: f64) {

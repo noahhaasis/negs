@@ -264,6 +264,19 @@ impl CanvasState {
         self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
     }
 
+    /// Zooms by `factor` keeping the photograph's point under `at` (window
+    /// DIPs) where it is, as a pinch does.
+    pub fn zoom_at(&mut self, factor: f64, at: (f64, f64)) {
+        let before = self.zoom.max(MIN_ZOOM);
+        self.zoom_by(factor);
+        // The print centres in its band, `pan` (document pixels) off it.
+        let band = print::band(rect_of(self.last_canvas_bounds));
+        let sf = self.scale_factor.max(1.0) as f64;
+        let (dx, dy) = ((at.0 - band.mid_x()) * sf, (at.1 - band.mid_y()) * sf);
+        let change = 1.0 / self.zoom - 1.0 / before;
+        self.pan = (self.pan.0 + dx * change, self.pan.1 + dy * change);
+    }
+
     /// Computes fit zoom (`physical_pixels_per_doc_pixel`, capped at 1.0 so small images aren't blurred).
     pub fn compute_fit_zoom(&self, doc_w: f64, doc_h: f64) -> f64 {
         fit_zoom(rect_of(self.last_canvas_bounds), self.scale_factor, doc_w, doc_h)
@@ -471,6 +484,27 @@ pub fn fit_zoom(canvas: Rect, sf: f32, doc_w: f64, doc_h: f64) -> f64 {
 /// Zoomed in or out from fitting, not a zoom that happens to match the fit.
 pub fn is_zoomed(fit: bool, zoom: f64, fit_zoom: f64) -> bool {
     !fit && (zoom / fit_zoom.max(1e-9) - 1.0).abs() > 0.005
+}
+
+/// A touchpad pinch over the photograph zooms it about the fingers, as the
+/// Swift app's canvas did. Not over the grid, Compare or crop. True if it
+/// changed anything.
+#[cfg(target_os = "macos")]
+pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
+    let canvas = rect_of(app.canvas.last_canvas_bounds);
+    let over = canvas.contains(negs_app::crop::Point { x: event.at.0, y: event.at.1 });
+    if !over
+        || event.magnification == 0.0
+        || app.grid.shown
+        || app.model.source.is_none()
+        || app.model.cropping()
+        || app.model.comparison().is_some()
+    {
+        return false;
+    }
+    app.canvas.zoom_at(1.0 + event.magnification, event.at);
+    app.model.fit_image = false;
+    true
 }
 
 /// Where a window point falls on the photograph (`photo`, its border left

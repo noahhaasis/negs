@@ -43,6 +43,16 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# A touchpad pinch (src/pinch.rs): GPUI drops AppKit's magnify events. Both
+# already come in with GPUI.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2"
+block = "0.1"
+
+# objc 0.2's msg_send! checks `cfg(feature = "cargo-clippy")`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }
+
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 
