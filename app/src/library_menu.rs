@@ -498,6 +498,37 @@ impl NegsApp {
         cx.notify();
     }
 
+    /// Photo › Copy Edits…: the groups to copy as tick boxes in the alert
+    /// sheet, the last choice ticked; Copy remembers the choice and copies
+    /// (`copyEditsChoosing`).
+    pub fn copy_edits_choosing(&mut self, cx: &mut Context<Self>) {
+        use negs_library::EditGroup;
+        if !self.model.can_change_library() {
+            return;
+        }
+        let chosen = self.model.prefs.library.copy_groups();
+        let mut alert = crate::alert::Alert::new(
+            "Copy Edits",
+            Some("Choose the edits Paste Edits applies."),
+            vec![crate::alert::Button::new("Copy"), crate::alert::Button::cancel("Cancel")],
+        );
+        alert.choices = EditGroup::ALL.iter().map(|g| (g.title().to_string(), chosen.contains(g))).collect();
+        let answer = self.ask(alert, cx);
+        cx.spawn(async move |this, cx| {
+            let Ok(answer) = answer.recv().await else { return };
+            if answer.button != 0 {
+                return;
+            }
+            let groups = EditGroup::ALL.iter().zip(answer.choices).filter(|(_, on)| *on).map(|(g, _)| *g).collect();
+            let _ = this.update(cx, |app, cx| {
+                app.model.copy_edits(None, Some(groups));
+                app.after_model_update(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// A preset's Delete…: asks first, as on the Mac (`deletePreset`).
     fn ask_delete_preset(&mut self, file: negs_app::presets::PresetFile, _window: &mut Window, cx: &mut Context<Self>) {
         let alert = crate::alert::Alert::new(

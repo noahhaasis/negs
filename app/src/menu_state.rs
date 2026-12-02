@@ -55,9 +55,19 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     if is!(EditCut) || is!(EditCopy) || is!(EditPaste) || is!(EditDelete) || is!(EditSelectAll) {
         let editing_text = window.context_stack().iter().any(|c| c.contains("TextInput"));
         if is!(EditSelectAll) {
-            return on(editing_text || app.grid.covers());
+            return on(editing_text || app.selecting());
+        }
+        // Outside a field, Copy and Paste are the edits'.
+        if is!(EditCopy) {
+            return on(editing_text || can);
+        }
+        if is!(EditPaste) {
+            return on(editing_text || model.can_paste_edits());
         }
         return on(editing_text);
+    }
+    if is!(DeselectAll) {
+        return on(app.selecting());
     }
     if is!(SavePreview) {
         return on(model.can_save());
@@ -97,7 +107,7 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     if is!(FlagUnflag) {
         return tick(can, summary.is_some() && flag.is_none());
     }
-    if is!(RaiseRating) || is!(LowerRating) || is!(CopyEdits) || is!(DuplicatePhoto) {
+    if is!(RaiseRating) || is!(LowerRating) || is!(CopyEdits) || is!(CopyEditsChoosing) || is!(DuplicatePhoto) {
         return on(can);
     }
     if is!(ResetEdits) {
@@ -161,7 +171,7 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     if is!(ZoomFit) || is!(ZoomActual) || is!(ToggleZoomFit) {
         return on(photo && !cropping);
     }
-    if is!(RotatePhoto) || is!(FlipPhoto) {
+    if is!(RotatePhoto) || is!(RotateCounterclockwise) || is!(FlipPhoto) {
         return on(model.image.is_some());
     }
     if is!(ToggleCrop) {
