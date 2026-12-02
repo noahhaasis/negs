@@ -93,6 +93,7 @@ actions!(
         OpenSettings,
         AboutNegs,
         CopyEdits,
+        CopyEditsChoosing,
         PasteEdits,
         PastePrevious,
         DuplicatePhoto,
@@ -126,6 +127,7 @@ actions!(
         EditPaste,
         EditDelete,
         EditSelectAll,
+        DeselectAll,
         WindowMinimize,
         WindowZoom,
         ToggleOriginal,
@@ -151,6 +153,7 @@ actions!(
         ToggleFilmstrip,
         ToggleCrop,
         RotatePhoto,
+        RotateCounterclockwise,
         FlipPhoto,
         ToggleImageOnly,
         ToggleCompare,
@@ -264,6 +267,9 @@ pub struct NegsApp {
     pub main_window: gpui::AnyWindowHandle,
     /// Status-bar `Original ⌄` upward mode/reference menu (`L27`).
     pub original_menu_open: bool,
+    /// The key holding the original in Original ⌄'s Hold (`\`, or O off
+    /// the Mac), let go by its key up.
+    original_key: Option<String>,
     /// `NEGS_FRAME_BENCH`: the app driving itself and timing its frames.
     bench: Option<bench::Bench>,
     pub startup: StartupReport,
@@ -427,6 +433,16 @@ impl NegsApp {
             if !window.is_window_active() && this.close_menu() {
                 cx.notify();
             }
+            // A key let go in another window never comes back: held keys end.
+            if !window.is_window_active() {
+                if this.original_key.take().is_some() {
+                    this.set_hold_original(false, cx);
+                }
+                if this.canvas.upside_down {
+                    this.canvas.upside_down = false;
+                    cx.notify();
+                }
+            }
             // A profile chosen in the system's settings meanwhile.
             if window.is_window_active() {
                 this.recheck_display_profile(window, cx);
@@ -480,6 +496,7 @@ impl NegsApp {
             alerts: alert::Alerts::default(),
             main_window: window.window_handle(),
             original_menu_open: false,
+            original_key: None,
             bench: bench::Bench::from_env(),
             startup,
             focus_handle,
@@ -735,7 +752,23 @@ impl NegsApp {
         cx.notify();
     }
 
+    /// Where Select All and Deselect All pick photographs: the grid, and on
+    /// the Mac also the strip while it shows (`EditorWindowController.selecting`).
+    pub fn selecting(&self) -> bool {
+        self.grid.covers()
+            || (cfg!(target_os = "macos") && self.model.shelf.library.is_some() && self.model.source.is_some() && !self.model.cropping() && strip::shown(self))
+    }
+
+    /// Photo › Show Original, as a click on the word Original does by
+    /// Original ⌄'s choice: Hold switches the original on and off (a menu
+    /// can't be held); Split line and Side by side go in and out of compare.
     pub fn toggle_before_after(&mut self, cx: &mut Context<Self>) {
+        if self.model.original_mode() != negs_app::compare::OriginalMode::Hold {
+            self.model.toggle_original_compare();
+            self.after_model_update(cx);
+            cx.notify();
+            return;
+        }
         if !self.model.can_show_original() {
             return;
         }
@@ -1112,15 +1145,46 @@ impl NegsApp {
                 return true;
             }
         }
-        if key == "escape" && plain {
+        // The open grid's Esc is its own (`grid::key_down`, below).
+        if key == "escape" && plain && !self.grid.covers() {
             if self.model.cancel_negative_pick() {
             } else if self.canvas.image_only {
                 self.canvas.image_only = false;
+            } else if cfg!(target_os = "macos") && self.model.source.is_some() && self.model.shelf.library.is_some() && !self.model.cropping() {
+                // Then the grid, as on the Mac (`escapeToGrid`).
+                self.toggle_grid(window, cx);
+                return true;
             } else {
                 return false;
             }
             self.after_model_update(cx);
             cx.notify();
+            return true;
+        }
+        // \ (by the character typed, so ⌥⇧7 on a German Mac and AltGr on
+        // Windows work), and O off the Mac as the Windows app had it: what a
+        // click on the word Original does by Original ⌄'s choice. Hold shows
+        // the original while the key is down; Split line and Side by side go
+        // in and out of compare with it.
+        let backslash = event.keystroke.key_char.as_deref() == Some("\\") || (key == "\\" && !m.shift);
+        let original_key = if cfg!(target_os = "macos") {
+            backslash && !m.platform && !m.control
+        } else {
+            backslash || (key == "o" && plain)
+        };
+        if original_key && !self.grid.covers() {
+            if !event.is_held && self.model.source.is_some() && !self.model.cropping() {
+                if self.model.original_mode() == negs_app::compare::OriginalMode::Hold {
+                    if self.original_key.is_none() && self.model.can_show_original() {
+                        self.original_key = Some(key.to_string());
+                        self.set_hold_original(true, cx);
+                    }
+                } else {
+                    self.model.toggle_original_compare();
+                    self.after_model_update(cx);
+                    cx.notify();
+                }
+            }
             return true;
         }
         // Hold T: the photograph upside down, to judge its balance.
@@ -1141,6 +1205,15 @@ impl NegsApp {
         }
         let command = if cfg!(target_os = "macos") { m.platform } else { m.control };
         match key {
+            // ⇧← ⇧→ grow or shrink the selection on the Mac, as in the strip.
+            "left" | "right" if cfg!(target_os = "macos") && m.shift && !self.grid.shown && !command && !m.alt && !m.control => {
+                if self.model.cropping() {
+                    return false;
+                }
+                let order = self.model.shown_items();
+                self.model.shelf.selection.extend_by(if key == "left" { -1 } else { 1 }, &order);
+                self.model.dirty |= negs_app::model::dirty::STRIP | negs_app::model::dirty::CHROME;
+            }
             "left" | "right" if !self.grid.shown && !command && !m.alt => {
                 strip::open_neighbour(self, if key == "left" { -1 } else { 1 });
             }
@@ -1277,6 +1350,10 @@ impl gpui::Render for NegsApp {
                     this.canvas.upside_down = false;
                     cx.notify();
                 }
+                if this.original_key.as_deref() == Some(event.keystroke.key.as_str()) {
+                    this.original_key = None;
+                    this.set_hold_original(false, cx);
+                }
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if let Some((start_x, start_w)) = this.inspector_resize {
@@ -1361,6 +1438,16 @@ impl gpui::Render for NegsApp {
                         this.model.begin_crop();
                     }
                     this.model.rotate();
+                    this.after_model_update(cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RotateCounterclockwise, _window, cx| {
+                if this.model.image.is_some() {
+                    if !this.model.cropping() {
+                        this.model.begin_crop();
+                    }
+                    this.model.turn(false);
                     this.after_model_update(cx);
                     cx.notify();
                 }
@@ -1513,6 +1600,21 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &CopyEdits, window, cx| {
                 this.run_command(library_menu::Command::CopyEdits, None, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &CopyEditsChoosing, _window, cx| {
+                this.copy_edits_choosing(cx);
+            }))
+            // Edit › Copy and Paste: the edits, unless a field is being typed
+            // in (the Mac's menu sends them there too; the field has its own).
+            .on_action(cx.listener(|this, _: &EditCopy, window, cx| {
+                if !window.context_stack().iter().any(|c| c.contains("TextInput")) {
+                    this.run_command(library_menu::Command::CopyEdits, None, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EditPaste, window, cx| {
+                if !window.context_stack().iter().any(|c| c.contains("TextInput")) && this.model.can_paste_edits() {
+                    this.run_command(library_menu::Command::PasteEdits, None, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &PasteEdits, window, cx| {
                 this.run_command(library_menu::Command::PasteEdits, None, window, cx);
             }))
@@ -1590,9 +1692,17 @@ impl gpui::Render for NegsApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &EditSelectAll, _window, cx| {
-                if this.grid.covers() {
+                if this.selecting() {
                     let items = this.model.shown_items();
                     this.model.shelf.selection.select_all(&items);
+                    this.model.dirty |= negs_app::model::dirty::STRIP | negs_app::model::dirty::CHROME;
+                    this.after_model_update(cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DeselectAll, _window, cx| {
+                if this.selecting() {
+                    this.model.shelf.selection.deselect_all();
                     this.model.dirty |= negs_app::model::dirty::STRIP | negs_app::model::dirty::CHROME;
                     this.after_model_update(cx);
                     cx.notify();
@@ -1760,7 +1870,8 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new(&format!("{modifier}-shift-z"), RedoAction, None),
         // Windows' own Redo key.
         KeyBinding::new("ctrl-y", RedoAction, if cfg!(target_os = "macos") { Some("Never") } else { None }),
-        KeyBinding::new("\\", ToggleOriginal, non_text),
+        // \ (and O off the Mac) is the window's own, by Original ⌄'s
+        // choice: `root_key_down`.
         KeyBinding::new("shift-\\", ToggleSplit, non_text),
         KeyBinding::new("|", ToggleSplit, non_text),
         KeyBinding::new("z", ToggleZoomFit, non_text),
@@ -1784,11 +1895,35 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new(&format!("{modifier}-1"), ZoomActual, None),
         KeyBinding::new("i", ToggleInspector, non_text),
         KeyBinding::new("g", ToggleGrid, non_text),
-        KeyBinding::new("f6", ToggleFilmstrip, None),
-        KeyBinding::new("f7", ShowAdjustments, None),
-        KeyBinding::new("f8", ShowPresets, None),
         KeyBinding::new(&format!("{modifier}-q"), QuitApp, None),
+        // Outside a text field, Copy and Paste copy and paste the
+        // photograph's edits, as on the Mac (`EditorWindowController.copy`);
+        // a field keeps its own (`text_input.rs`).
+        KeyBinding::new(&format!("{modifier}-c"), EditCopy, non_text),
+        KeyBinding::new(&format!("{modifier}-v"), EditPaste, non_text),
+        KeyBinding::new(&format!("{modifier}-a"), EditSelectAll, non_text),
+        KeyBinding::new(&format!("{modifier}-shift-s"), NewPreset, non_text),
     ]);
+    // Each platform keeps the keys its own app had: `MainMenu.swift` on the
+    // Mac, `windows/src/ui/mod.rs`' accelerators elsewhere.
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("alt-cmd-a", DeselectAll, non_text),
+            KeyBinding::new("alt-shift-cmd-c", CopyEditsChoosing, non_text),
+            KeyBinding::new("alt-shift-cmd-v", PastePrevious, non_text),
+            KeyBinding::new("alt-cmd-l", ClearFilter, non_text),
+            KeyBinding::new("alt-cmd-r", RotateCounterclockwise, None),
+            KeyBinding::new("alt-cmd-f", ToggleFilmstrip, None),
+            KeyBinding::new("alt-cmd-i", ShowAdjustments, None),
+            KeyBinding::new("alt-cmd-p", ShowPresets, None),
+        ]);
+    } else {
+        cx.bind_keys([
+            KeyBinding::new("f6", ToggleFilmstrip, None),
+            KeyBinding::new("f7", ShowAdjustments, None),
+            KeyBinding::new("f8", ShowPresets, None),
+        ]);
+    }
 }
 
 fn install_menus(cx: &mut App) {
@@ -1853,6 +1988,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::os_action("Paste", EditPaste, gpui::OsAction::Paste),
             MenuItem::action("Delete", EditDelete),
             MenuItem::os_action("Select All", EditSelectAll, gpui::OsAction::SelectAll),
+            MenuItem::action("Deselect All", DeselectAll),
         ]
     } else {
         vec![
@@ -1894,6 +2030,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             }),
             MenuItem::separator(),
             MenuItem::action("&Copy Edits", CopyEdits),
+            MenuItem::action("Copy &Edits…", CopyEditsChoosing),
             MenuItem::action("&Paste Edits", PasteEdits),
             MenuItem::action("Paste from Pre&vious", PastePrevious),
             MenuItem::separator(),
@@ -1909,7 +2046,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::action("C&lear Filter", ClearFilter),
         ],
     };
-    let view_menu = Menu {
+    let mut view_menu = Menu {
         name: "&View".into(),
         items: vec![
             MenuItem::action("&Film Strip", ToggleFilmstrip),
@@ -1959,6 +2096,13 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             }),
         ],
     };
+    // The Mac's View menu also turns the other way (⌥⌘R), as `MainMenu.swift`'s.
+    if mac {
+        let clockwise = view_menu.items.iter().position(|i| matches!(i, MenuItem::Action { action, .. } if action.as_any().is::<RotatePhoto>()));
+        if let Some(at) = clockwise {
+            view_menu.items.insert(at + 1, MenuItem::action("Rotate Counterclockwise", RotateCounterclockwise));
+        }
+    }
     // Platform menu bar order (`L12`): View before Photo on macOS (SwiftUI),
     // Photo before View on Windows/Linux (Win32).
     if mac {
