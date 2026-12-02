@@ -259,11 +259,13 @@ pub struct PresetsState {
     renaming: Option<InlineRename>,
     press: Option<(usize, Point<Pixels>)>,
     drag: Option<DragReorder>,
-    selected_index: Option<usize>,
+    pub(crate) selected_index: Option<usize>,
     drop_active: bool,
     last_pane_bounds: Bounds<Pixels>,
     /// The tile under the pointer (its name brightens to `paper`).
     hovered: Option<usize>,
+    /// The tiles' scroll, to bring a tile the keyboard focused into view.
+    pub scroll: gpui::ScrollHandle,
 }
 
 impl PresetsState {
@@ -278,6 +280,7 @@ impl PresetsState {
             drop_active: false,
             last_pane_bounds: Bounds::default(),
             hovered: None,
+            scroll: gpui::ScrollHandle::new(),
         }
     }
 
@@ -658,8 +661,10 @@ pub fn render_presets(
             let mut cells = vec![];
             for (slot, &i) in row.iter().enumerate() {
                 let position = rows.len() * 2 + slot;
-                cells.push(
-                    render_preset_tile(
+                let look = enabled.then(|| {
+                    app.inspector.focus.look(crate::focus::Stop::Preset(i), None, theme.paper, window, cx)
+                });
+                let tile = render_preset_tile(
                         app,
                         i,
                         position,
@@ -673,9 +678,11 @@ pub fn render_presets(
                         (tile_w, picture_h),
                         &theme,
                         cx,
-                    )
-                    .into_any_element(),
-                );
+                    );
+                cells.push(match look {
+                    Some(look) => look.wrap(tile),
+                    None => tile.into_any_element(),
+                });
             }
             if cells.len() == 1 {
                 cells.push(div().w(px(tile_w)).into_any_element());
@@ -689,6 +696,7 @@ pub fn render_presets(
             .w_full()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&app.presets.scroll)
             .px(px(SIDE_GUTTER))
             .pt(px(18.0))
             .pb(px(22.0))

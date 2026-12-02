@@ -22,6 +22,7 @@ use negs_app::state;
 use negs_app::theme::DISABLED_OPACITY;
 
 use crate::NegsApp;
+use crate::focus::{Look, Stop, WrapPart};
 use crate::marks_gpui::{paint_highlighter, paint_pencil};
 use crate::theme_gpui::{GpuiTheme, scale, tab_tracking};
 use crate::widgets::color_filter::render_color_filter;
@@ -92,6 +93,8 @@ pub fn clamp_inspector_width(desired: f32, viewport_w: f32) -> f32 {
 pub struct OpenChoice {
     pub row_id: RowId,
     pub anchor_y: f32,
+    /// The option lit by ↑ ↓ when the keyboard opened the menu.
+    pub lit: Option<usize>,
 }
 
 pub struct OpenColorPicker {
@@ -117,6 +120,8 @@ pub struct InspectorState {
     pub open_choice: Option<OpenChoice>,
     pub open_tab_edits: Option<Tab>,
     pub open_color_picker: Option<OpenColorPicker>,
+    /// Keyboard focus among the controls (`focus.rs`).
+    pub focus: crate::focus::Ring,
 }
 
 impl InspectorState {
@@ -137,6 +142,7 @@ impl InspectorState {
             open_choice: None,
             open_tab_edits: None,
             open_color_picker: None,
+            focus: crate::focus::Ring::default(),
         }
     }
 
@@ -308,6 +314,55 @@ pub fn dispatch_row(
         inspector_view::dispatch(&facts, &ui, row_id, action)
     };
     apply_effects(app, effects, window, cx);
+}
+
+/// Prep, Lab or Output, by a click on its word or the keyboard.
+pub fn choose_tab(app: &mut NegsApp, tab: Tab, cx: &mut Context<NegsApp>) {
+    app.inspector.close_popovers();
+    if app.model.prefs.tab() != tab.title() || !app.model.prefs.inspector_tab_chosen {
+        app.model.prefs.choose_tab(tab.title());
+        app.model.prefs.save();
+        app.inspector.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        app.model.dirty |= dirty::STRUCTURE;
+    }
+    app.after_model_update(cx);
+    cx.notify();
+}
+
+/// Adjustments or Presets.
+pub fn show_pane(app: &mut NegsApp, pane: Pane, cx: &mut Context<NegsApp>) {
+    app.inspector.close_popovers();
+    app.model.show_pane(pane);
+    app.after_model_update(cx);
+    cx.notify();
+}
+
+/// Histogram or Waveform.
+pub fn set_scope_mode(app: &mut NegsApp, mode: &str, cx: &mut Context<NegsApp>) {
+    if app.model.prefs.scope_mode != mode {
+        app.model.prefs.scope_mode = mode.into();
+        app.model.prefs.save();
+        app.model.dirty |= dirty::HISTOGRAM | dirty::INSPECTOR;
+        cx.notify();
+    }
+}
+
+/// Return on a focused slider: type its value, as a click on the value does.
+pub fn type_slider(app: &mut NegsApp, row_id: RowId, window: &mut Window, cx: &mut Context<NegsApp>) {
+    let view = build_inspector_view(&app.model);
+    let Some(row) = view.rows.get(row_id).filter(|r| r.enabled) else { return };
+    let value = row.value.clone();
+    begin_slider_edit(app, row_id, value, window, cx);
+}
+
+/// The border's colour row (`line`: the line's).
+pub fn color_row(model: &Model, line: bool) -> Option<RowId> {
+    build_inspector_view(model).rows.iter().find(|r| r.visible && r.kind == Some(Kind::Color(line))).map(|r| r.id)
+}
+
+/// How many options a choice's menu has.
+pub fn choice_count(model: &Model, row_id: RowId) -> usize {
+    build_inspector_view(model).rows.get(row_id).map_or(0, |r| options_for_row(r).len())
 }
 
 /// Window-level mouse-move handler supporting active slider, scope height, and tone graph drags.
@@ -482,6 +537,8 @@ fn handle_slider_track_down(
     let pos = drag.position_for_x(f32::from(event.position.x));
     drag.last_position = Some(pos);
     app.inspector.active_slider_drag = Some(drag);
+    // As on the Mac: a clicked slider has the keys (← → nudge it), without the box.
+    app.inspector.focus.focus(Stop::Row(row_id), window);
     dispatch_row(app, row_id, RowAction::Track(pos, Track::Drag), window, cx);
 }
 
@@ -493,7 +550,46 @@ fn options_for_row(row: &RowView) -> Vec<String> {
     row.kind.map_or_else(Vec::new, |k| k.options())
 }
 
-/// Renders a single visible `RowView`, matching every `Kind` variant exhaustively.
+/// The keyboard stops a row offers: itself, or its buttons (how many).
+fn focus_shape(row: &RowView) -> (bool, usize) {
+    match row.kind {
+        Some(
+            Kind::Group { .. }
+            | Kind::Slider(_)
+            | Kind::BorderSlider(..)
+            | Kind::ExposureOffset
+            | Kind::Toggle(..)
+            | Kind::MatchBrightness
+            | Kind::BorderToggle(..)
+            | Kind::Choice(..)
+            | Kind::FilmFormat
+            | Kind::PreviewSpace
+            | Kind::SizeMode
+            | Kind::FilterLink(_)
+            | Kind::DevTime(_)
+            | Kind::More(_)
+            | Kind::Color(_)
+            | Kind::BalancePrint(..),
+        ) => (row.enabled, 0),
+        Some(Kind::Actions(buttons)) => (false, buttons.len()),
+        Some(Kind::FlatField) => (false, 2),
+        Some(Kind::BorderStyles) => (false, options_for_row(row).len()),
+        Some(Kind::ToneGraph) => (false, schema::TONE_CHANNEL_BUTTONS.len()),
+        _ => (false, 0),
+    }
+}
+
+/// Whether a row's button `i` takes input, as its widget draws it.
+fn part_enabled(row: &RowView, i: usize) -> bool {
+    match row.kind {
+        Some(Kind::FlatField) if i > 0 => row.buttons.get(i).copied().unwrap_or(false),
+        Some(Kind::ToneGraph) => row.enabled,
+        Some(Kind::BorderStyles) => row.enabled && row.buttons.get(i).copied().unwrap_or(row.enabled),
+        _ => row.buttons.get(i).copied().unwrap_or(row.enabled),
+    }
+}
+
+/// Renders a single visible `RowView` with its keyboard stops.
 #[allow(clippy::too_many_arguments)]
 fn render_row(
     app: &NegsApp,
@@ -501,6 +597,41 @@ fn render_row(
     is_first_visible: bool,
     prev_visible_kind: Option<Kind>,
     theme: &GpuiTheme,
+    window: &Window,
+    cx: &mut Context<NegsApp>,
+) -> AnyElement {
+    let ring = &app.inspector.focus;
+    let ink = theme.paper;
+    let (single, parts) = focus_shape(row);
+    let row_look = single.then(|| ring.look(Stop::Row(row.id), None, ink, window, cx));
+    // Border styles are a row of choices: ← → step within it.
+    let in_row = (row.kind == Some(Kind::BorderStyles)).then_some(row.id);
+    let part_looks: Vec<Option<Look>> = (0..parts)
+        .map(|i| part_enabled(row, i).then(|| ring.look(Stop::Part(row.id, i as u8), in_row, ink, window, cx)))
+        .collect();
+    let wrap = |i: usize, el: AnyElement| match part_looks.get(i) {
+        Some(Some(look)) => look.wrap(el),
+        _ => el,
+    };
+    let is_slider = matches!(row.kind, Some(Kind::Slider(_) | Kind::BorderSlider(..) | Kind::ExposureOffset));
+    let slider_box = row_look.as_ref().filter(|l| l.boxed && is_slider).map(|_| ink);
+    let el = render_row_body(app, row, is_first_visible, prev_visible_kind, theme, &wrap, slider_box, window, cx);
+    match row_look {
+        Some(look) => look.wrap_with(el, !is_slider),
+        None => el,
+    }
+}
+
+/// Renders a single visible `RowView`, matching every `Kind` variant exhaustively.
+#[allow(clippy::too_many_arguments)]
+fn render_row_body(
+    app: &NegsApp,
+    row: &RowView,
+    is_first_visible: bool,
+    prev_visible_kind: Option<Kind>,
+    theme: &GpuiTheme,
+    wrap: WrapPart<'_>,
+    slider_box: Option<gpui::Hsla>,
     window: &Window,
     cx: &mut Context<NegsApp>,
 ) -> AnyElement {
@@ -588,6 +719,7 @@ fn render_row(
                         }
                     }),
                 },
+                slider_box,
             )
             .into_any_element()
         }
@@ -639,7 +771,7 @@ fn render_row(
                         .is_some_and(|c| c.row_id == row_id);
                     this.inspector.close_popovers();
                     if !already {
-                        this.inspector.open_choice = Some(OpenChoice { row_id, anchor_y });
+                        this.inspector.open_choice = Some(OpenChoice { row_id, anchor_y, lit: None });
                     }
                     cx.notify();
                 },
@@ -714,6 +846,7 @@ fn render_row(
                     cx.notify();
                 }
             },
+            wrap,
         )
         .into_any_element(),
 
@@ -725,6 +858,7 @@ fn render_row(
             move |this, idx, window, cx| {
                 dispatch_row(this, row_id, RowAction::Press(idx), window, cx);
             },
+            wrap,
         )
         .into_any_element(),
 
@@ -738,6 +872,7 @@ fn render_row(
             move |this, window, cx| {
                 dispatch_row(this, row_id, RowAction::Press(1), window, cx);
             },
+            wrap,
         )
         .into_any_element(),
 
@@ -804,6 +939,7 @@ fn render_row(
                 move |this, idx, window, cx| {
                     dispatch_row(this, row_id, RowAction::Press(idx), window, cx);
                 },
+                wrap,
             )
             .into_any_element()
         }
@@ -860,6 +996,7 @@ fn render_pane_header(
     app: &NegsApp,
     view: &InspectorView,
     theme: &GpuiTheme,
+    window: &Window,
     cx: &mut Context<NegsApp>,
 ) -> AnyElement {
     let pane = app.model.pane();
@@ -871,6 +1008,14 @@ fn render_pane_header(
     let word_font = theme.ui_font(FontWeight::MEDIUM);
     let (count_num_font, count_size) = theme.serif_spec(scale::EDIT_COUNT, 700.0, true);
     let (count_word_font, _) = theme.serif_spec(scale::EDIT_COUNT, 400.0, true);
+    let ring = &app.inspector.focus;
+    let looks = [Stop::Pane(0), Stop::Pane(1)].map(|stop| ring.look(stop, None, theme.paper, window, cx));
+    let header_enabled = if is_presets { [can_presets, can_presets] } else { [can_reset && has_photo, false] };
+    let header_looks = [0u8, 1].map(|i| header_enabled[usize::from(i)].then(|| ring.look(Stop::Header(i), None, theme.paper, window, cx)));
+    let header = |i: usize, el: AnyElement| match &header_looks[i] {
+        Some(look) => look.wrap(el),
+        None => el,
+    };
 
     div()
         .flex()
@@ -886,7 +1031,7 @@ fn render_pane_header(
                 .flex()
                 .items_baseline()
                 .gap(px(16.0))
-                .child(
+                .child(looks[0].wrap(
                     div()
                         .id("pane-tab-adjustments")
                         .tooltip(crate::tooltip::tip("Show the adjustments (F7)", theme))
@@ -896,15 +1041,10 @@ fn render_pane_header(
                         .text_color(if !is_presets { theme.paper } else { theme.dim })
                         .hover(move |s| s.text_color(hover_paper))
                         .active(|s| s.opacity(0.62))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.inspector.close_popovers();
-                            this.model.show_pane(Pane::Adjustments);
-                            this.after_model_update(cx);
-                            cx.notify();
-                        }))
+                        .on_click(cx.listener(|this, _, _window, cx| show_pane(this, Pane::Adjustments, cx)))
                         .child("Adjustments"),
-                )
-                .child(
+                ))
+                .child(looks[1].wrap(
                     div()
                         .id("pane-tab-presets")
                         .tooltip(crate::tooltip::tip("Show the presets (F8)", theme))
@@ -914,14 +1054,9 @@ fn render_pane_header(
                         .text_color(if is_presets { theme.paper } else { theme.dim })
                         .hover(move |s| s.text_color(hover_paper))
                         .active(|s| s.opacity(0.62))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.inspector.close_popovers();
-                            this.model.show_pane(Pane::Presets);
-                            this.after_model_update(cx);
-                            cx.notify();
-                        }))
+                        .on_click(cx.listener(|this, _, _window, cx| show_pane(this, Pane::Presets, cx)))
                         .child("Presets"),
-                ),
+                )),
         )
         // Right: edit count + Reset (only when a photo is open), or New + Import…
         .child(if is_presets {
@@ -929,7 +1064,9 @@ fn render_pane_header(
                 .flex()
                 .items_baseline()
                 .gap(px(16.0))
-                .child(render_word_button(
+                .child(header(
+                    0,
+                    render_word_button(
                     "pane-presets-new",
                     "New",
                     scale::WORD_BUTTON,
@@ -944,8 +1081,11 @@ fn render_pane_header(
                         this.after_model_update(cx);
                         cx.notify();
                     },
+                ),
                 ))
-                .child(render_word_button(
+                .child(header(
+                    1,
+                    render_word_button(
                     "pane-presets-import",
                     "Import…",
                     scale::WORD_BUTTON,
@@ -956,6 +1096,7 @@ fn render_pane_header(
                     |_this, window, cx| {
                         crate::presets::PresetsState::prompt_import_presets(window, cx);
                     },
+                ),
                 ))
                 .into_any_element()
         } else if has_photo {
@@ -984,7 +1125,9 @@ fn render_pane_header(
                             ),
                     )
                 })
-                .child(render_word_button(
+                .child(header(
+                    0,
+                    render_word_button(
                     "pane-reset-all",
                     "Reset",
                     scale::WORD_BUTTON,
@@ -1000,6 +1143,7 @@ fn render_pane_header(
                         this.after_model_update(cx);
                         cx.notify();
                     },
+                ),
                 ))
                 .into_any_element()
         } else {
@@ -1150,7 +1294,7 @@ pub(crate) fn render_tab_word(
 /// Table highlighter, and bare `5 px` yellow dot + `10.5 pt` semibold `label`
 /// edit count.
 fn render_tab_bar(
-    _app: &NegsApp,
+    app: &NegsApp,
     view: &InspectorView,
     theme: &GpuiTheme,
     window: &Window,
@@ -1158,6 +1302,7 @@ fn render_tab_bar(
 ) -> AnyElement {
     let active_tab = view.tab;
     let count_font = theme.ui_font(FontWeight::SEMIBOLD);
+    let tab_looks = [0u8, 1, 2].map(|i| app.inspector.focus.look(Stop::Tab(i), None, theme.paper, window, cx));
 
     div()
         .flex()
@@ -1176,28 +1321,14 @@ fn render_tab_bar(
             div()
                 .flex()
                 .items_start()
-                .child(
+                .child(tab_looks[i].wrap(
                     div()
                         .id(SharedString::from(format!("insp-tab-{}", tab.title())))
                         .cursor_pointer()
                         .active(|s| s.opacity(0.62))
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.inspector.close_popovers();
-                            if this.model.prefs.tab() != tab.title()
-                                || !this.model.prefs.inspector_tab_chosen
-                            {
-                                this.model.prefs.choose_tab(tab.title());
-                                this.model.prefs.save();
-                                this.inspector
-                                    .scroll_handle
-                                    .set_offset(point(px(0.0), px(0.0)));
-                                this.model.dirty |= dirty::STRUCTURE;
-                            }
-                            this.after_model_update(cx);
-                            cx.notify();
-                        }))
+                        .on_click(cx.listener(move |this, _, _window, cx| choose_tab(this, tab, cx)))
                         .child(render_tab_word(tab.title(), active, theme, window)),
-                )
+                ))
                 .when(count > 0, |el| {
                     el.child(
                         div()
@@ -1260,6 +1391,7 @@ fn render_output_foot(
     app: &NegsApp,
     view: &InspectorView,
     theme: &GpuiTheme,
+    window: &Window,
     cx: &mut Context<NegsApp>,
 ) -> AnyElement {
     let can_export = view.can_export && !app.model.cropping();
@@ -1273,6 +1405,13 @@ fn render_output_foot(
     let (btn_font, btn_size) = theme.serif_spec(scale::EXPORT_BUTTON, 700.0, false);
     let lightroom_kinds = app.model.lightroom_kinds();
     let targets = app.model.export_targets().len();
+    let ring = &app.inspector.focus;
+    let export_look = can_export.then(|| ring.look(Stop::Export, None, theme.paper, window, cx));
+    let lightroom_looks: Vec<Option<Look>> = lightroom_kinds
+        .iter()
+        .enumerate()
+        .map(|(i, kind)| app.model.can_open_in_lightroom(*kind).then(|| ring.look(Stop::Lightroom(i as u8), None, theme.paper, window, cx)))
+        .collect();
 
     div()
         .w_full()
@@ -1295,8 +1434,8 @@ fn render_output_foot(
                     .child(view.export_summary.clone()),
             )
         })
-        .child(
-            div()
+        .child({
+            let button = div()
                 .id("inspector-export-btn")
                 .tooltip(crate::tooltip::tip(export_tip, theme))
                 .w_full()
@@ -1319,8 +1458,12 @@ fn render_output_foot(
                             crate::export_card::open(this, true, cx);
                         }))
                 })
-                .child(export_title),
-        )
+                .child(export_title);
+            match &export_look {
+                Some(look) => look.wrap_wide(button),
+                None => button.into_any_element(),
+            }
+        })
         .when(!lightroom_kinds.is_empty(), |el| {
             el.child(
                 div()
@@ -1329,7 +1472,7 @@ fn render_output_foot(
                     .items_center()
                     .justify_center()
                     .gap(px(14.0))
-                    .children(lightroom_kinds.into_iter().map(|kind| {
+                    .children(lightroom_kinds.into_iter().enumerate().map(|(i, kind)| {
                         let enabled = app.model.can_open_in_lightroom(kind);
                         let what = if targets > 1 {
                             format!("the {targets} selected photographs")
@@ -1345,7 +1488,7 @@ fn render_output_foot(
                             "Open {what} in {} as full-size 16-bit TIFFs{shortcut}",
                             kind.title()
                         );
-                        render_word_button(
+                        let button = render_word_button(
                             SharedString::from(format!("insp-lr-{}", kind.title())),
                             format!("Open in {}", kind.title()),
                             13.5,
@@ -1358,7 +1501,11 @@ fn render_output_foot(
                                 this.after_model_update(cx);
                                 cx.notify();
                             },
-                        )
+                        );
+                        match &lightroom_looks[i] {
+                            Some(look) => look.wrap(button),
+                            None => button,
+                        }
                     })),
             )
         })
@@ -1549,6 +1696,7 @@ fn render_choice_popover(
     }
     let row_id = open.row_id;
     let selected = row.selected;
+    let lit = open.lit;
     let hover = theme.subtle_hover;
     // Anchor cleanly below the clicked button in column-local coordinates (offset by titlebar).
     let top_y = (open.anchor_y - crate::titlebar::TITLEBAR_HEIGHT + 14.0).clamp(48.0, 460.0);
@@ -1583,6 +1731,7 @@ fn render_choice_popover(
                     .px(px(10.0))
                     .py(px(6.0))
                     .cursor_pointer()
+                    .when(lit == Some(i), |el| el.bg(hover))
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.inspector.open_choice = None;
@@ -1611,6 +1760,7 @@ fn render_choice_popover(
 
 /// Inline popover for picking border mat or keyline color (4 presets + custom hex).
 fn render_color_picker_popover(
+    app: &NegsApp,
     picker: &OpenColorPicker,
     theme: &GpuiTheme,
     window: &Window,
@@ -1619,6 +1769,7 @@ fn render_color_picker_popover(
     let line = picker.line;
     let current = picker.current;
     let title = if line { "Line color" } else { "Border color" };
+    let ring = &app.inspector.focus;
     let hover = theme.subtle_hover;
 
     div()
@@ -1671,9 +1822,10 @@ fn render_color_picker_popover(
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .children(BORDER_COLOR_PRESETS.into_iter().map(|(name, color)| {
+                .children(BORDER_COLOR_PRESETS.into_iter().enumerate().map(|(i, (name, color))| {
                     let active = color == current;
-                    div()
+                    let look = ring.look(Stop::Swatch(i as u8), None, theme.paper, window, cx);
+                    let swatch = div()
                         .id(SharedString::from(format!("bcol-preset-{name}")))
                         .flex_1()
                         .flex()
@@ -1706,7 +1858,8 @@ fn render_color_picker_popover(
                                 .border_1()
                                 .border_color(theme.track),
                         )
-                        .child(div().text_size(px(10.0)).text_color(theme.label).child(name))
+                        .child(div().text_size(px(10.0)).text_color(theme.label).child(name));
+                    look.wrapper(swatch, true).flex_1().flex().flex_col()
                 })),
         )
         // Custom hex input + Apply button
@@ -1847,7 +2000,7 @@ pub fn render_inspector_column(
         None
     };
 
-    let pane_header = render_pane_header(app, &view, &theme, cx);
+    let pane_header = render_pane_header(app, &view, &theme, window, cx);
     let compare_words = if app.grid.covers() { None } else { crate::compare_view::note_words(app) };
     let original_active = compare_words.as_ref().is_some_and(|w| w.0);
     let compare_note = compare_words.map(|words| crate::compare_note(app, words, cx));
@@ -1877,6 +2030,8 @@ pub fn render_inspector_column(
             )
             .into_any_element()
     } else {
+        let scope_looks = [0u8, 1].map(|i| app.inspector.focus.look(Stop::Scope(i), None, theme.paper, window, cx));
+        let scope_wrap = |i: usize, el: AnyElement| scope_looks[i].wrap(el);
         let scopes = render_scopes(
             is_waveform,
             app.inspector.scope_height,
@@ -1886,14 +2041,7 @@ pub fn render_inspector_column(
             waveform_img,
             &theme,
             cx,
-            |this, mode, _window, cx| {
-                if this.model.prefs.scope_mode != mode {
-                    this.model.prefs.scope_mode = mode.into();
-                    this.model.prefs.save();
-                    this.model.dirty |= dirty::HISTOGRAM | dirty::INSPECTOR;
-                    cx.notify();
-                }
-            },
+            |this, mode, _window, cx| set_scope_mode(this, mode, cx),
             |this, event, _window, cx| {
                 if event.click_count >= 2 {
                     this.inspector.scope_height = SCOPE_HEIGHTS.0;
@@ -1908,6 +2056,7 @@ pub fn render_inspector_column(
                     cx.notify();
                 }
             },
+            &scope_wrap,
         );
         let tab_bar = render_tab_bar(app, &view, &theme, window, cx);
 
@@ -1989,7 +2138,7 @@ pub fn render_inspector_column(
             .children(visible_elements);
 
         let output_foot =
-            (view.tab == Tab::Output).then(|| render_output_foot(app, &view, &theme, cx));
+            (view.tab == Tab::Output).then(|| render_output_foot(app, &view, &theme, window, cx));
 
         div()
             .flex_1()
@@ -2017,7 +2166,7 @@ pub fn render_inspector_column(
         .inspector
         .open_color_picker
         .as_ref()
-        .map(|picker| render_color_picker_popover(picker, &theme, window, cx));
+        .map(|picker| render_color_picker_popover(app, picker, &theme, window, cx));
     let any_popover =
         tab_edits_popover.is_some() || choice_popover.is_some() || color_popover.is_some();
 

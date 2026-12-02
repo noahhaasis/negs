@@ -1,4 +1,4 @@
-# Handoff: keyboard focus order in the GPUI app
+# Keyboard focus order in the GPUI app (done; was a handoff)
 
 Prepared 2026-12-03, after the `gpui-shortcuts` merge (each platform's old
 keys, ⌘C/⌘V for edits, `\` following Original ⌄). Tab into the inspector is
@@ -50,60 +50,87 @@ the last keyboard gap between the GPUI app (`app/`) and the native apps.
 - ← → step photographs only when the focus is free: nothing, the main
   window, the strip, or the canvas (`strip::arrows_to_step`).
 
-## What the GPUI app has
+## What the GPUI app has (done 2026-12-03, branch `gpui-focus`)
 
-- One root `FocusHandle` on `NegsApp` (`main.rs`, `track_focus`). Its key
-  context is `NegsApp`, or `NegsApp Modal` or `NegsApp MenuBar`.
-- Focus handles only for text fields (`InlineTextState`, with key context
-  `TextInput`): inspector value fields, hex colour, longest side, export
-  card, tray search, preset rename. Nothing else in the inspector can be
-  focused. Sliders, tick boxes, choice rows, word buttons and the tone graph
-  respond to the mouse only.
-- All window keys go through `root_key_down`, which stands aside only for
-  `TextInput`.
-- GPUI 0.2.2 already has tab stops:
-  - `FocusHandle::tab_index(isize)` and `tab_stop(bool)`;
-  - `div().tab_index()` / `tab_group()` (`elements/div.rs`);
-  - `Window::focus_next()` / `focus_prev()`, which walk
-    `rendered_frame.tab_stops` in tab-index order, then paint order.
+`app/src/focus.rs` keeps the inspector's own ring of stops, as `InkKeyLoop`
+does. GPUI's tab stops weren't used: they walk the whole window, text fields
+included, and don't wrap within a column.
 
-## Suggested approach
+- **Stops** (`focus::Stop`) register while they're drawn, so the order is
+  drawing order, which is reading order: Adjustments, Presets, Reset (or
+  New, Import…), Histogram, Waveform, Prep, Lab, Output, then every enabled
+  row (slider, tick box, choice, module header, more line, colour, Balance
+  Print), the buttons of a negative's Actions, Flat field's Choose… and Off,
+  the border styles (a row: ← → stay in it), the tone curve's channels,
+  Export Photograph… and Open in Lightroom. In Presets: the tiles, ⌫ / ⌦
+  asks to delete. The Mac's set; disabled controls are skipped, as
+  `takesKeyboardFocus` does.
+- **Handles** live in `InspectorState.focus` (a `Ring`) keyed by stop.
+  `Ring::settle` runs after each frame: a focused stop that wasn't drawn
+  (grid, crop, image only, folded module, other pane) gives the keys back to
+  the root, and handles of stops gone are dropped.
+- **Keys** (`focus::key`, first in the root's `on_key_down`, after bindings):
+  Tab from the root enters at the first stop, ⇧Tab at the last; inside, Tab
+  ⇧Tab ↑ ↓ move and wrap; Space / Return run what a click runs; a slider's
+  ← → step `RowAction::Track(pos, Track::Step)` (⇧ ten), one undo step each
+  as on Windows; Return types its value; Esc gives the keys back. A choice
+  opened from the keyboard lights its option with ↑ ↓ and takes it with
+  Space / Return. Bindings run before key listeners, so ratings, flags,
+  `[ ]` and every shortcut keep working while a control has focus.
+- **Stand-asides**: a focused control takes all four arrows, so the strip's
+  ← →, the tray's and Compare's arrows never see them; Compare's S also waits
+  (`InspectorControl` key context).
+- **Box**: shown only when `Ring.keyboard` is set (Tab, an arrow); any mouse
+  press clears it (root `capture_any_mouse_down`), and also hands a focused
+  control's keys back to the root. A click on a slider's track then focuses
+  that slider without the box, as on the Mac. The box is 1.5 px `paper`,
+  radius 3, 1 px outside to the sides and 2 above and below (the Mac's
+  `FocusAnchorView` rect), and round the track for sliders (`InkSliderView`).
+- **Scrolling**: a row moved to by the keyboard scrolls into view with 24 px
+  to spare, from where it was drawn last frame.
 
-1. **Stable handles.** Give each focusable inspector control a `FocusHandle`
-   kept in `InspectorState`, keyed by the row's id (the `RowView` path or
-   id). The inspector is rebuilt every frame, so handles can't be created in
-   render. Drop handles for rows that are gone.
-2. **Order.** Prefer GPUI's own tab stops (`tab_index` on the handle, paint
-   order otherwise) over re-implementing `InkKeyLoop`. The inspector paints
-   top to bottom, which matches reading order, except rows of choices: put
-   those in a `tab_group` and handle ← → yourself. Check that collapsed
-   groups and hidden rows aren't in the stops. Check where Tab ends up after
-   the last control: the Mac wraps within the inspector.
-3. **Keys.**
-   - Bind `tab` / `shift-tab` in the `NegsApp` context (not `TextInput`) to
-     an action that calls `focus_next` / `focus_prev`. From the root handle,
-     go into the inspector's first or last stop. Not while Modal or MenuBar.
-   - Give each widget an `on_key_down` with the Mac's per-control keys
-     above. Slider steps must go through the same path a drag uses, so undo
-     and coalescing behave (see `inspector.rs`'s slider editing,
-     `editing_slider`).
-4. **Stand-asides.**
-   - Add a context, e.g. `InspectorControl`, on focused controls.
-   - `root_key_down`'s ← → (photograph stepping), Compare's ← → / S, and the
-     tray's arrows must yield to it, as they yield to `TextInput` now.
-   - Rating keys (0–5, P, X, U) and `[` `]` should keep working while a
-     non-text control has focus, as on both native apps. Only text takes
-     them.
-5. **Focus box.**
-   - Track "last input was keyboard" on the app: set it on Tab or an arrow,
-     clear it on any mouse down (a capture-phase listener on the root).
-   - Draw the box only when the control is focused and that flag is set.
-   - Look: 1.5 px `paper`, outset 5, radius 3. Windows uses the same look
-     via `ink::focus_box`.
-6. **Leaving.** Esc from a focused control returns focus to the root, as
-   clicking the canvas does today (`window.focus(&app.focus_handle)` in
-   several places). Opening the grid, crop or an alert must not leave focus
-   on a control that's no longer drawn.
+Checked on the Mac 2026-12-03 with a test instance (System Events keys, CGEvent
+clicks): Tab/⇧Tab enter and wrap; → ×3 and ⇧→ give 3 and 13, ⌘Z ×4 back to
+0; Space opens a module; a choice's menu opens and ↑ ↓ light options; Esc;
+a canvas click hides the box and Tab enters again; a slider click takes the
+keys with no box, → nudges and shows it; Space on Presets switches panes.
+
+### Also done (second pass, 2026-12-03)
+
+- **Crop panel** (`crop_view::render_panel`): Reset Crop, the aspect rows,
+  Custom's width and height (Space or Return types them), Landscape and
+  Portrait (when the ratio turns), Angle (← → a tenth of a degree, ⇧ one,
+  box round its track; a click focuses it) and Flip. Esc on a focused
+  control hands the keys back and also cancels the crop, as Esc reached the
+  window on the Mac. The rows scroll to follow focus.
+- **Settings window** (`settings_window.rs`): its own `Ring`; Tab enters at
+  the page words, then every tick, list and button of the page, and the
+  themes (each line of three a row: ← → stay in it). Space on a list opens
+  it with the chosen option lit; ↑ ↓ light (scrolled into view), Return
+  takes, Esc closes the list, then the window.
+- **Border colour popover**: Space on Color opens it with the swatch in use
+  focused; ← → ↑ ↓ Tab go round the four swatches, Return takes one, Esc
+  closes; both give the keys back to the Color row. The hex field is still
+  mouse-only.
+- **Presets grid** scrolls to a focused tile (`PresetsState.scroll`).
+- **Nothing focused**: the main window gives the keys back to its root when
+  nothing has focus. A preset's rename blurred the window as it ended, and
+  until a click no key (ratings, shortcuts, Tab) reached the app; that was
+  there before this work.
+
+Checked on the Mac 2026-12-03, as above: crop Tab/Space/angle nudges and Esc;
+Settings Tab, a list's ↑ ↓ with scrolling, theme rows stopping at the line's
+end; the colour popover's swatches and Return; a preset's ⌫ asking to delete.
+
+## Left
+
+- **Windows**: build and try it on the PC (nothing platform-specific in the
+  change).
+- The choice menu's top is clamped at 460 px (existing), so for rows low in a
+  tall window it opens well above its row, by mouse or keyboard.
+- Not stops, as on the Mac: the colour filter's discs, the Lab keypad and
+  stepper, the longest-side field (a text field keeps Tab), Crop's Cancel
+  and Done (Esc and Return).
 
 ## Checks
 

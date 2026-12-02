@@ -757,6 +757,7 @@ pub fn render_actions_row<V: 'static>(
     theme: &GpuiTheme,
     cx: &mut Context<V>,
     on_press: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
+    wrap: crate::focus::WrapPart<'_>,
 ) -> AnyElement {
     let row_id = row.id;
     let children: Vec<AnyElement> = buttons
@@ -766,14 +767,17 @@ pub fn render_actions_row<V: 'static>(
             let enabled = row.buttons.get(i).copied().unwrap_or(row.enabled);
             let cb = on_press.clone();
             let tooltip = (!tip.is_empty()).then(|| SharedString::from(*tip));
-            render_outlined_button(
-                SharedString::from(format!("act-{row_id}-{i}")),
-                *label,
-                enabled,
-                tooltip,
-                theme,
-                cx,
-                move |this, window, cx| cb(this, i, window, cx),
+            wrap(
+                i,
+                render_outlined_button(
+                    SharedString::from(format!("act-{row_id}-{i}")),
+                    *label,
+                    enabled,
+                    tooltip,
+                    theme,
+                    cx,
+                    move |this, window, cx| cb(this, i, window, cx),
+                ),
             )
         })
         .collect();
@@ -824,6 +828,7 @@ pub fn render_flat_field_row<V: 'static>(
     cx: &mut Context<V>,
     on_choose: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     on_clear: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    wrap: crate::focus::WrapPart<'_>,
 ) -> impl IntoElement {
     let row_id = row.id;
     let can_choose = row.buttons.first().copied().unwrap_or(row.enabled);
@@ -866,23 +871,29 @@ pub fn render_flat_field_row<V: 'static>(
                 .items_center()
                 .justify_end()
                 .gap(px(8.0))
-                .child(render_outlined_button(
-                    SharedString::from(format!("ff-choose-{row_id}")),
-                    "Choose…",
-                    can_choose,
-                    None,
-                    theme,
-                    cx,
-                    on_choose,
+                .child(wrap(
+                    0,
+                    render_outlined_button(
+                        SharedString::from(format!("ff-choose-{row_id}")),
+                        "Choose…",
+                        can_choose,
+                        None,
+                        theme,
+                        cx,
+                        on_choose,
+                    ),
                 ))
-                .child(render_outlined_button(
-                    SharedString::from(format!("ff-off-{row_id}")),
-                    "Off",
-                    can_clear,
-                    None,
-                    theme,
-                    cx,
-                    on_clear,
+                .child(wrap(
+                    1,
+                    render_outlined_button(
+                        SharedString::from(format!("ff-off-{row_id}")),
+                        "Off",
+                        can_clear,
+                        None,
+                        theme,
+                        cx,
+                        on_clear,
+                    ),
                 )),
         )
 }
@@ -937,6 +948,7 @@ pub fn render_border_styles_row<V: 'static>(
     theme: &GpuiTheme,
     cx: &mut Context<V>,
     on_press: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
+    wrap: crate::focus::WrapPart<'_>,
 ) -> impl IntoElement {
     let row_id = row.id;
     let mat_hsla = border_color_hsla(mat_color);
@@ -1085,7 +1097,7 @@ pub fn render_border_styles_row<V: 'static>(
             .w(px(66.0))
             .h(px(46.0));
 
-            div()
+            wrap(i, div()
                 .id(SharedString::from(format!("bstyle-{row_id}-{i}")))
                 .flex()
                 .flex_col()
@@ -1106,6 +1118,7 @@ pub fn render_border_styles_row<V: 'static>(
                         .text_color(if chosen { theme.paper } else { theme.dim })
                         .child(title.clone()),
                 )
+                .into_any_element())
         }))
 }
 

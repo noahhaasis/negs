@@ -26,6 +26,7 @@ use negs_app::crop::{self, CropAspect, CropSession, CropSettings, Handle, Orient
 use negs_app::picture::Picture;
 
 use crate::NegsApp;
+use crate::focus::Stop;
 use crate::color_display::{DisplayColorProfile, bgra_to_render_image, color_manage_srgb_to_bgra, resample_and_color_manage_bgra};
 use crate::print;
 use crate::sheet::SheetInk;
@@ -387,11 +388,13 @@ pub struct CropPanel {
     synced: (String, String),
     /// The angle slider being dragged: its track's left and width.
     pub slider: Option<(f32, f32)>,
+    /// The rows' scroll, to bring a control the keyboard focused into view.
+    pub scroll: gpui::ScrollHandle,
 }
 
 impl CropPanel {
     pub fn new(cx: &mut Context<NegsApp>) -> Self {
-        Self { width: InlineTextState::new(cx.focus_handle(), ""), height: InlineTextState::new(cx.focus_handle(), ""), synced: Default::default(), slider: None }
+        Self { width: InlineTextState::new(cx.focus_handle(), ""), height: InlineTextState::new(cx.focus_handle(), ""), synced: Default::default(), slider: None, scroll: gpui::ScrollHandle::new() }
     }
 }
 
@@ -528,6 +531,11 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
     let (format_font, format_size) = theme.serif_spec(13.5, 400.0, true);
     let (word_font, word_size) = theme.serif_spec(14.5, 400.0, false);
 
+    // Keyboard stops, registered in reading order: Reset Crop in the
+    // header first.
+    let ring = &app.inspector.focus;
+    let ink = theme.paper;
+    let reset_look = session.modified().then(|| ring.look(Stop::CropReset, None, ink, window, cx));
     let mut rows = div().flex().flex_col().w_full();
     rows = rows.child(section("Aspect Ratio", true, &theme, window));
     for (i, aspect) in CropAspect::ALL.into_iter().enumerate() {
@@ -565,7 +573,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
         if let Some(format) = aspect.format() {
             row = row.child(div().font(format_font.clone()).text_size(px(format_size)).text_color(theme.dim).child(format.to_string()));
         }
-        rows = rows.child(row);
+        rows = rows.child(ring.look(Stop::CropAspect(i as u8), None, ink, window, cx).wrap(row));
     }
     if session.aspect == CropAspect::Custom {
         let style = TextInputStyle { width: 44.0, height: 20.0, font_size: 14.5, align_right: true, ruled: true, serif: true, ..Default::default() };
@@ -577,9 +585,9 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 .px(px(GUTTER))
                 .h(px(ROW_HEIGHT))
                 .child(row_label("Ratio", false, &theme).flex_1())
-                .child(render_text_input("crop-ratio-w", &app.crop_panel.width, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, _w, cx| ratio_key(this, e, true, cx), |this, w, _cx| this.crop_panel.width.focus_handle.focus(w)))
+                .child(ring.look(Stop::CropRatio(0), None, ink, window, cx).wrap(render_text_input("crop-ratio-w", &app.crop_panel.width, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, _w, cx| ratio_key(this, e, true, cx), |this, w, _cx| this.crop_panel.width.focus_handle.focus(w))))
                 .child(div().font(word_font.clone()).text_size(px(word_size)).text_color(theme.dim).child("×"))
-                .child(render_text_input("crop-ratio-h", &app.crop_panel.height, style, &theme, window, cx, |this, e: &KeyDownEvent, _w, cx| ratio_key(this, e, false, cx), |this, w, _cx| this.crop_panel.height.focus_handle.focus(w))),
+                .child(ring.look(Stop::CropRatio(1), None, ink, window, cx).wrap(render_text_input("crop-ratio-h", &app.crop_panel.height, style, &theme, window, cx, |this, e: &KeyDownEvent, _w, cx| ratio_key(this, e, false, cx), |this, w, _cx| this.crop_panel.height.focus_handle.focus(w)))),
         );
     }
     // Orientation: two words, the chosen one in paper with the pencil under it.
@@ -610,7 +618,16 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .gap(px(8.0))
             .when(!turns, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
             .child(row_label("Orientation", false, &theme).flex_1())
-            .child(div().flex().items_center().gap(px(14.0)).child(orientation_word("crop-landscape", "Landscape", false, cx)).child(orientation_word("crop-portrait", "Portrait", true, cx))),
+            .child({
+                let words = [("crop-landscape", "Landscape", false), ("crop-portrait", "Portrait", true)].map(|(id, title, is_portrait)| {
+                    let word = orientation_word(id, title, is_portrait, cx);
+                    match turns.then(|| ring.look(Stop::CropOrient(u8::from(is_portrait)), None, ink, window, cx)) {
+                        Some(look) => look.wrap(word),
+                        None => word.into_any_element(),
+                    }
+                });
+                div().flex().items_center().gap(px(14.0)).children(words)
+            }),
     );
     // Straighten: a LabeledSlider (label, hairline, value, ↺ in the gutter).
     let modified = session.angle != 0.0;
@@ -654,7 +671,9 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
     .size_full();
     let (value_font, value_size) = theme.serif_spec(14.5, if modified { 700.0 } else { 400.0 }, false);
     let angle_help = "Turns the photograph to level a crooked horizon. The crop shrinks to stay on the photograph.";
-    rows = rows.child(section("Straighten", false, &theme, window)).child(
+    let angle_look = ring.look(Stop::CropAngle, None, ink, window, cx);
+    let angle_boxed = angle_look.boxed;
+    rows = rows.child(section("Straighten", false, &theme, window)).child(angle_look.wrap_with(
         div()
             .flex()
             .items_center()
@@ -668,9 +687,12 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                     .tooltip(crate::tooltip::tip(angle_help, &theme))
                     .flex_1()
                     .h(px(ROW_HEIGHT))
+                    .relative()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, e: &gpui::MouseDownEvent, _w, cx| {
+                        cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
+                            // As a slider: a click gives it the keys, without the box.
+                            this.inspector.focus.focus(Stop::CropAngle, window);
                             let (l, w) = this.crop_panel_track;
                             this.crop_panel.slider = Some((l, w));
                             if let Some(s) = this.model.crop_session.as_mut() {
@@ -681,7 +703,8 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                             cx.notify();
                         }),
                     )
-                    .child(track),
+                    .child(track)
+                    .when(angle_boxed, |d| d.child(crate::focus::slider_box(ink, ROW_HEIGHT))),
             )
             .child(
                 div().w(px(SLIDER_VALUE)).flex().justify_end().child(
@@ -715,10 +738,12 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                         }))
                     }),
             ),
-    );
+        false,
+    ));
     // Flip left to right (a TickRow): the edit's, kept with the crop on Done.
     let paper = theme.paper;
-    rows = rows.child(section("Flip", false, &theme, window)).child(
+    let flip_look = ring.look(Stop::CropFlip, None, ink, window, cx);
+    rows = rows.child(section("Flip", false, &theme, window)).child(flip_look.wrap(
         div()
             .id("crop-flip")
             .group("crop-flip")
@@ -736,7 +761,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             }))
             .child(row_label("Flip left to right", session.flip, &theme).flex_1().group_hover("crop-flip", move |s| s.text_color(paper)))
             .child(render_tick_box("crop-flip-box".into(), session.flip, false, &theme, cx, |_: &mut NegsApp, _, _, _| {})),
-    );
+    ));
     let (readout_font, readout_size) = theme.serif_spec(14.5, 400.0, false);
     rows = rows
         .child(section("", false, &theme, window))
@@ -765,7 +790,8 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
         .border_b_1()
         .border_color(theme.line)
         .child(div().font(theme.ui_font(gpui::FontWeight::MEDIUM)).text_size(px(12.0)).text_color(theme.paper).child("Crop"))
-        .child(render_word_button(
+        .child({
+            let button = render_word_button(
             "crop-reset",
             "Reset Crop",
             14.0,
@@ -780,7 +806,12 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 this.model.crop_changed();
                 cx.notify();
             },
-        ));
+        );
+            match &reset_look {
+                Some(look) => look.wrap(button),
+                None => button,
+            }
+        });
     // Done is twice Cancel's width.
     let third = ((app.inspector_width - 2.0 * GUTTER - 10.0) / 3.0).max(1.0);
     let (hint_font, hint_size) = theme.serif_spec(14.0, 400.0, true);
@@ -869,10 +900,59 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .border_color(theme.line)
             .font_family(theme.ui_family.clone())
             .child(header)
-            .child(div().id("crop-rows").flex_1().min_h_0().flex().flex_col().overflow_y_scroll().child(rows))
+            .child(div().id("crop-rows").flex_1().min_h_0().flex().flex_col().overflow_y_scroll().track_scroll(&app.crop_panel.scroll).child(rows))
             .child(foot)
             .into_any_element(),
     )
+}
+
+/// ← → on the focused Angle: a tenth of a degree (⇧ a degree), as the
+/// Mac's slider nudges it.
+pub fn nudge_angle(app: &mut NegsApp, delta: f64) {
+    if let Some(s) = app.model.crop_session.as_mut() {
+        let to = s.angle + delta;
+        s.begin_straightening();
+        s.straighten(to);
+        s.end_straightening();
+    }
+    app.model.crop_changed();
+}
+
+/// Space or Return on one of the panel's controls: what a click does.
+pub fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Context<NegsApp>) {
+    match stop {
+        Stop::CropReset => {
+            if let Some(s) = app.model.crop_session.as_mut() {
+                s.reset();
+            }
+            app.model.crop_changed();
+        }
+        Stop::CropAspect(i) => {
+            if let Some(&aspect) = CropAspect::ALL.get(usize::from(i)) {
+                if let Some(s) = app.model.crop_session.as_mut() {
+                    s.choose(aspect);
+                }
+                app.model.crop_changed();
+                app.after_model_update(cx);
+            }
+        }
+        // Type it, as a click on it does.
+        Stop::CropRatio(0) => app.crop_panel.width.focus_handle.focus(window),
+        Stop::CropRatio(_) => app.crop_panel.height.focus_handle.focus(window),
+        Stop::CropOrient(i) => {
+            if let Some(s) = app.model.crop_session.as_mut()
+                && s.aspect.turns()
+            {
+                s.orient(i == 1);
+            }
+            app.model.crop_changed();
+        }
+        Stop::CropFlip => {
+            app.model.flip();
+            app.after_model_update(cx);
+        }
+        _ => {}
+    }
 }
 
 /// The angle as `LabeledSlider` writes it: up to one decimal ("0°", "2,5°").

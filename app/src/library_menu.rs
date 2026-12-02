@@ -530,7 +530,7 @@ impl NegsApp {
     }
 
     /// A preset's Delete…: asks first, as on the Mac (`deletePreset`).
-    fn ask_delete_preset(&mut self, file: negs_app::presets::PresetFile, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ask_delete_preset(&mut self, file: negs_app::presets::PresetFile, _window: &mut Window, cx: &mut Context<Self>) {
         let alert = crate::alert::Alert::new(
             format!("Delete the preset “{}”?", file.name()),
             Some("This can’t be undone. Photographs edited with it keep their settings."),

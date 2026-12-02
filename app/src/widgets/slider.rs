@@ -112,6 +112,7 @@ pub fn render_ink_slider<V: 'static>(
     window: &Window,
     cx: &mut Context<V>,
     cb: SliderCallbacks<V>,
+    focus_box: Option<gpui::Hsla>,
 ) -> impl IntoElement {
     let row_id = row.id;
     let enabled = row.enabled;
@@ -383,6 +384,7 @@ pub fn render_ink_slider<V: 'static>(
                 .flex_1()
                 .min_w(px(48.0))
                 .h(px(ROW_HEIGHT))
+                .relative()
                 .when(enabled, |el| el.cursor_pointer())
                 .on_mouse_down(
                     MouseButton::Left,
@@ -394,7 +396,12 @@ pub fn render_ink_slider<V: 'static>(
                         on_track_down(this, row_id, slider, event, window, cx);
                     }),
                 )
-                .child(track_canvas),
+                .child(track_canvas)
+                // Round the track and the knob's reach, 18 px tall, 2 px
+                // outside (`InkSliderView`'s focus layer).
+                .when_some(focus_box, |el, ink| {
+                    el.child(crate::focus::focus_box(ink, 2.0, 2.0 - (ROW_HEIGHT - 18.0) / 2.0))
+                }),
         )
         // Right-aligned serif value (flush with right gutter)
         .child(value_cell)
