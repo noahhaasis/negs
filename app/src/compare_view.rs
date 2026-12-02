@@ -438,10 +438,22 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
         let middle = f.y - 20.0;
         caption(p, ink, &words[0], &words[1], f.x, middle, false, edited(0), false, f.width / 2.0 - 12.0);
         caption(p, ink, &words[1], &words[0], f.max_x(), middle, true, edited(1), false, f.width / 2.0 - 12.0);
-        // The first's paper only when it clears the second's film.
+        // The first's paper after its film when that clears the second's
+        // film, else on the next line, as the second's. The open one's
+        // first, so it always has its paper; the other's only if it fits.
+        let top = f.max_y() + 8.0;
         let second = p.measure(&words[1].film, &FILM).width;
-        targets.extend(label(p, ink, &words[0], f.x, f.max_y() + 8.0, false, true, f.max_x() - second - 24.0, hot));
-        targets.extend(label(p, ink, &words[1], f.max_x(), f.max_y() + 8.0, true, true, f64::NEG_INFINITY, hot));
+        let first_room = |other: Option<(f64, f64)>| Room { inline: Some(f.max_x() - second - 24.0), row: other.map_or(w - 12.0, |(x, _)| x - 24.0) };
+        let second_room = |other: Option<(f64, f64)>| Room { inline: None, row: other.map_or(f.x, |(_, end)| end + 24.0) };
+        if words[1].opens.is_some() {
+            let b = label(p, ink, &words[1], f.max_x(), top, true, second_room(None), hot);
+            let a = label(p, ink, &words[0], f.x, top, false, first_room(b.row), hot);
+            targets.extend(a.targets.into_iter().chain(b.targets));
+        } else {
+            let a = label(p, ink, &words[0], f.x, top, false, first_room(None), hot);
+            let b = label(p, ink, &words[1], f.max_x(), top, true, second_room(a.row), hot);
+            targets.extend(a.targets.into_iter().chain(b.targets));
+        }
         // The line, with a grip in its middle.
         let x = f.x + f.width * comparison.split;
         let cy = f.mid_y();
@@ -466,7 +478,8 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
             let f = frames[i];
             let middle = f.y - rules::STACKED_CAPTION / 2.0;
             let ring = if words[i].number.is_empty() { 0.0 } else { RING + 12.0 };
-            let width = stocks(p, ink, &words[i], &words[1 - i], f.max_x(), middle, f.x + ring);
+            let (width, names) = stocks(p, ink, &words[i], &words[1 - i], f.max_x(), middle, f.x + ring, hot);
+            targets.extend(names);
             caption(p, ink, &words[i], &words[1 - i], f.x, middle, false, edited(i), true, f.width - width - 24.0);
         }
     } else {
@@ -475,7 +488,7 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
             // As wide as its frame, or the room up to the other's.
             let room = if i == 0 { (frames[1].x - f.x - 24.0).max(f.width) } else { w - f.x - 16.0 };
             caption(p, ink, &words[i], &words[1 - i], f.x, f.y - 20.0, false, edited(i), true, room);
-            targets.extend(label(p, ink, &words[i], f.x, f.max_y() + 8.0, false, false, w - 12.0, hot));
+            targets.extend(label(p, ink, &words[i], f.x, f.max_y() + 8.0, false, Room { inline: None, row: w - 12.0 }, hot).targets);
         }
     }
     // Loading original over the slider.
@@ -563,48 +576,81 @@ fn caption(p: &mut Painter, ink: &SheetInk, words: &Words, other: &Words, edge: 
 
 /// Stacked, on the caption's right ending at `edge`: "Kodak Gold 200 on
 /// Portra Endura", each name marked when it differs from the other's.
-/// Never left of `start`. Returns its width.
+/// Never left of `start`. The open photograph's names keep their `⌄` and
+/// open the tray (`StockName`). Returns its width, and where it takes clicks.
 #[allow(clippy::too_many_arguments)]
-fn stocks(p: &mut Painter, ink: &SheetInk, words: &Words, other: &Words, edge: f64, middle: f64, start: f64) -> f64 {
+fn stocks(p: &mut Painter, ink: &SheetInk, words: &Words, other: &Words, edge: f64, middle: f64, start: f64, hot: Option<Target>) -> (f64, Vec<(Target, Rect)>) {
+    use print::{CARET, INNER};
     const GAP: f64 = 6.0;
     if words.number.is_empty() {
         let m = p.measure(&words.film, &FACT);
         centred(p, &words.film, FACT, hex(ink.dim), (edge - m.width).max(start), middle);
-        return m.width;
+        return (m.width, vec![]);
     }
+    let opens = words.opens.as_ref();
+    let caret = if opens.is_some() { INNER + CARET.0 + 1.0 } else { 0.0 };
+    let lit = |t: Target| hex(if hot == Some(t) { ink.paper } else { ink.dim });
     let compared = !other.number.is_empty();
     let film_marked = compared && words.film != other.film;
     let paper_marked = compared && words.paper.is_some() && other.paper.is_some() && words.paper != other.paper;
-    let name_ink = |marked: bool| hex(if words.opens.is_some() || marked { ink.paper } else { ink.label });
+    let name_ink = |marked: bool| hex(if opens.is_some() || marked { ink.paper } else { ink.label });
     let kind = if words.paper.is_some() { "on" } else { "scanned" };
     let fm = p.measure(&words.film, &STACKED_FILM);
     let km = p.measure(kind, &STACKED_KIND);
     let pm = words.paper.as_ref().map(|paper| p.measure(paper, &STACKED_PAPER));
-    let width = fm.width + GAP + km.width + pm.map_or(0.0, |m| GAP + m.width);
+    let width = fm.width + caret + GAP + km.width + pm.map_or(0.0, |m| GAP + m.width + caret);
     let baseline = middle - fm.height / 2.0 + fm.baseline;
+    let mut targets = vec![];
     let mut x = (edge - width).max(start);
     p.word(&words.film, STACKED_FILM, name_ink(film_marked), x, baseline);
-    if film_marked {
+    if film_marked || opens.is_some_and(|o| o.tray == Some(false)) {
         print::open_mark(p, x, baseline + 3.0, fm.width, ink);
     }
-    x += fm.width + GAP;
+    if opens.is_some() {
+        print::paint_caret(p.window, x + fm.width + INNER + 1.0, baseline - 6.0, lit(Target::Film));
+        targets.push((Target::Film, Rect::new(x, baseline - fm.baseline, fm.width + caret, fm.height + 5.0)));
+    }
+    x += fm.width + caret + GAP;
     p.word(kind, STACKED_KIND, hex(ink.dim), x, baseline);
     x += km.width + GAP;
     if let (Some(paper), Some(pm)) = (&words.paper, pm) {
         p.word(paper, STACKED_PAPER, name_ink(paper_marked), x, baseline);
-        if paper_marked {
+        if paper_marked || opens.is_some_and(|o| o.tray == Some(true)) {
             print::open_mark(p, x, baseline + 3.0, pm.width, ink);
         }
+        if opens.is_some() {
+            print::paint_caret(p.window, x + pm.width + INNER + 1.0, baseline - 6.0, lit(Target::Paper));
+            targets.push((Target::Paper, Rect::new(x, baseline - pm.baseline, pm.width + caret, pm.height + 5.0)));
+        }
     }
-    width
+    (width, targets)
 }
 
-/// Under a photograph: its film, and on the next line (or after it,
-/// `inline`, when it ends before `limit`) "printed on" its paper. The open
-/// photograph's names keep their `⌄` and the paper its lock; returns where
-/// they take clicks.
+/// Where a label's "printed on" line may go (`CompareLabel`).
+#[derive(Clone, Copy)]
+struct Room {
+    /// After the film on its line, when it ends before this.
+    inline: Option<f64>,
+    /// Else on the next line, when it stays short of this: its right end
+    /// for a label from the left, its left end for one from the right.
+    /// The open photograph's always shows: its paper can be changed.
+    row: f64,
+}
+
+/// What a label drew: where it takes clicks, and the span of its second
+/// line, if it has one.
+#[derive(Default)]
+struct Drawn {
+    targets: Vec<(Target, Rect)>,
+    row: Option<(f64, f64)>,
+}
+
+/// Under a photograph: its film, and after it or on the next line, as
+/// `room` allows, "printed on" its paper. `right` lays it out leftwards
+/// from `edge`. The open photograph's names keep their `⌄` and the paper
+/// its lock.
 #[allow(clippy::too_many_arguments)]
-fn label(p: &mut Painter, ink: &SheetInk, words: &Words, edge: f64, top: f64, right: bool, inline: bool, limit: f64, hot: Option<Target>) -> Vec<(Target, Rect)> {
+fn label(p: &mut Painter, ink: &SheetInk, words: &Words, edge: f64, top: f64, right: bool, room: Room, hot: Option<Target>) -> Drawn {
     use print::{CARET, INNER, LOCK};
     let mut targets = vec![];
     let opens = words.opens.as_ref();
@@ -635,8 +681,7 @@ fn label(p: &mut Painter, ink: &SheetInk, words: &Words, edge: f64, top: f64, ri
             }
         }
     }
-    let Some(paper) = words.paper.as_ref() else { return targets };
-    let inline = inline && read_as.is_none();
+    let Some(paper) = words.paper.as_ref() else { return Drawn { targets, row: None } };
     let kind = match (words.lab_scan, opens.is_some_and(|o| o.keep_paper)) {
         (true, true) => "always scanned on",
         (true, false) => "scanned on",
@@ -647,12 +692,16 @@ fn label(p: &mut Painter, ink: &SheetInk, words: &Words, edge: f64, top: f64, ri
     let km = p.measure(kind, &KIND);
     let pm = p.measure(paper, &PAPER);
     let film_end = fx + fm.width + caret;
-    let end = if inline { film_end + 14.0 } else { edge } + lock + km.width + 8.0 + pm.width + caret;
-    if end > limit {
-        return targets;
+    let width = lock + km.width + 8.0 + pm.width + caret;
+    // After the film (from the left only, and not after "read as").
+    let inline = !right && read_as.is_none() && room.inline.is_some_and(|limit| film_end + 14.0 + width <= limit);
+    let row_x = if right { edge - width } else { edge };
+    let fits_row = if right { row_x >= room.row } else { row_x + width <= room.row };
+    if !inline && !fits_row && opens.is_none() {
+        return Drawn { targets, row: None };
     }
-    let (x, baseline) = if inline { (film_end + 14.0, baseline) } else { (edge, top + fm.height + 4.0 + pm.baseline) };
-    let x = if right && !inline { edge - lock - km.width - 8.0 - pm.width - caret } else { x };
+    let (x, baseline) = if inline { (film_end + 14.0, baseline) } else { (row_x, top + fm.height + 4.0 + pm.baseline) };
+    let row = (!inline).then_some((x, x + width));
     let x = match opens {
         Some(o) => {
             let (lock_ink, kind_ink) = if o.keep_paper { (ink.accent, ink.label) } else { (ink.track, ink.dim) };
@@ -675,7 +724,7 @@ fn label(p: &mut Painter, ink: &SheetInk, words: &Words, edge: f64, top: f64, ri
             print::open_mark(p, px_, baseline + 3.0, pm.width, ink);
         }
     }
-    targets
+    Drawn { targets, row }
 }
 
 /// The develop tag over `frame` (`DevelopTag`): the words over a short line
