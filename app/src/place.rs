@@ -41,6 +41,75 @@ pub fn from_prefs(window: Option<[i32; 5]>, pixels: Option<[i32; 3]>, displays: 
     Some(if show == SW_SHOWMAXIMIZED { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) })
 }
 
+/// A window `bounds` moved, then made smaller, to lie inside `area`: the
+/// screen less the menu bar and the Dock, so the tray's foot isn't under
+/// the Dock. A window whose title bar is on another screen is left alone.
+pub fn fit(bounds: WindowBounds, area: Bounds<Pixels>) -> WindowBounds {
+    let WindowBounds::Windowed(b) = bounds else { return bounds };
+    let grab = point(b.origin.x + px(60.0), b.origin.y + px(16.0));
+    let screen = Bounds { origin: point(px(0.0), px(0.0)), size: size(area.right(), area.bottom()) };
+    if !screen.contains(&grab) {
+        return bounds;
+    }
+    let (w, h) = (b.size.width.min(area.size.width), b.size.height.min(area.size.height));
+    let x = b.origin.x.clamp(area.left(), area.right() - w);
+    let y = b.origin.y.clamp(area.top(), area.bottom() - h);
+    WindowBounds::Windowed(Bounds { origin: point(x, y), size: size(w, h) })
+}
+
+/// `wanted` centred in `area`, no larger than it.
+pub fn centred(wanted: gpui::Size<Pixels>, area: Bounds<Pixels>) -> WindowBounds {
+    let (w, h) = (wanted.width.min(area.size.width), wanted.height.min(area.size.height));
+    let origin = point(area.left() + (area.size.width - w) / 2.0, area.top() + (area.size.height - h) / 2.0);
+    WindowBounds::Windowed(Bounds { origin, size: size(w, h) })
+}
+
+/// The primary screen less the menu bar and the Dock (`visibleFrame`), in
+/// the DIPs GPUI places windows in: from the screen's top left, y down.
+#[cfg(target_os = "macos")]
+pub fn visible_area() -> Option<Bounds<Pixels>> {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NSRect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    }
+
+    // SAFETY: AppKit class methods on the main thread, at launch; the
+    // first screen is the one with the menu bar, GPUI's primary display.
+    unsafe {
+        let screens: *mut Object = msg_send![class!(NSScreen), screens];
+        if screens.is_null() {
+            return None;
+        }
+        let count: usize = msg_send![screens, count];
+        if count == 0 {
+            return None;
+        }
+        let screen: *mut Object = msg_send![screens, objectAtIndex: 0usize];
+        let frame: NSRect = msg_send![screen, frame];
+        let visible: NSRect = msg_send![screen, visibleFrame];
+        if visible.w < 200.0 || visible.h < 150.0 {
+            return None;
+        }
+        let top = frame.y + frame.h - (visible.y + visible.h);
+        Some(Bounds {
+            origin: point(px((visible.x - frame.x) as f32), px(top as f32)),
+            size: size(px(visible.w as f32), px(visible.h as f32)),
+        })
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn visible_area() -> Option<Bounds<Pixels>> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,5 +127,27 @@ mod tests {
         assert!(from_prefs(Some([3, 50, 40, 1267, 834]), Some(pixels), &screen).is_some_and(|b| matches!(b, WindowBounds::Maximized(_))));
         assert!(from_prefs(Some([1, -5000, 40, 1267, 834]), Some(pixels), &screen).is_none());
         assert!(from_prefs(None, None, &screen).is_none());
+    }
+
+    #[test]
+    fn a_window_is_fitted_above_the_dock_and_below_the_menu_bar() {
+        // 1512 × 982 with a 33 pt menu bar and a 70 pt Dock.
+        let area = Bounds { origin: point(px(0.0), px(33.0)), size: size(px(1512.0), px(879.0)) };
+        let WindowBounds::Windowed(c) = centred(size(px(1320.0), px(860.0)), area) else { panic!("windowed") };
+        assert_eq!((f32::from(c.origin.x), f32::from(c.origin.y)), (96.0, 42.5));
+        assert!(c.bottom() <= area.bottom());
+
+        let low = Bounds { origin: point(px(100.0), px(80.0)), size: size(px(1300.0), px(900.0)) };
+        let WindowBounds::Windowed(f) = fit(WindowBounds::Windowed(low), area) else { panic!("windowed") };
+        assert_eq!((f32::from(f.origin.y), f32::from(f.size.height)), (33.0, 879.0));
+        assert_eq!((f32::from(f.origin.x), f32::from(f.size.width)), (100.0, 1300.0));
+
+        // Already inside: unchanged. Maximised, or on another screen: left alone.
+        let inside = WindowBounds::Windowed(Bounds { origin: point(px(50.0), px(60.0)), size: size(px(800.0), px(600.0)) });
+        assert_eq!(fit(inside, area), inside);
+        let max = WindowBounds::Maximized(low);
+        assert_eq!(fit(max, area), max);
+        let elsewhere = WindowBounds::Windowed(Bounds { origin: point(px(1600.0), px(80.0)), size: size(px(800.0), px(900.0)) });
+        assert_eq!(fit(elsewhere, area), elsewhere);
     }
 }

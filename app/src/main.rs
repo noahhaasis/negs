@@ -2216,8 +2216,16 @@ fn main() {
         // Where it was last time, if that's still on a display.
         let saved = Preferences::load();
         let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
-        let bounds = place::from_prefs(saved.window, saved.window_pixels, &displays)
-            .unwrap_or_else(|| WindowBounds::centered(size(px(1320.0), px(860.0)), cx));
+        // Inside the screen less the menu bar and the Dock (macOS): a window
+        // reaching under the Dock hides the tray's foot (its index, Search).
+        let wanted = size(px(1320.0), px(860.0));
+        let area = place::visible_area();
+        let bounds = match (place::from_prefs(saved.window, saved.window_pixels, &displays), area) {
+            (Some(b), Some(area)) => place::fit(b, area),
+            (Some(b), None) => b,
+            (None, Some(area)) => place::centred(wanted, area),
+            (None, None) => WindowBounds::centered(wanted, cx),
+        };
         let options = WindowOptions {
             window_bounds: Some(bounds),
             window_min_size: Some(size(px(inspector::CANVAS_MIN_WIDTH), px(560.0))),
