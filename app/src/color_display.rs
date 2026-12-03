@@ -279,18 +279,71 @@ pub fn resample_and_color_manage_bgra(
     target_h: u32,
     cm: Option<&icc::Transform>,
 ) -> Vec<u8> {
+    let (oriented_w, oriented_h) = oriented_cropped_dimensions(src_w, src_h, orientation, crop);
+    resample_region_and_color_manage_bgra(
+        rgba,
+        src_w,
+        src_h,
+        wide,
+        orientation,
+        crop,
+        SourceRegion {
+            x: 0,
+            y: 0,
+            width: oriented_w,
+            height: oriented_h,
+        },
+        target_w,
+        target_h,
+        cm,
+    )
+}
+
+/// Fused linear-light Lanczos-3 downscale of a `region` of the oriented, cropped
+/// photograph into exact `target_w × target_h` color-managed BGRA8 pixels.
+///
+/// Used both for full-document exact-fit (`region` = whole oriented photo) and for
+/// zoomed `< 100%` tiles when the whole scaled document is larger than the viewport.
+#[allow(clippy::too_many_arguments)]
+pub fn resample_region_and_color_manage_bgra(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    wide: bool,
+    orientation: Orientation,
+    crop: &CropSettings,
+    region: SourceRegion,
+    target_w: u32,
+    target_h: u32,
+    cm: Option<&icc::Transform>,
+) -> Vec<u8> {
     let target_w = target_w.max(1);
     let target_h = target_h.max(1);
     let lut = srgb_decode_lut();
 
+    let (oriented_w, oriented_h) = oriented_cropped_dimensions(src_w, src_h, orientation, crop);
+    let rx = region.x.min(oriented_w.saturating_sub(1));
+    let ry = region.y.min(oriented_h.saturating_sub(1));
+    let rw = region.width.clamp(1, oriented_w - rx);
+    let rh = region.height.clamp(1, oriented_h - ry);
+    let clamped = SourceRegion {
+        x: rx,
+        y: ry,
+        width: rw,
+        height: rh,
+    };
+
     if crop.angle.abs() > 1e-6 {
-        return render_straightened_bgra(
+        return render_straightened_region_bgra(
             rgba,
             src_w,
             src_h,
             wide,
             orientation,
             crop,
+            oriented_w,
+            oriented_h,
+            clamped,
             target_w,
             target_h,
             cm,
@@ -300,10 +353,9 @@ pub fn resample_and_color_manage_bgra(
 
     let (cx0, cy0, cw, ch) = axis_crop_box(src_w, src_h, crop);
     let turns = orientation.turns.rem_euclid(4);
-    let (oriented_w, oriented_h) = if turns % 2 == 1 { (ch, cw) } else { (cw, ch) };
 
     // Fast path: exact 1:1 size with no resampling needed.
-    if target_w == oriented_w && target_h == oriented_h {
+    if target_w == rw && target_h == rh {
         return extract_region_color_managed_bgra(
             rgba,
             src_w,
@@ -311,25 +363,20 @@ pub fn resample_and_color_manage_bgra(
             wide,
             orientation,
             crop,
-            SourceRegion {
-                x: 0,
-                y: 0,
-                width: oriented_w,
-                height: oriented_h,
-            },
+            clamped,
             cm,
         );
     }
 
-    let across = exact_fit::coefficients(oriented_w, target_w);
-    let down = exact_fit::coefficients(oriented_h, target_h);
+    let across = exact_fit::coefficients(rw, target_w);
+    let down = exact_fit::coefficients(rh, target_h);
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .clamp(1, 16);
 
-    // Pass 1 (Horizontal): decode sRGB -> linear light, resample across to `target_w × oriented_h`.
-    let mut middle = vec![0.0f32; target_w as usize * oriented_h as usize * 3];
-    let rows_each = (oriented_h as usize).div_ceil(threads).max(1);
+    // Pass 1 (Horizontal): decode sRGB -> linear light, resample across to `target_w × rh`.
+    let mut middle = vec![0.0f32; target_w as usize * rh as usize * 3];
+    let rows_each = (rh as usize).div_ceil(threads).max(1);
     let identity_orient = turns == 0 && !orientation.flip;
 
     std::thread::scope(|scope| {
@@ -341,12 +388,12 @@ pub fn resample_and_color_manage_bgra(
             let lut = &lut;
             scope.spawn(move || {
                 for (r, row) in out_chunk.chunks_mut(target_w as usize * 3).enumerate() {
-                    let oy = (chunk * rows_each + r) as u32;
+                    let oy = ry + (chunk * rows_each + r) as u32;
                     if identity_orient {
                         let src_row_off = (cy0 + oy) as usize * src_w as usize * 4;
                         for (x, (start, weights)) in across.iter().enumerate() {
                             let mut sum = [0.0f32; 3];
-                            let base_x = (cx0 + *start) as usize;
+                            let base_x = (cx0 + rx + *start) as usize;
                             for (k, &weight) in weights.iter().enumerate() {
                                 let p = src_row_off + (base_x + k) * 4;
                                 sum[0] += weight * lut[rgba[p] as usize];
@@ -362,7 +409,7 @@ pub fn resample_and_color_manage_bgra(
                         for (x, (start, weights)) in across.iter().enumerate() {
                             let mut sum = [0.0f32; 3];
                             for (k, &weight) in weights.iter().enumerate() {
-                                let ox = *start + k as u32;
+                                let ox = rx + *start + k as u32;
                                 let (sx, sy) =
                                     oriented_to_source(ox, oy, cx0, cy0, cw, ch, orientation);
                                 let p = (sy as usize * src_w as usize + sx as usize) * 4;
@@ -490,15 +537,18 @@ pub fn extract_region_color_managed_bgra(
     out
 }
 
-/// Straightened (non-zero `crop.angle`) resample + color management in linear light.
+/// Straightened (non-zero `crop.angle`) region resample + color management in linear light.
 #[allow(clippy::too_many_arguments)]
-fn render_straightened_bgra(
+fn render_straightened_region_bgra(
     rgba: &[u8],
     src_w: u32,
     src_h: u32,
     wide: bool,
     orientation: Orientation,
     crop: &CropSettings,
+    oriented_w: u32,
+    oriented_h: u32,
+    region: SourceRegion,
     target_w: u32,
     target_h: u32,
     cm: Option<&icc::Transform>,
@@ -514,6 +564,8 @@ fn render_straightened_bgra(
         .map_or(4, |n| n.get())
         .clamp(1, 16);
     let rows_each = (target_h as usize).div_ceil(threads).max(1);
+    let ow = oriented_w.max(1) as f64;
+    let oh = oriented_h.max(1) as f64;
 
     std::thread::scope(|scope| {
         for (chunk, out_chunk) in out
@@ -523,9 +575,9 @@ fn render_straightened_bgra(
             scope.spawn(move || {
                 for (r, row) in out_chunk.chunks_mut(target_w as usize * 4).enumerate() {
                     let y = chunk * rows_each + r;
-                    let v = (y as f64 + 0.5) / target_h as f64;
+                    let v = (region.y as f64 + (y as f64 + 0.5) * region.height as f64 / target_h as f64) / oh;
                     for x in 0..target_w as usize {
-                        let u = (x as f64 + 0.5) / target_w as f64;
+                        let u = (region.x as f64 + (x as f64 + 0.5) * region.width as f64 / target_w as f64) / ow;
                         let rgb = match crop::unshown_point(orientation, crop, turned, [u, v]) {
                             Some(pt) => sample_bilinear_linear(
                                 rgba,
@@ -708,6 +760,56 @@ pub fn prepare_exact_fit(
     })
 }
 
+/// Prepares an exact-fit (downscaled) color-managed tile covering `region` of the
+/// oriented photograph at exact physical dimensions `target_w × target_h`.
+///
+/// Used when zoomed `< 100%` on large photographs whose whole zoomed document would
+/// exceed the viewport, so only the visible tile (+ pan margin) is resampled.
+pub fn prepare_exact_fit_region(
+    picture: &Picture,
+    orientation: Orientation,
+    crop: &CropSettings,
+    region: SourceRegion,
+    target_w: u32,
+    target_h: u32,
+    cm: Option<&icc::Transform>,
+) -> Option<PreparedImage> {
+    let target_w = target_w.max(1);
+    let target_h = target_h.max(1);
+    let (oriented_w, oriented_h) =
+        oriented_cropped_dimensions(picture.width, picture.height, orientation, crop);
+    let rx = region.x.min(oriented_w.saturating_sub(1));
+    let ry = region.y.min(oriented_h.saturating_sub(1));
+    let rw = region.width.clamp(1, oriented_w - rx);
+    let rh = region.height.clamp(1, oriented_h - ry);
+    let clamped = SourceRegion {
+        x: rx,
+        y: ry,
+        width: rw,
+        height: rh,
+    };
+
+    let bgra = picture.with_pixels(|rgba| {
+        resample_region_and_color_manage_bgra(
+            rgba,
+            picture.width,
+            picture.height,
+            picture.wide,
+            orientation,
+            crop,
+            clamped,
+            target_w,
+            target_h,
+            cm,
+        )
+    })?;
+
+    Some(PreparedImage {
+        render_image: bgra_to_render_image(bgra, target_w, target_h),
+        region: Some(clamped),
+    })
+}
+
 /// Prepares a native-resolution visible tile for zoomed views (`zoom >= 1.0`).
 pub fn prepare_zoomed_tile(
     picture: &Picture,
@@ -731,36 +833,22 @@ pub fn prepare_zoomed_tile(
 
     let bgra = picture.with_pixels(|rgba| {
         if crop.angle.abs() > 1e-6 {
-            // For straightened crops at high zoom, render the straightened photo at its oriented size
-            // or extract the region directly via straightened sampling.
             let lut = srgb_decode_lut();
-            let turned = if orientation.turns.rem_euclid(2) == 1 {
-                CropSize::new(picture.height as f64, picture.width as f64)
-            } else {
-                CropSize::new(picture.width as f64, picture.height as f64)
-            };
-            let mut out = vec![0u8; rw as usize * rh as usize * 4];
-            for ty in 0..rh {
-                let v = (ry as f64 + ty as f64 + 0.5) / oriented_h as f64;
-                for tx in 0..rw {
-                    let u = (rx as f64 + tx as f64 + 0.5) / oriented_w as f64;
-                    let rgb = match crop::unshown_point(orientation, crop, turned, [u, v]) {
-                        Some(pt) => sample_bilinear_linear(
-                            rgba,
-                            picture.width,
-                            picture.height,
-                            pt.x as f32,
-                            pt.y as f32,
-                            &lut,
-                        ),
-                        None => [0.0, 0.0, 0.0],
-                    };
-                    let bgra = color_manage_linear_to_bgra(rgb, picture.wide, cm);
-                    let dst = (ty as usize * rw as usize + tx as usize) * 4;
-                    out[dst..dst + 4].copy_from_slice(&bgra);
-                }
-            }
-            out
+            render_straightened_region_bgra(
+                rgba,
+                picture.width,
+                picture.height,
+                picture.wide,
+                orientation,
+                crop,
+                oriented_w,
+                oriented_h,
+                clamped,
+                rw,
+                rh,
+                cm,
+                &lut,
+            )
         } else {
             extract_region_color_managed_bgra(
                 rgba,
@@ -1008,5 +1096,73 @@ mod tests {
         // Bottom-right of cropped image should be source (3, 1) -> R=150, G=100.
         let br = (1 * 2 + 1) * 4;
         assert_eq!((out[br + 2], out[br + 1]), (150, 100));
+    }
+
+    #[test]
+    fn resample_region_extracts_and_downscales_subregion() {
+        // 40×20 image: left half solid red, right half solid blue.
+        let (w, h) = (40u32, 20u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y as usize * w as usize + x as usize) * 4;
+                if x < 20 {
+                    rgba[idx..idx + 4].copy_from_slice(&[220, 20, 30, 255]);
+                } else {
+                    rgba[idx..idx + 4].copy_from_slice(&[30, 40, 210, 255]);
+                }
+            }
+        }
+        // Downscale only the right half (x=20..40, y=0..20) to 10×10.
+        let region = SourceRegion {
+            x: 20,
+            y: 0,
+            width: 20,
+            height: 20,
+        };
+        let out = resample_region_and_color_manage_bgra(
+            &rgba,
+            w,
+            h,
+            false,
+            Orientation::default(),
+            &CropSettings::default(),
+            region,
+            10,
+            10,
+            None,
+        );
+        assert_eq!(out.len(), 10 * 10 * 4);
+        for px in out.chunks_exact(4) {
+            // BGRA of [30, 40, 210, 255] -> [210, 40, 30, 255].
+            assert_eq!(px, &[210, 40, 30, 255]);
+        }
+
+        // Verify rotated 90° CW sub-region downscaling produces uniform valid BGRA8 output.
+        let rot = Orientation::new(1, false);
+        let (ow, oh) = oriented_cropped_dimensions(w, h, rot, &CropSettings::default());
+        assert_eq!((ow, oh), (20, 40));
+        // After 90° CW turn, source left half (red, x<20) moves to top half (oy<20).
+        let top = SourceRegion {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 20,
+        };
+        let out_rot = resample_region_and_color_manage_bgra(
+            &rgba,
+            w,
+            h,
+            false,
+            rot,
+            &CropSettings::default(),
+            top,
+            10,
+            10,
+            None,
+        );
+        for px in out_rot.chunks_exact(4) {
+            assert_eq!(px, &[30, 20, 220, 255]);
+        }
     }
 }

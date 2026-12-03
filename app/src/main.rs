@@ -276,6 +276,7 @@ pub struct NegsApp {
     focus_handle: FocusHandle,
     last_zoom_command: u64,
     last_source: Option<PathBuf>,
+    last_window_title: String,
     shut_down: bool,
 }
 
@@ -502,6 +503,7 @@ impl NegsApp {
             focus_handle,
             last_zoom_command: 0,
             last_source: None,
+            last_window_title: String::new(),
             shut_down: false,
         };
         app.startup.stamp("gpu_ready");
@@ -1234,12 +1236,15 @@ impl NegsApp {
 impl gpui::Render for NegsApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
-        // Update native window title when photo changes.
+        // Update native window title only when it actually changes.
         let win_title = match self.model.compare_title().map(Into::into).or_else(|| self.model.source.as_deref().and_then(Path::file_name).map(|n| n.to_os_string())) {
             Some(name) => format!("{} — Negs", name.to_string_lossy()),
             None => "Negs".to_string(),
         };
-        window.set_window_title(&win_title);
+        if win_title != self.last_window_title {
+            window.set_window_title(&win_title);
+            self.last_window_title = win_title;
+        }
 
         if let Some(mut bench) = self.bench.take() {
             bench.frame_start();
@@ -1532,7 +1537,8 @@ impl gpui::Render for NegsApp {
                     grid::set_size(this, this.model.prefs.grid_size + negs_app::sheet_rules::GRID_SIZE_STEP);
                     cx.notify();
                 } else if this.model.source.is_some() && !this.model.cropping() {
-                    this.canvas.zoom_by(1.25);
+                    this.canvas.zoom_step(1.25);
+                    this.model.fit_image = false;
                     cx.notify();
                 }
             }))
@@ -1541,7 +1547,8 @@ impl gpui::Render for NegsApp {
                     grid::set_size(this, this.model.prefs.grid_size - negs_app::sheet_rules::GRID_SIZE_STEP);
                     cx.notify();
                 } else if this.model.source.is_some() && !this.model.cropping() {
-                    this.canvas.zoom_by(0.8);
+                    this.canvas.zoom_step(0.8);
+                    this.model.fit_image = false;
                     cx.notify();
                 }
             }))

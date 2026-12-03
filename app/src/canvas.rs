@@ -10,6 +10,7 @@
 //! Prep's pickers take the next click; hold T to see it upside down.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     BoxShadow, Bounds, ContentMask, Context, Corners, CursorStyle, DragMoveEvent, ExternalPaths, HitboxBehavior, MouseButton, MouseDownEvent,
@@ -23,7 +24,7 @@ use negs_app::picture::Picture;
 use crate::NegsApp;
 use crate::color_display::{
     DisplayColorProfile, PreparedImage, SourceRegion, color_manage_border_hsla,
-    oriented_cropped_dimensions, prepare_exact_fit, prepare_zoomed_tile,
+    oriented_cropped_dimensions, prepare_exact_fit, prepare_exact_fit_region, prepare_zoomed_tile,
 };
 use crate::crop_view::{self, CropDrag, CropImages, CropTarget};
 use crate::print::{self, PrintWords, Target};
@@ -32,6 +33,21 @@ use crate::theme_gpui::{hex, hex_alpha};
 const MIN_ZOOM: f64 = 0.05;
 const MAX_ZOOM: f64 = 16.0;
 const SPLIT_HIT_HALF_WIDTH: f32 = 12.0;
+/// Idle time after the last zoom/pan/resize input before exact resampling runs.
+const SETTLE_DELAY: Duration = Duration::from_millis(90);
+/// Minimum interval between progressive background native-tile upgrades while actively zooming in.
+const PROGRESSIVE_INTERVAL: Duration = Duration::from_millis(140);
+/// Exponential decay time constant (ms) for notched wheel & keyboard zoom glide (matches grid wheel glide).
+const ZOOM_GLIDE_TAU_MS: f64 = 55.0;
+/// Largest zoomed (non-Fit) whole-document exact resample before switching to visible-region exact tiles.
+const MAX_WHOLE_EXACT_DIM: u32 = 3072;
+const MAX_WHOLE_EXACT_PIXELS: u64 = 4_500_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageSlotKind {
+    Primary,
+    Original,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BorderKey {
@@ -64,39 +80,32 @@ impl BorderKey {
     }
 }
 
+/// Content identity of a displayed photograph independent of zoom, pan, and viewport size.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct DisplayCacheKey {
+struct ContentKey {
     picture_id: u64,
     wide: bool,
-    target_w: u32,
-    target_h: u32,
-    region: Option<SourceRegion>,
     turns: i32,
     flip: bool,
     crop_bits: [u64; 5],
     border: Option<BorderKey>,
+    film: String,
     icc_label: String,
     display_key: u64,
 }
 
-impl DisplayCacheKey {
-    #[allow(clippy::too_many_arguments)]
+impl ContentKey {
     fn new(
         picture: &Picture,
-        target_w: u32,
-        target_h: u32,
-        region: Option<SourceRegion>,
         orientation: Orientation,
         crop: &CropSettings,
         border: Option<BorderSettings>,
+        film: &str,
         profile: &DisplayColorProfile,
     ) -> Self {
         Self {
             picture_id: picture.id,
             wide: picture.wide,
-            target_w,
-            target_h,
-            region,
             turns: orientation.turns,
             flip: orientation.flip,
             crop_bits: [
@@ -107,10 +116,95 @@ impl DisplayCacheKey {
                 crop.angle.to_bits(),
             ],
             border: border.and_then(BorderKey::from_settings),
+            film: film.to_string(),
             icc_label: profile.label.clone(),
             display_key: profile.display_key,
         }
     }
+}
+
+/// Resolution / region specification of a prepared GPU texture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DetailSpec {
+    /// Whole document (including active Solid/Keyline border) resampled to exact physical pixels.
+    WholeExact { target_w: u32, target_h: u32 },
+    /// Sub-region of the oriented photo resampled to exact physical pixels (zoomed `< 100%`).
+    RegionExact { region: SourceRegion, target_w: u32, target_h: u32 },
+    /// Native 1:1 source pixels of a sub-region of the oriented photo (zoomed `>= 100%`).
+    RegionNative { region: SourceRegion },
+}
+
+#[derive(Clone)]
+struct CachedWhole {
+    content: ContentKey,
+    size: (u32, u32),
+    image: Arc<RenderImage>,
+}
+
+#[derive(Clone)]
+struct CachedDetail {
+    content: ContentKey,
+    spec: DetailSpec,
+    image: Arc<RenderImage>,
+}
+
+/// Per-slot (Primary or Original) two-tier GPU texture cache with async background refinement.
+///
+/// `whole` stays resident at Fit resolution across zoom/pan gestures so GPU scaling runs at
+/// full display refresh rate with zero CPU stalls; `detail` is built off the UI thread for
+/// settled exact-fit zooms and zoomed-in native tiles.
+#[derive(Default)]
+struct ImageSlot {
+    whole: Option<CachedWhole>,
+    detail: Option<CachedDetail>,
+    generation: u64,
+    in_flight: Option<(ContentKey, DetailSpec)>,
+    last_progressive_at: Option<Instant>,
+}
+
+impl ImageSlot {
+    fn clear(&mut self, pending_drops: &mut Vec<Arc<RenderImage>>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = None;
+        if let Some(old) = self.whole.take() {
+            pending_drops.push(old.image);
+        }
+        if let Some(old) = self.detail.take() {
+            pending_drops.push(old.image);
+        }
+    }
+
+    fn invalidate_if_content_changed(&mut self, content: &ContentKey, pending_drops: &mut Vec<Arc<RenderImage>>) {
+        let mut changed = false;
+        if self.whole.as_ref().is_some_and(|w| &w.content != content) {
+            if let Some(old) = self.whole.take() {
+                pending_drops.push(old.image);
+            }
+            changed = true;
+        }
+        if self.detail.as_ref().is_some_and(|d| &d.content != content) {
+            if let Some(old) = self.detail.take() {
+                pending_drops.push(old.image);
+            }
+            changed = true;
+        }
+        if self.in_flight.as_ref().is_some_and(|(c, _)| c != content) {
+            self.in_flight = None;
+            changed = true;
+        }
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+            self.last_progressive_at = None;
+        }
+    }
+}
+
+/// Smooth exponential glide for discrete zoom steps (notched mouse wheel, keyboard `⌘+`/`⌘-`).
+#[derive(Clone, Copy, Debug)]
+struct ZoomGlide {
+    target_zoom: f64,
+    anchor: (f64, f64),
+    last_tick: Instant,
 }
 
 /// Interactive viewport, zoom/pan, split-screen, and `RenderImage` cache state.
@@ -167,10 +261,20 @@ pub struct CanvasState {
     pub image_only: bool,
     /// Zoomed in or out from fitting (not a zoom that happens to fit).
     pub zoomed: bool,
-    /// Cached exact-fit or zoomed-tile `RenderImage` for the primary (developed/placeholder) image.
-    cached_primary: Option<(DisplayCacheKey, PreparedImage)>,
-    /// Cached exact-fit or zoomed-tile `RenderImage` for the Original ("Before") image.
-    cached_original: Option<(DisplayCacheKey, PreparedImage)>,
+    /// True while a touchpad pinch gesture is actively in progress on the canvas.
+    pinching: bool,
+    /// Smooth glide target for notched wheel or keyboard zoom steps.
+    zoom_glide: Option<ZoomGlide>,
+    /// Timestamp of last zoom, pan, or viewport resize motion (for deferred sharp settle).
+    last_motion_at: Option<Instant>,
+    /// Scheduled wake-up timestamp for the post-motion settle timer.
+    settle_wake: Option<Instant>,
+    /// Last band size in physical pixels (to detect live window/inspector resizes).
+    last_band_size: (u32, u32),
+    /// Two-tier GPU texture slot for the primary (developed/placeholder) image.
+    primary: ImageSlot,
+    /// Two-tier GPU texture slot for the Original ("Before") image.
+    original: ImageSlot,
     /// Old `RenderImage` handles queued for `window.drop_image(...)` to keep GPU VRAM clean.
     pending_drops: Vec<Arc<RenderImage>>,
 }
@@ -206,8 +310,13 @@ impl Default for CanvasState {
             upside_down: false,
             image_only: false,
             zoomed: false,
-            cached_primary: None,
-            cached_original: None,
+            pinching: false,
+            zoom_glide: None,
+            last_motion_at: None,
+            settle_wake: None,
+            last_band_size: (0, 0),
+            primary: ImageSlot::default(),
+            original: ImageSlot::default(),
             pending_drops: Vec::new(),
         }
     }
@@ -221,14 +330,17 @@ impl CanvasState {
         }
     }
 
+    fn slot_mut(&mut self, kind: ImageSlotKind) -> &mut ImageSlot {
+        match kind {
+            ImageSlotKind::Primary => &mut self.primary,
+            ImageSlotKind::Original => &mut self.original,
+        }
+    }
+
     /// Queues any cached GPU images for VRAM cleanup (`window.drop_image`).
     pub fn invalidate_images(&mut self) {
-        if let Some((_, old)) = self.cached_primary.take() {
-            self.pending_drops.push(old.render_image);
-        }
-        if let Some((_, old)) = self.cached_original.take() {
-            self.pending_drops.push(old.render_image);
-        }
+        self.primary.clear(&mut self.pending_drops);
+        self.original.clear(&mut self.pending_drops);
         self.crop_images.clear();
     }
 
@@ -242,13 +354,16 @@ impl CanvasState {
     /// The whole photograph as drawn now (fit, not a zoomed tile), for the
     /// grid's flight from it.
     pub fn whole_image(&self) -> Option<Arc<RenderImage>> {
-        self.cached_primary.as_ref().filter(|(_, p)| p.region.is_none()).map(|(_, p)| p.render_image.clone())
+        self.primary.whole.as_ref().map(|w| w.image.clone())
     }
 
     /// Resets view to fit-to-canvas with centered pan.
     pub fn reset_fit(&mut self) {
         self.fit = true;
         self.pan = (0.0, 0.0);
+        self.zoom_glide = None;
+        self.pinching = false;
+        self.last_motion_at = None;
     }
 
     /// Switches to crisp 100% (1:1 physical pixels) centered view.
@@ -256,25 +371,146 @@ impl CanvasState {
         self.fit = false;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
+        self.zoom_glide = None;
+        self.pinching = false;
+        self.last_motion_at = None;
     }
 
     /// Multiplies zoom by `factor`, clamping to `MIN_ZOOM..=MAX_ZOOM`.
     pub fn zoom_by(&mut self, factor: f64) {
+        self.zoom_glide = None;
         self.fit = false;
         self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.last_motion_at = Some(Instant::now());
     }
 
     /// Zooms by `factor` keeping the photograph's point under `at` (window
     /// DIPs) where it is, as a pinch does.
     pub fn zoom_at(&mut self, factor: f64, at: (f64, f64)) {
+        self.zoom_glide = None;
+        self.apply_zoom_at(factor, at);
+        self.last_motion_at = Some(Instant::now());
+    }
+
+    /// Internal zoom-about-anchor used by both direct zoom and smooth glide ticks.
+    fn apply_zoom_at(&mut self, factor: f64, at: (f64, f64)) {
         let before = self.zoom.max(MIN_ZOOM);
-        self.zoom_by(factor);
+        self.fit = false;
+        self.zoom = (before * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         // The print centres in its band, `pan` (document pixels) off it.
         let band = print::band(rect_of(self.last_canvas_bounds));
         let sf = self.scale_factor.max(1.0) as f64;
         let (dx, dy) = ((at.0 - band.mid_x()) * sf, (at.1 - band.mid_y()) * sf);
         let change = 1.0 / self.zoom - 1.0 / before;
         self.pan = (self.pan.0 + dx * change, self.pan.1 + dy * change);
+    }
+
+    /// Smoothly glides zoom by `factor` about `at` (window DIPs), or jumps immediately
+    /// when Reduce Motion is enabled.
+    pub fn glide_zoom_at(&mut self, factor: f64, at: (f64, f64)) {
+        if crate::motion::reduced() {
+            self.zoom_at(factor, at);
+            return;
+        }
+        let now = Instant::now();
+        let base = self.zoom_glide.map_or(self.zoom.max(MIN_ZOOM), |g| g.target_zoom);
+        let target_zoom = (base * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.fit = false;
+        self.zoom_glide = Some(ZoomGlide {
+            target_zoom,
+            anchor: at,
+            last_tick: self.zoom_glide.map_or(now, |g| g.last_tick),
+        });
+        self.last_motion_at = Some(now);
+    }
+
+    /// Smoothly glides zoom by `factor` about the centre of the print band (keyboard `⌘+`/`⌘-`).
+    pub fn zoom_step(&mut self, factor: f64) {
+        let band = print::band(rect_of(self.last_canvas_bounds));
+        self.glide_zoom_at(factor, (band.mid_x(), band.mid_y()));
+    }
+
+    /// Advances an active smooth zoom glide by one display frame.
+    fn step_glide(&mut self, window: &mut Window) {
+        let Some(mut glide) = self.zoom_glide else {
+            return;
+        };
+        let now = Instant::now();
+        let dt_ms = (now - glide.last_tick).as_secs_f64() * 1000.0;
+        glide.last_tick = now;
+        let (next_zoom, done) = step_zoom_glide(self.zoom.max(MIN_ZOOM), glide.target_zoom, dt_ms);
+        let factor = next_zoom / self.zoom.max(MIN_ZOOM);
+        self.apply_zoom_at(factor, glide.anchor);
+        if done {
+            self.zoom_glide = None;
+            self.last_motion_at = None;
+        } else {
+            self.zoom_glide = Some(glide);
+            self.last_motion_at = Some(now);
+            window.request_animation_frame();
+        }
+    }
+
+    /// Installs a background-built `PreparedImage` if its generation is still current.
+    fn accept_background(
+        &mut self,
+        kind: ImageSlotKind,
+        generation: u64,
+        content: ContentKey,
+        spec: DetailSpec,
+        prepared: Option<PreparedImage>,
+        update_whole: bool,
+    ) -> bool {
+        let slot = match kind {
+            ImageSlotKind::Primary => &mut self.primary,
+            ImageSlotKind::Original => &mut self.original,
+        };
+        if slot.generation != generation {
+            return false;
+        }
+        slot.in_flight = None;
+        let Some(prepared) = prepared else {
+            return false;
+        };
+        let spec = match (spec, prepared.region) {
+            (DetailSpec::RegionNative { .. }, Some(region)) => DetailSpec::RegionNative { region },
+            (DetailSpec::RegionExact { target_w, target_h, .. }, Some(region)) => {
+                DetailSpec::RegionExact {
+                    region,
+                    target_w,
+                    target_h,
+                }
+            }
+            (other, _) => other,
+        };
+        match (&spec, update_whole) {
+            (DetailSpec::WholeExact { target_w, target_h }, true) => {
+                if let Some(old) = slot.whole.replace(CachedWhole {
+                    content: content.clone(),
+                    size: (*target_w, *target_h),
+                    image: prepared.render_image,
+                }) {
+                    self.pending_drops.push(old.image);
+                }
+                if let Some(old_detail) = slot.detail.take() {
+                    if matches!(old_detail.spec, DetailSpec::WholeExact { .. }) {
+                        self.pending_drops.push(old_detail.image);
+                    } else {
+                        slot.detail = Some(old_detail);
+                    }
+                }
+            }
+            _ => {
+                if let Some(old) = slot.detail.replace(CachedDetail {
+                    content,
+                    spec,
+                    image: prepared.render_image,
+                }) {
+                    self.pending_drops.push(old.image);
+                }
+            }
+        }
+        true
     }
 
     /// Computes fit zoom (`physical_pixels_per_doc_pixel`, capped at 1.0 so small images aren't blurred).
@@ -321,146 +557,426 @@ impl CanvasState {
     }
 }
 
-/// Ensures we have a cached `PreparedImage` (exact-fit Lanczos when downscaling, or
-/// visible native-resolution color-managed tile when zoomed >= 100%).
+/// One exponential step in log-zoom space toward `target_zoom`.
+/// Returns `(next_zoom, finished)`.
+fn step_zoom_glide(current_zoom: f64, target_zoom: f64, dt_ms: f64) -> (f64, bool) {
+    let cur_ln = current_zoom.max(MIN_ZOOM).ln();
+    let dst_ln = target_zoom.max(MIN_ZOOM).ln();
+    let alpha = 1.0 - (-dt_ms.clamp(0.0, 50.0) / ZOOM_GLIDE_TAU_MS).exp();
+    let next_ln = cur_ln + (dst_ln - cur_ln) * alpha;
+    if (dst_ln - next_ln).abs() < 5e-4 {
+        (target_zoom.clamp(MIN_ZOOM, MAX_ZOOM), true)
+    } else {
+        (next_ln.exp().clamp(MIN_ZOOM, MAX_ZOOM), false)
+    }
+}
+
+/// True if `outer` completely covers `inner`.
+fn region_contains(outer: SourceRegion, inner: SourceRegion) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x.saturating_add(inner.width) <= outer.x.saturating_add(outer.width)
+        && inner.y.saturating_add(inner.height) <= outer.y.saturating_add(outer.height)
+}
+
+/// Expands `region` by `margin_frac` on each side (at least `min_margin` source pixels),
+/// clamped to `0..oriented_w × 0..oriented_h`.
+fn pad_region(
+    region: SourceRegion,
+    oriented_w: u32,
+    oriented_h: u32,
+    margin_frac: f64,
+    min_margin: u32,
+) -> SourceRegion {
+    let margin_x = ((region.width as f64 * margin_frac).round() as u32).max(min_margin);
+    let margin_y = ((region.height as f64 * margin_frac).round() as u32).max(min_margin);
+    let x0 = region.x.saturating_sub(margin_x);
+    let y0 = region.y.saturating_sub(margin_y);
+    let x1 = region.x.saturating_add(region.width).saturating_add(margin_x).min(oriented_w);
+    let y1 = region.y.saturating_add(region.height).saturating_add(margin_y).min(oriented_h);
+    SourceRegion {
+        x: x0,
+        y: y0,
+        width: x1.saturating_sub(x0).max(1),
+        height: y1.saturating_sub(y0).max(1),
+    }
+}
+
+/// True if a `RegionExact` tile's pixel density matches `effective_zoom` closely enough
+/// to render 1:1 without noticeable scaling softness.
+fn region_scale_matches(region: SourceRegion, target_w: u32, target_h: u32, effective_zoom: f64) -> bool {
+    if region.width == 0 || region.height == 0 || effective_zoom <= 0.0 {
+        return false;
+    }
+    let sx = (target_w as f64 / region.width as f64) / effective_zoom;
+    let sy = (target_h as f64 / region.height as f64) / effective_zoom;
+    (sx - 1.0).abs() < 0.004 && (sy - 1.0).abs() < 0.004
+}
+
+/// Determines the crisp target `DetailSpec` for the current view.
 #[allow(clippy::too_many_arguments)]
-fn resolve_prepared(
-    slot: &mut Option<(DisplayCacheKey, PreparedImage)>,
-    pending_drops: &mut Vec<Arc<RenderImage>>,
+fn wanted_detail_spec(
+    fit: bool,
+    effective_zoom: f64,
+    oriented_w: u32,
+    oriented_h: u32,
+    target_w: u32,
+    target_h: u32,
+    fit_w: u32,
+    fit_h: u32,
+    visible_region: SourceRegion,
+    force_exact_fit: bool,
+) -> DetailSpec {
+    if force_exact_fit {
+        return DetailSpec::WholeExact {
+            target_w: fit_w,
+            target_h: fit_h,
+        };
+    }
+    let use_native = effective_zoom >= 0.999 || (oriented_w <= target_w && oriented_h <= target_h);
+    if use_native {
+        let small_photo = oriented_w <= MAX_WHOLE_EXACT_DIM
+            && oriented_h <= MAX_WHOLE_EXACT_DIM
+            && (oriented_w as u64 * oriented_h as u64) <= MAX_WHOLE_EXACT_PIXELS;
+        let region = if small_photo {
+            SourceRegion {
+                x: 0,
+                y: 0,
+                width: oriented_w,
+                height: oriented_h,
+            }
+        } else {
+            pad_region(visible_region, oriented_w, oriented_h, 0.40, 128)
+        };
+        return DetailSpec::RegionNative { region };
+    }
+    let whole_compact = fit
+        || (target_w <= MAX_WHOLE_EXACT_DIM
+            && target_h <= MAX_WHOLE_EXACT_DIM
+            && (target_w as u64 * target_h as u64) <= MAX_WHOLE_EXACT_PIXELS);
+    if whole_compact {
+        DetailSpec::WholeExact { target_w, target_h }
+    } else {
+        let padded = pad_region(visible_region, oriented_w, oriented_h, 0.30, 64);
+        let tile_tw = ((padded.width as f64 * effective_zoom).round() as u32).max(1);
+        let tile_th = ((padded.height as f64 * effective_zoom).round() as u32).max(1);
+        DetailSpec::RegionExact {
+            region: padded,
+            target_w: tile_tw,
+            target_h: tile_th,
+        }
+    }
+}
+
+/// True if the slot already holds a texture that satisfies `wanted` for the current frame.
+fn slot_satisfies(
+    slot: &ImageSlot,
+    wanted: &DetailSpec,
+    visible_region: SourceRegion,
+    effective_zoom: f64,
+) -> bool {
+    match wanted {
+        DetailSpec::WholeExact { target_w, target_h } => {
+            slot.whole.as_ref().is_some_and(|w| w.size == (*target_w, *target_h))
+                || slot.detail.as_ref().is_some_and(|d| d.spec == *wanted)
+        }
+        DetailSpec::RegionNative { .. } => slot.detail.as_ref().is_some_and(|d| {
+            matches!(d.spec, DetailSpec::RegionNative { region } if region_contains(region, visible_region))
+        }),
+        DetailSpec::RegionExact { .. } => slot.detail.as_ref().is_some_and(|d| {
+            matches!(
+                d.spec,
+                DetailSpec::RegionExact { region, target_w, target_h }
+                    if region_contains(region, visible_region)
+                        && region_scale_matches(region, target_w, target_h, effective_zoom)
+            )
+        }),
+    }
+}
+
+/// Builds a `PreparedImage` for `spec` on whichever thread calls it.
+fn build_spec(
     picture: &Picture,
     orientation: Orientation,
     crop: &CropSettings,
     border: Option<BorderSettings>,
     film: &str,
-    zoom: f64,
-    target_w: u32,
-    target_h: u32,
-    visible_region: Option<SourceRegion>,
-    force_exact_fit: bool,
-    profile: &DisplayColorProfile,
+    spec: &DetailSpec,
+    cm: Option<&negs_app::icc::Transform>,
 ) -> Option<PreparedImage> {
-    let cm = profile.transform.as_deref();
-    let (oriented_w, oriented_h) =
-        oriented_cropped_dimensions(picture.width, picture.height, orientation, crop);
-
-    // Downscale / exact-fit path when zoom < 0.999 and image is larger than target,
-    // or when enlarging a tried stock's stand-in tile (`force_exact_fit`).
-    let use_zoomed_tile =
-        !force_exact_fit && (zoom >= 0.999 || (oriented_w <= target_w && oriented_h <= target_h));
-
-    if use_zoomed_tile {
-        let region = visible_region.unwrap_or(SourceRegion {
-            x: 0,
-            y: 0,
-            width: oriented_w,
-            height: oriented_h,
-        });
-        // Reuse existing cached tile if it already fully covers the requested visible region
-        // for the exact same picture/orientation/crop/ICC!
-        if let Some((key, cached)) = slot.as_ref() {
-            let same_image = key.picture_id == picture.id
-                && key.wide == picture.wide
-                && key.turns == orientation.turns
-                && key.flip == orientation.flip
-                && key.icc_label == profile.label
-                && key.display_key == profile.display_key
-                && key.crop_bits
-                    == [
-                        crop.rect.x.to_bits(),
-                        crop.rect.y.to_bits(),
-                        crop.rect.width.to_bits(),
-                        crop.rect.height.to_bits(),
-                        crop.angle.to_bits(),
-                    ];
-            if same_image {
-                if let Some(cr) = cached.region {
-                    if region.x >= cr.x
-                        && region.y >= cr.y
-                        && region.x + region.width <= cr.x + cr.width
-                        && region.y + region.height <= cr.y + cr.height
-                    {
-                        return Some(cached.clone());
-                    }
-                }
-            }
+    match *spec {
+        DetailSpec::WholeExact { target_w, target_h } => {
+            prepare_exact_fit(picture, orientation, crop, border, film, target_w, target_h, cm)
         }
-
-        // Expand the tile with a 25% pan margin on each side so small pans hit the cache!
-        let margin_x = (region.width / 4).max(64);
-        let margin_y = (region.height / 4).max(64);
-        let x0 = region.x.saturating_sub(margin_x);
-        let y0 = region.y.saturating_sub(margin_y);
-        let x1 = (region.x + region.width + margin_x).min(oriented_w);
-        let y1 = (region.y + region.height + margin_y).min(oriented_h);
-        let padded = SourceRegion {
-            x: x0,
-            y: y0,
-            width: x1.saturating_sub(x0).max(1),
-            height: y1.saturating_sub(y0).max(1),
-        };
-
-        let key = DisplayCacheKey::new(
-            picture,
-            padded.width,
-            padded.height,
-            Some(padded),
-            orientation,
-            crop,
-            None,
-            profile,
-        );
-        if let Some((cached_key, cached)) = slot.as_ref() {
-            if *cached_key == key {
-                return Some(cached.clone());
-            }
-        }
-        let prepared = prepare_zoomed_tile(picture, orientation, crop, padded, cm)?;
-        if let Some((_, old)) = slot.replace((key, prepared.clone())) {
-            pending_drops.push(old.render_image);
-        }
-        Some(prepared)
-    } else {
-        let key = DisplayCacheKey::new(
-            picture,
+        DetailSpec::RegionExact {
+            region,
             target_w,
             target_h,
-            None,
-            orientation,
-            crop,
-            border,
-            profile,
-        );
-        if let Some((cached_key, cached)) = slot.as_ref() {
-            if *cached_key == key {
-                return Some(cached.clone());
-            }
+        } => prepare_exact_fit_region(picture, orientation, crop, region, target_w, target_h, cm),
+        DetailSpec::RegionNative { region } => {
+            prepare_zoomed_tile(picture, orientation, crop, region, cm)
         }
-        let prepared =
-            prepare_exact_fit(picture, orientation, crop, border, film, target_w, target_h, cm)?;
-        if let Some((_, old)) = slot.replace((key, prepared.clone())) {
-            pending_drops.push(old.render_image);
-        }
-        Some(prepared)
     }
 }
 
-/// Computes exact GPUI `Bounds<Pixels>` that map to whole physical pixels `(ox_phys, oy_phys, w_phys, h_phys)`
-/// so GPUI's `paint_image` (`floor` origin, `ceil` size) renders 1:1 with zero fractional-DPI blur.
-fn physical_to_dip_bounds(
-    ox_phys: f32,
-    oy_phys: f32,
-    w_phys: f32,
-    h_phys: f32,
-    scale_factor: f32,
+/// Spawns a single background build for `slot_kind` on GPUI's background executor.
+#[allow(clippy::too_many_arguments)]
+fn spawn_slot_job(
+    canvas: &mut CanvasState,
+    slot_kind: ImageSlotKind,
+    content: ContentKey,
+    spec: DetailSpec,
+    update_whole: bool,
+    picture: Picture,
+    orientation: Orientation,
+    crop: CropSettings,
+    border: Option<BorderSettings>,
+    film: String,
+    profile: DisplayColorProfile,
+    cx: &mut Context<NegsApp>,
+) {
+    let slot = canvas.slot_mut(slot_kind);
+    slot.generation = slot.generation.wrapping_add(1);
+    let generation = slot.generation;
+    slot.in_flight = Some((content.clone(), spec.clone()));
+
+    let spec_bg = spec.clone();
+    let bg = cx.background_executor().spawn(async move {
+        build_spec(
+            &picture,
+            orientation,
+            &crop,
+            border,
+            &film,
+            &spec_bg,
+            profile.transform.as_deref(),
+        )
+    });
+    cx.spawn(async move |this, cx| {
+        let prepared = bg.await;
+        let _ = this.update(cx, |app, cx| {
+            if app.canvas.accept_background(
+                slot_kind,
+                generation,
+                content,
+                spec,
+                prepared,
+                update_whole,
+            ) {
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+/// Resolves the cached `(whole, detail)` pair for `slot_kind` without blocking the UI thread
+/// during zoom, pan, or live resize. Only a cold content change (new photo / new develop)
+/// performs a single fast synchronous fill so there is never a blank frame.
+#[allow(clippy::too_many_arguments)]
+fn resolve_slot(
+    canvas: &mut CanvasState,
+    slot_kind: ImageSlotKind,
+    picture: &Picture,
+    orientation: Orientation,
+    crop: &CropSettings,
+    border: Option<BorderSettings>,
+    film: &str,
+    fit: bool,
+    effective_zoom: f64,
+    oriented_w: u32,
+    oriented_h: u32,
+    target_w: u32,
+    target_h: u32,
+    fit_w: u32,
+    fit_h: u32,
+    visible_region: SourceRegion,
+    force_exact_fit: bool,
+    in_motion: bool,
+    profile: &DisplayColorProfile,
+    cx: &mut Context<NegsApp>,
+) -> (Option<CachedWhole>, Option<CachedDetail>) {
+    let content = ContentKey::new(picture, orientation, crop, border, film, profile);
+    let mut drops = std::mem::take(&mut canvas.pending_drops);
+    canvas
+        .slot_mut(slot_kind)
+        .invalidate_if_content_changed(&content, &mut drops);
+    canvas.pending_drops = drops;
+
+    let wanted = wanted_detail_spec(
+        fit,
+        effective_zoom,
+        oriented_w,
+        oriented_h,
+        target_w,
+        target_h,
+        fit_w,
+        fit_h,
+        visible_region,
+        force_exact_fit,
+    );
+
+    // Cold start for new content: build one immediately usable texture so we never flash blank.
+    let slot = canvas.slot_mut(slot_kind);
+    if slot.whole.is_none() && slot.detail.is_none() {
+        let cm = profile.transform.as_deref();
+        if matches!(wanted, DetailSpec::RegionNative { .. }) {
+            if let Some(prepared) = build_spec(picture, orientation, crop, border, film, &wanted, cm) {
+                let actual_spec = match (wanted.clone(), prepared.region) {
+                    (DetailSpec::RegionNative { .. }, Some(region)) => {
+                        DetailSpec::RegionNative { region }
+                    }
+                    (other, _) => other,
+                };
+                slot.detail = Some(CachedDetail {
+                    content: content.clone(),
+                    spec: actual_spec,
+                    image: prepared.render_image,
+                });
+            }
+            // Populate `whole` at Fit size in the background so zooming out is instant.
+            spawn_slot_job(
+                canvas,
+                slot_kind,
+                content.clone(),
+                DetailSpec::WholeExact {
+                    target_w: fit_w,
+                    target_h: fit_h,
+                },
+                true,
+                picture.clone(),
+                orientation,
+                *crop,
+                border,
+                film.to_string(),
+                profile.clone(),
+                cx,
+            );
+        } else {
+            let init_spec = DetailSpec::WholeExact {
+                target_w: fit_w,
+                target_h: fit_h,
+            };
+            if let Some(prepared) = build_spec(picture, orientation, crop, border, film, &init_spec, cm) {
+                slot.whole = Some(CachedWhole {
+                    content: content.clone(),
+                    size: (fit_w, fit_h),
+                    image: prepared.render_image,
+                });
+            }
+        }
+    }
+
+    // Check whether cached textures already satisfy the current frame.
+    let slot = canvas.slot_mut(slot_kind);
+    let satisfied = slot_satisfies(slot, &wanted, visible_region, effective_zoom);
+    let has_in_flight = slot.in_flight.is_some();
+
+    if !satisfied && !has_in_flight {
+        if !in_motion {
+            let update_whole = matches!(
+                wanted,
+                DetailSpec::WholeExact { target_w: w, target_h: h }
+                    if fit || (w == fit_w && h == fit_h) || slot.whole.is_none()
+            );
+            spawn_slot_job(
+                canvas,
+                slot_kind,
+                content,
+                wanted,
+                update_whole,
+                picture.clone(),
+                orientation,
+                *crop,
+                border,
+                film.to_string(),
+                profile.clone(),
+                cx,
+            );
+        } else if matches!(wanted, DetailSpec::RegionNative { .. }) {
+            // While zooming in >= 100% or panning fast, opportunistically upgrade native tiles
+            // off the UI thread so even slow continuous pinches sharpen without dropping frames.
+            let due = slot
+                .last_progressive_at
+                .is_none_or(|t| t.elapsed() >= PROGRESSIVE_INTERVAL);
+            if due {
+                slot.last_progressive_at = Some(Instant::now());
+                spawn_slot_job(
+                    canvas,
+                    slot_kind,
+                    content,
+                    wanted,
+                    false,
+                    picture.clone(),
+                    orientation,
+                    *crop,
+                    border,
+                    film.to_string(),
+                    profile.clone(),
+                    cx,
+                );
+            }
+        }
+    } else if !in_motion && !has_in_flight && slot.whole.is_none() {
+        spawn_slot_job(
+            canvas,
+            slot_kind,
+            content,
+            DetailSpec::WholeExact {
+                target_w: fit_w,
+                target_h: fit_h,
+            },
+            true,
+            picture.clone(),
+            orientation,
+            *crop,
+            border,
+            film.to_string(),
+            profile.clone(),
+            cx,
+        );
+    }
+
+    let slot = canvas.slot_mut(slot_kind);
+    (slot.whole.clone(), slot.detail.clone())
+}
+
+/// Computes GPUI `Bounds<Pixels>` from continuous physical coordinates `(ox_phys, oy_phys, w_phys, h_phys)`.
+///
+/// When `exact_size` is `Some((ew, eh))` and matches `(w_phys, h_phys)` within 0.75px, snaps to
+/// exact `(ew, eh)` physical pixels so 1:1 Lanczos images render with zero fractional-DPI blur.
+/// Otherwise rounds both edges independently (`x0 = ox.round()`, `x1 = (ox + w).round()`) so
+/// continuous zoom/pan stays within ±0.5 physical pixel with no odd/even width-parity jitter.
+fn physical_rect_to_dip_bounds(
+    ox_phys: f64,
+    oy_phys: f64,
+    w_phys: f64,
+    h_phys: f64,
+    exact_size: Option<(u32, u32)>,
+    scale_factor: f64,
 ) -> Bounds<Pixels> {
     let sf = scale_factor.max(1.0);
-    // Tiny -1e-4 guard prevents `ceil()` from adding +1px due to float rounding at fractional DPI (e.g. 1.25/1.5).
+    let x0 = ox_phys.round();
+    let y0 = oy_phys.round();
+    let (rw, rh) = match exact_size {
+        Some((ew, eh))
+            if (w_phys - ew as f64).abs() < 0.75 && (h_phys - eh as f64).abs() < 0.75 =>
+        {
+            (ew as f64, eh as f64)
+        }
+        _ => {
+            let x1 = (ox_phys + w_phys).round();
+            let y1 = (oy_phys + h_phys).round();
+            ((x1 - x0).max(1.0), (y1 - y0).max(1.0))
+        }
+    };
+    // Tiny ±1e-4 guard prevents GPUI's `floor` origin / `ceil` size from shifting by 1px at fractional DPI.
     let eps = 1e-4;
     Bounds {
-        origin: point(px((ox_phys.round() + eps) / sf), px((oy_phys.round() + eps) / sf)),
+        origin: point(px(((x0 + eps) / sf) as f32), px(((y0 + eps) / sf) as f32)),
         size: size(
-            px(((w_phys.round() - eps).max(1.0)) / sf),
-            px(((h_phys.round() - eps).max(1.0)) / sf),
+            px((((rw - eps).max(1.0)) / sf) as f32),
+            px((((rh - eps).max(1.0)) / sf) as f32),
         ),
     }
 }
@@ -491,10 +1007,17 @@ pub fn is_zoomed(fit: bool, zoom: f64, fit_zoom: f64) -> bool {
 /// changed anything.
 #[cfg(target_os = "macos")]
 pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
+    if event.ended {
+        if app.canvas.pinching {
+            app.canvas.pinching = false;
+            app.canvas.last_motion_at = None;
+            return true;
+        }
+        return false;
+    }
     let canvas = rect_of(app.canvas.last_canvas_bounds);
     let over = canvas.contains(negs_app::crop::Point { x: event.at.0, y: event.at.1 });
     if !over
-        || event.magnification == 0.0
         || app.grid.shown
         || app.model.source.is_none()
         || app.model.cropping()
@@ -502,7 +1025,18 @@ pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
     {
         return false;
     }
-    app.canvas.zoom_at(1.0 + event.magnification, event.at);
+    if event.began {
+        app.canvas.pinching = true;
+        app.canvas.zoom_glide = None;
+        app.canvas.last_motion_at = Some(Instant::now());
+    }
+    if event.magnification == 0.0 {
+        return false;
+    }
+    app.canvas.pinching = true;
+    // Exponential magnification is symmetric between pinch-in and pinch-out and always positive.
+    let factor = event.magnification.clamp(-0.6, 0.6).exp();
+    app.canvas.zoom_at(factor, event.at);
     app.model.fit_image = false;
     true
 }
@@ -570,6 +1104,7 @@ pub fn render_canvas(
 ) -> impl IntoElement {
     let theme = app.theme.clone();
     app.canvas.flush_drops(window);
+    app.canvas.step_glide(window);
     app.canvas.sheet = sheet::from_prefs(&app.model.prefs);
     let ink = sheet::ink(app.canvas.sheet, &theme.tokens);
 
@@ -787,72 +1322,140 @@ pub fn render_canvas(
 
                 // Effective zoom (physical pixels per document pixel): fitted
                 // between the caption's and the label's bands.
+                let sf_f64 = sf as f64;
                 let fitted_zoom = fit_zoom(canvas_rect, sf, doc_w as f64, doc_h as f64);
                 let effective_zoom = if fit { fitted_zoom } else { zoom };
                 let zoomed = is_zoomed(fit, effective_zoom, fitted_zoom);
 
                 let target_w = ((doc_w as f64 * effective_zoom).round() as u32).max(1);
                 let target_h = ((doc_h as f64 * effective_zoom).round() as u32).max(1);
+                let fit_w = ((doc_w as f64 * fitted_zoom).round() as u32).max(1);
+                let fit_h = ((doc_h as f64 * fitted_zoom).round() as u32).max(1);
 
-                // The print centres in its band.
+                // The print centres in its band. Keep all geometry in f64 to avoid
+                // parity jumps and high-zoom precision drift.
                 let band = print::band(canvas_rect);
-                let canvas_cx_phys = band.mid_x() as f32 * sf;
-                let canvas_cy_phys = band.mid_y() as f32 * sf;
-                let pan_x_phys = (pan.0 * effective_zoom) as f32;
-                let pan_y_phys = (pan.1 * effective_zoom) as f32;
+                let canvas_cx_phys = band.mid_x() * sf_f64;
+                let canvas_cy_phys = band.mid_y() * sf_f64;
+                let pan_x_phys = pan.0 * effective_zoom;
+                let pan_y_phys = pan.1 * effective_zoom;
 
-                let doc_ox_phys = canvas_cx_phys - target_w as f32 * 0.5 + pan_x_phys;
-                let doc_oy_phys = canvas_cy_phys - target_h as f32 * 0.5 + pan_y_phys;
-                let photo_bounds = physical_to_dip_bounds(
+                let doc_w_phys = doc_w as f64 * effective_zoom;
+                let doc_h_phys = doc_h as f64 * effective_zoom;
+                let doc_ox_phys = canvas_cx_phys - doc_w_phys * 0.5 + pan_x_phys;
+                let doc_oy_phys = canvas_cy_phys - doc_h_phys * 0.5 + pan_y_phys;
+                let photo_bounds = physical_rect_to_dip_bounds(
                     doc_ox_phys,
                     doc_oy_phys,
-                    target_w as f32,
-                    target_h as f32,
-                    sf,
+                    doc_w_phys,
+                    doc_h_phys,
+                    None,
+                    sf_f64,
                 );
-                // The photograph alone (no border), for Prep's pickers.
-                let image_w = oriented_w as f64 * effective_zoom / sf as f64;
-                let image_h = oriented_h as f64 * effective_zoom / sf as f64;
+                // The photograph alone (no border), for Prep's pickers and tile alignment.
+                let photo_w_phys = oriented_w as f64 * effective_zoom;
+                let photo_h_phys = oriented_h as f64 * effective_zoom;
+                let photo_ox_phys = canvas_cx_phys - photo_w_phys * 0.5 + pan_x_phys;
+                let photo_oy_phys = canvas_cy_phys - photo_h_phys * 0.5 + pan_y_phys;
                 let doc = rect_of(photo_bounds);
-                let image_rect = Rect::new(doc.mid_x() - image_w / 2.0, doc.mid_y() - image_h / 2.0, image_w, image_h);
+                let image_rect = Rect::new(
+                    photo_ox_phys / sf_f64,
+                    photo_oy_phys / sf_f64,
+                    photo_w_phys / sf_f64,
+                    photo_h_phys / sf_f64,
+                );
 
-                // Compute visible source region for zoomed-in (>= 100%) native tile mode.
-                let use_zoomed_tile =
-                    effective_zoom >= 0.999 || (oriented_w <= target_w && oriented_h <= target_h);
-                let visible_region = if use_zoomed_tile {
-                    let vp_x0 = band.x as f32 * sf;
-                    let vp_y0 = band.y as f32 * sf;
-                    let vp_x1 = vp_x0 + band.width as f32 * sf;
-                    let vp_y1 = vp_y0 + band.height as f32 * sf;
+                // Always compute the visible source region of the oriented photo in `band`
+                // (used for both >= 100% native tiles and large zoomed < 100% exact tiles).
+                let visible_region = {
+                    let vp_x0 = band.x * sf_f64;
+                    let vp_y0 = band.y * sf_f64;
+                    let vp_x1 = vp_x0 + band.width * sf_f64;
+                    let vp_y1 = vp_y0 + band.height * sf_f64;
 
-                    let photo_w_phys = (oriented_w as f64 * effective_zoom) as f32;
-                    let photo_h_phys = (oriented_h as f64 * effective_zoom) as f32;
-                    let photo_ox_phys = canvas_cx_phys - photo_w_phys * 0.5 + pan_x_phys;
-                    let photo_oy_phys = canvas_cy_phys - photo_h_phys * 0.5 + pan_y_phys;
-
-                    let sx0 = (((vp_x0 - photo_ox_phys) as f64 / effective_zoom).floor() as i64)
+                    let sx0 = (((vp_x0 - photo_ox_phys) / effective_zoom).floor() as i64)
                         .clamp(0, oriented_w.saturating_sub(1) as i64)
                         as u32;
-                    let sy0 = (((vp_y0 - photo_oy_phys) as f64 / effective_zoom).floor() as i64)
+                    let sy0 = (((vp_y0 - photo_oy_phys) / effective_zoom).floor() as i64)
                         .clamp(0, oriented_h.saturating_sub(1) as i64)
                         as u32;
-                    let sx1 = (((vp_x1 - photo_ox_phys) as f64 / effective_zoom).ceil() as i64)
+                    let sx1 = (((vp_x1 - photo_ox_phys) / effective_zoom).ceil() as i64)
                         .clamp(sx0 as i64 + 1, oriented_w as i64)
                         as u32;
-                    let sy1 = (((vp_y1 - photo_oy_phys) as f64 / effective_zoom).ceil() as i64)
+                    let sy1 = (((vp_y1 - photo_oy_phys) / effective_zoom).ceil() as i64)
                         .clamp(sy0 as i64 + 1, oriented_h as i64)
                         as u32;
-                    Some(SourceRegion {
+                    SourceRegion {
                         x: sx0,
                         y: sy0,
                         width: (sx1 - sx0).max(1),
                         height: (sy1 - sy0).max(1),
-                    })
-                } else {
-                    None
+                    }
                 };
+                let use_native = !is_trial_stand_in
+                    && (effective_zoom >= 0.999
+                        || (oriented_w <= target_w && oriented_h <= target_h));
+                let band_size = (
+                    (band.width * sf_f64).round().max(1.0) as u32,
+                    (band.height * sf_f64).round().max(1.0) as u32,
+                );
 
-                let (prepared_primary, prepared_original) = entity.update(cx, |this, _cx| {
+                let (primary_slot, original_slot) = entity.update(cx, |this, cx| {
+                    let now = Instant::now();
+                    if this.canvas.pinching
+                        && this
+                            .canvas
+                            .last_motion_at
+                            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(250))
+                    {
+                        this.canvas.pinching = false;
+                    }
+                    if this.canvas.last_band_size != band_size {
+                        if this.canvas.last_band_size != (0, 0) {
+                            this.canvas.last_motion_at = Some(now);
+                        }
+                        this.canvas.last_band_size = band_size;
+                    }
+                    let in_motion = this.canvas.pinching
+                        || this.canvas.zoom_glide.is_some()
+                        || this.canvas.dragging_pan.is_some()
+                        || this
+                            .canvas
+                            .last_motion_at
+                            .is_some_and(|t| now.saturating_duration_since(t) < SETTLE_DELAY);
+
+                    // Schedule a single post-motion wake-up so exact resampling runs once input pauses
+                    // (and as a safety net if a trackpad pinch's `ended` event is dropped).
+                    if let Some(at) = this.canvas.last_motion_at
+                        && this.canvas.zoom_glide.is_none()
+                        && this.canvas.dragging_pan.is_none()
+                    {
+                        let delay = if this.canvas.pinching {
+                            Duration::from_millis(250)
+                        } else {
+                            SETTLE_DELAY
+                        };
+                        let wake = at + delay;
+                        if wake > now {
+                            if this.canvas.settle_wake != Some(wake) {
+                                this.canvas.settle_wake = Some(wake);
+                                let wait = wake.saturating_duration_since(now);
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor().timer(wait).await;
+                                    let _ = this.update(cx, |app, cx| {
+                                        if app.canvas.settle_wake == Some(wake) {
+                                            app.canvas.settle_wake = None;
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }
+                        } else if !this.canvas.pinching {
+                            this.canvas.last_motion_at = None;
+                        }
+                    }
+
                     this.canvas.zoom = effective_zoom;
                     this.canvas.zoomed = zoomed;
                     this.canvas.last_photo_bounds = photo_bounds;
@@ -862,45 +1465,61 @@ pub fn render_canvas(
                     let need_original = (before_after || split_mode) && original_pic.is_some();
 
                     let prim = if need_primary {
-                        resolve_prepared(
-                            &mut this.canvas.cached_primary,
-                            &mut this.canvas.pending_drops,
+                        resolve_slot(
+                            &mut this.canvas,
+                            ImageSlotKind::Primary,
                             &primary_pic,
                             orientation,
                             &primary_crop,
                             active_border,
                             &film,
+                            fit,
                             effective_zoom,
+                            oriented_w,
+                            oriented_h,
                             target_w,
                             target_h,
+                            fit_w,
+                            fit_h,
                             visible_region,
                             is_trial_stand_in,
+                            in_motion,
                             &profile,
+                            cx,
                         )
                     } else {
-                        None
+                        (None, None)
                     };
 
                     let orig = if need_original {
-                        original_pic.as_ref().and_then(|orig_pic| {
-                            resolve_prepared(
-                                &mut this.canvas.cached_original,
-                                &mut this.canvas.pending_drops,
+                        if let Some(orig_pic) = original_pic.as_ref() {
+                            resolve_slot(
+                                &mut this.canvas,
+                                ImageSlotKind::Original,
                                 orig_pic,
                                 orientation,
                                 &crop,
                                 active_border,
                                 &film,
+                                fit,
                                 effective_zoom,
+                                oriented_w,
+                                oriented_h,
                                 target_w,
                                 target_h,
+                                fit_w,
+                                fit_h,
                                 visible_region,
                                 false,
+                                in_motion,
                                 &profile,
+                                cx,
                             )
-                        })
+                        } else {
+                            (None, None)
+                        }
                     } else {
-                        None
+                        (None, None)
                     };
                     (prim, orig)
                 });
@@ -925,48 +1544,156 @@ pub fn render_canvas(
 
                 // Clip the photograph to its band.
                 window.with_content_mask(Some(ContentMask { bounds: print::bounds(band) }), |window| {
-                    // When zoomed in with a Solid/Keyline border, paint the color-managed mat quad behind the native photo tile.
-                    if use_zoomed_tile {
-                        if let Some(b) = active_border {
-                            let mat_color =
-                                color_manage_border_hsla(b.color, profile.transform.as_deref());
-                            window.paint_quad(fill(photo_bounds, mat_color));
+                    let paint_border_quads = |window: &mut Window| {
+                        let Some(b) = active_border else {
+                            return;
+                        };
+                        let cm = profile.transform.as_deref();
+                        let mat_color = color_manage_border_hsla(b.color, cm);
+                        window.paint_quad(fill(photo_bounds, mat_color));
+                        if b.style == BorderStyle::Keyline {
+                            let k_phys = (b.keyline(oriented_w, oriented_h) as f64 * effective_zoom)
+                                .round()
+                                .max(1.0);
+                            let line_color = color_manage_border_hsla(b.line_color, cm);
+                            let keyline_bounds = physical_rect_to_dip_bounds(
+                                photo_ox_phys - k_phys,
+                                photo_oy_phys - k_phys,
+                                photo_w_phys + k_phys * 2.0,
+                                photo_h_phys + k_phys * 2.0,
+                                None,
+                                sf_f64,
+                            );
+                            window.paint_quad(fill(keyline_bounds, line_color));
                         }
-                    }
+                    };
 
-                    let paint_prepared = |window: &mut Window, prep: &PreparedImage| {
+                    let paint_slot = |window: &mut Window, (whole, detail): &(Option<CachedWhole>, Option<CachedDetail>)| {
                         if hide_photo {
                             return;
                         }
-                        let draw_bounds = if let Some(reg) = prep.region {
-                            let photo_w_phys = (oriented_w as f64 * effective_zoom) as f32;
-                            let photo_h_phys = (oriented_h as f64 * effective_zoom) as f32;
-                            let photo_ox_phys = canvas_cx_phys - photo_w_phys * 0.5 + pan_x_phys;
-                            let photo_oy_phys = canvas_cy_phys - photo_h_phys * 0.5 + pan_y_phys;
-                            let tile_ox = photo_ox_phys + (reg.x as f64 * effective_zoom) as f32;
-                            let tile_oy = photo_oy_phys + (reg.y as f64 * effective_zoom) as f32;
-                            let tile_w = (reg.width as f64 * effective_zoom) as f32;
-                            let tile_h = (reg.height as f64 * effective_zoom) as f32;
-                            physical_to_dip_bounds(tile_ox, tile_oy, tile_w, tile_h, sf)
-                        } else {
-                            photo_bounds
-                        };
-                        let _ = window.paint_image(
-                            draw_bounds,
-                            Corners::default(),
-                            prep.render_image.clone(),
-                            0,
-                            false,
-                        );
+                        if let Some(d) = detail {
+                            match d.spec {
+                                DetailSpec::WholeExact { target_w: ew, target_h: eh }
+                                    if !use_native =>
+                                {
+                                    let b = physical_rect_to_dip_bounds(
+                                        doc_ox_phys,
+                                        doc_oy_phys,
+                                        doc_w_phys,
+                                        doc_h_phys,
+                                        Some((ew, eh)),
+                                        sf_f64,
+                                    );
+                                    let _ = window.paint_image(
+                                        b,
+                                        Corners::default(),
+                                        d.image.clone(),
+                                        0,
+                                        false,
+                                    );
+                                    return;
+                                }
+                                DetailSpec::RegionExact {
+                                    region,
+                                    target_w: ew,
+                                    target_h: eh,
+                                } if !use_native
+                                    && region_contains(region, visible_region)
+                                    && region_scale_matches(region, ew, eh, effective_zoom) =>
+                                {
+                                    paint_border_quads(window);
+                                    let tile_ox = photo_ox_phys + region.x as f64 * effective_zoom;
+                                    let tile_oy = photo_oy_phys + region.y as f64 * effective_zoom;
+                                    let tile_w = region.width as f64 * effective_zoom;
+                                    let tile_h = region.height as f64 * effective_zoom;
+                                    let b = physical_rect_to_dip_bounds(
+                                        tile_ox,
+                                        tile_oy,
+                                        tile_w,
+                                        tile_h,
+                                        Some((ew, eh)),
+                                        sf_f64,
+                                    );
+                                    let _ = window.paint_image(
+                                        b,
+                                        Corners::default(),
+                                        d.image.clone(),
+                                        0,
+                                        false,
+                                    );
+                                    return;
+                                }
+                                DetailSpec::RegionNative { region } if use_native => {
+                                    let covers_visible = region_contains(region, visible_region);
+                                    if !covers_visible {
+                                        if let Some(w) = whole {
+                                            let wb = physical_rect_to_dip_bounds(
+                                                doc_ox_phys,
+                                                doc_oy_phys,
+                                                doc_w_phys,
+                                                doc_h_phys,
+                                                Some(w.size),
+                                                sf_f64,
+                                            );
+                                            let _ = window.paint_image(
+                                                wb,
+                                                Corners::default(),
+                                                w.image.clone(),
+                                                0,
+                                                false,
+                                            );
+                                        } else {
+                                            paint_border_quads(window);
+                                        }
+                                    } else {
+                                        paint_border_quads(window);
+                                    }
+                                    let tile_ox = photo_ox_phys + region.x as f64 * effective_zoom;
+                                    let tile_oy = photo_oy_phys + region.y as f64 * effective_zoom;
+                                    let tile_w = region.width as f64 * effective_zoom;
+                                    let tile_h = region.height as f64 * effective_zoom;
+                                    let exact = ((effective_zoom - 1.0).abs() < 1e-4)
+                                        .then_some((region.width, region.height));
+                                    let b = physical_rect_to_dip_bounds(
+                                        tile_ox, tile_oy, tile_w, tile_h, exact, sf_f64,
+                                    );
+                                    let _ = window.paint_image(
+                                        b,
+                                        Corners::default(),
+                                        d.image.clone(),
+                                        0,
+                                        false,
+                                    );
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(w) = whole {
+                            let b = physical_rect_to_dip_bounds(
+                                doc_ox_phys,
+                                doc_oy_phys,
+                                doc_w_phys,
+                                doc_h_phys,
+                                Some(w.size),
+                                sf_f64,
+                            );
+                            let _ = window.paint_image(
+                                b,
+                                Corners::default(),
+                                w.image.clone(),
+                                0,
+                                false,
+                            );
+                        }
                     };
 
                     if split_mode {
-                        if let Some(after) = &prepared_primary {
-                            paint_prepared(window, after);
-                        }
+                        paint_slot(window, &primary_slot);
                         let div_x =
                             photo_bounds.origin.x + photo_bounds.size.width * split_fraction;
-                        if let Some(before) = &prepared_original {
+                        if original_slot.0.is_some() || original_slot.1.is_some() {
                             let left_mask = Bounds {
                                 origin: bounds.origin,
                                 size: size(
@@ -977,7 +1704,7 @@ pub fn render_canvas(
                             window.with_content_mask(
                                 Some(ContentMask { bounds: left_mask }),
                                 |window| {
-                                    paint_prepared(window, before);
+                                    paint_slot(window, &original_slot);
                                 },
                             );
                         }
@@ -1005,13 +1732,13 @@ pub fn render_canvas(
                             gpui::BorderStyle::Solid,
                         ));
                     } else if before_after {
-                        if let Some(orig) = &prepared_original {
-                            paint_prepared(window, orig);
-                        } else if let Some(prim) = &prepared_primary {
-                            paint_prepared(window, prim);
+                        if original_slot.0.is_some() || original_slot.1.is_some() {
+                            paint_slot(window, &original_slot);
+                        } else {
+                            paint_slot(window, &primary_slot);
                         }
-                    } else if let Some(prim) = &prepared_primary {
-                        paint_prepared(window, prim);
+                    } else {
+                        paint_slot(window, &primary_slot);
                     }
                     // Couldn't develop: the last develop all but gone under
                     // the sheet (SwiftUI greys it at 0.12).
@@ -1037,7 +1764,7 @@ pub fn render_canvas(
                 });
 
                 // Record `first_image_on_screen` once the first developed RenderImage paints!
-                if is_developed_frame && prepared_primary.is_some() {
+                if is_developed_frame && (primary_slot.0.is_some() || primary_slot.1.is_some()) {
                     entity.update(cx, |this, _cx| {
                         this.stamp_startup("first_image_on_screen");
                     });
@@ -1064,13 +1791,18 @@ pub fn render_canvas(
             if this.model.cropping() {
                 return;
             }
-            let dy = match event.delta {
-                ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
-                ScrollDelta::Lines(l) => l.y as f64 * 28.0,
+            let (dy, notch) = match event.delta {
+                ScrollDelta::Pixels(p) => (f32::from(p.y) as f64, false),
+                ScrollDelta::Lines(l) => (l.y as f64 * 28.0, true),
             };
             if dy.abs() > 0.01 && this.model.source.is_some() {
-                let factor = (1.0 + dy * 0.0025).clamp(0.75, 1.35);
-                this.canvas.zoom_by(factor);
+                let factor = (dy * 0.0025).clamp(-0.35, 0.35).exp();
+                let anchor = xy(event.position);
+                if notch {
+                    this.canvas.glide_zoom_at(factor, anchor);
+                } else {
+                    this.canvas.zoom_at(factor, anchor);
+                }
                 this.model.fit_image = false;
                 cx.notify();
             }
@@ -1094,6 +1826,7 @@ pub fn render_canvas(
                 let dy_photo =
                     (f32::from(event.position.y) - f32::from(start_pos.y)) as f64 * sf / z;
                 this.canvas.pan = (start_pan.0 + dx_photo, start_pan.1 + dy_photo);
+                this.canvas.last_motion_at = Some(Instant::now());
                 cx.notify();
             }
         }))
@@ -1110,6 +1843,18 @@ pub fn render_canvas(
                 if this.canvas.dragging_split || this.canvas.dragging_pan.is_some() {
                     this.canvas.dragging_split = false;
                     this.canvas.dragging_pan = None;
+                    this.canvas.last_motion_at = None;
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                if this.canvas.dragging_split || this.canvas.dragging_pan.is_some() {
+                    this.canvas.dragging_split = false;
+                    this.canvas.dragging_pan = None;
+                    this.canvas.last_motion_at = None;
                     cx.notify();
                 }
             }),
@@ -1679,5 +2424,98 @@ mod tests {
         let outside = shown_fraction(photo, (90.0, 100.0), false).unwrap();
         assert!(outside[0] < 0.0);
         assert_eq!(shown_fraction(Rect::new(0.0, 0.0, 0.0, 0.0), (1.0, 1.0), false), None);
+    }
+
+    #[test]
+    fn zoom_at_keeps_anchor_point_fixed() {
+        let mut state = CanvasState::default();
+        state.last_canvas_bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1000.0), px(722.0)),
+        };
+        state.scale_factor = 2.0;
+        state.zoom = 0.5;
+        state.fit = false;
+
+        let anchor = (720.0, 290.0);
+        let band = print::band(rect_of(state.last_canvas_bounds));
+        let sf = 2.0;
+        let doc_point = |s: &CanvasState| {
+            (
+                (anchor.0 - band.mid_x()) * sf / s.zoom - s.pan.0,
+                (anchor.1 - band.mid_y()) * sf / s.zoom - s.pan.1,
+            )
+        };
+        let before = doc_point(&state);
+        for mag in [0.15_f64, 0.25, 0.4, -0.3, -0.5] {
+            state.zoom_at(mag.exp(), anchor);
+            let after = doc_point(&state);
+            assert!((after.0 - before.0).abs() < 1e-9, "x drifted: {before:?} vs {after:?}");
+            assert!((after.1 - before.1).abs() < 1e-9, "y drifted: {before:?} vs {after:?}");
+        }
+    }
+
+    #[test]
+    fn zoom_glide_converges_smoothly_in_log_space() {
+        let mut z = 0.4;
+        let target = 1.6;
+        let mut steps = 0;
+        let mut finished = false;
+        while !finished && steps < 200 {
+            let (next, done) = step_zoom_glide(z, target, 8.33);
+            assert!(next >= z && next <= target + 1e-12);
+            z = next;
+            finished = done;
+            steps += 1;
+        }
+        assert!(finished, "glide should finish within 200 frames");
+        assert!((z - target).abs() < 1e-9);
+        assert!(steps > 10 && steps < 100, "unexpected glide length: {steps} frames");
+    }
+
+    #[test]
+    fn wanted_detail_spec_avoids_oversized_whole_resamples() {
+        let vis = SourceRegion { x: 1800, y: 1200, width: 1600, height: 1000 };
+        // At Fit, always exact whole document.
+        assert_eq!(
+            wanted_detail_spec(true, 0.3, 6000, 4000, 1800, 1200, 1800, 1200, vis, false),
+            DetailSpec::WholeExact { target_w: 1800, target_h: 1200 }
+        );
+        // Zoomed to 0.85× on a 24MP photo (5100×3400 whole doc) -> visible-region exact tile.
+        match wanted_detail_spec(false, 0.85, 6000, 4000, 5100, 3400, 1800, 1200, vis, false) {
+            DetailSpec::RegionExact { region, target_w, target_h } => {
+                assert!(region_contains(region, vis));
+                assert!(target_w < 5100 && target_h < 3400);
+                assert!(region_scale_matches(region, target_w, target_h, 0.85));
+            }
+            other => panic!("expected RegionExact, got {other:?}"),
+        }
+        // Zoomed >= 1.0 -> native region tile covering visible region with margin.
+        match wanted_detail_spec(false, 1.5, 6000, 4000, 9000, 6000, 1800, 1200, vis, false) {
+            DetailSpec::RegionNative { region } => {
+                assert!(region_contains(region, vis));
+                assert!(region.width > vis.width && region.height > vis.height);
+            }
+            other => panic!("expected RegionNative, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn physical_rect_bounds_stay_aligned_across_subpixel_origins() {
+        let sf = 2.0;
+        // Exact 1:1 target preserves exact physical dimensions through GPUI's floor/ceil.
+        let b = physical_rect_to_dip_bounds(100.3, 50.7, 1553.0, 1035.0, Some((1553, 1035)), sf);
+        let ox = (f32::from(b.origin.x) * sf as f32).floor();
+        let oy = (f32::from(b.origin.y) * sf as f32).floor();
+        let w = (f32::from(b.size.width) * sf as f32).ceil();
+        let h = (f32::from(b.size.height) * sf as f32).ceil();
+        assert_eq!((ox, oy, w, h), (100.0, 51.0, 1553.0, 1035.0));
+
+        // Continuous edge rounding keeps both left and right edges within 0.5px.
+        let b2 = physical_rect_to_dip_bounds(100.4, 20.4, 500.4, 300.4, None, sf);
+        let x0 = (f32::from(b2.origin.x) * sf as f32).floor() as f64;
+        let x1 = x0 + (f32::from(b2.size.width) * sf as f32).ceil() as f64;
+        assert!((x0 - 100.4).abs() <= 0.5);
+        assert!((x1 - 600.8).abs() <= 0.5);
     }
 }

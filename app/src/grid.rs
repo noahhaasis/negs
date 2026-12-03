@@ -604,14 +604,20 @@ fn finish(app: &mut NegsApp, opening: bool) {
 // MARK: Scrolling and size
 
 pub fn set_size(app: &mut NegsApp, size: f64) {
+    if set_size_live(app, size) {
+        app.model.prefs.save();
+    }
+}
+
+fn set_size_live(app: &mut NegsApp, size: f64) -> bool {
     let size = rules::clamp_size(size);
     if (size - app.model.prefs.grid_size).abs() < 0.5 {
-        return;
+        return false;
     }
     app.model.prefs.grid_size = size;
-    app.model.prefs.save();
     relayout(app);
     request(app);
+    true
 }
 
 /// A touchpad pinch over the open grid sizes its rows, as the foot's Size
@@ -620,7 +626,9 @@ pub fn set_size(app: &mut NegsApp, size: f64) {
 #[cfg(target_os = "macos")]
 pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
     if !app.grid.covers() || event.ended {
-        app.grid.pinch = None;
+        if app.grid.pinch.take().is_some() {
+            app.model.prefs.save();
+        }
         return false;
     }
     let now = Instant::now();
@@ -630,12 +638,11 @@ pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
     let mut p = app.grid.pinch.filter(|p| !fresh(p)).unwrap_or(Pinching { start: size, scale: 1.0, at: event.at, moved: now });
     // Held at the ends, so turning back resizes at once.
     let (low, high) = rules::GRID_SIZES;
-    p.scale = (p.scale * (1.0 + event.magnification)).clamp(low / p.start, high / p.start);
+    p.scale = (p.scale * event.magnification.clamp(-0.6, 0.6).exp()).clamp(low / p.start, high / p.start);
     p.at = event.at;
     p.moved = now;
     app.grid.pinch = Some(p);
-    set_size(app, p.start * p.scale);
-    (app.model.prefs.grid_size - size).abs() >= 0.5
+    set_size_live(app, p.start * p.scale)
 }
 
 fn slide(app: &mut NegsApp, x: f64) {
