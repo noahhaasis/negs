@@ -1132,6 +1132,17 @@ impl NegsApp {
             cx.notify();
             return true;
         }
+        // A menu or the colour popover opened with the mouse: Esc closes it
+        // (opened from the keyboard, `focus::key` has had it).
+        if key == "escape"
+            && (self.inspector.open_choice.is_some()
+                || self.inspector.open_tab_edits.is_some()
+                || self.inspector.open_color_picker.is_some())
+        {
+            self.inspector.close_popovers();
+            cx.notify();
+            return true;
+        }
         let plain = !m.platform && !m.control && !m.alt && !m.shift;
         // Comparing: Esc, ← →, S; not while a control in the inspector has the keys.
         let control = window.context_stack().iter().any(|c| c.contains(focus::CONTEXT));

@@ -1680,10 +1680,50 @@ fn render_tab_edits_popover(
 }
 
 /// Floating dropdown popover for choice controls (`Kind::Choice`, `FilmFormat`, etc.).
+/// Where a choice menu's top goes, in the inspector column (which starts
+/// under the title bar): just under its row, or just above it when the
+/// menu doesn't fit below, and inside the column either way.
+fn choice_menu_top(open: &OpenChoice, options: usize, focus: &crate::focus::Ring, window: &Window) -> f32 {
+    let bar = crate::titlebar::TITLEBAR_HEIGHT;
+    // The row as drawn (it follows scrolling); else round where it was
+    // clicked.
+    let (row_top, row_bottom) = focus
+        .bounds_of(crate::focus::Stop::Row(open.row_id))
+        .map(|b| (f32::from(b.origin.y), f32::from(b.origin.y + b.size.height)))
+        .unwrap_or((open.anchor_y - 12.0, open.anchor_y + 12.0));
+    let column = f32::from(window.viewport_size().height) - bar;
+    menu_top(row_top - bar, row_bottom - bar, choice_menu_height(options), column)
+}
+
+/// A choice menu's height: options of 12 px text with 6 px above and
+/// below (about 31.4 px each), 4 px padding and the border; at most 280.
+fn choice_menu_height(options: usize) -> f32 {
+    (options as f32 * 32.0 + 10.0).min(280.0)
+}
+
+/// The top of a menu `height` tall for a row from `row_top` to `row_bottom`
+/// in a column `column` tall: below the row if it fits, else above it if
+/// that fits, else wherever in the column it shows most.
+fn menu_top(row_top: f32, row_bottom: f32, height: f32, column: f32) -> f32 {
+    const GAP: f32 = 2.0;
+    const MARGIN: f32 = 8.0;
+    let below = row_bottom + GAP;
+    let above = row_top - GAP - height;
+    if below + height <= column - MARGIN {
+        below
+    } else if above >= MARGIN {
+        above
+    } else {
+        below.min(column - MARGIN - height).max(MARGIN)
+    }
+}
+
 fn render_choice_popover(
     open: &OpenChoice,
     view: &InspectorView,
+    focus: &crate::focus::Ring,
     theme: &GpuiTheme,
+    window: &Window,
     cx: &mut Context<NegsApp>,
 ) -> Option<AnyElement> {
     let row = view.rows.get(open.row_id)?;
@@ -1698,8 +1738,7 @@ fn render_choice_popover(
     let selected = row.selected;
     let lit = open.lit;
     let hover = theme.subtle_hover;
-    // Anchor cleanly below the clicked button in column-local coordinates (offset by titlebar).
-    let top_y = (open.anchor_y - crate::titlebar::TITLEBAR_HEIGHT + 14.0).clamp(48.0, 460.0);
+    let top_y = choice_menu_top(open, options.len(), focus, window);
 
     Some(
         div()
@@ -2161,7 +2200,7 @@ pub fn render_inspector_column(
         .inspector
         .open_choice
         .as_ref()
-        .and_then(|open| render_choice_popover(open, &view, &theme, cx));
+        .and_then(|open| render_choice_popover(open, &view, &app.inspector.focus, &theme, window, cx));
     let color_popover = app
         .inspector
         .open_color_picker
@@ -2237,6 +2276,20 @@ mod tests {
         assert_eq!(clamp_inspector_width(420.0, 1000.0), 360.0);
         // Narrow window: never goes below minimum 340 px.
         assert_eq!(clamp_inspector_width(420.0, 900.0), INSPECTOR_MIN_WIDTH);
+    }
+
+    #[test]
+    fn a_choice_menu_opens_under_its_row_or_above_it() {
+        // Room below: under the row.
+        assert_eq!(menu_top(100.0, 124.0, 106.0, 800.0), 126.0);
+        // A row near the column's foot: above it, its bottom by the row.
+        let top = menu_top(700.0, 724.0, 106.0, 800.0);
+        assert_eq!(top + 106.0, 698.0);
+        // Neither fits: kept in the column.
+        let top = menu_top(100.0, 124.0, 280.0, 300.0);
+        assert!(top >= 8.0 && top + 280.0 <= 300.0 - 8.0 + 0.01);
+        assert_eq!(choice_menu_height(3), 106.0);
+        assert_eq!(choice_menu_height(40), 280.0);
     }
 
     #[test]
