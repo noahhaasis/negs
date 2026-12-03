@@ -869,6 +869,86 @@ pub fn prepare_zoomed_tile(
     })
 }
 
+/// The film borders (Film, 35mm) drawn over the photograph: the exporter's
+/// own border (`spektrafilm-io::border`) around a stand-in photograph whose
+/// whole document is about `target_w × target_h`, as straight-alpha BGRA. It
+/// is clear where the photograph shows and opaque where the frame covers it.
+/// Bordering an all-black and an all-white stand-in gives the frame's
+/// colour and alpha exactly, since the textures blend over the photograph
+/// linearly in their 8-bit values. None for Solid and Keyline (drawn as
+/// mats), or when the border or its textures can't be had.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_film_frame_overlay(
+    border: BorderSettings,
+    film: &str,
+    oriented_w: u32,
+    oriented_h: u32,
+    target_w: u32,
+    target_h: u32,
+    data: &std::path::Path,
+    cm: Option<&icc::Transform>,
+) -> Option<(Arc<RenderImage>, (u32, u32))> {
+    use spektrafilm_io::border::{self as io_border, BorderOptions, FilmFormat, Rgb};
+    if !matches!(border.style, BorderStyle::Film | BorderStyle::Film35) {
+        return None;
+    }
+    let (doc_w, doc_h) = border.document(oriented_w, oriented_h, film);
+    let scale = (target_w.max(1) as f64 / doc_w.max(1) as f64).min(target_h.max(1) as f64 / doc_h.max(1) as f64);
+    let mut pw = ((oriented_w as f64 * scale).round() as u32).max(16);
+    let mut ph = ((oriented_h as f64 * scale).round() as u32).max(16);
+    // The strip needs its frame's shape, which rounding can just miss.
+    if border.style == BorderStyle::Film35 && FilmFormat::of(pw, ph).is_none() {
+        let ratio = match FilmFormat::of(oriented_w, oriented_h)? {
+            FilmFormat::Full => 1.5,
+            FilmFormat::Half => 4.0 / 3.0,
+        };
+        if pw >= ph {
+            ph = ((pw as f64 / ratio).round() as u32).max(1);
+        } else {
+            pw = ((ph as f64 / ratio).round() as u32).max(1);
+        }
+    }
+    let options = BorderOptions {
+        width: border.style_width(),
+        line: border.line,
+        color: Rgb(border.color.0),
+        line_color: Rgb(border.line_color.0),
+    };
+    let load = |name: &str| -> anyhow::Result<image::DynamicImage> { Ok(image::open(data.join(name))?) };
+    let bordered = |value: u8| -> Option<(Vec<u8>, u32, u32)> {
+        let photo = vec![value; pw as usize * ph as usize * 3];
+        let (out, w, h) = io_border::add_border_rgb8_with(&photo, pw, ph, border.style, &options, film, &load).ok()?;
+        Some(if border.instagram {
+            io_border::extend_for_instagram_rgb8(&out, w, h, border.style, &options)
+        } else {
+            (out, w, h)
+        })
+    };
+    let (on_black, on_white) = std::thread::scope(|scope| {
+        let white = scope.spawn(|| bordered(255));
+        (bordered(0), white.join().ok().flatten())
+    });
+    let ((on_black, w, h), (on_white, w2, h2)) = (on_black?, on_white?);
+    if (w, h) != (w2, h2) {
+        return None;
+    }
+    let mut managed: std::collections::HashMap<[u8; 3], [u8; 4]> = std::collections::HashMap::new();
+    let mut bgra = vec![0u8; w as usize * h as usize * 4];
+    for ((out, b), wh) in bgra.chunks_exact_mut(4).zip(on_black.chunks_exact(3)).zip(on_white.chunks_exact(3)) {
+        // out = colour × a + photo × (1 − a), so white − black = 255 × (1 − a).
+        let clear = (0..3).map(|c| wh[c].saturating_sub(b[c]) as u32).sum::<u32>() as f32 / (3.0 * 255.0);
+        let alpha = 1.0 - clear;
+        if alpha <= 0.5 / 255.0 {
+            continue;
+        }
+        let colour: [u8; 3] = std::array::from_fn(|c| (b[c] as f32 / alpha).round().clamp(0.0, 255.0) as u8);
+        let mut px = *managed.entry(colour).or_insert_with(|| color_manage_srgb_to_bgra(colour, cm));
+        px[3] = (alpha * 255.0).round() as u8;
+        out.copy_from_slice(&px);
+    }
+    Some((bgra_to_render_image(bgra, w, h), (w, h)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1165,4 +1245,32 @@ mod tests {
             assert_eq!(px, &[30, 20, 220, 255]);
         }
     }
+
+    /// The film borders' overlay: clear over the photograph's middle,
+    /// opaque at the document's corners, and the document's shape.
+    #[test]
+    fn film_frame_overlay_frames_the_photograph() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data");
+        for style in [BorderStyle::Film, BorderStyle::Film35] {
+            for instagram in [false, true] {
+                let border = BorderSettings { enabled: true, style, instagram, ..Default::default() };
+                let (ow, oh) = (6000, 4000);
+                let (dw, dh) = border.document(ow, oh, "kodak_portra_400");
+                let started = std::time::Instant::now();
+                let (image, (w, h)) =
+                    prepare_film_frame_overlay(border, "kodak_portra_400", ow, oh, 2400, 2400, &data, None).expect("overlay");
+                eprintln!("{style:?} instagram {instagram}: {w}×{h} in {:?}", started.elapsed());
+                let doc_aspect = dw as f64 / dh as f64;
+                assert!(((w as f64 / h as f64) / doc_aspect - 1.0).abs() < 0.01, "{style:?} {w}×{h} vs {dw}×{dh}");
+                let frame = image.as_bytes(0).unwrap();
+                let alpha = |x: u32, y: u32| frame[(y as usize * w as usize + x as usize) * 4 + 3];
+                assert_eq!(alpha(w / 2, h / 2), 0, "{style:?}: the photograph shows");
+                assert_eq!(alpha(0, 0), 255, "{style:?}: the corner is covered");
+                assert_eq!(alpha(w - 1, h - 1), 255, "{style:?}: the corner is covered");
+            }
+        }
+        let solid = BorderSettings { enabled: true, ..Default::default() };
+        assert!(prepare_film_frame_overlay(solid, "", 600, 400, 300, 200, &data, None).is_none());
+    }
 }
+

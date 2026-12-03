@@ -23,7 +23,7 @@ use negs_app::picture::Picture;
 
 use crate::NegsApp;
 use crate::color_display::{
-    DisplayColorProfile, PreparedImage, SourceRegion, color_manage_border_hsla,
+    DisplayColorProfile, PreparedImage, SourceRegion, color_manage_border_hsla, prepare_film_frame_overlay,
     oriented_cropped_dimensions, prepare_exact_fit, prepare_exact_fit_region, prepare_zoomed_tile,
 };
 use crate::crop_view::{self, CropDrag, CropImages, CropTarget};
@@ -199,6 +199,141 @@ impl ImageSlot {
     }
 }
 
+/// What a film border overlay depends on, apart from its size on screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FrameKey {
+    style: u8,
+    instagram: bool,
+    film_width_bits: u64,
+    film: String,
+    photo: (u32, u32),
+    icc_label: String,
+    display_key: u64,
+}
+
+impl FrameKey {
+    fn new(b: BorderSettings, film: &str, photo: (u32, u32), profile: &DisplayColorProfile) -> Option<Self> {
+        let style = match b.style {
+            BorderStyle::Film => 1,
+            BorderStyle::Film35 => 2,
+            _ => return None,
+        };
+        Some(Self {
+            style,
+            instagram: b.instagram,
+            film_width_bits: b.film_width.to_bits(),
+            // Only the 35mm strip prints the film's name.
+            film: if b.style == BorderStyle::Film35 { film.to_string() } else { String::new() },
+            photo,
+            icc_label: profile.label.clone(),
+            display_key: profile.display_key,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CachedFrame {
+    key: FrameKey,
+    size: (u32, u32),
+    image: Arc<RenderImage>,
+}
+
+/// The film border overlay (Film, 35mm), built off the UI thread at the
+/// document's size on screen and GPU-scaled while zooming.
+#[derive(Default)]
+struct FrameSlot {
+    cached: Option<CachedFrame>,
+    generation: u64,
+    in_flight: Option<(FrameKey, (u32, u32))>,
+    /// The last build that came back empty, not asked for again.
+    failed: Option<(FrameKey, (u32, u32))>,
+}
+
+impl FrameSlot {
+    fn clear(&mut self, pending_drops: &mut Vec<Arc<RenderImage>>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = None;
+        if let Some(old) = self.cached.take() {
+            pending_drops.push(old.image);
+        }
+    }
+}
+
+/// Longest side of a film border overlay; past it, zooming in scales it up.
+const MAX_FRAME_DIM: u32 = 4096;
+
+/// The film border overlay for `border` around an `oriented` photograph,
+/// wanted at `target` physical pixels: the cached one (perhaps at another
+/// size until the new one is built), building a new one off the UI thread
+/// once motion settles.
+#[allow(clippy::too_many_arguments)]
+fn resolve_frame(
+    canvas: &mut CanvasState,
+    border: BorderSettings,
+    film: &str,
+    oriented: (u32, u32),
+    target: (u32, u32),
+    data: Option<std::path::PathBuf>,
+    in_motion: bool,
+    profile: &DisplayColorProfile,
+    cx: &mut Context<NegsApp>,
+) -> Option<CachedFrame> {
+    let key = FrameKey::new(border, film, oriented, profile)?;
+    let slot = &mut canvas.frame;
+    if slot.cached.as_ref().is_some_and(|c| c.key != key) {
+        if let Some(old) = slot.cached.take() {
+            canvas.pending_drops.push(old.image);
+        }
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.in_flight = None;
+    }
+    let long = target.0.max(target.1).max(1);
+    let wanted = if long > MAX_FRAME_DIM {
+        let s = MAX_FRAME_DIM as f64 / long as f64;
+        (((target.0 as f64 * s).round() as u32).max(1), ((target.1 as f64 * s).round() as u32).max(1))
+    } else {
+        target
+    };
+    let stale = slot.cached.as_ref().is_none_or(|c| c.size != wanted);
+    let failed = slot.failed.as_ref().is_some_and(|(k, size)| k == &key && *size == wanted);
+    if let Some(data) = data
+        && stale
+        && !failed
+        && slot.in_flight.is_none()
+        && (slot.cached.is_none() || !in_motion)
+    {
+        slot.generation = slot.generation.wrapping_add(1);
+        let generation = slot.generation;
+        slot.in_flight = Some((key.clone(), wanted));
+        let film = film.to_string();
+        let transform = profile.transform.clone();
+        let bg = cx.background_executor().spawn(async move {
+            prepare_film_frame_overlay(border, &film, oriented.0, oriented.1, wanted.0, wanted.1, &data, transform.as_deref())
+        });
+        cx.spawn(async move |this, cx| {
+            let built = bg.await;
+            let _ = this.update(cx, |app, cx| {
+                let canvas = &mut app.canvas;
+                if canvas.frame.generation != generation {
+                    return;
+                }
+                let asked = canvas.frame.in_flight.take();
+                // Couldn't be drawn (no textures, a strip that doesn't fit): keep the old one.
+                let Some((image, _)) = built else {
+                    canvas.frame.failed = asked;
+                    return;
+                };
+                if let Some(old) = canvas.frame.cached.replace(CachedFrame { key, size: wanted, image }) {
+                    canvas.pending_drops.push(old.image);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    canvas.frame.cached.clone()
+}
+
 /// Smooth exponential glide for discrete zoom steps (notched mouse wheel, keyboard `⌘+`/`⌘-`).
 #[derive(Clone, Copy, Debug)]
 struct ZoomGlide {
@@ -277,6 +412,8 @@ pub struct CanvasState {
     original: ImageSlot,
     /// Old `RenderImage` handles queued for `window.drop_image(...)` to keep GPU VRAM clean.
     pending_drops: Vec<Arc<RenderImage>>,
+    /// The film border (Film, 35mm) drawn over the photograph.
+    frame: FrameSlot,
 }
 
 impl Default for CanvasState {
@@ -318,6 +455,7 @@ impl Default for CanvasState {
             primary: ImageSlot::default(),
             original: ImageSlot::default(),
             pending_drops: Vec::new(),
+            frame: FrameSlot::default(),
         }
     }
 }
@@ -341,6 +479,7 @@ impl CanvasState {
     pub fn invalidate_images(&mut self) {
         self.primary.clear(&mut self.pending_drops);
         self.original.clear(&mut self.pending_drops);
+        self.frame.clear(&mut self.pending_drops);
         self.crop_images.clear();
     }
 
@@ -1222,6 +1361,7 @@ pub fn render_canvas(
                     split_mode,
                     split_fraction,
                     profile,
+                    data_dir,
                 ) = entity.update(cx, |this, cx| {
                     this.refresh_display_profile(window, cx);
                     this.canvas.flush_drops(window);
@@ -1278,6 +1418,7 @@ pub fn render_canvas(
                         this.canvas.split_mode,
                         this.canvas.split_fraction,
                         this.canvas.display_profile.clone(),
+                        this.model.engine_paths().map(|p| p.data.clone()),
                     )
                 });
 
@@ -1313,12 +1454,21 @@ pub fn render_canvas(
                     b.shown(oriented_w, oriented_h)
                         .filter(|s| matches!(s.style, BorderStyle::Solid | BorderStyle::Keyline))
                 });
+                // The film borders (Film, 35mm) are drawn over the photograph,
+                // which is drawn alone under them.
+                let frame_border = border.and_then(|b| {
+                    b.shown(oriented_w, oriented_h)
+                        .filter(|s| matches!(s.style, BorderStyle::Film | BorderStyle::Film35))
+                });
                 // The print's edge: its border's colour, or the photograph's own.
                 let light_edge = sheet::light_table::edge(border.and_then(|b| b.shown(oriented_w, oriented_h)).as_ref());
-                let (doc_w, doc_h) = match active_border {
+                let (doc_w, doc_h) = match active_border.or(frame_border) {
                     Some(b) => b.document(oriented_w, oriented_h, &film),
                     None => (oriented_w, oriented_h),
                 };
+                // What the slots' images cover: the photograph with its mat,
+                // or the photograph alone under a film border.
+                let (slot_w, slot_h) = if frame_border.is_some() { (oriented_w, oriented_h) } else { (doc_w, doc_h) };
 
                 // Effective zoom (physical pixels per document pixel): fitted
                 // between the caption's and the label's bands.
@@ -1327,10 +1477,10 @@ pub fn render_canvas(
                 let effective_zoom = if fit { fitted_zoom } else { zoom };
                 let zoomed = is_zoomed(fit, effective_zoom, fitted_zoom);
 
-                let target_w = ((doc_w as f64 * effective_zoom).round() as u32).max(1);
-                let target_h = ((doc_h as f64 * effective_zoom).round() as u32).max(1);
-                let fit_w = ((doc_w as f64 * fitted_zoom).round() as u32).max(1);
-                let fit_h = ((doc_h as f64 * fitted_zoom).round() as u32).max(1);
+                let target_w = ((slot_w as f64 * effective_zoom).round() as u32).max(1);
+                let target_h = ((slot_h as f64 * effective_zoom).round() as u32).max(1);
+                let fit_w = ((slot_w as f64 * fitted_zoom).round() as u32).max(1);
+                let fit_h = ((slot_h as f64 * fitted_zoom).round() as u32).max(1);
 
                 // The print centres in its band. Keep all geometry in f64 to avoid
                 // parity jumps and high-zoom precision drift.
@@ -1358,6 +1508,10 @@ pub fn render_canvas(
                 let photo_ox_phys = canvas_cx_phys - photo_w_phys * 0.5 + pan_x_phys;
                 let photo_oy_phys = canvas_cy_phys - photo_h_phys * 0.5 + pan_y_phys;
                 let doc = rect_of(photo_bounds);
+                let slot_w_phys = slot_w as f64 * effective_zoom;
+                let slot_h_phys = slot_h as f64 * effective_zoom;
+                let slot_ox_phys = canvas_cx_phys - slot_w_phys * 0.5 + pan_x_phys;
+                let slot_oy_phys = canvas_cy_phys - slot_h_phys * 0.5 + pan_y_phys;
                 let image_rect = Rect::new(
                     photo_ox_phys / sf_f64,
                     photo_oy_phys / sf_f64,
@@ -1400,7 +1554,7 @@ pub fn render_canvas(
                     (band.height * sf_f64).round().max(1.0) as u32,
                 );
 
-                let (primary_slot, original_slot) = entity.update(cx, |this, cx| {
+                let (primary_slot, original_slot, frame) = entity.update(cx, |this, cx| {
                     let now = Instant::now();
                     if this.canvas.pinching
                         && this
@@ -1521,7 +1675,19 @@ pub fn render_canvas(
                     } else {
                         (None, None)
                     };
-                    (prim, orig)
+                    let frame = frame_border.and_then(|b| {
+                        let target = (
+                            ((doc_w as f64 * effective_zoom).round() as u32).max(1),
+                            ((doc_h as f64 * effective_zoom).round() as u32).max(1),
+                        );
+                        resolve_frame(&mut this.canvas, b, &film, (oriented_w, oriented_h), target, data_dir.clone(), in_motion, &profile, cx)
+                    });
+                    if frame_border.is_none() && (this.canvas.frame.cached.is_some() || this.canvas.frame.in_flight.is_some()) {
+                        let mut drops = std::mem::take(&mut this.canvas.pending_drops);
+                        this.canvas.frame.clear(&mut drops);
+                        this.canvas.pending_drops = drops;
+                    }
+                    (prim, orig, frame)
                 });
 
                 // The print on screen, cut to its band.
@@ -1578,10 +1744,10 @@ pub fn render_canvas(
                                     if !use_native =>
                                 {
                                     let b = physical_rect_to_dip_bounds(
-                                        doc_ox_phys,
-                                        doc_oy_phys,
-                                        doc_w_phys,
-                                        doc_h_phys,
+                                        slot_ox_phys,
+                                        slot_oy_phys,
+                                        slot_w_phys,
+                                        slot_h_phys,
                                         Some((ew, eh)),
                                         sf_f64,
                                     );
@@ -1629,10 +1795,10 @@ pub fn render_canvas(
                                     if !covers_visible {
                                         if let Some(w) = whole {
                                             let wb = physical_rect_to_dip_bounds(
-                                                doc_ox_phys,
-                                                doc_oy_phys,
-                                                doc_w_phys,
-                                                doc_h_phys,
+                                                slot_ox_phys,
+                                                slot_oy_phys,
+                                                slot_w_phys,
+                                                slot_h_phys,
                                                 Some(w.size),
                                                 sf_f64,
                                             );
@@ -1672,10 +1838,10 @@ pub fn render_canvas(
                         }
                         if let Some(w) = whole {
                             let b = physical_rect_to_dip_bounds(
-                                doc_ox_phys,
-                                doc_oy_phys,
-                                doc_w_phys,
-                                doc_h_phys,
+                                slot_ox_phys,
+                                slot_oy_phys,
+                                slot_w_phys,
+                                slot_h_phys,
                                 Some(w.size),
                                 sf_f64,
                             );
@@ -1689,6 +1855,9 @@ pub fn render_canvas(
                         }
                     };
 
+                    if frame_border.is_some() && !hide_photo {
+                        window.paint_quad(fill(photo_bounds, gpui::black()));
+                    }
                     if split_mode {
                         paint_slot(window, &primary_slot);
                         let div_x =
@@ -1739,6 +1908,19 @@ pub fn render_canvas(
                         }
                     } else {
                         paint_slot(window, &primary_slot);
+                    }
+                    // The film border over the photograph, stretched to the
+                    // document while a sharper one is built.
+                    if let Some(frame) = frame.as_ref().filter(|_| !hide_photo) {
+                        let b = physical_rect_to_dip_bounds(
+                            doc_ox_phys,
+                            doc_oy_phys,
+                            doc_w_phys,
+                            doc_h_phys,
+                            Some(frame.size),
+                            sf_f64,
+                        );
+                        let _ = window.paint_image(b, Corners::default(), frame.image.clone(), 0, false);
                     }
                     // Couldn't develop: the last develop all but gone under
                     // the sheet (SwiftUI greys it at 0.12).
