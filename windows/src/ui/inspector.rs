@@ -512,7 +512,8 @@ fn sync_column(app: &mut App, structure: bool, held: bool) {
     sync_crop(app);
     let cropping = app.model.cropping();
     let ins = &mut app.inspector;
-    let current = Tab::from_title(app.model.prefs.tab());
+    // The GPUI app's Scan tab, saved in shared settings, is the Lab here.
+    let current = Tab::from_title(app.model.prefs.tab()).shows_on(false);
     let foot = current == Tab::Output;
     unsafe {
         let frame = [ins.scope, ins.scope_words[0], ins.scope_words[1], ins.scope_label, ins.grip, ins.tabs[0], ins.tabs[1], ins.tabs[2], ins.rows_panel];

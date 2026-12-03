@@ -27,7 +27,7 @@ pub const PAD_X: f64 = 14.0;
 pub const PAD_TOP: f64 = 6.0;
 pub const PAD_BOTTOM: f64 = 16.0;
 /// The rail: Search and the group index.
-pub const RAIL: f64 = 150.0;
+pub const RAIL: f64 = 172.0;
 /// The foot: the hint, the paper lock and Done.
 pub const FOOT: f64 = 38.0;
 /// The scrolling column's width, and the list's.
@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(tile_origin(t[2], 2), (PAD_X, t[2] + HEAD + row));
         let last = s.len() - 1;
         assert_eq!(content_height(&s), t[last] + section_height(&s[last]) + PAD_BOTTOM);
-        assert_eq!(WIDTH, 150.0 + 14.0 * 2.0 + 212.0 * 2.0 + 14.0);
+        assert_eq!(WIDTH, 172.0 + 14.0 * 2.0 + 212.0 * 2.0 + 14.0);
     }
 
     #[test]

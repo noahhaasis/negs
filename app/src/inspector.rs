@@ -122,6 +122,8 @@ pub struct InspectorState {
     pub open_color_picker: Option<OpenColorPicker>,
     /// Keyboard focus among the controls (`focus.rs`).
     pub focus: crate::focus::Ring,
+    /// Where the tab bar was drawn: the stock cards over it grow and shrink.
+    pub tab_bar_place: crate::stock_cards::Place,
 }
 
 impl InspectorState {
@@ -143,6 +145,7 @@ impl InspectorState {
             open_tab_edits: None,
             open_color_picker: None,
             focus: crate::focus::Ring::default(),
+            tab_bar_place: Default::default(),
         }
     }
 
@@ -1288,7 +1291,7 @@ pub(crate) fn render_tab_word(
     .into_any_element()
 }
 
-/// Editorial tab bar (`Prep` · `Lab` · `Output`, `L17`):
+/// Editorial tab bar (`Prep` · `Lab` · `Scan` · `Output`, `L17`):
 /// `50 px` tall, top & bottom `1 px` `line` rules, left-aligned from `22 px`
 /// (`24 px` gap), Newsreader `21 pt` words with grease-pencil underline / Light
 /// Table highlighter, and bare `5 px` yellow dot + `10.5 pt` semibold `label`
@@ -1302,22 +1305,25 @@ fn render_tab_bar(
 ) -> AnyElement {
     let active_tab = view.tab;
     let count_font = theme.ui_font(FontWeight::SEMIBOLD);
-    let tab_looks = [0u8, 1, 2].map(|i| app.inspector.focus.look(Stop::Tab(i), None, theme.paper, window, cx));
+    let tab_looks = [0u8, 1, 2, 3].map(|i| app.inspector.focus.look(Stop::Tab(i), None, theme.paper, window, cx));
+    let place = app.inspector.tab_bar_place.clone();
 
     div()
+        .relative()
+        .child(canvas(move |b, _, _| place.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
         .flex()
         .items_start()
         .w_full()
         .h(px(TAB_ROW_HEIGHT))
         .px(px(GUTTER))
         .pt(px(12.0))
-        .gap(px(24.0))
+        .gap(px(20.0))
         .border_t_1()
         .border_b_1()
         .border_color(theme.line)
-        .children(Tab::ALL.into_iter().enumerate().map(|(i, tab)| {
+        .children(Tab::WITH_SCAN.into_iter().enumerate().map(|(i, tab)| {
             let active = tab == active_tab;
-            let count = view.counts[i];
+            let count = view.count(tab);
             div()
                 .flex()
                 .items_start()
@@ -1529,7 +1535,10 @@ fn render_tab_edits_popover(
     }
     let head = inspector_view::edits_head(tab, edits_list.len());
     let edits_rc = Rc::new(edits_list);
-    let anchor_y = tab_edits_anchor_y(app.inspector.scope_height);
+    let anchor_y = app.inspector.tab_bar_place.get().map_or_else(
+        || tab_edits_anchor_y(app.inspector.scope_height),
+        |b| f32::from(b.origin.y + b.size.height) - crate::titlebar::TITLEBAR_HEIGHT + 4.0,
+    );
     let (head_font, head_size) = theme.serif_spec(15.0, 600.0, true);
     let (reset_font, reset_size) = theme.serif_spec(15.0, 400.0, false);
     let ui_font = theme.ui_font(FontWeight::NORMAL);
@@ -2097,6 +2106,7 @@ pub fn render_inspector_column(
             },
             &scope_wrap,
         );
+        let cards = crate::stock_cards::render(app, &theme, window, cx);
         let tab_bar = render_tab_bar(app, &view, &theme, window, cx);
 
         // Render visible rows, grouping consecutive revealed sub-rows into `RevealedRows` (`L21`).
@@ -2186,6 +2196,7 @@ pub fn render_inspector_column(
             .flex()
             .flex_col()
             .child(scopes)
+            .child(cards)
             .child(tab_bar)
             .child(scroll_area)
             .when_some(output_foot, |el, foot| el.child(foot))
@@ -2513,7 +2524,8 @@ mod tests {
             style: BorderStyle::Keyline,
             ..Default::default()
         };
-        for tab in Tab::ALL {
+        m.scan_tab = true;
+        for tab in Tab::WITH_SCAN {
             let facts = m.inspector_facts();
             let ui = InspectorUi {
                 tab,

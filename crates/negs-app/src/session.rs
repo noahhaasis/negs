@@ -400,6 +400,8 @@ impl Preferences {
         match self.inspector_tab.as_str() {
             "Post" | "Output" => "Output",
             "Lab" if self.inspector_tab_chosen => "Lab",
+            // The GPUI app's; the Win32 app shows it on the Lab (`Tab::shows_on`).
+            "Scan" if self.inspector_tab_chosen => "Scan",
             _ => "Prep",
         }
     }

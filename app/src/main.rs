@@ -44,8 +44,8 @@ mod thumbs;
 mod tile_cache;
 mod titlebar;
 mod tooltip;
+mod stock_cards;
 mod tray;
-mod turned_text;
 mod widgets;
 
 use std::io::Write;
@@ -82,7 +82,7 @@ use crate::thumbs::Thumbs;
 use crate::status::render_status_bar;
 use crate::theme_gpui::{GpuiTheme, initial_theme, next_theme, register_fonts, sync_window_appearance};
 use crate::titlebar::render_titlebar;
-use crate::tray::{TrayState, render_tray};
+use crate::tray::{TrayState, render_stock_list};
 
 actions!(
     negs,
@@ -329,6 +329,9 @@ impl NegsApp {
         let mut thumbs = Thumbs::default();
         thumbs.set_display(display_profile.transform.clone());
         let mut model = Model::new(prefs);
+        // The film and paper are cards over the inspector's tabs, the
+        // scanner has its own tab, and the lists open beside them.
+        model.scan_tab = true;
         model.set_preview_color(display_profile.transform.clone());
         model.launch();
 
@@ -1294,7 +1297,6 @@ impl gpui::Render for NegsApp {
         } else {
             render_canvas(self, window, cx).into_any_element()
         };
-        let tray_el = render_tray(self, window, cx);
         let strip_el = strip::render_strip(self, window, cx);
         let image_only = self.canvas.image_only && !covered;
         let inspector_el = if covered && self.model.inspector_visible {
@@ -1321,7 +1323,9 @@ impl gpui::Render for NegsApp {
         if window.focused(cx).is_none() {
             window.focus(&self.focus_handle);
         }
-        let show_status = self.model.tray_shown().is_none() && !image_only;
+        // The film or paper list, over the canvas column beside its card.
+        let list_el = if image_only { None } else { render_stock_list(self, window, cx) };
+        let show_status = !image_only;
         let status_el = if show_status { render_status_bar(self, cx) } else { None };
         let strip_leader_el = strip::render_strip_leader(self, cx);
         let original_menu_el = if show_status { status::render_original_menu(self, cx) } else { None };
@@ -1790,9 +1794,9 @@ impl gpui::Render for NegsApp {
                                     .when_some(strip_leader_el, |el, leader| el.child(leader)),
                             )
                             .when_some(strip_el, |el, strip| el.child(strip))
-                            .when_some(tray_el, |el, tray| el.child(tray))
                             .when_some(status_el, |el, status| el.child(status))
-                            .when_some(original_menu_el, |el, menu| el.child(menu)),
+                            .when_some(original_menu_el, |el, menu| el.child(menu))
+                            .when_some(list_el, |el, list| el.child(list)),
                     )
                     .when_some(inspector_el, |el, col| {
                         el.child(

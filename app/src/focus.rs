@@ -40,7 +40,7 @@ pub enum Stop {
     Header(u8),
     /// Histogram (0) or Waveform (1).
     Scope(u8),
-    /// Prep, Lab, Output.
+    /// Prep, Lab, Scan, Output.
     Tab(u8),
     /// A row that is one control: a slider, a tick box, a choice, a module's
     /// header, a "more" line, a colour, Balance Print.
@@ -519,7 +519,7 @@ fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Context
         },
         Stop::Scope(i) => inspector::set_scope_mode(app, if i == 0 { "Histogram" } else { "Waveform" }, cx),
         Stop::Tab(i) => {
-            if let Some(&tab) = Tab::ALL.get(usize::from(i)) {
+            if let Some(&tab) = Tab::WITH_SCAN.get(usize::from(i)) {
                 inspector::choose_tab(app, tab, cx);
             }
         }
