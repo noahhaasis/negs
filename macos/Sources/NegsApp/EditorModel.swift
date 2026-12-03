@@ -1527,8 +1527,13 @@ import UserNotifications
     /// A display-sized decode through ImageIO, with EXIF orientation applied
     /// like the engine's loader. RAW files use their embedded preview.
     nonisolated static func thumbnail(_ url: URL, maxPixels: Int = 2048) -> (CGImage, CGSize)? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         let raw = rawExtensions.contains(url.pathExtension.lowercased())
+        // From the header, so a RAW not downloaded yet shows at once
+        // (`EmbeddedPreview`).
+        if raw, let image = EmbeddedPreview.thumbnail(url, maxPixels: maxPixels) {
+            return (image, CGSize(width: image.width, height: image.height))
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         let options: [CFString: Any] = [
             raw ? kCGImageSourceCreateThumbnailFromImageIfAbsent : kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,

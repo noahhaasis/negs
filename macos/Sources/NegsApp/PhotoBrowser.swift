@@ -193,6 +193,12 @@ actor PhotoThumbnails {
         if let cached = cache.object(forKey: url as NSURL), cached.file == file, cached.look == nil { count(ahead, hit: true); return cached.image }
         count(ahead, hit: false)
         let image: CGImage? = autoreleasepool {
+            // A RAW's preview read from its header: ImageIO would map the
+            // RAW whole, downloading all of it from iCloud Drive and the like.
+            if EditorModel.rawExtensions.contains(url.pathExtension.lowercased()),
+               let image = EmbeddedPreview.thumbnail(url, maxPixels: size.rawValue) {
+                return image
+            }
             guard let source = CGImageSourceCreateWithURL(url as CFURL,
                 [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
             var options: [CFString: Any] = [

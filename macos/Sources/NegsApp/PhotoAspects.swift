@@ -84,6 +84,12 @@ import ImageIO
     /// Width ÷ height as the photograph is shown upright: the header's
     /// pixel size, turned by its EXIF orientation. No pixels are read.
     nonisolated static func header(of url: URL) -> CGFloat? {
+        // A RAW's from its largest preview: ImageIO's properties map the
+        // RAW whole (`EmbeddedPreview`).
+        if EditorModel.rawExtensions.contains(url.pathExtension.lowercased()),
+           let ratio = EmbeddedPreview.find(url)?.ratio {
+            return CGFloat(ratio)
+        }
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
