@@ -35,6 +35,7 @@ pub mod rendered_preview;
 pub mod session;
 pub mod sheet_rules;
 pub mod state;
+pub mod stock_list;
 pub mod theme;
 pub mod thumb_compose;
 pub mod thumbnail;
