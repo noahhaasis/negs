@@ -122,12 +122,14 @@ Checked on the Mac 2026-12-03, as above: crop Tab/Space/angle nudges and Esc;
 Settings Tab, a list's ↑ ↓ with scrolling, theme rows stopping at the line's
 end; the colour popover's swatches and Return; a preset's ⌫ asking to delete.
 
+- **Choice menus** open under their row, or above it when there isn't room
+  (their top was clamped at 460 px, so Read as's opened by Lift and Gain),
+  and Esc closes one opened by mouse instead of going to the grid (91e15f84).
+
 ## Left
 
 - **Windows**: build and try it on the PC (nothing platform-specific in the
   change).
-- The choice menu's top is clamped at 460 px (existing), so for rows low in a
-  tall window it opens well above its row, by mouse or keyboard.
 - Not stops, as on the Mac: the colour filter's discs, the Lab keypad and
   stepper, the longest-side field (a text field keeps Tab), Crop's Cancel
   and Done (Esc and Return).
