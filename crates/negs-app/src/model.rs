@@ -536,6 +536,9 @@ pub struct Model {
     pub notice: Option<(String, String)>,
     pub status: String,
     pub inspector_visible: bool,
+    /// The inspector has a Scan tab, and the film and paper are cards
+    /// above the tabs (the GPUI app; `InspectorFacts::scan_tab`).
+    pub scan_tab: bool,
     pub fit_image: bool,
     pub zoom_command: u64,
     pub crop_session: Option<CropSession>,
@@ -741,6 +744,7 @@ impl Model {
             notice: None,
             status: "Starting…".into(),
             inspector_visible: true,
+            scan_tab: false,
             fit_image: true,
             zoom_command: 0,
             crop_session: None,
@@ -3575,6 +3579,7 @@ impl Model {
             can_export: self.can_export(),
             cropping: self.cropping(),
             negative,
+            scan_tab: self.scan_tab,
         }
     }
 

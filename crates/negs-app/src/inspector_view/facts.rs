@@ -319,6 +319,10 @@ pub struct InspectorFacts<'a> {
     pub cropping: bool,
     /// Some while the photograph is read as a negative.
     pub negative: Option<NegativeFacts>,
+    /// The inspector has a Scan tab (the GPUI app): the lab scanner and
+    /// Scan & Color leave the Lab, whose Print is struck while scanning,
+    /// and the scanners are chosen with the papers.
+    pub scan_tab: bool,
 }
 
 impl<'a> InspectorFacts<'a> {

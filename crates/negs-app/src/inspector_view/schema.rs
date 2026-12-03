@@ -1,7 +1,9 @@
-//! The inspector's rows: the pinned area's and the three tabs', in order
-//! (`Inspector.swift`: `filmAndPaper`, `prep`, `lab` and `output`), each
-//! with its kind, its tab, the module it folds into and the rule that shows
-//! it. Static: the view (`view::build`) says what each shows and holds.
+//! The inspector's rows: the pinned area's and the tabs', in order
+//! (`Inspector.swift`: `filmAndPaper`, `prep`, `lab` and `output`; the
+//! GPUI app's Scan tab takes the lab scanner and Scan & Color out of the
+//! Lab), each with its kind, its tab, the module it folds into and the
+//! rule that shows it. Static: the view (`view::build`) says what each
+//! shows and holds.
 
 use std::sync::OnceLock;
 
@@ -16,10 +18,11 @@ use super::output::BorderWidth;
 pub type RowId = usize;
 
 impl Tab {
-    /// `Preferences::tab()`'s words: Prep, Lab or Output.
+    /// `Preferences::tab()`'s words: Prep, Lab, Scan or Output.
     pub fn from_title(title: &str) -> Tab {
         match title {
             "Lab" => Tab::Lab,
+            "Scan" => Tab::Scan,
             "Output" => Tab::Output,
             _ => Tab::Prep,
         }
@@ -75,6 +78,18 @@ pub enum When {
     LabScan,
     /// Paper print or legacy direct scan (`lab_scan.active == false`).
     NotLabScan,
+    /// Lab › Print's head: always with the Scan tab (struck while
+    /// scanning), else while not lab scanning.
+    PrintSection,
+    /// With the Scan tab, while the film is scanned (a lab scanner or
+    /// Scan film directly): Lab › Print's note.
+    ScanTabScanning,
+    /// With the Scan tab, while printing: where the scanners are.
+    ScanTabPrinting,
+    /// With the Scan tab, while scanning the film directly.
+    ScanTabRaw,
+    /// With the Scan tab: its own "Showing all controls" line.
+    ScanTabMore,
 }
 
 /// What a row is, and so what it draws and does.
@@ -288,7 +303,9 @@ fn build_rows() -> Vec<Row> {
     add(&mut rows, Kind::Toggle("Decode the curve", "io.input_cctf_decoding"), prep, Some(input), When::ManualInput);
 
     let lab = Tab::Lab;
+    let scan = Tab::Scan;
     let groups = |rows: &mut Vec<Row>, section: Section| {
+        let lab = if section == Section::Scan { Tab::Scan } else { Tab::Lab };
         for (index, group) in ADJUSTMENT_GROUPS.iter().enumerate().filter(|(_, g)| g.section == section) {
             let header = add(rows, Kind::Group { title: group.title, enable: group.enable }, lab, None, When::Group(index));
             rows[header].print = section == Section::Print;
@@ -316,7 +333,8 @@ fn build_rows() -> Vec<Row> {
     };
     let section_more = |rows: &mut Vec<Row>, section: Section| {
         let more = More::Section(section);
-        add(rows, Kind::More(more), lab, None, When::More(more));
+        let tab = if section == Section::Scan { Tab::Scan } else { Tab::Lab };
+        add(rows, Kind::More(more), tab, None, When::More(more));
     };
     // View › Show All Controls says so where it shows, with the way back.
     add(&mut rows, Kind::More(More::All), lab, None, When::More(More::All));
@@ -337,32 +355,41 @@ fn build_rows() -> Vec<Row> {
     add(&mut rows, Kind::DevTime(false), lab, None, When::FilmTimes);
     groups(&mut rows, Section::Film);
     section_more(&mut rows, Section::Film);
-    add(&mut rows, Kind::Section("Lab Scanner"), lab, None, When::LabScan);
-    add(&mut rows, Kind::Choice("Scanner", "lab_scan.scanner", state::LAB_SCANNERS), lab, None, When::LabScan);
-    add(&mut rows, Kind::Choice("Auto balance", "lab_scan.auto", state::LAB_AUTO_MODES), lab, None, When::LabScan);
-    add(&mut rows, Kind::LabKeypad, lab, None, When::LabScan);
-    add(&mut rows, Kind::LabStepper("Contrast", "lab_scan.contrast", -5.0, 5.0), lab, None, When::LabScan);
-    add(&mut rows, Kind::Slider(state::LAB_HYPERTONE), lab, None, When::LabScan);
-    let lab_tuning = add(&mut rows, Kind::Group { title: "Tone & Tuning", enable: None }, lab, None, When::LabScan);
-    add(&mut rows, Kind::LabStepper("Highlights", "lab_scan.highlights", -4.0, 4.0), lab, Some(lab_tuning), When::LabScan);
-    add(&mut rows, Kind::LabStepper("Shadows", "lab_scan.shadows", -4.0, 4.0), lab, Some(lab_tuning), When::LabScan);
-    for slider in state::LAB_TUNING_SLIDERS {
-        let when = if slider.path() == "lab_scan.tuning.saturation" { When::ColorFilm } else { When::LabScan };
-        add(&mut rows, Kind::Slider(*slider), lab, Some(lab_tuning), when);
-    }
-
-    add(&mut rows, Kind::Section("Print"), lab, None, When::NotLabScan);
+    add(&mut rows, Kind::Section("Print"), lab, None, When::PrintSection);
+    add(&mut rows, Kind::Footer("Skipped while scanning: the film isn\u{2019}t printed. Choose a paper to print it."), lab, None, When::ScanTabScanning);
     add(&mut rows, Kind::DevTime(true), lab, None, When::PaperTimes);
     // Here rather than beside the stocks: few photographs want it.
     add(&mut rows, Kind::Toggle("Scan film directly", "io.scan_film"), lab, None, When::ScanToggle);
     add(&mut rows, Kind::Footer("Printing and the paper are skipped while scanning film directly."), lab, None, When::Scanning);
     groups(&mut rows, Section::Print);
     section_more(&mut rows, Section::Print);
-    add(&mut rows, Kind::Section("Scan & Color"), lab, None, When::Always);
+
+    // The scanner: its own tab in the GPUI app, else the Lab's foot. The
+    // lab scanner's rows come after Print, which the Lab hides while they show.
+    add(&mut rows, Kind::More(More::All), scan, None, When::ScanTabMore);
+    add(&mut rows, Kind::Section("Scanner"), scan, None, When::ScanTabPrinting);
+    add(&mut rows, Kind::Footer("The film is printed on paper, then the print is scanned. To scan the film instead, choose a lab scanner at the top of the paper list."), scan, None, When::ScanTabPrinting);
+    add(&mut rows, Kind::Section("Scanner"), scan, None, When::ScanTabRaw);
+    add(&mut rows, Kind::Footer("The film is scanned directly, as it is, without a lab scanner\u{2019}s colour. Choose a lab scanner or a paper at the top of the paper list."), scan, None, When::ScanTabRaw);
+    add(&mut rows, Kind::Section("Lab Scanner"), scan, None, When::LabScan);
+    add(&mut rows, Kind::Choice("Scanner", "lab_scan.scanner", state::LAB_SCANNERS), scan, None, When::LabScan);
+    add(&mut rows, Kind::Choice("Auto balance", "lab_scan.auto", state::LAB_AUTO_MODES), scan, None, When::LabScan);
+    add(&mut rows, Kind::LabKeypad, scan, None, When::LabScan);
+    add(&mut rows, Kind::LabStepper("Contrast", "lab_scan.contrast", -5.0, 5.0), scan, None, When::LabScan);
+    add(&mut rows, Kind::Slider(state::LAB_HYPERTONE), scan, None, When::LabScan);
+    let lab_tuning = add(&mut rows, Kind::Group { title: "Tone & Tuning", enable: None }, scan, None, When::LabScan);
+    add(&mut rows, Kind::LabStepper("Highlights", "lab_scan.highlights", -4.0, 4.0), scan, Some(lab_tuning), When::LabScan);
+    add(&mut rows, Kind::LabStepper("Shadows", "lab_scan.shadows", -4.0, 4.0), scan, Some(lab_tuning), When::LabScan);
+    for slider in state::LAB_TUNING_SLIDERS {
+        let when = if slider.path() == "lab_scan.tuning.saturation" { When::ColorFilm } else { When::LabScan };
+        add(&mut rows, Kind::Slider(*slider), scan, Some(lab_tuning), when);
+    }
+
+    add(&mut rows, Kind::Section("Scan & Color"), scan, None, When::Always);
     groups(&mut rows, Section::Scan);
-    let output = add(&mut rows, Kind::Group { title: "Output", enable: None }, lab, None, When::OutputGroup);
-    add(&mut rows, Kind::PreviewSpace, lab, Some(output), When::OutputGroup);
-    add(&mut rows, Kind::Toggle("Encode with the colour space’s curve", "io.output_cctf_encoding"), lab, Some(output), When::OutputGroup);
+    let output = add(&mut rows, Kind::Group { title: "Output", enable: None }, scan, None, When::OutputGroup);
+    add(&mut rows, Kind::PreviewSpace, scan, Some(output), When::OutputGroup);
+    add(&mut rows, Kind::Toggle("Encode with the colour space’s curve", "io.output_cctf_encoding"), scan, Some(output), When::OutputGroup);
     section_more(&mut rows, Section::Scan);
 
     // The size and frame of the finished photograph. Tone and colour edits
