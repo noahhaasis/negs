@@ -35,7 +35,6 @@ pub const COLUMN: f64 = PAD_X * 2.0 + TILE * COLUMNS as f64 + COLUMN_GAP;
 pub const WIDTH: f64 = RAIL + COLUMN;
 /// The list's height: its content's, within these and the window's room.
 pub const MIN_HEIGHT: f64 = 320.0;
-pub const MAX_HEIGHT: f64 = 680.0;
 /// Between the list and the inspector, and from the window's foot.
 pub const GAP: f64 = 10.0;
 pub const MARGIN: f64 = 12.0;
@@ -150,16 +149,10 @@ pub fn visible_tiles(sections: &[Section], scroll: f64, visible: f64) -> Vec<(us
 }
 
 /// The list's height: its content and foot, at least `MIN_HEIGHT`, at
-/// most `MAX_HEIGHT` and the `room` the window has.
+/// most the `room` the window has (from the inspector's top down).
 pub fn height(sections: &[Section], room: f64) -> f64 {
-    let wanted = (content_height(sections) + FOOT).max(MIN_HEIGHT).min(MAX_HEIGHT);
+    let wanted = (content_height(sections) + FOOT).max(MIN_HEIGHT);
     wanted.min(room.max(1.0))
-}
-
-/// Where the list's top goes: level with the card's top (`anchor`), moved
-/// up so it ends `MARGIN` above the window's foot, never above `top`.
-pub fn top(anchor: f64, height: f64, top: f64, bottom: f64) -> f64 {
-    anchor.min(bottom - MARGIN - height).max(top + MARGIN)
 }
 
 /// ↑ ↓: the tile above or below `current` (its favourites' copy if
@@ -325,11 +318,7 @@ mod tests {
     fn the_list_fits_the_window() {
         let s = sample();
         let h = height(&s, 2000.0);
-        assert!(h >= MIN_HEIGHT && h <= MAX_HEIGHT);
+        assert_eq!(h, (content_height(&s) + FOOT).max(MIN_HEIGHT));
         assert_eq!(height(&s, 250.0), 250.0);
-        // Level with the card, lifted off the window's foot.
-        assert_eq!(top(100.0, 400.0, 40.0, 900.0), 100.0);
-        assert_eq!(top(700.0, 400.0, 40.0, 900.0), 900.0 - MARGIN - 400.0);
-        assert_eq!(top(100.0, 900.0, 40.0, 900.0), 40.0 + MARGIN);
     }
 }

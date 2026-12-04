@@ -53,6 +53,20 @@ pub fn band(canvas: Rect) -> Rect {
     Rect::new(canvas.x, canvas.y + CAPTION_BAND, canvas.width, (canvas.height - CAPTION_BAND - LABEL_BAND).max(1.0))
 }
 
+/// How far a fitted print slides left (DIPs, at most 0) to clear a list
+/// opened over the canvas whose left edge is at `cover`: just enough to
+/// leave `SLIDE_GAP` before it, and no nearer than `SLIDE_EDGE` to the
+/// band's left side. `print` is where the print lies unslid.
+pub fn slide(band: Rect, print: Rect, cover: f64) -> f64 {
+    let need = print.max_x() + SLIDE_GAP - cover;
+    let room = print.x - band.x - SLIDE_EDGE;
+    if need <= 0.0 || room <= 0.0 { 0.0 } else { -need.min(room) }
+}
+
+/// What a slid print keeps between itself and the list, and the band's side.
+pub const SLIDE_GAP: f64 = 16.0;
+pub const SLIDE_EDGE: f64 = 16.0;
+
 /// What a fitted print fills: the band less the side margins.
 pub fn fit_room(canvas: Rect) -> (f64, f64) {
     let b = band(canvas);
@@ -471,6 +485,19 @@ pub fn paint_dial(p: &mut Painter, frame: Rect, angle: f64, ink: &SheetInk, hot:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_print_slides_just_clear_of_the_list() {
+        let band = Rect::new(0.0, 40.0, 1000.0, 600.0);
+        // Clear of the list already: stays.
+        assert_eq!(slide(band, Rect::new(300.0, 100.0, 300.0, 400.0), 700.0), 0.0);
+        // Just far enough to leave the gap.
+        assert_eq!(slide(band, Rect::new(300.0, 100.0, 400.0, 400.0), 700.0), -(700.0 + SLIDE_GAP - 700.0));
+        // No nearer the band's side than the edge allows.
+        assert_eq!(slide(band, Rect::new(100.0, 100.0, 800.0, 400.0), 500.0), -(100.0 - SLIDE_EDGE));
+        // Filling the band: nowhere to go.
+        assert_eq!(slide(band, Rect::new(0.0, 100.0, 1000.0, 400.0), 500.0), 0.0);
+    }
 
     #[test]
     fn trim_marks_sit_beside_the_corners() {

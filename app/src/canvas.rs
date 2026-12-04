@@ -39,6 +39,8 @@ const SETTLE_DELAY: Duration = Duration::from_millis(90);
 const PROGRESSIVE_INTERVAL: Duration = Duration::from_millis(140);
 /// Exponential decay time constant (ms) for notched wheel & keyboard zoom glide (matches grid wheel glide).
 const ZOOM_GLIDE_TAU_MS: f64 = 55.0;
+/// How quickly the print slides aside for the stock list, and back.
+const SLIDE_TAU_MS: f64 = 45.0;
 /// Largest zoomed (non-Fit) whole-document exact resample before switching to visible-region exact tiles.
 const MAX_WHOLE_EXACT_DIM: u32 = 3072;
 const MAX_WHOLE_EXACT_PIXELS: u64 = 4_500_000;
@@ -396,6 +398,11 @@ pub struct CanvasState {
     pub image_only: bool,
     /// Zoomed in or out from fitting (not a zoom that happens to fit).
     pub zoomed: bool,
+    /// The open stock list's left edge (window DIPs), which a fitted print
+    /// slides left to clear, and how far it has slid (DIPs, at most 0).
+    pub cover: Option<f64>,
+    slide: f64,
+    slide_tick: Option<Instant>,
     /// True while a touchpad pinch gesture is actively in progress on the canvas.
     pinching: bool,
     /// Smooth glide target for notched wheel or keyboard zoom steps.
@@ -447,6 +454,9 @@ impl Default for CanvasState {
             upside_down: false,
             image_only: false,
             zoomed: false,
+            cover: None,
+            slide: 0.0,
+            slide_tick: None,
             pinching: false,
             zoom_glide: None,
             last_motion_at: None,
@@ -539,7 +549,7 @@ impl CanvasState {
         // The print centres in its band, `pan` (document pixels) off it.
         let band = print::band(rect_of(self.last_canvas_bounds));
         let sf = self.scale_factor.max(1.0) as f64;
-        let (dx, dy) = ((at.0 - band.mid_x()) * sf, (at.1 - band.mid_y()) * sf);
+        let (dx, dy) = ((at.0 - band.mid_x() - self.slide) * sf, (at.1 - band.mid_y()) * sf);
         let change = 1.0 / self.zoom - 1.0 / before;
         self.pan = (self.pan.0 + dx * change, self.pan.1 + dy * change);
     }
@@ -566,7 +576,37 @@ impl CanvasState {
     /// Smoothly glides zoom by `factor` about the centre of the print band (keyboard `⌘+`/`⌘-`).
     pub fn zoom_step(&mut self, factor: f64) {
         let band = print::band(rect_of(self.last_canvas_bounds));
-        self.glide_zoom_at(factor, (band.mid_x(), band.mid_y()));
+        self.glide_zoom_at(factor, (band.mid_x() + self.slide, band.mid_y()));
+    }
+
+    /// Where the print rests: slid left to clear the open stock list
+    /// (`cover`) while it's fitted, else where it centres.
+    fn slide_goal(&self) -> f64 {
+        let Some(cover) = self.cover.filter(|_| self.fit) else {
+            return 0.0;
+        };
+        let band = print::band(rect_of(self.last_canvas_bounds));
+        let mut at = rect_of(self.last_photo_bounds);
+        at.x -= self.slide;
+        let sf = self.scale_factor.max(1.0) as f64;
+        (print::slide(band, at, cover) * sf).round() / sf
+    }
+
+    /// Glides the print toward its rest, aside of the open list or back.
+    fn step_slide(&mut self, window: &mut Window) {
+        let goal = self.slide_goal();
+        let now = Instant::now();
+        let dt_ms = self.slide_tick.map_or(1000.0 / 60.0, |t| (now - t).as_secs_f64() * 1000.0);
+        let alpha = 1.0 - (-dt_ms.clamp(0.0, 50.0) / SLIDE_TAU_MS).exp();
+        let next = self.slide + (goal - self.slide) * alpha;
+        if crate::motion::reduced() || (goal - next).abs() < 0.25 {
+            self.slide = goal;
+            self.slide_tick = None;
+        } else {
+            self.slide = next;
+            self.slide_tick = Some(now);
+            window.request_animation_frame();
+        }
     }
 
     /// Advances an active smooth zoom glide by one display frame.
@@ -1244,6 +1284,9 @@ pub fn render_canvas(
     let theme = app.theme.clone();
     app.canvas.flush_drops(window);
     app.canvas.step_glide(window);
+    app.canvas.cover = if app.model.comparison().is_some() { None } else { app.tray.covers_from(&app.model) };
+    app.canvas.step_slide(window);
+    let slide = app.canvas.slide;
     app.canvas.sheet = sheet::from_prefs(&app.model.prefs);
     let ink = sheet::ink(app.canvas.sheet, &theme.tokens);
 
@@ -1485,7 +1528,7 @@ pub fn render_canvas(
                 // The print centres in its band. Keep all geometry in f64 to avoid
                 // parity jumps and high-zoom precision drift.
                 let band = print::band(canvas_rect);
-                let canvas_cx_phys = band.mid_x() * sf_f64;
+                let canvas_cx_phys = (band.mid_x() + slide) * sf_f64;
                 let canvas_cy_phys = band.mid_y() * sf_f64;
                 let pan_x_phys = pan.0 * effective_zoom;
                 let pan_y_phys = pan.1 * effective_zoom;
@@ -1614,6 +1657,10 @@ pub fn render_canvas(
                     this.canvas.zoomed = zoomed;
                     this.canvas.last_photo_bounds = photo_bounds;
                     this.canvas.last_image_rect = image_rect;
+                    // A new print (another shape, a stock tried) may rest elsewhere.
+                    if this.canvas.slide_tick.is_none() && (this.canvas.slide_goal() - this.canvas.slide).abs() > 0.01 {
+                        window.request_animation_frame();
+                    }
 
                     let need_primary = !before_after || split_mode || original_pic.is_none();
                     let need_original = (before_after || split_mode) && original_pic.is_some();

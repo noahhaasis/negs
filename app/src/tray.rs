@@ -107,8 +107,8 @@ impl TrayState {
         Self {
             tile_cache: TileImageCache::new(),
             scroll: 0.0,
-            viewport: list::MAX_HEIGHT - list::FOOT,
-            height: list::MAX_HEIGHT,
+            viewport: list::MIN_HEIGHT - list::FOOT,
+            height: list::MIN_HEIGHT,
             room: 800.0,
             glide: None,
             jumped: None,
@@ -253,6 +253,14 @@ impl TrayState {
         self.last_in_favourites = visit.in_favourites;
         self.last_query = visit.query.clone();
         self.search_cursor = self.search_cursor.min(self.last_query.chars().count());
+    }
+
+    /// The open list's left edge (window DIPs), or `None` while it's closed.
+    pub fn covers_from(&self, model: &Model) -> Option<f64> {
+        model.tray_shown()?;
+        let c = self.column_place.get()?;
+        let (x, w) = (f32::from(c.origin.x) as f64, f32::from(c.size.width) as f64);
+        Some(x + w - list::GAP - list_width(w))
     }
 
     /// The list's keys while it's open and nothing is typed: ← → ↑ ↓,
@@ -496,7 +504,7 @@ pub fn render_stock_list(
     };
     let column = app.tray.column_place.get();
     if let Some(c) = column {
-        app.tray.room = f32::from(c.size.height) as f64 - 2.0 * list::MARGIN;
+        app.tray.room = f32::from(c.size.height) as f64 - list::GAP - list::MARGIN;
     }
     app.tray.sync_from_model(&app.model, window);
     let Some(paper) = app.model.tray_shown() else {
@@ -523,14 +531,11 @@ pub fn render_stock_list(
     let keep_paper = app.model.prefs.keep_paper;
     let theme = app.theme.clone();
 
-    // Where: level with the card, `GAP` from the inspector.
-    let (col_top, col_w, col_h) = column.map_or((0.0, 1200.0, 800.0), |c| {
-        (f32::from(c.origin.y) as f64, f32::from(c.size.width) as f64, f32::from(c.size.height) as f64)
-    });
+    // Where: from the inspector's top down, `GAP` from it on both sides.
+    let (col_top, col_w) = column.map_or((0.0, 1200.0), |c| (f32::from(c.origin.y) as f64, f32::from(c.size.width) as f64));
     let card = app.tray.card_places[usize::from(paper)].get();
-    let anchor = card.map_or(list::MARGIN, |b| f32::from(b.origin.y) as f64 - col_top);
-    let top = list::top(anchor, height, 0.0, col_h);
-    let width = list::WIDTH.min(col_w - list::GAP - list::MARGIN).max(list::RAIL + 80.0);
+    let top = list::GAP;
+    let width = list_width(col_w);
     let tip_y = card.map_or(top + 30.0, |b| f32::from(b.origin.y + b.size.height / 2.0) as f64 - col_top).clamp(top + 16.0, top + height - 16.0);
 
     // The list is film: the film's inks, dark on Contact Sheet's black as on the strip.
@@ -849,6 +854,11 @@ pub fn render_stock_list(
             .child(tip)
             .into_any_element(),
     )
+}
+
+/// The list's width in a canvas column `col_w` wide.
+fn list_width(col_w: f64) -> f64 {
+    list::WIDTH.min(col_w - list::GAP - list::MARGIN).max(list::RAIL + 80.0)
 }
 
 /// The rail: Search, then the groups to jump to with their counts (the
