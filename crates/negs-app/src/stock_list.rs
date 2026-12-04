@@ -94,6 +94,17 @@ pub fn current(scrolled_to: f64, tops: &[f64]) -> usize {
     tops.iter().rposition(|&t| t <= scrolled_to + 40.0).unwrap_or(0)
 }
 
+/// The group the rail marks: the one it jumped to (`jumped`: the group and
+/// the offset the jump rests at) while the list glides there or rests
+/// there, since the last groups can't scroll their titles to the top;
+/// otherwise the group in view.
+pub fn marked(scrolled_to: f64, tops: &[f64], jumped: Option<(usize, f64)>, gliding: bool) -> usize {
+    match jumped {
+        Some((group, rest)) if gliding || (scrolled_to - rest).abs() < 0.5 => group,
+        _ => current(scrolled_to, tops),
+    }
+}
+
 /// The offset that puts a group's title at the column's top, as the rail's index jumps.
 pub fn jump(top: f64, visible: f64, content: f64) -> f64 {
     clamp(top - PAD_TOP, visible, content)
@@ -253,6 +264,23 @@ mod tests {
         assert_eq!(reveal(0.0, "gold", true, false, &s, visible), 0.0);
         let below = reveal(0.0, "gold", false, false, &s, 200.0);
         assert!(below > 0.0 && own + TILE_HEIGHT <= below + 200.0);
+    }
+
+    #[test]
+    fn a_jump_to_a_last_group_marks_it() {
+        let s = sample();
+        let t = tops(&s);
+        let visible = 400.0;
+        let content = content_height(&s);
+        let last = s.len() - 1;
+        let rest = jump(t[last], visible, content);
+        // Its title can't reach the top, so the group in view is an earlier one.
+        assert!(current(rest, &t) < last, "the sample's last group should be short");
+        assert_eq!(marked(rest, &t, Some((last, rest)), false), last);
+        assert_eq!(marked(0.0, &t, Some((last, rest)), true), last);
+        // Scrolled away: the group in view again.
+        assert_eq!(marked(rest - 50.0, &t, Some((last, rest)), false), current(rest - 50.0, &t));
+        assert_eq!(marked(rest, &t, None, false), current(rest, &t));
     }
 
     #[test]

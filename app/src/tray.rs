@@ -82,6 +82,8 @@ pub struct TrayState {
     /// The room the canvas column has for it.
     room: f64,
     glide: Option<Glide>,
+    /// The group the rail last jumped to, and the offset the jump rests at.
+    jumped: Option<(usize, f64)>,
     /// Last synced list (`Some(paper)` when open, `None` when closed).
     was_open: Option<bool>,
     last_current: String,
@@ -109,6 +111,7 @@ impl TrayState {
             height: list::MAX_HEIGHT,
             room: 800.0,
             glide: None,
+            jumped: None,
             was_open: None,
             last_current: String::new(),
             last_in_favourites: true,
@@ -167,14 +170,17 @@ impl TrayState {
     /// Glides to group `section_idx`, its title at the column's top.
     pub fn jump_to_section(&mut self, section_idx: usize, sections: &[Section]) {
         if let Some(&top) = list::tops(sections).get(section_idx) {
-            let target = list::jump(top, self.viewport, list::content_height(sections));
+            let content = list::content_height(sections);
+            let target = list::jump(top, self.viewport, content);
             self.start_glide_to(target, sections);
+            self.jumped = Some((section_idx, list::clamp(target, self.viewport, content)));
         }
     }
 
     /// A wheel or touchpad turn, cancelling a glide.
     pub fn scroll_by_wheel(&mut self, dy: f64, sections: &[Section]) {
         self.glide = None;
+        self.jumped = None;
         self.scroll = wheel_scroll_offset(self.scroll, dy, self.viewport, list::content_height(sections));
     }
 
@@ -186,6 +192,7 @@ impl TrayState {
             if self.was_open.take().is_some() {
                 self.tile_cache.clear(window);
                 self.glide = None;
+                self.jumped = None;
                 self.hovered_tile = None;
                 self.last_query.clear();
                 self.search_cursor = 0;
@@ -210,6 +217,9 @@ impl TrayState {
         self.viewport = (self.height - list::FOOT).max(1.0);
         let content = list::content_height(&sections);
 
+        if opened || self.last_query != visit.query || self.last_current != current {
+            self.jumped = None;
+        }
         if opened {
             self.glide = None;
             self.hovered_tile = None;
@@ -761,7 +771,7 @@ pub fn render_stock_list(
         })
         .when(!sections.is_empty(), |el| el.children(tile_elements).child(marks));
 
-    let rail = render_rail(app, paper, visit.read_as, &visit.query, &sections, list::current(scroll, &tops), &theme, window, cx);
+    let rail = render_rail(app, paper, visit.read_as, &visit.query, &sections, list::marked(scroll, &tops, app.tray.jumped, app.tray.glide.is_some()), &theme, window, cx);
     let foot = render_foot(app, paper, visit.read_as, before_name.as_deref(), keep_paper, &theme, cx);
 
     let popup = div()
