@@ -13,8 +13,16 @@
 //! and the caller decodes the preview through rawler as before.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+/// Reads in 16 KB blocks kept for the header walk: dozens of tiny IFD and
+/// JPEG-marker reads collapse into a handful of positional reads (matching
+/// macOS File Provider's 16 KB minimum fetch and Apple Silicon's page size).
+const BLOCK_SIZE: usize = 16_384;
+
+/// Sanity cap on a single embedded JPEG read, so a corrupt TIFF length
+/// cannot trigger a multi-gigabyte allocation.
+const MAX_JPEG_BYTES: u64 = 64 << 20;
 
 /// One embedded JPEG: where it is and its size as stored.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,21 +78,50 @@ impl Previews {
     }
 }
 
+/// An open RAW file whose header has been scanned for embedded JPEGs.
+/// Keeps the file handle and cached 16 KB header blocks so reading the
+/// chosen preview needs no second open.
+pub struct Open {
+    reader: FileReader,
+    previews: Previews,
+}
+
+impl Open {
+    pub fn previews(&self) -> &Previews {
+        &self.previews
+    }
+
+    /// Reads the bytes of `jpeg` from this already-open file.
+    pub fn bytes(&mut self, jpeg: &Jpeg) -> Option<Vec<u8>> {
+        if jpeg.length > MAX_JPEG_BYTES {
+            return None;
+        }
+        let len = usize::try_from(jpeg.length).ok()?;
+        self.reader.read(jpeg.offset, len)
+    }
+}
+
+/// Opens `path` and scans its header for embedded JPEGs; `None` if it has
+/// none this can find (or can't be read).
+pub fn open(path: &Path) -> Option<Open> {
+    let mut reader = FileReader::open(path)?;
+    let previews = find_in(&mut reader)?;
+    (!previews.jpegs.is_empty()).then_some(Open { reader, previews })
+}
+
 /// Reads `path`'s header for its embedded JPEGs; `None` if it has none this
 /// can find (or can't be read).
 pub fn find(path: &Path) -> Option<Previews> {
-    let mut file = File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
-    let mut reader = Reader { file: &mut file, size };
-    let previews = find_in(&mut reader)?;
-    (!previews.jpegs.is_empty()).then_some(previews)
+    open(path).map(|o| o.previews)
 }
 
 /// The bytes of `jpeg` in `path`.
 pub fn bytes(path: &Path, jpeg: &Jpeg) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
-    Reader { file: &mut file, size }.read(jpeg.offset, jpeg.length as usize)
+    if jpeg.length > MAX_JPEG_BYTES {
+        return None;
+    }
+    let len = usize::try_from(jpeg.length).ok()?;
+    FileReader::open(path)?.read(jpeg.offset, len)
 }
 
 pub(crate) trait At {
@@ -92,20 +129,96 @@ pub(crate) trait At {
     fn size(&self) -> u64;
 }
 
-struct Reader<'a> {
-    file: &'a mut File,
-    size: u64,
+#[cfg(unix)]
+fn read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> Option<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset).ok()
 }
 
-impl At for Reader<'_> {
+#[cfg(windows)]
+fn read_exact_at(file: &mut File, mut buf: &mut [u8], mut offset: u64) -> Option<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf = &mut buf[n..];
+        offset = offset.checked_add(n as u64)?;
+    }
+    Some(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> Option<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.read_exact(buf).ok()
+}
+
+struct FileReader {
+    file: File,
+    size: u64,
+    blocks: Vec<(u64, Vec<u8>)>,
+}
+
+impl FileReader {
+    fn open(path: &Path) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let size = file.metadata().ok()?.len();
+        Some(Self { file, size, blocks: Vec::with_capacity(8) })
+    }
+
+    fn direct(&mut self, offset: u64, length: usize) -> Option<Vec<u8>> {
+        let mut buffer = vec![0u8; length];
+        read_exact_at(&mut self.file, &mut buffer, offset)?;
+        Some(buffer)
+    }
+
+    fn block(&mut self, index: u64) -> Option<&[u8]> {
+        if let Some(pos) = self.blocks.iter().position(|(i, _)| *i == index) {
+            return Some(&self.blocks[pos].1);
+        }
+        let start = index.checked_mul(BLOCK_SIZE as u64)?;
+        let len = self.size.saturating_sub(start).min(BLOCK_SIZE as u64) as usize;
+        if len == 0 {
+            return None;
+        }
+        let data = self.direct(start, len)?;
+        self.blocks.push((index, data));
+        self.blocks.last().map(|(_, b)| b.as_slice())
+    }
+}
+
+impl At for FileReader {
     fn read(&mut self, offset: u64, length: usize) -> Option<Vec<u8>> {
         if offset.checked_add(length as u64)? > self.size {
             return None;
         }
-        self.file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut buffer = vec![0; length];
-        self.file.read_exact(&mut buffer).ok()?;
-        Some(buffer)
+        if length == 0 {
+            return Some(Vec::new());
+        }
+        // Large reads (e.g. the chosen JPEG itself) go straight to disk
+        // without polluting or copying through the 16 KB header cache.
+        if length > 2 * BLOCK_SIZE {
+            return self.direct(offset, length);
+        }
+        let mut out = Vec::with_capacity(length);
+        let block_size = BLOCK_SIZE as u64;
+        let mut p = offset;
+        let end = offset + length as u64;
+        while p < end {
+            let index = p / block_size;
+            let start = (p - index * block_size) as usize;
+            let block = self.block(index)?;
+            let take = block.len().checked_sub(start)?.min((end - p) as usize);
+            if take == 0 {
+                return None;
+            }
+            out.extend_from_slice(&block[start..start + take]);
+            p += take as u64;
+        }
+        Some(out)
     }
     fn size(&self) -> u64 {
         self.size
@@ -275,7 +388,7 @@ impl Walk {
 /// frame header. A lossless or arithmetic one (a raw strip), or anything
 /// else, gives `None`.
 fn jpeg_at(at: &mut impl At, offset: u64, length: u64) -> Option<Jpeg> {
-    if length < 64 || offset.checked_add(length)? > at.size() {
+    if !(64..=MAX_JPEG_BYTES).contains(&length) || offset.checked_add(length)? > at.size() {
         return None;
     }
     if at.read(offset, 2)? != [0xff, 0xd8] {
@@ -402,6 +515,42 @@ mod tests {
     fn nothing_from_what_isnt_tiff_or_raf() {
         assert!(find_in(&mut b"\0\0\0\x18ftypcrx \0\0\0\x01".as_slice()).is_none());
         assert!(find_in(&mut b"short".as_slice()).is_none());
+    }
+
+    #[test]
+    fn open_reads_small_and_cross_block_previews_from_disk() {
+        let mut file = tiff();
+        // Pad past a 16 KB block boundary and append a second small check via FileReader.
+        let dir = std::env::temp_dir().join(format!("negs-embedded-preview-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample.dng");
+        std::fs::write(&path, &file).unwrap();
+        let mut opened = open(&path).unwrap();
+        assert_eq!(opened.previews().orientation, Some(6));
+        let largest = opened.previews().largest().unwrap();
+        let got = opened.bytes(&largest).unwrap();
+        let expected = &file[largest.offset as usize..(largest.offset + largest.length) as usize];
+        assert_eq!(got, expected);
+        assert_eq!(bytes(&path, &largest).unwrap(), expected);
+
+        // Cross-block and > 2 * BLOCK_SIZE direct reads match the raw file bytes.
+        file.resize(BLOCK_SIZE * 3 + 500, 0x5a);
+        for (i, b) in file.iter_mut().enumerate().skip(BLOCK_SIZE - 10) {
+            *b = (i % 251) as u8;
+        }
+        std::fs::write(&path, &file).unwrap();
+        let mut reader = FileReader::open(&path).unwrap();
+        let cross = reader.read((BLOCK_SIZE - 10) as u64, 64).unwrap();
+        assert_eq!(cross, &file[BLOCK_SIZE - 10..BLOCK_SIZE - 10 + 64]);
+        let direct = reader.read(123, BLOCK_SIZE * 2 + 17).unwrap();
+        assert_eq!(direct, &file[123..123 + BLOCK_SIZE * 2 + 17]);
+
+        // Oversized JPEG lengths are refused before allocating.
+        let bogus = Jpeg { offset: 0, length: MAX_JPEG_BYTES + 1, width: 100, height: 100 };
+        assert!(opened.bytes(&bogus).is_none());
+        assert!(bytes(&path, &bogus).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `NEGS_PREVIEW_FOLDER=<folder>`: what each file's header gives.

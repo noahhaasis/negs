@@ -255,12 +255,14 @@ pub fn wic_jpeg(bytes: &[u8], max_pixels: u32, orientation: Option<u16>) -> Resu
 /// file it can't read) the one rawler finds, decoded whole and shrunk.
 pub fn raw_preview(path: &Path, max_pixels: u32) -> Result<Decoded> {
     let started = std::time::Instant::now();
-    if let Some(previews) = crate::embedded_preview::find(path) {
-        if let Some(jpeg) = previews.for_size(max_pixels) {
+    if let Some(mut open) = crate::embedded_preview::open(path) {
+        if let Some(jpeg) = open.previews().for_size(max_pixels) {
+            let orientation = open.previews().orientation;
             let found = started.elapsed();
-            let decoded = crate::embedded_preview::bytes(path, &jpeg)
+            let decoded = open
+                .bytes(&jpeg)
                 .context("Short preview")
-                .and_then(|b| decode_jpeg(&b, max_pixels, previews.orientation));
+                .and_then(|b| decode_jpeg(&b, max_pixels, orientation));
             crate::trace::event("raw_preview", || {
                 let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
                 serde_json::json!({"fast": true, "find_ms": ms(found), "decode_ms": ms(started.elapsed() - found), "preview": [jpeg.width, jpeg.height], "ok": decoded.is_ok()})
