@@ -3,9 +3,11 @@
 //! Original (non-RAW), and the strip's and grid's thumbnails. On Windows,
 //! JPEG, PNG and TIFF go through WIC with the EXIF orientation applied; on
 //! macOS they decode from memory through ImageIO (`CGImageSourceCreateWithData`,
-//! never `WithURL` so File Provider placeholders aren't mmap-hydrated); on
-//! Linux they decode through `image`. RAW files always use their embedded
-//! preview (never a full development).
+//! converting wide-gamut profiles to sRGB; RAW previews arrive from ranged
+//! `pread` reads so File Provider placeholders aren't mmap-hydrated, while
+//! multi-hundred-MB TIFFs stream through `image`); on Linux they decode
+//! through `image`. RAW files always use their embedded preview (never a
+//! full development).
 
 use std::path::Path;
 
@@ -180,6 +182,10 @@ mod backend {
     /// Don't read multi-hundred-MB 16-bit TIFFs whole into RAM; stream them
     /// through `image` instead.
     const MAX_IN_MEMORY_FILE: u64 = 64 << 20;
+    /// Cap decoded RGBA output at 256 MiB and declared input dimensions at
+    /// 256 MP so a decompression bomb cannot abort the process.
+    const MAX_DECODED_BYTES: u64 = 256 << 20;
+    const MAX_SOURCE_PIXELS: u64 = 256_000_000;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -202,6 +208,26 @@ mod backend {
         size: CGSize,
     }
 
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    struct AutoreleasePool(*mut c_void);
+
+    impl AutoreleasePool {
+        fn new() -> Self {
+            Self(unsafe { objc_autoreleasePoolPush() })
+        }
+    }
+
+    impl Drop for AutoreleasePool {
+        fn drop(&mut self) {
+            unsafe { objc_autoreleasePoolPop(self.0) };
+        }
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     #[link(name = "CoreGraphics", kind = "framework")]
     #[link(name = "ImageIO", kind = "framework")]
@@ -221,6 +247,8 @@ mod backend {
         static kCGColorSpaceSRGB: *const c_void;
 
         fn CFRelease(cf: *const c_void);
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFNumberGetTypeID() -> usize;
         fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
         fn CFNumberCreate(allocator: *const c_void, the_type: isize, value_ptr: *const c_void) -> *const c_void;
         fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> bool;
@@ -236,6 +264,7 @@ mod backend {
 
         fn CGImageSourceCreateWithData(data: *const c_void, options: *const c_void) -> *const c_void;
         fn CGImageSourceGetStatus(isrc: *const c_void) -> i32;
+        fn CGImageSourceGetStatusAtIndex(isrc: *const c_void, index: usize) -> i32;
         fn CGImageSourceCopyPropertiesAtIndex(isrc: *const c_void, index: usize, options: *const c_void) -> *const c_void;
         fn CGImageSourceCreateThumbnailAtIndex(isrc: *const c_void, index: usize, options: *const c_void) -> *const c_void;
 
@@ -299,7 +328,7 @@ mod backend {
 
     unsafe fn dict_i64(dict: *const c_void, key: *const c_void) -> Option<i64> {
         let num = unsafe { CFDictionaryGetValue(dict, key) };
-        if num.is_null() {
+        if num.is_null() || unsafe { CFGetTypeID(num) != CFNumberGetTypeID() } {
             return None;
         }
         let mut out: i64 = 0;
@@ -308,31 +337,40 @@ mod backend {
 
     /// Decodes encoded image bytes through ImageIO (`CGImageSourceCreateWithData`),
     /// scaling directly during decode, converting wide-gamut profiles to sRGB,
-    /// and refusing truncated JPEGs (`kCGImageStatusComplete`).
+    /// and refusing truncated images (`kCGImageStatusComplete`).
     fn decode_bytes(bytes: &[u8], max_pixels: u32, orientation_given: Option<u16>) -> Result<Decoded> {
         if bytes.is_empty() || max_pixels == 0 {
             bail!("Empty image");
         }
+        // Long-lived Rust worker threads have no Objective-C autorelease pool;
+        // ImageIO autoreleases internal temporaries during decode.
+        let _pool = AutoreleasePool::new();
+        let orientation_given = orientation_given.filter(|&o| (1..=8).contains(&o));
         unsafe {
             let data = Cf::new(CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize)).context("CFDataCreate failed")?;
             let src_opts = cf_dict(&[kCGImageSourceShouldCache], &[kCFBooleanFalse]).context("CFDictionaryCreate failed")?;
             let source = Cf::new(CGImageSourceCreateWithData(data.as_ptr(), src_opts.as_ptr())).context("CGImageSourceCreateWithData failed")?;
-            if CGImageSourceGetStatus(source.as_ptr()) != K_CG_IMAGE_STATUS_COMPLETE {
+            if CGImageSourceGetStatus(source.as_ptr()) != K_CG_IMAGE_STATUS_COMPLETE
+                || CGImageSourceGetStatusAtIndex(source.as_ptr(), 0) != K_CG_IMAGE_STATUS_COMPLETE
+            {
                 bail!("Incomplete image data");
             }
 
             // Read full stored dimensions + EXIF orientation from header properties.
             let (mut full_w, mut full_h, mut file_orientation) = (0u32, 0u32, 1u16);
             if let Some(props) = Cf::new(CGImageSourceCopyPropertiesAtIndex(source.as_ptr(), 0, src_opts.as_ptr())) {
-                if let Some(w) = dict_i64(props.as_ptr(), kCGImagePropertyPixelWidth).filter(|&v| v > 0) {
+                if let Some(w) = dict_i64(props.as_ptr(), kCGImagePropertyPixelWidth).filter(|&v| v > 0 && v <= u32::MAX as i64) {
                     full_w = w as u32;
                 }
-                if let Some(h) = dict_i64(props.as_ptr(), kCGImagePropertyPixelHeight).filter(|&v| v > 0) {
+                if let Some(h) = dict_i64(props.as_ptr(), kCGImagePropertyPixelHeight).filter(|&v| v > 0 && v <= u32::MAX as i64) {
                     full_h = h as u32;
                 }
                 if let Some(o) = dict_i64(props.as_ptr(), kCGImagePropertyOrientation).filter(|&v| (1..=8).contains(&v)) {
                     file_orientation = o as u16;
                 }
+            }
+            if u64::from(full_w).saturating_mul(u64::from(full_h)) > MAX_SOURCE_PIXELS {
+                bail!("Image dimensions exceed decode limit ({full_w}x{full_h})");
             }
 
             let max_i32 = (max_pixels.min(i32::MAX as u32)) as i32;
@@ -359,12 +397,16 @@ mod backend {
             // Apply RAW-supplied EXIF orientation in the same CGContext pass that
             // renders into sRGB RGBA8. When `orientation_given` is None, ImageIO
             // already applied the file's own orientation.
-            let apply_orientation = orientation_given.filter(|&o| (2..=8).contains(&o)).unwrap_or(1);
+            let apply_orientation = orientation_given.unwrap_or(1);
             let turned_draw = apply_orientation >= 5;
             let (out_w, out_h) = if turned_draw { (img_h, img_w) } else { (img_w, img_h) };
+            let out_bytes = u64::from(out_w).saturating_mul(u64::from(out_h)).saturating_mul(4);
+            if out_bytes == 0 || out_bytes > MAX_DECODED_BYTES {
+                bail!("Decoded bitmap exceeds memory limit ({out_w}x{out_h})");
+            }
 
             let space = Cf::new(CGColorSpaceCreateWithName(kCGColorSpaceSRGB)).context("CGColorSpaceCreateWithName failed")?;
-            let mut rgba = vec![255u8; out_w as usize * out_h as usize * 4];
+            let mut rgba = vec![255u8; out_bytes as usize];
             let ctx = Cf::new(CGBitmapContextCreate(
                 rgba.as_mut_ptr().cast(),
                 out_w as usize,
@@ -464,6 +506,9 @@ mod backend {
         Ok(Decoded { rgba: rgba.into_raw(), width: ow, height: oh, full })
     }
 
+    /// Always converts wide-gamut ICC profiles to sRGB on macOS because both
+    /// `Show Original` and thumbnail colour-management (`thumbs::manage`)
+    /// expect sRGB pixels.
     pub fn decode_file(path: &Path, max_pixels: u32, _color_managed: bool) -> Result<Decoded> {
         let len = std::fs::metadata(path)?.len();
         if len <= MAX_IN_MEMORY_FILE {
@@ -534,6 +579,9 @@ mod backend {
         Ok(Decoded { rgba: rgba.into_raw(), width: ow, height: oh, full })
     }
 
+    /// Always converts wide-gamut ICC profiles to sRGB on macOS because both
+    /// `Show Original` and thumbnail colour-management (`thumbs::manage`)
+    /// expect sRGB pixels.
     pub fn decode_file(path: &Path, max_pixels: u32, _color_managed: bool) -> Result<Decoded> {
         let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
         let exif = decoder.orientation().unwrap_or(Orientation::NoTransforms).to_exif() as u16;

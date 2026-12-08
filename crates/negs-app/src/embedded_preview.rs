@@ -22,6 +22,10 @@ use std::path::Path;
 /// macOS File Provider's 16 KB minimum fetch and Apple Silicon's page size).
 const BLOCK_SIZE: usize = 16_384;
 
+/// Upper bound on cached 16 KB blocks per open file (1 MiB), so a
+/// pathological IFD chain cannot grow the cache unboundedly.
+const MAX_CACHED_BLOCKS: usize = 64;
+
 /// Sanity cap on a single embedded JPEG read, so a corrupt TIFF length
 /// cannot trigger a multi-gigabyte allocation.
 const MAX_JPEG_BYTES: u64 = 64 << 20;
@@ -141,12 +145,15 @@ fn read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> Option<()> {
 fn read_exact_at(file: &mut File, mut buf: &mut [u8], mut offset: u64) -> Option<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
-        let n = file.seek_read(buf, offset).ok()?;
-        if n == 0 {
-            return None;
+        match file.seek_read(buf, offset) {
+            Ok(0) => return None,
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset = offset.checked_add(n as u64)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
         }
-        buf = &mut buf[n..];
-        offset = offset.checked_add(n as u64)?;
     }
     Some(())
 }
@@ -187,6 +194,9 @@ impl FileReader {
             return None;
         }
         let data = self.direct(start, len)?;
+        if self.blocks.len() >= MAX_CACHED_BLOCKS {
+            self.blocks.remove(0);
+        }
         self.blocks.push((index, data));
         self.blocks.last().map(|(_, b)| b.as_slice())
     }
@@ -248,7 +258,7 @@ pub(crate) fn find_in(at: &mut impl At) -> Option<Previews> {
     tiff_previews(at, &head)
 }
 
-fn tiff_previews(at: &mut impl At, head: &[u8]) -> Option<Previews> {
+fn tiff_walk(at: &mut impl At, head: &[u8]) -> Option<Walk> {
     if head.len() < 8 {
         return None;
     }
@@ -265,6 +275,11 @@ fn tiff_previews(at: &mut impl At, head: &[u8]) -> Option<Previews> {
     let mut walk = Walk { e, jpegs: vec![], orientation: None, visited: vec![] };
     let first = u64::from(e.u32(&head[4..8]));
     walk.chain(at, first, 0);
+    Some(walk)
+}
+
+fn tiff_previews(at: &mut impl At, head: &[u8]) -> Option<Previews> {
+    let walk = tiff_walk(at, head)?;
     let mut jpegs = vec![];
     for (offset, length) in walk.jpegs {
         if let Some(jpeg) = jpeg_at(at, offset, length) {
@@ -274,6 +289,10 @@ fn tiff_previews(at: &mut impl At, head: &[u8]) -> Option<Previews> {
         }
     }
     Some(Previews { jpegs, orientation: walk.orientation })
+}
+
+fn tiff_orientation(at: &mut impl At, head: &[u8]) -> Option<u16> {
+    tiff_walk(at, head)?.orientation
 }
 
 /// Sub-slice view over `At` for embedded TIFF blocks (e.g. CR3 `CMT1`).
@@ -409,13 +428,17 @@ fn cr3(at: &mut impl At) -> Option<Previews> {
                                         b"CMT1" if orientation.is_none() && ce - cp >= 8 => {
                                             let mut slice = SliceAt { inner: at, base: cp, len: ce - cp };
                                             if let Some(head) = slice.read(0, 8) {
-                                                if let Some(p) = tiff_previews(&mut slice, &head) {
-                                                    orientation = p.orientation;
-                                                }
+                                                orientation = tiff_orientation(&mut slice, &head);
                                             }
                                         }
                                         b"THMB" if ce - cp > 16 => {
-                                            candidates.push((cp + 16, ce - cp - 16));
+                                            let avail = ce - cp - 16;
+                                            let len = at
+                                                .read(cp, 12)
+                                                .map(|h| u64::from(be32(&h[8..12])))
+                                                .filter(|&n| (64..=avail).contains(&n))
+                                                .unwrap_or(avail);
+                                            candidates.push((cp + 16, len));
                                         }
                                         _ => {}
                                     }
@@ -438,7 +461,10 @@ fn cr3(at: &mut impl At) -> Option<Previews> {
                     if let Some(xdata) = at.read(payload + 16, 32) {
                         if &xdata[12..16] == b"PRVW" {
                             let jpeg_offset = payload + 48;
-                            candidates.push((jpeg_offset, end - jpeg_offset));
+                            let avail = end - jpeg_offset;
+                            let stored = u64::from(be32(&xdata[28..32]));
+                            let len = if (64..=avail).contains(&stored) { stored } else { avail };
+                            candidates.push((jpeg_offset, len));
                         }
                     }
                 }
@@ -459,13 +485,60 @@ fn cr3(at: &mut impl At) -> Option<Previews> {
     (!jpegs.is_empty()).then_some(Previews { jpegs, orientation })
 }
 
-/// RAF: the header's JPEG offset and length at 84 and 88, big-endian.
+/// RAF: the header's JPEG offset and length at 84 and 88, big-endian,
+/// plus EXIF orientation from the embedded JPEG's APP1 header if present.
 fn raf(at: &mut impl At) -> Option<Previews> {
     let field = at.read(84, 8)?;
     let e = Endian(false);
     let (offset, length) = (u64::from(e.u32(&field[..4])), u64::from(e.u32(&field[4..])));
-    let jpegs = jpeg_at(at, offset, length).into_iter().collect();
-    Some(Previews { jpegs, orientation: None })
+    let jpeg = jpeg_at(at, offset, length)?;
+    let orientation = jpeg_exif_orientation(at, jpeg.offset, jpeg.length);
+    Some(Previews { jpegs: vec![jpeg], orientation })
+}
+
+/// Reads EXIF orientation (1..=8) from a JPEG's APP1 (`Exif\0\0`) segment.
+fn jpeg_exif_orientation(at: &mut impl At, offset: u64, length: u64) -> Option<u16> {
+    let mut p = offset.checked_add(2)?;
+    let end = offset.checked_add(length)?;
+    for _ in 0..64 {
+        if p + 4 > end {
+            return None;
+        }
+        let marker = at.read(p, 4)?;
+        if marker[0] != 0xff {
+            return None;
+        }
+        let kind = marker[1];
+        if kind == 0xff {
+            p += 1;
+            continue;
+        }
+        if matches!(kind, 0xd8 | 0xd9 | 0xda) {
+            return None;
+        }
+        let len = u64::from(u16::from_be_bytes([marker[2], marker[3]]));
+        if len < 2 {
+            return None;
+        }
+        let seg_end = p.checked_add(2)?.checked_add(len)?;
+        if seg_end > end {
+            return None;
+        }
+        if kind == 0xe1 && len >= 16 {
+            let payload_start = p + 4;
+            if at.read(payload_start, 6).as_deref() == Some(b"Exif\0\0") {
+                let tiff_base = payload_start + 6;
+                let mut slice = SliceAt { inner: at, base: tiff_base, len: seg_end - tiff_base };
+                if let Some(head) = slice.read(0, 8) {
+                    if let Some(orientation) = tiff_orientation(&mut slice, &head) {
+                        return Some(orientation);
+                    }
+                }
+            }
+        }
+        p = seg_end;
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -612,7 +685,12 @@ fn jpeg_at(at: &mut impl At, offset: u64, length: u64) -> Option<Jpeg> {
             // Lossless, hierarchical or arithmetic: not a picture WIC shows.
             0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return None,
             0xd8 | 0xd9 | 0xda => return None,
-            _ => p += 2 + len,
+            _ => {
+                if len < 2 {
+                    return None;
+                }
+                p = p.checked_add(2)?.checked_add(len)?;
+            }
         }
     }
     None
@@ -707,6 +785,45 @@ mod tests {
     fn nothing_from_what_isnt_tiff_or_raf() {
         assert!(find_in(&mut b"\0\0\0\x18ftypcrx \0\0\0\x01".as_slice()).is_none());
         assert!(find_in(&mut b"short".as_slice()).is_none());
+    }
+
+    #[test]
+    fn finds_raf_preview_and_app1_orientation() {
+        // Minimal little-endian TIFF with IFD0 orientation = 8 (90° CCW).
+        let mut exif_tiff = b"II*\0".to_vec();
+        exif_tiff.extend(8u32.to_le_bytes());
+        exif_tiff.extend(1u16.to_le_bytes());
+        exif_tiff.extend(0x0112u16.to_le_bytes());
+        exif_tiff.extend(3u16.to_le_bytes());
+        exif_tiff.extend(1u32.to_le_bytes());
+        exif_tiff.extend(8u32.to_le_bytes());
+        exif_tiff.extend(0u32.to_le_bytes());
+
+        let mut app1_payload = b"Exif\0\0".to_vec();
+        app1_payload.extend(&exif_tiff);
+        let app1_len = (app1_payload.len() + 2) as u16;
+
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1];
+        jpeg.extend(app1_len.to_be_bytes());
+        jpeg.extend(&app1_payload);
+        jpeg.extend([0xff, 0xc0, 0x00, 0x11, 8]);
+        jpeg.extend(4000u16.to_be_bytes()); // height
+        jpeg.extend(6000u16.to_be_bytes()); // width
+        jpeg.resize(256, 0);
+
+        let mut raf_file = b"FUJIFILMCCD-RAW 0201".to_vec();
+        raf_file.resize(84, 0);
+        let offset = 160u32;
+        raf_file.extend(offset.to_be_bytes());
+        raf_file.extend((jpeg.len() as u32).to_be_bytes());
+        raf_file.resize(offset as usize, 0);
+        raf_file.extend(&jpeg);
+        raf_file.resize(raf_file.len() + 512, 0);
+
+        let previews = find_in(&mut raf_file.as_slice()).unwrap();
+        assert_eq!(previews.jpegs, vec![Jpeg { offset: 160, length: jpeg.len() as u64, width: 6000, height: 4000 }]);
+        assert_eq!(previews.orientation, Some(8));
+        assert!((previews.ratio().unwrap() - 4000.0 / 6000.0).abs() < 1e-9);
     }
 
     #[test]
@@ -836,6 +953,8 @@ mod tests {
         assert!(opened.bytes(&bogus).is_none());
         assert!(bytes(&path, &bogus).is_none());
 
+        drop(opened);
+        drop(reader);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
