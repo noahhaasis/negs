@@ -8,9 +8,11 @@
 //! TIFF-based RAWs (CR2, NEF, ARW, DNG, ORF, RW2, PEF and the like): the
 //! JPEGs named by `JPEGInterchangeFormat`, by a single strip with JPEG
 //! compression, or by RW2's `JpgFromRaw`, in IFD0, the IFDs chained after
-//! it and their SubIFDs. Fuji RAF: the JPEG its header points at. Anything
-//! else (CR3, a lossless-JPEG raw strip, a tiled preview) finds nothing,
-//! and the caller decodes the preview through rawler as before.
+//! it and their SubIFDs. Fuji RAF: the JPEG its header points at. Canon
+//! CR3 (ISO BMFF): `THMB`, `PRVW`, the preview `trak` in `mdat`, and EXIF
+//! orientation from `CMT1`. Anything else (a lossless-JPEG raw strip, a
+//! tiled preview, a PQ HEIF preview) finds nothing, and the caller decodes
+//! the preview through rawler as before.
 
 use std::fs::File;
 use std::path::Path;
@@ -240,6 +242,13 @@ pub(crate) fn find_in(at: &mut impl At) -> Option<Previews> {
     if head.len() >= 16 && &head[..15] == b"FUJIFILMCCD-RAW" {
         return raf(at);
     }
+    if head.len() >= 12 && &head[4..12] == b"ftypcrx " {
+        return cr3(at);
+    }
+    tiff_previews(at, &head)
+}
+
+fn tiff_previews(at: &mut impl At, head: &[u8]) -> Option<Previews> {
     if head.len() < 8 {
         return None;
     }
@@ -265,6 +274,189 @@ pub(crate) fn find_in(at: &mut impl At) -> Option<Previews> {
         }
     }
     Some(Previews { jpegs, orientation: walk.orientation })
+}
+
+/// Sub-slice view over `At` for embedded TIFF blocks (e.g. CR3 `CMT1`).
+struct SliceAt<'a, A: At> {
+    inner: &'a mut A,
+    base: u64,
+    len: u64,
+}
+
+impl<A: At> At for SliceAt<'_, A> {
+    fn read(&mut self, offset: u64, length: usize) -> Option<Vec<u8>> {
+        if offset.checked_add(length as u64)? > self.len {
+            return None;
+        }
+        self.inner.read(self.base.checked_add(offset)?, length)
+    }
+    fn size(&self) -> u64 {
+        self.len
+    }
+}
+
+/// Canon CR3 (ISO BMFF): walks top-level boxes (`moov`, preview `uuid`),
+/// skipping `mdat`, to find `THMB`, `PRVW`, any JPEG `trak` sample, and
+/// EXIF orientation from `CMT1`.
+fn cr3(at: &mut impl At) -> Option<Previews> {
+    const CANON_UUID: [u8; 16] = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+    const CANON_PREVIEW_UUID: [u8; 16] = [0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16];
+    const MAX_BOXES: usize = 64;
+
+    fn be32(b: &[u8]) -> u32 {
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    }
+    fn be64(b: &[u8]) -> u64 {
+        u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    }
+
+    fn box_header(at: &mut impl At, pos: u64, limit: u64) -> Option<([u8; 4], u64, u64)> {
+        if pos.checked_add(8)? > limit {
+            return None;
+        }
+        let h = at.read(pos, 8)?;
+        let size32 = u64::from(be32(&h[0..4]));
+        let typ = [h[4], h[5], h[6], h[7]];
+        let (payload, end) = match size32 {
+            0 => (pos + 8, limit),
+            1 => {
+                let ext = at.read(pos + 8, 8)?;
+                let size64 = be64(&ext);
+                if size64 < 16 {
+                    return None;
+                }
+                (pos + 16, pos.checked_add(size64)?)
+            }
+            s if s >= 8 => (pos + 8, pos.checked_add(s)?),
+            _ => return None,
+        };
+        (payload <= end && end <= limit).then_some((typ, payload, end))
+    }
+
+    fn find_child(at: &mut impl At, mut cur: u64, end: u64, target: &[u8; 4]) -> Option<(u64, u64)> {
+        for _ in 0..MAX_BOXES {
+            let (typ, p, e) = box_header(at, cur, end)?;
+            if &typ == target {
+                return Some((p, e));
+            }
+            cur = e;
+        }
+        None
+    }
+
+    fn trak_sample0(at: &mut impl At, pos: u64, end: u64) -> Option<(u64, u64)> {
+        let (p, e) = find_child(at, pos, end, b"mdia")?;
+        let (p, e) = find_child(at, p, e, b"minf")?;
+        let (p, e) = find_child(at, p, e, b"stbl")?;
+        stbl_sample0(at, p, e)
+    }
+
+    fn stbl_sample0(at: &mut impl At, mut cur: u64, end: u64) -> Option<(u64, u64)> {
+        let (mut offset, mut size) = (None, None);
+        for _ in 0..MAX_BOXES {
+            let Some((typ, p, e)) = box_header(at, cur, end) else { break };
+            match &typ {
+                b"stsz" if e - p >= 12 => {
+                    if let Some(b) = at.read(p, 12) {
+                        let fixed = be32(&b[4..8]);
+                        let count = be32(&b[8..12]);
+                        if fixed > 0 {
+                            size = Some(u64::from(fixed));
+                        } else if count > 0 && e - p >= 16 {
+                            size = at.read(p + 12, 4).map(|s| u64::from(be32(&s)));
+                        }
+                    }
+                }
+                b"co64" if e - p >= 16 => {
+                    if let Some(b) = at.read(p, 16) {
+                        if be32(&b[4..8]) > 0 {
+                            offset = Some(be64(&b[8..16]));
+                        }
+                    }
+                }
+                b"stco" if e - p >= 12 => {
+                    if let Some(b) = at.read(p, 12) {
+                        if be32(&b[4..8]) > 0 {
+                            offset = Some(u64::from(be32(&b[8..12])));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            cur = e;
+        }
+        Some((offset?, size?))
+    }
+
+    let limit = at.size();
+    let mut candidates: Vec<(u64, u64)> = vec![];
+    let mut orientation: Option<u16> = None;
+    let mut cur = 0u64;
+    for _ in 0..MAX_BOXES {
+        let Some((typ, payload, end)) = box_header(at, cur, limit) else { break };
+        match &typ {
+            b"moov" => {
+                let mut mcur = payload;
+                for _ in 0..MAX_BOXES {
+                    let Some((mtyp, mp, me)) = box_header(at, mcur, end) else { break };
+                    match &mtyp {
+                        b"uuid" if me - mp >= 16 => {
+                            if at.read(mp, 16).as_deref() == Some(&CANON_UUID) {
+                                let mut ccur = mp + 16;
+                                for _ in 0..MAX_BOXES {
+                                    let Some((ctyp, cp, ce)) = box_header(at, ccur, me) else { break };
+                                    match &ctyp {
+                                        b"CMT1" if orientation.is_none() && ce - cp >= 8 => {
+                                            let mut slice = SliceAt { inner: at, base: cp, len: ce - cp };
+                                            if let Some(head) = slice.read(0, 8) {
+                                                if let Some(p) = tiff_previews(&mut slice, &head) {
+                                                    orientation = p.orientation;
+                                                }
+                                            }
+                                        }
+                                        b"THMB" if ce - cp > 16 => {
+                                            candidates.push((cp + 16, ce - cp - 16));
+                                        }
+                                        _ => {}
+                                    }
+                                    ccur = ce;
+                                }
+                            }
+                        }
+                        b"trak" => {
+                            if let Some(sample) = trak_sample0(at, mp, me) {
+                                candidates.push(sample);
+                            }
+                        }
+                        _ => {}
+                    }
+                    mcur = me;
+                }
+            }
+            b"uuid" if end - payload > 48 => {
+                if at.read(payload, 16).as_deref() == Some(&CANON_PREVIEW_UUID) {
+                    if let Some(xdata) = at.read(payload + 16, 32) {
+                        if &xdata[12..16] == b"PRVW" {
+                            let jpeg_offset = payload + 48;
+                            candidates.push((jpeg_offset, end - jpeg_offset));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        cur = end;
+    }
+
+    let mut jpegs = vec![];
+    for (offset, length) in candidates {
+        if let Some(jpeg) = jpeg_at(at, offset, length) {
+            if !jpegs.iter().any(|j: &Jpeg| j.offset == jpeg.offset) {
+                jpegs.push(jpeg);
+            }
+        }
+    }
+    (!jpegs.is_empty()).then_some(Previews { jpegs, orientation })
 }
 
 /// RAF: the header's JPEG offset and length at 84 and 88, big-endian.
@@ -515,6 +707,100 @@ mod tests {
     fn nothing_from_what_isnt_tiff_or_raf() {
         assert!(find_in(&mut b"\0\0\0\x18ftypcrx \0\0\0\x01".as_slice()).is_none());
         assert!(find_in(&mut b"short".as_slice()).is_none());
+    }
+
+    #[test]
+    fn finds_cr3_thmb_prvw_trak_and_cmt1_orientation() {
+        fn make_jpeg(w: u16, h: u16) -> Vec<u8> {
+            let mut j = vec![0xff, 0xd8, 0xff, 0xe1, 0x00, 0x04, 0, 0, 0xff, 0xc0, 0x00, 0x11, 8];
+            j.extend(h.to_be_bytes());
+            j.extend(w.to_be_bytes());
+            j.resize(200, 0);
+            j
+        }
+        fn bmff_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut b = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+            b.extend_from_slice(typ);
+            b.extend_from_slice(payload);
+            b
+        }
+        fn trak_box(sample_offset: u64, sample_size: u32) -> Vec<u8> {
+            let mut stsz = vec![0u8; 4]; // version/flags
+            stsz.extend(sample_size.to_be_bytes());
+            stsz.extend(1u32.to_be_bytes());
+            let mut co64 = vec![0u8; 4];
+            co64.extend(1u32.to_be_bytes());
+            co64.extend(sample_offset.to_be_bytes());
+            let mut stbl = bmff_box(b"stsz", &stsz);
+            stbl.extend(bmff_box(b"co64", &co64));
+            let minf = bmff_box(b"minf", &bmff_box(b"stbl", &stbl));
+            let mdia = bmff_box(b"mdia", &minf);
+            bmff_box(b"trak", &mdia)
+        }
+
+        // CMT1: minimal little-endian TIFF with IFD0 orientation = 6.
+        let mut cmt1 = b"II*\0".to_vec();
+        cmt1.extend(8u32.to_le_bytes());
+        cmt1.extend(1u16.to_le_bytes());
+        cmt1.extend(0x0112u16.to_le_bytes());
+        cmt1.extend(3u16.to_le_bytes());
+        cmt1.extend(1u32.to_le_bytes());
+        cmt1.extend(6u32.to_le_bytes());
+        cmt1.extend(0u32.to_le_bytes());
+
+        // THMB: 16-byte header + 160x120 JPEG.
+        let mut thmb_payload = vec![0u8; 16];
+        thmb_payload.extend(make_jpeg(160, 120));
+
+        // Canon moov/uuid box containing CMT1 + THMB.
+        let mut canon_uuid: Vec<u8> = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48].into();
+        canon_uuid.extend(bmff_box(b"CMT1", &cmt1));
+        canon_uuid.extend(bmff_box(b"THMB", &thmb_payload));
+        let canon_uuid_box = bmff_box(b"uuid", &canon_uuid);
+
+        // PRVW top-level uuid box (16-byte UUID + 32-byte header with "PRVW" at +12 + 1620x1080 JPEG).
+        let mut prvw_uuid: Vec<u8> = [0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16].into();
+        let mut xdata = vec![0u8; 32];
+        xdata[12..16].copy_from_slice(b"PRVW");
+        prvw_uuid.extend(xdata);
+        prvw_uuid.extend(make_jpeg(1620, 1080));
+        let prvw_box = bmff_box(b"uuid", &prvw_uuid);
+
+        let ftyp = bmff_box(b"ftyp", b"crx \0\0\0\x01crx isom");
+
+        // Compute exact mdat payload offset (ftyp + moov + prvw + mdat 8-byte header).
+        let dummy_moov = {
+            let mut m = canon_uuid_box.clone();
+            m.extend(trak_box(0, 200));
+            m.extend(trak_box(0, 200));
+            bmff_box(b"moov", &m)
+        };
+        let mdat_payload_offset = (ftyp.len() + dummy_moov.len() + prvw_box.len() + 8) as u64;
+        let full_jpeg = make_jpeg(6000, 4000);
+        let raw_crx = vec![0x00u8; 200]; // non-JPEG raw track
+
+        let mut moov_payload = canon_uuid_box;
+        moov_payload.extend(trak_box(mdat_payload_offset, full_jpeg.len() as u32));
+        moov_payload.extend(trak_box(mdat_payload_offset + full_jpeg.len() as u64, raw_crx.len() as u32));
+        let moov = bmff_box(b"moov", &moov_payload);
+        assert_eq!(moov.len(), dummy_moov.len());
+
+        let mut mdat_payload = full_jpeg;
+        mdat_payload.extend(raw_crx);
+        let mdat = bmff_box(b"mdat", &mdat_payload);
+
+        let mut file = ftyp;
+        file.extend(moov);
+        file.extend(prvw_box);
+        file.extend(mdat);
+
+        let previews = find_in(&mut file.as_slice()).unwrap();
+        let sizes: Vec<(u32, u32)> = previews.jpegs.iter().map(|j| (j.width, j.height)).collect();
+        assert_eq!(sizes, vec![(160, 120), (6000, 4000), (1620, 1080)]);
+        assert_eq!(previews.orientation, Some(6));
+        assert_eq!(previews.for_size(432).unwrap().width, 1620);
+        assert_eq!(previews.for_size(2048).unwrap().width, 6000);
+        assert!((previews.ratio().unwrap() - 4000.0 / 6000.0).abs() < 1e-9);
     }
 
     #[test]
