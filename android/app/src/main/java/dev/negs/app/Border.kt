@@ -10,7 +10,7 @@ import kotlin.math.roundToInt
 
 /** web/border.js STYLES, in macOS BorderStyle's order; [id] is the exporter's name. */
 enum class BorderStyle(val id: String, val title: String, val help: String) {
-    Solid("solid", "Solid", "A plain mat around the photograph."),
+    Solid("white", "Solid", "A plain mat around the photograph."),
     Film("film", "Film", "A scanned 120 film frame with an irregular black edge."),
     Keyline("keyline", "Keyline", "A mat with a thin line around the photograph."),
     Strip35("35mm", "35mm", "A 35mm negative strip with the film’s edge print. Needs a 3:2 or 3:4 photograph."),
