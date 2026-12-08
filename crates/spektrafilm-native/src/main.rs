@@ -2692,6 +2692,24 @@ mod tests {
     }
 
     #[test]
+    fn export_tiled_accepts_solid_and_white_border_styles() {
+        for style in ["solid", "white"] {
+            let payload = format!(
+                r##"{{"id": 1, "command": "export_tiled", "input": "in.dng", "film": "kodak_portra_400",
+                    "paper": "kodak_portra_endura", "params": {{}}, "output": "out.jpg", "rotate_cw": 0,
+                    "border": "{style}", "instagram": true,
+                    "border_options": {{"width": 0.03, "line": 0.004, "color": "#ffffff", "line_color": "#000000"}}}}"##
+            );
+            let request: Request = serde_json::from_str(&payload).unwrap();
+            let Command::ExportTiled { border, instagram, .. } = request.command else {
+                panic!("not an export_tiled")
+            };
+            assert_eq!(border, Some(BorderStyle::Solid));
+            assert!(instagram);
+        }
+    }
+
+    #[test]
     fn stale_preview_cannot_be_saved() {
         let mut session = Session {
             output: Some(Rendered {
