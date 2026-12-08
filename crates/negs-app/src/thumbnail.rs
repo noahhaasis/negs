@@ -2,8 +2,10 @@
 //! the placeholder shown while a photograph develops, the original for Show
 //! Original (non-RAW), and the strip's and grid's thumbnails. On Windows,
 //! JPEG, PNG and TIFF go through WIC with the EXIF orientation applied; on
-//! macOS/Linux they decode through `image`. RAW files always use their
-//! embedded preview (never a full development).
+//! macOS they decode from memory through ImageIO (`CGImageSourceCreateWithData`,
+//! never `WithURL` so File Provider placeholders aren't mmap-hydrated); on
+//! Linux they decode through `image`. RAW files always use their embedded
+//! preview (never a full development).
 
 use std::path::Path;
 
@@ -166,7 +168,330 @@ mod backend {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod backend {
+    use super::*;
+    use std::ffi::c_void;
+    use image::metadata::Orientation;
+    use image::{DynamicImage, ImageDecoder, ImageReader, imageops};
+
+    pub fn com_thread() {}
+
+    /// Don't read multi-hundred-MB 16-bit TIFFs whole into RAM; stream them
+    /// through `image` instead.
+    const MAX_IN_MEMORY_FILE: u64 = 64 << 20;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    #[link(name = "CoreGraphics", kind = "framework")]
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFBooleanFalse: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        static kCGImageSourceShouldCache: *const c_void;
+        static kCGImageSourceShouldCacheImmediately: *const c_void;
+        static kCGImageSourceCreateThumbnailFromImageAlways: *const c_void;
+        static kCGImageSourceCreateThumbnailWithTransform: *const c_void;
+        static kCGImageSourceThumbnailMaxPixelSize: *const c_void;
+        static kCGImagePropertyPixelWidth: *const c_void;
+        static kCGImagePropertyPixelHeight: *const c_void;
+        static kCGImagePropertyOrientation: *const c_void;
+        static kCGColorSpaceSRGB: *const c_void;
+
+        fn CFRelease(cf: *const c_void);
+        fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
+        fn CFNumberCreate(allocator: *const c_void, the_type: isize, value_ptr: *const c_void) -> *const c_void;
+        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> bool;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+
+        fn CGImageSourceCreateWithData(data: *const c_void, options: *const c_void) -> *const c_void;
+        fn CGImageSourceGetStatus(isrc: *const c_void) -> i32;
+        fn CGImageSourceCopyPropertiesAtIndex(isrc: *const c_void, index: usize, options: *const c_void) -> *const c_void;
+        fn CGImageSourceCreateThumbnailAtIndex(isrc: *const c_void, index: usize, options: *const c_void) -> *const c_void;
+
+        fn CGColorSpaceCreateWithName(name: *const c_void) -> *const c_void;
+        fn CGImageGetWidth(image: *const c_void) -> usize;
+        fn CGImageGetHeight(image: *const c_void) -> usize;
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *const c_void,
+            bitmap_info: u32,
+        ) -> *const c_void;
+        fn CGContextTranslateCTM(c: *const c_void, tx: f64, ty: f64);
+        fn CGContextScaleCTM(c: *const c_void, sx: f64, sy: f64);
+        fn CGContextRotateCTM(c: *const c_void, angle: f64);
+        fn CGContextSetInterpolationQuality(c: *const c_void, quality: i32);
+        fn CGContextDrawImage(c: *const c_void, rect: CGRect, image: *const c_void);
+    }
+
+    const K_CF_NUMBER_SINT32: isize = 3;
+    const K_CF_NUMBER_SINT64: isize = 4;
+    const K_CG_IMAGE_STATUS_COMPLETE: i32 = 0;
+    const K_CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 5;
+    const K_CG_INTERPOLATION_NONE: i32 = 1;
+
+    struct Cf(*const c_void);
+
+    impl Cf {
+        fn new(ptr: *const c_void) -> Option<Self> {
+            (!ptr.is_null()).then_some(Self(ptr))
+        }
+        fn as_ptr(&self) -> *const c_void {
+            self.0
+        }
+    }
+
+    impl Drop for Cf {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    unsafe fn cf_dict(keys: &[*const c_void], values: &[*const c_void]) -> Option<Cf> {
+        debug_assert_eq!(keys.len(), values.len());
+        Cf::new(unsafe {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                keys.len() as isize,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            )
+        })
+    }
+
+    unsafe fn dict_i64(dict: *const c_void, key: *const c_void) -> Option<i64> {
+        let num = unsafe { CFDictionaryGetValue(dict, key) };
+        if num.is_null() {
+            return None;
+        }
+        let mut out: i64 = 0;
+        unsafe { CFNumberGetValue(num, K_CF_NUMBER_SINT64, (&mut out as *mut i64).cast()) }.then_some(out)
+    }
+
+    /// Decodes encoded image bytes through ImageIO (`CGImageSourceCreateWithData`),
+    /// scaling directly during decode, converting wide-gamut profiles to sRGB,
+    /// and refusing truncated JPEGs (`kCGImageStatusComplete`).
+    fn decode_bytes(bytes: &[u8], max_pixels: u32, orientation_given: Option<u16>) -> Result<Decoded> {
+        if bytes.is_empty() || max_pixels == 0 {
+            bail!("Empty image");
+        }
+        unsafe {
+            let data = Cf::new(CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize)).context("CFDataCreate failed")?;
+            let src_opts = cf_dict(&[kCGImageSourceShouldCache], &[kCFBooleanFalse]).context("CFDictionaryCreate failed")?;
+            let source = Cf::new(CGImageSourceCreateWithData(data.as_ptr(), src_opts.as_ptr())).context("CGImageSourceCreateWithData failed")?;
+            if CGImageSourceGetStatus(source.as_ptr()) != K_CG_IMAGE_STATUS_COMPLETE {
+                bail!("Incomplete image data");
+            }
+
+            // Read full stored dimensions + EXIF orientation from header properties.
+            let (mut full_w, mut full_h, mut file_orientation) = (0u32, 0u32, 1u16);
+            if let Some(props) = Cf::new(CGImageSourceCopyPropertiesAtIndex(source.as_ptr(), 0, src_opts.as_ptr())) {
+                if let Some(w) = dict_i64(props.as_ptr(), kCGImagePropertyPixelWidth).filter(|&v| v > 0) {
+                    full_w = w as u32;
+                }
+                if let Some(h) = dict_i64(props.as_ptr(), kCGImagePropertyPixelHeight).filter(|&v| v > 0) {
+                    full_h = h as u32;
+                }
+                if let Some(o) = dict_i64(props.as_ptr(), kCGImagePropertyOrientation).filter(|&v| (1..=8).contains(&v)) {
+                    file_orientation = o as u16;
+                }
+            }
+
+            let max_i32 = (max_pixels.min(i32::MAX as u32)) as i32;
+            let max_num = Cf::new(CFNumberCreate(std::ptr::null(), K_CF_NUMBER_SINT32, (&max_i32 as *const i32).cast())).context("CFNumberCreate failed")?;
+            let with_transform = if orientation_given.is_none() { kCFBooleanTrue } else { kCFBooleanFalse };
+            let thumb_opts = cf_dict(
+                &[
+                    kCGImageSourceCreateThumbnailFromImageAlways,
+                    kCGImageSourceCreateThumbnailWithTransform,
+                    kCGImageSourceThumbnailMaxPixelSize,
+                    kCGImageSourceShouldCacheImmediately,
+                ],
+                &[kCFBooleanTrue, with_transform, max_num.as_ptr(), kCFBooleanTrue],
+            )
+            .context("CFDictionaryCreate failed")?;
+
+            let cg_image = Cf::new(CGImageSourceCreateThumbnailAtIndex(source.as_ptr(), 0, thumb_opts.as_ptr())).context("CGImageSourceCreateThumbnailAtIndex failed")?;
+            let img_w = CGImageGetWidth(cg_image.as_ptr()) as u32;
+            let img_h = CGImageGetHeight(cg_image.as_ptr()) as u32;
+            if img_w == 0 || img_h == 0 {
+                bail!("Empty decoded image");
+            }
+
+            // Apply RAW-supplied EXIF orientation in the same CGContext pass that
+            // renders into sRGB RGBA8. When `orientation_given` is None, ImageIO
+            // already applied the file's own orientation.
+            let apply_orientation = orientation_given.filter(|&o| (2..=8).contains(&o)).unwrap_or(1);
+            let turned_draw = apply_orientation >= 5;
+            let (out_w, out_h) = if turned_draw { (img_h, img_w) } else { (img_w, img_h) };
+
+            let space = Cf::new(CGColorSpaceCreateWithName(kCGColorSpaceSRGB)).context("CGColorSpaceCreateWithName failed")?;
+            let mut rgba = vec![255u8; out_w as usize * out_h as usize * 4];
+            let ctx = Cf::new(CGBitmapContextCreate(
+                rgba.as_mut_ptr().cast(),
+                out_w as usize,
+                out_h as usize,
+                8,
+                out_w as usize * 4,
+                space.as_ptr(),
+                K_CG_IMAGE_ALPHA_NONE_SKIP_LAST,
+            ))
+            .context("CGBitmapContextCreate failed")?;
+
+            let (w, h) = (img_w as f64, img_h as f64);
+            match apply_orientation {
+                2 => {
+                    CGContextTranslateCTM(ctx.as_ptr(), w, 0.0);
+                    CGContextScaleCTM(ctx.as_ptr(), -1.0, 1.0);
+                }
+                3 => {
+                    CGContextTranslateCTM(ctx.as_ptr(), w, h);
+                    CGContextRotateCTM(ctx.as_ptr(), std::f64::consts::PI);
+                }
+                4 => {
+                    CGContextTranslateCTM(ctx.as_ptr(), 0.0, h);
+                    CGContextScaleCTM(ctx.as_ptr(), 1.0, -1.0);
+                }
+                5 => {
+                    CGContextTranslateCTM(ctx.as_ptr(), h, 0.0);
+                    CGContextScaleCTM(ctx.as_ptr(), -1.0, 1.0);
+                    CGContextTranslateCTM(ctx.as_ptr(), 0.0, w);
+                    CGContextRotateCTM(ctx.as_ptr(), -std::f64::consts::FRAC_PI_2);
+                }
+                6 => {
+                    CGContextTranslateCTM(ctx.as_ptr(), 0.0, w);
+                    CGContextRotateCTM(ctx.as_ptr(), -std::f64::consts::FRAC_PI_2);
+                }
+                7 => {
+                    CGContextTranslateCTM(ctx.as_ptr(), 0.0, w);
+                    CGContextScaleCTM(ctx.as_ptr(), 1.0, -1.0);
+                    CGContextTranslateCTM(ctx.as_ptr(), 0.0, w);
+                    CGContextRotateCTM(ctx.as_ptr(), -std::f64::consts::FRAC_PI_2);
+                }
+                8 => {
+                    CGContextTranslateCTM(ctx.as_ptr(), h, 0.0);
+                    CGContextRotateCTM(ctx.as_ptr(), std::f64::consts::FRAC_PI_2);
+                }
+                _ => {}
+            }
+            CGContextSetInterpolationQuality(ctx.as_ptr(), K_CG_INTERPOLATION_NONE);
+            CGContextDrawImage(
+                ctx.as_ptr(),
+                CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: w, height: h } },
+                cg_image.as_ptr(),
+            );
+
+            let effective_orientation = orientation_given.unwrap_or(file_orientation);
+            let full = if full_w > 0 && full_h > 0 {
+                if effective_orientation >= 5 {
+                    Size::new(full_h as f64, full_w as f64)
+                } else {
+                    Size::new(full_w as f64, full_h as f64)
+                }
+            } else {
+                Size::new(out_w as f64, out_h as f64)
+            };
+            Ok(Decoded { rgba, width: out_w, height: out_h, full })
+        }
+    }
+
+    fn decode_file_streaming(path: &Path, max_pixels: u32) -> Result<Decoded> {
+        let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+        let exif = decoder.orientation().unwrap_or(Orientation::NoTransforms).to_exif() as u16;
+        let image = DynamicImage::from_decoder(decoder)?;
+        let (w, h) = (image.width(), image.height());
+        if w == 0 || h == 0 {
+            bail!("Empty image");
+        }
+        let full = if exif >= 5 { Size::new(h as f64, w as f64) } else { Size::new(w as f64, h as f64) };
+        let scale = (w.max(h) as f64 / max_pixels as f64).max(1.0);
+        let (sw, sh) = (((w as f64 / scale).round() as u32).max(1), ((h as f64 / scale).round() as u32).max(1));
+        let mut image = if (sw, sh) != (w, h) {
+            DynamicImage::ImageRgba8(imageops::resize(&image.to_rgba8(), sw, sh, imageops::FilterType::Triangle))
+        } else {
+            image
+        };
+        image = match exif {
+            2 => image.fliph(),
+            3 => image.rotate180(),
+            4 => image.flipv(),
+            5 => image.rotate90().fliph(),
+            6 => image.rotate90(),
+            7 => image.rotate270().fliph(),
+            8 => image.rotate270(),
+            _ => image,
+        };
+        let rgba = image.to_rgba8();
+        let (ow, oh) = rgba.dimensions();
+        Ok(Decoded { rgba: rgba.into_raw(), width: ow, height: oh, full })
+    }
+
+    pub fn decode_file(path: &Path, max_pixels: u32, _color_managed: bool) -> Result<Decoded> {
+        let len = std::fs::metadata(path)?.len();
+        if len <= MAX_IN_MEMORY_FILE {
+            let bytes = std::fs::read(path)?;
+            if let Ok(decoded) = decode_bytes(&bytes, max_pixels, None) {
+                return Ok(decoded);
+            }
+        }
+        decode_file_streaming(path, max_pixels)
+    }
+
+    pub fn decode_jpeg(bytes: &[u8], max_pixels: u32, orientation_given: Option<u16>) -> Result<Decoded> {
+        decode_bytes(bytes, max_pixels, orientation_given)
+    }
+
+    pub fn non_raw_header_ratio(path: &Path) -> Option<f64> {
+        let mut decoder = ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+        let (w, h) = decoder.dimensions();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let exif = decoder.orientation().unwrap_or(Orientation::NoTransforms).to_exif();
+        let turned = exif >= 5;
+        Some(if turned { h as f64 / w as f64 } else { w as f64 / h as f64 })
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod backend {
     use super::*;
     use image::metadata::Orientation;
@@ -364,6 +689,68 @@ pub fn read(path: &Path, pixels: u32) -> Option<(Vec<u8>, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Encodes an asymmetric 4-quadrant RGB image as JPEG (different colour in
+    /// each corner so every rotation/flip is unambiguous).
+    fn quadrant_jpeg(w: u32, h: u32) -> Vec<u8> {
+        let mut img = image::RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let color = match (x < w / 2, y < h / 2) {
+                    (true, true) => [240, 20, 20],   // top-left: red
+                    (false, true) => [20, 240, 20],  // top-right: green
+                    (true, false) => [20, 20, 240],  // bottom-left: blue
+                    (false, false) => [240, 240, 240], // bottom-right: white
+                };
+                img.put_pixel(x, y, image::Rgb(color));
+            }
+        }
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 100);
+        enc.encode_image(&img).unwrap();
+        out
+    }
+
+    #[test]
+    fn decode_jpeg_applies_all_eight_exif_orientations() {
+        let jpeg = quadrant_jpeg(32, 16);
+        let base = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
+        for o in 1u16..=8 {
+            let expected = match o {
+                2 => base.fliph(),
+                3 => base.rotate180(),
+                4 => base.flipv(),
+                5 => base.rotate90().fliph(),
+                6 => base.rotate90(),
+                7 => base.rotate270().fliph(),
+                8 => base.rotate270(),
+                _ => base.clone(),
+            }
+            .to_rgba8();
+            let got = decode_jpeg(&jpeg, 32, Some(o)).unwrap();
+            assert_eq!((got.width, got.height), expected.dimensions(), "orientation {o}");
+            let expected_full = if o >= 5 { Size::new(16.0, 32.0) } else { Size::new(32.0, 16.0) };
+            assert_eq!(got.full, expected_full, "full size for orientation {o}");
+            let diff: f64 = got
+                .rgba
+                .chunks_exact(4)
+                .zip(expected.as_raw().chunks_exact(4))
+                .map(|(a, b)| {
+                    assert_eq!(a[3], 255, "opaque alpha for orientation {o}");
+                    ((a[0] as f64 - b[0] as f64).abs() + (a[1] as f64 - b[1] as f64).abs() + (a[2] as f64 - b[2] as f64).abs()) / 3.0
+                })
+                .sum::<f64>()
+                / (got.width * got.height) as f64;
+            assert!(diff < 4.0, "orientation {o}: mean RGB diff {diff:.2}");
+        }
+    }
+
+    #[test]
+    fn decode_jpeg_refuses_truncated_input() {
+        let jpeg = quadrant_jpeg(64, 48);
+        assert!(decode_jpeg(&jpeg, 64, None).is_ok());
+        assert!(decode_jpeg(&jpeg[..jpeg.len() / 2], 64, None).is_err());
+    }
 
     /// `NEGS_PREVIEW_FOLDER=<folder>`: each RAW's preview from its header
     /// against rawler's, as the strip reads them: the same shape and
