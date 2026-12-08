@@ -100,6 +100,25 @@ pub fn is_hidden(path: &Path, metadata: &std::fs::Metadata) -> bool {
     }
 }
 
+/// Whether `path` is a cloud placeholder whose bytes are not downloaded locally
+/// (macOS File Provider `SF_DATALESS`, e.g. iCloud Drive "Optimise Mac Storage",
+/// Dropbox, OneDrive, Google Drive). Uses `stat` only, never hydrating the file.
+pub fn is_cloud_placeholder(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // <sys/stat.h>: SF_DATALESS = 0x40000000 (macOS 10.15+).
+        const SF_DATALESS: u32 = 0x4000_0000;
+        std::fs::metadata(path)
+            .map(|m| std::os::macos::fs::MetadataExt::st_flags(&m) & SF_DATALESS != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 pub fn normalize_nfc(text: &str) -> String {
     icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(text).into_owned()
 }

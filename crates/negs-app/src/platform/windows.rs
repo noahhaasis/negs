@@ -107,6 +107,15 @@ pub fn is_hidden(_path: &Path, metadata: &std::fs::Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0
 }
 
+/// Whether `path` is a cloud placeholder whose bytes are not downloaded locally
+/// (OneDrive Files On-Demand, Dropbox, iCloud Drive for Windows). Uses
+/// `GetFileAttributes` via `metadata`, never hydrating the file.
+pub fn is_cloud_placeholder(path: &Path) -> bool {
+    // WinNT.h: FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+    const CLOUD_PLACEHOLDER: u32 = 0x0000_1000 | 0x0004_0000 | 0x0040_0000;
+    std::fs::metadata(path).map(|m| m.file_attributes() & CLOUD_PLACEHOLDER != 0).unwrap_or(false)
+}
+
 pub fn normalize_nfc(text: &str) -> String {
     let source: Vec<u16> = text.encode_utf16().collect();
     if source.is_empty() {
