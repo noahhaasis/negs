@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use spektrafilm_math::{
     colorspace::{RgbColourspace, SRGB, icc_rgb_to_rgb, mat3_vec_f64},
     image::ImageBuf,
-    precision::{from_f32, from_f64, to_f64},
+    precision::{Scalar, from_f32, from_f64, to_f64},
 };
 mod guided;
+mod highlights;
 
 /// Zero is an exact bypass. Exposure is scene placement in stops; Highlights
 /// has Sawmill's extended negative travel and the other controls use -100..100.
@@ -331,6 +332,16 @@ fn core(
     out.map(|v| ((2. * v - 0.5) * contrast + 0.5) * affine.0 + affine.1)
 }
 
+/// What the recovered controls are given: no exposure (a gain applied
+/// before them) and no negative Highlights ([`highlights`] applies those).
+fn recovered(params: &PrepParams) -> PrepParams {
+    PrepParams {
+        exposure_ev: 0.0,
+        highlights: params.highlights.max(0.0),
+        ..*params
+    }
+}
+
 /// Apply Prep to linear pixels in `input_color_space`, returning to that same
 /// space. The bridge uses Bradford adaptation (e.g. D50 ProPhoto to D65 Rec.709)
 /// and exact matrix inverses. No gamut clamp or display transform is applied.
@@ -361,18 +372,43 @@ pub fn apply_linear(
             }
         })?;
     }
-    // Placement alone must not round-trip through the recovered f32 control
-    // space: a uniform gain is exact in any linear RGB primaries.
-    if (PrepParams {
-        exposure_ev: 0.0,
-        ..*params
-    })
-    .is_identity()
-    {
-        return Ok(());
-    }
     let space = RgbColourspace::input(input_color_space);
     let to709 = icc_rgb_to_rgb(space, &SRGB);
+    // Negative Highlights first, as a gain in linear light, so the controls
+    // after it read the frame it leaves.
+    if let Some(shoulder) = highlights::Shoulder::new(params.highlights) {
+        let weights = highlights::luminance_weights(&to709);
+        let readings: Vec<f32> = image
+            .par_pixels()
+            .map(|p| highlights::reading([to_f64(p[0]), to_f64(p[1]), to_f64(p[2])], weights))
+            .collect();
+        let guide = highlights::Cells::of_frame(&readings, w, h).guide(shoulder)?;
+        drop(readings);
+        let finite = image
+            .data
+            .par_chunks_mut(3 * w)
+            .enumerate()
+            .map(|(y, row)| {
+                let mut finite = true;
+                for (x, p) in row.chunks_exact_mut(3).enumerate() {
+                    let out = highlights::apply([p[0], p[1], p[2]], x, y, &guide, weights);
+                    finite &= out.iter().all(|v| v.is_finite());
+                    p.copy_from_slice(&out);
+                }
+                finite
+            })
+            .reduce(|| true, |a, b| a && b);
+        if !finite {
+            return Err("Prep Highlights produced a non-finite result".into());
+        }
+    }
+    // Placement and the shoulder alone must not round-trip through the
+    // recovered f32 control space: both are gains, exact in any linear RGB
+    // primaries.
+    let params = &recovered(params);
+    if params.is_identity() {
+        return Ok(());
+    }
     let from709 = icc_rgb_to_rgb(&SRGB, space);
     let same_space = space.name == SRGB.name;
     let encoded: Vec<[f32; 3]> = image
@@ -421,27 +457,38 @@ pub fn apply_linear(
 
 /// Whole-frame Prep state for seamless tiled rendering: holds the precomputed
 /// whole-frame guided-filter coefficients `(mean_a, mean_b)` on the `(w/4)×(h/4)`
-/// grid so each tile produces bit-identical output to `prepare_input_from`.
+/// grid, and negative Highlights' guide, so each tile produces bit-identical
+/// output to `prepare_input_from`.
 pub struct TiledPrep {
     params: PrepParams,
     input_color_space: String,
     input_cctf_decoding: bool,
     autoexposure_ev: f64,
     exposure_compensation_ev: f32,
+    /// Negative Highlights, with the whole frame's guide.
+    shoulder: Option<highlights::Guide>,
+    weights: [f64; 3],
+    /// The recovered controls, when any is set.
+    recovered: Option<Recovered>,
+    to709: [[f64; 3]; 3],
+    from709: [[f64; 3]; 3],
+    same_space: bool,
+}
+
+struct Recovered {
     base: guided::GuidedBase,
     s: Settings,
     lut: [f32; 1024],
     affine: (f32, f32),
     contrast: f32,
-    to709: [[f64; 3]; 3],
-    from709: [[f64; 3]; 3],
-    same_space: bool,
 }
 
 impl TiledPrep {
     /// Build whole-frame Prep state for a `(full_w, full_h)` image without
     /// materializing the full f32 RGB frame. `fill_band(y0, height)` returns
     /// an upright `full_w × height` RGB `ImageBuf` for rows `y0..y0+height`.
+    /// With negative Highlights and another control set it reads the frame
+    /// twice: the controls read the frame the Highlights guide leaves.
     pub fn build<E: std::fmt::Display>(
         full_w: u32,
         full_h: u32,
@@ -452,7 +499,6 @@ impl TiledPrep {
         let params = runtime.prep;
         params.validate()?;
         let (w, h) = (full_w as usize, full_h as usize);
-        let (lw, lh, xs, ys) = guided::GuidedBase::grid(w, h);
         let space = RgbColourspace::input(&runtime.io.input_color_space);
         let to709 = icc_rgb_to_rgb(space, &SRGB);
         let from709 = icc_rgb_to_rgb(&SRGB, space);
@@ -462,77 +508,126 @@ impl TiledPrep {
         let ae_scale = (autoexposure_ev != 0.0).then(|| from_f64(autoexposure_ev.exp2()));
         let exp_comp = from_f32((runtime.camera.exposure_compensation_ev as f64).exp2() as f32);
         let prep_gain = (params.exposure_ev != 0.0).then(|| from_f64((params.exposure_ev as f64).exp2()));
+        let weights = highlights::luminance_weights(&to709);
 
-        let luma_of = |p: &[spektrafilm_math::precision::Scalar]| -> Result<f32, String> {
-            let mut rgb = [0.0f64; 3];
-            for c in 0..3 {
-                let mut v = if decode { from_f64(cctf.decode(to_f64(p[c]))) } else { p[c] };
-                if let Some(s) = ae_scale {
-                    v *= s;
+        let exposed = |p: &[Scalar]| -> Result<[Scalar; 3], String> {
+            let mut rgb = [p[0], p[1], p[2]];
+            for v in &mut rgb {
+                if decode {
+                    *v = from_f64(cctf.decode(to_f64(*v)));
                 }
-                v *= exp_comp;
+                if let Some(s) = ae_scale {
+                    *v *= s;
+                }
+                *v *= exp_comp;
                 if let Some(g) = prep_gain {
-                    v *= g;
+                    *v *= g;
                 }
                 if !v.is_finite() {
                     return Err("Prep exposure produced a non-finite result".to_owned());
                 }
-                rgb[c] = to_f64(v);
             }
-            let rgb = if same_space { rgb } else { mat3_vec_f64(&to709, rgb) };
-            Ok(luma(rgb.map(|v| encode709(v as f32))))
+            Ok(rgb)
+        };
+        let band = |fill_band: &mut dyn FnMut(u32, u32) -> Result<ImageBuf, E>, y0: usize, rows: usize| {
+            let band = fill_band(y0 as u32, rows as u32).map_err(|e| e.to_string())?;
+            if band.width as usize != w || band.height as usize != rows {
+                return Err("Prep band has the wrong size".to_owned());
+            }
+            Ok(band)
         };
 
-        // Process in horizontal strips of `lh` rows so only a small band of
-        // source rows is live at once (matching `guided::resize` bit for bit).
-        const STRIP_SMALL_ROWS: usize = 32;
-        let mut small = vec![0.0_f32; lw * lh];
-        let mut sy0 = 0;
-        while sy0 < lh {
-            let sy1 = (sy0 + STRIP_SMALL_ROWS).min(lh);
-            let src_y0 = ys[sy0].lo;
-            let src_y1 = ys[sy1 - 1].hi + 1;
-            let band = fill_band(src_y0 as u32, (src_y1 - src_y0) as u32)
-                .map_err(|e| e.to_string())?;
-            let bw = band.width as usize;
-            let band_luma: Vec<f32> = band
-                .data
-                .par_chunks_exact(3)
-                .map(luma_of)
-                .collect::<Result<_, _>>()?;
-            drop(band);
-            small[sy0 * lw..sy1 * lw]
-                .par_chunks_mut(lw)
-                .zip(&ys[sy0..sy1])
-                .for_each(|(out_row, &y_axis)| {
-                    let y_rel = guided::Axis {
-                        lo: y_axis.lo - src_y0,
-                        hi: y_axis.hi - src_y0,
-                        t: y_axis.t,
-                    };
-                    for (out, &x_axis) in out_row.iter_mut().zip(&xs) {
-                        *out = guided::bilinear(&band_luma, bw, x_axis, y_rel);
+        let shoulder = match highlights::Shoulder::new(params.highlights) {
+            Some(shoulder) => {
+                const BAND_ROWS: usize = 64;
+                let mut cells = highlights::Cells::new(w, h);
+                let mut y0 = 0;
+                while y0 < h {
+                    let rows = BAND_ROWS.min(h - y0);
+                    let band = band(&mut fill_band, y0, rows)?;
+                    let readings: Vec<f32> = band
+                        .data
+                        .par_chunks_exact(3)
+                        .map(|p| exposed(p).map(|rgb| highlights::reading(rgb.map(to_f64), weights)))
+                        .collect::<Result<_, _>>()?;
+                    for (r, row) in readings.chunks_exact(w).enumerate() {
+                        cells.add_row(y0 + r, row);
                     }
-                });
-            sy0 = sy1;
-        }
+                    y0 += rows;
+                }
+                Some(cells.guide(shoulder)?)
+            }
+            None => None,
+        };
 
-        let base = guided::GuidedBase::from_small(&small, w, h)?;
-        let s = Settings::from(&params);
-        let lut = tone_lut(s.highlights, s.shadows);
-        let affine = affine(s.lift, s.gain);
-        let contrast = 1.5f32.powf(s.contrast / 100.);
+        let controls = recovered(&params);
+        let recovered = if controls.is_identity() {
+            None
+        } else {
+            let (lw, lh, xs, ys) = guided::GuidedBase::grid(w, h);
+            let luma_of = |p: &[Scalar], x: usize, y: usize| -> Result<f32, String> {
+                let mut rgb = exposed(p)?;
+                if let Some(guide) = &shoulder {
+                    rgb = highlights::apply(rgb, x, y, guide, weights);
+                    if !rgb.iter().all(|v| v.is_finite()) {
+                        return Err("Prep Highlights produced a non-finite result".to_owned());
+                    }
+                }
+                let rgb = rgb.map(to_f64);
+                let rgb = if same_space { rgb } else { mat3_vec_f64(&to709, rgb) };
+                Ok(luma(rgb.map(|v| encode709(v as f32))))
+            };
+
+            // Process in horizontal strips of `lh` rows so only a small band of
+            // source rows is live at once (matching `guided::resize` bit for bit).
+            const STRIP_SMALL_ROWS: usize = 32;
+            let mut small = vec![0.0_f32; lw * lh];
+            let mut sy0 = 0;
+            while sy0 < lh {
+                let sy1 = (sy0 + STRIP_SMALL_ROWS).min(lh);
+                let src_y0 = ys[sy0].lo;
+                let src_y1 = ys[sy1 - 1].hi + 1;
+                let band = band(&mut fill_band, src_y0, src_y1 - src_y0)?;
+                let band_luma: Vec<f32> = band
+                    .data
+                    .par_chunks_exact(3)
+                    .enumerate()
+                    .map(|(i, p)| luma_of(p, i % w, src_y0 + i / w))
+                    .collect::<Result<_, _>>()?;
+                drop(band);
+                small[sy0 * lw..sy1 * lw]
+                    .par_chunks_mut(lw)
+                    .zip(&ys[sy0..sy1])
+                    .for_each(|(out_row, &y_axis)| {
+                        let y_rel = guided::Axis {
+                            lo: y_axis.lo - src_y0,
+                            hi: y_axis.hi - src_y0,
+                            t: y_axis.t,
+                        };
+                        for (out, &x_axis) in out_row.iter_mut().zip(&xs) {
+                            *out = guided::bilinear(&band_luma, w, x_axis, y_rel);
+                        }
+                    });
+                sy0 = sy1;
+            }
+            let s = Settings::from(&controls);
+            Some(Recovered {
+                base: guided::GuidedBase::from_small(&small, w, h)?,
+                s,
+                lut: tone_lut(s.highlights, s.shadows),
+                affine: affine(s.lift, s.gain),
+                contrast: 1.5f32.powf(s.contrast / 100.),
+            })
+        };
         Ok(Self {
             params,
             input_color_space: runtime.io.input_color_space.clone(),
             input_cctf_decoding: runtime.io.input_cctf_decoding,
             autoexposure_ev,
             exposure_compensation_ev: runtime.camera.exposure_compensation_ev,
-            base,
-            s,
-            lut,
-            affine,
-            contrast,
+            shoulder,
+            weights,
+            recovered,
             to709,
             from709,
             same_space,
@@ -561,29 +656,39 @@ impl TiledPrep {
                 |mut finite, (ly, row)| {
                     let gy = oy + ly;
                     for (lx, p) in row.chunks_exact_mut(3).enumerate() {
-                        let mut rgb = [0.0f64; 3];
-                        for c in 0..3 {
-                            let mut v = if decode { from_f64(cctf.decode(to_f64(p[c]))) } else { p[c] };
-                            if let Some(s) = ae_scale {
-                                v *= s;
+                        let mut px = [p[0], p[1], p[2]];
+                        for v in &mut px {
+                            if decode {
+                                *v = from_f64(cctf.decode(to_f64(*v)));
                             }
-                            v *= exp_comp;
+                            if let Some(s) = ae_scale {
+                                *v *= s;
+                            }
+                            *v *= exp_comp;
                             if let Some(g) = prep_gain {
-                                v *= g;
+                                *v *= g;
                             }
                             if !v.is_finite() {
                                 return Err("Prep exposure produced a non-finite result".to_owned());
                             }
-                            rgb[c] = to_f64(v);
                         }
-                        let enc = (if self.same_space { rgb } else { mat3_vec_f64(&self.to709, rgb) })
-                            .map(|v| encode709(v as f32));
-                        let base = self.base.eval(ox + lx, gy, luma(enc));
-                        let out = core(enc, base, self.s, &self.lut, self.affine, self.contrast).map(decode709);
-                        let result = if self.same_space {
-                            out.map(from_f32)
-                        } else {
-                            mat3_vec_f64(&self.from709, out.map(|v| v as f64)).map(from_f64)
+                        if let Some(guide) = &self.shoulder {
+                            px = highlights::apply(px, ox + lx, gy, guide, self.weights);
+                        }
+                        let result = match &self.recovered {
+                            None => px,
+                            Some(r) => {
+                                let rgb = px.map(to_f64);
+                                let enc = (if self.same_space { rgb } else { mat3_vec_f64(&self.to709, rgb) })
+                                    .map(|v| encode709(v as f32));
+                                let base = r.base.eval(ox + lx, gy, luma(enc));
+                                let out = core(enc, base, r.s, &r.lut, r.affine, r.contrast).map(decode709);
+                                if self.same_space {
+                                    out.map(from_f32)
+                                } else {
+                                    mat3_vec_f64(&self.from709, out.map(|v| v as f64)).map(from_f64)
+                                }
+                            }
                         };
                         finite &= result.iter().all(|v| v.is_finite());
                         p.copy_from_slice(&result);
@@ -725,57 +830,71 @@ mod tests {
             }
         }
         let source = ImageBuf::from_data(w, h, data);
-        let mut runtime = crate::params::RuntimeParams::default();
-        runtime.io.input_cctf_decoding = false;
-        runtime.camera.exposure_compensation_ev = 0.35;
-        runtime.prep = PrepParams {
-            exposure_ev: 0.45,
-            highlights: -65.0,
-            shadows: 40.0,
-            contrast: 25.0,
-            lift: -10.0,
-            gain: 15.0,
-            color_boost: 30.0,
-            saturation: -12.0,
-            midtone_detail: 45.0,
-        };
-        let ae_ev = -0.25;
-        let expected = crate::stages::filming::prepare_input_from(&source, &runtime, ae_ev).unwrap();
-        let tiled = TiledPrep::build(w, h, &runtime, ae_ev, |y0, bh| -> Result<ImageBuf, String> {
-            let start = y0 as usize * w as usize * 3;
-            let end = (y0 + bh) as usize * w as usize * 3;
-            Ok(ImageBuf::from_data(w, bh, source.data[start..end].to_vec()))
-        })
-        .unwrap();
+        for prep in [
+            PrepParams {
+                highlights: -150.0,
+                ..Default::default()
+            },
+            PrepParams {
+                exposure_ev: 0.45,
+                highlights: -65.0,
+                shadows: 40.0,
+                contrast: 25.0,
+                lift: -10.0,
+                gain: 15.0,
+                color_boost: 30.0,
+                saturation: -12.0,
+                midtone_detail: 45.0,
+            },
+        ] {
+            let mut runtime = crate::params::RuntimeParams::default();
+            runtime.io.input_cctf_decoding = false;
+            runtime.camera.exposure_compensation_ev = 0.35;
+            runtime.prep = prep;
+            let ae_ev = -0.25;
+            let expected =
+                crate::stages::filming::prepare_input_from(&source, &runtime, ae_ev).unwrap();
+            let tiled =
+                TiledPrep::build(w, h, &runtime, ae_ev, |y0, bh| -> Result<ImageBuf, String> {
+                    let start = y0 as usize * w as usize * 3;
+                    let end = (y0 + bh) as usize * w as usize * 3;
+                    Ok(ImageBuf::from_data(
+                        w,
+                        bh,
+                        source.data[start..end].to_vec(),
+                    ))
+                })
+                .unwrap();
 
-        let (tw, th) = (130u32, 110u32);
-        for ty in (0..h).step_by(97) {
-            for tx in (0..w).step_by(113) {
-                let mut tile_data = vec![from_f32(0.0); (tw * th * 3) as usize];
-                for ly in 0..th {
-                    let gy = (ty + ly).min(h - 1);
-                    for lx in 0..tw {
-                        let gx = (tx + lx).min(w - 1);
-                        let p = source.get(gx, gy);
-                        let i = (ly * tw + lx) as usize * 3;
-                        tile_data[i..i + 3].copy_from_slice(&p);
+            let (tw, th) = (130u32, 110u32);
+            for ty in (0..h).step_by(97) {
+                for tx in (0..w).step_by(113) {
+                    let mut tile_data = vec![from_f32(0.0); (tw * th * 3) as usize];
+                    for ly in 0..th {
+                        let gy = (ty + ly).min(h - 1);
+                        for lx in 0..tw {
+                            let gx = (tx + lx).min(w - 1);
+                            let p = source.get(gx, gy);
+                            let i = (ly * tw + lx) as usize * 3;
+                            tile_data[i..i + 3].copy_from_slice(&p);
+                        }
                     }
-                }
-                let mut tile = ImageBuf::from_data(tw, th, tile_data);
-                tiled.apply_tile(&mut tile, tx, ty).unwrap();
-                for ly in 0..th {
-                    let gy = (ty + ly).min(h - 1);
-                    for lx in 0..tw {
-                        let gx = (tx + lx).min(w - 1);
-                        let got = tile.get(lx, ly);
-                        let want = expected.get(gx, gy);
-                        for c in 0..3 {
-                            assert!(
-                                (got[c] - want[c]).abs() <= 3e-6 * want[c].abs().max(1.0),
-                                "tile ({tx},{ty}) at ({lx},{ly}) ch {c}: {} != {}",
-                                got[c],
-                                want[c]
-                            );
+                    let mut tile = ImageBuf::from_data(tw, th, tile_data);
+                    tiled.apply_tile(&mut tile, tx, ty).unwrap();
+                    for ly in 0..th {
+                        let gy = (ty + ly).min(h - 1);
+                        for lx in 0..tw {
+                            let gx = (tx + lx).min(w - 1);
+                            let got = tile.get(lx, ly);
+                            let want = expected.get(gx, gy);
+                            for c in 0..3 {
+                                assert!(
+                                    (got[c] - want[c]).abs() <= 3e-6 * want[c].abs().max(1.0),
+                                    "prep {prep:?} tile ({tx},{ty}) at ({lx},{ly}) ch {c}: {} != {}",
+                                    got[c],
+                                    want[c]
+                                );
+                            }
                         }
                     }
                 }

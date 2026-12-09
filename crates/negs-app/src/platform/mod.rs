@@ -90,4 +90,15 @@ mod tests {
     fn no_reset_in_the_future() {
         assert!(!display_reset_since(SystemTime::now() + Duration::from_secs(3600)));
     }
+
+    #[test]
+    fn local_and_missing_files_are_not_cloud_placeholders() {
+        let dir = std::env::temp_dir().join(format!("negs-cloud-check-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let local = dir.join("local.dng");
+        std::fs::write(&local, b"hello").unwrap();
+        assert!(!is_cloud_placeholder(&local));
+        assert!(!is_cloud_placeholder(&dir.join("missing.dng")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

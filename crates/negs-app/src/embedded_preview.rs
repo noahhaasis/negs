@@ -8,13 +8,27 @@
 //! TIFF-based RAWs (CR2, NEF, ARW, DNG, ORF, RW2, PEF and the like): the
 //! JPEGs named by `JPEGInterchangeFormat`, by a single strip with JPEG
 //! compression, or by RW2's `JpgFromRaw`, in IFD0, the IFDs chained after
-//! it and their SubIFDs. Fuji RAF: the JPEG its header points at. Anything
-//! else (CR3, a lossless-JPEG raw strip, a tiled preview) finds nothing,
-//! and the caller decodes the preview through rawler as before.
+//! it and their SubIFDs. Fuji RAF: the JPEG its header points at. Canon
+//! CR3 (ISO BMFF): `THMB`, `PRVW`, the preview `trak` in `mdat`, and EXIF
+//! orientation from `CMT1`. Anything else (a lossless-JPEG raw strip, a
+//! tiled preview, a PQ HEIF preview) finds nothing, and the caller decodes
+//! the preview through rawler as before.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+/// Reads in 16 KB blocks kept for the header walk: dozens of tiny IFD and
+/// JPEG-marker reads collapse into a handful of positional reads (matching
+/// macOS File Provider's 16 KB minimum fetch and Apple Silicon's page size).
+const BLOCK_SIZE: usize = 16_384;
+
+/// Upper bound on cached 16 KB blocks per open file (1 MiB), so a
+/// pathological IFD chain cannot grow the cache unboundedly.
+const MAX_CACHED_BLOCKS: usize = 64;
+
+/// Sanity cap on a single embedded JPEG read, so a corrupt TIFF length
+/// cannot trigger a multi-gigabyte allocation.
+const MAX_JPEG_BYTES: u64 = 64 << 20;
 
 /// One embedded JPEG: where it is and its size as stored.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,21 +84,50 @@ impl Previews {
     }
 }
 
+/// An open RAW file whose header has been scanned for embedded JPEGs.
+/// Keeps the file handle and cached 16 KB header blocks so reading the
+/// chosen preview needs no second open.
+pub struct Open {
+    reader: FileReader,
+    previews: Previews,
+}
+
+impl Open {
+    pub fn previews(&self) -> &Previews {
+        &self.previews
+    }
+
+    /// Reads the bytes of `jpeg` from this already-open file.
+    pub fn bytes(&mut self, jpeg: &Jpeg) -> Option<Vec<u8>> {
+        if jpeg.length > MAX_JPEG_BYTES {
+            return None;
+        }
+        let len = usize::try_from(jpeg.length).ok()?;
+        self.reader.read(jpeg.offset, len)
+    }
+}
+
+/// Opens `path` and scans its header for embedded JPEGs; `None` if it has
+/// none this can find (or can't be read).
+pub fn open(path: &Path) -> Option<Open> {
+    let mut reader = FileReader::open(path)?;
+    let previews = find_in(&mut reader)?;
+    (!previews.jpegs.is_empty()).then_some(Open { reader, previews })
+}
+
 /// Reads `path`'s header for its embedded JPEGs; `None` if it has none this
 /// can find (or can't be read).
 pub fn find(path: &Path) -> Option<Previews> {
-    let mut file = File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
-    let mut reader = Reader { file: &mut file, size };
-    let previews = find_in(&mut reader)?;
-    (!previews.jpegs.is_empty()).then_some(previews)
+    open(path).map(|o| o.previews)
 }
 
 /// The bytes of `jpeg` in `path`.
 pub fn bytes(path: &Path, jpeg: &Jpeg) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
-    Reader { file: &mut file, size }.read(jpeg.offset, jpeg.length as usize)
+    if jpeg.length > MAX_JPEG_BYTES {
+        return None;
+    }
+    let len = usize::try_from(jpeg.length).ok()?;
+    FileReader::open(path)?.read(jpeg.offset, len)
 }
 
 pub(crate) trait At {
@@ -92,20 +135,102 @@ pub(crate) trait At {
     fn size(&self) -> u64;
 }
 
-struct Reader<'a> {
-    file: &'a mut File,
-    size: u64,
+#[cfg(unix)]
+fn read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> Option<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset).ok()
 }
 
-impl At for Reader<'_> {
+#[cfg(windows)]
+fn read_exact_at(file: &mut File, mut buf: &mut [u8], mut offset: u64) -> Option<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return None,
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset = offset.checked_add(n as u64)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> Option<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.read_exact(buf).ok()
+}
+
+struct FileReader {
+    file: File,
+    size: u64,
+    blocks: Vec<(u64, Vec<u8>)>,
+}
+
+impl FileReader {
+    fn open(path: &Path) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let size = file.metadata().ok()?.len();
+        Some(Self { file, size, blocks: Vec::with_capacity(8) })
+    }
+
+    fn direct(&mut self, offset: u64, length: usize) -> Option<Vec<u8>> {
+        let mut buffer = vec![0u8; length];
+        read_exact_at(&mut self.file, &mut buffer, offset)?;
+        Some(buffer)
+    }
+
+    fn block(&mut self, index: u64) -> Option<&[u8]> {
+        if let Some(pos) = self.blocks.iter().position(|(i, _)| *i == index) {
+            return Some(&self.blocks[pos].1);
+        }
+        let start = index.checked_mul(BLOCK_SIZE as u64)?;
+        let len = self.size.saturating_sub(start).min(BLOCK_SIZE as u64) as usize;
+        if len == 0 {
+            return None;
+        }
+        let data = self.direct(start, len)?;
+        if self.blocks.len() >= MAX_CACHED_BLOCKS {
+            self.blocks.remove(0);
+        }
+        self.blocks.push((index, data));
+        self.blocks.last().map(|(_, b)| b.as_slice())
+    }
+}
+
+impl At for FileReader {
     fn read(&mut self, offset: u64, length: usize) -> Option<Vec<u8>> {
         if offset.checked_add(length as u64)? > self.size {
             return None;
         }
-        self.file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut buffer = vec![0; length];
-        self.file.read_exact(&mut buffer).ok()?;
-        Some(buffer)
+        if length == 0 {
+            return Some(Vec::new());
+        }
+        // Large reads (e.g. the chosen JPEG itself) go straight to disk
+        // without polluting or copying through the 16 KB header cache.
+        if length > 2 * BLOCK_SIZE {
+            return self.direct(offset, length);
+        }
+        let mut out = Vec::with_capacity(length);
+        let block_size = BLOCK_SIZE as u64;
+        let mut p = offset;
+        let end = offset + length as u64;
+        while p < end {
+            let index = p / block_size;
+            let start = (p - index * block_size) as usize;
+            let block = self.block(index)?;
+            let take = block.len().checked_sub(start)?.min((end - p) as usize);
+            if take == 0 {
+                return None;
+            }
+            out.extend_from_slice(&block[start..start + take]);
+            p += take as u64;
+        }
+        Some(out)
     }
     fn size(&self) -> u64 {
         self.size
@@ -127,6 +252,13 @@ pub(crate) fn find_in(at: &mut impl At) -> Option<Previews> {
     if head.len() >= 16 && &head[..15] == b"FUJIFILMCCD-RAW" {
         return raf(at);
     }
+    if head.len() >= 12 && &head[4..12] == b"ftypcrx " {
+        return cr3(at);
+    }
+    tiff_previews(at, &head)
+}
+
+fn tiff_walk(at: &mut impl At, head: &[u8]) -> Option<Walk> {
     if head.len() < 8 {
         return None;
     }
@@ -143,6 +275,11 @@ pub(crate) fn find_in(at: &mut impl At) -> Option<Previews> {
     let mut walk = Walk { e, jpegs: vec![], orientation: None, visited: vec![] };
     let first = u64::from(e.u32(&head[4..8]));
     walk.chain(at, first, 0);
+    Some(walk)
+}
+
+fn tiff_previews(at: &mut impl At, head: &[u8]) -> Option<Previews> {
+    let walk = tiff_walk(at, head)?;
     let mut jpegs = vec![];
     for (offset, length) in walk.jpegs {
         if let Some(jpeg) = jpeg_at(at, offset, length) {
@@ -154,13 +291,254 @@ pub(crate) fn find_in(at: &mut impl At) -> Option<Previews> {
     Some(Previews { jpegs, orientation: walk.orientation })
 }
 
-/// RAF: the header's JPEG offset and length at 84 and 88, big-endian.
+fn tiff_orientation(at: &mut impl At, head: &[u8]) -> Option<u16> {
+    tiff_walk(at, head)?.orientation
+}
+
+/// Sub-slice view over `At` for embedded TIFF blocks (e.g. CR3 `CMT1`).
+struct SliceAt<'a, A: At> {
+    inner: &'a mut A,
+    base: u64,
+    len: u64,
+}
+
+impl<A: At> At for SliceAt<'_, A> {
+    fn read(&mut self, offset: u64, length: usize) -> Option<Vec<u8>> {
+        if offset.checked_add(length as u64)? > self.len {
+            return None;
+        }
+        self.inner.read(self.base.checked_add(offset)?, length)
+    }
+    fn size(&self) -> u64 {
+        self.len
+    }
+}
+
+/// Canon CR3 (ISO BMFF): walks top-level boxes (`moov`, preview `uuid`),
+/// skipping `mdat`, to find `THMB`, `PRVW`, any JPEG `trak` sample, and
+/// EXIF orientation from `CMT1`.
+fn cr3(at: &mut impl At) -> Option<Previews> {
+    const CANON_UUID: [u8; 16] = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+    const CANON_PREVIEW_UUID: [u8; 16] = [0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16];
+    const MAX_BOXES: usize = 64;
+
+    fn be32(b: &[u8]) -> u32 {
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    }
+    fn be64(b: &[u8]) -> u64 {
+        u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    }
+
+    fn box_header(at: &mut impl At, pos: u64, limit: u64) -> Option<([u8; 4], u64, u64)> {
+        if pos.checked_add(8)? > limit {
+            return None;
+        }
+        let h = at.read(pos, 8)?;
+        let size32 = u64::from(be32(&h[0..4]));
+        let typ = [h[4], h[5], h[6], h[7]];
+        let (payload, end) = match size32 {
+            0 => (pos + 8, limit),
+            1 => {
+                let ext = at.read(pos + 8, 8)?;
+                let size64 = be64(&ext);
+                if size64 < 16 {
+                    return None;
+                }
+                (pos + 16, pos.checked_add(size64)?)
+            }
+            s if s >= 8 => (pos + 8, pos.checked_add(s)?),
+            _ => return None,
+        };
+        (payload <= end && end <= limit).then_some((typ, payload, end))
+    }
+
+    fn find_child(at: &mut impl At, mut cur: u64, end: u64, target: &[u8; 4]) -> Option<(u64, u64)> {
+        for _ in 0..MAX_BOXES {
+            let (typ, p, e) = box_header(at, cur, end)?;
+            if &typ == target {
+                return Some((p, e));
+            }
+            cur = e;
+        }
+        None
+    }
+
+    fn trak_sample0(at: &mut impl At, pos: u64, end: u64) -> Option<(u64, u64)> {
+        let (p, e) = find_child(at, pos, end, b"mdia")?;
+        let (p, e) = find_child(at, p, e, b"minf")?;
+        let (p, e) = find_child(at, p, e, b"stbl")?;
+        stbl_sample0(at, p, e)
+    }
+
+    fn stbl_sample0(at: &mut impl At, mut cur: u64, end: u64) -> Option<(u64, u64)> {
+        let (mut offset, mut size) = (None, None);
+        for _ in 0..MAX_BOXES {
+            let Some((typ, p, e)) = box_header(at, cur, end) else { break };
+            match &typ {
+                b"stsz" if e - p >= 12 => {
+                    if let Some(b) = at.read(p, 12) {
+                        let fixed = be32(&b[4..8]);
+                        let count = be32(&b[8..12]);
+                        if fixed > 0 {
+                            size = Some(u64::from(fixed));
+                        } else if count > 0 && e - p >= 16 {
+                            size = at.read(p + 12, 4).map(|s| u64::from(be32(&s)));
+                        }
+                    }
+                }
+                b"co64" if e - p >= 16 => {
+                    if let Some(b) = at.read(p, 16) {
+                        if be32(&b[4..8]) > 0 {
+                            offset = Some(be64(&b[8..16]));
+                        }
+                    }
+                }
+                b"stco" if e - p >= 12 => {
+                    if let Some(b) = at.read(p, 12) {
+                        if be32(&b[4..8]) > 0 {
+                            offset = Some(u64::from(be32(&b[8..12])));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            cur = e;
+        }
+        Some((offset?, size?))
+    }
+
+    let limit = at.size();
+    let mut candidates: Vec<(u64, u64)> = vec![];
+    let mut orientation: Option<u16> = None;
+    let mut cur = 0u64;
+    for _ in 0..MAX_BOXES {
+        let Some((typ, payload, end)) = box_header(at, cur, limit) else { break };
+        match &typ {
+            b"moov" => {
+                let mut mcur = payload;
+                for _ in 0..MAX_BOXES {
+                    let Some((mtyp, mp, me)) = box_header(at, mcur, end) else { break };
+                    match &mtyp {
+                        b"uuid" if me - mp >= 16 => {
+                            if at.read(mp, 16).as_deref() == Some(&CANON_UUID) {
+                                let mut ccur = mp + 16;
+                                for _ in 0..MAX_BOXES {
+                                    let Some((ctyp, cp, ce)) = box_header(at, ccur, me) else { break };
+                                    match &ctyp {
+                                        b"CMT1" if orientation.is_none() && ce - cp >= 8 => {
+                                            let mut slice = SliceAt { inner: at, base: cp, len: ce - cp };
+                                            if let Some(head) = slice.read(0, 8) {
+                                                orientation = tiff_orientation(&mut slice, &head);
+                                            }
+                                        }
+                                        b"THMB" if ce - cp > 16 => {
+                                            let avail = ce - cp - 16;
+                                            let len = at
+                                                .read(cp, 12)
+                                                .map(|h| u64::from(be32(&h[8..12])))
+                                                .filter(|&n| (64..=avail).contains(&n))
+                                                .unwrap_or(avail);
+                                            candidates.push((cp + 16, len));
+                                        }
+                                        _ => {}
+                                    }
+                                    ccur = ce;
+                                }
+                            }
+                        }
+                        b"trak" => {
+                            if let Some(sample) = trak_sample0(at, mp, me) {
+                                candidates.push(sample);
+                            }
+                        }
+                        _ => {}
+                    }
+                    mcur = me;
+                }
+            }
+            b"uuid" if end - payload > 48 => {
+                if at.read(payload, 16).as_deref() == Some(&CANON_PREVIEW_UUID) {
+                    if let Some(xdata) = at.read(payload + 16, 32) {
+                        if &xdata[12..16] == b"PRVW" {
+                            let jpeg_offset = payload + 48;
+                            let avail = end - jpeg_offset;
+                            let stored = u64::from(be32(&xdata[28..32]));
+                            let len = if (64..=avail).contains(&stored) { stored } else { avail };
+                            candidates.push((jpeg_offset, len));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        cur = end;
+    }
+
+    let mut jpegs = vec![];
+    for (offset, length) in candidates {
+        if let Some(jpeg) = jpeg_at(at, offset, length) {
+            if !jpegs.iter().any(|j: &Jpeg| j.offset == jpeg.offset) {
+                jpegs.push(jpeg);
+            }
+        }
+    }
+    (!jpegs.is_empty()).then_some(Previews { jpegs, orientation })
+}
+
+/// RAF: the header's JPEG offset and length at 84 and 88, big-endian,
+/// plus EXIF orientation from the embedded JPEG's APP1 header if present.
 fn raf(at: &mut impl At) -> Option<Previews> {
     let field = at.read(84, 8)?;
     let e = Endian(false);
     let (offset, length) = (u64::from(e.u32(&field[..4])), u64::from(e.u32(&field[4..])));
-    let jpegs = jpeg_at(at, offset, length).into_iter().collect();
-    Some(Previews { jpegs, orientation: None })
+    let jpeg = jpeg_at(at, offset, length)?;
+    let orientation = jpeg_exif_orientation(at, jpeg.offset, jpeg.length);
+    Some(Previews { jpegs: vec![jpeg], orientation })
+}
+
+/// Reads EXIF orientation (1..=8) from a JPEG's APP1 (`Exif\0\0`) segment.
+fn jpeg_exif_orientation(at: &mut impl At, offset: u64, length: u64) -> Option<u16> {
+    let mut p = offset.checked_add(2)?;
+    let end = offset.checked_add(length)?;
+    for _ in 0..64 {
+        if p + 4 > end {
+            return None;
+        }
+        let marker = at.read(p, 4)?;
+        if marker[0] != 0xff {
+            return None;
+        }
+        let kind = marker[1];
+        if kind == 0xff {
+            p += 1;
+            continue;
+        }
+        if matches!(kind, 0xd8 | 0xd9 | 0xda) {
+            return None;
+        }
+        let len = u64::from(u16::from_be_bytes([marker[2], marker[3]]));
+        if len < 2 {
+            return None;
+        }
+        let seg_end = p.checked_add(2)?.checked_add(len)?;
+        if seg_end > end {
+            return None;
+        }
+        if kind == 0xe1 && len >= 16 {
+            let payload_start = p + 4;
+            if at.read(payload_start, 6).as_deref() == Some(b"Exif\0\0") {
+                let tiff_base = payload_start + 6;
+                let mut slice = SliceAt { inner: at, base: tiff_base, len: seg_end - tiff_base };
+                if let Some(head) = slice.read(0, 8) {
+                    if let Some(orientation) = tiff_orientation(&mut slice, &head) {
+                        return Some(orientation);
+                    }
+                }
+            }
+        }
+        p = seg_end;
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -275,7 +653,7 @@ impl Walk {
 /// frame header. A lossless or arithmetic one (a raw strip), or anything
 /// else, gives `None`.
 fn jpeg_at(at: &mut impl At, offset: u64, length: u64) -> Option<Jpeg> {
-    if length < 64 || offset.checked_add(length)? > at.size() {
+    if !(64..=MAX_JPEG_BYTES).contains(&length) || offset.checked_add(length)? > at.size() {
         return None;
     }
     if at.read(offset, 2)? != [0xff, 0xd8] {
@@ -307,7 +685,12 @@ fn jpeg_at(at: &mut impl At, offset: u64, length: u64) -> Option<Jpeg> {
             // Lossless, hierarchical or arithmetic: not a picture WIC shows.
             0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return None,
             0xd8 | 0xd9 | 0xda => return None,
-            _ => p += 2 + len,
+            _ => {
+                if len < 2 {
+                    return None;
+                }
+                p = p.checked_add(2)?.checked_add(len)?;
+            }
         }
     }
     None
@@ -402,6 +785,177 @@ mod tests {
     fn nothing_from_what_isnt_tiff_or_raf() {
         assert!(find_in(&mut b"\0\0\0\x18ftypcrx \0\0\0\x01".as_slice()).is_none());
         assert!(find_in(&mut b"short".as_slice()).is_none());
+    }
+
+    #[test]
+    fn finds_raf_preview_and_app1_orientation() {
+        // Minimal little-endian TIFF with IFD0 orientation = 8 (90° CCW).
+        let mut exif_tiff = b"II*\0".to_vec();
+        exif_tiff.extend(8u32.to_le_bytes());
+        exif_tiff.extend(1u16.to_le_bytes());
+        exif_tiff.extend(0x0112u16.to_le_bytes());
+        exif_tiff.extend(3u16.to_le_bytes());
+        exif_tiff.extend(1u32.to_le_bytes());
+        exif_tiff.extend(8u32.to_le_bytes());
+        exif_tiff.extend(0u32.to_le_bytes());
+
+        let mut app1_payload = b"Exif\0\0".to_vec();
+        app1_payload.extend(&exif_tiff);
+        let app1_len = (app1_payload.len() + 2) as u16;
+
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1];
+        jpeg.extend(app1_len.to_be_bytes());
+        jpeg.extend(&app1_payload);
+        jpeg.extend([0xff, 0xc0, 0x00, 0x11, 8]);
+        jpeg.extend(4000u16.to_be_bytes()); // height
+        jpeg.extend(6000u16.to_be_bytes()); // width
+        jpeg.resize(256, 0);
+
+        let mut raf_file = b"FUJIFILMCCD-RAW 0201".to_vec();
+        raf_file.resize(84, 0);
+        let offset = 160u32;
+        raf_file.extend(offset.to_be_bytes());
+        raf_file.extend((jpeg.len() as u32).to_be_bytes());
+        raf_file.resize(offset as usize, 0);
+        raf_file.extend(&jpeg);
+        raf_file.resize(raf_file.len() + 512, 0);
+
+        let previews = find_in(&mut raf_file.as_slice()).unwrap();
+        assert_eq!(previews.jpegs, vec![Jpeg { offset: 160, length: jpeg.len() as u64, width: 6000, height: 4000 }]);
+        assert_eq!(previews.orientation, Some(8));
+        assert!((previews.ratio().unwrap() - 4000.0 / 6000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn finds_cr3_thmb_prvw_trak_and_cmt1_orientation() {
+        fn make_jpeg(w: u16, h: u16) -> Vec<u8> {
+            let mut j = vec![0xff, 0xd8, 0xff, 0xe1, 0x00, 0x04, 0, 0, 0xff, 0xc0, 0x00, 0x11, 8];
+            j.extend(h.to_be_bytes());
+            j.extend(w.to_be_bytes());
+            j.resize(200, 0);
+            j
+        }
+        fn bmff_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut b = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+            b.extend_from_slice(typ);
+            b.extend_from_slice(payload);
+            b
+        }
+        fn trak_box(sample_offset: u64, sample_size: u32) -> Vec<u8> {
+            let mut stsz = vec![0u8; 4]; // version/flags
+            stsz.extend(sample_size.to_be_bytes());
+            stsz.extend(1u32.to_be_bytes());
+            let mut co64 = vec![0u8; 4];
+            co64.extend(1u32.to_be_bytes());
+            co64.extend(sample_offset.to_be_bytes());
+            let mut stbl = bmff_box(b"stsz", &stsz);
+            stbl.extend(bmff_box(b"co64", &co64));
+            let minf = bmff_box(b"minf", &bmff_box(b"stbl", &stbl));
+            let mdia = bmff_box(b"mdia", &minf);
+            bmff_box(b"trak", &mdia)
+        }
+
+        // CMT1: minimal little-endian TIFF with IFD0 orientation = 6.
+        let mut cmt1 = b"II*\0".to_vec();
+        cmt1.extend(8u32.to_le_bytes());
+        cmt1.extend(1u16.to_le_bytes());
+        cmt1.extend(0x0112u16.to_le_bytes());
+        cmt1.extend(3u16.to_le_bytes());
+        cmt1.extend(1u32.to_le_bytes());
+        cmt1.extend(6u32.to_le_bytes());
+        cmt1.extend(0u32.to_le_bytes());
+
+        // THMB: 16-byte header + 160x120 JPEG.
+        let mut thmb_payload = vec![0u8; 16];
+        thmb_payload.extend(make_jpeg(160, 120));
+
+        // Canon moov/uuid box containing CMT1 + THMB.
+        let mut canon_uuid: Vec<u8> = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48].into();
+        canon_uuid.extend(bmff_box(b"CMT1", &cmt1));
+        canon_uuid.extend(bmff_box(b"THMB", &thmb_payload));
+        let canon_uuid_box = bmff_box(b"uuid", &canon_uuid);
+
+        // PRVW top-level uuid box (16-byte UUID + 32-byte header with "PRVW" at +12 + 1620x1080 JPEG).
+        let mut prvw_uuid: Vec<u8> = [0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16].into();
+        let mut xdata = vec![0u8; 32];
+        xdata[12..16].copy_from_slice(b"PRVW");
+        prvw_uuid.extend(xdata);
+        prvw_uuid.extend(make_jpeg(1620, 1080));
+        let prvw_box = bmff_box(b"uuid", &prvw_uuid);
+
+        let ftyp = bmff_box(b"ftyp", b"crx \0\0\0\x01crx isom");
+
+        // Compute exact mdat payload offset (ftyp + moov + prvw + mdat 8-byte header).
+        let dummy_moov = {
+            let mut m = canon_uuid_box.clone();
+            m.extend(trak_box(0, 200));
+            m.extend(trak_box(0, 200));
+            bmff_box(b"moov", &m)
+        };
+        let mdat_payload_offset = (ftyp.len() + dummy_moov.len() + prvw_box.len() + 8) as u64;
+        let full_jpeg = make_jpeg(6000, 4000);
+        let raw_crx = vec![0x00u8; 200]; // non-JPEG raw track
+
+        let mut moov_payload = canon_uuid_box;
+        moov_payload.extend(trak_box(mdat_payload_offset, full_jpeg.len() as u32));
+        moov_payload.extend(trak_box(mdat_payload_offset + full_jpeg.len() as u64, raw_crx.len() as u32));
+        let moov = bmff_box(b"moov", &moov_payload);
+        assert_eq!(moov.len(), dummy_moov.len());
+
+        let mut mdat_payload = full_jpeg;
+        mdat_payload.extend(raw_crx);
+        let mdat = bmff_box(b"mdat", &mdat_payload);
+
+        let mut file = ftyp;
+        file.extend(moov);
+        file.extend(prvw_box);
+        file.extend(mdat);
+
+        let previews = find_in(&mut file.as_slice()).unwrap();
+        let sizes: Vec<(u32, u32)> = previews.jpegs.iter().map(|j| (j.width, j.height)).collect();
+        assert_eq!(sizes, vec![(160, 120), (6000, 4000), (1620, 1080)]);
+        assert_eq!(previews.orientation, Some(6));
+        assert_eq!(previews.for_size(432).unwrap().width, 1620);
+        assert_eq!(previews.for_size(2048).unwrap().width, 6000);
+        assert!((previews.ratio().unwrap() - 4000.0 / 6000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn open_reads_small_and_cross_block_previews_from_disk() {
+        let mut file = tiff();
+        // Pad past a 16 KB block boundary and append a second small check via FileReader.
+        let dir = std::env::temp_dir().join(format!("negs-embedded-preview-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample.dng");
+        std::fs::write(&path, &file).unwrap();
+        let mut opened = open(&path).unwrap();
+        assert_eq!(opened.previews().orientation, Some(6));
+        let largest = opened.previews().largest().unwrap();
+        let got = opened.bytes(&largest).unwrap();
+        let expected = &file[largest.offset as usize..(largest.offset + largest.length) as usize];
+        assert_eq!(got, expected);
+        assert_eq!(bytes(&path, &largest).unwrap(), expected);
+
+        // Cross-block and > 2 * BLOCK_SIZE direct reads match the raw file bytes.
+        file.resize(BLOCK_SIZE * 3 + 500, 0x5a);
+        for (i, b) in file.iter_mut().enumerate().skip(BLOCK_SIZE - 10) {
+            *b = (i % 251) as u8;
+        }
+        std::fs::write(&path, &file).unwrap();
+        let mut reader = FileReader::open(&path).unwrap();
+        let cross = reader.read((BLOCK_SIZE - 10) as u64, 64).unwrap();
+        assert_eq!(cross, &file[BLOCK_SIZE - 10..BLOCK_SIZE - 10 + 64]);
+        let direct = reader.read(123, BLOCK_SIZE * 2 + 17).unwrap();
+        assert_eq!(direct, &file[123..123 + BLOCK_SIZE * 2 + 17]);
+
+        // Oversized JPEG lengths are refused before allocating.
+        let bogus = Jpeg { offset: 0, length: MAX_JPEG_BYTES + 1, width: 100, height: 100 };
+        assert!(opened.bytes(&bogus).is_none());
+        assert!(bytes(&path, &bogus).is_none());
+
+        drop(opened);
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `NEGS_PREVIEW_FOLDER=<folder>`: what each file's header gives.

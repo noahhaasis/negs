@@ -389,6 +389,12 @@ pub struct Thumbs {
     on_disk: HashSet<String>,
     developing: HashSet<String>,
     failed: HashSet<String>,
+    /// Cloud-only placeholder files skipped by the background pump so idle
+    /// background developing doesn't download every RAW in full (on macOS,
+    /// embedded previews still read only byte ranges via `pread`). Keyed by
+    /// `(path, key)` so opening and editing a cloud photo re-checks once its
+    /// thumbnail key changes.
+    cloud_skipped: HashMap<PathBuf, String>,
     /// Shown when the cache was emptied: they stay on screen until each is
     /// developed again (`emptyThumbnailCache`).
     redo: HashSet<String>,
@@ -423,6 +429,7 @@ impl Default for Thumbs {
             on_disk: HashSet::new(),
             developing: HashSet::new(),
             failed: HashSet::new(),
+            cloud_skipped: HashMap::new(),
             redo: HashSet::new(),
             helpers: vec![],
             busy: 0,
@@ -484,6 +491,7 @@ impl Thumbs {
     pub fn emptied(&mut self) {
         self.on_disk.clear();
         self.failed.clear();
+        self.cloud_skipped.clear();
         self.looked_up.clear();
         self.redo = self.edited.keys().cloned().collect();
         self.revision += 1;
@@ -510,6 +518,7 @@ impl Thumbs {
             self.header_ratios.clear();
             self.headers_asked.clear();
             self.unreadable.clear();
+            self.cloud_skipped.clear();
         }
     }
 
@@ -695,7 +704,8 @@ impl Thumbs {
                 on_screen: on_screen.contains(&i),
                 open: open == Some(i),
                 done: w.key.as_ref().is_some_and(|k| {
-                    self.edited.peek(k).is_some_and(|t| !t.stale && !self.redo.contains(k))
+                    self.cloud_skipped.get(&w.item.photo).is_some_and(|skipped_key| skipped_key == k)
+                        || self.edited.peek(k).is_some_and(|t| !t.stale && !self.redo.contains(k))
                         || self.on_disk.contains(k)
                         || self.developing.contains(k)
                         || self.failed.contains(k)
@@ -708,6 +718,11 @@ impl Thumbs {
             }
             let want = &wants[index];
             let Some(key) = want.key.clone() else { continue };
+            if negs_app::platform::is_cloud_placeholder(&want.item.photo) {
+                self.cloud_skipped.insert(want.item.photo.clone(), key);
+                continue;
+            }
+            self.cloud_skipped.remove(&want.item.photo);
             let Some(job) = develop_job(model, want, key.clone()) else {
                 self.failed.insert(key);
                 continue;
