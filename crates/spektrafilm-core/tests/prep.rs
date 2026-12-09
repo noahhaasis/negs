@@ -119,7 +119,9 @@ fn controls_reject_invalid_settings_and_keep_signed_hdr() {
     .unwrap();
     assert!(frame.data.iter().all(|v| v.is_finite()));
     assert!(frame.data[0] < from_f64(0.));
-    assert!(frame.data[6] > from_f64(1.));
+    // The shoulder brings +5.4 stops down to about +1.7 but has no ceiling:
+    // it stays well over mid grey.
+    assert!(frame.data[6] > from_f64(0.18 * 2f64.powf(1.5)));
 }
 #[test]
 fn placement_only_is_a_signed_hdr_gain_without_a_colour_roundtrip() {
