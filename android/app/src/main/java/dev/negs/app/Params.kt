@@ -48,7 +48,19 @@ fun JsonElement?.number(): Double? = (this as? JsonPrimitive)?.takeUnless { it.i
 fun JsonElement?.bool(): Boolean? = (this as? JsonPrimitive)?.booleanOrNull
 fun JsonElement?.text(): String? = (this as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-fun Number.json() = JsonPrimitive(this)
+/**
+ * Whole floating-point numbers serialize without a fraction (like macOS
+ * JSONEncoder, web JSON.stringify and desktop `json::num`), so integer
+ * RuntimeParams fields such as `film_render.halation.halation_n_bounces`
+ * accept them.
+ */
+fun Number.json(): JsonPrimitive {
+    if (this is Double || this is Float) {
+        val v = toDouble()
+        if (v.isFinite() && v % 1.0 == 0.0 && abs(v) < 9.0e15) return JsonPrimitive(v.toLong())
+    }
+    return JsonPrimitive(this)
+}
 fun Boolean.json() = JsonPrimitive(this)
 fun String.json() = JsonPrimitive(this)
 
@@ -64,7 +76,7 @@ fun sameValue(a: JsonElement?, b: JsonElement?): Boolean {
 
 fun JsonElement?.numbers(): List<Double> = (this as? JsonArray)?.mapNotNull { it.number() } ?: emptyList()
 
-fun List<Double>.json() = JsonArray(map { JsonPrimitive(it) })
+fun List<Double>.json() = JsonArray(map { it.json() })
 
 fun JsonElement.primitiveText(): String = (this as? JsonPrimitive)?.content ?: toString()
 
