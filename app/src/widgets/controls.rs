@@ -209,7 +209,7 @@ pub fn render_tick_box<V: 'static>(
 
 /// Paints tracked uppercase serif text (e.g. `CAMERA`, `TONE`, `IMAGE SIZE`)
 /// with exact `tracking` px between characters and optional `PencilStroke` strike (`L19`).
-fn tracked_section_title(
+pub(crate) fn tracked_section_title(
     title: String,
     skipped: bool,
     theme: &GpuiTheme,

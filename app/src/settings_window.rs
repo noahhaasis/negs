@@ -582,8 +582,11 @@ fn button_row(lead: AnyElement, button: AnyElement) -> AnyElement {
     div().flex().items_center().justify_between().gap(px(8.0)).min_h(px(ROW_HEIGHT)).px(px(GUTTER)).child(lead).child(button).into_any_element()
 }
 
-/// The window in a theme's colours, 62 tall (`ThemeMiniature`).
-fn theme_miniature(t: &crate::theme_gpui::GpuiTheme) -> AnyElement {
+/// The window in a theme's colours, `height` tall (`ThemeMiniature`, 62 in
+/// Settings, 52 in the welcome card).
+pub(crate) fn theme_miniature(t: &crate::theme_gpui::GpuiTheme, height: f32) -> AnyElement {
+    // The sheet's height: the whole less the title band, the strip and the edges.
+    let sheet_height = height - 22.0;
     let bg = hex(t.tokens.hex.bg);
     let picture = || gpui::linear_gradient(180.0, gpui::linear_color_stop(gpui::rgb(0x8cadc7), 0.0), gpui::linear_color_stop(gpui::rgb(0xdbbd8f), 1.0));
     let capsule = |w: f32, h: f32, c: gpui::Hsla| div().w(px(w)).h(px(h)).rounded_full().bg(c);
@@ -602,8 +605,8 @@ fn theme_miniature(t: &crate::theme_gpui::GpuiTheme) -> AnyElement {
         .relative()
         .flex_1()
         .bg(bg)
-        .child(div().absolute().left(px(8.0)).top(px(3.0)).w(px(40.0)).h(px(27.0)).bg(picture()))
-        .child(div().absolute().left(px(8.0)).top(px(33.0)).flex().gap(px(3.0)).child(capsule(20.0, 2.5, t.paper)).child(capsule(14.0, 2.5, t.dim)));
+        .child(div().absolute().left(px(8.0)).top(px(3.0)).w(px(40.0)).h(px(sheet_height - 13.0)).bg(picture()))
+        .child(div().absolute().left(px(8.0)).top(px(sheet_height - 7.0)).flex().gap(px(3.0)).child(capsule(20.0, 2.5, t.paper)).child(capsule(14.0, 2.5, t.dim)));
     let mut panel = div()
         .w(px(30.0))
         .flex()
@@ -620,7 +623,7 @@ fn theme_miniature(t: &crate::theme_gpui::GpuiTheme) -> AnyElement {
         panel = panel.child(capsule(20.0 * w, 2.0, t.label.opacity(0.7)));
     }
     div()
-        .h(px(62.0))
+        .h(px(height))
         .w_full()
         .flex()
         .flex_col()
@@ -901,7 +904,7 @@ impl Render for SettingsView {
                                     .gap(px(7.0))
                                     .cursor_pointer()
                                     .tooltip(crate::tooltip::tip(theme_hint(name), &theme))
-                                    .child(div().relative().child(theme_miniature(&t)).when(on, |d| {
+                                    .child(div().relative().child(theme_miniature(&t, 62.0)).when(on, |d| {
                                         d.child(
                                             gpui::canvas(
                                                 |_b, _w, _cx| {},

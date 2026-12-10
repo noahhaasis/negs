@@ -174,6 +174,10 @@ impl NegsApp {
 /// Return answers with the default button, Esc with the Cancel one; every
 /// other key waits while an alert shows. True if an alert shows.
 pub fn key(app: &mut NegsApp, key: &str, cx: &mut Context<NegsApp>) -> bool {
+    // Under the welcome card, alerts wait until it closes.
+    if crate::welcome::showing(app) {
+        return false;
+    }
     let Some(shown) = app.alerts.shown.as_ref() else { return false };
     match key {
         "enter" => {
@@ -197,6 +201,9 @@ const GAP: f32 = 12.0;
 
 /// The alert shown, over the window below the title band.
 pub fn render(app: &NegsApp, _window: &mut Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
+    if crate::welcome::showing(app) {
+        return None;
+    }
     let request = app.alerts.shown.as_ref()?;
     let theme = &app.theme;
     let alert = &request.alert;

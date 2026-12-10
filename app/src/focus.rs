@@ -72,6 +72,8 @@ pub enum Stop {
     SettingsTab(u8),
     /// Settings: the page's row `.0`, its part `.1` (a theme's place).
     Setting(usize, u8),
+    /// The welcome card's stops, in Tab order (`welcome::Group`).
+    Welcome(u8),
 }
 
 /// A panel's stops this frame and their focus handles.
@@ -191,6 +193,7 @@ fn stop_id(stop: Stop) -> usize {
         Stop::CropFlip => (15, 0, 0),
         Stop::SettingsTab(i) => (16, 0, usize::from(i)),
         Stop::Setting(r, i) => (17, r, usize::from(i)),
+        Stop::Welcome(i) => (18, 0, usize::from(i)),
     };
     (a << 16) | (b << 5) | kind
 }
@@ -545,7 +548,7 @@ fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Context
         | Stop::CropOrient(_)
         | Stop::CropAngle
         | Stop::CropFlip => crate::crop_view::activate(app, stop, window, cx),
-        Stop::SettingsTab(_) | Stop::Setting(..) => {}
+        Stop::SettingsTab(_) | Stop::Setting(..) | Stop::Welcome(_) => {}
     }
     cx.notify();
 }
