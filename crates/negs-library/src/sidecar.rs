@@ -1,5 +1,6 @@
 //! The `.negs` file beside each photograph (`docs/sidecar-format.md`),
-//! as `Sidecar.swift` reads, patches and writes it.
+//! read, patched and written byte for byte as the retired SwiftUI Mac app
+//! wrote it (`tests/mac-encoded`).
 
 use crate::json::Json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};

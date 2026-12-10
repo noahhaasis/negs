@@ -273,7 +273,7 @@ Negs 是**GNU 通用公共许可证第 3 版**下的自由软件（[全文](LICE
 - Copyright © 2026 Noah Haasis（Negs：应用与引擎改动）
 - Copyright © 2026 yosoyelchris（预处理控件、相机亮度匹配与示波器）
 
-第三方组件保留各自的许可证。rawler 采用 LGPL-2.1，LibRaw 采用 LGPL-2.1 或 CDDL-1.0（[许可与改动](vendor/README.md)）。Mac 应用内置的更新框架 Sparkle 采用 MIT 许可证；内置字体 Newsreader 采用 SIL Open Font License 1.1（[许可](macos/Fonts/OFL-Newsreader.txt)）。
+第三方组件保留各自的许可证。rawler 采用 LGPL-2.1，LibRaw 采用 LGPL-2.1 或 CDDL-1.0（[许可与改动](vendor/README.md)）。Mac 应用内置的更新框架 Sparkle 采用 MIT 许可证；内置字体 Newsreader 采用 SIL Open Font License 1.1（[许可](app/fonts/OFL-Newsreader.txt)）。
 
 ## 面向开发者
 

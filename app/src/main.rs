@@ -22,6 +22,8 @@ mod grid;
 mod host_gpui;
 mod inspector;
 mod library_menu;
+#[cfg(target_os = "macos")]
+mod mac_defaults;
 mod marks_gpui;
 mod marks_raster;
 mod motion;
@@ -535,6 +537,29 @@ impl NegsApp {
             })
             .detach();
         }
+        // A photograph Finder opens with Negs (Open With, a drop on the Dock
+        // icon), at launch or while it runs.
+        #[cfg(target_os = "macos")]
+        {
+            let paths = finder_opens().1.clone();
+            cx.spawn(async move |this, cx| {
+                while let Ok(path) = paths.recv().await {
+                    let _ = this.update(cx, |app, cx| {
+                        if path.exists() {
+                            app.open_dropped_paths(&[path], cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+        // Quitting from outside the window (the Dock, logging out, Sparkle
+        // relaunching to install an update) saves as the menu's Quit does.
+        cx.on_app_quit(|app, _| {
+            app.shutdown_cleanly();
+            async {}
+        })
+        .detach();
         // WinSparkle asks to quit to install an update.
         if let Some(requests) = updates::quit_requests() {
             cx.spawn(async move |this, cx| {
@@ -2215,7 +2240,55 @@ fn cli_photo_arg() -> Option<PathBuf> {
         .find(|p| !p.to_string_lossy().starts_with('-'))
 }
 
+/// Photographs Finder hands Negs: buffered, since they may come before the
+/// window that opens them.
+#[cfg(target_os = "macos")]
+fn finder_opens() -> &'static (async_channel::Sender<PathBuf>, async_channel::Receiver<PathBuf>) {
+    static CHANNEL: std::sync::OnceLock<(async_channel::Sender<PathBuf>, async_channel::Receiver<PathBuf>)> = std::sync::OnceLock::new();
+    CHANNEL.get_or_init(async_channel::unbounded)
+}
+
+/// `file:///Users/me/My%20Photo.jpg` → `/Users/me/My Photo.jpg`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn file_url_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    // `file://localhost/…` names this machine too.
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (bytes[i], bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (byte, _, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(out).ok().map(PathBuf::from)
+    }
+}
+
 fn main() {
+    // The first launch after the SwiftUI app: its presets and settings come
+    // over before anything reads the profile (`negs_app::mac_import`).
+    #[cfg(target_os = "macos")]
+    negs_app::mac_import::import_once(|| mac_defaults::read(negs_app::mac_import::MAC_KEYS));
     let startup = StartupReport::new();
     let cli_path = cli_photo_arg();
     win::hold_lifetime_mutex();
@@ -2230,7 +2303,14 @@ fn main() {
     let (gpui_host, channels) = GpuiHost::new();
     host::register(gpui_host.clone());
 
-    Application::new().run(move |cx: &mut App| {
+    let application = Application::new();
+    #[cfg(target_os = "macos")]
+    application.on_open_urls(|urls| {
+        for path in urls.iter().filter_map(|url| file_url_path(url)) {
+            let _ = finder_opens().0.try_send(path);
+        }
+    });
+    application.run(move |cx: &mut App| {
         if let Err(err) = register_fonts(cx) {
             eprintln!("warning: could not register embedded Newsreader fonts: {err:#}");
         }
@@ -2292,4 +2372,19 @@ fn main() {
 
         let _ = window_handle;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_url_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_file_url_becomes_its_path() {
+        assert_eq!(file_url_path("file:///Users/me/My%20Photo.jpg"), Some(PathBuf::from("/Users/me/My Photo.jpg")));
+        assert_eq!(file_url_path("file://localhost/tmp/a.NEF"), Some(PathBuf::from("/tmp/a.NEF")));
+        assert_eq!(file_url_path("file:///tmp/%C3%A9t%C3%A9/100%"), Some(PathBuf::from("/tmp/été/100%")));
+        assert_eq!(file_url_path("https://getnegs.com/"), None);
+        assert_eq!(file_url_path("file://server/share/a.jpg"), None);
+    }
 }

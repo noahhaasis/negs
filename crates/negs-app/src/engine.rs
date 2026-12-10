@@ -47,7 +47,7 @@ pub struct EnginePaths {
 
 impl EnginePaths {
     /// Each tool comes from its environment override, else next to the app's
-    /// executable, else `target\release` under `SPEKTRAFILM_ROOT` (default:
+    /// executable (the data also in a Mac bundle's `Contents/Resources`), else `target\release` under `SPEKTRAFILM_ROOT` (default:
     /// the working directory, then the checkout the app was built in).
     pub fn locate() -> Result<Self> {
         let exe_dir = std::env::current_exe()?.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -66,6 +66,10 @@ impl EnginePaths {
                 return Ok(path.into());
             }
             let mut candidates = vec![exe_dir.join(name)];
+            // Negs.app keeps its data in Contents/Resources, beside Contents/MacOS.
+            if !executable && let Some(contents) = exe_dir.parent() {
+                candidates.push(contents.join("Resources").join(name));
+            }
             for root in &roots {
                 candidates.push(if executable { root.join("target").join("release").join(name) } else { root.join(name) });
             }

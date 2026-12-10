@@ -51,16 +51,16 @@ def main():
     require(plist["CFBundleVersion"] == expected["build"], "app build number differs from release metadata")
     report = {"zip_sha256": sha(args.zip), "app": str(app), "signature_verified": True,
               "minimum_macos": plist["LSMinimumSystemVersion"], "binaries": {}, "data": {}}
-    for name in [plist["CFBundleExecutable"], "spektrafilm", "spektrafilm-f64"] + (["spektrafilm-native"] if plist["CFBundleExecutable"] in {"Negs", "NegsApp"} else []):
+    require(plist["CFBundleExecutable"] == "Negs", "the app's executable isn't Negs")
+    for name in ["Negs", "spektrafilm-native", "spektrafilm", "spektrafilm-f64"]:
         binary = app / "Contents/MacOS" / name
         arch = checked("/usr/bin/lipo", "-archs", str(binary)).strip()
         links = checked("/usr/bin/otool", "-L", str(binary))
         # Universal binaries list each slice under its own "(architecture …)" header.
         dependencies = list(dict.fromkeys(line.strip().split(" (", 1)[0]
                                           for line in links.splitlines() if line.startswith("\t")))
-        bundled_sparkle = "@rpath/Sparkle.framework/Versions/B/Sparkle"
-        require(all(p.startswith(("/System/Library/", "/usr/lib/")) or
-                    (name == plist["CFBundleExecutable"] and p == bundled_sparkle) for p in dependencies),
+        # Negs loads Sparkle from Contents/Frameworks at run time (app/src/updates.rs).
+        require(all(p.startswith(("/System/Library/", "/usr/lib/")) for p in dependencies),
                 f"{name} has a non-system dynamic dependency: {dependencies}")
         build = checked("/usr/bin/xcrun", "vtool", "-show-build", str(binary))
         minimum = max(re.findall(r"\bminos\s+([\d.]+)", build), key=lambda v: tuple(map(int, v.split("."))))
@@ -76,16 +76,14 @@ def main():
     require((framework / "Versions/B/Updater.app").is_dir(), "Sparkle updater UI missing")
     report["version"] = plist["CFBundleShortVersionString"]
     report["build"] = plist["CFBundleVersion"]
-    fonts = app / "Contents/Resources/Fonts"
-    for name in ["Newsreader-Negs.ttf", "Newsreader-Negs-Italic.ttf", "OFL-Newsreader.txt"]:
-        require((fonts / name).is_file(), f"bundled font file missing: {name}")
-        require(sha(fonts / name) == sha(ROOT / "macos/Fonts" / name), f"stale bundled font file: {name}")
-    for name, source in [("rawler-LICENSE.txt", "vendor/rawler/LICENSE"), ("LibRaw-LICENSE.LGPL.txt", "vendor/libraw/LICENSE.LGPL"),
+    require((framework / "Versions/B/Sparkle").is_file(), "Sparkle library missing")
+    for name, source in [("OFL-Newsreader.txt", "app/fonts/OFL-Newsreader.txt"), ("rawler-LICENSE.txt", "vendor/rawler/LICENSE"), ("LibRaw-LICENSE.LGPL.txt", "vendor/libraw/LICENSE.LGPL"),
                          ("LibRaw-LICENSE.CDDL.txt", "vendor/libraw/LICENSE.CDDL"), ("LibRaw-COPYRIGHT.txt", "vendor/libraw/COPYRIGHT")]:
         bundled = app / "Contents/Resources" / name
         require(bundled.is_file() and sha(bundled) == sha(ROOT / source), f"missing or stale licence: {name}")
     require(plist.get("NSAccentColorName") == "AccentColor", "the accent colour isn't named in Info.plist")
     require((app / "Contents/Resources/Assets.car").is_file(), "Assets.car (the accent colour) missing")
+    require((app / "Contents/Resources/Sparkle-LICENSE.txt").is_file(), "Sparkle's licence missing")
     data = app / "Contents/Resources/data"
     expected_paths = {p.relative_to(ROOT / "data") for p in (ROOT / "data").rglob("*") if p.is_file()}
     actual_paths = {p.relative_to(data) for p in data.rglob("*") if p.is_file()}

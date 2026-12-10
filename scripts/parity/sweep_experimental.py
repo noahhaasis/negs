@@ -43,7 +43,7 @@ BASE = {
     "print_render": {"glare": {"active": False}},
 }
 
-# Inspector controls (macos/Sources/NegsApp/Inspector.swift): (group, label,
+# Inspector controls (crates/negs-app/src/state.rs): (group, label,
 # path, low, high, extra overrides that make the control take effect). Low and
 # high sit either side of the default, well inside the slider's range.
 SLIDERS = [

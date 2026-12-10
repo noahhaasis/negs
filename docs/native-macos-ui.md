@@ -1,5 +1,9 @@
 # Native macOS UI
 
+> Retired: the SwiftUI app this describes (`macos/`) was removed on
+> 2026-12-10; it is in git history before that. The Mac now ships the GPUI
+> app (`app/`), see [gpui-app-progress.md](gpui-app-progress.md).
+
 ## Plan
 
 1. Add a SwiftUI application targeting macOS 14+, with a standard unified

@@ -47,7 +47,7 @@ Copy-Item -LiteralPath data -Destination $stage -Recurse
 Copy-Item -LiteralPath LICENSE -Destination $stage
 # The fonts built into the executables, under the SIL Open Font License 1.1:
 # Newsreader (the interface) and Barlow Condensed (film borders).
-Copy-Item -LiteralPath macos/Fonts/OFL-Newsreader.txt -Destination $stage
+Copy-Item -LiteralPath windows/fonts/OFL-Newsreader.txt -Destination $stage
 Copy-Item -LiteralPath crates/spektrafilm-io/fonts/OFL-BarlowCondensed.txt -Destination $stage
 # The vendored RAW decoders compiled into the engine (vendor/README.md).
 foreach ($pair in @(@('vendor/rawler/LICENSE', 'rawler-LICENSE.txt'), @('vendor/libraw/LICENSE.LGPL', 'LibRaw-LICENSE.LGPL.txt'),

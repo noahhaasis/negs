@@ -1,5 +1,6 @@
-//! The sidecar fixtures in `docs/sidecar-fixtures`, which the macOS app is
-//! tested against too (`SidecarTests.testFixtures`).
+//! The sidecar fixtures in `docs/sidecar-fixtures`, and the bytes the retired
+//! SwiftUI Mac app wrote for them: sidecars it left beside photographs still
+//! read and write back unchanged.
 
 use negs_library::edits::{decode_edits, encode_edits};
 use negs_library::sidecar::{self, LATEST_DEFAULTS};
@@ -14,8 +15,8 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(root().join("docs/sidecar-fixtures").join(name)).unwrap()
 }
 
-/// What the macOS app's encoder (`PhotoSidecar.encode`) writes for the
-/// fixture, made with Foundation on macOS 26.
+/// What the SwiftUI Mac app's encoder (`PhotoSidecar.encode`, in git
+/// history) wrote for the fixture, made with Foundation on macOS 26.
 fn mac_encoded(name: &str) -> Vec<u8> {
     std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mac-encoded").join(name)).unwrap()
 }
@@ -131,9 +132,25 @@ fn a_write_keeps_unknown_keys_and_other_fields() {
     assert!(patch.applied(Some(&newer)).is_err());
 }
 
+/// Every released defaults table, by hash. A changed default is a new table
+/// (`scripts/sidecar_defaults.py`); an old one never changes, or photographs
+/// saved against it would change. Add a table here once a release ships it.
+#[test]
+fn released_defaults_tables_are_frozen() {
+    let frozen = [
+        (1, "d1db8208a62b2b340884911d669ddb453ac7fae8ed59d4ddfec24c70bf81380d"),
+        (2, "05e943191b16339df607b93c484b4e6dbad48c7db66636f1054d5161f045a3b6"),
+        (3, "43ff13ce9ec514dd098ec7c59a154e3bb15353a1705a5afd2e02c005113f51f3"),
+    ];
+    for (version, expected) in frozen {
+        let bytes = std::fs::read(DefaultsTable::path(&root().join("data"), version)).unwrap();
+        let hash: String = negs_library::sha256::sha256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hash, expected, "data/sidecar-defaults/v{version}.json changed. Released tables are frozen: write the next version instead.");
+    }
+}
+
 /// Each defaults table up to the newest reads; a newer one in the data
-/// folder means `LATEST_DEFAULTS` must move with the Mac's
-/// `SidecarDefaults.latest`.
+/// folder means `LATEST_DEFAULTS` must move.
 #[test]
 fn the_defaults_tables_are_there_up_to_the_newest() {
     for version in 1..=LATEST_DEFAULTS {
@@ -142,8 +159,6 @@ fn the_defaults_tables_are_there_up_to_the_newest() {
         assert_eq!(EditState::from_table(&table).params, table.params);
     }
     assert!(!DefaultsTable::path(&root().join("data"), LATEST_DEFAULTS + 1).exists(), "a newer table: update LATEST_DEFAULTS");
-    let mac = std::fs::read_to_string(root().join("macos/Sources/NegsApp/Sidecar.swift")).unwrap();
-    assert!(mac.contains(&format!("static let latest = {LATEST_DEFAULTS}\n")), "the Mac's SidecarDefaults.latest moved");
 }
 
 #[test]

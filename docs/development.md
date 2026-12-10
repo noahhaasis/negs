@@ -21,7 +21,7 @@ also requires Python 3.11+; set `PYTHON=/path/to/python3` if needed.
 ```bash
 git clone <this-repo> && cd negs
 
-# Native macOS app (macOS 14+, Xcode / Swift 5.9+)
+# macOS app (macOS 14+, Xcode command-line tools): the GPUI app in app/
 bash scripts/package_macos_app.sh
 open dist/negs-macos/Negs.app
 # Installer and app-only update ZIP: dist/releases/
@@ -46,7 +46,8 @@ WGSL is the default GPU backend and can be selected explicitly with `SPEKTRAFILM
 
 ## Build storage
 
-Each worktree has its own Rust and Swift build outputs. Development and test
+Each worktree has its own Rust build outputs (`target/`, and `app/target` for
+the app's own workspace). Development and test
 builds use limited debug information (`debug = 1`) to keep source locations and
 backtraces without full variable/type information for every dependency. Use
 `CARGO_PROFILE_DEV_DEBUG=2 CARGO_PROFILE_TEST_DEBUG=2` for a debugging session
@@ -77,13 +78,11 @@ worktree is finished, review its status and merge ancestry, then retire it with
 
 ### GUI
 
-The macOS package uses a native **SwiftUI and AppKit interface** with a standard
-toolbar, adjustment inspector, menus, undo/redo, native file dialogs, and
-color-managed image display. Pinch to zoom, scroll or drag to pan, and double-click
-to fit (a fitted photograph's double-click shows the grid). Use **⌘O** to open,
-**⌘S** to save the preview, **⇧⌘E** to export,
-**⌘R** to rotate, **⌘0 / ⌘1** for fit / actual size, and **⌥⌘I** to toggle adjustments.
-Export remains cancellable and uses the original image at the selected working
+The macOS package is the GPUI app (`app/`, the same app as on Windows and
+Linux) with the macOS menu bar, undo/redo, native file dialogs, Open With from
+Finder, and color-managed image display. The SwiftUI app it replaced is in git
+history. Pinch to zoom, scroll or drag to pan, and double-click to fit (a
+fitted photograph's double-click shows the grid). Export remains cancellable and uses the original image at the selected working
 resolution. The export panel's **Engine** pop-up chooses **Fast (GPU)**, the
 default, which renders like the preview and is several times quicker (Q3 60 MP:
 about 6 s instead of 33 s), or **Reference (CPU, 64-bit)**. Fast matches the
@@ -95,7 +94,6 @@ which is the same file byte for byte. If no GPU is available, Fast falls back to
 the status bar says so. All existing adjustment groups are available in the
 inspector.
 
-See the [native UI plan, architecture, and development guide](native-macos-ui.md).
 Release builds support **Negs → Check for Updates…** and automatic checks
 configured in Settings. Normal quit and update restart save the current photograph,
 adjustments, crop, rotation, and borders for the next launch. Undo history and work
@@ -214,8 +212,9 @@ crates/
   spektrafilm-io/      image + camera RAW loading (rawler) and PNG/JPEG/TIFF saving
                        with the source's camera EXIF, shared by the CLI and GUI
   spektrafilm-cli/     `spektrafilm` (process, list-profiles, gen-lut) + `decode_raw_gui`
-  spektrafilm-native/  persistent image-engine helper for the native macOS app
-macos/                SwiftUI interface, AppKit image canvas, and Swift tests
+  spektrafilm-native/  persistent image-engine helper for the desktop apps
+  negs-app/            the desktop apps' model: edits, library, sessions, help texts
+app/                   the GPUI desktop app (macOS, Windows, Linux): its own workspace
 data/
   profiles/            film + paper JSON profiles (spectral sensitivities, density curves, etc.)
   luts/                Hanatos2025 spectral basis + standard observer CMFs (.npy)

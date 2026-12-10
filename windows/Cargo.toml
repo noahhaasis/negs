@@ -1,5 +1,5 @@
 # The Windows app: Win32 with the common controls, wgpu for the photograph.
-# Its own workspace, like macos/, so building it never changes the engine's
+# Its own workspace, like app/, so building it never changes the engine's
 # feature unification or lock file. See docs/windows-app.md.
 [workspace]
 resolver = "2"

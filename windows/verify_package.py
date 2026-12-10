@@ -53,7 +53,7 @@ def main():
                 raise ValueError(f"{name} is built for machine {pe_machine(data):#06x}, not {arch}")
         if package.read("LICENSE") != (root / "LICENSE").read_bytes():
             raise ValueError("Packaged license differs from source")
-        for name, source in [("OFL-Newsreader.txt", "macos/Fonts/OFL-Newsreader.txt"), ("OFL-BarlowCondensed.txt", "crates/spektrafilm-io/fonts/OFL-BarlowCondensed.txt"),
+        for name, source in [("OFL-Newsreader.txt", "windows/fonts/OFL-Newsreader.txt"), ("OFL-BarlowCondensed.txt", "crates/spektrafilm-io/fonts/OFL-BarlowCondensed.txt"),
                              ("rawler-LICENSE.txt", "vendor/rawler/LICENSE"), ("LibRaw-LICENSE.LGPL.txt", "vendor/libraw/LICENSE.LGPL"),
                              ("LibRaw-LICENSE.CDDL.txt", "vendor/libraw/LICENSE.CDDL"), ("LibRaw-COPYRIGHT.txt", "vendor/libraw/COPYRIGHT")]:
             if package.read(name) != (root / source).read_bytes():

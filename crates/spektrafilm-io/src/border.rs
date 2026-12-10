@@ -1,8 +1,7 @@
 //! Presentation borders added around a rendered photograph.
 //!
 //! Borders are composited after the film pipeline and rotation, so changing
-//! one never re-renders. The macOS preview draws the same geometry with Core
-//! Animation (`macos/Sources/Spektrafilm/Border.swift`); keep the two in sync.
+//! one never re-renders.
 
 use std::path::Path;
 use std::str::FromStr;

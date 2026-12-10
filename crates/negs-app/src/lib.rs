@@ -23,6 +23,7 @@ pub mod icc;
 pub mod inspector_view;
 pub mod json;
 pub mod lightroom;
+pub mod mac_import;
 pub mod match_cache;
 pub mod model;
 pub mod negative;
