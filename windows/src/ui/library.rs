@@ -139,24 +139,27 @@ pub fn update_menu(app: &App, menu: HMENU) {
     };
     let library = model.shelf.library.as_ref();
     let can = model.can_change_library();
-    let summary = library.zip(model.library_item()).map(|(l, i)| l.summary(&i));
+    let rating_targets = model.rating_targets();
+    let has_rating = can && !rating_targets.is_empty();
+    let has_edit = can && !model.edit_targets().is_empty();
+    let summary = library.zip(rating_targets.first().cloned()).map(|(l, i)| l.summary(&i));
     for stars in 0..=5u16 {
-        enable(RATE + stars, can);
+        enable(RATE + stars, has_rating);
         check(RATE + stars, summary.as_ref().is_some_and(|s| s.rating as u16 == stars));
     }
     for c in [RAISE, LOWER, PICK, REJECT, UNFLAG] {
-        enable(c, can);
+        enable(c, has_rating);
     }
     check(PICK, summary.as_ref().is_some_and(|s| s.flag == Some(negs_library::Flag::Pick)));
     check(REJECT, summary.as_ref().is_some_and(|s| s.flag == Some(negs_library::Flag::Reject)));
     check(UNFLAG, summary.as_ref().is_some_and(|s| s.flag.is_none()));
-    enable(COPY_EDITS, can);
-    enable(COPY_EDITS_CHOOSING, can);
+    enable(COPY_EDITS, model.can_copy_edits());
+    enable(COPY_EDITS_CHOOSING, model.can_copy_edits());
     enable(PASTE_EDITS, model.can_paste_edits());
     enable(PASTE_PREVIOUS, model.can_paste_from_previous());
-    enable(DUPLICATE, can);
+    enable(DUPLICATE, has_edit);
     if library.is_some() {
-        enable(id::RESET_ALL, can);
+        enable(id::RESET_ALL, has_edit);
     }
     let count = model.delete_targets().len();
     let title = if count > 1 { format!("Move {count} Photographs to Recycle Bin") } else { "Move to Recycle Bin".into() };

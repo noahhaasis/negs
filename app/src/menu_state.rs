@@ -35,7 +35,10 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     let cropping = model.cropping();
     let library = model.shelf.library.as_ref();
     let can = model.can_change_library();
-    let summary = library.zip(model.rating_targets().first().cloned()).map(|(l, i)| l.summary(&i));
+    let rating_targets = model.rating_targets();
+    let has_rating = can && !rating_targets.is_empty();
+    let has_edit = can && !model.edit_targets().is_empty();
+    let summary = library.zip(rating_targets.first().cloned()).map(|(l, i)| l.summary(&i));
     let rating = summary.as_ref().map(|s| s.rating as i64);
     let flag = summary.as_ref().and_then(|s| s.flag);
     let windows = cfg!(target_os = "windows");
@@ -59,7 +62,7 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
         }
         // Outside a field, Copy and Paste are the edits'.
         if is!(EditCopy) {
-            return on(editing_text || can);
+            return on(editing_text || model.can_copy_edits());
         }
         if is!(EditPaste) {
             return on(editing_text || model.can_paste_edits());
@@ -95,23 +98,29 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     }
     for (stars, hit) in [is!(Rate0), is!(Rate1), is!(Rate2), is!(Rate3), is!(Rate4), is!(Rate5)].into_iter().enumerate() {
         if hit {
-            return tick(can, rating == Some(stars as i64));
+            return tick(has_rating, rating == Some(stars as i64));
         }
     }
     if is!(FlagPick) {
-        return tick(can, flag == Some(Flag::Pick));
+        return tick(has_rating, flag == Some(Flag::Pick));
     }
     if is!(FlagReject) {
-        return tick(can, flag == Some(Flag::Reject));
+        return tick(has_rating, flag == Some(Flag::Reject));
     }
     if is!(FlagUnflag) {
-        return tick(can, summary.is_some() && flag.is_none());
+        return tick(has_rating, summary.is_some() && flag.is_none());
     }
-    if is!(RaiseRating) || is!(LowerRating) || is!(CopyEdits) || is!(CopyEditsChoosing) || is!(DuplicatePhoto) {
-        return on(can);
+    if is!(RaiseRating) || is!(LowerRating) {
+        return on(has_rating);
+    }
+    if is!(CopyEdits) || is!(CopyEditsChoosing) {
+        return on(model.can_copy_edits());
+    }
+    if is!(DuplicatePhoto) {
+        return on(has_edit);
     }
     if is!(ResetEdits) {
-        return on(if library.is_some() { can } else { model.has_catalog() && !cropping });
+        return on(if library.is_some() { has_edit } else { model.has_catalog() && !cropping });
     }
     if is!(PasteEdits) {
         return on(model.can_paste_edits());
