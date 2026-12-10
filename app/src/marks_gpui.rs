@@ -1,7 +1,7 @@
 //! Vector rendering of `negs-marks` hand-drawn grease-pencil marks (rings,
 //! strokes, boxes) using GPUI `PathBuilder` + `window.paint_path`.
 
-use gpui::{Bounds, Hsla, PathBuilder, Pixels, Point, Window, point, px};
+use gpui::{BorderStyle, Bounds, Hsla, PathBuilder, Pixels, Point, Window, point, px, size, transparent_black};
 
 
 /// Paints a filled `negs_marks` polygon outline translated by `origin` and scaled by `scale`.
@@ -171,6 +171,98 @@ pub fn paint_cross(window: &mut Window, frame: Bounds<Pixels>, name: &str, color
     }
     for s in &strokes {
         paint_outline(window, &s.outline, origin, 1.0, color.opacity(color.a * s.opacity as f32));
+    }
+}
+
+/// Plain's box round the picture at `frame` (PickBox.swift's plain branch):
+/// a straight rounded line, centred `outset` outside the picture — a pick's
+/// 2 wide (2 out in the strip, 3 in the grid), the selection's 3 wide, 7 out.
+pub fn paint_plain_box(window: &mut Window, kind: BoxInk, frame: Bounds<Pixels>, color: Hsla) {
+    let (outset, width) = match kind {
+        BoxInk::Strip => (2.0, 2.0),
+        BoxInk::Grid => (3.0, 2.0),
+        BoxInk::Selection => (7.0, 3.0),
+    };
+    // A quad's border lies inside its bounds: grow them by half the line too.
+    let grow = outset + width / 2.0;
+    let bounds = Bounds {
+        origin: point(frame.origin.x - px(grow), frame.origin.y - px(grow)),
+        size: size(frame.size.width + px(2.0 * grow), frame.size.height + px(2.0 * grow)),
+    };
+    window.paint_quad(gpui::quad(bounds, px(4.0 + width / 2.0), transparent_black(), px(width), color, BorderStyle::Solid));
+}
+
+/// Plain's star: its width and the gap between stars in a row.
+pub const PLAIN_STAR: f32 = 15.0;
+pub const PLAIN_STAR_GAP: f32 = 3.0;
+/// Plain's pill behind the stars, and the reject's round badge: how far in
+/// from the picture's corner, and the pill's padding round the stars.
+pub const PLAIN_INSET: f32 = 8.0;
+const PILL_PAD: (f32, f32) = (6.0, 4.0);
+const BADGE: f32 = 28.0;
+
+/// The stars' and the reject cross's ink in Plain: they sit on their own
+/// dark pill or badge, so light in both Plain themes (Plain's paper is black).
+pub fn plain_mark_ink() -> Hsla {
+    gpui::rgb(0xf2f2f2).into()
+}
+
+/// A filled five-pointed star `PLAIN_STAR` wide, centred on `(cx, cy)`: ten
+/// points, the inner ones at 0.47 of the outer radius, nudged down so the
+/// star sits in the middle of its box.
+pub fn plain_star_points(cx: f32, cy: f32) -> Vec<(f32, f32)> {
+    let outer = PLAIN_STAR / 2.0;
+    let dy = outer * (1.0 - (36f32).to_radians().cos()) / 2.0;
+    (0..10)
+        .map(|i| {
+            let r = if i % 2 == 0 { outer } else { outer * 0.47 };
+            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+            (cx + r * a.cos(), cy + dy + r * a.sin())
+        })
+        .collect()
+}
+
+/// The pill behind `rating` stars at the foot of `frame`, and the first
+/// star's centre.
+pub fn plain_stars_place(frame: Bounds<Pixels>, rating: u8) -> (Bounds<Pixels>, Point<Pixels>) {
+    let n = rating.min(5) as f32;
+    let w = n * PLAIN_STAR + (n - 1.0).max(0.0) * PLAIN_STAR_GAP + 2.0 * PILL_PAD.0;
+    let h = PLAIN_STAR + 2.0 * PILL_PAD.1;
+    let origin = point(frame.origin.x + px(PLAIN_INSET), frame.origin.y + frame.size.height - px(PLAIN_INSET + h));
+    let first = point(origin.x + px(PILL_PAD.0 + PLAIN_STAR / 2.0), origin.y + px(h / 2.0));
+    (Bounds { origin, size: size(px(w), px(h)) }, first)
+}
+
+/// Plain's stars at the foot of `frame`: a dark pill, then the stars as a
+/// sprite when there is one, else as paths.
+pub fn paint_plain_stars(window: &mut Window, frame: Bounds<Pixels>, rating: u8, sprite: Option<&crate::marks_raster::Sprite>, color: Hsla) {
+    let (pill, first) = plain_stars_place(frame, rating);
+    window.paint_quad(gpui::fill(pill, gpui::black().opacity(0.55)).corner_radii(pill.size.height / 2.0));
+    if let Some(s) = sprite {
+        s.paint(window, first);
+        return;
+    }
+    for i in 0..rating.min(5) {
+        let cx = f32::from(first.x) + i as f32 * (PLAIN_STAR + PLAIN_STAR_GAP);
+        let points: Vec<negs_marks::Pt> = plain_star_points(cx, f32::from(first.y)).into_iter().map(|(x, y)| negs_marks::pt(x as f64, y as f64)).collect();
+        paint_outline(window, &points, point(px(0.0), px(0.0)), 1.0, color);
+    }
+}
+
+/// Plain's mark on a reject (the picture is already dimmed): a round dark
+/// badge with a small cross, in the picture's top left corner.
+pub fn paint_plain_reject(window: &mut Window, frame: Bounds<Pixels>, color: Hsla) {
+    let origin = point(frame.origin.x + px(PLAIN_INSET), frame.origin.y + px(PLAIN_INSET));
+    let badge = Bounds { origin, size: size(px(BADGE), px(BADGE)) };
+    window.paint_quad(gpui::fill(badge, gpui::black().opacity(0.62)).corner_radii(px(BADGE / 2.0)));
+    let (cx, cy, arm) = (f32::from(origin.x) + BADGE / 2.0, f32::from(origin.y) + BADGE / 2.0, 5.5);
+    let mut b = PathBuilder::stroke(px(2.0));
+    b.move_to(point(px(cx - arm), px(cy - arm)));
+    b.line_to(point(px(cx + arm), px(cy + arm)));
+    b.move_to(point(px(cx + arm), px(cy - arm)));
+    b.line_to(point(px(cx - arm), px(cy + arm)));
+    if let Ok(path) = b.build() {
+        window.paint_path(path, color);
     }
 }
 

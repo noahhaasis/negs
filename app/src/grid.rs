@@ -908,12 +908,12 @@ impl SheetPaint {
             // thumbnails beside them: all the pick boxes, then the selection's.
             for c in &self.cells {
                 if c.frame.flag == Some(Flag::Pick) {
-                    strip::paint_frame_box(window, &c.frame, at(&c.rect), BoxInk::Grid, self.inks.paper, c.alpha.1);
+                    strip::paint_frame_box(window, &c.frame, at(&c.rect), BoxInk::Grid, self.inks.paper, c.alpha.1, self.inks.plain);
                 }
             }
             for c in &self.cells {
                 if c.frame.selected {
-                    strip::paint_frame_box(window, &c.frame, at(&c.rect), BoxInk::Selection, self.inks.selection, c.alpha.1);
+                    strip::paint_frame_box(window, &c.frame, at(&c.rect), BoxInk::Selection, self.inks.selection, c.alpha.1, self.inks.plain);
                 }
             }
             if let Some(band) = &self.band {
