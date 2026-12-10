@@ -12,6 +12,10 @@
 //!   `700 paper` + `PencilStroke`/Light Table highlighter when modified; click
 //!   switches to a borderless ruled serif editor) aligned flush with `☒` and
 //!   choices.
+//! - Plain draws the track like the system slider: a `3 px` rounded `track`
+//!   line, the `accent` fill `3 px` too, and a `14 px` solid white knob with a
+//!   soft edge that keeps its size and colour (only a shade darker while
+//!   dragged). The row, its columns and the value are the same as the others'.
 //! - Gutter: `↺` tucked neatly into the right gutter (`right: 3..21 px`) when
 //!   modified and not typing.
 
@@ -34,6 +38,11 @@ pub const SLIDER_LABEL_WIDTH: f32 = 144.0;
 pub const SLIDER_VALUE_WIDTH: f32 = 50.0;
 /// Horizontal inset inside the track canvas so the `9 px` / `10.8 px` knob never clips.
 const TRACK_INSET: f32 = 5.0;
+/// Plain's: room for its `14 px` knob at either end.
+const PLAIN_TRACK_INSET: f32 = 7.5;
+/// Plain's knob radius and track thickness.
+const PLAIN_KNOB_R: f32 = 7.0;
+const PLAIN_TRACK: f32 = 3.0;
 
 /// Active slider pointer drag tracked at window level so fast drags never stall
 /// when the pointer moves outside the hairline track.
@@ -79,6 +88,51 @@ pub fn fraction_to_position(fraction: f32, low: f64, high: f64, step: f64) -> i3
 #[cfg(test)]
 pub fn position_to_value(position: i32, low: f64, high: f64, step: f64) -> f64 {
     negs_app::state::snap(low + position as f64 * step, low, high, step)
+}
+
+/// Plain's track, centred on `cy`: the rounded line either side of the knob
+/// (split so a disabled row's translucency never shows it through), the
+/// default's tick, the `accent` fill from the default when changed, and the
+/// white knob over a faint shadow.
+#[allow(clippy::too_many_arguments)]
+fn paint_plain_track(
+    window: &mut Window,
+    x0: f32,
+    w: f32,
+    cy: f32,
+    def_x: f32,
+    val_x: f32,
+    changed: bool,
+    dragging: bool,
+    track: gpui::Hsla,
+    tick: gpui::Hsla,
+    accent: gpui::Hsla,
+) {
+    let r = PLAIN_KNOB_R;
+    let line = |window: &mut Window, from: f32, to: f32, color: gpui::Hsla| {
+        if to - from > 0.5 {
+            let b = Bounds { origin: point(px(from), px(cy - PLAIN_TRACK / 2.0)), size: size(px(to - from), px(PLAIN_TRACK)) };
+            window.paint_quad(fill(b, color).corner_radii(px(PLAIN_TRACK / 2.0)));
+        }
+    };
+    line(window, x0, val_x - r, track);
+    line(window, val_x + r, x0 + w, track);
+    if (val_x - def_x).abs() > r + 1.0 {
+        let b = Bounds { origin: point(px(def_x.round() - 0.5), px(cy - 4.5)), size: size(px(1.0), px(9.0)) };
+        window.paint_quad(fill(b, tick));
+    }
+    if changed {
+        // Under the knob's edge, so it meets the knob with no gap.
+        let (from, to) = if val_x > def_x { (def_x, val_x - r + 2.0) } else { (val_x + r - 2.0, def_x) };
+        line(window, from, to, accent);
+    }
+    let knob = |grow: f32, dy: f32| Bounds {
+        origin: point(px(val_x - r - grow), px(cy - r - grow + dy)),
+        size: size(px(2.0 * (r + grow)), px(2.0 * (r + grow))),
+    };
+    window.paint_quad(fill(knob(0.5, 0.5), gpui::black().opacity(0.28)).corner_radii(px(r + 0.5)));
+    let face: gpui::Hsla = gpui::rgb(if dragging { 0xe4e4e4 } else { 0xfafafa }).into();
+    window.paint_quad(quad(knob(0.0, 0.0), Corners::all(px(r)), face, Edges::all(px(0.5)), gpui::black().opacity(0.12), gpui::BorderStyle::Solid));
 }
 
 /// Converts a pointer X coordinate over `[track_left, track_left + track_width]`
@@ -145,6 +199,8 @@ pub fn render_ink_slider<V: 'static>(
         theme.label
     };
 
+    let plain = theme.tokens.plain;
+    let inset = if plain { PLAIN_TRACK_INSET } else { TRACK_INSET };
     let entity = cx.entity().clone();
     let on_bounds = cb.on_bounds;
     let on_action = std::rc::Rc::new(cb.on_action);
@@ -159,9 +215,9 @@ pub fn render_ink_slider<V: 'static>(
     let track_canvas = canvas(
         move |bounds: Bounds<Pixels>, _window, cx| {
             let inset_bounds = Bounds {
-                origin: point(bounds.origin.x + px(TRACK_INSET), bounds.origin.y),
+                origin: point(bounds.origin.x + px(inset), bounds.origin.y),
                 size: size(
-                    (bounds.size.width - px(TRACK_INSET * 2.0)).max(px(1.0)),
+                    (bounds.size.width - px(inset * 2.0)).max(px(1.0)),
                     bounds.size.height,
                 ),
             };
@@ -171,12 +227,16 @@ pub fn render_ink_slider<V: 'static>(
             bounds
         },
         move |bounds: Bounds<Pixels>, _prepaint: Bounds<Pixels>, window, _cx| {
-            let x0 = f32::from(bounds.origin.x) + TRACK_INSET;
-            let w = (f32::from(bounds.size.width) - TRACK_INSET * 2.0).max(1.0);
+            let x0 = f32::from(bounds.origin.x) + inset;
+            let w = (f32::from(bounds.size.width) - inset * 2.0).max(1.0);
             let cy = (f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5).floor();
 
             let def_x = x0 + default_frac * w;
             let val_x = x0 + value_frac * w;
+            if plain {
+                paint_plain_track(window, x0, w, cy + 0.5, def_x, val_x, changed, dragging, track_color, tick_color, fill_color);
+                return;
+            }
             let r = if hot { 5.4f32 } else { 4.5f32 };
 
             // 1 px hairline track (split around knob so disabled-row translucency never bleeds through)
@@ -250,7 +310,6 @@ pub fn render_ink_slider<V: 'static>(
     let label_color = if changed || hot { theme.paper } else { theme.label };
     let val_color = if changed || hot { theme.paper } else { theme.dim };
     let (val_font, val_size) = theme.serif_spec(scale::VALUE, if changed { 700.0 } else { 400.0 }, false);
-    let plain = theme.tokens.plain;
     let highlighter = theme.tokens.highlighter;
     let accent = theme.accent;
     let highlighter_ink = theme.highlighter_ink;
