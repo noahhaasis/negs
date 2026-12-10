@@ -22,6 +22,8 @@ mod grid;
 mod host_gpui;
 mod inspector;
 mod library_menu;
+#[cfg(target_os = "macos")]
+mod mac_defaults;
 mod marks_gpui;
 mod marks_raster;
 mod motion;
@@ -2268,6 +2270,10 @@ fn file_url_path(url: &str) -> Option<PathBuf> {
 }
 
 fn main() {
+    // The first launch after the SwiftUI app: its presets and settings come
+    // over before anything reads the profile (`negs_app::mac_import`).
+    #[cfg(target_os = "macos")]
+    negs_app::mac_import::import_once(|| mac_defaults::read(negs_app::mac_import::MAC_KEYS));
     let startup = StartupReport::new();
     let cli_path = cli_photo_arg();
     win::hold_lifetime_mutex();

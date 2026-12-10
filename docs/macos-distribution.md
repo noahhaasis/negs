@@ -9,7 +9,10 @@ The app is the GPUI app in `app/` (the `Negs` executable), the same app as
 on Windows and Linux. Releases up to 0.21 shipped a SwiftUI app from `macos/`,
 which is now only in git history. The GPUI app keeps the bundle identifier `dev.negs.app`
 and the update feed, so the SwiftUI app's Sparkle installs the GPUI app as an
-ordinary update. Some lifecycle details below were written for the SwiftUI app.
+ordinary update. Its first launch brings over the SwiftUI app's presets and
+settings without asking (`crates/negs-app/src/mac_import.rs`); the editing
+session isn't carried over. Some lifecycle details below were written for the
+SwiftUI app.
 
 ## Installation
 
