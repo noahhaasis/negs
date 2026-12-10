@@ -141,6 +141,8 @@ pub fn render_outlined_button<V: 'static>(
 
 /// `13 × 13` square `TickBox` (`r = 2`, `1.2 px` `track`/`dim`/`label` border,
 /// diagonal `×` in `1.4 px` `paper`, `paper @ 0.12` press fill, `L19`, `L20`).
+/// Plain draws the system's checkbox instead: ticked, a filled `accent` box
+/// with a white tick; unticked, an empty box with a `dim` border.
 pub fn render_tick_box<V: 'static>(
     id: SharedString,
     checked: bool,
@@ -149,9 +151,14 @@ pub fn render_tick_box<V: 'static>(
     cx: &Context<V>,
     on_toggle: impl Fn(&mut V, bool, &mut Window, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
-    let border_col = if checked { theme.dim } else { theme.track };
-    let hover_border = theme.label;
-    let press_bg = theme.paper.opacity(0.12);
+    let plain = theme.tokens.plain;
+    let border_col = match (plain, checked) {
+        (true, true) => theme.accent,
+        (true, false) | (false, true) => theme.dim,
+        (false, false) => theme.track,
+    };
+    let hover_border = if plain && checked { theme.accent } else { theme.label };
+    let press_bg = if plain && checked { theme.accent.opacity(0.8) } else { theme.paper.opacity(0.12) };
     let cross_col = theme.paper;
     let next = !checked;
 
@@ -160,9 +167,10 @@ pub fn render_tick_box<V: 'static>(
         .w(px(13.0))
         .h(px(13.0))
         .flex_shrink_0()
-        .rounded(px(2.0))
+        .rounded(px(if plain { 3.0 } else { 2.0 }))
         .border(px(1.2))
         .border_color(border_col)
+        .when(plain && checked, |el| el.bg(theme.accent))
         .when(enabled, |el| {
             el.cursor_pointer()
                 .hover(move |s| s.border_color(hover_border))
@@ -184,6 +192,18 @@ pub fn render_tick_box<V: 'static>(
                         let y0 = f32::from(bounds.origin.y);
                         let w = f32::from(bounds.size.width);
                         let h = f32::from(bounds.size.height);
+                        if plain {
+                            // The tick, over the 1.2 px border's inside box.
+                            let at = |u: f32, v: f32| point(px(x0 - 1.2 + (w + 2.4) * u), px(y0 - 1.2 + (h + 2.4) * v));
+                            let mut b = PathBuilder::stroke(px(1.6));
+                            b.move_to(at(0.24, 0.52));
+                            b.line_to(at(0.43, 0.71));
+                            b.line_to(at(0.77, 0.3));
+                            if let Ok(path) = b.build() {
+                                window.paint_path(path, gpui::white());
+                            }
+                            return;
+                        }
                         let pad = 1.4f32;
                         let p1 = point(px(x0 + pad), px(y0 + pad));
                         let p2 = point(px(x0 + w - pad), px(y0 + h - pad));

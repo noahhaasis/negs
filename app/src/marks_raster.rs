@@ -64,6 +64,7 @@ impl Sprite {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum Key {
     Stars { name: String, rating: u8, scale: u32, color: u32 },
+    PlainStars { rating: u8, scale: u32, color: u32 },
     Cross { name: String, w: u32, h: u32, scale: u32, color: u32 },
     Box { kind: u8, name: String, w: u32, h: u32, scale: u32, color: u32 },
 }
@@ -139,6 +140,20 @@ impl MarkSprites {
             let half = negs_marks::STAR_SIZE as f32 / 2.0 + 1.5;
             let width = (rating.min(5) as f32 - 1.0).max(0.0) * step + 2.0 * half;
             render(&[Layer { polys, color: rgba(color), halo: true }], (-half, -half), (width, 2.0 * half), scale)
+        })
+    }
+
+    /// Plain's `rating` filled stars in a row, anchored at the first star's
+    /// centre (`marks_gpui::plain_stars_place`).
+    pub fn plain_stars(&mut self, rating: u8, scale: f32, color: Hsla) -> Option<Arc<Sprite>> {
+        let key = Key::PlainStars { rating, scale: q(scale), color: color_key(color) };
+        self.get_or_make(key, || {
+            use crate::marks_gpui::{PLAIN_STAR, PLAIN_STAR_GAP, plain_star_points};
+            let step = PLAIN_STAR + PLAIN_STAR_GAP;
+            let polys = (0..rating.min(5)).map(|i| plain_star_points(i as f32 * step, 0.0)).collect();
+            let half = PLAIN_STAR / 2.0 + 1.0;
+            let width = (rating.min(5) as f32 - 1.0).max(0.0) * step + 2.0 * half;
+            render(&[Layer { polys, color: rgba(color), halo: false }], (-half, -half), (width, 2.0 * half), scale)
         })
     }
 

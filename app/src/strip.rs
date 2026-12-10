@@ -511,17 +511,21 @@ impl FramePaint {
     /// `w` × `h` picture. `grid`: the grid's boxes, else the strip's.
     pub fn with_sprites(mut self, sprites: &mut MarkSprites, w: f32, h: f32, scale: f32, inks: &Inks, grid: bool) -> Self {
         if self.rating > 0 {
-            self.sprites.stars = sprites.stars(&self.name, self.rating.min(5), scale, inks.paper);
+            self.sprites.stars = if inks.plain {
+                sprites.plain_stars(self.rating.min(5), scale, crate::marks_gpui::plain_mark_ink())
+            } else {
+                sprites.stars(&self.name, self.rating.min(5), scale, inks.paper)
+            };
         }
         match self.flag {
-            Some(Flag::Reject) => self.sprites.cross = sprites.cross(&self.name, w, h, scale, inks.paper),
-            Some(Flag::Pick) => {
+            Some(Flag::Reject) if !inks.plain => self.sprites.cross = sprites.cross(&self.name, w, h, scale, inks.paper),
+            Some(Flag::Pick) if !inks.plain => {
                 let kind = if grid { BoxInk::Grid } else { BoxInk::Strip };
                 self.sprites.pick = sprites.pick_box(kind, &self.name, w, h, scale, inks.paper);
             }
-            None => {}
+            _ => {}
         }
-        if grid && self.selected {
+        if grid && self.selected && !inks.plain {
             self.sprites.selection = sprites.pick_box(BoxInk::Selection, &self.name, w, h, scale, inks.selection);
         }
         self
@@ -549,16 +553,24 @@ pub fn paint_picture(window: &mut Window, thumb: Option<&Arc<Thumb>>, r: Bounds<
 }
 
 /// `PhotoMarks`: the reject's cross over the picture, the stars at its foot
-/// with their halo, the edited dot, and the "+J" badge.
+/// with their halo, the edited dot, and the "+J" badge. Plain: a small
+/// round cross badge, and filled stars on a dark pill.
 pub fn paint_marks(window: &mut Window, cx: &mut App, f: &FramePaint, r: Bounds<Pixels>, inks: &Inks, ui: &SharedString, in_strip: bool) {
     let (x, y, w, h) = (f32::from(r.origin.x), f32::from(r.origin.y), f32::from(r.size.width), f32::from(r.size.height));
-    if f.flag == Some(Flag::Reject) {
+    if inks.plain {
+        if f.flag == Some(Flag::Reject) {
+            crate::marks_gpui::paint_plain_reject(window, r, crate::marks_gpui::plain_mark_ink());
+        }
+        if f.rating > 0 {
+            crate::marks_gpui::paint_plain_stars(window, r, f.rating, f.sprites.stars.as_deref(), crate::marks_gpui::plain_mark_ink());
+        }
+    } else if f.flag == Some(Flag::Reject) {
         match &f.sprites.cross {
             Some(s) => s.paint(window, r.origin),
             None => paint_cross(window, r, &f.name, inks.paper, true),
         }
     }
-    if f.rating > 0 {
+    if f.rating > 0 && !inks.plain {
         let first = point(px(x + 10.0 + STAR / 2.0), px(y + h - 10.0 - STAR / 2.0));
         match &f.sprites.stars {
             Some(s) => s.paint(window, first),
@@ -592,9 +604,14 @@ pub fn paint_marks(window: &mut Window, cx: &mut App, f: &FramePaint, r: Bounds<
 }
 
 /// A frame's pick box (or, `selection`, its selection box): a sprite, or
-/// paths when faded (a flight's) or past the sprite budget.
-pub fn paint_frame_box(window: &mut Window, f: &FramePaint, r: Bounds<Pixels>, kind: BoxInk, color: Hsla, alpha: f32) {
+/// paths when faded (a flight's) or past the sprite budget. Plain draws a
+/// straight rounded line instead of the pencil.
+pub fn paint_frame_box(window: &mut Window, f: &FramePaint, r: Bounds<Pixels>, kind: BoxInk, color: Hsla, alpha: f32, plain: bool) {
     if alpha <= 0.0 {
+        return;
+    }
+    if plain {
+        crate::marks_gpui::paint_plain_box(window, kind, r, color.opacity(color.a * alpha));
         return;
     }
     let sprite = if kind == BoxInk::Selection { &f.sprites.selection } else { &f.sprites.pick };
@@ -788,7 +805,7 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 // frames beside it, so the boxes are drawn above every frame.
                 for (x, w, f, _) in &frames {
                     if f.flag == Some(Flag::Pick) {
-                        paint_frame_box(window, f, rect(*x, *w), BoxInk::Strip, inks.paper, 1.0);
+                        paint_frame_box(window, f, rect(*x, *w), BoxInk::Strip, inks.paper, 1.0, inks.plain);
                     }
                 }
             });
