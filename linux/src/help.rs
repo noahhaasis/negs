@@ -1,6 +1,6 @@
 //! The tooltips of the inspector's controls, keyed by parameter path, and of
-//! its groups, keyed by title: the same texts as `ControlHelp.swift`, which a
-//! test compares this table with. A control without an entry has no tooltip.
+//! its groups, keyed by title: the same texts as the desktop app's
+//! (`crates/negs-app/src/help.rs`), which a test compares this table with. A control without an entry has no tooltip.
 
 /// A control's tooltip. A grain lane (`film_render.grain.rms_granularity.1`)
 /// shares its array's.

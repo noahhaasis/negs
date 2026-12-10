@@ -1,5 +1,5 @@
-// The inspector's tooltips, behind each control's (i): macOS ControlHelp.swift's
-// texts, keyed by parameter path and group title (checks/help.test.mjs keeps
+// The inspector's tooltips, behind each control's (i): the desktop app's
+// texts (crates/negs-app/src/help.rs), keyed by parameter path and group title (checks/help.test.mjs keeps
 // them equal), then the web's own: Print Diffusion, which the Mac hasn't
 // shipped, and the controls the Mac describes in place.
 
