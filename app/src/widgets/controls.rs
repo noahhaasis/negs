@@ -235,10 +235,22 @@ pub(crate) fn tracked_section_title(
     theme: &GpuiTheme,
     window: &Window,
 ) -> AnyElement {
+    tracked_caps(title, scale::SECTION_HEAD, if skipped { theme.dim } else { theme.label }, skipped, theme, window)
+}
+
+/// As `tracked_section_title`, at `size` in `color` (the welcome card's
+/// film list heads its kinds in 10 pt `dim`).
+pub(crate) fn tracked_caps(
+    title: String,
+    text_size: f32,
+    color: gpui::Hsla,
+    skipped: bool,
+    theme: &GpuiTheme,
+    window: &Window,
+) -> AnyElement {
     let upper = title.to_uppercase();
-    let (font, sz) = theme.serif_spec(scale::SECTION_HEAD, 700.0, false);
+    let (font, sz) = theme.serif_spec(text_size, 700.0, false);
     let tracking = sz * scale::SECTION_TRACKING_EM;
-    let color = if skipped { theme.dim } else { theme.label };
     let plain = theme.tokens.plain;
     let strike_color = theme.accent;
 

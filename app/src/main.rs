@@ -39,6 +39,7 @@ mod strip;
 mod theme_gpui;
 mod trace_ui;
 mod updates;
+mod welcome;
 mod win;
 mod thumbs;
 mod tile_cache;
@@ -264,6 +265,8 @@ pub struct NegsApp {
     pub menu: Option<MenuState>,
     /// The alert sheet and the alerts waiting (L40).
     pub alerts: alert::Alerts,
+    /// The first-run welcome card, while it shows (ticket 56).
+    pub welcome: Option<welcome::Welcome>,
     /// The editing window: an alert asked from Settings brings it forward.
     pub main_window: gpui::AnyWindowHandle,
     /// Status-bar `Original ⌄` upward mode/reference menu (`L27`).
@@ -499,6 +502,7 @@ impl NegsApp {
             menu_recent: Vec::new(),
             menu: None,
             alerts: alert::Alerts::default(),
+            welcome: None,
             main_window: window.window_handle(),
             original_menu_open: false,
             original_key: None,
@@ -543,6 +547,8 @@ impl NegsApp {
             })
             .detach();
         }
+        // Before any alert: those asked meanwhile wait until it closes.
+        welcome::open_at_launch(&mut app, cx);
         app.after_model_update(cx);
         app
     }
@@ -980,6 +986,8 @@ impl NegsApp {
             return;
         }
         self.shut_down = true;
+        // Quitting with the welcome card open: it was seen.
+        welcome::close_on_quit(self);
         // The tray's trial put back, and the edits written before the session.
         self.model.end_tray(true);
         if let Err(error) = self.model.library_save_now() {
@@ -1275,7 +1283,7 @@ impl gpui::Render for NegsApp {
         }
         thumbs::flush_drops(window);
         // None over an open menu or alert either.
-        tooltip::set_quiet(self.inspector.active_slider_drag.is_some() || self.menu.is_some() || self.alerts.showing());
+        tooltip::set_quiet(self.inspector.active_slider_drag.is_some() || self.menu.is_some() || self.alerts.showing() || welcome::showing(self));
         self.windows_chrome(window, cx);
         if std::mem::take(&mut self.resume_offer) && self.bench.is_none() {
             batch_view::offer_resume(self, window, cx);
@@ -1318,6 +1326,7 @@ impl gpui::Render for NegsApp {
         let menu_el = library_menu::render_menu(self, window, cx);
         let card_el = export_card::render(self, window, cx);
         let alert_el = alert::render(self, window, cx);
+        let welcome_el = welcome::render(self, window, cx);
         let menu_scrim = menu_bar::render_scrim(self, cx);
         let batch_el = batch_view::render_popover(self, cx);
         self.stamp_startup("inspector_shown");
@@ -1345,7 +1354,7 @@ impl gpui::Render for NegsApp {
         div()
             .id("negs-app-root")
             .track_focus(&self.focus_handle)
-            .key_context(if self.export_card.is_some() || self.alerts.showing() || self.menu.is_some() {
+            .key_context(if self.export_card.is_some() || self.alerts.showing() || self.menu.is_some() || welcome::showing(self) {
                 "NegsApp Modal"
             } else if self.menu_bar.is_some() {
                 "NegsApp MenuBar"
@@ -1354,7 +1363,11 @@ impl gpui::Render for NegsApp {
             })
             // The menu bar's keys come first (off the Mac): Alt, F10, Alt+letter, and all keys while it has focus.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                // An alert takes every key, then an open menu.
+                // The welcome card takes every plain key, then an alert, then an open menu.
+                if welcome::key(this, event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if alert::key(this, event.keystroke.key.as_str(), cx) || library_menu::menu_key(this, event, window, cx) {
                     cx.stop_propagation();
                     return;
@@ -1370,6 +1383,7 @@ impl gpui::Render for NegsApp {
             .capture_any_mouse_down(cx.listener(|this, _event: &gpui::MouseDownEvent, window, _cx| {
                 let root = this.focus_handle.clone();
                 this.inspector.focus.mouse_down(&root, window);
+                welcome::mouse_down(this, window);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 // Tab into the inspector, and a focused control's own keys.
@@ -1845,6 +1859,7 @@ impl gpui::Render for NegsApp {
             .when_some(batch_el, |el, popover| el.child(popover))
             .when_some(card_el, |el, card| el.child(card))
             .when_some(alert_el, |el, alert| el.child(alert))
+            .when_some(welcome_el, |el, welcome| el.child(welcome))
     }
 }
 
