@@ -21,6 +21,9 @@ use crate::theme_gpui::{hex, hex_alpha};
 /// Space round the print (§2.3): the side margins, the caption's band above
 /// and the label's two rows below.
 pub const MARGIN: f64 = 48.0;
+/// Tighter side margin while the stock list is open beside the print
+/// (keeps the trim marks, `MARK_REACH = 26`, clear of both edges).
+pub const COVER_MARGIN: f64 = 28.0;
 pub const CAPTION_BAND: f64 = 54.0;
 pub const LABEL_BAND: f64 = 68.0;
 
@@ -30,7 +33,6 @@ pub const INNER: f64 = 7.0;
 /// The `⌄` after a name, and the lock before "printed on".
 pub const CARET: (f64, f64) = (9.0, 8.0);
 pub const LOCK: (f64, f64) = (10.0, 12.0);
-const LOCK_SPACING: f64 = 5.0;
 
 /// The trim marks: 18 × 1.5, reaching 26 outside each corner; they take
 /// clicks ±4 across and ±9 along their line.
@@ -40,11 +42,6 @@ const MARK_WEIGHT: f64 = 1.5;
 /// A drag inward from a trim mark of more than this many DIPs crops, as a
 /// click on it does.
 pub const MARK_DRAG: f64 = 4.0;
-
-/// Newsreader's ascent and x-height, in ems, and the system font's x-height.
-const NEWSREADER_ASCENT: f64 = 0.735;
-const NEWSREADER_X_HEIGHT: f64 = 0.426;
-const SYSTEM_X_HEIGHT: f64 = 0.5;
 
 /// The straightening dial: 362 wide, 61 ticks a degree apart.
 pub const DIAL_WIDTH: f64 = 362.0;
@@ -59,10 +56,26 @@ pub fn band(canvas: Rect) -> Rect {
     Rect::new(canvas.x, canvas.y + CAPTION_BAND, canvas.width, (canvas.height - CAPTION_BAND - LABEL_BAND).max(1.0))
 }
 
+/// The part of `canvas` left uncovered to the left of an open stock list
+/// that reserves `inset` DIPs from `canvas`'s right edge, together with
+/// the side margin to keep round the fitted print.
+pub fn uncovered(canvas: Rect, inset: f64) -> (Rect, f64) {
+    let inset = inset.clamp(0.0, (canvas.width - 120.0).max(0.0));
+    let stage = Rect::new(canvas.x, canvas.y, (canvas.width - inset).max(1.0), canvas.height);
+    let t = (inset / 120.0).clamp(0.0, 1.0);
+    let margin = MARGIN + (COVER_MARGIN - MARGIN) * t;
+    (stage, margin)
+}
+
+/// What a fitted print fills inside `canvas` with `margin` at each side.
+pub fn fit_room_with_margin(canvas: Rect, margin: f64) -> (f64, f64) {
+    let b = band(canvas);
+    ((b.width - 2.0 * margin).max(1.0), b.height)
+}
+
 /// What a fitted print fills: the band less the side margins.
 pub fn fit_room(canvas: Rect) -> (f64, f64) {
-    let b = band(canvas);
-    ((b.width - 2.0 * MARGIN).max(1.0), b.height)
+    fit_room_with_margin(canvas, MARGIN)
 }
 
 /// A picture of shape `ratio` fitted as the canvas fits a print (never
@@ -183,24 +196,6 @@ pub struct PrintWords {
     pub prompt: Option<&'static str>,
 }
 
-/// The label's words in order (`kind` is "printed on", "always printed
-/// on" or the scanning note).
-pub fn label_kind(words: &PrintWords) -> &'static str {
-    if words.lab_scan {
-        if !words.original && words.keep_paper {
-            "always scanned on"
-        } else {
-            "scanned on"
-        }
-    } else if words.scanning {
-        "not printed — scanning the film"
-    } else if !words.original && words.keep_paper {
-        "always printed on"
-    } else {
-        "printed on"
-    }
-}
-
 // MARK: Painting
 
 /// A text style: size, weight, italic, optional tracking, in the serif (Newsreader, or the
@@ -221,17 +216,11 @@ impl TextStyle {
     pub const fn italic(self) -> Self {
         Self { italic: true, ..self }
     }
-    pub const fn tracked(self, tracking: f32) -> Self {
-        Self { tracking, ..self }
-    }
 }
 
 pub const CAPTION: TextStyle = TextStyle::serif(15.0, 400.0).italic();
 pub const CAPTION_UPRIGHT: TextStyle = TextStyle::serif(15.0, 400.0);
-pub const FILM: TextStyle = TextStyle::serif(24.0, 600.0).tracked(-0.24);
 pub const KIND: TextStyle = TextStyle::serif(14.0, 400.0).italic();
-pub const PAPER: TextStyle = TextStyle::serif(17.5, 400.0);
-const THE_ORIGINAL: TextStyle = TextStyle::serif(16.0, 400.0).italic();
 const ANGLE: TextStyle = TextStyle::serif(15.0, 400.0);
 
 /// Measured words: width, line height and the baseline below the line's top.
@@ -305,25 +294,6 @@ impl Painter<'_> {
         m
     }
 
-    /// `text` cut with an ellipsis to fit `room` DIPs.
-    pub fn fitted(&mut self, text: &str, style: &TextStyle, room: f64) -> String {
-        if self.measure(text, style).width <= room {
-            return text.to_string();
-        }
-        let chars: Vec<char> = text.chars().collect();
-        let (mut low, mut high) = (0, chars.len());
-        while low < high {
-            let mid = (low + high).div_ceil(2);
-            let candidate: String = chars[..mid].iter().collect::<String>().trim_end().to_string() + "…";
-            if self.measure(&candidate, style).width <= room {
-                low = mid
-            } else {
-                high = mid - 1
-            }
-        }
-        chars[..low].iter().collect::<String>().trim_end().to_string() + "…"
-    }
-
     pub fn fill(&mut self, r: Rect, color: Hsla) {
         self.window.paint_quad(fill(bounds(r), color));
     }
@@ -391,13 +361,11 @@ fn paint_turn(window: &mut Window, clockwise: bool, x: f64, y: f64, color: Hsla)
     paint_marks_path(window, &head, origin, None, color);
 }
 
-/// Computes the caption's horizontal origin and maximum fact width (`L28`).
-/// Landscape captions span `print`'s edges; portrait captions centre over
-/// `print` and may use the canvas margin width so all EXIF facts (e.g. `40 mm`)
-/// stay visible instead of dropping off on narrow vertical frames.
-pub fn caption_span(canvas: Rect, print: Rect, portrait: bool) -> (f64, f64, f64) {
-    let margin_left = canvas.x + MARGIN;
-    let margin_right = canvas.max_x() - MARGIN;
+/// Computes the caption's horizontal origin and maximum fact width (`L28`)
+/// with an explicit side `margin`.
+pub fn caption_span_with_margin(canvas: Rect, print: Rect, portrait: bool, margin: f64) -> (f64, f64, f64) {
+    let margin_left = canvas.x + margin;
+    let margin_right = canvas.max_x() - margin;
     if portrait {
         let avail = (margin_right - margin_left).max(1.0);
         (margin_left, margin_right, avail)
@@ -408,12 +376,18 @@ pub fn caption_span(canvas: Rect, print: Rect, portrait: bool) -> (f64, f64, f64
     }
 }
 
-/// The caption over `print`: the facts in italic `label`, `·` between them
-/// in `track`, the file name at the right in `dim`, its line's foot 10 DIPs
-/// above the print. The file name goes first when they don't fit; a
-/// portrait's caption is centred over `print` within the canvas margin and has none.
-pub fn paint_caption(p: &mut Painter, canvas: Rect, print: Rect, portrait: bool, words: &PrintWords, ink: &SheetInk) {
-    let (left, right, width) = caption_span(canvas, print, portrait);
+/// Computes the caption's horizontal origin and maximum fact width (`L28`).
+/// Landscape captions span `print`'s edges; portrait captions centre over
+/// `print` and may use the canvas margin width so all EXIF facts (e.g. `40 mm`)
+/// stay visible instead of dropping off on narrow vertical frames.
+#[cfg(test)]
+pub fn caption_span(canvas: Rect, print: Rect, portrait: bool) -> (f64, f64, f64) {
+    caption_span_with_margin(canvas, print, portrait, MARGIN)
+}
+
+/// The caption over `print` with an explicit side `margin`.
+pub fn paint_caption_with_margin(p: &mut Painter, canvas: Rect, print: Rect, portrait: bool, margin: f64, words: &PrintWords, ink: &SheetInk) {
+    let (left, right, width) = caption_span_with_margin(canvas, print, portrait, margin);
     let dot = p.measure("·", &CAPTION_UPRIGHT).width;
     let widths: Vec<f64> = words.facts.iter().map(|f| p.measure(f, &CAPTION).width).collect();
     let line = |n: usize| widths[..n].iter().sum::<f64>() + n.saturating_sub(1) as f64 * (2.0 * GAP + dot);
@@ -447,6 +421,14 @@ pub fn paint_caption(p: &mut Painter, canvas: Rect, print: Rect, portrait: bool,
     }
 }
 
+/// The caption over `print`: the facts in italic `label`, `·` between them
+/// in `track`, the file name at the right in `dim`, its line's foot 10 DIPs
+/// above the print. The file name goes first when they don't fit; a
+/// portrait's caption is centred over `print` within the canvas margin and has none.
+pub fn paint_caption(p: &mut Painter, canvas: Rect, print: Rect, portrait: bool, words: &PrintWords, ink: &SheetInk) {
+    paint_caption_with_margin(p, canvas, print, portrait, MARGIN, words, ink);
+}
+
 /// The pencil under a name whose tray is open (`StockName`'s underline);
 /// Light table's highlighter, lifted behind the name's foot (`L3`).
 pub fn open_mark(p: &mut Painter, x: f64, foot: f64, width: f64, ink: &SheetInk) {
@@ -459,157 +441,13 @@ pub fn open_mark(p: &mut Painter, x: f64, foot: f64, width: f64, ink: &SheetInk)
     }
 }
 
-/// The pencil through a name (`m`, `size` DIPs, its baseline at `baseline`):
-/// Original's strike at 0.34, scanning's lower strike at 0.54 of the line.
-#[allow(clippy::too_many_arguments)]
-fn strike(p: &mut Painter, x: f64, baseline: f64, m: &Metrics, size: f32, at: f64, part: f64, ink: &SheetInk) {
-    let w = m.width * part;
-    let y = if p.plain && at < 0.5 {
-        let size = size as f64;
-        let over = NEWSREADER_ASCENT * size - ((size + 5.0 - 6.0) * at + 3.0);
-        baseline - over * SYSTEM_X_HEIGHT / NEWSREADER_X_HEIGHT - 3.0
-    } else {
-        baseline - m.baseline + (m.height + 5.0 - 6.0) * at
-    };
-    p.strike_mark(x, y, w, hex(ink.accent));
-}
-
-/// The label under `print`: "Film ⌄ printed on Paper ⌄", on one row when
-/// both fit under the print, else two, the paper's free to run past the
-/// print to the canvas's margin. Returns where its names and the lock are.
-pub fn paint_label(p: &mut Painter, canvas: Rect, print: Rect, words: &PrintWords, ink: &SheetInk, hot: Option<Target>) -> Vec<(Target, Rect)> {
-    let mut targets = vec![];
-    let left = print.x.max(canvas.x + MARGIN);
-    let right = print.max_x().min(canvas.max_x() - MARGIN);
-    let width = (right - left).max(1.0);
-    let canvas_width = (canvas.max_x() - MARGIN - left).max(width);
-    let (scanning, original) = (words.scanning && !words.lab_scan, words.original);
-    let lockable = !scanning && !original;
-    let kind = label_kind(words);
-    let opens = !original;
-    let paper_opens = !original;
-    let film_m = p.measure(&words.film, &FILM);
-    let paper_m = p.measure(&words.paper, &PAPER);
-    if film_m.height <= 0.0 {
-        return targets;
-    }
-    let caret = CARET.0 + 1.0;
-    let film_width = film_m.width + INNER + caret;
-    // Measured at its widest, so the lock never moves it between rows.
-    let widest_kind = if lockable {
-        if words.lab_scan { "always scanned on" } else { "always printed on" }
-    } else {
-        kind
-    };
-    let lock_width = if lockable { LOCK.0 + LOCK_SPACING } else { 0.0 };
-    let kind_width = p.measure(widest_kind, &KIND).width;
-    let paper_width = lock_width + kind_width + INNER + paper_m.width + INNER + caret;
-    // A negative always takes two rows: "Your negative, read as <film>", then the paper.
-    let one_row = !words.negative && film_width + GAP + paper_width <= width;
-    let top = print.max_y();
-    let (film_baseline, paper_baseline, paper_x) = if one_row {
-        let baseline = top + 11.0 + film_m.baseline;
-        (baseline, baseline, left + film_width + GAP)
-    } else {
-        let film_baseline = top + 8.0 + film_m.baseline;
-        let row = top + 8.0 + film_m.height + 5.0;
-        (film_baseline, row + paper_m.baseline, left)
-    };
-    let film_color = if original { ink.dim } else { ink.paper };
-    let film_room = if one_row { width } else { canvas_width } - INNER - caret;
-    let film = if words.negative { negs_app::negative::NAME.to_string() } else { p.fitted(&words.film, &FILM, film_room) };
-    if opens && ink.highlighter && words.tray == Some(false) {
-        let fm_pre = p.measure(&film, &FILM);
-        open_mark(p, left, film_baseline - fm_pre.baseline + fm_pre.height, fm_pre.width, ink);
-    }
-    let fm = p.word(&film, FILM, hex(film_color), left, film_baseline);
-    let film_rect = Rect::new(left, film_baseline - fm.baseline, fm.width + INNER + caret, fm.height + 5.0);
-    if opens {
-        paint_caret(p.window, left + fm.width + INNER + 1.0, film_baseline - 6.0, hex(ink.dim));
-        targets.push((Target::Film, film_rect));
-        if words.tray == Some(false) && !ink.highlighter {
-            open_mark(p, left, film_baseline - fm.baseline + fm.height, fm.width, ink);
-        } else if words.tray != Some(false) && hot == Some(Target::Film) {
-            p.fill(Rect::new(left, film_baseline - fm.baseline + fm.height + 4.0, fm.width, 1.5), hex(ink.track));
-        }
-    }
-    if original {
-        strike(p, left, film_baseline, &fm, FILM.size, 0.34, 1.0, ink);
-    }
-    if words.negative {
-        // "read as" and the film, which opens the colour negatives.
-        let x = left + fm.width + INNER + caret + INNER;
-        let km = p.word("read as", KIND, hex(ink.dim), x, film_baseline);
-        let x = x + km.width + INNER;
-        let room = (canvas.max_x() - MARGIN - x - INNER - caret).max(20.0);
-        let name = p.fitted(&words.film, &PAPER, room);
-        if opens && ink.highlighter && words.read_as_open {
-            let nm_pre = p.measure(&name, &PAPER);
-            open_mark(p, x, film_baseline - nm_pre.baseline + nm_pre.height, nm_pre.width, ink);
-        }
-        let nm = p.word(&name, PAPER, hex(film_color), x, film_baseline);
-        let name_top = film_baseline - nm.baseline;
-        if opens {
-            paint_caret(p.window, x + nm.width + INNER + 1.0, film_baseline - 6.0, hex(ink.dim));
-            targets.push((Target::ReadAs, Rect::new(x, name_top, nm.width + INNER + caret, nm.height + 5.0)));
-            if words.read_as_open && !ink.highlighter {
-                open_mark(p, x, name_top + nm.height, nm.width, ink);
-            } else if !words.read_as_open && hot == Some(Target::ReadAs) {
-                p.fill(Rect::new(x, name_top + nm.height + 4.0, nm.width, 1.5), hex(ink.track));
-            }
-        }
-        if original {
-            strike(p, x, film_baseline, &nm, PAPER.size, 0.34, 1.0, ink);
-        }
-    }
-    // The canvas waits for a click (Prep's pickers): the prompt takes the paper's row.
-    if let Some(prompt) = words.prompt.filter(|_| !one_row) {
-        p.word(prompt, KIND, hex(ink.accent), left, paper_baseline);
-        return targets;
-    }
-    let mut x = paper_x;
-    if lockable {
-        let lit = hot == Some(Target::Lock);
-        let (lock_color, kind_color) = if words.keep_paper {
-            (ink.accent, ink.label)
-        } else if lit {
-            (ink.label, ink.label)
-        } else {
-            (ink.track, ink.dim)
-        };
-        paint_lock(p.window, words.keep_paper, x, paper_baseline - LOCK.1 + 1.0, hex(lock_color));
-        let km = p.word(kind, KIND, hex(kind_color), x + LOCK.0 + LOCK_SPACING, paper_baseline);
-        targets.push((Target::Lock, Rect::new(x, paper_baseline - 14.0, LOCK.0 + LOCK_SPACING + km.width, 19.0)));
-        x += LOCK.0 + LOCK_SPACING + km.width + INNER;
-    } else {
-        let km = p.word(kind, KIND, hex(ink.dim), x, paper_baseline);
-        x += km.width + INNER;
-    }
-    let original_width = if original { 6.0 + p.measure("the original", &THE_ORIGINAL).width } else { 0.0 };
-    let room = (canvas.max_x() - MARGIN - x - INNER - caret - original_width).max(20.0);
-    let paper = p.fitted(&words.paper, &PAPER, room);
-    let paper_color = if original || scanning { ink.dim } else { ink.paper };
-    if paper_opens && ink.highlighter && words.tray == Some(true) {
-        let pm_pre = p.measure(&paper, &PAPER);
-        open_mark(p, x, paper_baseline - pm_pre.baseline + pm_pre.height, pm_pre.width, ink);
-    }
-    let pm = p.word(&paper, PAPER, hex(paper_color), x, paper_baseline);
-    if paper_opens {
-        paint_caret(p.window, x + pm.width + INNER + 1.0, paper_baseline - 6.0, hex(ink.dim));
-        targets.push((Target::Paper, Rect::new(x, paper_baseline - pm.baseline, pm.width + INNER + caret, pm.height + 5.0)));
-        if words.tray == Some(true) && !ink.highlighter {
-            open_mark(p, x, paper_baseline - pm.baseline + pm.height, pm.width, ink);
-        } else if words.tray != Some(true) && hot == Some(Target::Paper) {
-            p.fill(Rect::new(x, paper_baseline - pm.baseline + pm.height + 4.0, pm.width, 1.5), hex(ink.track));
-        }
-    }
-    if original {
-        strike(p, x, paper_baseline, &pm, PAPER.size, 0.34, 1.0, ink);
-        p.word("the original", THE_ORIGINAL, hex(ink.paper), x + pm.width + 6.0, paper_baseline);
-    } else if scanning {
-        strike(p, x, paper_baseline, &pm, PAPER.size, 0.54, 0.88, ink);
-    }
-    targets
+/// Under the print while Prep's picker waits for a click, its prompt; else
+/// nothing (the film and paper are the inspector's cards, `stock_cards.rs`).
+pub fn paint_prompt_with_margin(p: &mut Painter, canvas: Rect, print: Rect, margin: f64, words: &PrintWords, ink: &SheetInk) {
+    let Some(prompt) = words.prompt else { return };
+    let left = print.x.max(canvas.x + margin);
+    let m = p.measure(prompt, &KIND);
+    p.word(prompt, KIND, hex(ink.accent), left, print.max_y() + 11.0 + m.baseline);
 }
 
 /// The trim marks beside `print`: `track`, `label` while the pointer is
@@ -666,6 +504,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uncovered_canvas_narrows_and_tightens_margin_for_open_list() {
+        let canvas = Rect::new(0.0, 40.0, 1000.0, 600.0);
+        // Closed: untouched canvas and full margin.
+        let (full, full_m) = uncovered(canvas, 0.0);
+        assert_eq!(full, canvas);
+        assert_eq!(full_m, MARGIN);
+        // Open list reserving 424 DIPs on the right: narrows canvas and tightens margin.
+        let (stage, m) = uncovered(canvas, 424.0);
+        assert_eq!(stage, Rect::new(0.0, 40.0, 576.0, 600.0));
+        assert_eq!(m, COVER_MARGIN);
+        let (rw, rh) = fit_room_with_margin(stage, m);
+        assert_eq!(rw, 576.0 - 2.0 * COVER_MARGIN);
+        assert_eq!(rh, 600.0 - CAPTION_BAND - LABEL_BAND);
+        // Caption stays inside the uncovered stage.
+        let print = Rect::new(28.0, 120.0, 520.0, 346.0);
+        let (l, r, w) = caption_span_with_margin(stage, print, false, m);
+        assert_eq!((l, r, w), (28.0, 548.0, 520.0));
+    }
+
+    #[test]
     fn trim_marks_sit_beside_the_corners() {
         let print = Rect::new(100.0, 50.0, 300.0, 200.0);
         let marks = trim_marks(print);
@@ -711,23 +569,6 @@ mod tests {
         // From the top-left mark, right or down is inward.
         assert_eq!(inward(Handle { x: -1, y: -1 }, (0.0, 0.0), 5.0, 2.0), 5.0);
         assert_eq!(inward(Handle { x: 1, y: 1 }, (0.0, 0.0), 5.0, 2.0), -2.0);
-    }
-
-    #[test]
-    fn the_label_kind_follows_lock_scan_and_original() {
-        let mut w = PrintWords { keep_paper: true, ..Default::default() };
-        assert_eq!(label_kind(&w), "always printed on");
-        w.original = true;
-        assert_eq!(label_kind(&w), "printed on");
-        w.scanning = true;
-        assert_eq!(label_kind(&w), "not printed — scanning the film");
-        // Lab Scanner takes precedence over raw scanning and respects the lock.
-        let mut lab = PrintWords { lab_scan: true, ..Default::default() };
-        assert_eq!(label_kind(&lab), "scanned on");
-        lab.keep_paper = true;
-        assert_eq!(label_kind(&lab), "always scanned on");
-        lab.original = true;
-        assert_eq!(label_kind(&lab), "scanned on");
     }
 
     #[test]

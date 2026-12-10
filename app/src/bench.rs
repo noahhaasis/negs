@@ -117,6 +117,10 @@ enum Step {
     StockMenu(bool),
     /// The film (false) or paper (true) tray opened, or closed (None).
     Tray(Option<bool>),
+    /// A lab scanner chosen (`Some`), or printing again on the paper before it.
+    Scanner(Option<&'static str>),
+    /// The inspector on this tab.
+    InspectorTab(negs_app::edits::Tab),
     /// The inspector's Adjustments or Presets pane.
     Pane(negs_app::model::Pane),
     /// Applies the `n`th preset.
@@ -271,6 +275,10 @@ impl Bench {
                 }
                 if want("tray-paper") {
                     steps.extend([Tray(Some(true)), WaitThumbs(20.0), Hold(800), Shot(name("tray-paper")), Tray(None), Hold(200)]);
+                }
+                if want("scan") {
+                    use negs_app::edits::Tab as T;
+                    steps.extend([Scanner(Some("noritsu")), WaitDeveloped, InspectorTab(T::Scan), Hold(600), Shot(name("scan-tab")), InspectorTab(T::Lab), Hold(400), Shot(name("scan-lab")), Tray(Some(true)), WaitThumbs(20.0), Hold(800), Shot(name("scan-paper-list")), Tray(None), Scanner(None), InspectorTab(T::Prep), WaitDeveloped, Hold(200)]);
                 }
                 if want("presets") {
                     steps.extend([Pane(Pane::Presets), WaitThumbs(20.0), Hold(600), Shot(name("presets")), ApplyPreset(1), WaitDeveloped, Hold(600), Shot(name("presets-applied")), Pane(Pane::Adjustments), Hold(200)]);
@@ -826,6 +834,19 @@ impl Bench {
                     }
                 }
                 cx.notify();
+                self.next();
+            }
+            Step::Scanner(scanner) => {
+                match scanner {
+                    Some(id) => app.model.choose_lab_scanner(id),
+                    None => app.model.perform_undo(),
+                }
+                app.after_model_update(cx);
+                cx.notify();
+                self.next();
+            }
+            Step::InspectorTab(tab) => {
+                crate::inspector::choose_tab(app, tab, cx);
                 self.next();
             }
             Step::Tray(how) => {

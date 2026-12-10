@@ -533,7 +533,7 @@ fn start_flight(app: &mut NegsApp, opening: bool) {
             let from = from.filter(|r| r.intersects(&band) && r.x >= band.x - 1.0 && r.max_x() <= band.max_x() + r.w);
             let thumb = app.thumbs.shown(&cell.want, grid_size).or_else(|| app.thumbs.shown(&cell.want, ThumbSize::Strip));
             let rejected = cell.summary.flag == Some(Flag::Reject);
-            let strip_op = rules::strip_opacity(cell.open, cell.selected, rejected, false, false) as f32;
+            let strip_op = rules::strip_opacity(cell.open, cell.selected, rejected, false, false, app.theme.tokens.plain) as f32;
             let grid_op = if rejected { rules::reject_opacity(false, cell.open) as f32 } else { 1.0 };
             if Some(i) == photo_index
                 && let Some((rect, image)) = on_canvas.clone()

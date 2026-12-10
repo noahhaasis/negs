@@ -126,7 +126,20 @@ fn every_row_kind_shows() {
     f.set("io.scan_film", json!(false));
     f.set("lab_scan.active", json!(true));
     look(&f);
+    // With the Scan tab: its own rows, printing, scanning and scanning directly.
+    f.scan_tab = true;
+    f.tab = Tab::Scan;
+    look(&f);
+    f.tab = Tab::Lab;
+    look(&f);
     f.set("lab_scan.active", json!(false));
+    f.tab = Tab::Scan;
+    look(&f);
+    f.set("io.scan_film", json!(true));
+    look(&f);
+    f.set("io.scan_film", json!(false));
+    f.scan_tab = false;
+    f.tab = Tab::Lab;
     f.custom_film_format = true;
     look(&f);
     // A B&W film: its colour filter.
@@ -141,13 +154,91 @@ fn every_row_kind_shows() {
     for row in rows() {
         assert!(seen.contains(&discriminant(&row.kind)), "{:?} never shows", row.kind);
     }
-    // Each row shows only on its tab.
-    for tab in Tab::ALL {
-        f.tab = tab;
-        for r in f.view().rows.iter().filter(|r| r.visible) {
-            assert_eq!(rows()[r.id].tab, tab);
-            assert_eq!(r.id, rows().iter().position(|s| Some(s.kind) == r.kind && s.tab == tab && rows()[r.id].when == s.when && rows()[r.id].group == s.group).unwrap_or(r.id));
+    // Each row shows only on its tab (the Scan tab's on the Lab without it).
+    for scan_tab in [false, true] {
+        f.scan_tab = scan_tab;
+        for &tab in Tab::shown(scan_tab) {
+            f.tab = tab;
+            for r in f.view().rows.iter().filter(|r| r.visible) {
+                let on = |s: &crate::inspector_view::schema::Row| s.tab.shows_on(scan_tab);
+                assert_eq!(on(&rows()[r.id]), tab);
+                assert_eq!(r.id, rows().iter().position(|s| Some(s.kind) == r.kind && on(s) == tab && rows()[r.id].when == s.when && rows()[r.id].group == s.group).unwrap_or(r.id));
+            }
         }
+    }
+}
+
+/// The GPUI app's Scan tab: the scanner and Scan & Color leave the Lab,
+/// whose Print stays, struck while the film is scanned; the Win32 app's
+/// three tabs are as they were.
+#[test]
+fn the_scan_tab_takes_the_scanner_and_strikes_the_print() {
+    let section = |name: &'static str| move |k: &Kind| matches!(k, Kind::Section(t) if *t == name);
+    let scan_toggle = |k: &Kind| matches!(k, Kind::Toggle("Scan film directly", _));
+    let mut f = full();
+    f.scan_tab = true;
+
+    // Printing: the Lab ends with Print; Scan says where the scanners are.
+    f.tab = Tab::Lab;
+    assert!(shows(&f, section("Print")) && !shows(&f, section("Scan & Color")) && !shows(&f, scan_toggle));
+    assert!(!row_of(&f.view(), section("Print")).skipped);
+    f.tab = Tab::Scan;
+    assert_eq!(f.view().tab, Tab::Scan);
+    assert!(shows(&f, section("Scanner")) && shows(&f, section("Scan & Color")) && !shows(&f, section("Lab Scanner")));
+    assert!(shows(&f, |k| matches!(k, Kind::Footer(t) if t.contains("top of the paper list"))));
+    // Scan & Color keeps nothing back: every module and control, no "N more".
+    f.all_open = true;
+    assert!(shows(&f, group("Scanner")) && shows(&f, group("Color Management")) && shows(&f, group("Output")));
+    assert!(!shows(&f, |k| matches!(k, Kind::More(_))));
+    for control in state::ADJUSTMENT_GROUPS.iter().filter(|g| g.section == Section::Scan).flat_map(|g| g.controls) {
+        let path = control.path();
+        let is = |k: &Kind| match *k {
+            Kind::Slider(a) => a.path() == path,
+            Kind::Toggle(_, p) | Kind::Choice(_, p, _) => p == path,
+            _ => false,
+        };
+        assert!(shows(&f, is), "{path} hidden");
+    }
+    f.all_open = false;
+
+    // A lab scan: the scanner and its keys on Scan; Print struck on the Lab.
+    f.set("lab_scan.active", json!(true));
+    assert!(shows(&f, section("Lab Scanner")) && shows(&f, |k| *k == Kind::LabKeypad) && !shows(&f, section("Scanner")));
+    f.tab = Tab::Lab;
+    let view = f.view();
+    assert!(row_of(&view, section("Print")).skipped);
+    assert!(row_of(&view, group("Enlarger")).skipped, "the print's modules show, struck");
+    assert!(!shows(&f, section("Lab Scanner")) && !shows(&f, |k| *k == Kind::LabKeypad));
+    assert!(shows(&f, |k| matches!(k, Kind::Footer(t) if t.starts_with("Skipped while scanning"))));
+
+    // Its keys count on Scan, not the Lab; every tab lists what it counts.
+    f.set("lab_scan.keys.c", json!(2.0));
+    let view = f.view();
+    assert_eq!((view.count(Tab::Scan), view.count(Tab::Lab)), (1, 0));
+    assert_eq!(view.total, view.count(Tab::Prep) + 1, "the pane's total takes Scan's in");
+    for &tab in Tab::shown(true) {
+        assert_eq!(edits::edits(tab, &f.facts(), '.').len(), view.count(tab), "{tab:?}");
+    }
+
+    // Scanning directly: Print struck, Scan says so; no switch on the Lab.
+    f.set("lab_scan.active", json!(false));
+    f.set("io.scan_film", json!(true));
+    let view = f.view();
+    assert!(row_of(&view, section("Print")).skipped && !shows(&f, scan_toggle));
+    assert_eq!(view.count(Tab::Scan), 1, "Scan film directly counts on Scan");
+    f.tab = Tab::Scan;
+    assert!(shows(&f, |k| matches!(k, Kind::Footer(t) if t.contains("scanned directly"))));
+
+    // Without the Scan tab: as before, the lab scanner on the Lab, the Print hidden.
+    f.set("io.scan_film", json!(false));
+    f.set("lab_scan.active", json!(true));
+    f.scan_tab = false;
+    let view = f.view();
+    assert_eq!(view.tab, Tab::Lab, "a Scan tab saved by the GPUI app opens the Lab");
+    assert!(shows(&f, section("Lab Scanner")) && shows(&f, section("Scan & Color")) && !shows(&f, section("Print")));
+    assert_eq!((view.count(Tab::Lab), view.scan_count), (1, 0));
+    for &tab in Tab::shown(false) {
+        assert_eq!(edits::edits(tab, &f.facts(), '.').len(), view.count(tab), "{tab:?}");
     }
 }
 

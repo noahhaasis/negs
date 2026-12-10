@@ -100,7 +100,7 @@ struct ThemeMiniature: View {
                     HStack(spacing: 2) {
                         ForEach(0..<4, id: \.self) { i in
                             VStack(spacing: 1) {
-                                Self.picture.frame(width: 15).opacity(i == 1 ? 1 : Theme.stripDim)
+                                Self.picture.frame(width: 15).opacity(i == 1 || palette.plain ? 1 : Theme.stripDim)
                                 (i == 1 ? f.accent : .clear).frame(width: 15, height: 1.5)
                             }
                         }

@@ -15,17 +15,34 @@ pub enum Tab {
     Prep,
     Lab,
     Output,
+    /// The scanner's own tab (the GPUI app, `InspectorFacts::scan_tab`):
+    /// the lab scanner and Scan & Color, out of the Lab.
+    Scan,
 }
 
 impl Tab {
+    /// The three tabs the Win32 app shows, its counts' order.
     pub const ALL: [Tab; 3] = [Tab::Prep, Tab::Lab, Tab::Output];
+    /// The tabs with Scan, in the order they show.
+    pub const WITH_SCAN: [Tab; 4] = [Tab::Prep, Tab::Lab, Tab::Scan, Tab::Output];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Prep => "Prep",
             Tab::Lab => "Lab",
             Tab::Output => "Output",
+            Tab::Scan => "Scan",
         }
+    }
+
+    /// The tabs shown, in order: with Scan where `scan_tab`.
+    pub fn shown(scan_tab: bool) -> &'static [Tab] {
+        if scan_tab { &Tab::WITH_SCAN } else { &Tab::ALL }
+    }
+
+    /// The tab a row of `self` shows on: without the Scan tab its rows are the Lab's.
+    pub fn shows_on(self, scan_tab: bool) -> Tab {
+        if self == Tab::Scan && !scan_tab { Tab::Lab } else { self }
     }
 }
 
@@ -113,7 +130,10 @@ pub fn section_count(section: Section, facts: &InspectorFacts) -> usize {
             Section::Camera => CAMERA_LOOSE.iter().filter(|p| facts.is_modified(p)).count(),
             Section::Film => facts.is_modified(FILM_DEVELOPMENT) as usize,
             Section::Print => {
-                if state::lab_scan_active(&facts.state().params) {
+                if facts.scan_tab {
+                    // Scan film directly and the lab scanner are the Scan tab's.
+                    facts.is_modified(PRINT_DEVELOPMENT) as usize
+                } else if state::lab_scan_active(&facts.state().params) {
                     lab_scan_count(facts)
                 } else {
                     scan_film_modified(facts) as usize + facts.is_modified(PRINT_DEVELOPMENT) as usize
@@ -143,10 +163,22 @@ fn prep_count(facts: &InspectorFacts) -> usize {
     count
 }
 
+/// The Lab's sections: Scan & Color too, unless the Scan tab has it.
+fn lab_sections(facts: &InspectorFacts) -> &'static [Section] {
+    if facts.scan_tab { &[Section::Camera, Section::Film, Section::Print] } else { &[Section::Camera, Section::Film, Section::Print, Section::Scan] }
+}
+
 pub fn count(tab: Tab, facts: &InspectorFacts) -> usize {
     match tab {
         Tab::Prep => prep_count(facts),
-        Tab::Lab => [Section::Camera, Section::Film, Section::Print, Section::Scan].into_iter().map(|s| section_count(s, facts)).sum(),
+        Tab::Lab => lab_sections(facts).iter().map(|&s| section_count(s, facts)).sum(),
+        Tab::Scan => {
+            if facts.scan_tab {
+                lab_scan_count(facts) + scan_film_modified(facts) as usize + section_count(Section::Scan, facts)
+            } else {
+                0
+            }
+        }
         Tab::Output => facts.is_modified(state::SIZE_TARGET) as usize + facts.state().border.enabled as usize,
     }
 }
@@ -189,8 +221,13 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
                 }
             }
         }
-        Tab::Lab => {
-            for section in [Section::Camera, Section::Film, Section::Print, Section::Scan] {
+        Tab::Lab | Tab::Scan => {
+            let sections: &[Section] = match tab {
+                Tab::Lab => lab_sections(facts),
+                _ if facts.scan_tab => &[Section::Scan],
+                _ => &[],
+            };
+            for &section in sections {
                 match section {
                     Section::Camera => {
                         path(&mut out, "Exposure compensation", "camera.exposure_compensation_ev", "");
@@ -207,6 +244,7 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
                         }
                     }
                     Section::Film => path(&mut out, "Film development", FILM_DEVELOPMENT, " min"),
+                    Section::Print if facts.scan_tab => path(&mut out, "Print development", PRINT_DEVELOPMENT, " min"),
                     Section::Print => {
                         if state::lab_scan_active(&facts.state().params) {
                             for &(title, p) in LAB_SCAN_EDITS {
@@ -220,6 +258,16 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
                         }
                     }
                     Section::Scan => {
+                        if facts.scan_tab {
+                            if state::lab_scan_active(&facts.state().params) {
+                                for &(title, p) in LAB_SCAN_EDITS {
+                                    path(&mut out, title, p, "");
+                                }
+                            }
+                            if scan_film_modified(facts) {
+                                out.push(Edit { title: "Scan film directly".into(), value: on_off(json::boolean(facts.value("io.scan_film"))), target: Target::ScanFilm });
+                            }
+                        }
                         if facts.preview_space() != COLOR_SPACES[0] {
                             out.push(Edit { title: "Colour space".into(), value: facts.preview_space().into(), target: Target::PreviewSpace });
                         }
@@ -325,9 +373,15 @@ pub fn section_key(section: Section) -> String {
     format!("section:{}", section_title(section))
 }
 
+/// The GPUI app's Scan tab keeps nothing back: Scan & Color shows every
+/// module and control, without "N more" lines.
+fn shows_all(facts: &InspectorFacts, section: Section) -> bool {
+    facts.scan_tab && section == Section::Scan
+}
+
 /// Whether a section's extra modules and rows show.
 pub fn shows_section(facts: &InspectorFacts, section: Section) -> bool {
-    facts.prefs.lab_all_controls || facts.prefs.revealed(&section_key(section))
+    shows_all(facts, section) || facts.prefs.lab_all_controls || facts.prefs.revealed(&section_key(section))
 }
 
 /// A module shows when it has basics, its section's extras show, or something in it changed.
@@ -339,7 +393,7 @@ pub fn group_shows(facts: &InspectorFacts, index: usize) -> bool {
 /// Whether a module's control at `place` shows: a basic, revealed, or changed.
 pub fn control_shows(facts: &InspectorFacts, index: usize, place: usize) -> bool {
     let group = &ADJUSTMENT_GROUPS[index];
-    facts.prefs.lab_all_controls || facts.prefs.revealed(group.title) || place < group.basic || control_modified(&group.controls[place], facts)
+    shows_all(facts, group.section) || facts.prefs.lab_all_controls || facts.prefs.revealed(group.title) || place < group.basic || control_modified(&group.controls[place], facts)
 }
 
 /// Whether a control draws at all: a B&W film has one grain lane, not three.
@@ -359,6 +413,9 @@ pub enum MoreAction {
 /// A module's "N more controls…", or once clicked "Hide N controls".
 pub fn module_more(facts: &InspectorFacts, index: usize) -> Option<(String, MoreAction)> {
     let group = &ADJUSTMENT_GROUPS[index];
+    if shows_all(facts, group.section) {
+        return None;
+    }
     let drawn: Vec<usize> = (0..group.controls.len()).filter(|&i| drawn(facts, &group.controls[i])).collect();
     let shown = drawn.iter().filter(|&&i| control_shows(facts, index, i)).count();
     let plural = |n: usize| if n == 1 { "" } else { "s" };
@@ -376,6 +433,9 @@ pub fn module_more(facts: &InspectorFacts, index: usize) -> Option<(String, More
 /// A section's "2 more: Scanner, Color Management…" for the modules and
 /// rows it keeps back; once clicked, "Hide Scanner, Color Management".
 pub fn section_more(facts: &InspectorFacts, section: Section) -> Option<(String, MoreAction)> {
+    if shows_all(facts, section) {
+        return None;
+    }
     let scanning = json::boolean(facts.value("io.scan_film"));
     let loose: &[&str] = match section {
         Section::Camera if facts.is_modified("camera.lens_blur_um") => &[],

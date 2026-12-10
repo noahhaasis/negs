@@ -177,7 +177,7 @@ impl StripState {
 /// The strip shows: a photograph open, the strip on (F6), no tray open.
 pub fn shown(app: &NegsApp) -> bool {
     // Compare has no strip: its height goes to the photographs.
-    app.model.prefs.filmstrip_visible && app.model.source.is_some() && app.model.tray_shown().is_none() && (app.model.comparison().is_none() || app.grid.covers())
+    app.model.prefs.filmstrip_visible && app.model.source.is_some() && (app.model.comparison().is_none() || app.grid.covers())
 }
 
 /// Explorer's / Finder's order: `IMG_2` before `IMG_10`, case folded.
@@ -630,7 +630,6 @@ pub fn paint_strip_frame(window: &mut Window, cx: &mut App, f: &FramePaint, r: B
 /// (or directly above the status line when the strip is hidden).
 pub fn render_strip_leader(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
     if app.model.source.is_none()
-        || app.model.tray_shown().is_some()
         || app.model.cropping()
         || app.model.comparison().is_some()
         || app.canvas.image_only
@@ -729,8 +728,8 @@ pub fn render_strip_leader(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<A
 }
 
 /// The strip's opacity for a frame (`rules::strip_opacity`).
-pub fn strip_opacity(f: &FramePaint, hovered: bool, pressed: bool) -> f32 {
-    rules::strip_opacity(f.open, f.selected, f.flag == Some(Flag::Reject), hovered, pressed) as f32
+pub fn strip_opacity(f: &FramePaint, hovered: bool, pressed: bool, plain: bool) -> f32 {
+    rules::strip_opacity(f.open, f.selected, f.flag == Some(Flag::Reject), hovered, pressed, plain) as f32
 }
 
 pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
@@ -758,7 +757,7 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             let cell = &strip.cells[i];
             let w = strip.layout.widths[i] as f32;
             let f = FramePaint::of(cell, thumbs, ThumbSize::Strip).with_sprites(sprites, w, rules::PICTURE as f32, scale, &inks, false);
-            let opacity = strip_opacity(&f, strip.hover == Some(i), strip.pressed == Some(i));
+            let opacity = strip_opacity(&f, strip.hover == Some(i), strip.pressed == Some(i), inks.plain);
             ((strip.layout.xs[i] - strip.scroll) as f32, w, f, opacity)
         })
         .collect();

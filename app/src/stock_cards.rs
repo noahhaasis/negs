@@ -1,0 +1,260 @@
+//! The film and paper cards over the inspector's tabs (after the
+//! ctruett fork): the film, and the paper it's printed on, each a card
+//! that opens its list beside the inspector (`tray.rs`). While the film is
+//! scanned (a lab scanner, Raw, or a slide) the paper card dims and says
+//! what scans it instead; choosing a paper prints it again.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, Bounds, Context, MouseButton, MouseDownEvent, Pixels, SharedString, Window, canvas, div,
+    prelude::*, px,
+};
+use negs_app::model::Model;
+
+use crate::NegsApp;
+use crate::theme_gpui::GpuiTheme;
+use crate::widgets::controls::{GUTTER, tracked_section_title};
+
+/// Where a card was drawn last (window coordinates), for the list to sit
+/// level with it.
+pub type Place = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+/// The paper's opacity while the film is scanned instead.
+const DIMMED: f32 = 0.38;
+
+/// What the cards say.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CardWords {
+    pub film: String,
+    /// A negative: the film it's read as.
+    pub read_as: Option<String>,
+    pub paper: String,
+    /// Scanned, not printed: what scans it, under the dimmed paper.
+    pub instead: Option<String>,
+}
+
+pub fn card_words(model: &Model) -> CardWords {
+    let negative = model.is_negative();
+    let instead = if model.lab_scan_active() {
+        Some(format!("scanned on {} instead", model.lab_scanner_label()))
+    } else if negs_app::json::boolean(model.value("io.scan_film")) {
+        Some(if model.film_is_positive() { "the slide is scanned, not printed".into() } else { "scanned raw instead".into() })
+    } else {
+        None
+    };
+    CardWords {
+        film: if negative { negs_app::negative::NAME.into() } else { model.film_name() },
+        read_as: negative.then(|| model.film_name()),
+        paper: model.paper_name(),
+        instead,
+    }
+}
+
+/// A card clicked: its list (a second click keeps the stock and closes
+/// it), or with the tiles off, the stock menu under the pointer.
+fn open(this: &mut NegsApp, paper: bool, read_as: bool, at: gpui::Point<Pixels>, cx: &mut Context<NegsApp>) {
+    this.inspector.close_popovers();
+    let model = &mut this.model;
+    if model.can_open_tray(paper) {
+        if read_as { model.toggle_read_as_tray() } else { model.toggle_tray(paper) }
+    } else if model.source.is_some() && !model.cropping() {
+        return this.open_stock_menu(paper, read_as, at, cx);
+    }
+    this.after_model_update(cx);
+    cx.notify();
+}
+
+/// The film and paper cards, `GUTTER` in, ruled above.
+pub fn render(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Context<NegsApp>) -> AnyElement {
+    let words = card_words(&app.model);
+    let open_list = app.model.tray_shown();
+    let read_as_open = app.model.tray().is_some_and(|t| t.read_as);
+    let film_open = open_list == Some(false) && !read_as_open;
+    let paper_open = open_list == Some(true);
+    let enabled = app.model.source.is_some() && !app.model.cropping();
+
+    let (sub_font, sub_size) = theme.serif_spec(14.0, 400.0, true);
+    let caret = |color: gpui::Hsla| {
+        canvas(|_, _, _| {}, move |b: Bounds<Pixels>, (), window, _| {
+            let o = b.origin;
+            let mut path = gpui::PathBuilder::stroke(px(1.4));
+            path.move_to(gpui::point(o.x + px(1.0), o.y + px(1.5)));
+            path.line_to(gpui::point(o.x + px(5.0), o.y + px(5.5)));
+            path.line_to(gpui::point(o.x + px(9.0), o.y + px(1.5)));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        })
+        .w(px(10.0))
+        .h(px(7.0))
+        .flex_shrink_0()
+    };
+    let name = |text: &str, size: f32, color: gpui::Hsla| {
+        let (font, size) = theme.serif_spec(size, 500.0, false);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .max_w_full()
+            .min_w_0()
+            .child(div().min_w_0().font(font).text_size(px(size)).line_height(px((size * 1.22).round())).text_color(color).map(crate::theme_gpui::one_line).child(text.to_string()))
+            .child(caret(theme.dim))
+    };
+    let tracker = |place: Place| {
+        canvas(move |b, _, _| place.set(Some(b)), |_, _, _, _| {}).absolute().inset_0()
+    };
+    let card = |id: &'static str, open: bool| {
+        div()
+            .id(id)
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(1.0))
+            .px(px(12.0))
+            .pt(px(8.0))
+            .pb(px(9.0))
+            .rounded(px(8.0))
+            .bg(theme.canvas)
+            .border_1()
+            .border_color(if open { theme.accent } else { theme.track })
+            .when(enabled, |d| d.cursor_pointer().hover(|s| s.border_color(if open { theme.accent } else { theme.dim })))
+    };
+
+    // The film, and for a negative the film it's read as, which opens the colour negatives.
+    let film = card("stock-card-film", film_open)
+        .tooltip(crate::tooltip::tip("Choose the film", theme))
+        .child(tracker(app.tray.card_places[0].clone()))
+        .child(tracked_section_title("Film".into(), false, theme, window))
+        .child(name(&words.film, 22.0, theme.paper))
+        .when_some(words.read_as.clone(), |d, film| {
+            d.child(
+                div()
+                    .id("stock-card-read-as")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .max_w_full()
+                    .font(sub_font.clone())
+                    .text_size(px(sub_size))
+                    .text_color(theme.dim)
+                    .child("read as")
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_color(if read_as_open { theme.paper } else { theme.label })
+                            .when(read_as_open, |d| d.underline().text_decoration_color(theme.accent))
+                            .map(crate::theme_gpui::one_line)
+                            .child(film),
+                    )
+                    .child(caret(theme.dim))
+                    .when(enabled, |d| d.cursor_pointer())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            open(this, false, true, event.position, cx);
+                        }),
+                    ),
+            )
+        })
+        .when(enabled, |d| {
+            d.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    open(this, false, false, event.position, cx);
+                }),
+            )
+        });
+
+    // The paper, dimmed while the film is scanned instead.
+    let scanned = words.instead.is_some();
+    let paper = card("stock-card-paper", paper_open)
+        .tooltip(crate::tooltip::tip(
+            if scanned { "Choose a paper to print the film, or another scanner" } else { "Choose the paper, or a scanner to scan the film instead" },
+            theme,
+        ))
+        .child(tracker(app.tray.card_places[1].clone()))
+        .child(div().when(scanned, |d| d.opacity(DIMMED)).child(tracked_section_title("Paper".into(), false, theme, window)))
+        .child(div().max_w_full().when(scanned, |d| d.opacity(DIMMED)).child(name(&words.paper, 19.0, theme.paper)))
+        .when_some(words.instead.clone(), |d, line| {
+            d.child(div().font(sub_font.clone()).text_size(px(sub_size)).text_color(theme.paper).child(SharedString::from(line)))
+        })
+        .when(enabled, |d| {
+            d.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    open(this, true, false, event.position, cx);
+                }),
+            )
+        });
+
+    div()
+        .id("stock-cards")
+        .w_full()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(8.0))
+        .px(px(GUTTER - 6.0))
+        .pt(px(12.0))
+        .pb(px(12.0))
+        .border_t_1()
+        .border_color(theme.line)
+        .when(!enabled, |d| d.opacity(0.5))
+        .child(film)
+        .child(paper)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use negs_app::session::Preferences;
+    use serde_json::json;
+
+    fn stock(id: &str, name: &str, paper: bool, positive: bool) -> negs_app::state::Stock {
+        negs_app::state::Stock {
+            id: id.into(),
+            name: name.into(),
+            paper,
+            positive,
+            bw: false,
+            target: if paper { String::new() } else { "endura".into() },
+            times: vec![1.0, 2.0],
+            grain: serde_json::Value::Null,
+            fotufilm: false,
+            manufacturer_data: false,
+            negs_built: false,
+            cine_print: false,
+        }
+    }
+
+    fn model() -> Model {
+        let mut model = Model::new(Preferences::default());
+        model.stocks = vec![stock("portra", "Kodak Portra 400", false, false), stock("velvia", "Fuji Velvia 50", false, true), stock("endura", "Kodak Endura", true, false)];
+        model.state.film = "portra".into();
+        model.state.paper = "endura".into();
+        model
+    }
+
+    #[test]
+    fn the_paper_card_says_what_scans_it_instead() {
+        let mut model = model();
+        let words = card_words(&model);
+        assert_eq!((words.film.as_str(), words.paper.as_str(), words.instead.clone(), words.read_as.clone()), ("Kodak Portra 400", "Kodak Endura", None, None));
+        negs_app::json::set(&mut model.state.params, "lab_scan.active", json!(true));
+        negs_app::json::set(&mut model.state.params, "lab_scan.scanner", json!("noritsu"));
+        assert_eq!(card_words(&model).instead.as_deref(), Some("scanned on Noritsu instead"));
+        negs_app::json::set(&mut model.state.params, "lab_scan.active", json!(false));
+        negs_app::json::set(&mut model.state.params, "io.scan_film", json!(true));
+        assert_eq!(card_words(&model).instead.as_deref(), Some("scanned raw instead"));
+        model.state.film = "velvia".into();
+        assert_eq!(card_words(&model).instead.as_deref(), Some("the slide is scanned, not printed"));
+    }
+}

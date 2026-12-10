@@ -308,11 +308,12 @@ struct PlaceReport: ViewModifier {
     /// lands as it: the current and selected ones whole, the rest dimmed,
     /// a reject greyed further. Not the pointer's lift.
     private func stripOpacity(_ url: URL) -> Float {
+        let plain = Theme.palette.plain
         let shown = url == model.sourceItem || model.selection.selected.contains(url)
         if model.library.summary(for: url).flag == .reject {
-            return Float(PhotoMarks.rejectOpacity(inStrip: true, current: shown))
+            return Float(PhotoMarks.rejectOpacity(inStrip: !plain, current: shown))
         }
-        return shown ? 1 : Float(Theme.stripDim)
+        return plain || shown ? 1 : Float(Theme.stripDim)
     }
 
     /// How the grid shows a thumbnail (`SheetCell`): a reject greyed.

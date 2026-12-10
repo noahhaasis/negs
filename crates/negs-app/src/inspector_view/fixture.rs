@@ -43,6 +43,8 @@ pub struct Fixture {
     pub failure: Option<(u64, Option<Value>, String)>,
     pub generation: u64,
     pub matching: bool,
+    /// The GPUI app's Scan tab (`InspectorFacts::scan_tab`).
+    pub scan_tab: bool,
     /// The inspector's own state.
     pub tab: Tab,
     pub expanded: String,
@@ -116,6 +118,7 @@ impl Fixture {
             failure: None,
             generation: 0,
             matching: false,
+            scan_tab: false,
             tab: Tab::Prep,
             expanded: "Enlarger".into(),
             all_open: false,
@@ -155,6 +158,7 @@ impl Fixture {
             can_export: self.can_export,
             cropping: self.cropping,
             negative: self.negative.clone().filter(|_| crate::negative::is_negative(&self.state)),
+            scan_tab: self.scan_tab,
         }
     }
 

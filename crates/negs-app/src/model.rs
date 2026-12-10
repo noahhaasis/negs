@@ -536,6 +536,9 @@ pub struct Model {
     pub notice: Option<(String, String)>,
     pub status: String,
     pub inspector_visible: bool,
+    /// The inspector has a Scan tab, and the film and paper are cards
+    /// above the tabs (the GPUI app; `InspectorFacts::scan_tab`).
+    pub scan_tab: bool,
     pub fit_image: bool,
     pub zoom_command: u64,
     pub crop_session: Option<CropSession>,
@@ -741,6 +744,7 @@ impl Model {
             notice: None,
             status: "Starting…".into(),
             inspector_visible: true,
+            scan_tab: false,
             fit_image: true,
             zoom_command: 0,
             crop_session: None,
@@ -3575,6 +3579,7 @@ impl Model {
             can_export: self.can_export(),
             cropping: self.cropping(),
             negative,
+            scan_tab: self.scan_tab,
         }
     }
 
@@ -4329,6 +4334,40 @@ mod tests {
         model.set_tray_query("crystal");
         assert_eq!(wanted(&model, true), expected_output);
         assert_eq!((model.state.clone(), model.undo_title().map(str::to_owned)), (edit, undo));
+    }
+
+    /// The GPUI app's paper list searches too (its scanners as well); ↑ ↓
+    /// step down the columns. Searching never edits; stepping tries.
+    #[test]
+    fn the_gpui_paper_list_searches_and_steps_by_rows() {
+        let prefs = Preferences { previews: true, inspector_pane: "Adjustments".into(), ..Preferences::default() };
+        let mut model = catalog_model(prefs);
+        model.scan_tab = true;
+        model.source = Some(PathBuf::from("photo.png"));
+        let ids = |model: &Model| -> Vec<String> { model.tray_sections().into_iter().flat_map(|s| s.stocks.into_iter().map(|e| e.id)).collect() };
+        model.open_tray(true);
+        let (edit, undo) = (model.state.clone(), model.undo_title().map(str::to_owned));
+        model.set_tray_query("crystal");
+        assert_eq!(ids(&model), ["crystal"]);
+        model.set_tray_query("noritsu");
+        assert_eq!(ids(&model), [crate::tray_rules::SCANNER_NORITSU]);
+        model.set_tray_query("");
+        assert_eq!((model.state.clone(), model.undo_title().map(str::to_owned)), (edit, undo));
+        // Frontier · Noritsu / Neutral · Raw / Endura · Crystal: down from
+        // the paper (Endura) is held; up goes to the scanner above it.
+        assert_eq!(model.tray_current(true, false), "endura");
+        model.step_tray_row(false);
+        assert_eq!(model.tray_current(true, false), crate::tray_rules::SCANNER_NEUTRAL);
+        assert!(model.lab_scan_active());
+        model.step_tray_row(true);
+        assert_eq!(model.tray_current(true, false), "endura");
+        assert!(!model.lab_scan_active());
+        model.end_tray(true);
+        // Without the Scan tab (Win32) the paper tray still has no search.
+        model.scan_tab = false;
+        model.open_tray(true);
+        model.set_tray_query("crystal");
+        assert!(model.tray().is_some_and(|t| t.query.is_empty()));
     }
 
     /// Linked shifts: a double-click on the track is one step, its first

@@ -124,6 +124,8 @@ pub struct InspectorView {
     pub tab: Tab,
     /// Each tab's edits, Prep · Lab · Output (`TabRow`).
     pub counts: [usize; 3],
+    /// The Scan tab's (0 without it).
+    pub scan_count: usize,
     /// The pane header's "N edits": all of them, none without a photograph.
     pub total: usize,
     /// Every row of `schema::rows()`, by id.
@@ -143,6 +145,16 @@ impl InspectorView {
     pub fn row(&self, id: RowId) -> &RowView {
         &self.rows[id]
     }
+
+    /// `tab`'s edits.
+    pub fn count(&self, tab: Tab) -> usize {
+        match tab {
+            Tab::Prep => self.counts[0],
+            Tab::Lab => self.counts[1],
+            Tab::Output => self.counts[2],
+            Tab::Scan => self.scan_count,
+        }
+    }
 }
 
 /// A tab's title with its count, for its word's screen-reader name.
@@ -154,14 +166,17 @@ pub fn count_words(count: usize) -> &'static str {
 pub fn build(facts: &InspectorFacts, ui: &InspectorUi) -> InspectorView {
     let schema = rows();
     let counts = Tab::ALL.map(|t| edits::count(t, facts));
-    let total = if facts.has_source { counts.iter().sum() } else { 0 };
-    let scanning = json::boolean(facts.value("io.scan_film"));
+    let scan_count = edits::count(Tab::Scan, facts);
+    let total = if facts.has_source { counts.iter().sum::<usize>() + scan_count } else { 0 };
+    // Without the Scan tab, its rows are the Lab's.
+    let tab = ui.tab.shows_on(facts.scan_tab);
+    let scanning = skips_print(facts);
     // Scanning the film skips the print's modules: struck, their bodies hidden.
     let expanded: Vec<bool> = schema.iter().map(|r| matches!(r.kind, Kind::Group { .. }) && ui.expanded.contains(r.kind.group_title()) && !(r.print && scanning)).collect();
     // A group's rows show only below its header, on screen and open.
     let mut want = vec![false; schema.len()];
     for (i, row) in schema.iter().enumerate() {
-        let shown = row.tab == ui.tab && visible(row, facts, &|g| want[g] && expanded[g]);
+        let shown = row.tab.shows_on(facts.scan_tab) == tab && visible(row, facts, &|g| want[g] && expanded[g]);
         want[i] = shown;
     }
     // A group's controls are off while its effect is.
@@ -183,8 +198,9 @@ pub fn build(facts: &InspectorFacts, ui: &InspectorUi) -> InspectorView {
     let tone_graph = rows.iter().any(|r| r.visible && r.kind == Some(Kind::ToneGraph));
     let b = facts.state().border;
     InspectorView {
-        tab: ui.tab,
+        tab,
         counts,
+        scan_count,
         total,
         rows,
         export_summary: export_summary(facts),
@@ -210,23 +226,35 @@ fn output_changed(facts: &InspectorFacts) -> bool {
     facts.preview_space() != COLOR_SPACES[0] || facts.is_modified("io.output_cctf_encoding")
 }
 
+/// The print isn't made: the film is scanned directly, or (with the Scan
+/// tab, which strikes the Print rather than hiding it) by a lab scanner.
+pub fn skips_print(facts: &InspectorFacts) -> bool {
+    json::boolean(facts.value("io.scan_film")) || (facts.scan_tab && state::lab_scan_active(&facts.state().params))
+}
+
 /// Whether a row shows. `group_shown` says whether a row's group header is
 /// on screen and open.
 pub fn visible(row: &Row, facts: &InspectorFacts, group_shown: &dyn Fn(usize) -> bool) -> bool {
     let lab_scan = state::lab_scan_active(&facts.state().params);
     let scanning = !lab_scan && json::boolean(facts.value("io.scan_film"));
+    // Without the Scan tab a lab scan hides the Print; with it, it's struck.
+    let hides_print = lab_scan && !facts.scan_tab;
     let border = facts.state().border;
     let negative = facts.is_negative();
     if row.scene && negative {
         return false;
     }
-    if row.print && lab_scan {
+    if row.print && hides_print {
         return false;
     }
     let shown = match row.when {
         When::Always => true,
         When::LabScan => lab_scan,
         When::NotLabScan => !lab_scan,
+        When::PrintSection => !hides_print,
+        When::ScanTabScanning => facts.scan_tab && (lab_scan || scanning),
+        When::ScanTabPrinting => facts.scan_tab && !lab_scan && !scanning,
+        When::ScanTabRaw => facts.scan_tab && scanning,
         When::FilmTimes => facts.stock_times(false).len() > 1,
         When::PaperTimes => !lab_scan && !scanning && facts.stock_times(true).len() > 1,
         When::Raw => facts.is_raw,
@@ -235,7 +263,7 @@ pub fn visible(row: &Row, facts: &InspectorFacts, group_shown: &dyn Fn(usize) ->
         When::AssumeInput => !facts.is_raw && json::string(facts.value("io.input_interpretation.mode")) == "assume",
         When::ManualInput => !facts.is_raw && json::string(facts.value("io.input_interpretation.mode")) == "manual",
         When::CustomWhiteBalance => facts.is_raw && json::string(facts.value("io.raw_white_balance.mode")) == "custom",
-        When::Scanning => scanning,
+        When::Scanning => scanning && !facts.scan_tab,
         When::ColorFilm => !facts.film_is_bw(),
         When::ColorFilter => facts.shows_color_filter(),
         When::Negative => negative,
@@ -247,11 +275,12 @@ pub fn visible(row: &Row, facts: &InspectorFacts, group_shown: &dyn Fn(usize) ->
         When::Meter => facts.shows_meter(),
         When::MeterAuto => facts.shows_meter() && json::boolean(facts.value("camera.auto_exposure")),
         When::CustomFormat => facts.film_format_custom(),
-        When::Shows(section, path) => (!lab_scan || section != Section::Print) && (edits::shows_section(facts, section) || facts.is_modified(path)),
-        When::ScanToggle => !lab_scan && (scanning || edits::shows_section(facts, Section::Print)),
+        When::Shows(section, path) => (!hides_print || section != Section::Print) && (edits::shows_section(facts, section) || facts.is_modified(path)),
+        // With the Scan tab, Scan film directly is the paper list's Raw.
+        When::ScanToggle => !facts.scan_tab && !lab_scan && (scanning || edits::shows_section(facts, Section::Print)),
         When::OutputGroup => output_changed(facts) || edits::shows_section(facts, Section::Scan),
-        When::More(more) => (!lab_scan || !matches!(more, More::Section(Section::Print))) && more_line(facts, more).is_some(),
-        When::Group(index) => (!lab_scan || ADJUSTMENT_GROUPS[index].section != Section::Print) && edits::group_shows(facts, index),
+        When::More(more) => (!hides_print || !matches!(more, More::Section(Section::Print))) && more_line(facts, more).is_some(),
+        When::Group(index) => (!hides_print || ADJUSTMENT_GROUPS[index].section != Section::Print) && edits::group_shows(facts, index),
         When::Mat => matches!(border.style, BorderStyle::Solid | BorderStyle::Keyline),
         When::Keyline => border.style == BorderStyle::Keyline,
         When::FilmStyle => border.style == BorderStyle::Film,

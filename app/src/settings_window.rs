@@ -594,7 +594,7 @@ fn theme_miniature(t: &crate::theme_gpui::GpuiTheme) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(1.0))
-                .child(div().w(px(15.0)).flex_1().bg(picture()).opacity(if i == 1 { 1.0 } else { 0.45 }))
+                .child(div().w(px(15.0)).flex_1().bg(picture()).opacity(if i == 1 || t.tokens.plain { 1.0 } else { 0.45 }))
                 .child(div().w(px(15.0)).h(px(1.5)).when(i == 1, |d| d.bg(hex(t.tokens.film.accent)))),
         );
     }

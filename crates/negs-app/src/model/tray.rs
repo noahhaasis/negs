@@ -186,6 +186,19 @@ impl Model {
         self.mark(dirty::TRAY);
     }
 
+    /// ↑ ↓ in the GPUI app's list: the stock above or below, in the same
+    /// column (`stock_list::step_row`).
+    pub fn step_tray_row(&mut self, down: bool) {
+        let Some(tray) = self.tray() else { return };
+        let current = self.tray_current(tray.paper, tray.read_as);
+        let Some(place) = crate::stock_list::step_row(&current, tray.in_favourites, down, &self.tray_sections()) else { return };
+        if let Some(tray) = &mut self.previews.tray {
+            tray.in_favourites = place.favourite;
+        }
+        self.try_stock(&place.stock);
+        self.mark(dirty::TRAY);
+    }
+
     /// A tile clicked: its stock, from its copy among the favourites or in its group.
     pub fn choose_tile(&mut self, id: &str, favourites: bool) {
         if let Some(tray) = &mut self.previews.tray {
@@ -223,7 +236,7 @@ impl Model {
         if read_as {
             films.retain(|s| crate::negative::readable(s));
         }
-        let groups = if paper { state::paper_groups(&papers) } else { state::matching(&tray.query, state::film_groups(&films, &papers)) };
+        let groups = if paper { state::matching(&tray.query, state::paper_groups(&papers)) } else { state::matching(&tray.query, state::film_groups(&films, &papers)) };
         let entry = |s: &Stock| Entry::new(s.id.clone(), s.name.clone());
         let matched = groups.into_iter().map(|g| Section::group(g.title, g.stocks.into_iter().map(entry).collect())).collect();
         // Films listed only (Settings › Fotufilm films).
@@ -247,9 +260,11 @@ impl Model {
         tray.tried(&current).then(|| self.stocks.iter().find(|s| s.paper == tray.paper && s.id == tray.before_id).map_or_else(|| tray.before_id.clone(), |s| s.name.clone()))
     }
 
-    /// Typing in Search filters the film tray at once, and never edits the photograph.
+    /// Typing in Search filters the film tray (and the GPUI app's paper
+    /// list) at once, and never edits the photograph.
     pub fn set_tray_query(&mut self, query: &str) {
-        let Some(tray) = self.previews.tray.as_mut().filter(|t| !t.paper && t.query != query) else { return };
+        let papers_too = self.scan_tab;
+        let Some(tray) = self.previews.tray.as_mut().filter(|t| (!t.paper || papers_too) && t.query != query) else { return };
         tray.query = query.to_owned();
         // The thumbnails asked for follow the matches.
         self.mark(dirty::TRAY | dirty::PREVIEWS);

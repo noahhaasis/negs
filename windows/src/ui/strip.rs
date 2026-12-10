@@ -417,7 +417,7 @@ pub fn paint(app: &mut App, hwnd: HWND) {
             let cell = &cells[i];
             let r = rect(i);
             let rejected = cell.summary.flag == Some(Flag::Reject);
-            let opacity = rules::strip_opacity(cell.open, cell.selected, rejected, *hover == Some(i), *pressed == Some(i));
+            let opacity = rules::strip_opacity(cell.open, cell.selected, rejected, *hover == Some(i), *pressed == Some(i), t.plain);
             let _ = paint_frame(p, thumbs, cell, r, opacity as f32, &t, true);
             if cell.open {
                 let pencil = RectF::new(r.x, r.y + r.h + rules::PENCIL_DROP as f32, r.w, rules::PENCIL_WIDTH as f32 + 2.0);

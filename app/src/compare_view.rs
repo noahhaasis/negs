@@ -822,6 +822,38 @@ pub fn mouse_drag(app: &mut NegsApp, p: Point) -> bool {
     true
 }
 
+/// The compared photograph under `p`, if `p` hits a photograph frame (not its
+/// original, which can't be edited).
+pub fn photo_at(app: &NegsApp, p: Point) -> Option<negs_library::Item> {
+    let comparison = app.model.comparison()?;
+    match side_at(comparison, app.compare.frames, p)? {
+        Side::Photo(item) => Some(item.clone()),
+        Side::Original(_) => None,
+    }
+}
+
+fn side_at(comparison: &rules::Comparison, frames: [Rect; 2], p: Point) -> Option<&Side> {
+    match comparison.layout {
+        Layout::Slider => {
+            let f = frames[0];
+            if !f.contains(p) {
+                return None;
+            }
+            let first = (p.x - f.x) / f.width.max(1.0) < comparison.split;
+            Some(if first { &comparison.first } else { &comparison.second })
+        }
+        Layout::SideBySide => {
+            if frames[0].contains(p) {
+                Some(&comparison.first)
+            } else if frames[1].contains(p) {
+                Some(&comparison.second)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// The button came up: a click without a drag edits the photograph under
 /// it, or on its side of the line. True if compare had the press.
 pub fn mouse_up(app: &mut NegsApp, p: Point) -> bool {
@@ -922,5 +954,23 @@ mod tests {
         assert!(!on_knob(f, 0.5, Point { x: 330.0, y: 205.0 }));
         let r = fitted(f, (200.0, 400.0));
         assert_eq!(r, Rect::new(200.0, 0.0, 200.0, 400.0));
+    }
+
+    #[test]
+    fn side_at_picks_the_compared_side_in_both_layouts() {
+        let a = negs_library::Item::photo("a.nef");
+        let b = negs_library::Item::photo("b.nef");
+        let mut cmp = rules::Comparison::new(Side::Photo(a.clone()), Side::Photo(b.clone()), true, rules::Origin::Photo);
+        let sbs = [Rect::new(0.0, 0.0, 300.0, 200.0), Rect::new(340.0, 0.0, 300.0, 200.0)];
+        assert_eq!(side_at(&cmp, sbs, Point { x: 100.0, y: 100.0 }), Some(&Side::Photo(a.clone())));
+        assert_eq!(side_at(&cmp, sbs, Point { x: 400.0, y: 100.0 }), Some(&Side::Photo(b.clone())));
+        assert_eq!(side_at(&cmp, sbs, Point { x: 320.0, y: 100.0 }), None);
+
+        cmp.layout = Layout::Slider;
+        cmp.split = 0.4;
+        let slider = [Rect::new(100.0, 50.0, 500.0, 300.0); 2];
+        assert_eq!(side_at(&cmp, slider, Point { x: 250.0, y: 150.0 }), Some(&Side::Photo(a)));
+        assert_eq!(side_at(&cmp, slider, Point { x: 350.0, y: 150.0 }), Some(&Side::Photo(b)));
+        assert_eq!(side_at(&cmp, slider, Point { x: 50.0, y: 150.0 }), None);
     }
 }

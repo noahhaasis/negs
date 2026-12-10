@@ -964,7 +964,7 @@ fn miniature(p: &mut super::d2d::Painter, r: RectF, tokens: &theme::Tokens, edge
         p.fill_rect(strip, ink(c.film));
         for i in 0..4 {
             let x = strip.x + i as f32 * 17.0;
-            picture(p, x, strip.y + 2.0, 15.0, 9.5, if i == 1 { 1.0 } else { theme::STRIP_DIM });
+            picture(p, x, strip.y + 2.0, 15.0, 9.5, if i == 1 || t.plain { 1.0 } else { theme::STRIP_DIM });
             if i == 1 {
                 p.fill_rect(RectF::new(x, strip.y + 11.5, 15.0, 1.5), ink(f.accent));
             }

@@ -1,8 +1,8 @@
 //! The library's commands at the pointer (`windows/src/ui/library.rs`,
-//! `MainMenu.swift`'s Photo menu): the strip's and grid's context menu
-//! (ratings, flags, copy/paste edits, duplicate, reset, Trash) and the grid
-//! sentence's filter menu and the preset menu, drawn as the Mac's own menus
-//! (`widgets::menu`, L44) with submenus and type to select, and Delete's
+//! `MainMenu.swift`'s Photo menu): the strip's, grid's and canvas's context
+//! menu (ratings, flags, copy/paste edits, duplicate, reset, Trash) and the
+//! grid sentence's filter menu and the preset menu, drawn as the Mac's own
+//! menus (`widgets::menu`, L44) with submenus and type to select, and Delete's
 //! question (`Delete.swift`) as SwiftUI's alert card (`alert`, L40).
 
 use std::time::{Duration, Instant};
@@ -354,8 +354,38 @@ impl NegsApp {
     pub fn open_library_menu(&mut self, item: Item, at: Point<Pixels>, cx: &mut Context<Self>) {
         let targets = self.model.context_targets(&item);
         let offer = self.model.compare_offer(&item, self.grid.shown);
+        self.open_context_menu(item, targets, offer, self.grid.shown, at, cx);
+    }
+
+    /// Right click on a photograph in the photo view: its menu, acting on that
+    /// photograph alone so a forgotten strip selection never tags along.
+    pub fn open_photo_menu(&mut self, item: Item, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let targets = vec![item.clone()];
+        let current = self.model.library_item();
+        let with_original = current.as_ref() == Some(&item) && self.model.image.is_some();
+        let offer = negs_app::compare::offer(
+            &targets,
+            current.as_ref(),
+            &item,
+            &|i| self.model.frame_number(i),
+            self.model.can_compare(),
+            with_original,
+            self.model.original_word(),
+        );
+        self.open_context_menu(item, targets, offer, false, at, cx);
+    }
+
+    fn open_context_menu(
+        &mut self,
+        item: Item,
+        targets: Vec<Item>,
+        offer: negs_app::compare::Offer,
+        in_grid: bool,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         self.model.set_acting_on(Some(targets.clone()));
-        let entries = context_entries(self, &targets, self.grid.shown, &offer);
+        let entries = context_entries(self, &targets, in_grid, &offer);
         self.model.set_acting_on(None);
         self.model.offer_compare(offer);
         let mut menu = MenuState::new(at, entries);

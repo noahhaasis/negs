@@ -457,6 +457,14 @@ pub fn render_original_menu(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<
                     cx.notify();
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.original_menu_open = false;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .id("original-menu-popover")
@@ -473,6 +481,7 @@ pub fn render_original_menu(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .children(OriginalMode::ALL.into_iter().enumerate().map(|(i, m)| {
                         let checked = m == mode;
                         div()
