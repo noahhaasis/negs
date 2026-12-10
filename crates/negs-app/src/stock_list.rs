@@ -1,19 +1,19 @@
 //! The stock list's geometry (the GPUI app): the film or paper list that
 //! opens beside the inspector's cards, in place of the tray under the
 //! photograph. The same groups, tiles and visit as the tray
-//! (`tray_rules`), laid out down two columns that scroll, with the group
-//! index and Search in a rail at its left.
+//! (`tray_rules`), laid out down two compact columns that scroll, with
+//! Search above a single-row category bar at its top.
 //!
 //! DIPs; y from the top of the list's content (add the scroll's offset to
 //! get the screen's), x from the left edge of the scrolling column.
 
 use crate::tray_rules::{self as rules, Place, Section};
 
-/// The tiles are the tray's, so their previews are the same size.
-pub const TILE: f64 = rules::TILE;
-pub const PICTURE: f64 = rules::PICTURE;
+/// Compact 9:5 tiles so the open list stays narrow beside the photograph.
+pub const TILE: f64 = 186.0;
+pub const PICTURE: f64 = 104.0;
 /// A tile with its name: the picture, the gap and the name's line.
-pub const TILE_HEIGHT: f64 = rules::PICTURE + rules::NAME_GAP + rules::NAME_LINE;
+pub const TILE_HEIGHT: f64 = PICTURE + rules::NAME_GAP + rules::NAME_LINE;
 pub const COLUMNS: usize = 2;
 /// Between the columns, and between rows (room for the pencil ring, 7 out
 /// at the sides and 6 above).
@@ -26,13 +26,13 @@ pub const GROUP_GAP: f64 = 10.0;
 pub const PAD_X: f64 = 14.0;
 pub const PAD_TOP: f64 = 6.0;
 pub const PAD_BOTTOM: f64 = 16.0;
-/// The rail: Search and the group index.
-pub const RAIL: f64 = 172.0;
+/// The top bar: Search above a single horizontal row of category tabs.
+pub const HEADER: f64 = 78.0;
 /// The foot: the hint, the paper lock and Done.
 pub const FOOT: f64 = 38.0;
 /// The scrolling column's width, and the list's.
 pub const COLUMN: f64 = PAD_X * 2.0 + TILE * COLUMNS as f64 + COLUMN_GAP;
-pub const WIDTH: f64 = RAIL + COLUMN;
+pub const WIDTH: f64 = COLUMN;
 /// The list's height: its content's, within these and the window's room.
 pub const MIN_HEIGHT: f64 = 320.0;
 /// Between the list and the inspector, and from the window's foot.
@@ -40,6 +40,19 @@ pub const GAP: f64 = 10.0;
 pub const MARGIN: f64 = 12.0;
 /// The tip pointing at the card the list belongs to.
 pub const TIP: f64 = 7.0;
+
+/// Concise label for a group in the compact single-row category bar.
+pub fn tab_label(title: &str) -> &str {
+    match title {
+        "Color Negative" => "Negative",
+        "Color Slide" => "Slide",
+        "Motion Picture" => "Cinema",
+        "Black & White" => "B&W",
+        "Lab Scanners" => "Scanners",
+        "Motion Picture Print" => "Cine Print",
+        other => other,
+    }
+}
 
 /// How many rows of tiles `count` makes.
 pub fn rows(count: usize) -> usize {
@@ -148,10 +161,10 @@ pub fn visible_tiles(sections: &[Section], scroll: f64, visible: f64) -> Vec<(us
     out
 }
 
-/// The list's height: its content and foot, at least `MIN_HEIGHT`, at
-/// most the `room` the window has (from the inspector's top down).
+/// The list's height: its header, content and foot, at least `MIN_HEIGHT`,
+/// at most the `room` the window has (from the inspector's top down).
 pub fn height(sections: &[Section], room: f64) -> f64 {
-    let wanted = (content_height(sections) + FOOT).max(MIN_HEIGHT);
+    let wanted = (HEADER + content_height(sections) + FOOT).max(MIN_HEIGHT);
     wanted.min(room.max(1.0))
 }
 
@@ -224,7 +237,7 @@ mod tests {
         assert_eq!(tile_origin(t[2], 2), (PAD_X, t[2] + HEAD + row));
         let last = s.len() - 1;
         assert_eq!(content_height(&s), t[last] + section_height(&s[last]) + PAD_BOTTOM);
-        assert_eq!(WIDTH, 172.0 + 14.0 * 2.0 + 212.0 * 2.0 + 14.0);
+        assert_eq!(WIDTH, 14.0 * 2.0 + 186.0 * 2.0 + 14.0);
     }
 
     #[test]
@@ -318,7 +331,20 @@ mod tests {
     fn the_list_fits_the_window() {
         let s = sample();
         let h = height(&s, 2000.0);
-        assert_eq!(h, (content_height(&s) + FOOT).max(MIN_HEIGHT));
+        assert_eq!(h, (HEADER + content_height(&s) + FOOT).max(MIN_HEIGHT));
         assert_eq!(height(&s, 250.0), 250.0);
+    }
+
+    #[test]
+    fn compact_tab_labels_shorten_long_group_names() {
+        assert_eq!(tab_label("Color Negative"), "Negative");
+        assert_eq!(tab_label("Color Slide"), "Slide");
+        assert_eq!(tab_label("Motion Picture"), "Cinema");
+        assert_eq!(tab_label("Black & White"), "B&W");
+        assert_eq!(tab_label("Lab Scanners"), "Scanners");
+        assert_eq!(tab_label("Motion Picture Print"), "Cine Print");
+        assert_eq!(tab_label("Favourites"), "Favourites");
+        assert_eq!(tab_label("Color Paper"), "Color Paper");
+        assert_eq!(tab_label("Scan"), "Scan");
     }
 }

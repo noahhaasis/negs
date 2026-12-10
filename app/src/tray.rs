@@ -3,12 +3,12 @@
 //! and laid beside them, over the canvas.
 //!
 //! Driven by `negs_app::tray_rules` (groups, tiles, stepping, the visit)
-//! and `negs_app::stock_list` (two columns down a scrolling list, the
-//! group index and Search in a rail at its left, the foot):
-//! - film inks (`Theme.Film`), the tray's 212 × 118 tiles and their stars
+//! and `negs_app::stock_list` (two compact columns down a scrolling list,
+//! with Search above a single-row category bar at its top, and the foot):
+//! - film inks (`Theme.Film`), compact 186 × 104 tiles and their stars
 //! - only the tiles in view drawn; their pictures through `TileImageCache`,
 //!   released when the list closes
-//! - a click on a group in the rail glides there in 250 ms
+//! - a click on a group in the top bar glides there in 250 ms
 //! - ← → step through the stocks, ↑ ↓ down the columns, Return keeps,
 //!   Esc goes back; a click outside keeps.
 
@@ -107,7 +107,7 @@ impl TrayState {
         Self {
             tile_cache: TileImageCache::new(),
             scroll: 0.0,
-            viewport: list::MIN_HEIGHT - list::FOOT,
+            viewport: list::MIN_HEIGHT - list::HEADER - list::FOOT,
             height: list::MIN_HEIGHT,
             room: 800.0,
             glide: None,
@@ -213,8 +213,8 @@ impl TrayState {
         if opened {
             self.height = list::height(&sections, self.room);
         }
-        self.height = self.height.min(self.room.max(list::FOOT + 60.0));
-        self.viewport = (self.height - list::FOOT).max(1.0);
+        self.height = self.height.min(self.room.max(list::HEADER + list::FOOT + 60.0));
+        self.viewport = (self.height - list::HEADER - list::FOOT).max(1.0);
         let content = list::content_height(&sections);
 
         if opened || self.last_query != visit.query || self.last_current != current {
@@ -624,7 +624,7 @@ pub fn render_stock_list(
                 el.flex()
                     .items_center()
                     .justify_center()
-                    .px(px(18.0))
+                    .px(px(list::PAD_X as f32))
                     .child(
                         div()
                             .w_full()
@@ -776,7 +776,7 @@ pub fn render_stock_list(
         })
         .when(!sections.is_empty(), |el| el.children(tile_elements).child(marks));
 
-    let rail = render_rail(app, paper, visit.read_as, &visit.query, &sections, list::marked(scroll, &tops, app.tray.jumped, app.tray.glide.is_some()), &theme, window, cx);
+    let header = render_header(app, paper, visit.read_as, &visit.query, &sections, list::marked(scroll, &tops, app.tray.jumped, app.tray.glide.is_some()), &theme, window, cx);
     let foot = render_foot(app, paper, visit.read_as, before_name.as_deref(), keep_paper, &theme, cx);
 
     let popup = div()
@@ -796,7 +796,9 @@ pub fn render_stock_list(
         .rounded(px(10.0))
         .shadow_lg()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(div().flex_1().min_h_0().w_full().flex().flex_row().child(rail).child(tiles))
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .child(header)
+        .child(tiles)
         .child(foot);
 
     // The tip: a notch out of the list's right edge, at the card's middle.
@@ -842,6 +844,16 @@ pub fn render_stock_list(
                 this.after_model_update(cx);
                 cx.notify();
             }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.model.end_tray(true);
+                this.tray.sync_from_model(&this.model, window);
+                this.after_model_update(cx);
+                cx.notify();
+            }),
         );
 
     Some(
@@ -858,13 +870,14 @@ pub fn render_stock_list(
 
 /// The list's width in a canvas column `col_w` wide.
 fn list_width(col_w: f64) -> f64 {
-    list::WIDTH.min(col_w - list::GAP - list::MARGIN).max(list::RAIL + 80.0)
+    list::WIDTH.min(col_w - list::GAP - list::MARGIN).max(200.0)
 }
 
-/// The rail: Search, then the groups to jump to with their counts (the
-/// one in view marked), or while searching, the count.
+/// The top bar: Search on a rule above a compact single horizontal row of
+/// category tabs (the group in view underlined with the pencil), or while
+/// searching, the match count.
 #[allow(clippy::too_many_arguments)]
-fn render_rail(
+fn render_header(
     app: &NegsApp,
     paper: bool,
     read_as: bool,
@@ -876,23 +889,24 @@ fn render_rail(
     cx: &mut Context<NegsApp>,
 ) -> AnyElement {
     let f = theme.tokens.film;
-    let (film_paper, film_label, film_dim) = (hex(f.paper), hex(f.label), hex(f.dim));
-    let (words_font, words_size) = theme.serif_spec(15.0, 400.0, true);
-    let (count_font, count_size) = theme.serif_spec(12.0, 400.0, false);
+    let (film_paper, film_label, film_dim, film_line) = (hex(f.paper), hex(f.label), hex(f.dim), hex(f.line));
+    let (words_font, words_size) = theme.serif_spec(14.0, 400.0, true);
     let (hint_font, hint_size) = theme.serif_spec(13.0, 400.0, true);
     let searching = rules::searching(query);
 
-    let index = sections.iter().enumerate().map(|(i, sec)| {
+    let tabs = sections.iter().enumerate().map(|(i, sec)| {
         let is_active = i == active && !searching;
         let hot = app.tray.hovered_index == Some(i);
-        let color = if is_active { film_paper } else if hot { film_paper } else { film_label };
+        let color = if is_active || hot { film_paper } else { film_label };
+        let short = list::tab_label(&sec.title).to_string();
+        let tip = format!("{} ({})", sec.title, sec.stocks.len());
         div()
             .id(SharedString::from(format!("list-group-{i}")))
-            .flex()
-            .items_baseline()
-            .gap(px(6.0))
-            .py(px(3.0))
+            .relative()
+            .flex_shrink_0()
+            .pb(px(4.0))
             .cursor_pointer()
+            .tooltip(crate::tooltip::tip(tip, theme))
             .on_hover(cx.listener(move |this, inside: &bool, _w, cx| {
                 let now = if *inside { Some(i) } else if this.tray.hovered_index == Some(i) { None } else { this.tray.hovered_index };
                 if now != this.tray.hovered_index {
@@ -909,39 +923,49 @@ fn render_rail(
                     cx.notify();
                 }),
             )
-            .child(
-                div()
-                    .relative()
-                    .min_w_0()
-                    .pb(px(3.0))
-                    .font(words_font.clone())
-                    .text_size(px(words_size))
-                    .line_height(px((words_size * 1.25).round()))
-                    .text_color(color)
-                    .map(crate::theme_gpui::one_line)
-                    .when(is_active, |el| el.child(pencil_under(theme, 5.0, 0.0)))
-                    .child(sec.title.clone()),
-            )
-            .child(div().flex_shrink_0().font(count_font.clone()).text_size(px(count_size)).text_color(film_dim).child(sec.stocks.len().to_string()))
+            .font(words_font.clone())
+            .text_size(px(words_size))
+            .line_height(px((words_size * 1.25).round()))
+            .text_color(color)
+            .when(is_active, |el| el.child(pencil_under(theme, 5.0, 0.0)))
+            .child(short)
     }).collect::<Vec<_>>();
 
     let count: usize = sections.iter().map(|s| s.stocks.len()).sum();
+    let second_row = if searching {
+        div()
+            .w_full()
+            .h(px(26.0))
+            .flex()
+            .items_center()
+            .when(count > 0, |el| {
+                el.child(div().font(hint_font).text_size(px(hint_size)).text_color(film_dim).child(rules::matches(count)))
+            })
+    } else {
+        div()
+            .w_full()
+            .h(px(26.0))
+            .flex()
+            .items_center()
+            .gap(px(13.0))
+            .overflow_hidden()
+            .children(tabs)
+    };
+
     div()
-        .w(px(list::RAIL as f32))
-        .h_full()
+        .w_full()
+        .h(px(list::HEADER as f32))
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(14.0))
-        .pt(px(16.0))
-        .pl(px(18.0))
-        .pr(px(10.0))
-        .overflow_hidden()
+        .justify_between()
+        .pt(px(12.0))
+        .pb(px(8.0))
+        .px(px(list::PAD_X as f32))
+        .border_b_1()
+        .border_color(film_line)
         .child(render_search_box(app, query, paper, read_as, theme, window, cx))
-        .when(searching && count > 0, |el| {
-            el.child(div().font(hint_font.clone()).text_size(px(hint_size)).text_color(film_dim).child(rules::matches(count)))
-        })
-        .child(div().flex().flex_col().gap(px(2.0)).children(index))
+        .child(second_row)
         .into_any_element()
 }
 
@@ -960,7 +984,7 @@ fn render_foot(
     let (film_paper, film_label, film_dim, film_accent, film_line) = (hex(f.paper), hex(f.label), hex(f.dim), hex(f.accent), hex(f.line));
     let (words_font, words_size) = theme.serif_spec(13.5, 400.0, true);
     let (done_font, done_size) = theme.serif_spec(15.0, 600.0, false);
-    const SPACING: f32 = 16.0;
+    const SPACING: f32 = 12.0;
 
     // The hint; the arrows in the UI face (the Newsreader subset lacks them).
     let hint_text = rules::hint(before_name).replace("← →", "← → ↑ ↓");
@@ -1025,7 +1049,7 @@ fn render_foot(
         .w_full()
         .h(px(list::FOOT as f32))
         .flex_shrink_0()
-        .px(px(18.0))
+        .px(px(list::PAD_X as f32))
         .border_t_1()
         .border_color(film_line)
         .child(hint)
@@ -1215,9 +1239,9 @@ fn render_search_box(
         .relative()
         .flex()
         .items_center()
-        .w(px((list::RAIL - 34.0) as f32))
-        .h(px(22.0))
-        .mb(px(1.0))
+        .w_full()
+        .h(px(24.0))
+        .pb(px(2.0))
         .font(font)
         .text_size(px(size))
         .cursor_text()
@@ -1236,6 +1260,7 @@ fn render_search_box(
         }))
         .child(if query.is_empty() && !focused {
             div()
+                .flex_1()
                 .text_color(film_dim)
                 .child(placeholder)
                 .into_any_element()
@@ -1260,6 +1285,31 @@ fn render_search_box(
                 )
                 .when(query.is_empty(), |el| el.child(div().text_color(film_dim).child(placeholder)))
                 .into_any_element()
+        })
+        .when(!query.is_empty(), |el| {
+            el.child(
+                div()
+                    .id("tray-search-clear")
+                    .flex_shrink_0()
+                    .pl(px(8.0))
+                    .cursor_pointer()
+                    .text_color(film_dim)
+                    .hover(|s| s.text_color(film_paper))
+                    .tooltip(crate::tooltip::tip("Clear search", theme))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.tray.search_cursor = 0;
+                            this.tray.search_select_all = false;
+                            this.model.set_tray_query("");
+                            this.tray.sync_from_model(&this.model, window);
+                            let _ = this.model.pump_previews();
+                            cx.notify();
+                        }),
+                    )
+                    .child("×"),
+            )
         })
         .when(focused, |el| el.child(pencil_under(theme, 5.0, 3.0)))
         .when(!focused, |el| {

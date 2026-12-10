@@ -43,8 +43,8 @@ use crate::widgets::text_input::{
 };
 use crate::widgets::tone_graph::{ToneGraphState, render_tone_graph};
 
-pub const INSPECTOR_MIN_WIDTH: f32 = 340.0;
-pub const INSPECTOR_MAX_WIDTH: f32 = 440.0;
+pub const INSPECTOR_MIN_WIDTH: f32 = 390.0;
+pub const INSPECTOR_MAX_WIDTH: f32 = 490.0;
 pub const CANVAS_MIN_WIDTH: f32 = 640.0;
 pub const PANE_HEADER_HEIGHT: f32 = 42.0;
 pub const TAB_ROW_HEIGHT: f32 = 50.0;
@@ -80,7 +80,7 @@ pub fn group_is_ruled(prev_visible_kind: Option<Kind>) -> bool {
     }
 }
 
-/// Clamps the resizable inspector column width (`340..=440 DIP`, `L6`),
+/// Clamps the resizable inspector column width (`390..=490 DIP`, `L6`),
 /// leaving at least `CANVAS_MIN_WIDTH` for the canvas whenever the window can.
 pub fn clamp_inspector_width(desired: f32, viewport_w: f32) -> f32 {
     let max_for_window = (viewport_w - CANVAS_MIN_WIDTH).max(INSPECTOR_MIN_WIDTH);
@@ -1293,7 +1293,7 @@ pub(crate) fn render_tab_word(
 
 /// Editorial tab bar (`Prep` · `Lab` · `Scan` · `Output`, `L17`):
 /// `50 px` tall, top & bottom `1 px` `line` rules, left-aligned from `22 px`
-/// (`24 px` gap), Newsreader `21 pt` words with grease-pencil underline / Light
+/// (`20 px` gap), Newsreader `21 pt` words with grease-pencil underline / Light
 /// Table highlighter, and bare `5 px` yellow dot + `10.5 pt` semibold `label`
 /// edit count.
 fn render_tab_bar(
@@ -1550,7 +1550,7 @@ fn render_tab_edits_popover(
             .absolute()
             .top(px(anchor_y))
             .left(px(GUTTER - 6.0))
-            .w(px(300.0))
+            .right(px(GUTTER - 6.0))
             .p(px(14.0))
             .rounded(px(6.0))
             .bg(theme.panel)
@@ -2280,13 +2280,13 @@ mod tests {
 
     #[test]
     fn inspector_width_clamps_to_range_and_leaves_canvas_room() {
-        assert_eq!(clamp_inspector_width(300.0, 1320.0), INSPECTOR_MIN_WIDTH);
-        assert_eq!(clamp_inspector_width(380.0, 1320.0), 380.0);
-        assert_eq!(clamp_inspector_width(500.0, 1320.0), INSPECTOR_MAX_WIDTH);
-        // Window of 1000 px: max inspector leaving 640 px canvas is 360 px.
-        assert_eq!(clamp_inspector_width(420.0, 1000.0), 360.0);
-        // Narrow window: never goes below minimum 340 px.
-        assert_eq!(clamp_inspector_width(420.0, 900.0), INSPECTOR_MIN_WIDTH);
+        assert_eq!(clamp_inspector_width(300.0, 1380.0), INSPECTOR_MIN_WIDTH);
+        assert_eq!(clamp_inspector_width(430.0, 1380.0), 430.0);
+        assert_eq!(clamp_inspector_width(550.0, 1380.0), INSPECTOR_MAX_WIDTH);
+        // Window of 1060 px: max inspector leaving 640 px canvas is 420 px.
+        assert_eq!(clamp_inspector_width(460.0, 1060.0), 420.0);
+        // Narrow window: never goes below minimum 390 px.
+        assert_eq!(clamp_inspector_width(460.0, 950.0), INSPECTOR_MIN_WIDTH);
     }
 
     #[test]

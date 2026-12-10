@@ -186,6 +186,20 @@ fn the_scan_tab_takes_the_scanner_and_strikes_the_print() {
     assert_eq!(f.view().tab, Tab::Scan);
     assert!(shows(&f, section("Scanner")) && shows(&f, section("Scan & Color")) && !shows(&f, section("Lab Scanner")));
     assert!(shows(&f, |k| matches!(k, Kind::Footer(t) if t.contains("top of the paper list"))));
+    // Scan & Color keeps nothing back: every module and control, no "N more".
+    f.all_open = true;
+    assert!(shows(&f, group("Scanner")) && shows(&f, group("Color Management")) && shows(&f, group("Output")));
+    assert!(!shows(&f, |k| matches!(k, Kind::More(_))));
+    for control in state::ADJUSTMENT_GROUPS.iter().filter(|g| g.section == Section::Scan).flat_map(|g| g.controls) {
+        let path = control.path();
+        let is = |k: &Kind| match *k {
+            Kind::Slider(a) => a.path() == path,
+            Kind::Toggle(_, p) | Kind::Choice(_, p, _) => p == path,
+            _ => false,
+        };
+        assert!(shows(&f, is), "{path} hidden");
+    }
+    f.all_open = false;
 
     // A lab scan: the scanner and its keys on Scan; Print struck on the Lab.
     f.set("lab_scan.active", json!(true));

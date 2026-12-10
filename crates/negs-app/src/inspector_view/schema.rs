@@ -88,8 +88,6 @@ pub enum When {
     ScanTabPrinting,
     /// With the Scan tab, while scanning the film directly.
     ScanTabRaw,
-    /// With the Scan tab: its own "Showing all controls" line.
-    ScanTabMore,
 }
 
 /// What a row is, and so what it draws and does.
@@ -366,7 +364,6 @@ fn build_rows() -> Vec<Row> {
 
     // The scanner: its own tab in the GPUI app, else the Lab's foot. The
     // lab scanner's rows come after Print, which the Lab hides while they show.
-    add(&mut rows, Kind::More(More::All), scan, None, When::ScanTabMore);
     add(&mut rows, Kind::Section("Scanner"), scan, None, When::ScanTabPrinting);
     add(&mut rows, Kind::Footer("The film is printed on paper, then the print is scanned. To scan the film instead, choose a lab scanner at the top of the paper list."), scan, None, When::ScanTabPrinting);
     add(&mut rows, Kind::Section("Scanner"), scan, None, When::ScanTabRaw);

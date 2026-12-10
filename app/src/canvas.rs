@@ -39,8 +39,8 @@ const SETTLE_DELAY: Duration = Duration::from_millis(90);
 const PROGRESSIVE_INTERVAL: Duration = Duration::from_millis(140);
 /// Exponential decay time constant (ms) for notched wheel & keyboard zoom glide (matches grid wheel glide).
 const ZOOM_GLIDE_TAU_MS: f64 = 55.0;
-/// How quickly the print slides aside for the stock list, and back.
-const SLIDE_TAU_MS: f64 = 45.0;
+/// How quickly the fitted print resizes for the stock list, and back.
+const COVER_TAU_MS: f64 = 45.0;
 /// Largest zoomed (non-Fit) whole-document exact resample before switching to visible-region exact tiles.
 const MAX_WHOLE_EXACT_DIM: u32 = 3072;
 const MAX_WHOLE_EXACT_PIXELS: u64 = 4_500_000;
@@ -398,11 +398,11 @@ pub struct CanvasState {
     pub image_only: bool,
     /// Zoomed in or out from fitting (not a zoom that happens to fit).
     pub zoomed: bool,
-    /// The open stock list's left edge (window DIPs), which a fitted print
-    /// slides left to clear, and how far it has slid (DIPs, at most 0).
+    /// The open stock list's left edge (window DIPs), and how many DIPs of
+    /// the canvas's right side are currently reserved for it.
     pub cover: Option<f64>,
-    slide: f64,
-    slide_tick: Option<Instant>,
+    cover_inset: f64,
+    cover_tick: Option<Instant>,
     /// True while a touchpad pinch gesture is actively in progress on the canvas.
     pinching: bool,
     /// Smooth glide target for notched wheel or keyboard zoom steps.
@@ -455,8 +455,8 @@ impl Default for CanvasState {
             image_only: false,
             zoomed: false,
             cover: None,
-            slide: 0.0,
-            slide_tick: None,
+            cover_inset: 0.0,
+            cover_tick: None,
             pinching: false,
             zoom_glide: None,
             last_motion_at: None,
@@ -547,9 +547,10 @@ impl CanvasState {
         self.fit = false;
         self.zoom = (before * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         // The print centres in its band, `pan` (document pixels) off it.
-        let band = print::band(rect_of(self.last_canvas_bounds));
+        let (stage, _) = print::uncovered(rect_of(self.last_canvas_bounds), self.cover_inset);
+        let band = print::band(stage);
         let sf = self.scale_factor.max(1.0) as f64;
-        let (dx, dy) = ((at.0 - band.mid_x() - self.slide) * sf, (at.1 - band.mid_y()) * sf);
+        let (dx, dy) = ((at.0 - band.mid_x()) * sf, (at.1 - band.mid_y()) * sf);
         let change = 1.0 / self.zoom - 1.0 / before;
         self.pan = (self.pan.0 + dx * change, self.pan.1 + dy * change);
     }
@@ -575,36 +576,39 @@ impl CanvasState {
 
     /// Smoothly glides zoom by `factor` about the centre of the print band (keyboard `⌘+`/`⌘-`).
     pub fn zoom_step(&mut self, factor: f64) {
-        let band = print::band(rect_of(self.last_canvas_bounds));
-        self.glide_zoom_at(factor, (band.mid_x() + self.slide, band.mid_y()));
+        let (stage, _) = print::uncovered(rect_of(self.last_canvas_bounds), self.cover_inset);
+        let band = print::band(stage);
+        self.glide_zoom_at(factor, (band.mid_x(), band.mid_y()));
     }
 
-    /// Where the print rests: slid left to clear the open stock list
-    /// (`cover`) while it's fitted, else where it centres.
-    fn slide_goal(&self) -> f64 {
+    /// How many DIPs of the canvas's right side are reserved for the open
+    /// stock list while fitted, so the whole photograph stays visible.
+    fn cover_inset_goal(&self) -> f64 {
         let Some(cover) = self.cover.filter(|_| self.fit) else {
             return 0.0;
         };
-        let band = print::band(rect_of(self.last_canvas_bounds));
-        let mut at = rect_of(self.last_photo_bounds);
-        at.x -= self.slide;
+        let canvas = rect_of(self.last_canvas_bounds);
+        if canvas.width <= 1.0 {
+            return 0.0;
+        }
         let sf = self.scale_factor.max(1.0) as f64;
-        (print::slide(band, at, cover) * sf).round() / sf
+        let raw = (canvas.max_x() - cover).max(0.0);
+        (raw * sf).round() / sf
     }
 
-    /// Glides the print toward its rest, aside of the open list or back.
-    fn step_slide(&mut self, window: &mut Window) {
-        let goal = self.slide_goal();
+    /// Glides the reserved right inset for the open stock list, or back.
+    fn step_cover(&mut self, window: &mut Window) {
+        let goal = self.cover_inset_goal();
         let now = Instant::now();
-        let dt_ms = self.slide_tick.map_or(1000.0 / 60.0, |t| (now - t).as_secs_f64() * 1000.0);
-        let alpha = 1.0 - (-dt_ms.clamp(0.0, 50.0) / SLIDE_TAU_MS).exp();
-        let next = self.slide + (goal - self.slide) * alpha;
+        let dt_ms = self.cover_tick.map_or(1000.0 / 60.0, |t| (now - t).as_secs_f64() * 1000.0);
+        let alpha = 1.0 - (-dt_ms.clamp(0.0, 50.0) / COVER_TAU_MS).exp();
+        let next = self.cover_inset + (goal - self.cover_inset) * alpha;
         if crate::motion::reduced() || (goal - next).abs() < 0.25 {
-            self.slide = goal;
-            self.slide_tick = None;
+            self.cover_inset = goal;
+            self.cover_tick = None;
         } else {
-            self.slide = next;
-            self.slide_tick = Some(now);
+            self.cover_inset = next;
+            self.cover_tick = Some(now);
             window.request_animation_frame();
         }
     }
@@ -1166,14 +1170,20 @@ pub fn rect_of(b: Bounds<Pixels>) -> Rect {
 }
 
 /// Physical pixels per document pixel that fit the print in the band
-/// between the caption and the label, never past 1:1.
-pub fn fit_zoom(canvas: Rect, sf: f32, doc_w: f64, doc_h: f64) -> f64 {
+/// between the caption and the label with `margin` at each side, never past 1:1.
+pub fn fit_zoom_with_margin(canvas: Rect, margin: f64, sf: f32, doc_w: f64, doc_h: f64) -> f64 {
     if doc_w <= 0.0 || doc_h <= 0.0 {
         return 1.0;
     }
     let sf = sf.max(1.0) as f64;
-    let (aw, ah) = print::fit_room(canvas);
-    ((aw.max(64.0) * sf) / doc_w).min((ah.max(64.0) * sf) / doc_h).min(1.0).max(MIN_ZOOM)
+    let (aw, ah) = print::fit_room_with_margin(canvas, margin);
+    ((aw.max(64.0) * sf) / doc_w).min((ah.max(64.0) * sf) / doc_h).clamp(MIN_ZOOM, 1.0)
+}
+
+/// Physical pixels per document pixel that fit the print in the band
+/// between the caption and the label, never past 1:1.
+pub fn fit_zoom(canvas: Rect, sf: f32, doc_w: f64, doc_h: f64) -> f64 {
+    fit_zoom_with_margin(canvas, print::MARGIN, sf, doc_w, doc_h)
 }
 
 /// Zoomed in or out from fitting, not a zoom that happens to match the fit.
@@ -1285,8 +1295,8 @@ pub fn render_canvas(
     app.canvas.flush_drops(window);
     app.canvas.step_glide(window);
     app.canvas.cover = if app.model.comparison().is_some() { None } else { app.tray.covers_from(&app.model) };
-    app.canvas.step_slide(window);
-    let slide = app.canvas.slide;
+    app.canvas.step_cover(window);
+    let cover_inset = app.canvas.cover_inset;
     app.canvas.sheet = sheet::from_prefs(&app.model.prefs);
     let ink = sheet::ink(app.canvas.sheet, &theme.tokens);
 
@@ -1514,9 +1524,11 @@ pub fn render_canvas(
                 let (slot_w, slot_h) = if frame_border.is_some() { (oriented_w, oriented_h) } else { (doc_w, doc_h) };
 
                 // Effective zoom (physical pixels per document pixel): fitted
-                // between the caption's and the label's bands.
+                // in the uncovered part of the canvas so the full photograph
+                // remains visible beside an open stock list.
                 let sf_f64 = sf as f64;
-                let fitted_zoom = fit_zoom(canvas_rect, sf, doc_w as f64, doc_h as f64);
+                let (stage_canvas, stage_margin) = print::uncovered(canvas_rect, cover_inset);
+                let fitted_zoom = fit_zoom_with_margin(stage_canvas, stage_margin, sf, doc_w as f64, doc_h as f64);
                 let effective_zoom = if fit { fitted_zoom } else { zoom };
                 let zoomed = is_zoomed(fit, effective_zoom, fitted_zoom);
 
@@ -1527,8 +1539,8 @@ pub fn render_canvas(
 
                 // The print centres in its band. Keep all geometry in f64 to avoid
                 // parity jumps and high-zoom precision drift.
-                let band = print::band(canvas_rect);
-                let canvas_cx_phys = (band.mid_x() + slide) * sf_f64;
+                let band = print::band(stage_canvas);
+                let canvas_cx_phys = band.mid_x() * sf_f64;
                 let canvas_cy_phys = band.mid_y() * sf_f64;
                 let pan_x_phys = pan.0 * effective_zoom;
                 let pan_y_phys = pan.1 * effective_zoom;
@@ -1616,6 +1628,7 @@ pub fn render_canvas(
                     let in_motion = this.canvas.pinching
                         || this.canvas.zoom_glide.is_some()
                         || this.canvas.dragging_pan.is_some()
+                        || this.canvas.cover_tick.is_some()
                         || this
                             .canvas
                             .last_motion_at
@@ -1657,8 +1670,8 @@ pub fn render_canvas(
                     this.canvas.zoomed = zoomed;
                     this.canvas.last_photo_bounds = photo_bounds;
                     this.canvas.last_image_rect = image_rect;
-                    // A new print (another shape, a stock tried) may rest elsewhere.
-                    if this.canvas.slide_tick.is_none() && (this.canvas.slide_goal() - this.canvas.slide).abs() > 0.01 {
+                    // Opening, closing or resizing the canvas/list may change the inset goal.
+                    if this.canvas.cover_tick.is_none() && (this.canvas.cover_inset_goal() - this.canvas.cover_inset).abs() > 0.01 {
                         window.request_animation_frame();
                     }
 
@@ -1982,8 +1995,8 @@ pub fn render_canvas(
                 if let Some(print) = print_rect.filter(|_| !hide_photo) {
                     let portrait = !zoomed && print.height > print.width;
                     let mut p = print::Painter { window, cx, serif: scene.serif.clone(), plain: scene.plain };
-                    print::paint_caption(&mut p, canvas_rect, print, portrait, &scene.words, &scene.ink);
-                    print::paint_prompt(&mut p, canvas_rect, print, &scene.words, &scene.ink);
+                    print::paint_caption_with_margin(&mut p, stage_canvas, print, portrait, stage_margin, &scene.words, &scene.ink);
+                    print::paint_prompt_with_margin(&mut p, stage_canvas, print, stage_margin, &scene.words, &scene.ink);
                     if !zoomed && !scene.image_only && scene.croppable && !scene.failed && scene.words.prompt.is_none() {
                         targets.extend(print::paint_trim_marks(window, print, &scene.ink, scene.hot, scene.over_print));
                     }
@@ -2041,6 +2054,12 @@ pub fn render_canvas(
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 mouse_down(this, event, window, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                right_down(this, event, window, cx);
             }),
         )
         .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
@@ -2250,6 +2269,7 @@ fn develop_failure(name: &str, reason: String, ink: &SheetInk, theme: &crate::th
                 .font(button_font)
                 .text_size(px(button_size))
                 .text_color(paper)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _w, cx| {
                     this.model.retry_develop();
                     this.after_model_update(cx);
@@ -2263,9 +2283,32 @@ fn xy(p: Point<Pixels>) -> (f64, f64) {
     (f32::from(p.x) as f64, f32::from(p.y) as f64)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DoubleClickAction {
+    ZoomToggle,
+    ShowGrid,
+    None,
+}
+
+fn double_click_action(
+    print_rect: Option<Rect>,
+    p: negs_app::crop::Point,
+    over_split: bool,
+    can_grid: bool,
+) -> DoubleClickAction {
+    if print_rect.is_some_and(|r| r.contains(p)) {
+        DoubleClickAction::ZoomToggle
+    } else if !over_split && can_grid {
+        DoubleClickAction::ShowGrid
+    } else {
+        DoubleClickAction::None
+    }
+}
+
 /// A press on the canvas: Prep's pickers, crop's handles and dial, the
-/// label's names and marks, else the split line, a pan or a double-click zoom.
-fn mouse_down(this: &mut NegsApp, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<NegsApp>) {
+/// label's names and marks, else the split line, a pan, a double-click zoom
+/// on the photograph, or a double-click around it to return to the grid.
+fn mouse_down(this: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<NegsApp>) {
     let (x, y) = xy(event.position);
     let p = negs_app::crop::Point { x, y };
     // Prep's pickers: the click reads the negative there.
@@ -2303,7 +2346,16 @@ fn mouse_down(this: &mut NegsApp, event: &MouseDownEvent, _window: &mut Window, 
         return;
     }
     if event.click_count >= 2 && this.model.source.is_some() {
-        this.toggle_zoom_fit(cx);
+        let over_split = this.canvas.is_over_split_divider(event.position);
+        let can_grid = this.model.shelf.library.is_some()
+            && !this.model.shelf.in_grid
+            && !this.canvas.hide_photo
+            && !this.canvas.dropping;
+        match double_click_action(this.canvas.print_rect, p, over_split, can_grid) {
+            DoubleClickAction::ZoomToggle => this.toggle_zoom_fit(cx),
+            DoubleClickAction::ShowGrid => this.show_grid(window, cx),
+            DoubleClickAction::None => {}
+        }
         return;
     }
     if this.canvas.is_over_split_divider(event.position) {
@@ -2313,6 +2365,25 @@ fn mouse_down(this: &mut NegsApp, event: &MouseDownEvent, _window: &mut Window, 
     } else if !this.canvas.fit {
         this.canvas.dragging_pan = Some((event.position, this.canvas.pan));
     }
+}
+
+/// A right click on the displayed photograph opens its context menu.
+fn right_down(this: &mut NegsApp, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<NegsApp>) {
+    if this.model.cropping()
+        || this.model.negative_pick().is_some()
+        || this.canvas.dropping
+        || this.canvas.hide_photo
+        || this.model.render_failed
+    {
+        return;
+    }
+    let (x, y) = xy(event.position);
+    let p = negs_app::crop::Point { x, y };
+    if !this.canvas.print_rect.is_some_and(|r| r.contains(p)) {
+        return;
+    }
+    let Some(item) = this.model.library_item() else { return };
+    this.open_photo_menu(item, event.position, cx);
 }
 
 /// The pointer over the canvas: the target it's over lights, the trim marks
@@ -2453,6 +2524,16 @@ fn render_compare(app: &mut NegsApp, ink: SheetInk, cx: &mut Context<NegsApp>) -
                 }
                 this.after_model_update(cx);
                 cx.notify();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                let (x, y) = xy(event.position);
+                let p = negs_app::crop::Point { x, y };
+                if let Some(item) = crate::compare_view::photo_at(this, p) {
+                    this.open_photo_menu(item, event.position, cx);
+                }
             }),
         )
         .on_mouse_up(
@@ -2747,5 +2828,19 @@ mod tests {
         let x1 = x0 + (f32::from(b2.size.width) * sf as f32).ceil() as f64;
         assert!((x0 - 100.4).abs() <= 0.5);
         assert!((x1 - 600.8).abs() <= 0.5);
+    }
+
+    #[test]
+    fn double_click_routes_photo_to_zoom_and_surround_to_grid() {
+        let print = Some(Rect::new(100.0, 60.0, 400.0, 300.0));
+        let on_photo = negs_app::crop::Point { x: 250.0, y: 200.0 };
+        let around = negs_app::crop::Point { x: 40.0, y: 200.0 };
+
+        assert_eq!(double_click_action(print, on_photo, false, true), DoubleClickAction::ZoomToggle);
+        assert_eq!(double_click_action(print, on_photo, false, false), DoubleClickAction::ZoomToggle);
+        assert_eq!(double_click_action(print, around, false, true), DoubleClickAction::ShowGrid);
+        assert_eq!(double_click_action(print, around, false, false), DoubleClickAction::None);
+        assert_eq!(double_click_action(print, around, true, true), DoubleClickAction::None);
+        assert_eq!(double_click_action(None, around, false, true), DoubleClickAction::ShowGrid);
     }
 }

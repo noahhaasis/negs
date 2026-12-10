@@ -221,7 +221,7 @@ pub struct NegsApp {
     pub model: Model,
     pub host: Arc<GpuiHost>,
     pub theme: GpuiTheme,
-    /// Resizable inspector column width (`340..=440 DIP`, `L6`).
+    /// Resizable inspector column width (`390..=490 DIP`, `L6`).
     pub inspector_width: f32,
     /// Active drag on the inspector's left splitter: `(start_x, start_width)`.
     pub inspector_resize: Option<(f32, f32)>,
@@ -1078,6 +1078,12 @@ impl NegsApp {
         window.focus(&self.focus_handle.clone());
         self.after_model_update(cx);
         cx.notify();
+    }
+
+    pub fn show_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.model.shelf.in_grid {
+            self.toggle_grid(window, cx);
+        }
     }
 
     /// The button came up: a crop drag, the angle slider, a press on the
@@ -2222,7 +2228,7 @@ fn main() {
         let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
         // Inside the screen less the menu bar and the Dock (macOS): a window
         // reaching under the Dock hides the tray's foot (its index, Search).
-        let wanted = size(px(1320.0), px(860.0));
+        let wanted = size(px(1380.0), px(860.0));
         let area = place::visible_area();
         let bounds = match (place::from_prefs(saved.window, saved.window_pixels, &displays), area) {
             (Some(b), Some(area)) => place::fit(b, area),

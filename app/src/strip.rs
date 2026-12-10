@@ -728,8 +728,8 @@ pub fn render_strip_leader(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<A
 }
 
 /// The strip's opacity for a frame (`rules::strip_opacity`).
-pub fn strip_opacity(f: &FramePaint, hovered: bool, pressed: bool) -> f32 {
-    rules::strip_opacity(f.open, f.selected, f.flag == Some(Flag::Reject), hovered, pressed) as f32
+pub fn strip_opacity(f: &FramePaint, hovered: bool, pressed: bool, plain: bool) -> f32 {
+    rules::strip_opacity(f.open, f.selected, f.flag == Some(Flag::Reject), hovered, pressed, plain) as f32
 }
 
 pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
@@ -757,7 +757,7 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             let cell = &strip.cells[i];
             let w = strip.layout.widths[i] as f32;
             let f = FramePaint::of(cell, thumbs, ThumbSize::Strip).with_sprites(sprites, w, rules::PICTURE as f32, scale, &inks, false);
-            let opacity = strip_opacity(&f, strip.hover == Some(i), strip.pressed == Some(i));
+            let opacity = strip_opacity(&f, strip.hover == Some(i), strip.pressed == Some(i), inks.plain);
             ((strip.layout.xs[i] - strip.scroll) as f32, w, f, opacity)
         })
         .collect();

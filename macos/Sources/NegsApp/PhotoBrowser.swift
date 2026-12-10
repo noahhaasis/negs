@@ -648,8 +648,9 @@ private struct StripPicture: View {
     }
 
     private var opacity: Double {
-        if rejected { return PhotoMarks.rejectOpacity(inStrip: true, current: current || selected) }
-        if current || selected { return 1 }
+        let plain = Theme.palette.plain
+        if rejected { return PhotoMarks.rejectOpacity(inStrip: !plain, current: current || selected) }
+        if plain || current || selected { return 1 }
         return state.pressed ? 0.9 : state.hovered ? 0.75 : Theme.stripDim
     }
 }

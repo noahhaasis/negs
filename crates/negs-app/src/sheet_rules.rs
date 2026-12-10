@@ -52,12 +52,14 @@ pub fn reject_opacity(in_strip: bool, current: bool) -> f64 {
 }
 
 /// How the strip shows a frame: the current and selected ones whole, the
-/// rest dimmed, lifted under the pointer, a reject greyed further.
-pub fn strip_opacity(current: bool, selected: bool, rejected: bool, hovered: bool, pressed: bool) -> f64 {
+/// rest dimmed, lifted under the pointer, a reject greyed further. Plain
+/// themes keep unselected frames at full strength (and rejects at grid
+/// strength).
+pub fn strip_opacity(current: bool, selected: bool, rejected: bool, hovered: bool, pressed: bool, plain: bool) -> f64 {
     if rejected {
-        return reject_opacity(true, current || selected);
+        return reject_opacity(!plain, current || selected);
     }
-    if current || selected {
+    if plain || current || selected {
         1.0
     } else if pressed {
         STRIP_PRESSED
@@ -871,14 +873,20 @@ mod tests {
 
     #[test]
     fn dimming_follows_the_mac() {
-        assert_eq!(strip_opacity(true, false, false, false, false), 1.0);
-        assert_eq!(strip_opacity(false, true, false, false, false), 1.0);
-        assert_eq!(strip_opacity(false, false, false, false, false), STRIP_DIM);
-        assert_eq!(strip_opacity(false, false, false, true, false), 0.75);
-        assert_eq!(strip_opacity(false, false, false, true, true), 0.9);
-        assert_eq!(strip_opacity(false, false, true, true, false), 0.22);
-        assert_eq!(strip_opacity(true, false, true, false, false), 0.5);
+        assert_eq!(strip_opacity(true, false, false, false, false, false), 1.0);
+        assert_eq!(strip_opacity(false, true, false, false, false, false), 1.0);
+        assert_eq!(strip_opacity(false, false, false, false, false, false), STRIP_DIM);
+        assert_eq!(strip_opacity(false, false, false, true, false, false), 0.75);
+        assert_eq!(strip_opacity(false, false, false, true, true, false), 0.9);
+        assert_eq!(strip_opacity(false, false, true, true, false, false), 0.22);
+        assert_eq!(strip_opacity(true, false, true, false, false, false), 0.5);
         assert_eq!(reject_opacity(false, true), 0.4);
+        // Plain themes never dim unselected frames; rejects use grid strength.
+        assert_eq!(strip_opacity(false, false, false, false, false, true), 1.0);
+        assert_eq!(strip_opacity(false, false, false, true, false, true), 1.0);
+        assert_eq!(strip_opacity(false, false, false, true, true, true), 1.0);
+        assert_eq!(strip_opacity(false, false, true, false, false, true), 0.4);
+        assert_eq!(strip_opacity(true, false, true, false, false, true), 0.4);
     }
 
     #[test]

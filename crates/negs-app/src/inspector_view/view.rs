@@ -255,7 +255,6 @@ pub fn visible(row: &Row, facts: &InspectorFacts, group_shown: &dyn Fn(usize) ->
         When::ScanTabScanning => facts.scan_tab && (lab_scan || scanning),
         When::ScanTabPrinting => facts.scan_tab && !lab_scan && !scanning,
         When::ScanTabRaw => facts.scan_tab && scanning,
-        When::ScanTabMore => facts.scan_tab && more_line(facts, More::All).is_some(),
         When::FilmTimes => facts.stock_times(false).len() > 1,
         When::PaperTimes => !lab_scan && !scanning && facts.stock_times(true).len() > 1,
         When::Raw => facts.is_raw,

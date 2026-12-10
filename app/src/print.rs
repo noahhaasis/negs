@@ -21,6 +21,9 @@ use crate::theme_gpui::{hex, hex_alpha};
 /// Space round the print (§2.3): the side margins, the caption's band above
 /// and the label's two rows below.
 pub const MARGIN: f64 = 48.0;
+/// Tighter side margin while the stock list is open beside the print
+/// (keeps the trim marks, `MARK_REACH = 26`, clear of both edges).
+pub const COVER_MARGIN: f64 = 28.0;
 pub const CAPTION_BAND: f64 = 54.0;
 pub const LABEL_BAND: f64 = 68.0;
 
@@ -53,24 +56,26 @@ pub fn band(canvas: Rect) -> Rect {
     Rect::new(canvas.x, canvas.y + CAPTION_BAND, canvas.width, (canvas.height - CAPTION_BAND - LABEL_BAND).max(1.0))
 }
 
-/// How far a fitted print slides left (DIPs, at most 0) to clear a list
-/// opened over the canvas whose left edge is at `cover`: just enough to
-/// leave `SLIDE_GAP` before it, and no nearer than `SLIDE_EDGE` to the
-/// band's left side. `print` is where the print lies unslid.
-pub fn slide(band: Rect, print: Rect, cover: f64) -> f64 {
-    let need = print.max_x() + SLIDE_GAP - cover;
-    let room = print.x - band.x - SLIDE_EDGE;
-    if need <= 0.0 || room <= 0.0 { 0.0 } else { -need.min(room) }
+/// The part of `canvas` left uncovered to the left of an open stock list
+/// that reserves `inset` DIPs from `canvas`'s right edge, together with
+/// the side margin to keep round the fitted print.
+pub fn uncovered(canvas: Rect, inset: f64) -> (Rect, f64) {
+    let inset = inset.clamp(0.0, (canvas.width - 120.0).max(0.0));
+    let stage = Rect::new(canvas.x, canvas.y, (canvas.width - inset).max(1.0), canvas.height);
+    let t = (inset / 120.0).clamp(0.0, 1.0);
+    let margin = MARGIN + (COVER_MARGIN - MARGIN) * t;
+    (stage, margin)
 }
 
-/// What a slid print keeps between itself and the list, and the band's side.
-pub const SLIDE_GAP: f64 = 16.0;
-pub const SLIDE_EDGE: f64 = 16.0;
+/// What a fitted print fills inside `canvas` with `margin` at each side.
+pub fn fit_room_with_margin(canvas: Rect, margin: f64) -> (f64, f64) {
+    let b = band(canvas);
+    ((b.width - 2.0 * margin).max(1.0), b.height)
+}
 
 /// What a fitted print fills: the band less the side margins.
 pub fn fit_room(canvas: Rect) -> (f64, f64) {
-    let b = band(canvas);
-    ((b.width - 2.0 * MARGIN).max(1.0), b.height)
+    fit_room_with_margin(canvas, MARGIN)
 }
 
 /// A picture of shape `ratio` fitted as the canvas fits a print (never
@@ -356,13 +361,11 @@ fn paint_turn(window: &mut Window, clockwise: bool, x: f64, y: f64, color: Hsla)
     paint_marks_path(window, &head, origin, None, color);
 }
 
-/// Computes the caption's horizontal origin and maximum fact width (`L28`).
-/// Landscape captions span `print`'s edges; portrait captions centre over
-/// `print` and may use the canvas margin width so all EXIF facts (e.g. `40 mm`)
-/// stay visible instead of dropping off on narrow vertical frames.
-pub fn caption_span(canvas: Rect, print: Rect, portrait: bool) -> (f64, f64, f64) {
-    let margin_left = canvas.x + MARGIN;
-    let margin_right = canvas.max_x() - MARGIN;
+/// Computes the caption's horizontal origin and maximum fact width (`L28`)
+/// with an explicit side `margin`.
+pub fn caption_span_with_margin(canvas: Rect, print: Rect, portrait: bool, margin: f64) -> (f64, f64, f64) {
+    let margin_left = canvas.x + margin;
+    let margin_right = canvas.max_x() - margin;
     if portrait {
         let avail = (margin_right - margin_left).max(1.0);
         (margin_left, margin_right, avail)
@@ -373,12 +376,18 @@ pub fn caption_span(canvas: Rect, print: Rect, portrait: bool) -> (f64, f64, f64
     }
 }
 
-/// The caption over `print`: the facts in italic `label`, `·` between them
-/// in `track`, the file name at the right in `dim`, its line's foot 10 DIPs
-/// above the print. The file name goes first when they don't fit; a
-/// portrait's caption is centred over `print` within the canvas margin and has none.
-pub fn paint_caption(p: &mut Painter, canvas: Rect, print: Rect, portrait: bool, words: &PrintWords, ink: &SheetInk) {
-    let (left, right, width) = caption_span(canvas, print, portrait);
+/// Computes the caption's horizontal origin and maximum fact width (`L28`).
+/// Landscape captions span `print`'s edges; portrait captions centre over
+/// `print` and may use the canvas margin width so all EXIF facts (e.g. `40 mm`)
+/// stay visible instead of dropping off on narrow vertical frames.
+#[cfg(test)]
+pub fn caption_span(canvas: Rect, print: Rect, portrait: bool) -> (f64, f64, f64) {
+    caption_span_with_margin(canvas, print, portrait, MARGIN)
+}
+
+/// The caption over `print` with an explicit side `margin`.
+pub fn paint_caption_with_margin(p: &mut Painter, canvas: Rect, print: Rect, portrait: bool, margin: f64, words: &PrintWords, ink: &SheetInk) {
+    let (left, right, width) = caption_span_with_margin(canvas, print, portrait, margin);
     let dot = p.measure("·", &CAPTION_UPRIGHT).width;
     let widths: Vec<f64> = words.facts.iter().map(|f| p.measure(f, &CAPTION).width).collect();
     let line = |n: usize| widths[..n].iter().sum::<f64>() + n.saturating_sub(1) as f64 * (2.0 * GAP + dot);
@@ -412,6 +421,14 @@ pub fn paint_caption(p: &mut Painter, canvas: Rect, print: Rect, portrait: bool,
     }
 }
 
+/// The caption over `print`: the facts in italic `label`, `·` between them
+/// in `track`, the file name at the right in `dim`, its line's foot 10 DIPs
+/// above the print. The file name goes first when they don't fit; a
+/// portrait's caption is centred over `print` within the canvas margin and has none.
+pub fn paint_caption(p: &mut Painter, canvas: Rect, print: Rect, portrait: bool, words: &PrintWords, ink: &SheetInk) {
+    paint_caption_with_margin(p, canvas, print, portrait, MARGIN, words, ink);
+}
+
 /// The pencil under a name whose tray is open (`StockName`'s underline);
 /// Light table's highlighter, lifted behind the name's foot (`L3`).
 pub fn open_mark(p: &mut Painter, x: f64, foot: f64, width: f64, ink: &SheetInk) {
@@ -426,9 +443,9 @@ pub fn open_mark(p: &mut Painter, x: f64, foot: f64, width: f64, ink: &SheetInk)
 
 /// Under the print while Prep's picker waits for a click, its prompt; else
 /// nothing (the film and paper are the inspector's cards, `stock_cards.rs`).
-pub fn paint_prompt(p: &mut Painter, canvas: Rect, print: Rect, words: &PrintWords, ink: &SheetInk) {
+pub fn paint_prompt_with_margin(p: &mut Painter, canvas: Rect, print: Rect, margin: f64, words: &PrintWords, ink: &SheetInk) {
     let Some(prompt) = words.prompt else { return };
-    let left = print.x.max(canvas.x + MARGIN);
+    let left = print.x.max(canvas.x + margin);
     let m = p.measure(prompt, &KIND);
     p.word(prompt, KIND, hex(ink.accent), left, print.max_y() + 11.0 + m.baseline);
 }
@@ -487,16 +504,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_print_slides_just_clear_of_the_list() {
-        let band = Rect::new(0.0, 40.0, 1000.0, 600.0);
-        // Clear of the list already: stays.
-        assert_eq!(slide(band, Rect::new(300.0, 100.0, 300.0, 400.0), 700.0), 0.0);
-        // Just far enough to leave the gap.
-        assert_eq!(slide(band, Rect::new(300.0, 100.0, 400.0, 400.0), 700.0), -(700.0 + SLIDE_GAP - 700.0));
-        // No nearer the band's side than the edge allows.
-        assert_eq!(slide(band, Rect::new(100.0, 100.0, 800.0, 400.0), 500.0), -(100.0 - SLIDE_EDGE));
-        // Filling the band: nowhere to go.
-        assert_eq!(slide(band, Rect::new(0.0, 100.0, 1000.0, 400.0), 500.0), 0.0);
+    fn uncovered_canvas_narrows_and_tightens_margin_for_open_list() {
+        let canvas = Rect::new(0.0, 40.0, 1000.0, 600.0);
+        // Closed: untouched canvas and full margin.
+        let (full, full_m) = uncovered(canvas, 0.0);
+        assert_eq!(full, canvas);
+        assert_eq!(full_m, MARGIN);
+        // Open list reserving 424 DIPs on the right: narrows canvas and tightens margin.
+        let (stage, m) = uncovered(canvas, 424.0);
+        assert_eq!(stage, Rect::new(0.0, 40.0, 576.0, 600.0));
+        assert_eq!(m, COVER_MARGIN);
+        let (rw, rh) = fit_room_with_margin(stage, m);
+        assert_eq!(rw, 576.0 - 2.0 * COVER_MARGIN);
+        assert_eq!(rh, 600.0 - CAPTION_BAND - LABEL_BAND);
+        // Caption stays inside the uncovered stage.
+        let print = Rect::new(28.0, 120.0, 520.0, 346.0);
+        let (l, r, w) = caption_span_with_margin(stage, print, false, m);
+        assert_eq!((l, r, w), (28.0, 548.0, 520.0));
     }
 
     #[test]
