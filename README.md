@@ -267,7 +267,7 @@ That means you can use Negs for anything, including commercial work. The photos 
 - Copyright © 2026 Noah Haasis (Negs: the apps and the changes to the engine)
 - Copyright © 2026 yosoyelchris (the Prep controls, camera brightness matching and scopes)
 
-Third-party components keep their own licenses. rawler is under the LGPL-2.1, and LibRaw under the LGPL-2.1 or the CDDL-1.0 ([licenses and changes](vendor/README.md)). Sparkle, the update framework bundled in the Mac app, is under the MIT license. Newsreader, the typeface bundled in the Mac app, is under the SIL Open Font License 1.1 ([license](macos/Fonts/OFL-Newsreader.txt)).
+Third-party components keep their own licenses. rawler is under the LGPL-2.1, and LibRaw under the LGPL-2.1 or the CDDL-1.0 ([licenses and changes](vendor/README.md)). Sparkle, the update framework bundled in the Mac app, is under the MIT license. Newsreader, the typeface built into the desktop apps, is under the SIL Open Font License 1.1 ([license](app/fonts/OFL-Newsreader.txt)).
 
 ## For developers
 

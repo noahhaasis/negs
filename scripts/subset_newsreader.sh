@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Makes the Newsreader subsets the macOS app bundles (macos/Fonts/).
+# Makes the Newsreader subsets the Win32 Windows app builds in (windows/fonts/).
+# The GPUI app's static cuts are in app/fonts.
 #
 # Source: assets/fonts/newsreader/, the variable fonts from google/fonts
 # (ofl/newsreader), by Production Type, under the SIL Open Font License 1.1
@@ -16,7 +17,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_dir="$repo_root/assets/fonts/newsreader"
-out_dir="$repo_root/macos/Fonts"
+out_dir="$repo_root/windows/fonts"
 mkdir -p "$out_dir"
 
 unicodes="U+0020-007E,U+00A0-017F,U+02C6,U+02DC,U+2009,U+200A,U+202F,U+2013-2014,U+2018-201E,U+2022,U+2026,U+2032-2033,U+2039-203A,U+2044,U+20AC,U+2190-2193,U+2212,U+21BA"

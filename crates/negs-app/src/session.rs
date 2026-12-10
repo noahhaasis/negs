@@ -26,7 +26,44 @@ pub fn cache_dir() -> PathBuf {
 /// stay. Call once nothing writes there any more. Returns what couldn't be
 /// removed, so the caller can offer to try again.
 pub fn remove_app_data() -> Vec<String> {
-    remove_profile(&settings_dir(), &cache_dir())
+    let mut failures = remove_profile(&settings_dir(), &cache_dir());
+    failures.extend(remove_bundle_data());
+    failures
+}
+
+/// What macOS and Sparkle keep under the bundle identifier (Sparkle's
+/// downloads, its HTTP storage, saved window state), and what the SwiftUI
+/// app kept there before the GPUI app replaced it. Not with
+/// `NEGS_PROFILE_DIR`, whose profile is all a test or scratch run owns.
+#[cfg(target_os = "macos")]
+fn remove_bundle_data() -> Vec<String> {
+    if crate::platform::profile_override().is_some() {
+        return vec![];
+    }
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return vec![] };
+    let library = home.join("Library");
+    let id = "dev.negs.app";
+    let mut failures = vec![];
+    for path in [
+        library.join("Application Support").join(id),
+        library.join("Caches").join(id),
+        library.join("HTTPStorages").join(id),
+        library.join("HTTPStorages").join(format!("{id}.binarycookies")),
+        library.join("Saved Application State").join(format!("{id}.savedState")),
+    ] {
+        let removed = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        match removed {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failures.push(format!("{}: {e}", path.display())),
+        }
+    }
+    failures
+}
+
+#[cfg(not(target_os = "macos"))]
+fn remove_bundle_data() -> Vec<String> {
+    vec![]
 }
 
 fn remove_profile(settings: &Path, cache: &Path) -> Vec<String> {

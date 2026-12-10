@@ -56,7 +56,7 @@ def metadata(root=ROOT, env=os.environ):
 
 def write_plist(path, meta):
     info = dict(CFBundleDevelopmentRegion="en", CFBundleDisplayName="Negs",
-                CFBundleExecutable="NegsApp", CFBundleIconFile="negs.icns",
+                CFBundleExecutable="Negs", CFBundleIconFile="negs.icns",
                 CFBundleIdentifier="dev.negs.app", CFBundleInfoDictionaryVersion="6.0",
                 CFBundleName="Negs", CFBundlePackageType="APPL",
                 CFBundleShortVersionString=meta["version"], CFBundleVersion=meta["build"],

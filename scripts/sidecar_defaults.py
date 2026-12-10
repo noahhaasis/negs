@@ -4,9 +4,9 @@
 A sidecar stores only what differs from the table it names in
 `defaultsVersion`, so a table is never edited once released: when the engine's
 or the app's defaults change, write the next version and raise
-`SidecarDefaults.latest` in macos/Sources/NegsApp/Sidecar.swift. The macOS tests
-fail while the newest table differs from what the app starts with, and hash
-every table so an old one can't change unnoticed.
+`LATEST_DEFAULTS` in crates/negs-library/src/sidecar.rs. The library's tests
+(crates/negs-library/tests/fixtures.rs) fail while a newer table is in the data
+folder, and hash every released table so an old one can't change unnoticed.
 
     scripts/sidecar_defaults.py --helper target/release/spektrafilm-native --version 2
 """

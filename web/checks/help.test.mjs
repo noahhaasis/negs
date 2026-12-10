@@ -1,23 +1,23 @@
 // node --test web/checks/help.test.mjs
-// The inspector's tooltips (web/help.js): the Mac's texts word for word
-// (macos/Sources/NegsApp/ControlHelp.swift), and one behind every control's (i).
+// The inspector's tooltips (web/help.js): the desktop app's texts word for word
+// (crates/negs-app/src/help.rs), and one behind every control's (i).
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { PATHS, GROUPS } from "../help.js";
 import { PREP_SECTIONS, SECTIONS, OUTPUT_SECTIONS } from "../controls.js";
 
-const swift = readFileSync(new URL("../../macos/Sources/NegsApp/ControlHelp.swift", import.meta.url), "utf8");
-function swiftTable(name) {
-  const body = swift.match(new RegExp(`private static let ${name}: \\[String: String\\] = \\[([\\s\\S]*?)\\n    \\]`))[1];
-  return Object.fromEntries([...body.matchAll(/^\s*"([^"]+)": "(.*)",?$/gm)].map((m) => [m[1], m[2]]));
+const shared = readFileSync(new URL("../../crates/negs-app/src/help.rs", import.meta.url), "utf8");
+function sharedTable(name) {
+  const body = shared.match(new RegExp(`const ${name}: &\\[\\(&str, &str\\)\\] = &\\[([\\s\\S]*?)\\n\\];`))[1];
+  return Object.fromEntries([...body.matchAll(/^\s*\("([^"]+)", "(.*)"\),$/gm)].map((m) => [m[1], m[2]]));
 }
 
-test("the Mac's tooltips, word for word", () => {
-  for (const [table, web] of [["paths", PATHS], ["groups", GROUPS]]) {
-    const mac = swiftTable(table);
-    assert.ok(Object.keys(mac).length > 10, `parsed ControlHelp.${table}`);
-    for (const [key, text] of Object.entries(mac)) assert.equal(web[key], text, `${table}: ${key}`);
+test("the desktop app's tooltips, word for word", () => {
+  for (const [table, web] of [["PATHS", PATHS], ["GROUPS", GROUPS]]) {
+    const desktop = sharedTable(table);
+    assert.ok(Object.keys(desktop).length > 10, `parsed help.rs ${table}`);
+    for (const [key, text] of Object.entries(desktop)) assert.equal(web[key], text, `${table}: ${key}`);
   }
 });
 

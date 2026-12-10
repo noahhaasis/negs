@@ -5,6 +5,12 @@ installer is a universal app for Apple silicon and Intel Macs on macOS 14+. The 
 and downloads will be public from the first release. No remote repository has
 been configured or release published by this implementation.
 
+The app is the GPUI app in `app/` (the `Negs` executable), the same app as
+on Windows and Linux. Releases up to 0.21 shipped a SwiftUI app from `macos/`,
+which is now only in git history. The GPUI app keeps the bundle identifier `dev.negs.app`
+and the update feed, so the SwiftUI app's Sparkle installs the GPUI app as an
+ordinary update. Some lifecycle details below were written for the SwiftUI app.
+
 ## Installation
 
 Open the DMG, drag Negs to Applications, and launch it from there. The app
@@ -46,10 +52,9 @@ never run synchronously on the launch path. A manual check reports errors;
 background failures stay out of the editor. The app checks compatible OS and
 architecture requirements through Sparkle's feed metadata.
 
-When the user chooses to restart for an update, an active save/export finishes
-first. Normal application termination also protects those operations. Before
-termination, a session is written atomically off the main actor. If the write
-fails, termination is cancelled and the app reports the error.
+When the user chooses to restart for an update, an active save, export or batch
+finishes first (Sparkle's relaunch waits in `app/src/updates.rs`). Any quit,
+including Sparkle's, the Dock's and logging out, writes the session first.
 
 The session restores the source photograph, engine parameters, film, paper,
 preview limit, crop, rotation, borders, inspector visibility, and fit/actual-size
@@ -58,8 +63,8 @@ undo history are not persisted. Sessions are saved on normal quit/update restart
 there is no crash autosave in this implementation.
 
 The session is a small, schema-versioned JSON file at
-`~/Library/Application Support/dev.negs.app/session.json`. Bookmarks can
-resolve a moved photograph. Missing/unreadable photos, corrupt sessions, and
+`~/Library/Application Support/Negs/session.json` (the SwiftUI app's was under
+`dev.negs.app`). Missing/unreadable photos, corrupt sessions, and
 unsupported schemas leave the editor usable. Loading does not mount offline
 volumes or display bookmark dialogs. Explicit Finder/command-line opens take
 precedence over the previous session. Engine defaults are merged with saved
@@ -78,8 +83,7 @@ Once the GitHub repository URL is chosen:
 2. In Settings → Pages, choose GitHub Actions as the publishing source. The
    dedicated Pages deployment contains the update feed; do not share this
    deployment with a separate website without combining their artifacts.
-3. Resolve the Swift package (`swift package --package-path macos resolve`). Run
-   `macos/.build/artifacts/sparkle/Sparkle/bin/generate_keys --account negs`
+3. Run `"$(scripts/fetch_sparkle.sh)/bin/generate_keys" --account negs`
    once to create the production update signing key in the login Keychain.
 4. Store its public key as the repository variable `SPARKLE_PUBLIC_KEY`. Export
    the private key with `generate_keys --account negs -x /secure/path/key`,
@@ -124,11 +128,13 @@ renames. Keep the installed feed URL working if hosting changes.
 - GitHub marks `0.x` releases as prereleases. The update feed still offers these
   versions to pre-1.0 users; it does not use GitHub's “latest release” shortcut.
 
-The workflow builds only macOS, on the explicit `macos-15`
-Apple Silicon runner. macOS uses Rust 1.93.1, the committed Cargo/Swift lockfiles,
-and the runner's Swift/Xcode toolchain (reported in the CI log). It tests metadata
-and native lifecycle behavior, builds the DMG/update ZIP/source archive, and
-checks signatures, architectures, dependencies, data, and source snapshots.
+macOS builds on the explicit `macos-15` Apple Silicon runner with Rust 1.93.1,
+the committed Cargo lockfiles (`Cargo.lock` and `app/Cargo.lock`) and Sparkle
+2.10.0 fetched by `scripts/fetch_sparkle.sh` (pinned by SHA-256). Each
+architecture's engine and app build in parallel; the app's tests run on
+arm64. The packaging job tests metadata, builds the DMG/update ZIP/source
+archive, and checks signatures, architectures, dependencies, data, and source
+snapshots.
 
 `prepare_macos_update.py` verifies the previous signed feed, rejects reused or
 older build numbers, preserves compatible historical feed entries, and invokes
@@ -158,11 +164,12 @@ the small mutable entry point. Full ZIP updates are used initially, without delt
 
 ## Local build and validation
 
-Requires Rust, Xcode/Swift, and Python 3.11+. `PYTHON` can select the interpreter.
+Requires Rust, the Xcode command-line tools (`actool`, `lipo`, `codesign`), and
+Python 3.11+. `PYTHON` can select the interpreter.
 
 ```sh
 PYTHON=/opt/homebrew/bin/python3 bash scripts/package_macos_app.sh
-swift test --package-path macos --force-resolved-versions
+cargo test --release --manifest-path app/Cargo.toml
 python3 -m unittest discover -s scripts -p 'test_macos_release.py'
 ```
 
@@ -172,7 +179,7 @@ information, and SHA-256 checksums. `scripts/verify_macos_package.py` audits an
 extracted ZIP independently of the build tree. No production key is necessary
 for a local build.
 
-The local validation covered native session/lifecycle tests, the DMG and app ZIP,
+The local validation (with the SwiftUI app) covered native session/lifecycle tests, the DMG and app ZIP,
 a temporary-key signed feed, independent archive verification, and rejection of
 a wrong public key and a tampered archive. Hosted GitHub Actions/Pages publication
 and an actual user-facing upgrade remain to be exercised once the repository and
@@ -180,7 +187,7 @@ production key are configured.
 
 ## Intel Macs
 
-The package is universal: `NegsApp` and the three Rust executables each carry
+The package is universal: `Negs` and the three engine executables each carry
 an arm64 and an x86_64 slice (`lipo -archs`), so one download and one update
 feed cover both. Apple silicon Macs run the arm64 slices unchanged.
 
@@ -213,7 +220,7 @@ lowered workgroup sizes, an AVX2 build of the CPU path, and RAW decoding.
 
 ## Startup measurements
 
-Five alternating runs per variant on this Apple Silicon Mac, with the same
+Of the retired SwiftUI app. Five alternating runs per variant on this Apple Silicon Mac, with the same
 engine and generated 3600×2400 JPEG. Release builds use the existing benchmark's
 real event loop, with one additional readiness timestamp. Medians from process
 launch (including dynamic library loading):
@@ -231,9 +238,7 @@ or large-RAW guarantee is implied. Live hosted update requests were not part of
 this comparison; Sparkle initialization is deferred beyond the measured startup.
 The complete measurements are in `macos-startup-update-results.json`.
 
-Use `scripts/benchmark_macos_startup.py --help` to repeat the comparison. Both
-executables must be built with `-Xswiftc -DSPEKTRAFILM_BENCHMARK`; a separate
-`--session` file can exercise restoration without changing the user's saved edit.
+`scripts/benchmark_macos_startup.py`, which drove it, went with the SwiftUI app.
 
 References: [Sparkle setup](https://sparkle-project.org/documentation/),
 [release publishing](https://sparkle-project.org/documentation/publishing/),

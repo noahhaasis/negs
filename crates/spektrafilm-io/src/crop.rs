@@ -5,8 +5,7 @@
 //! is trimmed. The rectangle is in the photograph's unrotated orientation, so
 //! it turns with the photograph. A straightened crop turns the photograph by
 //! a few degrees about its centre first; the rectangle is then in that turned
-//! frame. The macOS preview shows the same rectangle
-//! (`macos/Sources/Spektrafilm/Crop.swift`); keep the rounding in sync.
+//! frame.
 
 use std::str::FromStr;
 

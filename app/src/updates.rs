@@ -1,12 +1,14 @@
-//! Updates through WinSparkle on Windows, as `windows/src/updates.rs`:
-//! Sparkle's appcast format and EdDSA signatures. Nothing is guessed for
-//! local builds: packaging sets both `NEGS_APPCAST_URL` and
-//! `NEGS_ED_PUBLIC_KEY` at build time and ships `WinSparkle.dll` next to
-//! Negs (`windows/package.ps1 -WinSparkleDll … -AppcastUrl … -EdPublicKey …`).
+//! Updates through Sparkle's appcast format and EdDSA signatures: WinSparkle
+//! on Windows (as `windows/src/updates.rs`), Sparkle on the Mac. Nothing is
+//! guessed for local builds. On Windows packaging sets both
+//! `NEGS_APPCAST_URL` and `NEGS_ED_PUBLIC_KEY` at build time and ships
+//! `WinSparkle.dll` next to Negs (`windows/package.ps1 -WinSparkleDll …
+//! -AppcastUrl … -EdPublicKey …`). On the Mac `scripts/package_macos_app.sh`
+//! writes `SUFeedURL` and `SUPublicEDKey` into Info.plist and puts
+//! `Sparkle.framework` in `Contents/Frameworks`, where Negs loads it.
 //! The updater starts 3 s after launch, once the first picture is up, and a
-//! downloaded update waits for a running export or save. Elsewhere (the Mac
-//! keeps Sparkle in the SwiftUI app until Phase 7b) updates are "not
-//! configured".
+//! downloaded update waits for a running export or save. On Linux updates
+//! are "not configured".
 
 #[allow(dead_code)]
 const FEED: Option<&str> = option_env!("NEGS_APPCAST_URL");
@@ -14,14 +16,25 @@ const FEED: Option<&str> = option_env!("NEGS_APPCAST_URL");
 const KEY: Option<&str> = option_env!("NEGS_ED_PUBLIC_KEY");
 
 /// A feed over HTTPS and a 32-byte EdDSA public key, both or nothing.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub fn valid_configuration(feed: Option<&str>, key: Option<&str>) -> bool {
     let (Some(feed), Some(key)) = (feed, key) else { return false };
     let host = feed.strip_prefix("https://").and_then(|rest| rest.split('/').next()).unwrap_or("");
     !host.is_empty() && base64_len(key) == Some(32)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+/// When the last check was, as Settings shows it.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn ago(seconds: i64) -> String {
+    match seconds {
+        a if a < 120 => "just now".into(),
+        a if a < 7200 => format!("{} minutes ago", a / 60),
+        a if a < 172_800 => format!("{} hours ago", a / 3600),
+        a => format!("{} days ago", a / 86_400),
+    }
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn base64_len(text: &str) -> Option<usize> {
     let text = text.trim();
     if text.is_empty() || text.len() % 4 != 0 {
@@ -139,12 +152,7 @@ mod imp {
         let time = call!("win_sparkle_get_last_check_time", fn() -> i64,)?;
         (time > 0).then(|| {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-            match now - time {
-                a if a < 120 => "just now".into(),
-                a if a < 7200 => format!("{} minutes ago", a / 60),
-                a if a < 172_800 => format!("{} hours ago", a / 3600),
-                a => format!("{} days ago", a / 86_400),
-            }
+            super::ago(now - time)
         })
     }
 
@@ -159,7 +167,225 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+/// Sparkle 2, loaded from `Contents/Frameworks` when Negs runs from its
+/// bundle and driven through the Objective-C runtime, as the SwiftUI app's
+/// `UpdateController` drove it. Everything here runs on the main thread:
+/// GPUI's foreground tasks and Sparkle's delegate calls both do.
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::cell::Cell;
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use objc::declare::ClassDecl;
+    use objc::runtime::{BOOL, Class, NO, Object, Sel, YES};
+    use objc::{class, msg_send, sel, sel_impl};
+
+    use super::valid_configuration;
+
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn _Block_copy(block: *const c_void) -> *mut c_void;
+        fn _Block_release(block: *const c_void);
+    }
+    const RTLD_NOW: c_int = 2;
+
+    static STOPPED: AtomicBool = AtomicBool::new(false);
+    static BUSY: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        /// The `SPUStandardUpdaterController`, once started; never released.
+        static CONTROLLER: Cell<*mut Object> = const { Cell::new(std::ptr::null_mut()) };
+        /// Sparkle's "relaunch now" block, held while an export or save runs.
+        static PENDING_RELAUNCH: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
+    }
+
+    fn framework() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let path = exe.parent()?.parent()?.join("Frameworks/Sparkle.framework/Sparkle");
+        path.exists().then_some(path)
+    }
+
+    fn info_string(key: &str) -> Option<String> {
+        let key = CString::new(key).ok()?;
+        unsafe {
+            let key: *mut Object = msg_send![class!(NSString), stringWithUTF8String: key.as_ptr()];
+            let bundle: *mut Object = msg_send![class!(NSBundle), mainBundle];
+            let value: *mut Object = msg_send![bundle, objectForInfoDictionaryKey: key];
+            if value.is_null() {
+                return None;
+            }
+            let is_string: BOOL = msg_send![value, isKindOfClass: class!(NSString)];
+            if is_string == NO {
+                return None;
+            }
+            let text: *const c_char = msg_send![value, UTF8String];
+            (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
+        }
+    }
+
+    /// A signed feed in Info.plist and Sparkle beside Negs, as packaged.
+    pub fn configured() -> bool {
+        static CONFIGURED: OnceLock<bool> = OnceLock::new();
+        *CONFIGURED.get_or_init(|| {
+            valid_configuration(info_string("SUFeedURL").as_deref(), info_string("SUPublicEDKey").as_deref()) && framework().is_some()
+        })
+    }
+
+    /// Calls a block that takes no arguments (Clang's block ABI).
+    unsafe fn invoke(block: *mut c_void) {
+        #[repr(C)]
+        struct Literal {
+            isa: *const c_void,
+            flags: c_int,
+            reserved: c_int,
+            invoke: unsafe extern "C" fn(*mut c_void),
+        }
+        unsafe { ((*(block as *mut Literal)).invoke)(block) };
+    }
+
+    /// `updater:shouldPostponeRelaunchForUpdate:untilInvokingBlock:`: a
+    /// downloaded update waits for the export or save to finish.
+    extern "C" fn postpone_relaunch(_: &Object, _: Sel, _updater: *mut Object, _item: *mut Object, relaunch: *mut c_void) -> BOOL {
+        if !BUSY.load(Ordering::Relaxed) || relaunch.is_null() {
+            return NO;
+        }
+        let copied = unsafe { _Block_copy(relaunch) };
+        let old = PENDING_RELAUNCH.with(|p| p.replace(copied));
+        if !old.is_null() {
+            unsafe { _Block_release(old) };
+        }
+        YES
+    }
+
+    /// `updater:didAbortWithError:`: nothing waits to relaunch any more.
+    extern "C" fn aborted(_: &Object, _: Sel, _updater: *mut Object, _error: *mut Object) {
+        let old = PENDING_RELAUNCH.with(|p| p.replace(std::ptr::null_mut()));
+        if !old.is_null() {
+            unsafe { _Block_release(old) };
+        }
+    }
+
+    fn delegate_class() -> &'static Class {
+        static CLASS: OnceLock<usize> = OnceLock::new();
+        let class = *CLASS.get_or_init(|| {
+            let mut decl = ClassDecl::new("NegsUpdaterDelegate", class!(NSObject)).expect("NegsUpdaterDelegate declared once");
+            unsafe {
+                decl.add_method(
+                    sel!(updater:shouldPostponeRelaunchForUpdate:untilInvokingBlock:),
+                    postpone_relaunch as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut c_void) -> BOOL,
+                );
+                decl.add_method(sel!(updater:didAbortWithError:), aborted as extern "C" fn(&Object, Sel, *mut Object, *mut Object));
+            }
+            decl.register() as *const Class as usize
+        });
+        unsafe { &*(class as *const Class) }
+    }
+
+    fn updater() -> Option<*mut Object> {
+        let controller = CONTROLLER.with(Cell::get);
+        if controller.is_null() {
+            return None;
+        }
+        let updater: *mut Object = unsafe { msg_send![controller, updater] };
+        (!updater.is_null()).then_some(updater)
+    }
+
+    /// Starts Sparkle once. `automatic`, when given, is the Settings choice;
+    /// otherwise Sparkle keeps the one it stored.
+    fn ensure_started(automatic: Option<bool>) -> bool {
+        if !CONTROLLER.with(Cell::get).is_null() {
+            return true;
+        }
+        if STOPPED.load(Ordering::Relaxed) || !configured() {
+            return false;
+        }
+        let Some(path) = framework().and_then(|p| CString::new(p.into_os_string().into_encoded_bytes()).ok()) else { return false };
+        if unsafe { dlopen(path.as_ptr(), RTLD_NOW) }.is_null() {
+            return false;
+        }
+        let Some(controller_class) = Class::get("SPUStandardUpdaterController") else { return false };
+        unsafe {
+            // Sparkle holds its delegate weakly: this one lives as long as Negs.
+            let delegate: *mut Object = msg_send![delegate_class(), new];
+            let controller: *mut Object = msg_send![controller_class, alloc];
+            let nil: *mut Object = std::ptr::null_mut();
+            let controller: *mut Object = msg_send![controller, initWithStartingUpdater: NO updaterDelegate: delegate userDriverDelegate: nil];
+            if controller.is_null() {
+                return false;
+            }
+            CONTROLLER.with(|c| c.set(controller));
+            let Some(updater) = updater() else { return false };
+            if let Some(on) = automatic {
+                let _: () = msg_send![updater, setAutomaticallyChecksForUpdates: if on { YES } else { NO }];
+            }
+            let mut error: *mut Object = std::ptr::null_mut();
+            let started: BOOL = msg_send![updater, startUpdater: &mut error];
+            if started == NO {
+                eprintln!("Sparkle could not start");
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn start(automatic: bool) -> bool {
+        ensure_started(Some(automatic))
+    }
+
+    pub fn check(with_ui: bool) {
+        if !ensure_started(None) || !with_ui {
+            return;
+        }
+        let controller = CONTROLLER.with(Cell::get);
+        unsafe {
+            let nil: *mut Object = std::ptr::null_mut();
+            let _: () = msg_send![controller, checkForUpdates: nil];
+        }
+    }
+
+    pub fn set_automatic(on: bool) {
+        if let Some(updater) = updater() {
+            let _: () = unsafe { msg_send![updater, setAutomaticallyChecksForUpdates: if on { YES } else { NO }] };
+        }
+    }
+
+    pub fn last_check() -> Option<String> {
+        let updater = updater()?;
+        let date: *mut Object = unsafe { msg_send![updater, lastUpdateCheckDate] };
+        if date.is_null() {
+            return None;
+        }
+        let time: f64 = unsafe { msg_send![date, timeIntervalSince1970] };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        Some(super::ago((now - time) as i64))
+    }
+
+    /// An export, save or batch running. When it ends, an update that waited
+    /// for it relaunches Negs.
+    pub fn set_busy(busy: bool) {
+        BUSY.store(busy, Ordering::Relaxed);
+        if busy {
+            return;
+        }
+        let relaunch = PENDING_RELAUNCH.with(|p| p.replace(std::ptr::null_mut()));
+        if !relaunch.is_null() {
+            unsafe {
+                invoke(relaunch);
+                _Block_release(relaunch);
+            }
+        }
+    }
+
+    /// Quitting, or removing the app data: no new update session starts.
+    pub fn stop() {
+        STOPPED.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     pub fn configured() -> bool {
         false
@@ -178,7 +404,8 @@ mod imp {
 
 pub use imp::*;
 
-/// A channel the app listens on for WinSparkle's "quit to install".
+/// A channel the app listens on for WinSparkle's "quit to install". Sparkle
+/// on the Mac quits through `terminate:`, which GPUI's quit handlers see.
 pub fn quit_requests() -> Option<async_channel::Receiver<()>> {
     #[cfg(windows)]
     {

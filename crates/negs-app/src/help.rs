@@ -1,11 +1,11 @@
 //! The tooltips of the inspector's controls, keyed by parameter path, and of
-//! its groups, keyed by title: the same texts as `ControlHelp.swift`, which a
-//! test compares this table with. A control without an entry has no tooltip.
+//! its groups, keyed by title. The Linux app (`linux/src/help.rs`) and the
+//! web app (`web/help.js`) have tests that compare their tables with these.
+//! A control without an entry has no tooltip.
 
 /// A control's tooltip. A grain lane (`film_render.grain.rms_granularity.1`)
 /// shares its array's.
-/// Prep › Backlight, on a negative (`NegativeScanRows`; not in the Mac's
-/// `ControlHelp` table).
+/// Prep › Backlight, on a negative (`NegativeScanRows`).
 pub const SCAN_ILLUMINANT: &str = "The light behind the negative while it was photographed or scanned. Daylight suits most light pads and scanners.";
 
 pub fn text(path: &str) -> Option<&'static str> {
@@ -159,34 +159,7 @@ mod tests {
     use super::*;
     use crate::state::{ADJUSTMENT_GROUPS, Adjustment, PREP_COLOR, PREP_DETAIL, PREP_TONE};
 
-    /// The `"key": "text"` pairs of a Swift dictionary literal.
-    fn swift_pairs(source: &str, name: &str) -> Vec<(String, String)> {
-        let start = source.find(&format!("static let {name}")).unwrap();
-        let body = &source[start..source[start..].find("\n    ]").unwrap() + start];
-        body.lines()
-            .filter_map(|line| {
-                let line = line.trim().trim_end_matches(',');
-                let (key, text) = line.strip_prefix('"')?.split_once("\": \"")?;
-                Some((key.to_string(), text.strip_suffix('"')?.to_string()))
-            })
-            .collect()
-    }
-
-    /// The same texts as the macOS app, so the two can't drift.
-    #[test]
-    fn the_texts_are_the_macs() {
-        let swift = include_str!("../../../macos/Sources/NegsApp/ControlHelp.swift");
-        let own = |table: &[(&str, &str)]| table.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
-        assert_eq!(swift_pairs(swift, "paths"), own(PATHS));
-        assert_eq!(swift_pairs(swift, "groups"), own(GROUPS));
-        // The Mac keeps the paper with a lock by "printed on"; here it's
-        // still the Settings toggle, so only the clause before "unless" is shared.
-        let paper = PAPER.split(", unless").next().unwrap();
-        assert!(swift.contains(&format!("static let film = \"{FILM}\"")) && swift.contains(&format!("static let paper = \"{paper}, unless ")));
-        assert!(swift.contains(&format!("static let paperLock = \"{PAPER_LOCK}\"")) && swift.contains(&format!("static let paperKept = \"{PAPER_KEPT}\"")));
-    }
-
-    /// Every inspector control and group explains itself (`ControlHelpTests`).
+    /// Every inspector control and group explains itself.
     #[test]
     fn every_control_and_group_has_a_tooltip() {
         let controls = ADJUSTMENT_GROUPS.iter().flat_map(|g| g.controls.iter()).chain(PREP_TONE).chain(PREP_COLOR).chain(PREP_DETAIL);

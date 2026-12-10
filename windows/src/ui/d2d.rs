@@ -40,8 +40,8 @@ use negs_marks::{Path, Radii, Seg};
 
 use super::theme::{self, Tokens};
 
-static NEWSREADER: &[u8] = include_bytes!("../../../macos/Fonts/Newsreader-Negs.ttf");
-static NEWSREADER_ITALIC: &[u8] = include_bytes!("../../../macos/Fonts/Newsreader-Negs-Italic.ttf");
+static NEWSREADER: &[u8] = include_bytes!("../../fonts/Newsreader-Negs.ttf");
+static NEWSREADER_ITALIC: &[u8] = include_bytes!("../../fonts/Newsreader-Negs-Italic.ttf");
 
 // MARK: Factories and fonts, once per process
 

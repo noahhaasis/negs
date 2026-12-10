@@ -24,17 +24,21 @@ here="$(git rev-parse --show-toplevel)"
 main="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
 [[ "$here" != "$main" ]] || exit 0
 
-mkdir -p "$here/target"
-for profile in release debug; do
-    src="$main/target/$profile"
-    dst="$here/target/$profile"
-    [[ -d "$src" && ! -e "$dst" ]] || continue
-    # -c clones (APFS); fall back silently to nothing on other filesystems.
-    if cp -c -R "$src" "$dst" 2>/dev/null; then
-        # Incremental caches are tied to the main checkout's source paths.
-        rm -rf "$dst/incremental"
-        echo "seeded target/$profile from the main checkout" >&2
-    else
-        rm -rf "$dst"
-    fi
+# The engine's workspace (target/) and the app's (app/target).
+for dir in target app/target; do
+    [[ -d "$here/$(dirname "$dir")" ]] || continue
+    mkdir -p "$here/$dir"
+    for profile in release debug; do
+        src="$main/$dir/$profile"
+        dst="$here/$dir/$profile"
+        [[ -d "$src" && ! -e "$dst" ]] || continue
+        # -c clones (APFS); fall back silently to nothing on other filesystems.
+        if cp -c -R "$src" "$dst" 2>/dev/null; then
+            # Incremental caches are tied to the main checkout's source paths.
+            rm -rf "$dst/incremental"
+            echo "seeded $dir/$profile from the main checkout" >&2
+        else
+            rm -rf "$dst"
+        fi
+    done
 done

@@ -21,6 +21,3 @@ AGENTS.md
 .claude/worktrees/
 .claude/settings.local.json
 
-# SwiftPM local build and IDE state
-macos/.build/
-macos/.swiftpm/
