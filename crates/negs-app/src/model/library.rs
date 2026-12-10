@@ -103,33 +103,45 @@ impl Model {
         self.shelf.library.as_ref().map(|l| l.filter().clone()).unwrap_or_else(|| self.prefs.library.filter())
     }
 
-    /// Rating and flag commands act on the open photograph only, as in the
-    /// Mac's edit view: a forgotten selection never rates twenty photographs.
+    /// Rating and flag commands act on the grid's selection in the grid, else
+    /// the open photograph only: a forgotten strip selection never rates twenty
+    /// photographs (`ratingTargets`).
     pub fn rating_targets(&self) -> Vec<Item> {
         if let Some(targets) = &self.shelf.acting_on {
             return targets.clone();
         }
         if self.shelf.in_grid {
-            let targets = self.shelf.selection.ordered(&self.shown_items());
-            if !targets.is_empty() {
-                return targets;
-            }
+            return self.shelf.selection.ordered(&self.shown_items());
         }
         self.library_item().into_iter().collect()
     }
 
     /// Paste Edits, Paste from Previous, Reset Edits and Duplicate act on the
-    /// strip's selection while it shows, else the open photograph.
+    /// selection in the grid, or in the film strip while it shows; else the
+    /// open photograph (`editTargets`).
     pub fn edit_targets(&self) -> Vec<Item> {
         if let Some(targets) = &self.shelf.acting_on {
             return targets.clone();
         }
+        if self.shelf.in_grid {
+            return self.shelf.selection.ordered(&self.shown_items());
+        }
         let Some(open) = self.library_item() else { return vec![] };
-        if !(self.prefs.filmstrip_visible || self.shelf.in_grid) || self.shelf.selection.selected().is_empty() {
+        if !self.prefs.filmstrip_visible || self.shelf.selection.selected().is_empty() {
             return vec![open];
         }
         let targets = self.shelf.selection.ordered(&self.shown_items());
         if targets.is_empty() { vec![open] } else { targets }
+    }
+
+    /// What Copy Edits copies: the grid's current photograph, or the open one
+    /// (`copySource`).
+    pub fn copy_source(&self) -> Option<Item> {
+        if self.shelf.in_grid { self.shelf.selection.current().cloned() } else { self.library_item() }
+    }
+
+    pub fn can_copy_edits(&self) -> bool {
+        self.can_change_library() && self.copy_source().is_some()
     }
 
     /// What a context menu opened on `item` acts on: the selection when the
@@ -733,9 +745,10 @@ impl Model {
     }
 
     /// Copy Edits, or Copy Edits… with the groups chosen (remembered): of
-    /// `from` (the photograph right-clicked, as on the Mac), else the open one.
+    /// `from` (the photograph right-clicked, as on the Mac), else the grid's
+    /// current photograph or the open one (`copySource`).
     pub fn copy_edits(&mut self, from: Option<Item>, groups: Option<BTreeSet<EditGroup>>) {
-        let Some(item) = from.or_else(|| self.library_item()).filter(|_| self.can_change_library()) else { return };
+        let Some(item) = from.or_else(|| self.copy_source()).filter(|_| self.can_change_library()) else { return };
         if let Some(groups) = &groups {
             self.prefs.library.set_copy_groups(groups);
             self.prefs.save();
@@ -747,11 +760,11 @@ impl Model {
     }
 
     pub fn can_paste_edits(&self) -> bool {
-        self.can_change_library() && self.shelf.library.as_ref().is_some_and(|l| l.copied().is_some())
+        self.can_change_library() && !self.edit_targets().is_empty() && self.shelf.library.as_ref().is_some_and(|l| l.copied().is_some())
     }
 
     pub fn can_paste_from_previous(&self) -> bool {
-        self.can_change_library() && self.shelf.library.as_ref().is_some_and(|l| l.previous_edits().is_some())
+        self.can_change_library() && !self.edit_targets().is_empty() && self.shelf.library.as_ref().is_some_and(|l| l.previous_edits().is_some())
     }
 
     pub fn paste_edits(&mut self) {

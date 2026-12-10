@@ -354,7 +354,9 @@ impl NegsApp {
     pub fn open_library_menu(&mut self, item: Item, at: Point<Pixels>, cx: &mut Context<Self>) {
         let targets = self.model.context_targets(&item);
         let offer = self.model.compare_offer(&item, self.grid.shown);
+        self.model.set_acting_on(Some(targets.clone()));
         let entries = context_entries(self, &targets, self.grid.shown, &offer);
+        self.model.set_acting_on(None);
         self.model.offer_compare(offer);
         let mut menu = MenuState::new(at, entries);
         menu.from = Some(item);
@@ -503,7 +505,7 @@ impl NegsApp {
     /// (`copyEditsChoosing`).
     pub fn copy_edits_choosing(&mut self, cx: &mut Context<Self>) {
         use negs_library::EditGroup;
-        if !self.model.can_change_library() {
+        if !self.model.can_copy_edits() {
             return;
         }
         let chosen = self.model.prefs.library.copy_groups();

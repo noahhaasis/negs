@@ -2575,6 +2575,77 @@ lifecycle_test! {
     }
 }
 
+lifecycle_test! {
+    /// In the grid, Copy Edits (Cmd+C / Cmd+Shift+C) copies the grid's
+    /// current selected photograph (`copySource`), not the photograph that
+    /// happened to be open before entering the grid, and Paste Edits applies
+    /// those edits to the grid's selection. With nothing selected in the grid,
+    /// copy/paste/edit/rating targets stay empty instead of falling back to
+    /// the open photograph.
+    fn grid_copy_and_paste_use_grid_selection() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-grid-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(120, 80, image::imageops::FilterType::Triangle);
+        let photos: Vec<std::path::PathBuf> = ["a", "b", "c"].iter().map(|n| dir.join(format!("{n}.png"))).collect();
+        for photo in &photos {
+            small.save(photo).unwrap();
+        }
+        // a is color, b is black and white, c is unedited.
+        let a_sidecar = r#"{"negs": 1, "defaultsVersion": 4, "variants": [{"id": "a1", "edits": {"film": "kodak_gold_200", "paper": "kodak_portra_endura", "params": {}}}]}"#;
+        let b_sidecar = r#"{"negs": 1, "defaultsVersion": 4, "variants": [{"id": "b1", "edits": {"film": "kodak_tmax_100", "paper": "ilford_mgrc_deluxe_grade2", "params": {}}}]}"#;
+        std::fs::write(negs_library::sidecar::sidecar_path(&photos[0]), a_sidecar).unwrap();
+        std::fs::write(negs_library::sidecar::sidecar_path(&photos[1]), b_sidecar).unwrap();
+
+        h.model().shelf.enabled = true;
+        h.open(&photos[0]);
+        h.idle();
+        let item = |i: usize| negs_library::Item::photo(&photos[i]);
+        assert_eq!(h.model().state.film, "kodak_gold_200");
+        assert_eq!(h.model().state.paper, "kodak_portra_endura");
+
+        // Enter the grid with a still open, click b (B&W), Cmd+C, click a, Cmd+V.
+        h.edit(|m| {
+            m.shelf.in_grid = true;
+            m.shelf.selection.select(&item(1));
+        });
+        assert_eq!(h.model().library_item(), Some(item(0)));
+        assert_eq!(h.model().copy_source(), Some(item(1)));
+        assert!(h.model().can_copy_edits());
+        h.edit(|m| m.copy_edits(None, None));
+        h.edit(|m| m.shelf.selection.select(&item(0)));
+        assert!(h.model().can_paste_edits());
+        h.edit(|m| m.paste_edits());
+        h.idle();
+        assert_eq!(h.model().state.film, "kodak_tmax_100");
+        assert_eq!(h.model().state.paper, "ilford_mgrc_deluxe_grade2");
+
+        // Pasting onto a non-open photograph (c) writes b's film/paper to c's sidecar.
+        h.edit(|m| m.shelf.selection.select(&item(2)));
+        h.edit(|m| m.paste_edits());
+        h.idle();
+        let c_saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(negs_library::sidecar::sidecar_path(&photos[2])).unwrap()).unwrap();
+        assert_eq!(c_saved["variants"][0]["edits"]["film"], "kodak_tmax_100");
+        assert_eq!(c_saved["variants"][0]["edits"]["paper"], "ilford_mgrc_deluxe_grade2");
+
+        // Empty selection in the grid (e.g. a filter hiding everything): no
+        // copy source, no targets, no paste — except when a context menu sets
+        // acting_on for a clicked frame.
+        h.edit(|m| m.shelf.selection = Default::default());
+        assert_eq!(h.model().copy_source(), None);
+        assert!(!h.model().can_copy_edits());
+        assert!(!h.model().can_paste_edits());
+        assert!(h.model().edit_targets().is_empty());
+        assert!(h.model().rating_targets().is_empty());
+        let can_paste_on_c = h.model().acting_on(vec![item(2)], |m| m.can_paste_edits());
+        assert!(can_paste_on_c);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
 // MARK: Batch export
 
 lifecycle_test! {
