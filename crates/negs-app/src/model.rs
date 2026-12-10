@@ -863,6 +863,18 @@ impl Model {
         self.prefs.save();
         self.mark(dirty::INSPECTOR | dirty::PREVIEWS);
     }
+    /// The welcome card opened (ticket 56): both film families listed, as
+    /// its controls start, also for someone who had switched them off. The
+    /// card is where they switch them off again.
+    pub fn welcome_opened(&mut self) {
+        self.set_show_negs_built_films(true);
+        self.set_fotufilm_films(state::FotufilmFilms::All);
+    }
+    /// The welcome card closed, any way: it was seen, saved at once.
+    pub fn welcome_closed(&mut self) {
+        self.prefs.welcome_seen = true;
+        self.prefs.save();
+    }
     /// The camera colour filter in front of the lens, or `ColorFilter::NONE`.
     pub fn color_filter(&self) -> &str {
         self.color_filter_facts().key()
@@ -4236,6 +4248,37 @@ mod tests {
         // An old catalog without the fields lists every film.
         let old = Stock::new(&json!({"id": "x", "name": "X"}));
         assert!(!old.fotufilm && old.manufacturer_data);
+    }
+
+    /// The welcome card (ticket 56): opening it lists both film families and
+    /// leaves the theme and sheet as they were; closing it saves the flag
+    /// at once, and the next launch doesn't show it. In a child process with
+    /// its own settings folder, since it writes the settings file.
+    #[test]
+    fn the_welcome_turns_films_on_and_is_seen_once_closed() {
+        super::harness::isolated(concat!(module_path!(), "::the_welcome_turns_films_on_and_is_seen_once_closed"), || {
+            let updater = Preferences {
+                app_theme: "plain".into(),
+                viewer_sheet: "grey22".into(),
+                show_negs_built_films: false,
+                fotufilm_films: state::FotufilmFilms::Off.key().into(),
+                ..Preferences::default()
+            };
+            updater.save();
+            let prefs = Preferences::load();
+            assert!(crate::session::welcome_wanted(prefs.welcome_seen, false, false), "an older settings file shows it");
+            let mut model = Model::new(prefs);
+            model.welcome_opened();
+            assert!(model.prefs.show_negs_built_films && model.fotufilm_films() == state::FotufilmFilms::All);
+            assert_eq!((model.prefs.app_theme.as_str(), model.prefs.viewer_sheet.as_str()), ("plain", "grey22"));
+            let saved = Preferences::load();
+            assert!(saved.show_negs_built_films && saved.fotufilm_films == "all" && !saved.welcome_seen, "films saved as they change");
+            model.welcome_closed();
+            let next_launch = Preferences::load();
+            assert!(next_launch.welcome_seen);
+            assert!(!crate::session::welcome_wanted(next_launch.welcome_seen, false, false), "not again");
+            assert_eq!(next_launch.app_theme, "plain");
+        });
     }
 
     /// Settings › Show Negs-built films: off by default they're hidden, on

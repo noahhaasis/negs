@@ -431,6 +431,61 @@ impl FotufilmFilms {
     }
 }
 
+/// The two optional film families, counted in the catalog for the welcome
+/// card's words (ticket 56): never typed into them, since the catalog changes
+/// between releases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WelcomeCounts {
+    /// Negs-built camera films (`negs_built && !paper`).
+    pub negs_films: usize,
+    /// Negs-built print films (`negs_built && paper`).
+    pub negs_prints: usize,
+    /// Ported from Fotufilm.
+    pub fotufilm: usize,
+    /// Of those, the ones from the makers' datasheets.
+    pub fotufilm_datasheets: usize,
+    /// Of those, the ones modelled from sample photographs: what Fotufilm
+    /// films › From datasheets hides.
+    pub fotufilm_sampled: usize,
+}
+
+pub fn welcome_counts(stocks: &[Stock]) -> WelcomeCounts {
+    let count = |f: &dyn Fn(&Stock) -> bool| stocks.iter().filter(|s| f(s)).count();
+    let fotufilm = count(&|s| s.fotufilm);
+    let sampled = count(&|s| s.fotufilm && !s.manufacturer_data);
+    WelcomeCounts {
+        negs_films: count(&|s| s.negs_built && !s.paper),
+        negs_prints: count(&|s| s.negs_built && s.paper),
+        fotufilm,
+        fotufilm_datasheets: fotufilm - sampled,
+        fotufilm_sampled: sampled,
+    }
+}
+
+impl WelcomeCounts {
+    /// The Negs-built row's description. Before the catalog arrives there
+    /// are no numbers to give.
+    pub fn negs_built_text(&self) -> String {
+        const TAIL: &str = "Negs made from manufacturers’ datasheets: the Eterna cine films, Pro 160S, Portra 400NC, Velvia 100F and more.";
+        match (self.negs_films, self.negs_prints) {
+            (0, 0) => format!("Films {TAIL}"),
+            (n, 0) => format!("{n} films {TAIL}"),
+            (n, p) => format!("{n} films and {p} print films {TAIL}"),
+        }
+    }
+
+    /// The Fotufilm row's description.
+    pub fn fotufilm_text(&self) -> String {
+        if self.fotufilm == 0 {
+            return "Films ported from Fotufilm, another film simulator. Some follow the makers’ datasheets; others are modelled from sample photographs.".into();
+        }
+        format!(
+            "{} films ported from Fotufilm, another film simulator. {} follow the makers’ datasheets; {} are modelled from sample photographs.",
+            self.fotufilm, self.fotufilm_datasheets, self.fotufilm_sampled
+        )
+    }
+}
+
 /// Grain arrays that stay null until edited, so the film's preset from the
 /// catalog applies (`Stock.grainFields` in `Parameters.swift`).
 pub const GRAIN_STOCK_FIELDS: [&str; 4] = ["rms_granularity", "density_min", "uniformity", "particle_scale_sublayers"];
@@ -1313,6 +1368,57 @@ mod tests {
         assert!(!portra.is_empty() && portra.iter().all(|id| id.contains("portra")), "{portra:?}");
         assert!(ids("gold 400").is_empty());
         assert!(ids("slide").iter().all(|id| stocks.iter().any(|s| &s.id == id && s.positive)));
+    }
+
+    #[test]
+    fn welcome_counts_name_the_families() {
+        let stock = |id: &str, paper: bool, fotufilm: bool, manufacturer_data: bool, negs_built: bool| Stock {
+            id: id.into(), name: id.into(), paper, positive: false, bw: false, target: String::new(), times: vec![], grain: Value::Null, fotufilm, manufacturer_data, negs_built, cine_print: false,
+        };
+        let stocks = vec![
+            stock("portra", false, false, true, false),
+            stock("eterna", false, false, true, true),
+            stock("pro160s", false, false, true, true),
+            stock("cp3513", true, false, true, true),
+            stock("sheet", false, true, true, false),
+            stock("sampled", false, true, false, false),
+        ];
+        let c = welcome_counts(&stocks);
+        assert_eq!(c, WelcomeCounts { negs_films: 2, negs_prints: 1, fotufilm: 2, fotufilm_datasheets: 1, fotufilm_sampled: 1 });
+        assert_eq!(c.negs_built_text(), "2 films and 1 print films Negs made from manufacturers’ datasheets: the Eterna cine films, Pro 160S, Portra 400NC, Velvia 100F and more.");
+        assert_eq!(c.fotufilm_text(), "2 films ported from Fotufilm, another film simulator. 1 follow the makers’ datasheets; 1 are modelled from sample photographs.");
+        let no_prints = WelcomeCounts { negs_prints: 0, ..c };
+        assert!(no_prints.negs_built_text().starts_with("2 films Negs made from manufacturers’"));
+        // No catalog yet: no numbers.
+        let none = WelcomeCounts::default();
+        assert!(none.negs_built_text().starts_with("Films Negs made") && none.fotufilm_text().starts_with("Films ported"));
+    }
+
+    /// The helper's own catalog: the counts add up, and the sampled films
+    /// are those Fotufilm films › From datasheets hides. Skipped without a
+    /// release helper.
+    #[test]
+    fn welcome_counts_add_up_in_the_live_catalog() {
+        let Ok(paths) = crate::engine::EnginePaths::locate() else {
+            eprintln!("skipped: build the release helper first");
+            return;
+        };
+        let engine = crate::engine::EngineClient::start(paths).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        engine.request(json!({"command": "catalog"}), crate::engine::timeout_for("catalog"), move |result| {
+            let _ = sender.send(result);
+        });
+        let catalog = receiver.recv().unwrap().unwrap().1;
+        engine.stop();
+        let stocks: Vec<Stock> = catalog["profiles"].as_array().map(|a| a.iter().map(Stock::new).collect()).unwrap_or_default();
+        let c = welcome_counts(&stocks);
+        eprintln!("{c:?}");
+        assert!(c.negs_films > 0 && c.negs_prints > 0 && c.fotufilm > 0 && c.fotufilm_sampled > 0, "{c:?}");
+        assert_eq!(c.negs_films + c.negs_prints, stocks.iter().filter(|s| s.negs_built).count());
+        assert_eq!(c.fotufilm_datasheets + c.fotufilm_sampled, c.fotufilm);
+        let hidden = stocks.iter().filter(|s| !FotufilmFilms::Datasheets.lists(s)).count();
+        assert_eq!(c.fotufilm_sampled, hidden, "the sampled films are what From datasheets hides");
+        assert_eq!(c.fotufilm, stocks.iter().filter(|s| !FotufilmFilms::Off.lists(s)).count(), "and every port is what None hides");
     }
 
     #[test]

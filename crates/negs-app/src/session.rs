@@ -277,6 +277,14 @@ pub struct Preferences {
     pub batch_naming: String,
     pub batch_custom_name: String,
     pub batch_existing: String,
+    /// The first-run welcome card (theme, sheet, films) was closed. Old
+    /// settings files lack it, so people updating see the card once too.
+    pub welcome_seen: bool,
+}
+
+/// `Preferences::welcome_wanted` without the environment.
+pub fn welcome_wanted(seen: bool, profile_dir: bool, forced: bool) -> bool {
+    forced || !(seen || profile_dir)
 }
 
 fn darkroom() -> String {
@@ -346,6 +354,7 @@ impl Default for Preferences {
             batch_custom_name: "{name}_{film}".into(),
             batch_existing: "number".into(),
             settings_tab: "Photographs".into(),
+            welcome_seen: false,
         }
     }
 }
@@ -407,6 +416,14 @@ impl Preferences {
     pub fn choose_tab(&mut self, tab: &str) {
         self.inspector_tab = tab.into();
         self.inspector_tab_chosen = true;
+    }
+
+    /// The welcome card opens at launch: once, until closed. Never with
+    /// `NEGS_PROFILE_DIR` (tests, benchmarks and screenshot instances start
+    /// from fresh settings every time), unless `NEGS_WELCOME=1` forces it.
+    pub fn welcome_wanted(&self) -> bool {
+        let forced = std::env::var("NEGS_WELCOME").is_ok_and(|v| v == "1");
+        welcome_wanted(self.welcome_seen, std::env::var_os("NEGS_PROFILE_DIR").is_some(), forced)
     }
 
     pub fn limits_preview(&self) -> bool {
@@ -627,6 +644,27 @@ mod tests {
         assert!(!kept.fresh_edits && !kept.match_new_photos && kept.limits_preview());
         let text = serde_json::to_string(&kept).unwrap();
         assert!(text.contains(r#""freshEditsForNewPhotos":false"#) && text.contains(r#""autoPlaceNewImages":false"#));
+    }
+
+    /// The welcome card's flag: off for new users and for settings files
+    /// from before it, stored as `welcomeSeen`.
+    #[test]
+    fn welcome_seen_defaults_off_and_round_trips() {
+        assert!(!Preferences::default().welcome_seen);
+        let older: Preferences = serde_json::from_str(r#"{"appTheme": "contactSheet", "showNegsBuiltFilms": false}"#).unwrap();
+        assert!(!older.welcome_seen, "people updating see the card too");
+        let seen = Preferences { welcome_seen: true, ..Preferences::default() };
+        let text = serde_json::to_string(&seen).unwrap();
+        assert!(text.contains(r#""welcomeSeen":true"#), "{text}");
+        assert!(serde_json::from_str::<Preferences>(&text).unwrap().welcome_seen);
+    }
+
+    #[test]
+    fn the_welcome_shows_once_and_never_under_a_profile_dir() {
+        assert!(welcome_wanted(false, false, false), "first launch");
+        assert!(!welcome_wanted(true, false, false), "closed once");
+        assert!(!welcome_wanted(false, true, false), "tests and benchmarks");
+        assert!(welcome_wanted(true, true, true), "NEGS_WELCOME=1");
     }
 
     #[test]
