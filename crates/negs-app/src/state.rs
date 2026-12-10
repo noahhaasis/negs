@@ -462,6 +462,67 @@ pub fn welcome_counts(stocks: &[Stock]) -> WelcomeCounts {
     }
 }
 
+/// One of the two optional film families, for the welcome card's film list
+/// (canvas R32 artboard A2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilmFamily {
+    NegsBuilt,
+    Fotufilm,
+}
+
+impl FilmFamily {
+    pub const ALL: [FilmFamily; 2] = [FilmFamily::NegsBuilt, FilmFamily::Fotufilm];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::NegsBuilt => "Negs-built",
+            Self::Fotufilm => "Fotufilm",
+        }
+    }
+
+    pub fn holds(self, stock: &Stock) -> bool {
+        match self {
+            Self::NegsBuilt => stock.negs_built,
+            Self::Fotufilm => stock.fotufilm,
+        }
+    }
+
+    /// How many films it holds, print films included.
+    pub fn count(self, counts: &WelcomeCounts) -> usize {
+        match self {
+            Self::NegsBuilt => counts.negs_films + counts.negs_prints,
+            Self::Fotufilm => counts.fotufilm,
+        }
+    }
+}
+
+/// Modelled from sample photographs rather than the maker's data: what
+/// Fotufilm films › From datasheets hides.
+pub fn sampled(stock: &Stock) -> bool {
+    stock.fotufilm && !stock.manufacturer_data
+}
+
+/// A family's films by kind, each kind in catalog (name) order: colour
+/// negative, cine negative (printed on a motion-picture print), slide,
+/// black and white, then print films and papers.
+pub fn family_groups(stocks: &[Stock], family: FilmFamily) -> Vec<StockGroup<'_>> {
+    let cinema: Vec<&str> = stocks.iter().filter(|s| s.is_motion_picture_print()).map(|s| s.id.as_str()).collect();
+    let held: Vec<&Stock> = stocks.iter().filter(|s| family.holds(s)).collect();
+    group(&held, &["Colour negative", "Cine negative", "Slide", "Black and white", "Print film", "Paper"], |s| {
+        if s.paper {
+            if s.is_motion_picture_print() { "Print film" } else { "Paper" }
+        } else if s.bw {
+            "Black and white"
+        } else if s.positive {
+            "Slide"
+        } else if cinema.contains(&s.target.as_str()) {
+            "Cine negative"
+        } else {
+            "Colour negative"
+        }
+    })
+}
+
 impl WelcomeCounts {
     /// The Negs-built row's description. Before the catalog arrives there
     /// are no numbers to give.
@@ -1419,6 +1480,40 @@ mod tests {
         let hidden = stocks.iter().filter(|s| !FotufilmFilms::Datasheets.lists(s)).count();
         assert_eq!(c.fotufilm_sampled, hidden, "the sampled films are what From datasheets hides");
         assert_eq!(c.fotufilm, stocks.iter().filter(|s| !FotufilmFilms::Off.lists(s)).count(), "and every port is what None hides");
+        // The film list holds each family's films once, under the kinds the card names.
+        for family in FilmFamily::ALL {
+            let groups = family_groups(&stocks, family);
+            eprintln!("{family:?}: {:?}", groups.iter().map(|g| (g.title, g.stocks.len())).collect::<Vec<_>>());
+            assert_eq!(groups.iter().map(|g| g.stocks.len()).sum::<usize>(), family.count(&c));
+        }
+        let titles = |family| family_groups(&stocks, family).iter().map(|g| g.title).collect::<Vec<_>>();
+        assert_eq!(titles(FilmFamily::NegsBuilt), ["Colour negative", "Cine negative", "Slide", "Print film"]);
+        assert_eq!(titles(FilmFamily::Fotufilm), ["Colour negative", "Cine negative", "Slide", "Black and white"]);
+    }
+
+    #[test]
+    fn family_groups_sort_films_by_kind() {
+        let stock = |id: &str, paper: bool, positive: bool, bw: bool, target: &str, fotufilm: bool, negs_built: bool| Stock {
+            id: id.into(), name: id.into(), paper, positive, bw, target: target.into(), times: vec![], grain: Value::Null, fotufilm, manufacturer_data: id != "sampled", negs_built, cine_print: paper,
+        };
+        let stocks = vec![
+            stock("cp", true, false, false, "", false, true),
+            stock("eterna", false, false, false, "cp", false, true),
+            stock("pro", false, false, false, "endura", false, true),
+            stock("velvia", false, true, false, "", false, true),
+            stock("sampled", false, false, false, "endura", true, false),
+            stock("hp5", false, false, true, "mg", true, false),
+            stock("gold", false, false, false, "endura", false, false),
+        ];
+        let named = |family| -> Vec<(&str, Vec<String>)> {
+            family_groups(&stocks, family).into_iter().map(|g| (g.title, g.stocks.iter().map(|s| s.id.clone()).collect())).collect()
+        };
+        assert_eq!(
+            named(FilmFamily::NegsBuilt),
+            [("Colour negative", vec!["pro".to_string()]), ("Cine negative", vec!["eterna".into()]), ("Slide", vec!["velvia".into()]), ("Print film", vec!["cp".into()])]
+        );
+        assert_eq!(named(FilmFamily::Fotufilm), [("Colour negative", vec!["sampled".to_string()]), ("Black and white", vec!["hp5".into()])]);
+        assert!(sampled(&stocks[4]) && !sampled(&stocks[5]) && !sampled(&stocks[1]));
     }
 
     #[test]
