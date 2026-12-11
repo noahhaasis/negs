@@ -126,6 +126,9 @@ pub struct CompareView {
     actual: bool,
     relative: f64,
     centre: (f64, f64),
+    /// A double click's point, as fractions of the frame it fell in: the
+    /// next 100% keeps it under the pointer.
+    anchor: Option<(f64, f64)>,
     zoom_command: u64,
     /// How far a DIP moves the centre across the open photograph.
     pan_unit: (f64, f64),
@@ -242,6 +245,16 @@ pub fn actual(frame: (f64, f64), image: (f64, f64), centre: (f64, f64)) -> (f64,
     (relative, centre, (sw / iw / fw, sh / ih / fh))
 }
 
+/// The centre at 100% that keeps the point at `q` (fractions of the frame,
+/// which the fitted photograph fills) under the pointer; `actual` then
+/// clamps it to what can be seen.
+pub fn anchored_centre(frame: (f64, f64), image: (f64, f64), q: (f64, f64)) -> (f64, f64) {
+    let (relative, _, _) = actual(frame, image, q);
+    let (_, _, sw, sh) = shown_part(frame, image, relative, q);
+    let (shown_x, shown_y) = (sw / image.0.max(1.0), sh / image.1.max(1.0));
+    (q.0 - (q.0 - 0.5) * shown_x, q.1 - (q.1 - 0.5) * shown_y)
+}
+
 /// The knob on the slider's line: within 16 DIPs of its middle.
 pub fn on_knob(frame: Rect, split: f64, p: Point) -> bool {
     let line = frame.x + frame.width * split;
@@ -311,6 +324,9 @@ pub fn sync(app: &mut NegsApp) {
         view.zoom_command = app.model.zoom_command;
         view.actual = !app.model.fit_image;
         view.centre = (0.5, 0.5);
+        if !view.actual {
+            view.anchor = None;
+        }
     }
 }
 
@@ -363,7 +379,11 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
         let (relative, centre) = match (&v.shown[open], v.actual) {
             (Some(s), true) => {
                 let f = frames[open];
-                let (relative, centre, unit) = actual((f.width * sf, f.height * sf), (s.width as f64, s.height as f64), v.centre);
+                let (frame, image) = ((f.width * sf, f.height * sf), (s.width as f64, s.height as f64));
+                if let Some(q) = v.anchor.take() {
+                    v.centre = anchored_centre(frame, image, q);
+                }
+                let (relative, centre, unit) = actual(frame, image, v.centre);
                 v.centre = centre;
                 v.pan_unit = (unit.0 * sf, unit.1 * sf);
                 (relative, centre)
@@ -777,8 +797,10 @@ pub fn mouse_down(app: &mut NegsApp, p: Point, clicks: usize) -> Option<Target> 
     let v = &mut app.compare;
     let i = v.frames.iter().position(|f| f.contains(p))?;
     if clicks >= 2 {
-        // Fit ↔ 100%, both photographs.
+        // Fit ↔ 100%, both photographs, about the point clicked.
         let fit = !app.model.fit_image;
+        let f = v.frames[i];
+        v.anchor = (!fit).then(|| ((p.x - f.x) / f.width.max(1.0), (p.y - f.y) / f.height.max(1.0)));
         app.model.zoom(fit);
         v.press = None;
         return None;
@@ -916,6 +938,23 @@ pub fn take_offer(app: &mut NegsApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_double_click_keeps_the_point_clicked_under_the_pointer() {
+        let (frame, image) = ((600.0, 400.0), (3000.0, 2000.0));
+        // Where the point at `q` of the photograph shows in the frame.
+        let shows_at = |centre: (f64, f64), q: (f64, f64)| {
+            let (relative, centre, _) = actual(frame, image, centre);
+            let (sx, sy, sw, sh) = shown_part(frame, image, relative, centre);
+            ((q.0 * image.0 - sx) / sw, (q.1 * image.1 - sy) / sh)
+        };
+        // Zooming in about a point on the photograph never goes past its
+        // edges, so even near a corner it holds exactly.
+        for q in [(0.3, 0.6), (0.5, 0.5), (0.2, 0.15), (0.02, 0.98), (1.0, 0.0)] {
+            let at = shows_at(anchored_centre(frame, image, q), q);
+            assert!((at.0 - q.0).abs() < 1e-9 && (at.1 - q.1).abs() < 1e-9, "{q:?} shows at {at:?}");
+        }
+    }
 
     #[test]
     fn at_one_hundred_percent_the_open_photograph_is_a_pixel_to_a_pixel() {

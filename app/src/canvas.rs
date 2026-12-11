@@ -525,6 +525,18 @@ impl CanvasState {
         self.last_motion_at = None;
     }
 
+    /// 100% keeping the photograph's point under `at` (window DIPs) where it
+    /// is, as a double click on it does; from fitted, `zoom` holds the
+    /// fitted scale the last frame drew.
+    pub fn set_actual_size_at(&mut self, at: (f64, f64)) {
+        let shown = self.zoom.max(MIN_ZOOM);
+        let pan = self.pan;
+        self.set_actual_size();
+        self.zoom = shown;
+        self.pan = pan;
+        self.apply_zoom_at(1.0 / shown, at);
+    }
+
     /// Multiplies zoom by `factor`, clamping to `MIN_ZOOM..=MAX_ZOOM`.
     pub fn zoom_by(&mut self, factor: f64) {
         self.zoom_glide = None;
@@ -2352,7 +2364,7 @@ fn mouse_down(this: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, c
             && !this.canvas.hide_photo
             && !this.canvas.dropping;
         match double_click_action(this.canvas.print_rect, p, over_split, can_grid) {
-            DoubleClickAction::ZoomToggle => this.toggle_zoom_fit(cx),
+            DoubleClickAction::ZoomToggle => this.toggle_zoom_fit(Some((x, y)), cx),
             DoubleClickAction::ShowGrid => this.show_grid(window, cx),
             DoubleClickAction::None => {}
         }
@@ -2764,6 +2776,31 @@ mod tests {
             assert!((after.0 - before.0).abs() < 1e-9, "x drifted: {before:?} vs {after:?}");
             assert!((after.1 - before.1).abs() < 1e-9, "y drifted: {before:?} vs {after:?}");
         }
+    }
+
+    #[test]
+    fn actual_size_at_keeps_the_point_double_clicked_where_it_was() {
+        let mut state = CanvasState::default();
+        state.last_canvas_bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1000.0), px(722.0)),
+        };
+        state.scale_factor = 2.0;
+        // Fitted: the last frame drew it at a quarter.
+        state.zoom = 0.25;
+        state.fit = true;
+
+        let at = (300.0, 520.0);
+        let band = print::band(rect_of(state.last_canvas_bounds));
+        let doc_point = |s: &CanvasState| {
+            ((at.0 - band.mid_x()) * 2.0 / s.zoom - s.pan.0, (at.1 - band.mid_y()) * 2.0 / s.zoom - s.pan.1)
+        };
+        let before = doc_point(&state);
+        state.set_actual_size_at(at);
+        assert!(!state.fit);
+        assert_eq!(state.zoom, 1.0);
+        let after = doc_point(&state);
+        assert!((after.0 - before.0).abs() < 1e-9 && (after.1 - before.1).abs() < 1e-9, "{before:?} vs {after:?}");
     }
 
     #[test]

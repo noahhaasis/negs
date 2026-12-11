@@ -825,7 +825,9 @@ impl NegsApp {
         cx.notify();
     }
 
-    pub fn toggle_zoom_fit(&mut self, cx: &mut Context<Self>) {
+    /// Fit ↔ 100%: about the point under `at` (window DIPs) for a double
+    /// click on the photograph, else about its middle.
+    pub fn toggle_zoom_fit(&mut self, at: Option<(f64, f64)>, cx: &mut Context<Self>) {
         if self.model.source.is_none() || self.model.cropping() {
             return;
         }
@@ -838,7 +840,10 @@ impl NegsApp {
             return;
         }
         if self.canvas.fit {
-            self.canvas.set_actual_size();
+            match at {
+                Some(at) => self.canvas.set_actual_size_at(at),
+                None => self.canvas.set_actual_size(),
+            }
             self.model.fit_image = false;
         } else {
             self.canvas.reset_fit();
@@ -1611,7 +1616,7 @@ impl gpui::Render for NegsApp {
                 this.toggle_split_mode(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleZoomFit, _window, cx| {
-                this.toggle_zoom_fit(cx);
+                this.toggle_zoom_fit(None, cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, _window, cx| {
                 if this.grid.covers() {
