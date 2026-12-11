@@ -264,12 +264,36 @@ pub struct SettingsView {
     lit: Option<usize>,
     /// The open list's scroll, to keep the lit option in view.
     options_scroll: gpui::ScrollHandle,
+    /// The page on screen: the tab and open list. A tab or list that changes
+    /// the page's height waits here until the window has its new height
+    /// (`render`), so no frame shows it cut off or with a gap under it.
+    shown: (Tab, Option<List>),
+    /// The waiting page and its height, as `measured`, once laid out.
+    next_height: Option<((Tab, Option<List>), f32)>,
+    /// When the waiting page began to wait.
+    waiting_since: Option<std::time::Instant>,
 }
 
 impl SettingsView {
     fn new(app: Entity<NegsApp>, cx: &mut Context<Self>) -> Self {
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        let mut view = SettingsView { app, focus: cx.focus_handle(), open: None, sent: [None, None], deleting: false, thumbnail_bytes: None, emptying: false, measured: 0.0, ring: Ring::default(), lit: None, options_scroll: gpui::ScrollHandle::new() };
+        let shown = (Tab::parse(&app.read(cx).model.prefs.settings_tab), None);
+        let mut view = SettingsView {
+            app,
+            focus: cx.focus_handle(),
+            open: None,
+            sent: [None, None],
+            deleting: false,
+            thumbnail_bytes: None,
+            emptying: false,
+            measured: 0.0,
+            ring: Ring::default(),
+            lit: None,
+            options_scroll: gpui::ScrollHandle::new(),
+            shown,
+            next_height: None,
+            waiting_since: None,
+        };
         view.measure_sent(cx);
         view.measure_thumbnails(cx);
         view
@@ -356,6 +380,32 @@ impl SettingsView {
                 }
             }
         });
+    }
+
+    /// Shows the waiting page once the window has its height (the frame
+    /// that draws the window at its new size draws the page in it), or
+    /// after `PAGE_WAIT` if it never gets it.
+    fn settle_page(&mut self, wanted: (Tab, Option<List>), window: &Window, cx: &mut Context<Self>) {
+        if self.shown == wanted {
+            self.next_height = None;
+            self.waiting_since = None;
+            return;
+        }
+        let have = f32::from(window.viewport_size().height);
+        let fits = self.next_height.is_some_and(|(page, h)| page == wanted && ((h + BAND).ceil() - have).abs() <= 0.5);
+        let late = self.waiting_since.is_some_and(|t| t.elapsed() >= PAGE_WAIT);
+        if fits || late {
+            self.shown = wanted;
+            self.next_height = None;
+            self.waiting_since = None;
+        } else if self.waiting_since.is_none() {
+            self.waiting_since = Some(std::time::Instant::now());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PAGE_WAIT).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
     }
 
     fn tab(&self, cx: &App) -> Tab {
@@ -509,6 +559,277 @@ impl SettingsView {
             go(self, cx);
         }
     }
+
+    /// Page `tab`'s rows, with `open`'s choices under its row. `live` is the
+    /// page on screen; otherwise it is laid out only to be measured, its
+    /// stops on a ring of their own (`render`).
+    fn page(&self, tab: Tab, open: Option<List>, ring: &Ring, live: bool, window: &Window, cx: &Context<Self>) -> gpui::Div {
+        let app = self.app.read(cx);
+        let theme = app.theme.clone();
+        let model = &app.model;
+        let kinds = model.lightroom_kinds();
+        let (paper, label, dim, line) = (theme.paper, theme.label, theme.dim, theme.line);
+        let (value_font, value_size) = theme.serif_spec(14.5, 400.0, false);
+        let app_data_wait = app.app_data_busy().then_some("Wait for the current save or export to finish before removing app data.");
+        let shown_kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| self.lightroom_shown(&kinds, *k)).collect();
+        let mut page = div().relative().flex().flex_col().flex_none().w(px(WIDTH));
+        let mut in_section = false;
+        for (i, row) in rows(tab).into_iter().enumerate() {
+            let shown = match row {
+                Row::Section("Lightroom") => !shown_kinds.is_empty(),
+                Row::Hint(Hint::AppDataBusy) => app_data_wait.is_some(),
+                Row::Lightroom(k) | Row::Hint(Hint::Lightroom(k)) => shown_kinds.contains(&k),
+                _ => true,
+            };
+            if !shown {
+                continue;
+            }
+            let el: AnyElement = match row {
+                Row::Section(title) => {
+                    let head = section(title, !in_section, &theme, window);
+                    in_section = true;
+                    head
+                }
+                Row::Hint(Hint::AppDataBusy) => {
+                    // A reason, in `label` (`HintText(reason:)`).
+                    let (font, size_) = theme.serif_spec(13.0, 400.0, true);
+                    div().w_full().px(px(GUTTER)).pb(px(7.0)).font(font).text_size(px(size_)).line_height(px(13.5)).text_color(label).child(app_data_wait.unwrap_or_default()).into_any_element()
+                }
+                Row::Hint(h) => hint(hint_text(model, theme.name, h), h == Hint::Lightroom(Kind::Classic), &theme),
+                Row::Thumbnails => button_row(
+                    figure_text(None, self.thumbnail_bytes.map_or_else(|| "…".to_string(), byte_count), Some("of 1 GB"), &theme),
+                    {
+                        let can = !self.emptying && self.thumbnail_bytes.is_some_and(|b| b > 0);
+                        let look = can.then(|| ring.look(Stop::Setting(i, 0), None, paper, window, cx));
+                        let button = render_outlined_button("settings-empty-thumbnails", "Empty Thumbnail Cache", can, None, &theme, cx, |view: &mut SettingsView, _w, cx| view.empty_thumbnails(cx));
+                        stop(look, button)
+                    },
+                ),
+                Row::AppData => {
+                    let app_entity = self.app.clone();
+                    let look = app_data_wait.is_none().then(|| ring.look(Stop::Setting(i, 0), None, paper, window, cx));
+                    button_row(
+                        div().into_any_element(),
+                        stop(
+                            look,
+                            render_outlined_button("settings-remove-app-data", "Remove All App Data and Quit…", app_data_wait.is_none(), None, &theme, cx, move |_: &mut SettingsView, _window, cx| {
+                                app_entity.update(cx, |app, cx| app.remove_app_data(cx));
+                            }),
+                        ),
+                    )
+                }
+                Row::Tick(title, tick) => {
+                    let on = ticked(model, tick);
+                    let group: SharedString = format!("settings-tick-{i}").into();
+                    let look = ring.look(Stop::Setting(i, 0), None, paper, window, cx);
+                    look.wrap(div()
+                        .id(("settings-tick", i))
+                        .group(group.clone())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .h(px(ROW_HEIGHT))
+                        .px(px(GUTTER))
+                        .cursor_pointer()
+                        .child(row_label(title, false, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)))
+                        .child(render_tick_box(format!("settings-box-{i}").into(), on, false, &theme, cx, |_: &mut SettingsView, _, _, _| {}))
+                        .on_click(cx.listener(move |view, _, _w, cx| view.change(cx, move |app, _| set_tick(&mut app.model, tick, !on)))))
+                }
+                Row::List(title, List::NewPaper) if model.new_photo_film_is_slide() => {
+                    // A slide is scanned, without a paper: struck through.
+                    let name = model.new_photo_paper_choices().into_iter().find(|(id, _)| *id == model.new_photo_stocks().1).map(|(_, n)| n).unwrap_or_default();
+                    let (plain, accent) = (theme.tokens.plain, theme.accent);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div().flex().items_center().gap(px(8.0)).h(px(ROW_HEIGHT)).px(px(GUTTER)).child(row_label(title, false, &theme).flex_1()).child(
+                                div()
+                                    .relative()
+                                    .font(value_font.clone())
+                                    .text_size(px(value_size))
+                                    .text_color(dim)
+                                    .child(name)
+                                    .child(
+                                        gpui::canvas(
+                                            |_b, _w, _cx| {},
+                                            move |b: Bounds<gpui::Pixels>, (), window, _cx| {
+                                                let r = Bounds { origin: gpui::point(b.origin.x, b.origin.y + b.size.height * 0.5 - px(1.5)), size: size(b.size.width, px(5.0)) };
+                                                crate::marks_gpui::paint_pencil(window, r, plain, 1.8, accent);
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    ),
+                            ),
+                        )
+                        .child(hint("not printed — scanning the film", false, &theme))
+                        .into_any_element()
+                }
+                Row::List(title, list) => {
+                    let (choices, chosen, enabled) = list_choices(model, list);
+                    let shown_name = choices.iter().find(|(id, _)| *id == chosen).map(|(_, n)| n.clone()).unwrap_or_else(|| "—".into());
+                    let open = open == Some(list);
+                    let group: SharedString = format!("settings-list-{i}").into();
+                    // `ChoiceRow`: the label, then the value in the serif and ⌄.
+                    let look = enabled.then(|| ring.look(Stop::Setting(i, 0), None, paper, window, cx));
+                    let mut el = div().flex().flex_col().child(stop(
+                        look,
+                        div()
+                            .id(("settings-list", i))
+                            .group(group.clone())
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .h(px(ROW_HEIGHT))
+                            .px(px(GUTTER))
+                            .when(!enabled, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
+                            .child(row_label(title, open, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(div().min_w_0().font(value_font.clone()).text_size(px(value_size)).text_color(paper).map(crate::theme_gpui::one_line).child(shown_name))
+                                    .child(crate::widgets::controls::render_caret(if open { paper } else { dim })),
+                            )
+                            .when(enabled, |d| {
+                                d.cursor_pointer().on_click(cx.listener(move |view, _, _w, cx| {
+                                    view.open = if view.open == Some(list) { None } else { Some(list) };
+                                    view.lit = None;
+                                    cx.notify();
+                                }))
+                            }),
+                    ));
+                    if open {
+                        // The choices under the row, as a menu would list them.
+                        let (option_font, option_size) = theme.serif_spec(14.0, 400.0, false);
+                        let mut options = div()
+                            .id(("settings-options", i))
+                            .mx(px(GUTTER))
+                            .mb(px(6.0))
+                            .py(px(4.0))
+                            .max_h(px(240.0))
+                            .overflow_y_scroll()
+                            .when(live, |d| d.track_scroll(&self.options_scroll))
+                            .flex()
+                            .flex_col()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(line)
+                            .bg(hex(theme.tokens.hex.bg))
+                            .shadow_md();
+                        for (j, (id, name)) in choices.into_iter().enumerate() {
+                            let on = id == chosen;
+                            let lit = live && self.lit == Some(j);
+                            options = options.child(
+                                div()
+                                    .id(("settings-option", j))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .h(px(24.0))
+                                    .px(px(10.0))
+                                    .cursor_pointer()
+                                    .when(lit, |d| d.bg(theme.subtle_hover))
+                                    .hover(|s| s.bg(theme.subtle_hover))
+                                    .child(div().w(px(10.0)).text_size(px(11.0)).text_color(label).child(if on { "✓" } else { "" }))
+                                    .child(div().font(option_font.clone()).text_size(px(option_size)).text_color(if on { paper } else { label }).map(crate::theme_gpui::one_line).child(name))
+                                    .on_click(cx.listener(move |view, _, _w, cx| view.choose(list, id.clone(), cx))),
+                            );
+                        }
+                        el = el.child(options);
+                    }
+                    el.into_any_element()
+                }
+                Row::Updates if crate::updates::configured() => button_row(
+                    crate::updates::last_check().map_or_else(|| div().into_any_element(), |when| figure_text(Some("Last checked"), when, None, &theme)),
+                    stop(Some(ring.look(Stop::Setting(i, 0), None, paper, window, cx)), render_outlined_button("settings-check-updates", "Check for Updates…", true, None, &theme, cx, |_: &mut SettingsView, _w, _cx| crate::updates::check(true))),
+                ),
+                Row::Updates => div().flex().items_center().min_h(px(ROW_HEIGHT)).px(px(GUTTER)).child(row_label("Updates are not configured for this build.", false, &theme)).into_any_element(),
+                Row::Lightroom(kind) => {
+                    let bytes = self.sent[kind as usize];
+                    let can = !self.deleting && !model.batch_running() && bytes.is_some_and(|b| b > 0);
+                    let lead = (shown_kinds.len() > 1).then(|| kind.title());
+                    let title = if self.deleting { "Deleting…" } else if kind == Kind::Classic { "Delete Copies…" } else { "Delete Sent Copies" };
+                    button_row(
+                        figure_text(lead, bytes.map_or_else(|| "…".to_string(), byte_count), Some("sent"), &theme),
+                        stop(
+                            can.then(|| ring.look(Stop::Setting(i, 0), None, paper, window, cx)),
+                            render_outlined_button(format!("settings-delete-sent-{i}"), title, can, None, &theme, cx, move |view: &mut SettingsView, window, cx| view.delete_sent(kind, window, cx)),
+                        ),
+                    )
+                }
+                Row::Themes => {
+                    // Three to a row, the chosen one ringed in the pencil.
+                    let mut grid = div().flex().flex_col().gap(px(12.0)).px(px(GUTTER)).pt(px(12.0)).pb(px(8.0));
+                    for (line_no, row_names) in ThemeName::ALL.chunks(3).enumerate() {
+                        let mut line_el = div().flex().items_start().gap(px(12.0));
+                        for (k, name) in row_names.iter().enumerate() {
+                            let name = *name;
+                            // The swatches of a line are a row of choices: ← → stay in it.
+                            let look = ring.look(Stop::Setting(i, (line_no * 3 + k) as u8), Some(line_no), paper, window, cx);
+                            let t = crate::theme_gpui::GpuiTheme::from_name(name);
+                            let on = name == theme.name;
+                            let (name_font, name_size) = theme.serif_spec(14.0, if on { 700.0 } else { 400.0 }, false);
+                            let group: SharedString = format!("settings-theme-{}", name.key()).into();
+                            let (plain, accent) = (theme.tokens.plain, theme.accent);
+                            line_el = line_el.child(look.wrapper(
+                                div()
+                                    .id(group.clone())
+                                    .group(group.clone())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(7.0))
+                                    .cursor_pointer()
+                                    .tooltip(crate::tooltip::tip(theme_hint(name), &theme))
+                                    .child(div().relative().child(theme_miniature(&t, 62.0)).when(on, |d| {
+                                        d.child(
+                                            gpui::canvas(
+                                                |_b, _w, _cx| {},
+                                                move |b: Bounds<gpui::Pixels>, (), window, _cx| {
+                                                    crate::marks_gpui::paint_ring(window, b, negs_marks::Radii::BOX, -1.0, plain, accent);
+                                                },
+                                            )
+                                            .absolute()
+                                            .left(px(-7.0))
+                                            .right(px(-7.0))
+                                            .top(px(-6.0))
+                                            .bottom(px(-6.0)),
+                                        )
+                                    }))
+                                    .child(
+                                        div()
+                                            .font(name_font)
+                                            .text_size(px(name_size))
+                                            // SwiftUI's line, not GPUI's 1.618.
+                                            .line_height(px(name_size * 1.25))
+                                            .text_color(if on { paper } else { dim })
+                                            .when(!on, |d| d.group_hover(group, move |s| s.text_color(label)))
+                                            .child(name.title()),
+                                    )
+                                    .on_click(cx.listener(move |view, _, _w, cx| view.change(cx, move |app, cx| app.set_theme(name, cx)))),
+                                true,
+                            ).flex_1().min_w_0());
+                        }
+                        for _ in row_names.len()..3 {
+                            line_el = line_el.child(div().flex_1());
+                        }
+                        grid = grid.child(line_el);
+                    }
+                    grid.into_any_element()
+                }
+            };
+            page = page.child(el);
+        }
+        if in_section {
+            page = page.child(ink_rule(&theme));
+        }
+        page
+    }
 }
 
 /// `el` as a stop, when it takes input.
@@ -559,6 +880,8 @@ impl Focusable for SettingsView {
 const WIDTH: f32 = 440.0;
 /// The title band over the tabs (`Theme.Size.titleBar`).
 const BAND: f32 = 38.0;
+/// The longest a page waits for the window's new height.
+const PAGE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// A figure in the serif with words before or after it in dim italic
 /// (`FigureText`): "*Last checked* 10 Nov 2026, 21:14", "4.9 MB *sent*".
@@ -639,14 +962,14 @@ pub(crate) fn theme_miniature(t: &crate::theme_gpui::GpuiTheme, height: f32) -> 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ring.begin_frame();
+        let wanted = (self.tab(cx), self.open);
+        self.settle_page(wanted, window, cx);
+        let shown = self.shown;
         let app = self.app.read(cx);
         let theme = app.theme.clone();
-        let tab = Tab::parse(&app.model.prefs.settings_tab);
-        let model = &app.model;
-        let kinds = model.lightroom_kinds();
-        let (paper, label, dim, line) = (theme.paper, theme.label, theme.dim, theme.line);
-        let (value_font, value_size) = theme.serif_spec(14.5, 400.0, false);
-
+        // The tab word follows the page.
+        let tab = shown.0;
+        let (paper, line) = (theme.paper, theme.line);
 
         // The title band: "Settings" in serif 15 600 after the traffic
         // lights (off the Mac a strip to drag by, with Close).
@@ -688,264 +1011,32 @@ impl Render for SettingsView {
             );
         }
 
-        let app_data_wait = app.app_data_busy().then_some("Wait for the current save or export to finish before removing app data.");
-        let shown_kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| self.lightroom_shown(&kinds, *k)).collect();
-        let mut page = div().relative().flex().flex_col().flex_none().w(px(WIDTH));
-        let mut in_section = false;
-        for (i, row) in rows(tab).into_iter().enumerate() {
-            let shown = match row {
-                Row::Section("Lightroom") => !shown_kinds.is_empty(),
-                Row::Hint(Hint::AppDataBusy) => app_data_wait.is_some(),
-                Row::Lightroom(k) | Row::Hint(Hint::Lightroom(k)) => shown_kinds.contains(&k),
-                _ => true,
-            };
-            if !shown {
-                continue;
-            }
-            let el: AnyElement = match row {
-                Row::Section(title) => {
-                    let head = section(title, !in_section, &theme, window);
-                    in_section = true;
-                    head
-                }
-                Row::Hint(Hint::AppDataBusy) => {
-                    // A reason, in `label` (`HintText(reason:)`).
-                    let (font, size_) = theme.serif_spec(13.0, 400.0, true);
-                    div().w_full().px(px(GUTTER)).pb(px(7.0)).font(font).text_size(px(size_)).line_height(px(13.5)).text_color(label).child(app_data_wait.unwrap_or_default()).into_any_element()
-                }
-                Row::Hint(h) => hint(hint_text(model, theme.name, h), h == Hint::Lightroom(Kind::Classic), &theme),
-                Row::Thumbnails => button_row(
-                    figure_text(None, self.thumbnail_bytes.map_or_else(|| "…".to_string(), byte_count), Some("of 1 GB"), &theme),
-                    {
-                        let can = !self.emptying && self.thumbnail_bytes.is_some_and(|b| b > 0);
-                        let look = can.then(|| self.ring.look(Stop::Setting(i, 0), None, paper, window, cx));
-                        let button = render_outlined_button("settings-empty-thumbnails", "Empty Thumbnail Cache", can, None, &theme, cx, |view: &mut SettingsView, _w, cx| view.empty_thumbnails(cx));
-                        stop(look, button)
+        let mut page = self.page(shown.0, shown.1, &self.ring, true, window, cx);
+        // The page to come, laid out unseen under the one on screen, for the
+        // window to take its height first. Its stops are a ring of their own.
+        let waiting = shown != wanted;
+        let next_page = waiting.then(|| {
+            let entity = cx.entity();
+            let next = self.page(wanted.0, wanted.1, &Ring::default(), false, window, cx).child(
+                gpui::canvas(
+                    move |b, window, cx| {
+                        let h = f32::from(b.size.height) + 50.0;
+                        entity.update(cx, |view, _| view.next_height = Some((wanted, h)));
+                        let want = (h + BAND).ceil();
+                        if (want - f32::from(window.viewport_size().height)).abs() > 0.5 {
+                            window.resize(size(px(WIDTH), px(want)));
+                        } else {
+                            // Already the right height: show it in the next frame.
+                            window.on_next_frame(move |_, cx| entity.update(cx, |_, cx| cx.notify()));
+                        }
                     },
-                ),
-                Row::AppData => {
-                    let app_entity = self.app.clone();
-                    let look = app_data_wait.is_none().then(|| self.ring.look(Stop::Setting(i, 0), None, paper, window, cx));
-                    button_row(
-                        div().into_any_element(),
-                        stop(
-                            look,
-                            render_outlined_button("settings-remove-app-data", "Remove All App Data and Quit…", app_data_wait.is_none(), None, &theme, cx, move |_: &mut SettingsView, _window, cx| {
-                                app_entity.update(cx, |app, cx| app.remove_app_data(cx));
-                            }),
-                        ),
-                    )
-                }
-                Row::Tick(title, tick) => {
-                    let on = ticked(model, tick);
-                    let group: SharedString = format!("settings-tick-{i}").into();
-                    let look = self.ring.look(Stop::Setting(i, 0), None, paper, window, cx);
-                    look.wrap(div()
-                        .id(("settings-tick", i))
-                        .group(group.clone())
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .h(px(ROW_HEIGHT))
-                        .px(px(GUTTER))
-                        .cursor_pointer()
-                        .child(row_label(title, false, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)))
-                        .child(render_tick_box(format!("settings-box-{i}").into(), on, false, &theme, cx, |_: &mut SettingsView, _, _, _| {}))
-                        .on_click(cx.listener(move |view, _, _w, cx| view.change(cx, move |app, _| set_tick(&mut app.model, tick, !on)))))
-                }
-                Row::List(title, List::NewPaper) if model.new_photo_film_is_slide() => {
-                    // A slide is scanned, without a paper: struck through.
-                    let name = model.new_photo_paper_choices().into_iter().find(|(id, _)| *id == model.new_photo_stocks().1).map(|(_, n)| n).unwrap_or_default();
-                    let (plain, accent) = (theme.tokens.plain, theme.accent);
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div().flex().items_center().gap(px(8.0)).h(px(ROW_HEIGHT)).px(px(GUTTER)).child(row_label(title, false, &theme).flex_1()).child(
-                                div()
-                                    .relative()
-                                    .font(value_font.clone())
-                                    .text_size(px(value_size))
-                                    .text_color(dim)
-                                    .child(name)
-                                    .child(
-                                        gpui::canvas(
-                                            |_b, _w, _cx| {},
-                                            move |b: Bounds<gpui::Pixels>, (), window, _cx| {
-                                                let r = Bounds { origin: gpui::point(b.origin.x, b.origin.y + b.size.height * 0.5 - px(1.5)), size: size(b.size.width, px(5.0)) };
-                                                crate::marks_gpui::paint_pencil(window, r, plain, 1.8, accent);
-                                            },
-                                        )
-                                        .absolute()
-                                        .inset_0(),
-                                    ),
-                            ),
-                        )
-                        .child(hint("not printed — scanning the film", false, &theme))
-                        .into_any_element()
-                }
-                Row::List(title, list) => {
-                    let (choices, chosen, enabled) = list_choices(model, list);
-                    let shown_name = choices.iter().find(|(id, _)| *id == chosen).map(|(_, n)| n.clone()).unwrap_or_else(|| "—".into());
-                    let open = self.open == Some(list);
-                    let group: SharedString = format!("settings-list-{i}").into();
-                    // `ChoiceRow`: the label, then the value in the serif and ⌄.
-                    let look = enabled.then(|| self.ring.look(Stop::Setting(i, 0), None, paper, window, cx));
-                    let mut el = div().flex().flex_col().child(stop(
-                        look,
-                        div()
-                            .id(("settings-list", i))
-                            .group(group.clone())
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .h(px(ROW_HEIGHT))
-                            .px(px(GUTTER))
-                            .when(!enabled, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
-                            .child(row_label(title, open, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .min_w_0()
-                                    .child(div().min_w_0().font(value_font.clone()).text_size(px(value_size)).text_color(paper).map(crate::theme_gpui::one_line).child(shown_name))
-                                    .child(crate::widgets::controls::render_caret(if open { paper } else { dim })),
-                            )
-                            .when(enabled, |d| {
-                                d.cursor_pointer().on_click(cx.listener(move |view, _, _w, cx| {
-                                    view.open = if view.open == Some(list) { None } else { Some(list) };
-                                    view.lit = None;
-                                    cx.notify();
-                                }))
-                            }),
-                    ));
-                    if open {
-                        // The choices under the row, as a menu would list them.
-                        let (option_font, option_size) = theme.serif_spec(14.0, 400.0, false);
-                        let mut options = div()
-                            .id(("settings-options", i))
-                            .mx(px(GUTTER))
-                            .mb(px(6.0))
-                            .py(px(4.0))
-                            .max_h(px(240.0))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.options_scroll)
-                            .flex()
-                            .flex_col()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(line)
-                            .bg(hex(theme.tokens.hex.bg))
-                            .shadow_md();
-                        for (j, (id, name)) in choices.into_iter().enumerate() {
-                            let on = id == chosen;
-                            let lit = self.lit == Some(j);
-                            options = options.child(
-                                div()
-                                    .id(("settings-option", j))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .h(px(24.0))
-                                    .px(px(10.0))
-                                    .cursor_pointer()
-                                    .when(lit, |d| d.bg(theme.subtle_hover))
-                                    .hover(|s| s.bg(theme.subtle_hover))
-                                    .child(div().w(px(10.0)).text_size(px(11.0)).text_color(label).child(if on { "✓" } else { "" }))
-                                    .child(div().font(option_font.clone()).text_size(px(option_size)).text_color(if on { paper } else { label }).map(crate::theme_gpui::one_line).child(name))
-                                    .on_click(cx.listener(move |view, _, _w, cx| view.choose(list, id.clone(), cx))),
-                            );
-                        }
-                        el = el.child(options);
-                    }
-                    el.into_any_element()
-                }
-                Row::Updates if crate::updates::configured() => button_row(
-                    crate::updates::last_check().map_or_else(|| div().into_any_element(), |when| figure_text(Some("Last checked"), when, None, &theme)),
-                    stop(Some(self.ring.look(Stop::Setting(i, 0), None, paper, window, cx)), render_outlined_button("settings-check-updates", "Check for Updates…", true, None, &theme, cx, |_: &mut SettingsView, _w, _cx| crate::updates::check(true))),
-                ),
-                Row::Updates => div().flex().items_center().min_h(px(ROW_HEIGHT)).px(px(GUTTER)).child(row_label("Updates are not configured for this build.", false, &theme)).into_any_element(),
-                Row::Lightroom(kind) => {
-                    let bytes = self.sent[kind as usize];
-                    let can = !self.deleting && !model.batch_running() && bytes.is_some_and(|b| b > 0);
-                    let lead = (shown_kinds.len() > 1).then(|| kind.title());
-                    let title = if self.deleting { "Deleting…" } else if kind == Kind::Classic { "Delete Copies…" } else { "Delete Sent Copies" };
-                    button_row(
-                        figure_text(lead, bytes.map_or_else(|| "…".to_string(), byte_count), Some("sent"), &theme),
-                        stop(
-                            can.then(|| self.ring.look(Stop::Setting(i, 0), None, paper, window, cx)),
-                            render_outlined_button(format!("settings-delete-sent-{i}"), title, can, None, &theme, cx, move |view: &mut SettingsView, window, cx| view.delete_sent(kind, window, cx)),
-                        ),
-                    )
-                }
-                Row::Themes => {
-                    // Three to a row, the chosen one ringed in the pencil.
-                    let mut grid = div().flex().flex_col().gap(px(12.0)).px(px(GUTTER)).pt(px(12.0)).pb(px(8.0));
-                    for (line_no, row_names) in ThemeName::ALL.chunks(3).enumerate() {
-                        let mut line_el = div().flex().items_start().gap(px(12.0));
-                        for (k, name) in row_names.iter().enumerate() {
-                            let name = *name;
-                            // The swatches of a line are a row of choices: ← → stay in it.
-                            let look = self.ring.look(Stop::Setting(i, (line_no * 3 + k) as u8), Some(line_no), paper, window, cx);
-                            let t = crate::theme_gpui::GpuiTheme::from_name(name);
-                            let on = name == theme.name;
-                            let (name_font, name_size) = theme.serif_spec(14.0, if on { 700.0 } else { 400.0 }, false);
-                            let group: SharedString = format!("settings-theme-{}", name.key()).into();
-                            let (plain, accent) = (theme.tokens.plain, theme.accent);
-                            line_el = line_el.child(look.wrapper(
-                                div()
-                                    .id(group.clone())
-                                    .group(group.clone())
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(7.0))
-                                    .cursor_pointer()
-                                    .tooltip(crate::tooltip::tip(theme_hint(name), &theme))
-                                    .child(div().relative().child(theme_miniature(&t, 62.0)).when(on, |d| {
-                                        d.child(
-                                            gpui::canvas(
-                                                |_b, _w, _cx| {},
-                                                move |b: Bounds<gpui::Pixels>, (), window, _cx| {
-                                                    crate::marks_gpui::paint_ring(window, b, negs_marks::Radii::BOX, -1.0, plain, accent);
-                                                },
-                                            )
-                                            .absolute()
-                                            .left(px(-7.0))
-                                            .right(px(-7.0))
-                                            .top(px(-6.0))
-                                            .bottom(px(-6.0)),
-                                        )
-                                    }))
-                                    .child(
-                                        div()
-                                            .font(name_font)
-                                            .text_size(px(name_size))
-                                            // SwiftUI's line, not GPUI's 1.618.
-                                            .line_height(px(name_size * 1.25))
-                                            .text_color(if on { paper } else { dim })
-                                            .when(!on, |d| d.group_hover(group, move |s| s.text_color(label)))
-                                            .child(name.title()),
-                                    )
-                                    .on_click(cx.listener(move |view, _, _w, cx| view.change(cx, move |app, cx| app.set_theme(name, cx)))),
-                                true,
-                            ).flex_1().min_w_0());
-                        }
-                        for _ in row_names.len()..3 {
-                            line_el = line_el.child(div().flex_1());
-                        }
-                        grid = grid.child(line_el);
-                    }
-                    grid.into_any_element()
-                }
-            };
-            page = page.child(el);
-        }
-        if in_section {
-            page = page.child(ink_rule(&theme));
-        }
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+            div().id("settings-next-page").absolute().top_0().left_0().invisible().child(next)
+        });
         // Measures the page for the window's height.
         let entity = cx.entity();
         page = page.child(
@@ -961,7 +1052,7 @@ impl Render for SettingsView {
                         changed
                     });
                     let want = (h + BAND).ceil();
-                    if changed && (want - f32::from(window.viewport_size().height)).abs() > 0.5 {
+                    if changed && !waiting && (want - f32::from(window.viewport_size().height)).abs() > 0.5 {
                         window.resize(size(px(WIDTH), px(want)));
                     }
                 },
@@ -988,6 +1079,8 @@ impl Render for SettingsView {
             .bg(theme.panel)
             .text_color(paper)
             .font_family(theme.ui_family.clone())
+            // First, so the page on screen is drawn, and hit, over it.
+            .children(next_page)
             .child(band)
             .child(tabs)
             // A column, the page `flex_none`: it keeps its own height, so the window
