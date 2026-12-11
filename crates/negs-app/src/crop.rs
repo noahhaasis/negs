@@ -646,6 +646,19 @@ pub fn saved_ratio(ratios: &[SavedRatio], custom: Size, name: Option<&str>) -> O
     named.or_else(|| ratios.iter().position(|r| r.fits(custom)))
 }
 
+/// The angle that makes the line from `a` to `b`, drawn on the photograph
+/// turned by `angle` (degrees clockwise, y down), level, or plumb when it's
+/// nearer upright; None for a line shorter than `minimum`.
+pub fn level_along(angle: f64, a: Point, b: Point, minimum: f64) -> Option<f64> {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    if dx.hypot(dy) < minimum {
+        return None;
+    }
+    // Its lean from the nearest of level and plumb, clockwise: within ±45°.
+    let lean = (dy.atan2(dx).to_degrees() + 45.0).rem_euclid(90.0) - 45.0;
+    Some((angle - lean).clamp(-MAX_ANGLE, MAX_ANGLE))
+}
+
 /// A flip mirrors the straightening: clockwise as shown is anticlockwise
 /// on the unflipped photograph.
 fn mirrored(angle: f64, flip: bool) -> f64 {
@@ -684,6 +697,11 @@ pub struct CropSession {
     /// The crop when straightening began. The crop shrinks from it to stay on
     /// the turned photograph, and grows back as the angle returns.
     intended: Option<Rect>,
+    /// The Straighten tool is chosen: a drag on the photograph draws a line
+    /// to level it by. A Command-drag draws one without it.
+    pub ruler: bool,
+    /// The line being drawn, its ends in the shown photograph's pixels.
+    pub ruled: Option<[Point; 2]>,
 }
 
 impl CropSession {
@@ -712,6 +730,8 @@ impl CropSession {
             typing: false,
             start,
             intended: None,
+            ruler: false,
+            ruled: None,
         }
     }
 
@@ -852,11 +872,28 @@ impl CropSession {
         self.portrait = self.photo.height > self.photo.width;
     }
 
+    /// Any other way of turning the photograph puts the Straighten tool away.
     pub fn begin_straightening(&mut self) {
+        self.put_away_ruler();
         if self.intended.is_none() {
             self.intended = Some(self.shown());
         }
         self.straightening = true;
+    }
+
+    /// What the canvas says while the Straighten tool waits for a line, as
+    /// Prep's pickers say what to click.
+    pub fn prompt(&self) -> Option<&'static str> {
+        self.ruler.then_some("Drag along something that should be level or upright. Esc puts the tool away.")
+    }
+
+    /// Puts the Straighten tool away and drops a line half drawn; false when
+    /// it wasn't out, as Escape then cancels the crop.
+    pub fn put_away_ruler(&mut self) -> bool {
+        let out = self.ruler || self.ruled.is_some();
+        self.ruler = false;
+        self.ruled = None;
+        out
     }
 
     /// Turns the photograph, shrinking the crop as needed to stay on it.
@@ -869,6 +906,15 @@ impl CropSession {
     pub fn end_straightening(&mut self) {
         self.intended = None;
         self.straightening = false;
+    }
+
+    /// Straightens by the line drawn with the Straighten tool and puts the
+    /// tool away. Lines under `minimum` long change nothing.
+    pub fn straighten_along(&mut self, [a, b]: [Point; 2], minimum: f64) {
+        self.put_away_ruler();
+        if let Some(angle) = level_along(self.angle, a, b, minimum) {
+            self.straighten(angle);
+        }
     }
 
     /// The largest rectangle with the locked ratio, around the current centre.
@@ -1165,5 +1211,34 @@ mod tests {
         }
         // Uncropped and unturned, they're the same point.
         assert_eq!(shown_point(Orientation::new(0, false), &CropSettings::default(), photo, Point { x: 0.25, y: 0.75 }), [0.25, 0.75]);
+    }
+
+    #[test]
+    fn a_ruled_line_comes_out_level_or_plumb() {
+        let p = |x: f64, y: f64| Point { x, y };
+        // A line dropping 5° to the right, on an unturned photograph: turn it back.
+        let (s, c) = 5f64.to_radians().sin_cos();
+        let angle = level_along(0.0, p(0.0, 0.0), p(100.0 * c, 100.0 * s), 10.0).unwrap();
+        assert!((angle + 5.0).abs() < 1e-9, "{angle}");
+        // Drawn either way, the same.
+        assert!((level_along(0.0, p(100.0 * c, 100.0 * s), p(0.0, 0.0), 10.0).unwrap() - angle).abs() < 1e-9);
+        // Nearer upright: made plumb. A post leaning 3° clockwise (its top to the right).
+        let (s, c) = 3f64.to_radians().sin_cos();
+        let angle = level_along(2.0, p(0.0, 100.0), p(100.0 * s, 100.0 - 100.0 * c), 10.0).unwrap();
+        assert!((angle - (2.0 - 3.0)).abs() < 1e-9, "on top of the 2° turn: {angle}");
+        // Short lines are a click.
+        assert_eq!(level_along(0.0, p(0.0, 0.0), p(5.0, 1.0), 10.0), None);
+        // The turn stays within Straighten's range.
+        assert_eq!(level_along(40.0, p(0.0, 0.0), p(100.0, -50.0), 10.0), Some(MAX_ANGLE));
+    }
+
+    #[test]
+    fn straightening_along_a_line_puts_the_tool_away() {
+        let mut session = CropSession::new(EditState::default(), Size::new(300.0, 200.0), 0, false);
+        session.ruler = true;
+        session.straighten_along([Point { x: 0.0, y: 0.0 }, Point { x: 100.0, y: 10.0 }], 10.0);
+        assert!(!session.ruler && session.ruled.is_none());
+        assert!((session.angle + 5.7).abs() < 0.051, "{}", session.angle);
+        assert!(fits(session.shown(), session.angle, session.photo), "the crop stays on the turned photograph");
     }
 }

@@ -1381,7 +1381,16 @@ impl NegsApp {
             cx.notify();
             return true;
         }
-        // Cropping: Return applies, Esc cancels.
+        // Cropping: Esc puts the Straighten tool away first; Return applies, Esc cancels.
+        if key == "escape"
+            && plain
+            && let Some(session) = self.model.crop_session.as_mut()
+            && session.put_away_ruler()
+        {
+            self.model.crop_changed();
+            cx.notify();
+            return true;
+        }
         if self.model.cropping() {
             if let Some(apply) = crop_view::key(key, false).filter(|_| plain) {
                 self.model.end_crop(apply);
