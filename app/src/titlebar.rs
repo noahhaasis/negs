@@ -245,7 +245,8 @@ pub fn render_titlebar(
     let in_grid = app.model.shelf.in_grid;
     let can_grid = app.model.shelf.library.is_some() && has_photo && !app.model.cropping();
     let comparing = app.model.comparison().is_some();
-    let can_compare = comparing || app.model.compare_word().0;
+    let compare_word = (!comparing && has_photo).then(|| app.model.compare_word());
+    let can_compare = comparing || compare_word.as_ref().is_some_and(|(can, _)| *can);
     let in_grid = in_grid && !comparing;
 
     let left_pad = if is_mac {
@@ -332,7 +333,7 @@ pub fn render_titlebar(
             let compare_tip = if comparing {
                 "Comparing two photographs (C to leave)".to_string()
             } else {
-                app.model.compare_word().1
+                compare_word.map_or_else(String::new, |(_, tip)| tip)
             };
             d.child(
                 div()

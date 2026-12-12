@@ -99,6 +99,27 @@ impl Model {
         library.shown(if self.shelf.in_grid { self.shelf.selection.current() } else { library.open_item() })
     }
 
+    /// The selected items that are currently shown, in library order, without
+    /// cloning all `shown_items()` when the selection is small.
+    pub fn ordered_selection(&self) -> Vec<Item> {
+        let Some(library) = &self.shelf.library else { return vec![] };
+        let selected = self.shelf.selection.selected();
+        if selected.is_empty() {
+            return vec![];
+        }
+        let current = if self.shelf.in_grid { self.shelf.selection.current() } else { library.open_item() };
+        if selected.len().saturating_mul(4) <= library.item_count() {
+            let mut ordered: Vec<((usize, usize), &Item)> = selected
+                .iter()
+                .filter(|item| library.is_shown(item, current))
+                .filter_map(|item| library.item_order_key(item).map(|k| (k, item)))
+                .collect();
+            ordered.sort_unstable_by_key(|(k, _)| *k);
+            return ordered.into_iter().map(|(_, item)| item.clone()).collect();
+        }
+        self.shelf.selection.ordered(&self.shown_items())
+    }
+
     pub fn library_filter(&self) -> Filter {
         self.shelf.library.as_ref().map(|l| l.filter().clone()).unwrap_or_else(|| self.prefs.library.filter())
     }
@@ -111,7 +132,7 @@ impl Model {
             return targets.clone();
         }
         if self.shelf.in_grid {
-            return self.shelf.selection.ordered(&self.shown_items());
+            return self.ordered_selection();
         }
         self.library_item().into_iter().collect()
     }
@@ -124,13 +145,13 @@ impl Model {
             return targets.clone();
         }
         if self.shelf.in_grid {
-            return self.shelf.selection.ordered(&self.shown_items());
+            return self.ordered_selection();
         }
         let Some(open) = self.library_item() else { return vec![] };
         if !self.prefs.filmstrip_visible || self.shelf.selection.selected().is_empty() {
             return vec![open];
         }
-        let targets = self.shelf.selection.ordered(&self.shown_items());
+        let targets = self.ordered_selection();
         if targets.is_empty() { vec![open] } else { targets }
     }
 
@@ -149,7 +170,7 @@ impl Model {
     /// (`contextTargets`).
     pub fn context_targets(&self, item: &Item) -> Vec<Item> {
         if self.shelf.selection.contains(item) {
-            let targets = self.shelf.selection.ordered(&self.shown_items());
+            let targets = self.ordered_selection();
             if !targets.is_empty() {
                 return targets;
             }
@@ -480,13 +501,13 @@ impl Model {
         self.shelf.save_due = None;
         self.library_sync();
         let Some(library) = self.shelf.library.as_mut() else { return };
-        let was_edited = library.open_item().map(|i| library.summary(i).edited);
+        let before = library.open_item().map(|i| (library.summary(i).edited, library.look(i).map(str::to_owned)));
         if let Err(error) = library.save() {
             self.error = Some(error);
             self.mark(dirty::ERROR);
         }
         let library = self.shelf.library.as_ref().expect("library");
-        if library.open_item().map(|i| library.summary(i).edited) != was_edited {
+        if library.open_item().map(|i| (library.summary(i).edited, library.look(i).map(str::to_owned))) != before {
             self.mark(dirty::STRIP);
         }
     }

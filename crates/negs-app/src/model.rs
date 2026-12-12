@@ -3043,7 +3043,7 @@ impl Model {
                     self.develop_error = Some(format!("{error:#}"));
                     self.hide_activity();
                     self.status.clear();
-                    self.mark(dirty::CANVAS | dirty::STATUS | dirty::CHROME);
+                    self.mark(dirty::CANVAS | dirty::STATUS | dirty::CHROME | dirty::STRIP);
                 }
             }
         }

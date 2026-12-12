@@ -197,7 +197,6 @@ enum Act {
     Size,
 }
 
-#[derive(Default)]
 pub struct GridState {
     /// On screen: open, or opening or folding.
     pub shown: bool,
@@ -226,11 +225,47 @@ pub struct GridState {
     /// A wake-up asked for (the bar's fade).
     wake: Option<Instant>,
     pub flight: Option<Flight>,
-    synced: u64,
+    /// True when the library's shown list, marks, open photo, or keys changed.
+    pub list_dirty: bool,
+    /// `Thumbs::ratio_revision` when `layout` was last built.
+    pub ratio_synced: u64,
+    /// `Thumbs::request_revision` when `request` last ran.
+    pub request_synced: u64,
+    /// `Thumbs::folder_generation` for which `read_headers` has already checked `cells`.
+    headers_asked_gen: Option<u64>,
     /// A touchpad pinch under way: the size it began at, how far it has
     /// scaled that, where the fingers are (window DIPs), and when it last
     /// moved.
     pinch: Option<Pinching>,
+}
+
+impl Default for GridState {
+    fn default() -> Self {
+        Self {
+            shown: false,
+            cells: Vec::new(),
+            layout: SheetLayout::default(),
+            scroll: 0.0,
+            window: (0.0, 0.0),
+            scale: 0.0,
+            dragging: None,
+            sliding: false,
+            places: Rc::new(RefCell::new(Vec::new())),
+            glide: None,
+            ticked: None,
+            scrolled_at: None,
+            bar_hover: false,
+            bar_drag: None,
+            opened_from: None,
+            wake: None,
+            flight: None,
+            list_dirty: true,
+            ratio_synced: u64::MAX,
+            request_synced: u64::MAX,
+            headers_asked_gen: None,
+            pinch: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -315,8 +350,8 @@ impl GridState {
     }
 }
 
-/// Follows the model: the photographs, their marks and shapes, the
-/// selection; packs the rows anew keeping the photograph in view.
+/// Follows the model: the photographs, their marks and shapes; packs the rows
+/// anew keeping the photograph in view.
 pub fn sync(app: &mut NegsApp) {
     if !app.grid.shown {
         return;
@@ -324,10 +359,35 @@ pub fn sync(app: &mut NegsApp) {
     if app.model.shelf.library.is_none() {
         return finish(app, false);
     }
-    app.grid.cells = strip::cells(&app.model, &[]);
+    let cells = strip::cells(&app.model, &[]);
+    let same_list = app.grid.cells.len() == cells.len() && app.grid.cells.iter().zip(&cells).all(|(a, b)| a.want.item == b.want.item);
+    if !same_list {
+        app.grid.headers_asked_gen = None;
+    }
+    app.grid.cells = cells;
+    app.grid.list_dirty = false;
+    app.thumbs.reset_pump();
     relayout(app);
     request(app);
-    app.grid.synced = app.thumbs.revision;
+}
+
+/// Re-lays out the grid after aspect ratios changed, without rebuilding cells.
+pub fn relayout_and_request(app: &mut NegsApp) {
+    if !app.grid.shown {
+        return;
+    }
+    relayout(app);
+    request(app);
+}
+
+/// Kicks the background thumbnail pump for the grid without rebuilding cells or layout.
+pub fn pump_now(app: &mut NegsApp) {
+    if !app.grid.shown || app.grid.layout.frames.len() != app.grid.cells.len() {
+        return;
+    }
+    let range = app.grid.on_screen();
+    let open = app.grid.cells.iter().position(|c| c.open);
+    app.thumbs.pump(&app.model, &app.grid.cells, range, open);
 }
 
 /// Packs the rows anew; true if they moved. The photograph a third of the
@@ -341,6 +401,7 @@ fn relayout(app: &mut NegsApp) -> bool {
         return false;
     }
     let layout = SheetLayout::new(&ratios, width, size);
+    grid.ratio_synced = app.thumbs.ratio_revision;
     if layout == grid.layout {
         return false;
     }
@@ -379,8 +440,13 @@ fn request(app: &mut NegsApp) {
     let wants: Vec<&Want> = shown.iter().chain(&ahead).map(|&i| &grid.cells[i].want).collect();
     let size = ThumbSize::for_rows(app.model.prefs.grid_size, grid.scale.max(1.0));
     app.thumbs.read(&wants, size);
-    let all: Vec<Want> = grid.cells.iter().map(|c| c.want.clone()).collect();
-    app.thumbs.pump(&app.model, &all, range, open);
+    if !grid.cells.is_empty() && grid.headers_asked_gen != Some(app.thumbs.folder_generation) {
+        let centre = rules::thumbnail_centre(&shown, open);
+        app.thumbs.read_headers(&grid.cells, centre);
+        app.grid.headers_asked_gen = Some(app.thumbs.folder_generation);
+    }
+    app.thumbs.pump(&app.model, &app.grid.cells, range, open);
+    app.grid.request_synced = app.thumbs.request_revision;
 }
 
 // MARK: Showing and hiding
@@ -401,7 +467,7 @@ pub fn open(app: &mut NegsApp) {
         app.model.shelf.selection.select(&open);
     }
     app.model.shelf.in_grid = true;
-    app.model.dirty |= dirty::STRIP | dirty::CHROME;
+    app.model.dirty |= dirty::CHROME;
     // The editor closed: its film side won't be used soon (ticket 41).
     app.model.release_film_cache(negs_app::film_cache_release::Reason::EditorClosed);
     app.thumbs.held = true;
@@ -483,8 +549,14 @@ fn start_flight(app: &mut NegsApp, opening: bool) {
     let reach = Rect::new(0.0, TOP - (h - TOP) * MASK_REACH, w, (h - TOP) * (1.0 + MASK_REACH));
     let grid = &app.grid;
     let viewport = grid.viewport_rect();
-    let order = app.model.shown_items();
-    let current = app.model.shelf.selection.current().and_then(|c| order.iter().position(|i| i == c)).or_else(|| grid.cells.iter().position(|c| c.open)).unwrap_or(0);
+    let current = app
+        .model
+        .shelf
+        .selection
+        .current()
+        .and_then(|c| grid.cells.iter().position(|cell| &cell.want.item == c))
+        .or_else(|| grid.cells.iter().position(|c| c.open))
+        .unwrap_or(0);
     // The strip's frames in its band, by photograph.
     let strip_index: HashMap<&Item, usize> = if strip::shown(app) {
         app.strip.cells.iter().enumerate().map(|(i, c)| (&c.want.item, i)).collect()
@@ -533,7 +605,8 @@ fn start_flight(app: &mut NegsApp, opening: bool) {
             let from = from.filter(|r| r.intersects(&band) && r.x >= band.x - 1.0 && r.max_x() <= band.max_x() + r.w);
             let thumb = app.thumbs.shown(&cell.want, grid_size).or_else(|| app.thumbs.shown(&cell.want, ThumbSize::Strip));
             let rejected = cell.summary.flag == Some(Flag::Reject);
-            let strip_op = rules::strip_opacity(cell.open, cell.selected, rejected, false, false, app.theme.tokens.plain) as f32;
+            let selected = app.model.shelf.selection.contains(&cell.want.item);
+            let strip_op = rules::strip_opacity(cell.open, selected, rejected, false, false, app.theme.tokens.plain) as f32;
             let grid_op = if rejected { rules::reject_opacity(false, cell.open) as f32 } else { 1.0 };
             if Some(i) == photo_index
                 && let Some((rect, image)) = on_canvas.clone()
@@ -597,8 +670,10 @@ fn finish(app: &mut NegsApp, opening: bool) {
     app.thumbs.held = false;
     if opening {
         request(app);
+    } else {
+        app.strip.list_dirty = true;
     }
-    app.model.dirty |= dirty::STRIP | dirty::CHROME;
+    app.model.dirty |= dirty::CHROME;
 }
 
 // MARK: Scrolling and size
@@ -753,8 +828,14 @@ pub fn key_down(app: &mut NegsApp, event: &KeyDownEvent) -> bool {
     let keystroke = &event.keystroke;
     let m = &keystroke.modifiers;
     let command = if cfg!(target_os = "macos") { m.platform } else { m.control };
-    let order = app.model.shown_items();
-    let current = app.model.shelf.selection.current().and_then(|c| order.iter().position(|i| i == c)).or_else(|| app.grid.cells.iter().position(|c| c.open));
+    let count = app.grid.cells.len();
+    let current = app
+        .model
+        .shelf
+        .selection
+        .current()
+        .and_then(|c| app.grid.cells.iter().position(|cell| &cell.want.item == c))
+        .or_else(|| app.grid.cells.iter().position(|c| c.open));
     let target = match keystroke.key.as_str() {
         "escape" | "enter" => {
             close(app, keystroke.key == "enter");
@@ -765,8 +846,9 @@ pub fn key_down(app: &mut NegsApp, event: &KeyDownEvent) -> bool {
             return true;
         }
         "a" if command => {
+            let order: Vec<Item> = app.grid.cells.iter().map(|c| c.want.item.clone()).collect();
             app.model.shelf.selection.select_all(&order);
-            app.model.dirty |= dirty::STRIP | dirty::CHROME;
+            app.model.dirty |= dirty::CHROME;
             return true;
         }
         "pageup" | "pagedown" => {
@@ -774,14 +856,26 @@ pub fn key_down(app: &mut NegsApp, event: &KeyDownEvent) -> bool {
             scroll_by(app, if keystroke.key == "pageup" { -page } else { page });
             return true;
         }
-        key => match moved(key, current, order.len(), &app.grid.layout) {
+        key => match moved(key, current, count, &app.grid.layout) {
             Some(target) => target,
             None => return false,
         },
     };
     if let Some(index) = target {
-        move_selection(&mut app.model.shelf.selection, &order[index], &order, m.shift);
-        app.model.dirty |= dirty::STRIP | dirty::CHROME;
+        let before_current = app.model.shelf.selection.current().cloned();
+        let target_item = app.grid.cells[index].want.item.clone();
+        if m.shift {
+            let order: Vec<Item> = app.grid.cells.iter().map(|c| c.want.item.clone()).collect();
+            move_selection(&mut app.model.shelf.selection, &target_item, &order, true);
+        } else {
+            app.model.shelf.selection.select(&target_item);
+        }
+        app.model.dirty |= dirty::CHROME;
+        if app.model.shelf.library.as_ref().is_some_and(|l| l.filter().active())
+            && app.model.shelf.selection.current() != before_current.as_ref()
+        {
+            app.model.dirty |= dirty::STRIP;
+        }
         if index < app.grid.layout.frames.len() {
             reveal(app, index);
         }
@@ -1017,17 +1111,21 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
     if !app.grid.shown {
         return None;
     }
-    if app.grid.synced != app.thumbs.revision || app.model.dirty != 0 || app.grid.layout.frames.len() != app.grid.cells.len() {
+    if app.grid.list_dirty || (app.model.dirty & dirty::STRIP) != 0 || app.grid.layout.frames.len() != app.grid.cells.len() {
         sync(app);
         if !app.grid.shown {
             return None;
         }
+    } else if app.grid.ratio_synced != app.thumbs.ratio_revision {
+        relayout_and_request(app);
+    } else if app.grid.request_synced != app.thumbs.request_revision {
+        request(app);
     }
     let inks = Inks::of(&app.theme);
     let theme = app.theme.clone();
     let model = &app.model;
     let filter = model.library_filter();
-    let total = model.shelf.library.as_ref().map_or(0, |l| l.items().len());
+    let total = model.shelf.library.as_ref().map_or(0, |l| l.item_count());
     let selected = model.shelf.selection.selected().len();
     let NegsApp { grid, thumbs, sprites, .. } = app;
     let e = grid.flight.as_ref().map(|f| f.elapsed());
@@ -1042,7 +1140,8 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
         .map(|i| {
             let f = grid.layout.frames[i];
             let cell = &grid.cells[i];
-            let frame = FramePaint::of(cell, thumbs, thumb_size).with_sprites(sprites, f.w as f32, f.h as f32, scale as f32, &inks, true);
+            let is_selected = model.shelf.selection.contains(&cell.want.item);
+            let frame = FramePaint::of(cell, thumbs, thumb_size, is_selected).with_sprites(sprites, f.w as f32, f.h as f32, scale as f32, &inks, true);
             let rejected = cell.summary.flag == Some(Flag::Reject);
             let alpha = match (&grid.flight, e) {
                 (Some(flight), Some(e)) => flight.cell_alpha(i, e),
@@ -1228,7 +1327,7 @@ fn mouse_down(app: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx
             grid.dragging = Some((sheet, sheet, base));
             if !adding {
                 app.model.shelf.selection.deselect_all();
-                app.model.dirty |= dirty::STRIP | dirty::CHROME;
+                app.model.dirty |= dirty::CHROME;
             }
         }
         None => {}
@@ -1275,7 +1374,7 @@ fn mouse_move(app: &mut NegsApp, event: &MouseMoveEvent, _window: &mut Window, c
     let Some((start, _, base)) = grid.dragging.take() else { return };
     let now = (x, y - TOP - rules::SENTENCE + grid.scroll);
     band_select(&mut app.model.shelf.selection, &grid.layout, &grid.cells, start, now, &base);
-    app.model.dirty |= dirty::STRIP | dirty::CHROME;
+    app.model.dirty |= dirty::CHROME;
     app.grid.dragging = Some((start, now, base));
     cx.notify();
 }
@@ -1338,7 +1437,7 @@ mod tests {
         let items: Vec<Item> = (0..n).map(|i| Item::photo(format!("/roll/DSC_{i:04}.NEF"))).collect();
         let cells = items
             .iter()
-            .map(|item| Cell { want: Want { item: item.clone(), key: None, loose: None }, name: String::new(), summary: Default::default(), open: false, selected: false, pair: false })
+            .map(|item| Cell { want: Want { item: item.clone(), key: None, loose: None }, name: String::new(), summary: Default::default(), open: false, pair: false })
             .collect();
         (items, cells)
     }

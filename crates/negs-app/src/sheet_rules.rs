@@ -546,18 +546,27 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
     }
 
     pub fn insert(&mut self, key: K, value: V, cost: usize) {
+        let _ = self.insert_evicting(key, value, cost);
+    }
+
+    /// Inserts `key` and returns any distinct keys evicted to stay within the
+    /// byte and entry limits.
+    pub fn insert_evicting(&mut self, key: K, value: V, cost: usize) -> Vec<K> {
         self.remove(&key);
         self.tick += 1;
         self.bytes += cost;
         self.map.insert(key.clone(), (value, cost, self.tick));
         self.order.push_back((key, self.tick));
+        let mut evicted = Vec::new();
         while self.bytes > self.max_bytes || self.map.len() > self.max_count {
             let Some((old, tick)) = self.order.pop_front() else { break };
             if self.map.get(&old).is_some_and(|e| e.2 == tick) {
                 let (_, cost, _) = self.map.remove(&old).expect("present");
                 self.bytes -= cost;
+                evicted.push(old);
             }
         }
+        evicted
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {

@@ -443,3 +443,56 @@ fn a_batch_reads_stored_edits_and_stores_the_match_it_solved() {
     assert_eq!(missing.missing, ["the film “no_such_film”"]);
     assert_eq!(missing.state.film, "no_such_film", "not replaced");
 }
+
+#[test]
+fn fast_lookups_match_full_item_lists_and_unedited_look_tracks_defaults() {
+    let folder = Folder::new("fast", &["a.jpg", "b.jpg", "c.jpg"]);
+    let mut library = folder.library();
+    let (a, b, c) = (Item::photo(folder.photo("a.jpg")), Item::photo(folder.photo("b.jpg")), Item::photo(folder.photo("c.jpg")));
+    assert_eq!(library.item_count(), library.items().len());
+    assert_eq!(library.unedited_look(), negs_library::thumbnail::unedited_look(&library.unedited_state()));
+
+    // Create two duplicates of b so we test duplicate ordering & frame numbers.
+    let dup1 = library.duplicate(&[b.clone()]).select.into_iter().next().unwrap();
+    let dup2 = library.duplicate(&[b.clone()]).select.into_iter().next().unwrap();
+    let items = library.items();
+    assert_eq!(library.item_count(), items.len());
+    assert_eq!(items.len(), 5);
+
+    // Order keys strictly follow `items()`.
+    let keys: Vec<(usize, usize)> = items.iter().map(|i| library.item_order_key(i).unwrap()).collect();
+    assert!(keys.windows(2).all(|w| w[0] < w[1]));
+    let ghost = Item::photo(folder.photo("missing.jpg"));
+    let stale_dup_b = Item::duplicate(folder.photo("b.jpg"), "stale");
+    let stale_dup_a = Item::duplicate(folder.photo("a.jpg"), "stale");
+    assert_eq!(library.item_order_key(&ghost), None);
+    assert_eq!(library.item_order_key(&stale_dup_b), None);
+
+    // Frame numbers match `compare::frame_number(&items, item)` semantics.
+    assert_eq!(library.frame_number(&a), "1");
+    assert_eq!(library.frame_number(&b), "2");
+    assert_eq!(library.frame_number(&dup1), "2b");
+    assert_eq!(library.frame_number(&dup2), "2c");
+    assert_eq!(library.frame_number(&c), "3");
+    assert_eq!(library.frame_number(&stale_dup_b), "2a");
+    assert_eq!(library.frame_number(&stale_dup_a), "1");
+    assert_eq!(library.frame_number(&ghost), "");
+
+    // `is_shown` matches `shown(current)` with and without an active filter.
+    library.set_flag(&[c.clone()], Some(Flag::Pick));
+    let mut filter = negs_library::Filter::default();
+    filter.toggle_flag(negs_library::FlagFilter::Pick);
+    library.set_filter(filter);
+    let shown_b = library.shown(Some(&b));
+    for item in items.iter().chain([&ghost, &stale_dup_b]) {
+        assert_eq!(library.is_shown(item, Some(&b)), shown_b.contains(item), "item {item:?}");
+    }
+
+    // Cached `unedited_look` updates when defaults change.
+    let before_look = library.unedited_look().to_string();
+    let mut defaults = library.defaults().clone();
+    defaults.new_photo_film = "ilford_hp5_plus_400".into();
+    library.set_defaults(defaults);
+    assert_eq!(library.unedited_look(), negs_library::thumbnail::unedited_look(&library.unedited_state()));
+    assert_ne!(library.unedited_look(), before_look);
+}

@@ -174,17 +174,36 @@ impl Model {
 
     /// The photograph's number on the roll (7, 7a).
     pub fn frame_number(&self, item: &Item) -> String {
-        self.shelf.library.as_ref().map_or_else(String::new, |l| rules::frame_number(&l.items(), item))
+        self.shelf.library.as_ref().map_or_else(String::new, |l| l.frame_number(item))
     }
 
     /// The selection in shown order.
     fn compare_selection(&self) -> Vec<Item> {
-        self.shelf.selection.ordered(&self.shown_items())
+        self.ordered_selection()
     }
 
     /// The title bar's Compare word, the C key and View › Compare.
     pub fn compare_word(&self) -> (bool, String) {
-        rules::word(&self.compare_selection(), &|i| self.frame_number(i), self.can_compare())
+        let Some(library) = &self.shelf.library else {
+            return rules::word(&[], &|i| self.frame_number(i), self.can_compare());
+        };
+        let current = if self.shelf.in_grid { self.shelf.selection.current() } else { library.open_item() };
+        // `rules::word` only needs exact order when 2 shown items are selected;
+        // 0, 1, or 3+ all produce static messages without inspecting the rest.
+        let mut shown: Vec<((usize, usize), &Item)> = Vec::with_capacity(3);
+        for item in self.shelf.selection.selected() {
+            if library.is_shown(item, current)
+                && let Some(key) = library.item_order_key(item)
+            {
+                shown.push((key, item));
+                if shown.len() == 3 {
+                    break;
+                }
+            }
+        }
+        shown.sort_unstable_by_key(|(k, _)| *k);
+        let items: Vec<Item> = shown.into_iter().map(|(_, item)| item.clone()).collect();
+        rules::word(&items, &|i| self.frame_number(i), self.can_compare())
     }
 
     pub fn can_toggle_compare(&self) -> bool {
@@ -938,5 +957,68 @@ mod tests {
         let (w, h) = (MAX_SHOWN + 100, 2u32);
         let shown = Shown::of(&vec![9u8; (w * h * 4) as usize], w, h, None, Default::default(), false).unwrap();
         assert_eq!((shown.width, shown.rgba[0]), (MAX_SHOWN, 9));
+    }
+
+    #[test]
+    fn compare_word_and_ordered_selection_match_full_scan_with_filters_and_duplicates() {
+        let dir = std::env::temp_dir().join(format!("negs-compare-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("photos")).unwrap();
+        for name in ["a.jpg", "b.jpg", "c.jpg", "d.jpg"] {
+            std::fs::write(dir.join("photos").join(name), b"jpg").unwrap();
+        }
+        let config = negs_library::Config {
+            data: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+            app: "test".into(),
+            bin: Box::new(negs_library::FolderBin::new(dir.join("bin"))),
+            pairing: true,
+            sidecars: true,
+            id_seed: Some(9),
+        };
+        let mut library = negs_library::Library::new(dir.join("photos"), config).unwrap();
+        let a = Item::photo(dir.join("photos/a.jpg"));
+        let b = Item::photo(dir.join("photos/b.jpg"));
+        let c = Item::photo(dir.join("photos/c.jpg"));
+        let d = Item::photo(dir.join("photos/d.jpg"));
+        let dup = library.duplicate(&[b.clone()]).select.into_iter().next().unwrap();
+        library.set_flag(&[a.clone(), c.clone(), dup.clone()], Some(negs_library::Flag::Pick));
+
+        let mut model = Model::new(crate::session::Preferences::default());
+        model.source = Some(dir.join("photos/a.jpg"));
+        model.shelf.library = Some(library);
+        model.shelf.in_grid = true;
+
+        let check = |model: &Model| {
+            let all_items = model.shelf.library.as_ref().unwrap().items();
+            let shown = model.shown_items();
+            let expected_sel = model.shelf.selection.ordered(&shown);
+            assert_eq!(model.ordered_selection(), expected_sel);
+            for item in &all_items {
+                assert_eq!(model.frame_number(item), rules::frame_number(&all_items, item));
+            }
+            let expected_word = rules::word(&expected_sel, &|i| rules::frame_number(&all_items, i), model.can_compare());
+            assert_eq!(model.compare_word(), expected_word);
+        };
+
+        check(&model);
+        model.shelf.selection.select(&d);
+        check(&model);
+        model.shelf.selection.toggle(&dup, None);
+        check(&model);
+        model.shelf.selection.toggle(&a, None);
+        check(&model);
+        let shown = model.shown_items();
+        model.shelf.selection.select_all(&shown);
+        check(&model);
+        let mut filter = negs_library::Filter::default();
+        filter.toggle_flag(negs_library::FlagFilter::Pick);
+        model.shelf.library.as_mut().unwrap().set_filter(filter);
+        check(&model);
+        model.shelf.selection.select(&d);
+        model.shelf.selection.toggle(&b, None);
+        model.shelf.selection.toggle(&dup, None);
+        check(&model);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

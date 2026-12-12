@@ -53,8 +53,6 @@ pub struct Cell {
     pub summary: Summary,
     /// The open photograph.
     pub open: bool,
-    /// In the library's selection, for Paste Edits and the rest.
-    pub selected: bool,
     /// A RAW with its camera JPEG: the "+J" badge.
     pub pair: bool,
 }
@@ -80,9 +78,16 @@ pub struct StripState {
     pub last_width: f64,
     /// Pointer is hovering over the bottom-right `StripLeader` fold tab (`L25`).
     pub leader_hovered: bool,
-    /// `Thumbs::revision` when last painted, and when last synced.
+    /// `Thumbs::revision` when last painted.
     pub painted: u64,
-    pub synced: u64,
+    /// True when the library's shown list, marks, open photo, or keys changed.
+    pub list_dirty: bool,
+    /// `Thumbs::ratio_revision` when `layout` was last built.
+    pub ratio_synced: u64,
+    /// `Thumbs::request_revision` when `request` last ran.
+    pub request_synced: u64,
+    /// `Thumbs::folder_generation` for which `read_headers` has already checked `cells`.
+    headers_asked_gen: Option<u64>,
 }
 
 impl Default for StripState {
@@ -103,7 +108,10 @@ impl Default for StripState {
             last_width: 0.0,
             leader_hovered: false,
             painted: 0,
-            synced: u64::MAX,
+            list_dirty: true,
+            ratio_synced: u64::MAX,
+            request_synced: u64::MAX,
+            headers_asked_gen: None,
         }
     }
 }
@@ -166,6 +174,14 @@ impl StripState {
         self.glide = None;
         self.scroll = x;
         self.clamp();
+    }
+
+    /// Whether the pre-library folder scan needs to start or be drained.
+    pub fn needs_scan(&self, model: &Model) -> bool {
+        self.scan.is_some()
+            || (model.shelf.library.is_none()
+                && model.source.is_some()
+                && self.listed != model.source.as_deref().and_then(Path::parent).map(Path::to_path_buf))
     }
 
     fn clamp(&mut self) {
@@ -239,11 +255,10 @@ pub fn cells(model: &Model, files: &[PathBuf]) -> Vec<Cell> {
                 .shown_items()
                 .into_iter()
                 .map(|item| Cell {
-                    want: thumbs::want(model, &item, unedited.as_deref()),
+                    want: thumbs::want(model, &item, unedited),
                     name: library.name(&item),
                     summary: library.summary(&item),
                     open: open.as_ref() == Some(&item),
-                    selected: model.shelf.selection.contains(&item),
                     pair: library.companion(&item.photo).is_some(),
                 })
                 .collect()
@@ -255,15 +270,14 @@ pub fn cells(model: &Model, files: &[PathBuf]) -> Vec<Cell> {
                 name: negs_app::model::file_name(path),
                 summary: Summary::default(),
                 open: model.source.as_ref().is_some_and(|s| negs_app::session::same_path(s, path)),
-                selected: false,
                 pair: false,
             })
             .collect(),
     }
 }
 
-/// Follows the model: what it lists, the open frame, the selection and the
-/// marks; asks for the thumbnails in view and around it.
+/// Follows the model: what it lists, the open frame, and the marks; asks for
+/// the thumbnails in view and around it.
 pub fn sync(app: &mut NegsApp) {
     if !shown(app) {
         return;
@@ -288,7 +302,45 @@ pub fn sync(app: &mut NegsApp) {
     }
     relist(app);
     request(app);
-    app.strip.synced = app.thumbs.revision;
+}
+
+/// Re-lays out the strip after aspect ratios changed, without rebuilding cells.
+pub fn relayout_and_request(app: &mut NegsApp) {
+    if !shown(app) {
+        return;
+    }
+    relayout(app);
+    request(app);
+}
+
+/// Kicks the background thumbnail pump for the strip without rebuilding cells or layout.
+pub fn pump_now(app: &mut NegsApp) {
+    if !shown(app) || app.strip.cells.is_empty() {
+        return;
+    }
+    let range = app.strip.on_screen();
+    let open = app.strip.open_index();
+    app.thumbs.pump(&app.model, &app.strip.cells, range, open);
+}
+
+fn relayout(app: &mut NegsApp) {
+    let widths: Vec<f64> = app.strip.cells.iter().map(|c| rules::frame_width(app.thumbs.ratio(&c.want))).collect();
+    let strip = &mut app.strip;
+    let layout = StripLayout::new(widths);
+    let visible = strip.visible_width();
+    if strip.layout != layout {
+        if visible > 0.0 && strip.layout.count() == layout.count() {
+            let anchor = strip.open_index().or_else(|| strip.layout.index_at(strip.scroll + visible / 2.0)).unwrap_or(0);
+            if anchor < layout.count() {
+                strip.scroll = rules::hold(&strip.layout, &layout, anchor, strip.scroll, visible);
+            }
+        }
+        strip.layout = layout;
+        if strip.glide.is_none() {
+            strip.clamp();
+        }
+    }
+    strip.ratio_synced = app.thumbs.ratio_revision;
 }
 
 fn relist(app: &mut NegsApp) {
@@ -325,11 +377,17 @@ fn relist(app: &mut NegsApp) {
             strip.scroll = rules::hold(&strip.layout, &layout, anchor, strip.scroll, visible);
         }
     }
+    if !same_list {
+        strip.headers_asked_gen = None;
+    }
     strip.cells = cells;
     strip.layout = layout;
+    strip.list_dirty = false;
+    strip.ratio_synced = app.thumbs.ratio_revision;
     if strip.glide.is_none() {
         strip.clamp();
     }
+    app.thumbs.reset_pump();
 }
 
 /// Asks for the thumbnails in view now (the bench's scrolling).
@@ -350,9 +408,12 @@ fn request(app: &mut NegsApp) {
     if app.model.first_render_shown || app.model.render_failed || app.model.shelf.library.is_some() {
         app.thumbs.read(&wants, ThumbSize::Strip);
     }
-    let all: Vec<Want> = strip.cells.iter().map(|c| c.want.clone()).collect();
-    app.thumbs.read_headers(&all, open.unwrap_or_else(|| rules::thumbnail_centre(&on_screen, None)));
-    app.thumbs.pump(&app.model, &all, range, open);
+    if !strip.cells.is_empty() && strip.headers_asked_gen != Some(app.thumbs.folder_generation) {
+        app.thumbs.read_headers(&strip.cells, open.unwrap_or_else(|| rules::thumbnail_centre(&on_screen, None)));
+        app.strip.headers_asked_gen = Some(app.thumbs.folder_generation);
+    }
+    app.thumbs.pump(&app.model, &app.strip.cells, range, open);
+    app.strip.request_synced = app.thumbs.request_revision;
 }
 
 /// Scrolls the open frame to the middle at once.
@@ -371,6 +432,10 @@ pub fn settle(app: &mut NegsApp) {
     if let Some((_, to, _)) = app.strip.glide.take() {
         app.strip.scroll = to;
         app.strip.clamp();
+    }
+    let visible = app.strip.visible_width();
+    if visible > 0.5 && app.strip.sync_width(visible) {
+        request(app);
     }
 }
 
@@ -413,20 +478,40 @@ pub fn open_neighbour(app: &mut NegsApp, step: isize) {
 /// selection, Shift selects up to it, and a plain click selects it and, in
 /// the strip, opens it.
 pub fn click(model: &mut Model, item: &Item, modifiers: &Modifiers, open: bool) {
-    let order = model.shown_items();
-    if click_selection(&mut model.shelf.selection, item, modifiers, &order) && open {
+    let before_current = model.shelf.selection.current().cloned();
+    let plain = click_selection(&mut model.shelf.selection, item, modifiers, || {
+        let Some(library) = &model.shelf.library else { return vec![] };
+        library.shown(if model.shelf.in_grid { before_current.as_ref() } else { library.open_item() })
+    });
+    if plain && open {
         model.open_item(item.clone());
     }
-    model.dirty |= dirty::STRIP | dirty::CHROME;
+    model.dirty |= dirty::CHROME;
+    // When a filter is active in the grid, `shown_items` pins `current`, so
+    // changing `current` may add or remove a filtered-out photograph from the list.
+    if model.shelf.in_grid
+        && model.shelf.library.as_ref().is_some_and(|l| l.filter().active())
+        && model.shelf.selection.current() != before_current.as_ref()
+    {
+        model.dirty |= dirty::STRIP;
+    }
 }
 
 /// A click's change to the selection; true for a plain click (it opens).
-pub fn click_selection(selection: &mut Selection, item: &Item, modifiers: &Modifiers, order: &[Item]) -> bool {
+/// `order` is computed lazily only when needed (toggling the current item or
+/// extending a Shift range), keeping plain clicks and non-current toggles O(1).
+pub fn click_selection(selection: &mut Selection, item: &Item, modifiers: &Modifiers, order: impl FnOnce() -> Vec<Item>) -> bool {
     let toggle = if cfg!(target_os = "macos") { modifiers.platform } else { modifiers.control };
     if toggle {
-        selection.toggle(item, Some(order));
+        if selection.current() == Some(item) {
+            let items = order();
+            selection.toggle(item, Some(&items));
+        } else {
+            selection.toggle(item, None);
+        }
     } else if modifiers.shift {
-        selection.extend_to(item, order);
+        let items = order();
+        selection.extend_to(item, &items);
     } else {
         selection.select(item);
         return true;
@@ -492,7 +577,7 @@ pub struct FramePaint {
 }
 
 impl FramePaint {
-    pub fn of(cell: &Cell, thumbs: &Thumbs, size: ThumbSize) -> Self {
+    pub fn of(cell: &Cell, thumbs: &Thumbs, size: ThumbSize, selected: bool) -> Self {
         let thumb = thumbs.shown(&cell.want, size).or_else(|| (size != ThumbSize::Strip).then(|| thumbs.shown(&cell.want, ThumbSize::Strip)).flatten());
         Self {
             thumb,
@@ -502,7 +587,7 @@ impl FramePaint {
             edited: cell.summary.edited,
             pair: cell.pair,
             open: cell.open,
-            selected: cell.selected,
+            selected,
             sprites: FrameSprites::default(),
         }
     }
@@ -753,11 +838,42 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
     if !shown(app) {
         return None;
     }
+    if app.grid.covers() {
+        let bounds_cell = app.strip.bounds.clone();
+        let placeholder = canvas(
+            move |bounds, _window, _cx| {
+                let old = bounds_cell.get();
+                if (f32::from(old.size.width) - f32::from(bounds.size.width)).abs() > 0.5 || old.origin != bounds.origin {
+                    bounds_cell.set(bounds);
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .size_full();
+        return Some(
+            div()
+                .id("filmstrip")
+                .w_full()
+                .h(px(rules::STRIP as f32))
+                .flex_shrink_0()
+                .bg(app.theme.film)
+                .child(placeholder)
+                .into_any_element(),
+        );
+    }
     if step_glide(&mut app.strip) {
         window.request_animation_frame();
     }
-    if app.strip.synced != app.thumbs.revision || app.model.dirty != 0 || app.strip.cells.is_empty() {
+    if app.strip.list_dirty
+        || app.strip.needs_scan(&app.model)
+        || (app.model.dirty & dirty::STRIP) != 0
+        || (app.strip.cells.is_empty() && (app.model.shelf.library.is_some() || !app.strip.files.is_empty()))
+    {
         sync(app);
+    } else if app.strip.ratio_synced != app.thumbs.ratio_revision {
+        relayout_and_request(app);
+    } else if app.strip.request_synced != app.thumbs.request_revision {
+        request(app);
     }
     let real_width = app.strip.visible_width();
     if real_width > 0.5 && app.strip.sync_width(real_width) {
@@ -767,13 +883,14 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
     let width = if real_width > 0.0 { real_width } else { f32::from(window.viewport_size().width) as f64 };
     let scale = window.scale_factor();
     let inks = Inks::of(&app.theme);
-    let NegsApp { strip, thumbs, sprites, .. } = app;
+    let NegsApp { strip, thumbs, sprites, model, .. } = app;
     let range = strip.layout.indices(strip.scroll - rules::STRIP_MARGIN, strip.scroll + width + rules::STRIP_MARGIN);
     let frames: Vec<(f32, f32, FramePaint, f32)> = range
         .map(|i| {
             let cell = &strip.cells[i];
             let w = strip.layout.widths[i] as f32;
-            let f = FramePaint::of(cell, thumbs, ThumbSize::Strip).with_sprites(sprites, w, rules::PICTURE as f32, scale, &inks, false);
+            let selected = model.shelf.selection.contains(&cell.want.item);
+            let f = FramePaint::of(cell, thumbs, ThumbSize::Strip, selected).with_sprites(sprites, w, rules::PICTURE as f32, scale, &inks, false);
             let opacity = strip_opacity(&f, strip.hover == Some(i), strip.pressed == Some(i), inks.plain);
             ((strip.layout.xs[i] - strip.scroll) as f32, w, f, opacity)
         })
@@ -908,17 +1025,26 @@ mod tests {
         let plain = Modifiers::default();
         let toggle = if cfg!(target_os = "macos") { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
         let shift = Modifiers { shift: true, ..Default::default() };
-        assert!(click_selection(&mut selection, &items[1], &plain, &items), "a plain click opens");
-        assert!(!click_selection(&mut selection, &items[3], &toggle, &items), "a toggle doesn't");
+        let order_calls = StdCell::new(0usize);
+        let order = || {
+            order_calls.set(order_calls.get() + 1);
+            items.clone()
+        };
+        assert!(click_selection(&mut selection, &items[1], &plain, order), "a plain click opens");
+        assert_eq!(order_calls.get(), 0, "plain click does not build order");
+        assert!(!click_selection(&mut selection, &items[3], &toggle, order), "a toggle doesn't");
+        assert_eq!(order_calls.get(), 0, "non-current toggle does not build order");
         assert_eq!(selection.selected().len(), 2);
         assert_eq!(selection.current(), Some(&items[1]));
-        click_selection(&mut selection, &items[3], &toggle, &items);
+        click_selection(&mut selection, &items[3], &toggle, order);
         assert_eq!(selection.selected().len(), 1, "toggled off again");
-        assert!(!click_selection(&mut selection, &items[4], &shift, &items));
+        assert!(!click_selection(&mut selection, &items[4], &shift, order));
+        assert_eq!(order_calls.get(), 1, "shift click builds order");
         // The toggle moved the anchor to 3, as in Finder and Explorer.
         assert_eq!(selection.selected(), &std::collections::HashSet::from([items[1].clone(), items[3].clone(), items[4].clone()]));
-        click_selection(&mut selection, &items[0], &plain, &items);
+        click_selection(&mut selection, &items[0], &plain, order);
         assert_eq!(selection.selected().len(), 1);
+        assert_eq!(order_calls.get(), 1);
     }
 
     #[test]
@@ -967,7 +1093,6 @@ mod tests {
                 name: format!("DSC_{i:04}.NEF"),
                 summary: Summary::default(),
                 open: i == 5,
-                selected: i == 5,
                 pair: false,
             })
             .collect();
@@ -989,5 +1114,59 @@ mod tests {
         assert!(strip.sync_width(800.0));
         let expected_800 = rules::centred(strip.layout.middle(5), 800.0, strip.layout.width);
         assert!((strip.scroll - expected_800).abs() < 1e-6);
+    }
+
+    #[test]
+    fn grid_click_does_not_dirty_strip_unless_filter_current_changes() {
+        let dir = std::env::temp_dir().join(format!("negs-strip-click-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("photos")).unwrap();
+        for name in ["a.jpg", "b.jpg", "c.jpg"] {
+            std::fs::write(dir.join("photos").join(name), b"jpg").unwrap();
+        }
+        let config = negs_library::Config {
+            data: Path::new(env!("CARGO_MANIFEST_DIR")).join("../data"),
+            app: "test".into(),
+            bin: Box::new(negs_library::FolderBin::new(dir.join("bin"))),
+            pairing: true,
+            sidecars: true,
+            id_seed: Some(11),
+        };
+        let mut model = Model::new(negs_app::session::Preferences::default());
+        let mut library = negs_library::Library::new(dir.join("photos"), config).unwrap();
+        let a = Item::photo(dir.join("photos/a.jpg"));
+        let b = Item::photo(dir.join("photos/b.jpg"));
+        library.set_flag(&[b.clone()], Some(Flag::Pick));
+        model.shelf.library = Some(library);
+        model.shelf.in_grid = true;
+        model.shelf.selection.select(&a);
+
+        // Unfiltered plain click: only CHROME dirty, never STRIP.
+        model.dirty = 0;
+        click(&mut model, &b, &Modifiers::default(), false);
+        assert_eq!(model.dirty, dirty::CHROME);
+        assert_eq!(model.shelf.selection.current(), Some(&b));
+
+        // Unfiltered toggle click: only CHROME dirty, never STRIP.
+        model.dirty = 0;
+        let toggle = if cfg!(target_os = "macos") { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+        click(&mut model, &a, &toggle, false);
+        assert_eq!(model.dirty, dirty::CHROME);
+        assert!(model.shelf.selection.contains(&a) && model.shelf.selection.contains(&b));
+
+        // Filtered grid: changing current MUST dirty STRIP (pinned photo changes).
+        let mut filter = negs_library::Filter::default();
+        filter.toggle_flag(negs_library::FlagFilter::Pick);
+        model.shelf.library.as_mut().unwrap().set_filter(filter);
+        model.dirty = 0;
+        click(&mut model, &a, &Modifiers::default(), false);
+        assert_eq!(model.dirty, dirty::CHROME | dirty::STRIP);
+
+        // Filtered grid: clicking the already-current photo does NOT dirty STRIP.
+        model.dirty = 0;
+        click(&mut model, &a, &Modifiers::default(), false);
+        assert_eq!(model.dirty, dirty::CHROME);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

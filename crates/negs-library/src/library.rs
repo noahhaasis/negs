@@ -246,6 +246,7 @@ pub struct Library {
     folder: PathBuf,
     tables: Tables,
     defaults: EditDefaults,
+    unedited_look: String,
     app: String,
     bin: Box<dyn Bin + Send>,
     pairing: bool,
@@ -278,10 +279,12 @@ impl Library {
     pub fn new(folder: impl Into<PathBuf>, config: Config) -> Result<Library, String> {
         let tables = Tables::new(config.data);
         let defaults = EditDefaults::for_table(&*tables.latest()?);
+        let unedited_look = crate::thumbnail::unedited_look(&defaults.new_photo_state(&EditState::empty()));
         let mut library = Library {
             folder: folder.into(),
             tables,
             defaults,
+            unedited_look,
             app: config.app,
             bin: config.bin,
             pairing: config.pairing,
@@ -321,7 +324,7 @@ impl Library {
 
     /// The photographs, each followed by its duplicates.
     pub fn items(&self) -> Vec<Item> {
-        let mut items = Vec::with_capacity(self.files.len());
+        let mut items = Vec::with_capacity(self.item_count());
         for file in &self.files {
             items.push(Item::photo(&file.path));
             for id in self.duplicates.get(&file.path).into_iter().flatten() {
@@ -329,6 +332,66 @@ impl Library {
             }
         }
         items
+    }
+
+    /// How many photographs and duplicates are in the library, without
+    /// building `items()`.
+    pub fn item_count(&self) -> usize {
+        self.files.len()
+            + self
+                .duplicates
+                .iter()
+                .filter(|(p, _)| self.file_index.contains_key(*p))
+                .map(|(_, ids)| ids.len())
+                .sum::<usize>()
+    }
+
+    /// The position of `item` in `items()` as `(file_index, variant_index)`,
+    /// where `0` is the primary photograph and `1..` are its duplicates in
+    /// order. `None` if `item` is not in the library.
+    pub fn item_order_key(&self, item: &Item) -> Option<(usize, usize)> {
+        let &file_index = self.file_index.get(&item.photo)?;
+        match &item.variant {
+            None => Some((file_index, 0)),
+            Some(id) => {
+                let dup_index = self.duplicates.get(&item.photo)?.iter().position(|d| d == id)?;
+                Some((file_index, dup_index + 1))
+            }
+        }
+    }
+
+    /// Whether `item` is included in `shown(current)`, without building
+    /// `items()`.
+    pub fn is_shown(&self, item: &Item, current: Option<&Item>) -> bool {
+        if self.item_order_key(item).is_none() {
+            return false;
+        }
+        if !self.filter.active() {
+            return true;
+        }
+        current == Some(item) || self.filter.includes(&self.summary(item))
+    }
+
+    /// The photograph's number on the roll (1-based, with a duplicate letter
+    /// suffix such as `7b`), matching `compare::frame_number(&self.items(), item)`
+    /// in O(1) without allocating `items()`.
+    pub fn frame_number(&self, item: &Item) -> String {
+        let Some(&index) = self.file_index.get(&item.photo) else {
+            return String::new();
+        };
+        let Some(id) = item.variant.as_deref() else {
+            return format!("{}", index + 1);
+        };
+        let dups = self.duplicates(&item.photo);
+        if dups.is_empty() {
+            return format!("{}", index + 1);
+        }
+        let duplicate = dups.iter().position(|d| d == id).map_or(0, |pos| pos + 1);
+        let letters = b"abcdefghijklmnopqrstuvwxyz";
+        match letters.get(duplicate) {
+            Some(&letter) => format!("{}{}", index + 1, letter as char),
+            None => format!("{}·{}", index + 1, duplicate + 2),
+        }
     }
 
     /// The listing of `item`'s photograph, for its thumbnail's key.
@@ -364,11 +427,12 @@ impl Library {
     /// now, as opening it would show it (`developThumbnail`): its stored
     /// edits restored, a film or paper this version lacks replaced as
     /// opening replaces it, and whether the brightness match stored with
-    /// them was solved for them. `None` without stored edits (it develops
-    /// as `unedited_state`), or when its sidecar can't be read. Opens and
-    /// writes nothing.
+    /// them was solved for them. Returns `None` without touching disk when
+    /// sidecars are off or the library knows no stored look for `item` (it
+    /// develops as `unedited_state`), or when its sidecar can't be read.
+    /// Opens and writes nothing.
     pub fn thumbnail_state(&self, item: &Item) -> Option<(EditState, bool)> {
-        if !self.sidecars {
+        if !self.sidecars || !self.looks.contains_key(item) {
             return None;
         }
         let found = sidecar::read(&item.photo).ok()??;
@@ -452,6 +516,11 @@ impl Library {
         self.defaults.new_photo_state(&EditState::empty())
     }
 
+    /// The cached look hash of `unedited_state()`, updated whenever defaults change.
+    pub fn unedited_look(&self) -> &str {
+        &self.unedited_look
+    }
+
     /// A RAW's camera JPEG, which goes with it.
     pub fn companion(&self, photo: &Path) -> Option<&Path> {
         self.companions.get(photo).map(PathBuf::as_path)
@@ -530,6 +599,7 @@ impl Library {
         let stocks_changed = (defaults.new_photo_film.as_str(), defaults.new_photo_paper.as_str())
             != (self.defaults.new_photo_film.as_str(), self.defaults.new_photo_paper.as_str());
         self.defaults = defaults;
+        self.unedited_look = crate::thumbnail::unedited_look(&self.defaults.new_photo_state(&EditState::empty()));
         let mut outcome = Outcome::default();
         if !stocks_changed {
             return outcome;

@@ -651,7 +651,8 @@ impl NegsApp {
         }
 
         // Tell the engine whether Print Curves' tone graph is currently visible.
-        let tone_graph_visible = self.model.inspector_visible
+        let tone_graph_visible = !self.grid.covers()
+            && self.model.inspector_visible
             && self.model.pane() == Pane::Adjustments
             && build_inspector_view(&self.model).tone_graph;
         self.model.show_tone_graph(tone_graph_visible);
@@ -685,16 +686,59 @@ impl NegsApp {
         let folder = self.model.source.as_deref().and_then(Path::parent).map(Path::to_path_buf);
         self.thumbs.set_folder(folder);
         let arrived = self.thumbs.drain();
-        if self.model.dirty != 0 || arrived {
+        let dirty_bits = self.model.dirty;
+        let strip_dirty = (dirty_bits & negs_app::model::dirty::STRIP) != 0;
+        if strip_dirty {
+            self.strip.list_dirty = true;
+            self.grid.list_dirty = true;
+            self.thumbs.reset_pump();
+        }
+        let covered = self.grid.covers();
+        let strip_active = strip::shown(self) && !covered;
+        let strip_needs_list = strip_active && (self.strip.list_dirty || self.strip.needs_scan(&self.model));
+        let strip_needs_layout = strip_active && self.strip.ratio_synced != self.thumbs.ratio_revision;
+        let strip_needs_request = strip_active && self.strip.request_synced != self.thumbs.request_revision;
+
+        let grid_active = self.grid.shown;
+        let grid_needs_list = grid_active && (self.grid.list_dirty || self.model.shelf.library.is_none());
+        let grid_needs_layout = grid_active && self.grid.ratio_synced != self.thumbs.ratio_revision;
+        let grid_needs_request = grid_active && self.grid.request_synced != self.thumbs.request_revision;
+
+        let needs_sync = strip_needs_list
+            || strip_needs_layout
+            || strip_needs_request
+            || grid_needs_list
+            || grid_needs_layout
+            || grid_needs_request;
+
+        if needs_sync {
             let synced = Instant::now();
             let cpu = bench::counting().then(bench::thread_cpu).flatten();
-            strip::sync(self);
-            grid::sync(self);
+            if strip_needs_list {
+                strip::sync(self);
+            } else if strip_needs_layout {
+                strip::relayout_and_request(self);
+            } else if strip_needs_request {
+                strip::request_now(self);
+            }
+            if grid_needs_list {
+                grid::sync(self);
+            } else if grid_needs_layout {
+                grid::relayout_and_request(self);
+            } else if grid_needs_request {
+                grid::request_now(self);
+            }
             if let Some(cpu) = cpu {
                 bench::note_sync(synced.elapsed().as_secs_f64(), bench::thread_cpu().map_or(0.0, |now| now - cpu));
             }
             if trace_ui::on() {
                 trace_ui::record("sync", synced);
+            }
+        } else if arrived.pump_freed || dirty_bits != 0 {
+            if grid_active {
+                grid::pump_now(self);
+            } else if strip_active {
+                strip::pump_now(self);
             }
         }
 
@@ -1274,7 +1318,7 @@ impl NegsApp {
                 }
                 let order = self.model.shown_items();
                 self.model.shelf.selection.extend_by(if key == "left" { -1 } else { 1 }, &order);
-                self.model.dirty |= negs_app::model::dirty::STRIP | negs_app::model::dirty::CHROME;
+                self.model.dirty |= negs_app::model::dirty::CHROME;
             }
             "left" | "right" if !self.grid.shown && !command && !m.alt => {
                 strip::open_neighbour(self, if key == "left" { -1 } else { 1 });
@@ -1788,7 +1832,7 @@ impl gpui::Render for NegsApp {
                 if this.selecting() {
                     let items = this.model.shown_items();
                     this.model.shelf.selection.select_all(&items);
-                    this.model.dirty |= negs_app::model::dirty::STRIP | negs_app::model::dirty::CHROME;
+                    this.model.dirty |= negs_app::model::dirty::CHROME;
                     this.after_model_update(cx);
                     cx.notify();
                 }
@@ -1796,7 +1840,7 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &DeselectAll, _window, cx| {
                 if this.selecting() {
                     this.model.shelf.selection.deselect_all();
-                    this.model.dirty |= negs_app::model::dirty::STRIP | negs_app::model::dirty::CHROME;
+                    this.model.dirty |= negs_app::model::dirty::CHROME;
                     this.after_model_update(cx);
                     cx.notify();
                 }

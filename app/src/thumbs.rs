@@ -38,9 +38,9 @@ use negs_app::engine::{self, EngineClient};
 use negs_app::host;
 use negs_app::icc;
 use negs_app::model::{Model, dirty};
-use negs_app::sheet_rules::{self as rules, Lru, PumpItem, ThumbSize};
+use negs_app::sheet_rules::{self as rules, Lru, ThumbSize};
 use negs_app::{json as js, state};
-use negs_library::{Item, thumbnail};
+use negs_library::Item;
 use serde_json::{Value, json};
 
 use crate::color_display::bgra_to_render_image;
@@ -213,11 +213,22 @@ fn make_thumb(mut bgra: Vec<u8>, width: u32, height: u32, stale: bool, cm: Optio
 enum Arrived {
     Edited { key: String, thumb: Arc<Thumb>, read: Option<(PathBuf, ThumbSize)>, epoch: u64 },
     Embedded { path: PathBuf, size: ThumbSize, thumb: Option<Arc<Thumb>>, epoch: u64 },
-    Headers { ratios: Vec<(PathBuf, f64)> },
-    Developed { key: String, thumb: Option<Arc<Thumb>>, found: bool, epoch: u64 },
+    Headers { ratios: Vec<(PathBuf, f64)>, cloud_placeholders: Vec<PathBuf> },
+    Developed { key: String, path: PathBuf, thumb: Option<Arc<Thumb>>, found: bool, epoch: u64 },
+    /// A cloud-only placeholder file skipped by the background develop worker.
+    CloudSkipped { path: PathBuf, key: String },
     /// A developed thumbnail looked for on disk (its embedded preview
     /// already shown) and not there: the pump develops it.
     Missed { path: PathBuf, size: ThumbSize },
+}
+
+/// What `Thumbs::drain` took in from worker threads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Drain {
+    /// Any result arrived (the view may need to repaint).
+    pub any: bool,
+    /// A background develop job finished or was skipped, freeing a helper slot.
+    pub pump_freed: bool,
 }
 
 fn arrivals() -> &'static Mutex<Vec<Arrived>> {
@@ -337,9 +348,9 @@ thread_local! {
     static KEYS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The unedited look, once a library is open.
-pub fn unedited_look(model: &Model) -> Option<String> {
-    model.shelf.library.as_ref().map(|l| thumbnail::unedited_look(&l.unedited_state()))
+/// The unedited look, once a library is open (cached in `Library`).
+pub fn unedited_look(model: &Model) -> Option<&str> {
+    model.shelf.library.as_ref().map(|l| l.unedited_look())
 }
 
 // MARK: The cache
@@ -395,16 +406,32 @@ pub struct Thumbs {
     /// `(path, key)` so opening and editing a cloud photo re-checks once its
     /// thumbnail key changes.
     cloud_skipped: HashMap<PathBuf, String>,
+    /// Cloud placeholders detected off the UI thread by `negs-headers`, so
+    /// `pump` skips them immediately without spawning helpers or develop jobs.
+    header_cloud: HashSet<PathBuf>,
+    /// Keys in `edited` whose aspect ratio overrides the photo's uncropped
+    /// `known` ratio (e.g. cropped/turned): if evicted from `edited`, layout
+    /// must re-run because `ratio()` falls back to `known`.
+    cropped_keys: HashSet<String>,
     /// Shown when the cache was emptied: they stay on screen until each is
     /// developed again (`emptyThumbnailCache`).
     redo: HashSet<String>,
     helpers: Vec<Arc<EngineClient>>,
     busy: usize,
+    /// True once a full non-low-power pump scan found nothing left to develop
+    /// with `busy == 0`; cleared whenever the list, cache, or keys change.
+    pump_exhausted: bool,
     generation: Arc<AtomicU64>,
     /// The folder whose thumbnails are cached; another clears them.
     folder: Option<PathBuf>,
     /// Counts arrivals: a view painted at an older one paints again.
     pub revision: u64,
+    /// Counts changes to any photograph's effective aspect ratio (strip/grid layout).
+    pub ratio_revision: u64,
+    /// Counts cache/display invalidations that require views to re-request reads/develops.
+    pub request_revision: u64,
+    /// Counts folder changes, so views know when `read_headers` must re-scan.
+    pub folder_generation: u64,
     /// No new developing while the sheet flies (`grid::start_flight`).
     pub held: bool,
     pub stats: Stats,
@@ -430,12 +457,18 @@ impl Default for Thumbs {
             developing: HashSet::new(),
             failed: HashSet::new(),
             cloud_skipped: HashMap::new(),
+            header_cloud: HashSet::new(),
+            cropped_keys: HashSet::new(),
             redo: HashSet::new(),
             helpers: vec![],
             busy: 0,
+            pump_exhausted: false,
             generation: Arc::default(),
             folder: None,
             revision: 0,
+            ratio_revision: 0,
+            request_revision: 0,
+            folder_generation: 0,
             held: false,
             stats: Stats::default(),
         }
@@ -470,18 +503,31 @@ impl Thumbs {
         }
     }
 
+    /// Marks the pump as having potential new work (called when the cell list,
+    /// open photo, sidecar looks, or engine stamp change).
+    pub fn reset_pump(&mut self) {
+        self.pump_exhausted = false;
+    }
+
     /// Lets every cached image go (each is released from the atlas at the
     /// next paint), and forgets what's being read.
     pub fn clear(&mut self) {
+        let had_edited = self.edited.keys().next().is_some();
         for lru in &mut self.embedded {
             lru.clear();
         }
         self.edited.clear();
+        self.cropped_keys.clear();
         self.reading.clear();
         self.looked_up.clear();
         if let Some(queue) = &self.queue {
             queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        if had_edited {
+            self.ratio_revision += 1;
+        }
+        self.pump_exhausted = false;
+        self.request_revision += 1;
         self.revision += 1;
     }
 
@@ -494,6 +540,8 @@ impl Thumbs {
         self.cloud_skipped.clear();
         self.looked_up.clear();
         self.redo = self.edited.keys().cloned().collect();
+        self.pump_exhausted = false;
+        self.request_revision += 1;
         self.revision += 1;
     }
 
@@ -519,25 +567,40 @@ impl Thumbs {
             self.headers_asked.clear();
             self.unreadable.clear();
             self.cloud_skipped.clear();
+            self.header_cloud.clear();
+            self.ratio_revision += 1;
+            self.folder_generation += 1;
         }
     }
 
-    /// Takes what the workers finished. True if anything arrived.
-    pub fn drain(&mut self) -> bool {
+    /// Takes what the workers finished.
+    pub fn drain(&mut self) -> Drain {
         let arrived = std::mem::take(&mut *arrivals().lock().unwrap_or_else(|e| e.into_inner()));
-        let any = !arrived.is_empty();
+        let mut out = Drain { any: !arrived.is_empty(), pump_freed: false };
         for a in arrived {
-            self.arrived(a);
+            let (_, pump_freed) = self.arrived(a);
+            out.pump_freed |= pump_freed;
         }
-        any
+        out
     }
 
-    fn arrived(&mut self, arrived: Arrived) {
+    fn arrived(&mut self, arrived: Arrived) -> (bool, bool) {
         let now = display_epoch();
         self.revision += 1;
-        match arrived {
-            Arrived::Headers { ratios } => self.header_ratios.extend(ratios),
+        let (ratios_changed, pump_freed) = match arrived {
+            Arrived::Headers { ratios, cloud_placeholders } => {
+                self.header_cloud.extend(cloud_placeholders);
+                let mut changed = false;
+                for (path, ratio) in ratios {
+                    let prev = self.header_ratios.insert(path.clone(), ratio);
+                    if !self.ratios.contains_key(&path) && prev != Some(ratio) {
+                        changed = true;
+                    }
+                }
+                (changed, false)
+            }
             Arrived::Edited { key, thumb, read, epoch } => {
+                let path = read.as_ref().map(|(p, _)| p.clone());
                 let filed = read.is_none();
                 if let Some(read) = read {
                     self.reading.remove(&read);
@@ -549,44 +612,89 @@ impl Thumbs {
                 }
                 if epoch != now {
                     self.stats.dropped_stale += 1;
-                    return;
+                    return (false, false);
                 }
+                let mut changed = match path {
+                    Some(path) => {
+                        let known = self.ratios.get(&path).or_else(|| self.header_ratios.get(&path)).copied();
+                        let old = self.edited.peek(&key).map(|t| rules::kept_ratio(known, t.ratio())).or(known);
+                        let new = rules::kept_ratio(known, thumb.ratio());
+                        if known != Some(new) {
+                            self.cropped_keys.insert(key.clone());
+                        } else {
+                            self.cropped_keys.remove(&key);
+                        }
+                        old != Some(new)
+                    }
+                    // Filed from the open photograph (may have just been cropped/turned).
+                    None => {
+                        self.cropped_keys.insert(key.clone());
+                        true
+                    }
+                };
                 self.stats.read += 1;
                 let bytes = thumb.bytes();
-                self.edited.insert(key, thumb, bytes);
+                for evicted in self.edited.insert_evicting(key, thumb, bytes) {
+                    if self.cropped_keys.remove(&evicted) {
+                        changed = true;
+                    }
+                }
+                (changed, false)
             }
             Arrived::Missed { path, size } => {
                 self.reading.remove(&(path, size));
+                (false, false)
             }
             Arrived::Embedded { path, size, thumb, epoch } => {
                 self.reading.remove(&(path.clone(), size));
                 match thumb {
-                    Some(_) if epoch != now => self.stats.dropped_stale += 1,
+                    Some(_) if epoch != now => {
+                        self.stats.dropped_stale += 1;
+                        (false, false)
+                    }
                     Some(thumb) => {
                         // The header's shape, unless the thumbnail's differs by
                         // more than its rounding: frames don't move as they arrive.
+                        let old = self.ratios.get(&path).or_else(|| self.header_ratios.get(&path)).copied();
                         let ratio = rules::kept_ratio(self.header_ratios.get(&path).copied(), thumb.ratio());
                         self.ratios.insert(path.clone(), ratio);
                         self.stats.read += 1;
                         let bytes = thumb.bytes();
                         self.embedded[slot(size)].insert(path, thumb, bytes);
+                        (old != Some(ratio), false)
                     }
                     None => {
                         self.unreadable.insert(path);
+                        (false, false)
                     }
                 }
             }
-            Arrived::Developed { key, thumb, found, epoch } => {
+            Arrived::Developed { key, path, thumb, found, epoch } => {
                 self.busy = self.busy.saturating_sub(1);
                 self.developing.remove(&key);
                 self.redo.remove(&key);
+                self.pump_exhausted = false;
+                let mut changed = false;
                 match thumb {
                     Some(thumb) => {
                         self.stats.developed += 1;
                         self.on_disk.insert(key.clone());
                         if epoch == now {
+                            let known = self.ratios.get(&path).or_else(|| self.header_ratios.get(&path)).copied();
+                            let old = self.edited.peek(&key).map(|t| rules::kept_ratio(known, t.ratio())).or(known);
+                            let new = rules::kept_ratio(known, thumb.ratio());
+                            if known != Some(new) {
+                                self.cropped_keys.insert(key.clone());
+                            } else {
+                                self.cropped_keys.remove(&key);
+                            }
+                            changed = old != Some(new);
                             let bytes = thumb.bytes();
-                            self.edited.insert(key, thumb, bytes);
+                            for evicted in self.edited.insert_evicting(key, thumb, bytes) {
+                                if self.cropped_keys.remove(&evicted) {
+                                    changed = true;
+                                }
+                            }
                         } else {
                             self.stats.dropped_stale += 1;
                         }
@@ -598,18 +706,32 @@ impl Thumbs {
                         self.failed.insert(key);
                     }
                 }
+                (changed, true)
             }
+            Arrived::CloudSkipped { path, key } => {
+                self.busy = self.busy.saturating_sub(1);
+                self.developing.remove(&key);
+                self.redo.remove(&key);
+                self.pump_exhausted = false;
+                self.cloud_skipped.insert(path, key);
+                (false, true)
+            }
+        };
+        if ratios_changed {
+            self.ratio_revision += 1;
         }
+        (ratios_changed, pump_freed)
     }
 
-    /// Reads the shapes of `wants` not known yet from their headers, nearest
-    /// `centre` first, on a thread, a batch at a time (`PhotoAspects.read`).
-    pub fn read_headers(&mut self, wants: &[Want], centre: usize) {
-        let missing: Vec<(usize, PathBuf)> = wants
+    /// Reads the shapes (and detects cloud-only placeholders) of `cells` not
+    /// known yet from their headers, nearest `centre` first, on a thread, a
+    /// batch at a time (`PhotoAspects.read`).
+    pub fn read_headers(&mut self, cells: &[crate::strip::Cell], centre: usize) {
+        let missing: Vec<(usize, PathBuf)> = cells
             .iter()
             .enumerate()
-            .filter(|(_, w)| !self.ratios.contains_key(&w.item.photo) && !self.headers_asked.contains(&w.item.photo))
-            .map(|(i, w)| (i, w.item.photo.clone()))
+            .filter(|(_, c)| !self.ratios.contains_key(&c.want.item.photo) && !self.headers_asked.contains(&c.want.item.photo))
+            .map(|(i, c)| (i, c.want.item.photo.clone()))
             .collect();
         if missing.is_empty() {
             return;
@@ -619,9 +741,17 @@ impl Thumbs {
         let _ = std::thread::Builder::new().name("negs-headers".into()).spawn(move || {
             negs_app::thumbnail::com_thread();
             for batch in order.chunks(rules::HEADER_BATCH) {
-                let ratios: Vec<(PathBuf, f64)> =
-                    batch.iter().filter_map(|p| negs_app::thumbnail::header_ratio(p).map(|r| (p.clone(), r))).collect();
-                deliver(Arrived::Headers { ratios });
+                let mut ratios = Vec::new();
+                let mut cloud_placeholders = Vec::new();
+                for p in batch {
+                    if negs_app::platform::is_cloud_placeholder(p) {
+                        cloud_placeholders.push(p.clone());
+                    }
+                    if let Some(r) = negs_app::thumbnail::header_ratio(p) {
+                        ratios.push((p.clone(), r));
+                    }
+                }
+                deliver(Arrived::Headers { ratios, cloud_placeholders });
             }
         });
     }
@@ -678,17 +808,10 @@ impl Thumbs {
 
     // MARK: Developing
 
-    /// Develops what's missing, as `pump_order` orders it. `on_screen` and
-    /// `open` index `wants`.
-    pub fn pump(&mut self, model: &Model, wants: &[Want], on_screen: std::ops::Range<usize>, open: Option<usize>) {
-        let Some(paths) = model.engine_paths() else { return };
-        if model.shelf.library.is_none() {
-            return;
-        }
-        if edited_store::thumbnails().engine().is_none() {
-            return edited_store::read_stamp(paths.clone(), |model| model.dirty |= dirty::STRIP);
-        }
-        if !model.render_idle() || self.held {
+    /// Develops what's missing, in the exact order of `rules::pump_order`,
+    /// without cloning or sorting all items. `on_screen` and `open` index `cells`.
+    pub fn pump(&mut self, model: &Model, cells: &[crate::strip::Cell], on_screen: std::ops::Range<usize>, open: Option<usize>) {
+        if self.held || self.pump_exhausted {
             return;
         }
         let low_power = machine::low_power();
@@ -696,29 +819,41 @@ impl Thumbs {
         if self.busy >= target {
             return;
         }
-        let items: Vec<PumpItem> = wants
-            .iter()
-            .enumerate()
-            .map(|(i, w)| PumpItem {
-                look: w.key.is_some(),
-                on_screen: on_screen.contains(&i),
-                open: open == Some(i),
-                done: w.key.as_ref().is_some_and(|k| {
-                    self.cloud_skipped.get(&w.item.photo).is_some_and(|skipped_key| skipped_key == k)
-                        || self.edited.peek(k).is_some_and(|t| !t.stale && !self.redo.contains(k))
-                        || self.on_disk.contains(k)
-                        || self.developing.contains(k)
-                        || self.failed.contains(k)
-                }),
-            })
-            .collect();
-        for index in rules::pump_order(&items, low_power) {
+        let Some(paths) = model.engine_paths() else { return };
+        if model.shelf.library.is_none() {
+            return;
+        }
+        if edited_store::thumbnails().engine().is_none() {
+            return edited_store::read_stamp(paths.clone(), |model| model.dirty |= dirty::STRIP);
+        }
+        if !model.render_idle() {
+            return;
+        }
+        let mut hit_target = false;
+        for index in PumpCandidates::new(cells.len(), on_screen, open, low_power) {
             if self.busy >= target {
+                hit_target = true;
                 break;
             }
-            let want = &wants[index];
-            let Some(key) = want.key.clone() else { continue };
-            if negs_app::platform::is_cloud_placeholder(&want.item.photo) {
+            if open == Some(index) {
+                continue;
+            }
+            let want = &cells[index].want;
+            let Some(key) = want.key.as_ref() else { continue };
+            let done = self.cloud_skipped.get(&want.item.photo).is_some_and(|skipped_key| skipped_key == key)
+                || self.edited.peek(key).is_some_and(|t| !t.stale && !self.redo.contains(key))
+                || self.on_disk.contains(key)
+                || self.developing.contains(key)
+                || self.failed.contains(key);
+            if done {
+                continue;
+            }
+            let key = key.clone();
+            // Skip cloud placeholders already detected off the UI thread by
+            // `negs-headers` without spawning helpers or develop jobs. Removing
+            // from `header_cloud` here ensures that editing the photo later
+            // (new key) still re-checks via the worker fallback.
+            if self.header_cloud.remove(&want.item.photo) {
                 self.cloud_skipped.insert(want.item.photo.clone(), key);
                 continue;
             }
@@ -738,6 +873,9 @@ impl Thumbs {
             self.developing.insert(key);
             let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1_000_000;
             let _ = std::thread::Builder::new().name("negs-develop".into()).spawn(move || run_develop(engine, job, generation));
+        }
+        if !hit_target && !low_power && self.busy == 0 && !cells.is_empty() {
+            self.pump_exhausted = true;
         }
         // Fewer helpers in Low Power: the spare one goes once it's idle.
         if self.busy == 0 && self.helpers.len() > target {
@@ -792,10 +930,14 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
 fn run_develop(engine: Arc<EngineClient>, mut job: DevelopJob, generation: u64) {
     let store = edited_store::thumbnails();
     let key = job.key.clone();
+    let path = job.source.clone();
     let (epoch, cm) = display();
-    let finish = move |thumb: Option<Arc<Thumb>>, found: bool| deliver(Arrived::Developed { key, thumb, found, epoch });
+    let finish = move |thumb: Option<Arc<Thumb>>, found: bool| deliver(Arrived::Developed { key, path, thumb, found, epoch });
     if store.contains(&job.key) {
         return finish(None, true);
+    }
+    if negs_app::platform::is_cloud_placeholder(&job.source) {
+        return deliver(Arrived::CloudSkipped { path: job.source, key: job.key });
     }
     job.command["source_generation"] = json!(generation);
     // Every request names it, the decode and the solve's too.
@@ -906,23 +1048,115 @@ fn read_one(job: Job) -> Arrived {
     Arrived::Embedded { path: job.path, size: job.size, thumb, epoch }
 }
 
+/// Zero-allocation iterator yielding indices in the exact order of
+/// `rules::pump_order`: `on_screen` ascending, then (unless `low_power`)
+/// remaining indices outward from `centre`, tie-breaking lower index first.
+struct PumpCandidates {
+    len: usize,
+    on_screen: std::ops::Range<usize>,
+    next_on_screen: usize,
+    low_power: bool,
+    centre: usize,
+    dist: usize,
+    max_dist: usize,
+    right_next: bool,
+}
+
+impl PumpCandidates {
+    fn new(len: usize, on_screen: std::ops::Range<usize>, open: Option<usize>, low_power: bool) -> Self {
+        let start = on_screen.start.min(len);
+        let end = on_screen.end.min(len).max(start);
+        let open = open.filter(|&o| o < len);
+        let on_screen_not_open = (end - start) - usize::from(open.is_some_and(|o| o >= start && o < end));
+        let centre = if on_screen_not_open == 0 {
+            open.unwrap_or(0)
+        } else {
+            let raw = start + on_screen_not_open / 2;
+            if open.is_some_and(|o| o >= start && o <= raw) { raw + 1 } else { raw }
+        };
+        let max_dist = if len == 0 { 0 } else { centre.max((len - 1).saturating_sub(centre)) };
+        Self {
+            len,
+            on_screen: start..end,
+            next_on_screen: start,
+            low_power,
+            centre,
+            dist: 0,
+            max_dist,
+            right_next: false,
+        }
+    }
+}
+
+impl Iterator for PumpCandidates {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        if self.next_on_screen < self.on_screen.end {
+            let i = self.next_on_screen;
+            self.next_on_screen += 1;
+            return Some(i);
+        }
+        if self.low_power {
+            return None;
+        }
+        while self.dist <= self.max_dist {
+            if self.dist == 0 {
+                self.dist = 1;
+                self.right_next = false;
+                if self.centre < self.len && !self.on_screen.contains(&self.centre) {
+                    return Some(self.centre);
+                }
+                continue;
+            }
+            let d = self.dist;
+            if !self.right_next {
+                self.right_next = true;
+                if let Some(left) = self.centre.checked_sub(d)
+                    && left < self.len
+                    && !self.on_screen.contains(&left)
+                {
+                    return Some(left);
+                }
+            } else {
+                self.right_next = false;
+                self.dist += 1;
+                let right = self.centre + d;
+                if right < self.len && !self.on_screen.contains(&right) {
+                    return Some(right);
+                }
+            }
+        }
+        None
+    }
+}
+
 // MARK: The machine
 
 pub mod machine {
+    use std::sync::OnceLock;
+
     pub fn cores() -> usize {
-        std::thread::available_parallelism().map_or(4, |n| n.get())
+        static CORES: OnceLock<usize> = OnceLock::new();
+        *CORES.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
     }
 
     #[cfg(target_os = "macos")]
     pub fn memory() -> u64 {
-        use std::ffi::{c_char, c_int, c_void};
-        unsafe extern "C" {
-            fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> c_int;
-        }
-        let mut bytes: u64 = 0;
-        let mut len = std::mem::size_of::<u64>();
-        let ok = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), (&mut bytes as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
-        if ok && bytes > 0 { bytes } else { 8 << 30 }
+        static MEMORY: OnceLock<u64> = OnceLock::new();
+        *MEMORY.get_or_init(|| {
+            use std::ffi::{c_char, c_int, c_void};
+            unsafe extern "C" {
+                fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> c_int;
+            }
+            let mut bytes: u64 = 0;
+            let mut len = std::mem::size_of::<u64>();
+            let ok = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), (&mut bytes as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
+            if ok && bytes > 0 { bytes } else { 8 << 30 }
+        })
     }
 
     #[cfg(windows)]
@@ -962,26 +1196,32 @@ pub mod machine {
 
     #[cfg(windows)]
     pub fn memory() -> u64 {
-        let mut status = MemoryStatusEx {
-            dwLength: std::mem::size_of::<MemoryStatusEx>() as u32,
-            dwMemoryLoad: 0,
-            ullTotalPhys: 0,
-            ullAvailPhys: 0,
-            ullTotalPageFile: 0,
-            ullAvailPageFile: 0,
-            ullTotalVirtual: 0,
-            ullAvailVirtual: 0,
-            ullAvailExtendedVirtual: 0,
-        };
-        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 { status.ullTotalPhys } else { 8 << 30 }
+        static MEMORY: OnceLock<u64> = OnceLock::new();
+        *MEMORY.get_or_init(|| {
+            let mut status = MemoryStatusEx {
+                dwLength: std::mem::size_of::<MemoryStatusEx>() as u32,
+                dwMemoryLoad: 0,
+                ullTotalPhys: 0,
+                ullAvailPhys: 0,
+                ullTotalPageFile: 0,
+                ullAvailPageFile: 0,
+                ullTotalVirtual: 0,
+                ullAvailVirtual: 0,
+                ullAvailExtendedVirtual: 0,
+            };
+            if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 { status.ullTotalPhys } else { 8 << 30 }
+        })
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn memory() -> u64 {
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|s| s.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
-            .map_or(8 << 30, |kb| kb * 1024)
+        static MEMORY: OnceLock<u64> = OnceLock::new();
+        *MEMORY.get_or_init(|| {
+            std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|s| s.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+                .map_or(8 << 30, |kb| kb * 1024)
+        })
     }
 
     /// Windows' energy saver (battery saver) is on: Low Power, as the Mac's.
@@ -1093,18 +1333,18 @@ mod tests {
         thumbs.drain();
         let wakes = WAKES.load(Ordering::Relaxed);
         let workers: Vec<_> = (0..4)
-            .map(|_| std::thread::spawn(|| (0..50).for_each(|_| deliver(Arrived::Headers { ratios: vec![] }))))
+            .map(|_| std::thread::spawn(|| (0..50).for_each(|_| deliver(Arrived::Headers { ratios: vec![], cloud_placeholders: vec![] }))))
             .collect();
         workers.into_iter().for_each(|w| w.join().unwrap());
         std::thread::sleep(DELIVERY_WAIT * 4);
         // One, or a few on a busy machine; not one per result.
         let woken = WAKES.load(Ordering::Relaxed) - wakes;
         assert!((1..=3).contains(&woken), "200 results, {woken} wakes");
-        assert!(thumbs.drain(), "all waiting");
-        assert!(!thumbs.drain());
+        assert!(thumbs.drain().any, "all waiting");
+        assert!(!thumbs.drain().any);
         // Taken in early (another update drained them): the next result
         // wakes the UI thread again.
-        deliver(Arrived::Headers { ratios: vec![] });
+        deliver(Arrived::Headers { ratios: vec![], cloud_placeholders: vec![] });
         std::thread::sleep(DELIVERY_WAIT * 4);
         assert_eq!(WAKES.load(Ordering::Relaxed) - wakes, woken + 1);
         thumbs.drain();
@@ -1192,7 +1432,7 @@ mod tests {
         assert!(thumbs.shown(&want, ThumbSize::Strip).is_some(), "still shown");
         assert!(!thumbs.on_disk.contains("k2") && thumbs.redo.contains("k2"), "and due again");
         thumbs.busy = 1;
-        thumbs.arrived(Arrived::Developed { key: "k2".into(), thumb: make_thumb(vec![6; 16], 2, 2, false, None), found: false, epoch: display_epoch() });
+        thumbs.arrived(Arrived::Developed { key: "k2".into(), path, thumb: make_thumb(vec![6; 16], 2, 2, false, None), found: false, epoch: display_epoch() });
         assert!(!thumbs.redo.contains("k2") && thumbs.on_disk.contains("k2"), "developed again");
     }
 
@@ -1248,7 +1488,7 @@ mod tests {
         let want = Want { item: Item::photo(&path), key: Some("k".into()), loose: None };
         assert!((thumbs.ratio(&want).unwrap() - 1.5).abs() < 1e-9);
         // 512×341 rounds to 1.501…: the strip keeps 1.5, frames don't move.
-        thumbs.arrived(Arrived::Developed { key: "k".into(), thumb: make_thumb(vec![2; 512 * 341 * 4], 512, 341, false, None), found: false, epoch });
+        thumbs.arrived(Arrived::Developed { key: "k".into(), path, thumb: make_thumb(vec![2; 512 * 341 * 4], 512, 341, false, None), found: false, epoch });
         assert_eq!(thumbs.shown(&want, ThumbSize::Strip).unwrap().width, 512);
         assert!((thumbs.ratio(&want).unwrap() - 1.5).abs() < 1e-9);
         assert_eq!(thumbs.busy, 0);
@@ -1258,5 +1498,163 @@ mod tests {
     fn machine_reports_something_sane() {
         assert!(machine::cores() >= 1);
         assert!(machine::memory() >= 1 << 30);
+    }
+
+    #[test]
+    fn pump_candidates_matches_pump_order_exhaustively() {
+        for len in 0..=8 {
+            for start in 0..=len {
+                for end in start..=len {
+                    let opens: Vec<Option<usize>> = std::iter::once(None).chain((0..len).map(Some)).collect();
+                    for open in opens {
+                        for low_power in [false, true] {
+                            let items: Vec<rules::PumpItem> = (0..len)
+                                .map(|i| rules::PumpItem {
+                                    look: i % 5 != 4,
+                                    on_screen: (start..end).contains(&i),
+                                    open: open == Some(i),
+                                    done: i % 3 == 1,
+                                })
+                                .collect();
+                            let expected = rules::pump_order(&items, low_power);
+                            let actual: Vec<usize> = PumpCandidates::new(len, start..end, open, low_power)
+                                .filter(|&i| items[i].look && !items[i].open && !items[i].done)
+                                .collect();
+                            assert_eq!(actual, expected, "len={len} on_screen={start}..{end} open={open:?} low_power={low_power}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arrivals_only_bump_ratio_revision_when_effective_ratio_changes() {
+        let _serial = serial();
+        let mut thumbs = Thumbs::default();
+        let path = PathBuf::from("/scratch/ratio.jpg");
+        let epoch = display_epoch();
+        let rev0 = thumbs.ratio_revision;
+
+        // Header introduces initial ratio: bumps ratio_revision.
+        let (changed, freed) = thumbs.arrived(Arrived::Headers { ratios: vec![(path.clone(), 1.5)], cloud_placeholders: vec![] });
+        assert!(changed && !freed);
+        assert_eq!(thumbs.ratio_revision, rev0 + 1);
+
+        // Embedded preview matching header ratio: does NOT bump ratio_revision.
+        let (changed, freed) = thumbs.arrived(Arrived::Embedded {
+            path: path.clone(),
+            size: ThumbSize::Strip,
+            thumb: make_thumb(vec![1; 300 * 200 * 4], 300, 200, false, None),
+            epoch,
+        });
+        assert!(!changed && !freed);
+        assert_eq!(thumbs.ratio_revision, rev0 + 1);
+
+        // Developed thumbnail within rounding of 1.5 (512×341): does NOT bump ratio_revision, DOES free pump.
+        thumbs.busy = 1;
+        thumbs.developing.insert("k1".into());
+        let (changed, freed) = thumbs.arrived(Arrived::Developed {
+            key: "k1".into(),
+            path: path.clone(),
+            thumb: make_thumb(vec![2; 512 * 341 * 4], 512, 341, false, None),
+            found: false,
+            epoch,
+        });
+        assert!(!changed && freed);
+        assert_eq!(thumbs.ratio_revision, rev0 + 1);
+        assert_eq!(thumbs.busy, 0);
+
+        // Cropped developed thumbnail (512×512 square): DOES bump ratio_revision AND frees pump.
+        thumbs.busy = 1;
+        thumbs.developing.insert("k2".into());
+        let (changed, freed) = thumbs.arrived(Arrived::Developed {
+            key: "k2".into(),
+            path: path.clone(),
+            thumb: make_thumb(vec![3; 512 * 512 * 4], 512, 512, false, None),
+            found: false,
+            epoch,
+        });
+        assert!(changed && freed);
+        assert_eq!(thumbs.ratio_revision, rev0 + 2);
+        assert!(thumbs.cropped_keys.contains("k2"));
+
+        // Evicting a cropped thumbnail from `edited` bumps ratio_revision; evicting uncropped ones does not.
+        thumbs.edited = Lru::new(160 << 20, 2);
+        let rev_before_evict = thumbs.ratio_revision;
+        let cropped_path = PathBuf::from("/scratch/cropped.jpg");
+        thumbs.header_ratios.insert(cropped_path.clone(), 1.5);
+        thumbs.arrived(Arrived::Edited {
+            key: "crop".into(),
+            thumb: make_thumb(vec![1; 4 * 4 * 4], 4, 4, false, None).unwrap(),
+            read: Some((cropped_path, ThumbSize::Strip)),
+            epoch,
+        });
+        assert_eq!(thumbs.ratio_revision, rev_before_evict + 1);
+        let plain_a = PathBuf::from("/scratch/plain-a.jpg");
+        let plain_b = PathBuf::from("/scratch/plain-b.jpg");
+        let plain_c = PathBuf::from("/scratch/plain-c.jpg");
+        for p in [&plain_a, &plain_b, &plain_c] {
+            thumbs.header_ratios.insert(p.clone(), 1.5);
+        }
+        thumbs.arrived(Arrived::Edited {
+            key: "pa".into(),
+            thumb: make_thumb(vec![1; 6 * 4 * 4], 6, 4, false, None).unwrap(),
+            read: Some((plain_a, ThumbSize::Strip)),
+            epoch,
+        });
+        assert_eq!(thumbs.ratio_revision, rev_before_evict + 1, "uncropped insert does not change ratio");
+        // Inserting `pb` evicts `crop` -> MUST bump ratio_revision.
+        thumbs.arrived(Arrived::Edited {
+            key: "pb".into(),
+            thumb: make_thumb(vec![1; 6 * 4 * 4], 6, 4, false, None).unwrap(),
+            read: Some((plain_b, ThumbSize::Strip)),
+            epoch,
+        });
+        assert_eq!(thumbs.ratio_revision, rev_before_evict + 2, "evicting cropped thumb bumps ratio_revision");
+        // Inserting `pc` evicts `pa` (uncropped) -> MUST NOT bump ratio_revision.
+        thumbs.arrived(Arrived::Edited {
+            key: "pc".into(),
+            thumb: make_thumb(vec![1; 6 * 4 * 4], 6, 4, false, None).unwrap(),
+            read: Some((plain_c, ThumbSize::Strip)),
+            epoch,
+        });
+        assert_eq!(thumbs.ratio_revision, rev_before_evict + 2, "evicting uncropped thumb does not bump ratio_revision");
+
+        // CloudSkipped frees pump, clears developing, records cloud_skipped, does NOT bump ratio_revision.
+        let rev_before_cloud = thumbs.ratio_revision;
+        thumbs.busy = 1;
+        thumbs.developing.insert("k3".into());
+        let (changed, freed) = thumbs.arrived(Arrived::CloudSkipped { path: path.clone(), key: "k3".into() });
+        assert!(!changed && freed);
+        assert_eq!(thumbs.busy, 0);
+        assert!(!thumbs.developing.contains("k3"));
+        assert_eq!(thumbs.cloud_skipped.get(&path).map(String::as_str), Some("k3"));
+        assert_eq!(thumbs.ratio_revision, rev_before_cloud);
+    }
+
+    #[test]
+    fn header_cloud_placeholders_skip_without_spawning_helpers_and_exhaust_pump() {
+        let _serial = serial();
+        let folder = Folder::new("cloud-skip", 5);
+        let model = folder.model();
+        let engine = edited_store::thumbnails().engine();
+        edited_store::thumbnails().set_engine(Some("engine-cloud-test".into()));
+        let cells = crate::strip::cells(&model, &[]);
+        let mut thumbs = Thumbs::default();
+        let cloud_paths: Vec<PathBuf> = cells.iter().map(|c| c.want.item.photo.clone()).collect();
+        thumbs.arrived(Arrived::Headers { ratios: vec![], cloud_placeholders: cloud_paths.clone() });
+        assert_eq!(thumbs.header_cloud.len(), 5);
+        if model.engine_paths().is_some() {
+            thumbs.pump(&model, &cells, 0..5, None);
+            assert_eq!(thumbs.busy, 0, "cloud placeholders must not spawn develop jobs");
+            assert!(thumbs.helpers.is_empty(), "cloud-only folder must not start helper processes");
+            assert_eq!(thumbs.cloud_skipped.len(), 5);
+            assert!(thumbs.header_cloud.is_empty());
+            assert!(thumbs.pump_exhausted);
+            thumbs.reset_pump();
+            assert!(!thumbs.pump_exhausted);
+        }
+        edited_store::thumbnails().set_engine(engine);
     }
 }
