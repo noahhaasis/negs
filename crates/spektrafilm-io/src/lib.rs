@@ -21,6 +21,7 @@ pub mod crop;
 pub mod encoding;
 pub mod film35;
 mod gain_map;
+mod highlights;
 pub mod icc;
 pub mod image_size;
 pub mod lens;
@@ -466,11 +467,9 @@ fn develop_decoded_with(
     // Our `calibrate` replaces rawler's, which clips (see there).
     dev.steps.retain(|s| !matches!(s, ProcessingStep::SRgb | ProcessingStep::Calibrate));
     let pre_gain = gain_map::has_pre_demosaic(gain_maps, &raw);
-    if pre_gain {
-        // Scale once and apply GainMaps in place; drop Rescale so rawler does
-        // not clone the full `Vec<f32>` on a second `apply_scaling()`.
-        dev.steps.retain(|s| !matches!(s, ProcessingStep::Rescale));
-    }
+    // Scaled here, then gain maps, white balance and highlight
+    // reconstruction before rawler demosaics (see `highlights`).
+    dev.steps.retain(|s| !matches!(s, ProcessingStep::Rescale));
     // rawler guards `decode` against panics but not `develop_intermediate`,
     // which still has `panic!`/`unimplemented!`/`assert!` paths for unusual
     // files (e.g. Fuji SuperCCD with an active area, non-3x3 colour matrices
@@ -478,10 +477,9 @@ fn develop_decoded_with(
     // into an error instead of taking the app down.
     let intermediate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
         white_balance::prepare(&mut raw, wb)?;
-        if pre_gain {
-            raw.apply_scaling().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            gain_map::apply_full(gain_maps, &mut raw);
-        }
+        let highlights = highlights::Highlights::new(&raw, wb, gain_maps);
+        raw.apply_scaling().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        highlights.develop_full(&mut raw, gain_maps, pre_gain);
         // The develop consumes the sensor data, so it never holds a second
         // copy; the rest (the matrices, the white balance) calibrates.
         let meta = without_data(&mut raw);
@@ -569,22 +567,52 @@ fn raw_exif_orientation(
     .unwrap_or(1)
 }
 
-/// Raw sensor values (white level 1) from which a pixel is desaturated toward
-/// neutral, reaching neutral at the white level. See [`calibrate`].
-const RAW_DESATURATE_FROM: f32 = 0.85;
-
-/// rawler 0.8's Calibrate step (white balance, then camera RGB → linear
-/// sRGB through the camera's D65 matrix, Bradford-adapted when it has
-/// none), without its final `clip_euclidean_norm_avg`. That clip floored
-/// negative channels (colours outside sRGB) and rescaled every pixel with a
-/// channel above 1, whether or not the sensor had clipped there, so bright
-/// but unclipped highlights lost their linearity and saturation. Here the
-/// result stays linear and unclamped. Only near the sensor's white level,
-/// where a clipped channel would show as false (typically magenta) colour,
-/// is a pixel blended toward the neutral of the same luminance: not at all
-/// below [`RAW_DESATURATE_FROM`] of the white level, fully at it.
+/// rawler 0.8's Calibrate step (camera RGB → linear sRGB through the
+/// camera's D65 matrix, Bradford-adapted when it has none), without its
+/// final `clip_euclidean_norm_avg`. That clip floored negative channels
+/// (colours outside sRGB) and rescaled every pixel with a channel above 1,
+/// whether or not the sensor had clipped there, so bright but unclipped
+/// highlights lost their linearity and saturation. Here the result stays
+/// linear and unclamped.
+///
+/// Three-colour data arrives white balanced, its highlights reconstructed
+/// (`highlights`). Four-colour sensors are balanced here and, as darktable
+/// does for them, clipped to the white the least-gained channel reaches,
+/// so a blown highlight turns white instead of the gains' colour.
 fn calibrate(raw: &rawler::RawImage, intermediate: rawler::imgop::develop::Intermediate) -> rawler::imgop::develop::Intermediate {
     use rawler::imgop::develop::Intermediate;
+    let (_, cam2rgb) = camera_matrices(raw);
+    let develop = |cam: &[f32]| -> [f32; 3] {
+        let mut rgb = [0.0f32; 3];
+        for (c, &v) in cam.iter().enumerate() {
+            for (i, out) in rgb.iter_mut().enumerate() {
+                *out += cam2rgb[i][c] * v;
+            }
+        }
+        rgb
+    };
+    match intermediate {
+        Intermediate::ThreeColor(mut pixels) => {
+            pixels.data.par_iter_mut().for_each(|p| *p = develop(p));
+            Intermediate::ThreeColor(pixels)
+        }
+        Intermediate::FourColor(pixels) => {
+            let wb = raw.wb_coeffs.map(|v| if v.is_finite() && v > 0.0 { v } else { 1.0 });
+            let white = wb.iter().copied().fold(f32::INFINITY, f32::min);
+            let data = pixels
+                .data
+                .par_iter()
+                .map(|p| develop(&std::array::from_fn::<f32, 4, _>(|c| (p[c] * wb[c]).min(white))))
+                .collect();
+            Intermediate::ThreeColor(rawler::pixarray::Color2D::new_with(data, pixels.width, pixels.height))
+        }
+        mono @ Intermediate::Monochrome(_) => mono,
+    }
+}
+
+/// The camera's matrices: linear sRGB → camera RGB, rows normalised so
+/// white maps to white, and its pseudo-inverse.
+pub(crate) fn camera_matrices(raw: &rawler::RawImage) -> ([[f32; 3]; 4], [[f32; 4]; 3]) {
     use rawler::imgop::matrix::{multiply, normalize, pseudo_inverse};
     use rawler::imgop::xyz::{Illuminant, SRGB_TO_XYZ_D65};
     use rawler::imgop::{chromatic_adaption::adapt_bradford, xyz::Illuminant as I};
@@ -601,36 +629,8 @@ fn calibrate(raw: &rawler::RawImage, intermediate: rawler::imgop::develop::Inter
     for (i, row) in matrix.chunks_exact(3).take(4).enumerate() {
         xyz2cam[i].copy_from_slice(row);
     }
-    let wb = if raw.wb_coeffs[0].is_nan() { [1.0; 4] } else { raw.wb_coeffs };
-    let cam2rgb = pseudo_inverse(normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65)));
-    let luma = [0.2126f32, 0.7152, 0.0722];
-    let develop = |cam: &[f32]| -> [f32; 3] {
-        let mut rgb = [0.0f32; 3];
-        for (c, &v) in cam.iter().enumerate() {
-            for (i, out) in rgb.iter_mut().enumerate() {
-                *out += cam2rgb[i][c] * v * wb[c];
-            }
-        }
-        let peak = cam.iter().copied().fold(0.0f32, f32::max);
-        let t = ((peak - RAW_DESATURATE_FROM) / (1.0 - RAW_DESATURATE_FROM)).clamp(0.0, 1.0);
-        if t > 0.0 {
-            let t = t * t * (3.0 - 2.0 * t);
-            let y = luma[0] * rgb[0] + luma[1] * rgb[1] + luma[2] * rgb[2];
-            rgb = rgb.map(|v| v + (y - v) * t);
-        }
-        rgb
-    };
-    match intermediate {
-        Intermediate::ThreeColor(mut pixels) => {
-            pixels.data.par_iter_mut().for_each(|p| *p = develop(p));
-            Intermediate::ThreeColor(pixels)
-        }
-        Intermediate::FourColor(pixels) => {
-            let data = pixels.data.par_iter().map(|p| develop(p)).collect();
-            Intermediate::ThreeColor(rawler::pixarray::Color2D::new_with(data, pixels.width, pixels.height))
-        }
-        mono @ Intermediate::Monochrome(_) => mono,
-    }
+    let rgb2cam = normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65));
+    (rgb2cam, pseudo_inverse(rgb2cam))
 }
 
 /// Convert rawler's developed output to RGB, unclamped. Monochrome is copied

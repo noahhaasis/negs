@@ -302,6 +302,14 @@ fn adjustment_matrix(temperature: f64, tint: f64) -> Matrix {
     )
 }
 
+/// The inverse of the sRGB adjustment [`finish`] applies for `settings`, if
+/// any (tungsten and custom; as shot and daylight balance in camera space).
+pub(crate) fn adjustment_inverse(settings: RawWhiteBalance) -> Option<Matrix> {
+    let (temperature, tint) = settings.adjustment()?;
+    let matrix = adjustment_matrix(temperature, tint);
+    (matrix != IDENTITY).then(|| inverse(matrix))
+}
+
 /// Apply the corrected upstream post-development WB before the loader's
 /// final negative clamp. A monochrome sensor has no chromatic balance.
 pub(crate) fn finish(

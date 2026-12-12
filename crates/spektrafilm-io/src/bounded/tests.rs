@@ -133,6 +133,7 @@ fn bayer_sensor_tiled_demosaic_matches_full_develop_across_orientations() {
                 orientation,
                 is_xtrans: false,
                 gain_maps: Vec::new(),
+                highlights: crate::highlights::Highlights::new(&prepared, wb, &[]),
             };
             let (fw, fh) = sensor.full_size();
             assert_eq!((fw, fh), (expected.width, expected.height));
@@ -158,6 +159,80 @@ fn bayer_sensor_tiled_demosaic_matches_full_develop_across_orientations() {
                     x += step;
                 }
                 y += step;
+            }
+        }
+    }
+}
+
+/// Blown regions large enough for the highlight reconstruction to learn a
+/// chrominance correction: a white lamp, a blue light, a warm one.
+fn blown(width: usize, height: usize, pattern: &str) -> RawImage {
+    let mut camera = Camera::new();
+    camera.color_matrix.insert(rawler::imgop::xyz::Illuminant::D65,
+        vec![0.75, -0.2, -0.05, -0.4, 1.25, 0.15, -0.05, 0.2, 0.6]);
+    let cfa = CFA::new(pattern);
+    let glow = |x: usize, y: usize, cx: f32, cy: f32, r: f32| {
+        let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+        (1.0 - (d - r).max(0.0) / 10.0).max(0.0)
+    };
+    let data = (0..width * height).map(|i| {
+        let (x, y) = (i % width, i / width);
+        let (lamp, blue, warm) = (glow(x, y, 30.0, 30.0, 9.0), glow(x, y, 110.0, 40.0, 8.0), glow(x, y, 70.0, 90.0, 10.0));
+        let texture = ((x * 7 + y * 13) % 11) as f32 * 0.004;
+        let rgb = [0.05 + texture + 2.0 * lamp + 0.05 * blue + 2.5 * warm,
+                   0.07 + texture + 2.0 * lamp + 0.2 * blue + 1.1 * warm,
+                   0.06 + texture + 2.0 * lamp + 3.0 * blue + 0.2 * warm];
+        let v = rgb[cfa.color_at(y, x)].clamp(0.0, 1.0);
+        512 + (v * 15871.0).round() as u16
+    }).collect();
+    RawImage::new(camera, PixU16::new_with(data, width, height), 1,
+        [2.1, 1.0, 1.5, 1.0], RawPhotometricInterpretation::Cfa(CFAConfig::new(&cfa, &PlaneColor::new("RGB"))),
+        Some(BlackLevel::new(&[512_u16; 4], 2, 2, 1)),
+        Some(WhiteLevel::new(vec![16383])), false)
+}
+
+#[test]
+fn reconstructed_highlights_match_across_full_banded_and_tiled_paths() {
+    for pattern in ["RGGB", "GBRG"] {
+        let mut raw = blown(150, 124, pattern);
+        let active = Rect::new(Point::new(1, 2), Dim2::new(146, 120));
+        let crop = Rect::new(Point::new(3, 3), Dim2::new(140, 116));
+        raw.active_area = Some(active);
+        raw.crop_area = Some(crop);
+        for mode in RawWhiteBalanceMode::ALL {
+            let wb = RawWhiteBalance { mode, temperature: 3200.0, tint: 0.85 };
+            let mut prepared = raw.clone();
+            white_balance::prepare(&mut prepared, wb).unwrap();
+            let highlights = crate::highlights::Highlights::new(&prepared, wb, &[]);
+            let chroma = highlights.learned_chroma().expect("clipped");
+            assert!(chroma.iter().any(|&c| c != 0.0), "{pattern} {mode:?}: no correction learned");
+            let full = crate::develop_decoded(raw.clone(), wb).unwrap();
+            for band in [3, 16] {
+                let target = (full.width, full.height);
+                assert_eq!(develop_bands(raw.clone(), wb, target, band).unwrap().data, full.data, "{pattern} {mode:?} band {band}");
+            }
+            let sensor = BayerSensor {
+                raw: prepared.clone(),
+                active,
+                crop,
+                wb,
+                black: prepared.blacklevel.as_bayer_array(),
+                white: prepared.whitelevel.as_bayer_array(),
+                orientation: 1,
+                is_xtrans: false,
+                gain_maps: Vec::new(),
+                highlights,
+            };
+            let step = 23u32;
+            for y in (0..full.height).step_by(step as usize) {
+                for x in (0..full.width).step_by(step as usize) {
+                    let tile = sensor.demosaic_upright_rect(x, y, step, step).unwrap();
+                    for ly in 0..step.min(full.height - y) {
+                        for lx in 0..step.min(full.width - x) {
+                            assert_eq!(tile.get(lx, ly), full.get(x + lx, y + ly), "{pattern} {mode:?} tile ({x},{y}) + ({lx},{ly})");
+                        }
+                    }
+                }
             }
         }
     }
@@ -202,6 +277,7 @@ fn xtrans_sensor_banded_and_tiled_demosaic_matches_full_develop() {
             orientation,
             is_xtrans: true,
             gain_maps: Vec::new(),
+            highlights: crate::highlights::Highlights::new(&prepared, wb, &[]),
         };
         let (fw, fh) = sensor.full_size();
         assert_eq!((fw, fh), (expected.width, expected.height));
@@ -314,6 +390,7 @@ fn gain_map_cfa_bit_exact_parity_across_full_banded_and_compact_paths() {
                 orientation,
                 is_xtrans: false,
                 gain_maps: gain_maps.clone(),
+                highlights: crate::highlights::Highlights::new(&prepared, wb, &gain_maps),
             };
             // Check small_preview parity
             let small = sensor.small_preview(24).unwrap();
@@ -392,6 +469,7 @@ fn gain_map_linear_rgb_bit_exact_parity_across_full_banded_and_compact_paths() {
                 white: white.clone(),
                 orientation,
                 gain_maps: gain_maps.clone(),
+                highlights: crate::highlights::Highlights::new(&prepared, wb, &gain_maps),
             },
             decoder: "rawler",
             lens_correction_supported: false,

@@ -299,6 +299,7 @@ fn develop_bands_linear_rgb(
     let active = crate::gain_map::active_rect(&raw);
     ensure!(band_rows > 0 && target.0 > 0 && target.1 > 0 && target.0 as usize <= crop.d.w && target.1 as usize <= crop.d.h, "invalid LinearRaw target");
     white_balance::prepare(&mut raw, wb)?;
+    let highlights = crate::highlights::Highlights::new(&raw, wb, gain_maps);
     let black = raw.blacklevel.as_vec();
     let white = raw.whitelevel.as_vec();
     let columns = spans(crop.d.w, target.0 as usize);
@@ -331,9 +332,11 @@ fn develop_bands_linear_rgb(
             }
         }
         rawler::imgop::raw::correct_blacklevel(&mut flat, &black, &white);
-        if !gain_maps.is_empty() {
-            crate::gain_map::apply_rgb_rect(gain_maps, &mut flat, crop.p.x, start_y, bw, bh, active);
-        }
+        highlights.develop_linear(&mut flat, |flat| {
+            if !gain_maps.is_empty() {
+                crate::gain_map::apply_rgb_rect(gain_maps, flat, crop.p.x, start_y, bw, bh, active);
+            }
+        });
         let pixels: Vec<[f32; 3]> = flat.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
         drop(flat);
         let mut rgb = crate::calibrate(&raw, Intermediate::ThreeColor(Color2D::new_with(pixels, bw, bh)));
@@ -447,6 +450,7 @@ fn develop_bands_cfa(
     let halo = if is_xtrans { XTRANS_HALO } else { HALO };
     ensure!(band_rows > 0 && target.0 > 0 && target.1 > 0 && target.0 as usize <= crop.d.w && target.1 as usize <= crop.d.h, "invalid bounded RAW target");
     white_balance::prepare(&mut raw, wb)?;
+    let highlights = crate::highlights::Highlights::new(&raw, wb, gain_maps);
     let black = raw.blacklevel.as_bayer_array();
     let white = raw.whitelevel.as_bayer_array();
     let sensor_len = match &raw.data { RawImageData::Integer(v) => v.len(), RawImageData::Float(v) => v.len() };
@@ -470,8 +474,9 @@ fn develop_bands_cfa(
         // row. This reuses rawler's kernel exactly, including its untouched
         // odd trailing column/row. Cropping before scaling would change both
         // black-level phase and that legacy odd-dimension behavior.
-        let scale_start = start_y & !1;
-        let scale_end = ((end_y + 1) & !1).min(raw.height);
+        // One more row each side for the highlight reconstruction's window.
+        let scale_start = start_y.saturating_sub(1) & !1;
+        let scale_end = ((end_y + 2) & !1).min(raw.height);
         let range = scale_start * raw.width..scale_end * raw.width;
         let data: Vec<f32> = match &raw.data {
             RawImageData::Integer(data) => data[range].iter().map(|&v| v as f32).collect(),
@@ -479,18 +484,12 @@ fn develop_bands_cfa(
         };
         let mut sensor = PixF32::new_with(data, raw.width, scale_end - scale_start);
         rawler::imgop::raw::correct_blacklevel_cfa(&mut sensor.data, raw.width, scale_end - scale_start, &black, &white);
-        if !gain_maps.is_empty() {
-            crate::gain_map::apply_cfa_strip(
-                gain_maps,
-                &mut sensor.data,
-                raw.width,
-                scale_start,
-                scale_end,
-                active.p.x,
-                active.p.x + active.d.w,
-                active,
-            );
-        }
+        let columns_x = active.p.x..active.p.x + active.d.w;
+        highlights.develop_cfa(&mut sensor.data, raw.width, scale_start, start_y..end_y, columns_x, |data| {
+            if !gain_maps.is_empty() {
+                crate::gain_map::apply_cfa_strip(gain_maps, data, raw.width, scale_start, scale_end, active.p.x, active.p.x + active.d.w, active);
+            }
+        });
         let roi = Rect::new(Point::new(active.p.x, start_y - scale_start), Dim2::new(active.d.w, end_y - start_y));
         // Original phase (adjusted for the strip's sensor-row origin), then
         // demosaic shifts by the active ROI. Full active width preserves true
@@ -547,6 +546,7 @@ pub struct BayerSensor {
     orientation: u16,
     is_xtrans: bool,
     gain_maps: Vec<crate::gain_map::GainMap>,
+    highlights: crate::highlights::Highlights,
 }
 
 impl BayerSensor {
@@ -580,7 +580,8 @@ impl BayerSensor {
         white_balance::prepare(&mut raw, wb)?;
         let black = raw.blacklevel.as_bayer_array();
         let white = raw.whitelevel.as_bayer_array();
-        Ok(Some(Self { raw, active, crop, wb, black, white, orientation, is_xtrans, gain_maps }))
+        let highlights = crate::highlights::Highlights::new(&raw, wb, &gain_maps);
+        Ok(Some(Self { raw, active, crop, wb, black, white, orientation, is_xtrans, gain_maps, highlights }))
     }
 
     pub fn is_xtrans(&self) -> bool {
@@ -624,8 +625,9 @@ impl BayerSensor {
         let start_x = (self.crop.p.x + cx_min).saturating_sub(halo).max(self.active.p.x);
         let end_x = (self.crop.p.x + cx_max + 1 + halo).min(self.active.p.x + self.active.d.w);
 
-        let scale_start = start_y & !1;
-        let scale_end = ((end_y + 1) & !1).min(self.raw.height);
+        // One more row each side for the highlight reconstruction's window.
+        let scale_start = start_y.saturating_sub(1) & !1;
+        let scale_end = ((end_y + 2) & !1).min(self.raw.height);
         let range = scale_start * self.raw.width..scale_end * self.raw.width;
         let data: Vec<f32> = match &self.raw.data {
             RawImageData::Integer(data) => data[range].iter().map(|&v| v as f32).collect(),
@@ -639,18 +641,13 @@ impl BayerSensor {
             &self.black,
             &self.white,
         );
-        if !self.gain_maps.is_empty() {
-            crate::gain_map::apply_cfa_strip(
-                &self.gain_maps,
-                &mut sensor.data,
-                self.raw.width,
-                scale_start,
-                scale_end,
-                start_x,
-                end_x,
-                self.active,
-            );
-        }
+        // One more column each side for the reconstruction's window.
+        let gain_x = start_x.saturating_sub(1).max(self.active.p.x)..(end_x + 1).min(self.active.p.x + self.active.d.w);
+        self.highlights.develop_cfa(&mut sensor.data, self.raw.width, scale_start, start_y..end_y, start_x..end_x, |data| {
+            if !self.gain_maps.is_empty() {
+                crate::gain_map::apply_cfa_strip(&self.gain_maps, data, self.raw.width, scale_start, scale_end, gain_x.start, gain_x.end, self.active);
+            }
+        });
         let roi = Rect::new(
             Point::new(start_x, start_y - scale_start),
             Dim2::new(end_x - start_x, end_y - start_y),
@@ -719,8 +716,9 @@ impl BayerSensor {
             let last = &rows[end - 1];
             let start_y = (self.crop.p.y + rows[first].0).saturating_sub(halo).max(self.active.p.y);
             let end_y = (self.crop.p.y + last.0 + last.1.len() + halo).min(self.active.p.y + self.active.d.h);
-            let scale_start = start_y & !1;
-            let scale_end = ((end_y + 1) & !1).min(self.raw.height);
+            // One more row each side for the highlight reconstruction's window.
+            let scale_start = start_y.saturating_sub(1) & !1;
+            let scale_end = ((end_y + 2) & !1).min(self.raw.height);
             let range = scale_start * self.raw.width..scale_end * self.raw.width;
             let data: Vec<f32> = match &self.raw.data {
                 RawImageData::Integer(data) => data[range].iter().map(|&v| v as f32).collect(),
@@ -734,18 +732,12 @@ impl BayerSensor {
                 &self.black,
                 &self.white,
             );
-            if !self.gain_maps.is_empty() {
-                crate::gain_map::apply_cfa_strip(
-                    &self.gain_maps,
-                    &mut sensor.data,
-                    self.raw.width,
-                    scale_start,
-                    scale_end,
-                    self.active.p.x,
-                    self.active.p.x + self.active.d.w,
-                    self.active,
-                );
-            }
+            let columns_x = self.active.p.x..self.active.p.x + self.active.d.w;
+            self.highlights.develop_cfa(&mut sensor.data, self.raw.width, scale_start, start_y..end_y, columns_x, |data| {
+                if !self.gain_maps.is_empty() {
+                    crate::gain_map::apply_cfa_strip(&self.gain_maps, data, self.raw.width, scale_start, scale_end, self.active.p.x, self.active.p.x + self.active.d.w, self.active);
+                }
+            });
             let roi = Rect::new(
                 Point::new(self.active.p.x, start_y - scale_start),
                 Dim2::new(self.active.d.w, end_y - start_y),
@@ -796,6 +788,7 @@ enum CompactRawKind {
         white: Vec<f32>,
         orientation: u16,
         gain_maps: Vec<crate::gain_map::GainMap>,
+        highlights: crate::highlights::Highlights,
     },
 }
 
@@ -872,6 +865,7 @@ impl CompactRawSensor {
                 white_balance::prepare(&mut raw, wb)?;
                 let black = raw.blacklevel.as_bayer_array();
                 let white = raw.whitelevel.as_bayer_array();
+                let highlights = crate::highlights::Highlights::new(&raw, wb, &gain_maps);
                 return Ok(Some(Self {
                     inner: CompactRawKind::Cfa(BayerSensor {
                         raw,
@@ -883,6 +877,7 @@ impl CompactRawSensor {
                         orientation,
                         is_xtrans,
                         gain_maps,
+                        highlights,
                     }),
                     decoder,
                     lens_correction_supported,
@@ -895,8 +890,9 @@ impl CompactRawSensor {
             white_balance::prepare(&mut raw, wb)?;
             let black = raw.blacklevel.as_vec();
             let white = raw.whitelevel.as_vec();
+            let highlights = crate::highlights::Highlights::new(&raw, wb, &gain_maps);
             return Ok(Some(Self {
-                inner: CompactRawKind::LinearRgb { raw, active, crop, wb, black, white, orientation, gain_maps },
+                inner: CompactRawKind::LinearRgb { raw, active, crop, wb, black, white, orientation, gain_maps, highlights },
                 decoder,
                 lens_correction_supported,
             }));
@@ -936,7 +932,7 @@ impl CompactRawSensor {
     pub fn extract_upright_rect(&self, ux0: u32, uy0: u32, w: u32, h: u32) -> Result<ImageBuf> {
         match &self.inner {
             CompactRawKind::Cfa(s) => s.demosaic_upright_rect(ux0, uy0, w, h),
-            CompactRawKind::LinearRgb { raw, active, crop, wb, black, white, orientation, gain_maps } => {
+            CompactRawKind::LinearRgb { raw, active, crop, wb, black, white, orientation, gain_maps, highlights } => {
                 let (full_w, full_h) = self.full_size();
                 let (full_w, full_h) = (full_w as usize, full_h as usize);
                 let (cw, ch) = (crop.d.w, crop.d.h);
@@ -976,18 +972,20 @@ impl CompactRawSensor {
                     }
                 }
                 rawler::imgop::raw::correct_blacklevel(&mut flat, black, white);
-                if !gain_maps.is_empty() {
-                    let active = *active;
-                    flat.par_chunks_exact_mut(tw * 3).enumerate().for_each(|(ly, row)| {
-                        let gy = (oy + ly).min(full_h - 1);
-                        for lx in 0..tw {
-                            let gx = (ox + lx).min(full_w - 1);
-                            let (cx, cy) = upright_to_unoriented(gx, gy, cw, ch, orientation);
-                            let px: &mut [f32; 3] = (&mut row[lx * 3..lx * 3 + 3]).try_into().unwrap();
-                            crate::gain_map::apply_rgb_pixel(gain_maps, px, cpx + cx, cpy + cy, active);
-                        }
-                    });
-                }
+                highlights.develop_linear(&mut flat, |flat| {
+                    if !gain_maps.is_empty() {
+                        let active = *active;
+                        flat.par_chunks_exact_mut(tw * 3).enumerate().for_each(|(ly, row)| {
+                            let gy = (oy + ly).min(full_h - 1);
+                            for lx in 0..tw {
+                                let gx = (ox + lx).min(full_w - 1);
+                                let (cx, cy) = upright_to_unoriented(gx, gy, cw, ch, orientation);
+                                let px: &mut [f32; 3] = (&mut row[lx * 3..lx * 3 + 3]).try_into().unwrap();
+                                crate::gain_map::apply_rgb_pixel(gain_maps, px, cpx + cx, cpy + cy, active);
+                            }
+                        });
+                    }
+                });
                 let pixels: Vec<[f32; 3]> = flat.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
                 drop(flat);
                 let mut rgb = crate::calibrate(raw, Intermediate::ThreeColor(Color2D::new_with(pixels, tw, th)));
