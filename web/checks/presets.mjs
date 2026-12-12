@@ -92,7 +92,7 @@ export default async ({ send, evaluate }) => {
   check("development picker sets the time; a film change unsets it", controls.set === 6.5 && controls.reset === null, controls);
   check("Color Management choices with engine defaults", controls.defaults.every(Boolean) && controls.defaults[2] === "hanatos2025", controls.defaults);
   check("gamut algorithm change keeps the hidden knee; reset restores", controls.algo === "cam16ucs" && controls.keptKnee && controls.resetAlgo === controls.defaults[0], controls);
-  check("no CAT16 control; four spectral methods", !controls.cat16 && controls.spectralOptions.join() === "hanatos2025,arctic2026beta04,mallett2019,athanor2026beta2", controls);
+  check("no CAT16 control; four spectral methods", !controls.cat16 && controls.spectralOptions.join() === "hanatos2025,arctic2026beta04,mallett2019,athanor2026beta2_1", controls);
 
   // A preset file with stocks, hidden values, Infinity and a RAW WB.
   const PRESET = JSON.stringify({

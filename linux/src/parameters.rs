@@ -320,7 +320,7 @@ pub const CHOICES: &[(&str, &str, &[&str])] = &[
     (
         "Spectral upsampling",
         "settings.rgb_to_raw_method",
-        &["hanatos2025", "arctic2026beta04", "mallett2019", "athanor2026beta2"],
+        &["hanatos2025", "arctic2026beta04", "mallett2019", "athanor2026beta2_1"],
     ),
 ];
 

@@ -1,12 +1,12 @@
 # Spectral-upsampling LUT descriptor (sidecar for the co-located .npy).
-# Athanor 2026 beta 2 by Paulo Cunha Martins - Alchemy Color, CC BY-SA 4.0
+# Athanor 2026 beta 2.1 by Paulo Cunha Martins - Alchemy Color, CC BY-SA 4.0
 # (https://github.com/alchemy-color/athanor). Same format and consume path as
 # arctic2026beta04: relight x E_ref, integrate, midgray-normalize.
 
-identifier = "athanor2026beta2"
-file = "athanor2026beta2_reflectance_xy_tc.npy"
+identifier = "athanor2026beta2_1"
+file = "athanor2026beta2_1_reflectance_xy_tc.npy"
 kind = "reflectance"
-title = "Athanor 2026 beta 2, Paulo Cunha Martins - Alchemy Color, CC BY-SA 4.0"
+title = "Athanor 2026 beta 2.1, Paulo Cunha Martins - Alchemy Color, CC BY-SA 4.0"
 
 [array]
 lut_size = 192
