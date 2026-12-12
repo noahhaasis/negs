@@ -576,9 +576,11 @@ pub fn grain_lane(path: &str) -> Option<(&str, usize)> {
     Some((field, index.parse().ok()?))
 }
 
-/// B&W films have one emulsion: per-channel lanes past the first are hidden.
+/// B&W films have one emulsion: per-channel lanes past the first and colour
+/// grain coupling are hidden.
 pub fn color_only(path: &str) -> bool {
     grain_lane(path).is_some_and(|(field, index)| field != "particle_scale_sublayers" && index > 0)
+        || path == "film_render.grain.luma_grain"
 }
 
 /// The first lane's title on a B&W film, without its colour.
@@ -992,6 +994,19 @@ pub const ADJUSTMENT_GROUPS: &[AdjustmentGroup] = &[
         enable: Some("film_render.grain.active"),
         basic: 3,
         controls: &[
+            // Basic: everyday creative grain controls
+            slider("Amount", "film_render.grain.amount", 0.0, 2.0, 0.01),
+            slider("Luma grain", "film_render.grain.luma_grain", 0.0, 100.0, 1.0),
+            slider("Clump variation", "film_render.grain.clumping", 0.0, 100.0, 1.0),
+            // Texture (advanced)
+            slider("Clump range", "film_render.grain.clump_range", 1.5, 16.0, 0.1),
+            slider("Sparkle", "film_render.grain.sparkle", 0.0, 100.0, 1.0),
+            // Blur & sharpening (output-size tuning)
+            slider("Blur (px)", "film_render.grain.blur", 0.0, 3.0, 0.01),
+            slider("Sharpen amount", "film_render.grain.mult_usm_amount", 0.0, 3.0, 0.01),
+            slider("Sharpen radius (px)", "film_render.grain.mult_usm_sigma", 0.0, 3.0, 0.01),
+            slider("Dye clouds (µm)", "film_render.grain.blur_dye_clouds_um", 0.0, 5.0, 0.01),
+            // Emulsion internals (per-stock datasheet & sublayers)
             slider("Red granularity", "film_render.grain.rms_granularity.0", 0.0, 80.0, 0.1),
             slider("Green granularity", "film_render.grain.rms_granularity.1", 0.0, 80.0, 0.1),
             slider("Blue granularity", "film_render.grain.rms_granularity.2", 0.0, 80.0, 0.1),
@@ -1001,12 +1016,8 @@ pub const ADJUSTMENT_GROUPS: &[AdjustmentGroup] = &[
             slider("Coarse grain size", "film_render.grain.particle_scale_sublayers.0", 0.05, 2.0, 0.01),
             slider("Medium grain size", "film_render.grain.particle_scale_sublayers.1", 0.05, 2.0, 0.01),
             slider("Fine grain size", "film_render.grain.particle_scale_sublayers.2", 0.05, 2.0, 0.01),
-            slider("Dye clouds (µm)", "film_render.grain.blur_dye_clouds_um", 0.0, 5.0, 0.01),
-            slider("Blur (px)", "film_render.grain.blur", 0.0, 3.0, 0.01),
-            slider("Sharpen amount", "film_render.grain.mult_usm_amount", 0.0, 3.0, 0.01),
-            slider("Sharpen radius (px)", "film_render.grain.mult_usm_sigma", 0.0, 3.0, 0.01),
-            slider("Clump blur (µm)", "film_render.grain.micro_structure.0", 0.0, 1.0, 0.01),
-            slider("Clump size (nm)", "film_render.grain.micro_structure.1", 0.0, 100.0, 1.0),
+            slider("Micro-clump blur (µm)", "film_render.grain.micro_structure.0", 0.0, 1.0, 0.01),
+            slider("Micro-clump size (nm)", "film_render.grain.micro_structure.1", 0.0, 100.0, 1.0),
         ],
     },
     AdjustmentGroup {

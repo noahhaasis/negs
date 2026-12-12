@@ -306,7 +306,12 @@ fn parse(text: &str) -> Result<Value, String> {
 /// state, beside Python's keys in the section that holds their group.
 /// Python's loader ignores keys it doesn't know, so files Negs writes still
 /// open there (without these); files that lack them get Negs's defaults.
-const NEGS_EXTENSIONS: [(&str, &str); 2] = [
+const NEGS_EXTENSIONS: [(&str, &str); 7] = [
+    ("grain", "amount"),
+    ("grain", "luma_grain"),
+    ("grain", "clumping"),
+    ("grain", "clump_range"),
+    ("grain", "sparkle"),
     ("scanner", "chroma_noise_reduction"),
     ("scanner", "chroma_noise_radius_um"),
 ];

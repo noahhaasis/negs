@@ -37,6 +37,10 @@ struct Params {
     tile_origin_x: u32,
     tile_origin_y: u32,
     full_width: u32,
+    luma_grain: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -71,6 +75,74 @@ fn next_u32(rng: ptr<function, Rng>) -> u32 {
 // Uniform in (0, 1) with 24 bits, never exactly 0 (logs stay finite).
 fn uniform01(rng: ptr<function, Rng>) -> f32 {
     return (f32(next_u32(rng) >> 8u) + 0.5) * (1.0 / 16777216.0);
+}
+
+// Stateless hashed uniform strictly in (0, 1), clamped at 1 - 2^-24
+// (`0.99999994`, exact in f32) because `(16777215.0 + 0.5) / 16777216.0`
+// rounds to 1.0. Matches CPU `hash_uniform` in `spektrafilm_model::grain`.
+fn hash_uniform(a: u32, b: u32) -> f32 {
+    let raw = (f32(splitmix32(a ^ splitmix32(b)) >> 8u) + 0.5) * (1.0 / 16777216.0);
+    return min(raw, 0.99999994);
+}
+
+// Acklam's rational approximation to Φ⁻¹(p), matching CPU `norm_inv_cdf`.
+fn norm_inv_cdf(p_in: f32) -> f32 {
+    let p = clamp(p_in, 1e-7, 1.0 - 1e-7);
+    let p_low = 0.02425;
+    let p_high = 1.0 - p_low;
+    if p < p_low {
+        let q = sqrt(-2.0 * log(p));
+        let num = (((((-0.007784894002430293 * q - 0.3223964580411365) * q - 2.400758277161838) * q
+            - 2.549732539343734) * q + 4.374664141464968) * q + 2.938163982698783);
+        let den = ((((0.007784695709041462 * q + 0.3224671290700398) * q + 2.445134137142996) * q
+            + 3.754408661907416) * q + 1.0);
+        return num / den;
+    }
+    if p <= p_high {
+        let q = p - 0.5;
+        let r = q * q;
+        let num = (((((-39.69683028665376 * r + 220.9460984245205) * r - 275.9285104469687) * r
+            + 138.3577518672690) * r - 30.66479806614716) * r + 2.506628277459239) * q;
+        let den = (((((-54.47609879822406 * r + 161.5858368580409) * r - 155.6989798598866) * r
+            + 66.80131188771972) * r - 13.28068155288572) * r + 1.0);
+        return num / den;
+    }
+    let q = sqrt(-2.0 * log(1.0 - p));
+    let num = (((((-0.007784894002430293 * q - 0.3223964580411365) * q - 2.400758277161838) * q
+        - 2.549732539343734) * q + 4.374664141464968) * q + 2.938163982698783);
+    let den = ((((0.007784695709041462 * q + 0.3224671290700398) * q + 2.445134137142996) * q
+        + 3.754408661907416) * q + 1.0);
+    return -num / den;
+}
+
+// Comonotonic inverse-CDF Poisson sampler (`Poisson.ppf(u, lam)`), matching
+// CPU `poisson_icdf`. Used only for coupled pixels when `luma_grain > 0`.
+fn poisson_icdf(u_in: f32, lam: f32) -> f32 {
+    if lam <= 0.0 {
+        return 0.0;
+    }
+    let u = clamp(u_in, 1e-7, 0.99999994);
+    if lam < 30.0 {
+        var p = exp(-lam);
+        var cdf = p;
+        var k = 0.0;
+        let max_k = ceil(lam + 6.0 * sqrt(lam) + 10.0);
+        while cdf < u && k < max_k {
+            k += 1.0;
+            p *= lam / k;
+            cdf += p;
+            if k >= lam && p < cdf * 6e-8 {
+                break;
+            }
+        }
+        return k;
+    }
+    let z = norm_inv_cdf(u);
+    let slam = sqrt(lam);
+    let z2 = z * z;
+    // 2nd-order Cornish-Fisher expansion for Poisson(λ).
+    let cf = lam + slam * z + (z2 - 1.0) * (1.0 / 6.0) + (z - z * z2) / (72.0 * slam);
+    return max(floor(cf + 0.5), 0.0);
 }
 
 // ln(k!) — exact product below 8, Stirling series above (error < 1e-8).
@@ -314,6 +386,15 @@ fn main(
     let gidx = (ly + params.tile_origin_y) * params.full_width + (lx + params.tile_origin_x);
     let base = idx * 3u;
     let sign = select(1.0, -1.0, params.positive != 0u);
+    let coupled_on = params.luma_grain > 0.0 && params.monochrome == 0u;
+    var use_shared = false;
+    var u_shared = 0.0;
+    if coupled_on {
+        use_shared = hash_uniform(gidx, params.base_seed + 500u + params.layer * 10u) < params.luma_grain;
+        if use_shared {
+            u_shared = hash_uniform(gidx, params.base_seed + 300u + params.layer * 10u);
+        }
+    }
 
     for (var ch: u32 = 0u; ch < 3u; ch++) {
         let dmax = params.density_max[ch];
@@ -326,6 +407,15 @@ fn main(
         if npp <= 0.0 {
             // Noise-free limit: infinitely many grains develop the mean.
             value = p * dmax;
+        } else if use_shared {
+            // Coupled pixel: exact Poisson thinning (`Binomial(Poisson(npp/sat), p)
+            // == Poisson(npp*p/sat)`) via comonotonic inverse-CDF so all three
+            // channels correlate across differing lambdas. Uncoupled pixels fall
+            // through to the standard PCG draw so moving 0% -> 1% only changes ~1%.
+            let od_particle = dmax / npp;
+            let saturation = 1.0 - p * gu * (1.0 - 1e-6);
+            let developed = poisson_icdf(u_shared, npp * p / saturation);
+            value = developed * od_particle * saturation;
         } else {
             let od_particle = dmax / npp;
             let saturation = 1.0 - p * gu * (1.0 - 1e-6);

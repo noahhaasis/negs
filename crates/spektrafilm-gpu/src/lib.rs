@@ -609,6 +609,31 @@ pub struct GrainGpuParams {
     /// One shared noise field across all channels (B&W single emulsion)
     /// instead of independent per-channel RNG streams.
     pub monochrome: bool,
+    /// Overall grain strength multiplier (`1.0` = stock-accurate).
+    pub amount: f32,
+    /// Cross-channel grain coupling fraction in `[0, 1]`; `0` keeps the exact
+    /// upstream independent per-channel RNG streams. Ignored when `monochrome`.
+    pub luma_grain: f32,
+    /// Share of grain variance shifted into sparse neutral bright specks (`[0, 1]`).
+    pub sparkle: f32,
+    /// Mean sparkle speck count per pixel (`max(0.003 * pixel_um^2, 0.01)`).
+    pub sparkle_lam: f32,
+    /// Multi-scale grain clumping (`medium`, `coarse` delta cascade) before the
+    /// final pixel blur, when `clumping > 0`.
+    pub clump: Option<GrainClumpGpuParams>,
+}
+
+/// GPU parameters for multi-scale grain clumping (`clump_weights` evaluated
+/// once per channel on the CPU).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrainClumpGpuParams {
+    /// Medium band Gaussian σ in pixels (`sqrt(clump_range) * clump_sigma`).
+    pub medium_sigma_px: f32,
+    /// Additional Gaussian σ in pixels applied to the medium band to obtain
+    /// the coarse band (`sqrt(coarse_sigma^2 - medium_sigma^2)`).
+    pub coarse_step_sigma_px: f32,
+    /// Per-channel `[k_fine, k_medium, k_coarse]` weights (`[channel][band]`).
+    pub weights: [[f32; 3]; 3],
 }
 
 impl GrainGpuParams {

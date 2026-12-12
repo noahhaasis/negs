@@ -825,7 +825,7 @@ pub(crate) fn develop_tiled(
             density_cmy = spektrafilm_model::grain::apply_grain_tiled(
                 density_cmy,
                 pixel_size_um,
-                &crate::grain::grain_settings(film, &params.film_render.grain),
+                &crate::grain::grain_settings_for_runtime(film, params),
                 &crate::grain::grain_curves(film),
                 film.is_positive(),
                 params.film_render.grain.monochrome,
@@ -836,7 +836,7 @@ pub(crate) fn develop_tiled(
             density_cmy = spektrafilm_model::grain::apply_grain(
                 density_cmy,
                 pixel_size_um,
-                &crate::grain::grain_settings(film, &params.film_render.grain),
+                &crate::grain::grain_settings_for_runtime(film, params),
                 &crate::grain::grain_curves(film),
                 film.is_positive(),
                 params.film_render.grain.monochrome,

@@ -232,6 +232,27 @@ pub struct GrainParams {
     /// (upstream n_channels==1 has a single emulsion); not user-facing.
     #[serde(default)]
     pub monochrome: bool,
+    /// Overall grain strength multiplier (0 = off, 1 = stock-accurate, 2 = 2×).
+    /// Scales the drawn grain delta without changing crystal size. Negs extension.
+    #[serde(default = "default_grain_amount")]
+    pub amount: f64,
+    /// Cross-channel grain coupling, 0 (independent C/M/Y layers, upstream
+    /// reference) to 100 (fully coupled luminance grain). Ignored on B&W.
+    /// Negs extension.
+    #[serde(default)]
+    pub luma_grain: f64,
+    /// Multi-scale grain clumping, 0 (off, upstream reference) to 100 (wide
+    /// spread of fine/medium/coarse clumps at matched RMS). Negs extension.
+    #[serde(default)]
+    pub clumping: f64,
+    /// Coarse clump blur radius as a multiple of grain blur (1.5–16×,
+    /// default 4×). Only active while `clumping > 0`. Negs extension.
+    #[serde(default = "default_clump_range")]
+    pub clump_range: f64,
+    /// Share of grain variance shifted into sparse neutral bright specks,
+    /// 0 (off) to 100 (all sparkle) at matched RMS. Negs extension.
+    #[serde(default)]
+    pub sparkle: f64,
 }
 
 fn default_grain_blur() -> f64 {
@@ -249,6 +270,12 @@ fn default_blur_dye_clouds_um() -> f64 {
 fn default_micro_structure() -> [f64; 2] {
     [0.2, 30.0]
 }
+fn default_grain_amount() -> f64 {
+    1.0
+}
+fn default_clump_range() -> f64 {
+    4.0
+}
 
 impl Default for GrainParams {
     fn default() -> Self {
@@ -264,6 +291,11 @@ impl Default for GrainParams {
             blur_dye_clouds_um: default_blur_dye_clouds_um(),
             micro_structure: default_micro_structure(),
             monochrome: false,
+            amount: default_grain_amount(),
+            luma_grain: 0.0,
+            clumping: 0.0,
+            clump_range: default_clump_range(),
+            sparkle: 0.0,
         }
     }
 }

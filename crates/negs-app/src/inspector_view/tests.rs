@@ -408,7 +408,7 @@ fn summaries_follow_the_first_control_and_the_locale() {
     let view = f.view();
     let grain = row_of(&view, group("Grain"));
     assert!(grain.off && !grain.checked && grain.changed && grain.switch_enabled);
-    assert!(!row_of(&view, slider("film_render.grain.rms_granularity.0")).enabled);
+    assert!(!row_of(&view, slider("film_render.grain.amount")).enabled);
     let switch = id_of(group("Grain"));
     assert_eq!(dispatch(&f.facts(), &f.ui(), switch, RowAction::Check(true)), [Effect::Set("film_render.grain.active", Value::Bool(true))]);
     // Sliders read with the locale's separator.
@@ -566,8 +566,18 @@ fn colour_filters_and_bw_films() {
     let view = f.view();
     let header = row_of(&view, group("Color Filter"));
     assert!(header.off && header.summary == "Off" && !header.checked);
-    // B&W: one grain lane, and the sliders' B&W words.
+    // B&W: luma grain hidden; amount and clump variation stay in Basic, clump range & sparkle sit behind More.
+    assert!(!shows(&f, slider("film_render.grain.luma_grain")));
+    assert!(shows(&f, slider("film_render.grain.amount")));
+    assert!(shows(&f, slider("film_render.grain.clumping")));
+    assert!(!shows(&f, slider("film_render.grain.clump_range")), "hidden behind More until revealed");
+    assert!(!shows(&f, slider("film_render.grain.sparkle")), "hidden behind More until revealed");
+    f.lab_all_controls = true;
     assert!(!shows(&f, slider("film_render.grain.rms_granularity.1")));
+    assert!(!shows(&f, slider("film_render.grain.luma_grain")));
+    assert!(shows(&f, slider("film_render.grain.clump_range")));
+    assert!(shows(&f, slider("film_render.grain.sparkle")));
+    f.lab_all_controls = false;
     f.set(state::ColorFilter::PATH, json!("red"));
     let view = f.view();
     let header = row_of(&view, group("Color Filter"));

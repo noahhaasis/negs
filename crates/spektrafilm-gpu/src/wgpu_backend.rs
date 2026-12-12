@@ -602,6 +602,11 @@ fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffus
         mult_usm_sums_override,
         base_seed,
         monochrome,
+        amount,
+        luma_grain,
+        sparkle,
+        sparkle_lam,
+        clump,
     }) = grain
     {
         for rows in [interp_x, interp_inv_dx, curves_layers, density_min_layers, density_max_layers, n_particles_per_pixel, dye_cloud_sigma_px] {
@@ -620,9 +625,14 @@ fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffus
         if let Some(r) = mult_usm_sums_override {
             s.f32s(r);
         }
-        s.f32s(&[*blur_px]);
+        s.f32s(&[*blur_px, *amount, *luma_grain, *sparkle, *sparkle_lam]);
         s.u64(*base_seed as u64);
         s.bool(*monochrome);
+        s.bool(clump.is_some());
+        if let Some(c) = clump {
+            s.f32s(&[c.medium_sigma_px, c.coarse_step_sigma_px]);
+            s.f32s(c.weights.as_flattened());
+        }
     }
     s.0
 }
@@ -7153,6 +7163,8 @@ fn build_grain_state(
         tile_origin_x: u32,
         tile_origin_y: u32,
         full_width: u32,
+        luma_grain: f32,
+        _pad_luma: [u32; 3],
     }
     for l in 0..n_layers {
         let sigma = gp.dye_cloud_sigma_px[l];
@@ -7174,6 +7186,8 @@ fn build_grain_state(
             tile_origin_x,
             tile_origin_y,
             full_width,
+            luma_grain: gp.luma_grain,
+            _pad_luma: [0; 3],
         };
         let out = if blurred { layer_buf } else { acc };
         passes.push(GrainPass::Linear(
@@ -7183,6 +7197,114 @@ fn build_grain_state(
         if blurred {
             passes.push(GrainPass::Blur(build_ref_blur(
                 device, backend, width, height, layer_buf, mid, acc, sigma, [1.0; 3], l > 0, "grain_dye",
+            )));
+        }
+    }
+    // 1b. Grain texture mods (sparkle, strength scaling, multi-scale clumping)
+    // before `_finalize_grain` (micro-structure, pixel blur, multiplicative
+    // USM). Uses `curves_buf` for the exact noise-free sub-layer sum (and
+    // per-pixel variance when sparkle is on). Skipped completely at defaults.
+    let mods_active = gp.sparkle > 0.0 || gp.amount != 1.0 || gp.clump.is_some();
+    if mods_active {
+        let clump_pipe = backend.cached_pipeline(
+            include_str!("../../spektrafilm-shaders/wgsl/grain_clump.wgsl"),
+            &[uniform, storage(true), storage(true), storage(false), storage(false)],
+        );
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct ClumpParams {
+            n_pixels: u32,
+            mode: u32,
+            n_samples: u32,
+            n_layers: u32,
+            tile_width: u32,
+            tile_origin_x: u32,
+            tile_origin_y: u32,
+            full_width: u32,
+            positive: u32,
+            base_seed: u32,
+            write_band: u32,
+            _pad0: u32,
+            amount: f32,
+            sparkle: f32,
+            sparkle_lam: f32,
+            _pad1: f32,
+            density_min: [f32; 4],
+            grain_uniformity: [f32; 4],
+            k: [f32; 4],
+            layer_dmin: [[f32; 4]; 4],
+            layer_dmax: [[f32; 4]; 4],
+            layer_npp: [[f32; 4]; 4],
+            layer_dye_share: [[f32; 4]; 4],
+        }
+        let s0 = 1.0_f32 / (4.0 * std::f32::consts::PI);
+        let mut layer_dmin = [[0.0_f32; 4]; 4];
+        let mut layer_dmax = [[0.0_f32; 4]; 4];
+        let mut layer_npp = [[0.0_f32; 4]; 4];
+        let mut layer_dye_share = [[0.0_f32; 4]; 4];
+        for l in 0..n_layers.min(4) {
+            layer_dmin[l] = vec4(gp.density_min_layers[l]);
+            layer_dmax[l] = vec4(gp.density_max_layers[l]);
+            layer_npp[l] = vec4(gp.n_particles_per_pixel[l]);
+            let ds = gp.dye_cloud_sigma_px[l];
+            layer_dye_share[l] = vec4([
+                s0 / (s0 + ds[0] * ds[0]),
+                s0 / (s0 + ds[1] * ds[1]),
+                s0 / (s0 + ds[2] * ds[2]),
+            ]);
+        }
+        let k0 = gp.clump.map_or([1.0; 3], |c| [c.weights[0][0], c.weights[1][0], c.weights[2][0]]);
+        let clump_params = |mode, write_band: bool, k| ClumpParams {
+            n_pixels,
+            mode,
+            n_samples: n_samples as u32,
+            n_layers: n_layers as u32,
+            tile_width: width,
+            tile_origin_x,
+            tile_origin_y,
+            full_width,
+            positive: gp.positive as u32,
+            base_seed: gp.base_seed,
+            write_band: write_band as u32,
+            _pad0: 0,
+            amount: gp.amount,
+            sparkle: gp.sparkle,
+            sparkle_lam: gp.sparkle_lam,
+            _pad1: 0.0,
+            density_min: vec4(gp.density_min),
+            grain_uniformity: vec4(gp.grain_uniformity),
+            k: vec4(k),
+            layer_dmin,
+            layer_dmax,
+            layer_npp,
+            layer_dye_share,
+        };
+        passes.push(GrainPass::Linear(
+            job(
+                &clump_pipe,
+                "grain_clump_init",
+                bytemuck::bytes_of(&clump_params(0, gp.clump.is_some(), k0)),
+                &[den, &curves_buf, acc, layer_buf],
+            ),
+            n_pixels,
+        ));
+        if let Some(clump) = gp.clump {
+            let k1 = [clump.weights[0][1], clump.weights[1][1], clump.weights[2][1]];
+            let k2 = [clump.weights[0][2], clump.weights[1][2], clump.weights[2][2]];
+            passes.push(GrainPass::Blur(build_ref_blur(
+                device, backend, width, height, layer_buf, mid, layer_buf, [clump.medium_sigma_px; 3], [1.0; 3], false, "grain_clump_med",
+            )));
+            passes.push(GrainPass::Linear(
+                job(
+                    &clump_pipe,
+                    "grain_clump_med_add",
+                    bytemuck::bytes_of(&clump_params(1, false, k1)),
+                    &[den, &curves_buf, acc, layer_buf],
+                ),
+                n_pixels,
+            ));
+            passes.push(GrainPass::Blur(build_ref_blur(
+                device, backend, width, height, layer_buf, mid, acc, [clump.coarse_step_sigma_px; 3], k2, true, "grain_clump_coarse",
             )));
         }
     }
@@ -8249,6 +8371,11 @@ mod grain_tests {
             mult_usm_sums_override: None,
             base_seed: 0,
             monochrome: false,
+            amount: 1.0,
+            luma_grain: 0.0,
+            sparkle: 0.0,
+            sparkle_lam: 0.1,
+            clump: None,
         };
         let data: Vec<f32> = (0..n).flat_map(|_| density).collect();
         let out = backend.run_grain(&ImageBuf::from_data(width, height, f32_to_scalars(data)), &gp);
@@ -8362,6 +8489,11 @@ mod film_cache_tests {
                 mult_usm_sums_override: None,
                 base_seed: 7,
                 monochrome: false,
+                amount: 1.0,
+                luma_grain: 0.0,
+                sparkle: 0.0,
+                sparkle_lam: 0.1,
+                clump: None,
             }),
             glare: Some(crate::GlareGpuParams { mu: -3.0, sigma: 0.5, blur_px: 0.5, base_seed: 42, rgb_offset: [0.01; 3] }),
             gamut: None,
@@ -8437,6 +8569,16 @@ mod film_cache_tests {
             ("grain off", |p| p.grain = None),
             ("grain seed", |p| p.grain.as_mut().unwrap().base_seed = 8),
             ("grain particles", |p| p.grain.as_mut().unwrap().n_particles_per_pixel[1][2] = 101.0),
+            ("grain luma", |p| p.grain.as_mut().unwrap().luma_grain = 0.5),
+            ("grain amount", |p| p.grain.as_mut().unwrap().amount = 0.7),
+            ("grain sparkle", |p| p.grain.as_mut().unwrap().sparkle = 0.3),
+            ("grain clump", |p| {
+                p.grain.as_mut().unwrap().clump = Some(crate::GrainClumpGpuParams {
+                    medium_sigma_px: 1.78,
+                    coarse_step_sigma_px: 3.08,
+                    weights: [[0.5, 1.0, 1.8]; 3],
+                });
+            }),
             ("grain blur", |p| p.grain.as_mut().unwrap().blur_px = 0.7),
             ("grain micro-structure", |p| p.grain.as_mut().unwrap().micro_structure = None),
             ("grain unsharp", |p| p.grain.as_mut().unwrap().mult_usm = Some([1.0, 0.2])),

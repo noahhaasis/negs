@@ -541,7 +541,7 @@ function buildRow(c) {
   });
   syncs.push(() => {
     const bw = c.kind === "stock" && filmIsBW();
-    row.hidden = (bw && !c.bw) || !shownWhen(c.when);
+    row.hidden = (bw && !c.bw) || (c.colorOnly && filmIsBW()) || !shownWhen(c.when);
     title.textContent = tr(bw ? c.bw : c.label);
     // Sync never writes back: a value outside the slider's window stays.
     range.value = b.get();

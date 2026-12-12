@@ -159,8 +159,12 @@ window.NEGS_I18N.dict = {
   "Blur (px)": "模糊 (px)",
   "Sharpen amount": "锐化强度",
   "Sharpen radius (px)": "锐化半径 (px)",
-  "Clump blur (µm)": "团簇模糊 (µm)",
-  "Clump size (nm)": "团簇大小 (nm)",
+  "Luma grain": "亮度颗粒",
+  "Clump variation": "团簇变化",
+  "Clump range": "团簇范围",
+  "Sparkle": "颗粒闪烁",
+  "Micro-clump blur (µm)": "微团簇模糊 (µm)",
+  "Micro-clump size (nm)": "微团簇大小 (nm)",
   "Halation": "光晕",
   "Amount": "数量",
   "Scatter amount": "散射强度",
@@ -586,6 +590,16 @@ window.NEGS_I18N.dict = {
     "显影液在曝光浓密的亮部逐渐耗尽：高光更柔和地滚降，中灰保持不变。0 为关闭。",
   "How coarse the grain is, from the film’s datasheet (RMS granularity). Fine films measure about 4, coarse ones 40.":
     "颗粒的粗细程度，来自胶片数据页（RMS 颗粒度）。细颗粒胶片约为 4，粗颗粒约为 40。",
+  "Overall grain strength without changing crystal size. 1 is the film’s own grain, 0 turns grain off.":
+    "整体颗粒强度，不改变晶体尺寸。1 为胶片原值，0 为关闭颗粒。",
+  "Couples the red, green and blue grain layers so they share random draws instead of speckling independently. 0 is the film’s own colour grain; higher shifts it toward neutral brightness grain without softening colour edges. Unlike Scanner › Color noise reduction, it acts inside the grain generator.":
+    "耦合红、绿、蓝三层颗粒，使它们共享随机采样而非各自独立出现彩点。0 为胶片原本的彩色颗粒；调高则转向中性亮度颗粒，且不柔化色彩边缘。与扫描仪中的彩色噪点抑制不同，它直接作用于颗粒生成阶段。",
+  "Mixes medium and coarse clusters of the same grain into the fine grain while holding overall grain strength steady. 0 is the stock’s own fine grain; higher gives a looser, clumpier texture.":
+    "将同一颗粒的中等和较粗团簇混入细颗粒中，同时保持整体颗粒强度稳定。0 为胶片原本的细颗粒；调高则呈现更松散、团簇感更强的质感。",
+  "How wide the largest clumps of Clump variation reach, as a multiple of the grain blur. 4 is the default; higher looks looser and blotchier, lower stays tighter. Has no effect while Clump variation is 0.":
+    "团簇变化中最大团簇的范围，以颗粒模糊半径的倍数计。默认为 4；调高更松散斑驳，调低更紧凑。团簇变化为 0 时无效果。",
+  "Shifts a share of the grain into sparse bright neutral specks while dimming the rest so overall grain strength stays steady. 0 is off.":
+    "将一部分颗粒能量转为稀疏明亮的中性亮点，同时略微减弱其余颗粒以保持整体强度不变。0 为关闭。",
   "How evenly the crystals are spread. Higher makes the grain peak in the mid-tones and ease off in the densest areas; lower lets it keep growing into them.":
     "银盐晶体分布的均匀程度。调高后颗粒在中间调最强，在最密处减弱；调低则颗粒在最密处继续增强。",
   "The crystal size of one of the emulsion’s three sub-layers, relative to the film’s own. Larger crystals make coarser, stronger grain.":

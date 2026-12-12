@@ -182,6 +182,7 @@ object Inspector {
             if (c.whenValue != null) { if (value.text() != c.whenValue) return false } else if (value.bool() != true) return false
         }
         if (c is StockLane && editor.filmIsBW() && c.bw == null) return false
+        if (c is Slider && c.colorOnly && editor.filmIsBW()) return false
         if (c is BorderControl && c.styles.isNotEmpty() && editor.border.style !in c.styles) return false
         if (c is MatchSwitch && !editor.raw) return false
         if (c is MatchNote) return editor.matchNote() != null

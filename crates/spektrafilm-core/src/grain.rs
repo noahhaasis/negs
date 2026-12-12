@@ -140,7 +140,44 @@ pub fn grain_settings(film: &Profile, params: &GrainParams) -> GrainSettings {
         mult_usm_amount: params.mult_usm_amount,
         blur_dye_clouds_um: params.blur_dye_clouds_um,
         micro_structure: params.micro_structure,
+        amount: if params.amount.is_finite() {
+            params.amount.clamp(0.0, 2.0)
+        } else {
+            1.0
+        },
+        luma_grain: if film.is_bw() || !params.luma_grain.is_finite() {
+            0.0
+        } else {
+            (params.luma_grain / 100.0).clamp(0.0, 1.0)
+        },
+        clump_spread: if params.clumping.is_finite() {
+            (params.clumping / 100.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        clump_range: if params.clump_range.is_finite() {
+            params.clump_range.clamp(1.5, 16.0)
+        } else {
+            4.0
+        },
+        sparkle: if params.sparkle.is_finite() {
+            (params.sparkle / 100.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        scan_usm: None,
     }
+}
+
+/// Like [`grain_settings`], plus the active scanner unsharp mask so clumping
+/// variance normalization accounts for both the grain and scanner sharpening.
+pub fn grain_settings_for_runtime(film: &Profile, params: &RuntimeParams) -> GrainSettings {
+    let mut settings = grain_settings(film, &params.film_render.grain);
+    let [sigma, amount] = params.scanner.unsharp_mask;
+    if sigma > 0.0 && amount > 0.0 {
+        settings.scan_usm = Some([sigma as f64, amount as f64]);
+    }
+    settings
 }
 
 /// The film's grain density floor, resolved like `grain_settings`. Upstream
@@ -152,8 +189,11 @@ pub fn density_min(film: &Profile, params: &RuntimeParams) -> [f64; 3] {
 
 /// Whether grain runs. Upstream `digest_params` switches grain off in
 /// `preview_mode` (which Negs' apps don't use; their previews develop grain).
+/// `amount <= 0` also turns grain off cleanly without blurring the image.
 pub fn grain_active(params: &RuntimeParams) -> bool {
-    params.film_render.grain.active && !params.settings.preview_mode
+    params.film_render.grain.active
+        && params.film_render.grain.amount > 0.0
+        && !params.settings.preview_mode
 }
 
 /// The curves the grain reads: the film's normalized total curves (as

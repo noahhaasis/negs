@@ -2815,9 +2815,15 @@ impl ComputeBackend for CudaBackend {
     }
 
     fn try_run_film_chain(&self, params: &FilmChainParams<'_>) -> Option<ImageBuf> {
-        // TODO(cuda): colour noise reduction and lab scan aren't in the CUDA
-        // chain yet; the per-stage path renders them (on the CPU) instead.
-        if params.chroma_denoise.is_some() || params.lab_scan.is_some() {
+        // TODO(cuda): colour noise reduction, lab scan, and grain luma/clumping
+        // mods aren't in the CUDA chain yet; the per-stage path renders them
+        // (on the CPU) instead.
+        if params.chroma_denoise.is_some()
+            || params.lab_scan.is_some()
+            || params.grain.as_ref().is_some_and(|g| {
+                g.amount != 1.0 || g.luma_grain > 0.0 || g.sparkle > 0.0 || g.clump.is_some()
+            })
+        {
             return None;
         }
         match self.run_film_chain_resident(params) {

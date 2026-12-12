@@ -1153,7 +1153,7 @@ impl Pipeline {
         spektrafilm_model::grain::grain_usm_sums_tiled(
             &density_cmy,
             pixel_size_um,
-            &crate::grain::grain_settings(&self.film, &self.params.film_render.grain),
+            &crate::grain::grain_settings_for_runtime(&self.film, &self.params),
             &crate::grain::grain_curves(&self.film),
             self.film.is_positive(),
             self.params.film_render.grain.monochrome,
@@ -1911,7 +1911,7 @@ impl Pipeline {
         let grain = (film_effects && crate::grain::grain_active(&self.params)).then(|| {
             let mut gp = spektrafilm_model::grain::gpu_params(
                 &crate::grain::grain_curves(&self.film),
-                &crate::grain::grain_settings(&self.film, &self.params.film_render.grain),
+                &crate::grain::grain_settings_for_runtime(&self.film, &self.params),
                 stages::filming::grain_pixel_size_um(&self.params, phys_w, phys_h),
                 self.film.is_positive(),
                 self.params.film_render.grain.monochrome,

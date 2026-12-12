@@ -398,7 +398,7 @@ pub fn required_halo(pipeline: &Pipeline, full_w: u32, full_h: u32, max_halo: u3
     if film_effects && crate::grain::grain_active(params) {
         let gp = spektrafilm_model::grain::gpu_params(
             &crate::grain::grain_curves(&pipeline.film),
-            &crate::grain::grain_settings(&pipeline.film, &params.film_render.grain),
+            &crate::grain::grain_settings_for_runtime(&pipeline.film, params),
             stages::filming::grain_pixel_size_um(params, full_w, full_h),
             pipeline.film.is_positive(),
             params.film_render.grain.monochrome,
@@ -412,6 +412,10 @@ pub fn required_halo(pipeline: &Pipeline, full_w: u32, full_h: u32, max_halo: u3
         halo += dye_rad;
         if let Some([_, blur]) = gp.micro_structure {
             halo += gauss_radius(blur as f64);
+        }
+        if let Some(clump) = gp.clump {
+            halo += gauss_radius(clump.medium_sigma_px as f64)
+                + gauss_radius(clump.coarse_step_sigma_px as f64);
         }
         halo += gauss_radius(gp.blur_px as f64);
         if let Some([sigma, _]) = gp.mult_usm {
