@@ -88,9 +88,9 @@ pub fn target_at(canvas: Rect, session: &CropSession, p: Point, command: bool) -
     crop::handle_at(p, crop_rect(frame, scale, session.shown()), 1.0).map(CropTarget::Handle)
 }
 
-/// `p` (window DIPs) in the shown photograph's pixels, as `CropSession::ruled` keeps it.
-fn on_photo(canvas: Rect, session: &CropSession, p: Point) -> Point {
-    let (frame, scale) = layout(canvas, session);
+/// `p` (window DIPs) in the shown photograph's pixels, as `CropSession::ruled`
+/// keeps it, given the `layout`.
+fn on_photo((frame, scale): (Rect, f64), p: Point) -> Point {
     Point { x: (p.x - frame.x) / scale, y: (p.y - frame.y) / scale }
 }
 
@@ -114,9 +114,10 @@ pub fn cursor_for(target: Option<CropTarget>) -> CursorStyle {
 pub fn press(canvas: Rect, session: &mut CropSession, p: Point, double: bool, command: bool) -> Option<Option<CropDrag>> {
     match target_at(canvas, session, p, command)? {
         CropTarget::Ruler => {
-            let at = on_photo(canvas, session, p);
+            let place = layout(canvas, session);
+            let at = on_photo(place, p);
             session.ruled = Some([at, at]);
-            Some(Some(CropDrag::Ruler { minimum: RULER_MINIMUM / layout(canvas, session).1 }))
+            Some(Some(CropDrag::Ruler { minimum: RULER_MINIMUM / place.1 }))
         }
         CropTarget::Dial if double => {
             session.begin_straightening();
@@ -141,7 +142,7 @@ pub fn press(canvas: Rect, session: &mut CropSession, p: Point, double: bool, co
 pub fn drag(canvas: Rect, session: &mut CropSession, drag: CropDrag, p: Point) {
     match drag {
         CropDrag::Ruler { .. } => {
-            let end = on_photo(canvas, session, p);
+            let end = on_photo(layout(canvas, session), p);
             if let Some(line) = session.ruled.as_mut() {
                 line[1] = end;
             }
