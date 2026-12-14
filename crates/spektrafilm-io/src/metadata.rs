@@ -25,13 +25,17 @@ use std::path::Path;
 use anyhow::{Result, anyhow};
 use rawler::decoders::{RawDecodeParams, RawMetadata};
 use rawler::exif::Exif;
-use rawler::formats::tiff::{DirectoryWriter, IFD, TiffWriter, Value};
+use rawler::formats::tiff::{DirectoryWriter, IFD, Rational, TiffWriter, Value};
 use rawler::tags::{ExifTag, TiffCommonTag};
 
 use crate::{extension, is_raw_extension};
 
 /// Value of the EXIF `Software` tag in exported files.
 pub const SOFTWARE: &str = concat!("spektrafilm ", env!("CARGO_PKG_VERSION"));
+
+/// Print resolution metadata written to exported files (pixels per inch),
+/// matching darktable's default.
+pub const EXPORT_DPI: u32 = 300;
 
 /// Exif-IFD tags that rawler's [`Exif`] struct doesn't cover but that
 /// describe the shot and stay true for the rendered image. Copied
@@ -121,6 +125,9 @@ impl ImageMetadata {
         if let Some(model) = &self.model {
             root.add_tag(ExifTag::Model, model.as_str());
         }
+        root.add_tag(TiffCommonTag::XResolution, Rational::new(EXPORT_DPI, 1));
+        root.add_tag(TiffCommonTag::YResolution, Rational::new(EXPORT_DPI, 1));
+        root.add_tag(TiffCommonTag::ResolutionUnit, 2u16);
         root.add_tag(ExifTag::Software, SOFTWARE);
         for (&tag, value) in &self.extra {
             exif_ifd.add_untyped_tag(tag, value.clone());

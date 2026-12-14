@@ -17,14 +17,14 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use image::ImageEncoder;
-use rawler::formats::tiff::{DirectoryWriter, Rational, TiffWriter, Value};
+use rawler::formats::tiff::{DirectoryWriter, TiffWriter, Value};
 use rawler::tags::{ExifTag, TiffCommonTag};
 use rayon::prelude::*;
 use spektrafilm_math::colorspace::RgbColourspace;
 use spektrafilm_math::image::ImageBuf;
 
 use crate::extension;
-use crate::metadata::ImageMetadata;
+use crate::metadata::{EXPORT_DPI, ImageMetadata};
 
 /// JPEG quality. The f64 export path exists to avoid quality loss;
 /// `image`'s default of 75 would defeat the point.
@@ -176,13 +176,18 @@ pub fn encode_jpeg_rgb8(
     let icc = crate::icc::profile(space, options.linear);
     let metadata = if options.copy_metadata { metadata } else { None };
     let mut out = Vec::with_capacity(((width as usize * height as usize) / 6).max(64 * 1024));
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, options.jpeg_quality);
-    enc.set_exif_metadata(exif_blob_dims(width, height, metadata)?)
-        .map_err(|e| anyhow!("JPEG EXIF: {e}"))?;
-    enc.set_icc_profile(icc)
-        .map_err(|e| anyhow!("JPEG ICC profile: {e}"))?;
-    enc.write_image(rgb, width, height, image::ExtendedColorType::Rgb8)
-        .context("encoding JPEG")?;
+    {
+        let mut writer = JfifDensityWriter::new(&mut out, EXPORT_DPI as u16);
+        let mut enc =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, options.jpeg_quality);
+        enc.set_exif_metadata(exif_blob_dims(width, height, metadata)?)
+            .map_err(|e| anyhow!("JPEG EXIF: {e}"))?;
+        enc.set_icc_profile(icc)
+            .map_err(|e| anyhow!("JPEG ICC profile: {e}"))?;
+        enc.write_image(rgb, width, height, image::ExtendedColorType::Rgb8)
+            .context("encoding JPEG")?;
+        writer.finish().context("encoding JPEG")?;
+    }
     Ok(out)
 }
 
@@ -266,13 +271,19 @@ fn write_png_bytes(
     icc: Vec<u8>,
 ) -> Result<()> {
     let mut file = create(path)?;
-    let mut enc = image::codecs::png::PngEncoder::new(&mut file);
-    enc.set_exif_metadata(exif_blob_dims(width, height, metadata)?)
-        .map_err(|e| anyhow!("PNG EXIF: {e}"))?;
-    enc.set_icc_profile(icc)
-        .map_err(|e| anyhow!("PNG ICC profile: {e}"))?;
-    enc.write_image(data, width, height, color)
-        .with_context(|| format!("saving PNG: {}", path.display()))?;
+    {
+        let mut writer = PngPhysWriter::new(&mut file, EXPORT_DPI);
+        let mut enc = image::codecs::png::PngEncoder::new(&mut writer);
+        enc.set_exif_metadata(exif_blob_dims(width, height, metadata)?)
+            .map_err(|e| anyhow!("PNG EXIF: {e}"))?;
+        enc.set_icc_profile(icc)
+            .map_err(|e| anyhow!("PNG ICC profile: {e}"))?;
+        enc.write_image(data, width, height, color)
+            .with_context(|| format!("saving PNG: {}", path.display()))?;
+        writer
+            .finish()
+            .with_context(|| format!("saving PNG: {}", path.display()))?;
+    }
     file.flush()
         .with_context(|| format!("saving PNG: {}", path.display()))?;
     Ok(())
@@ -288,16 +299,180 @@ fn write_jpeg_bytes(
     icc: Vec<u8>,
 ) -> Result<()> {
     let mut file = create(path)?;
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, quality);
-    enc.set_exif_metadata(exif_blob_dims(width, height, metadata)?)
-        .map_err(|e| anyhow!("JPEG EXIF: {e}"))?;
-    enc.set_icc_profile(icc)
-        .map_err(|e| anyhow!("JPEG ICC profile: {e}"))?;
-    enc.write_image(data, width, height, image::ExtendedColorType::Rgb8)
-        .with_context(|| format!("saving JPEG: {}", path.display()))?;
+    {
+        let mut writer = JfifDensityWriter::new(&mut file, EXPORT_DPI as u16);
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality);
+        enc.set_exif_metadata(exif_blob_dims(width, height, metadata)?)
+            .map_err(|e| anyhow!("JPEG EXIF: {e}"))?;
+        enc.set_icc_profile(icc)
+            .map_err(|e| anyhow!("JPEG ICC profile: {e}"))?;
+        enc.write_image(data, width, height, image::ExtendedColorType::Rgb8)
+            .with_context(|| format!("saving JPEG: {}", path.display()))?;
+        writer
+            .finish()
+            .with_context(|| format!("saving JPEG: {}", path.display()))?;
+    }
     file.flush()
         .with_context(|| format!("saving JPEG: {}", path.display()))?;
     Ok(())
+}
+
+/// Patches the JFIF `APP0` density emitted by `image::codecs::jpeg::JpegEncoder`
+/// (which defaults to `units=0, 1×1`) to `units=1` (pixels per inch) at `dpi`
+/// without buffering the encoded image.
+struct JfifDensityWriter<W: Write> {
+    inner: W,
+    dpi: u16,
+    head: [u8; 20],
+    head_len: usize,
+    done: bool,
+}
+
+impl<W: Write> JfifDensityWriter<W> {
+    fn new(inner: W, dpi: u16) -> Self {
+        Self {
+            inner,
+            dpi,
+            head: [0; 20],
+            head_len: 0,
+            done: false,
+        }
+    }
+
+    fn flush_head(&mut self) -> std::io::Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        self.done = true;
+        if self.head_len >= 18
+            && self.head[0..4] == [0xFF, 0xD8, 0xFF, 0xE0]
+            && u16::from_be_bytes([self.head[4], self.head[5]]) >= 16
+            && &self.head[6..11] == b"JFIF\0"
+        {
+            self.head[13] = 1; // pixels per inch
+            let d = self.dpi.to_be_bytes();
+            self.head[14..16].copy_from_slice(&d);
+            self.head[16..18].copy_from_slice(&d);
+        }
+        self.inner.write_all(&self.head[..self.head_len])
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.flush_head()
+    }
+}
+
+impl<W: Write> Write for JfifDensityWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.done {
+            return self.inner.write(buf);
+        }
+        let need = self.head.len() - self.head_len;
+        let take = buf.len().min(need);
+        self.head[self.head_len..self.head_len + take].copy_from_slice(&buf[..take]);
+        self.head_len += take;
+        if self.head_len == self.head.len() {
+            self.flush_head()?;
+            if take < buf.len() {
+                self.inner.write_all(&buf[take..])?;
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Inserts a PNG `pHYs` chunk (pixels per meter for `dpi`) immediately after
+/// `IHDR`, since `image::codecs::png::PngEncoder` omits `pHYs` and Windows /
+/// print tools read `pHYs` rather than `eXIf`.
+struct PngPhysWriter<W: Write> {
+    inner: W,
+    dpi: u32,
+    head: [u8; 33], // 8-byte PNG signature + 25-byte IHDR chunk
+    head_len: usize,
+    done: bool,
+}
+
+impl<W: Write> PngPhysWriter<W> {
+    fn new(inner: W, dpi: u32) -> Self {
+        Self {
+            inner,
+            dpi,
+            head: [0; 33],
+            head_len: 0,
+            done: false,
+        }
+    }
+
+    fn flush_head(&mut self) -> std::io::Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        self.done = true;
+        self.inner.write_all(&self.head[..self.head_len])?;
+        if self.head_len == 33
+            && self.head[0..8] == [137, 80, 78, 71, 13, 10, 26, 10]
+            && &self.head[12..16] == b"IHDR"
+        {
+            let ppm = ((self.dpi as f64) / 0.0254).round() as u32;
+            let mut body = [0u8; 13];
+            body[0..4].copy_from_slice(b"pHYs");
+            body[4..8].copy_from_slice(&ppm.to_be_bytes());
+            body[8..12].copy_from_slice(&ppm.to_be_bytes());
+            body[12] = 1; // meter
+            let mut chunk = [0u8; 21];
+            chunk[0..4].copy_from_slice(&9u32.to_be_bytes());
+            chunk[4..17].copy_from_slice(&body);
+            chunk[17..21].copy_from_slice(&png_crc32(&body).to_be_bytes());
+            self.inner.write_all(&chunk)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.flush_head()
+    }
+}
+
+impl<W: Write> Write for PngPhysWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.done {
+            return self.inner.write(buf);
+        }
+        let need = self.head.len() - self.head_len;
+        let take = buf.len().min(need);
+        self.head[self.head_len..self.head_len + take].copy_from_slice(&buf[..take]);
+        self.head_len += take;
+        if self.head_len == self.head.len() {
+            self.flush_head()?;
+            if take < buf.len() {
+                self.inner.write_all(&buf[take..])?;
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
 }
 
 fn save_png(
@@ -404,9 +579,6 @@ fn write_tiff_image<W: Write + Seek, S: Sample>(
     root.add_tag(TiffCommonTag::RowsPerStrip, rows_per_strip as u32);
     root.add_tag(TiffCommonTag::StripByteCounts, &counts);
     root.add_tag(ExifTag::PlanarConfiguration, 1u16);
-    root.add_tag(TiffCommonTag::XResolution, Rational::new(72, 1));
-    root.add_tag(TiffCommonTag::YResolution, Rational::new(72, 1));
-    root.add_tag(TiffCommonTag::ResolutionUnit, 2u16);
     root.add_untyped_tag(TIFF_ICC_PROFILE, Value::Undefined(icc));
     metadata
         .cloned()
@@ -425,7 +597,7 @@ mod tests {
     use super::*;
     use crate::metadata::{SOFTWARE, read_metadata};
     use rawler::exif::{Exif, ExifGPS};
-    use rawler::formats::tiff::{IFD, SRational, Value};
+    use rawler::formats::tiff::{IFD, Rational, SRational, Value};
     use spektrafilm_math::precision::{Scalar, from_f32, to_f32};
     use std::path::PathBuf;
 
@@ -854,5 +1026,129 @@ mod tests {
             crate::metadata::raw_container_metadata(b"no exif here"),
             None
         );
+    }
+
+    fn assert_ifd0_300_dpi(ifd0: &IFD, label: &str) {
+        let want_res = Value::Rational(vec![Rational::new(EXPORT_DPI, 1)]);
+        assert_eq!(
+            ifd0.get_entry(TiffCommonTag::XResolution).map(|e| &e.value),
+            Some(&want_res),
+            "{label}: XResolution"
+        );
+        assert_eq!(
+            ifd0.get_entry(TiffCommonTag::YResolution).map(|e| &e.value),
+            Some(&want_res),
+            "{label}: YResolution"
+        );
+        assert_eq!(
+            ifd0.get_entry(TiffCommonTag::ResolutionUnit)
+                .map(|e| e.value.force_u16(0)),
+            Some(2),
+            "{label}: ResolutionUnit"
+        );
+    }
+
+    fn assert_jpeg_jfif_300_dpi(bytes: &[u8], label: &str) {
+        assert!(bytes.len() >= 20, "{label}: JPEG too short");
+        assert_eq!(&bytes[0..4], &[0xFF, 0xD8, 0xFF, 0xE0], "{label}: JFIF marker");
+        assert_eq!(&bytes[6..11], b"JFIF\0", "{label}: JFIF identifier");
+        assert_eq!(bytes[13], 1, "{label}: JFIF units must be DPI (1)");
+        assert_eq!(
+            u16::from_be_bytes([bytes[14], bytes[15]]),
+            EXPORT_DPI as u16,
+            "{label}: JFIF Xdensity"
+        );
+        assert_eq!(
+            u16::from_be_bytes([bytes[16], bytes[17]]),
+            EXPORT_DPI as u16,
+            "{label}: JFIF Ydensity"
+        );
+    }
+
+    fn assert_png_phys_300_dpi(bytes: &[u8], label: &str) {
+        assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10], "{label}: PNG sig");
+        let mut pos = 8;
+        let mut phys_chunks = Vec::new();
+        let mut saw_idat = false;
+        while pos + 12 <= bytes.len() {
+            let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let ctype = &bytes[pos + 4..pos + 8];
+            let data = &bytes[pos + 8..pos + 8 + len];
+            let crc = u32::from_be_bytes(bytes[pos + 8 + len..pos + 12 + len].try_into().unwrap());
+            assert_eq!(crc, png_crc32(&bytes[pos + 4..pos + 8 + len]), "{label}: chunk CRC");
+            if ctype == b"IDAT" {
+                saw_idat = true;
+            }
+            if ctype == b"pHYs" {
+                assert!(!saw_idat, "{label}: pHYs must appear before IDAT");
+                assert_eq!(len, 9, "{label}: pHYs length");
+                let x = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                let y = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                let unit = data[8];
+                phys_chunks.push((x, y, unit));
+            }
+            pos += 12 + len;
+        }
+        assert_eq!(phys_chunks, vec![(11_811, 11_811, 1)], "{label}: pHYs");
+    }
+
+    #[test]
+    fn exports_write_300_dpi_metadata() {
+        let dir = Scratch::new("dpi-300");
+        let img = test_image();
+        let meta = sample_metadata();
+
+        for (tag, meta_opt) in [("with-meta", Some(&meta)), ("no-meta", None)] {
+            for ext in ["tif", "jpg", "png"] {
+                let out = dir.path(&format!("{tag}.{ext}"));
+                save_image(&img, &out, meta_opt).unwrap();
+                assert_ifd0_300_dpi(&exif_ifd0(&out), &format!("{tag}.{ext}"));
+                let bytes = std::fs::read(&out).unwrap();
+                if ext == "jpg" {
+                    assert_jpeg_jfif_300_dpi(&bytes, &format!("{tag}.{ext}"));
+                } else if ext == "png" {
+                    assert_png_phys_300_dpi(&bytes, &format!("{tag}.{ext}"));
+                }
+                let decoded = image::open(&out).unwrap();
+                assert_eq!((decoded.width(), decoded.height()), (3, 2));
+            }
+        }
+
+        // Also cover the pre-quantised rgb8/rgb16 and in-memory JPEG paths.
+        let rgb8 = quantize_u8(&img);
+        let rgb16 = quantize_u16(&img);
+        let opts8 = SaveOptions { bit_depth: Some(8), ..Default::default() };
+        let opts16 = SaveOptions { bit_depth: Some(16), ..Default::default() };
+
+        for ext in ["tif", "jpg", "png"] {
+            let out = dir.path(&format!("rgb8.{ext}"));
+            save_rgb8_with_options(&rgb8, img.width, img.height, &out, Some(&meta), &opts8)
+                .unwrap();
+            assert_ifd0_300_dpi(&exif_ifd0(&out), &format!("rgb8.{ext}"));
+            let bytes = std::fs::read(&out).unwrap();
+            if ext == "jpg" {
+                assert_jpeg_jfif_300_dpi(&bytes, "rgb8.jpg");
+            } else if ext == "png" {
+                assert_png_phys_300_dpi(&bytes, "rgb8.png");
+            }
+        }
+
+        for ext in ["tif", "png"] {
+            let out = dir.path(&format!("rgb16.{ext}"));
+            save_rgb16_with_options(&rgb16, img.width, img.height, &out, Some(&meta), &opts16)
+                .unwrap();
+            assert_ifd0_300_dpi(&exif_ifd0(&out), &format!("rgb16.{ext}"));
+            if ext == "png" {
+                assert_png_phys_300_dpi(&std::fs::read(&out).unwrap(), "rgb16.png");
+            }
+        }
+
+        let mem_jpg =
+            encode_jpeg_rgb8(&rgb8, img.width, img.height, Some(&meta), &SaveOptions::default())
+                .unwrap();
+        assert_jpeg_jfif_300_dpi(&mem_jpg, "encode_jpeg_rgb8");
+        let mem_path = dir.path("mem.jpg");
+        std::fs::write(&mem_path, &mem_jpg).unwrap();
+        assert_ifd0_300_dpi(&exif_ifd0(&mem_path), "encode_jpeg_rgb8");
     }
 }
