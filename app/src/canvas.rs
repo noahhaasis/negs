@@ -418,8 +418,8 @@ pub struct CanvasState {
     pub image_only: bool,
     /// Zoomed in or out from fitting (not a zoom that happens to fit).
     pub zoomed: bool,
-    /// The open stock list's left edge (window DIPs), and how many DIPs of
-    /// the canvas's right side are currently reserved for it.
+    /// How many DIPs of the canvas's right side the open stock list wants to
+    /// cover, and how many are currently reserved for it.
     pub cover: Option<f64>,
     cover_inset: f64,
     cover_tick: Option<Instant>,
@@ -614,9 +614,9 @@ impl CanvasState {
     }
 
     /// How many DIPs of the canvas's right side are reserved for the open
-    /// stock list while fitted, so the whole photograph stays visible.
-    fn cover_inset_goal(&self) -> f64 {
-        let Some(cover) = self.cover.filter(|_| self.fit) else {
+    /// stock list while fitted (or comparing), so the photographs stay visible.
+    fn cover_inset_goal(&self, comparing: bool) -> f64 {
+        let Some(raw) = self.cover.filter(|_| self.fit || comparing) else {
             return 0.0;
         };
         let canvas = rect_of(self.last_canvas_bounds);
@@ -624,13 +624,12 @@ impl CanvasState {
             return 0.0;
         }
         let sf = self.scale_factor.max(1.0) as f64;
-        let raw = (canvas.max_x() - cover).max(0.0);
-        (raw * sf).round() / sf
+        (raw.max(0.0) * sf).round() / sf
     }
 
     /// Glides the reserved right inset for the open stock list, or back.
-    fn step_cover(&mut self, window: &mut Window) {
-        let goal = self.cover_inset_goal();
+    fn step_cover(&mut self, window: &mut Window, comparing: bool) {
+        let goal = self.cover_inset_goal(comparing);
         let now = Instant::now();
         let dt_ms = self.cover_tick.map_or(1000.0 / 60.0, |t| (now - t).as_secs_f64() * 1000.0);
         let alpha = 1.0 - (-dt_ms.clamp(0.0, 50.0) / COVER_TAU_MS).exp();
@@ -1343,8 +1342,14 @@ pub fn render_canvas(
     let theme = app.theme.clone();
     app.canvas.flush_drops(window);
     app.canvas.step_glide(window);
-    app.canvas.cover = if app.model.comparison().is_some() { None } else { app.tray.covers_from(&app.model) };
-    app.canvas.step_cover(window);
+    let comparing = app.model.comparison().is_some();
+    let canvas_w = f32::from(app.canvas.last_canvas_bounds.size.width) as f64;
+    app.canvas.cover = if app.canvas.image_only {
+        None
+    } else {
+        app.tray.cover_width(&app.model, canvas_w)
+    };
+    app.canvas.step_cover(window, comparing);
     let cover_inset = app.canvas.cover_inset;
     app.canvas.sheet = sheet::from_prefs(&app.model.prefs);
     let ink = sheet::ink(app.canvas.sheet, &theme.tokens);
@@ -1353,8 +1358,8 @@ pub fn render_canvas(
         return render_empty_state(app, &ink, window, cx).into_any_element();
     }
 
-    if app.model.comparison().is_some() {
-        return render_compare(app, ink, cx).into_any_element();
+    if comparing {
+        return render_compare(app, ink, cover_inset, cx).into_any_element();
     }
 
     let (photo_name, _, _) = app.current_marks();
@@ -1728,7 +1733,13 @@ pub fn render_canvas(
                     this.canvas.last_photo_bounds = photo_bounds;
                     this.canvas.last_image_rect = image_rect;
                     // Opening, closing or resizing the canvas/list may change the inset goal.
-                    if this.canvas.cover_tick.is_none() && (this.canvas.cover_inset_goal() - this.canvas.cover_inset).abs() > 0.01 {
+                    let canvas_w = f32::from(bounds.size.width) as f64;
+                    this.canvas.cover = if this.canvas.image_only {
+                        None
+                    } else {
+                        this.tray.cover_width(&this.model, canvas_w)
+                    };
+                    if this.canvas.cover_tick.is_none() && (this.canvas.cover_inset_goal(false) - this.canvas.cover_inset).abs() > 0.01 {
                         window.request_animation_frame();
                     }
 
@@ -2503,47 +2514,70 @@ pub fn crop_drag_end(this: &mut NegsApp, cx: &mut Context<NegsApp>) -> bool {
     true
 }
 
+/// Opens or toggles the film/paper/read-as tray from a label click. In Image
+/// Only mode, exits Image Only so the stock list is visible and opens the tray.
+fn open_tray_from_label(model: &mut negs_app::model::Model, image_only: &mut bool, paper: bool, read_as: bool) {
+    if read_as {
+        if *image_only {
+            *image_only = false;
+            if !model.tray().is_some_and(|t| !t.paper && t.read_as) {
+                model.toggle_read_as_tray();
+            }
+        } else {
+            model.toggle_read_as_tray();
+        }
+    } else if *image_only {
+        *image_only = false;
+        if model.tray().is_some_and(|t| t.read_as) {
+            model.end_tray(true);
+        }
+        model.open_tray(paper);
+    } else {
+        model.toggle_tray(paper);
+    }
+}
+
 /// A click on the print's words, a trim mark or a turn arrow.
 pub fn act(this: &mut NegsApp, target: Target, at: gpui::Point<Pixels>, cx: &mut Context<NegsApp>) {
-    let model = &mut this.model;
     match target {
         Target::Film | Target::Paper => {
             let paper = target == Target::Paper;
             // Its tray, keeping the other's stock; a second click keeps
             // this one and closes it. With the tiles off: the stock menu.
-            if model.can_open_tray(paper) {
-                model.toggle_tray(paper);
-            } else if model.source.is_some() && !model.cropping() {
+            if this.model.can_open_tray(paper) {
+                open_tray_from_label(&mut this.model, &mut this.canvas.image_only, paper, false);
+            } else if this.model.source.is_some() && !this.model.cropping() {
                 return this.open_stock_menu(paper, false, at, cx);
             }
         }
         Target::ReadAs => {
-            if model.can_open_tray(false) {
-                model.toggle_read_as_tray();
-            } else if model.source.is_some() && !model.cropping() {
+            if this.model.can_open_tray(false) {
+                open_tray_from_label(&mut this.model, &mut this.canvas.image_only, false, true);
+            } else if this.model.source.is_some() && !this.model.cropping() {
                 return this.open_stock_menu(false, true, at, cx);
             }
         }
         Target::Lock => {
-            let keep = !model.prefs.keep_paper;
-            model.set_keep_paper(keep);
-            model.dirty |= negs_app::model::dirty::CANVAS;
+            let keep = !this.model.prefs.keep_paper;
+            this.model.set_keep_paper(keep);
+            this.model.dirty |= negs_app::model::dirty::CANVAS;
         }
-        Target::Mark(_) => model.begin_crop(),
-        Target::TurnLeft => model.turn(false),
-        Target::TurnRight => model.turn(true),
+        Target::Mark(_) => this.model.begin_crop(),
+        Target::TurnLeft => this.model.turn(false),
+        Target::TurnRight => this.model.turn(true),
     }
     this.after_model_update(cx);
 }
 
 /// Compare in the canvas's place (`compare_view.rs`).
-fn render_compare(app: &mut NegsApp, ink: SheetInk, cx: &mut Context<NegsApp>) -> impl IntoElement {
+fn render_compare(app: &mut NegsApp, ink: SheetInk, cover_inset: f64, cx: &mut Context<NegsApp>) -> impl IntoElement {
     let entity = cx.entity().clone();
     let tokens = app.theme.tokens.clone();
     let serif = app.theme.serif_family.clone();
     let plain = tokens.plain;
     let cursor = app.canvas.compare_cursor;
     let sheet = hex(ink.sheet);
+    let in_motion = app.canvas.cover_tick.is_some();
     let view = canvas(
         {
             let entity = entity.clone();
@@ -2564,9 +2598,22 @@ fn render_compare(app: &mut NegsApp, ink: SheetInk, cx: &mut Context<NegsApp>) -
                 for image in this.compare.drops.drain(..) {
                     let _ = window.drop_image(image);
                 }
+                // Opening, closing or resizing the canvas/list may change the inset goal.
+                let canvas_w = f32::from(bounds.size.width) as f64;
+                this.canvas.cover = if this.canvas.image_only {
+                    None
+                } else {
+                    this.tray.cover_width(&this.model, canvas_w)
+                };
+                if this.canvas.cover_tick.is_none()
+                    && (this.canvas.cover_inset_goal(true) - this.canvas.cover_inset).abs() > 0.01
+                {
+                    window.request_animation_frame();
+                }
             });
+            let (stage_canvas, _) = print::uncovered(rect_of(bounds), cover_inset);
             let mut p = print::Painter { window, cx, serif: serif.clone(), plain };
-            crate::compare_view::paint(&entity, &mut p, rect_of(bounds), &ink, &tokens);
+            crate::compare_view::paint(&entity, &mut p, stage_canvas, in_motion, &ink, &tokens);
         },
     )
     .size_full();
@@ -2931,5 +2978,70 @@ mod tests {
         assert_eq!(double_click_action(print, around, false, false), DoubleClickAction::None);
         assert_eq!(double_click_action(print, around, true, true), DoubleClickAction::None);
         assert_eq!(double_click_action(None, around, false, true), DoubleClickAction::ShowGrid);
+    }
+
+    #[test]
+    fn cover_inset_goal_clears_stock_list_in_compare_view_even_when_zoomed() {
+        let mut state = CanvasState::default();
+        state.last_canvas_bounds = Bounds {
+            origin: point(px(0.0), px(38.0)),
+            size: size(px(1200.0), px(720.0)),
+        };
+        state.scale_factor = 2.0;
+        state.cover = Some(424.0);
+
+        state.fit = true;
+        assert_eq!(state.cover_inset_goal(false), 424.0);
+        assert_eq!(state.cover_inset_goal(true), 424.0);
+
+        // Single-photo view doesn't reserve while zoomed, but compare frames still slide left.
+        state.fit = false;
+        assert_eq!(state.cover_inset_goal(false), 0.0);
+        assert_eq!(state.cover_inset_goal(true), 424.0);
+
+        state.cover = None;
+        assert_eq!(state.cover_inset_goal(true), 0.0);
+    }
+
+    #[test]
+    fn label_click_in_image_only_exits_image_only_and_opens_tray() {
+        let mut model = negs_app::model::Model::new(negs_app::session::Preferences::default());
+        model.source = Some(std::path::PathBuf::from("photo.dng"));
+        let stock = |id: &str, name: &str, paper: bool| negs_app::state::Stock {
+            id: id.into(),
+            name: name.into(),
+            paper,
+            positive: false,
+            bw: false,
+            target: if paper { String::new() } else { "endura".into() },
+            times: vec![1.0, 2.0],
+            grain: serde_json::Value::Null,
+            fotufilm: false,
+            manufacturer_data: false,
+            negs_built: false,
+            cine_print: false,
+        };
+        model.stocks = vec![
+            stock("portra", "Kodak Portra 400", false),
+            stock("endura", "Kodak Endura", true),
+        ];
+        model.state.film = "portra".into();
+        model.state.paper = "endura".into();
+
+        // Clicking film in Image Only exits Image Only and opens the film tray.
+        let mut image_only = true;
+        open_tray_from_label(&mut model, &mut image_only, false, false);
+        assert!(!image_only);
+        assert_eq!(model.tray_shown(), Some(false));
+
+        // Clicking film again outside Image Only closes it.
+        open_tray_from_label(&mut model, &mut image_only, false, false);
+        assert_eq!(model.tray_shown(), None);
+
+        // Clicking paper in Image Only exits Image Only and opens the paper tray.
+        image_only = true;
+        open_tray_from_label(&mut model, &mut image_only, true, false);
+        assert!(!image_only);
+        assert_eq!(model.tray_shown(), Some(true));
     }
 }

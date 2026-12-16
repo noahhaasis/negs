@@ -357,8 +357,10 @@ pub fn note_words(app: &NegsApp) -> Option<(bool, String, String)> {
 
 // MARK: Painting
 
-/// Paints compare in `canvas` (window DIPs) on the sheet.
-pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, ink: &SheetInk, highlighter_tokens: &negs_app::theme::Tokens) {
+/// Paints compare in `canvas` (window DIPs) on the sheet. While `in_motion`
+/// (e.g. sliding aside for the open stock list), an existing fitted texture for
+/// the same image stretches on the GPU instead of spawning resamples every frame.
+pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, in_motion: bool, ink: &SheetInk, highlighter_tokens: &negs_app::theme::Tokens) {
     let sf = p.window.scale_factor().max(1.0) as f64;
     let (comparison, profile) = {
         let app = app_entity.read(p.cx);
@@ -411,7 +413,7 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
                 // The second on the slider fits into the first's frame.
                 let at = if slider && i == 1 { fitted(frame, image) } else { frame };
                 let size = (((at.width * sf).round() as u32).max(1), ((at.height * sf).round() as u32).max(1));
-                if v.fitted[i].as_ref().is_none_or(|f| f.id != shown.id || f.size != size) {
+                if v.fitted[i].as_ref().is_none_or(|f| f.id != shown.id || (!in_motion && f.size != size)) {
                     v.request(i, &shown, size, false, &profile);
                 }
                 let picture = v.fitted[i].as_ref().filter(|f| f.id == shown.id).or(v.whole[i].as_ref().filter(|w| w.id == shown.id)).or(v.fitted[i].as_ref());
@@ -1011,5 +1013,29 @@ mod tests {
         assert_eq!(side_at(&cmp, slider, Point { x: 250.0, y: 150.0 }), Some(&Side::Photo(a)));
         assert_eq!(side_at(&cmp, slider, Point { x: 350.0, y: 150.0 }), Some(&Side::Photo(b)));
         assert_eq!(side_at(&cmp, slider, Point { x: 50.0, y: 150.0 }), None);
+    }
+
+    #[test]
+    fn compare_frames_slide_left_to_clear_an_open_stock_list() {
+        let canvas = Rect::new(0.0, 38.0, 1200.0, 720.0);
+        let cover_inset = 424.0;
+        let list_left = canvas.max_x() - cover_inset;
+        let (stage, _) = print::uncovered(canvas, cover_inset);
+
+        for (layout, aspects) in [
+            (Layout::SideBySide, [1.5, 1.5]),
+            (Layout::SideBySide, [0.667, 0.667]),
+            (Layout::Slider, [1.5, 1.5]),
+        ] {
+            let (full, _) = frames(canvas, layout, aspects);
+            let (slid, _) = frames(stage, layout, aspects);
+            for frame in slid {
+                assert!(
+                    frame.max_x() <= list_left - rules::SIDE + 1.0,
+                    "frame {frame:?} overlapped stock list at x={list_left} for {layout:?} {aspects:?}"
+                );
+            }
+            assert!(slid[1].max_x() < full[1].max_x(), "images should slide left when list opens");
+        }
     }
 }
