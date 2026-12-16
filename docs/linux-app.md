@@ -82,10 +82,14 @@ Releases: [linux-release.md](linux-release.md).
 - The UI font follows GNOME's interface font, else fontconfig's `sans-serif`;
   reduced motion follows GNOME's animations setting; the power-saver profile
   makes thumbnails gentler, as Low Power Mode does on the Mac.
+- Settings › Look › Viewer › Display profile: Automatic reads the X11
+  monitor profile (the output's `_ICC_PROFILE`, the root window's, then
+  colord); on Wayland and XWayland Automatic is sRGB, since the compositor
+  may apply the monitor's profile itself. sRGB, or a chosen `.icc`/`.icm`
+  file, override it. The line under it names the profile and its source.
 - Updates come from the package (pacman, AUR, Flatpak, a newer AppImage):
   there is no Check for Updates.
 
 ## Not yet on Linux
 
-- The monitor's colour profile: the photo is shown as sRGB.
 - Resize edges and a shadow for the client-drawn window on GNOME.
