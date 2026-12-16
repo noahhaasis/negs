@@ -2,8 +2,7 @@
 
 For an agent on the PC booted into Windows (`ssh pc` then reaches Windows;
 Noah boots it). Goal: build and test the Display profile setting from branch
-`wayland-color-management` (display profiles plus the Wayland part, which
-doesn't touch Windows) on Windows, and settle the Windows 11 Auto Color
+`gpui-linux-port` (where the display profiles were merged) on Windows, and settle the Windows 11 Auto Color
 Management (ACM) question. Read
 [gpui-linux-port.md](gpui-linux-port.md#display-profiles-as-built) ("Display
 profiles, as built") and [handoff-display-profiles.md](handoff-display-profiles.md)
@@ -12,7 +11,7 @@ profiles, as built") and [handoff-display-profiles.md](handoff-display-profiles.
 ## Ground rules
 
 - All Windows work in `C:\Users\Noah\Projects\negs` (stays on main). Make a
-  worktree with `C:\Users\Noah\.negs\wt.cmd display-profiles wayland-color-management build`:
+  worktree with `C:\Users\Noah\.negs\wt.cmd display-profiles gpui-linux-port build`:
   it fetches the Mac's branch over ssh into `negs\worktrees\display-profiles`.
   Scratch in `C:\Users\Noah\.negs\scratch\display-profiles`. Remove both when
   done. No other clones or `Projects\negs-*` folders.
@@ -21,7 +20,7 @@ profiles, as built") and [handoff-display-profiles.md](handoff-display-profiles.
 - Don't change Noah's monitor profile or ACM setting without asking him,
   and put back what was there afterwards (write down the original state
   first: Settings › System › Display › Color profile).
-- Commits go on that branch in the worktree, end with the session's
+- Commits go on a branch of their own (merged into `gpui-linux-port` once Noah agrees), end with the session's
   Co-Authored-By line, and reach the Mac by `git push` to the Mac over ssh or
   by Noah; never to GitHub. No bare `git stash`. Don't merge.
 

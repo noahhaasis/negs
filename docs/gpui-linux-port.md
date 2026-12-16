@@ -423,7 +423,7 @@ Tested 2026-12-16:
 
 ### Wayland colour management, as built
 
-Proposal item 4, branch `wayland-color-management` (from `display-profiles`).
+Proposal item 4, merged into this branch with the display profiles (18f2917c).
 
 - **Reading works, tagging can't be done from the app.** `app/src/wayland_cm.rs`
   binds `wp_color_manager_v1` on GPUI's own connection (wayland-backend's

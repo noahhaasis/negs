@@ -1,7 +1,7 @@
 # Handoff: display profiles (Settings › Look › Viewer › Display profile)
 
-**Status 2026-12-16: built on branch `display-profiles`, not merged.** What
-was built and tested, and what is still open (Windows, ACM), is in
+**Status 2026-12-16: built and merged into `gpui-linux-port` (18f2917c).**
+What was built and tested, and what is still open (Windows, ACM), is in
 [gpui-linux-port.md](gpui-linux-port.md#display-profiles-as-built).
 
 For a new agent. Noah approved the proposal in
