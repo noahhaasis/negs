@@ -46,13 +46,16 @@ mod backend {
     }
 
     fn transform(orientation: u16) -> WICBitmapTransformOptions {
+        // WIC applies flip before rotation when both flags are combined, so
+        // EXIF 5 (transpose = flipH then rot270 CW) and EXIF 7 (transverse =
+        // flipH then rot90 CW) swap 90/270 relative to rotate-then-flip order.
         match orientation {
             2 => WICBitmapTransformFlipHorizontal,
             3 => WICBitmapTransformRotate180,
             4 => WICBitmapTransformFlipVertical,
-            5 => WICBitmapTransformOptions(WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0),
+            5 => WICBitmapTransformOptions(WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0),
             6 => WICBitmapTransformRotate90,
-            7 => WICBitmapTransformOptions(WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0),
+            7 => WICBitmapTransformOptions(WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0),
             8 => WICBitmapTransformRotate270,
             _ => WICBitmapTransformRotate0,
         }
