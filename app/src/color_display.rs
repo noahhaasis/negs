@@ -15,16 +15,22 @@ use std::sync::Arc;
 use gpui::{App, RenderImage, Window};
 use negs_app::border::{BorderColor, BorderSettings, BorderStyle};
 use negs_app::crop::{self, CropSettings, Orientation, Size as CropSize};
+use negs_app::display_profile;
 use negs_app::exact_fit;
 use negs_app::icc;
 use negs_app::picture::Picture;
 use smallvec::smallvec;
 
-/// Active monitor's color transform and human-readable profile name.
+/// The canvas' colour transform (`None` = sRGB), from Settings › Look ›
+/// Viewer › Display profile and the display the window is on.
 #[derive(Clone, Debug)]
 pub struct DisplayColorProfile {
     pub transform: Option<Arc<icc::Transform>>,
+    /// What the canvas uses and where it came from ("Display P3, from
+    /// macOS"), the line under the setting. Also the image caches' key.
     pub label: String,
+    /// A warning under the line, when the desktop may convert too.
+    pub note: Option<&'static str>,
     /// Platform display identifier (changes when the window moves monitors).
     pub display_key: u64,
 }
@@ -34,73 +40,156 @@ impl Default for DisplayColorProfile {
         Self {
             transform: None,
             label: "sRGB".to_string(),
+            note: None,
             display_key: 0,
         }
     }
 }
 
-/// Queries the ICC profile for the display the GPUI `window` currently resides on.
-pub fn active_display_profile(window: &Window, cx: &App) -> DisplayColorProfile {
-    let display_id = window.display(cx).map(|d| u32::from(d.id()));
-    let display_key = display_id.map(u64::from).unwrap_or(0);
-
+/// The window's native handle, as far as colour goes.
+enum NativeWindow {
     #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows::Win32::Foundation::HWND;
+    Win32(windows::Win32::Foundation::HWND),
+    #[cfg(target_os = "linux")]
+    X11(u32),
+    #[cfg(target_os = "linux")]
+    Wayland,
+    #[cfg(target_os = "linux")]
+    XWayland,
+    #[allow(dead_code)]
+    Other,
+}
 
-        let hwnd = HasWindowHandle::window_handle(window)
-            .ok()
-            .and_then(|h| match h.as_raw() {
-                RawWindowHandle::Win32(win) => Some(HWND(win.hwnd.get() as *mut _)),
-                _ => None,
-            });
-        if let Some(hwnd) = hwnd {
-            if let Some(path) = icc::monitor_profile(hwnd) {
-                let bytes = std::fs::read(&path).ok();
-                let name = bytes
-                    .as_deref()
-                    .and_then(icc::profile_name)
-                    .or_else(|| {
-                        path.file_stem()
-                            .and_then(|s| s.to_str())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| "ICC".to_string());
-                let transform = bytes
-                    .as_deref()
-                    .and_then(icc::parse)
-                    .and_then(|p| p.transform(&path))
-                    .map(Arc::new);
-                let label = if transform.is_some() {
-                    name
-                } else {
-                    format!("{name} (sRGB)")
-                };
-                return DisplayColorProfile {
-                    transform,
-                    label,
-                    display_key,
-                };
-            }
+#[cfg(not(any(windows, target_os = "linux")))]
+fn native_window(_window: &Window, _cx: &App) -> NativeWindow {
+    NativeWindow::Other
+}
+
+/// Linux: GPUI 0.2.2's X11 window panics in `window_handle`, so ask GPUI
+/// which backend it runs and find the X window ourselves.
+///
+/// XWayland in a Wayland session is the compositor's to colour-manage: no
+/// X connection at all. On X11 none until the window has been active once:
+/// a second connection while the window is being managed (it maps just
+/// before `NegsApp::new`) kept Hyprland's XWayland from ever showing it.
+/// The activation's recheck then finds the profile.
+#[cfg(target_os = "linux")]
+fn native_window(window: &Window, cx: &App) -> NativeWindow {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+    match cx.compositor_name() {
+        "Wayland" => NativeWindow::Wayland,
+        "X11" if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland") => NativeWindow::XWayland,
+        "X11" if !WAS_ACTIVE.load(Ordering::Relaxed) && !window.is_window_active() => NativeWindow::Other,
+        "X11" => {
+            WAS_ACTIVE.store(true, Ordering::Relaxed);
+            let size = window.viewport_size();
+            let scale = window.scale_factor();
+            let physical = ((f32::from(size.width) * scale).round() as u32, (f32::from(size.height) * scale).round() as u32);
+            negs_app::platform::x11_icc::find_window(physical).map_or(NativeWindow::Other, NativeWindow::X11)
         }
-        let (transform, label) = icc::describe_display(None);
-        return DisplayColorProfile {
-            transform: transform.map(Arc::new),
-            label,
-            display_key,
-        };
+        _ => NativeWindow::Other,
     }
+}
 
-    #[cfg(not(windows))]
-    {
-        let (transform, label) = icc::describe_display(display_id);
-        DisplayColorProfile {
-            transform: transform.map(Arc::new),
-            label,
-            display_key,
+#[cfg(windows)]
+fn native_window(window: &Window, _cx: &App) -> NativeWindow {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return NativeWindow::Other;
+    };
+    match handle.as_raw() {
+        #[cfg(windows)]
+        RawWindowHandle::Win32(win) => NativeWindow::Win32(windows::Win32::Foundation::HWND(win.hwnd.get() as *mut _)),
+        _ => NativeWindow::Other,
+    }
+}
+
+/// X11: the output under the window, asked again only when the window's
+/// bounds change (the canvas asks on every paint).
+#[cfg(target_os = "linux")]
+fn x11_output(window: &Window, xid: u32) -> Option<negs_app::platform::x11_icc::X11Output> {
+    use negs_app::platform::x11_icc::{X11Output, window_output};
+    static CACHE: std::sync::Mutex<Option<(u32, gpui::Bounds<gpui::Pixels>, Option<X11Output>)>> = std::sync::Mutex::new(None);
+    let bounds = window.bounds();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((id, seen, output)) = cache.as_ref() {
+        if *id == xid && *seen == bounds {
+            return output.clone();
         }
+    }
+    let output = window_output(xid);
+    *cache = Some((xid, bounds, output.clone()));
+    output
+}
+
+/// Changes when the window moves to a display that may have another
+/// profile: cheap enough for every paint.
+pub fn display_key(window: &Window, cx: &App) -> u64 {
+    #[cfg(target_os = "linux")]
+    if let NativeWindow::X11(xid) = native_window(window, cx) {
+        if let Some(output) = x11_output(window, xid) {
+            return output.key;
+        }
+    }
+    window.display(cx).map(|d| u64::from(u32::from(d.id()))).unwrap_or(0)
+}
+
+/// The canvas' profile for `window`, as `choice` (the setting) says.
+pub fn active_display_profile(window: &Window, cx: &App, choice: &display_profile::Choice) -> DisplayColorProfile {
+    use display_profile::{Automatic, Found, Source};
+    let display_id = window.display(cx).map(|d| u32::from(d.id()));
+    let display_key = display_key(window, cx);
+    let native = native_window(window, cx);
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut desktop_converts = false;
+    let automatic: Box<dyn FnOnce() -> Automatic> = match native {
+        #[cfg(windows)]
+        NativeWindow::Win32(hwnd) => Box::new(move || {
+            let found = icc::monitor_profile(hwnd)
+                .and_then(|path| Some((std::fs::read(&path).ok()?, path)))
+                .or_else(negs_app::platform::monitor_icc_profile_bytes);
+            match found {
+                Some((bytes, path)) => Automatic::Found(Found { bytes, path, source: Source::Windows }),
+                None => Automatic::Nothing,
+            }
+        }),
+        #[cfg(target_os = "linux")]
+        NativeWindow::X11(xid) => match x11_output(window, xid) {
+            Some(output) => {
+                desktop_converts = output.xwayland;
+                Box::new(move || negs_app::platform::x11_icc::automatic(&output))
+            }
+            None => Box::new(|| Automatic::Nothing),
+        },
+        #[cfg(target_os = "linux")]
+        NativeWindow::Wayland => {
+            desktop_converts = true;
+            Box::new(|| Automatic::Desktop(display_profile::Desktop::Wayland))
+        }
+        #[cfg(target_os = "linux")]
+        NativeWindow::XWayland => {
+            desktop_converts = true;
+            Box::new(|| Automatic::Desktop(display_profile::Desktop::XWayland))
+        }
+        _ => Box::new(move || {
+            let loaded = match display_id {
+                Some(id) => negs_app::platform::monitor_icc_profile_bytes_for_display(id),
+                None => negs_app::platform::monitor_icc_profile_bytes(),
+            };
+            let source = if cfg!(windows) { Source::Windows } else { Source::MacOs };
+            match loaded {
+                Some((bytes, path)) => Automatic::Found(Found { bytes, path, source }),
+                None => Automatic::Nothing,
+            }
+        }),
+    };
+    let resolved = display_profile::resolve(choice, desktop_converts, automatic);
+    DisplayColorProfile {
+        transform: resolved.transform.map(Arc::new),
+        label: resolved.line,
+        note: resolved.note,
+        display_key,
     }
 }
 

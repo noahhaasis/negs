@@ -13,6 +13,10 @@ mod unix;
 #[cfg(not(windows))]
 pub use self::unix::*;
 
+/// Display profile › Automatic on X11 (`display_profile`).
+#[cfg(target_os = "linux")]
+pub mod x11_icc;
+
 /// Error returned by [`move_no_replace`].
 #[derive(Debug)]
 pub enum MoveError {

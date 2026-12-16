@@ -71,6 +71,20 @@ use negs_library::Flag;
 
 use crate::canvas::{CanvasState, render_canvas};
 use crate::color_display::active_display_profile;
+use negs_app::display_profile;
+
+/// `NEGS_LOG_ICC=1`: what the canvas converts to, and why.
+fn log_display_profile(profile: &color_display::DisplayColorProfile) {
+    if std::env::var_os("NEGS_LOG_ICC").is_some() {
+        eprintln!(
+            "negs-icc: display_key={} label={:?} note={:?} active_transform={}",
+            profile.display_key,
+            profile.label,
+            profile.note,
+            profile.transform.is_some()
+        );
+    }
+}
 use crate::host_gpui::{GpuiHost, HostChannels};
 use crate::inspector::{
     InspectorState, build_inspector_view, handle_root_mouse_move, handle_root_mouse_up,
@@ -353,15 +367,8 @@ impl NegsApp {
             }
         }
 
-        let display_profile = active_display_profile(window, cx);
-        if std::env::var_os("NEGS_LOG_ICC").is_some() {
-            eprintln!(
-                "negs-icc: display_key={} label={:?} active_transform={}",
-                display_profile.display_key,
-                display_profile.label,
-                display_profile.transform.is_some()
-            );
-        }
+        let display_profile = active_display_profile(window, cx, &display_profile::Choice::from_pref(&prefs.display_profile));
+        log_display_profile(&display_profile);
         let mut thumbs = Thumbs::default();
         thumbs.set_display(display_profile.transform.clone());
         let mut model = Model::new(prefs);
@@ -632,18 +639,19 @@ impl NegsApp {
     /// the profile again (reading and building its transform took most of
     /// each frame).
     pub fn refresh_display_profile(&mut self, window: &Window, cx: &App) {
-        let key = window.display(cx).map(|d| u64::from(u32::from(d.id()))).unwrap_or(0);
-        if key != self.canvas.display_profile.display_key {
+        if color_display::display_key(window, cx) != self.canvas.display_profile.display_key {
             self.recheck_display_profile(window, cx);
         }
     }
 
     /// Re-queries the window's active display ICC profile and invalidates cached textures on change.
     pub fn recheck_display_profile(&mut self, window: &Window, cx: &App) {
-        let next = active_display_profile(window, cx);
+        let next = active_display_profile(window, cx, &display_profile::Choice::from_pref(&self.model.prefs.display_profile));
         let changed = next.display_key != self.canvas.display_profile.display_key
-            || next.label != self.canvas.display_profile.label;
+            || next.label != self.canvas.display_profile.label
+            || next.note != self.canvas.display_profile.note;
         if changed {
+            log_display_profile(&next);
             self.canvas.display_profile = next.clone();
             self.canvas.invalidate_images();
             self.presets.tile_cache.invalidate();
@@ -808,6 +816,13 @@ impl NegsApp {
         };
         let summary = library.summary(&item);
         (name, summary.rating, summary.flag)
+    }
+
+    /// Settings › Look › Viewer › Display profile. The main window's
+    /// `recheck_display_profile` applies it.
+    pub fn choose_display_profile(&mut self, choice: display_profile::Choice) {
+        self.model.prefs.display_profile = choice.pref();
+        self.model.prefs.save();
     }
 
     /// View › Viewer Sheet: the sheet behind the photograph, remembered.
