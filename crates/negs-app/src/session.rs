@@ -285,6 +285,9 @@ pub struct Preferences {
     /// "grey22", …). Old settings files lack it: the sheet nearest the
     /// custom background when that was on, else the theme's own.
     pub viewer_sheet: String,
+    /// Settings › Look › Viewer › Display profile (`display_profile::Choice`):
+    /// "" Automatic, "srgb", or a chosen profile's absolute path.
+    pub display_profile: String,
     /// View › Theme, as the macOS app stores it ("darkroom", "plain", …).
     /// Old settings files lack it: Darkroom. Empty for a new user until
     /// launch picks Plain or Plain dark, as Windows is (`ui::theme`).
@@ -380,6 +383,7 @@ impl Default for Preferences {
             // A neutral dark grey, near the dark theme's.
             viewer_background: "#242424".into(),
             viewer_sheet: String::new(),
+            display_profile: String::new(),
             app_theme: String::new(),
             library: Default::default(),
             fotufilm_films: "all".into(),

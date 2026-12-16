@@ -49,9 +49,13 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# CLOCK_MONOTONIC for NEGS_LAUNCH_MONOTONIC_US (main.rs); already in the lock.
+# CLOCK_MONOTONIC for NEGS_LAUNCH_MONOTONIC_US (main.rs); Wayland colour
+# management on GPUI's connection (src/wayland_cm.rs). All already in the lock.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 
 # A touchpad pinch (src/pinch.rs): GPUI drops AppKit's magnify events. Both
 # already come in with GPUI.

@@ -1,5 +1,9 @@
 # Handoff: display profiles (Settings › Look › Viewer › Display profile)
 
+**Status 2026-12-16: built on branch `display-profiles`, not merged.** What
+was built and tested, and what is still open (Windows, ACM), is in
+[gpui-linux-port.md](gpui-linux-port.md#display-profiles-as-built).
+
 For a new agent. Noah approved the proposal in
 [gpui-linux-port.md](gpui-linux-port.md) ("Colour profiles", items 1–3 and
 5) on 2026-12-16. Read that section first: it has the research (darktable,

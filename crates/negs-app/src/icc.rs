@@ -166,6 +166,41 @@ fn multiply(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     out
 }
 
+/// ICC's D50 white, the PCS white the colorants are adapted to.
+const D50: [f64; 3] = [0.9642, 1.0, 0.8249];
+
+/// Bradford cone response, for white-point adaptation.
+const BRADFORD: [[f64; 3]; 3] = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
+
+fn apply(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
+}
+
+/// Bradford adaptation from one white (XYZ) to another.
+fn adapt(from: [f64; 3], to: [f64; 3]) -> Option<[[f64; 3]; 3]> {
+    let (cone_from, cone_to) = (apply(&BRADFORD, from), apply(&BRADFORD, to));
+    if cone_from.iter().any(|c| c.abs() < 1e-9) {
+        return None;
+    }
+    let scale = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { cone_to[i] / cone_from[i] } else { 0.0 }));
+    Some(multiply(&invert3(&BRADFORD)?, &multiply(&scale, &BRADFORD)))
+}
+
+impl MatrixProfile {
+    /// A display described by its primaries and white (CIE 1931 xy: red,
+    /// green, blue, white) and one tone curve for all three channels, as a
+    /// Wayland compositor describes an output. The colorants are adapted to
+    /// D50 as an ICC profile's are, so white stays white.
+    pub fn from_primaries(xy: [[f64; 2]; 4], curve: Curve) -> Option<MatrixProfile> {
+        let xyz = |[x, y]: [f64; 2]| (y > 1e-9).then(|| [x / y, 1.0, (1.0 - x - y) / y]);
+        let (r, g, b, white) = (xyz(xy[0])?, xyz(xy[1])?, xyz(xy[2])?, xyz(xy[3])?);
+        let primaries = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
+        let weights = apply(&invert3(&primaries)?, white);
+        let to_xyz = primaries.map(|row| std::array::from_fn(|j| row[j] * weights[j]));
+        Some(MatrixProfile { colorants: multiply(&adapt(white, D50)?, &to_xyz), curves: [curve.clone(), curve.clone(), curve] })
+    }
+}
+
 fn srgb_decode(v: f64) -> f64 {
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
@@ -180,10 +215,18 @@ pub struct Transform {
 }
 
 impl MatrixProfile {
+    /// Whether the colorants are sRGB's (after adaptation to D50).
+    pub fn has_srgb_primaries(&self) -> bool {
+        invert3(&self.colorants).is_some_and(|inverse| {
+            let to_monitor = multiply(&inverse, &SRGB_TO_D50);
+            (0..3).all(|i| (0..3).all(|j| (to_monitor[i][j] - if i == j { 1.0 } else { 0.0 }).abs() < 2e-3))
+        })
+    }
+
     pub fn transform(&self, profile: &Path) -> Option<Transform> {
         let to_monitor = multiply(&invert3(&self.colorants)?, &SRGB_TO_D50);
         // A profile that is sRGB changes nothing: skip the round trip and its rounding.
-        let identity = (0..3).all(|i| (0..3).all(|j| (to_monitor[i][j] - if i == j { 1.0 } else { 0.0 }).abs() < 2e-3));
+        let identity = self.has_srgb_primaries();
         let srgb_curves = self.curves.iter().all(|c| (0..=16).all(|i| {
             let x = i as f64 / 16.0;
             (c.eval(x) - srgb_decode(x)).abs() < 2e-3

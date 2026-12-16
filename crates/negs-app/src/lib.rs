@@ -10,6 +10,7 @@ pub mod border;
 pub mod brightness;
 pub mod compare;
 pub mod crop;
+pub mod display_profile;
 pub mod edited_store;
 pub mod edits;
 pub mod embedded_preview;

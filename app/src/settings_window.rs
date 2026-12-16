@@ -14,6 +14,10 @@ use crate::crop_view::{hint, ink_rule, row_label, section};
 use crate::theme_gpui::hex;
 use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_outlined_button, render_tick_box};
 use crate::sheet::ViewerSheet;
+use negs_app::display_profile;
+
+/// Display profile's Choose File… (not a stored value: a path is absolute).
+const CHOOSE_PROFILE: &str = "choose…";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -58,6 +62,7 @@ pub enum List {
     NewPaper,
     Fotufilm,
     Sheet,
+    DisplayProfile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +88,9 @@ pub enum Hint {
     Lightroom(Kind),
     /// Why Remove All App Data waits, while it does.
     AppDataBusy,
+    /// What the canvas converts to and where that came from, and a warning
+    /// under it when the desktop may convert too.
+    DisplayProfile,
 }
 
 const NEW_PHOTOS: &str = "A photo you haven’t edited opens with this film and paper, and its thumbnail shows them. Photos you’ve edited keep their own.";
@@ -163,6 +171,8 @@ pub fn rows(tab: Tab) -> Vec<Row> {
             Row::Section("Viewer"),
             Row::List("Sheet", List::Sheet),
             Row::Hint(Hint::Text("The colour behind the photograph. Theme’s own follows the theme; a grey is fairer for judging a photograph. The caption and the label under it change their ink to suit.")),
+            Row::List("Display profile", List::DisplayProfile),
+            Row::Hint(Hint::DisplayProfile),
         ],
     }
 }
@@ -210,7 +220,7 @@ pub fn hint_text(model: &negs_app::model::Model, theme: ThemeName, hint: Hint) -
         Hint::Theme => theme_hint(theme),
         Hint::Lightroom(Kind::Cloud) => LIGHTROOM_CLOUD,
         Hint::Lightroom(Kind::Classic) => LIGHTROOM_CLASSIC,
-        Hint::AppDataBusy => "",
+        Hint::AppDataBusy | Hint::DisplayProfile => "",
     }
 }
 
@@ -371,6 +381,7 @@ impl SettingsView {
     fn choose(&mut self, list: List, id: String, cx: &mut Context<Self>) {
         self.open = None;
         self.lit = None;
+        let picked = id.clone();
         self.change(cx, move |app, cx| match list {
             List::NewFilm => app.model.set_new_photo_film(&id),
             List::NewPaper => app.model.set_new_photo_paper(&id),
@@ -380,7 +391,51 @@ impl SettingsView {
                     app.choose_sheet(sheet, cx);
                 }
             }
+            List::DisplayProfile if id == CHOOSE_PROFILE => {}
+            List::DisplayProfile => app.choose_display_profile(display_profile::Choice::from_pref(&id)),
         });
+        if list == List::DisplayProfile {
+            if picked == CHOOSE_PROFILE {
+                self.choose_profile_file(cx);
+            } else {
+                self.apply_display_profile(cx);
+            }
+        }
+    }
+
+    /// Display profile › Choose File…: a `.icc`/`.icm` profile.
+    fn choose_profile_file(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("Choose Display Profile")),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |view, cx| {
+                        view.change(cx, |app, _| app.choose_display_profile(display_profile::Choice::File(path)));
+                        view.apply_display_profile(cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The main window converts to the profile just chosen: its canvas,
+    /// tiles and thumbnails at once.
+    fn apply_display_profile(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        let main = app.read(cx).main_window;
+        let _ = main.update(cx, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.recheck_display_profile(window, cx);
+                cx.notify();
+            })
+        });
+        cx.notify();
     }
 
     fn clamped_height(content_h: f32, window: &Window, cx: &App) -> f32 {
@@ -609,6 +664,15 @@ impl SettingsView {
                     // A reason, in `label` (`HintText(reason:)`).
                     let (font, size_) = theme.serif_spec(13.0, 400.0, true);
                     div().w_full().px(px(GUTTER)).pb(px(7.0)).font(font).text_size(px(size_)).line_height(px(13.5)).text_color(label).child(app_data_wait.unwrap_or_default()).into_any_element()
+                }
+                Row::Hint(Hint::DisplayProfile) => {
+                    let profile = &app.canvas.display_profile;
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(hint(profile.label.clone(), false, &theme))
+                        .when_some(profile.note, |d, note| d.child(hint(note, true, &theme)))
+                        .into_any_element()
                 }
                 Row::Hint(h) => hint(hint_text(model, theme.name, h), h == Hint::Lightroom(Kind::Classic), &theme),
                 Row::Thumbnails => button_row(
@@ -882,6 +946,16 @@ fn list_choices(model: &negs_app::model::Model, list: List) -> (Vec<(String, Str
             true,
         ),
         List::Sheet => (ViewerSheet::ALL.iter().map(|s| (s.key().to_string(), s.title().to_string())).collect(), crate::sheet::from_prefs(&model.prefs).key().to_string(), true),
+        List::DisplayProfile => {
+            let chosen = model.prefs.display_profile.clone();
+            let mut choices = vec![(String::new(), "Automatic".to_string()), (display_profile::SRGB_KEY.to_string(), "sRGB".to_string())];
+            if let display_profile::Choice::File(path) = display_profile::Choice::from_pref(&chosen) {
+                let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| chosen.clone());
+                choices.push((chosen.clone(), name));
+            }
+            choices.push((CHOOSE_PROFILE.to_string(), "Choose File…".to_string()));
+            (choices, chosen, true)
+        }
     }
 }
 

@@ -283,11 +283,12 @@ Open, all looks rather than faults (for Noah):
 
 ## Colour profiles
 
-Not built yet: Linux shows sRGB, as the GTK app did. The pipeline is there:
-`icc::parse`/`transform`, used on the Mac and Windows, turns a matrix/TRC
-profile into a matrix and a tone-curve LUT that the canvas applies to its
-linear sRGB (or unclipped Rec. 2020) proxy. Only the source is missing:
-`platform::monitor_icc_profile_bytes_for_display` returns `None` on Linux.
+Built on branch `display-profiles` (2026-12-16, not merged), on the Mac,
+Windows and Linux alike: Settings › Look › Viewer › **Display profile**,
+Automatic (default), sRGB, or a chosen `.icc`/`.icm` file, with a line under
+it saying what the canvas uses and where it came from. The research and the
+proposal it follows are below; what was built and tested is in
+[Display profiles, as built](#display-profiles-as-built).
 
 ### How others do it (checked 2026-12-16)
 
@@ -336,7 +337,9 @@ linear sRGB (or unclipped Rec. 2020) proxy. Only the source is missing:
    surface. No double correction is possible then, and wide-gamut monitors
    get more than sRGB. That would put Negs ahead of darktable and GIMP (GTK
    3 can't do it) and beside Krita. A few days, mostly testing on KWin,
-   Mutter and Hyprland.
+   Mutter and Hyprland. *Built read-only (2026-12-16): the surface can't be
+   tagged beside GPUI's Vulkan driver; see "Wayland colour management, as
+   built" below.*
 5. **Profile types**: matrix/TRC works; a LUT-only profile falls back to
    sRGB and says so in the row. DisplayCAL's default (XYZ LUT + matrix)
    carries matrix tags and works through those. Calibration curves (`vcgt`)
@@ -348,6 +351,132 @@ own project.
 
 Approved by Noah (2026-12-16), items 1–3 and 5, on all three desktop
 platforms: [handoff-display-profiles.md](handoff-display-profiles.md).
+
+### Display profiles, as built
+
+- **Shared** (`crates/negs-app/src/display_profile.rs`): the setting
+  (`displayProfile` in settings.json: `""` Automatic, `"srgb"`, or a path),
+  `resolve` (choice + what the platform found → transform, line, note) and
+  the X11 lookup order. The maths is `icc.rs`, unchanged. Lines: "Display,
+  from macOS", "Dell P3424WEB, from colord", "…, from XRandR", "…, from the X
+  root window", "sRGB: no display profile found", "sRGB: the canvas isn’t
+  converted", "Negs Test LUT: a LUT-only profile, so the canvas shows sRGB",
+  "Gone.icc is gone, so Automatic: …". On Wayland Automatic stays sRGB and
+  says what the compositor converts to (next section); without the protocol
+  it says "sRGB: on Wayland the monitor’s profile is the desktop’s to
+  apply", and a chosen file gets the note about double correction. The line doubles as the image
+  caches' key, so a change re-renders the canvas, tiles and thumbnails.
+- **Linux X11** (`platform/x11_icc.rs`): its own x11rb connection (GPUI
+  already has x11rb) finds the output under the window's centre (XRandR CRTC
+  geometry), then reads the output's `_ICC_PROFILE`, the root's
+  `_ICC_PROFILE[_n]` (n from Xinerama) and colord (zbus, already there
+  through ashpd; `FindDeviceByProperty("XRANDR_name")`, first profile's
+  `Filename`) on a thread with a 500 ms deadline. Two GPUI 0.2.2 limits shaped
+  it: its X11 window panics in `window_handle()`/`display_handle()`
+  (`unimplemented!`; fixed upstream in gpui 0.3.0, zed PR #50768, so the
+  search can go when Negs moves to 0.3), so the backend comes from
+  `cx.compositor_name()` and the X window is found by `_NET_WM_PID`; and its X11 "display" is the whole X
+  screen, so the output key is ours (it changes when the window moves to
+  another output).
+- **XWayland** counts as Wayland: Automatic gives sRGB ("under XWayland …")
+  and a chosen file gets the note. It is recognised by `XDG_SESSION_TYPE=wayland`
+  without touching X, else by the `XWAYLAND` extension.
+- **No X connection before the window has been active once.** GPUI maps the
+  window just before `NegsApp::new`; opening a second X connection then
+  (even one that sends nothing) made Hyprland's XWayland never manage the
+  window, every time. Until activation Automatic shows sRGB; the activation
+  recheck then applies the profile (openbox: at once).
+- **Mac and Windows**: Automatic is what it was (ColorSync for the window's
+  display; `GetICMProfileW` for the window's monitor), with the source in
+  the line. sRGB and a chosen file are new there too.
+
+Tested 2026-12-16:
+
+- Unit: `display_profile` (10 tests: lookup order with fakes, Wayland, a
+  missing file, LUT-only, labels, output under the window's centre); test
+  profiles made by `crates/negs-app/testdata/icc/make_profiles.py` (Rec. 2020
+  primaries with gamma 2.2, and a LUT-only one). App and shared crate: 314 +
+  140 tests pass on the Mac, 314 + 141 on Linux.
+- **Mac**: Automatic renders the photo byte-identical to `gpui-linux-port`
+  (0 of 751 296 pixels differ; label "Display, from macOS"). With the wide
+  test profile chosen, canvas pixels match the computed conversion to ±1
+  (sRGB (162, 65, 33) → (134, 78, 46), computed (134, 78, 47)); sRGB and a
+  LUT-only file leave it unconverted; a missing file falls back with its
+  line.
+- **X11** (`negs-x11-icc`: the X11 bench plus colord and python-xlib,
+  `~/.negs/display-profiles/x11icc` on the PC): no profile → sRGB line; root
+  atom → "Negs Test Wide, from the X root window"; output property (LUT-only)
+  beats the root atom; colord (system bus and colord started by hand, a
+  `normal`-scope device with `XRANDR_name=screen`) → "…, from colord"; root
+  beats colord; sRGB beats everything. Pixels with the wide profile (root,
+  colord or chosen file) match the computed conversion to ±1; sRGB is
+  identical to no profile. In Settings (xdotool), Automatic → sRGB switches
+  the canvas and the strip's thumbnails at once.
+- **Wayland** (Hyprland, headless output): Automatic → the Wayland line;
+  chosen file → converted to ±1 of the computed values, with the note.
+  XWayland: Automatic → the XWayland line; chosen file → its line and note.
+- **Not tested**: Windows (the PC was in Linux), Choose File… itself (the
+  portal and NSOpenPanel; the chosen path was tested through settings.json),
+  KWin and Mutter.
+- **Windows 11 Auto Color Management**: not checked yet; Automatic on
+  Windows is unchanged until it is.
+
+### Wayland colour management, as built
+
+Proposal item 4, branch `wayland-color-management` (from `display-profiles`).
+
+- **Reading works, tagging can't be done from the app.** `app/src/wayland_cm.rs`
+  binds `wp_color_manager_v1` on GPUI's own connection (wayland-backend's
+  foreign display from `raw-window-handle`, its own event queue, GPUI's
+  `wl_surface` by pointer) and asks for the window's preferred image
+  description; `preferred_changed` refetches it, and its identity is the
+  display key, so moving to another output rechecks. Tagging the surface
+  was built and failed: the Vulkan driver's WSI (NVIDIA 620 here; Mesa does
+  the same for `VK_EXT_swapchain_colorspace`) creates the surface's one
+  `wp_color_management_surface_v1` when GPUI makes its swapchain and tags
+  it sRGB, so a second one is the protocol error `surface_exists` and the
+  app dies. Converting into the display's description and tagging it (and
+  showing more than sRGB) needs GPUI/blade to choose the swapchain's colour
+  space; that's upstream work.
+- **So the canvas stays sRGB on Wayland**, the driver tags it sRGB, and the
+  compositor converts it to the display. The line says what to: "sRGB: the
+  compositor reports an sRGB display", "sRGB, which the compositor converts
+  to custom primaries with gamma 2.2", "… to Display P3 with the sRGB
+  curve", or that an HDR output maps it. sRGB primaries with the sRGB curve
+  or gamma 2.2 count as sRGB, compared after adaptation (Hyprland reports a
+  monitor ICC's primaries with its D50 white).
+- **A chosen file** is still applied by Negs. Its note now depends on what
+  the compositor says: none on an sRGB display (the sRGB-tagged canvas
+  passes through), "The compositor converts the window for this display too,
+  so the photograph is corrected twice; Automatic leaves it to the
+  compositor." otherwise, and the old "may" note without the protocol.
+- **Compositors** (2026-12-16): Hyprland 0.57.2 (parametric only, no ICC
+  descriptions; an `icc =` monitor shows up as its primaries and gamma 2.2),
+  Mutter 51.2 and KWin 6.8.4 headless (sRGB with gamma 2.2) all answer.
+  Mutter and KWin with a real monitor profile are untested: KWin's virtual
+  output is "incapable" of ICC, and Mutter takes profiles from colord.
+- **Tested**: unit tests for the maths and lines (`display_profile`, 18 with
+  `icc`; the primaries Hyprland reported rebuild the test profile's
+  colorants to 1e-4). On Hyprland's headless output with `icc =` the sRGB
+  test profile and then `wide-gamma22.icc`: the lines above, the
+  description changing when the window reaches the output, and the note.
+  Negs itself on headless Mutter and KWin in a container
+  (`~/.negs/wcm-compositors` on the PC, image `negs-wl-cm`; KWin needs
+  `--cap-add SYS_NICE`, nothing privileged): no protocol errors, the sRGB
+  line, a chosen file without note. `grim` captures the frame before
+  Hyprland's output transform, so the compositor's own conversion can't be
+  checked by screenshot. `~/.negs/wpcm` holds a probe that prints what a
+  compositor says (no window).
+- App and shared crate: 140 + 318 tests on the Mac, 141 + 318 on Linux.
+
+**XWayland race, not from this branch**: under Hyprland's XWayland the
+window sometimes exists, mapped with `WM_STATE Normal` at GPUI's initial size,
+but Hyprland never manages it, so it never shows. The `gpui-linux-port` build
+did it in 1 of 3 launches; this branch with a chosen file (a few ms more work
+before the first frame) in 4 of 4, with Automatic in 0 of 4. It looks like
+the symptom the X11 section below records as gone after the 0.57 update.
+Handoff: [handoff-xwayland-unmanaged-window.md](handoff-xwayland-unmanaged-window.md).
+Windows: [handoff-display-profiles-windows.md](handoff-display-profiles-windows.md).
 
 ## Flatpak
 

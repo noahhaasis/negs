@@ -3643,6 +3643,8 @@ dependencies = [
  "spektrafilm-math",
  "windows 0.58.0",
  "windows-core 0.58.0",
+ "x11rb",
+ "zbus",
 ]
 
 [[package]]
@@ -3664,6 +3666,9 @@ dependencies = [
  "serde_json",
  "smallvec",
  "spektrafilm-io",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols 0.32.13",
  "windows 0.58.0",
 ]
 
