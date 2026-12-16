@@ -284,8 +284,15 @@ Fixed:
 Two shared-model tests failed the Arch package's `check()` only under load
 (the star sprite budget; the match-off test's command order) and were
 fixed in the tests. The VM tests ran on builds from before the display
-profiles and the latest main were merged in; the three packages get
-rebuilt and smoke-tested from the merged branch before it goes to main.
+profiles and the latest main were merged in. From the merged branch
+(5cbfd611) all packages were rebuilt on the PC: the AppImage passed its
+smoke test on Ubuntu 24.04, Fedora 43 and Arch; the Flatpak built; the Arch
+package built with `check()` passing (321 shared-model, 146 app and 27
+engine tests) and `verify_package.py` passing, then the per-user bundle and
+checksums. That last step needs OpenBLAS at `/usr/lib` or in
+`target/linux-toolchain/sysroot` of the checkout it runs in; a worktree on
+the PC has neither, so it was run with `--openblas-prefix` pointing at the
+main checkout's sysroot (CI installs `openblas`).
 
 Open, all looks rather than faults (for Noah):
 
