@@ -155,16 +155,21 @@ mod unix {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            // In a Flatpak, XDG_DATA_HOME is the app's own folder; the
-            // user's Trash is the host's (`--filesystem=home` reaches it).
-            std::env::var_os("HOST_XDG_DATA_HOME")
-                .filter(|v| !v.is_empty() && std::env::var_os("FLATPAK_ID").is_some())
-                .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".local/share"))
-                .join("Trash")
+            let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+            let flatpak = std::env::var_os("FLATPAK_ID").is_some();
+            data_home(flatpak, var("HOST_XDG_DATA_HOME"), var("XDG_DATA_HOME"), &home).join("Trash")
         }
+    }
+
+    /// The data folder that holds the user's Trash. In a Flatpak,
+    /// XDG_DATA_HOME is the app's own folder (`~/.var/app/…/data`), whose
+    /// Trash no file manager shows and nothing empties: the host's is
+    /// HOST_XDG_DATA_HOME, which Flatpak sets only when the host sets
+    /// XDG_DATA_HOME, so usually `~/.local/share` (`--filesystem=home`
+    /// reaches it).
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // the Mac's Trash is ~/.Trash
+    pub(super) fn data_home(flatpak: bool, host: Option<PathBuf>, own: Option<PathBuf>, home: &Path) -> PathBuf {
+        if flatpak { host } else { own }.unwrap_or_else(|| home.join(".local/share"))
     }
 
     /// The names a trashed `file` may take: its own, then `Name 2.ext`…
@@ -311,5 +316,19 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(!info.exists());
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The Flatpak puts photographs in the user's Trash, not its own.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_flatpak_uses_the_users_trash() {
+        use std::path::{Path, PathBuf};
+        let home = Path::new("/home/ana");
+        let own = || Some(PathBuf::from("/home/ana/.var/app/io.github.noahhaasis.negs/data"));
+        let data_home = super::unix::data_home;
+        assert_eq!(data_home(true, None, own(), home), Path::new("/home/ana/.local/share"));
+        assert_eq!(data_home(true, Some("/data/ana".into()), own(), home), Path::new("/data/ana"));
+        assert_eq!(data_home(false, None, Some("/data/ana".into()), home), Path::new("/data/ana"));
+        assert_eq!(data_home(false, None, None, home), Path::new("/home/ana/.local/share"));
     }
 }
