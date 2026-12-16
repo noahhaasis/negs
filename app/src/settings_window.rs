@@ -1141,6 +1141,9 @@ pub fn open(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
         let app_entity = entity.clone();
         let handle: Option<WindowHandle<SettingsView>> = cx
             .open_window(options, move |window, cx| {
+                // GPUI on Linux doesn't pass the options' title on: without
+                // this GNOME's Overview and Alt+Tab show it untitled.
+                window.set_window_title("Settings");
                 let view = cx.new(|cx| SettingsView::new(app_entity, cx));
                 window.focus(&view.read(cx).focus.clone());
                 view
