@@ -22,7 +22,7 @@ See [gpui-app-plan.md](gpui-app-plan.md) and [gpui-app-coordinator.md](gpui-app-
 
 ## 2026-12-16 — Phase 7a: the GPUI app on Linux (branch `gpui-linux-port`, from `gpui-windows-port`)
 
-- The GPUI app builds and runs on Linux (Wayland; X11 builds but its window doesn't show under XWayland yet). Details, verification and the packaging cutover plan in [gpui-linux-port.md](gpui-linux-port.md).
+- The GPUI app builds and runs on Linux (Wayland and X11; an unmanaged XWayland window on Hyprland 0.56 went away with Hyprland 0.57 and NVIDIA 620). Details, verification and packaging in [gpui-linux-port.md](gpui-linux-port.md).
 - Startup on the Omarchy PC (ABBA, 8 launches each, shipping profile): window 259 ms vs GTK4 369 ms, camera preview 357 vs 650 ms, developed photograph 1567 vs 2696 ms. Idle memory alike (app 275 vs 284 MB PSS); binary 37.9 vs 3.5 MB but 11 vs 115 linked libraries.
 - Large folder baseline `release/bench/linux/0.21.0.json`: strip and grid ~60 fps at 3,000 photographs, UI thread idle 1.4 %.
 - Packaging switched the same day (Noah): Arch package and recipes, per-user bundle, AppImage (no GTK stack, only OpenBLAS bundled) and Flatpak (home and removable-media access for sidecars) all ship the GPUI app; CI follows. The first launch imports the GTK app's presets and settings. X11 verified on Xvfb, GNOME 51 on Wayland in containers. The GTK app (`linux/src`) is unbuilt; its removal checklist is in the port doc.

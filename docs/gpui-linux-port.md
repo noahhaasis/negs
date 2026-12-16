@@ -98,6 +98,9 @@ the real screen stayed free; keys came from `wtype`.
 - Tests on Linux: `negs-app` 301 passed (2 ignored), `app` 141 passed. One
   test assumed a hidden-file flag Linux doesn't have; it now uses a dot
   name there. macOS: 301 and 140 passed.
+- After the system update (Hyprland 0.57.2, NVIDIA 620.85, same day) the
+  packaged per-user bundle opened and developed a RAW on the GPU again
+  (0.48 s) on Wayland, and under XWayland (see X11 below).
 
 ## Performance: GPUI vs the GTK4 app on the same PC
 
@@ -165,13 +168,13 @@ until the GNOME one didn't (below).
   `io.github.noahhaasis.negs`), develops the photo (on the CPU there), and
   Ctrl+G and Settings work. The AppImage smoke test (`linux/appimage/smoke.sh`)
   now runs the same way on Ubuntu, Fedora and Arch and fails unless the window
-  reaches the screen. Under **Hyprland's XWayland with the NVIDIA driver** the
-  window exists and is mapped (`WM_STATE Normal`) but Hyprland never manages
-  it, while the GTK app under the same XWayland shows. It only matters to
-  someone who forces X11 inside a Wayland session (GPUI prefers Wayland).
-  Next step: the same run with lavapipe (`VK_ICD_FILENAMES`) against
-  Hyprland's XWayland, to tell the NVIDIA Vulkan driver's X11 presentation
-  from GPUI's X11 window setup.
+  reaches the screen. Under **Hyprland's XWayland** the window first existed
+  and was mapped (`WM_STATE Normal`) but Hyprland never managed it, while the
+  GTK app showed (Hyprland 0.56.2, XWayland 24.1.14, NVIDIA 615). After the
+  system update installed that morning (Hyprland 0.57.2, XWayland 24.1.15,
+  NVIDIA 620) the same packaged build is managed and draws its full window
+  under XWayland, on the NVIDIA driver and on lavapipe alike: the bug was
+  outside the app.
 - **GNOME** (Shell 51, headless, Mesa software GL and Vulkan): the app runs on
   Wayland with client decorations, draws Minimise, Maximise and Close, and
   develops the photo. The Shell stayed in its Overview, so the scripted
