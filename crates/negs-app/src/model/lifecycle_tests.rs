@@ -564,6 +564,11 @@ lifecycle_test! {
         h.edit(|m| m.choose_film(SUPERIA));
         let edited = h.model().revision;
         until_solving(&mut h);
+        // The solve sends its decode from its own thread: wait for it, or
+        // on a busy machine the render below goes out first.
+        h.run_until("the solve's decode", |m| {
+            m.engine.as_ref().is_some_and(|e| e.commands.lock().unwrap().iter().any(|c| c["command"] == "thumbnail"))
+        });
         h.edit(|m| m.set_matches_brightness(false));
         assert_eq!(h.model().revision, edited, "turning the match off doesn't change the render");
         assert!(!h.model().brightness_match_pending());
