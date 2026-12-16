@@ -159,7 +159,7 @@ Windows packages can be built from source with [`windows/package.ps1`](windows/p
 
 ![The Negs Linux app: a photo of Rome at dusk on Kodak Ektar 100, with the film strip below and film and paper controls on the right](docs/readme/linux-app.webp)
 
-Native GTK4 app on the same film engine, for x86_64. There are three ways to install it; each needs a Vulkan driver for GPU acceleration (the engine falls back to the CPU without one).
+The same app as on the Mac and Windows, on the same film engine, for x86_64. There are three ways to install it; each needs a Vulkan driver (without a GPU, Mesa's lavapipe works, slowly).
 
 **Flatpak**, for any distribution with [Flatpak](https://flatpak.org/setup/). Download [`negs-0.21.0-linux-x86_64.flatpak`](https://github.com/noahhaasis/negs/releases/download/v0.21.0/negs-0.21.0-linux-x86_64.flatpak) and install it:
 
@@ -167,7 +167,7 @@ Native GTK4 app on the same film engine, for x86_64. There are three ways to ins
 flatpak install --user negs-0.21.0-linux-x86_64.flatpak
 ```
 
-Flatpak fetches the GNOME runtime from Flathub if you don't have it. Negs runs sandboxed: it sees the photos and folders you open, and nothing else. Use **Open Folder…** to see a whole folder in the film strip. To update, install the newer bundle the same way.
+Flatpak fetches the GNOME runtime from Flathub if you don't have it. Negs runs sandboxed, with access to your home folder and removable drives so it can keep each photo's edits beside it. To update, install the newer bundle the same way.
 
 **AppImage**, a single file that runs on Ubuntu 24.04 or newer, current Fedora, Arch and similar distributions, without installing anything:
 
@@ -177,8 +177,6 @@ chmod +x Negs-0.21.0-x86_64.AppImage
 ```
 
 Download [`Negs-0.21.0-x86_64.AppImage`](https://github.com/noahhaasis/negs/releases/download/v0.21.0/Negs-0.21.0-x86_64.AppImage). If your system has no FUSE, run it with `--appimage-extract-and-run`. To update, download the newer AppImage. Settings and presets are kept in `~/.config/negs` either way.
-
-The AppImage prefers X11/XWayland when it's available, which avoids a GTK crash reported on some Wayland desktops. To use native Wayland anyway, run it with `GDK_BACKEND=wayland`.
 
 The Flatpak keeps its settings and presets separately, in `~/.var/app/io.github.noahhaasis.negs`. Export presets from one version and import them in the other to move them. How both are built and tested: [Linux Flatpak and AppImage](docs/linux-distribution.md).
 
@@ -190,13 +188,13 @@ On x86_64 Arch Linux and Omarchy you can also install the native package for you
 curl -fsSL https://raw.githubusercontent.com/noahhaasis/negs/main/linux/get-negs.sh | sh
 ```
 
-It downloads the latest release, checks its SHA-256 checksum and installs under `~/.local`. It's built for rolling-release distributions: the release needs a very recent glibc (2.44), so it won't run on Ubuntu LTS, Debian stable or Fedora releases that ship older versions; use the Flatpak or AppImage there. If you'd rather read it first, [the script](linux/get-negs.sh) is short. The per-user bundle includes OpenBLAS. Negs needs GTK 4.16+, libadwaita 1.6+ and a Vulkan driver for your GPU (the engine falls back to the CPU without one). On Omarchy these are normally present; elsewhere:
+It downloads the latest release, checks its SHA-256 checksum and installs under `~/.local`. It's built for rolling-release distributions: the release needs a very recent glibc (2.44), so it won't run on Ubuntu LTS, Debian stable or Fedora releases that ship older versions; use the Flatpak or AppImage there. If you'd rather read it first, [the script](linux/get-negs.sh) is short. The per-user bundle includes OpenBLAS. Negs needs a Vulkan driver for your GPU and xdg-desktop-portal for its Open and Save dialogs. On Omarchy these are normally present; elsewhere:
 
 ```sh
-sudo pacman -S --needed gtk4 libadwaita vulkan-icd-loader
+sudo pacman -S --needed vulkan-icd-loader xdg-desktop-portal xdg-desktop-portal-gtk
 ```
 
-Run `negs` (or `~/.local/bin/negs` if `~/.local/bin` isn't on your `PATH`) or open it from your launcher. To update, run the command again; to remove it, run `python3 ~/.local/share/negs/install.py --uninstall`. Your settings and photos are kept.
+Run `negs` (or `~/.local/bin/negs` if `~/.local/bin` isn't on your `PATH`) or open it from your launcher. To update, run the command again; to remove it, run `python3 ~/.local/share/negs/install.py --uninstall`. Your settings and photos are kept. Updating from the earlier GTK app brings its presets and settings over.
 
 ### Android
 
@@ -240,7 +238,7 @@ Yes, on Intel Macs that run macOS 14 or later. Negs is a universal app, so it ru
 No. Presets and LUTs remap colours. Negs simulates the film, the paper and the light, which is why halation, grain and edge effects come out right.
 
 **Which platforms does it run on?**
-Any recent browser, at [getnegs.com/try](https://getnegs.com/try/): nothing to install, and your photos never leave your device. As a desktop app: macOS 14 or later (Apple silicon and Intel), Windows x64, and x86_64 Linux. There is a [Mac app](#macos), a [Windows app](#windows) with an installer and a portable build, and a native GTK4 app for [Linux](#linux) as a Flatpak, an AppImage and an Arch package.
+Any recent browser, at [getnegs.com/try](https://getnegs.com/try/): nothing to install, and your photos never leave your device. As a desktop app: macOS 14 or later (Apple silicon and Intel), Windows x64, and x86_64 Linux. There is a [Mac app](#macos), a [Windows app](#windows) with an installer and a portable build, and the same app for [Linux](#linux) as a Flatpak, an AppImage and an Arch package.
 
 **Found a bug or have an idea?**
 [Open an issue](https://github.com/noahhaasis/negs/issues).
@@ -279,4 +277,4 @@ The web app in [`web/`](web/) runs the same Rust film engine compiled to WebAsse
 
 ### Building the Linux app
 
-The Linux app is a GTK4/libadwaita editor on the same Rust film engine. To build and run it, or to build an Arch package, see the [Linux build and installation details](docs/linux-app.md) and the [AUR/Omarchy release checklist](docs/linux-release.md).
+The Linux app is the cross-platform GPUI app in `app/`, on the same Rust film engine. To build and run it, or to build an Arch package, see the [Linux build and installation details](docs/linux-app.md) and the [AUR/Omarchy release checklist](docs/linux-release.md).

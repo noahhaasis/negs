@@ -8,9 +8,11 @@ on:
       - '.github/workflows/linux.yml'
       - '.github/workflows/release.yml'
       - 'Cargo.*'
+      - 'app/**'
       - 'crates/**'
       - 'data/**'
       - 'linux/**'
+      - 'vendor/**'
       - 'scripts/check_native_macos.py'
       - 'docs/linux-*.md'
       - 'assets/negs-icon.*'
@@ -33,7 +35,8 @@ jobs:
     steps:
       - name: Install Arch build and runtime dependencies
         run: |
-          pacman -Syu --noconfirm --needed git python rustup pkgconf gtk4 libadwaita openblas vulkan-icd-loader hicolor-icon-theme desktop-file-utils
+          # The PKGBUILD's depends; lavapipe stands in for a GPU's Vulkan driver.
+          pacman -Syu --noconfirm --needed git python rustup pkgconf wayland libxkbcommon libxkbcommon-x11 libxcb fontconfig openblas vulkan-icd-loader vulkan-swrast xdg-desktop-portal hicolor-icon-theme desktop-file-utils
           useradd --create-home builder
       - uses: actions/checkout@v4
       - name: Give the build user ownership of the checkout
@@ -124,25 +127,25 @@ jobs:
         run: python3 linux/release.py prepare --out target/appimage/release
       - uses: actions/cache@v4
         with:
-          # The pinned GTK/libadwaita/OpenBLAS stack, source downloads and crates.
+          # The pinned OpenBLAS, source downloads and crates.
           path: |
             target/appimage/cache/stack-*
             target/appimage/cache/src
             target/appimage/cache/cargo/registry
-          key: appimage-${{ hashFiles('linux/appimage/Dockerfile', 'linux/appimage/build.sh', 'linux/appimage/*.patch') }}-${{ hashFiles('Cargo.lock', 'linux/Cargo.lock') }}
-          restore-keys: appimage-${{ hashFiles('linux/appimage/Dockerfile', 'linux/appimage/build.sh', 'linux/appimage/*.patch') }}-
+          key: appimage-${{ hashFiles('linux/appimage/Dockerfile', 'linux/appimage/build.sh') }}-${{ hashFiles('Cargo.lock', 'app/Cargo.lock') }}
+          restore-keys: appimage-${{ hashFiles('linux/appimage/Dockerfile', 'linux/appimage/build.sh') }}-
       - name: Build in the Ubuntu 24.04 baseline container
         run: |
           archive=$(echo target/appimage/release/assets/negs-*.tar.gz)
           bash linux/appimage/package.sh "$archive" target/appimage/out
           cat target/appimage/out/library-ledger.json
-      - name: Run on clean Ubuntu 24.04, Fedora and Arch without GTK 4
+      - name: Run on clean Ubuntu 24.04, Fedora and Arch (X11, software Vulkan)
         run: bash linux/appimage/smoke.sh target/appimage/out/Negs-*-x86_64.AppImage ubuntu fedora arch
       - name: Record checksums
         run: |
           cd target/appimage/out
           mkdir -p ../validation && mv library-ledger.json ../validation/
-          sha256sum Negs-*-x86_64.AppImage negs-*-appimage-sources.tar > SHA256SUMS-appimage
+          sha256sum Negs-*-x86_64.AppImage > SHA256SUMS-appimage
           cat SHA256SUMS-appimage
       - uses: actions/upload-artifact@v4
         with:

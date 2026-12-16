@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = 'x86_64-unknown-linux-gnu'
 # Workspace packages whose executables ship; dev-dependencies are not compiled in.
 ROOTS = {ROOT / 'Cargo.toml': ['spektrafilm-cli', 'spektrafilm-native'],
-         ROOT / 'linux/Cargo.toml': ['negs-linux']}
+         ROOT / 'app/Cargo.toml': ['negs-gpui']}
 LICENSE_NAMES = ('license', 'licence', 'copying', 'notice', 'copyright', 'unlicense')
 
 
@@ -40,7 +40,10 @@ def shipped(manifest, roots):
         for dep in nodes[current]['deps']:
             if any(kind['kind'] in (None, 'build') for kind in dep['dep_kinds']):
                 pending.append(dep['pkg'])
-    return [packages[i] for i in seen if packages[i]['source'] is not None]
+    # Registry crates, and the crates.io copies patched in from vendor/.
+    vendor = ROOT / 'vendor'
+    return [packages[i] for i in seen if packages[i]['source'] is not None
+            or Path(packages[i]['manifest_path']).is_relative_to(vendor)]
 
 
 def main():

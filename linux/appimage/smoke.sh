@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Run an AppImage on clean distribution containers with an ordinary desktop
 # library set but no GTK 4, libadwaita or OpenBLAS: payload and CPU engine
-# checks, then a GUI start and quit under Xvfb. Containers have no FUSE, so
+# checks, then a GUI start and quit under Xvfb, an X11 server, with Mesa's
+# software Vulkan (lavapipe): the window must reach the screen
+# (first_window_composited in the startup report). Containers have no FUSE, so
 # this exercises the runtime's extract-and-run path; normal FUSE mounting
 # needs a real desktop test.
 #   linux/appimage/smoke.sh APPIMAGE [ubuntu fedora arch]
@@ -20,27 +22,30 @@ run() { # container-image install-command
         done
         cd /tmp && /negs.AppImage --appimage-extract >/dev/null
         OPENBLAS_NUM_THREADS=1 python3 /checks/linux/verify_package.py --prefix /tmp/squashfs-root/usr --format appimage
+        # The window composites once a photograph is on its canvas: the app's
+        # icon, copied so its sidecar can be written beside it.
+        cp /checks/linux/icons/negs-512.png /tmp/photo.png
         set +e
         NEGS_PROFILE_DIR=/tmp/profile NEGS_QUIT_AFTER_MS=12000 SPEKTRAFILM_BACKEND=cpu \
-            timeout 120 xvfb-run -a /negs.AppImage --appimage-extract-and-run --fresh > /tmp/gui.log 2>&1
+            NEGS_STARTUP_REPORT=/tmp/startup.txt \
+            timeout 120 xvfb-run -a -s '-screen 0 1920x1080x24' /negs.AppImage --appimage-extract-and-run /tmp/photo.png > /tmp/gui.log 2>&1
         status=\$?
         set -e
-        cat /tmp/gui.log
-        if [ \$status -ne 0 ] || grep -E 'CRITICAL|panicked|cannot open shared object|symbol lookup error' /tmp/gui.log; then
+        cat /tmp/gui.log /tmp/startup.txt 2>/dev/null || true
+        if [ \$status -ne 0 ] || grep -E 'panicked|cannot open shared object|symbol lookup error' /tmp/gui.log \\
+            || ! grep -q first_window_composited /tmp/startup.txt; then
             echo \"GUI smoke test failed (exit \$status)\"; exit 1
         fi"
 }
-desktop_debian='libglib2.0-0t64 libpango-1.0-0 libpangocairo-1.0-0 libpangoft2-1.0-0 libcairo2 libcairo-gobject2
-    libgdk-pixbuf-2.0-0 libharfbuzz0b libfontconfig1 libwayland-client0 libwayland-egl1 libwayland-cursor0
-    libxkbcommon0 libx11-6 libxext6 libxi6 libxrandr2 libxcursor1 libxdamage1 libxfixes3 libxinerama1
-    libxrender1 libegl1 libgl1 libgles2 libtiff6 libvulkan1 fonts-dejavu-core xvfb xauth python3 binutils'
+desktop_debian='libfontconfig1 libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libxcb1 libdbus-1-3
+    libvulkan1 mesa-vulkan-drivers fonts-dejavu-core xvfb xauth python3 binutils'
 desktop_debian=$(echo $desktop_debian)
 for system in "${systems[@]}"; do
     echo "== $system"
     case $system in
         ubuntu) run ubuntu:24.04 "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $desktop_debian" ;;
-        fedora) run fedora:43 "dnf install -y --setopt=install_weak_deps=False glib2 pango cairo cairo-gobject gdk-pixbuf2 harfbuzz fontconfig libwayland-client libwayland-egl libwayland-cursor libxkbcommon libX11 libXext libXi libXrandr libXcursor libXdamage libXfixes libXinerama libXrender mesa-libEGL mesa-libGL libglvnd-gles libtiff vulkan-loader dejavu-sans-fonts xorg-x11-server-Xvfb xorg-x11-xauth xvfb-run python3 binutils findutils" ;;
-        arch) run archlinux:base "pacman -Syu --noconfirm --needed glib2 pango cairo gdk-pixbuf2 harfbuzz fontconfig wayland libxkbcommon libx11 libxext libxi libxrandr libxcursor libxdamage libxfixes libxinerama libxrender libglvnd mesa libtiff vulkan-icd-loader ttf-dejavu xorg-server-xvfb xorg-xauth python binutils" ;;
+        fedora) run fedora:43 "dnf install -y --setopt=install_weak_deps=False fontconfig libwayland-client libxkbcommon libxkbcommon-x11 libxcb dbus-libs vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts xorg-x11-server-Xvfb xorg-x11-xauth xvfb-run python3 binutils findutils" ;;
+        arch) run archlinux:base "pacman -Syu --noconfirm --needed fontconfig wayland libxkbcommon libxkbcommon-x11 libxcb dbus vulkan-icd-loader vulkan-swrast ttf-dejavu xorg-server-xvfb xorg-xauth python binutils" ;;
         *) echo "Unknown system $system"; exit 1 ;;
     esac
 done

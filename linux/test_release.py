@@ -29,7 +29,7 @@ class ReleaseTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('fixture\n')
         (self.root / 'Cargo.toml').write_text('[workspace.package]\nversion = "0.8.0"\n')
-        (self.root / 'linux/Cargo.toml').write_text('[package]\nversion = "0.8.0"\n')
+        (self.root / 'app/Cargo.toml').write_text('[package]\nversion = "0.8.0"\n')
         (self.root / 'linux/arch').mkdir()
         shutil.copy2(HERE / 'arch/PKGBUILD', self.root / 'linux/arch/PKGBUILD')
         for args in [('init', '-q'), ('config', 'user.name', 'Release test'),
@@ -64,10 +64,10 @@ class ReleaseTests(unittest.TestCase):
     def test_wrong_tag_version_drift_and_dirty_source_are_rejected(self):
         with self.assertRaisesRegex(ValueError, 'Tag'):
             release.metadata(self.root, dict(self.env, RELEASE_TAG='v9.0.0'))
-        (self.root / 'linux/Cargo.toml').write_text('[package]\nversion = "0.9.0"\n')
+        (self.root / 'app/Cargo.toml').write_text('[package]\nversion = "0.9.0"\n')
         with self.assertRaisesRegex(ValueError, 'must match'):
             self.prepare()
-        release.git('restore', 'linux/Cargo.toml', root=self.root)
+        release.git('restore', 'app/Cargo.toml', root=self.root)
         (self.root / 'LICENSE').write_text('changed')
         with self.assertRaisesRegex(ValueError, 'Commit tracked changes'):
             self.prepare()

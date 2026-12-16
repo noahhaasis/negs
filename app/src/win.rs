@@ -233,10 +233,15 @@ mod imp {
     /// never hands its photograph to the real Negs.
     fn socket() -> Option<PathBuf> {
         use std::hash::{Hash, Hasher};
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
+        let mut runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?);
+        // Each Flatpak sandbox has its own runtime folder; only
+        // `app/<id>` in it is shared between the app's instances.
+        if let Some(id) = std::env::var_os("FLATPAK_ID").filter(|v| !v.is_empty()) {
+            runtime = runtime.join("app").join(id);
+        }
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         negs_app::platform::settings_dir().hash(&mut hash);
-        Some(PathBuf::from(runtime).join(format!("negs-{:016x}.sock", hash.finish())))
+        Some(runtime.join(format!("negs-{:016x}.sock", hash.finish())))
     }
 
     /// The running Negs takes `path` (none: it only comes forward).

@@ -459,6 +459,16 @@ impl NegsApp {
         })
         .detach();
 
+        // Package smoke tests (`linux/appimage/smoke.sh`, `linux/flatpak/verify.sh`):
+        // start, then quit as the menu would.
+        if let Some(ms) = std::env::var("NEGS_QUIT_AFTER_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                let _ = this.update_in(cx, |this, window, cx| this.request_quit(window, cx));
+            })
+            .detach();
+        }
+
         // Observe window moves/resizes to refresh active monitor ICC profile automatically.
         cx.observe_window_bounds(window, |this, window, cx| {
             this.window_place = Some((window.window_bounds(), window.scale_factor()));
@@ -2457,6 +2467,10 @@ fn main() {
     // over before anything reads the profile (`negs_app::mac_import`).
     #[cfg(target_os = "macos")]
     negs_app::mac_import::import_once(|| mac_defaults::read(negs_app::mac_import::MAC_KEYS));
+    // Likewise the GTK Linux app's, which shared `~/.config/negs/session.json`
+    // (`negs_app::gtk_import`).
+    #[cfg(target_os = "linux")]
+    negs_app::gtk_import::import_once();
     let startup = StartupReport::new();
     #[cfg(not(any(target_os = "macos", windows)))]
     theme_gpui::linux_ui_font::probe();

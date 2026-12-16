@@ -15,7 +15,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 CRATES_IO = 'registry+https://github.com/rust-lang/crates.io-index'
 OUTPUTS = {ROOT / 'Cargo.lock': Path(__file__).parent / 'cargo-sources.json',
-           ROOT / 'linux/Cargo.lock': Path(__file__).parent / 'cargo-sources-linux.json'}
+           ROOT / 'app/Cargo.lock': Path(__file__).parent / 'cargo-sources-app.json'}
 CONFIG = '''[source.vendored-sources]
 directory = "cargo/vendor"
 

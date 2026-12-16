@@ -19,7 +19,7 @@ HOST = {
     # glibc and compiler runtime
     'libc.so.6', 'libm.so.6', 'libdl.so.2', 'libpthread.so.0', 'librt.so.1', 'libresolv.so.2',
     'libutil.so.1', 'ld-linux-x86-64.so.2', 'libgcc_s.so.1', 'libstdc++.so.6',
-    # GLib (bundled GTK 4.16 builds against Ubuntu 24.04's GLib 2.80)
+    # GLib
     'libglib-2.0.so.0', 'libgobject-2.0.so.0', 'libgio-2.0.so.0', 'libgmodule-2.0.so.0',
     # text, fonts, cairo, images loaded by drivers or ubiquitous
     'libpango-1.0.so.0', 'libpangocairo-1.0.so.0', 'libpangoft2-1.0.so.0', 'libharfbuzz.so.0',
@@ -28,6 +28,7 @@ HOST = {
     'libtiff.so.6', 'libz.so.1',
     # display protocols, graphics loaders and drivers
     'libwayland-client.so.0', 'libwayland-egl.so.1', 'libwayland-cursor.so.0', 'libxkbcommon.so.0',
+    'libxkbcommon-x11.so.0', 'libxcb-xkb.so.1', 'libdbus-1.so.3',
     'libX11.so.6', 'libX11-xcb.so.1', 'libXext.so.6', 'libXi.so.6', 'libXrandr.so.2',
     'libXcursor.so.1', 'libXdamage.so.1', 'libXfixes.so.3', 'libXinerama.so.1', 'libXrender.so.1',
     'libxcb.so.1', 'libXau.so.6', 'libXdmcp.so.6', 'libEGL.so.1', 'libGL.so.1', 'libGLX.so.0',
@@ -64,7 +65,7 @@ def dependencies(path, library_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('appdir', type=Path)
-    parser.add_argument('--search', default='/opt/negs-gtk/lib', help='Private dependency prefix')
+    parser.add_argument('--search', default='/opt/negs-deps/lib', help='Private dependency prefix')
     parser.add_argument('--ledger', type=Path, required=True)
     args = parser.parse_args()
     usr = args.appdir / 'usr'

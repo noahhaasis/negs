@@ -5349,14 +5349,19 @@ mod preset_tests {
     }
 
     /// Optional: a real RAW (`NEGS_TEST_RAW`) is matched to its camera's
-    /// preview; docs/card.jpg to itself.
+    /// preview; docs/card.jpg to itself (in a checkout: release source
+    /// archives, which Arch's check() builds from, leave docs/ out).
     #[test]
     fn photographs_are_matched_through_the_helper() {
         let Some(mut live) = live("brightness") else { return };
         let card = live.engine.paths.data.parent().unwrap().join("docs").join("card.jpg");
-        let ev = match_through_the_helper(&mut live, &card, false);
-        eprintln!("card.jpg matched at {ev} EV: {:?}", live.model.brightness_match_note());
-        assert!(live.model.brightness_match_note().unwrap().contains("match the original"));
+        if card.is_file() {
+            let ev = match_through_the_helper(&mut live, &card, false);
+            eprintln!("card.jpg matched at {ev} EV: {:?}", live.model.brightness_match_note());
+            assert!(live.model.brightness_match_note().unwrap().contains("match the original"));
+        } else {
+            eprintln!("skipped card.jpg: not in this source tree");
+        }
         let Some(raw) = std::env::var_os("NEGS_TEST_RAW").map(PathBuf::from) else {
             eprintln!("skipped the RAW: set NEGS_TEST_RAW");
             return;

@@ -155,7 +155,11 @@ mod unix {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            std::env::var_os("XDG_DATA_HOME")
+            // In a Flatpak, XDG_DATA_HOME is the app's own folder; the
+            // user's Trash is the host's (`--filesystem=home` reaches it).
+            std::env::var_os("HOST_XDG_DATA_HOME")
+                .filter(|v| !v.is_empty() && std::env::var_os("FLATPAK_ID").is_some())
+                .or_else(|| std::env::var_os("XDG_DATA_HOME"))
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".local/share"))

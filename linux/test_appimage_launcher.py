@@ -27,43 +27,31 @@ class AppImageLauncherTests(unittest.TestCase):
 
     def launch(self, **environment):
         env = dict(os.environ)
-        for name in ('DISPLAY', 'WAYLAND_DISPLAY', 'GDK_BACKEND', 'TEST_EXIT'):
+        for name in ('DISPLAY', 'WAYLAND_DISPLAY', 'GDK_BACKEND', 'LD_LIBRARY_PATH', 'TEST_EXIT'):
             env.pop(name, None)
         env.update(environment)
         result = subprocess.run(
-            [str(self.appdir / 'AppRun'), '--fresh', '/photos/a b ü.nef'],
+            [str(self.appdir / 'AppRun'), '/photos/a b ü.nef'],
             env=env, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(result.returncode, int(environment.get('TEST_EXIT', '0')), result.stderr)
         data = json.loads(result.stdout)
-        self.assertEqual(data['args'], ['--fresh', '/photos/a b ü.nef'])
+        self.assertEqual(data['args'], ['/photos/a b ü.nef'])
         return data['env']
 
-    def test_prefers_x11_on_mixed_and_x11_desktops(self):
-        for wayland in ('', 'wayland-0'):
-            with self.subTest(wayland=wayland):
-                env = self.launch(DISPLAY=':1', WAYLAND_DISPLAY=wayland)
-                self.assertEqual(env['GDK_BACKEND'], 'x11,wayland')
-                self.assertEqual(env['NEGS_ORIG_GDK_BACKEND'], '')
-                self.assertEqual(env['NEGS_ORIG_SAVED'], '1')
-
-    def test_keeps_default_without_an_x_display(self):
-        for wayland in ('', 'wayland-0'):
-            with self.subTest(wayland=wayland):
-                env = self.launch(DISPLAY='', WAYLAND_DISPLAY=wayland)
-                self.assertNotIn('GDK_BACKEND', env)
-
-    def test_respects_explicit_backend_even_if_empty(self):
-        for backend in ('wayland', 'x11', 'wayland,x11', ''):
-            with self.subTest(backend=backend):
-                env = self.launch(DISPLAY=':1', WAYLAND_DISPLAY='wayland-0', GDK_BACKEND=backend)
-                self.assertEqual(env['GDK_BACKEND'], backend)
-                self.assertEqual(env['NEGS_ORIG_GDK_BACKEND'], backend)
+    def test_leaves_the_users_environment_alone(self):
+        # Host programs Negs starts (file manager, xdg-open) inherit it.
+        env = self.launch(DISPLAY=':1', WAYLAND_DISPLAY='wayland-0', GDK_BACKEND='x11',
+                          LD_LIBRARY_PATH='/opt/user/lib')
+        self.assertEqual(env['GDK_BACKEND'], 'x11')
+        self.assertEqual(env['LD_LIBRARY_PATH'], '/opt/user/lib')
+        self.assertEqual(env['WAYLAND_DISPLAY'], 'wayland-0')
+        self.assertFalse(any(name.startswith('NEGS_ORIG_') for name in env))
 
     def test_preserves_payload_paths_and_exit_status(self):
         env = self.launch(DISPLAY=':1', TEST_EXIT='37')
-        self.assertEqual(env['NEGS_PACKAGE_ROOT'], str(self.appdir / 'usr'))
-        self.assertEqual(env['NEGS_DATA_DIR'], str(self.appdir / 'usr/share/negs/data'))
+        self.assertEqual(env['NEGS_PACKAGE_ROOT'], str(self.appdir.resolve() / 'usr'))
+        self.assertEqual(env['NEGS_DATA_DIR'], str(self.appdir.resolve() / 'usr/share/negs/data'))
 
 
 if __name__ == '__main__':

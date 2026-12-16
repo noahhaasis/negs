@@ -4,8 +4,10 @@ Branch `gpui-linux-port`, started 2026-12-16 from `gpui-windows-port`
 (`8da37e1e`). The Linux checkout is the worktree `~/Work/Negs-gpui-linux` on
 the Omarchy box, fed from the Mac over ssh (`git push pc:/home/noah/Work/Negs
 gpui-linux-port:refs/remotes/mac/gpui-linux-port`, then `merge --ff-only`
-there), never through GitHub. Packaging still ships the GTK4 app
-(`linux/src`); the cutover plan is at the end and waits for Noah's Go.
+there), never through GitHub. The packages (Arch, per-user bundle, AppImage,
+Flatpak) now ship the GPUI app; the GTK4 app
+(`linux/src`) is still in the tree, unbuilt, until it is removed (checklist
+at the end).
 
 ## Build and run
 
@@ -152,33 +154,167 @@ Not measured: slider-drag latency (the box has no pointer injection;
 Developed thumbnails use one helper on this PC: `sheet_rules::helpers`
 wants 16 GB for two and it reports 15.9 GB (the same under Windows).
 
-## Open
+## X11 and GNOME
 
-- **X11**: GPUI's X11 backend starts and renders (stamps up to the developed
-  photograph) under Hyprland's XWayland, and the window exists and is mapped
-  (`WM_STATE Normal`), but Hyprland never manages it, while the GTK app on
-  X11 shows. Needs a real Xorg session (Ubuntu or Mint on X11) to tell a
-  GPUI problem from an XWayland one.
-- **GNOME** untested: the client-decorated window has working buttons and
-  title drag but no resize edges or shadow yet.
-- **Monitor ICC**: Linux shows sRGB (colord isn't asked), as the GTK app did.
-- **Flatpak**: the GTK app's document-portal path identity (`linux/src/portal.rs`)
-  isn't ported; needed before a Flatpak of the GPUI app.
-- **Startup**: Vulkan context and font loading in `Application::new`, above.
+Both were tested in containers on the PC, which left Noah's session alone
+until the GNOME one didn't (below).
 
-## Packaging cutover (after Go)
+- **X11**: in an Arch container with Xvfb (a real X server), openbox as the
+  window manager and Mesa's lavapipe as the Vulkan driver, the app opens a
+  managed, server-decorated window (`_NET_CLIENT_LIST`, `WM_CLASS`
+  `io.github.noahhaasis.negs`), develops the photo (on the CPU there), and
+  Ctrl+G and Settings work. The AppImage smoke test (`linux/appimage/smoke.sh`)
+  now runs the same way on Ubuntu, Fedora and Arch and fails unless the window
+  reaches the screen. Under **Hyprland's XWayland with the NVIDIA driver** the
+  window exists and is mapped (`WM_STATE Normal`) but Hyprland never manages
+  it, while the GTK app under the same XWayland shows. It only matters to
+  someone who forces X11 inside a Wayland session (GPUI prefers Wayland).
+  Next step: the same run with lavapipe (`VK_ICD_FILENAMES`) against
+  Hyprland's XWayland, to tell the NVIDIA Vulkan driver's X11 presentation
+  from GPUI's X11 window setup.
+- **GNOME** (Shell 51, headless, Mesa software GL and Vulkan): the app runs on
+  Wayland with client decorations, draws Minimise, Maximise and Close, and
+  develops the photo. The Shell stayed in its Overview, so the scripted
+  double click and Ctrl+, went to the search field: maximise, Settings and the
+  Xwayland run under GNOME are still untested. Taking screenshots needed a
+  test-only extension that turns on unsafe mode (`global.context.unsafe_mode`).
+- **Lesson**: GNOME Shell 51 needs logind, so that container ran systemd as
+  init with `--privileged --cgroupns=host` and the host's cgroup tree
+  writable. That systemd took over the host's session: Noah's Hyprland session
+  ended and he had to log in again and reboot. Never again on a machine in
+  use. For GNOME use a VM (GNOME OS or Fedora Workstation in QEMU/KVM, or
+  UTM on the Mac with an aarch64 build), which also gives real input and a
+  look by hand.
 
-1. `linux/build.sh`: build `app/` (`cargo build --release --locked
-   --manifest-path app/Cargo.toml`) instead of `linux/`.
-2. `linux/stage.py`: copy `app/target/release/Negs` to `lib/negs/negs`;
-   `linux/notices.py`: `app/Cargo.toml` instead of `linux/Cargo.toml`.
-3. `linux/arch/PKGBUILD`: depends without `gtk4`/`libadwaita`, with
-   `wayland libxkbcommon libxkbcommon-x11 libxcb fontconfig freetype2
-   vulkan-icd-loader xdg-desktop-portal`; `check()` runs the app's tests.
-4. AppImage (`linux/appimage/bundle.py`): no GTK to bundle.
-5. Flatpak: cargo sources from `app/Cargo.lock`; `org.freedesktop.Platform`
-   could replace `org.gnome.Platform`; the portal paths first (above).
-6. CI (`.github/workflows/linux.yml`): build and test `app/`, cache keys on
-   `app/Cargo.lock`.
-7. Retire `linux/src` after the first GPUI release installs and updates
-   cleanly.
+## Colour profiles
+
+Not done; Linux shows sRGB, as the GTK app did. The pipeline is ready (the
+shared `icc::parse`/`transform` used on Windows and the Mac); only
+`platform::monitor_icc_profile_bytes_for_display` has no Linux source. What
+needs deciding is where the profile comes from:
+
+- **X11**: the `_ICC_PROFILE` (`_ICC_PROFILE_n` per screen) root-window
+  property, which colord, dispwin and DisplayCAL set. Clear, and what other
+  photo editors read.
+- **Wayland**: the compositor owns the output. With `wp_color_management_v1`
+  (Hyprland, KWin 6, Mutter 48+) it says what it expects from a surface: if
+  it applies the monitor's profile itself (KWin with a profile set in System
+  Settings, GNOME with a colord profile), Negs must keep drawing sRGB, or
+  the photo is corrected twice. Only where the compositor does nothing could
+  Negs apply a profile itself, and Wayland offers no way to fetch one apart
+  from colord. On this PC Hyprland has colour management on with the `srgb`
+  preset and no ICC profile, and colord isn't installed: sRGB is already
+  right here.
+- **colord** (D-Bus, system bus): profiles assigned in GNOME Settings ›
+  Colour, by output name. A fallback for X11 sessions without `_ICC_PROFILE`.
+
+Proposal: X11 `_ICC_PROFILE`, else colord on X11; on Wayland sRGB, plus
+later tagging the surface through `wp_color_management_v1` so wide-gamut
+monitors get more than sRGB. GPUI 0.2.2 exposes the `wl_surface` through
+`raw-window-handle`, enough to bind the protocol on the same connection.
+
+## Flatpak
+
+The GTK app's Flatpak was portal-only: no home access, files through
+document-portal grants (`linux/src/portal.rs` mapped portal paths to host
+paths to protect originals and show names). That fit an app that kept edits in
+its session. The GPUI app writes a sidecar beside each photo, lists the
+photo's folder in the strip and trashes deleted photos, none of which a
+single-file grant allows. So the manifest now asks for `--filesystem=home`,
+`/media`, `/run/media` and `/mnt`, like darktable on Flathub (it has `host`),
+and Show in Files may talk to `org.freedesktop.FileManager1`. In the sandbox
+the Trash is the host's (`HOST_XDG_DATA_HOME`) and the single-instance socket
+sits in `$XDG_RUNTIME_DIR/app/<id>`. The portal identity code isn't needed
+for files under those folders, as the chooser returns real paths there. The
+alternative, staying portal-only, would need sidecars kept somewhere else
+for portal files, Trash through `org.freedesktop.portal.Trash` (without Undo)
+and a strip of one photo: a different app on Flatpak.
+
+## Packages
+
+What changed (all formats share `linux/stage.py`):
+
+- `linux/build.sh` and `linux/cargo.sh` build `app/` (into `app/target`,
+  `NEGS_UI_TARGET_DIR` to move it); the `packaged` feature is gone.
+  `stage.py` installs `app/target/release/Negs` as `lib/negs/negs`;
+  `notices.py` lists the app's crates, the vendored `xattr` included.
+- **Arch** (`linux/arch/PKGBUILD`, the AUR and Omarchy recipes from
+  `linux/release.py`): depends `wayland libxkbcommon libxkbcommon-x11 libxcb
+  fontconfig vulkan-icd-loader vulkan-driver openblas xdg-desktop-portal
+  python hicolor-icon-theme desktop-file-utils`, optdepends
+  `xdg-desktop-portal-gtk`. `gtk4` and `libadwaita` are gone; `vulkan-driver`
+  is now required, as the window needs Vulkan. `check()` runs the app's and
+  the shared model's tests. The source archive includes `app/`; release
+  metadata checks `app/Cargo.toml`'s version.
+- **AppImage**: no GTK, libadwaita or libjpeg-turbo build and no libadwaita
+  patch, only OpenBLAS; AppRun only names the data; no LGPL sources tarball.
+  `smoke.sh` runs under Xvfb with lavapipe and checks the window composited.
+- **Flatpak**: `cargo-sources-app.json` from `app/Cargo.lock` replaces the
+  GTK lockfile's; permissions above; the GNOME 51 runtime stays (it has what
+  the app needs; `org.freedesktop.Platform` would be smaller).
+- **CI** (`.github/workflows/linux.yml`, `release.yml`): runs on `app/**` and
+  `vendor/**` changes, installs the new depends (lavapipe for the GUI start),
+  AppImage cache keys on `app/Cargo.lock`.
+- The app: `NEGS_QUIT_AFTER_MS` (smoke tests), the GTK app's presets and
+  settings imported at the first launch (`gtk_import.rs`), and its
+  `session.json` (which this app also uses, in its own format) renamed to
+  `session-gtk.json`.
+
+Built and checked on the PC from this branch (2026-12-16):
+
+| Format | Size (0.21.0 GTK release) | Checks |
+|---|---|---|
+| Arch package | 192 MiB (176 MB) | `makepkg` with `check()`: shared model 304, app 141, engine 25 tests; `verify_package.py` (payload, desktop file, CPU engine: 40 requests, f64 and Fast exports) |
+| Per-user bundle | 209 MiB (191 MB) | `verify_package.py --require-bundled-openblas`; the AUR and Omarchy recipes generate |
+| AppImage | 199 MiB (188 MB) | `smoke.sh` on clean Ubuntu 24.04, Fedora 43 and Arch: payload and engine checks, then the GUI under Xvfb with lavapipe reaches `first_window_composited`; bundles only OpenBLAS; glibc floor from Ubuntu 24.04 |
+| Flatpak | 92 MiB (82 MB) | offline build from the vendored crates; inside the sandbox `verify_package.py` passes and no library is missing; permissions as above. The GUI start (`verify.sh`) only runs in CI under Xvfb, as on the PC it would open on Noah's screen |
+
+Sizes are mostly the engine data and the embedded source archive; the GPUI
+binary (37 MB) replaces the GTK binary plus, in the AppImage, the bundled GTK
+stack. The packaged per-user bundle also ran on the GPU on a headless Hyprland
+output (developed in 0.48 s) with a copy of Noah's GTK session: the import
+brought over his favourite films, last save folder, export format and scope
+height, and renamed the old file.
+
+Found on the way: the live brightness test read `docs/card.jpg`, which release
+source archives leave out, so Arch's `check()` failed; that half now skips
+when the file isn't there. On a machine whose OpenBLAS is only in the main
+checkout's dev sysroot, `package.sh` in a worktree doesn't find it for the
+per-user bundle (`--openblas-prefix` by hand); release builds use the system
+library.
+
+## Retiring the GTK app
+
+Nothing builds, tests or ships `linux/src` any more. To remove it:
+
+1. Delete `linux/src/`, `linux/Cargo.toml`, `linux/Cargo.lock`,
+   `linux/style.css`, and the GTK-only desktop tools `linux/check_borders.py`,
+   `check_controls.py`, `check_desktop.py`, `check_engine.py`, `check_lens.py`,
+   `check_presets.py`, `check_ui.py`, `desktop_test.py`, `desktop-env.sh`,
+   `measure_ui.py`, `prepare_demo.py` and `install_preview.py`.
+2. Keep `linux/catalog.json` and `generate_catalog.py` (the web app, the
+   shared core and the Windows installer read the catalog; it could move to
+   `data/`), `check_install.py` (the per-user installer) and all packaging.
+3. Drop the GTK docs from `linux/release.py`'s `SOURCE_PATHS`
+   (`linux-ui-parity.md`, `linux-ui-validation.md`, `linux-border-performance.md`,
+   `linux-prep-port*.md`, `linux-post-main-validation.md`) and archive or
+   delete them with the other `docs/linux-*` and `docs/handoff-*-linux*`
+   documents; fix the comment in `crates/negs-app/src/help.rs` that names
+   `linux/src/help.rs`.
+4. Replace `docs/readme/linux-app.webp` (a GTK screenshot) in both READMEs.
+5. Ship one release with the import, then the GTK app's `session-gtk.json`
+   and `~/.local/share/negs/presets` can be ignored for good.
+
+Before deleting: one more look for GTK features users rely on that the GPUI
+app lacks. Known: none in editing (the GPUI app is a superset); the GTK app's
+own preview cache keyed on `payload.json` has no counterpart (the GPUI app
+has its own thumbnail and develop caches).
+
+## Also fixed on the way
+
+The app's tests (`negs-gpui`) wrote the real `settings.json`: the shared
+crate's scratch profile only applied to its own tests. `negs-app` now has a
+`scratch-profile` feature that the app's dev-dependency turns on, so no test
+run writes a profile (checked with a fake `HOME`). Until this branch is
+merged, running the app's tests elsewhere still resets the GPUI settings of
+whoever runs them, as it reset Noah's Mac settings on 2026-12-16.
