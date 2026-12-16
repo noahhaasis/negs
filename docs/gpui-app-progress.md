@@ -16,9 +16,16 @@ See [gpui-app-plan.md](gpui-app-plan.md) and [gpui-app-coordinator.md](gpui-app-
 | 5 | Compare, Crop, Negative, Export, Batch & Settings | **Done** (5a + 5b) | 5a `200def15`, 5b `7720b5ca` | Print on its sheet, crop, negative pick, Compare; export card → native dialog, batch, Settings window, full menus (in-window menu bar + caption buttons off the Mac), Lightroom. Exports byte-identical to `windows/` and SwiftUI. |
 | 6 | Windows Cutover & Packaging | **Parity merged; cutover deferred** (look first) | `5bc98c59` | ABBA vs Win32 `Negs.exe` (GPUI ahead on grid, strip, tabs, RAM; behind on startup and size), Windows parity (menu keys/ticks, TaskDialog errors, taskbar, WinSparkle, end-session, single instance, tooltips), packaging plan prepared, not applied. |
 | 6L | Look parity (before the cutover) | **Areas 1–10 done on macOS**; the PC pass pending | merged from `gpui-look-states` | Every area restyled after SwiftUI (Win32 where they agree), decisions L1–L45 in [gpui-look-cases.md](gpui-look-cases.md); see [gpui-app-handoff-look.md](gpui-app-handoff-look.md). |
-| 7 | Linux Adoption & macOS Polish | 7b **SwiftUI retired** 2026-12-10; 7a pending | branch `remove-swift-app` | 7a Linux (T2 parity, retire GTK4). 7b macOS: `macos/` removed; the Mac package, CI and Sparkle updates now carry the GPUI app. |
+| 7 | Linux Adoption & macOS Polish | 7b **SwiftUI retired** 2026-12-10; 7a **ported, cutover pending** 2026-12-16 | 7b `remove-swift-app`, 7a `gpui-linux-port` | 7a Linux: the GPUI app runs on Wayland (Omarchy verified), ahead of GTK4 on startup; packaging still GTK, see [gpui-linux-port.md](gpui-linux-port.md). 7b macOS: `macos/` removed; the Mac package, CI and Sparkle updates now carry the GPUI app. |
 
 ---
+
+## 2026-12-16 — Phase 7a: the GPUI app on Linux (branch `gpui-linux-port`, from `gpui-windows-port`)
+
+- The GPUI app builds and runs on Linux (Wayland; X11 builds but its window doesn't show under XWayland yet). Details, verification and the packaging cutover plan in [gpui-linux-port.md](gpui-linux-port.md).
+- Startup on the Omarchy PC (ABBA, 8 launches each, shipping profile): window 259 ms vs GTK4 369 ms, camera preview 357 vs 650 ms, developed photograph 1567 vs 2696 ms. Idle memory alike (app 275 vs 284 MB PSS); binary 37.9 vs 3.5 MB but 11 vs 115 linked libraries.
+- Large folder baseline `release/bench/linux/0.21.0.json`: strip and grid ~60 fps at 3,000 photographs, UI thread idle 1.4 %.
+- Packaging still ships GTK4; the cutover waits for Noah.
 
 ## 2026-12-10 — Phase 7b: the SwiftUI app retired (branch `remove-swift-app`)
 
