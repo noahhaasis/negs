@@ -47,6 +47,10 @@ release_name="$("$PYTHON" scripts/macos_release.py --field name)"
 
 # Keep the binary deployment target consistent with Info.plist.
 export MACOSX_DEPLOYMENT_TARGET=14.0
+# Xcode 27.3's strip corrupts proc-macro dylibs ("mis-aligned LINKEDIT string
+# pool"), so rustc can't load them (E0463). Leave build-time crates unstripped;
+# the shipped executables are still stripped.
+export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=false
 
 # Universal app: build every executable for Apple silicon and Intel.
 # TODO(intel): the x86_64 slices use Rust's default baseline (SSE4.1). Every
