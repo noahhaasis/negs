@@ -79,3 +79,24 @@ overrides the Nikon HE tile loops, `nikonhe_decode_loop1`–`3`).
 which pins xattr 0.2. That version names `libc::ENOATTR`, which libc 0.2.187+
 dropped on Linux (it was an alias of `ENODATA`), so the GPUI app didn't build
 on Linux. One change: `src/sys/mod.rs` uses `ENODATA` on Linux and Android.
+
+## gpui 0.2.2
+
+[GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)
+(Apache-2.0, see `gpui/LICENSE-APACHE`) from crates.io, patched in through
+`[patch.crates-io]` in `app/Cargo.toml`. Kept: `src`, `build.rs`, `docs`,
+`resources`, `tests`, the licence and README. Left out: `examples` (4.7 MB of
+sample code and images) and their `[[example]]` entries in `Cargo.toml`.
+
+One change, in `src/platform/linux/wayland/window.rs` (marked `Negs:`): a
+Wayland window goes back to its floating size when the compositor un-tiles
+it without a size. GNOME sends a 0×0 configure ("the client picks") for
+Super+Down on a tiled window and for a drag off the screen edge, and GPUI
+kept the tiled size, so Negs stayed half the screen wide. Un-maximising a
+window that was tiled first gave the tiled size back too. `window_bounds` now
+holds only untiled sizes, as GTK's floating size does, and is used for those
+configures; an explicit size from the compositor still wins.
+
+To update: take the new crate from `~/.cargo/registry/src/*/gpui-*`, drop
+`examples` and the `[[example]]` tables, and carry the `Negs:` change over
+(or drop it once GPUI does the same).

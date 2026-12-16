@@ -78,3 +78,7 @@ rawler = { path = "../vendor/rawler" }
 # GPUI's http client's tar reader: xattr 0.2.3 names libc::ENOATTR, which
 # libc 0.2.187+ no longer has on Linux (vendor/xattr/src/sys/mod.rs).
 xattr = { path = "../vendor/xattr" }
+# GNOME (Wayland): a window un-tiled without a size from the compositor goes
+# back to its floating size (vendor/gpui/src/platform/linux/wayland/window.rs,
+# vendor/README.md).
+gpui = { path = "../vendor/gpui" }

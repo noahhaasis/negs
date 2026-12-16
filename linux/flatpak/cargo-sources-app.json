@@ -2823,19 +2823,6 @@
   {
     "type": "archive",
     "archive-type": "tar-gzip",
-    "url": "https://static.crates.io/crates/gpui/gpui-0.2.2.crate",
-    "sha256": "979b45cfa6ec723b6f42330915a1b3769b930d02b2d505f9697f8ca602bee707",
-    "dest": "cargo/vendor/gpui-0.2.2"
-  },
-  {
-    "type": "inline",
-    "contents": "{\"package\": \"979b45cfa6ec723b6f42330915a1b3769b930d02b2d505f9697f8ca602bee707\", \"files\": {}}",
-    "dest": "cargo/vendor/gpui-0.2.2",
-    "dest-filename": ".cargo-checksum.json"
-  },
-  {
-    "type": "archive",
-    "archive-type": "tar-gzip",
     "url": "https://static.crates.io/crates/gpui-macros/gpui-macros-0.2.2.crate",
     "sha256": "bcb02dd63a2859714ac7b6b476937617c3c744157af1b49f7c904023a79039be",
     "dest": "cargo/vendor/gpui-macros-0.2.2"
