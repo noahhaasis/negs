@@ -5,9 +5,7 @@ Branch `gpui-linux-port`, started 2026-12-16 from `gpui-windows-port`
 the Omarchy box, fed from the Mac over ssh (`git push pc:/home/noah/Work/Negs
 gpui-linux-port:refs/remotes/mac/gpui-linux-port`, then `merge --ff-only`
 there), never through GitHub. The packages (Arch, per-user bundle, AppImage,
-Flatpak) now ship the GPUI app; the GTK4 app
-(`linux/src`) is still in the tree, unbuilt, until it is removed (checklist
-at the end).
+Flatpak) now ship the GPUI app, and the GTK4 app (`linux/src`) is removed.
 
 ## Build and run
 
@@ -185,36 +183,74 @@ until the GNOME one didn't (below).
   init with `--privileged --cgroupns=host` and the host's cgroup tree
   writable. That systemd took over the host's session: Noah's Hyprland session
   ended and he had to log in again and reboot. Never again on a machine in
-  use. For GNOME use a VM (GNOME OS or Fedora Workstation in QEMU/KVM, or
-  UTM on the Mac with an aarch64 build), which also gives real input and a
-  look by hand.
+  use. GNOME testing goes on in a VM (QEMU/KVM inside an ordinary container
+  on the PC), which also gives real input: the plan for the agent that does
+  it is [handoff-gnome-vm-test.md](handoff-gnome-vm-test.md).
 
 ## Colour profiles
 
-Not done; Linux shows sRGB, as the GTK app did. The pipeline is ready (the
-shared `icc::parse`/`transform` used on Windows and the Mac); only
-`platform::monitor_icc_profile_bytes_for_display` has no Linux source. What
-needs deciding is where the profile comes from:
+Not built yet: Linux shows sRGB, as the GTK app did. The pipeline is there:
+`icc::parse`/`transform`, used on the Mac and Windows, turns a matrix/TRC
+profile into a matrix and a tone-curve LUT that the canvas applies to its
+linear sRGB (or unclipped Rec. 2020) proxy. Only the source is missing:
+`platform::monitor_icc_profile_bytes_for_display` returns `None` on Linux.
 
-- **X11**: the `_ICC_PROFILE` (`_ICC_PROFILE_n` per screen) root-window
-  property, which colord, dispwin and DisplayCAL set. Clear, and what other
-  photo editors read.
-- **Wayland**: the compositor owns the output. With `wp_color_management_v1`
-  (Hyprland, KWin 6, Mutter 48+) it says what it expects from a surface: if
-  it applies the monitor's profile itself (KWin with a profile set in System
-  Settings, GNOME with a colord profile), Negs must keep drawing sRGB, or
-  the photo is corrected twice. Only where the compositor does nothing could
-  Negs apply a profile itself, and Wayland offers no way to fetch one apart
-  from colord. On this PC Hyprland has colour management on with the `srgb`
-  preset and no ICC profile, and colord isn't installed: sRGB is already
-  right here.
-- **colord** (D-Bus, system bus): profiles assigned in GNOME Settings ›
-  Colour, by output name. A fallback for X11 sessions without `_ICC_PROFILE`.
+### How others do it (checked 2026-12-16)
 
-Proposal: X11 `_ICC_PROFILE`, else colord on X11; on Wayland sRGB, plus
-later tagging the surface through `wp_color_management_v1` so wide-gamut
-monitors get more than sRGB. GPUI 0.2.2 exposes the `wl_surface` through
-`raw-window-handle`, enough to bind the protocol on the same connection.
+- **darktable** reads the X11 `_ICC_PROFILE` atom and colord, and a
+  preference chooses which. In the display-profile menu a profile can be
+  picked by hand (from `~/.config/darktable/color/out`), and
+  `darktable-cmstest` prints what it found per monitor. On Wayland it doesn't
+  tag its surface, so a colour-managing compositor treats it as sRGB. The
+  usual pixls.us advice: turn the compositor's ICC off and let darktable
+  correct, or pick the profile by hand when the atom and colord disagree
+  under XWayland.
+- **GIMP 3** (GTK 3) and **RawTherapee**: a system monitor profile on X11
+  plus a manual file in their preferences; neither speaks the Wayland
+  protocol.
+- **Krita** got SDR Wayland colour management in 2025 (tested on KWin only);
+  6.0 still prefers XWayland unless `QT_QPA_PLATFORM=wayland`. Manual monitor
+  profiles per screen in its settings.
+- **Compositors**: KWin applies a monitor's ICC to everything and treats
+  untagged windows as sRGB; Mutter has had `wp_color_management_v1` since 48
+  and ICC support since 49; Hyprland 0.57 takes an `icc =` per monitor and
+  maps sRGB content to it. None hands the monitor profile to apps (digiKam's
+  bug report): the Wayland way is that an app tags its surface and the
+  compositor converts.
+
+### Proposal
+
+1. **Settings › Viewer › Display profile**: Automatic (default), sRGB, or a
+   chosen `.icc`/`.icm` file. The row says what's in use and where it came
+   from ("Dell P3424WEB, from colord", "sRGB: no profile found"). Everyone in
+   that crowd expects the manual override, and showing the source is what
+   `darktable-cmstest` is for there.
+2. **Automatic on X11**: the XRandR output property `_ICC_PROFILE` of the
+   output the window is on, then the root window's `_ICC_PROFILE` /
+   `_ICC_PROFILE_n` atoms, then colord over D-Bus (device by output name).
+   That's what dispwin, DisplayCAL, colord and GNOME on X11 set, and the
+   order darktable's "all" uses.
+3. **Automatic on Wayland**: sRGB, never a guessed profile. The compositor
+   owns the output; if it applies the monitor's profile, a second correction
+   in Negs would be wrong, and Negs can't tell whether it does. A manual
+   profile still applies, with a note under the row that the compositor's
+   own profile should then be off.
+4. **Later, Wayland done properly**: bind `wp_color_management_v1` on GPUI's
+   connection (wl_surface and wl_display through `raw-window-handle`, a
+   `wayland-client` foreign-display backend, its own event queue), read the
+   compositor's preferred image description, render to it and tag the
+   surface. No double correction is possible then, and wide-gamut monitors
+   get more than sRGB. That would put Negs ahead of darktable and GIMP (GTK
+   3 can't do it) and beside Krita. A few days, mostly testing on KWin,
+   Mutter and Hyprland.
+5. **Profile types**: matrix/TRC works; a LUT-only profile falls back to
+   sRGB and says so in the row. DisplayCAL's default (XYZ LUT + matrix)
+   carries matrix tags and works through those. Calibration curves (`vcgt`)
+   stay with the loader (dispwin, colord, the compositor); Negs never applies
+   them.
+
+Items 1–3 and 5 are a day or two and the same for every desktop; 4 is its
+own project.
 
 ## Flatpak
 
@@ -232,6 +268,8 @@ for files under those folders, as the chooser returns real paths there. The
 alternative, staying portal-only, would need sidecars kept somewhere else
 for portal files, Trash through `org.freedesktop.portal.Trash` (without Undo)
 and a strip of one photo: a different app on Flatpak.
+
+Decided (Noah, 2026-12-16): keep home and removable-media access.
 
 ## Packages
 
@@ -286,32 +324,30 @@ checkout's dev sysroot, `package.sh` in a worktree doesn't find it for the
 per-user bundle (`--openblas-prefix` by hand); release builds use the system
 library.
 
-## Retiring the GTK app
+## The GTK app removed
 
-Nothing builds, tests or ships `linux/src` any more. To remove it:
+Noah's Go on 2026-12-16; the GTK4 app is in git history before its removal.
 
-1. Delete `linux/src/`, `linux/Cargo.toml`, `linux/Cargo.lock`,
-   `linux/style.css`, and the GTK-only desktop tools `linux/check_borders.py`,
-   `check_controls.py`, `check_desktop.py`, `check_engine.py`, `check_lens.py`,
-   `check_presets.py`, `check_ui.py`, `desktop_test.py`, `desktop-env.sh`,
-   `measure_ui.py`, `prepare_demo.py` and `install_preview.py`.
-2. Keep `linux/catalog.json` and `generate_catalog.py` (the web app, the
-   shared core and the Windows installer read the catalog; it could move to
-   `data/`), `check_install.py` (the per-user installer) and all packaging.
-3. Drop the GTK docs from `linux/release.py`'s `SOURCE_PATHS`
-   (`linux-ui-parity.md`, `linux-ui-validation.md`, `linux-border-performance.md`,
-   `linux-prep-port*.md`, `linux-post-main-validation.md`) and archive or
-   delete them with the other `docs/linux-*` and `docs/handoff-*-linux*`
-   documents; fix the comment in `crates/negs-app/src/help.rs` that names
-   `linux/src/help.rs`.
-4. Replace `docs/readme/linux-app.webp` (a GTK screenshot) in both READMEs.
-5. Ship one release with the import, then the GTK app's `session-gtk.json`
-   and `~/.local/share/negs/presets` can be ignored for good.
-
-Before deleting: one more look for GTK features users rely on that the GPUI
-app lacks. Known: none in editing (the GPUI app is a superset); the GTK app's
-own preview cache keyed on `payload.json` has no counterpart (the GPUI app
-has its own thumbnail and develop caches).
+- Deleted `linux/src/`, `linux/Cargo.toml`, `linux/Cargo.lock`,
+  `linux/style.css` and the GTK-only desktop tools (`check_borders.py`,
+  `check_controls.py`, `check_desktop.py`, `check_engine.py`, `check_lens.py`,
+  `check_presets.py`, `check_ui.py`, `desktop_test.py`, `desktop-env.sh`,
+  `measure_ui.py`, `prepare_demo.py`, `install_preview.py`), which only used
+  each other.
+- Kept `linux/catalog.json` and `generate_catalog.py` (the web app, the
+  shared core and the Windows installer read the catalog), `check_install.py`,
+  `verify_package.py` and all packaging. `payload.json` is still written,
+  though nothing reads it now that the GTK preview cache is gone.
+- `stage.py` reads the version from `app/Cargo.toml`; `check_install.py`
+  looks for the app's sources in the source archive; the source archive
+  carries the current Linux docs only. The GTK docs stay in `docs/` with a
+  note at the top, as the SwiftUI app's did.
+- The GTK app's features had all reached the GPUI app, which is a superset
+  on editing. Its users get their presets and settings at the first launch
+  (`gtk_import.rs`). After a release or two, `session-gtk.json` and
+  `~/.local/share/negs/presets` can be left alone for good, and the import
+  removed.
+- Still to do: `docs/readme/linux-app.webp` in both READMEs shows the GTK app.
 
 ## Also fixed on the way
 
