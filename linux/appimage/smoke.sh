@@ -37,15 +37,15 @@ run() { # container-image install-command
             echo \"GUI smoke test failed (exit \$status)\"; exit 1
         fi"
 }
-desktop_debian='libfontconfig1 libwayland-client0 libxkbcommon0 libxcb1 libdbus-1-3
+desktop_debian='libfontconfig1 libwayland-client0 libxcb1 libdbus-1-3
     libvulkan1 mesa-vulkan-drivers fonts-dejavu-core xvfb xauth python3 binutils'
 desktop_debian=$(echo $desktop_debian)
 for system in "${systems[@]}"; do
     echo "== $system"
     case $system in
         ubuntu) run ubuntu:24.04 "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $desktop_debian" ;;
-        fedora) run fedora:43 "dnf install -y --setopt=install_weak_deps=False fontconfig libwayland-client libxkbcommon libxcb dbus-libs vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts xorg-x11-server-Xvfb xorg-x11-xauth xvfb-run python3 binutils findutils" ;;
-        arch) run archlinux:base "pacman -Syu --noconfirm --needed fontconfig wayland libxkbcommon libxcb dbus vulkan-icd-loader vulkan-swrast ttf-dejavu xorg-server-xvfb xorg-xauth python binutils" ;;
+        fedora) run fedora:43 "dnf install -y --setopt=install_weak_deps=False fontconfig libwayland-client libxcb dbus-libs vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts xorg-x11-server-Xvfb xorg-x11-xauth xvfb-run python3 binutils findutils" ;;
+        arch) run archlinux:base "pacman -Syu --noconfirm --needed fontconfig wayland libxcb dbus vulkan-icd-loader vulkan-swrast ttf-dejavu xorg-server-xvfb xorg-xauth python binutils" ;;
         *) echo "Unknown system $system"; exit 1 ;;
     esac
 done
