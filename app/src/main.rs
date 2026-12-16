@@ -668,16 +668,22 @@ impl NegsApp {
             self.model.refresh_lightroom(Duration::from_secs(2));
             // A batch the last session didn't finish: offered at the next frame.
             self.resume_offer = true;
-            // The updater, 3 s later, never during startup.
-            if !self.updates_scheduled && updates::configured() {
-                self.updates_scheduled = true;
-                let automatic = self.model.prefs.check_for_updates;
-                cx.spawn(async move |_, cx| {
-                    cx.background_executor().timer(Duration::from_secs(3)).await;
+        }
+        // The updater, 3 s after the first render (or once the empty editor is
+        // ready / startup fails), never during startup.
+        let updater_settled = (self.model.ready
+            && (self.model.source.is_none() || self.model.first_render_shown || self.model.render_failed))
+            || self.model.error.is_some();
+        if !self.updates_scheduled && updater_settled {
+            self.updates_scheduled = true;
+            let automatic = self.model.prefs.check_for_updates;
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                if updates::configured() {
                     updates::start(automatic);
-                })
-                .detach();
-            }
+                }
+            })
+            .detach();
         }
         // A downloaded update waits for an export or a save.
         updates::set_busy(self.model.exporting || self.model.saving || self.model.batch_running());
@@ -1323,7 +1329,7 @@ impl NegsApp {
             "left" | "right" if !self.grid.shown && !command && !m.alt => {
                 strip::open_neighbour(self, if key == "left" { -1 } else { 1 });
             }
-            "backspace" | "delete" if self.model.shelf.library.is_some() => {
+            "backspace" | "delete" if self.model.shelf.library.is_some() && !m.control && !m.alt => {
                 // ⌘⌫ on the Mac, Shift+Delete on Windows: without asking
                 // (unless it can't go to the Trash).
                 let now = if cfg!(target_os = "macos") { m.platform } else { m.shift };
@@ -1334,6 +1340,38 @@ impl NegsApp {
         self.after_model_update(cx);
         cx.notify();
         true
+    }
+
+    /// Routes Edit › Cut/Copy/Paste/Delete/Select All to the currently focused
+    /// inline text field (if any). Returns true if a text field handled it.
+    fn dispatch_text_edit(&mut self, op: crate::widgets::text_input::TextEditOp, window: &Window, cx: &mut Context<Self>) -> bool {
+        if let Some((_, input)) = self.inspector.editing_slider.as_mut()
+            && input.is_focused(window)
+        {
+            input.handle_edit_op(op, cx);
+            return true;
+        }
+        if self.inspector.longest_side_input.is_focused(window) {
+            self.inspector.longest_side_input.handle_edit_op(op, cx);
+            return true;
+        }
+        if let Some(picker) = self.inspector.open_color_picker.as_mut()
+            && picker.hex_input.is_focused(window)
+        {
+            if picker.hex_input.handle_edit_op(op, cx) {
+                picker.hex_error = false;
+            }
+            return true;
+        }
+        if self.crop_panel.width.is_focused(window) {
+            self.crop_panel.width.handle_edit_op(op, cx);
+            return true;
+        }
+        if self.crop_panel.height.is_focused(window) {
+            self.crop_panel.height.handle_edit_op(op, cx);
+            return true;
+        }
+        false
     }
 }
 
@@ -1740,16 +1778,31 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &CopyEditsChoosing, _window, cx| {
                 this.copy_edits_choosing(cx);
             }))
-            // Edit › Copy and Paste: the edits, unless a field is being typed
-            // in (the Mac's menu sends them there too; the field has its own).
+            // Edit › Cut / Copy / Paste / Delete / Select All: when a text
+            // input has focus, operate on it (so the Windows menu bar's Edit
+            // items work while typing); otherwise Copy/Paste act on edits.
+            .on_action(cx.listener(|this, _: &EditCut, window, cx| {
+                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::Cut, window, cx) {
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &EditCopy, window, cx| {
-                if !window.context_stack().iter().any(|c| c.contains("TextInput")) {
+                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::Copy, window, cx) {
+                    cx.notify();
+                } else if !window.context_stack().iter().any(|c| c.contains("TextInput")) {
                     this.run_command(library_menu::Command::CopyEdits, None, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &EditPaste, window, cx| {
-                if !window.context_stack().iter().any(|c| c.contains("TextInput")) && this.model.can_paste_edits() {
+                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::Paste, window, cx) {
+                    cx.notify();
+                } else if !window.context_stack().iter().any(|c| c.contains("TextInput")) && this.model.can_paste_edits() {
                     this.run_command(library_menu::Command::PasteEdits, None, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EditDelete, window, cx| {
+                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::Delete, window, cx) {
+                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &PasteEdits, window, cx| {
@@ -1828,8 +1881,10 @@ impl gpui::Render for NegsApp {
                 this.after_model_update(cx);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &EditSelectAll, _window, cx| {
-                if this.selecting() {
+            .on_action(cx.listener(|this, _: &EditSelectAll, window, cx| {
+                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::SelectAll, window, cx) {
+                    cx.notify();
+                } else if this.selecting() {
                     let items = this.model.shown_items();
                     this.model.shelf.selection.select_all(&items);
                     this.model.dirty |= negs_app::model::dirty::CHROME;
@@ -1990,33 +2045,34 @@ pub(crate) fn compare_note(app: &NegsApp, (original, number, place): (bool, Stri
 fn bind_shortcuts(cx: &mut App) {
     let modifier = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
     let non_text = Some("NegsApp && !TextInput && !Modal && !MenuBar");
+    let non_modal = Some("NegsApp && !Modal && !MenuBar");
     cx.bind_keys([
-        KeyBinding::new(&format!("{modifier}-o"), OpenPhoto, None),
-        KeyBinding::new(&format!("{modifier}-s"), SavePreview, None),
-        KeyBinding::new(&format!("{modifier}-shift-e"), ExportPhoto, None),
-        KeyBinding::new(&format!("{modifier}-shift-l"), ExportLut, None),
-        KeyBinding::new(&format!("{modifier}-,"), OpenSettings, None),
+        KeyBinding::new(&format!("{modifier}-o"), OpenPhoto, non_modal),
+        KeyBinding::new(&format!("{modifier}-s"), SavePreview, non_modal),
+        KeyBinding::new(&format!("{modifier}-shift-e"), ExportPhoto, non_modal),
+        KeyBinding::new(&format!("{modifier}-shift-l"), ExportLut, non_modal),
+        KeyBinding::new(&format!("{modifier}-,"), OpenSettings, non_modal),
         KeyBinding::new(&format!("{modifier}-shift-c"), CopyEdits, non_text),
         KeyBinding::new(&format!("{modifier}-shift-v"), PasteEdits, non_text),
         KeyBinding::new(&format!("{modifier}-d"), DuplicatePhoto, non_text),
         KeyBinding::new(&format!("{modifier}-shift-r"), ResetEdits, non_text),
         KeyBinding::new("]", RaiseRating, non_text),
         KeyBinding::new(&format!("{modifier}-shift-o"), ImportPresets, non_text),
-        KeyBinding::new(if cfg!(target_os = "macos") { "ctrl-cmd-f" } else { "f11" }, ToggleFullScreen, None),
+        KeyBinding::new(if cfg!(target_os = "macos") { "ctrl-cmd-f" } else { "f11" }, ToggleFullScreen, non_modal),
         KeyBinding::new("[", LowerRating, non_text),
-        KeyBinding::new(&format!("{modifier}-z"), UndoAction, None),
-        KeyBinding::new(&format!("{modifier}-shift-z"), RedoAction, None),
+        KeyBinding::new(&format!("{modifier}-z"), UndoAction, non_text),
+        KeyBinding::new(&format!("{modifier}-shift-z"), RedoAction, non_text),
         // Windows' own Redo key.
-        KeyBinding::new("ctrl-y", RedoAction, if cfg!(target_os = "macos") { Some("Never") } else { None }),
+        KeyBinding::new("ctrl-y", RedoAction, if cfg!(target_os = "macos") { Some("Never") } else { non_text }),
         // \ (and O off the Mac) is the window's own, by Original ⌄'s
         // choice: `root_key_down`.
         KeyBinding::new("shift-\\", ToggleSplit, non_text),
         KeyBinding::new("|", ToggleSplit, non_text),
         KeyBinding::new("z", ToggleZoomFit, non_text),
-        KeyBinding::new(&format!("{modifier}-="), ZoomIn, None),
-        KeyBinding::new(&format!("{modifier}-+"), ZoomIn, None),
-        KeyBinding::new(&format!("{modifier}--"), ZoomOut, None),
-        KeyBinding::new(&format!("{modifier}-0"), ZoomFit, None),
+        KeyBinding::new(&format!("{modifier}-="), ZoomIn, non_modal),
+        KeyBinding::new(&format!("{modifier}-+"), ZoomIn, non_modal),
+        KeyBinding::new(&format!("{modifier}--"), ZoomOut, non_modal),
+        KeyBinding::new(&format!("{modifier}-0"), ZoomFit, non_modal),
         KeyBinding::new("0", Rate0, non_text),
         KeyBinding::new("1", Rate1, non_text),
         KeyBinding::new("2", Rate2, non_text),
@@ -2026,11 +2082,11 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("p", FlagPick, non_text),
         KeyBinding::new("x", FlagReject, non_text),
         KeyBinding::new("u", FlagUnflag, non_text),
-        KeyBinding::new(&format!("{modifier}-k"), ToggleCrop, None),
-        KeyBinding::new(&format!("{modifier}-r"), RotatePhoto, None),
+        KeyBinding::new(&format!("{modifier}-k"), ToggleCrop, non_modal),
+        KeyBinding::new(&format!("{modifier}-r"), RotatePhoto, non_modal),
         KeyBinding::new("f", ToggleImageOnly, non_text),
         KeyBinding::new("c", ToggleCompare, non_text),
-        KeyBinding::new(&format!("{modifier}-1"), ZoomActual, None),
+        KeyBinding::new(&format!("{modifier}-1"), ZoomActual, non_modal),
         KeyBinding::new("i", ToggleInspector, non_text),
         KeyBinding::new("g", ToggleGrid, non_text),
         KeyBinding::new(&format!("{modifier}-q"), QuitApp, None),
@@ -2050,16 +2106,16 @@ fn bind_shortcuts(cx: &mut App) {
             KeyBinding::new("alt-shift-cmd-c", CopyEditsChoosing, non_text),
             KeyBinding::new("alt-shift-cmd-v", PastePrevious, non_text),
             KeyBinding::new("alt-cmd-l", ClearFilter, non_text),
-            KeyBinding::new("alt-cmd-r", RotateCounterclockwise, None),
-            KeyBinding::new("alt-cmd-f", ToggleFilmstrip, None),
-            KeyBinding::new("alt-cmd-i", ShowAdjustments, None),
-            KeyBinding::new("alt-cmd-p", ShowPresets, None),
+            KeyBinding::new("alt-cmd-r", RotateCounterclockwise, non_modal),
+            KeyBinding::new("alt-cmd-f", ToggleFilmstrip, non_modal),
+            KeyBinding::new("alt-cmd-i", ShowAdjustments, non_modal),
+            KeyBinding::new("alt-cmd-p", ShowPresets, non_modal),
         ]);
     } else {
         cx.bind_keys([
-            KeyBinding::new("f6", ToggleFilmstrip, None),
-            KeyBinding::new("f7", ShowAdjustments, None),
-            KeyBinding::new("f8", ShowPresets, None),
+            KeyBinding::new("f6", ToggleFilmstrip, non_modal),
+            KeyBinding::new("f7", ShowAdjustments, non_modal),
+            KeyBinding::new("f8", ShowPresets, non_modal),
         ]);
     }
 }
@@ -2079,7 +2135,11 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
         let items = recent
             .iter()
             .zip(recent_actions)
-            .map(|(path, action)| MenuItem::Action { name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(), action, os_action: None })
+            .map(|(path, action)| {
+                let raw = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = if mac { raw } else { raw.replace('&', "&&") };
+                MenuItem::Action { name: name.into(), action, os_action: None }
+            })
             .collect();
         file.push(MenuItem::submenu(Menu { name: "Open &Recent".into(), items }));
     }
@@ -2404,15 +2464,21 @@ fn main() {
 
                 let view_for_close = view.clone();
                 window.on_window_should_close(cx, move |window, cx| {
-                    view_for_close.update(cx, |app, cx| {
+                    let (allow, settings) = view_for_close.update(cx, |app, cx| {
                         if app.quit_needs_asking() {
                             app.request_quit(window, cx);
-                            false
+                            (false, None)
                         } else {
                             app.shutdown_cleanly();
-                            true
+                            (true, app.settings_window.take())
                         }
-                    })
+                    });
+                    if allow {
+                        if let Some(handle) = settings {
+                            let _ = handle.update(cx, |_, w, _| w.remove_window());
+                        }
+                    }
+                    allow
                 });
 
                 view

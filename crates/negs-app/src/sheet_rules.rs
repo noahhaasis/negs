@@ -423,6 +423,10 @@ impl ThumbSize {
 
 /// How far either side of the middle of the view thumbnails are read ahead.
 pub const PREFETCH_REACH: usize = 32;
+/// How far either side of the middle of the view thumbnails are developed in
+/// the background (matching `PREFETCH_REACH`, so large folders settle quickly
+/// to 0 % CPU instead of developing thousands of off-screen photographs).
+pub const DEVELOP_REACH: usize = PREFETCH_REACH;
 /// Photographs' shapes are read from their headers this many at a time
 /// (`PhotoAspects.batch`).
 pub const HEADER_BATCH: usize = 48;
@@ -470,15 +474,21 @@ pub struct PumpItem {
 }
 
 /// The order thumbnails are developed in (`pumpThumbnails`): those on
-/// screen first (in folder order), then the rest outward from the middle
-/// of the view (or the open photograph); in Low Power those on screen only.
+/// screen first (in folder order), then those within `DEVELOP_REACH` outward
+/// from the middle of the view (or the open photograph); in Low Power those on
+/// screen only.
 pub fn pump_order(items: &[PumpItem], low_power: bool) -> Vec<usize> {
     let on_screen: Vec<usize> = items.iter().enumerate().filter(|(_, i)| i.on_screen && !i.open).map(|(n, _)| n).collect();
     let centre = thumbnail_centre(&on_screen, items.iter().position(|i| i.open));
     let wanted = |i: &PumpItem| i.look && !i.open && !i.done;
     let mut order: Vec<usize> = items.iter().enumerate().filter(|(_, i)| i.on_screen && wanted(i)).map(|(n, _)| n).collect();
-    if !low_power {
-        let rest = items.iter().enumerate().filter(|(_, i)| !i.on_screen && wanted(i)).map(|(n, _)| (n, n)).collect();
+    if !low_power && !items.is_empty() {
+        let low = centre.saturating_sub(DEVELOP_REACH);
+        let high = (centre + DEVELOP_REACH).min(items.len() - 1);
+        let rest = (low..=high)
+            .filter(|&n| !items[n].on_screen && wanted(&items[n]))
+            .map(|n| (n, n))
+            .collect();
         order.extend(outward(rest, centre));
     }
     order
@@ -1011,6 +1021,18 @@ mod tests {
         }
         assert_eq!(pump_order(&items, false), vec![1, 3, 0, 4, 5, 6, 7]);
         assert_eq!(pump_order(&items, true), Vec::<usize>::new());
+
+        // Large folder: only photographs within DEVELOP_REACH of the view's middle.
+        let mut large: Vec<PumpItem> = (0..200).map(|_| item(false, false, false)).collect();
+        for i in 100..104 {
+            large[i].on_screen = true;
+        }
+        let order = pump_order(&large, false);
+        let centre = 102;
+        assert_eq!(order[..4], [100, 101, 102, 103]);
+        assert_eq!(*order.iter().min().unwrap(), centre - DEVELOP_REACH);
+        assert_eq!(*order.iter().max().unwrap(), centre + DEVELOP_REACH);
+        assert_eq!(order.len(), 2 * DEVELOP_REACH + 1);
     }
 
     #[test]

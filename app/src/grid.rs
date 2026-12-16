@@ -268,6 +268,7 @@ impl Default for GridState {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy)]
 struct Pinching {
     start: f64,

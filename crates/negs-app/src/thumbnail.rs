@@ -46,13 +46,16 @@ mod backend {
     }
 
     fn transform(orientation: u16) -> WICBitmapTransformOptions {
+        // WIC applies flip before rotation when both flags are combined, so
+        // EXIF 5 (transpose = flipH then rot270 CW) and EXIF 7 (transverse =
+        // flipH then rot90 CW) swap 90/270 relative to rotate-then-flip order.
         match orientation {
             2 => WICBitmapTransformFlipHorizontal,
             3 => WICBitmapTransformRotate180,
             4 => WICBitmapTransformFlipVertical,
-            5 => WICBitmapTransformOptions(WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0),
+            5 => WICBitmapTransformOptions(WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0),
             6 => WICBitmapTransformRotate90,
-            7 => WICBitmapTransformOptions(WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0),
+            7 => WICBitmapTransformOptions(WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0),
             8 => WICBitmapTransformRotate270,
             _ => WICBitmapTransformRotate0,
         }
@@ -761,6 +764,7 @@ mod tests {
 
     #[test]
     fn decode_jpeg_applies_all_eight_exif_orientations() {
+        com_thread();
         let jpeg = quadrant_jpeg(32, 16);
         let base = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
         for o in 1u16..=8 {
@@ -795,6 +799,7 @@ mod tests {
 
     #[test]
     fn decode_jpeg_refuses_truncated_input() {
+        com_thread();
         let jpeg = quadrant_jpeg(64, 48);
         assert!(decode_jpeg(&jpeg, 64, None).is_ok());
         assert!(decode_jpeg(&jpeg[..jpeg.len() / 2], 64, None).is_err());

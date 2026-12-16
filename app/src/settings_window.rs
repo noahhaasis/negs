@@ -215,18 +215,19 @@ pub fn hint_text(model: &negs_app::model::Model, theme: ThemeName, hint: Hint) -
 }
 
 /// "4.9 MB", as the Mac's `ByteCountFormatter` in its file style.
-/// The line under the swatches: on the Mac, SwiftUI's (`AppTheme.hint`),
-/// where Darkroom is the default; elsewhere the Windows app's.
+/// The line under the swatches: Darkroom is the default on every platform (L1).
 pub fn theme_hint(theme: ThemeName) -> &'static str {
-    if cfg!(target_os = "macos") {
-        match theme {
-            ThemeName::Darkroom => "Warm black, cream ink and the yellow pencil. The default.",
-            ThemeName::Plain => "Black on light grey in the system font, with plain blue marks. The easiest to read.",
-            ThemeName::PlainDark => "Plain in macOS’s dark greys: light words in the system font, blue marks.",
-            other => other.hint(),
+    match theme {
+        ThemeName::Darkroom => "Warm black, cream ink and the yellow pencil. The default.",
+        ThemeName::Plain => "Black on light grey in the system font, with plain blue marks. The easiest to read.",
+        ThemeName::PlainDark => {
+            if cfg!(target_os = "macos") {
+                "Plain in macOS\u{2019}s dark greys: light words in the system font, blue marks."
+            } else {
+                "Plain in dark greys: light words in the system font, blue marks."
+            }
         }
-    } else {
-        theme.hint()
+        other => other.hint(),
     }
 }
 
@@ -382,6 +383,14 @@ impl SettingsView {
         });
     }
 
+    fn clamped_height(content_h: f32, window: &Window, cx: &App) -> f32 {
+        let want = (content_h + BAND).ceil();
+        match crate::place::max_window_height(window, cx) {
+            Some(max_h) => want.min((max_h - 24.0).max(320.0)).floor(),
+            None => want,
+        }
+    }
+
     /// Shows the waiting page once the window has its height (the frame
     /// that draws the window at its new size draws the page in it), or
     /// after `PAGE_WAIT` if it never gets it.
@@ -392,7 +401,7 @@ impl SettingsView {
             return;
         }
         let have = f32::from(window.viewport_size().height);
-        let fits = self.next_height.is_some_and(|(page, h)| page == wanted && ((h + BAND).ceil() - have).abs() <= 0.5);
+        let fits = self.next_height.is_some_and(|(page, h)| page == wanted && (Self::clamped_height(h, window, cx) - have).abs() <= 1.0);
         let late = self.waiting_since.is_some_and(|t| t.elapsed() >= PAGE_WAIT);
         if fits || late {
             self.shown = wanted;
@@ -1022,8 +1031,8 @@ impl Render for SettingsView {
                     move |b, window, cx| {
                         let h = f32::from(b.size.height) + 50.0;
                         entity.update(cx, |view, _| view.next_height = Some((wanted, h)));
-                        let want = (h + BAND).ceil();
-                        if (want - f32::from(window.viewport_size().height)).abs() > 0.5 {
+                        let want = SettingsView::clamped_height(h, window, cx);
+                        if (want - f32::from(window.viewport_size().height)).abs() > 1.0 {
                             window.resize(size(px(WIDTH), px(want)));
                         } else {
                             // Already the right height: show it in the next frame.
@@ -1051,8 +1060,8 @@ impl Render for SettingsView {
                         view.measured = h;
                         changed
                     });
-                    let want = (h + BAND).ceil();
-                    if changed && !waiting && (want - f32::from(window.viewport_size().height)).abs() > 0.5 {
+                    let want = SettingsView::clamped_height(h, window, cx);
+                    if changed && !waiting && (want - f32::from(window.viewport_size().height)).abs() > 1.0 {
                         window.resize(size(px(WIDTH), px(want)));
                     }
                 },

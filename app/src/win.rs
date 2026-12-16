@@ -3,8 +3,6 @@
 //! - taskbar progress while exporting (`ITaskbarList3`), indeterminate for
 //!   one photograph and counted for a batch, and the button flashing when an
 //!   export finishes while Negs is in the background;
-//! - errors in a TaskDialog titled "Negs", the exporter's log under
-//!   "See details";
 //! - the edits and the session saved when Windows logs off, shuts down or
 //!   restarts for an update (`WM_ENDSESSION`), where no dialog may ask;
 //! - one Negs: a photograph opened from Explorer while Negs runs goes to the
@@ -50,7 +48,6 @@ mod imp {
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-    use windows::Win32::UI::Controls::*;
     use windows::Win32::UI::Shell::{
         DefSubclassProc, ITaskbarList3, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL,
         TaskbarList,
@@ -60,7 +57,7 @@ mod imp {
         GetWindowThreadProcessId, IsIconic, SW_RESTORE, SendMessageW, SetForegroundWindow, SetPropW, ShowWindow, WM_COPYDATA, WM_ENDSESSION,
         WM_QUERYENDSESSION,
     };
-    use windows::core::{HSTRING, PCWSTR, w};
+    use windows::core::{PCWSTR, w};
 
     use super::Progress;
 
@@ -213,10 +210,6 @@ mod imp {
             SendMessageW(main, WM_COPYDATA, WPARAM(0), LPARAM(&data as *const _ as isize));
             true
         }
-    }
-
-    pub fn owner(window: &Window) -> isize {
-        hwnd(window).map_or(0, |h| h.0 as isize)
     }
 }
 

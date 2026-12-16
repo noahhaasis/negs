@@ -234,6 +234,25 @@ pub fn configure_command_below_normal(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
 }
 
+/// Applies Windows 11 Efficiency Mode (EcoQoS) to a background helper so it
+/// prefers efficiency cores and low clocks instead of turbo-boosting while the
+/// user is idle. Best effort: ignored on Windows versions without EcoQoS.
+pub fn apply_background_qos(child: &std::process::Child) {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            HANDLE(child.as_raw_handle()),
+            ProcessPowerThrottling,
+            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
 /// Puts `child`'s GPU work below the app's (`D3DKMTSetProcessSchedulingPriorityClass`,
 /// below normal), so the compositor and the app's own drawing go first.
 /// Best effort: nothing happens where gdi32 hasn't it.
