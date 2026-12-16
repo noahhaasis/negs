@@ -276,8 +276,9 @@ platforms: [handoff-display-profiles.md](handoff-display-profiles.md).
   through ashpd; `FindDeviceByProperty("XRANDR_name")`, first profile's
   `Filename`) on a thread with a 500 ms deadline. Two GPUI 0.2.2 limits shaped
   it: its X11 window panics in `window_handle()`/`display_handle()`
-  (`unimplemented!`), so the backend comes from `cx.compositor_name()` and the
-  X window is found by `_NET_WM_PID`; and its X11 "display" is the whole X
+  (`unimplemented!`; fixed upstream in gpui 0.3.0, zed PR #50768, so the
+  search can go when Negs moves to 0.3), so the backend comes from
+  `cx.compositor_name()` and the X window is found by `_NET_WM_PID`; and its X11 "display" is the whole X
   screen, so the output key is ours (it changes when the window moves to
   another output).
 - **XWayland** counts as Wayland: Automatic gives sRGB ("under XWayland …")
@@ -329,6 +330,8 @@ but Hyprland never manages it, so it never shows. The `gpui-linux-port` build
 did it in 1 of 3 launches; this branch with a chosen file (a few ms more work
 before the first frame) in 4 of 4, with Automatic in 0 of 4. It looks like
 the symptom the X11 section below records as gone after the 0.57 update.
+Handoff: [handoff-xwayland-unmanaged-window.md](handoff-xwayland-unmanaged-window.md).
+Windows: [handoff-display-profiles-windows.md](handoff-display-profiles-windows.md).
 
 ## Flatpak
 
