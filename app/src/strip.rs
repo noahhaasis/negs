@@ -320,7 +320,7 @@ pub fn pump_now(app: &mut NegsApp) {
     }
     let range = app.strip.on_screen();
     let open = app.strip.open_index();
-    app.thumbs.pump(&app.model, &app.strip.cells, range, open);
+    app.thumbs.pump(&mut app.model, &app.strip.cells, range, open);
 }
 
 fn relayout(app: &mut NegsApp) {
@@ -412,7 +412,7 @@ fn request(app: &mut NegsApp) {
         app.thumbs.read_headers(&strip.cells, open.unwrap_or_else(|| rules::thumbnail_centre(&on_screen, None)));
         app.strip.headers_asked_gen = Some(app.thumbs.folder_generation);
     }
-    app.thumbs.pump(&app.model, &app.strip.cells, range, open);
+    app.thumbs.pump(&mut app.model, &app.strip.cells, range, open);
     app.strip.request_synced = app.thumbs.request_revision;
 }
 

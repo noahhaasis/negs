@@ -388,7 +388,7 @@ pub fn pump_now(app: &mut NegsApp) {
     }
     let range = app.grid.on_screen();
     let open = app.grid.cells.iter().position(|c| c.open);
-    app.thumbs.pump(&app.model, &app.grid.cells, range, open);
+    app.thumbs.pump(&mut app.model, &app.grid.cells, range, open);
 }
 
 /// Packs the rows anew; true if they moved. The photograph a third of the
@@ -446,7 +446,7 @@ fn request(app: &mut NegsApp) {
         app.thumbs.read_headers(&grid.cells, centre);
         app.grid.headers_asked_gen = Some(app.thumbs.folder_generation);
     }
-    app.thumbs.pump(&app.model, &app.grid.cells, range, open);
+    app.thumbs.pump(&mut app.model, &app.grid.cells, range, open);
     app.grid.request_synced = app.thumbs.request_revision;
 }
 
@@ -460,7 +460,9 @@ pub fn open(app: &mut NegsApp) {
     }
     app.close_menu();
     // The grid shows the open photograph as edited.
-    app.model.file_open_thumbnail();
+    if let Some(key) = app.model.file_open_thumbnail() {
+        app.thumbs.note_filing(key);
+    }
     // The grid keeps its current photograph in view, filtered out or not.
     if app.model.shelf.selection.current().is_none()
         && let Some(open) = app.model.library_item()

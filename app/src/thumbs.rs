@@ -396,9 +396,11 @@ pub struct Thumbs {
     looked_up: HashSet<String>,
     unreadable: HashSet<PathBuf>,
     queue: Option<Arc<Queue>>,
-    /// Keys found on disk, being developed, or that failed to develop.
+    /// Keys found on disk, being developed, being filed from the open preview,
+    /// or that failed to develop.
     on_disk: HashSet<String>,
     developing: HashSet<String>,
+    filing: HashSet<String>,
     failed: HashSet<String>,
     /// Cloud-only placeholder files skipped by the background pump so idle
     /// background developing doesn't download every RAW in full (on macOS,
@@ -457,6 +459,7 @@ impl Default for Thumbs {
             queue: None,
             on_disk: HashSet::new(),
             developing: HashSet::new(),
+            filing: HashSet::new(),
             failed: HashSet::new(),
             cloud_skipped: HashMap::new(),
             header_cloud: HashSet::new(),
@@ -511,6 +514,12 @@ impl Thumbs {
         self.pump_exhausted = None;
     }
 
+    /// Notes that the open photograph's thumbnail is being filed from its
+    /// preview (`Model::file_open_thumbnail`), so the pump doesn't duplicate it.
+    pub fn note_filing(&mut self, key: String) {
+        self.filing.insert(key);
+    }
+
     /// Lets every cached image go (each is released from the atlas at the
     /// next paint), and forgets what's being read.
     pub fn clear(&mut self) {
@@ -522,6 +531,7 @@ impl Thumbs {
         self.cropped_keys.clear();
         self.reading.clear();
         self.looked_up.clear();
+        self.filing.clear();
         if let Some(queue) = &self.queue {
             queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -541,6 +551,7 @@ impl Thumbs {
         self.failed.clear();
         self.cloud_skipped.clear();
         self.looked_up.clear();
+        self.filing.clear();
         self.redo = self.edited.keys().cloned().collect();
         self.pump_exhausted = None;
         self.request_revision += 1;
@@ -608,9 +619,11 @@ impl Thumbs {
                     self.reading.remove(&read);
                 }
                 self.on_disk.insert(key.clone());
+                self.filing.remove(&key);
                 if filed {
                     self.stats.filed += 1;
                     self.failed.remove(&key);
+                    self.redo.remove(&key);
                 }
                 if epoch != now {
                     self.stats.dropped_stale += 1;
@@ -813,8 +826,11 @@ impl Thumbs {
 
     /// Develops what's missing within `on_screen` and `±DEVELOP_REACH`, in the
     /// exact order of `rules::pump_order`, without cloning or sorting all
-    /// items. `on_screen` and `open` index `cells`.
-    pub fn pump(&mut self, model: &Model, cells: &[crate::strip::Cell], on_screen: std::ops::Range<usize>, open: Option<usize>) {
+    /// items. `on_screen` and `open` index `cells`. The open photograph's own
+    /// thumbnail is filed from its settled preview when clean (costing no
+    /// background develop), with the background pump as a fallback in the grid
+    /// if no matching preview is kept.
+    pub fn pump(&mut self, model: &mut Model, cells: &[crate::strip::Cell], on_screen: std::ops::Range<usize>, open: Option<usize>) {
         if self.held {
             return;
         }
@@ -822,18 +838,45 @@ impl Thumbs {
         if self.pump_exhausted.as_ref().is_some_and(|(r, o, lp)| *r == on_screen && *o == open && *lp == low_power) {
             return;
         }
-        let target = rules::helpers(machine::cores(), machine::memory(), low_power);
-        if self.busy >= target {
-            return;
-        }
-        let Some(paths) = model.engine_paths() else { return };
+        let Some(paths) = model.engine_paths().cloned() else { return };
         if model.shelf.library.is_none() {
             return;
         }
         if edited_store::thumbnails().engine().is_none() {
-            return edited_store::read_stamp(paths.clone(), |model| model.dirty |= dirty::STRIP);
+            return edited_store::read_stamp(paths, |model| model.dirty |= dirty::STRIP);
         }
         if !model.render_idle() {
+            return;
+        }
+        // File the open photograph's thumbnail from its settled preview before
+        // checking helper capacity: filing uses the preview already in memory,
+        // so it shouldn't wait behind busy background helpers or stay stuck at
+        // the camera preview when the grid opens early (or while in the strip).
+        let mut open_pending = false;
+        if let Some(open_idx) = open.filter(|&i| i < cells.len()) {
+            let want = &cells[open_idx].want;
+            if let Some(key) = want.key.as_ref() {
+                let done = self.cloud_skipped.get(&want.item.photo).is_some_and(|skipped_key| skipped_key == key)
+                    || self.edited.peek(key).is_some_and(|t| !t.stale && !self.redo.contains(key))
+                    || self.on_disk.contains(key)
+                    || self.developing.contains(key)
+                    || self.filing.contains(key)
+                    || self.failed.contains(key);
+                if !done {
+                    if let Some(filed_key) = model.file_settled_open_thumbnail() {
+                        let matches = filed_key == *key;
+                        self.filing.insert(filed_key);
+                        if !matches {
+                            open_pending = true;
+                        }
+                    } else if !model.render_failed {
+                        open_pending = true;
+                    }
+                }
+            }
+        }
+        let target = rules::helpers(machine::cores(), machine::memory(), low_power);
+        if self.busy >= target {
             return;
         }
         let mut hit_target = false;
@@ -842,7 +885,7 @@ impl Thumbs {
                 hit_target = true;
                 break;
             }
-            if open == Some(index) {
+            if open == Some(index) && !model.shelf.in_grid {
                 continue;
             }
             let want = &cells[index].want;
@@ -851,6 +894,7 @@ impl Thumbs {
                 || self.edited.peek(key).is_some_and(|t| !t.stale && !self.redo.contains(key))
                 || self.on_disk.contains(key)
                 || self.developing.contains(key)
+                || self.filing.contains(key)
                 || self.failed.contains(key);
             if done {
                 continue;
@@ -862,11 +906,17 @@ impl Thumbs {
             // (new key) still re-checks via the worker fallback.
             if self.header_cloud.remove(&want.item.photo) {
                 self.cloud_skipped.insert(want.item.photo.clone(), key);
+                if open == Some(index) {
+                    open_pending = false;
+                }
                 continue;
             }
             self.cloud_skipped.remove(&want.item.photo);
             let Some(job) = develop_job(model, want, key.clone()) else {
                 self.failed.insert(key);
+                if open == Some(index) {
+                    open_pending = false;
+                }
                 continue;
             };
             while self.helpers.len() < target {
@@ -878,10 +928,13 @@ impl Thumbs {
             let engine = self.helpers[self.busy % self.helpers.len()].clone();
             self.busy += 1;
             self.developing.insert(key);
+            if open == Some(index) {
+                open_pending = false;
+            }
             let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1_000_000;
             let _ = std::thread::Builder::new().name("negs-develop".into()).spawn(move || run_develop(engine, job, generation));
         }
-        if !hit_target && self.busy == 0 && !cells.is_empty() && (!on_screen.is_empty() || open.is_some()) {
+        if !hit_target && !open_pending && self.busy == 0 && !cells.is_empty() && (!on_screen.is_empty() || open.is_some()) {
             self.pump_exhausted = Some((on_screen, open, low_power));
         }
         // Fewer helpers in Low Power: the spare one goes once it's idle.
@@ -1663,7 +1716,7 @@ mod tests {
     fn header_cloud_placeholders_skip_without_spawning_helpers_and_exhaust_pump() {
         let _serial = serial();
         let folder = Folder::new("cloud-skip", 5);
-        let model = folder.model();
+        let mut model = folder.model();
         let engine = edited_store::thumbnails().engine();
         edited_store::thumbnails().set_engine(Some("engine-cloud-test".into()));
         let cells = crate::strip::cells(&model, &[]);
@@ -1672,18 +1725,190 @@ mod tests {
         thumbs.arrived(Arrived::Headers { ratios: vec![], cloud_placeholders: cloud_paths.clone() });
         assert_eq!(thumbs.header_cloud.len(), 5);
         if model.engine_paths().is_some() {
-            thumbs.pump(&model, &cells, 0..5, None);
+            thumbs.pump(&mut model, &cells, 0..5, None);
             assert_eq!(thumbs.busy, 0, "cloud placeholders must not spawn develop jobs");
             assert!(thumbs.helpers.is_empty(), "cloud-only folder must not start helper processes");
             assert_eq!(thumbs.cloud_skipped.len(), 5);
             assert!(thumbs.header_cloud.is_empty());
             assert!(thumbs.pump_exhausted.is_some());
             // Scrolling to a different viewport clears the exhausted fast path.
-            thumbs.pump(&model, &cells, 1..5, None);
+            thumbs.pump(&mut model, &cells, 1..5, None);
             assert_eq!(thumbs.pump_exhausted.as_ref().map(|(r, _, _)| r.clone()), Some(1..5));
             thumbs.reset_pump();
             assert!(thumbs.pump_exhausted.is_none());
         }
         edited_store::thumbnails().set_engine(engine);
+    }
+
+    /// Minimal test host forwarding `thumbnail_filed` into `thumbs::filed_from_host`,
+    /// mirroring `GpuiHost` for end-to-end thumbnail pump tests.
+    struct FilingTestHost;
+
+    impl negs_app::host::Host for FilingTestHost {
+        fn post(&self, task: negs_app::host::ModelTask) {
+            negs_app::host::TestHost.post(task);
+        }
+
+        fn after(&self, delay: Duration, task: negs_app::host::TimedModelTask) {
+            negs_app::host::TestHost.after(delay, task);
+        }
+
+        fn thumbnail_filed(&self, key: String, bgra: Vec<u8>, width: u32, height: u32) {
+            filed_from_host(key, bgra, width, height);
+        }
+    }
+
+    /// Reproduces opening a folder of photographs: the first photograph is open
+    /// and selected (`open = Some(0)`). As thumbnails develop one by one, the
+    /// open/selected photograph must ALSO get a developed thumbnail — filed
+    /// from its settled preview rather than staying at its camera preview —
+    /// both in the strip and in the grid (including with brightness match on,
+    /// mid-edit unsaved changes, emptied cache, and grid fallback when no
+    /// matching preview is kept).
+    #[test]
+    fn opening_a_folder_also_develops_the_selected_open_photograph() {
+        let _serial = serial();
+        negs_app::host::register(Arc::new(FilingTestHost));
+        let dir = std::env::temp_dir().join(format!("negs-gpui-open-thumb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbImage::from_fn(96, 64, |x, y| image::Rgb([(x * 2) as u8, (y * 3) as u8, 120]));
+        let mut photos = Vec::new();
+        for i in 0..4 {
+            let p = dir.join(format!("DSC{i:04}.png"));
+            img.save(&p).unwrap();
+            photos.push(p);
+        }
+
+        let wait_idle = |model: &mut Model| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !model.render_idle() && std::time::Instant::now() < deadline {
+                if !negs_app::host::testing::run_posted(model) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert!(model.render_idle() && model.preview_current, "open photo settled");
+        };
+
+        let pump_until = |model: &mut Model, thumbs: &mut Thumbs, cells: &[crate::strip::Cell]| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                while negs_app::host::testing::run_posted(model) {}
+                thumbs.drain();
+                thumbs.pump(model, cells, 0..cells.len(), Some(0));
+                let all_done = cells.iter().all(|c| {
+                    let key = c.want.key.as_ref().unwrap();
+                    thumbs.edited.peek(key).is_some_and(|t| !t.stale && !thumbs.redo.contains(key))
+                });
+                if all_done || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // Use real defaults including brightness matching (`match_new_photos = true`).
+        let mut prefs = negs_app::session::Preferences::default();
+        prefs.match_new_photos = true;
+        let mut model = Model::new(prefs);
+        model.shelf.enabled = true;
+        model.launch();
+        if model.engine_paths().is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !model.has_catalog() && std::time::Instant::now() < deadline {
+            if !negs_app::host::testing::run_posted(&mut model) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(model.has_catalog(), "helper catalog loaded");
+
+        let old_engine = edited_store::thumbnails().engine();
+        let stamp = format!("open-thumb-test-{}", std::process::id());
+        edited_store::thumbnails().set_engine(Some(stamp));
+
+        // 1. Open folder, press G early (or already in grid) before photos[0] finishes developing.
+        assert!(model.open_folder(&dir));
+        model.shelf.in_grid = true;
+        assert!(model.file_open_thumbnail().is_none(), "not settled yet when grid opened early");
+        wait_idle(&mut model);
+
+        let cells = crate::strip::cells(&model, &[]);
+        assert_eq!(cells.len(), 4);
+        assert!(cells[0].open, "first photo is the open/selected one");
+        let mut thumbs = Thumbs::default();
+        thumbs.drain();
+
+        pump_until(&mut model, &mut thumbs, &cells);
+        let developed: Vec<bool> = cells.iter().map(|c| thumbs.edited.contains(c.want.key.as_ref().unwrap())).collect();
+        assert_eq!(developed, vec![true, true, true, true], "grid: every thumbnail including the selected open photo must develop");
+        assert_eq!(thumbs.stats.filed, 1, "open photo was filed from its settled preview, not re-developed");
+        assert_eq!(thumbs.stats.developed, 3, "only the other 3 photos used background helpers");
+
+        // 2. Edit view (strip): after emptying the cache, the open photo is re-filed
+        //    alongside the rest, and cleared from `redo`.
+        model.shelf.in_grid = false;
+        let mut cleanup_keys: Vec<String> = cells.iter().filter_map(|c| c.want.key.clone()).collect();
+        for key in &cleanup_keys {
+            let _ = std::fs::remove_file(edited_store::thumbnails().path(key));
+        }
+        thumbs.emptied();
+        pump_until(&mut model, &mut thumbs, &cells);
+        assert!(!thumbs.redo.contains(cells[0].want.key.as_ref().unwrap()), "re-filed open photo cleared from redo");
+        assert_eq!(thumbs.stats.filed, 2, "strip: open photo re-filed from settled preview");
+
+        // 3. Mid-edit in strip: unsaved edits must NOT trigger a sidecar write or
+        //    file under the stale look; once saved, the new thumbnail is filed.
+        let prev_key = cells[0].want.key.clone().unwrap();
+        let other_film = if model.state.film == "kodak_gold_200" { "kodak_portra_400" } else { "kodak_gold_200" };
+        model.choose_film(other_film);
+        wait_idle(&mut model);
+        assert!(model.file_settled_open_thumbnail().is_none(), "unsaved edit must not file or force-save");
+        assert!(model.shelf.library.as_ref().unwrap().unsaved(), "sidecar still unsaved");
+
+        model.library_save();
+        assert!(!model.shelf.library.as_ref().unwrap().unsaved());
+        let cells_after_edit = crate::strip::cells(&model, &[]);
+        let new_key = cells_after_edit[0].want.key.clone().unwrap();
+        assert_ne!(new_key, prev_key);
+        cleanup_keys.push(new_key.clone());
+        thumbs.reset_pump();
+        pump_until(&mut model, &mut thumbs, &cells_after_edit);
+        assert!(thumbs.edited.contains(&new_key), "saved edit filed for open photo in strip");
+        assert_eq!(thumbs.stats.filed, 3);
+
+        // 4. Grid fallback when the settled preview doesn't match the new key (e.g.
+        //    default film stock changed while in grid on an unedited photo): the
+        //    background pump still develops the open photo instead of leaving it stuck.
+        let _ = std::fs::remove_file(negs_library::sidecar::sidecar_path(&photos[0]));
+        assert!(model.open_folder(&dir));
+        wait_idle(&mut model);
+        model.shelf.in_grid = true;
+        // Change the library's unedited default film without re-rendering the open photo.
+        let alt_film = if model.state.film == "kodak_gold_200" { "kodak_portra_400" } else { "kodak_gold_200" };
+        {
+            let library = model.shelf.library.as_mut().unwrap();
+            let mut defaults = library.defaults().clone();
+            defaults.new_photo_film = alt_film.into();
+            library.set_defaults(defaults);
+        }
+        assert!(model.file_settled_open_thumbnail().is_none(), "mismatched default must not file old preview");
+        let cells_mismatch = crate::strip::cells(&model, &[]);
+        let mismatch_key = cells_mismatch[0].want.key.clone().unwrap();
+        cleanup_keys.push(mismatch_key.clone());
+        let _ = std::fs::remove_file(edited_store::thumbnails().path(&mismatch_key));
+        thumbs.reset_pump();
+        pump_until(&mut model, &mut thumbs, &cells_mismatch);
+        assert!(thumbs.edited.contains(&mismatch_key), "grid fallback developed open photo when kept preview couldn't be reused");
+
+        thumbs.shutdown();
+        model.shutdown();
+        for key in &cleanup_keys {
+            let _ = std::fs::remove_file(edited_store::thumbnails().path(key));
+        }
+        edited_store::thumbnails().set_engine(old_engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

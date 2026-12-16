@@ -2206,7 +2206,7 @@ impl Model {
         }
         // Its thumbnail is filed from the develop on screen, which is kept
         // for it too.
-        let thumbnail = self.open_thumbnail();
+        let thumbnail = self.open_thumbnail(true);
         let kept = self.kept.take().filter(|k| k.revision == self.revision && k.generation == self.source_generation && self.preview_current);
         let left = self.library_item();
         // A session restored at launch, rather than the library's edits.
@@ -2376,19 +2376,33 @@ impl Model {
     }
 
     /// Files the open photograph's thumbnail from its preview, as the grid
-    /// shows (`showGrid`): its edits are saved first.
-    pub fn file_open_thumbnail(&mut self) {
-        if let Some(thumbnail) = self.open_thumbnail() {
-            thumbnail.file();
-        }
+    /// shows (`showGrid`): its edits are saved first. Returns the key being
+    /// filed, if any.
+    pub fn file_open_thumbnail(&mut self) -> Option<String> {
+        let thumbnail = self.open_thumbnail(true)?;
+        let key = thumbnail.key.clone();
+        thumbnail.file();
+        Some(key)
+    }
+
+    /// Files the open photograph's thumbnail from its settled preview if its
+    /// edits are already saved (or it has none), without writing a sidecar.
+    /// Returns the key being filed, if any.
+    pub fn file_settled_open_thumbnail(&mut self) -> Option<String> {
+        let thumbnail = self.open_thumbnail(false)?;
+        let key = thumbnail.key.clone();
+        thumbnail.file();
+        Some(key)
     }
 
     /// The open photograph's thumbnail to file, under the Mac's conditions
     /// (`saveOpenThumbnail`): its develop settled for the edits shown (no
     /// interactive frame, no crop under way, no brightness match waiting),
     /// and those edits saved, so the thumbnail is filed under their look;
-    /// without stored edits, only when it shows none. Saves them first.
-    fn open_thumbnail(&mut self) -> Option<OpenThumbnail> {
+    /// without stored edits, only when it shows what a new photograph opens
+    /// with. When `save` is true, saves unsaved edits first; otherwise only
+    /// syncs in-memory state and skips if unsaved edits are still pending.
+    fn open_thumbnail(&mut self, save: bool) -> Option<OpenThumbnail> {
         let item = self.library_item()?;
         let settled = self.preview_current && !self.showing_interactive_frame && self.crop_session.is_none() && !self.brightness_match_pending() && self.previews.tray.is_none();
         let kept = self.kept.as_ref().filter(|k| settled && k.revision == self.revision && k.generation == self.source_generation)?;
@@ -2396,18 +2410,22 @@ impl Model {
         if self.library_blocked() {
             return None;
         }
-        self.library_save();
+        if save {
+            self.library_save();
+        } else {
+            self.library_sync();
+        }
         let library = self.shelf.library.as_ref()?;
         if library.open_item() != Some(&item) || library.unsaved() {
             return None;
         }
         let file = library.file(&item)?;
-        let unedited;
         let look = match library.look(&item) {
             Some(look) => look,
-            None if !library.open_edited() => {
-                unedited = negs_library::thumbnail::unedited_look(&library.unedited_state());
-                &unedited
+            None if !library.open_edited()
+                && library.state().is_some_and(|s| negs_library::thumbnail::unedited_look(s) == library.unedited_look()) =>
+            {
+                library.unedited_look()
             }
             None => return None,
         };
