@@ -419,19 +419,39 @@ pub mod linux_ui_font {
             let run = |cmd: &str, args: &[&str]| {
                 Command::new(cmd).args(args).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             };
+            // In the Flatpak, gsettings reads the sandbox's own settings
+            // (defaults): the desktop's come through the Settings portal.
+            let sandboxed = std::path::Path::new("/.flatpak-info").exists();
+            let setting = |key: &str| {
+                if sandboxed {
+                    let read = |method: &str| {
+                        run("gdbus", &["call", "--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop", "--method", method, "org.gnome.desktop.interface", key])
+                    };
+                    read("org.freedesktop.portal.Settings.ReadOne").or_else(|| read("org.freedesktop.portal.Settings.Read")).map(|reply| portal_value(&reply))
+                } else {
+                    run("gsettings", &["get", "org.gnome.desktop.interface", key]).map(|v| v.trim_matches('\'').to_string())
+                }
+            };
             let mut out = Vec::new();
-            if let Some(gnome) = run("gsettings", &["get", "org.gnome.desktop.interface", "font-name"]) {
-                out.push(gnome.trim_matches('\'').to_string());
+            if let Some(gnome) = setting("font-name") {
+                out.push(gnome);
             }
             if let Some(fc) = run("fc-match", &["-f", "%{family[0]}", "sans-serif"]) {
                 out.push(fc);
             }
-            if run("gsettings", &["get", "org.gnome.desktop.interface", "enable-animations"]).as_deref() == Some("false") {
+            if setting("enable-animations").as_deref() == Some("false") {
                 crate::motion::set_linux_reduced(true);
             }
             out
         });
         *PROBE.lock().unwrap() = Some(handle);
+    }
+
+    /// The value in `gdbus call`'s reply to the Settings portal: ReadOne's
+    /// `(<'Adwaita Sans 11'>,)`, or the older Read's `(<<false>>,)`.
+    pub(crate) fn portal_value(reply: &str) -> String {
+        let v = reply.trim().trim_start_matches('(').trim_end_matches(')').trim_end_matches(',');
+        v.trim_start_matches('<').trim_end_matches('>').trim_matches('\'').to_string()
     }
 
     /// The first installed family of the probe's answers, a Pango
@@ -559,6 +579,14 @@ mod tests {
         assert_eq!(pick(&["Noto Sans Bold Italic 10"]).as_deref(), Some("Noto Sans"));
         assert_eq!(pick(&["Missing Font 11", "Liberation Sans"]).as_deref(), Some("Liberation Sans"));
         assert_eq!(pick(&[]).as_deref(), Some("Adwaita Sans"));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn linux_settings_portal_replies() {
+        assert_eq!(linux_ui_font::portal_value("(<'Adwaita Sans 11'>,)"), "Adwaita Sans 11");
+        assert_eq!(linux_ui_font::portal_value("(<<false>>,)\n"), "false");
+        assert_eq!(linux_ui_font::portal_value("(<true>,)"), "true");
     }
 
     #[test]
