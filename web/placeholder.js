@@ -1,5 +1,5 @@
 // Something to show at once while the engine develops a photograph, as the
-// desktop apps do (Linux linux/src/photo.rs `decode`): the browser's own
+// desktop apps do: the browser's own
 // decode of a JPEG or PNG, or for a camera RAW the camera's JPEG preview
 // inside it. The engine's decode of a 24 MP RAW takes seconds; this takes
 // tens of milliseconds, decoded off the main thread by createImageBitmap.

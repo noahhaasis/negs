@@ -1,11 +1,15 @@
 # Linux Flatpak and AppImage
 
 Negs for Linux ships in three forms, all from the same source and the same
-payload layout ([`linux/stage.py`](../linux/stage.py)):
+payload layout ([`linux/stage.py`](../linux/stage.py)). After 0.21 the app in
+them is the GPUI app the Mac and Windows ship (`app/`); the GTK4 app
+(`linux/src`) was removed on 2026-12-16. The app needs no toolkit: Wayland or X11,
+xkbcommon, fontconfig and a Vulkan driver (Mesa's lavapipe works without a
+GPU, slowly).
 
 | Format | For | Built on | Updates |
 | --- | --- | --- | --- |
-| Arch package / per-user bundle | Arch and Omarchy | Arch container, system GTK | `get-negs.sh`, AUR, Omarchy |
+| Arch package / per-user bundle | Arch and Omarchy | Arch container | `get-negs.sh`, AUR, Omarchy |
 | Flatpak | any distribution with Flatpak | GNOME 51 runtime | install the newer GitHub bundle; Flathub if accepted |
 | AppImage | portable download | Ubuntu 24.04 baseline | download the newer AppImage |
 
@@ -14,6 +18,11 @@ The application ID is `io.github.noahhaasis.negs` in every format (it was
 `~/.config/negs` and `~/.cache/negs` for the Arch package and the AppImage, and
 in `~/.var/app/io.github.noahhaasis.negs/` for the Flatpak, which can't read
 the others. Export presets from one and import them into the other to move them.
+The first launch after the GTK app brings its presets and settings over
+(`crates/negs-app/src/gtk_import.rs`): the presets from
+`~/.local/share/negs/presets` into `~/.config/negs/Presets`, the settings from
+its `session.json` into `settings.json`; the old file stays as
+`session-gtk.json`.
 
 This document describes what was built and how it was tested. The
 [plan](linux-distribution-plan.md) records the design and the review behind it.
@@ -31,18 +40,15 @@ PREFIX/share/icons/hicolor/{128x128,256x256,512x512}/apps/io.github.noahhaasis.n
 PREFIX/share/licenses/negs/           GPL, Barlow OFL, Rust crate notices, bundled libraries
 ```
 
-- Distribution builds use `NEGS_PACKAGED=1`, which compiles the GUI with the
-  `packaged` feature: it never falls back to the build machine's checkout for
-  helpers or data. The installed GUI also finds `../../share/negs/data` from
-  `lib/negs/`, and each launcher sets `NEGS_DATA_DIR` and `NEGS_PACKAGE_ROOT`.
+- The app finds its executables beside itself in `lib/negs/` and its data in
+  `../../share/negs/data` (or `NEGS_DATA_DIR`, which each launcher sets with
+  `NEGS_PACKAGE_ROOT`). A source checkout is only searched when the app runs
+  from inside one.
 - `linux/build.sh` takes `NEGS_TOOLCHAIN` (empty: plain `cargo` from an SDK;
   default `+1.93.1` through rustup), `NEGS_ENGINE_TARGET_DIR` and
   `NEGS_UI_TARGET_DIR`. The helper/Fast and Reference builds stay separate.
-- The preview cache keys packaged builds on `payload.json` rather than file
-  paths and inodes, so an AppImage keeps cache hits although it mounts at a new
-  path each launch. Any changed executable, library or data file replaces the
-  digest. Vulkan ICDs are also read from `XDG_DATA_DIRS`, which covers Flatpak
-  GL extensions.
+- Vulkan ICDs are also read from `XDG_DATA_DIRS`, which covers Flatpak GL
+  extensions.
 - Only the native launcher installs the Omarchy opacity rule. Flatpak and
   AppImage write no desktop configuration. On Omarchy, the native rule now
   matches both the old and new IDs; Flatpak and AppImage users who want photos
@@ -50,9 +56,8 @@ PREFIX/share/licenses/negs/           GPL, Barlow OFL, Rust crate notices, bundl
   [`linux/omarchy/negs-window-rules.lua`](../linux/omarchy/negs-window-rules.lua).
 - `linux/install.py` removes unmodified files from an older install that the
   new bundle no longer ships, such as the old desktop entry and icon.
-- The About dialog shows the Cargo version and which format is running.
-  `linux/release.py metadata` fails unless both Cargo versions, the tag and the
-  newest metainfo release agree.
+- `linux/release.py metadata` fails unless the root and app Cargo versions,
+  the tag and the newest metainfo release agree.
 - `linux/notices.py` writes the licence texts of every crate compiled into the
   four executables (`THIRD-PARTY-RUST.txt`).
 
@@ -65,45 +70,36 @@ Files: [`linux/flatpak/`](../linux/flatpak/).
   OpenBLAS 0.3.34 is built from source with `DYNAMIC_ARCH=1 TARGET=GENERIC
   NUM_THREADS=128 USE_OPENMP=0 USE_THREAD=1 NO_AFFINITY=1 ONLY_CBLAS=1 NO_STATIC=1`
   (the AppImage uses the same settings).
-- Both Cargo lockfiles are vendored through `cargo-sources.json` and
-  `cargo-sources-linux.json`, written by
+- Both Cargo lockfiles (the engine's and the app's) are vendored through
+  `cargo-sources.json` and `cargo-sources-app.json`, written by
   [`cargo_sources.py`](../linux/flatpak/cargo_sources.py). It accepts only
   crates.io packages, so a git or other-registry dependency fails generation
   instead of reaching for the network. CI runs it with `--check`. Regenerate
   after any lockfile change. The build is offline.
-- Permissions: `--share=ipc --socket=wayland --socket=fallback-x11 --device=dri`.
-  No home, host, network or session-bus access. Files come through portals:
-  - **Open Photograph** grants one file. The film strip then shows only it.
-  - **Open Folder…** (new, every format) grants a folder, so the film strip
-    shows all of its photographs. It opens the first one.
-  - Save and export keep the GTK save dialog. Tested on the real document
-    portal: writing a hidden staging file next to the target and renaming it
-    over the target works for new files, replaced files and folder grants
-    ([results](#tested)). Export stays atomic.
-- **Protecting the original.** One host file seen through two portal grants
-  (say, opened as a single file, then saved into a folder grant) has two
-  different inode numbers, so the native inode check alone would let an export
-  replace the original. [`linux/src/portal.rs`](../linux/src/portal.rs)
-  compares the portal's host path (the `user.document-portal.host-path`
-  attribute, else `Documents.GetHostPaths`). If either path can't be
-  identified and the destination exists, Negs refuses and asks for another
-  filename. Host paths are only used to compare and display, never to open files.
-- Crash cleanup records live in `$XDG_RUNTIME_DIR/app/io.github.noahhaasis.negs/negs`,
-  the runtime directory Flatpak shares between instances.
-- "Show presets folder" opens through the OpenURI portal.
-
+- Permissions: `--share=ipc --socket=wayland --socket=fallback-x11 --device=dri
+  --filesystem=home --filesystem=/media --filesystem=/run/media --filesystem=/mnt
+  --talk-name=org.freedesktop.FileManager1`. The GTK app's Flatpak had no
+  file access beyond portal grants. The app now keeps edits and ratings in a
+  sidecar beside each photo (`IMG_0412.CR3.negs`), lists the photo's folder in
+  the film strip and moves deleted photos to the Trash: a single-file portal
+  grant allows none of that. Photo editors on Flathub with sidecars do the same
+  (darktable has `--filesystem=host`). Files the dialogs return inside these
+  folders are real paths; elsewhere the document portal still applies.
+- In the sandbox the Trash is the host's (`HOST_XDG_DATA_HOME/Trash`, which
+  the home permission reaches), Show in Files talks to the file manager, and
+  the single-instance socket is in `$XDG_RUNTIME_DIR/app/<id>`, the runtime
+  folder Flatpak shares between instances.
 Build, install and check locally (needs `flatpak` and `flatpak-builder`):
 
 ```sh
 bash linux/flatpak/build.sh target/flatpak/out      # writes negs-VERSION-linux-x86_64.flatpak
 bash linux/flatpak/verify.sh target/flatpak/out/negs-*-linux-x86_64.flatpak
-python3 linux/check_engine.py --flatpak io.github.noahhaasis.negs   # real Wayland/GPU audit
 flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest linux/flatpak/io.github.noahhaasis.negs.json
 ```
 
 `verify.sh` installs the bundle for the current user, runs the payload and CPU
 engine checks inside the sandbox with read-only access to the check scripts
-only, and starts and quits the GUI.
+only, and starts and quits the GUI (`NEGS_QUIT_AFTER_MS`).
 
 Installing the GitHub bundle:
 
@@ -122,71 +118,46 @@ Files: [`linux/appimage/`](../linux/appimage/).
 - Built in `ubuntu:24.04` pinned by digest. The binaries need at most Ubuntu
   24.04's glibc (the build records the actual symbol floor in
   `library-ledger.json`).
-- **GTK.** Negs needs GTK 4.16 and libadwaita 1.6. GTK 4.16.13 is the newest
-  series that builds against Ubuntu 24.04's own GLib, Pango, cairo, HarfBuzz and
-  Wayland libraries. 4.18 and later need newer cairo, HarfBuzz and Wayland,
-  which would have to be bundled. A bundled Wayland or HarfBuzz is exactly what
-  host graphics drivers and fonts would then load in place of their own. So
-  the AppImage bundles GTK 4.16.13, libadwaita 1.6.10 and OpenBLAS 0.3.34 and
-  takes everything drivers share from the host. GTK 4.16 is past upstream's
-  maintenance window. Security fixes therefore mean rebuilding with a newer
-  stack or raising the baseline; review this at every runtime refresh.
-- **libjpeg.** GTK links `libjpeg.so.8`, which Fedora doesn't ship (it has
-  `libjpeg.so.62`), so it is bundled. Ubuntu's libjpeg-turbo 2.1 can't be the
-  bundled copy: once loaded it also serves host libraries, and Arch's libtiff
-  needs the 12-bit API of libjpeg-turbo 3. The AppImage builds libjpeg-turbo
-  3.2.0, a superset of both.
-- **libadwaita patch.** libadwaita 1.6 links libappstream, which would bring
-  curl, libxml2 and ICU. Arch has already moved libxml2 to a new soname, so
-  those can't come from the host either. AppStream is only used by
-  `adw_about_*_new_from_appdata()`, which Negs doesn't call.
-  [`libadwaita-optional-appstream.patch`](../linux/appimage/libadwaita-optional-appstream.patch)
-  makes it optional.
+- **No toolkit to bundle.** The GTK app's AppImage built GTK 4.16, libadwaita
+  1.6 and libjpeg-turbo 3 into a private prefix (and patched libadwaita) so
+  they never clashed with the host's. The app needs none of that. Only
+  OpenBLAS 0.3.34 is built and bundled, for the engine.
 - **Which libraries are bundled.** [`bundle.py`](../linux/appimage/bundle.py)
   keeps an explicit host list by soname: glibc, the compiler runtime, GLib,
   Pango/HarfBuzz/fontconfig/freetype, cairo, gdk-pixbuf, libpng/libtiff, zlib,
-  Wayland, X11/xcb, EGL/GL/Vulkan loaders, DRM/GBM, zstd, expat and similar.
+  Wayland, X11/xcb, xkbcommon(-x11), D-Bus, EGL/GL/Vulkan loaders, DRM/GBM,
+  zstd, expat and similar.
   Everything else is copied in and gets a relative RUNPATH; nothing sets
   `LD_LIBRARY_PATH`. The build fails if any bundled object resolves a
   non-host library from outside the AppDir. The ledger lists each bundled
   library and which executables need which host library.
-- GTK is built with a private prefix (`/opt/negs-gtk`), without Vulkan, media,
-  printing or introspection, so it never loads host GTK modules. AppRun
-  prepends the AppDir to `XDG_DATA_DIRS` for GTK's compiled GSettings schemas
-  (the file chooser needs them) and the Adwaita symbolic icons, which are
-  bundled for hosts without Adwaita. The originals are saved as `NEGS_ORIG_*`
-  and restored for programs Negs starts, such as the file manager.
+- AppRun only sets `NEGS_DATA_DIR` and `NEGS_PACKAGE_ROOT`; libraries are
+  found through RUNPATH, so programs Negs starts (file manager, `xdg-open`)
+  see the user's environment unchanged.
 - Runtime: the static type-2 runtime `20251108` (sha256 pinned). It mounts with
   `fusermount3` or `fusermount` and doesn't need libfuse2. Without FUSE, run
   `./Negs-*.AppImage --appimage-extract-and-run`.
-- **Display backend.** Unless `GDK_BACKEND` is already set, AppRun selects
-  `x11,wayland` when `DISPLAY` is nonempty. This prefers X11/XWayland and
-  avoids the reported 0.13.0 crash in bundled GTK on some Wayland desktops.
-  GTK can still try Wayland if it cannot open the X display; this does not
-  recover from a crash after a backend has opened. Without `DISPLAY`, GTK's
-  default selection remains in effect. Use `GDK_BACKEND=wayland ./Negs-*.AppImage`
-  to opt into native Wayland. The original backend environment is restored for
-  host programs launched by Negs. This is a compatibility workaround, not a
-  confirmed fix to the underlying GTK bug; the report has no symbolized stack.
-  XWayland presentation and scaling can differ from native Wayland.
-
+- **Display backend.** The app uses Wayland when `WAYLAND_DISPLAY` is set,
+  else X11. The GTK AppImage's preference for X11 (a crash in bundled GTK
+  4.16 on some Wayland desktops) is gone with GTK.
 Build and check locally (needs Docker):
 
 ```sh
 python3 linux/release.py prepare --out target/appimage/release   # committed checkout only
 bash linux/appimage/package.sh target/appimage/release/assets/negs-VERSION.tar.gz target/appimage/out
 bash linux/appimage/smoke.sh target/appimage/out/Negs-VERSION-x86_64.AppImage ubuntu fedora arch
-python3 linux/check_engine.py --appimage target/appimage/out/Negs-VERSION-x86_64.AppImage
 ```
 
 `smoke.sh` runs the AppImage in clean Ubuntu 24.04, Fedora 43 and Arch
 containers that have an ordinary desktop library set but no GTK 4, libadwaita
 or OpenBLAS: payload and CPU engine checks on the extracted payload, then a GUI
-start and quit under Xvfb through extract-and-run.
+start and quit under Xvfb (an X11 server) with Mesa's software Vulkan, through
+extract-and-run. The window must reach the screen: the startup report must say
+`first_window_composited`.
 
-The build also writes `negs-VERSION-appimage-sources.tar`: the GTK, libadwaita
-and OpenBLAS sources, the patch and the build scripts. That is the corresponding
-source for the LGPL libraries the AppImage contains. It is published with every release.
+The AppImage contains no LGPL library any more, so the
+`negs-VERSION-appimage-sources.tar` that came with the GTK AppImage is no
+longer written.
 
 ## CI and release
 
@@ -200,9 +171,8 @@ silently. Each format writes its own checksum file (`SHA256SUMS-flatpak`,
 `SHA256SUMS-appimage`), so parallel jobs never overwrite each other's.
 
 CI caches the Flatpak builder state and, for the AppImage, the built
-GTK/libadwaita/OpenBLAS prefix, source downloads and crates. A cold AppImage
-build compiles GTK, libadwaita and OpenBLAS once per change to
-`linux/appimage/`. CI starts the GUI under Xvfb with the CPU engine; real portal,
+OpenBLAS prefix, source downloads and crates. A cold AppImage build compiles
+OpenBLAS once per change to `linux/appimage/`. CI starts the GUI under Xvfb with the CPU engine; real portal,
 session and GPU checks run on a desktop before tagging (see below).
 
 ## Flathub submission
@@ -218,8 +188,8 @@ governs what can be submitted:
   generated with Flathub's own `flatpak-cargo-generator`.
 - AI-generated code, documentation and packaging in the application must be
   disclosed in the submission, naming the affected parts and their approximate
-  extent. For this work that includes the metainfo and desktop files,
-  `linux/src/portal.rs` and the packaging scripts in `linux/flatpak/` and
+  extent. For this work that includes the metainfo and desktop files, the
+  app's Linux code and the packaging scripts in `linux/flatpak/` and
   `linux/appimage/`. Reviewers may reject a submission based on the extent
   of AI-generated material.
 - AI tools must not open or automate the submission pull request, or write its
@@ -237,6 +207,9 @@ the "Flatpak" section above is reference material on what the app needs:
 permissions, runtime, OpenBLAS options and the offline Cargo build.
 
 ## Tested
+
+The GPUI packages: see [gpui-linux-port.md](gpui-linux-port.md#packages).
+What follows is the GTK app's validation, kept for the portal findings.
 
 Local results on 2026-10-28, on Arch/Omarchy (Hyprland, xdg-desktop-portal
 1.22.1, flatpak 1.18.4, AMD GPU). Evidence is in `target/linux-validation/distribution/`.

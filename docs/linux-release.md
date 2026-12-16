@@ -6,7 +6,8 @@ AppImage, built and checked by the Linux workflow. See
 tested, and for the Flathub submission steps. Flathub review may finish after
 the GitHub release.
 
-The GTK app, persistent engine, f32 Fast exporter and f64 Reference exporter
+Until 2026-12-16 Linux had its own GTK app (`linux/src`, now removed; Linux
+ships the GPUI app, see [linux-app.md](linux-app.md)). The GTK app, persistent engine, f32 Fast exporter and f64 Reference exporter
 were integrated and validated in local Arch packages and per-user bundles
 before the experimental engine changes merged from main. The subsequent Linux
 compatibility update replaces removed grain fields and passes the live-helper

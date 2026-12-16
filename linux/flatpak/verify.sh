@@ -16,7 +16,7 @@ flatpak run --user --filesystem="$root/linux:ro" --filesystem="$root/scripts:ro"
 log=$(mktemp)
 status=0
 timeout 120 flatpak run --user --env=NEGS_PROFILE_DIR=/tmp/negs-smoke --env=NEGS_QUIT_AFTER_MS=12000 \
-    --env=SPEKTRAFILM_BACKEND=cpu "$app" --fresh > "$log" 2>&1 || status=$?
+    --env=SPEKTRAFILM_BACKEND=cpu "$app" > "$log" 2>&1 || status=$?
 cat "$log"
 if [ "$status" -ne 0 ] || grep -E 'CRITICAL|panicked|cannot open shared object' "$log"; then
     echo "GUI smoke test failed (exit $status)" >&2

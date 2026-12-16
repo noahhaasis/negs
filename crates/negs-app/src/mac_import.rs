@@ -144,7 +144,7 @@ pub fn preferences_from_mac(defaults: &Map<String, Value>, home: &Path) -> Prefe
 /// Copies the old app's presets (the preset files and `.order.json`) into
 /// `to`, which mustn't exist yet. Through a staging folder, so a launch
 /// that stops halfway leaves no partial folder behind.
-fn copy_presets(from: &Path, to: &Path) -> std::io::Result<usize> {
+pub(crate) fn copy_presets(from: &Path, to: &Path) -> std::io::Result<usize> {
     let staging = to.with_file_name("Presets.importing");
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;

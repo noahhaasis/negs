@@ -21,7 +21,7 @@ parser.add_argument('--destdir', type=Path, required=True)
 parser.add_argument('--prefix', default='/usr')
 parser.add_argument('--format', choices=['native', 'flatpak', 'appimage'], default='native')
 parser.add_argument('--engine-target', type=Path, default=root / 'target')
-parser.add_argument('--ui-target', type=Path, default=root / 'target/linux-ui')
+parser.add_argument('--ui-target', type=Path, default=root / 'app/target')
 parser.add_argument('--source-archive', type=Path)
 parser.add_argument('--bundle-openblas', type=Path, help='Optional extracted official OpenBLAS /usr tree')
 parser.add_argument('--notices', type=Path, help='Pre-generated Rust crate notices (default: generate)')
@@ -37,7 +37,8 @@ def copy(source, relative, mode=None):
     if mode is not None:
         target.chmod(mode)
 
-copy(args.ui_target / 'release/negs', 'lib/negs/negs', 0o755)
+# The app (`app/`, built as Negs) is lib/negs/negs, as the GTK app was.
+copy(args.ui_target / 'release/Negs', 'lib/negs/negs', 0o755)
 for name in ['spektrafilm', 'spektrafilm-f64', 'spektrafilm-native']:
     copy(args.engine_target / 'release' / name, 'lib/negs/' + name, 0o755)
 shutil.copytree(root / 'data', prefix / 'share/negs/data', dirs_exist_ok=True)
@@ -74,9 +75,9 @@ if args.format == 'native':
 if args.bundle_openblas:
     bundle_openblas(prefix, args.bundle_openblas)
 
-# Immutable payload identity for the preview cache: relocation (an AppImage
-# mount) keeps it, any changed executable, library or data file replaces it.
-version = tomllib.loads((root / 'linux/Cargo.toml').read_text())['package']['version']
+# The payload's version, format and file hashes (the GTK app keyed its
+# preview cache on it; now a record for support and package checks).
+version = tomllib.loads((root / 'app/Cargo.toml').read_text())['package']['version']
 write_identity(prefix, version, args.format)
 if shutil.which('desktop-file-validate'):
     subprocess.run(['desktop-file-validate', prefix / f'share/applications/{APP_ID}.desktop'], check=True)

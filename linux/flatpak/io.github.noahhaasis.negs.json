@@ -11,7 +11,12 @@
     "--share=ipc",
     "--socket=wayland",
     "--socket=fallback-x11",
-    "--device=dri"
+    "--device=dri",
+    "--filesystem=home",
+    "--filesystem=/media",
+    "--filesystem=/run/media",
+    "--filesystem=/mnt",
+    "--talk-name=org.freedesktop.FileManager1"
   ],
   "build-options": {
     "append-path": "/usr/lib/sdk/rust-stable/bin"
@@ -46,20 +51,19 @@
         "env": {
           "CARGO_HOME": "/run/build/negs/cargo",
           "NEGS_TOOLCHAIN": "",
-          "NEGS_PACKAGED": "1",
           "NEGS_CARGO_OFFLINE": "1",
           "NEGS_ENGINE_TARGET_DIR": "/run/build/negs/target",
-          "NEGS_UI_TARGET_DIR": "/run/build/negs/target/linux-ui"
+          "NEGS_UI_TARGET_DIR": "/run/build/negs/app-target"
         }
       },
       "build-commands": [
         "bash linux/build.sh",
-        "python3 linux/stage.py --format flatpak --destdir / --prefix /app --engine-target /run/build/negs/target --ui-target /run/build/negs/target/linux-ui",
+        "python3 linux/stage.py --format flatpak --destdir / --prefix /app --engine-target /run/build/negs/target --ui-target /run/build/negs/app-target",
         "install -Dm755 linux/flatpak/negs-launcher /app/bin/negs"
       ],
       "sources": [
         "cargo-sources.json",
-        "cargo-sources-linux.json",
+        "cargo-sources-app.json",
         {
           "type": "dir",
           "path": "../..",

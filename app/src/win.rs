@@ -11,7 +11,9 @@
 //! - the taskbar button grouped with the Start menu's shortcut
 //!   (AppUserModelID `dev.negs.app`, as `installer.iss` gives it).
 //!
-//! Off Windows these do nothing.
+//! On Linux only one Negs runs per profile too: a second launch hands its
+//! photograph to the first over a Unix socket in `$XDG_RUNTIME_DIR` and
+//! goes. On the Mac these do nothing (Launch Services keeps one Negs).
 
 
 /// What the taskbar button shows.
@@ -213,7 +215,71 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::Progress;
+    use gpui::Window;
+    use std::io::{Read, Write};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+
+    pub fn set_progress(_window: &Window, _progress: Progress) {}
+    pub fn flash_if_background(_window: &Window) {}
+    pub fn hold_lifetime_mutex() {}
+    pub fn set_app_id() {}
+
+    /// One socket per profile, so a test instance (`NEGS_PROFILE_DIR`)
+    /// never hands its photograph to the real Negs.
+    fn socket() -> Option<PathBuf> {
+        use std::hash::{Hash, Hasher};
+        let mut runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?);
+        // Each Flatpak sandbox has its own runtime folder; only
+        // `app/<id>` in it is shared between the app's instances.
+        if let Some(id) = std::env::var_os("FLATPAK_ID").filter(|v| !v.is_empty()) {
+            runtime = runtime.join("app").join(id);
+        }
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        negs_app::platform::settings_dir().hash(&mut hash);
+        Some(runtime.join(format!("negs-{:016x}.sock", hash.finish())))
+    }
+
+    /// The running Negs takes `path` (none: it only comes forward).
+    pub fn forward_to_running(path: Option<&std::path::Path>) -> bool {
+        let Some(socket) = socket() else { return false };
+        let Ok(mut stream) = UnixStream::connect(&socket) else { return false };
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+        let bytes = path.map(|p| p.as_os_str().as_bytes().to_vec()).unwrap_or_default();
+        stream.write_all(&bytes).is_ok() && stream.shutdown(std::net::Shutdown::Write).is_ok()
+    }
+
+    /// Listens for later launches' photographs. The socket of a Negs that
+    /// crashed is still there but refuses connections: it is replaced.
+    pub fn watch_main_window(_window: &Window, _save: Box<dyn FnMut()>) -> Option<async_channel::Receiver<PathBuf>> {
+        if std::env::var_os("NEGS_ALLOW_MULTIPLE").is_some() {
+            return None;
+        }
+        let socket = socket()?;
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).ok()?;
+        let (sender, receiver) = async_channel::unbounded();
+        std::thread::Builder::new()
+            .name("negs-single-instance".into())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut bytes = Vec::new();
+                    if stream.take(64 * 1024).read_to_end(&mut bytes).is_ok() && sender.send_blocking(PathBuf::from(std::ffi::OsString::from_vec(bytes))).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(receiver)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use super::Progress;
     use gpui::Window;

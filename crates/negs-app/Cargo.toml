@@ -11,6 +11,12 @@ edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
+[features]
+# Settings, cache and session in a scratch folder, as this crate's own tests
+# have: the app's tests turn it on (its dev-dependency), so no test run ever
+# writes the user's real profile. Off in every build that ships.
+scratch-profile = []
+
 [dependencies]
 # Crop, border and 35mm geometry, so the canvas cuts the same pixels as the exporter.
 spektrafilm-io = { path = "../spektrafilm-io", default-features = false }
@@ -58,7 +64,19 @@ libc = "0.2"
 icu_normalizer = "2.2"
 icu_properties = "2.2"
 
+# Display profile › Automatic on X11 (`platform/x11_icc.rs`): the XRandR and
+# root window ICC properties, and colord over the system bus. GPUI already
+# brings both (x11rb with randr; zbus through ashpd).
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["randr", "xinerama"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
 # The engine's rawler (spektrafilm-io uses its develop_intermediate_owned);
 # see vendor/README.md.
 [patch.crates-io]
 rawler = { path = "../../vendor/rawler" }
+
+# Linux decodes JPEGs (embedded RAW previews, thumbnails) at a DCT scale, as
+# ImageIO and WIC do on the Mac and Windows (`thumbnail.rs`).
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+jpeg-decoder = { version = "0.3", default-features = false }

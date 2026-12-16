@@ -160,7 +160,7 @@ Windows 包可以用 [`windows/package.ps1`](windows/package.ps1) 从源码构�
 
 ![Negs Linux 应用：罗马黄昏的照片用 Kodak Ektar 100 显影，下方是胶片条，右侧是胶片与相纸控制](docs/readme/linux-app.webp)
 
-原生 GTK4 应用，同一个胶片引擎，x86_64。有三种安装方式；都需要 Vulkan 驱动来加速 GPU（没有时引擎回退到 CPU）。
+与 Mac 和 Windows 上相同的应用，同一个胶片引擎，x86_64。有三种安装方式；都需要 Vulkan 驱动（没有 GPU 时可用 Mesa 的 lavapipe，但较慢）。
 
 **Flatpak**，适用于任何装有 [Flatpak](https://flatpak.org/setup/) 的发行版。下载 [`negs-0.21.0-linux-x86_64.flatpak`](https://github.com/noahhaasis/negs/releases/download/v0.21.0/negs-0.21.0-linux-x86_64.flatpak) 并安装：
 
@@ -168,7 +168,7 @@ Windows 包可以用 [`windows/package.ps1`](windows/package.ps1) 从源码构�
 flatpak install --user negs-0.21.0-linux-x86_64.flatpak
 ```
 
-如果没有 GNOME 运行时，Flatpak 会从 Flathub 获取。Negs 在沙箱中运行：它只能看到你打开的照片和文件夹，别无其他。用**打开文件夹…**可在胶片条里浏览整个文件夹。更新时以同样方式安装新的包。
+如果没有 GNOME 运行时，Flatpak 会从 Flathub 获取。Negs 在沙箱中运行，可访问你的主目录和可移动磁盘，以便把每张照片的编辑保存在照片旁边。更新时以同样方式安装新的包。
 
 **AppImage**，单个文件，在 Ubuntu 24.04 及以上、当前版 Fedora、Arch 及类似发行版上直接运行，无需安装：
 
@@ -178,8 +178,6 @@ chmod +x Negs-0.21.0-x86_64.AppImage
 ```
 
 下载 [`Negs-0.21.0-x86_64.AppImage`](https://github.com/noahhaasis/negs/releases/download/v0.21.0/Negs-0.21.0-x86_64.AppImage)。如果系统没有 FUSE，用 `--appimage-extract-and-run` 运行。更新时下载新的 AppImage。两种方式的设置和预设都保存在 `~/.config/negs`。
-
-AppImage 在可用时优先使用 X11/XWayland，以避开某些 Wayland 桌面上报告的 GTK 崩溃。若仍要用原生 Wayland，以 `GDK_BACKEND=wayland` 运行。
 
 Flatpak 的设置和预设单独保存在 `~/.var/app/io.github.noahhaasis.negs`。在一种版本中导出预设、在另一种中导入即可迁移。[Linux Flatpak 与 AppImage](docs/linux-distribution.md) 讲两者的构建与测试。
 
@@ -191,13 +189,13 @@ Flatpak 的设置和预设单独保存在 `~/.var/app/io.github.noahhaasis.negs`
 curl -fsSL https://raw.githubusercontent.com/noahhaasis/negs/main/linux/get-negs.sh | sh
 ```
 
-它会下载最新 release、校验 SHA-256，并安装到 `~/.local` 下。它面向滚动发行版：release 需要相当新的 glibc（2.44），在 Ubuntu LTS、Debian stable 或自带旧版 glibc 的 Fedora 上无法运行，那些发行版请用 Flatpak 或 AppImage。想先看看再执行的话，[脚本](linux/get-negs.sh)很短。这个用户级包内置 OpenBLAS。Negs 需要 GTK 4.16+、libadwaita 1.6+ 和 GPU 的 Vulkan 驱动（没有时引擎回退到 CPU）。Omarchy 上通常都有；其他发行版：
+它会下载最新 release、校验 SHA-256，并安装到 `~/.local` 下。它面向滚动发行版：release 需要相当新的 glibc（2.44），在 Ubuntu LTS、Debian stable 或自带旧版 glibc 的 Fedora 上无法运行，那些发行版请用 Flatpak 或 AppImage。想先看看再执行的话，[脚本](linux/get-negs.sh)很短。这个用户级包内置 OpenBLAS。Negs 需要 GPU 的 Vulkan 驱动，以及用于打开和保存对话框的 xdg-desktop-portal。Omarchy 上通常都有；其他发行版：
 
 ```sh
-sudo pacman -S --needed gtk4 libadwaita vulkan-icd-loader
+sudo pacman -S --needed vulkan-icd-loader xdg-desktop-portal xdg-desktop-portal-gtk
 ```
 
-运行 `negs`（若 `~/.local/bin` 不在 `PATH` 中则运行 `~/.local/bin/negs`），或从启动器打开。更新时重跑该命令；卸载用 `python3 ~/.local/share/negs/install.py --uninstall`。你的设置和照片会保留。
+运行 `negs`（若 `~/.local/bin` 不在 `PATH` 中则运行 `~/.local/bin/negs`），或从启动器打开。更新时重跑该命令；卸载用 `python3 ~/.local/share/negs/install.py --uninstall`。你的设置和照片会保留。从早先的 GTK 应用更新时，它的预设和设置会自动带过来。
 
 ### Android (支持简体中文)
 
@@ -246,7 +244,7 @@ Web 浏览器：访问 [getnegs.com/try](https://getnegs.com/try/) 即可使用�
 桌面端应用：
 macOS：支持 macOS 14 及以上版本（同时兼容 Apple Silicon 与 Intel 芯片），提供独立 [Mac 客户端](#macos-暂无中文版本)。
 Windows：支持 Windows x64，提供标准安装版与免安装便携版 [Windows 客户端](#windows-暂无中文版本)。
-Linux：支持 x86_64 架构，提供原生 GTK4 应用，支持 Flatpak、AppImage 及 Arch 软件包（详见[Linux 安装指南](#linux-暂无中文版本)）。
+Linux：支持 x86_64 架构，与 Mac 和 Windows 相同的应用，支持 Flatpak、AppImage 及 Arch 软件包（详见[Linux 安装指南](#linux-暂无中文版本)）。
 
 **发现 bug 或有好想法？**
 [开一个 issue](https://github.com/noahhaasis/negs/issues)。
@@ -285,4 +283,4 @@ Negs 是**GNU 通用公共许可证第 3 版**下的自由软件（[全文](LICE
 
 ### 构建 Linux 应用
 
-Linux 应用是同一 Rust 胶片引擎上的 GTK4/libadwaita 编辑器。构建运行或打 Arch 包，见 [Linux 构建与安装细节](docs/linux-app.md)与 [AUR/Omarchy 发布清单](docs/linux-release.md)（英文）。
+Linux 应用是 `app/` 中的跨平台 GPUI 应用，基于同一 Rust 胶片引擎。构建运行或打 Arch 包，见 [Linux 构建与安装细节](docs/linux-app.md)与 [AUR/Omarchy 发布清单](docs/linux-release.md)（英文）。

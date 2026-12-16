@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory(prefix='install-check-', dir=out) as folder:
 with tarfile.open(args.bundle / 'share/negs/source.tar.gz') as source:
     names = source.getnames()
     assert not any('/target/' in n or '/.git/' in n or '/docs/bw-expansion-review/' in n or n.endswith('/docs/linux-agent-handoff.md') for n in names)
-    assert any(n.endswith('/linux/src/runtime.rs') for n in names)
+    assert any(n.endswith('/app/src/main.rs') for n in names)
 checks.append('Packaged source contains the connected editor and excludes private validation assets/handoff')
 report = dict(status='PASS', checks=checks)
 (out / 'package-install.json').write_text(json.dumps(report, indent=2) + '\n')

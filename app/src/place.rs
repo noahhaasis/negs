@@ -25,7 +25,9 @@ pub fn to_prefs(bounds: WindowBounds, scale: f32) -> ([i32; 5], [i32; 3]) {
 }
 
 /// The saved place, if it still lands on one of `displays` (their bounds
-/// in DIPs).
+/// in DIPs). With no displays known, the size alone: GPUI on Wayland has
+/// none yet when the window opens, and there the compositor places windows
+/// itself, so the saved position never mattered.
 pub fn from_prefs(window: Option<[i32; 5]>, pixels: Option<[i32; 3]>, displays: &[Bounds<Pixels>]) -> Option<WindowBounds> {
     let [show, x, y, w, h] = window?;
     let scale = pixels.map_or(1.0, |[dpi, ..]| (dpi as f32 / 96.0).max(0.5));
@@ -35,7 +37,7 @@ pub fn from_prefs(window: Option<[i32; 5]>, pixels: Option<[i32; 3]>, displays: 
     let b = Bounds { origin: point(px(x as f32 / scale), px(y as f32 / scale)), size: size(px(w as f32), px(h as f32)) };
     // At least a corner of the title bar on a display, or it can't be moved.
     let grab = point(b.origin.x + px(60.0), b.origin.y + px(16.0));
-    if !displays.iter().any(|d| d.contains(&grab)) {
+    if !displays.is_empty() && !displays.iter().any(|d| d.contains(&grab)) {
         return None;
     }
     Some(if show == SW_SHOWMAXIMIZED { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) })
@@ -218,5 +220,13 @@ mod tests {
         assert_eq!(fit(max, area), max);
         let elsewhere = WindowBounds::Windowed(Bounds { origin: point(px(1600.0), px(80.0)), size: size(px(800.0), px(900.0)) });
         assert_eq!(fit(elsewhere, area), elsewhere);
+    }
+
+    #[test]
+    fn saved_size_kept_when_no_displays_are_known_yet() {
+        let b = from_prefs(Some([1, 0, 0, 1280, 800]), Some([96, 1280, 800]), &[]);
+        assert_eq!(b, Some(WindowBounds::Windowed(Bounds { origin: point(px(0.0), px(0.0)), size: size(px(1280.0), px(800.0)) })));
+        let off = Bounds { origin: point(px(5000.0), px(0.0)), size: size(px(1920.0), px(1080.0)) };
+        assert_eq!(from_prefs(Some([1, 0, 0, 1280, 800]), None, &[off]), None);
     }
 }

@@ -2082,9 +2082,14 @@ pub fn render_canvas(
                 });
 
                 // Record `first_image_on_screen` once the first developed RenderImage paints!
-                if is_developed_frame && (primary_slot.0.is_some() || primary_slot.1.is_some()) {
+                if primary_slot.0.is_some() || primary_slot.1.is_some() {
                     entity.update(cx, |this, _cx| {
-                        this.stamp_startup("first_image_on_screen");
+                        // The camera's embedded preview (or a cached
+                        // develop) first, as the GTK app's preview frame.
+                        this.stamp_startup("first_picture_on_screen");
+                        if is_developed_frame {
+                            this.stamp_startup("first_image_on_screen");
+                        }
                     });
                 }
             }
@@ -2712,7 +2717,13 @@ fn render_empty_state(app: &NegsApp, ink: &SheetInk, window: &mut Window, cx: &m
     let (tag_font, tag_size) = theme.serif_spec(16.0, 400.0, true);
     let (drop_font, drop_size) = theme.serif_spec(14.0, 400.0, true);
     let (track, dim) = (hex(ink.track), hex(ink.dim));
-    let open_help = if cfg!(target_os = "macos") { "Open a photograph or a folder (⌘O)" } else { "Open a photograph or a folder (Ctrl+O)" };
+    let open_help = if cfg!(target_os = "macos") {
+        "Open a photograph or a folder (⌘O)"
+    } else if cfg!(windows) {
+        "Open a photograph or a folder (Ctrl+O)"
+    } else {
+        "Open a photograph (Ctrl+O) or a folder (Ctrl+Alt+O)"
+    };
     // The words, centred on the whole canvas, 24 in from its sides.
     root = root.child(
         div()

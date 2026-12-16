@@ -1,6 +1,6 @@
 //! The tooltips of the inspector's controls, keyed by parameter path, and of
-//! its groups, keyed by title. The Linux app (`linux/src/help.rs`) and the
-//! web app (`web/help.js`) have tests that compare their tables with these.
+//! its groups, keyed by title. The web app (`web/help.js`) has a test that
+//! compares its table with these.
 //! A control without an entry has no tooltip.
 
 /// A control's tooltip. A grain lane (`film_render.grain.rms_granularity.1`)

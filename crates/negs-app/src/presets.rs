@@ -407,7 +407,8 @@ mod tests {
         // Hidden and temporary files and other files aren't presets.
         std::fs::write(folder.0.join(".partial.tmp"), b"").unwrap();
         std::fs::write(folder.0.join("notes.txt"), b"").unwrap();
-        let hidden = folder.0.join("Hidden.json");
+        // Linux has no hidden flag: a hidden file's name starts with a dot.
+        let hidden = folder.0.join(if cfg!(any(windows, target_os = "macos")) { "Hidden.json" } else { ".Hidden.json" });
         std::fs::write(&hidden, b"{}").unwrap();
         crate::platform::hide_file(&hidden);
         assert_eq!(names(&library.list().unwrap()), ["Portra", "portra 2"]);

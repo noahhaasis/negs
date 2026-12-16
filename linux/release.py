@@ -22,13 +22,10 @@ SOURCE_PATHS = [
     '.gitattributes', 'Cargo.toml', 'Cargo.lock', 'LICENSE', 'crates', 'data',
     # The patched rawler the workspace builds with ([patch.crates-io]).
     'vendor',
-    'linux', 'scripts', 'assets/negs-icon.png', 'assets/negs-icon.svg',
+    # The app (GPUI) and the vendored crates it patches in.
+    'app', 'linux', 'scripts', 'assets/negs-icon.png', 'assets/negs-icon.svg',
     'docs/linux-app.md', 'docs/linux-core-validation.md',
-    'docs/linux-ui-parity.md', 'docs/linux-ui-validation.md',
-    'docs/linux-border-performance.md',
-    'docs/linux-prep-port.md', 'docs/linux-prep-port-plan.md',
-    'docs/linux-release.md',
-    'docs/linux-post-main-validation.md',
+    'docs/linux-distribution.md', 'docs/linux-release.md',
 ]
 
 
@@ -38,9 +35,9 @@ def git(*args, root=ROOT):
 
 def metadata(root=ROOT, env=os.environ):
     version = tomllib.loads((root / 'Cargo.toml').read_text())['workspace']['package']['version']
-    ui_version = tomllib.loads((root / 'linux/Cargo.toml').read_text())['package']['version']
+    ui_version = tomllib.loads((root / 'app/Cargo.toml').read_text())['package']['version']
     if not re.fullmatch(r'\d+\.\d+\.\d+', version) or ui_version != version:
-        raise ValueError('Root and Linux Cargo versions must match (major.minor.patch)')
+        raise ValueError('Root and app Cargo versions must match (major.minor.patch)')
     metainfo = root / f'linux/{APP_ID}.metainfo.xml'
     if metainfo.is_file():
         releases = ElementTree.parse(metainfo).getroot().find('releases')
@@ -170,12 +167,12 @@ def finish(out, package, root=ROOT, env=os.environ, openblas_prefix=Path('/usr')
     binary = header + f'''pkgname=negs-bin
 pkgver={meta['version']}
 pkgrel=1
-pkgdesc='Native GTK4 photographic film simulation editor using spektrafilm (binary release)'
+pkgdesc='Photographic film simulation editor using spektrafilm (binary release)'
 arch=('x86_64')
 url='https://github.com/{meta['repository']}'
 license=('GPL-3.0-only')
-depends=('glibc' 'gcc-libs' 'gtk4>=4.16' 'libadwaita>=1.6' 'openblas' 'vulkan-icd-loader' 'python' 'hicolor-icon-theme' 'desktop-file-utils')
-optdepends=('vulkan-driver: hardware accelerated preview and Fast export')
+depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'fontconfig' 'vulkan-icd-loader' 'vulkan-driver' 'openblas' 'xdg-desktop-portal' 'python' 'hicolor-icon-theme' 'desktop-file-utils')
+optdepends=('xdg-desktop-portal-gtk: Open and Save dialogs on desktops without their own portal (Hyprland, Sway)')
 provides=('negs')
 conflicts=('negs')
 options=('!strip' '!debug')

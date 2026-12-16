@@ -7,8 +7,9 @@ if ! command -v cargo >/dev/null; then
   export CARGO_HOME="$root/target/linux-toolchain/cargo"
   export PATH="$CARGO_HOME/bin:$PATH"
 fi
-export CARGO_TARGET_DIR="${NEGS_UI_TARGET_DIR:-$root/target/linux-ui}"
+# The app's own workspace (`app/`), apart from the engine's precision features.
+export CARGO_TARGET_DIR="${NEGS_UI_TARGET_DIR:-$root/app/target}"
 read -r -a toolchain <<< "${NEGS_TOOLCHAIN-+1.93.1}"
 command="$1"
 shift
-exec cargo "${toolchain[@]}" "$command" --manifest-path "$root/linux/Cargo.toml" "$@"
+exec cargo "${toolchain[@]}" "$command" --manifest-path "$root/app/Cargo.toml" "$@"

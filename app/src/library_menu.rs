@@ -269,11 +269,12 @@ pub fn context_entries(app: &NegsApp, targets: &[Item], in_grid: bool, offer: &n
     out.push(entry(if count > 1 { format!("Duplicate {count} Photographs") } else { "Duplicate".into() }, hint(&format!("{m}D")), can, false, Command::Duplicate));
     out.push(entry(if count > 1 { format!("Reset Edits of {count} Photographs") } else { "Reset Edits".into() }, None, can, false, Command::ResetEdits));
     out.push(rule());
-    let trash = if cfg!(target_os = "macos") { "Trash" } else { "Recycle Bin" };
+    let trash = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
     let title = if count > 1 { format!("Move {count} Photographs to {trash}…") } else { format!("Move to {trash}…") };
     out.push(entry(title, hint("Del"), can && count > 0, false, Command::Trash));
     out.push(rule());
-    out.push(entry(if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Explorer" }, None, count > 0, false, Command::Reveal));
+    let show = if cfg!(target_os = "macos") { "Show in Finder" } else if cfg!(windows) { "Show in Explorer" } else { "Show in Files" };
+    out.push(entry(show, None, count > 0, false, Command::Reveal));
     out
 }
 
@@ -629,9 +630,7 @@ fn reveal(items: &[Item]) {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        if let Some(folder) = files[0].parent() {
-            let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
-        }
+        negs_app::platform::reveal_in_file_manager(&files);
     }
 }
 

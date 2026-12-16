@@ -70,6 +70,17 @@ impl EnginePaths {
             if !executable && let Some(contents) = exe_dir.parent() {
                 candidates.push(contents.join("Resources").join(name));
             }
+            // A Linux package: the executables in <prefix>/lib/negs, the data
+            // in <prefix>/share/negs (`linux/stage.py`), also named by the
+            // GTK app's launcher as NEGS_DATA_DIR.
+            if !executable && cfg!(not(any(windows, target_os = "macos"))) {
+                if let Some(dir) = std::env::var_os("NEGS_DATA_DIR").filter(|_| name == "data") {
+                    candidates.push(dir.into());
+                }
+                if let Some(prefix) = exe_dir.parent().and_then(Path::parent) {
+                    candidates.push(prefix.join("share").join("negs").join(name));
+                }
+            }
             for root in &roots {
                 candidates.push(if executable { root.join("target").join("release").join(name) } else { root.join(name) });
             }

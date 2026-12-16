@@ -408,3 +408,43 @@ impl Drop for FolderWatch {
         self.0.condvar.notify_all();
     }
 }
+
+/// Shows `files` selected in the desktop's file manager
+/// (`org.freedesktop.FileManager1.ShowItems`: Nautilus, Dolphin, Nemo,
+/// Thunar…), else opens the first one's folder. Linux only: the Mac and
+/// Windows apps call `open -R` and `explorer /select`.
+#[cfg(not(target_os = "macos"))]
+pub fn reveal_in_file_manager(files: &[PathBuf]) {
+    let Some(first) = files.first() else { return };
+    let uris: Vec<String> = files.iter().map(|f| file_uri(f)).collect();
+    let folder = if first.is_dir() { first.clone() } else { first.parent().map(Path::to_path_buf).unwrap_or_default() };
+    // Off the caller's thread: a file manager started by D-Bus activation
+    // can take a second to answer.
+    std::thread::spawn(move || {
+        let shown = Command::new("dbus-send")
+            .args(["--session", "--print-reply", "--reply-timeout=3000", "--dest=org.freedesktop.FileManager1", "--type=method_call", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems"])
+            .arg(format!("array:string:{}", uris.join(",")))
+            .arg("string:")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !shown.is_ok_and(|s| s.success()) {
+            let _ = Command::new("xdg-open").arg(folder).spawn();
+        }
+    });
+}
+
+/// `file://` URI with the bytes RFC 3986 doesn't allow in a path escaped
+/// (also commas: `dbus-send` splits its arrays at them).
+pub fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~!$&'()*+;=:@".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}

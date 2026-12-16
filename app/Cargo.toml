@@ -31,6 +31,11 @@ async-channel = "2"
 raw-window-handle = "0.6"
 ab_glyph = "0.2.32"
 
+[dev-dependencies]
+# Tests use a scratch profile, never the user's settings (resolver 2 keeps
+# this feature out of normal builds).
+negs-app = { path = "../crates/negs-app", features = ["scratch-profile"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
@@ -43,6 +48,14 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# CLOCK_MONOTONIC for NEGS_LAUNCH_MONOTONIC_US (main.rs); Wayland colour
+# management on GPUI's connection (src/wayland_cm.rs). All already in the lock.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 
 # A touchpad pinch (src/pinch.rs): GPUI drops AppKit's magnify events. Both
 # already come in with GPUI.
@@ -66,3 +79,10 @@ opt-level = 3
 
 [patch.crates-io]
 rawler = { path = "../vendor/rawler" }
+# GPUI's http client's tar reader: xattr 0.2.3 names libc::ENOATTR, which
+# libc 0.2.187+ no longer has on Linux (vendor/xattr/src/sys/mod.rs).
+xattr = { path = "../vendor/xattr" }
+# GNOME (Wayland): a window un-tiled without a size from the compositor goes
+# back to its floating size (vendor/gpui/src/platform/linux/wayland/window.rs,
+# vendor/README.md).
+gpui = { path = "../vendor/gpui" }

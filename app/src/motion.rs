@@ -1,6 +1,7 @@
 //! Whether the system asks for less motion: macOS's Reduce Motion
 //! (`accessibilityDisplayShouldReduceMotion`, read from its preference),
-//! Windows' "Animation effects" (`SPI_GETCLIENTAREAANIMATION`). Then the
+//! Windows' "Animation effects" (`SPI_GETCLIENTAREAANIMATION`), the GTK
+//! desktop's `enable-animations` on Linux. Then the
 //! grid shows and hides at once and a wheel's notch doesn't glide.
 //! `NEGS_REDUCE_MOTION=1` (or `0`) overrides it, for tests and captures.
 
@@ -59,7 +60,17 @@ fn system_reduced() -> bool {
     ok != 0 && on == 0
 }
 
+/// GNOME's `enable-animations` (which GTK desktops such as Omarchy keep),
+/// read once at launch off the UI thread (`theme_gpui::linux_ui_font`).
+#[cfg(not(any(target_os = "macos", windows)))]
+static LINUX_REDUCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn set_linux_reduced(reduced: bool) {
+    LINUX_REDUCED.store(reduced, Ordering::Relaxed);
+}
+
 #[cfg(not(any(target_os = "macos", windows)))]
 fn system_reduced() -> bool {
-    false
+    LINUX_REDUCED.load(Ordering::Relaxed)
 }

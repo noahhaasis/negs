@@ -14,6 +14,10 @@ use crate::crop_view::{hint, ink_rule, row_label, section};
 use crate::theme_gpui::hex;
 use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_outlined_button, render_tick_box};
 use crate::sheet::ViewerSheet;
+use negs_app::display_profile;
+
+/// Display profile's Choose File… (not a stored value: a path is absolute).
+const CHOOSE_PROFILE: &str = "choose…";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -58,6 +62,7 @@ pub enum List {
     NewPaper,
     Fotufilm,
     Sheet,
+    DisplayProfile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +88,9 @@ pub enum Hint {
     Lightroom(Kind),
     /// Why Remove All App Data waits, while it does.
     AppDataBusy,
+    /// What the canvas converts to and where that came from, and a warning
+    /// under it when the desktop may convert too.
+    DisplayProfile,
 }
 
 const NEW_PHOTOS: &str = "A photo you haven’t edited opens with this film and paper, and its thumbnail shows them. Photos you’ve edited keep their own.";
@@ -163,6 +171,8 @@ pub fn rows(tab: Tab) -> Vec<Row> {
             Row::Section("Viewer"),
             Row::List("Sheet", List::Sheet),
             Row::Hint(Hint::Text("The colour behind the photograph. Theme’s own follows the theme; a grey is fairer for judging a photograph. The caption and the label under it change their ink to suit.")),
+            Row::List("Display profile", List::DisplayProfile),
+            Row::Hint(Hint::DisplayProfile),
         ],
     }
 }
@@ -210,7 +220,7 @@ pub fn hint_text(model: &negs_app::model::Model, theme: ThemeName, hint: Hint) -
         Hint::Theme => theme_hint(theme),
         Hint::Lightroom(Kind::Cloud) => LIGHTROOM_CLOUD,
         Hint::Lightroom(Kind::Classic) => LIGHTROOM_CLASSIC,
-        Hint::AppDataBusy => "",
+        Hint::AppDataBusy | Hint::DisplayProfile => "",
     }
 }
 
@@ -371,6 +381,7 @@ impl SettingsView {
     fn choose(&mut self, list: List, id: String, cx: &mut Context<Self>) {
         self.open = None;
         self.lit = None;
+        let picked = id.clone();
         self.change(cx, move |app, cx| match list {
             List::NewFilm => app.model.set_new_photo_film(&id),
             List::NewPaper => app.model.set_new_photo_paper(&id),
@@ -380,10 +391,60 @@ impl SettingsView {
                     app.choose_sheet(sheet, cx);
                 }
             }
+            List::DisplayProfile if id == CHOOSE_PROFILE => {}
+            List::DisplayProfile => app.choose_display_profile(display_profile::Choice::from_pref(&id)),
         });
+        if list == List::DisplayProfile {
+            if picked == CHOOSE_PROFILE {
+                self.choose_profile_file(cx);
+            } else {
+                self.apply_display_profile(cx);
+            }
+        }
+    }
+
+    /// Display profile › Choose File…: a `.icc`/`.icm` profile.
+    fn choose_profile_file(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("Choose Display Profile")),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |view, cx| {
+                        view.change(cx, |app, _| app.choose_display_profile(display_profile::Choice::File(path)));
+                        view.apply_display_profile(cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The main window converts to the profile just chosen: its canvas,
+    /// tiles and thumbnails at once.
+    fn apply_display_profile(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        let main = app.read(cx).main_window;
+        let _ = main.update(cx, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.recheck_display_profile(window, cx);
+                cx.notify();
+            })
+        });
+        cx.notify();
     }
 
     fn clamped_height(content_h: f32, window: &Window, cx: &App) -> f32 {
+        // Wayland compositors keep a floating window at the size they
+        // configured, so on Linux Settings keeps the height it opened at
+        // and its page scrolls (`LINUX_HEIGHT`).
+        if FIXED_HEIGHT {
+            return f32::from(window.viewport_size().height);
+        }
         let want = (content_h + BAND).ceil();
         match crate::place::max_window_height(window, cx) {
             Some(max_h) => want.min((max_h - 24.0).max(320.0)).floor(),
@@ -603,6 +664,15 @@ impl SettingsView {
                     // A reason, in `label` (`HintText(reason:)`).
                     let (font, size_) = theme.serif_spec(13.0, 400.0, true);
                     div().w_full().px(px(GUTTER)).pb(px(7.0)).font(font).text_size(px(size_)).line_height(px(13.5)).text_color(label).child(app_data_wait.unwrap_or_default()).into_any_element()
+                }
+                Row::Hint(Hint::DisplayProfile) => {
+                    let profile = &app.canvas.display_profile;
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(hint(profile.label.clone(), false, &theme))
+                        .when_some(profile.note, |d, note| d.child(hint(note, true, &theme)))
+                        .into_any_element()
                 }
                 Row::Hint(h) => hint(hint_text(model, theme.name, h), h == Hint::Lightroom(Kind::Classic), &theme),
                 Row::Thumbnails => button_row(
@@ -876,6 +946,16 @@ fn list_choices(model: &negs_app::model::Model, list: List) -> (Vec<(String, Str
             true,
         ),
         List::Sheet => (ViewerSheet::ALL.iter().map(|s| (s.key().to_string(), s.title().to_string())).collect(), crate::sheet::from_prefs(&model.prefs).key().to_string(), true),
+        List::DisplayProfile => {
+            let chosen = model.prefs.display_profile.clone();
+            let mut choices = vec![(String::new(), "Automatic".to_string()), (display_profile::SRGB_KEY.to_string(), "sRGB".to_string())];
+            if let display_profile::Choice::File(path) = display_profile::Choice::from_pref(&chosen) {
+                let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| chosen.clone());
+                choices.push((chosen.clone(), name));
+            }
+            choices.push((CHOOSE_PROFILE.to_string(), "Choose File…".to_string()));
+            (choices, chosen, true)
+        }
     }
 }
 
@@ -887,6 +967,10 @@ impl Focusable for SettingsView {
 
 /// Settings' width (`SettingsWindowController.width`); the height fits the page.
 const WIDTH: f32 = 440.0;
+/// Linux: Settings' height, never changed (`clamped_height`), less on a
+/// short screen. Tall enough for most pages.
+const LINUX_HEIGHT: f32 = 780.0;
+const FIXED_HEIGHT: bool = cfg!(not(any(target_os = "macos", windows)));
 /// The title band over the tabs (`Theme.Size.titleBar`).
 const BAND: f32 = 38.0;
 /// The longest a page waits for the window's new height.
@@ -991,12 +1075,13 @@ impl Render for SettingsView {
             .bg(hex(theme.tokens.hex.bg))
             .child(
                 div()
+                    .id("settings-titlebar-drag")
                     .flex_1()
                     .h_full()
                     .flex()
                     .items_center()
                     .pl(px(if cfg!(target_os = "macos") { 88.0 } else { 16.0 }))
-                    .when(!cfg!(target_os = "macos"), |d| d.window_control_area(gpui::WindowControlArea::Drag))
+                    .when(!cfg!(target_os = "macos"), crate::titlebar::drag_area)
                     .font(title_font)
                     .text_size(px(title_size))
                     .text_color(paper)
@@ -1108,17 +1193,31 @@ pub fn open(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     }
     let entity = cx.entity();
     cx.defer(move |cx| {
-        let bounds = Bounds::centered(None, size(px(WIDTH), px(640.0)), cx);
+        let height = if FIXED_HEIGHT {
+            let screen = cx.primary_display().map_or(LINUX_HEIGHT + 80.0, |d| f32::from(d.bounds().size.height));
+            LINUX_HEIGHT.min(screen - 80.0).max(400.0)
+        } else {
+            640.0
+        };
+        let bounds = Bounds::centered(None, size(px(WIDTH), px(height)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             is_resizable: false,
             titlebar: Some(gpui::TitlebarOptions { title: Some(SharedString::from("Settings")), appears_transparent: true, traffic_light_position: Some(gpui::Point::new(px(14.0), px(12.0))) }),
-            app_id: Some("negs".to_string()),
+            app_id: Some(crate::LINUX_APP_ID.to_string()),
+            window_decorations: crate::titlebar::window_decorations(),
+            // On Linux a child of the main window (`xdg_toplevel.set_parent`),
+            // which tiling compositors (Hyprland, Sway) float as a dialog
+            // instead of tiling it beside the photograph.
+            kind: if cfg!(any(target_os = "macos", windows)) { gpui::WindowKind::Normal } else { gpui::WindowKind::Floating },
             ..Default::default()
         };
         let app_entity = entity.clone();
         let handle: Option<WindowHandle<SettingsView>> = cx
             .open_window(options, move |window, cx| {
+                // GPUI on Linux doesn't pass the options' title on: without
+                // this GNOME's Overview and Alt+Tab show it untitled.
+                window.set_window_title("Settings");
                 let view = cx.new(|cx| SettingsView::new(app_entity, cx));
                 window.focus(&view.read(cx).focus.clone());
                 view

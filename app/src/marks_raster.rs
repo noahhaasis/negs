@@ -458,6 +458,9 @@ mod tests {
         assert_eq!(sprites.made, 1);
         // Three stars and their halos: about 3 × 14.5 DIP across.
         assert!(a.size.0 > 35.0 && a.size.0 < 50.0, "{:?}", a.size);
+        // A new frame, or on a busy machine the stars can spend the 3 ms
+        // budget and the box waits for the next frame (None).
+        sprites.begin_frame();
         let box_ = sprites.pick_box(BoxInk::Selection, "DSC_0001.NEF", 240.0, 160.0, 2.0, paper).expect("box");
         assert!(box_.size.0 >= 240.0 + 2.0 * negs_marks::REACH as f32 - 0.5);
         assert_eq!(box_.offset, (-(negs_marks::REACH as f32), -(negs_marks::REACH as f32)));

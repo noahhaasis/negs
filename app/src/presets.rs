@@ -478,8 +478,10 @@ impl PresetsState {
         }
         #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
-            let _ = target;
-            let _ = Command::new("xdg-open").arg(&folder).spawn();
+            match target.filter(|p| p.exists()) {
+                Some(file) => negs_app::platform::reveal_in_file_manager(&[file.to_path_buf()]),
+                None => drop(Command::new("xdg-open").arg(&folder).spawn()),
+            }
         }
     }
 
