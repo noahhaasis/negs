@@ -166,6 +166,8 @@ begin
   DeleteAppDataFile(LocalData + '\rendered-preview.cache');
   DeleteAppDataFile(LocalData + '\rendered-preview.tmp');
   DeleteAppDataDirectory(LocalData + '\Cache');
+  DeleteAppDataDirectory(LocalData + '\Thumbnails');
+  DeleteAppDataDirectory(LocalData + '\Renders');
   DeleteAppDataFile(RoamingData + '\panic.log');
   DeleteAppDataFile(RoamingData + '\settings.tmp');
   DeleteAppDataFile(RoamingData + '\session.tmp');

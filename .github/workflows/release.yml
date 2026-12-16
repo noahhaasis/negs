@@ -93,6 +93,7 @@ jobs:
               - "scripts/check_native_macos.py"
             windows:
               - *shared
+              - "app/**"
               - "windows/**"
             macos:
               - *shared
@@ -129,20 +130,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.93.1
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: windows -> windows/target
+          workspaces: app -> app/target
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test Windows app
-        run: cargo test --locked --manifest-path windows/Cargo.toml
-      # The marks' geometry and the pure rules the app includes by #[path]
-      # (library map, tray, strip and grid). bash, so any failure fails the step.
-      - name: Test the marks and the Windows rules
+      - name: Test GPUI Windows app and shared core
         shell: bash
         run: |
           set -e
-          cargo test --locked --manifest-path windows/Cargo.toml -p negs-marks
-          for crate in library-map tray-rules sheet-rules; do
-            cargo test --locked --manifest-path "windows/$crate/Cargo.toml" --target-dir windows/target
-          done
+          cargo test --locked --manifest-path app/Cargo.toml
+          cargo test --locked --manifest-path app/Cargo.toml -p negs-app -p negs-marks
 
   windows-engine:
     name: Windows engine ${{ matrix.arch }}
@@ -199,14 +194,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.93.1
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: windows -> windows/target
+          workspaces: app -> app/target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Negs.exe
-        run: cargo build --release --locked --manifest-path windows/Cargo.toml
+        run: cargo build --release --locked --manifest-path app/Cargo.toml
       - uses: actions/upload-artifact@v4
         with:
           name: build-windows-app-${{ matrix.arch }}
-          path: windows/target/release/Negs.exe
+          path: app/target/release/Negs.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -237,7 +232,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: build-windows-app-${{ matrix.arch }}
-          path: windows/target/release
+          path: app/target/release
       - name: Build installer and portable package
         shell: pwsh
         run: |

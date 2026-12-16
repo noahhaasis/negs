@@ -34,7 +34,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     git = ["git", "-c", f"safe.directory={root.as_posix()}", "-C", str(root)]
     commit = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
-    version = tomllib.loads((root / "windows/Cargo.toml").read_text())["package"]["version"]
+    version = tomllib.loads((root / "app/Cargo.toml").read_text())["package"]["version"]
     engine_version = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     installer_version = re.search(r"^AppVersion=(.+)$", (root / "windows/installer.iss").read_text(), re.M).group(1).strip()
     if not re.fullmatch(r"\d+\.\d+\.\d+", version) or version != engine_version or version != installer_version:
@@ -45,7 +45,7 @@ def main():
         if package.testzip() is not None:
             raise ValueError("Portable archive CRC failure")
         for name in ["Negs.exe", "spektrafilm-native.exe", "spektrafilm.exe", "spektrafilm-f64.exe"]:
-            built = root / ("windows/target/release" if name == "Negs.exe" else "target/release") / name
+            built = root / ("app/target/release" if name == "Negs.exe" else "target/release") / name
             data = package.read(name)
             if sha(data) != sha(built.read_bytes()):
                 raise ValueError(f"Packaged executable differs from build: {name}")
@@ -53,7 +53,7 @@ def main():
                 raise ValueError(f"{name} is built for machine {pe_machine(data):#06x}, not {arch}")
         if package.read("LICENSE") != (root / "LICENSE").read_bytes():
             raise ValueError("Packaged license differs from source")
-        for name, source in [("OFL-Newsreader.txt", "windows/fonts/OFL-Newsreader.txt"), ("OFL-BarlowCondensed.txt", "crates/spektrafilm-io/fonts/OFL-BarlowCondensed.txt"),
+        for name, source in [("OFL-Newsreader.txt", "app/fonts/OFL-Newsreader.txt"), ("OFL-BarlowCondensed.txt", "crates/spektrafilm-io/fonts/OFL-BarlowCondensed.txt"),
                              ("rawler-LICENSE.txt", "vendor/rawler/LICENSE"), ("LibRaw-LICENSE.LGPL.txt", "vendor/libraw/LICENSE.LGPL"),
                              ("LibRaw-LICENSE.CDDL.txt", "vendor/libraw/LICENSE.CDDL"), ("LibRaw-COPYRIGHT.txt", "vendor/libraw/COPYRIGHT")]:
             if package.read(name) != (root / source).read_bytes():
@@ -63,7 +63,7 @@ def main():
         with zipfile.ZipFile(io.BytesIO(package.read("source.zip"))) as source:
             if source.testzip() is not None or source.comment.decode() != commit:
                 raise ValueError("Source archive is corrupt or does not identify HEAD")
-            for name in ["README.md", "windows/src/main.rs", "windows/installer.iss", "windows/verify_package.py"]:
+            for name in ["README.md", "app/src/main.rs", "windows/installer.iss", "windows/verify_package.py"]:
                 if source.read(name) != subprocess.check_output(git + ["show", f"HEAD:{name}"]):
                     raise ValueError(f"Source archive differs from HEAD: {name}")
     setup = dist / "Negs-Setup.exe"
