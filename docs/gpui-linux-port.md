@@ -173,19 +173,113 @@ until the GNOME one didn't (below).
   NVIDIA 620) the same packaged build is managed and draws its full window
   under XWayland, on the NVIDIA driver and on lavapipe alike: the bug was
   outside the app.
-- **GNOME** (Shell 51, headless, Mesa software GL and Vulkan): the app runs on
-  Wayland with client decorations, draws Minimise, Maximise and Close, and
-  develops the photo. The Shell stayed in its Overview, so the scripted
-  double click and Ctrl+, went to the search field: maximise, Settings and the
-  Xwayland run under GNOME are still untested. Taking screenshots needed a
-  test-only extension that turns on unsafe mode (`global.context.unsafe_mode`).
+- **GNOME** in a container (Shell 51, headless) got as far as a decorated
+  window and a developed photo; the Shell stayed in its Overview, so the rest
+  waited for the VM below.
 - **Lesson**: GNOME Shell 51 needs logind, so that container ran systemd as
   init with `--privileged --cgroupns=host` and the host's cgroup tree
   writable. That systemd took over the host's session: Noah's Hyprland session
   ended and he had to log in again and reboot. Never again on a machine in
   use. GNOME testing goes on in a VM (QEMU/KVM inside an ordinary container
-  on the PC), which also gives real input: the plan for the agent that does
-  it is [handoff-gnome-vm-test.md](handoff-gnome-vm-test.md).
+  on the PC), which also gives real input
+  ([handoff-gnome-vm-test.md](handoff-gnome-vm-test.md), done: below).
+
+### GNOME in a VM
+
+Tested 2026-12-16 in QEMU/KVM inside an ordinary (unprivileged) container on
+the PC, 4 vCPUs, 6 GB, Mesa lavapipe for Vulkan, input through QEMU's monitor
+and window geometry from the Shell (`org.gnome.Shell.Eval` with unsafe mode
+on through Looking Glass):
+
+- **Fedora 45 Workstation** live: GNOME Shell 51.0, glibc 2.44. Dev build
+  from the branch and the per-user bundle.
+- **Ubuntu 26.04.1** desktop live: GNOME Shell 50.1 with Ubuntu's Dock and
+  Tiling Assistant, glibc 2.43, FUSE 3 only. The AppImage.
+
+What works, on Wayland with client decorations (GNOME offers no
+server-side ones):
+
+- The title bar: drag to move, double click to maximise and back, Minimise,
+  Maximise/Restore and Close. Edges and corners resize (fixed, below).
+- Super+Left/Right/Up/Down tile, maximise and restore, and dragging a tiled
+  window off its edge untiles it; the window goes back to its floating size
+  each time, as GNOME Text Editor and Ptyxis do (fixed, below). The same with
+  Ubuntu's Tiling Assistant (its "fill the other half" picker comes up after
+  a tile, as for every app).
+- The size is remembered across launches, maximised included (fixed, below).
+- Settings opens as its own window titled "Settings" (fixed, below); Escape
+  closes it.
+- File › Open and Ctrl+O show GNOME's portal file chooser, modal to the
+  window; the NEF opened. Move to Trash asks, then the file is in
+  `~/.local/share/Trash` with a correct `.trashinfo` (`gio trash --list`
+  shows it) and Ctrl+Z brings it back. Show in Files opens Nautilus with the
+  file selected. Opening a second file from the command line hands it to
+  the running window.
+- At 125 % and 150 % (fractional scaling) the window is sharp and the photo
+  fills its frame; the Export dialog and the border colour popover sit where
+  they should.
+- The UI font follows GNOME's (Adwaita Sans 11 on Fedora).
+- Per-user bundle (`install.py --from`): the launcher is found in Activities
+  search with its icon, the Shell matches the window to
+  `io.github.noahhaasis.negs.desktop`, and the welcome card shows on a new
+  profile.
+- Under Xwayland (`WAYLAND_DISPLAY` unset) Mutter decorates the window and it
+  maximises, resizes and closes.
+- AppImage on Ubuntu: runs with only FUSE 3 installed (its runtime needs no
+  FUSE 2) once it carries libxkbcommon-x11 (fixed, below), and with
+  `--appimage-extract-and-run`. With no desktop file Ubuntu's Dock shows it
+  under a generic icon, as for any AppImage that isn't integrated.
+- Speed on lavapipe (no GPU, 4 vCPUs): window on screen 0.30 s, preview
+  0.64 s, the NEF developed in 30–39 s; the app 405 MB PSS, the engine
+  368 MB RSS.
+
+Fixed:
+
+- **Resizing.** A client-decorated window resizes only if the app asks the
+  compositor to; GPUI leaves that to the app, and Negs never did, so on
+  GNOME its edges didn't resize. `titlebar::resize_edges` lays 5 px bands
+  (10 px corners) along the untiled edges that call `start_window_resize`.
+  GTK puts its handles outside the window, in the shadow; ours are just
+  inside the edge, as Windows' frame does.
+- **Untiling.** GPUI forgot the floating size while tiled: Mutter sends an
+  empty size when it untiles, and GPUI then kept the tiled size, so the
+  window stayed half the screen tall. Fixed in a vendored GPUI 0.2.2
+  (`vendor/gpui`, `[patch.crates-io]`, see `vendor/README.md`); reporting
+  it upstream: [handoff-gpui-upstream.md](handoff-gpui-upstream.md).
+- **Saved size.** GPUI on Wayland knows no displays until the first window
+  is up, and `place.rs` threw the saved size away when it couldn't find its
+  display. With no displays known it now keeps the size and lets the
+  compositor place the window.
+- **Settings title.** GPUI on Wayland ignores `TitlebarOptions.title`;
+  the Settings window sets its title once it exists.
+- **Flatpak desktop settings.** In the sandbox `gsettings` reads the
+  sandbox's own defaults (Adwaita Sans, animations on) whatever the desktop
+  says (checked in the GNOME 51 runtime: `true 'Adwaita Sans 11'` against
+  the desktop's `false 'Noto Sans 11'`, which the portal returned); the app
+  now asks the Settings portal there, as GTK does.
+- **AppImage on Ubuntu 26.04.** It stopped at once: libxkbcommon-x11 not
+  found. Ubuntu's desktop no longer installs it and `bundle.py` counted it
+  as a host library; it's bundled now, and the smoke test no longer
+  installs it in its containers, which is how it had passed.
+
+Not run yet (the PC went offline mid-test): the Flatpak built with these
+fixes (home folder, sidecars, Trash, a USB stick, the portal font with
+Comfortaa set on the desktop), the rebuilt AppImage on Ubuntu without
+libxkbcommon-x11 and its smoke test, and the Arch package's `check()` after
+the second test fix. Two shared-model tests failed `check()` only under
+load (the star sprite budget; the match-off test's command order) and were
+fixed in the tests.
+
+Open, all looks rather than faults (for Noah):
+
+- The window has no shadow or outline on GNOME, so Settings in front of the
+  main window blends into it. GTK apps draw a shadow around their own
+  windows; GPUI can leave room for one (`set_client_inset`), which would
+  also move the resize handles out into it.
+- GNOME's default button layout is Close only; Negs draws Minimise,
+  Maximise and Close everywhere and doesn't read the setting.
+- Under Xwayland Mutter's title bar is light while the app is dark;
+  `_GTK_THEME_VARIANT=dark` on the window would make it dark.
 
 ## Colour profiles
 
