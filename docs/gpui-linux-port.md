@@ -192,7 +192,7 @@ and window geometry from the Shell (`org.gnome.Shell.Eval` with unsafe mode
 on through Looking Glass):
 
 - **Fedora 45 Workstation** live: GNOME Shell 51.0, glibc 2.44. Dev build
-  from the branch and the per-user bundle.
+  from the branch, the per-user bundle and the Flatpak (GNOME 51 runtime).
 - **Ubuntu 26.04.1** desktop live: GNOME Shell 50.1 with Ubuntu's Dock and
   Tiling Assistant, glibc 2.43, FUSE 3 only. The AppImage.
 
@@ -225,10 +225,18 @@ server-side ones):
   profile.
 - Under Xwayland (`WAYLAND_DISPLAY` unset) Mutter decorates the window and it
   maximises, resizes and closes.
-- AppImage on Ubuntu: runs with only FUSE 3 installed (its runtime needs no
-  FUSE 2) once it carries libxkbcommon-x11 (fixed, below), and with
-  `--appimage-extract-and-run`. With no desktop file Ubuntu's Dock shows it
+- AppImage on Ubuntu: runs on a fresh 26.04.1 with only FUSE 3 (its runtime
+  needs no FUSE 2) and no libxkbcommon-x11, now that it carries it (fixed,
+  below), and with `--appimage-extract-and-run`. With no desktop file Ubuntu's Dock shows it
   under a generic icon, as for any AppImage that isn't integrated.
+- Flatpak: found in Activities with its icon after the install, starts
+  from there, and reads the desktop's font through the Settings portal
+  (Comfortaa set on the desktop showed in the app). Photos in `~/Pictures`
+  and on a USB stick (`/run/media/…`) open through the portal chooser and
+  from the command line; their sidecars land beside them; Move to Trash
+  puts them in the user's Trash (`gio trash --list` shows them, Files
+  restores them) and Undo brings them back (fixed, below). The first portal
+  call of a session takes about 8 s on this VM before the chooser shows.
 - Speed on lavapipe (no GPU, 4 vCPUs): window on screen 0.30 s, preview
   0.64 s, the NEF developed in 30–39 s; the app 405 MB PSS, the engine
   368 MB RSS.
@@ -257,18 +265,27 @@ Fixed:
   says (checked in the GNOME 51 runtime: `true 'Adwaita Sans 11'` against
   the desktop's `false 'Noto Sans 11'`, which the portal returned); the app
   now asks the Settings portal there, as GTK does.
+- **Flatpak Trash.** Move to Trash put photographs in
+  `~/.var/app/io.github.noahhaasis.negs/data/Trash`, where Files doesn't
+  look and nothing empties it: the app used `HOST_XDG_DATA_HOME`, which
+  Flatpak sets only when the host sets `XDG_DATA_HOME` (GNOME doesn't), and
+  fell back to the sandbox's own. In a Flatpak it falls back to
+  `~/.local/share` now. Photos on another drive are still copied into that
+  home Trash rather than the drive's own `.Trash-1000`, which GNOME would
+  use; the specification allows both.
 - **AppImage on Ubuntu 26.04.** It stopped at once: libxkbcommon-x11 not
   found. Ubuntu's desktop no longer installs it and `bundle.py` counted it
-  as a host library; it's bundled now, and the smoke test no longer
-  installs it in its containers, which is how it had passed.
+  as a host library. Bundling it alone then crashed on Fedora 43 under X11
+  (`xkb_x11_state_new_from_device`): it reaches into libxkbcommon's
+  internals, and the AppImage's older copy met Fedora's libxkbcommon 1.11.
+  The pair is bundled now, with libxcb-xkb. The smoke test installs neither
+  in its containers any more; installing them is how it had passed.
 
-Not run yet (the PC went offline mid-test): the Flatpak built with these
-fixes (home folder, sidecars, Trash, a USB stick, the portal font with
-Comfortaa set on the desktop), the rebuilt AppImage on Ubuntu without
-libxkbcommon-x11 and its smoke test, and the Arch package's `check()` after
-the second test fix. Two shared-model tests failed `check()` only under
-load (the star sprite budget; the match-off test's command order) and were
-fixed in the tests.
+Two shared-model tests failed the Arch package's `check()` only under load
+(the star sprite budget; the match-off test's command order) and were
+fixed in the tests. The VM tests ran on builds from before the display
+profiles and the latest main were merged in; the three packages get
+rebuilt and smoke-tested from the merged branch before it goes to main.
 
 Open, all looks rather than faults (for Noah):
 
