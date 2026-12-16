@@ -86,11 +86,11 @@ jobs:
               - "data/**"
               - "assets/**"
               - "release/**"
+              - "vendor/**"
             linux:
               - *shared
               - ".github/workflows/linux.yml"
               - "app/**"
-              - "vendor/**"
               - "linux/**"
               - "scripts/check_native_macos.py"
             windows:
