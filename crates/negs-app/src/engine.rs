@@ -385,6 +385,13 @@ impl Worker {
             .stderr(Stdio::from(log));
         if self.background {
             platform::configure_command_below_normal(&mut cmd);
+            // Cap Rayon threads on background thumbnail helpers so developing
+            // off-screen thumbnails doesn't spin up 4+ cores or ramp fans while
+            // the user is browsing or idle. Foreground previews stay uncapped.
+            if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+                let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+                cmd.env("RAYON_NUM_THREADS", background_rayon_threads(cores).to_string());
+            }
         } else {
             platform::configure_command_no_window(&mut cmd);
         }
@@ -392,6 +399,9 @@ impl Worker {
             .spawn()
             .with_context(|| format!("Could not start the image engine ({})", self.paths.helper.display()))?;
         Job::get().assign(&child);
+        if self.background {
+            platform::apply_background_qos(&child);
+        }
         *self.pid.lock().unwrap() = Some(child.id());
         self.epoch.fetch_add(1, Ordering::SeqCst);
         let stdin = child.stdin.take().unwrap();
@@ -680,6 +690,12 @@ pub fn elapsed_ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
 
+/// Rayon thread cap for a background thumbnail helper: a quarter of the
+/// machine's logical cores, clamped to 1..=2.
+fn background_rayon_threads(cores: usize) -> usize {
+    (cores / 4).clamp(1, 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,5 +727,14 @@ mod tests {
         assert!(ExportEngine::ran_on_gpu("wgpu (Vulkan)") && !ExportEngine::ran_on_gpu("CPU (rayon)"));
         assert_eq!(ExportEngine::from_key("reference"), ExportEngine::Reference);
         assert_eq!(ExportEngine::from_key("anything"), ExportEngine::Fast);
+    }
+
+    #[test]
+    fn background_helpers_cap_rayon_threads() {
+        assert_eq!(background_rayon_threads(2), 1);
+        assert_eq!(background_rayon_threads(4), 1);
+        assert_eq!(background_rayon_threads(8), 2);
+        assert_eq!(background_rayon_threads(12), 2);
+        assert_eq!(background_rayon_threads(32), 2);
     }
 }
