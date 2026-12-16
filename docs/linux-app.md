@@ -4,7 +4,7 @@ Negs on Linux is the same app as on the Mac and Windows: the GPUI app in
 `app/`, on the Rust film engine (`spektrafilm-native` as a persistent helper
 for the GPU preview, `spektrafilm` for Fast export, `spektrafilm-f64` for
 Reference export). Until 0.21 Linux had its own GTK4/libadwaita app
-(`linux/src`); it is no longer built or packaged. How the Linux port was done
+(`linux/src`), removed on 2026-12-16; it is in git history. How the Linux port was done
 and measured: [gpui-linux-port.md](gpui-linux-port.md).
 
 ## Requirements

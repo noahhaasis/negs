@@ -25,11 +25,7 @@ SOURCE_PATHS = [
     # The app (GPUI) and the vendored crates it patches in.
     'app', 'linux', 'scripts', 'assets/negs-icon.png', 'assets/negs-icon.svg',
     'docs/linux-app.md', 'docs/linux-core-validation.md',
-    'docs/linux-ui-parity.md', 'docs/linux-ui-validation.md',
-    'docs/linux-border-performance.md',
-    'docs/linux-prep-port.md', 'docs/linux-prep-port-plan.md',
-    'docs/linux-release.md',
-    'docs/linux-post-main-validation.md',
+    'docs/linux-distribution.md', 'docs/linux-release.md',
 ]
 
 

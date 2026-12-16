@@ -1,3 +1,7 @@
+> The GTK4 app this describes (`linux/src`) was removed on 2026-12-16; Linux
+> ships the GPUI app ([linux-app.md](linux-app.md)). The code is in git history
+> before its removal.
+
 > Historical UI-only inventory at commit 693223d. The engine connection, exports,
 > cache, RAW development and packaging were subsequently implemented; see
 > [linux-app.md](linux-app.md) and [linux-core-validation.md](linux-core-validation.md).

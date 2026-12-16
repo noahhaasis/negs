@@ -3,7 +3,7 @@
 Negs for Linux ships in three forms, all from the same source and the same
 payload layout ([`linux/stage.py`](../linux/stage.py)). After 0.21 the app in
 them is the GPUI app the Mac and Windows ship (`app/`); the GTK4 app
-(`linux/src`) is no longer packaged. The app needs no toolkit: Wayland or X11,
+(`linux/src`) was removed on 2026-12-16. The app needs no toolkit: Wayland or X11,
 xkbcommon, fontconfig and a Vulkan driver (Mesa's lavapipe works without a
 GPU, slowly).
 

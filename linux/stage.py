@@ -75,9 +75,9 @@ if args.format == 'native':
 if args.bundle_openblas:
     bundle_openblas(prefix, args.bundle_openblas)
 
-# Immutable payload identity for the preview cache: relocation (an AppImage
-# mount) keeps it, any changed executable, library or data file replaces it.
-version = tomllib.loads((root / 'linux/Cargo.toml').read_text())['package']['version']
+# The payload's version, format and file hashes (the GTK app keyed its
+# preview cache on it; now a record for support and package checks).
+version = tomllib.loads((root / 'app/Cargo.toml').read_text())['package']['version']
 write_identity(prefix, version, args.format)
 if shutil.which('desktop-file-validate'):
     subprocess.run(['desktop-file-validate', prefix / f'share/applications/{APP_ID}.desktop'], check=True)
