@@ -405,7 +405,8 @@ impl GpuiTheme {
 /// family and its own default (IBM Plex Sans) is seldom installed. The two
 /// lookups take ~20 ms, so `probe` starts them at launch, on a thread, and
 /// `register_fonts` collects them. The thread reads the desktop's
-/// `enable-animations` for `motion` too.
+/// `enable-animations` for `motion` and, on GNOME, its title bar
+/// `button-layout` too.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub mod linux_ui_font {
     use std::process::Command;
@@ -422,16 +423,24 @@ pub mod linux_ui_font {
             // In the Flatpak, gsettings reads the sandbox's own settings
             // (defaults): the desktop's come through the Settings portal.
             let sandboxed = std::path::Path::new("/.flatpak-info").exists();
-            let setting = |key: &str| {
+            let read_setting = |schema: &str, key: &str| {
                 if sandboxed {
                     let read = |method: &str| {
-                        run("gdbus", &["call", "--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop", "--method", method, "org.gnome.desktop.interface", key])
+                        run("gdbus", &["call", "--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop", "--method", method, schema, key])
                     };
                     read("org.freedesktop.portal.Settings.ReadOne").or_else(|| read("org.freedesktop.portal.Settings.Read")).map(|reply| portal_value(&reply))
                 } else {
-                    run("gsettings", &["get", "org.gnome.desktop.interface", key]).map(|v| v.trim_matches('\'').to_string())
+                    run("gsettings", &["get", schema, key]).map(|v| v.trim_matches('\'').to_string())
                 }
             };
+            let setting = |key: &str| read_setting("org.gnome.desktop.interface", key);
+            // Only where Negs draws its own buttons (GNOME): elsewhere the
+            // compositor decorates, and a stray value must not matter.
+            if crate::titlebar::window_decorations() == Some(gpui::WindowDecorations::Client) {
+                if let Some(layout) = read_setting("org.gnome.desktop.wm.preferences", "button-layout") {
+                    crate::titlebar::set_desktop_button_layout(&layout);
+                }
+            }
             let mut out = Vec::new();
             if let Some(gnome) = setting("font-name") {
                 out.push(gnome);

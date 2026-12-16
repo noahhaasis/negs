@@ -294,14 +294,24 @@ checksums. That last step needs OpenBLAS at `/usr/lib` or in
 the PC has neither, so it was run with `--openblas-prefix` pointing at the
 main checkout's sysroot (CI installs `openblas`).
 
+Title bar buttons (branch `gnome-button-layout`): where Negs draws its own
+buttons (GNOME on Wayland) it shows what GNOME's
+`org.gnome.desktop.wm.preferences button-layout` says, as GTK windows do:
+Close alone under GNOME's default (`appmenu:close`, Fedora), all three
+under Ubuntu's, buttons left of the menu bar when they are set there, none
+for `:`. Settings shows its Close where the layout puts Close. The launch
+probe reads the setting with the font (through the Settings portal in the
+Flatpak); elsewhere, and on Windows, it stays Minimise, Maximise, Close on
+the right. Checked under a private headless sway on the PC with
+`XDG_CURRENT_DESKTOP=GNOME` and a scratch keyfile GSettings backend, one
+screenshot per layout; not yet in a GNOME session or the Flatpak.
+
 Open, all looks rather than faults (for Noah):
 
 - The window has no shadow or outline on GNOME, so Settings in front of the
   main window blends into it. GTK apps draw a shadow around their own
   windows; GPUI can leave room for one (`set_client_inset`), which would
   also move the resize handles out into it.
-- GNOME's default button layout is Close only; Negs draws Minimise,
-  Maximise and Close everywhere and doesn't read the setting.
 - Under Xwayland Mutter's title bar is light while the app is dark;
   `_GTK_THEME_VARIANT=dark` on the window would make it dark.
 
