@@ -125,11 +125,17 @@ mod imp {
         }
         let feed = std::ffi::CString::new(feed).unwrap();
         let key = std::ffi::CString::new(key).unwrap();
+        let company = std::ffi::OsStr::new("Negs").encode_wide_null();
+        let name = std::ffi::OsStr::new("Negs").encode_wide_null();
+        let version = std::ffi::OsStr::new(env!("CARGO_PKG_VERSION")).encode_wide_null();
+        call!("win_sparkle_set_app_details", fn(*const u16, *const u16, *const u16), company.as_ptr(), name.as_ptr(), version.as_ptr());
         call!("win_sparkle_set_appcast_url", fn(*const std::ffi::c_char), feed.as_ptr());
         // WinSparkle returns 0 for an invalid key: never start unsigned updates.
         if call!("win_sparkle_set_eddsa_public_key", fn(*const std::ffi::c_char) -> i32, key.as_ptr()) != Some(1) {
             return false;
         }
+        // Match macOS Sparkle's 6-hour automatic check interval.
+        call!("win_sparkle_set_update_check_interval", fn(i32), 21_600);
         call!("win_sparkle_set_can_shutdown_callback", fn(extern "C" fn() -> i32), can_shutdown);
         call!("win_sparkle_set_shutdown_request_callback", fn(extern "C" fn()), shutdown_request);
         if let Some(on) = automatic {
@@ -167,7 +173,7 @@ mod imp {
     }
 
     pub fn stop() {
-        if STARTED.load(Ordering::Relaxed) {
+        if STARTED.swap(false, Ordering::Relaxed) {
             call!("win_sparkle_cleanup", fn(),);
         }
     }

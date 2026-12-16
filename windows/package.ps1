@@ -54,18 +54,25 @@ foreach ($pair in @(@('vendor/rawler/LICENSE', 'rawler-LICENSE.txt'), @('vendor/
                     @('vendor/libraw/LICENSE.CDDL', 'LibRaw-LICENSE.CDDL.txt'), @('vendor/libraw/COPYRIGHT', 'LibRaw-COPYRIGHT.txt'))) {
     Copy-Item -LiteralPath $pair[0] -Destination (Join-Path $stage $pair[1])
 }
-if ($WinSparkleDll) {
-    Copy-Item -LiteralPath $WinSparkleDll -Destination (Join-Path $stage 'WinSparkle.dll')
-    $license = Join-Path (Split-Path $WinSparkleDll -Parent) 'COPYING'
-    if (-not (Test-Path -LiteralPath $license)) { throw 'Place the WinSparkle COPYING license beside the DLL.' }
-    Copy-Item -LiteralPath $license -Destination (Join-Path $stage 'WinSparkle-COPYING')
-}
 $gitRoot = $root.Replace('\', '/')
 & git -c "safe.directory=$gitRoot" archive --format=zip "--output=$(Join-Path $stage 'source.zip')" HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Source archive failed.' }
 $output = Join-Path $root 'target/windows-dist'
 New-Item -ItemType Directory -Force -Path $output | Out-Null
+# Portable builds omit WinSparkle.dll so they never run the per-user installer
+# over %LOCALAPPDATA%\Programs\Negs; updates::configured() stays false there.
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath (Join-Path $output 'Negs-portable.zip') -Force
+if ($WinSparkleDll) {
+    Copy-Item -LiteralPath $WinSparkleDll -Destination (Join-Path $stage 'WinSparkle.dll')
+    $dllDir = Split-Path $WinSparkleDll -Parent
+    $license = Join-Path $dllDir 'COPYING'
+    if (-not (Test-Path -LiteralPath $license)) { throw 'Place the WinSparkle COPYING license beside the DLL.' }
+    Copy-Item -LiteralPath $license -Destination (Join-Path $stage 'WinSparkle-COPYING')
+    $expatLicense = Join-Path $dllDir 'COPYING.expat'
+    if (Test-Path -LiteralPath $expatLicense) {
+        Copy-Item -LiteralPath $expatLicense -Destination (Join-Path $stage 'WinSparkle-COPYING.expat')
+    }
+}
 if ($Iscc) {
     & $Iscc "/DStageDir=$stage" "/DOutputDir=$output" "/DArch=$Arch" (Join-Path $PSScriptRoot 'installer.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed.' }

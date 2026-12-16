@@ -119,11 +119,37 @@ Root: HKCU; Subkey: "Software\Negs\Capabilities\FileAssociations"; ValueName: ".
 Root: HKCU; Subkey: "Software\Classes\.rwl\OpenWithProgids"; ValueName: "Negs.Photograph"; ValueType: string; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Negs\Capabilities\FileAssociations"; ValueName: ".rwl"; ValueType: string; ValueData: "Negs.Photograph"
 
+[Run]
+Filename: "{app}\Negs.exe"; Description: "Launch Negs"; Flags: nowait; Check: ShouldLaunch
+
 [Code]
 var
   KeepSettings: Boolean;
   SettingsChoice: String;
   CleanupFailures: String;
+
+function ShouldLaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:LAUNCH|0}') = '1';
+end;
+
+function InitializeSetup: Boolean;
+var
+  Waited: Integer;
+begin
+  Result := True;
+  { WinSparkle launches Setup right before asking Negs to quit; wait briefly
+    for a closing instance so /SILENT updates do not hit the AppMutex prompt. }
+  if WizardSilent then
+  begin
+    Waited := 0;
+    while CheckForMutexes('Local\Negs.AppLifetime,Local\Negs.SingleInstance') and (Waited < 100) do
+    begin
+      Sleep(100);
+      Waited := Waited + 1;
+    end;
+  end;
+end;
 
 function InitializeUninstall: Boolean;
 begin

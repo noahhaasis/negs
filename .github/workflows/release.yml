@@ -95,6 +95,10 @@ jobs:
               - *shared
               - "app/**"
               - "windows/**"
+              - "scripts/fetch_winsparkle.ps1"
+              - "scripts/macos_release.py"
+              - "scripts/prepare_windows_update.py"
+              - "scripts/test_windows_update.py"
             macos:
               - *shared
               - "app/**"
@@ -197,7 +201,35 @@ jobs:
           workspaces: app -> app/target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Negs.exe
-        run: cargo build --release --locked --manifest-path app/Cargo.toml
+        shell: pwsh
+        env:
+          IS_TAG: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+          UPDATE_FEED_URL: ${{ vars.UPDATE_FEED_URL }}
+          WINDOWS_UPDATE_FEED_URL: ${{ vars.WINDOWS_UPDATE_FEED_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:IS_TAG -eq 'true' -and -not $env:SPARKLE_PUBLIC_KEY) {
+            throw 'Tagged releases require the SPARKLE_PUBLIC_KEY repository variable for Windows updates.'
+          }
+          if ($env:SPARKLE_PUBLIC_KEY) {
+            if ($env:WINDOWS_UPDATE_FEED_URL) {
+              $feed = $env:WINDOWS_UPDATE_FEED_URL.Trim()
+            } elseif ($env:UPDATE_FEED_URL) {
+              $uri = [uri]$env:UPDATE_FEED_URL.Trim()
+              $base = $uri.AbsolutePath.Substring(0, $uri.AbsolutePath.LastIndexOf('/'))
+              $feed = "$($uri.Scheme)://$($uri.Authority)$base/appcast-windows.xml"
+            } else {
+              $parts = $env:RELEASE_REPOSITORY.Split('/')
+              $feed = "https://$($parts[0].ToLowerInvariant()).github.io/$($parts[1])/appcast-windows.xml"
+            }
+            $env:NEGS_APPCAST_URL = $feed
+            $env:NEGS_ED_PUBLIC_KEY = $env:SPARKLE_PUBLIC_KEY.Trim()
+          }
+          $ErrorActionPreference = 'Continue'
+          cargo build --release --locked --manifest-path app/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: build-windows-app-${{ matrix.arch }}
@@ -235,12 +267,32 @@ jobs:
           path: app/target/release
       - name: Build installer and portable package
         shell: pwsh
+        env:
+          IS_TAG: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+          UPDATE_FEED_URL: ${{ vars.UPDATE_FEED_URL }}
+          WINDOWS_UPDATE_FEED_URL: ${{ vars.WINDOWS_UPDATE_FEED_URL }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
           if (!(Test-Path -LiteralPath $iscc)) { throw 'Inno Setup 6 compiler is missing from the runner.' }
-          ./windows/package.ps1 -Iscc $iscc -Prebuilt -Arch ${{ matrix.arch }}
-      - name: Verify and name release assets
-        run: python windows/verify_package.py --arch ${{ matrix.arch }}
+          if ($env:IS_TAG -eq 'true' -and -not $env:SPARKLE_PUBLIC_KEY) {
+            throw 'Tagged releases require the SPARKLE_PUBLIC_KEY repository variable for Windows updates.'
+          }
+          $pkgArgs = @('-Iscc', $iscc, '-Prebuilt', '-Arch', '${{ matrix.arch }}')
+          $verifyArgs = @('--arch', '${{ matrix.arch }}')
+          if ($env:SPARKLE_PUBLIC_KEY) {
+            $feed = (python scripts/macos_release.py --field windows_feed).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $feed) { throw 'Failed to resolve Windows update feed URL.' }
+            $dll = (./scripts/fetch_winsparkle.ps1 -Arch ${{ matrix.arch }}).Trim()
+            $key = $env:SPARKLE_PUBLIC_KEY.Trim()
+            $pkgArgs += @('-WinSparkleDll', $dll, '-AppcastUrl', $feed, '-EdPublicKey', $key)
+            $verifyArgs += @('--winsparkle-dll', $dll, '--appcast-url', $feed, '--ed-public-key', $key)
+          }
+          ./windows/package.ps1 @pkgArgs
+          python windows/verify_package.py @verifyArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -332,7 +384,9 @@ jobs:
           xcodebuild -version
           test "$(uname -m)" = arm64
       - name: Test release metadata
-        run: python -m unittest discover -s scripts -p 'test_macos_release.py'
+        run: |
+          python -m unittest discover -s scripts -p 'test_macos_release.py'
+          python -m unittest discover -s scripts -p 'test_windows_update.py'
       - uses: actions/download-artifact@v4
         with:
           name: build-macos-aarch64-apple-darwin
@@ -379,8 +433,59 @@ jobs:
           name: negs-macos
           path: dist/releases/
           if-no-files-found: error
-      - uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        with:
+          name: macos-update-site
+          path: dist/update-site/
+          if-no-files-found: error
+          retention-days: 1
+
+  prepare-feed:
+    name: Sign Windows feed and stage Pages
+    needs: [changes, macos, windows]
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && needs.macos.result == 'success' && (needs.windows.result == 'success' || (needs.windows.result == 'skipped' && needs.changes.outputs.reuse != '')) }}
+    runs-on: macos-15
+    env:
+      RELEASE_REPOSITORY: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+      UPDATE_FEED_URL: ${{ vars.UPDATE_FEED_URL }}
+      WINDOWS_UPDATE_FEED_URL: ${{ vars.WINDOWS_UPDATE_FEED_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-update-site
+          path: dist/update-site
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: negs-{windows,windows-arm64}
+          path: dist/windows-assets
+          merge-multiple: true
+          run-id: ${{ needs.changes.outputs.reuse || github.run_id }}
+          github-token: ${{ needs.changes.outputs.reuse != '' && github.token || '' }}
+      - name: Sign and verify Windows update feed
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          python scripts/prepare_windows_update.py \
+            --tools "$(bash scripts/fetch_sparkle.sh)/bin" \
+            --artifacts dist/windows-assets \
+            --site dist/update-site \
+            --snapshot dist/windows-feed
+          test -s dist/update-site/appcast.xml
+          test -s dist/update-site/appcast-windows.xml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: negs-windows-feed
+          path: dist/windows-feed/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-pages-artifact@v4
         with:
           path: dist/update-site/
 
@@ -469,8 +574,8 @@ jobs:
   publish:
     name: Publish complete release
     # Windows and Linux are skipped when reused; any failure stops the release.
-    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && needs.macos.result == 'success' && !contains(needs.*.result, 'failure') }}
-    needs: [changes, macos, windows, windows-test, linux, android]
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && needs.macos.result == 'success' && needs.prepare-feed.result == 'success' && !contains(needs.*.result, 'failure') }}
+    needs: [changes, macos, windows, windows-test, linux, android, prepare-feed]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -479,7 +584,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: negs-{macos,windows,windows-arm64,linux,linux-flatpak,linux-appimage,android}
+          pattern: negs-{macos,windows,windows-arm64,windows-feed,linux,linux-flatpak,linux-appimage,android}
           path: release-assets
           merge-multiple: true
       - uses: actions/download-artifact@v4
@@ -506,12 +611,16 @@ jobs:
           if [[ "$RELEASE_VERSION" == 0.* ]]; then flags+=(--prerelease); fi
           gh release create "$RELEASE_TAG" --verify-tag --draft "${flags[@]}" --title "Negs $RELEASE_VERSION" --notes-file "release/notes/$RELEASE_VERSION.md" release-assets/*
           gh release edit "$RELEASE_TAG" --draft=false
-      - name: Check public update archive is downloadable
+      - name: Check public update archives are downloadable
         env:
           RELEASE_TAG: ${{ needs.macos.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.macos.outputs.version }}
           ASSET_NAME: ${{ needs.macos.outputs.name }}
           RELEASE_REPOSITORY: ${{ github.repository }}
-        run: curl --fail --location --retry 5 --retry-all-errors --output /dev/null "https://github.com/$RELEASE_REPOSITORY/releases/download/$RELEASE_TAG/$ASSET_NAME.zip"
+        run: |
+          for asset in "$ASSET_NAME.zip" "Negs-$RELEASE_VERSION-windows-x64-Setup.exe" "Negs-$RELEASE_VERSION-windows-arm64-Setup.exe"; do
+            curl --fail --location --retry 5 --retry-all-errors --output /dev/null "https://github.com/$RELEASE_REPOSITORY/releases/download/$RELEASE_TAG/$asset"
+          done
 
   deploy-feed:
     name: Publish update feed last
@@ -541,6 +650,7 @@ jobs:
           mkdir -p feed-site
           tar -xf feed-artifact/artifact.tar -C feed-site
           test -s feed-site/appcast.xml
+          test -s feed-site/appcast-windows.xml
       - uses: actions/upload-pages-artifact@v4
         if: github.event_name == 'workflow_dispatch' && inputs.feed_run_id != ''
         with:
