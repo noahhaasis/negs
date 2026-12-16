@@ -49,30 +49,33 @@ pub fn render_status_bar(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<Any
             format!("{summary} · differ in {differences}")
         };
         let hint = (!c.against_original() && app.model.shown_items().len() > 2).then(|| {
-            let place = if c.layout == negs_app::compare::Layout::Slider {
+            if c.layout == negs_app::compare::Layout::Slider {
                 "right"
             } else if app.compare.column {
                 "bottom"
             } else {
                 "right"
-            };
-            format!("← → steps the {place} one")
+            }
         });
         let (hint_font, hint_size) = theme.serif_spec(scale::HINT, 400.0, true);
+        let arrow_font = theme.ui_font(FontWeight::NORMAL);
         div()
             .flex()
             .items_center()
             .gap(px(14.0))
             .min_w_0()
             .child(div().text_color(theme.label).truncate().child(text))
-            .when_some(hint, |el, h| {
+            .when_some(hint, |el, place| {
+                // Newsreader's subset has no arrows; draw them in the UI font
+                // so DirectWrite never falls back to a mismatched glyph.
                 el.child(
                     div()
-                        .font(hint_font)
-                        .text_size(px(hint_size))
+                        .flex()
+                        .items_center()
                         .text_color(theme.dim)
                         .whitespace_nowrap()
-                        .child(h),
+                        .child(div().font(arrow_font).text_size(px(11.0)).child("← →"))
+                        .child(div().font(hint_font).text_size(px(hint_size)).child(format!(" steps the {place} one"))),
                 )
             })
             .into_any_element()

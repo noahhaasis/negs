@@ -115,7 +115,7 @@ mod imp {
         valid_configuration(FEED, KEY) && library().is_some()
     }
 
-    pub fn start(automatic: bool) -> bool {
+    fn ensure_started(automatic: Option<bool>) -> bool {
         if STARTED.load(Ordering::Relaxed) {
             return true;
         }
@@ -125,21 +125,27 @@ mod imp {
         }
         let feed = std::ffi::CString::new(feed).unwrap();
         let key = std::ffi::CString::new(key).unwrap();
-        call!("win_sparkle_set_appcast_url", fn(*const i8), feed.as_ptr());
+        call!("win_sparkle_set_appcast_url", fn(*const std::ffi::c_char), feed.as_ptr());
         // WinSparkle returns 0 for an invalid key: never start unsigned updates.
-        if call!("win_sparkle_set_eddsa_public_key", fn(*const i8) -> i32, key.as_ptr()) != Some(1) {
+        if call!("win_sparkle_set_eddsa_public_key", fn(*const std::ffi::c_char) -> i32, key.as_ptr()) != Some(1) {
             return false;
         }
         call!("win_sparkle_set_can_shutdown_callback", fn(extern "C" fn() -> i32), can_shutdown);
         call!("win_sparkle_set_shutdown_request_callback", fn(extern "C" fn()), shutdown_request);
-        call!("win_sparkle_set_automatic_check_for_updates", fn(i32), automatic as i32);
+        if let Some(on) = automatic {
+            call!("win_sparkle_set_automatic_check_for_updates", fn(i32), on as i32);
+        }
         let started = call!("win_sparkle_init", fn(),).is_some();
         STARTED.store(started, Ordering::Relaxed);
         started
     }
 
+    pub fn start(automatic: bool) -> bool {
+        ensure_started(Some(automatic))
+    }
+
     pub fn check(with_ui: bool) {
-        if start(true) && with_ui {
+        if ensure_started(None) && with_ui {
             call!("win_sparkle_check_update_with_ui", fn(),);
         }
     }

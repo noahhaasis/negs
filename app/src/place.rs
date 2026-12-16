@@ -105,9 +105,78 @@ pub fn visible_area() -> Option<Bounds<Pixels>> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn visible_area() -> Option<Bounds<Pixels>> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let scale = (dpi_x as f32 / 96.0).max(0.5);
+        let rc = info.rcWork;
+        let w = (rc.right - rc.left) as f32 / scale;
+        let h = (rc.bottom - rc.top) as f32 / scale;
+        if w < 200.0 || h < 150.0 {
+            return None;
+        }
+        Some(Bounds {
+            origin: point(px(rc.left as f32 / scale), px(rc.top as f32 / scale)),
+            size: size(px(w), px(h)),
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn visible_area() -> Option<Bounds<Pixels>> {
     None
+}
+
+/// The available height (in DIPs) on `window`'s display, minus the taskbar/Dock
+/// when known, so auto-sizing windows (Settings) never grow past the screen.
+pub fn max_window_height(window: &gpui::Window, cx: &gpui::App) -> Option<f32> {
+    #[cfg(windows)]
+    {
+        let _ = cx;
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        if let Some(hwnd) = crate::win::hwnd(window) {
+            unsafe {
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if !monitor.is_invalid() {
+                    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                    if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                        let mut dpi_x = 96u32;
+                        let mut dpi_y = 96u32;
+                        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+                        let scale = (dpi_x as f32 / 96.0).max(0.5);
+                        let h = (info.rcWork.bottom - info.rcWork.top) as f32 / scale;
+                        if h >= 200.0 {
+                            return Some(h);
+                        }
+                    }
+                }
+            }
+        }
+        return visible_area().map(|a| f32::from(a.size.height));
+    }
+    #[cfg(not(windows))]
+    {
+        window
+            .display(cx)
+            .map(|d| f32::from(d.bounds().size.height))
+            .or_else(|| visible_area().map(|a| f32::from(a.size.height)))
+    }
 }
 
 #[cfg(test)]

@@ -227,6 +227,7 @@ mod tests {
         value.as_object().unwrap().clone()
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_mac_settings_become_preferences() {
         let home = Path::new("/Users/me");

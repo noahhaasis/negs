@@ -746,6 +746,7 @@ impl Thumbs {
                 for p in batch {
                     if negs_app::platform::is_cloud_placeholder(p) {
                         cloud_placeholders.push(p.clone());
+                        continue;
                     }
                     if let Some(r) = negs_app::thumbnail::header_ratio(p) {
                         ratios.push((p.clone(), r));
@@ -1043,6 +1044,9 @@ fn read_one(job: Job) -> Arrived {
     }
     if job.edited_only {
         return Arrived::Missed { path: job.path, size: job.size };
+    }
+    if negs_app::platform::is_cloud_placeholder(&job.path) {
+        return Arrived::Embedded { path: job.path, size: job.size, thumb: None, epoch };
     }
     let thumb = negs_app::thumbnail::read(&job.path, job.size.pixels()).and_then(|(bgra, w, h)| make_thumb(bgra, w, h, false, cm.as_deref()));
     Arrived::Embedded { path: job.path, size: job.size, thumb, epoch }

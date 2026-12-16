@@ -320,11 +320,48 @@ pub struct InlineTextState {
     pub focus_handle: FocusHandle,
 }
 
+/// Menu-driven text edit operations (Edit › Cut / Copy / Paste / Delete / Select All).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEditOp {
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    SelectAll,
+}
+
 impl InlineTextState {
     pub fn new(focus_handle: FocusHandle, initial: impl Into<String>) -> Self {
         Self {
             buffer: TextBuffer::new(initial),
             focus_handle,
+        }
+    }
+
+    /// Applies an Edit menu operation to this text input. Returns true if the
+    /// buffer text changed.
+    pub fn handle_edit_op(&mut self, op: TextEditOp, cx: &mut App) -> bool {
+        let action = match op {
+            TextEditOp::Cut => self.buffer.handle_key("x", None, false, true, None),
+            TextEditOp::Copy => self.buffer.handle_key("c", None, false, true, None),
+            TextEditOp::Paste => {
+                let text = cx.read_from_clipboard().and_then(|item| item.text());
+                self.buffer.handle_key("v", None, false, true, text.as_deref())
+            }
+            TextEditOp::Delete => self.buffer.handle_key("delete", None, false, false, None),
+            TextEditOp::SelectAll => self.buffer.handle_key("a", None, false, true, None),
+        };
+        match action {
+            TextInputAction::Copy(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                false
+            }
+            TextInputAction::Cut(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                true
+            }
+            TextInputAction::Changed => true,
+            _ => false,
         }
     }
 

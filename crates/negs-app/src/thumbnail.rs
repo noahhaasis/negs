@@ -761,6 +761,7 @@ mod tests {
 
     #[test]
     fn decode_jpeg_applies_all_eight_exif_orientations() {
+        com_thread();
         let jpeg = quadrant_jpeg(32, 16);
         let base = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
         for o in 1u16..=8 {
@@ -795,6 +796,7 @@ mod tests {
 
     #[test]
     fn decode_jpeg_refuses_truncated_input() {
+        com_thread();
         let jpeg = quadrant_jpeg(64, 48);
         assert!(decode_jpeg(&jpeg, 64, None).is_ok());
         assert!(decode_jpeg(&jpeg[..jpeg.len() / 2], 64, None).is_err());

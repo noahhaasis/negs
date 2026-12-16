@@ -277,9 +277,14 @@ pub fn render(app: &NegsApp, _window: &mut Window, cx: &mut Context<NegsApp>) ->
         });
     }
     card = card.child(buttons);
-    let card = card.with_animation(("alert-in", request.serial as usize), Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()), |card, k| {
-        card.mt(px(-40.0 * (1.0 - k))).opacity(k)
-    });
+    let card: AnyElement = if crate::motion::reduced() {
+        card.into_any_element()
+    } else {
+        card.with_animation(("alert-in", request.serial as usize), Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()), |card, k| {
+            card.mt(px(-40.0 * (1.0 - k))).opacity(k)
+        })
+        .into_any_element()
+    };
     let (dim_hex, dim_alpha) = theme.tokens.dimming();
     Some(
         div()
