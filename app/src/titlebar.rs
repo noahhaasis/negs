@@ -507,6 +507,70 @@ pub fn window_decorations() -> Option<gpui::WindowDecorations> {
     Some(if wayland && gnome { gpui::WindowDecorations::Client } else { gpui::WindowDecorations::Server })
 }
 
+/// How far inside a client-decorated window's edge a press resizes it.
+const RESIZE_BAND: f32 = 5.0;
+/// The corners' square: wider, so a diagonal is easy to catch.
+const RESIZE_CORNER: f32 = 10.0;
+
+/// Edges that resize a client-decorated Linux window (GNOME). Mutter gives
+/// such a window no frame, so without these it can't be resized with the
+/// mouse at all. GTK puts its handles in a shadow outside the window
+/// (`set_client_inset`), which would move the whole app off the window's
+/// origin; Negs keeps them just inside the edge, as Windows' frame does.
+/// None on tiled or maximised sides and in fullscreen.
+pub fn resize_edges(window: &Window) -> Option<AnyElement> {
+    use gpui::{CursorStyle, ResizeEdge};
+    if cfg!(any(target_os = "macos", windows)) || window.is_fullscreen() {
+        return None;
+    }
+    let gpui::Decorations::Client { tiling } = window.window_decorations() else {
+        return None;
+    };
+    let (band, corner) = (px(RESIZE_BAND), px(RESIZE_CORNER));
+    let handle = |id: &'static str, edge: ResizeEdge, cursor: CursorStyle| {
+        div()
+            .id(id)
+            .absolute()
+            .occlude()
+            .cursor(cursor)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                window.start_window_resize(edge);
+            })
+    };
+    let (top, bottom, left, right) = (!tiling.top, !tiling.bottom, !tiling.left, !tiling.right);
+    let mut layer = div().absolute().top_0().left_0().size_full();
+    if top {
+        layer = layer.child(handle("resize-top", ResizeEdge::Top, CursorStyle::ResizeUpDown).top_0().left_0().right_0().h(band));
+    }
+    if bottom {
+        layer = layer.child(handle("resize-bottom", ResizeEdge::Bottom, CursorStyle::ResizeUpDown).bottom_0().left_0().right_0().h(band));
+    }
+    if left {
+        layer = layer.child(handle("resize-left", ResizeEdge::Left, CursorStyle::ResizeLeftRight).top_0().bottom_0().left_0().w(band));
+    }
+    if right {
+        layer = layer.child(handle("resize-right", ResizeEdge::Right, CursorStyle::ResizeLeftRight).top_0().bottom_0().right_0().w(band));
+    }
+    let diagonal = |a: ResizeEdge| match a {
+        ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        _ => CursorStyle::ResizeUpRightDownLeft,
+    };
+    for (id, edge, on, v_top, h_left) in [
+        ("resize-top-left", ResizeEdge::TopLeft, top && left, true, true),
+        ("resize-top-right", ResizeEdge::TopRight, top && right, true, false),
+        ("resize-bottom-left", ResizeEdge::BottomLeft, bottom && left, false, true),
+        ("resize-bottom-right", ResizeEdge::BottomRight, bottom && right, false, false),
+    ] {
+        if on {
+            let h = handle(id, edge, diagonal(edge)).size(corner);
+            let h = if v_top { h.top_0() } else { h.bottom_0() };
+            layer = layer.child(if h_left { h.left_0() } else { h.right_0() });
+        }
+    }
+    Some(layer.into_any_element())
+}
+
 /// Linux's Close: the main window asks to quit as the menu's Exit does,
 /// Settings just closes.
 fn close_window(close_only: bool, window: &mut Window, cx: &mut gpui::App) {

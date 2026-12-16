@@ -1490,6 +1490,8 @@ impl gpui::Render for NegsApp {
         let welcome_el = welcome::render(self, window, cx);
         let menu_scrim = menu_bar::render_scrim(self, cx);
         let batch_el = batch_view::render_popover(self, cx);
+        // Over everything: GNOME's window edges (client decorations).
+        let edges_el = titlebar::resize_edges(window);
         self.stamp_startup("inspector_shown");
         // A focused control that isn't drawn now gives the keys back, and a
         // window left with nothing focused (a field blurred as it closed:
@@ -2041,6 +2043,7 @@ impl gpui::Render for NegsApp {
             .when_some(card_el, |el, card| el.child(card))
             .when_some(alert_el, |el, alert| el.child(alert))
             .when_some(welcome_el, |el, welcome| el.child(welcome))
+            .children(edges_el)
     }
 }
 
