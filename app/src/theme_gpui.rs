@@ -162,6 +162,13 @@ pub fn register_fonts(cx: &App) -> anyhow::Result<()> {
         };
         let _ = DETECTED_UI_FONT.set(chosen);
     }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let names = cx.text_system().all_font_names();
+        if let Some(chosen) = linux_ui_font::choose(&names) {
+            let _ = DETECTED_UI_FONT.set(Box::leak(chosen.into_boxed_str()));
+        }
+    }
     res
 }
 
@@ -392,6 +399,67 @@ impl GpuiTheme {
     }
 }
 
+/// The desktop's UI font on Linux, as GTK apps show it: GNOME's
+/// `font-name` setting (which Omarchy and most GTK desktops set), else
+/// fontconfig's `sans-serif`. GPUI's Linux text system knows no generic
+/// family and its own default (IBM Plex Sans) is seldom installed. The two
+/// lookups take ~20 ms, so `probe` starts them at launch, on a thread, and
+/// `register_fonts` collects them. The thread reads the desktop's
+/// `enable-animations` for `motion` too.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub mod linux_ui_font {
+    use std::process::Command;
+    use std::sync::Mutex;
+    use std::thread::JoinHandle;
+
+    static PROBE: Mutex<Option<JoinHandle<Vec<String>>>> = Mutex::new(None);
+
+    pub fn probe() {
+        let handle = std::thread::spawn(|| {
+            let run = |cmd: &str, args: &[&str]| {
+                Command::new(cmd).args(args).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            };
+            let mut out = Vec::new();
+            if let Some(gnome) = run("gsettings", &["get", "org.gnome.desktop.interface", "font-name"]) {
+                out.push(gnome.trim_matches('\'').to_string());
+            }
+            if let Some(fc) = run("fc-match", &["-f", "%{family[0]}", "sans-serif"]) {
+                out.push(fc);
+            }
+            if run("gsettings", &["get", "org.gnome.desktop.interface", "enable-animations"]).as_deref() == Some("false") {
+                crate::motion::set_linux_reduced(true);
+            }
+            out
+        });
+        *PROBE.lock().unwrap() = Some(handle);
+    }
+
+    /// The first installed family of the probe's answers, a Pango
+    /// description such as `Adwaita Sans 11` read without its size and
+    /// styles.
+    pub fn choose(installed: &[String]) -> Option<String> {
+        let answers = PROBE.lock().unwrap().take().and_then(|h| h.join().ok()).unwrap_or_default();
+        pick(&answers, installed)
+    }
+
+    pub(crate) fn pick(answers: &[String], installed: &[String]) -> Option<String> {
+        let has = |name: &str| installed.iter().find(|n| n.eq_ignore_ascii_case(name)).cloned();
+        for answer in answers {
+            let mut words: Vec<&str> = answer.split_whitespace().collect();
+            if words.last().is_some_and(|w| w.parse::<f32>().is_ok()) {
+                words.pop();
+            }
+            while !words.is_empty() {
+                if let Some(found) = has(&words.join(" ")) {
+                    return Some(found);
+                }
+                words.pop();
+            }
+        }
+        ["Adwaita Sans", "Cantarell", "Inter", "Noto Sans", "DejaVu Sans", "Liberation Sans"].into_iter().find_map(has)
+    }
+}
+
 pub fn system_ui_font() -> &'static str {
     if let Some(detected) = DETECTED_UI_FONT.get() {
         return detected;
@@ -481,6 +549,17 @@ pub fn sync_window_appearance(_window: &gpui::Window, _dark: bool) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn linux_ui_font_reads_pango_descriptions() {
+        let installed: Vec<String> = ["Adwaita Sans", "Liberation Sans", "Noto Sans"].map(String::from).to_vec();
+        let pick = |answers: &[&str]| linux_ui_font::pick(&answers.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &installed);
+        assert_eq!(pick(&["Adwaita Sans 11", "Liberation Sans"]).as_deref(), Some("Adwaita Sans"));
+        assert_eq!(pick(&["Noto Sans Bold Italic 10"]).as_deref(), Some("Noto Sans"));
+        assert_eq!(pick(&["Missing Font 11", "Liberation Sans"]).as_deref(), Some("Liberation Sans"));
+        assert_eq!(pick(&[]).as_deref(), Some("Adwaita Sans"));
+    }
 
     #[test]
     fn all_six_themes_construct_and_cycle() {

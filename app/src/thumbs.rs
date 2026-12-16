@@ -1235,11 +1235,18 @@ pub mod machine {
         unsafe { GetSystemPowerStatus(&mut status) != 0 && status.SystemStatusFlag == 1 }
     }
 
-    /// macOS Low Power Mode needs `NSProcessInfo` (Phase 7b); Linux has no
-    /// common signal. Never Low Power for now.
-    #[cfg(not(windows))]
+    /// macOS Low Power Mode needs `NSProcessInfo` (Phase 7b). Never Low
+    /// Power there for now.
+    #[cfg(target_os = "macos")]
     pub fn low_power() -> bool {
         false
+    }
+
+    /// The power saver profile (`powerprofilesctl`, a laptop's Fn key): the
+    /// kernel's ACPI platform profile reads `low-power`.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn low_power() -> bool {
+        std::fs::read("/sys/firmware/acpi/platform_profile").is_ok_and(|p| p.trim_ascii() == b"low-power")
     }
 }
 

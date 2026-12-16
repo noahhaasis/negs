@@ -138,7 +138,10 @@ mod win {
 mod unix {
     use super::*;
 
-    fn trash_dir() -> PathBuf {
+    /// The Trash: `~/.Trash` on the Mac; on Linux the freedesktop.org home
+    /// trash, `$XDG_DATA_HOME/Trash` with its `files` and `info` folders,
+    /// so the file manager lists the photograph and can restore it.
+    fn trash_root() -> PathBuf {
         if let Some(dir) = std::env::var_os("NEGS_TRASH_DIR") {
             return PathBuf::from(dir);
         }
@@ -156,25 +159,16 @@ mod unix {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".local/share"))
-                .join("Trash/files")
+                .join("Trash")
         }
     }
 
-    fn unique_dest(trash: &Path, file: &Path) -> PathBuf {
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        let candidate = trash.join(name.as_ref());
-        if !candidate.exists() {
-            return candidate;
-        }
-        let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    /// The names a trashed `file` may take: its own, then `Name 2.ext`…
+    fn names(file: &Path) -> impl Iterator<Item = String> {
+        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let ext = file.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        for n in 2..10_000 {
-            let candidate = trash.join(format!("{stem} {n}{ext}"));
-            if !candidate.exists() {
-                return candidate;
-            }
-        }
-        trash.join(format!("{stem}-{}{ext}", std::process::id()))
+        std::iter::once(name).chain((2..10_000).map(move |n| format!("{stem} {n}{ext}"))).chain(std::iter::once(format!("{}-{}", std::process::id(), file.file_name().unwrap_or_default().to_string_lossy())))
     }
 
     fn move_file(from: &Path, to: &Path) -> io::Result<()> {
@@ -189,6 +183,24 @@ mod unix {
         }
     }
 
+    /// `Path=` of a `.trashinfo`: the absolute path, percent-encoded.
+    #[cfg(not(target_os = "macos"))]
+    fn info_path(file: &Path) -> String {
+        let absolute = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+        crate::platform::file_uri(&absolute).trim_start_matches("file://").to_string()
+    }
+
+    /// Local time as `.trashinfo` writes it, `2026-12-16T09:30:00`.
+    #[cfg(not(target_os = "macos"))]
+    fn local_now() -> String {
+        let now = unsafe { libc::time(std::ptr::null_mut()) };
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+            return crate::platform::iso_utc(std::time::SystemTime::now()).chars().take(19).collect();
+        }
+        format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+    }
+
     impl negs_library::Bin for RecycleBin {
         fn name(&self) -> &str {
             "Trash"
@@ -198,19 +210,60 @@ mod unix {
             folder.exists()
         }
 
+        #[cfg(target_os = "macos")]
         fn trash(&mut self, file: &Path) -> io::Result<PathBuf> {
-            let trash = trash_dir();
+            let trash = trash_root();
             std::fs::create_dir_all(&trash)?;
-            let dest = unique_dest(&trash, file);
+            let dest = names(file).map(|n| trash.join(n)).find(|p| !p.exists()).ok_or_else(|| other("The Trash has no free name for it."))?;
             move_file(file, &dest)?;
             Ok(dest)
+        }
+
+        /// The `.trashinfo` comes first, made exclusively, which claims the
+        /// name (as the specification asks); then the file moves.
+        #[cfg(not(target_os = "macos"))]
+        fn trash(&mut self, file: &Path) -> io::Result<PathBuf> {
+            use std::io::Write;
+            let root = trash_root();
+            let (files, info) = (root.join("files"), root.join("info"));
+            std::fs::create_dir_all(&files)?;
+            std::fs::create_dir_all(&info)?;
+            let body = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", info_path(file), local_now());
+            for name in names(file) {
+                let dest = files.join(&name);
+                if dest.exists() {
+                    continue;
+                }
+                let info_file = info.join(format!("{name}.trashinfo"));
+                let mut made = match std::fs::OpenOptions::new().write(true).create_new(true).open(&info_file) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                };
+                let moved = made.write_all(body.as_bytes()).and_then(|_| made.sync_all()).and_then(|_| move_file(file, &dest));
+                if let Err(e) = moved {
+                    let _ = std::fs::remove_file(&info_file);
+                    return Err(e);
+                }
+                return Ok(dest);
+            }
+            Err(other("The Trash has no free name for it."))
         }
 
         fn put_back(&mut self, trashed: &Path, original: &Path) -> io::Result<()> {
             if original.exists() {
                 return Err(other(format!("“{}” is already there.", original.file_name().unwrap_or_default().to_string_lossy())));
             }
-            move_file(trashed, original)
+            move_file(trashed, original)?;
+            #[cfg(not(target_os = "macos"))]
+            if let (Some(name), Some(files)) = (trashed.file_name(), trashed.parent()) {
+                if let Some(root) = files.parent().filter(|_| files.file_name().is_some_and(|n| n == "files")) {
+                    let mut info = name.to_os_string();
+                    info.push(".trashinfo");
+                    let _ = std::fs::remove_file(root.join("info").join(info));
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -240,9 +293,19 @@ mod tests {
         let trashed = bin.trash(&file).unwrap();
         assert!(!file.exists());
         assert!(trashed.exists(), "{}", trashed.display());
+        #[cfg(target_os = "linux")]
+        let info = trashed.parent().unwrap().parent().unwrap().join("info/Scratch.negs.trashinfo");
+        #[cfg(target_os = "linux")]
+        {
+            let text = std::fs::read_to_string(&info).unwrap();
+            assert!(text.starts_with("[Trash Info]\nPath=/"), "{text}");
+            assert!(text.contains("/Scratch.negs\nDeletionDate=20"), "{text}");
+        }
         bin.put_back(&trashed, &file).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"{\"scratch\":true}");
         assert!(!trashed.exists());
+        #[cfg(target_os = "linux")]
+        assert!(!info.exists());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

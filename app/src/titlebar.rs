@@ -300,7 +300,8 @@ pub fn render_titlebar(
                 .items_center()
                 .h_full()
                 .when(!is_mac, |d| d.pl(px(NAME_GAP)))
-                .window_control_area(WindowControlArea::Drag)
+                .id("titlebar-name")
+                .map(drag_area)
                 .child(
                     div()
                         .font(title_font)
@@ -313,10 +314,11 @@ pub fn render_titlebar(
         // Flexible drag region between title and ViewSwitch.
         .child(
             div()
+                .id("titlebar-drag")
                 .flex_1()
                 .min_w(px(16.0))
                 .h_full()
-                .window_control_area(WindowControlArea::Drag),
+                .map(drag_area),
         )
         // Right: bare italic Newsreader `Grid · Photo · Compare` (only when a photo is open, `L10`).
         .when(has_photo, |d| {
@@ -466,6 +468,55 @@ fn paint_caption_glyph(
     }
 }
 
+/// A titlebar area that moves the window. Windows and the Mac hit-test
+/// `WindowControlArea::Drag`; GPUI on Linux doesn't, so there a press
+/// moves the window, a double click maximises it and a right click shows
+/// the compositor's window menu, as GTK's header bars do.
+pub fn drag_area(d: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    let d = d.window_control_area(WindowControlArea::Drag);
+    if cfg!(any(target_os = "macos", windows)) {
+        return d;
+    }
+    d.on_mouse_down(MouseButton::Left, |event, window, _cx| {
+        if event.click_count == 2 {
+            window.zoom_window();
+        } else {
+            window.start_window_move();
+        }
+    })
+    .on_mouse_down(MouseButton::Right, |event, window, _cx| window.show_window_menu(event.position))
+}
+
+/// Whether Negs draws the window's buttons: always on Windows; on Linux
+/// only when the compositor leaves the decorations to the app (GNOME).
+/// Hyprland, Sway and KDE decorate the window themselves.
+pub fn draws_own_controls(window: &Window) -> bool {
+    cfg!(windows) || matches!(window.window_decorations(), gpui::Decorations::Client { .. })
+}
+
+/// The decorations a Linux window asks for. GPUI asks the compositor to
+/// decorate (`xdg-decoration`), and without that protocol (GNOME's Mutter)
+/// still reports server decorations, leaving the window with none: there
+/// Negs asks for client decorations and draws its own buttons.
+pub fn window_decorations() -> Option<gpui::WindowDecorations> {
+    if cfg!(any(target_os = "macos", windows)) {
+        return None;
+    }
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let gnome = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d.eq_ignore_ascii_case("GNOME")));
+    Some(if wayland && gnome { gpui::WindowDecorations::Client } else { gpui::WindowDecorations::Server })
+}
+
+/// Linux's Close: the main window asks to quit as the menu's Exit does,
+/// Settings just closes.
+fn close_window(close_only: bool, window: &mut Window, cx: &mut gpui::App) {
+    if close_only {
+        window.remove_window();
+    } else {
+        window.dispatch_action(Box::new(crate::QuitApp), cx);
+    }
+}
+
 /// Custom-drawn vector Minimise, Maximise, and Close caption buttons off the
 /// Mac (`46 × 38 DIP`, `L11`, matching Win32 `windows/src/ui/titlebar.rs:440-479`).
 /// Hidden in fullscreen. Settings passes `close_only: true`.
@@ -474,7 +525,7 @@ pub fn caption_buttons(
     window: &Window,
     close_only: bool,
 ) -> Option<AnyElement> {
-    if cfg!(target_os = "macos") || window.is_fullscreen() {
+    if cfg!(target_os = "macos") || window.is_fullscreen() || !draws_own_controls(window) {
         return None;
     }
     let active = window.is_window_active();
@@ -494,6 +545,14 @@ pub fn caption_buttons(
             .items_center()
             .justify_center()
             .window_control_area(area)
+            // Windows hit-tests the areas; Linux needs the clicks.
+            .when(cfg!(not(any(target_os = "macos", windows))), |d| {
+                d.on_click(move |_, window, cx| match kind {
+                    CaptionKind::Min => window.minimize_window(),
+                    CaptionKind::Max => window.zoom_window(),
+                    CaptionKind::Close => close_window(close_only, window, cx),
+                })
+            })
             .when(close, |d| {
                 d.hover(|s| s.bg(hex(0xc42b1c)))
                     .active(|s| s.bg(hex(0xc83c30)))

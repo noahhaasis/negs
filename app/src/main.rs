@@ -91,6 +91,7 @@ actions!(
     negs,
     [
         OpenPhoto,
+        OpenFolder,
         SavePreview,
         ExportPhoto,
         ExportLut,
@@ -186,6 +187,10 @@ actions!(
 pub struct StartupReport {
     file: Option<std::fs::File>,
     seen: Vec<&'static str>,
+    /// Ticks from the launch to `main` (`NEGS_LAUNCH_MONOTONIC_US`, Linux),
+    /// added to every stamp so they count from the launch as the GTK app's
+    /// do; 0 otherwise.
+    launch_offset: i64,
 }
 
 impl StartupReport {
@@ -200,10 +205,15 @@ impl StartupReport {
                 .open(p)
                 .ok()
         });
-        Self {
+        let mut report = Self {
             file,
             seen: Vec::new(),
+            launch_offset: launch_offset_ticks(),
+        };
+        if report.launch_offset > 0 {
+            report.stamp("main_entered");
         }
+        report
     }
 
     pub fn stamp(&mut self, name: &'static str) {
@@ -212,10 +222,31 @@ impl StartupReport {
         }
         self.seen.push(name);
         if let Some(f) = self.file.as_mut() {
-            let _ = writeln!(f, "{name} {}", platform::monotonic_ticks());
+            let _ = writeln!(f, "{name} {}", platform::monotonic_ticks() + self.launch_offset);
             let _ = f.flush();
         }
     }
+}
+
+/// How long ago (in `platform` ticks) a harness started Negs: it passes
+/// `CLOCK_MONOTONIC` in µs at the `exec` as `NEGS_LAUNCH_MONOTONIC_US`.
+#[cfg(target_os = "linux")]
+fn launch_offset_ticks() -> i64 {
+    let Some(launch) = std::env::var("NEGS_LAUNCH_MONOTONIC_US").ok().and_then(|v| v.parse::<i64>().ok()) else { return 0 };
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid timespec out-pointer.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+        return 0;
+    }
+    let now_us = now.tv_sec as i64 * 1_000_000 + now.tv_nsec as i64 / 1000;
+    let since = (now_us - launch).max(0);
+    // Ticks count from `platform`'s epoch, which `new` has just set.
+    since * (platform::ticks_per_second() / 1_000_000) - platform::monotonic_ticks()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn launch_offset_ticks() -> i64 {
+    0
 }
 
 /// Root GPUI view owning the pure-Rust `Model`, canvas state, inspector state,
@@ -524,13 +555,18 @@ impl NegsApp {
         let handed_over = win::watch_main_window(window, Box::new(move || {
             let _ = weak.update(&mut async_cx, |app, _| app.shutdown_cleanly());
         }));
-        // A photograph opened from Explorer while Negs runs (win.rs).
+        // A photograph opened from Explorer (a file manager, a second
+        // `negs` on Linux) while Negs runs (win.rs).
         if let Some(paths) = handed_over {
-            cx.spawn(async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 while let Ok(path) = paths.recv().await {
-                    let _ = this.update(cx, |app, cx| {
+                    let _ = this.update_in(cx, |app, window, cx| {
                         if path.exists() {
                             app.open_dropped_paths(&[path], cx);
+                        }
+                        // Windows' forward_to_running brings it forward itself.
+                        if cfg!(not(windows)) {
+                            window.activate_window();
                         }
                     });
                 }
@@ -914,11 +950,20 @@ impl NegsApp {
     }
 
     pub fn prompt_open_photo(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_open(true, cx);
+    }
+
+    /// The open dialog. The Mac's and Windows' pick a photograph or a
+    /// folder; the portal's FileChooser on Linux picks one or the other, so
+    /// there Open… asks for a photograph and File › Open Folder… (`files`
+    /// false) for a folder.
+    pub fn prompt_open(&mut self, files: bool, cx: &mut Context<Self>) {
+        let linux = cfg!(not(any(target_os = "macos", windows)));
         let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
+            files,
+            directories: !files || !linux,
             multiple: false,
-            prompt: Some(SharedString::from("Open Photograph")),
+            prompt: Some(SharedString::from(if files { "Open Photograph" } else { "Open Folder" })),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = receiver.await {
@@ -1659,6 +1704,9 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &OpenPhoto, window, cx| {
                 this.prompt_open_photo(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenFolder, _window, cx| {
+                this.prompt_open(false, cx);
+            }))
             .on_action(cx.listener(|this, _: &SavePreview, _window, cx| {
                 export_card::open(this, false, cx);
             }))
@@ -2111,6 +2159,9 @@ fn bind_shortcuts(cx: &mut App) {
             KeyBinding::new("f7", ShowAdjustments, non_modal),
             KeyBinding::new("f8", ShowPresets, non_modal),
         ]);
+        if cfg!(not(windows)) {
+            cx.bind_keys([KeyBinding::new("ctrl-alt-o", OpenFolder, non_modal)]);
+        }
     }
 }
 
@@ -2125,6 +2176,10 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
     let trash = if mac { "Move to Trash…" } else if cfg!(target_os = "windows") { "&Move to Recycle Bin…" } else { "&Move to Trash…" };
     let recent_actions: [Box<dyn gpui::Action>; 10] = [Box::new(Recent0), Box::new(Recent1), Box::new(Recent2), Box::new(Recent3), Box::new(Recent4), Box::new(Recent5), Box::new(Recent6), Box::new(Recent7), Box::new(Recent8), Box::new(Recent9)];
     let mut file = vec![MenuItem::action("&Open…", OpenPhoto)];
+    // The portal's file chooser picks files or folders, not either.
+    if cfg!(not(any(target_os = "macos", windows))) {
+        file.push(MenuItem::action("Open &Folder…", OpenFolder));
+    }
     if !recent.is_empty() {
         let items = recent
             .iter()
@@ -2314,7 +2369,13 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
     } else {
         out.push(photo_menu);
         out.push(view_menu);
-        out.push(Menu { name: "&Help".into(), items: vec![MenuItem::action("Check for &Updates…", CheckForUpdates), MenuItem::separator(), MenuItem::action("&About Negs", AboutNegs)] });
+        // Linux updates come with the distribution's packages.
+        let items = if cfg!(windows) {
+            vec![MenuItem::action("Check for &Updates…", CheckForUpdates), MenuItem::separator(), MenuItem::action("&About Negs", AboutNegs)]
+        } else {
+            vec![MenuItem::action("&About Negs", AboutNegs)]
+        };
+        out.push(Menu { name: "&Help".into(), items });
     }
     if mac {
         // The Mac's menus have no access keys.
@@ -2387,12 +2448,18 @@ fn file_url_path(url: &str) -> Option<PathBuf> {
     }
 }
 
+/// The Wayland app id / X11 class: the desktop file's name, so the dock
+/// and the window switcher show its icon (`linux/*.desktop`).
+pub const LINUX_APP_ID: &str = "io.github.noahhaasis.negs";
+
 fn main() {
     // The first launch after the SwiftUI app: its presets and settings come
     // over before anything reads the profile (`negs_app::mac_import`).
     #[cfg(target_os = "macos")]
     negs_app::mac_import::import_once(|| mac_defaults::read(negs_app::mac_import::MAC_KEYS));
     let startup = StartupReport::new();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    theme_gpui::linux_ui_font::probe();
     let cli_path = cli_photo_arg();
     win::hold_lifetime_mutex();
     // One Negs: a second hands its photograph to the first and goes.
@@ -2406,7 +2473,9 @@ fn main() {
     let (gpui_host, channels) = GpuiHost::new();
     host::register(gpui_host.clone());
 
+    let mut startup = startup;
     let application = Application::new();
+    startup.stamp("platform_ready");
     #[cfg(target_os = "macos")]
     application.on_open_urls(|urls| {
         for path in urls.iter().filter_map(|url| file_url_path(url)) {
@@ -2414,9 +2483,11 @@ fn main() {
         }
     });
     application.run(move |cx: &mut App| {
+        let mut startup = startup;
         if let Err(err) = register_fonts(cx) {
             eprintln!("warning: could not register embedded Newsreader fonts: {err:#}");
         }
+        startup.stamp("fonts_registered");
         bind_shortcuts(cx);
         install_menus(cx);
         cx.activate(true);
@@ -2443,11 +2514,13 @@ fn main() {
                 // Matches SwiftUI traffic lights (x=12, y=13 in the 38 pt band, `L6`).
                 traffic_light_position: Some(Point::new(px(12.0), px(13.0))),
             }),
-            app_id: Some("negs".to_string()),
+            app_id: Some(LINUX_APP_ID.to_string()),
+            window_decorations: titlebar::window_decorations(),
             ..Default::default()
         };
 
         let host_for_win = gpui_host.clone();
+        startup.stamp("window_opening");
         let window_handle = cx
             .open_window(options, move |window, cx| {
                 let view = cx.new(|cx| {

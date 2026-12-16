@@ -70,3 +70,12 @@ defines none of LibRaw's optional features (OpenMP, zlib, JPEG, LCMS).
 To update: download the new snapshot, replace the kept directories and files,
 and check `crates/negs-libraw/src/shim.cpp` against `libraw/libraw.h` (it
 overrides the Nikon HE tile loops, `nikonhe_decode_loop1`–`3`).
+
+## xattr 0.2.3
+
+[xattr](https://github.com/Stebalien/xattr) (MIT/Apache-2.0, see
+`xattr/LICENSE-*`) from crates.io, patched in through `[patch.crates-io]` in
+`app/Cargo.toml`. GPUI's HTTP client reads tar files with `zed-async-tar`,
+which pins xattr 0.2. That version names `libc::ENOATTR`, which libc 0.2.187+
+dropped on Linux (it was an alias of `ENODATA`), so the GPUI app didn't build
+on Linux. One change: `src/sys/mod.rs` uses `ENODATA` on Linux and Android.

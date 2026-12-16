@@ -543,7 +543,7 @@ mod backend {
 mod backend {
     use super::*;
     use image::metadata::Orientation;
-    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, imageops};
+    use image::{DynamicImage, GrayImage, ImageDecoder, ImageFormat, ImageReader, RgbImage, imageops};
 
     pub fn com_thread() {}
 
@@ -560,13 +560,15 @@ mod backend {
         }
     }
 
-    fn finish_decode(image: DynamicImage, max_pixels: u32, orientation_exif: u16) -> Result<Decoded> {
+    /// `image` shrunk to `max_pixels` and turned upright; `full` is the
+    /// picture's own size (before any DCT scaling), upright.
+    fn finish_decode(image: DynamicImage, max_pixels: u32, orientation_exif: u16, full: (u32, u32)) -> Result<Decoded> {
         let (w, h) = (image.width(), image.height());
         if w == 0 || h == 0 {
             bail!("Empty image");
         }
         let turned = orientation_exif >= 5;
-        let full = if turned { Size::new(h as f64, w as f64) } else { Size::new(w as f64, h as f64) };
+        let full = if turned { Size::new(full.1 as f64, full.0 as f64) } else { Size::new(full.0 as f64, full.1 as f64) };
         let scale = (w.max(h) as f64 / max_pixels as f64).max(1.0);
         let (sw, sh) = (((w as f64 / scale).round() as u32).max(1), ((h as f64 / scale).round() as u32).max(1));
         let mut image = if (sw, sh) != (w, h) {
@@ -582,21 +584,68 @@ mod backend {
         Ok(Decoded { rgba: rgba.into_raw(), width: ow, height: oh, full })
     }
 
+    /// A JPEG decoded at the smallest DCT scale (1/8, 1/4, 1/2) that keeps
+    /// its long side at least 7/8 of `max_pixels`, as ImageIO and WIC
+    /// decode on the Mac and Windows: a 24 MP camera JPEG for a 256 px
+    /// thumbnail reads an eighth of its pixels across. `finish_decode`
+    /// shrinks the rest of the way; a picture up to 1/8 short of
+    /// `max_pixels` stays as it is (a stand-in drawn a little magnified,
+    /// under the develop). 8-bit grey and colour JPEGs only; CMYK and
+    /// 12-bit ones go to `image`. With the full size.
+    fn scaled_jpeg(bytes: &[u8], max_pixels: u32) -> Result<(DynamicImage, (u32, u32))> {
+        let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.read_info()?;
+        let info = decoder.info().context("No JPEG header")?;
+        let (w, h) = (u32::from(info.width), u32::from(info.height));
+        let long = u64::from(w.max(h).max(1));
+        let want = (u64::from(max_pixels) * 7 / 8).max(1);
+        // jpeg-decoder picks the smallest scale at least this big.
+        let factor = (long / want).clamp(1, 8) as u32;
+        let (rw, rh) = ((w / factor).max(1), (h / factor).max(1));
+        let (ow, oh) = decoder.scale(rw as u16, rh as u16)?;
+        let pixels = decoder.decode()?;
+        let (ow, oh) = (u32::from(ow), u32::from(oh));
+        let image = match decoder.info().map(|i| i.pixel_format) {
+            Some(jpeg_decoder::PixelFormat::RGB24) => RgbImage::from_raw(ow, oh, pixels).map(DynamicImage::ImageRgb8),
+            Some(jpeg_decoder::PixelFormat::L8) => GrayImage::from_raw(ow, oh, pixels).map(DynamicImage::ImageLuma8),
+            _ => None,
+        };
+        Ok((image.context("Not an 8-bit grey or colour JPEG")?, (w, h)))
+    }
+
+    fn header_orientation(bytes: &[u8]) -> u16 {
+        ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Jpeg)
+            .into_decoder()
+            .ok()
+            .and_then(|mut d| d.orientation().ok())
+            .unwrap_or(Orientation::NoTransforms)
+            .to_exif() as u16
+    }
+
     /// Always converts wide-gamut ICC profiles to sRGB on macOS because both
     /// `Show Original` and thumbnail colour-management (`thumbs::manage`)
     /// expect sRGB pixels.
     pub fn decode_file(path: &Path, max_pixels: u32, _color_managed: bool) -> Result<Decoded> {
-        let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+        let reader = ImageReader::open(path)?.with_guessed_format()?;
+        if reader.format() == Some(ImageFormat::Jpeg) {
+            return decode_jpeg(&std::fs::read(path)?, max_pixels, None);
+        }
+        let mut decoder = reader.into_decoder()?;
         let exif = decoder.orientation().unwrap_or(Orientation::NoTransforms).to_exif() as u16;
         let image = DynamicImage::from_decoder(decoder)?;
-        finish_decode(image, max_pixels, exif)
+        let full = (image.width(), image.height());
+        finish_decode(image, max_pixels, exif, full)
     }
 
     pub fn decode_jpeg(bytes: &[u8], max_pixels: u32, orientation_given: Option<u16>) -> Result<Decoded> {
-        let mut decoder = ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Jpeg).into_decoder()?;
-        let exif = orientation_given.unwrap_or_else(|| decoder.orientation().unwrap_or(Orientation::NoTransforms).to_exif() as u16);
+        let exif = orientation_given.unwrap_or_else(|| header_orientation(bytes));
+        if let Ok((image, full)) = scaled_jpeg(bytes, max_pixels) {
+            return finish_decode(image, max_pixels, exif, full);
+        }
+        let decoder = ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Jpeg).into_decoder()?;
         let image = DynamicImage::from_decoder(decoder)?;
-        finish_decode(image, max_pixels, exif)
+        let full = (image.width(), image.height());
+        finish_decode(image, max_pixels, exif, full)
     }
 
     pub fn non_raw_header_ratio(path: &Path) -> Option<f64> {

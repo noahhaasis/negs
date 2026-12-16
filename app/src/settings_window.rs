@@ -384,6 +384,12 @@ impl SettingsView {
     }
 
     fn clamped_height(content_h: f32, window: &Window, cx: &App) -> f32 {
+        // Wayland compositors keep a floating window at the size they
+        // configured, so on Linux Settings keeps the height it opened at
+        // and its page scrolls (`LINUX_HEIGHT`).
+        if FIXED_HEIGHT {
+            return f32::from(window.viewport_size().height);
+        }
         let want = (content_h + BAND).ceil();
         match crate::place::max_window_height(window, cx) {
             Some(max_h) => want.min((max_h - 24.0).max(320.0)).floor(),
@@ -887,6 +893,10 @@ impl Focusable for SettingsView {
 
 /// Settings' width (`SettingsWindowController.width`); the height fits the page.
 const WIDTH: f32 = 440.0;
+/// Linux: Settings' height, never changed (`clamped_height`), less on a
+/// short screen. Tall enough for most pages.
+const LINUX_HEIGHT: f32 = 780.0;
+const FIXED_HEIGHT: bool = cfg!(not(any(target_os = "macos", windows)));
 /// The title band over the tabs (`Theme.Size.titleBar`).
 const BAND: f32 = 38.0;
 /// The longest a page waits for the window's new height.
@@ -991,12 +1001,13 @@ impl Render for SettingsView {
             .bg(hex(theme.tokens.hex.bg))
             .child(
                 div()
+                    .id("settings-titlebar-drag")
                     .flex_1()
                     .h_full()
                     .flex()
                     .items_center()
                     .pl(px(if cfg!(target_os = "macos") { 88.0 } else { 16.0 }))
-                    .when(!cfg!(target_os = "macos"), |d| d.window_control_area(gpui::WindowControlArea::Drag))
+                    .when(!cfg!(target_os = "macos"), crate::titlebar::drag_area)
                     .font(title_font)
                     .text_size(px(title_size))
                     .text_color(paper)
@@ -1108,12 +1119,23 @@ pub fn open(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     }
     let entity = cx.entity();
     cx.defer(move |cx| {
-        let bounds = Bounds::centered(None, size(px(WIDTH), px(640.0)), cx);
+        let height = if FIXED_HEIGHT {
+            let screen = cx.primary_display().map_or(LINUX_HEIGHT + 80.0, |d| f32::from(d.bounds().size.height));
+            LINUX_HEIGHT.min(screen - 80.0).max(400.0)
+        } else {
+            640.0
+        };
+        let bounds = Bounds::centered(None, size(px(WIDTH), px(height)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             is_resizable: false,
             titlebar: Some(gpui::TitlebarOptions { title: Some(SharedString::from("Settings")), appears_transparent: true, traffic_light_position: Some(gpui::Point::new(px(14.0), px(12.0))) }),
-            app_id: Some("negs".to_string()),
+            app_id: Some(crate::LINUX_APP_ID.to_string()),
+            window_decorations: crate::titlebar::window_decorations(),
+            // On Linux a child of the main window (`xdg_toplevel.set_parent`),
+            // which tiling compositors (Hyprland, Sway) float as a dialog
+            // instead of tiling it beside the photograph.
+            kind: if cfg!(any(target_os = "macos", windows)) { gpui::WindowKind::Normal } else { gpui::WindowKind::Floating },
             ..Default::default()
         };
         let app_entity = entity.clone();

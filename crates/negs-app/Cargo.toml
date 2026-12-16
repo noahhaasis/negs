@@ -62,3 +62,8 @@ icu_properties = "2.2"
 # see vendor/README.md.
 [patch.crates-io]
 rawler = { path = "../../vendor/rawler" }
+
+# Linux decodes JPEGs (embedded RAW previews, thumbnails) at a DCT scale, as
+# ImageIO and WIC do on the Mac and Windows (`thumbnail.rs`).
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+jpeg-decoder = { version = "0.3", default-features = false }
