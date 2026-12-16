@@ -43,6 +43,8 @@ mod trace_ui;
 mod updates;
 mod welcome;
 mod win;
+#[cfg(target_os = "linux")]
+mod wayland_cm;
 mod thumbs;
 mod tile_cache;
 mod titlebar;

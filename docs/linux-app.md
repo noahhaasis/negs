@@ -85,8 +85,10 @@ Releases: [linux-release.md](linux-release.md).
 - Settings › Look › Viewer › Display profile: Automatic reads the X11
   monitor profile (the output's `_ICC_PROFILE`, the root window's, then
   colord); on Wayland and XWayland Automatic is sRGB, since the compositor
-  may apply the monitor's profile itself. sRGB, or a chosen `.icc`/`.icm`
-  file, override it. The line under it names the profile and its source.
+  converts the window to the monitor itself (with `wp_color_management_v1`,
+  as on Hyprland, KWin and GNOME, the line says what it converts to). sRGB,
+  or a chosen `.icc`/`.icm` file, override it. The line under it names the
+  profile and its source.
 - Updates come from the package (pacman, AUR, Flatpak, a newer AppImage):
   there is no Check for Updates.
 

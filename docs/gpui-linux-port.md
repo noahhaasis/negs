@@ -243,7 +243,9 @@ proposal it follows are below; what was built and tested is in
    surface. No double correction is possible then, and wide-gamut monitors
    get more than sRGB. That would put Negs ahead of darktable and GIMP (GTK
    3 can't do it) and beside Krita. A few days, mostly testing on KWin,
-   Mutter and Hyprland.
+   Mutter and Hyprland. *Built read-only (2026-12-16): the surface can't be
+   tagged beside GPUI's Vulkan driver; see "Wayland colour management, as
+   built" below.*
 5. **Profile types**: matrix/TRC works; a LUT-only profile falls back to
    sRGB and says so in the row. DisplayCAL's default (XYZ LUT + matrix)
    carries matrix tags and works through those. Calibration curves (`vcgt`)
@@ -265,9 +267,10 @@ platforms: [handoff-display-profiles.md](handoff-display-profiles.md).
   from macOS", "Dell P3424WEB, from colord", "…, from XRandR", "…, from the X
   root window", "sRGB: no display profile found", "sRGB: the canvas isn’t
   converted", "Negs Test LUT: a LUT-only profile, so the canvas shows sRGB",
-  "Gone.icc is gone, so Automatic: …". On Wayland Automatic says "sRGB: on
-  Wayland the monitor’s profile is the desktop’s to apply"; a chosen file
-  there gets the note about double correction. The line doubles as the image
+  "Gone.icc is gone, so Automatic: …". On Wayland Automatic stays sRGB and
+  says what the compositor converts to (next section); without the protocol
+  it says "sRGB: on Wayland the monitor’s profile is the desktop’s to
+  apply", and a chosen file gets the note about double correction. The line doubles as the image
   caches' key, so a change re-renders the canvas, tiles and thumbnails.
 - **Linux X11** (`platform/x11_icc.rs`): its own x11rb connection (GPUI
   already has x11rb) finds the output under the window's centre (XRandR CRTC
@@ -323,6 +326,54 @@ Tested 2026-12-16:
   KWin and Mutter.
 - **Windows 11 Auto Color Management**: not checked yet; Automatic on
   Windows is unchanged until it is.
+
+### Wayland colour management, as built
+
+Proposal item 4, branch `wayland-color-management` (from `display-profiles`).
+
+- **Reading works, tagging can't be done from the app.** `app/src/wayland_cm.rs`
+  binds `wp_color_manager_v1` on GPUI's own connection (wayland-backend's
+  foreign display from `raw-window-handle`, its own event queue, GPUI's
+  `wl_surface` by pointer) and asks for the window's preferred image
+  description; `preferred_changed` refetches it, and its identity is the
+  display key, so moving to another output rechecks. Tagging the surface
+  was built and failed: the Vulkan driver's WSI (NVIDIA 620 here; Mesa does
+  the same for `VK_EXT_swapchain_colorspace`) creates the surface's one
+  `wp_color_management_surface_v1` when GPUI makes its swapchain and tags
+  it sRGB, so a second one is the protocol error `surface_exists` and the
+  app dies. Converting into the display's description and tagging it (and
+  showing more than sRGB) needs GPUI/blade to choose the swapchain's colour
+  space; that's upstream work.
+- **So the canvas stays sRGB on Wayland**, the driver tags it sRGB, and the
+  compositor converts it to the display. The line says what to: "sRGB: the
+  compositor reports an sRGB display", "sRGB, which the compositor converts
+  to custom primaries with gamma 2.2", "… to Display P3 with the sRGB
+  curve", or that an HDR output maps it. sRGB primaries with the sRGB curve
+  or gamma 2.2 count as sRGB, compared after adaptation (Hyprland reports a
+  monitor ICC's primaries with its D50 white).
+- **A chosen file** is still applied by Negs. Its note now depends on what
+  the compositor says: none on an sRGB display (the sRGB-tagged canvas
+  passes through), "The compositor converts the window for this display too,
+  so the photograph is corrected twice; Automatic leaves it to the
+  compositor." otherwise, and the old "may" note without the protocol.
+- **Compositors** (2026-12-16): Hyprland 0.57.2 (parametric only, no ICC
+  descriptions; an `icc =` monitor shows up as its primaries and gamma 2.2),
+  Mutter 51.2 and KWin 6.8.4 headless (sRGB with gamma 2.2) all answer.
+  Mutter and KWin with a real monitor profile are untested: KWin's virtual
+  output is "incapable" of ICC, and Mutter takes profiles from colord.
+- **Tested**: unit tests for the maths and lines (`display_profile`, 18 with
+  `icc`; the primaries Hyprland reported rebuild the test profile's
+  colorants to 1e-4). On Hyprland's headless output with `icc =` the sRGB
+  test profile and then `wide-gamma22.icc`: the lines above, the
+  description changing when the window reaches the output, and the note.
+  Negs itself on headless Mutter and KWin in a container
+  (`~/.negs/wcm-compositors` on the PC, image `negs-wl-cm`; KWin needs
+  `--cap-add SYS_NICE`, nothing privileged): no protocol errors, the sRGB
+  line, a chosen file without note. `grim` captures the frame before
+  Hyprland's output transform, so the compositor's own conversion can't be
+  checked by screenshot. `~/.negs/wpcm` holds a probe that prints what a
+  compositor says (no window).
+- App and shared crate: 140 + 318 tests on the Mac, 141 + 318 on Linux.
 
 **XWayland race, not from this branch**: under Hyprland's XWayland the
 window sometimes exists, mapped with `WM_STATE Normal` at GPUI's initial size,

@@ -127,22 +127,31 @@ fn x11_output(window: &Window, xid: u32) -> Option<negs_app::platform::x11_icc::
 /// profile: cheap enough for every paint.
 pub fn display_key(window: &Window, cx: &App) -> u64 {
     #[cfg(target_os = "linux")]
-    if let NativeWindow::X11(xid) = native_window(window, cx) {
-        if let Some(output) = x11_output(window, xid) {
-            return output.key;
+    match native_window(window, cx) {
+        NativeWindow::X11(xid) => {
+            if let Some(output) = x11_output(window, xid) {
+                return output.key;
+            }
         }
+        // The compositor's description changes as the window moves.
+        NativeWindow::Wayland => {
+            if let Some(described) = crate::wayland_cm::described(window) {
+                return described.identity | 1 << 62;
+            }
+        }
+        _ => {}
     }
     window.display(cx).map(|d| u64::from(u32::from(d.id()))).unwrap_or(0)
 }
 
 /// The canvas' profile for `window`, as `choice` (the setting) says.
 pub fn active_display_profile(window: &Window, cx: &App, choice: &display_profile::Choice) -> DisplayColorProfile {
-    use display_profile::{Automatic, Found, Source};
+    use display_profile::{Automatic, Downstream, Found, Source};
     let display_id = window.display(cx).map(|d| u32::from(d.id()));
     let display_key = display_key(window, cx);
     let native = native_window(window, cx);
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut desktop_converts = false;
+    let mut downstream = Downstream::Nothing;
     let automatic: Box<dyn FnOnce() -> Automatic> = match native {
         #[cfg(windows)]
         NativeWindow::Win32(hwnd) => Box::new(move || {
@@ -157,19 +166,30 @@ pub fn active_display_profile(window: &Window, cx: &App, choice: &display_profil
         #[cfg(target_os = "linux")]
         NativeWindow::X11(xid) => match x11_output(window, xid) {
             Some(output) => {
-                desktop_converts = output.xwayland;
+                if output.xwayland {
+                    downstream = Downstream::MayConvert;
+                }
                 Box::new(move || negs_app::platform::x11_icc::automatic(&output))
             }
             None => Box::new(|| Automatic::Nothing),
         },
         #[cfg(target_os = "linux")]
-        NativeWindow::Wayland => {
-            desktop_converts = true;
-            Box::new(|| Automatic::Desktop(display_profile::Desktop::Wayland))
-        }
+        // With wp_color_management_v1 the compositor says what the display
+        // is. The canvas stays sRGB: the Vulkan driver tags the surface
+        // sRGB and the compositor converts it (see wayland_cm).
+        NativeWindow::Wayland => match crate::wayland_cm::described(window).and_then(|d| d.preferred) {
+            Some(preferred) => {
+                downstream = display_profile::downstream_of(&preferred);
+                Box::new(move || Automatic::Compositor(preferred))
+            }
+            None => {
+                downstream = Downstream::MayConvert;
+                Box::new(|| Automatic::Desktop(display_profile::Desktop::Wayland))
+            }
+        },
         #[cfg(target_os = "linux")]
         NativeWindow::XWayland => {
-            desktop_converts = true;
+            downstream = Downstream::MayConvert;
             Box::new(|| Automatic::Desktop(display_profile::Desktop::XWayland))
         }
         _ => Box::new(move || {
@@ -184,7 +204,7 @@ pub fn active_display_profile(window: &Window, cx: &App, choice: &display_profil
             }
         }),
     };
-    let resolved = display_profile::resolve(choice, desktop_converts, automatic);
+    let resolved = display_profile::resolve(choice, downstream, automatic);
     DisplayColorProfile {
         transform: resolved.transform.map(Arc::new),
         label: resolved.line,

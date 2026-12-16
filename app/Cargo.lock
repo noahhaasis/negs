@@ -3668,6 +3668,9 @@ dependencies = [
  "serde_json",
  "smallvec",
  "spektrafilm-io",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols 0.32.13",
  "windows 0.58.0",
 ]
 
