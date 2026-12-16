@@ -2,7 +2,7 @@
 
 For an agent on the PC booted into Windows (`ssh pc` then reaches Windows;
 Noah boots it). Goal: build and test the Display profile setting from branch
-`gpui-linux-port` (where the display profiles were merged) on Windows, and settle the Windows 11 Auto Color
+main (where the display profiles were merged, with `gpui-linux-port`) on Windows, and settle the Windows 11 Auto Color
 Management (ACM) question. Read
 [gpui-linux-port.md](gpui-linux-port.md#display-profiles-as-built) ("Display
 profiles, as built") and [handoff-display-profiles.md](handoff-display-profiles.md)
@@ -11,7 +11,7 @@ profiles, as built") and [handoff-display-profiles.md](handoff-display-profiles.
 ## Ground rules
 
 - All Windows work in `C:\Users\Noah\Projects\negs` (stays on main). Make a
-  worktree with `C:\Users\Noah\.negs\wt.cmd display-profiles gpui-linux-port build`:
+  worktree with `C:\Users\Noah\.negs\wt.cmd display-profiles main build`:
   it fetches the Mac's branch over ssh into `negs\worktrees\display-profiles`.
   Scratch in `C:\Users\Noah\.negs\scratch\display-profiles`. Remove both when
   done. No other clones or `Projects\negs-*` folders.
@@ -20,7 +20,7 @@ profiles, as built") and [handoff-display-profiles.md](handoff-display-profiles.
 - Don't change Noah's monitor profile or ACM setting without asking him,
   and put back what was there afterwards (write down the original state
   first: Settings › System › Display › Color profile).
-- Commits go on a branch of their own (merged into `gpui-linux-port` once Noah agrees), end with the session's
+- Commits go on a branch of their own (merged into main once Noah agrees), end with the session's
   Co-Authored-By line, and reach the Mac by `git push` to the Mac over ssh or
   by Noah; never to GitHub. No bare `git stash`. Don't merge.
 
@@ -39,7 +39,7 @@ spots are `native_window` (raw-window-handle Win32 → `HWND`) and the
 Settings › Look › Viewer › Display profile, with a test photo:
 
 - **Automatic**: the line reads "<profile name>, from Windows". The canvas
-  must be pixel-identical to a `gpui-linux-port` build with the same photo
+  must be pixel-identical to a main build from before the display profiles (`f82aefc5`) with the same photo
   (second worktree; screenshot the same region of both, count differing
   pixels; the Mac check found 0).
 - **sRGB**: "sRGB: the canvas isn’t converted"; pixels as with no profile.

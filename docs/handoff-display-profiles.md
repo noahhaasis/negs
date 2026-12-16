@@ -1,6 +1,6 @@
 # Handoff: display profiles (Settings › Look › Viewer › Display profile)
 
-**Status 2026-12-16: built and merged into `gpui-linux-port` (18f2917c).**
+**Status 2026-12-16: built, merged into `gpui-linux-port` (18f2917c) and with it into main (21fa1501).**
 What was built and tested, and what is still open (Windows, ACM), is in
 [gpui-linux-port.md](gpui-linux-port.md#display-profiles-as-built).
 

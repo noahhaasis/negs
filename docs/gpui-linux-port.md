@@ -1,7 +1,7 @@
 # The GPUI app on Linux (Phase 7a)
 
 Branch `gpui-linux-port`, started 2026-12-16 from `gpui-windows-port`
-(`8da37e1e`). The Linux checkout is the worktree `~/Work/Negs-gpui-linux` on
+(`8da37e1e`), merged into main 2026-12-16 (`21fa1501`, not pushed). The Linux checkout is the worktree `~/Work/Negs-gpui-linux` on
 the Omarchy box, fed from the Mac over ssh (`git push pc:/home/noah/Work/Negs
 gpui-linux-port:refs/remotes/mac/gpui-linux-port`, then `merge --ff-only`
 there), never through GitHub. The packages (Arch, per-user bundle, AppImage,
@@ -307,7 +307,7 @@ Open, all looks rather than faults (for Noah):
 
 ## Colour profiles
 
-Built on branch `display-profiles` (2026-12-16, not merged), on the Mac,
+Built on branch `display-profiles` (2026-12-16; in main since `21fa1501`), on the Mac,
 Windows and Linux alike: Settings › Look › Viewer › **Display profile**,
 Automatic (default), sRGB, or a chosen `.icc`/`.icm` file, with a line under
 it saying what the canvas uses and where it came from. The research and the
