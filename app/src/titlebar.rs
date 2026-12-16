@@ -130,6 +130,7 @@ pub fn title_room(
     fullscreen: bool,
     has_photo: bool,
     menu_bar_width: f32,
+    captions: usize,
 ) -> f32 {
     let left_used = if is_mac {
         if fullscreen {
@@ -141,11 +142,7 @@ pub fn title_room(
         MENU_INSET + menu_bar_width + NAME_GAP
     };
     let view_switch_w = if has_photo { 196.0 + 18.0 } else { 0.0 };
-    let captions_w = if !is_mac && !fullscreen {
-        3.0 * CAPTION_BUTTON_WIDTH
-    } else {
-        0.0
-    };
+    let captions_w = captions as f32 * CAPTION_BUTTON_WIDTH;
     let right_gap = 16.0;
     (viewport_w - left_used - view_switch_w - captions_w - right_gap).max(0.0)
 }
@@ -263,12 +260,14 @@ pub fn render_titlebar(
     let raw_title = title_text(app);
     // Approximate menu bar width off-Mac: 5 words (`File Edit Photo View Help`).
     let menu_bar_approx = if is_mac { 0.0 } else { 232.0 };
+    let captions = shown_captions(window);
     let room = title_room(
         f32::from(window.viewport_size().width),
         is_mac,
         fullscreen,
         has_photo,
         menu_bar_approx,
+        captions.count(),
     );
     let shown_title = fitted_middle(&raw_title, &title_font, title_size, room, window);
     let title_color = if active { theme.paper } else { theme.dim };
@@ -280,7 +279,7 @@ pub fn render_titlebar(
         .items_center()
         .w_full()
         .h(px(TITLEBAR_HEIGHT))
-        .pl(px(left_pad))
+        .pl(px(if captions.left.is_empty() { left_pad } else { 0.0 }))
         .bg(theme.canvas)
         .font(theme.ui_font(FontWeight::NORMAL))
         .on_mouse_down(
@@ -292,7 +291,11 @@ pub fn render_titlebar(
                 }
             }),
         )
-        // Left: off-Mac inline menu bar (directly at x=6) + filename
+        // Left: buttons the desktop puts there (GNOME), the off-Mac inline
+        // menu bar (6 in from them or the edge), the filename.
+        .when(!captions.left.is_empty(), |d| {
+            d.children(caption_buttons(theme, window, Side::Left, false)).child(div().flex_none().w(px(MENU_INSET)))
+        })
         .children(crate::menu_bar::render_words(app, window, cx))
         .child(
             div()
@@ -397,14 +400,95 @@ pub fn render_titlebar(
                     )),
             )
         })
-        .children(caption_buttons(theme, window, false))
+        .children(caption_buttons(theme, window, Side::Right, false))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CaptionKind {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CaptionKind {
     Min,
     Max,
     Close,
+}
+
+/// Which side of a title bar a group of caption buttons sits on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// The caption buttons on each side, in order. Off GNOME (and on Windows)
+/// Minimise, Maximise and Close on the right; on GNOME what its
+/// `button-layout` setting says, as GTK windows follow it: Fedora's
+/// default is Close alone, Ubuntu's all three, and some put them on the
+/// left.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ButtonLayout {
+    pub left: Vec<CaptionKind>,
+    pub right: Vec<CaptionKind>,
+}
+
+impl ButtonLayout {
+    pub fn standard() -> Self {
+        Self { left: Vec::new(), right: vec![CaptionKind::Min, CaptionKind::Max, CaptionKind::Close] }
+    }
+
+    /// GTK's `decoration-layout` form, which GNOME's `button-layout` uses:
+    /// `left:right`, each a comma-separated list (`appmenu:minimize,close`).
+    /// Without a colon all of it is the left side, as in GTK. Names Negs
+    /// has no button for (`appmenu`, `icon`, `menu`, `spacer`) are skipped,
+    /// and each button appears once.
+    pub fn parse(value: &str) -> Self {
+        let mut seen = Vec::new();
+        let mut side = |part: Option<&str>| -> Vec<CaptionKind> {
+            part.unwrap_or("")
+                .split(',')
+                .filter_map(|name| match name.trim() {
+                    "minimize" => Some(CaptionKind::Min),
+                    "maximize" => Some(CaptionKind::Max),
+                    "close" => Some(CaptionKind::Close),
+                    _ => None,
+                })
+                .filter(|kind| {
+                    let new = !seen.contains(kind);
+                    seen.push(*kind);
+                    new
+                })
+                .collect()
+        };
+        let mut parts = value.trim().splitn(2, ':');
+        let left = side(parts.next());
+        let right = side(parts.next());
+        Self { left, right }
+    }
+
+    pub fn side(&self, side: Side) -> &[CaptionKind] {
+        match side {
+            Side::Left => &self.left,
+            Side::Right => &self.right,
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.left.len() + self.right.len()
+    }
+}
+
+/// GNOME's `button-layout`, read at launch by `linux_ui_font::probe`.
+static DESKTOP_BUTTON_LAYOUT: std::sync::OnceLock<ButtonLayout> = std::sync::OnceLock::new();
+
+/// Records the desktop's `button-layout` value (GTK's form).
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+pub fn set_desktop_button_layout(value: &str) {
+    let _ = DESKTOP_BUTTON_LAYOUT.set(ButtonLayout::parse(value));
+}
+
+/// The caption buttons this platform shows (see `ButtonLayout`).
+pub fn button_layout() -> ButtonLayout {
+    if cfg!(windows) {
+        return ButtonLayout::standard();
+    }
+    DESKTOP_BUTTON_LAYOUT.get().cloned().unwrap_or_else(ButtonLayout::standard)
 }
 
 fn paint_caption_glyph(
@@ -582,14 +666,18 @@ fn close_window(close_only: bool, window: &mut Window, cx: &mut gpui::App) {
 }
 
 /// Custom-drawn vector Minimise, Maximise, and Close caption buttons off the
-/// Mac (`46 × 38 DIP`, `L11`, matching Win32 `windows/src/ui/titlebar.rs:440-479`).
-/// Hidden in fullscreen. Settings passes `close_only: true`.
+/// Mac (`46 × 38 DIP`, `L11`, matching Win32 `windows/src/ui/titlebar.rs:440-479`)
+/// for one `side` of the title bar, as `button_layout` places them. Hidden
+/// in fullscreen. Settings passes `close_only: true`: Close alone, where the
+/// layout puts it.
 pub fn caption_buttons(
     theme: &GpuiTheme,
     window: &Window,
+    side: Side,
     close_only: bool,
 ) -> Option<AnyElement> {
-    if cfg!(target_os = "macos") || window.is_fullscreen() || !draws_own_controls(window) {
+    let kinds: Vec<CaptionKind> = shown_captions(window).side(side).iter().copied().filter(|k| !close_only || *k == CaptionKind::Close).collect();
+    if kinds.is_empty() {
         return None;
     }
     let active = window.is_window_active();
@@ -643,15 +731,23 @@ pub fn caption_buttons(
     };
 
     let mut row = div().flex().flex_none().h_full();
-    if !close_only {
-        row = row
-            .child(button("caption-min", WindowControlArea::Min, CaptionKind::Min))
-            .child(button("caption-max", WindowControlArea::Max, CaptionKind::Max));
+    for kind in kinds {
+        row = row.child(match kind {
+            CaptionKind::Min => button("caption-min", WindowControlArea::Min, kind),
+            CaptionKind::Max => button("caption-max", WindowControlArea::Max, kind),
+            CaptionKind::Close => button("caption-close", WindowControlArea::Close, kind),
+        });
     }
-    Some(
-        row.child(button("caption-close", WindowControlArea::Close, CaptionKind::Close))
-            .into_any_element(),
-    )
+    Some(row.into_any_element())
+}
+
+/// The caption buttons the window draws: none on the Mac, in fullscreen or
+/// where the system decorates it, else `button_layout`.
+pub fn shown_captions(window: &Window) -> ButtonLayout {
+    if cfg!(target_os = "macos") || window.is_fullscreen() || !draws_own_controls(window) {
+        return ButtonLayout { left: Vec::new(), right: Vec::new() };
+    }
+    button_layout()
 }
 
 #[cfg(test)]
@@ -671,12 +767,32 @@ mod tests {
 
     #[test]
     fn title_room_accounts_for_platform_chrome_and_view_switch() {
-        let mac_room = title_room(1280.0, true, false, true, 0.0);
-        let mac_empty = title_room(1280.0, true, false, false, 0.0);
+        let mac_room = title_room(1280.0, true, false, true, 0.0, 0);
+        let mac_empty = title_room(1280.0, true, false, false, 0.0, 0);
         assert!(mac_empty > mac_room + 180.0);
 
-        let win_room = title_room(1280.0, false, false, true, 232.0);
-        let win_full = title_room(1280.0, false, true, true, 232.0);
+        let win_room = title_room(1280.0, false, false, true, 232.0, 3);
+        let win_full = title_room(1280.0, false, true, true, 232.0, 0);
         assert!((win_full - win_room - 3.0 * CAPTION_BUTTON_WIDTH).abs() < 1e-3);
+        let close_only = title_room(1280.0, false, false, true, 232.0, 1);
+        assert!((close_only - win_room - 2.0 * CAPTION_BUTTON_WIDTH).abs() < 1e-3);
+    }
+
+    #[test]
+    fn button_layout_follows_gnome_setting() {
+        use CaptionKind::{Close, Max, Min};
+        let layout = |l: Vec<CaptionKind>, r: Vec<CaptionKind>| ButtonLayout { left: l, right: r };
+        // Fedora's (GNOME's) default, Ubuntu's, and buttons on the left.
+        assert_eq!(ButtonLayout::parse("appmenu:close"), layout(vec![], vec![Close]));
+        assert_eq!(ButtonLayout::parse("appmenu:minimize,maximize,close"), layout(vec![], vec![Min, Max, Close]));
+        assert_eq!(ButtonLayout::parse("close,minimize,maximize:appmenu"), layout(vec![Close, Min, Max], vec![]));
+        assert_eq!(ButtonLayout::parse("close:maximize"), layout(vec![Close], vec![Max]));
+        // Spacers and unknown names are skipped, repeats kept once, spaces trimmed.
+        assert_eq!(ButtonLayout::parse(" icon,spacer : minimize, close,close "), layout(vec![], vec![Min, Close]));
+        // GTK reads a value without a colon as the left side.
+        assert_eq!(ButtonLayout::parse("close"), layout(vec![Close], vec![]));
+        // An empty setting shows no buttons, as in GTK.
+        assert_eq!(ButtonLayout::parse(":").count(), 0);
+        assert_eq!(ButtonLayout::standard(), layout(vec![], vec![Min, Max, Close]));
     }
 }

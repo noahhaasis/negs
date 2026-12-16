@@ -1067,12 +1067,15 @@ impl Render for SettingsView {
         // The title band: "Settings" in serif 15 600 after the traffic
         // lights (off the Mac a strip to drag by, with Close).
         let (title_font, title_size) = theme.serif_spec(15.0, 600.0, false);
+        let close_left = crate::titlebar::caption_buttons(&theme, window, crate::titlebar::Side::Left, true);
+        let title_pad = if cfg!(target_os = "macos") { 88.0 } else if close_left.is_some() { 6.0 } else { 16.0 };
         let band = div()
             .flex()
             .items_center()
             .h(px(BAND))
             .flex_none()
             .bg(hex(theme.tokens.hex.bg))
+            .children(close_left)
             .child(
                 div()
                     .id("settings-titlebar-drag")
@@ -1080,14 +1083,14 @@ impl Render for SettingsView {
                     .h_full()
                     .flex()
                     .items_center()
-                    .pl(px(if cfg!(target_os = "macos") { 88.0 } else { 16.0 }))
+                    .pl(px(title_pad))
                     .when(!cfg!(target_os = "macos"), crate::titlebar::drag_area)
                     .font(title_font)
                     .text_size(px(title_size))
                     .text_color(paper)
                     .child("Settings"),
             )
-            .children(crate::titlebar::caption_buttons(&theme, window, true));
+            .children(crate::titlebar::caption_buttons(&theme, window, crate::titlebar::Side::Right, true));
 
         // The tabs: the inspector's serif words, the pencil under the chosen one.
         // 5 over them, not SwiftUI's 8: GPUI's taller line puts the words 3 lower.
