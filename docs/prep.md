@@ -23,8 +23,8 @@ controls. Product spec: ticket 26. Linux implementation and validation:
   *Match new photographs to camera brightness* (on by default in the native
   apps) enables the per-photo switch on new opens. Matching re-solves when the
   selected look changes; manual Prep Exposure is an offset above that solution.
-  JPEG/PNG/TIFF use their original pixels as the reference in the native apps.
-  See [exposure placement](exposure-placement.md).
+  JPEG/PNG/TIFF use their original pixels as the reference across the native
+  apps and the web. See [exposure placement](exposure-placement.md).
 - **Default marker:** on macOS 26 each slider's track fills from its default
   (`NSSlider.neutralValue`), so a moved slider shows where it started.
 - **New photograph:** on macOS each photo keeps its own edits in a sidecar
@@ -376,15 +376,20 @@ on its build machine: [validation results](prep-validation-2026-11-01.md).
 
 ## Open
 
-- **Web matching.** The web has no JPEG/PNG brightness match yet.
-  Linux's native port is implemented, unreleased; see [results](linux-prep-port.md).
+- **Linux release.** Linux's native Prep port is implemented, unreleased; see [results](linux-prep-port.md).
 - **Highlights centring.** The range is −180…100 (the recovered extended recovery travel), so 0
   sits at 64 % of the track. Options: a piecewise mapping that centres 0, −100…100, or leave it.
 - **macOS tab-switch lag.** Already on main before Prep (Lab → Output ≈ 180 ms, back ≈ 305 ms; → Prep
   110–170 ms). Keeping the tabs alive switches in 45–60 ms but makes a slider drag cost ≈ 50 %
   more main-thread time.
-- **Apple RAW 9.** No RAW decodes with RAW 9 on macOS 26.5; it seems to arrive with macOS 27.
-  The RAW 9 → 8 → rawler fallback needs testing there, and a real launch on macOS 14/15.
+- **Apple RAW 9.** Verified on macOS 27.2.1 (`26B131`) across 9 local RAWs (`fuji.raf`, `z6.nef`,
+  7 DNGs): `auto` selected `9` / `9.dng` on all 9 with zero non-finite pixels, and `spektrafilm-io`
+  + `spektrafilm-native` real-RAW tests passed (`nm -u` also confirms v9 symbols are resolved via
+  `dlsym`). Still open: (1) `apple_raw_reduced_read_matches_the_whole_one` diverges on `9.dng`
+  (`scaleFactor` shifts corner luminance by 32 %–3.3× on sample DNGs, and `fuji.raf` skips
+  `scaleFactor` when Negs applies its own lens profile); (2) RAW 9 is ~3–4.7× slower than RAW 8 on
+  full camera RAWs (~2.0–2.4 s warm vs ~507–672 ms); (3) live `9 → 8` (e.g. `.ORF`/`.RW2`) and
+  `Apple → rawler` fixtures and a real launch on macOS 14/15 still need testing.
 - **GPU Prep.** The recovered controls as a GPU pass, measured and parked on the
   `feature/prep-gpu` branch: Prep drags about 200 ms faster at 24 MP, rounding-level
   differences in preview and Fast export.

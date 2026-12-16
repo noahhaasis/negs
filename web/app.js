@@ -398,6 +398,9 @@ function helpFor(c) {
       ? "Brighter or darker than the match, in stops. It stays when the match changes with the film, paper or a preset."
       : "Brightens or darkens the scene before the film, in stops. Unlike Negative exposure, the print doesn’t make up for it.";
   }
+  if (c.kind === "match") {
+    return () => (!photo || photo.raw ? c.help : c.fileHelp);
+  }
   return c.help ?? Help.PATHS[c.path] ?? null;
 }
 
@@ -443,11 +446,15 @@ function buildRow(c) {
   }
   if (c.kind === "match") {
     const sw = el("input", { type: "checkbox", className: "switch" });
+    const title = el("span", { textContent: tr(c.label) });
     sw.addEventListener("change", () => setMatch(sw.checked));
-    const row = el("div", { className: "ctl row" }, el("label", {}, el("span", { textContent: tr(c.label) }), sw));
-    // Camera RAWs only, for now: a JPEG's own pixels as the reference isn't
-    // in the browser yet.
-    syncs.push(() => { sw.checked = !!state.match; row.hidden = !photo?.raw; });
+    const row = el("div", { className: "ctl row" }, el("label", {}, title, sw));
+    syncs.push(() => {
+      sw.checked = !!state.match;
+      const label = !photo || photo.raw ? c.label : c.fileLabel;
+      title.textContent = tr(label);
+      row.querySelector(".info")?.setAttribute("aria-label", tr("About {label}", { label: tr(label) }));
+    });
     return row;
   }
   if (c.kind === "filters") return buildColorFilters(c);
@@ -1911,14 +1918,15 @@ function settingsChanged(mode = "settled") {
   schedule(mode);
 }
 
-// ---- Prep › Match camera brightness ----------------------------------------
+// ---- Prep › Match camera/original brightness -------------------------------
 
-// The macOS model (EditorModel §Camera brightness), for camera RAWs: the
-// reference is the RAW's embedded camera preview (spektrafilm-io
-// brightness.rs, in a short-lived module), the solve the engine's
-// `placeExposure`. New RAWs start with the switch as it was last set.
+// The macOS/desktop model (EditorModel §Camera brightness): for a RAW, the
+// reference is its embedded camera preview; for a JPEG, PNG or TIFF, its own
+// original pixels (spektrafilm-wasm `cameraReference` / `fileReference`, in a
+// short-lived non-threaded module), and the solve is the engine's
+// `placeExposure`. New photographs start with the switch as it was last set.
 const matchNewRaws = () => remembered("matchNewRaws", true);
-const newMatch = () => (!photo || photo.raw) && matchNewRaws() ? { ev: null, inputs: null, limited: false } : null;
+const newMatch = () => matchNewRaws() ? { ev: null, inputs: null, limited: false } : null;
 // A failed match, for `photo`: for the photograph (`inputs` null, the
 // reference is the problem) or until these inputs change.
 let matchFailure = null;
@@ -1938,20 +1946,27 @@ function matchInputs() {
 const matchUnavailable = () => matchFailure?.photo === photo && matchFailure.inputs === null ? matchFailure.message : null;
 const matchFailedHere = () => matchFailure?.photo === photo && matchFailure.inputs !== null && matchFailure.inputs === matchInputs();
 // On, possible, and not failed for the current settings.
-const matchActive = () => !!state.match && !!photo?.raw && !matchUnavailable() && !matchFailedHere();
+const matchActive = () => !!state.match && !!photo && !matchUnavailable() && !matchFailedHere();
 // On and not yet solved for the current settings. Export waits.
 const matchPending = () => matchActive() && (state.match.ev === null || state.match.inputs !== matchInputs());
 const matchedEv = () => (matchActive() ? state.match.ev ?? 0 : 0);
 // The note under the Exposure slider.
 function matchNote() {
-  if (!state.match || !photo?.raw) return null;
+  if (!state.match || !photo) return null;
   if (matchUnavailable()) return matchUnavailable();
   if (matchFailedHere()) return matchFailure.message;
   if (matchPending() || matching) return tr("Matching…");
   const ev = state.match.ev;
   if (ev === null) return null;
   const value = `${ev >= 0 ? "+" : "−"}${Math.abs(ev).toFixed(2)}`;
-  return state.match.limited ? tr("Starts at {value} EV to match the camera, held back to protect highlights.", { value }) : tr("Starts at {value} EV to match the camera.", { value });
+  if (photo.raw) {
+    return state.match.limited
+      ? tr("Starts at {value} EV to match the camera, held back to protect highlights.", { value })
+      : tr("Starts at {value} EV to match the camera.", { value });
+  }
+  return state.match.limited
+    ? tr("Starts at {value} EV to match the original, held back to protect highlights.", { value })
+    : tr("Starts at {value} EV to match the original.", { value });
 }
 
 // Turns matching on (from the match, Exposure back to 0) or off (the
@@ -1968,18 +1983,19 @@ function setMatch(on) {
   settingsChanged();
 }
 
-// The reference for `target`, made once per photograph by a module that
-// then ends, so the RAW's bytes and preview decode leave its memory.
-function cameraReference(target) {
-  target.reference ??= new Promise((resolve, reject) => {
-    // Embedded preview extraction is single-threaded; using the non-threaded
-    // module avoids an extra 4 GiB shared WebAssembly.Memory reservation in Safari.
+// The reference for `target`, made once per photograph by a short-lived
+// non-threaded module that then ends, so the file's bytes and decode leave its
+// memory without reserving a 4 GiB shared WebAssembly.Memory in Safari.
+function brightnessReference(target) {
+  target.reference ??= (() => {
     const worker = startDecoder(false);
-    worker.onmessage = ({ data: { result, error } }) => error ? reject(new Error(error)) : resolve(result);
-    worker.onerror = (ev) => reject(new Error(ev.message || "the camera preview couldn't be read"));
-    // It ends after its one answer (web/decoder.js).
-    worker.postMessage({ bytes: target.bytes, reference: { width: target.width, height: target.height } });
-  });
+    return new Promise((resolve, reject) => {
+      worker.onmessage = ({ data: { result, error } }) => error ? reject(new Error(error)) : resolve(result);
+      worker.onerror = (ev) => reject(new Error(ev.message || (target.raw ? "the camera preview couldn't be read" : "the photograph couldn't be read for matching")));
+      // It ends after its one answer (web/decoder.js).
+      worker.postMessage({ bytes: target.bytes, reference: { width: target.width, height: target.height, raw: !!target.raw } });
+    }).finally(() => worker.terminate());
+  })();
   return target.reference;
 }
 
@@ -2002,22 +2018,23 @@ async function reconcileMatch({ force = false } = {}) {
   try {
     let reference;
     try {
-      reference = await cameraReference(target);
+      reference = await brightnessReference(target);
     } catch (e) {
       const unusable = /^UNUSABLE: /.test(e.message);
-      throw Object.assign(new Error(unusable ? e.message.slice(10) : tr("The camera preview couldn’t be read.")), { photograph: true, cause: e });
+      const fallback = target.raw ? tr("The camera preview couldn’t be read.") : tr("The photograph couldn’t be read for matching.");
+      throw Object.assign(new Error(unusable ? e.message.slice(10) : fallback), { photograph: true, cause: e });
     }
     if (stale() || running) return;
     matching.engine = true;
     const result = JSON.parse(await engine.call("placeExposure", state.film, state.paper, request, reference.pixels, reference.width, reference.height));
     lastSolve = { solveMs: Math.round(result.elapsed_ms), totalMs: Math.round(performance.now() - t), ev: result.exposure_ev };
-    console.log(`matched camera brightness: ${result.exposure_ev.toFixed(3)} EV${result.highlight_limited ? " (highlight-limited)" : ""} in ${result.elapsed_ms.toFixed(0)} ms (${(performance.now() - t).toFixed(0)} ms with the reference)`);
+    console.log(`matched ${target.raw ? "camera" : "original"} brightness: ${result.exposure_ev.toFixed(3)} EV${result.highlight_limited ? " (highlight-limited)" : ""} in ${result.elapsed_ms.toFixed(0)} ms (${(performance.now() - t).toFixed(0)} ms with the reference)`);
     if (stale() || !state.match || matchInputs() !== inputs) return;
     if (!Number.isFinite(result.exposure_ev) || Math.abs(result.exposure_ev) > 3) throw new Error(tr("No reliable brightness match with these settings."));
     applyMatch(result.exposure_ev, !!result.highlight_limited, inputs);
   } catch (e) {
     if (stale() || e.restarted || matchInputs() !== inputs) return;
-    console.warn(`no camera brightness match: ${e.cause?.message ?? e.message}`);
+    console.warn(`no ${target.raw ? "camera" : "original"} brightness match: ${e.cause?.message ?? e.message}`);
     let message = e.message, photograph = !!e.photograph;
     if (!photograph) [message, photograph] = await engine.call("brightnessFailure", e.message).then(([m, scope]) => [m, scope === "photograph"]).catch(() => [tr("No reliable brightness match with these settings."), false]);
     matchFailure = { photo: target, inputs: photograph ? null : inputs, message, reason: e.cause?.message ?? e.message };

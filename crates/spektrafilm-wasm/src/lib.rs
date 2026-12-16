@@ -731,14 +731,14 @@ impl Engine {
                 .map_err(JsValue::from)
         })
     }
-    /// Prep › Match camera brightness: the `prep.exposure_ev` that makes the
-    /// loaded photograph on `film` and `paper` with `params_json` as bright
-    /// as `reference` (`width` × `height` linear sRGB, from
-    /// [`camera_reference`]), as the helper's `place_exposure` solves it, on
-    /// a ≤ 256 px proxy: its trials on the GPU, awaiting each readback, or
-    /// the CPU engine's. Resolves to JSON: the engine's `PlacementAnalysis`
-    /// and `elapsed_ms`. Fails with the engine's reason
-    /// ([`brightness_failure`] words it).
+    /// Prep › Match camera/original brightness: the `prep.exposure_ev` that
+    /// makes the loaded photograph on `film` and `paper` with `params_json` as
+    /// bright as `reference` (`width` × `height` linear sRGB, from
+    /// [`camera_reference`] for a RAW or [`file_reference`] for a JPEG, PNG or
+    /// TIFF), as the helper's `place_exposure` solves it, on a ≤ 256 px proxy:
+    /// its trials on the GPU, awaiting each readback, or the CPU engine's.
+    /// Resolves to JSON: the engine's `PlacementAnalysis` and `elapsed_ms`.
+    /// Fails with the engine's reason ([`brightness_failure`] words it).
     #[wasm_bindgen(js_name = placeExposure)]
     pub fn place_exposure(&self, film: String, paper: String, params_json: String, reference: Vec<f32>, width: u32, height: u32) -> js_sys::Promise {
         let state = self.state.clone();
@@ -1046,6 +1046,92 @@ pub fn camera_reference(bytes: &[u8], width: u32, height: u32) -> Result<Referen
             Err(JsError::new(&if photograph { format!("UNUSABLE: {note}") } else { note }))
         }
     }
+}
+
+/// The reference for Match original brightness from a JPEG, PNG or TIFF's
+/// `bytes`: its own pixels as an opaque, small linear-sRGB reference,
+/// matching `spektrafilm_io::brightness::file_reference` + `linear`. Fails
+/// with the note to show; one starting `UNUSABLE: ` holds for the photograph.
+#[wasm_bindgen(js_name = fileReference)]
+pub fn file_reference(bytes: &[u8], width: u32, height: u32) -> Result<Reference, JsError> {
+    use spektrafilm_io::brightness;
+    match file_reference_rgb(bytes, (width, height)).and_then(brightness::linear) {
+        Ok(image) => Ok(Reference { pixels: image.data, width: image.width, height: image.height }),
+        Err(e) => {
+            let (note, photograph) = brightness::failure(&e);
+            Err(JsError::new(&if photograph { format!("UNUSABLE: {note}") } else { note }))
+        }
+    }
+}
+
+/// A JPEG, PNG or TIFF's own pixels from memory as an opaque, small
+/// encoded-sRGB reference, matching `spektrafilm_io::brightness::file_reference`.
+/// Rejects unsupported formats, alpha, floating-point samples and mismatched
+/// orientation before decoding the full image buffer where possible.
+fn file_reference_rgb(bytes: &[u8], expected: (u32, u32)) -> anyhow::Result<image::RgbImage> {
+    use image::{ColorType, ImageDecoder, ImageFormat};
+    use spektrafilm_io::brightness::{LONG_SIDE, Unusable, same_shape, unusable};
+    const UNREADABLE: &str = "The photograph couldn’t be read for matching.";
+    if spektrafilm_io::raw::is_dng(bytes) {
+        return unusable(UNREADABLE);
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| Unusable(UNREADABLE.into()))?;
+    reader.no_limits();
+    let format = reader.format().ok_or_else(|| Unusable(UNREADABLE.into()))?;
+    if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Tiff) {
+        return unusable(UNREADABLE);
+    }
+    let mut decoder = reader.into_decoder().map_err(|_| Unusable(UNREADABLE.into()))?;
+    let color = decoder.color_type();
+    if color.has_alpha() {
+        return unusable("Transparent images can’t be matched.");
+    }
+    if matches!(color, ColorType::Rgb32F | ColorType::Rgba32F) {
+        return unusable("Floating-point images can’t be matched.");
+    }
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let (raw_w, raw_h) = decoder.dimensions();
+    let (width, height) = if (5..=8).contains(&orientation.to_exif()) { (raw_h, raw_w) } else { (raw_w, raw_h) };
+    if width < 2 || height < 2 || expected.0 == 0 || expected.1 == 0 {
+        return unusable(UNREADABLE);
+    }
+    if !same_shape(width as f64 / height as f64, expected.0 as f64 / expected.1 as f64) {
+        return unusable("The photograph’s orientation couldn’t be matched.");
+    }
+    let mut info = file_colour(bytes, &mut decoder, format);
+    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|_| Unusable(UNREADABLE.into()))?;
+    decoded.apply_orientation(orientation);
+    info.float = matches!(decoded, image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_));
+    info.gray = !decoded.color().has_color();
+    if decoded.color().has_alpha() {
+        return unusable("Transparent images can’t be matched.");
+    }
+    if info.float {
+        return unusable("Floating-point images can’t be matched.");
+    }
+    let (width, height) = (decoded.width(), decoded.height());
+    if width < 2 || height < 2 {
+        return unusable(UNREADABLE);
+    }
+    if !same_shape(width as f64 / height as f64, expected.0 as f64 / expected.1 as f64) {
+        return unusable("The photograph’s orientation couldn’t be matched.");
+    }
+    // Keep profile conversion bounded to the small reference, retaining the
+    // original sample depth. Like camera-preview reduction this resamples
+    // stored display values, before converting their colour encoding.
+    if width.max(height) > LONG_SIDE {
+        decoded = decoded.resize(LONG_SIDE, LONG_SIDE, image::imageops::FilterType::Triangle);
+    }
+    let (linear, _) = spektrafilm_io::colour::convert(decoded, &info, &Default::default(), format == ImageFormat::Png)
+        .map_err(|_| Unusable(UNREADABLE.into()))?;
+    use spektrafilm_math::precision::{srgb_encode, to_f64};
+    let pixels = linear.data.iter().map(|&value| {
+        (to_f64(srgb_encode(value)).clamp(0.0, 1.0) * 255.0).round() as u8
+    }).collect();
+    image::RgbImage::from_raw(linear.width, linear.height, pixels)
+        .ok_or_else(|| anyhow::anyhow!("The brightness reference has invalid dimensions"))
 }
 
 /// The note for a failed [`Engine::place_exposure`] reason, and whether it
@@ -1594,6 +1680,27 @@ fn parse_params(json: &str) -> anyhow::Result<RuntimeParams> {
     Ok(serde_json::from_value(value)?)
 }
 
+/// Colour metadata from a decoded raster's headers and container tags,
+/// matching `spektrafilm_io::decode_no_limits`.
+fn file_colour<D: image::ImageDecoder>(bytes: &[u8], decoder: &mut D, format: image::ImageFormat) -> spektrafilm_io::colour::FileColour {
+    let mut info = spektrafilm_io::colour::FileColour {
+        icc: decoder.icc_profile().ok().flatten(),
+        exif: decoder.exif_metadata().ok().flatten(),
+        cmyk: matches!(
+            decoder.original_color_type(),
+            image::ExtendedColorType::Cmyk8 | image::ExtendedColorType::Cmyk16
+        ),
+        ..Default::default()
+    };
+    match format {
+        image::ImageFormat::Png => info.png = spektrafilm_io::colour::tags::png_chunks(std::io::Cursor::new(bytes)),
+        image::ImageFormat::Jpeg => info.cmyk |= spektrafilm_io::colour::tags::jpeg_components(std::io::Cursor::new(bytes)) == Some(4),
+        image::ImageFormat::Tiff if info.icc.is_none() => info.icc = spektrafilm_io::colour::tags::tiff_icc(std::io::Cursor::new(bytes)),
+        _ => {}
+    }
+    info
+}
+
 /// `spektrafilm_io`'s file decoder, from memory: orientation applied, the
 /// embedded profile kept.
 fn decode(
@@ -1611,14 +1718,7 @@ fn decode(
     let format = reader.format().ok_or_else(|| anyhow::anyhow!("unknown image format"))?;
     let mut decoder = reader.into_decoder()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut info = spektrafilm_io::colour::FileColour {
-        icc: decoder.icc_profile().ok().flatten(),
-        cmyk: matches!(
-            decoder.original_color_type(),
-            image::ExtendedColorType::Cmyk8 | image::ExtendedColorType::Cmyk16
-        ),
-        ..Default::default()
-    };
+    let mut info = file_colour(bytes, &mut decoder, format);
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
     info.float = matches!(img, image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_));
