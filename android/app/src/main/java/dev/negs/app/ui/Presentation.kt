@@ -1,10 +1,14 @@
 package dev.negs.app.ui
 
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.RuntimeShader
+import android.graphics.Shader
+import android.os.Build
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.nativeCanvas
 import dev.negs.app.BorderLayout
@@ -14,11 +18,120 @@ import dev.negs.app.Crop
 import dev.negs.app.CropSession
 import dev.negs.app.CropSettings
 import dev.negs.app.Pt
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 private val filtered = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
 private fun fill(rgb: Int) = Paint().apply { color = 0xFF000000.toInt() or rgb; style = Paint.Style.FILL }
+
+// Exact linear-light post-crop vignette shader (AGSL, Android 13+ / API 33+),
+// matching spektrafilm-io/vignette.rs and display_present.wgsl.
+private const val VIGNETTE_AGSL = """
+uniform shader src;
+uniform float4 photoRect;
+uniform float4 vig;
+
+float decodeSrgb(float c) {
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+float encodeSrgb(float c) {
+    float x = clamp(c, 0.0, 1.0);
+    return x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+half4 main(float2 coord) {
+    half4 px = src.eval(coord);
+    float2 uv = (coord - photoRect.xy) / max(photoRect.zw, float2(1.0));
+    float nx = uv.x * 2.0 - 1.0;
+    float ny = uv.y * 2.0 - 1.0;
+    float amount = clamp(vig.x / 100.0, -1.0, 1.0);
+    float mid = clamp(vig.y / 100.0, 0.0, 1.0);
+    float rnd = clamp(vig.z / 100.0, -1.0, 1.0);
+    float fth = clamp(vig.w / 100.0, 0.0, 1.0);
+    float d;
+    if (rnd >= 0.0) {
+        float longS = max(photoRect.z, photoRect.w);
+        float sx = 1.0 + (photoRect.z / longS - 1.0) * rnd;
+        float sy = 1.0 + (photoRect.w / longS - 1.0) * rnd;
+        float dx = nx * sx;
+        float dy = ny * sy;
+        d = sqrt(dx * dx + dy * dy) / sqrt(sx * sx + sy * sy);
+    } else {
+        float rt = -rnd;
+        float p = 2.0 + 14.0 * rt * rt;
+        float invP = 1.0 / p;
+        float ax = abs(nx);
+        float ay = abs(ny);
+        d = (ax == 0.0 && ay == 0.0) ? 0.0 : pow(pow(ax, p) + pow(ay, p), invP) * pow(2.0, -invP);
+    }
+    float rMid = 0.25 + 0.71 * mid;
+    float rIn = rMid * (1.0 - fth);
+    float rOut = max(rMid + 0.75 * fth, rIn + 0.001);
+    float mt = clamp((d - rIn) / (rOut - rIn), 0.0, 1.0);
+    float mask = mt * mt * (3.0 - 2.0 * mt);
+    float vt = clamp(abs(amount) * mask, 0.0, 1.0);
+    float3 lin = float3(decodeSrgb(px.r), decodeSrgb(px.g), decodeSrgb(px.b));
+    if (amount < 0.0) {
+        lin *= pow(1.0 - vt, 2.4);
+    } else {
+        lin += (float3(1.0) - lin) * pow(vt, 2.4);
+    }
+    return half4(encodeSrgb(lin.r), encodeSrgb(lin.g), encodeSrgb(lin.b), px.a);
+}
+"""
+
+private fun vignetteFallbackMask(w: Float, h: Float, vignette: FloatArray): Bitmap {
+    val size = 64
+    val pixels = IntArray(size * size)
+    val amount = (vignette[0] / 100f).coerceIn(-1f, 1f)
+    val mid = (vignette[1] / 100f).coerceIn(0f, 1f)
+    val rnd = (vignette[2] / 100f).coerceIn(-1f, 1f)
+    val fth = (vignette[3] / 100f).coerceIn(0f, 1f)
+    val rMid = 0.25f + 0.71f * mid
+    val rIn = rMid * (1f - fth)
+    val rOut = max(rMid + 0.75f * fth, rIn + 0.001f)
+    val invSpan = 1f / (rOut - rIn)
+    val absA = abs(amount)
+    val darken = amount < 0f
+    val rgb = if (darken) 0x000000 else 0xFFFFFF
+    var sx = 1f; var sy = 1f; var invNorm = 1f; var superP = 0f; var invP = 0f
+    if (rnd >= 0f) {
+        val longS = max(w, h).coerceAtLeast(1f)
+        sx = 1f + (w / longS - 1f) * rnd
+        sy = 1f + (h / longS - 1f) * rnd
+        invNorm = 1f / hypot(sx.toDouble(), sy.toDouble()).toFloat()
+    } else {
+        val t = -rnd
+        superP = 2f + 14f * t * t
+        invP = 1f / superP
+        invNorm = 2.0.pow(-invP.toDouble()).toFloat()
+    }
+    for (y in 0 until size) {
+        val ny = ((y + 0.5f) / size) * 2f - 1f
+        val yt = if (superP > 0f) abs(ny).toDouble().pow(superP.toDouble()).toFloat() else (ny * sy) * (ny * sy)
+        for (x in 0 until size) {
+            val nx = ((x + 0.5f) / size) * 2f - 1f
+            val xt = if (superP > 0f) abs(nx).toDouble().pow(superP.toDouble()).toFloat() else (nx * sx) * (nx * sx)
+            val sum = xt + yt
+            val d = if (sum <= 0f) 0f else (if (superP > 0f) sum.toDouble().pow(invP.toDouble()).toFloat() else sqrt(sum)) * invNorm
+            val mt = ((d - rIn) * invSpan).coerceIn(0f, 1f)
+            val mask = mt * mt * (3f - 2f * mt)
+            val t = (absA * mask).coerceIn(0f, 1f)
+            // Match mid-grey linear-light attenuation/lift in sRGB alpha blend on API 29-32.
+            val alpha = if (darken) {
+                1f - (1f - t).toDouble().pow(2.4 / 2.2).toFloat()
+            } else {
+                t.toDouble().pow(2.4).toFloat()
+            }
+            pixels[y * size + x] = ((alpha * 255f).roundToInt().coerceIn(0, 255) shl 24) or rgb
+        }
+    }
+    return Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
+}
 
 /**
  * The photograph as it exports (web/app.js showView, border.js paintUnder
@@ -30,6 +143,7 @@ private fun fill(rgb: Int) = Paint().apply { color = 0xFF000000.toInt() or rgb; 
 fun DrawScope.drawPresented(
     bitmap: Bitmap, crop: CropSettings, rotation: Int, out: Pair<Int, Int>,
     border: BorderSettings, texture: Bitmap?,
+    vignette: FloatArray? = null,
 ) {
     val (w, h) = out
     val layout = if (border.shown(w, h)) BorderLayout.of(border, w, h, texture?.let { it.width to it.height }) else null
@@ -51,7 +165,28 @@ fun DrawScope.drawPresented(
     matrix.postTranslate(photo.left, photo.top)
     canvas.save()
     canvas.clipRect(photo)
-    canvas.drawBitmap(bitmap, matrix, filtered)
+    val hasVignette = vignette != null && vignette.size == 4 && abs(vignette[0]) > 1e-6f
+    if (hasVignette && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val srcShader = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+            setLocalMatrix(matrix)
+        }
+        val shader = RuntimeShader(VIGNETTE_AGSL).apply {
+            setInputShader("src", srcShader)
+            setFloatUniform("photoRect", photo.left, photo.top, photo.width(), photo.height())
+            setFloatUniform("vig", vignette!![0], vignette[1], vignette[2], vignette[3])
+        }
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply {
+            this.shader = shader
+        }
+        canvas.drawRect(photo, paint)
+    } else {
+        canvas.drawBitmap(bitmap, matrix, filtered)
+        if (hasVignette) {
+            val mask = vignetteFallbackMask(photo.width(), photo.height(), vignette!!)
+            canvas.drawBitmap(mask, null, photo, filtered)
+            mask.recycle()
+        }
+    }
     canvas.restore()
     val patch = layout?.patch
     if (patch != null && texture != null) {

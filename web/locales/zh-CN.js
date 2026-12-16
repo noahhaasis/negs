@@ -231,8 +231,12 @@ window.NEGS_I18N.dict = {
   "Highlight-Weighted": "高光重点测光",
   "xy Chromaticity": "xy 色度",
 
-  // ---- 输出（Output）：边框 ---------------------------------------------------------
+  // ---- 输出（Output）：暗角与边框 ----------------------------------------------------
 
+  "Vignette": "暗角",
+  "Midpoint": "中点",
+  "Roundness": "圆度",
+  "Feather": "羽化",
   "Border": "边框",
   "Add border": "添加边框",
   "Style": "样式",
@@ -557,6 +561,14 @@ window.NEGS_I18N.dict = {
   "The colour space the file’s values are in.": "文件数值所处的色彩空间。",
   "Decodes the colour space’s curve (its gamma) to linear light. Turn it off for files that are already linear.":
     "把色彩空间的曲线（伽马）解码为线性光。文件本身已是线性时请关闭。",
+  "Darkens (left) or lightens (right) the edges and corners of the cropped photograph, inside any border. 0 is off. Saved in presets.":
+    "压暗（左）或提亮（右）裁剪后照片的边缘与四角，作用于边框之内。0 为关闭。会随预设一起保存。",
+  "How far the vignette reaches toward the centre: left pulls it closer in, right pushes it out to the corners.":
+    "暗角向画面中心延伸的范围：向左更靠近中心，向右退至四角。",
+  "Shape of the vignette: left follows the rectangular edges, 0 is an ellipse matching the frame, right makes it circular.":
+    "暗角的形状：向左贴合矩形边缘，0 为匹配画幅的椭圆，向右趋近正圆。",
+  "How softly the vignette fades in: 0 gives a sharp edge, higher gives a broad, gradual falloff.":
+    "暗角过渡的柔和程度：0 为硬边，数值越高衰减越平缓自然。",
   "Over- or underexposes the film. With Enlarger › Exposure compensation on (the default), the print makes up for it: mid-tones keep their brightness while the negative’s density, grain and highlight and shadow detail change. To make the photograph brighter, use Prep › Exposure.":
     "让胶片过曝或欠曝。放大机的曝光补偿开启（默认）时，放印会随之补偿：中间调保持亮度，而负片的密度、颗粒和高光阴影细节随之变化。想让照片更亮，请用预处理 › 曝光。",
   "The film the photograph was taken on, by the frame’s long edge. Grain, halation, scatter and diffusion are all sized on the film, so a smaller format shows them larger.":

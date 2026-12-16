@@ -378,7 +378,13 @@ private fun PhotoView(editor: Editor, modifier: Modifier) {
                     Modifier.fillMaxSize()
                         .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y),
                 ) {
-                    drawPresented(shownBitmap, editor.crop, editor.rotation, out, border, texture)
+                    val vignette = if (editor.showingOriginal) null else floatArrayOf(
+                        (editor.get("vignette.amount").number() ?: 0.0).toFloat(),
+                        (editor.get("vignette.midpoint").number() ?: 50.0).toFloat(),
+                        (editor.get("vignette.roundness").number() ?: 0.0).toFloat(),
+                        (editor.get("vignette.feather").number() ?: 50.0).toFloat(),
+                    )
+                    drawPresented(shownBitmap, editor.crop, editor.rotation, out, border, texture, vignette)
                 }
             }
         }

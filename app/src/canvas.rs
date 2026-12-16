@@ -20,6 +20,7 @@ use gpui::{
 use negs_app::border::{BorderSettings, BorderStyle};
 use negs_app::crop::{CropSession, CropSettings, Orientation, Rect};
 use negs_app::picture::Picture;
+use spektrafilm_io::vignette::VignetteParams;
 
 use crate::NegsApp;
 use crate::color_display::{
@@ -90,6 +91,7 @@ struct ContentKey {
     turns: i32,
     flip: bool,
     crop_bits: [u64; 5],
+    vignette_bits: [u32; 4],
     border: Option<BorderKey>,
     film: String,
     icc_label: String,
@@ -101,6 +103,7 @@ impl ContentKey {
         picture: &Picture,
         orientation: Orientation,
         crop: &CropSettings,
+        vignette: VignetteParams,
         border: Option<BorderSettings>,
         film: &str,
         profile: &DisplayColorProfile,
@@ -117,11 +120,28 @@ impl ContentKey {
                 crop.rect.height.to_bits(),
                 crop.angle.to_bits(),
             ],
+            vignette_bits: vignette.to_bits(),
             border: border.and_then(BorderKey::from_settings),
             film: film.to_string(),
             icc_label: profile.label.clone(),
             display_key: profile.display_key,
         }
+    }
+
+    /// True when the two keys describe the exact same image geometry, border,
+    /// and display profile (differing at most in post-crop vignette). Keeping
+    /// the previous texture visible while a background job applies the new
+    /// vignette avoids UI-thread stalls when dragging vignette sliders.
+    fn same_geometry(&self, other: &Self) -> bool {
+        self.picture_id == other.picture_id
+            && self.wide == other.wide
+            && self.turns == other.turns
+            && self.flip == other.flip
+            && self.crop_bits == other.crop_bits
+            && self.border == other.border
+            && self.film == other.film
+            && self.icc_label == other.icc_label
+            && self.display_key == other.display_key
     }
 }
 
@@ -177,24 +197,24 @@ impl ImageSlot {
     }
 
     fn invalidate_if_content_changed(&mut self, content: &ContentKey, pending_drops: &mut Vec<Arc<RenderImage>>) {
-        let mut changed = false;
-        if self.whole.as_ref().is_some_and(|w| &w.content != content) {
+        let mut hard_changed = false;
+        if self.whole.as_ref().is_some_and(|w| !w.content.same_geometry(content)) {
             if let Some(old) = self.whole.take() {
                 pending_drops.push(old.image);
             }
-            changed = true;
+            hard_changed = true;
         }
-        if self.detail.as_ref().is_some_and(|d| &d.content != content) {
+        if self.detail.as_ref().is_some_and(|d| !d.content.same_geometry(content)) {
             if let Some(old) = self.detail.take() {
                 pending_drops.push(old.image);
             }
-            changed = true;
+            hard_changed = true;
         }
-        if self.in_flight.as_ref().is_some_and(|(c, _)| c != content) {
+        if self.in_flight.as_ref().is_some_and(|(c, _)| !c.same_geometry(content)) {
             self.in_flight = None;
-            changed = true;
+            hard_changed = true;
         }
-        if changed {
+        if hard_changed {
             self.generation = self.generation.wrapping_add(1);
             self.last_progressive_at = None;
         }
@@ -688,7 +708,7 @@ impl CanvasState {
                     self.pending_drops.push(old.image);
                 }
                 if let Some(old_detail) = slot.detail.take() {
-                    if matches!(old_detail.spec, DetailSpec::WholeExact { .. }) {
+                    if matches!(old_detail.spec, DetailSpec::WholeExact { .. }) || old_detail.content != content {
                         self.pending_drops.push(old_detail.image);
                     } else {
                         slot.detail = Some(old_detail);
@@ -863,37 +883,42 @@ fn wanted_detail_spec(
     }
 }
 
-/// True if the slot already holds a texture that satisfies `wanted` for the current frame.
+/// True if the slot already holds a texture that satisfies `wanted` and `content` for the current frame.
 fn slot_satisfies(
     slot: &ImageSlot,
+    content: &ContentKey,
     wanted: &DetailSpec,
     visible_region: SourceRegion,
     effective_zoom: f64,
 ) -> bool {
     match wanted {
         DetailSpec::WholeExact { target_w, target_h } => {
-            slot.whole.as_ref().is_some_and(|w| w.size == (*target_w, *target_h))
-                || slot.detail.as_ref().is_some_and(|d| d.spec == *wanted)
+            slot.whole.as_ref().is_some_and(|w| &w.content == content && w.size == (*target_w, *target_h))
+                || slot.detail.as_ref().is_some_and(|d| &d.content == content && d.spec == *wanted)
         }
         DetailSpec::RegionNative { .. } => slot.detail.as_ref().is_some_and(|d| {
-            matches!(d.spec, DetailSpec::RegionNative { region } if region_contains(region, visible_region))
+            &d.content == content
+                && matches!(d.spec, DetailSpec::RegionNative { region } if region_contains(region, visible_region))
         }),
         DetailSpec::RegionExact { .. } => slot.detail.as_ref().is_some_and(|d| {
-            matches!(
-                d.spec,
-                DetailSpec::RegionExact { region, target_w, target_h }
-                    if region_contains(region, visible_region)
-                        && region_scale_matches(region, target_w, target_h, effective_zoom)
-            )
+            &d.content == content
+                && matches!(
+                    d.spec,
+                    DetailSpec::RegionExact { region, target_w, target_h }
+                        if region_contains(region, visible_region)
+                            && region_scale_matches(region, target_w, target_h, effective_zoom)
+                )
         }),
     }
 }
 
 /// Builds a `PreparedImage` for `spec` on whichever thread calls it.
+#[allow(clippy::too_many_arguments)]
 fn build_spec(
     picture: &Picture,
     orientation: Orientation,
     crop: &CropSettings,
+    vignette: VignetteParams,
     border: Option<BorderSettings>,
     film: &str,
     spec: &DetailSpec,
@@ -901,15 +926,15 @@ fn build_spec(
 ) -> Option<PreparedImage> {
     match *spec {
         DetailSpec::WholeExact { target_w, target_h } => {
-            prepare_exact_fit(picture, orientation, crop, border, film, target_w, target_h, cm)
+            prepare_exact_fit(picture, orientation, crop, vignette, border, film, target_w, target_h, cm)
         }
         DetailSpec::RegionExact {
             region,
             target_w,
             target_h,
-        } => prepare_exact_fit_region(picture, orientation, crop, region, target_w, target_h, cm),
+        } => prepare_exact_fit_region(picture, orientation, crop, vignette, region, target_w, target_h, cm),
         DetailSpec::RegionNative { region } => {
-            prepare_zoomed_tile(picture, orientation, crop, region, cm)
+            prepare_zoomed_tile(picture, orientation, crop, vignette, region, cm)
         }
     }
 }
@@ -925,6 +950,7 @@ fn spawn_slot_job(
     picture: Picture,
     orientation: Orientation,
     crop: CropSettings,
+    vignette: VignetteParams,
     border: Option<BorderSettings>,
     film: String,
     profile: DisplayColorProfile,
@@ -941,6 +967,7 @@ fn spawn_slot_job(
             &picture,
             orientation,
             &crop,
+            vignette,
             border,
             &film,
             &spec_bg,
@@ -975,6 +1002,7 @@ fn resolve_slot(
     picture: &Picture,
     orientation: Orientation,
     crop: &CropSettings,
+    vignette: VignetteParams,
     border: Option<BorderSettings>,
     film: &str,
     fit: bool,
@@ -991,7 +1019,7 @@ fn resolve_slot(
     profile: &DisplayColorProfile,
     cx: &mut Context<NegsApp>,
 ) -> (Option<CachedWhole>, Option<CachedDetail>) {
-    let content = ContentKey::new(picture, orientation, crop, border, film, profile);
+    let content = ContentKey::new(picture, orientation, crop, vignette, border, film, profile);
     let mut drops = std::mem::take(&mut canvas.pending_drops);
     canvas
         .slot_mut(slot_kind)
@@ -1016,7 +1044,7 @@ fn resolve_slot(
     if slot.whole.is_none() && slot.detail.is_none() {
         let cm = profile.transform.as_deref();
         if matches!(wanted, DetailSpec::RegionNative { .. }) {
-            if let Some(prepared) = build_spec(picture, orientation, crop, border, film, &wanted, cm) {
+            if let Some(prepared) = build_spec(picture, orientation, crop, vignette, border, film, &wanted, cm) {
                 let actual_spec = match (wanted.clone(), prepared.region) {
                     (DetailSpec::RegionNative { .. }, Some(region)) => {
                         DetailSpec::RegionNative { region }
@@ -1042,6 +1070,7 @@ fn resolve_slot(
                 picture.clone(),
                 orientation,
                 *crop,
+                vignette,
                 border,
                 film.to_string(),
                 profile.clone(),
@@ -1052,7 +1081,7 @@ fn resolve_slot(
                 target_w: fit_w,
                 target_h: fit_h,
             };
-            if let Some(prepared) = build_spec(picture, orientation, crop, border, film, &init_spec, cm) {
+            if let Some(prepared) = build_spec(picture, orientation, crop, vignette, border, film, &init_spec, cm) {
                 slot.whole = Some(CachedWhole {
                     content: content.clone(),
                     size: (fit_w, fit_h),
@@ -1064,7 +1093,7 @@ fn resolve_slot(
 
     // Check whether cached textures already satisfy the current frame.
     let slot = canvas.slot_mut(slot_kind);
-    let satisfied = slot_satisfies(slot, &wanted, visible_region, effective_zoom);
+    let satisfied = slot_satisfies(slot, &content, &wanted, visible_region, effective_zoom);
     let has_in_flight = slot.in_flight.is_some();
 
     if !satisfied && !has_in_flight {
@@ -1077,12 +1106,13 @@ fn resolve_slot(
             spawn_slot_job(
                 canvas,
                 slot_kind,
-                content,
+                content.clone(),
                 wanted,
                 update_whole,
                 picture.clone(),
                 orientation,
                 *crop,
+                vignette,
                 border,
                 film.to_string(),
                 profile.clone(),
@@ -1099,12 +1129,13 @@ fn resolve_slot(
                 spawn_slot_job(
                     canvas,
                     slot_kind,
-                    content,
+                    content.clone(),
                     wanted,
                     false,
                     picture.clone(),
                     orientation,
                     *crop,
+                    vignette,
                     border,
                     film.to_string(),
                     profile.clone(),
@@ -1116,7 +1147,7 @@ fn resolve_slot(
         spawn_slot_job(
             canvas,
             slot_kind,
-            content,
+            content.clone(),
             DetailSpec::WholeExact {
                 target_w: fit_w,
                 target_h: fit_h,
@@ -1125,6 +1156,7 @@ fn resolve_slot(
             picture.clone(),
             orientation,
             *crop,
+            vignette,
             border,
             film.to_string(),
             profile.clone(),
@@ -1133,7 +1165,12 @@ fn resolve_slot(
     }
 
     let slot = canvas.slot_mut(slot_kind);
-    (slot.whole.clone(), slot.detail.clone())
+    let whole = slot.whole.clone();
+    // Don't paint a stale-vignette detail tile over an already-updated whole texture.
+    let detail = slot.detail.as_ref().filter(|d| {
+        whole.as_ref().is_none_or(|w| d.content == content || w.content != content)
+    }).cloned();
+    (whole, detail)
 }
 
 /// Computes GPUI `Bounds<Pixels>` from continuous physical coordinates `(ox_phys, oy_phys, w_phys, h_phys)`.
@@ -1414,9 +1451,11 @@ pub fn render_canvas(
                     original_pic,
                     is_developed_frame,
                     is_trial_stand_in,
+                    is_filed_stand_in,
                     trial_photo_dims,
                     orientation,
                     crop,
+                    vignette,
                     border,
                     film,
                     fit,
@@ -1437,10 +1476,11 @@ pub fn render_canvas(
                         orientation = Orientation::new(orientation.turns + 2, orientation.flip);
                     }
                     let crop = scene.shown_crop;
+                    let vignette = if whole { VignetteParams::default() } else { this.model.state.vignette() };
                     let border = if whole { None } else { Some(this.model.state.border) };
                     let film = this.model.state.film.clone();
 
-                    let (primary, is_dev, is_trial, photo_dims) =
+                    let (primary, is_dev, is_trial, is_stand_in, photo_dims) =
                         if let Some(trial) = this.model.shown_trial() {
                             let ps = this.model.photo_size();
                             let dims = if ps.width > 0.0 && ps.height > 0.0 {
@@ -1454,16 +1494,19 @@ pub fn render_canvas(
                             } else {
                                 (0.0, 0.0)
                             };
-                            (Some(trial.picture.clone()), false, true, dims)
+                            (Some(trial.picture.clone()), false, true, false, dims)
                         } else {
                             let is_dev = this.model.image.is_some();
+                            let is_stand_in = this.model.image.is_none()
+                                && this.model.placeholder.is_none()
+                                && this.model.stand_in.is_some();
                             let primary = this
                                 .model
                                 .image
                                 .clone()
                                 .or_else(|| this.model.placeholder.clone())
                                 .or_else(|| this.model.stand_in.clone());
-                            (primary, is_dev, false, (0.0, 0.0))
+                            (primary, is_dev, false, is_stand_in, (0.0, 0.0))
                         };
                     let original = this.model.original.clone();
                     (
@@ -1471,9 +1514,11 @@ pub fn render_canvas(
                         original,
                         is_dev,
                         is_trial,
+                        is_stand_in,
                         photo_dims,
                         orientation,
                         crop,
+                        vignette,
                         border,
                         film,
                         this.canvas.fit,
@@ -1690,6 +1735,11 @@ pub fn render_canvas(
                     let need_primary = !before_after || split_mode || original_pic.is_none();
                     let need_original = (before_after || split_mode) && original_pic.is_some();
 
+                    let primary_vignette = if is_trial_stand_in || is_filed_stand_in {
+                        VignetteParams::default()
+                    } else {
+                        vignette
+                    };
                     let prim = if need_primary {
                         resolve_slot(
                             &mut this.canvas,
@@ -1697,6 +1747,7 @@ pub fn render_canvas(
                             &primary_pic,
                             orientation,
                             &primary_crop,
+                            primary_vignette,
                             active_border,
                             &film,
                             fit,
@@ -1725,6 +1776,7 @@ pub fn render_canvas(
                                 orig_pic,
                                 orientation,
                                 &crop,
+                                VignetteParams::default(),
                                 active_border,
                                 &film,
                                 fit,

@@ -19,6 +19,7 @@ use negs_app::exact_fit;
 use negs_app::icc;
 use negs_app::picture::Picture;
 use smallvec::smallvec;
+use spektrafilm_io::vignette::{PreparedVignette, VignetteParams};
 
 /// Active monitor's color transform and human-readable profile name.
 #[derive(Clone, Debug)]
@@ -279,14 +280,42 @@ pub fn resample_and_color_manage_bgra(
     target_h: u32,
     cm: Option<&icc::Transform>,
 ) -> Vec<u8> {
-    let (oriented_w, oriented_h) = oriented_cropped_dimensions(src_w, src_h, orientation, crop);
-    resample_region_and_color_manage_bgra(
+    resample_and_color_manage_bgra_with_vignette(
         rgba,
         src_w,
         src_h,
         wide,
         orientation,
         crop,
+        VignetteParams::default(),
+        target_w,
+        target_h,
+        cm,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resample_and_color_manage_bgra_with_vignette(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    wide: bool,
+    orientation: Orientation,
+    crop: &CropSettings,
+    vignette: VignetteParams,
+    target_w: u32,
+    target_h: u32,
+    cm: Option<&icc::Transform>,
+) -> Vec<u8> {
+    let (oriented_w, oriented_h) = oriented_cropped_dimensions(src_w, src_h, orientation, crop);
+    resample_region_and_color_manage_bgra_with_vignette(
+        rgba,
+        src_w,
+        src_h,
+        wide,
+        orientation,
+        crop,
+        vignette,
         SourceRegion {
             x: 0,
             y: 0,
@@ -300,18 +329,17 @@ pub fn resample_and_color_manage_bgra(
 }
 
 /// Fused linear-light Lanczos-3 downscale of a `region` of the oriented, cropped
-/// photograph into exact `target_w × target_h` color-managed BGRA8 pixels.
-///
-/// Used both for full-document exact-fit (`region` = whole oriented photo) and for
-/// zoomed `< 100%` tiles when the whole scaled document is larger than the viewport.
+/// photograph into exact `target_w × target_h` color-managed BGRA8 pixels, with
+/// optional post-crop linear-light vignette.
 #[allow(clippy::too_many_arguments)]
-pub fn resample_region_and_color_manage_bgra(
+pub fn resample_region_and_color_manage_bgra_with_vignette(
     rgba: &[u8],
     src_w: u32,
     src_h: u32,
     wide: bool,
     orientation: Orientation,
     crop: &CropSettings,
+    vignette: VignetteParams,
     region: SourceRegion,
     target_w: u32,
     target_h: u32,
@@ -322,6 +350,7 @@ pub fn resample_region_and_color_manage_bgra(
     let lut = srgb_decode_lut();
 
     let (oriented_w, oriented_h) = oriented_cropped_dimensions(src_w, src_h, orientation, crop);
+    let vig = PreparedVignette::new(&vignette, oriented_w, oriented_h);
     let rx = region.x.min(oriented_w.saturating_sub(1));
     let ry = region.y.min(oriented_h.saturating_sub(1));
     let rw = region.width.clamp(1, oriented_w - rx);
@@ -341,6 +370,7 @@ pub fn resample_region_and_color_manage_bgra(
             wide,
             orientation,
             crop,
+            vig.as_ref(),
             oriented_w,
             oriented_h,
             clamped,
@@ -356,13 +386,14 @@ pub fn resample_region_and_color_manage_bgra(
 
     // Fast path: exact 1:1 size with no resampling needed.
     if target_w == rw && target_h == rh {
-        return extract_region_color_managed_bgra(
+        return extract_region_color_managed_bgra_with_vignette(
             rgba,
             src_w,
             src_h,
             wide,
             orientation,
             crop,
+            vignette,
             clamped,
             cm,
         );
@@ -432,6 +463,7 @@ pub fn resample_region_and_color_manage_bgra(
     let mut out = vec![0u8; target_w as usize * target_h as usize * 4];
     let out_rows_each = (target_h as usize).div_ceil(threads).max(1);
 
+    let vig_ref = vig.as_ref();
     std::thread::scope(|scope| {
         for (chunk, out_chunk) in out
             .chunks_mut(out_rows_each * target_w as usize * 4)
@@ -441,9 +473,15 @@ pub fn resample_region_and_color_manage_bgra(
             let middle = &middle;
             scope.spawn(move || {
                 let tw = target_w as usize;
+                let inv_ow = 1.0 / oriented_w.max(1) as f32;
+                let inv_oh = 1.0 / oriented_h.max(1) as f32;
+                let sx_step = clamped.width as f32 / target_w as f32;
+                let sy_step = clamped.height as f32 / target_h as f32;
                 for (r, row) in out_chunk.chunks_mut(tw * 4).enumerate() {
-                    let (start, weights) = &down[chunk * out_rows_each + r];
+                    let y = chunk * out_rows_each + r;
+                    let (start, weights) = &down[y];
                     let start = *start as usize;
+                    let v = (clamped.y as f32 + (y as f32 + 0.5) * sy_step) * inv_oh;
                     for x in 0..tw {
                         let mut sum = [0.0f32; 3];
                         for (k, &weight) in weights.iter().enumerate() {
@@ -452,7 +490,13 @@ pub fn resample_region_and_color_manage_bgra(
                             sum[1] += weight * middle[p + 1];
                             sum[2] += weight * middle[p + 2];
                         }
-                        let bgra = color_manage_linear_to_bgra(sum, wide, cm);
+                        let rgb = if let Some(vig) = vig_ref {
+                            let u = (clamped.x as f32 + (x as f32 + 0.5) * sx_step) * inv_ow;
+                            vig.apply_linear_rgb(sum, u, v)
+                        } else {
+                            sum
+                        };
+                        let bgra = color_manage_linear_to_bgra(rgb, wide, cm);
                         let dst = x * 4;
                         row[dst..dst + 4].copy_from_slice(&bgra);
                     }
@@ -476,10 +520,36 @@ pub fn extract_region_color_managed_bgra(
     region: SourceRegion,
     cm: Option<&icc::Transform>,
 ) -> Vec<u8> {
+    extract_region_color_managed_bgra_with_vignette(
+        rgba,
+        src_w,
+        src_h,
+        wide,
+        orientation,
+        crop,
+        VignetteParams::default(),
+        region,
+        cm,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_region_color_managed_bgra_with_vignette(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    wide: bool,
+    orientation: Orientation,
+    crop: &CropSettings,
+    vignette: VignetteParams,
+    region: SourceRegion,
+    cm: Option<&icc::Transform>,
+) -> Vec<u8> {
     let lut = srgb_decode_lut();
     let (cx0, cy0, cw, ch) = axis_crop_box(src_w, src_h, crop);
     let turns = orientation.turns.rem_euclid(4);
     let (oriented_w, oriented_h) = if turns % 2 == 1 { (ch, cw) } else { (cw, ch) };
+    let vig = PreparedVignette::new(&vignette, oriented_w, oriented_h);
 
     let rx = region.x.min(oriented_w.saturating_sub(1));
     let ry = region.y.min(oriented_h.saturating_sub(1));
@@ -493,6 +563,7 @@ pub fn extract_region_color_managed_bgra(
     let rows_each = (rh as usize).div_ceil(threads).max(1);
     let identity_orient = turns == 0 && !orientation.flip;
 
+    let vig_ref = vig.as_ref();
     std::thread::scope(|scope| {
         for (chunk, out_chunk) in out.chunks_mut(rows_each * rw as usize * 4).enumerate() {
             let lut = &lut;
@@ -504,11 +575,14 @@ pub fn extract_region_color_managed_bgra(
                         let base_x = (cx0 + rx) as usize;
                         for tx in 0..rw as usize {
                             let p = src_row_off + (base_x + tx) * 4;
-                            let rgb = [
+                            let mut rgb = [
                                 lut[rgba[p] as usize],
                                 lut[rgba[p + 1] as usize],
                                 lut[rgba[p + 2] as usize],
                             ];
+                            if let Some(vig) = vig_ref {
+                                rgb = vig.apply_linear_rgb_at(rgb, rx + tx as u32, oy);
+                            }
                             let bgra = color_manage_linear_to_bgra(rgb, wide, cm);
                             let dst = tx * 4;
                             row[dst..dst + 4].copy_from_slice(&bgra);
@@ -519,11 +593,14 @@ pub fn extract_region_color_managed_bgra(
                             let (sx, sy) =
                                 oriented_to_source(ox, oy, cx0, cy0, cw, ch, orientation);
                             let p = (sy as usize * src_w as usize + sx as usize) * 4;
-                            let rgb = [
+                            let mut rgb = [
                                 lut[rgba[p] as usize],
                                 lut[rgba[p + 1] as usize],
                                 lut[rgba[p + 2] as usize],
                             ];
+                            if let Some(vig) = vig_ref {
+                                rgb = vig.apply_linear_rgb_at(rgb, ox, oy);
+                            }
                             let bgra = color_manage_linear_to_bgra(rgb, wide, cm);
                             let dst = tx as usize * 4;
                             row[dst..dst + 4].copy_from_slice(&bgra);
@@ -546,6 +623,7 @@ fn render_straightened_region_bgra(
     wide: bool,
     orientation: Orientation,
     crop: &CropSettings,
+    vig: Option<&PreparedVignette>,
     oriented_w: u32,
     oriented_h: u32,
     region: SourceRegion,
@@ -578,7 +656,7 @@ fn render_straightened_region_bgra(
                     let v = (region.y as f64 + (y as f64 + 0.5) * region.height as f64 / target_h as f64) / oh;
                     for x in 0..target_w as usize {
                         let u = (region.x as f64 + (x as f64 + 0.5) * region.width as f64 / target_w as f64) / ow;
-                        let rgb = match crop::unshown_point(orientation, crop, turned, [u, v]) {
+                        let mut rgb = match crop::unshown_point(orientation, crop, turned, [u, v]) {
                             Some(pt) => sample_bilinear_linear(
                                 rgba,
                                 src_w,
@@ -589,6 +667,9 @@ fn render_straightened_region_bgra(
                             ),
                             None => [0.0, 0.0, 0.0],
                         };
+                        if let Some(vig) = vig {
+                            rgb = vig.apply_linear_rgb(rgb, u as f32, v as f32);
+                        }
                         let bgra = color_manage_linear_to_bgra(rgb, wide, cm);
                         let dst = x * 4;
                         row[dst..dst + 4].copy_from_slice(&bgra);
@@ -688,10 +769,12 @@ fn composite_solid_border(
 ///
 /// `target_w × target_h` are the exact physical screen pixels of the displayed document
 /// (including solid/keyline border if enabled).
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_exact_fit(
     picture: &Picture,
     orientation: Orientation,
     crop: &CropSettings,
+    vignette: VignetteParams,
     border: Option<BorderSettings>,
     film: &str,
     target_w: u32,
@@ -717,13 +800,14 @@ pub fn prepare_exact_fit(
             let photo_th = ((oriented_h as f64 / doc_h.max(1) as f64) * target_h as f64)
                 .round()
                 .clamp(1.0, target_h as f64) as u32;
-            let photo_bgra = resample_and_color_manage_bgra(
+            let photo_bgra = resample_and_color_manage_bgra_with_vignette(
                 rgba,
                 picture.width,
                 picture.height,
                 picture.wide,
                 orientation,
                 crop,
+                vignette,
                 photo_tw,
                 photo_th,
                 cm,
@@ -740,13 +824,14 @@ pub fn prepare_exact_fit(
                 cm,
             )
         } else {
-            resample_and_color_manage_bgra(
+            resample_and_color_manage_bgra_with_vignette(
                 rgba,
                 picture.width,
                 picture.height,
                 picture.wide,
                 orientation,
                 crop,
+                vignette,
                 target_w,
                 target_h,
                 cm,
@@ -765,10 +850,12 @@ pub fn prepare_exact_fit(
 ///
 /// Used when zoomed `< 100%` on large photographs whose whole zoomed document would
 /// exceed the viewport, so only the visible tile (+ pan margin) is resampled.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_exact_fit_region(
     picture: &Picture,
     orientation: Orientation,
     crop: &CropSettings,
+    vignette: VignetteParams,
     region: SourceRegion,
     target_w: u32,
     target_h: u32,
@@ -790,13 +877,14 @@ pub fn prepare_exact_fit_region(
     };
 
     let bgra = picture.with_pixels(|rgba| {
-        resample_region_and_color_manage_bgra(
+        resample_region_and_color_manage_bgra_with_vignette(
             rgba,
             picture.width,
             picture.height,
             picture.wide,
             orientation,
             crop,
+            vignette,
             clamped,
             target_w,
             target_h,
@@ -815,11 +903,13 @@ pub fn prepare_zoomed_tile(
     picture: &Picture,
     orientation: Orientation,
     crop: &CropSettings,
+    vignette: VignetteParams,
     region: SourceRegion,
     cm: Option<&icc::Transform>,
 ) -> Option<PreparedImage> {
     let (oriented_w, oriented_h) =
         oriented_cropped_dimensions(picture.width, picture.height, orientation, crop);
+    let vig = PreparedVignette::new(&vignette, oriented_w, oriented_h);
     let rx = region.x.min(oriented_w.saturating_sub(1));
     let ry = region.y.min(oriented_h.saturating_sub(1));
     let rw = region.width.clamp(1, oriented_w - rx);
@@ -841,6 +931,7 @@ pub fn prepare_zoomed_tile(
                 picture.wide,
                 orientation,
                 crop,
+                vig.as_ref(),
                 oriented_w,
                 oriented_h,
                 clamped,
@@ -850,13 +941,14 @@ pub fn prepare_zoomed_tile(
                 &lut,
             )
         } else {
-            extract_region_color_managed_bgra(
+            extract_region_color_managed_bgra_with_vignette(
                 rgba,
                 picture.width,
                 picture.height,
                 picture.wide,
                 orientation,
                 crop,
+                vignette,
                 clamped,
                 cm,
             )
@@ -1200,13 +1292,14 @@ mod tests {
             width: 20,
             height: 20,
         };
-        let out = resample_region_and_color_manage_bgra(
+        let out = resample_region_and_color_manage_bgra_with_vignette(
             &rgba,
             w,
             h,
             false,
             Orientation::default(),
             &CropSettings::default(),
+            VignetteParams::default(),
             region,
             10,
             10,
@@ -1229,13 +1322,14 @@ mod tests {
             width: 20,
             height: 20,
         };
-        let out_rot = resample_region_and_color_manage_bgra(
+        let out_rot = resample_region_and_color_manage_bgra_with_vignette(
             &rgba,
             w,
             h,
             false,
             rot,
             &CropSettings::default(),
+            VignetteParams::default(),
             top,
             10,
             10,

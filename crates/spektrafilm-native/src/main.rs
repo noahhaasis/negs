@@ -19,6 +19,7 @@ use spektrafilm_io::{
     crop::Crop,
     encoding::Encoding,
     resize::{self, Fit},
+    vignette::{self, VignetteParams},
 };
 use spektrafilm_core::stages::scanning::convert_output;
 use spektrafilm_math::{colorspace::RgbColourspace, image::ImageBuf};
@@ -298,6 +299,9 @@ enum Command {
         /// Resample the saved file to this edge, after the border.
         #[serde(default)]
         fit: Option<Fit>,
+        /// Optional post-crop vignette override; defaults to the render's vignette.
+        #[serde(default)]
+        vignette: Option<VignetteParams>,
     },
     /// Memory-bounded tiled full-resolution export directly to disk.
     /// Keeps large RAWs compact in RAM and renders fixed-size padded tiles on
@@ -579,6 +583,7 @@ struct Rendered {
     /// border and resizing work in it; a save to another space converts.
     encoding: Encoding,
     post: PostParams,
+    vignette: VignetteParams,
     image: ImageBuf,
 }
 
@@ -790,6 +795,7 @@ impl Session {
         params.io.raw_white_balance.validate()?;
         params.settings.serial_grain = false;
         let post = std::mem::take(&mut params.post);
+        let vignette = std::mem::take(&mut params.vignette).clamped();
         let interpretation = params.io.input_interpretation.clone();
         interpretation.validate()?;
         let (wb, lens) = (params.io.raw_white_balance, params.io.lens_correction);
@@ -907,12 +913,24 @@ impl Session {
         }
         self.refresh_backend();
         let backend = self.backend.get_or_insert_with(spektrafilm_gpu::select_backend);
-        let (output, used_backend) = pipeline.process_with_backend(working, backend.as_ref());
-        let cropped = crop.map(|crop| crop.apply(&output));
-        let output = cropped.as_ref().unwrap_or(&output);
-        let processed = started.elapsed();
+        let (mut output, used_backend) = pipeline.process_with_backend(working, backend.as_ref());
         let encoding = Encoding::new(&params.io.output_color_space, params.io.output_cctf_encoding);
-        let (width, height) = write_display(output, encoding, &post, &preview_path)?;
+        if !post.is_identity() || !vignette.is_identity() {
+            spektrafilm_core::pipeline::clip_to_display(&mut output, encoding.encoded);
+        }
+        let mut cropped = crop.map(|crop| crop.apply(&output));
+        let output = match &mut cropped {
+            Some(img) => img,
+            None => &mut output,
+        };
+        if !post.is_identity() {
+            PostProcess::new(&post, encoding.encoded, encoding.space.name).apply(output);
+        }
+        if !vignette.is_identity() {
+            vignette::apply_image(output, &vignette, encoding);
+        }
+        let processed = started.elapsed();
+        let (width, height) = write_display(output, encoding, &PostParams::default(), &preview_path)?;
         let mut result = json!({
             "width": width, "height": height, "backend": used_backend,
             "display_color_space": DisplaySpace::of(encoding).name(),
@@ -1294,6 +1312,7 @@ impl Session {
                 rotate_cw,
                 flip,
                 fit,
+                vignette,
             } => {
                 let Rendered {
                     id,
@@ -1301,9 +1320,11 @@ impl Session {
                     film,
                     encoding,
                     post,
+                    vignette: rendered_vignette,
                     image,
                     ..
                 } = self.output.as_mut().context("No preview to save")?;
+                let vig = vignette.unwrap_or(*rendered_vignette).clamped();
                 let (encoding, encoded) = (*encoding, encoding.encoded);
                 ensure!(
                     *id == render_id,
@@ -1323,15 +1344,44 @@ impl Session {
                 // memory flat, and the display clips the same way.
                 spektrafilm_core::pipeline::clip_to_display(image, encoded);
                 let image = &*image;
-                let adjusted_before = (crop_after_post && !post.is_identity())
+                let mut adjusted_before = (crop_after_post && !post.is_identity())
                     .then(|| PostProcess::new(post, encoded, encoding.space.name).applied(image));
-                let image = adjusted_before.as_ref().unwrap_or(image);
                 // Crop in the unrotated orientation, then flip and rotate, then add the border.
-                let cropped = crop.map(|crop| crop.apply(image));
-                let image = cropped.as_ref().unwrap_or(image);
-                let adjusted = (!crop_after_post && !post.is_identity())
-                    .then(|| PostProcess::new(post, encoded, encoding.space.name).applied(image));
-                let image = adjusted.as_ref().unwrap_or(image);
+                let mut cropped = crop.map(|crop| {
+                    let src = adjusted_before.as_ref().unwrap_or(image);
+                    crop.apply(src)
+                });
+                let mut adjusted = (!crop_after_post && !post.is_identity()).then(|| {
+                    let src = cropped
+                        .as_ref()
+                        .or(adjusted_before.as_ref())
+                        .unwrap_or(image);
+                    PostProcess::new(post, encoded, encoding.space.name).applied(src)
+                });
+                // Apply vignette in place when an owned copy already exists to avoid
+                // duplicating a full-resolution float frame (~290 MB at 24 MP).
+                let vignetted = if !vig.is_identity() {
+                    if let Some(buf) = adjusted
+                        .as_mut()
+                        .or(cropped.as_mut())
+                        .or(adjusted_before.as_mut())
+                    {
+                        vignette::apply_image(buf, &vig, encoding);
+                        None
+                    } else {
+                        let mut out = image.clone();
+                        vignette::apply_image(&mut out, &vig, encoding);
+                        Some(out)
+                    }
+                } else {
+                    None
+                };
+                let image = vignetted
+                    .as_ref()
+                    .or(adjusted.as_ref())
+                    .or(cropped.as_ref())
+                    .or(adjusted_before.as_ref())
+                    .unwrap_or(image);
                 let rotated = (flip || rotate_cw.rem_euclid(4) != 0)
                     .then(|| image.clone().flipped_rotated_cw(flip, rotate_cw));
                 let image = rotated.as_ref().unwrap_or(image);
@@ -1407,8 +1457,10 @@ impl Session {
                 let target_pixels = target_tile_pixels.unwrap_or(default_pixels).max(65_536);
                 let halo_cap = max_halo.unwrap_or(spektrafilm_core::tiled_export::DEFAULT_MAX_TILE_HALO);
                 let post = std::mem::take(&mut params.post);
+                let vignette = std::mem::take(&mut params.vignette);
                 let finish = spektrafilm_core::tiled_export::ExportFinish {
                     post,
+                    vignette,
                     crop,
                     crop_after_post,
                     flip,
@@ -1486,6 +1538,7 @@ impl Session {
                 params.prep.validate().map_err(anyhow::Error::msg)?;
                 // Applied to the display and on save, so the pipeline runs without them.
                 let post = std::mem::take(&mut params.post);
+                let vignette = std::mem::take(&mut params.vignette).clamped();
                 let wb = params.io.raw_white_balance;
                 let lens = params.io.lens_correction;
                 let interpretation = params.io.input_interpretation.clone();
@@ -1551,6 +1604,7 @@ impl Session {
                     self.output = Some(Rendered {
                         id: request.id,
                         post,
+                        vignette,
                         ..last
                     });
                     return Ok(response);
@@ -1760,6 +1814,7 @@ impl Session {
                         film,
                         encoding,
                         post,
+                        vignette,
                         image: output,
                     })
                 } else {
@@ -1966,7 +2021,7 @@ mod tests {
             source_generation: 31,
             output: Some(Rendered { id: 7, key: Value::Null, response: Value::Null,
                 source: input.clone(), film: "kodak_gold_200".into(), encoding: Encoding::from(true),
-                post: PostParams::default(), image: source.clone() }),
+                post: PostParams::default(), vignette: VignetteParams::default(), image: source.clone() }),
             ..Default::default()
         };
         let output = dir.join("reference.png");
@@ -2368,7 +2423,7 @@ mod tests {
         let mut session = Session {
             output: Some(Rendered { id: 1, key: Value::Null, response: Value::Null,
                 source: dir.join("input.png"), film: "kodak_gold_200".into(), encoding: Encoding::from(true),
-                post: PostParams::default(), image: source }),
+                post: PostParams::default(), vignette: VignetteParams::default(), image: source }),
             ..Default::default()
         };
         // The right three columns, flipped, then a quarter turn clockwise.
@@ -2377,7 +2432,7 @@ mod tests {
         session.handle(Request { id: 2, command: Command::Save {
             render_id: 1, output: saved.clone(), save_options: Default::default(), crop_after_post: false, border: None,
             border_options: BorderOptions::default(), instagram: false,
-            crop: Some(crop), rotate_cw: 1, flip: true, fit: None,
+            crop: Some(crop), rotate_cw: 1, flip: true, fit: None, vignette: None,
         } }, Path::new(".")).unwrap();
         let out = image::open(&saved).unwrap().to_rgb8();
         assert_eq!(out.dimensions(), (2, 3));
@@ -2402,7 +2457,7 @@ mod tests {
         let mut session = Session {
             output: Some(Rendered { id: 7, key: Value::Null, response: Value::Null,
                 source: input.clone(), film: "kodak_gold_200".into(), encoding: Encoding::from(true),
-                post: PostParams::default(), image: source.clone() }),
+                post: PostParams::default(), vignette: VignetteParams::default(), image: source.clone() }),
             ..Default::default()
         };
         let params = Box::new(RuntimeParams::default());
@@ -2419,7 +2474,7 @@ mod tests {
         session.handle(Request { id: 9, command: Command::Save {
             render_id: 7, output: saved.clone(), save_options: Default::default(), crop_after_post: false, border: None,
             border_options: BorderOptions::default(), instagram: false,
-            crop: None, rotate_cw: 0, flip: false, fit: None,
+            crop: None, rotate_cw: 0, flip: false, fit: None, vignette: None,
         } }, Path::new(".")).unwrap();
         assert_eq!(std::fs::read(input).unwrap(), std::fs::read(saved).unwrap());
         // Another colour space converts the sRGB render and carries its profile.
@@ -2430,7 +2485,7 @@ mod tests {
         session.handle(Request { id: 10, command: Command::Save {
             render_id: 7, output: wide.clone(), save_options, crop_after_post: false, border: None,
             border_options: BorderOptions::default(), instagram: false,
-            crop: None, rotate_cw: 0, flip: false, fit: None,
+            crop: None, rotate_cw: 0, flip: false, fit: None, vignette: None,
         } }, Path::new(".")).unwrap();
         let mut decoder = image::ImageReader::open(&wide).unwrap().into_decoder().unwrap();
         let icc = image::ImageDecoder::icc_profile(&mut decoder).unwrap().unwrap();
@@ -2478,7 +2533,7 @@ mod tests {
             };
             session.handle(Request { id: 2, command: Command::Save {
                 render_id: 1, output: output.clone(), save_options, crop_after_post: false, border: None,
-                border_options: BorderOptions::default(), instagram: false, crop: None, rotate_cw: 0, flip: false, fit: None,
+                border_options: BorderOptions::default(), instagram: false, crop: None, rotate_cw: 0, flip: false, fit: None, vignette: None,
             } }, &data).unwrap();
             image::open(&output).unwrap().to_rgb16().into_raw()
         };
@@ -2734,6 +2789,7 @@ mod tests {
                 film: "kodak_gold_200".into(),
                 encoding: Encoding::from(true),
                 post: PostParams::default(),
+                vignette: VignetteParams::default(),
                 image: ImageBuf::from_data(1, 1, vec![0.0; 3]),
             }),
             ..Default::default()
@@ -2752,6 +2808,7 @@ mod tests {
                 rotate_cw: 0,
                 flip: false,
                 fit: None,
+                vignette: None,
             },
         };
         assert!(
@@ -3132,6 +3189,7 @@ mod tests {
                 rotate_cw: 0,
                 flip: false,
                 fit: None,
+                vignette: None,
             },
         }, &data).unwrap();
         let img = image::open(&saved).unwrap();

@@ -311,6 +311,7 @@ pub fn reuse_key(command: &Value) -> Value {
     }
     if key["params"].is_object() {
         key["params"]["post"] = Value::Null;
+        key["params"]["vignette"] = Value::Null;
     }
     key
 }
@@ -1620,6 +1621,7 @@ impl Model {
         let structure = self.structure_key(&next) != self.structure_key(&self.state);
         let crop_changed = next.crop != self.state.crop;
         let rotation_changed = next.orientation() != self.state.orientation();
+        let vignette_changed = !json::same(next.value("vignette"), self.state.value("vignette"));
         let old = std::mem::replace(&mut self.state, next);
         if rotation_changed {
             let (shown, rotation, flip) = (self.shown_image_size(), self.rotation(), self.state.flip());
@@ -1627,8 +1629,11 @@ impl Model {
                 session.update(shown, rotation, flip);
             }
         }
-        if crop_changed || rotation_changed {
+        if crop_changed || rotation_changed || vignette_changed {
             self.update_histogram();
+            if self.comparison().is_some() {
+                self.mark(dirty::COMPARE);
+            }
         }
         self.mark(dirty::INSPECTOR | dirty::CANVAS | dirty::CHROME | if structure { dirty::STRUCTURE } else { 0 });
         if render {
@@ -3233,13 +3238,13 @@ impl Model {
             self.mark(dirty::HISTOGRAM);
             return;
         };
-        let (request, crop, rotation) = (self.histogram_request, self.state.crop, self.state.orientation());
+        let (request, crop, rotation, vignette) = (self.histogram_request, self.state.crop, self.state.orientation(), self.state.vignette());
         #[cfg(test)]
         let background = host::testing::background();
         std::thread::spawn(move || {
             #[cfg(test)]
             let _background = background;
-            let scopes = image.scopes(&crop, rotation);
+            let scopes = image.scopes(&crop, rotation, &vignette);
             host::post(move |model: &mut Model| {
                 if request == model.histogram_request
                     && (model.histogram.as_ref() != Some(&scopes.histogram) || model.waveform.as_ref() != Some(&scopes.waveform))
@@ -3418,7 +3423,7 @@ impl Model {
     /// Saves the current preview with the crop, rotation, border, and size.
     fn save_command(&self, output: &Path, size: ExportSize, save: SaveSettings) -> Value {
         let mut command = json!({"command": "save", "render_id": self.render_id, "output": output, "rotate_cw": self.rotation(),
-            "flip": self.state.flip(), "save_options": save.json()});
+            "flip": self.state.flip(), "save_options": save.json(), "vignette": self.state.vignette()});
         if self.state.crop.cropped() {
             let r = self.state.crop.rect;
             command["crop"] = json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height, "angle": self.state.crop.angle});
@@ -3636,6 +3641,7 @@ impl Model {
         let mut request = self.render_state();
         json::set(&mut request.params, "prep", json::get(&self.defaults, "prep").clone());
         json::set(&mut request.params, "enlarger.print_exposure", json::get(&self.defaults, "enlarger.print_exposure").clone());
+        json::set(&mut request.params, "vignette", json::get(&self.defaults, "vignette").clone());
         let reference = engine.directory().join(format!("camera-brightness-{id}.png"));
         let decode = json!({
             "command": "thumbnail", "input": source, "source_generation": generation,

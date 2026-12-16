@@ -218,6 +218,13 @@ export const SECTIONS = [
 // The Output pane (macOS Inspector `output`): what's added after the film.
 // Post's tone and colour went with the Mac's round 2, for Prep's.
 export const OUTPUT_SECTIONS = [
+  // Post-crop finishing vignette (`params.vignette`), carried in presets.
+  { title: "Vignette", tab: "Output", controls: [
+    { ...slider("Amount", "vignette.amount", -100, 100, 1), vignette: true },
+    { ...slider("Midpoint", "vignette.midpoint", 0, 100, 1), vignette: "shape" },
+    { ...slider("Roundness", "vignette.roundness", -100, 100, 1), vignette: "shape" },
+    { ...slider("Feather", "vignette.feather", 0, 100, 1), vignette: "shape" },
+  ] },
   // macOS Inspector `Section("Border")`: the border's settings
   // (web/border.js), outside the edit's params, so Reset Adjustments keeps
   // them. Everything after "Add border" is off while it is; `styles` shows a

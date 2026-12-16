@@ -161,6 +161,7 @@ fn balance_pipeline(film: Profile, print: Profile, params: &RuntimeParams, data_
     p.io.photo_long_side_px = None;
     p.io.upscale_factor = 1.0;
     p.post = Default::default();
+    p.vignette = Default::default();
     Pipeline::new_with_spectral(film, print, p, data_dir)
 }
 

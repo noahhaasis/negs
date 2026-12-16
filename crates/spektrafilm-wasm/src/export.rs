@@ -257,12 +257,14 @@ impl TiledExporter {
             .ok_or_else(|| JsError::new("prepare() must succeed before start()"))?;
         params.io.apply_input_colour(&colour);
         spektrafilm_core::image_size::clear(&mut params);
+        let mut tile_params = params.clone();
+        tile_params.vignette = Default::default();
         let pipeline = state
             .pipeline
             .as_ref()
             .ok_or_else(|| JsError::new("prepare() must succeed before start()"))?
             .clone()
-            .with_params(params.clone());
+            .with_params(tile_params);
 
         let ae_ev = if !params.workflow.converts_film() && params.camera.auto_exposure {
             match autoexposure_ev.filter(|v| v.is_finite()) {
@@ -351,7 +353,7 @@ impl TiledExporter {
         border_json: Option<String>,
         quality: u8,
     ) -> Result<ExportedJpeg, JsError> {
-        let (rgb, full_w, full_h, film, metadata, output_color_space, encoded) = {
+        let (rgb, full_w, full_h, film, metadata, output_color_space, encoded, vignette) = {
             let mut state = self.state.borrow_mut();
             state.source = None;
             state.tiled_prep = None;
@@ -363,12 +365,12 @@ impl TiledExporter {
             let grid = state.grid.take().ok_or_else(|| JsError::new("no export in progress"))?;
             let rgb = std::mem::take(&mut state.output_rgb);
             let metadata = state.metadata.take();
-            let (cs, enc) = state
+            let (cs, enc, vig) = state
                 .params
                 .as_ref()
-                .map(|p| (p.io.output_color_space.clone(), p.io.output_cctf_encoding))
-                .unwrap_or_else(|| ("sRGB".to_owned(), true));
-            (rgb, grid.full_w, grid.full_h, state.film.clone(), metadata, cs, enc)
+                .map(|p| (p.io.output_color_space.clone(), p.io.output_cctf_encoding, p.vignette))
+                .unwrap_or_else(|| ("sRGB".to_owned(), true, Default::default()));
+            (rgb, grid.full_w, grid.full_h, state.film.clone(), metadata, cs, enc, vig)
         };
 
         let crop: Option<Crop> = match crop_json.as_deref().map(str::trim) {
@@ -377,6 +379,10 @@ impl TiledExporter {
         };
         let (mut rgb, mut w, mut h) =
             apply_crop_flip_rotate_rgb8(rgb, full_w, full_h, crop, false, rotation);
+        if !vignette.is_identity() {
+            let encoding = Encoding::new(&output_color_space, encoded);
+            spektrafilm_io::vignette::apply_rgb8(&mut rgb, w, h, &vignette, encoding);
+        }
 
         if let Some(bj) = border_json.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let spec: BorderSpec = serde_json::from_str(bj).map_err(|e| JsError::new(&e.to_string()))?;

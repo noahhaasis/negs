@@ -941,14 +941,16 @@ impl Pipeline {
     }
 
     /// The post adjustments, last, on the scanned photograph, clipped to
-    /// what a display holds first.
+    /// what a display holds first. Vignette is post-crop and applied by the
+    /// output callers once the crop is known, never inside the pipeline.
     fn apply_post(&self, mut image: ImageBuf) -> ImageBuf {
         let post = &self.params.post;
         if !post.is_identity() {
-            clip_to_display(&mut image, self.params.io.output_cctf_encoding);
+            let encoded = self.params.io.output_cctf_encoding;
+            clip_to_display(&mut image, encoded);
             crate::post::PostProcess::new(
                 post,
-                self.params.io.output_cctf_encoding,
+                encoded,
                 &self.params.io.output_color_space,
             )
             .apply(&mut image);

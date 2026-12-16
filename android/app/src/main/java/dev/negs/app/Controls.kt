@@ -286,6 +286,12 @@ object Controls {
     )
 
     val OUTPUT = listOf(
+        Section("Vignette", "Output", controls = listOf(
+            Slider("Amount", "vignette.amount", -100.0, 100.0, 1.0),
+            Slider("Midpoint", "vignette.midpoint", 0.0, 100.0, 1.0),
+            Slider("Roundness", "vignette.roundness", -100.0, 100.0, 1.0),
+            Slider("Feather", "vignette.feather", 0.0, 100.0, 1.0),
+        )),
         Section("Border", "Output", controls = listOf(
             BorderControl("Add border", BorderField.Enabled,
                 help = "Frames the photograph in a mat or a film frame. The preview always shows it; Include in export decides whether files get it."),

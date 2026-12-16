@@ -57,6 +57,7 @@ pub fn per_pixel_params(mut params: RuntimeParams) -> RuntimeParams {
     params.io.flip = false;
     params.settings.preview_mode = false;
     params.post = Default::default();
+    params.vignette = Default::default();
     params.prep = Default::default();
     params
 }

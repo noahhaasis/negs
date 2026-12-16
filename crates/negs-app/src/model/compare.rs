@@ -33,8 +33,17 @@ impl Shown {
     }
 
     /// `rgba` (width × height) cropped to `pixels` and straightened by the
-    /// crop's angle (degrees, as the canvas turns it), mirrored, then turned.
-    fn of(rgba: &[u8], width: u32, height: u32, pixels: Option<(crate::crop::Rect, f64)>, orientation: crate::crop::Orientation, wide: bool) -> Option<Shown> {
+    /// crop's angle (degrees, as the canvas turns it), mirrored, turned, and
+    /// vignetted in linear light.
+    fn of(
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        pixels: Option<(crate::crop::Rect, f64)>,
+        orientation: crate::crop::Orientation,
+        vignette: spektrafilm_io::vignette::VignetteParams,
+        wide: bool,
+    ) -> Option<Shown> {
         // Read in place: a develop is 100 MB.
         let source = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(width, height, rgba)?;
         let image = match pixels {
@@ -73,9 +82,13 @@ impl Shown {
             image
         };
         let (width, height) = image.dimensions();
+        let mut raw = image.into_raw();
+        if !vignette.is_identity() {
+            spektrafilm_io::vignette::apply_rgba8_srgb(&mut raw, width, height, &vignette);
+        }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(Shown { rgba: Arc::new(image.into_raw()), width, height, wide, id })
+        Some(Shown { rgba: Arc::new(raw), width, height, wide, id })
     }
 }
 
@@ -430,13 +443,13 @@ impl Model {
     /// thumbnail, else the camera's preview.
     fn load_compared_stand_in(&self, item: &Item, state: &EditState, target: StandInFor) {
         let (kept, thumbnail) = (self.kept_key(item), self.filed_key(crate::edited_store::thumbnails(), item));
-        let (crop, orientation, photo, item) = (state.crop, state.orientation(), item.photo.clone(), item.clone());
+        let (crop, orientation, vignette, photo, item) = (state.crop, state.orientation(), state.vignette(), item.photo.clone(), item.clone());
         // A develop to an Image Size is cropped by the helper already.
         let cropped_render = state::size_mode(&state.params) == state::SizeMode::LongestSide && crop.cropped();
         // Pictures leave the CPU once on the GPU: these are read as pixels.
         let as_shown = move |(rgba, width, height): (Vec<u8>, u32, u32), wide: bool, crop_it: bool| {
             let pixels = (crop_it && crop.cropped()).then(|| (crop.pixels(Size::new(width as f64, height as f64)), crop.angle));
-            Shown::of(&rgba, width, height, pixels, orientation, wide)
+            Shown::of(&rgba, width, height, pixels, orientation, vignette, wide)
         };
         #[cfg(test)]
         let background = host::testing::background();
@@ -448,9 +461,9 @@ impl Model {
                 .and_then(|(rgba, w, h, space, _)| as_shown((rgba, w, h), crate::picture::is_wide(&space), !cropped_render))
                 .map(|shown| (shown, "kept"))
                 .or_else(|| {
-                    // Finished: cropped, turned and bordered.
+                    // Finished: cropped, turned, vignetted and bordered.
                     let (rgba, w, h) = thumbnail.and_then(|(key, loose)| stand_in_pixels(&key, loose.as_deref()))?;
-                    Some((Shown::of(&rgba, w, h, None, Default::default(), false)?, "thumbnail"))
+                    Some((Shown::of(&rgba, w, h, None, Default::default(), Default::default(), false)?, "thumbnail"))
                 })
                 .or_else(|| {
                     let (rgba, w, h, _) = crate::thumbnail::placeholder_pixels(&photo)?;
@@ -552,7 +565,7 @@ impl Model {
                 let rgba = std::fs::read(&buffer).ok()?;
                 let (w, h) = (json::number(&r["width"]) as u32, json::number(&r["height"]) as u32);
                 let pixels = (!cropped_render && crop.cropped()).then(|| (crop.pixels(Size::new(w as f64, h as f64)), crop.angle));
-                Shown::of(&rgba, w, h, pixels, state.orientation(), crate::picture::is_wide(json::string(&r["display_color_space"])))
+                Shown::of(&rgba, w, h, pixels, state.orientation(), state.vignette(), crate::picture::is_wide(json::string(&r["display_color_space"])))
             });
             let _ = std::fs::remove_file(&buffer);
             host::post(move |model: &mut Model| model.compared_developed(request, item, shown));
@@ -669,15 +682,16 @@ impl Model {
     fn open_shown_job(&self) -> Option<((u64, u64, String), impl FnOnce() -> Option<Shown> + Send + 'static + use<>)> {
         let orientation = self.state.orientation();
         let crop = self.state.crop;
+        let vignette = self.state.vignette();
         let cropped_render = self.size_mode() == state::SizeMode::LongestSide && crop.cropped();
         let kept = self.kept.as_ref().filter(|k| k.generation == self.source_generation)?;
-        let key = (kept.generation, kept.revision, format!("{crop:?}{orientation:?}"));
+        let key = (kept.generation, kept.revision, format!("{crop:?}{orientation:?}{:?}", vignette.to_bits()));
         if self.compare.shown_key.as_ref() == Some(&key) {
             return None;
         }
         let pixels = (!cropped_render && crop.cropped()).then(|| (crop.pixels(Size::new(kept.width as f64, kept.height as f64)), crop.angle));
         let (rgba, width, height, wide) = (kept.pixels.clone(), kept.width, kept.height, crate::picture::is_wide(&kept.space));
-        Some((key, move || Shown::of(&rgba, width, height, pixels, orientation, wide)))
+        Some((key, move || Shown::of(&rgba, width, height, pixels, orientation, vignette, wide)))
     }
 
     pub fn compared_open_made(&mut self, key: OpenKey, shown: Option<Shown>) {
@@ -722,7 +736,7 @@ impl Model {
         std::thread::spawn(move || {
             #[cfg(test)]
             let _background = background;
-            let shown = picture.with_pixels(|rgba| Shown::of(rgba, picture.width, picture.height, pixels, orientation, picture.wide)).flatten();
+            let shown = picture.with_pixels(|rgba| Shown::of(rgba, picture.width, picture.height, pixels, orientation, Default::default(), picture.wide)).flatten();
             host::post(move |model: &mut Model| model.compared_original_made(key, shown));
         });
         last
@@ -934,9 +948,9 @@ mod tests {
         let (w, h) = (4u32, 2u32);
         let rgba: Vec<u8> = (0..w * h).flat_map(|i| [i as u8 * 10, 0, 0, 255]).collect();
         let rect = crate::crop::Rect { x: 0.0, y: 0.0, width: 2.0, height: 1.0 };
-        let plain = Shown::of(&rgba, w, h, Some((rect, 0.0)), Default::default(), false).unwrap();
+        let plain = Shown::of(&rgba, w, h, Some((rect, 0.0)), Default::default(), Default::default(), false).unwrap();
         assert_eq!((plain.width, plain.height, plain.rgba[0], plain.rgba[4]), (2, 1, 0, 10));
-        let turned = Shown::of(&rgba, w, h, Some((rect, 180.0)), Default::default(), false).unwrap();
+        let turned = Shown::of(&rgba, w, h, Some((rect, 180.0)), Default::default(), Default::default(), false).unwrap();
         // The top left 2 × 1 read through a half turn: the bottom right, backwards.
         assert_eq!((turned.width, turned.height), (2, 1));
         let near = |v: u8, want: u8| (v as i32 - want as i32).abs() <= 1;
@@ -949,13 +963,13 @@ mod tests {
     fn compare_halves_a_large_develop() {
         let (w, h) = (MAX_SHOWN * 2, 4u32);
         let rgba: Vec<u8> = (0..w * h).flat_map(|i| [if i % 2 == 0 { 100 } else { 201 }, 0, 0, 255]).collect();
-        let shown = Shown::of(&rgba, w, h, None, Default::default(), false).unwrap();
+        let shown = Shown::of(&rgba, w, h, None, Default::default(), Default::default(), false).unwrap();
         assert_eq!((shown.width, shown.height), (MAX_SHOWN, 2));
         assert_eq!(&shown.rgba[..4], &[151, 0, 0, 255]);
-        let cropped = Shown::of(&rgba, w, h, Some((crate::crop::Rect { x: 1.0, y: 0.0, width: (w - 2) as f64, height: 4.0 }, 0.0)), Default::default(), false).unwrap();
+        let cropped = Shown::of(&rgba, w, h, Some((crate::crop::Rect { x: 1.0, y: 0.0, width: (w - 2) as f64, height: 4.0 }, 0.0)), Default::default(), Default::default(), false).unwrap();
         assert_eq!((cropped.width, cropped.height, cropped.rgba[0]), (MAX_SHOWN - 1, 2, 151));
         let (w, h) = (MAX_SHOWN + 100, 2u32);
-        let shown = Shown::of(&vec![9u8; (w * h * 4) as usize], w, h, None, Default::default(), false).unwrap();
+        let shown = Shown::of(&vec![9u8; (w * h * 4) as usize], w, h, None, Default::default(), Default::default(), false).unwrap();
         assert_eq!((shown.width, shown.rgba[0]), (MAX_SHOWN, 9));
     }
 

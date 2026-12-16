@@ -16,8 +16,15 @@ export function client(wasm, kind) {
     setCanvas: (canvas) => engine.setCanvas(canvas),
     // Where that canvas shows the photograph, drawn again at once without
     // the film chain; and where it drew the last frame.
-    show: (width, height, rect, background, original = false, border = [], transform = []) => engine.show(width, height, rect, background, original, border, transform),
-    finishPhoto: (rgba, width, height, crop, rotation) => applyRgba(rgba, width, height, crop, rotation),
+    show: (width, height, rect, background, original = false, border = [], transform = [], vignette = []) =>
+      engine.show(width, height, rect, background, original, border, transform, vignette),
+    finishPhoto: (rgba, width, height, crop, rotation, vignette = []) => {
+      const out = applyRgba(rgba, width, height, crop, rotation);
+      if (vignette.length === 4 && Math.abs(vignette[0]) > 1e-6) {
+        out.rgba = wasm.applyVignette(out.rgba, out.width, out.height, vignette);
+      }
+      return out;
+    },
     // A border texture's PNG at its data path, kept for exports, and on the
     // canvas for views whose border has one.
     borderTexture(path, bytes) {

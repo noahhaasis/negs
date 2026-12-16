@@ -206,6 +206,23 @@ pub struct PresetResult {
     pub missing: Vec<String>,
 }
 
+/// Applies post-crop vignette to an 8-bit sRGB RGBA buffer (used by web exports and thumbnails).
+#[wasm_bindgen(js_name = applyVignette)]
+pub fn apply_vignette(mut rgba: Vec<u8>, width: u32, height: u32, vignette: Vec<f32>) -> Vec<u8> {
+    if vignette.len() == 4 {
+        let params = spektrafilm_io::vignette::VignetteParams {
+            amount: vignette[0],
+            midpoint: vignette[1],
+            roundness: vignette[2],
+            feather: vignette[3],
+        };
+        if !params.is_identity() {
+            spektrafilm_io::vignette::apply_rgba8_srgb(&mut rgba, width, height, &params);
+        }
+    }
+    rgba
+}
+
 /// A presentation border around an exported frame's sRGB RGBA8 bytes, as
 /// the CLI adds one (`spektrafilm-io::border`): `style` (`solid`, `keyline`,
 /// `film` or `35mm`) with `options` (a `BorderOptions` object), and with
@@ -432,6 +449,7 @@ impl Engine {
         original: bool,
         border: Vec<f32>,
         transform: Vec<f32>,
+        vignette: Vec<f32>,
     ) -> js_sys::Promise {
         let gpu = {
             let state = self.state.borrow();
@@ -461,7 +479,8 @@ impl Engine {
         // Inverse normalized affine rows, output/source extents, clipping
         // and whether leveling requires filtered sampling (web/crop.js).
         let transform = transform.try_into().unwrap_or([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]);
-        let view = View { width, height, rect: [x, y, w, h], background: [r, g, b], original, border, transform };
+        let vignette = vignette.try_into().unwrap_or([0.0, 50.0, 0.0, 50.0]);
+        let view = View { width, height, rect: [x, y, w, h], background: [r, g, b], original, border, transform, vignette };
         let (drawn_tx, drawn_rx) = futures_channel::oneshot::channel();
         let drawing = gpu.show(
             view,
@@ -737,6 +756,7 @@ async fn place_exposure(state: &RefCell<State>, film: &str, paper: &str, params_
     let started = web_time::Instant::now();
     let mut params = parse_params(params_json).map_err(js_error)?;
     params.prep.validate().map_err(|e| JsError::new(&e))?;
+    params.vignette = Default::default();
     if width < 2 || height < 2 || reference.len() != width as usize * height as usize * 3 {
         return Err(JsError::new("The camera-preview reference doesn't match its size"));
     }
@@ -862,6 +882,7 @@ async fn thumbnail(state: &RefCell<State>, film: &str, paper: &str, params_json:
     }
     let mut params = parse_params(params_json).map_err(js_error)?;
     params.prep.validate().map_err(|e| JsError::new(&e))?;
+    params.vignette = Default::default();
     // Not the helper's `serial_grain = false`: the CPU grain then spawns
     // threads, which this target can't.
     spektrafilm_core::image_size::clear(&mut params);
@@ -1276,6 +1297,7 @@ async fn render(
 ) -> Result<Rendered, JsError> {
     let started = web_time::Instant::now();
     let mut params = parse_params(params_json).map_err(js_error)?;
+    params.vignette = Default::default();
     let mut stages = Stages::new(started);
     if present && let Some(rendered) = repost(state, film, paper, &params, max_dim, interactive, started).await? {
         return Ok(rendered);
@@ -1489,6 +1511,7 @@ async fn repost(
 fn look_key(state: &State, film: &str, paper: &str, params: &RuntimeParams) -> String {
     let mut params = params.clone();
     params.post = Default::default();
+    params.vignette = Default::default();
     let photo = state.source.as_ref().map_or(0, |(_, key)| *key);
     serde_json::json!([photo, film, paper, params]).to_string()
 }

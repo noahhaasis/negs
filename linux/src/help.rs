@@ -100,6 +100,23 @@ const PATHS: &[(&str, &str)] = &[
         "io.input_cctf_decoding",
         "Decodes the colour space’s curve (its gamma) to linear light. Turn it off for files that are already linear.",
     ),
+    // Output: vignette (post-crop, carried in presets)
+    (
+        "vignette.amount",
+        "Darkens (left) or lightens (right) the edges and corners of the cropped photograph, inside any border. 0 is off. Saved in presets.",
+    ),
+    (
+        "vignette.midpoint",
+        "How far the vignette reaches toward the centre: left pulls it closer in, right pushes it out to the corners.",
+    ),
+    (
+        "vignette.roundness",
+        "Shape of the vignette: left follows the rectangular edges, 0 is an ellipse matching the frame, right makes it circular.",
+    ),
+    (
+        "vignette.feather",
+        "How softly the vignette fades in: 0 gives a sharp edge, higher gives a broad, gradual falloff.",
+    ),
     // Lab: camera
     (
         "camera.exposure_compensation_ev",
@@ -597,6 +614,10 @@ const EXTRA_GROUPS: &[(&str, &str)] = &[
     (
         "Image Size",
         "Sets the photograph’s development size. Export can reduce this size afterwards.",
+    ),
+    (
+        "Vignette",
+        "Darkens or lightens the edges of the cropped photograph, inside any border. Saved in presets.",
     ),
     (
         "Border",

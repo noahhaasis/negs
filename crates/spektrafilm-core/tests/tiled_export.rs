@@ -221,6 +221,12 @@ fn export_tiled_to_file_matches_whole_frame_save_with_finishing_and_metadata() {
     params.film_render.dir_couplers.active = false;
     params.film_render.grain.active = true;
     params.post.contrast = 10.0;
+    params.vignette = spektrafilm_io::vignette::VignetteParams {
+        amount: -45.0,
+        midpoint: 40.0,
+        roundness: -30.0,
+        feather: 55.0,
+    };
 
     // 1. Axis-aligned crop + flip + rotate_cw + border + JPEG (fast RGB8 path)
     let crop_axis = Crop { x: 0.1, y: 0.15, width: 0.75, height: 0.7, angle: 0.0 };
@@ -241,6 +247,7 @@ fn export_tiled_to_file_matches_whole_frame_save_with_finishing_and_metadata() {
         let mut p = params.clone();
         p.io.apply_input_colour(&loaded.colour);
         let post = std::mem::take(&mut p.post);
+        let vig = std::mem::take(&mut p.vignette);
         let film = profile::load_profile_by_name(&data, "kodak_portra_400").unwrap();
         let paper = profile::load_profile_by_name(&data, "kodak_portra_endura").unwrap();
         let metering = stages::filming::metering_preview(&loaded.image);
@@ -253,7 +260,8 @@ fn export_tiled_to_file_matches_whole_frame_save_with_finishing_and_metadata() {
         let encoding = Encoding::new(&p.io.output_color_space, p.io.output_cctf_encoding);
         clip_to_display(&mut scan, encoding.encoded);
         PostProcess::new(&post, encoding.encoded, encoding.space.name).apply(&mut scan);
-        let cropped = crop_axis.apply(&scan);
+        let mut cropped = crop_axis.apply(&scan);
+        spektrafilm_io::vignette::apply_image(&mut cropped, &vig, encoding);
         let rotated = cropped.flipped_rotated_cw(true, 1);
         let bordered = add_border(&rotated, BorderStyle::Solid, &border_opts, "kodak_portra_400", encoding, &data).unwrap();
         let src_meta = read_metadata(&input_path);
@@ -267,6 +275,7 @@ fn export_tiled_to_file_matches_whole_frame_save_with_finishing_and_metadata() {
         params.clone(),
         ExportFinish {
             post: params.post.clone(),
+            vignette: params.vignette,
             crop: Some(crop_axis),
             crop_after_post: true,
             flip: true,
@@ -310,6 +319,7 @@ fn export_tiled_to_file_matches_whole_frame_save_with_finishing_and_metadata() {
         let mut p = params.clone();
         p.io.apply_input_colour(&loaded.colour);
         let post = std::mem::take(&mut p.post);
+        let vig = std::mem::take(&mut p.vignette);
         let film = profile::load_profile_by_name(&data, "kodak_portra_400").unwrap();
         let paper = profile::load_profile_by_name(&data, "kodak_portra_endura").unwrap();
         let metering = stages::filming::metering_preview(&loaded.image);
@@ -322,7 +332,8 @@ fn export_tiled_to_file_matches_whole_frame_save_with_finishing_and_metadata() {
         let encoding = Encoding::new(&p.io.output_color_space, p.io.output_cctf_encoding);
         clip_to_display(&mut scan, encoding.encoded);
         PostProcess::new(&post, encoding.encoded, encoding.space.name).apply(&mut scan);
-        let cropped = crop_rot.apply(&scan);
+        let mut cropped = crop_rot.apply(&scan);
+        spektrafilm_io::vignette::apply_image(&mut cropped, &vig, encoding);
         let src_meta = read_metadata(&input_path);
         save_image_with_options(&cropped, &whole_png, src_meta.as_ref(), &save_png).unwrap();
     }
@@ -334,6 +345,7 @@ fn export_tiled_to_file_matches_whole_frame_save_with_finishing_and_metadata() {
         params.clone(),
         ExportFinish {
             post: params.post.clone(),
+            vignette: params.vignette,
             crop: Some(crop_rot),
             crop_after_post: true,
             flip: false,

@@ -44,6 +44,7 @@ use spektrafilm_io::{
     metadata::ImageMetadata,
     resize::{self, Fit},
     save::{SaveOptions, save_image_with_options, save_rgb8_with_options, save_rgb16_with_options},
+    vignette::{self, VignetteParams},
 };
 use spektrafilm_math::{
     colorspace::RgbColourspace,
@@ -632,6 +633,7 @@ pub fn usm_totals_to_f32(totals: [u64; 6]) -> [f32; 6] {
 #[derive(Clone, Debug)]
 pub struct ExportFinish {
     pub post: PostParams,
+    pub vignette: VignetteParams,
     pub crop: Option<Crop>,
     pub crop_after_post: bool,
     pub flip: bool,
@@ -647,6 +649,7 @@ impl Default for ExportFinish {
     fn default() -> Self {
         Self {
             post: PostParams::default(),
+            vignette: VignetteParams::default(),
             crop: None,
             crop_after_post: true,
             flip: false,
@@ -844,6 +847,7 @@ pub fn export_tiled_rgb8(
     let (full_w, full_h) = source.full_size();
     let mut params = pipeline.params.clone();
     params.post = PostParams::default();
+    params.vignette = VignetteParams::default();
     image_size::clear(&mut params);
     let pipeline = pipeline.clone().with_params(params.clone());
 
@@ -1008,8 +1012,10 @@ pub fn export_tiled_to_file(
     params.io.raw_white_balance.validate()?;
     params.io.input_interpretation.validate()?;
     params.prep.validate().map_err(anyhow::Error::msg)?;
+    finish.vignette.validate().map_err(anyhow::Error::msg)?;
     params.settings.serial_grain = false;
     params.post = PostParams::default();
+    params.vignette = VignetteParams::default();
 
     let t_dec = Instant::now();
     let (source, input_colour, _) = ExportSource::open_path(
@@ -1108,6 +1114,11 @@ pub fn export_tiled_to_file(
     let save_options = SaveOptions { linear: !encoding.encoded, ..finish.save_options.clone() };
 
     let (out_w, out_h, render_ms, finish_ms) = if fast_rgb8 {
+        let (crop_x, crop_y, crop_w, crop_h) = match finish.crop {
+            Some(c) => c.pixels(work_w, work_h),
+            None => (0, 0, work_w, work_h),
+        };
+        let has_vignette = !finish.vignette.is_identity();
         let mut out_rgb = vec![0u8; (work_w as usize) * (work_h as usize) * 3];
         for idx in 0..total_tiles {
             let tile = grid.tile(idx);
@@ -1129,6 +1140,7 @@ pub fn export_tiled_to_file(
 
             let gpu_rgba = if !slide_scan
                 && post_cpu.is_none()
+                && !has_vignette
                 && backend.is_gpu()
                 && backend.is_healthy()
                 && tpipe.display_on_gpu(backend)
@@ -1155,6 +1167,19 @@ pub fn export_tiled_to_file(
                 clip_to_display(&mut scan, encoding.encoded);
                 if let Some(pp) = &post_cpu {
                     pp.apply(&mut scan);
+                }
+                if has_vignette {
+                    vignette::apply_tile_f32(
+                        &mut scan,
+                        tile.ox,
+                        tile.oy,
+                        crop_x,
+                        crop_y,
+                        crop_w,
+                        crop_h,
+                        &finish.vignette,
+                        encoding,
+                    );
                 }
                 copy_scan_interior_to_rgb8(&scan, &tile, work_w as usize, &mut out_rgb);
             }
@@ -1204,6 +1229,11 @@ pub fn export_tiled_to_file(
         (w, h, render_ms, t_fin.elapsed().as_secs_f64() * 1000.0)
     } else if depth == 16 && !straightened && finish.fit.is_none() && finish.border.is_none() {
         // Compact 16-bit RGB16 accumulator (6 B/px, half of f32) for 16-bit PNG/TIFF.
+        let (crop_x, crop_y, crop_w, crop_h) = match finish.crop {
+            Some(c) => c.pixels(work_w, work_h),
+            None => (0, 0, work_w, work_h),
+        };
+        let has_vignette = !finish.vignette.is_identity();
         let mut out_rgb16 = vec![0u16; (work_w as usize) * (work_h as usize) * 3];
         for idx in 0..total_tiles {
             let tile = grid.tile(idx);
@@ -1227,6 +1257,19 @@ pub fn export_tiled_to_file(
             clip_to_display(&mut scan, encoding.encoded);
             if let Some(pp) = &post_cpu {
                 pp.apply(&mut scan);
+            }
+            if has_vignette {
+                vignette::apply_tile_f32(
+                    &mut scan,
+                    tile.ox,
+                    tile.oy,
+                    crop_x,
+                    crop_y,
+                    crop_w,
+                    crop_h,
+                    &finish.vignette,
+                    encoding,
+                );
             }
             if space_differs {
                 stages::scanning::convert_output(&mut scan, encoding.space.name, target_space.name, encoding.encoded);
@@ -1455,6 +1498,9 @@ fn finish_and_save_f32(
     save_options: &SaveOptions,
     data_dir: &Path,
 ) -> Result<(u32, u32)> {
+    if !finish.vignette.is_identity() {
+        vignette::apply_image(&mut image, &finish.vignette, encoding);
+    }
     if finish.flip || finish.rotate_cw.rem_euclid(4) != 0 {
         image = image.flipped_rotated_cw(finish.flip, finish.rotate_cw);
     }

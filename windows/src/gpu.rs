@@ -86,6 +86,8 @@ struct Photo {
     // x: the shade's opacity outside the crop while cropping, y: 1 for a Rec. 2020 proxy,
     // z: 1 when mirrored left to right before the quarter turns (io.flip)
     extra: vec4f,
+    // Post-crop vignette: amount (-100..100), midpoint (0..100), roundness (-100..100), feather (0..100)
+    vignette: vec4f,
 };
 @group(2) @binding(0) var<uniform> photo: Photo;
 
@@ -132,6 +134,48 @@ fn photo_fs(in: PhotoOut) -> @location(0) vec4f {
         f.x = 1.0 - f.x;
     }
     var rgb = textureSample(image, image_sampler, f).rgb;
+    if (abs(photo.vignette.x) > 1e-6 && photo.shown.w < 0.5) {
+        let cw = max(photo.clip.z, 1.0);
+        let ch = max(photo.clip.w, 1.0);
+        let uv = (t - photo.clip.xy) / vec2f(cw, ch);
+        let nx = uv.x * 2.0 - 1.0;
+        let ny = uv.y * 2.0 - 1.0;
+        let amount = clamp(photo.vignette.x / 100.0, -1.0, 1.0);
+        let mid = clamp(photo.vignette.y / 100.0, 0.0, 1.0);
+        let rnd = clamp(photo.vignette.z / 100.0, -1.0, 1.0);
+        let fth = clamp(photo.vignette.w / 100.0, 0.0, 1.0);
+        var d: f32;
+        if (rnd >= 0.0) {
+            let long_s = max(cw, ch);
+            let sx = 1.0 + (cw / long_s - 1.0) * rnd;
+            let sy = 1.0 + (ch / long_s - 1.0) * rnd;
+            let dx = nx * sx;
+            let dy = ny * sy;
+            d = sqrt(dx * dx + dy * dy) / sqrt(sx * sx + sy * sy);
+        } else {
+            let rt = -rnd;
+            let p = 2.0 + 14.0 * rt * rt;
+            let inv_p = 1.0 / p;
+            let ax = abs(nx);
+            let ay = abs(ny);
+            if (ax == 0.0 && ay == 0.0) {
+                d = 0.0;
+            } else {
+                d = pow(pow(ax, p) + pow(ay, p), inv_p) * pow(2.0, -inv_p);
+            }
+        }
+        let r_mid = 0.25 + 0.71 * mid;
+        let r_inner = r_mid * (1.0 - fth);
+        let r_outer = max(r_mid + 0.75 * fth, r_inner + 1e-3);
+        let mt = clamp((d - r_inner) / (r_outer - r_inner), 0.0, 1.0);
+        let mask = mt * mt * (3.0 - 2.0 * mt);
+        let vt = clamp(abs(amount) * mask, 0.0, 1.0);
+        if (amount < 0.0) {
+            rgb = rgb * pow(1.0 - vt, 2.4);
+        } else {
+            rgb = rgb + (vec3f(1.0) - rgb) * pow(vt, 2.4);
+        }
+    }
     if (photo.extra.y > 0.5) {
         rgb = REC2020_TO_SRGB * rgb;
     }
@@ -345,6 +389,7 @@ pub struct PhotoUniform {
     pub clip: [f32; 4],
     pub quad: [f32; 4],
     pub extra: [f32; 4],
+    pub vignette: [f32; 4],
 }
 
 #[repr(C)]

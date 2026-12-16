@@ -168,6 +168,13 @@ fn lab_sections(facts: &InspectorFacts) -> &'static [Section] {
     if facts.scan_tab { &[Section::Camera, Section::Film, Section::Print] } else { &[Section::Camera, Section::Film, Section::Print, Section::Scan] }
 }
 
+pub fn vignette_count(facts: &InspectorFacts) -> usize {
+    if facts.state().vignette().is_identity() {
+        return 0;
+    }
+    state::VIGNETTE.iter().filter(|c| control_modified(c, facts)).count()
+}
+
 pub fn count(tab: Tab, facts: &InspectorFacts) -> usize {
     match tab {
         Tab::Prep => prep_count(facts),
@@ -179,7 +186,7 @@ pub fn count(tab: Tab, facts: &InspectorFacts) -> usize {
                 0
             }
         }
-        Tab::Output => facts.is_modified(state::SIZE_TARGET) as usize + facts.state().border.enabled as usize,
+        Tab::Output => facts.is_modified(state::SIZE_TARGET) as usize + vignette_count(facts) + facts.state().border.enabled as usize,
     }
 }
 
@@ -289,6 +296,11 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
         Tab::Output => {
             if facts.is_modified(state::SIZE_TARGET) {
                 out.push(Edit { title: "Image size".into(), value: format!("{} px", f.number(json::number(facts.value(state::SIZE_TARGET)))), target: Target::Param(state::SIZE_TARGET) });
+            }
+            if !facts.state().vignette().is_identity() {
+                for control in state::VIGNETTE {
+                    append(&mut out, control, Some("Vignette"), facts, &f);
+                }
             }
             if facts.state().border.enabled {
                 out.push(Edit { title: "Border".into(), value: "On".into(), target: Target::Border });

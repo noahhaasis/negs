@@ -1351,7 +1351,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
 
         /** Settings that can't change how bright the photograph develops, or are the user's own. */
         val MATCH_IGNORES = listOf(
-            "prep", "enlarger.print_exposure", "post", "film_render.grain", "io.rotate_cw", "io.flip", "io.crop",
+            "prep", "enlarger.print_exposure", "post", "vignette", "film_render.grain", "io.rotate_cw", "io.flip", "io.crop",
             "io.crop_center", "io.crop_size", "io.output_color_space", "io.output_cctf_encoding", "settings.serial_grain",
         )
 

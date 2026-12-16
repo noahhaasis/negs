@@ -33,7 +33,7 @@ const NAN: &str = "\u{1}NaN";
 
 /// GUI-state sections whose keys are the Negs group's: params_mapper copies
 /// them whole.
-const SECTIONS: [(&str, &str); 15] = [
+const SECTIONS: [(&str, &str); 16] = [
     ("grain", "film_render.grain"),
     ("halation", "film_render.halation"),
     ("couplers", "film_render.dir_couplers"),
@@ -47,6 +47,7 @@ const SECTIONS: [(&str, &str); 15] = [
     ("glare", "print_render.glare"),
     ("scanner", "scanner"),
     ("lab_scan", "lab_scan"),
+    ("vignette", "vignette"),
     ("input_gamut_compress", "io.input_gamut_compress"),
     ("output_gamut_compress", "io.output_gamut_compress"),
 ];
@@ -331,6 +332,10 @@ fn default_state() -> &'static Value {
             "lab_scan".into(),
             defaults["lab_scan"].clone(),
         );
+        state.as_object_mut().expect("GUI state is an object").insert(
+            "vignette".into(),
+            defaults["vignette"].clone(),
+        );
         state
     })
 }
@@ -552,6 +557,7 @@ fn check(state: &Value, params: &RuntimeParams) -> Result<(), String> {
     crate::spectral_service::upsampling_method(&params.settings.rgb_to_raw_method)
         .map_err(|_| format!("Unknown spectral upsampling “{}”.", params.settings.rgb_to_raw_method))?;
     params.io.raw_white_balance.validate().map_err(|e| format!("{e}."))?;
+    params.vignette.validate().map_err(|e| format!("{e}."))?;
     Ok(())
 }
 
@@ -877,6 +883,38 @@ mod tests {
         // A Python file has no lab_scan section -> stays off.
         let legacy = import(r#"{"scanner": {"lens_blur": 0.5}}"#, &data).unwrap().params;
         assert!(!legacy.lab_scan.active);
+    }
+
+    #[test]
+    fn vignette_travels_in_presets() {
+        let data = data_dir();
+        let mut params = RuntimeParams::default();
+        params.vignette = spektrafilm_io::vignette::VignetteParams {
+            amount: -35.0,
+            midpoint: 40.0,
+            roundness: -20.0,
+            feather: 65.0,
+        };
+        let text = export("kodak_gold_200", "kodak_portra_endura", &params, &data).unwrap();
+        let file: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["vignette"]["amount"], -35.0);
+        assert_eq!(file["vignette"]["midpoint"], 40.0);
+        let imported = import(&text, &data).unwrap();
+        assert_eq!(imported.params.vignette, params.vignette);
+
+        // Applying a preset updates the photograph's vignette.
+        let current = RuntimeParams::default();
+        let applied = apply(&imported.params, &current);
+        assert_eq!(applied.vignette, params.vignette);
+
+        // Legacy presets without vignette default to off (0) and clear any existing vignette.
+        let legacy = import(r#"{"scanner": {"lens_blur": 0.5}}"#, &data).unwrap();
+        assert!(legacy.params.vignette.is_identity());
+        assert!(apply(&legacy.params, &applied).vignette.is_identity());
+
+        // Out-of-range vignette values are refused.
+        let error = import(r#"{"vignette": {"amount": 200}}"#, &data).unwrap_err();
+        assert!(error.contains("vignette.amount"), "{error}");
     }
 
     #[test]

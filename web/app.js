@@ -458,8 +458,8 @@ function buildRow(c) {
     return row;
   }
   const b = binding(c);
-  // A border change is a display pass; anything else renders.
-  const changed = c.border ? () => borderChanged() : (mode) => { sync(); schedule(mode); };
+  // A border or vignette change is a display pass; anything else renders.
+  const changed = c.border ? () => borderChanged() : c.vignette ? () => { sync(); showView(); } : (mode) => { sync(); schedule(mode); };
   if (c.kind === "color") {
     const input = el("input", { type: "color" });
     input.setAttribute("aria-label", tr(c.label));
@@ -550,6 +550,12 @@ function buildRow(c) {
     reset.hidden = !b.modified();
     reset.title = tr("Reset to {value}", { value: formatValue(b.initial(), c.step) });
     row.classList.toggle("changed", b.modified());
+    if (c.vignette === "shape") {
+      const off = Math.abs(get("vignette.amount") ?? 0) < 1e-6;
+      range.disabled = off;
+      value.disabled = off;
+      row.classList.toggle("off", off);
+    }
   });
   return row;
 }
@@ -1355,12 +1361,17 @@ function showView() {
       }
     });
 }
-const viewKey = () => JSON.stringify([view.size(), view.rect(), showingOriginal, borderView(), photoGeometry()?.matrix]);
+const vignetteView = () => {
+  const v = state.params?.vignette;
+  if (!v || Math.abs(v.amount ?? 0) < 1e-6) return [];
+  return [v.amount ?? 0, v.midpoint ?? 50, v.roundness ?? 0, v.feather ?? 50];
+};
+const viewKey = () => JSON.stringify([view.size(), view.rect(), showingOriginal, borderView(), photoGeometry()?.matrix, vignetteView()]);
 function sendView() {
   const { width, height } = view.size(), r = view.rect();
   sentView = viewKey();
   sendBorderTexture();
-  return host.call("show", width, height, [r.x, r.y, r.width, r.height], BACKGROUND, showingOriginal, borderView(), photoGeometry()?.matrix ?? []);
+  return host.call("show", width, height, [r.x, r.y, r.width, r.height], BACKGROUND, showingOriginal, borderView(), photoGeometry()?.matrix ?? [], vignetteView());
 }
 
 // Once a zoom, pan or resize stops: render again when the view needs more
@@ -1388,7 +1399,78 @@ function paint() {
   const l = !early && !cropSession && borderLayout(size.width, size.height);
   if (l) Border.paintUnder(ctx, l, r, size.width);
   Crop.paint(ctx, shown.bitmap, r, photoGeometry());
+  if (!early && !cropSession && !showingOriginal) paintVignette2d(ctx, r);
   if (l) Border.paintOver(ctx, l, r, size.width, borderTexture()?.bitmap);
+}
+// 2D-canvas fallback vignette (when WebGPU isn't presenting): exact linear-light
+// superellipse math matching display_present.wgsl and spektrafilm-io/vignette.rs.
+const _srgbDecode256 = Float32Array.from({ length: 256 }, (_, i) => {
+  const c = i / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+});
+const _srgbEncode4096 = Uint8Array.from({ length: 4096 }, (_, i) => {
+  const s = i / 4095, lin = s * s;
+  const enc = lin <= 0.0031308 ? lin * 12.92 : 1.055 * Math.pow(lin, 1 / 2.4) - 0.055;
+  return Math.round(Math.min(1, Math.max(0, enc)) * 255);
+});
+function paintVignette2d(ctx, r) {
+  const v = vignetteView();
+  if (!v.length) return;
+  const rx = Math.max(0, Math.floor(r.x)), ry = Math.max(0, Math.floor(r.y));
+  const rx1 = Math.min(ctx.canvas.width, Math.ceil(r.x + r.width));
+  const ry1 = Math.min(ctx.canvas.height, Math.ceil(r.y + r.height));
+  const rw = rx1 - rx, rh = ry1 - ry;
+  if (rw <= 0 || rh <= 0) return;
+  const amount = Math.max(-1, Math.min(1, v[0] / 100));
+  const mid = Math.max(0, Math.min(1, v[1] / 100));
+  const rnd = Math.max(-1, Math.min(1, v[2] / 100));
+  const fth = Math.max(0, Math.min(1, v[3] / 100));
+  const rMid = 0.25 + 0.71 * mid;
+  const rIn = rMid * (1 - fth);
+  const rOut = Math.max(rMid + 0.75 * fth, rIn + Math.max(2 / Math.max(rw, rh), 1e-3));
+  const invSpan = 1 / (rOut - rIn);
+  const absA = Math.abs(amount), darken = amount < 0;
+  let sx = 1, sy = 1, invNorm = 1, superP = 0, invP = 0;
+  if (rnd >= 0) {
+    const longS = Math.max(r.width, r.height);
+    sx = 1 + (r.width / longS - 1) * rnd;
+    sy = 1 + (r.height / longS - 1) * rnd;
+    invNorm = 1 / Math.hypot(sx, sy);
+  } else {
+    const t = -rnd;
+    superP = 2 + 14 * t * t;
+    invP = 1 / superP;
+    invNorm = Math.pow(2, -invP);
+  }
+  const xs = new Float32Array(rw), ys = new Float32Array(rh);
+  for (let x = 0; x < rw; x++) {
+    const nx = ((rx + x + 0.5 - r.x) / r.width) * 2 - 1;
+    xs[x] = superP > 0 ? Math.pow(Math.abs(nx), superP) : (nx * sx) * (nx * sx);
+  }
+  for (let y = 0; y < rh; y++) {
+    const ny = ((ry + y + 0.5 - r.y) / r.height) * 2 - 1;
+    ys[y] = superP > 0 ? Math.pow(Math.abs(ny), superP) : (ny * sy) * (ny * sy);
+  }
+  const img = ctx.getImageData(rx, ry, rw, rh), data = img.data;
+  for (let y = 0; y < rh; y++) {
+    const yt = ys[y], rowOff = y * rw * 4;
+    for (let x = 0; x < rw; x++) {
+      const sum = xs[x] + yt;
+      const d = sum <= 0 ? 0 : (superP > 0 ? Math.pow(sum, invP) : Math.sqrt(sum)) * invNorm;
+      const mt = Math.max(0, Math.min(1, (d - rIn) * invSpan));
+      if (mt <= 0) continue;
+      const mask = mt * mt * (3 - 2 * mt);
+      const t = Math.min(1, absA * mask);
+      const k = darken ? Math.pow(1 - t, 2.4) : Math.pow(t, 2.4);
+      const off = rowOff + x * 4;
+      for (let c = 0; c < 3; c++) {
+        const lin = _srgbDecode256[data[off + c]];
+        const adj = darken ? lin * k : lin + (1 - lin) * k;
+        data[off + c] = _srgbEncode4096[Math.min(4095, Math.round(Math.sqrt(Math.max(0, Math.min(1, adj))) * 4095))];
+      }
+    }
+  }
+  ctx.putImageData(img, rx, ry);
 }
 
 // ---- Crop, leveling and quarter turns ----------------------------------------
@@ -1846,7 +1928,7 @@ let lastSolve = null;  // how long the last took: { solveMs, totalMs, ev }
 // developed photograph is, except the brightness edits that are the user's
 // own (Prep, and the enlarger's print exposure) and settings that can't
 // change it. A change re-solves the match; Prep edits never do.
-const MATCH_IGNORES = ["prep", "enlarger.print_exposure", "post", "film_render.grain", "io.rotate_cw", "io.crop",
+const MATCH_IGNORES = ["prep", "enlarger.print_exposure", "post", "vignette", "film_render.grain", "io.rotate_cw", "io.crop",
   "io.crop_center", "io.crop_size", "io.output_color_space", "io.output_cctf_encoding", "settings.serial_grain"];
 function matchInputs() {
   const p = structuredClone(state.params);
@@ -2763,7 +2845,7 @@ async function exportRender() {
   do await sourceReady(); while (!sourceCurrent());
   const settings = structuredClone(crop), turn = rotation();
   const rendered = await host.call("render", state.film, state.paper, params(), Math.max(photo.exportWidth, photo.exportHeight), false);
-  const r = { ...rendered, ...await host.call("finishPhoto", rendered.rgba, rendered.width, rendered.height, settings, turn) };
+  const r = { ...rendered, ...await host.call("finishPhoto", rendered.rgba, rendered.width, rendered.height, settings, turn, vignetteView()) };
   const b = Border.exported(border, r.width, r.height);
   if (!b) return r;
   sendBorderTexture();

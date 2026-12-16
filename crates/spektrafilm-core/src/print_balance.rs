@@ -56,6 +56,7 @@ pub fn solve_neutral_filter_shifts(
     p.io.photo_long_side_px = None;
     p.io.upscale_factor = 1.0;
     p.post = Default::default();
+    p.vignette = Default::default();
     let x0 = [
         p.enlarger.m_filter_shift as f64,
         p.enlarger.y_filter_shift as f64,
