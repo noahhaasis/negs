@@ -383,13 +383,13 @@ on its build machine: [validation results](prep-validation-2026-11-01.md).
   110–170 ms). Keeping the tabs alive switches in 45–60 ms but makes a slider drag cost ≈ 50 %
   more main-thread time.
 - **Apple RAW 9.** Verified on macOS 27.2.1 (`26B131`) across 9 local RAWs (`fuji.raf`, `z6.nef`,
-  7 DNGs): `auto` selected `9` / `9.dng` on all 9 with zero non-finite pixels, and `spektrafilm-io`
-  + `spektrafilm-native` real-RAW tests passed (`nm -u` also confirms v9 symbols are resolved via
-  `dlsym`). Still open: (1) `apple_raw_reduced_read_matches_the_whole_one` diverges on `9.dng`
-  (`scaleFactor` shifts corner luminance by 32 %–3.3× on sample DNGs, and `fuji.raf` skips
-  `scaleFactor` when Negs applies its own lens profile); (2) RAW 9 is ~3–4.7× slower than RAW 8 on
-  full camera RAWs (~2.0–2.4 s warm vs ~507–672 ms); (3) live `9 → 8` (e.g. `.ORF`/`.RW2`) and
-  `Apple → rawler` fixtures and a real launch on macOS 14/15 still need testing.
+  7 DNGs): `auto` selected `9` / `9.dng` on all 9 with zero non-finite pixels, and all
+  `spektrafilm-io` + `spektrafilm-native` real-RAW tests pass (worked around a macOS 27.2.1
+  `9.dng` bug where `scaleFactor <= 0.5` cropped non-CFA LinearRaw/Monochrome DNGs to their
+  bottom-left quarter; `nm -u` also confirms v9 symbols are resolved via `dlsym`). Still open:
+  (1) RAW 9 is ~3–4.7× slower than RAW 8 on full camera RAWs (~2.0–2.4 s warm vs ~507–672 ms);
+  (2) live `9 → 8` (e.g. `.ORF`/`.RW2`) and `Apple → rawler` fixtures and a real launch on
+  macOS 14/15 still need testing.
 - **GPU Prep.** The recovered controls as a GPU pass, measured and parked on the
   `feature/prep-gpu` branch: Prep drags about 200 ms faster at 24 MP, rounding-level
   differences in preview and Fast export.

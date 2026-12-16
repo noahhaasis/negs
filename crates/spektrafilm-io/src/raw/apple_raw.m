@@ -164,12 +164,13 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
                 [raw setValue:@YES forKey:@"highlightRecoveryEnabled"];
             NSDictionary *properties = raw.properties;
             NSDictionary *tiff = properties[(__bridge NSString *)kCGImagePropertyTIFFDictionary];
+            int photometric = [tiff[(__bridge NSString *)kCGImagePropertyTIFFPhotometricInterpretation] intValue];
+            BOOL is_dng = properties[(__bridge NSString *)kCGImagePropertyDNGDictionary] != nil;
             // BlackIsZero marks a monochrome DNG. Olympus/OM ORFs tag their
             // colour CFA image the same way, so trust it only in a DNG.
             out->monochrome = [properties[(__bridge NSString *)kCGImagePropertyColorModel]
                                 isEqual:(__bridge NSString *)kCGImagePropertyColorModelGray]
-                || (properties[(__bridge NSString *)kCGImagePropertyDNGDictionary] != nil
-                    && [tiff[(__bridge NSString *)kCGImagePropertyTIFFPhotometricInterpretation] intValue] == 1);
+                || (is_dng && photometric == 1);
             // Other modes develop at D65, then use the same CAT02/ACES tint
             // operation as rawler. Apple's unrelated -150..150 tint is unused.
             if (!as_shot && !out->monochrome) raw.neutralChromaticity = CGPointMake(0.3127, 0.3290);
@@ -184,8 +185,33 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
             uint32_t long_side = MAX(out->full_width, out->full_height);
             if (max_long_side > 0 && long_side > max_long_side
                 && !(own_lens_profile && !raw.isLensCorrectionSupported)) {
-                raw.scaleFactor = (double)max_long_side / long_side;
-                image = raw.outputImage;
+                double scale = (double)max_long_side / long_side;
+                // Apple RAW 9's DNG path (9.dng, macOS 27.2.1) assumes
+                // RAWDemosaicProcessorV9 halved the image whenever
+                // scaleFactor <= 0.5. Non-CFA DNGs (LinearRaw 34892,
+                // Monochrome 1) bypass demosaic and output full-resolution
+                // RGB directly, so 9.dng inserts `crop [0 0 W/2 H/2]` +
+                // `affine 2*scale` and returns a 2x-zoomed bottom-left quarter.
+                // Scale the full-resolution outputImage in Core Image instead.
+                if (major == 9 && is_dng && photometric != 32803 && scale <= 0.5) {
+                    if (bounds.origin.x != 0 || bounds.origin.y != 0) {
+                        image = [image imageByApplyingTransform:
+                            CGAffineTransformMakeTranslation(-bounds.origin.x, -bounds.origin.y)];
+                    }
+                    double tw = (out->full_width == long_side)
+                        ? (double)max_long_side : ceil(bounds.size.width * scale);
+                    double th = (out->full_height == long_side)
+                        ? (double)max_long_side : ceil(bounds.size.height * scale);
+                    CGRect target = CGRectMake(0, 0, tw, th);
+                    image = [[image imageByClampingToExtent]
+                        imageByApplyingFilter:@"CILanczosScaleTransform"
+                          withInputParameters:@{kCIInputScaleKey: @(scale),
+                                                kCIInputAspectRatioKey: @1.0}];
+                    image = [image imageByCroppingToRect:target];
+                } else {
+                    raw.scaleFactor = scale;
+                    image = raw.outputImage;
+                }
                 if (!image) return fail(out, 1, @"Apple RAW produced no reduced image for this file");
                 // A scaled extent can fall between pixels.
                 bounds = CGRectIntegral(image.extent);
