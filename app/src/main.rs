@@ -1529,6 +1529,16 @@ impl gpui::Render for NegsApp {
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if this.strip.bar_dragging() {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        if strip::bar_drag_move(this, event.position) {
+                            cx.notify();
+                        }
+                        return;
+                    } else if strip::bar_drag_end(this, event.position) {
+                        cx.notify();
+                    }
+                }
                 if let Some((start_x, start_w)) = this.inspector_resize {
                     if event.pressed_button == Some(MouseButton::Left) {
                         let dx = f32::from(event.position.x) - start_x;
@@ -1572,6 +1582,9 @@ impl gpui::Render for NegsApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    if strip::bar_drag_end(this, event.position) {
+                        cx.notify();
+                    }
                     if this.inspector_resize.take().is_some() {
                         this.model.prefs.inspector_width = f64::from(this.inspector_width);
                         this.model.prefs.save();
@@ -1585,6 +1598,9 @@ impl gpui::Render for NegsApp {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    if strip::bar_drag_end(this, event.position) {
+                        cx.notify();
+                    }
                     if this.inspector_resize.take().is_some() {
                         this.model.prefs.inspector_width = f64::from(this.inspector_width);
                         this.model.prefs.save();

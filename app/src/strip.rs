@@ -17,7 +17,7 @@ use std::cell::Cell as StdCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, Font, FontWeight, Hsla, InteractiveElement, IntoElement, Modifiers,
@@ -57,6 +57,21 @@ pub struct Cell {
     pub pair: bool,
 }
 
+enum Glide {
+    /// Centring a newly opened frame (`GLIDE_MS`, smoothstep).
+    Centre { from: f64, to: f64, started: Instant },
+    /// Gliding a notched mouse-wheel turn (`WHEEL_TAU_MS`, exponential ease).
+    Wheel { to: f64, ticked: Instant },
+}
+
+impl Glide {
+    fn target(&self) -> f64 {
+        match *self {
+            Self::Centre { to, .. } | Self::Wheel { to, .. } => to,
+        }
+    }
+}
+
 pub struct StripState {
     /// Before the library: the folder listed once, and its photographs.
     listed: Option<PathBuf>,
@@ -66,7 +81,14 @@ pub struct StripState {
     pub layout: StripLayout,
     /// DIPs from the row's left edge.
     pub scroll: f64,
-    glide: Option<(f64, f64, Instant)>,
+    glide: Option<Glide>,
+    /// When the strip last scrolled: the overlay scroll bar fades a second after.
+    scrolled_at: Option<Instant>,
+    bar_hover: bool,
+    /// Dragging the overlay scroll bar's knob: grab offset from the knob's left edge (DIPs).
+    bar_drag: Option<f64>,
+    /// A wake-up timer already scheduled for the bar's fade.
+    wake: Option<Instant>,
     hover: Option<usize>,
     pressed: Option<usize>,
     open: Option<Item>,
@@ -100,6 +122,10 @@ impl Default for StripState {
             layout: StripLayout::default(),
             scroll: 0.0,
             glide: None,
+            scrolled_at: None,
+            bar_hover: false,
+            bar_drag: None,
+            wake: None,
             hover: None,
             pressed: None,
             open: None,
@@ -187,6 +213,38 @@ impl StripState {
     fn clamp(&mut self) {
         let visible = self.visible_width();
         self.scroll = self.scroll.max(0.0).min((self.layout.width - visible).max(0.0));
+    }
+
+    /// The horizontal overlay scroll bar's `(left, length)` in strip-local DIPs,
+    /// or `None` when the whole row fits in view.
+    pub fn knob(&self) -> Option<(f64, f64)> {
+        rules::bar_knob(self.scroll, self.layout.width, self.visible_width())
+    }
+
+    /// Whether a window point lies inside the bottom hit-strip for the overlay
+    /// scroll bar.
+    pub fn on_bar(&self, at: Point<Pixels>) -> bool {
+        let b = self.bounds.get();
+        let (w, h) = (f32::from(b.size.width) as f64, f32::from(b.size.height) as f64);
+        let (x, y) = (f32::from(at.x - b.origin.x) as f64, f32::from(at.y - b.origin.y) as f64);
+        self.knob().is_some() && x >= 0.0 && x < w && y >= h - rules::BAR_REACH && y <= h
+    }
+
+    /// Whether the user is currently dragging the overlay scroll bar's knob.
+    pub fn bar_dragging(&self) -> bool {
+        self.bar_drag.is_some()
+    }
+
+    /// The overlay scroll bar's current `(opacity, wide)`.
+    fn bar_look(&self) -> (f32, bool) {
+        if self.knob().is_none() {
+            return (0.0, false);
+        }
+        if self.bar_hover || self.bar_drag.is_some() {
+            return (1.0, true);
+        }
+        let since = self.scrolled_at.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64() * 1000.0);
+        (rules::bar_opacity(since) as f32, false)
     }
 }
 
@@ -363,9 +421,13 @@ fn relist(app: &mut NegsApp) {
         } else {
             let target = open_index.map_or(0.0, |i| rules::centred(layout.middle(i), visible, layout.width));
             let near = strip.open.is_some() && (target - strip.scroll).abs() < visible * 1.5;
-            strip.glide = near.then(|| (strip.scroll, target, Instant::now()));
+            let moved = strip.open.is_some() && (target - strip.scroll).abs() > 0.5;
+            strip.glide = near.then(|| Glide::Centre { from: strip.scroll, to: target, started: Instant::now() });
             if !near {
                 strip.scroll = target;
+            }
+            if moved {
+                strip.scrolled_at = Some(Instant::now());
             }
             strip.needs_centre = false;
         }
@@ -429,8 +491,8 @@ pub fn centre_open(app: &mut NegsApp) {
 /// sheet, whose flyers land on its frames.
 pub fn settle(app: &mut NegsApp) {
     sync(app);
-    if let Some((_, to, _)) = app.strip.glide.take() {
-        app.strip.scroll = to;
+    if let Some(glide) = app.strip.glide.take() {
+        app.strip.scroll = glide.target();
         app.strip.clamp();
     }
     let visible = app.strip.visible_width();
@@ -439,23 +501,100 @@ pub fn settle(app: &mut NegsApp) {
     }
 }
 
-fn step_glide(strip: &mut StripState) -> bool {
-    let Some((from, to, started)) = strip.glide else { return false };
-    let t = started.elapsed().as_secs_f64() * 1000.0 / rules::GLIDE_MS;
-    strip.scroll = from + (to - from) * rules::smoothstep(t);
-    if t >= 1.0 {
-        strip.glide = None;
-        strip.clamp();
-        return false;
+/// Steps any active glide. Returns `(still_gliding, scroll_moved)`.
+fn step_glide(strip: &mut StripState, now: Instant) -> (bool, bool) {
+    let Some(glide) = strip.glide.take() else { return (false, false) };
+    let before = strip.scroll;
+    match glide {
+        Glide::Centre { from, to, started } => {
+            let t = now.saturating_duration_since(started).as_secs_f64() * 1000.0 / rules::GLIDE_MS;
+            strip.scroll = from + (to - from) * rules::smoothstep(t);
+            strip.clamp();
+            let moved = (strip.scroll - before).abs() > 1e-6;
+            if moved {
+                strip.scrolled_at = Some(now);
+            }
+            if t >= 1.0 {
+                (false, moved)
+            } else {
+                strip.glide = Some(Glide::Centre { from, to, started });
+                (true, moved)
+            }
+        }
+        Glide::Wheel { to, ticked } => {
+            let dt = now.saturating_duration_since(ticked).as_secs_f64() * 1000.0;
+            strip.scroll = rules::wheel_glide(strip.scroll, to, dt);
+            strip.clamp();
+            let moved = strip.scroll != before;
+            if moved {
+                strip.scrolled_at = Some(now);
+            }
+            if strip.scroll == to || !moved {
+                (false, moved)
+            } else {
+                strip.glide = Some(Glide::Wheel { to, ticked: now });
+                (true, moved)
+            }
+        }
     }
-    true
 }
 
 pub fn scroll_by(app: &mut NegsApp, delta: f64) {
     app.strip.glide = None;
     app.strip.scroll += delta;
     app.strip.clamp();
+    app.strip.scrolled_at = Some(Instant::now());
     request(app);
+}
+
+/// A mouse wheel's notch glides horizontally, adding to a glide under way; a
+/// touchpad's fine steps (already coasting) go at once, as everything does
+/// with motion reduced.
+fn wheel(app: &mut NegsApp, step: f64, notch: bool) {
+    if !notch || crate::motion::reduced() {
+        return scroll_by(app, step);
+    }
+    let strip = &mut app.strip;
+    let end = (strip.layout.width - strip.visible_width()).max(0.0);
+    let now = Instant::now();
+    let (base, ticked) = match strip.glide {
+        Some(Glide::Wheel { to, ticked }) => (to, ticked),
+        _ => (strip.scroll, now),
+    };
+    let to = (base + step).clamp(0.0, end);
+    strip.glide = Some(Glide::Wheel { to, ticked });
+    strip.scrolled_at = Some(now);
+}
+
+/// Updates scroll while dragging the overlay scroll bar's knob. Returns `true`
+/// if a drag is active.
+pub fn bar_drag_move(app: &mut NegsApp, at: Point<Pixels>) -> bool {
+    let Some(grab) = app.strip.bar_drag else {
+        return false;
+    };
+    if !shown(app) || app.grid.covers() {
+        app.strip.bar_drag = None;
+        app.strip.bar_hover = false;
+        return true;
+    }
+    let b = app.strip.bounds.get();
+    let viewport = f32::from(b.size.width) as f64;
+    let local_x = f32::from(at.x - b.origin.x) as f64;
+    app.strip.scroll = rules::bar_scroll(local_x - grab, app.strip.layout.width, viewport);
+    app.strip.clamp();
+    app.strip.scrolled_at = Some(Instant::now());
+    request(app);
+    true
+}
+
+/// Ends an active overlay scroll bar drag. Returns `true` if a drag ended.
+pub fn bar_drag_end(app: &mut NegsApp, at: Point<Pixels>) -> bool {
+    if app.strip.bar_drag.take().is_none() {
+        return false;
+    }
+    app.strip.bar_hover = app.strip.on_bar(at);
+    app.strip.scrolled_at = Some(Instant::now());
+    true
 }
 
 /// ← and → in the photograph view: the previous or next photograph.
@@ -836,9 +975,13 @@ pub fn strip_opacity(f: &FramePaint, hovered: bool, pressed: bool, plain: bool) 
 
 pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
     if !shown(app) {
+        app.strip.bar_drag = None;
+        app.strip.bar_hover = false;
         return None;
     }
     if app.grid.covers() {
+        app.strip.bar_drag = None;
+        app.strip.bar_hover = false;
         let bounds_cell = app.strip.bounds.clone();
         let placeholder = canvas(
             move |bounds, _window, _cx| {
@@ -861,7 +1004,9 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 .into_any_element(),
         );
     }
-    if step_glide(&mut app.strip) {
+    let now = Instant::now();
+    let (gliding, glide_moved) = step_glide(&mut app.strip, now);
+    if gliding {
         window.request_animation_frame();
     }
     if app.strip.list_dirty
@@ -872,12 +1017,34 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
         sync(app);
     } else if app.strip.ratio_synced != app.thumbs.ratio_revision {
         relayout_and_request(app);
-    } else if app.strip.request_synced != app.thumbs.request_revision {
+    } else if glide_moved || app.strip.request_synced != app.thumbs.request_revision {
         request(app);
     }
     let real_width = app.strip.visible_width();
     if real_width > 0.5 && app.strip.sync_width(real_width) {
         request(app);
+    }
+    // Schedule the overlay scroll bar's fade (a wake-up timer during the 1 s
+    // hold, then animation frames across the 0.3 s fade-out).
+    let held = app.strip.bar_hover || app.strip.bar_drag.is_some();
+    if app.strip.knob().is_some()
+        && let Some(at) = app.strip.scrolled_at.filter(|_| !held)
+    {
+        let since = now.saturating_duration_since(at).as_secs_f64() * 1000.0;
+        if since < rules::BAR_SHOWN_MS {
+            let wake = at + Duration::from_millis(rules::BAR_SHOWN_MS as u64);
+            if app.strip.wake != Some(wake) {
+                app.strip.wake = Some(wake);
+                let wait = wake.saturating_duration_since(now);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+        } else if since < rules::BAR_SHOWN_MS + rules::BAR_FADE_MS + 50.0 {
+            window.request_animation_frame();
+        }
     }
     // Before the first paint, the window's width (the canvas column is at most that).
     let width = if real_width > 0.0 { real_width } else { f32::from(window.viewport_size().width) as f64 };
@@ -895,6 +1062,9 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             ((strip.layout.xs[i] - strip.scroll) as f32, w, f, opacity)
         })
         .collect();
+    let bar = strip.bar_look();
+    let scroll = strip.scroll;
+    let content_width = strip.layout.width;
     app.strip.painted = app.thumbs.revision;
     let ui = app.theme.ui_family.clone();
     let bounds_cell = app.strip.bounds.clone();
@@ -925,6 +1095,21 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                         paint_frame_box(window, f, rect(*x, *w), BoxInk::Strip, inks.paper, 1.0, inks.plain);
                     }
                 }
+                // The horizontal overlay scroll bar along the bottom edge.
+                let (opacity, wide) = bar;
+                if opacity > 0.0
+                    && let Some((x, length)) = rules::bar_knob(scroll, content_width, f32::from(bounds.size.width) as f64)
+                {
+                    let height = if wide { rules::BAR_WIDE } else { rules::BAR_WIDTH } as f32;
+                    let r = Bounds {
+                        origin: point(
+                            bounds.origin.x + px(x as f32),
+                            bounds.origin.y + bounds.size.height - px(rules::BAR_INSET as f32 + height),
+                        ),
+                        size: size(px(length as f32), px(height)),
+                    };
+                    window.paint_quad(fill(r, inks.paper.opacity(0.5 * opacity)).corner_radii(px(height / 2.0)));
+                }
             });
         },
     )
@@ -938,17 +1123,39 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .flex_shrink_0()
             .bg(app.theme.film)
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                let hover = index_at(&this.strip, event.position);
+                if this.strip.bar_dragging() {
+                    return;
+                }
+                let bar_hover = this.strip.pressed.is_none() && this.strip.on_bar(event.position);
+                let mut changed = false;
+                if bar_hover != this.strip.bar_hover {
+                    this.strip.bar_hover = bar_hover;
+                    this.strip.scrolled_at = Some(Instant::now());
+                    changed = true;
+                }
+                let hover = if bar_hover { None } else { index_at(&this.strip, event.position) };
                 if this.strip.hover != hover {
                     this.strip.hover = hover;
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             }))
             .on_hover(cx.listener(|this, hovering: &bool, _window, cx| {
-                if !*hovering && (this.strip.hover.is_some() || this.strip.pressed.is_some()) {
-                    this.strip.hover = None;
-                    this.strip.pressed = None;
-                    cx.notify();
+                if !*hovering {
+                    let mut changed = false;
+                    if this.strip.hover.take().is_some() || this.strip.pressed.take().is_some() {
+                        changed = true;
+                    }
+                    if this.strip.bar_hover {
+                        this.strip.bar_hover = false;
+                        this.strip.scrolled_at = Some(Instant::now());
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_down(
@@ -956,6 +1163,24 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.close_menu();
                     window.focus(&this.focus_handle.clone());
+                    if this.strip.on_bar(event.position) {
+                        if let Some((left, length)) = this.strip.knob() {
+                            let local_x = f32::from(event.position.x - this.strip.bounds.get().origin.x) as f64;
+                            if local_x >= left && local_x < left + length {
+                                this.strip.bar_drag = Some(local_x - left);
+                                this.strip.glide = None;
+                                this.strip.scrolled_at = Some(Instant::now());
+                            } else {
+                                let page = this.strip.visible_width();
+                                scroll_by(this, if local_x < left { -page } else { page });
+                            }
+                            this.strip.pressed = None;
+                            this.strip.hover = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
                     if this.model.cropping() {
                         return;
                     }
@@ -966,6 +1191,10 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                    if bar_drag_end(this, event.position) {
+                        cx.notify();
+                        return;
+                    }
                     let pressed = this.strip.pressed.take();
                     cx.notify();
                     let Some(index) = pressed.filter(|&i| index_at(&this.strip, event.position) == Some(i)) else { return };
@@ -981,7 +1210,7 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                    if this.model.cropping() || this.model.shelf.library.is_none() {
+                    if this.model.cropping() || this.model.shelf.library.is_none() || this.strip.on_bar(event.position) {
                         return;
                     }
                     let Some(index) = index_at(&this.strip, event.position) else { return };
@@ -989,15 +1218,18 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                     this.open_library_menu(item, event.position, cx);
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
-                let (dx, dy) = match event.delta {
-                    ScrollDelta::Pixels(p) => (f32::from(p.x) as f64, f32::from(p.y) as f64),
-                    ScrollDelta::Lines(l) => (l.x as f64 * 80.0, l.y as f64 * 80.0),
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
+                let (dx, dy, notch) = match event.delta {
+                    ScrollDelta::Pixels(p) => (f32::from(p.x) as f64, f32::from(p.y) as f64, false),
+                    ScrollDelta::Lines(l) => (l.x as f64, l.y as f64, true),
                 };
                 // Sideways first (a touchpad's), else the wheel's turn.
-                let delta = if dx.abs() > dy.abs() { -dx } else { -dy };
-                scroll_by(this, delta);
-                let _ = window;
+                let raw = if dx.abs() > dy.abs() { -dx } else { -dy };
+                if notch {
+                    wheel(this, raw * rules::WHEEL_STEP, true);
+                } else {
+                    wheel(this, raw, false);
+                }
                 cx.notify();
             }))
             .child(picture)
@@ -1076,12 +1308,48 @@ mod tests {
         let mut strip = StripState::default();
         strip.layout = StripLayout::new(vec![200.0; 20]);
         strip.bounds.set(Bounds { origin: point(px(0.0), px(0.0)), size: size(px(600.0), px(158.0)) });
-        strip.glide = Some((0.0, 1000.0, Instant::now() - std::time::Duration::from_millis(rules::GLIDE_MS as u64 / 2)));
-        assert!(step_glide(&mut strip));
+        let now = Instant::now();
+        strip.glide = Some(Glide::Centre { from: 0.0, to: 1000.0, started: now - Duration::from_millis(rules::GLIDE_MS as u64 / 2) });
+        assert!(step_glide(&mut strip, now).0);
         assert!(strip.scroll > 300.0 && strip.scroll < 700.0, "halfway along the smoothstep: {}", strip.scroll);
-        strip.glide = Some((0.0, 1000.0, Instant::now() - std::time::Duration::from_millis(rules::GLIDE_MS as u64 + 10)));
-        assert!(!step_glide(&mut strip));
+        strip.glide = Some(Glide::Centre { from: 0.0, to: 1000.0, started: now - Duration::from_millis(rules::GLIDE_MS as u64 + 10) });
+        assert!(!step_glide(&mut strip, now).0);
         assert!((strip.scroll - 1000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wheel_glide_and_overlay_scrollbar_behave_as_expected() {
+        let mut strip = StripState::default();
+        strip.layout = StripLayout::new(vec![200.0; 20]);
+        strip.bounds.set(Bounds { origin: point(px(10.0), px(500.0)), size: size(px(600.0), px(rules::STRIP as f32)) });
+
+        // Overlay bar is hidden until scrolled or hovered.
+        assert_eq!(strip.bar_look(), (0.0, false));
+        assert!(strip.knob().is_some());
+
+        // Bottom reach zone hits the bar; above it does not.
+        assert!(strip.on_bar(point(px(100.0), px(500.0 + rules::STRIP as f32 - 4.0))));
+        assert!(!strip.on_bar(point(px(100.0), px(500.0 + 40.0))));
+
+        // Wheel glide advances smoothly and shows the bar.
+        let now = Instant::now();
+        strip.glide = Some(Glide::Wheel { to: 300.0, ticked: now - Duration::from_millis(40) });
+        let (gliding, moved) = step_glide(&mut strip, now);
+        assert!(gliding && moved);
+        assert!(strip.scroll > 100.0 && strip.scroll < 300.0);
+        assert_eq!(strip.bar_look(), (1.0, false));
+
+        // Hovering widens the bar and keeps it opaque even long after scrolling.
+        strip.scrolled_at = Some(now - Duration::from_secs(10));
+        assert_eq!(strip.bar_look(), (0.0, false));
+        strip.bar_hover = true;
+        assert_eq!(strip.bar_look(), (1.0, true));
+
+        // When everything fits, no bar is shown or hit-tested.
+        strip.layout = StripLayout::new(vec![100.0; 3]);
+        assert!(strip.knob().is_none());
+        assert!(!strip.on_bar(point(px(100.0), px(500.0 + rules::STRIP as f32 - 4.0))));
+        assert_eq!(strip.bar_look(), (0.0, false));
     }
 
     #[test]
