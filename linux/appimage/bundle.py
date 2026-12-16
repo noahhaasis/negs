@@ -27,8 +27,10 @@ HOST = {
     'libcairo-gobject.so.2', 'libpixman-1.so.0', 'libgdk_pixbuf-2.0.so.0', 'libpng16.so.16',
     'libtiff.so.6', 'libz.so.1',
     # display protocols, graphics loaders and drivers
+    # (libxkbcommon-x11 and libxcb-xkb are bundled: no driver loads them, and
+    # Ubuntu 26.04's desktop no longer installs them, as GTK 4 doesn't need them.)
     'libwayland-client.so.0', 'libwayland-egl.so.1', 'libwayland-cursor.so.0', 'libxkbcommon.so.0',
-    'libxkbcommon-x11.so.0', 'libxcb-xkb.so.1', 'libdbus-1.so.3',
+    'libdbus-1.so.3',
     'libX11.so.6', 'libX11-xcb.so.1', 'libXext.so.6', 'libXi.so.6', 'libXrandr.so.2',
     'libXcursor.so.1', 'libXdamage.so.1', 'libXfixes.so.3', 'libXinerama.so.1', 'libXrender.so.1',
     'libxcb.so.1', 'libXau.so.6', 'libXdmcp.so.6', 'libEGL.so.1', 'libGL.so.1', 'libGLX.so.0',
