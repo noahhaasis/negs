@@ -144,6 +144,7 @@ fun DrawScope.drawPresented(
     bitmap: Bitmap, crop: CropSettings, rotation: Int, out: Pair<Int, Int>,
     border: BorderSettings, texture: Bitmap?,
     vignette: FloatArray? = null,
+    flip: Boolean = false,
 ) {
     val (w, h) = out
     val layout = if (border.shown(w, h)) BorderLayout.of(border, w, h, texture?.let { it.width to it.height }) else null
@@ -160,7 +161,7 @@ fun DrawScope.drawPresented(
         layout.line?.let { canvas.drawRect(rect(it.x, it.y, it.width, it.height), fill(layout.lineColor)) }
     }
     val photo = rect(layout?.x ?: 0, layout?.y ?: 0, w, h)
-    val (shown, matrix) = Crop.displayMatrix(crop, rotation, bitmap.width, bitmap.height, editing = false)
+    val (shown, matrix) = Crop.displayMatrix(crop, rotation, bitmap.width, bitmap.height, editing = false, flip = flip)
     matrix.postScale(photo.width() / shown.first, photo.height() / shown.second)
     matrix.postTranslate(photo.left, photo.top)
     canvas.save()
@@ -250,13 +251,13 @@ data class CropFrame(val left: Float, val top: Float, val width: Float, val heig
 fun DrawScope.drawCropping(bitmap: Bitmap, session: CropSession, frame: CropFrame, density: Float) {
     val canvas = drawContext.canvas.nativeCanvas
     val settings = session.settings
-    val (shown, matrix) = Crop.displayMatrix(settings, session.rotation, bitmap.width, bitmap.height, editing = true)
+    val (shown, matrix) = Crop.displayMatrix(settings, session.rotation, bitmap.width, bitmap.height, editing = true, flip = session.flip)
     matrix.postScale(frame.width / shown.first, frame.height / shown.second)
     matrix.postTranslate(frame.left, frame.top)
     canvas.drawBitmap(bitmap, matrix, filtered)
 
     val (pw, ph) = session.photo
-    val polygon = CropRect(0.0, 0.0, pw, ph).corners.map { frame.toView(Crop.turn(it, settings.angle, Pt(pw / 2, ph / 2))) }
+    val polygon = CropRect(0.0, 0.0, pw, ph).corners.map { frame.toView(Crop.turn(it, session.displayAngle, Pt(pw / 2, ph / 2))) }
     val c = frame.toView(session.shown)
     val shade = Path().apply {
         fillType = Path.FillType.EVEN_ODD

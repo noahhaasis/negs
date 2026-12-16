@@ -21,6 +21,8 @@ data class Stock(
     /** The film's grain presets, by field (`rms_granularity`…), per layer. */
     val grain: Map<String, List<Double>>,
     val json: JsonObject,
+    val developmentTimes: List<Double> = emptyList(),
+    val colorFilterStops: Map<String, Double> = emptyMap(),
 )
 
 data class ColorFilterGlass(val key: String, val name: String, val glass: String, val colour: Long)
@@ -99,6 +101,8 @@ class Catalog(
                     negsBuilt = p["negs_built"].bool() == true,
                     grain = (p["grain"] as? JsonObject)?.mapValues { it.value.numbers() } ?: emptyMap(),
                     json = p,
+                    developmentTimes = p["development_times"].numbers(),
+                    colorFilterStops = (p["color_filter_stops"] as? JsonObject)?.mapValues { it.value.number() ?: 0.0 } ?: emptyMap(),
                 )
             }
             val filters = (result["color_filters"] as? JsonArray).orEmpty().map { element ->

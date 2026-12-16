@@ -43,6 +43,10 @@ fun SettingsDialog(editor: Editor, onDismiss: () -> Unit) {
                     Hint(tr("Show each film and paper on your photograph. Off, the Stock tab lists them by name, and Negs uses less memory."))
                 }
                 Column {
+                    SwitchSetting(tr("Histogram"), editor.showHistogram, editor::chooseShowHistogram)
+                    Hint(tr("Show a live RGB histogram over the photograph."))
+                }
+                Column {
                     Text(tr("Fotufilm films"), color = Palette.fg, fontSize = 15.sp)
                     listOf("all" to tr("All"), "datasheets" to tr("From datasheets"), "off" to tr("None")).forEach { (value, title) ->
                         Radio(title, editor.fotufilmFilms == value) { editor.chooseFotufilmFilms(value) }

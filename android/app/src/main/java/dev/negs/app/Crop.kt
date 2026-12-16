@@ -47,6 +47,10 @@ data class CropSettings(
     fun json(): JsonObject = buildJsonObject {
         put("x", x); put("y", y); put("width", width); put("height", height); put("angle", angle)
     }
+
+    companion object {
+        val Full = CropSettings()
+    }
 }
 
 object Crop {
@@ -58,13 +62,16 @@ object Crop {
     fun clamp(v: Double, lo: Double, hi: Double) = min(max(v, lo), max(lo, hi))
     fun turns(n: Int) = ((n % 4) + 4) % 4
 
-    fun shown(rect: CropRect, rotation: Int): CropRect {
-        var r = rect
+    fun shown(rect: CropRect, rotation: Int, flip: Boolean = false): CropRect {
+        var r = if (flip) CropRect(1.0 - rect.x - rect.width, rect.y, rect.width, rect.height) else rect
         repeat(turns(rotation)) { r = CropRect(1 - r.y - r.height, r.x, r.height, r.width) }
         return r
     }
 
-    fun unrotated(r: CropRect, rotation: Int) = shown(r, -rotation)
+    fun unrotated(r: CropRect, rotation: Int, flip: Boolean = false): CropRect {
+        val u = shown(r, -rotation, flip = false)
+        return if (flip) CropRect(1.0 - u.x - u.width, u.y, u.width, u.height) else u
+    }
 
     fun turnedSize(w: Double, h: Double, rotation: Int) = if (turns(rotation) % 2 == 1) h to w else w to h
 
@@ -194,16 +201,55 @@ object Crop {
     }
 
     /**
+     * Pure-Kotlin forward point map matching [displayMatrix]: straighten about
+     * the centre, cut to the crop, mirror horizontally if [flip], then turn
+     * clockwise by [rotation] quarter turns.
+     */
+    fun mapPoint(
+        p: Pt,
+        c: CropSettings,
+        rotation: Int,
+        w: Double,
+        h: Double,
+        editing: Boolean,
+        flip: Boolean = false,
+    ): Pt {
+        val r = if (editing) CropRect(0.0, 0.0, w, h) else CropRect(c.x * w, c.y * h, c.width * w, c.height * h)
+        val q = turn(p, c.angle, Pt(w / 2.0, h / 2.0))
+        var x = q.x - r.x
+        var y = q.y - r.y
+        if (flip) x = r.width - x
+        return when (turns(rotation)) {
+            1 -> Pt(r.height - y, x)
+            2 -> Pt(r.width - x, r.height - y)
+            3 -> Pt(y, r.width - x)
+            else -> Pt(x, y)
+        }
+    }
+
+    /**
      * Bitmap pixels → the displayed picture's pixels (presentation() in
      * crop.js, the forward map): straightened about the centre, cut to the
-     * crop, turned. `editing` shows the whole straightened photograph.
-     * Returns the displayed size and the map.
+     * crop, mirrored horizontally if [flip], and turned clockwise by [rotation]
+     * quarter turns (matching `ImageBuf::flipped_rotated_cw`). `editing` shows
+     * the whole straightened photograph. Returns the displayed size and the map.
      */
-    fun displayMatrix(c: CropSettings, rotation: Int, w: Int, h: Int, editing: Boolean): Pair<Pair<Float, Float>, android.graphics.Matrix> {
+    fun displayMatrix(
+        c: CropSettings,
+        rotation: Int,
+        w: Int,
+        h: Int,
+        editing: Boolean,
+        flip: Boolean = false,
+    ): Pair<Pair<Float, Float>, android.graphics.Matrix> {
         val r = if (editing) CropRect(0.0, 0.0, w.toDouble(), h.toDouble()) else CropRect(c.x * w, c.y * h, c.width * w, c.height * h)
         val m = android.graphics.Matrix()
         m.postRotate(c.angle.toFloat(), w / 2f, h / 2f)
         m.postTranslate(-r.x.toFloat(), -r.y.toFloat())
+        if (flip) {
+            m.postScale(-1f, 1f)
+            m.postTranslate(r.width.toFloat(), 0f)
+        }
         when (turns(rotation)) {
             1 -> { m.postRotate(90f); m.postTranslate(r.height.toFloat(), 0f) }
             2 -> { m.postRotate(180f); m.postTranslate(r.width.toFloat(), r.height.toFloat()) }
@@ -216,11 +262,19 @@ object Crop {
 
 /**
  * A crop under way (crop.js Session): the settings while they're edited,
- * shown in the turned frame. Compose reads [settings] and [rotation].
+ * shown in the turned (and optionally horizontally flipped) frame. Compose
+ * reads [settings], [rotation], and [flip].
  */
-class CropSession(start: CropSettings, private val sourceW: Int, private val sourceH: Int, rotation: Int) {
+class CropSession(
+    start: CropSettings,
+    private val sourceW: Int,
+    private val sourceH: Int,
+    rotation: Int,
+    flip: Boolean = false,
+) {
     var settings by mutableStateOf(start)
     var rotation by mutableStateOf(rotation); private set
+    var flip by mutableStateOf(flip); private set
     var portrait by mutableStateOf(false); private set
     /** The crop a straightening began from, kept until it ends. */
     var intended: CropRect? by mutableStateOf(null)
@@ -235,16 +289,19 @@ class CropSession(start: CropSettings, private val sourceW: Int, private val sou
 
     val photo: Pair<Double, Double> get() = Crop.turnedSize(sourceW.toDouble(), sourceH.toDouble(), rotation)
 
-    /** The crop in the turned photograph's pixels. */
+    /** Effective straightening angle in the displayed (flipped/turned) frame. */
+    val displayAngle: Double get() = if (flip) -settings.angle else settings.angle
+
+    /** The crop in the turned (and flipped) photograph's pixels. */
     var shown: CropRect
         get() {
-            val r = Crop.shown(settings.rect, rotation)
+            val r = Crop.shown(settings.rect, rotation, flip)
             val (w, h) = photo
             return CropRect(r.x * w, r.y * h, r.width * w, r.height * h)
         }
         set(r) {
             val (w, h) = photo
-            settings = settings.with(Crop.unrotated(CropRect(r.x / w, r.y / h, r.width / w, r.height / h), rotation))
+            settings = settings.with(Crop.unrotated(CropRect(r.x / w, r.y / h, r.width / w, r.height / h), rotation, flip))
         }
 
     val ratio: Double?
@@ -269,7 +326,7 @@ class CropSession(start: CropSettings, private val sourceW: Int, private val sou
         val height = width / ratio
         shown = Crop.inscribe(
             CropRect(Crop.clamp(mid.x - width / 2, 0.0, pw - width), Crop.clamp(mid.y - height / 2, 0.0, ph - height), width, height),
-            settings.angle, photo,
+            displayAngle, photo,
         )
     }
 
@@ -300,12 +357,17 @@ class CropSession(start: CropSettings, private val sourceW: Int, private val sou
         intended = null
     }
 
+    fun toggleFlip() {
+        flip = !flip
+        intended = null
+    }
+
     fun straighten(angle: Double) {
         val start = intended ?: shown
         intended = start
         val a = Crop.clamp(sign(angle) * (abs(angle) * 10).roundToInt() / 10.0, -45.0, 45.0)
         settings = settings.copy(angle = a)
-        shown = Crop.inscribe(start, a, photo)
+        shown = Crop.inscribe(start, displayAngle, photo)
     }
 
     fun endStraighten() {

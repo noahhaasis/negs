@@ -104,7 +104,7 @@ fun CropOverlay(editor: Editor, session: CropSession, bitmap: Bitmap, topInset: 
                         change.consume()
                         val dx = (change.position.x - at.x) / frame.scale
                         val dy = (change.position.y - at.y) / frame.scale
-                        val angle = session.settings.angle
+                        val angle = session.displayAngle
                         val photo = session.photo
                         val bounds = Crop.bounds(photo, angle)
                         session.shown = if (handle.first == 0 && handle.second == 0) {

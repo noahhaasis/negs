@@ -69,6 +69,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
     var border by mutableStateOf(BorderSettings()); private set
     /** Clockwise quarter turns, applied when shown and exported. */
     var rotation by mutableStateOf(0); private set
+    /** Mirrored left to right after crop, before rotation (`IoParams::flip`). */
+    var flip by mutableStateOf(false); private set
     /** The crop, applied when shown and exported; the whole frame always develops. */
     var crop by mutableStateOf(CropSettings()); private set
     /** A crop under way: the editor shows the whole photograph and the crop's inspector. */
@@ -80,6 +82,12 @@ class Editor(app: Application) : AndroidViewModel(app) {
     var status by mutableStateOf(""); private set
     var message by mutableStateOf<Message?>(null); private set
     var exporting by mutableStateOf(false); private set
+    var exportOptions by mutableStateOf(loadExportOptions()); private set
+    var exportProgress by mutableStateOf<ExportProgress?>(null); private set
+    var canUndo by mutableStateOf(false); private set
+    var canRedo by mutableStateOf(false); private set
+    var showHistogram by mutableStateOf(prefs.getBoolean("histogram", false)); private set
+    var histogram by mutableStateOf<RgbHistogram?>(null); private set
     /** ⋮ › Show advanced controls, remembered across launches (web `advanced`). */
     var advanced by mutableStateOf(prefs.getBoolean("advanced", false)); private set
 
@@ -94,7 +102,15 @@ class Editor(app: Application) : AndroidViewModel(app) {
     /** A camera RAW: Prep's white balance and brightness match apply. */
     var raw by mutableStateOf(false); private set
 
-    data class Message(val text: String, val error: Boolean = false, val share: Uri? = null)
+    data class Message(val text: String, val error: Boolean = false, val share: Uri? = null, val shareMime: String = "image/jpeg")
+
+    private val undoStack = UndoStack()
+    private var dragBase: EditSnapshot? = null
+    private val sessionStore = SessionStore(app.filesDir)
+    private var saveSessionJob: Job? = null
+    private var openedExplicitly = false
+    private var exportCancelFile: File? = null
+    private var histogramJob: Job? = null
 
     private var generation = 0L
     private var dragging = false
@@ -122,10 +138,14 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 status = tr("Starting the engine…")
                 val loaded = Catalog.parse(engine.call("catalog"))
                 catalog = loaded
-                edit = Edit("", "kodak_portra_endura", loaded.defaults)
-                chooseFilm("kodak_portra_400")
+                edit = filmEdit(Edit("", "kodak_portra_endura", loaded.defaults), "kodak_portra_400")
+                undoStack.reset(currentSnapshot())
+                syncUndoState()
                 status = ""
                 started.complete(Unit)
+                if (!openedExplicitly && photo == null) {
+                    restoreSession(loaded)
+                }
                 launch { reloadPresets() }
             } catch (e: Exception) {
                 Log.e(Engine.TAG, "startup failed", e)
@@ -139,14 +159,162 @@ class Editor(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---- Undo / Redo & Session Persistence --------------------------------
+
+    private fun currentSnapshot() = EditSnapshot(edit, crop, rotation, flip, border)
+
+    private fun syncUndoState() {
+        canUndo = undoStack.canUndo
+        canRedo = undoStack.canRedo
+    }
+
+    private fun commitDrag() {
+        val base = dragBase ?: return
+        dragBase = null
+        if (base != currentSnapshot()) {
+            undoStack.record(base)
+            syncUndoState()
+        }
+    }
+
+    private inline fun withUndo(mutate: () -> Unit) {
+        commitDrag()
+        val before = currentSnapshot()
+        mutate()
+        if (currentSnapshot() != before) {
+            undoStack.record(before)
+            syncUndoState()
+        }
+    }
+
+    fun undo() {
+        if (cropSession != null || exporting) return
+        commitDrag()
+        val prev = undoStack.undo(currentSnapshot()) ?: return
+        applySnapshot(prev)
+    }
+
+    fun redo() {
+        if (cropSession != null || exporting) return
+        commitDrag()
+        val next = undoStack.redo(currentSnapshot()) ?: return
+        applySnapshot(next)
+    }
+
+    private fun applySnapshot(snapshot: EditSnapshot) {
+        val editChanged = edit != snapshot.edit
+        val cropChanged = crop != snapshot.crop
+        edit = snapshot.edit
+        crop = snapshot.crop
+        rotation = snapshot.rotation
+        flip = snapshot.flip
+        border = snapshot.border
+        syncUndoState()
+        if (editChanged) {
+            changed()
+        } else {
+            scheduleSaveSession()
+            if (cropChanged) scheduleHistogram()
+        }
+    }
+
+    private fun buildSavedSession(): SavedSession? {
+        val currentPhoto = photo ?: return null
+        return SavedSession(
+            photoPath = currentPhoto.file.path,
+            photoName = currentPhoto.name,
+            raw = raw,
+            film = edit.film,
+            paper = edit.paper,
+            params = edit.params,
+            crop = crop,
+            rotation = rotation,
+            flip = flip,
+            border = border,
+            matchEnabled = match != null,
+            matchOffset = exposureOffset(),
+        )
+    }
+
+    private fun scheduleSaveSession() {
+        if (photo == null) return
+        saveSessionJob?.cancel()
+        saveSessionJob = viewModelScope.launch {
+            delay(300)
+            val saved = buildSavedSession() ?: return@launch
+            withContext(Dispatchers.IO) {
+                runCatching { sessionStore.save(saved) }
+                    .onFailure { Log.w(Engine.TAG, "session save: ${it.message}") }
+            }
+        }
+    }
+
+    private fun flushSaveSession() {
+        saveSessionJob?.cancel()
+        val saved = buildSavedSession() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { sessionStore.save(saved) }
+                .onFailure { Log.w(Engine.TAG, "session flush: ${it.message}") }
+        }
+    }
+
+    private suspend fun restoreSession(loaded: Catalog) {
+        val saved = withContext(Dispatchers.IO) { sessionStore.load() } ?: return
+        if (openedExplicitly || photo != null) return
+        val file = File(saved.photoPath)
+        if (!withContext(Dispatchers.IO) { file.isFile }) return
+        val film = if (loaded.stock(saved.film) != null) saved.film else edit.film
+        val paper = if (loaded.stock(saved.paper) != null) saved.paper else edit.paper
+        var params = mergeJsonObjects(loaded.defaults, saved.params)
+        if (saved.matchEnabled && saved.raw) {
+            params = params.with("prep.exposure_ev", saved.matchOffset.coerceIn(-3.0, 3.0).json())
+        }
+        generation += 1
+        photo = Photo(saved.photoName, file, generation)
+        raw = saved.raw
+        edit = Edit(film, paper, params)
+        crop = saved.crop
+        rotation = Crop.turns(saved.rotation)
+        flip = saved.flip
+        border = saved.border
+        match = if (saved.matchEnabled && saved.raw) Match() else null
+        matchFailure = null
+        referenceFor = null
+        frame = null
+        original = null
+        showingOriginal = false
+        photoSize = null
+        dimensions = null
+        settledRenderedLongSide = 0
+        viewportZoom = 1f
+        cropSession = null
+        lastKey = null
+        dragBase = null
+        histogramJob?.cancel()
+        histogram = null
+        undoStack.reset(currentSnapshot())
+        syncUndoState()
+        status = tr("Developing {name}…", "name" to saved.photoName)
+        dirty.trySend(Unit)
+    }
+
     // ---- The edit ---------------------------------------------------------
 
     fun get(path: String): JsonElement? = edit.params.at(path)
     fun defaultValue(path: String): JsonElement? = catalog?.defaults.at(path)
     fun isModified(path: String) = !sameValue(get(path), defaultValue(path))
+    fun currentFilm(): Stock? = catalog?.stock(edit.film)
+    fun currentPaper(): Stock? = catalog?.stock(edit.paper)
 
     fun set(path: String, value: JsonElement, interactive: Boolean = false) {
-        edit = edit.copy(params = edit.params.with(path, value))
+        if (interactive) {
+            if (dragBase == null) dragBase = currentSnapshot()
+            edit = edit.copy(params = edit.params.with(path, value))
+        } else {
+            withUndo {
+                edit = edit.copy(params = edit.params.with(path, value))
+            }
+        }
         changed(interactive)
     }
 
@@ -160,6 +328,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 if (dragging) settle()
             }
         }
+        scheduleSaveSession()
         dirty.trySend(Unit)
     }
 
@@ -167,6 +336,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
     fun settle() {
         settleJob?.cancel()
         dragging = false
+        commitDrag()
+        scheduleSaveSession()
         dirty.trySend(Unit)
     }
 
@@ -229,7 +400,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
      * EditorModel.chooseFilm).
      */
     fun chooseFilm(id: String) {
-        edit = filmEdit(edit, id)
+        withUndo { edit = filmEdit(edit, id) }
         changed()
     }
 
@@ -248,25 +419,63 @@ class Editor(app: Application) : AndroidViewModel(app) {
     }
 
     fun choosePaper(id: String) {
-        edit = paperEdit(edit, id)
+        withUndo { edit = paperEdit(edit, id) }
         changed()
     }
 
     private fun paperEdit(from: Edit, id: String) =
         from.copy(paper = id, params = from.params.with("print_render.development_time", JsonNull))
 
+    fun setScanFilm(scan: Boolean) {
+        withUndo {
+            edit = edit.copy(params = edit.params.with("io.scan_film", scan.json()))
+        }
+        changed()
+    }
+
+    fun setFilmDevelopmentTime(time: Double?) {
+        withUndo {
+            edit = edit.copy(params = edit.params.with("film_render.development_time", time?.json() ?: JsonNull))
+        }
+        changed()
+    }
+
+    fun setPaperDevelopmentTime(time: Double?) {
+        withUndo {
+            edit = edit.copy(params = edit.params.with("print_render.development_time", time?.json() ?: JsonNull))
+        }
+        changed()
+    }
+
     /** Restores the defaults, keeping the film and paper (macOS EditorModel.reset). */
     fun resetAdjustments() {
         val catalog = catalog ?: return
         val scan = catalog.stock(edit.film)?.positive ?: false
-        edit = edit.copy(params = catalog.defaults.with("io.scan_film", scan.json()))
-        match = newMatch()
+        withUndo {
+            edit = edit.copy(params = catalog.defaults.with("io.scan_film", scan.json()))
+            match = newMatch()
+        }
         changed()
     }
 
     fun rotate(quarterTurns: Int) {
         val session = cropSession
-        if (session != null) session.rotate(quarterTurns) else rotation = Crop.turns(rotation + quarterTurns)
+        if (session != null) {
+            session.rotate(quarterTurns)
+        } else {
+            withUndo { rotation = Crop.turns(rotation + quarterTurns) }
+            scheduleSaveSession()
+        }
+    }
+
+    fun toggleFlip() {
+        val session = cropSession
+        if (session != null) {
+            session.toggleFlip()
+        } else {
+            withUndo { flip = !flip }
+            scheduleSaveSession()
+        }
     }
 
     // ---- Crop -----------------------------------------------------------------
@@ -282,22 +491,33 @@ class Editor(app: Application) : AndroidViewModel(app) {
         val (w, h) = sourceSize() ?: return
         if (frame == null) return
         showingOriginal = false
-        cropSession = CropSession(crop, w, h, rotation)
+        cropSession = CropSession(crop, w, h, rotation, flip)
     }
 
     fun endCrop(apply: Boolean) {
         val session = cropSession ?: return
         if (apply) {
-            crop = session.committed()
-            rotation = session.rotation
+            withUndo {
+                crop = session.committed()
+                rotation = session.rotation
+                flip = session.flip
+            }
+            scheduleSaveSession()
+            scheduleHistogram()
         }
         cropSession = null
         // A pending brightness match waited for the crop.
         dirty.trySend(Unit)
     }
 
-    fun updateBorder(change: (BorderSettings) -> BorderSettings) {
-        border = change(border)
+    fun updateBorder(interactive: Boolean = false, change: (BorderSettings) -> BorderSettings) {
+        if (interactive) {
+            if (dragBase == null) dragBase = currentSnapshot()
+            border = change(border)
+        } else {
+            withUndo { border = change(border) }
+        }
+        scheduleSaveSession()
     }
 
     // Grain lanes are null until edited: the engine then uses the film's
@@ -318,16 +538,19 @@ class Editor(app: Application) : AndroidViewModel(app) {
     // ---- Opening ------------------------------------------------------------
 
     /**
-     * Opens the photograph at `uri`: copied into the cache, where the engine
-     * reads it. The edit stays, as the web app keeps it for the next photo.
+     * Opens the photograph at `uri`: copied into app storage (`filesDir/photo`),
+     * where the engine reads it and it survives process death. The edit stays,
+     * as the web app keeps it for the next photo.
      */
     fun open(uri: Uri) {
+        openedExplicitly = true
         viewModelScope.launch {
             busy = true
             try {
+                started.await()
                 val name = withContext(Dispatchers.IO) { displayName(uri) } ?: "photo.jpg"
                 val file = withContext(Dispatchers.IO) {
-                    val dir = File(context.cacheDir, "photo")
+                    val dir = File(context.filesDir, "photo")
                     dir.deleteRecursively()
                     dir.mkdirs()
                     val target = File(dir, name.replace('/', '_'))
@@ -341,24 +564,31 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 frame = null
                 original = null
                 showingOriginal = false
+                histogramJob?.cancel()
+                histogram = null
                 photoSize = null
                 dimensions = null
                 settledRenderedLongSide = 0
                 viewportZoom = 1f
                 rotation = 0
+                flip = false
                 crop = CropSettings()
                 cropSession = null
                 lastKey = null
+                dragBase = null
                 thumbnails.clear()
                 presetThumbnails.clear()
                 // The exposure above the last photograph's match carries
-                // over; the match is solved anew (macOS EditorModel.open).
+                // over; the match is solved anew once the engine confirms RAW
+                // status on the first render (macOS EditorModel.open).
                 val offset = (get("prep.exposure_ev").number() ?: 0.0) - (match?.ev ?: 0.0)
-                raw = file.extension.lowercase() in RAW_EXTENSIONS
-                match = newMatch()
+                raw = false
+                match = null
                 matchFailure = null
                 referenceFor = null
                 edit = edit.copy(params = edit.params.with("prep.exposure_ev", offset.coerceIn(-3.0, 3.0).json()))
+                undoStack.reset(currentSnapshot())
+                syncUndoState()
                 status = tr("Developing {name}…", "name" to name)
                 changed()
             } catch (e: Exception) {
@@ -440,6 +670,18 @@ class Editor(app: Application) : AndroidViewModel(app) {
             val sw = result["source_width"].number()?.toInt()
             val sh = result["source_height"].number()?.toInt()
             if (sw != null && sh != null) photoSize = sw to sh
+            result["raw"]?.bool()?.let { isRaw ->
+                if (photo.generation == this.photo?.generation && raw != isRaw) {
+                    raw = isRaw
+                    if (isRaw && match == null && matchNewRaws) {
+                        match = Match()
+                    } else if (!isRaw) {
+                        match = null
+                        matchFailure = null
+                    }
+                    scheduleSaveSession()
+                }
+            }
             val bitmap = withContext(Dispatchers.IO) { readRgba(preview, width, height) }
             val frameWallMs = (SystemClock.elapsedRealtime() - t0).toDouble()
             if (interactive) {
@@ -451,6 +693,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
             if (photo.generation == this.photo?.generation) {
                 frame = Frame(bitmap, edit, interactive)
                 lastKey = key
+                scheduleHistogram()
                 val ms = result["elapsed_ms"].number()?.roundToInt()
                 status = "${width}×${height} · ${result["backend"].text() ?: ""} · $ms ms"
             }
@@ -474,11 +717,19 @@ class Editor(app: Application) : AndroidViewModel(app) {
         return bitmap
     }
 
-    /** The photograph turned as it's shown and exported. */
+    /** The photograph turned (and flipped) as it's shown and exported. */
     fun turned(bitmap: Bitmap): Bitmap {
-        if (rotation == 0) return bitmap
-        val matrix = Matrix().apply { postRotate(90f * rotation) }
+        if (rotation == 0 && !flip) return bitmap
+        val matrix = Matrix().apply {
+            if (flip) postScale(-1f, 1f)
+            postRotate(90f * rotation)
+        }
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }
+
+    /** Tap-to-toggle Show Original. */
+    fun toggleOriginal() {
+        holdOriginal(!showingOriginal)
     }
 
     /** Show Original: the photograph before any film, while held. */
@@ -566,7 +817,9 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 })
                 val m = r["m_filter_shift"].number() ?: 0.0
                 val y = r["y_filter_shift"].number() ?: 0.0
-                edit = edit.copy(params = edit.params.with("enlarger.m_filter_shift", m.json()).with("enlarger.y_filter_shift", y.json()))
+                withUndo {
+                    edit = edit.copy(params = edit.params.with("enlarger.m_filter_shift", m.json()).with("enlarger.y_filter_shift", y.json()))
+                }
                 changed()
                 message = Message(tr("Print balanced: magenta {m}, yellow {y}", "m" to "%.2f".format(m), "y" to "%.2f".format(y)))
             } catch (e: Exception) {
@@ -585,61 +838,145 @@ class Editor(app: Application) : AndroidViewModel(app) {
         message = Message(text, error)
     }
 
+    private fun loadExportOptions(): ExportOptions {
+        val longEdge = prefs.getInt("exportLongEdgePx", 0).takeIf { it > 0 }
+        return ExportOptions(
+            format = ExportFormat.of(prefs.getString("exportFormat", null)),
+            jpegQuality = prefs.getInt("exportJpegQuality", 92).coerceIn(1, 100),
+            bitDepth = if (prefs.getInt("exportBitDepth", 8) == 16) 16 else 8,
+            longEdgePx = longEdge,
+            colorSpace = ExportColorSpace.of(prefs.getString("exportColorSpace", null)),
+            copyMetadata = prefs.getBoolean("exportCopyMetadata", true),
+        )
+    }
+
+    private fun saveExportOptions(options: ExportOptions) {
+        prefs.edit()
+            .putString("exportFormat", options.format.id)
+            .putInt("exportJpegQuality", options.jpegQuality.coerceIn(1, 100))
+            .putInt("exportBitDepth", options.bitDepth)
+            .putInt("exportLongEdgePx", options.longEdgePx ?: 0)
+            .putString("exportColorSpace", options.colorSpace.id)
+            .putBoolean("exportCopyMetadata", options.copyMetadata)
+            .apply()
+    }
+
+    fun updateExportOptions(change: (ExportOptions) -> ExportOptions) {
+        val next = change(exportOptions)
+        exportOptions = next
+        saveExportOptions(next)
+    }
+
+    fun cancelExport() {
+        val cancelFile = exportCancelFile ?: return
+        if (!exporting) return
+        message = Message(tr("Cancelling export…"))
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                cancelFile.parentFile?.mkdirs()
+                cancelFile.createNewFile()
+            }
+        }
+    }
+
     /**
-     * The edit at full size as a JPEG in Pictures/Negs: rendered again
-     * without the preview's scale, then saved by the engine with the
-     * rotation and border, as the desktop apps export.
+     * The edit at full size in Pictures/Negs: rendered again without the
+     * preview's scale, then saved by the engine with the crop, flip, rotation,
+     * border, resize fit, color space, and format options.
      */
-    fun export() {
+    fun export(options: ExportOptions = exportOptions) {
         val photo = photo ?: return
         if (exporting) return
         if (cropSession != null) return
+        commitDrag()
         val turns = rotation
+        val flipped = flip
         val cut = crop
         val border = border
         viewModelScope.launch {
             exporting = true
+            exportProgress = ExportProgress("decode", 0, 0)
             // A pending brightness match first: the export is what it shows.
             awaitMatch()
             val asked = edit
+            val exportParams = asked.params.with("io.output_color_space", options.colorSpace.id.json())
             message = Message(photoSize?.let { (w, h) -> tr("Rendering {width}×{height} for export…", "width" to w, "height" to h) } ?: tr("Rendering for export…"))
             val dir = File(context.cacheDir, "export").apply { deleteRecursively(); mkdirs() }
-            val name = "${photo.name.substringBeforeLast('.')}-${asked.film}.jpg"
+            val stem = photo.name.substringBeforeLast('.')
+            val name = "$stem-${asked.film}.${options.format.ext}"
             val out = File(dir, name)
+            val cancelFile = File(dir, "cancel.flag")
+            exportCancelFile = cancelFile
             try {
                 val (w, h) = photoSize?.let { (pw, ph) -> Crop.outputSize(cut, turns, pw, ph) } ?: (0 to 0)
                 engine.exclusive {
                     // Memory-bounded tiled full-resolution GPU export: keeps large
                     // RAWs compact in RAM and renders fixed-size padded tiles on
                     // GPU with two-pass global grain USM sums, EXIF, and ICC.
-                    send("export_tiled", buildJsonObject {
-                        put("input", photo.file.path)
-                        put("film", asked.film)
-                        put("paper", asked.paper)
-                        put("params", asked.params)
-                        put("output", out.path)
-                        put("save_options", buildJsonObject {
-                            put("jpeg_quality", 92)
-                            put("copy_metadata", true)
-                        })
-                        put("crop_after_post", true)
-                        if (!cut.isFull) put("crop", cut.json())
-                        put("rotate_cw", turns)
-                        if (border.exported(w, h)) {
-                            put("border", border.style.id)
-                            put("border_options", border.options())
-                            put("instagram", border.instagram)
-                        }
-                        put("target_tile_pixels", memory.exportTilePixels)
-                        put("max_halo", memory.exportMaxHalo)
-                    })
+                    send(
+                        command = "export_tiled",
+                        fields = buildJsonObject {
+                            put("input", photo.file.path)
+                            put("film", asked.film)
+                            put("paper", asked.paper)
+                            put("params", exportParams)
+                            put("output", out.path)
+                            put("save_options", options.saveOptionsJson())
+                            put("crop_after_post", true)
+                            if (!cut.isFull) put("crop", cut.json())
+                            put("rotate_cw", turns)
+                            put("flip", flipped)
+                            if (border.exported(w, h)) {
+                                put("border", border.style.id)
+                                put("border_options", border.options())
+                                put("instagram", border.instagram)
+                            }
+                            options.fitJson()?.let { put("fit", it) }
+                            put("target_tile_pixels", memory.exportTilePixels)
+                            put("max_halo", memory.exportMaxHalo)
+                            put("progress", true)
+                            put("cancel_path", cancelFile.path)
+                        },
+                        onProgress = { prog ->
+                            val stage = prog["stage"].text() ?: ""
+                            val done = prog["done"].number()?.toInt() ?: 0
+                            val total = prog["total"].number()?.toInt() ?: 0
+                            val progress = ExportProgress(stage, done, total)
+                            val text = when (stage) {
+                                "decode" -> tr("Decoding…")
+                                "tiles", "pass1", "render" -> if (total > 0) {
+                                    tr("Rendering tile {done}/{total}…", "done" to done, "total" to total)
+                                } else {
+                                    tr("Rendering for export…")
+                                }
+                                "finish", "save" -> tr("Saving…")
+                                else -> null
+                            }
+                            viewModelScope.launch {
+                                if (exporting) {
+                                    exportProgress = progress
+                                    if (text != null) message = Message(text)
+                                }
+                            }
+                        },
+                    )
                 }
-                val uri = withContext(Dispatchers.IO) { publish(out) }
-                message = Message(tr("Saved to Pictures/Negs"), share = uri)
+                val uri = withContext(Dispatchers.IO) { publish(out, options.format.mime) }
+                message = Message(tr("Saved to Pictures/Negs"), share = uri, shareMime = options.format.mime)
             } catch (e: Exception) {
-                message = Message(tr("Export failed: {message}", "message" to e.message), error = true)
+                if (e.message?.contains("cancelled", ignoreCase = true) == true ||
+                    e.message?.contains("canceled", ignoreCase = true) == true ||
+                    cancelFile.exists()
+                ) {
+                    message = Message(tr("Export cancelled"))
+                } else {
+                    message = Message(tr("Export failed: {message}", "message" to e.message), error = true)
+                }
             } finally {
                 exporting = false
+                exportProgress = null
+                exportCancelFile = null
+                cancelFile.delete()
                 // The preview's frame comes back at its own size.
                 lastKey = null
                 dirty.trySend(Unit)
@@ -648,10 +985,10 @@ class Editor(app: Application) : AndroidViewModel(app) {
     }
 
     /** Copies the exported file into the photo library (Pictures/Negs). */
-    private fun publish(file: File): Uri {
+    private fun publish(file: File, mime: String = "image/jpeg"): Uri {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
             put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Negs")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
@@ -664,9 +1001,9 @@ class Editor(app: Application) : AndroidViewModel(app) {
         return uri
     }
 
-    fun shareIntent(uri: Uri): Intent = Intent.createChooser(
+    fun shareIntent(uri: Uri, mime: String = "image/jpeg"): Intent = Intent.createChooser(
         Intent(Intent.ACTION_SEND).apply {
-            type = "image/jpeg"
+            type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         },
@@ -725,11 +1062,13 @@ class Editor(app: Application) : AndroidViewModel(app) {
     fun setMatch(on: Boolean) {
         prefs.edit().putBoolean("matchNewRaws", on).apply()
         if (on == (match != null)) return
-        if (on) {
-            match = Match()
-            edit = edit.copy(params = edit.params.with("prep.exposure_ev", 0.0.json()))
-        } else {
-            match = null
+        withUndo {
+            if (on) {
+                match = Match()
+                edit = edit.copy(params = edit.params.with("prep.exposure_ev", 0.0.json()))
+            } else {
+                match = null
+            }
         }
         changed()
     }
@@ -844,27 +1183,109 @@ class Editor(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Loads a border's texture at about the screen's size (the strip is
-     * 3800 × 3500, 53 MB whole). Films without an edge print get the
-     * generic strip.
+     * Loads a border's texture at about the screen's size. For 35mm strips,
+     * checks the local cache first, then pre-rendered assets (backwards
+     * compatibility), and otherwise asks the engine to render the strip
+     * procedurally (`border_preview`).
      */
     fun wantTexture(key: String) {
         if (borderTexture?.first == key || textureLoading == key) return
         val data = dataDir ?: return
         textureLoading = key
         viewModelScope.launch {
-            val bitmap = withContext(Dispatchers.IO) {
-                var file = File(data, key)
-                if (!file.exists() && key.startsWith("borders/35mm/")) file = File(file.parentFile, "generic.png")
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(file.path, bounds)
-                var sample = 1
-                val long = max(bounds.outWidth, bounds.outHeight)
-                while (long / (sample * 2) >= memory.previewLongSide * 3 / 4) sample *= 2
-                BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+            try {
+                val bitmap = if (key.startsWith("borders/35mm/")) {
+                    load35mmTexture(data, key)
+                } else {
+                    withContext(Dispatchers.IO) { decodeDownsampled(File(data, key)) }
+                }
+                if (bitmap != null) borderTexture = key to bitmap
+            } catch (e: Exception) {
+                Log.w(Engine.TAG, "border texture $key: ${e.message}")
+            } finally {
+                if (textureLoading == key) textureLoading = null
             }
-            if (textureLoading == key) textureLoading = null
-            if (bitmap != null) borderTexture = key to bitmap
+        }
+    }
+
+    private suspend fun load35mmTexture(data: File, key: String): Bitmap? {
+        val parts = key.removePrefix("borders/35mm/").split('/')
+        val format = parts.getOrNull(0) ?: return null
+        val film = parts.getOrNull(1)?.removeSuffix(".png") ?: return null
+        val cachedFile = File(context.cacheDir, "borders/${format}_${film}.png")
+        if (withContext(Dispatchers.IO) { cachedFile.isFile }) {
+            val decoded = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(cachedFile.path) }
+            if (decoded != null) return decoded
+            withContext(Dispatchers.IO) { cachedFile.delete() }
+        }
+        val preRendered = File(data, key)
+        if (withContext(Dispatchers.IO) { preRendered.isFile }) {
+            return withContext(Dispatchers.IO) { decodeDownsampled(preRendered) }
+        }
+        val stripLengthMm = if (format == "full") 38.0 else 19.0
+        val targetLong = (memory.previewLongSide * 3 / 4).coerceIn(768, 1600)
+        val pxPerMm = (targetLong / max(stripLengthMm, 35.0)).coerceIn(16.0, 48.0)
+        val generated = runCatching {
+            withContext(Dispatchers.IO) { cachedFile.parentFile?.mkdirs() }
+            engine.call(
+                "border_preview",
+                buildJsonObject {
+                    put("film", film)
+                    put("format", format)
+                    put("px_per_mm", pxPerMm)
+                    put("output", cachedFile.path)
+                },
+                urgent = false,
+            )
+            withContext(Dispatchers.IO) { BitmapFactory.decodeFile(cachedFile.path) }
+        }.onFailure { Log.w(Engine.TAG, "border_preview $format/$film: ${it.message}") }.getOrNull()
+        if (generated != null) return generated
+        val generic = File(data, "borders/35mm/$format/generic.png")
+        return withContext(Dispatchers.IO) { if (generic.isFile) decodeDownsampled(generic) else null }
+    }
+
+    private fun decodeDownsampled(file: File): Bitmap? {
+        if (!file.isFile) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, bounds)
+        val long = max(bounds.outWidth, bounds.outHeight)
+        if (long <= 0) return null
+        var sample = 1
+        while (long / (sample * 2) >= memory.previewLongSide * 3 / 4) sample *= 2
+        return BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
+    // ---- Histogram -------------------------------------------------------------
+
+    fun chooseShowHistogram(on: Boolean) {
+        showHistogram = on
+        prefs.edit().putBoolean("histogram", on).apply()
+        if (!on) {
+            histogramJob?.cancel()
+            histogram = null
+        } else {
+            scheduleHistogram()
+        }
+    }
+
+    private fun scheduleHistogram() {
+        histogramJob?.cancel()
+        if (!showHistogram) {
+            histogram = null
+            return
+        }
+        val bmp = frame?.bitmap ?: run {
+            histogram = null
+            return
+        }
+        val cut = crop
+        histogramJob = viewModelScope.launch {
+            val computed = withContext(Dispatchers.Default) {
+                runCatching { HistogramCalculator.compute(bmp, cut) }.getOrNull()
+            }
+            if (showHistogram && frame?.bitmap === bmp && crop == cut) {
+                histogram = computed
+            }
         }
     }
 
@@ -1038,7 +1459,9 @@ class Editor(app: Application) : AndroidViewModel(app) {
                     if (catalog?.stock(film) == null || catalog?.stock(paper) == null) {
                         throw PresetError(tr("This version of Negs doesn’t have the preset’s film or paper."))
                     }
-                    edit = Edit(film, paper, r["params"] as JsonObject)
+                    withUndo {
+                        edit = Edit(film, paper, r["params"] as JsonObject)
+                    }
                     changed()
                     appliedPreset = PresetName.key(preset.name)
                     message = Message(tr("Applied “{name}”.", "name" to preset.name))
@@ -1302,6 +1725,9 @@ class Editor(app: Application) : AndroidViewModel(app) {
      * next render starts it again.
      */
     fun trimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && photo != null) {
+            flushSaveSession()
+        }
         if (!::engine.isInitialized) return
         viewModelScope.launch {
             try {
@@ -1366,6 +1792,13 @@ class Editor(app: Application) : AndroidViewModel(app) {
             else -> tr("No reliable brightness match with these settings.") to false
         }
 
-        val RAW_EXTENSIONS = setOf("dng", "raf", "arw", "nef", "cr2", "cr3", "rw2", "orf", "pef", "srw", "nrw", "raw", "rwl", "3fr", "iiq", "erf", "srf", "sr2", "x3f", "mrw", "kdc", "dcr")
+        private fun mergeJsonObjects(defaults: JsonObject, saved: JsonObject): JsonObject {
+            val merged = defaults.toMutableMap()
+            for ((k, v) in saved) {
+                val def = defaults[k]
+                merged[k] = if (def is JsonObject && v is JsonObject) mergeJsonObjects(def, v) else v
+            }
+            return JsonObject(merged)
+        }
     }
 }

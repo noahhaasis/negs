@@ -38,8 +38,16 @@ Its own process is the resource management the browser didn't give us:
 - `MemoryPolicy.kt` sets limits from measured RAM (`ActivityManager`), not the
   web's `pointer: coarse`: the GPU admission budget (2/5 of RAM, through
   `SPEKTRAFILM_WGPU_MEMORY_LIMIT_MB`), the diffusion FFT grid budget (160 MiB
-  under 6 GB, 512 MiB under 10 GB, exact above), and previews at the
-  screen's size.
+  under 6 GB, 512 MiB under 10 GB, exact above), bounded preview decoding,
+  and previews at the screen's size.
+- Full-resolution exports use the engine's memory-bounded `export_tiled`
+  command directly to disk (no full-size preview write), with streaming
+  progress updates, cooperative cancellation, and format/quality/colour-space/
+  bit-depth/metadata options.
+- 35mm border previews are rendered on demand via `border_preview` from
+  `material.png` instead of bundling ~50 MB of pre-rendered border PNGs.
+- Editor state includes undo/redo, live film/output histogram, control help
+  tooltips, horizontal flip, and process-death restoration.
 
 Engine changes: `target_os = "android"` joins Linux in the Vulkan cfgs
 (capacity checks, software-adapter rejection) and joins Windows/wasm in using
@@ -122,13 +130,11 @@ string the app shows has a translation and every app-own entry is used.
 
 ## Not done yet
 
-- Help texts (the controls' `help` isn't shown, so isn't translated either).
 - Presets: drag to sort; negative scans' preset rules (the app has no
   negative scan).
-- The crop isn't kept per photo (the web app doesn't either); no flip.
+- The crop isn't kept per photo (the web app doesn't either).
 - Thumbnails run at the interactive slot; a settled `preview_long_side` in
   the helper would keep the preview's resample identical to the web's.
-- APK size (137 MB debug): 50 MB border PNGs and 21 MB LUTs.
+- Remaining APK size: 21 MB LUTs (the 50 MB pre-rendered 35mm border PNGs
+  have been replaced by on-demand `border_preview` rendering).
 - Comparing Android exports with the Linux/Windows Vulkan goldens.
-- The export's render writes its full-size RGBA preview file (≈100 MB at
-  24 MP) that nothing reads; the helper has no way to skip it yet.

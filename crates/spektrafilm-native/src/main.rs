@@ -337,6 +337,21 @@ enum Command {
         /// Maximum per-tile overlap halo in pixels (defaults to 384).
         #[serde(default)]
         max_halo: Option<u32>,
+        /// Emit streaming JSON-line progress updates on stdout before the final result.
+        #[serde(default)]
+        progress: bool,
+        /// Optional sentinel file path; if it exists on disk, abort export cooperatively.
+        #[serde(default)]
+        cancel_path: Option<PathBuf>,
+    },
+    /// Procedurally render a 35mm film strip preview PNG for a stock and format.
+    BorderPreview {
+        film: String,
+        /// "full" (3:2) or "half" (3:4).
+        format: String,
+        /// Target resolution in pixels per millimetre (e.g. 32.0 -> ~1216x1120).
+        px_per_mm: f32,
+        output: PathBuf,
     },
 }
 
@@ -603,7 +618,7 @@ fn catalog(data: &Path) -> Result<Value> {
         data.display()
     );
     catalog["protocol"] = json!(1);
-    catalog["capabilities"] = json!({"save_options": true, "crop_after_post": true, "color_space": true, "presets": true, "input_interpretation": true, "preview_color_space": true, "tone_curve": true, "place_exposure": true, "brightness_reference": true, "export_tiled": true});
+    catalog["capabilities"] = json!({"save_options": true, "crop_after_post": true, "color_space": true, "presets": true, "input_interpretation": true, "preview_color_space": true, "tone_curve": true, "place_exposure": true, "brightness_reference": true, "export_tiled": true, "export_tiled_progress": true, "border_preview": true});
     // What a preset leaves as it is: a preset's thumbnail changes only with these.
     catalog["preset_kept"] = json!(presets::KEPT);
     Ok(catalog)
@@ -1036,7 +1051,17 @@ impl Session {
         Ok(self.negative_frame.get_or_insert_with(|| spektrafilm_core::negative::analysis_frame(&source.image)).clone())
     }
 
+    #[cfg(test)]
     fn handle(&mut self, request: Request, data: &Path) -> Result<Value> {
+        self.handle_with_progress(request, data, &mut |_, _, _| {})
+    }
+
+    fn handle_with_progress(
+        &mut self,
+        request: Request,
+        data: &Path,
+        on_progress: &mut dyn FnMut(&str, usize, usize),
+    ) -> Result<Value> {
         match request.command {
             Command::Catalog => catalog(data),
             Command::BalancePrint { film, paper, params } => {
@@ -1432,6 +1457,8 @@ impl Session {
                 fit,
                 target_tile_pixels,
                 max_halo,
+                progress,
+                cancel_path,
             } => {
                 // Release cached preview working copies & GPU film cache before
                 // full-resolution tiled export so low-RAM phones keep headroom.
@@ -1471,7 +1498,7 @@ impl Session {
                     fit,
                     save_options,
                 };
-                let report = spektrafilm_core::tiled_export::export_tiled_to_file(
+                let report = spektrafilm_core::tiled_export::export_tiled_to_file_with_progress(
                     &input,
                     &output,
                     &film,
@@ -1482,6 +1509,12 @@ impl Session {
                     backend.as_ref(),
                     target_pixels,
                     halo_cap,
+                    |stage, done, total| {
+                        if progress {
+                            on_progress(stage, done, total);
+                        }
+                    },
+                    || cancel_path.as_ref().is_some_and(|p| p.exists()),
                 )?;
                 Ok(json!({
                     "saved": output,
@@ -1501,6 +1534,45 @@ impl Session {
                     "render_ms": report.render_ms,
                     "finish_ms": report.finish_ms,
                     "elapsed_ms": report.elapsed_ms,
+                }))
+            }
+            Command::BorderPreview {
+                film,
+                format,
+                px_per_mm,
+                output,
+            } => {
+                let started = Instant::now();
+                ensure!(
+                    px_per_mm.is_finite() && (4.0..=150.0).contains(&px_per_mm),
+                    "Invalid px_per_mm: {px_per_mm}"
+                );
+                let format = match format.as_str() {
+                    "full" => spektrafilm_io::border::FilmFormat::Full,
+                    "half" => spektrafilm_io::border::FilmFormat::Half,
+                    _ => bail!("Unknown 35mm format: {format}"),
+                };
+                let strip = spektrafilm_io::film35::Strip::load(data, &film, format)?;
+                let image = strip.preview(px_per_mm);
+                if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("Creating directory for {}", output.display()))?;
+                }
+                let tmp = output.with_extension("png.tmp");
+                if let Err(err) = image.save_with_format(&tmp, image::ImageFormat::Png) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err).with_context(|| format!("Writing {}", tmp.display()));
+                }
+                if let Err(err) = std::fs::rename(&tmp, &output) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err).with_context(|| {
+                        format!("Renaming {} to {}", tmp.display(), output.display())
+                    });
+                }
+                Ok(json!({
+                    "width": image.width(),
+                    "height": image.height(),
+                    "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                 }))
             }
             Command::Render {
@@ -1986,7 +2058,16 @@ fn main() -> Result<()> {
             .and_then(|v| v["id"].as_u64())
             .unwrap_or(0);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {
-            session.handle(parse_request(&line)?, &data)
+            session.handle_with_progress(parse_request(&line)?, &data, &mut |stage, done, total| {
+                let update = json!({
+                    "id": id,
+                    "progress": {"stage": stage, "done": done, "total": total},
+                });
+                if serde_json::to_writer(&mut stdout, &update).is_ok() {
+                    let _ = writeln!(stdout);
+                    let _ = stdout.flush();
+                }
+            })
         }))
         .unwrap_or_else(|_| {
             // A panicked GPU/decoder may have invalidated its cached state.
@@ -3194,6 +3275,194 @@ mod tests {
         }, &data).unwrap();
         let img = image::open(&saved).unwrap();
         assert_eq!((img.width(), img.height()), (120, 80));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn border_preview_renders_35mm_png_and_validates_inputs() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let dir = std::env::temp_dir().join(format!("negs-border-preview-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("nested/portra400_full.png");
+
+        let cat = catalog(&data).unwrap();
+        assert_eq!(cat["capabilities"]["border_preview"], true);
+        assert_eq!(cat["capabilities"]["export_tiled_progress"], true);
+
+        let mut session = Session::default();
+        let response = session
+            .handle(
+                Request {
+                    id: 1,
+                    command: Command::BorderPreview {
+                        film: "kodak_portra_400".into(),
+                        format: "full".into(),
+                        px_per_mm: 10.0,
+                        output: output.clone(),
+                    },
+                },
+                &data,
+            )
+            .unwrap();
+        assert_eq!((response["width"].as_u64(), response["height"].as_u64()), (Some(380), Some(350)));
+        assert!(response["elapsed_ms"].as_f64().is_some());
+        assert!(!output.with_extension("png.tmp").exists());
+        let img = image::open(&output).unwrap();
+        assert_eq!((img.width(), img.height()), (380, 350));
+        assert!(img.color().has_alpha());
+
+        let bad_fmt = session.handle(
+            Request {
+                id: 2,
+                command: Command::BorderPreview {
+                    film: "kodak_portra_400".into(),
+                    format: "panorama".into(),
+                    px_per_mm: 10.0,
+                    output: dir.join("bad.png"),
+                },
+            },
+            &data,
+        );
+        assert!(bad_fmt.unwrap_err().to_string().contains("Unknown 35mm format"));
+
+        let bad_scale = session.handle(
+            Request {
+                id: 3,
+                command: Command::BorderPreview {
+                    film: "kodak_portra_400".into(),
+                    format: "full".into(),
+                    px_per_mm: 2.0,
+                    output: dir.join("bad_scale.png"),
+                },
+            },
+            &data,
+        );
+        assert!(bad_scale.unwrap_err().to_string().contains("Invalid px_per_mm"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_tiled_streams_progress_and_honours_cancel_path() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let dir = std::env::temp_dir().join(format!("negs-tiled-progress-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("input.png");
+        let (w, h) = (64u32, 48u32);
+        let pixels = (0..w as usize * h as usize * 3)
+            .map(|i| ((i * 37) % 255) as spektrafilm_math::Scalar / 255.0)
+            .collect();
+        spektrafilm_io::save_image(&ImageBuf::from_data(w, h, pixels), &input, None).unwrap();
+
+        let mut params = RuntimeParams::default();
+        params.film_render.grain.active = false;
+
+        let mut session = Session::default();
+        let output = dir.join("out.jpg");
+        let mut events: Vec<(String, usize, usize)> = Vec::new();
+        let result = session
+            .handle_with_progress(
+                Request {
+                    id: 1,
+                    command: Command::ExportTiled {
+                        input: input.clone(),
+                        film: "kodak_portra_400".into(),
+                        paper: "kodak_portra_endura".into(),
+                        params: Box::new(params.clone()),
+                        output: output.clone(),
+                        save_options: Default::default(),
+                        crop_after_post: true,
+                        border: None,
+                        border_options: BorderOptions::default(),
+                        instagram: false,
+                        crop: None,
+                        rotate_cw: 0,
+                        flip: false,
+                        fit: None,
+                        target_tile_pixels: None,
+                        max_halo: None,
+                        progress: true,
+                        cancel_path: None,
+                    },
+                },
+                &data,
+                &mut |stage, done, total| events.push((stage.to_owned(), done, total)),
+            )
+            .unwrap();
+        assert_eq!((result["output_width"].as_u64(), result["output_height"].as_u64()), (Some(64), Some(48)));
+        assert!(output.exists());
+        assert_eq!(events.first().map(|(s, d, t)| (s.as_str(), *d, *t)), Some(("decode", 0, 0)));
+        assert_eq!(events.last().map(|(s, d, t)| (s.as_str(), *d, *t)), Some(("finish", 1, 1)));
+        assert!(events.iter().any(|(s, d, t)| s == "tiles" && *d == *t && *t == 1));
+
+        // When progress == false, callback must not be invoked.
+        let output_silent = dir.join("silent.jpg");
+        let mut silent_events = 0usize;
+        session
+            .handle_with_progress(
+                Request {
+                    id: 2,
+                    command: Command::ExportTiled {
+                        input: input.clone(),
+                        film: "kodak_portra_400".into(),
+                        paper: "kodak_portra_endura".into(),
+                        params: Box::new(params.clone()),
+                        output: output_silent.clone(),
+                        save_options: Default::default(),
+                        crop_after_post: true,
+                        border: None,
+                        border_options: BorderOptions::default(),
+                        instagram: false,
+                        crop: None,
+                        rotate_cw: 0,
+                        flip: false,
+                        fit: None,
+                        target_tile_pixels: None,
+                        max_halo: None,
+                        progress: false,
+                        cancel_path: None,
+                    },
+                },
+                &data,
+                &mut |_, _, _| silent_events += 1,
+            )
+            .unwrap();
+        assert_eq!(silent_events, 0);
+
+        // Pre-existing cancel sentinel aborts export cleanly without writing output.
+        let cancel_file = dir.join("cancel.flag");
+        std::fs::write(&cancel_file, b"1").unwrap();
+        let output_cancelled = dir.join("cancelled.jpg");
+        let err = session
+            .handle_with_progress(
+                Request {
+                    id: 3,
+                    command: Command::ExportTiled {
+                        input,
+                        film: "kodak_portra_400".into(),
+                        paper: "kodak_portra_endura".into(),
+                        params: Box::new(params),
+                        output: output_cancelled.clone(),
+                        save_options: Default::default(),
+                        crop_after_post: true,
+                        border: None,
+                        border_options: BorderOptions::default(),
+                        instagram: false,
+                        crop: None,
+                        rotate_cw: 0,
+                        flip: false,
+                        fit: None,
+                        target_tile_pixels: None,
+                        max_halo: None,
+                        progress: true,
+                        cancel_path: Some(cancel_file),
+                    },
+                },
+                &data,
+                &mut |_, _, _| {},
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("Export cancelled"), "{err}");
+        assert!(!output_cancelled.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

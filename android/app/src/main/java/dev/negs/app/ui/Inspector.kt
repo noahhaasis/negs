@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -29,10 +30,13 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -40,7 +44,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -56,6 +60,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -71,9 +77,10 @@ import dev.negs.app.Control
 import dev.negs.app.Controls
 import dev.negs.app.Editor
 import dev.negs.app.ExposureOffset
+import dev.negs.app.Group
+import dev.negs.app.HelpTexts
 import dev.negs.app.MatchNote
 import dev.negs.app.MatchSwitch
-import dev.negs.app.Group
 import dev.negs.app.Section
 import dev.negs.app.Slider
 import dev.negs.app.Stock
@@ -84,10 +91,12 @@ import dev.negs.app.json
 import dev.negs.app.number
 import dev.negs.app.text
 import dev.negs.app.tr
+import kotlin.math.abs
 
 /** The sheet's tabs and their contents (web/app.js TABS, buildControls). */
 object Inspector {
     private val sections = Controls.PREP + Controls.LAB + Controls.OUTPUT
+    private val VIGNETTE_SHAPE_PATHS = setOf("vignette.midpoint", "vignette.roundness", "vignette.feather")
 
     fun tabs(editor: Editor): List<String> {
         val order = listOf("Prep", "Stock") + (Controls.LAB + Controls.OUTPUT).map { it.tab } + "Presets"
@@ -109,13 +118,28 @@ object Inspector {
             return
         }
         val open = remember { mutableStateMapOf<String, Boolean>() }
-        LazyColumn(modifier.fillMaxWidth(), contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 24.dp)) {
-            if (tab == "Stock") stockItems(editor)
-            else sections.filter { it.tab == tab && (!it.raw || editor.raw) }.forEach { section -> sectionItems(editor, section, open) }
+        var helpDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
+        val showHelp: (String, String) -> Unit = { title, body -> helpDialog = title to body }
+
+        LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            if (tab == "Stock") stockItems(editor, showHelp)
+            else sections.filter { it.tab == tab && (!it.raw || editor.raw) }.forEach { section -> sectionItems(editor, section, open, showHelp) }
+        }
+
+        helpDialog?.let { (title, body) ->
+            AlertDialog(
+                onDismissRequest = { helpDialog = null },
+                title = { Text(title, color = Palette.fg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+                text = { Text(tr(body), color = Palette.muted, fontSize = 14.sp, lineHeight = 20.sp) },
+                confirmButton = { TextButton(onClick = { helpDialog = null }) { Text(tr("OK"), color = Palette.accent) } },
+                containerColor = Palette.panel,
+            )
         }
     }
 
-    private fun LazyListScope.sectionItems(editor: Editor, section: Section, open: MutableMap<String, Boolean>) {
+    private fun LazyListScope.sectionItems(
+        editor: Editor, section: Section, open: MutableMap<String, Boolean>, showHelp: (String, String) -> Unit,
+    ) {
         val skipped = section.print && editor.get("io.scan_film").bool() == true
         item(key = "h:${section.title}") {
             Text(
@@ -130,20 +154,20 @@ object Inspector {
         }
         val loose = section.controls.filter { shows(editor, it, basic = !it.advanced) }
         items(loose, key = { "c:${section.title}:${it.label}:${(it as? Slider)?.path ?: ""}" }) { control ->
-            Box(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) { ControlRow(editor, control, enabled = !skipped) }
+            Box(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) { ControlRow(editor, control, enabled = !skipped, showHelp = showHelp) }
         }
         for (group in section.groups) {
             if (!groupShows(editor, group)) continue
             val id = "${section.title}/${group.title}"
             item(key = "g:$id") {
-                GroupHeader(editor, group, open[id] ?: group.open, enabled = !skipped) { open[id] = !(open[id] ?: group.open) }
+                GroupHeader(editor, group, open[id] ?: group.open, enabled = !skipped, showHelp = showHelp) { open[id] = !(open[id] ?: group.open) }
             }
             if (open[id] ?: group.open) {
                 val shown = group.controls.withIndex().filter { (i, c) -> shows(editor, c, basic = i < group.basic) }.map { it.value }
                 val active = group.enable == null || editor.get(group.enable).bool() == true
                 items(shown, key = { "c:$id:${it.label}:${pathOf(it)}" }) { control ->
                     Box(Modifier.padding(start = 32.dp, end = 14.dp, top = 4.dp, bottom = 4.dp)) {
-                        ControlRow(editor, control, enabled = active && !skipped)
+                        ControlRow(editor, control, enabled = active && !skipped, showHelp = showHelp)
                     }
                 }
             }
@@ -170,7 +194,7 @@ object Inspector {
         is Choice -> editor.isModified(c.path)
         is ColorFilters -> editor.isModified(c.path)
         is StockLane -> editor.get(c.path) != null
-        is ExposureOffset -> kotlin.math.abs(editor.exposureOffset()) > 1e-6
+        is ExposureOffset -> abs(editor.exposureOffset()) > 1e-6
         else -> false
     }
 
@@ -203,13 +227,37 @@ object Inspector {
     }
 
     @Composable
-    private fun GroupHeader(editor: Editor, group: Group, expanded: Boolean, enabled: Boolean, toggle: () -> Unit) {
+    private fun HelpIcon(title: String, help: String?, showHelp: (String, String) -> Unit) {
+        if (help == null) return
+        Box(
+            Modifier.clip(CircleShape)
+                .clickable { showHelp(title, help) }
+                .padding(4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Outlined.Info,
+                contentDescription = tr("About {label}", "label" to title),
+                tint = Palette.faint,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+    }
+
+    @Composable
+    private fun GroupHeader(
+        editor: Editor, group: Group, expanded: Boolean, enabled: Boolean,
+        showHelp: (String, String) -> Unit, toggle: () -> Unit,
+    ) {
+        val title = tr(group.title)
         Row(
             Modifier.fillMaxWidth().clickable(onClick = toggle).padding(horizontal = 14.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = Palette.faint, modifier = Modifier.size(18.dp))
-            Text(tr(group.title), fontWeight = FontWeight.SemiBold, fontSize = 14.sp, modifier = Modifier.padding(start = 6.dp).weight(1f))
+            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, modifier = Modifier.padding(start = 6.dp))
+            HelpIcon(title, group.helpText(), showHelp)
+            Spacer(Modifier.weight(1f))
             val enable = group.enable
             if (enable != null) {
                 Switch(
@@ -228,36 +276,47 @@ object Inspector {
     )
 
     @Composable
-    private fun ControlRow(editor: Editor, c: Control, enabled: Boolean) {
+    private fun ControlRow(editor: Editor, c: Control, enabled: Boolean, showHelp: (String, String) -> Unit) {
+        val help = c.helpText(matched = editor.matchActive())
         when (c) {
-            is Slider -> SliderRow(
-                tr(c.label), editor.get(c.path).number() ?: editor.defaultValue(c.path).number() ?: c.min,
-                c.min, c.max, c.step, enabled, editor.isModified(c.path),
-                onReset = { editor.defaultValue(c.path)?.let { editor.set(c.path, it) } },
-                onChange = { v, moving -> editor.set(c.path, v.json(), moving) },
-                onDone = editor::settle,
-            )
+            is Slider -> {
+                val vignetteActive = c.path !in VIGNETTE_SHAPE_PATHS || abs(editor.get("vignette.amount").number() ?: 0.0) > 1e-6
+                SliderRow(
+                    tr(c.label), editor.get(c.path).number() ?: editor.defaultValue(c.path).number() ?: c.min,
+                    c.min, c.max, c.step, enabled && vignetteActive, editor.isModified(c.path),
+                    help = help, showHelp = showHelp,
+                    onReset = { editor.defaultValue(c.path)?.let { editor.set(c.path, it) } },
+                    onChange = { v, moving -> editor.set(c.path, v.json(), moving) },
+                    onDone = editor::settle,
+                )
+            }
             is StockLane -> {
                 val defaults = editor.stockDefaults(c.path)
                 SliderRow(
                     tr(if (editor.filmIsBW()) c.bw ?: c.label else c.label),
                     editor.stockValues(c.path).getOrNull(c.index) ?: 0.0, c.min, c.max, c.step, enabled,
                     editor.get(c.path) != null,
+                    help = help, showHelp = showHelp,
                     onReset = { defaults.getOrNull(c.index)?.let { editor.setStock(c.path, c.index, it, false) } },
                     onChange = { v, moving -> editor.setStock(c.path, c.index, v, moving) },
                     onDone = editor::settle,
                 )
             }
-            is Toggle -> SwitchRow(tr(c.label), editor.get(c.path).bool() == true, enabled) { editor.set(c.path, it.json()) }
-            is Choice -> ChoiceRow(tr(c.label), editor.get(c.path).text() ?: "", c.options, enabled) { editor.set(c.path, it.json()) }
-            is Action -> OutlinedButton(onClick = editor::balancePrint, enabled = enabled && !editor.balancing) {
-                Text(if (editor.balancing) tr("Balancing…") else tr(c.label), color = Palette.fg)
+            is Toggle -> SwitchRow(tr(c.label), editor.get(c.path).bool() == true, enabled, help, showHelp) { editor.set(c.path, it.json()) }
+            is Choice -> ChoiceRow(tr(c.label), editor.get(c.path).text() ?: "", c.options, enabled, help, showHelp) { editor.set(c.path, it.json()) }
+            is Action -> Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = editor::balancePrint, enabled = enabled && !editor.balancing) {
+                    Text(if (editor.balancing) tr("Balancing…") else tr(c.label), color = Palette.fg)
+                }
+                Spacer(Modifier.width(4.dp))
+                HelpIcon(tr(c.label), help, showHelp)
             }
             is ColorFilters -> ColorFilterRow(editor, c.path, enabled)
-            is BorderControl -> BorderRow(editor, c)
-            is MatchSwitch -> SwitchRow(tr(c.label), editor.match != null, enabled) { editor.setMatch(it) }
+            is BorderControl -> BorderRow(editor, c, showHelp)
+            is MatchSwitch -> SwitchRow(tr(c.label), editor.match != null, enabled, help, showHelp) { editor.setMatch(it) }
             is ExposureOffset -> SliderRow(
                 tr(c.label), editor.exposureOffset(), -3.0, 3.0, 0.05, enabled, modified(editor, c),
+                help = help, showHelp = showHelp,
                 onReset = { editor.setExposureOffset(0.0, false) },
                 onChange = { v, moving -> editor.setExposureOffset(v, moving) },
                 onDone = editor::settle,
@@ -270,17 +329,22 @@ object Inspector {
     @Composable
     private fun SliderRow(
         label: String, value: Double, min: Double, max: Double, step: Double, enabled: Boolean, modified: Boolean,
+        help: String? = null, showHelp: ((String, String) -> Unit)? = null,
         onReset: () -> Unit, onChange: (Double, Boolean) -> Unit, onDone: () -> Unit, resettable: Boolean = true,
     ) {
-        Column(Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f)) {
             // A fixed height, and Reset's slot kept while hidden, so the first
             // change doesn't grow the row or slide the value along.
             Row(Modifier.height(28.dp), verticalAlignment = Alignment.CenterVertically) {
                 // Double tap the name to reset, as on desktop.
-                Text(
-                    label, color = if (modified) Palette.fg else Palette.muted, fontSize = 13.sp,
-                    modifier = Modifier.weight(1f).combinedClickable(onClick = {}, onDoubleClick = onReset),
-                )
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        label, color = if (modified) Palette.fg else Palette.muted, fontSize = 13.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false).combinedClickable(onClick = {}, onDoubleClick = onReset),
+                    )
+                    if (help != null && showHelp != null) HelpIcon(label, help, showHelp)
+                }
                 Text(
                     Controls.format(value, step), color = Palette.muted, fontSize = 12.sp,
                     style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
@@ -288,8 +352,8 @@ object Inspector {
                 if (resettable) {
                     Text(
                         tr("Reset"), color = Palette.faint, fontSize = 11.sp, lineHeight = 14.sp,
-                        modifier = Modifier.alpha(if (modified) 1f else 0f)
-                            .clickable(enabled = modified, onClick = onReset)
+                        modifier = Modifier.alpha(if (modified && enabled) 1f else 0f)
+                            .clickable(enabled = modified && enabled, onClick = onReset)
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                     )
                 }
@@ -307,18 +371,32 @@ object Inspector {
     }
 
     @Composable
-    private fun SwitchRow(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(label, color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+    private fun SwitchRow(
+        label: String, checked: Boolean, enabled: Boolean,
+        help: String? = null, showHelp: ((String, String) -> Unit)? = null,
+        onChange: (Boolean) -> Unit,
+    ) {
+        Row(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
+                if (help != null && showHelp != null) HelpIcon(label, help, showHelp)
+            }
             Switch(checked, onChange, enabled = enabled, colors = switchColors())
         }
     }
 
     @Composable
-    private fun ChoiceRow(label: String, value: String, options: List<String>, enabled: Boolean, onChange: (String) -> Unit) {
+    private fun ChoiceRow(
+        label: String, value: String, options: List<String>, enabled: Boolean,
+        help: String? = null, showHelp: ((String, String) -> Unit)? = null,
+        onChange: (String) -> Unit,
+    ) {
         var open by remember { mutableStateOf(false) }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(label, color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+        Row(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
+                if (help != null && showHelp != null) HelpIcon(label, help, showHelp)
+            }
             Box {
                 OutlinedButton(onClick = { open = true }, enabled = enabled) { Text(tr(Controls.optionTitle(value)), color = Palette.fg) }
                 DropdownMenu(open, onDismissRequest = { open = false }) {
@@ -335,15 +413,40 @@ object Inspector {
     private fun ColorFilterRow(editor: Editor, path: String, enabled: Boolean) {
         val current = editor.get(path).text() ?: "none"
         val glasses = editor.catalog?.colorFilters.orEmpty()
+        val bw = editor.filmIsBW()
+        val stops = editor.currentFilm()?.colorFilterStops?.get(current)
         Column {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Chip(tr("None"), current == "none", enabled, null) { editor.set(path, "none".json()) }
                 glasses.forEach { g -> Chip(tr(g.name), current == g.key, enabled, Color(g.colour)) { editor.set(path, g.key.json()) } }
             }
-            Text(
-                Controls.COLOR_FILTER_EFFECTS[current]?.let { tr(it) } ?: "", color = Palette.faint, fontSize = 12.sp,
-                modifier = Modifier.padding(top = 6.dp),
-            )
+            val effect = Controls.COLOR_FILTER_EFFECTS[current]?.let { tr(it) } ?: ""
+            if (effect.isNotEmpty()) {
+                val suffix = if (bw && stops != null && stops > 0.0) " (+${Controls.format(stops, 0.1)} EV)" else ""
+                Text(
+                    effect + suffix, color = Palette.faint, fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+            if (bw && stops != null && stops > 0.0) {
+                val filmName = editor.currentFilm()?.name ?: editor.edit.film
+                val autoExp = editor.get("camera.auto_exposure").bool() == true || editor.matchActive()
+                val formatted = Controls.format(stops, 0.1)
+                val singular = abs(stops - 1.0) < 0.05
+                val factorNote = when {
+                    autoExp && singular -> tr("Takes {stops} stop on {film}; auto exposure gives it.", "stops" to formatted, "film" to filmName)
+                    autoExp -> tr("Takes {stops} stops on {film}; auto exposure gives it.", "stops" to formatted, "film" to filmName)
+                    singular -> tr("Takes {stops} stop on {film}.", "stops" to formatted, "film" to filmName)
+                    else -> tr("Takes {stops} stops on {film}.", "stops" to formatted, "film" to filmName)
+                }
+                Text(factorNote, color = Palette.muted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+            }
+            if (!bw && current != "none") {
+                Text(
+                    tr("Taking filters are made for black-and-white film. On colour film this one tints the whole photograph."),
+                    color = Palette.accent, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
+                )
+            }
         }
     }
 
@@ -367,50 +470,81 @@ object Inspector {
 
     @OptIn(ExperimentalLayoutApi::class)
     @Composable
-    private fun BorderRow(editor: Editor, c: BorderControl) {
+    private fun BorderRow(editor: Editor, c: BorderControl, showHelp: (String, String) -> Unit) {
         val b = editor.border
         val on = b.enabled
         val label = tr(c.label)
-        when (c.field) {
-            BorderField.Enabled -> SwitchRow(label, b.enabled, true) { v -> editor.updateBorder { it.copy(enabled = v) } }
-            BorderField.Style -> FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                BorderStyle.entries.forEach { s -> Chip(tr(s.title), b.style == s, on, null) { editor.updateBorder { it.copy(style = s) } } }
+        val help = c.helpText()
+        Column(Modifier.fillMaxWidth()) {
+            when (c.field) {
+                BorderField.Enabled -> SwitchRow(label, b.enabled, true, help, showHelp) { v -> editor.updateBorder { it.copy(enabled = v) } }
+                BorderField.Style -> {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 6.dp)) {
+                        Text(label, color = Palette.muted, fontSize = 13.sp)
+                        HelpIcon(label, help, showHelp)
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BorderStyle.entries.forEach { s -> Chip(tr(s.title), b.style == s, on, null) { editor.updateBorder { it.copy(style = s) } } }
+                    }
+                }
+                BorderField.Width -> PercentRow(label, b.width, 0.0, 15.0, on, help = help, showHelp = showHelp) { v -> editor.updateBorder { it.copy(width = v) } }
+                BorderField.FilmWidth -> PercentRow(label, b.filmWidth, 0.0, 15.0, on, help = help, showHelp = showHelp) { v -> editor.updateBorder { it.copy(filmWidth = v) } }
+                BorderField.Line -> PercentRow(label, b.line, 0.05, 2.0, on, step = 0.05, help = help, showHelp = showHelp) { v -> editor.updateBorder { it.copy(line = v) } }
+                BorderField.Color -> SwatchRow(label, b.color, on, help, showHelp) { v -> editor.updateBorder { it.copy(color = v) } }
+                BorderField.LineColor -> SwatchRow(label, b.lineColor, on, help, showHelp) { v -> editor.updateBorder { it.copy(lineColor = v) } }
+                BorderField.Instagram -> SwitchRow(label, b.instagram, on, help, showHelp) { v -> editor.updateBorder { it.copy(instagram = v) } }
+                BorderField.Export -> SwitchRow(label, b.export, on, help, showHelp) { v -> editor.updateBorder { it.copy(export = v) } }
             }
-            BorderField.Width -> PercentRow(label, b.width, 0.0, 15.0, on) { v -> editor.updateBorder { it.copy(width = v) } }
-            BorderField.FilmWidth -> PercentRow(label, b.filmWidth, 0.0, 15.0, on) { v -> editor.updateBorder { it.copy(filmWidth = v) } }
-            BorderField.Line -> PercentRow(label, b.line, 0.05, 2.0, on, step = 0.05) { v -> editor.updateBorder { it.copy(line = v) } }
-            BorderField.Color -> SwatchRow(label, b.color, on) { v -> editor.updateBorder { it.copy(color = v) } }
-            BorderField.LineColor -> SwatchRow(label, b.lineColor, on) { v -> editor.updateBorder { it.copy(lineColor = v) } }
-            BorderField.Instagram -> SwitchRow(label, b.instagram, on) { v -> editor.updateBorder { it.copy(instagram = v) } }
-            BorderField.Export -> SwitchRow(label, b.export, on) { v -> editor.updateBorder { it.copy(export = v) } }
-        }
-        val size = editor.outputSize()
-        if (c.field == BorderField.Style && on && size != null && !b.fits(size.first, size.second)) {
-            Text(
-                tr("The 35mm strip needs a 3:2 or 3:4 photograph. Crop it to one of those to see it."),
-                color = Palette.faint, fontSize = 12.sp, modifier = Modifier.padding(top = 36.dp),
-            )
+            val size = editor.outputSize()
+            if (c.field == BorderField.Style && on && size != null && !b.fits(size.first, size.second)) {
+                Text(
+                    tr("The 35mm strip needs a 3:2 or 3:4 photograph. Crop it to one of those to see it."),
+                    color = Palette.faint, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
+                )
+            }
         }
     }
 
     /** A border width: a fraction of the long edge, shown in percent. */
     @Composable
-    private fun PercentRow(label: String, fraction: Double, min: Double, max: Double, enabled: Boolean, step: Double = 0.1, onChange: (Double) -> Unit) {
+    private fun PercentRow(
+        label: String, fraction: Double, min: Double, max: Double, enabled: Boolean, step: Double = 0.1,
+        help: String? = null, showHelp: ((String, String) -> Unit)? = null, onChange: (Double) -> Unit,
+    ) {
         SliderRow(
             label, fraction * 100, min, max, step, enabled, false,
+            help = help, showHelp = showHelp,
             onReset = {}, onChange = { v, _ -> onChange(v / 100) }, onDone = {}, resettable = false,
         )
     }
 
     @Composable
-    private fun SwatchRow(label: String, value: Int, enabled: Boolean, onChange: (Int) -> Unit) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(label, color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+    private fun swatchDescription(rgb: Int): String = when (rgb and 0xFFFFFF) {
+        0xFFFFFF -> tr("White")
+        0xF2EEE6 -> tr("Paper")
+        0x808080 -> tr("Grey")
+        0x000000 -> tr("Black")
+        else -> BorderSettings.hex(rgb)
+    }
+
+    @Composable
+    private fun SwatchRow(
+        label: String, value: Int, enabled: Boolean,
+        help: String? = null, showHelp: ((String, String) -> Unit)? = null,
+        onChange: (Int) -> Unit,
+    ) {
+        Row(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
+                if (help != null && showHelp != null) HelpIcon(label, help, showHelp)
+            }
             BorderSettings.SWATCHES.forEach { rgb ->
+                val desc = swatchDescription(rgb)
                 Box(
                     Modifier.padding(start = 8.dp).size(28.dp).clip(CircleShape)
                         .background(Color(0xFF000000 or rgb.toLong()))
                         .border(2.dp, if (rgb == value) Palette.accent else Palette.line, CircleShape)
+                        .semantics { contentDescription = desc }
                         .clickable(enabled = enabled) { onChange(rgb) },
                 )
             }
@@ -419,7 +553,7 @@ object Inspector {
 
     // ---- Stock --------------------------------------------------------------
 
-    private fun LazyListScope.stockItems(editor: Editor) {
+    private fun LazyListScope.stockItems(editor: Editor, showHelp: (String, String) -> Unit) {
         val catalog = editor.catalog ?: return
         item(key = "search") { StockSearch(editor) }
         val query = editor.stockQuery.trim().lowercase()
@@ -432,15 +566,112 @@ object Inspector {
             val favorites = starred.mapNotNull { listed[it] }
             return listOf(FAVORITES to favorites) + groups
         }
-        stockGrid("Film", withFavorites(catalog.filmGroups(editor.edit.film, editor.fotufilmFilms, editor.showNegsBuilt), editor.favoriteFilms), editor) { editor.chooseFilm(it.id) }
-        if (editor.get("io.scan_film").bool() != true) {
-            stockGrid("Paper", withFavorites(catalog.paperGroups(editor.edit.paper, editor.showNegsBuilt), editor.favoritePapers), editor) { editor.choosePaper(it.id) }
+        val film = editor.currentFilm()
+        val scanFilm = editor.get("io.scan_film").bool() == true
+        val showScanToggle = editor.advanced || editor.isModified("io.scan_film") || film?.positive == true
+
+        stockGrid(
+            title = "Film",
+            groups = withFavorites(catalog.filmGroups(editor.edit.film, editor.fotufilmFilms, editor.showNegsBuilt), editor.favoriteFilms),
+            editor = editor,
+            help = HelpTexts.FILM,
+            showHelp = showHelp,
+            headerExtras = {
+                val devTimes = film?.developmentTimes.orEmpty()
+                if (devTimes.size > 1) {
+                    item(key = "film-dev-time") {
+                        DevelopmentTimeRow(
+                            label = tr("Development time"),
+                            current = editor.get("film_render.development_time").number(),
+                            times = devTimes,
+                            help = HelpTexts.forPath("film_render.development_time"),
+                            showHelp = showHelp,
+                            onSelect = editor::setFilmDevelopmentTime,
+                        )
+                    }
+                }
+                if (showScanToggle) {
+                    item(key = "scan-film") {
+                        Box(Modifier.padding(horizontal = 14.dp, vertical = 2.dp)) {
+                            SwitchRow(
+                                label = tr("Scan film directly"),
+                                checked = scanFilm,
+                                enabled = true,
+                                help = HelpTexts.forPath("io.scan_film"),
+                                showHelp = showHelp,
+                                onChange = editor::setScanFilm,
+                            )
+                        }
+                    }
+                }
+            },
+        ) { editor.chooseFilm(it.id) }
+
+        if (!scanFilm) {
+            val paper = editor.currentPaper()
+            stockGrid(
+                title = "Paper",
+                groups = withFavorites(catalog.paperGroups(editor.edit.paper, editor.showNegsBuilt), editor.favoritePapers),
+                editor = editor,
+                help = HelpTexts.PAPER,
+                showHelp = showHelp,
+                headerExtras = {
+                    val devTimes = paper?.developmentTimes.orEmpty()
+                    if (devTimes.size > 1) {
+                        item(key = "paper-dev-time") {
+                            DevelopmentTimeRow(
+                                label = tr("Print development time"),
+                                current = editor.get("print_render.development_time").number(),
+                                times = devTimes,
+                                help = HelpTexts.forPath("print_render.development_time"),
+                                showHelp = showHelp,
+                                onSelect = editor::setPaperDevelopmentTime,
+                            )
+                        }
+                    }
+                },
+            ) { editor.choosePaper(it.id) }
         } else {
             item(key = "scanned") {
                 Text(
                     tr("Scanned directly: no paper."), color = Palette.faint, fontSize = 12.sp,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 )
+            }
+        }
+    }
+
+    @Composable
+    private fun DevelopmentTimeRow(
+        label: String, current: Double?, times: List<Double>,
+        help: String?, showHelp: (String, String) -> Unit, onSelect: (Double?) -> Unit,
+    ) {
+        var open by remember { mutableStateOf(false) }
+        val display = if (current == null) tr("Profile default") else tr("{n} min", "n" to Controls.format(current, 0.01))
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
+                HelpIcon(label, help, showHelp)
+            }
+            Box {
+                OutlinedButton(onClick = { open = true }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+                    Text(display, color = Palette.fg, fontSize = 13.sp)
+                }
+                DropdownMenu(open, onDismissRequest = { open = false }) {
+                    DropdownMenuItem(
+                        text = { Text(tr("Profile default")) },
+                        onClick = { onSelect(null); open = false },
+                    )
+                    times.forEach { t ->
+                        DropdownMenuItem(
+                            text = { Text(tr("{n} min", "n" to Controls.format(t, 0.01))) },
+                            onClick = { onSelect(t); open = false },
+                        )
+                    }
+                }
             }
         }
     }
@@ -460,16 +691,24 @@ object Inspector {
     /** The favourites' group, ahead of the others. */
     private const val FAVORITES = "★ Favorites"
 
-    private fun LazyListScope.stockGrid(title: String, groups: List<Pair<String, List<Stock>>>, editor: Editor, choose: (Stock) -> Unit) {
+    private fun LazyListScope.stockGrid(
+        title: String, groups: List<Pair<String, List<Stock>>>, editor: Editor,
+        help: String?, showHelp: (String, String) -> Unit,
+        headerExtras: LazyListScope.() -> Unit = {},
+        choose: (Stock) -> Unit,
+    ) {
         if (groups.all { it.second.isEmpty() }) return
         item(key = "t:$title") {
             val current = if (title == "Film") editor.edit.film else editor.edit.paper
+            val translated = tr(title)
             Row(Modifier.padding(start = 14.dp, end = 14.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(tr(title), fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text(translated, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                HelpIcon(translated, help, showHelp)
                 Spacer(Modifier.weight(1f))
                 Text(editor.catalog?.stock(current)?.name ?: current, color = Palette.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+        headerExtras()
         for ((group, stocks) in groups) {
             if (stocks.isEmpty()) continue
             item(key = "gt:$title:$group") {
@@ -535,7 +774,8 @@ object Inspector {
             ) {
                 if (thumbnail != null) {
                     val rotation = editor.rotation
-                    val image = remember(thumbnail.second, rotation) { editor.turned(thumbnail.second).asImageBitmap() }
+                    val flip = editor.flip
+                    val image = remember(thumbnail.second, rotation, flip) { editor.turned(thumbnail.second).asImageBitmap() }
                     Image(
                         image, stock.name, contentScale = ContentScale.Crop,
                         alpha = if (thumbnail.first == wanted) 1f else .55f,

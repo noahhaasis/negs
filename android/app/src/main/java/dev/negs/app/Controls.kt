@@ -14,6 +14,7 @@ sealed interface Control {
     val whenPath: String? get() = null
     val whenValue: String? get() = null
     val help: String? get() = null
+    fun helpText(matched: Boolean = false): String? = HelpTexts.forControl(this, matched)
 }
 
 data class Slider(
@@ -92,7 +93,9 @@ data class Group(
     val basic: Int = Int.MAX_VALUE,
     val open: Boolean = false,
     val colorFilter: Boolean = false,
-)
+) {
+    fun helpText(): String? = HelpTexts.forGroup(title)
+}
 
 data class Section(
     val title: String,
@@ -177,6 +180,7 @@ object Controls {
                 Slider("Spatial scale", "camera.diffusion_filter.spatial_scale", 0.1, 3.0, 0.01),
                 Slider("Halo warmth", "camera.diffusion_filter.halo_warmth", -1.5, 1.5, 0.01),
                 Slider("Core intensity", "camera.diffusion_filter.core_intensity", 0.0, 2.0, 0.01),
+                Slider("Core size", "camera.diffusion_filter.core_size", 0.1, 4.0, 0.05),
                 Slider("Halo intensity", "camera.diffusion_filter.halo_intensity", 0.0, 2.0, 0.01),
                 Slider("Bloom intensity", "camera.diffusion_filter.bloom_intensity", 0.0, 2.0, 0.01),
                 Slider("Halo size", "camera.diffusion_filter.halo_size", 0.1, 3.0, 0.01),

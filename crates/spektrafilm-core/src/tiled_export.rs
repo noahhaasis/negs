@@ -663,6 +663,14 @@ impl Default for ExportFinish {
     }
 }
 
+/// Progress snapshot reported during [`export_tiled_to_file_with_progress`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportProgress {
+    pub stage: &'static str,
+    pub done: usize,
+    pub total: usize,
+}
+
 /// Diagnostics returned by [`export_tiled_to_file`] / [`export_tiled_rgb8`].
 #[derive(Clone, Debug)]
 pub struct TiledExportReport {
@@ -883,7 +891,16 @@ pub fn export_tiled_rgb8(
     let mut used_backend = backend.name().to_owned();
     let t_pass1 = Instant::now();
     let grain_usm_sums = if two_pass_usm {
-        let sums = run_grain_usm_pass1(source, &pipeline, tiled_prep.as_ref(), ae_ev, &grid, backend)?;
+        let sums = run_grain_usm_pass1(
+            source,
+            &pipeline,
+            tiled_prep.as_ref(),
+            ae_ev,
+            &grid,
+            backend,
+            &mut || {},
+            &mut || false,
+        )?;
         Some(sums)
     } else {
         None
@@ -988,12 +1005,45 @@ pub fn export_tiled_to_file(
     output_path: &Path,
     film_name: &str,
     paper_name: &str,
+    params: RuntimeParams,
+    finish: ExportFinish,
+    data_dir: &Path,
+    backend: &dyn ComputeBackend,
+    target_tile_pixels: u64,
+    max_halo: u32,
+) -> Result<TiledExportReport> {
+    export_tiled_to_file_with_progress(
+        input_path,
+        output_path,
+        film_name,
+        paper_name,
+        params,
+        finish,
+        data_dir,
+        backend,
+        target_tile_pixels,
+        max_halo,
+        |_, _, _| {},
+        || false,
+    )
+}
+
+/// Full native tiled export with streaming progress updates (`"decode"`,
+/// `"tiles"`, `"finish"`) and cooperative cancellation checks.
+#[allow(clippy::too_many_arguments)]
+pub fn export_tiled_to_file_with_progress(
+    input_path: &Path,
+    output_path: &Path,
+    film_name: &str,
+    paper_name: &str,
     mut params: RuntimeParams,
     finish: ExportFinish,
     data_dir: &Path,
     backend: &dyn ComputeBackend,
     target_tile_pixels: u64,
     max_halo: u32,
+    mut on_progress: impl FnMut(&str, usize, usize),
+    mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<TiledExportReport> {
     let started = Instant::now();
     ensure!(
@@ -1017,6 +1067,11 @@ pub fn export_tiled_to_file(
     params.post = PostParams::default();
     params.vignette = VignetteParams::default();
 
+    if is_cancelled() {
+        return Err(anyhow::anyhow!("Export cancelled"));
+    }
+    on_progress("decode", 0, 0);
+
     let t_dec = Instant::now();
     let (source, input_colour, _) = ExportSource::open_path(
         input_path,
@@ -1028,6 +1083,10 @@ pub fn export_tiled_to_file(
     let source_kind = source.kind();
     let (full_w, full_h) = source.full_size();
     let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+
+    if is_cancelled() {
+        return Err(anyhow::anyhow!("Export cancelled"));
+    }
 
     params.io.apply_input_colour(&input_colour);
     let size = image_size::resolve(&params, (full_w, full_h), finish.crop.as_ref())?;
@@ -1080,13 +1139,36 @@ pub fn export_tiled_to_file(
     let straightened = finish.crop.is_some_and(|c| c.angle != 0.0);
     let min_halo = if straightened { 2 } else { 0 };
 
+    if is_cancelled() {
+        return Err(anyhow::anyhow!("Export cancelled"));
+    }
+
     let grid = TileGrid::plan_with_min_halo(work_w, work_h, &pipeline, target_tile_pixels, max_halo, min_halo);
     let total_tiles = grid.total();
     let two_pass_usm = needs_grain_usm_pass(&pipeline, &grid);
+    let total_steps = if two_pass_usm {
+        total_tiles as usize * 2
+    } else {
+        total_tiles as usize
+    };
+    let mut done_steps: usize = 0;
+    on_progress("tiles", 0, total_steps);
 
     let t_pass1 = Instant::now();
     let grain_usm_sums = if two_pass_usm {
-        Some(run_grain_usm_pass1(&source, &pipeline, tiled_prep.as_ref(), ae_ev, &grid, backend)?)
+        Some(run_grain_usm_pass1(
+            &source,
+            &pipeline,
+            tiled_prep.as_ref(),
+            ae_ev,
+            &grid,
+            backend,
+            &mut || {
+                done_steps += 1;
+                on_progress("tiles", done_steps, total_steps);
+            },
+            &mut is_cancelled,
+        )?)
     } else {
         None
     };
@@ -1121,6 +1203,9 @@ pub fn export_tiled_to_file(
         let has_vignette = !finish.vignette.is_identity();
         let mut out_rgb = vec![0u8; (work_w as usize) * (work_h as usize) * 3];
         for idx in 0..total_tiles {
+            if is_cancelled() {
+                return Err(anyhow::anyhow!("Export cancelled"));
+            }
             let tile = grid.tile(idx);
             let mut tile_buf = source.extract_rect(tile.ox, tile.oy, tile.padded_w, tile.padded_h)?;
             let mut tpipe = pipeline
@@ -1183,11 +1268,18 @@ pub fn export_tiled_to_file(
                 }
                 copy_scan_interior_to_rgb8(&scan, &tile, work_w as usize, &mut out_rgb);
             }
+            done_steps += 1;
+            on_progress("tiles", done_steps, total_steps);
         }
         let render_ms = t_ren.elapsed().as_secs_f64() * 1000.0;
         // Release source & prep before finishing/encoding to keep peak RSS low.
         drop(source);
         drop(tiled_prep);
+
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
+        on_progress("finish", total_steps, total_steps);
 
         let t_fin = Instant::now();
         let (mut rgb, mut w, mut h) = crop_flip_rotate_rgb8(
@@ -1225,7 +1317,14 @@ pub fn export_tiled_to_file(
                 h = bh;
             }
         }
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
         save_rgb8_with_options(&rgb, w, h, output_path, metadata.as_ref(), &save_options)?;
+        if is_cancelled() {
+            let _ = std::fs::remove_file(output_path);
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
         (w, h, render_ms, t_fin.elapsed().as_secs_f64() * 1000.0)
     } else if depth == 16 && !straightened && finish.fit.is_none() && finish.border.is_none() {
         // Compact 16-bit RGB16 accumulator (6 B/px, half of f32) for 16-bit PNG/TIFF.
@@ -1236,6 +1335,9 @@ pub fn export_tiled_to_file(
         let has_vignette = !finish.vignette.is_identity();
         let mut out_rgb16 = vec![0u16; (work_w as usize) * (work_h as usize) * 3];
         for idx in 0..total_tiles {
+            if is_cancelled() {
+                return Err(anyhow::anyhow!("Export cancelled"));
+            }
             let tile = grid.tile(idx);
             let mut tile_buf = source.extract_rect(tile.ox, tile.oy, tile.padded_w, tile.padded_h)?;
             let mut tpipe = pipeline
@@ -1275,10 +1377,17 @@ pub fn export_tiled_to_file(
                 stages::scanning::convert_output(&mut scan, encoding.space.name, target_space.name, encoding.encoded);
             }
             copy_scan_interior_to_rgb16(&scan, &tile, work_w as usize, &mut out_rgb16);
+            done_steps += 1;
+            on_progress("tiles", done_steps, total_steps);
         }
         let render_ms = t_ren.elapsed().as_secs_f64() * 1000.0;
         drop(source);
         drop(tiled_prep);
+
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
+        on_progress("finish", total_steps, total_steps);
 
         let t_fin = Instant::now();
         let (rgb16, w, h) = crop_flip_rotate_rgb16(
@@ -1289,7 +1398,14 @@ pub fn export_tiled_to_file(
             finish.flip,
             finish.rotate_cw,
         );
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
         save_rgb16_with_options(&rgb16, w, h, output_path, metadata.as_ref(), &save_options)?;
+        if is_cancelled() {
+            let _ = std::fs::remove_file(output_path);
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
         (w, h, render_ms, t_fin.elapsed().as_secs_f64() * 1000.0)
     } else if straightened {
         // Straightened crop: evaluate bilinear taps directly in f32/f64 per tile
@@ -1305,6 +1421,9 @@ pub fn export_tiled_to_file(
         let mut cropped_data = vec![from_f64(0.0); (cw as usize) * (ch as usize) * 3];
 
         for idx in 0..total_tiles {
+            if is_cancelled() {
+                return Err(anyhow::anyhow!("Export cancelled"));
+            }
             let tile = grid.tile(idx);
             let mut tile_buf = source.extract_rect(tile.ox, tile.oy, tile.padded_w, tile.padded_h)?;
             let mut tpipe = pipeline
@@ -1355,10 +1474,17 @@ pub fn export_tiled_to_file(
                         }
                     }
                 });
+            done_steps += 1;
+            on_progress("tiles", done_steps, total_steps);
         }
         let render_ms = t_ren.elapsed().as_secs_f64() * 1000.0;
         drop(source);
         drop(tiled_prep);
+
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
+        on_progress("finish", total_steps, total_steps);
 
         let t_fin = Instant::now();
         let mut image = ImageBuf::from_data(cw, ch, cropped_data);
@@ -1377,6 +1503,7 @@ pub fn export_tiled_to_file(
             metadata.as_ref(),
             &save_options,
             data_dir,
+            &mut is_cancelled,
         )?;
         (w, h, render_ms, t_fin.elapsed().as_secs_f64() * 1000.0)
     } else {
@@ -1389,6 +1516,9 @@ pub fn export_tiled_to_file(
         };
         let mut acc = vec![from_f32(0.0); (cw as usize) * (ch as usize) * 3];
         for idx in 0..total_tiles {
+            if is_cancelled() {
+                return Err(anyhow::anyhow!("Export cancelled"));
+            }
             let tile = grid.tile(idx);
             let mut tile_buf = source.extract_rect(tile.ox, tile.oy, tile.padded_w, tile.padded_h)?;
             let mut tpipe = pipeline
@@ -1430,10 +1560,17 @@ pub fn export_tiled_to_file(
                         .copy_from_slice(&scan.data[src_i..src_i + copy_w * 3]);
                 }
             }
+            done_steps += 1;
+            on_progress("tiles", done_steps, total_steps);
         }
         let render_ms = t_ren.elapsed().as_secs_f64() * 1000.0;
         drop(source);
         drop(tiled_prep);
+
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
+        on_progress("finish", total_steps, total_steps);
 
         let t_fin = Instant::now();
         let image = ImageBuf::from_data(cw, ch, acc);
@@ -1447,6 +1584,7 @@ pub fn export_tiled_to_file(
             metadata.as_ref(),
             &save_options,
             data_dir,
+            &mut is_cancelled,
         )?;
         (w, h, render_ms, t_fin.elapsed().as_secs_f64() * 1000.0)
     };
@@ -1497,6 +1635,7 @@ fn finish_and_save_f32(
     metadata: Option<&ImageMetadata>,
     save_options: &SaveOptions,
     data_dir: &Path,
+    is_cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<(u32, u32)> {
     if !finish.vignette.is_identity() {
         vignette::apply_image(&mut image, &finish.vignette, encoding);
@@ -1520,11 +1659,19 @@ fn finish_and_save_f32(
     if target_space.name != encoding.space.name {
         stages::scanning::convert_output(&mut image, encoding.space.name, target_space.name, encoding.encoded);
     }
+    if is_cancelled() {
+        return Err(anyhow::anyhow!("Export cancelled"));
+    }
     let dims = (image.width, image.height);
     save_image_with_options(&image, output_path, metadata, save_options)?;
+    if is_cancelled() {
+        let _ = std::fs::remove_file(output_path);
+        return Err(anyhow::anyhow!("Export cancelled"));
+    }
     Ok(dims)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_grain_usm_pass1(
     source: &ExportSource,
     pipeline: &Pipeline,
@@ -1532,9 +1679,14 @@ fn run_grain_usm_pass1(
     ae_ev: f64,
     grid: &TileGrid,
     backend: &dyn ComputeBackend,
+    on_tile: &mut dyn FnMut(),
+    is_cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<[f32; 6]> {
     let mut totals = [0u64; 6];
     for idx in 0..grid.total() {
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
         let tile = grid.tile(idx);
         let mut tile_buf = source.extract_rect(tile.ox, tile.oy, tile.padded_w, tile.padded_h)?;
         let mut tpipe = pipeline
@@ -1568,6 +1720,7 @@ fn run_grain_usm_pass1(
         for c in 0..6 {
             totals[c] = totals[c].wrapping_add(s[c]);
         }
+        on_tile();
     }
     Ok(usm_totals_to_f32(totals))
 }
