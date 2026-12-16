@@ -380,9 +380,6 @@ on its build machine: [validation results](prep-validation-2026-11-01.md).
   Linux's native port is implemented, unreleased; see [results](linux-prep-port.md).
 - **Highlights centring.** The range is −180…100 (the recovered extended recovery travel), so 0
   sits at 64 % of the track. Options: a piecewise mapping that centres 0, −100…100, or leave it.
-- **Clipped RAW highlights.** rawler fades clipped photosites to neutral (no magenta) but
-  reconstructs nothing; Apple's decoder has its highlight recovery on. Reconstruction (darktable's
-  inpaint-opposed or guided Laplacians) would help negative Highlights on Windows and Linux.
 - **macOS tab-switch lag.** Already on main before Prep (Lab → Output ≈ 180 ms, back ≈ 305 ms; → Prep
   110–170 ms). Keeping the tabs alive switches in 45–60 ms but makes a slider drag cost ≈ 50 %
   more main-thread time.
