@@ -252,6 +252,9 @@ linear sRGB (or unclipped Rec. 2020) proxy. Only the source is missing:
 Items 1–3 and 5 are a day or two and the same for every desktop; 4 is its
 own project.
 
+Approved by Noah (2026-12-16), items 1–3 and 5, on all three desktop
+platforms: [handoff-display-profiles.md](handoff-display-profiles.md).
+
 ## Flatpak
 
 The GTK app's Flatpak was portal-only: no home access, files through
