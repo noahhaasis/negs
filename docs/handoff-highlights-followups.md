@@ -1,19 +1,30 @@
 # Handoff: Prep Highlights follow-ups (positive Highlights, luminance norm, known limits)
 
-Prepared 2026-12-09 when merging `highlight-recovery` onto `main`.
+Prepared 2026-12-09 when merging `highlight-recovery` onto `main`. Updated 2026-12-09 after resolving both open decisions below.
 
-Negative Highlights (`highlights < 0`) now runs Negs' bilateral-grid shoulder in linear light (`crates/spektrafilm-core/src/prep/highlights.rs`, spec and ablation in `docs/prep.md`). Zero is bit-identical to before, and positive Highlights (`highlights > 0`) was deliberately left on Resolve's recovered tone table so existing sidecars stay unchanged.
+Both negative and positive Highlights (`highlights != 0`) now run Negs' bilateral-grid operator in linear light (`crates/spektrafilm-core/src/prep/highlights.rs`, spec and ablation in `docs/prep.md`), reading brightness with darktable's Rec. 709 RGB power norm. Zero remains bit-identical to before.
 
-This handoff records the bugs fixed on merge, the open design decisions still to settle, and the concrete numbers measured on the current code.
+This handoff records the bugs fixed on merge, how both open design decisions were settled, and the concrete numbers measured on the current code.
 
 ## Fixed before merge
 
 - **Extreme HDR `CEILING` clamp (`highlights.rs`, `add_row`).** `CEILING` is `+24.0` stops and `bin(r)` clamped indices to `[FLOOR, CEILING]`, but `add_row` previously accumulated the unclamped reading `r` into `cells[i][0]`. Any finite pixel above `+24` stops (e.g. EXR speculars) pushed bin 144's shoulder output far below `node_reading(144)`, causing PAVA (`rising`) to pool downward into lower highlight bins. Finite readings are now clamped to `[FLOOR, CEILING]` in `add_row` while preserving non-finite error detection. Covered by `readings_over_ceiling_do_not_corrupt_lower_highlights`.
 - **Tiled Prep negative-only coverage (`prep.rs`).** `tiled_prep_is_bit_identical_to_whole_frame_prepare` now covers both negative Highlights alone (`recovered: None`) and combined Prep controls (`recovered: Some`).
 
-## Open bug / decision 1: Positive Highlights (`highlights > 0`)
+## Decision 1 (Resolved): Positive Highlights (`highlights > 0`)
 
-Positive Highlights still runs Resolve's recovered `tone_lut` + Rec. 709 guided filter (`crates/spektrafilm-core/src/prep.rs`, `tone_lut` / `tone_sample` / `core`). Leaving it there has two problems:
+**Resolution:** Adopted **Option A** — positive Highlights now runs on the bilateral grid (`highlights.rs`, `Shoulder::Lift`) and `prep::recovered` passes `highlights: 0.0` to Resolve's tone table.
+
+- **Curve:** C¹-smooth bounded lift above mid grey (`KNEE = 0.0`, `SOFTNESS = 1.0`, `MAX_LIFT = 1.5` stops at `+100`):
+  `S(g) = +b · (1 − (1 + u/s) · e^(−u/s))` for `u > 0`, `0` for `u ≤ 0`, where `b = 1.5 · min(1, H / 100)`.
+  - `S(0) = S'(0) = 0`: no midtone/shadow shift and no corner at mid grey.
+  - Slope `1 + b·(u/s²)·e^(−u/s)` stays in `[1, 1 + b/(e·s)]` (`[1, 1.552]` at `+100`) and returns to `1` for bright speculars — never darkens HDR highlights above `+4.5` stops and never explodes extreme speculars.
+  - Matches Resolve's `+2.0`-stop lift (`+0.36` vs `+0.39` at `+40`; `+0.89` vs `+0.91` at `+100`) without midtone shift or `+4.5`-stop turnover:
+    `−2→−2.00`, `0→0.00`, `+1→+1.40`, `+2→+2.89`, `+3→+4.20`, `+4→+5.36`, `+5→+6.44`, `+6→+7.47`, `+8→+9.50` at `+100`.
+- **Ablation & `highlights_eval` at `+100`:** `0.000` hard-edge halo (`0` px > 0.05), `0.065` 1–2-stop step shading, `0.000` thin lines, `0.029` soft-edge band (down from `0.222` without share blend), `0.0000` soft-edge / sky-gradient turn-back, `102–109 %` texture kept (vs `111–112 %` per-pixel), `+0.61` least slope at a place (`RISE_FLOOR * 1.0 = 0.50` proven floor), `0.002` worst preview-vs-export difference.
+- **Zero seam removed:** Highlights alone (`H < 0` or `H > 0`) now stays entirely in linear light with hue-preserving uniform RGB gain, skipping the Rec. 709 encode / guided-filter / decode round-trip.
+
+Previously, leaving `H > 0` on Resolve's recovered `tone_lut` had two problems:
 
 1. **Bug: Positive Highlights *darkens* bright HDR highlights above `+4.5` stops.**
    `tone_lut` pins `lut[1023] = 1.0` (Rec. 709 `2.0` ≈ linear `4.21` ≈ `+4.5` stops over mid grey `0.184`) and `tone_sample` extrapolates past `x = 1.0` at the flat slope `(lut[1.0] - lut[0.875]) / 0.125` (`0.422` at `+40`, `0.144` at `+100`). Pushing the slider right therefore compresses bright skies and speculars:
@@ -45,17 +56,21 @@ Positive Highlights still runs Resolve's recovered `tone_lut` + Rec. 709 guided 
 - **Option B — Keep Resolve's table for `H > 0` permanently.**
   Preserves existing `+H` sidecars bit-for-bit, accepting the `+4.5`-stop darkening bug and the zero seam.
 
-## Open decision 2: Luminance reading on vivid blue skies (Rec. 709 `Y` vs. power norm)
+## Decision 2 (Resolved): Luminance reading on vivid blue skies (Rec. 709 `Y` vs. power norm)
 
-`highlights::reading` currently measures scene brightness with Rec. 709 luminance `Y = 0.2126 R + 0.7152 G + 0.0722 B` (`highlights.rs`, `luminance_weights` / `reading`). Because blue carries only 7 % weight in `Y`, a vivid blue sky has a much lower reading than white clouds beside it: pulling Highlights negative darkens the white clouds heavily while barely moving the blue sky, so clouds can drop dimmer and murkier than the sky behind them.
+**Resolution:** Adopted **darktable's Rec. 709 RGB power norm** `(r³ + g³ + b³) / (r² + g² + b²)` (`highlights::Reader`) evaluated in Rec. 709 primaries (with `max(0)` per channel, `same_space` fast path skipping `mat3_vec_f64` for sRGB, and exponent rescaling by `max(r, g, b)` for extreme `f64` values).
 
-- **Candidate fix (prototyped during review):** darktable's power norm `(R³ + G³ + B³) / (R² + G² + B²)` (with `max(0)` per channel to stay safe on signed/out-of-gamut pixels, and `FLOOR` when the denominator is zero).
-  - **Monotonicity proof still holds:** the power norm is homogeneous of degree 1 (`f(kR, kG, kB) = k · f(R, G, B)` for `k > 0`), so a uniform RGB gain `2^δ̂` still shifts the reading by exactly `δ̂`.
-  - **Colour-space invariance requirement:** unlike linear `Y`, the power norm is non-linear in RGB, so it **must** be evaluated after `mat3_vec_f64(&to709, rgb)` (in Rec. 709 primaries) rather than via dot-product weights in the input space, otherwise `preparation_agrees_across_d50_d65_and_wide_gamut_inputs` (`tests/prep.rs`) will diverge across sRGB / ProPhoto / P3 / ACES / DWG.
-  - **What to check before adopting:**
-    1. Does `mat3_vec_f64` per pixel affect 24 MP timing (`examples/highlights_timing.rs`)? (`same_space` fast path skips the matrix for sRGB.)
-    2. Re-check skin tones, sunsets, neon/red highlights, and vivid blue sky + white clouds through actual film stocks (e.g. Portra 400, Ektar 100, E100) — power norm pulls saturated red/blue highlights down more aggressively than `Y`, which is great for blue skies but should be checked on warm sunlit skin and golden-hour scenes.
-    3. Update `docs/prep.md` ("Specification" step 1) if adopted.
+- **24 MP timing (`examples/highlights_timing.rs`):**
+  Power norm alone adds ~8–9 ms to a single 24 MP reading pass (sRGB 31→39 ms, ProPhoto RGB 26→35 ms). By reusing the pass-1 `readings` slice in pass 2 of `prep::apply_linear` instead of dropping and recomputing it, total 24 MP runtime **improved** over the prior `Y` implementation:
+  - `H = −150` (`sRGB`): **110–123 ms → 85 ms** median (83 ms best)
+  - `H = −150` (`ProPhoto RGB`): **212 ms → 107 ms** median (89 ms best)
+  - `H = +100` (`sRGB`): **96 ms** median (85 ms best)
+- **Film-stock checks (`Portra 400 + Endura`, `Ektar 100 + Endura`, `Ektachrome E100`, `H = −150`):**
+  - **Vivid blue sky `[0.18, 0.45, 1.35]` beside white cloud `[1.20, 1.20, 1.20]`:** Rec. 709 `Y` read the sky 1.44 stops dimmer than the cloud, dropping the printed cloud/sky luminance ratio to `1.33×` (Portra) / `1.26×` (Ektar) with sky blue brighter than the cloud. Power norm reads the sky alongside the cloud (`+2.76` vs `+2.71` stops), raising the ratio to `2.67×` (Portra) / `2.07×` (Ektar) / `2.82×` (E100) with `+0.3°` to `+2.4°` hue drift.
+  - **Warm & bright sunlit skin:** only `−0.04` display luminance difference and `≤ 0.4°` hue shift across all three stocks.
+  - **Golden-hour sunsets & red neon highlights:** recovers blown red channels cleanly instead of leaving them pale yellow/salmon.
+  - **Trade-off noted:** mid-tone saturated primaries whose peak channel is ~2 stops above mid grey (`[0.70, 0.04, 0.04]` red or `[0.04, 0.12, 0.90]` blue) now move with Highlights because their dominant emulsion layer is ~2 stops above mid grey.
+- **Invariants & docs:** `preparation_agrees_across_d50_d65_and_wide_gamut_inputs` passes for combined controls, `H = −150`, and `H = +100` across sRGB / ProPhoto RGB / Display P3 / ACES2065-1 / DaVinci Wide Gamut; `docs/prep.md` updated.
 
 ## Known trade-offs & limits (already documented in `docs/prep.md`)
 

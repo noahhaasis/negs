@@ -118,8 +118,8 @@ struct Row {
     place: f64,
 }
 
-fn measure(method: &Method) -> Row {
-    let s = Shoulder::new(H).unwrap();
+fn measure(method: &Method, h: f32) -> Row {
+    let s = Shoulder::new(h).unwrap();
     let mid = W / 2;
     let step = |dark: f64, bright: f64| {
         Scene::new(method, s, move |x| if x < mid { dark } else { bright })
@@ -254,13 +254,13 @@ fn measure(method: &Method) -> Row {
     }
 }
 
-fn table(methods: Vec<(&str, Method)>) {
+fn table(methods: Vec<(&str, Method)>, h: f32) {
     println!(
         "| | halo, steps ≥ 3 st (px > 0.05) | steps of 1–2 st | thin lines | soft edge: band | soft edge: turns back | sky gradient: ripple | sky gradient: turns back | texture kept | least slope at a place |"
     );
     println!("|---|---|---|---|---|---|---|---|---|---|");
     for (name, method) in &methods {
-        let r = measure(method);
+        let r = measure(method, h);
         println!(
             "| {name} | {:.3} ({}) | {:.3} | {:.3} | {:.3} | {:.4} | {:.4} | {:.4} | {:.0}–{:.0} % | {:+.2} |",
             r.hard.0,
@@ -321,7 +321,7 @@ fn ablation() {
         ),
         ("+ share, no rising", negs(&|r| r.rising = None)),
         ("Negs: + share + rising", grid(Recipe::NEGS)),
-    ]);
+    ], H);
     println!("\nNegs with one constant changed:\n");
     table(vec![
         ("Negs", grid(Recipe::NEGS)),
@@ -334,5 +334,13 @@ fn ablation() {
         ("range passes 8", negs(&|r| r.range_passes = 8)),
         ("share 0.4–0.8", negs(&|r| r.read = Read::Share((0.4, 0.8)))),
         ("share 0.9–1.8", negs(&|r| r.read = Read::Share((0.9, 1.8)))),
-    ]);
+    ], H);
+    println!("\nHighlights +100, stops:\n");
+    table(vec![
+        ("per-pixel curve", per_pixel()),
+        ("bilateral grid, sigma_r 0.58 st", grid(chen)),
+        ("+ share, no rising", negs(&|r| r.rising = None)),
+        ("Negs: + share + rising", grid(Recipe::NEGS)),
+        ("Negs, rising floor 1", negs(&|r| r.rising = Some(1.0))),
+    ], 100.0);
 }
