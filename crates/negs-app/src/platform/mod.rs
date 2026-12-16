@@ -46,13 +46,14 @@ pub fn qpc_ms(from: i64, to: i64) -> f64 {
     ticks_ms(from, to)
 }
 
-/// `NEGS_PROFILE_DIR`, or in test builds a scratch folder, so no test can ever
-/// write the user's real profile.
+/// `NEGS_PROFILE_DIR`, or in test builds (this crate's, and the app's through
+/// `scratch-profile`) a scratch folder, so no test can ever write the user's
+/// real profile.
 pub(crate) fn profile_override() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("NEGS_PROFILE_DIR") {
         return Some(PathBuf::from(dir));
     }
-    if cfg!(test) {
+    if cfg!(any(test, feature = "scratch-profile")) {
         return Some(std::env::temp_dir().join(format!("negs-test-profile-{}", std::process::id())));
     }
     None

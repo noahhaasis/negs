@@ -31,6 +31,11 @@ async-channel = "2"
 raw-window-handle = "0.6"
 ab_glyph = "0.2.32"
 
+[dev-dependencies]
+# Tests use a scratch profile, never the user's settings (resolver 2 keeps
+# this feature out of normal builds).
+negs-app = { path = "../crates/negs-app", features = ["scratch-profile"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",

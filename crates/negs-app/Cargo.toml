@@ -11,6 +11,12 @@ edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
+[features]
+# Settings, cache and session in a scratch folder, as this crate's own tests
+# have: the app's tests turn it on (its dev-dependency), so no test run ever
+# writes the user's real profile. Off in every build that ships.
+scratch-profile = []
+
 [dependencies]
 # Crop, border and 35mm geometry, so the canvas cuts the same pixels as the exporter.
 spektrafilm-io = { path = "../spektrafilm-io", default-features = false }
