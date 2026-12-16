@@ -738,7 +738,7 @@ pub fn choosing_raw_negative(state: &EditState) -> EditState {
 }
 
 pub const LAB_SCANNERS: &[&str] = &["frontier", "noritsu", "neutral"];
-pub const LAB_AUTO_MODES: &[&str] = &["density", "color", "off"];
+pub const LAB_AUTO_MODES: &[&str] = &["off", "density", "color"];
 
 pub const LAB_HYPERTONE: Adjustment = slider("HyperTone", "lab_scan.hypertone", 0.0, 1.0, 0.01);
 

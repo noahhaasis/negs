@@ -4,8 +4,7 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, ParentElement,
-    ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, prelude::FluentBuilder, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use negs_app::inspector_view::RowView;
 use negs_app::theme::mix;
@@ -55,7 +54,6 @@ pub fn render_lab_keypad<V: 'static>(
     theme: &GpuiTheme,
     cx: &Context<V>,
     on_press: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
-    on_step_key: impl Fn(&mut V, &'static str, f64, &mut Window, &mut Context<V>) + Clone + 'static,
     on_reset_key: impl Fn(&mut V, &'static str, &mut Window, &mut Context<V>) + Clone + 'static,
     on_reset_all: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
@@ -82,12 +80,12 @@ pub fn render_lab_keypad<V: 'static>(
     let ui_font = theme.ui_font(gpui::FontWeight::MEDIUM);
     let mono_font = theme.ui_font(gpui::FontWeight::MEDIUM);
 
-    // Top live readout bar (scroll wheel or double-click any channel to nudge/reset).
+    // Top live readout bar (double-click any channel to reset).
     let channels: [(&str, &'static str, f64, &str); 4] = [
-        ("C", "lab_scan.keys.c", values.c, "Cyan / Red balance (scroll to nudge, double-click to reset)"),
-        ("M", "lab_scan.keys.m", values.m, "Magenta / Green balance (scroll to nudge, double-click to reset)"),
-        ("Y", "lab_scan.keys.y", values.y, "Yellow / Blue balance (scroll to nudge, double-click to reset)"),
-        ("D", "lab_scan.keys.d", values.d, "Density / Brightness (scroll to nudge, double-click to reset)"),
+        ("C", "lab_scan.keys.c", values.c, "Cyan / Red balance (double-click to reset)"),
+        ("M", "lab_scan.keys.m", values.m, "Magenta / Green balance (double-click to reset)"),
+        ("Y", "lab_scan.keys.y", values.y, "Yellow / Blue balance (double-click to reset)"),
+        ("D", "lab_scan.keys.d", values.d, "Density / Brightness (double-click to reset)"),
     ];
 
     let mut readout = div()
@@ -100,7 +98,6 @@ pub fn render_lab_keypad<V: 'static>(
     let mut readout_left = div().flex().items_center().gap(px(10.0));
     for (ci, &(letter, path, val, tip)) in channels.iter().enumerate() {
         let nonzero = val.abs() > 1e-4;
-        let on_step = on_step_key.clone();
         let on_reset = on_reset_key.clone();
         readout_left = readout_left.child(
             div()
@@ -120,17 +117,6 @@ pub fn render_lab_keypad<V: 'static>(
                         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                             if ev.click_count() >= 2 {
                                 on_reset(this, path, window, cx);
-                            }
-                        }))
-                        .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, window, cx| {
-                            let dy = match ev.delta {
-                                ScrollDelta::Lines(p) => p.y,
-                                ScrollDelta::Pixels(p) => f32::from(p.y) / 16.0,
-                            };
-                            if dy.abs() > 0.05 {
-                                let step = if dy > 0.0 { 1.0 } else { -1.0 };
-                                on_step(this, path, step, window, cx);
-                                cx.stop_propagation();
                             }
                         }))
                 })

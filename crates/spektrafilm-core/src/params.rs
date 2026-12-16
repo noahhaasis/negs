@@ -1140,13 +1140,13 @@ impl LabScannerModel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LabAutoBalance {
-    /// Auto-meter frame density only; keep scene colour temperature and casts.
+    /// No automatic per-frame metering; preserve the film's exposure as-is.
     #[default]
+    Off,
+    /// Auto-meter frame density only; keep scene colour temperature and casts.
     Density,
     /// Auto-meter both density and colour cast (foliage/sky-safe).
     Color,
-    /// No automatic per-frame metering; render directly around mid-grey.
-    Off,
 }
 
 impl LabAutoBalance {

@@ -63,7 +63,7 @@ fn legacy_json_deserializes_with_lab_scan_inactive() {
     let p: RuntimeParams = serde_json::from_str("{}").expect("empty JSON parses");
     assert!(!p.lab_scan.active);
     assert_eq!(p.lab_scan.scanner, LabScannerModel::Frontier);
-    assert_eq!(p.lab_scan.auto, LabAutoBalance::Density);
+    assert_eq!(p.lab_scan.auto, LabAutoBalance::Off);
     assert!(p.lab_scan.keys.is_zero());
     assert!(!p.lab_scan.tuning.is_modified());
 }
@@ -300,4 +300,54 @@ fn scanner_look_constants_differ_meaningfully() {
     assert!(f.p_s < r.p_s, "Frontier has softer highlight shoulder than Noritsu");
     assert!(f.p_t > r.p_t, "Frontier has firmer shadow toe than Noritsu");
     assert!(f.hypertone > r.hypertone && r.hypertone > n.hypertone);
+}
+
+#[test]
+fn lab_meter_does_not_overbrighten_smooth_sky_over_textured_ground_and_rescues_underexposure() {
+    let (w, h) = (64u32, 64u32);
+    let make_stops = |shift: f64| {
+        let mut data = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                // Smooth bright sky (+1.3 stops) over textured dark ground (-2.0 / -0.8 stops).
+                // Linear mean is ~0.43 (~+0.35 stops above mid-grey); the meter must not treat
+                // this bright-sky scene as underexposed.
+                let s = if y < h / 2 {
+                    1.3 + shift
+                } else if (x + y) % 2 == 0 {
+                    -2.0 + shift
+                } else {
+                    -0.8 + shift
+                };
+                data.push(from_f64(s));
+                data.push(from_f64(s));
+                data.push(from_f64(s));
+            }
+        }
+        ImageBuf::from_data(w, h, data)
+    };
+
+    let normal = LabMeter::from_stops_image(&make_stops(0.0), false);
+    assert!(
+        normal.density_stops > 0.0 && normal.density_stops < 0.8,
+        "bright sky + dark textured ground should meter slightly above mid-grey, got {:.3}",
+        normal.density_stops
+    );
+    assert_eq!(normal.effective_balance(LabAutoBalance::Off, false, false), [0.0; 3]);
+
+    // Translation equivariance: shifting exposure by -2 stops shifts density_stops by -2 stops,
+    // and effective_balance applies 75% partial correction.
+    let under = LabMeter::from_stops_image(&make_stops(-2.0), false);
+    assert!(
+        ((under.density_stops - normal.density_stops) - (-2.0)).abs() < 1e-4,
+        "meter must track -2 EV shift linearly: normal={:.4}, under={:.4}",
+        normal.density_stops,
+        under.density_stops
+    );
+    let bal = under.effective_balance(LabAutoBalance::Density, false, false);
+    assert!(
+        (bal[0] - 0.75 * under.density_stops).abs() < 1e-6,
+        "expected 75% partial density correction, got {bal:?} for density_stops={:.4}",
+        under.density_stops
+    );
 }

@@ -895,11 +895,6 @@ fn render_row_body(
                 move |this, idx, window, cx| {
                     dispatch_row(this, row_id, RowAction::Press(idx), window, cx);
                 },
-                move |this, path, delta, _window, cx| {
-                    this.model.step_lab_key(path, delta);
-                    this.after_model_update(cx);
-                    cx.notify();
-                },
                 move |this, path, _window, cx| {
                     this.model.reset_value(path);
                     this.after_model_update(cx);

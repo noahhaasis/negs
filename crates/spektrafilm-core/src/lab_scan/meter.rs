@@ -1,6 +1,6 @@
-//! Per-frame lab scanner metering: activity-gated density balance,
-//! foliage/sky-safe chroma-gated colour cast estimate, and a downsampled
-//! blurred-luma HyperTone guide.
+//! Per-frame lab scanner metering: center-weighted trimmed linear-luminance
+//! density balance, foliage/sky-safe chroma-gated colour cast estimate, and a
+//! downsampled blurred-luma HyperTone guide.
 //!
 //! Computed once per frame on the CPU in f64 (with grain off) and passed into
 //! both full-frame and tiled renders via `Pipeline::with_lab_meter`, so
@@ -17,11 +17,21 @@ const GUIDE_MAX_LONG: u32 = 192;
 /// photographic contrast mask without sharp halo rings).
 const GUIDE_SIGMA_FRAC: f64 = 0.08;
 
-/// Activity-gate threshold in stops across a 2×2 neighbourhood.
-const ACTIVITY_THRESHOLD_STOPS: f64 = 0.16;
+/// Share of the metered frame exposure departure corrected by `Density`/`Color`
+/// auto balance (matching `negative::auto_print`'s Bartleson–Huboi partial
+/// correction so dark/moody and high-key scenes keep their intent while
+/// under/overexposed frames are still rescued).
+const DENSITY_CORRECTION: f64 = 0.75;
 
-/// Floor weight for flat cells so an all-sky / minimal frame still meters.
-const ACTIVITY_FLOOR_WEIGHT: f64 = 0.15;
+/// Gentle center-weighting floor and Gaussian radius (in normalized coordinates
+/// where the long edge spans `[-0.5, 0.5]`) for density metering.
+const CENTER_WEIGHT_FLOOR: f64 = 0.40;
+const CENTER_WEIGHT_SIGMA: f64 = 0.30;
+
+/// Quantile trim bounds for linear-luminance density metering so specular
+/// highlights (sun, lamps) and dead-black edges/rebates don't skew the meter.
+const TRIM_LO_FRAC: f64 = 0.05;
+const TRIM_HI_FRAC: f64 = 0.95;
 
 /// Maximum per-channel colour cast correction in stops.
 const MAX_COLOR_CAST_STOPS: f64 = 1.2;
@@ -72,7 +82,7 @@ impl LabMeter {
     /// (preventing high-contrast slide shadows from lifting highlights) while
     /// `Color` removes only the zero-mean colour cast.
     pub fn effective_balance(&self, auto: LabAutoBalance, is_bw: bool, is_positive: bool) -> [f64; 3] {
-        let d = if is_positive { 0.0 } else { self.density_stops };
+        let d = if is_positive { 0.0 } else { DENSITY_CORRECTION * self.density_stops };
         match auto {
             LabAutoBalance::Off => [0.0; 3],
             LabAutoBalance::Density => [d; 3],
@@ -125,40 +135,43 @@ impl LabMeter {
             return Self::identity();
         }
 
-        // Compute luminance per pixel in stops.
+        // Compute Rec.709 luminance per pixel in stops via linear light so
+        // saturated colours keep their true perceived brightness.
         let mut luma = vec![0.0f64; w * h];
         for (i, px) in stops.data.chunks_exact(3).enumerate() {
             let r = px[0] as f64;
             let g = px[1] as f64;
             let b = px[2] as f64;
-            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            luma[i] = if y.is_finite() { y } else { 0.0 };
-        }
-
-        // 1. Activity-gated density metering (2×2 cell spread with 0.15 floor
-        //    weight, then symmetric 20%–80% weighted trimmed mean so the long
-        //    negative log-stop tail of deep shadows never overexposes a frame).
-        let mut samples: Vec<(f64, f64)> = Vec::with_capacity(w * h);
-        for y in 0..h {
-            let y1 = (y + 1).min(h - 1);
-            for x in 0..w {
-                let x1 = (x + 1).min(w - 1);
-                let l00 = luma[y * w + x];
-                let l10 = luma[y * w + x1];
-                let l01 = luma[y1 * w + x];
-                let l11 = luma[y1 * w + x1];
-                let lo = l00.min(l10).min(l01).min(l11);
-                let hi = l00.max(l10).max(l01).max(l11);
-                let span = hi - lo;
-                let weight = if span >= ACTIVITY_THRESHOLD_STOPS {
-                    1.0
-                } else {
-                    ACTIVITY_FLOOR_WEIGHT + (1.0 - ACTIVITY_FLOOR_WEIGHT) * (span / ACTIVITY_THRESHOLD_STOPS)
-                };
-                samples.push((l00, weight));
+            if r.is_finite() && g.is_finite() && b.is_finite() {
+                let y_lin = 0.2126 * r.clamp(-12.0, 14.0).exp2()
+                    + 0.7152 * g.clamp(-12.0, 14.0).exp2()
+                    + 0.0722 * b.clamp(-12.0, 14.0).exp2();
+                luma[i] = y_lin.max(1e-12).log2();
+            } else {
+                luma[i] = 0.0;
             }
         }
-        let density_stops = weighted_trimmed_mean(&mut samples, 0.20, 0.80).clamp(-5.0, 5.0);
+
+        // 1. Center-weighted 5%–95% trimmed linear-luminance metering:
+        //    averaging in linear light matches camera/enlarger exposure metering
+        //    (avoiding the log-space Jensen's-inequality brightness lift and
+        //    sky-penalising texture bias), while trimming the top/bottom 5%
+        //    prevents specular highlights or black edges from skewing the frame.
+        let max_dim = w.max(h) as f64;
+        let inv_2sigma2 = 1.0 / (2.0 * CENTER_WEIGHT_SIGMA * CENTER_WEIGHT_SIGMA);
+        let mut samples: Vec<(f64, f64)> = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let ny = ((y as f64 + 0.5) / h as f64 - 0.5) * (h as f64 / max_dim);
+            let ny2 = ny * ny;
+            for x in 0..w {
+                let nx = ((x as f64 + 0.5) / w as f64 - 0.5) * (w as f64 / max_dim);
+                let weight = CENTER_WEIGHT_FLOOR
+                    + (1.0 - CENTER_WEIGHT_FLOOR) * (-(nx * nx + ny2) * inv_2sigma2).exp();
+                samples.push((luma[y * w + x], weight));
+            }
+        }
+        let density_stops =
+            weighted_trimmed_linear_stops(&mut samples, TRIM_LO_FRAC, TRIM_HI_FRAC).clamp(-5.0, 5.0);
 
         // 2. Iterative chroma-gated colour cast estimate, explicitly rejecting
         //    green/yellow foliage and blue sky hues.
@@ -185,7 +198,7 @@ impl LabMeter {
     }
 }
 
-fn weighted_trimmed_mean(samples: &mut [(f64, f64)], lo_frac: f64, hi_frac: f64) -> f64 {
+fn weighted_trimmed_linear_stops(samples: &mut [(f64, f64)], lo_frac: f64, hi_frac: f64) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
@@ -197,7 +210,7 @@ fn weighted_trimmed_mean(samples: &mut [(f64, f64)], lo_frac: f64, hi_frac: f64)
     let lo_w = total_w * lo_frac;
     let hi_w = total_w * hi_frac;
     let mut acc_w = 0.0;
-    let mut sum_vw = 0.0;
+    let mut sum_lw = 0.0;
     let mut kept_w = 0.0;
     for &(v, w) in samples.iter() {
         let next_w = acc_w + w;
@@ -205,12 +218,12 @@ fn weighted_trimmed_mean(samples: &mut [(f64, f64)], lo_frac: f64, hi_frac: f64)
         let end = next_w.min(hi_w);
         if end > start {
             let take = end - start;
-            sum_vw += v * take;
+            sum_lw += v.clamp(-12.0, 14.0).exp2() * take;
             kept_w += take;
         }
         acc_w = next_w;
     }
-    if kept_w > 0.0 { sum_vw / kept_w } else { 0.0 }
+    if kept_w > 0.0 { (sum_lw / kept_w).max(1e-12).log2() } else { 0.0 }
 }
 
 /// Estimate zero-mean `[dr, dg, db]` colour cast in stops from near-neutral
