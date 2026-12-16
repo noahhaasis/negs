@@ -4,6 +4,7 @@
 //! position in the shown crop. Mirrors `Histogram.swift`.
 
 use crate::crop::{CropSettings, Size};
+use spektrafilm_io::vignette::{PreparedVignette, VignetteParams};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Histogram {
@@ -96,6 +97,19 @@ impl Scopes {
     /// As `of`, the waveform across the photograph mirrored too if
     /// `orientation.flip`, before its quarter turns.
     pub fn shown(rgba: &[u8], width: usize, height: usize, crop: &CropSettings, orientation: crate::crop::Orientation, max_samples: usize) -> Scopes {
+        Self::shown_with_vignette(rgba, width, height, crop, orientation, &VignetteParams::default(), max_samples)
+    }
+
+    /// As `shown`, applying `vignette` to each sampled pixel in the cropped frame.
+    pub fn shown_with_vignette(
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        crop: &CropSettings,
+        orientation: crate::crop::Orientation,
+        vignette: &VignetteParams,
+        max_samples: usize,
+    ) -> Scopes {
         let rotation = orientation.turns;
         let size = Size::new(width as f64, height as f64);
         let area = crop.pixels(size);
@@ -105,6 +119,16 @@ impl Scopes {
         let (aw, ah) = (area.width as usize, area.height as usize);
         let columns = aw.min(max_samples).min(((max_samples as f64 * aw as f64 / ah as f64).sqrt() as usize).max(1));
         let rows = ah.min((max_samples / columns).max(1));
+        let vig = PreparedVignette::new(vignette, aw as u32, ah as u32);
+        let srgb_dec: [f32; 256] = std::array::from_fn(|i| {
+            let v = i as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        });
+        let srgb_enc = |x: f32| -> usize {
+            let x = x.clamp(0.0, 1.0);
+            let e = if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+            (e.clamp(0.0, 1.0) * 255.0).round() as usize
+        };
         let turn = rotation.rem_euclid(4);
         let shown_columns = if turn % 2 == 0 { columns } else { rows };
         let wave_width = shown_columns.min(256);
@@ -116,6 +140,7 @@ impl Scopes {
         let (sin, cos) = (-crop.angle * std::f64::consts::PI / 180.0).sin_cos();
         let (cx, cy) = (size.width / 2.0, size.height / 2.0);
         for row in 0..rows {
+            let v_uv = (row as f32 + 0.5) / rows as f32;
             for column in 0..columns {
                 let dx = area.x + (column as f64 + 0.5) * area.width / columns as f64 - cx;
                 let dy = area.y + (row as f64 + 0.5) * area.height / rows as f64 - cy;
@@ -124,7 +149,14 @@ impl Scopes {
                     continue;
                 }
                 let p = (y as usize * width + x as usize) * 4;
-                let (r, g, b) = (rgba[p] as usize, rgba[p + 1] as usize, rgba[p + 2] as usize);
+                let (r, g, b) = if let Some(vig) = &vig {
+                    let u_uv = (column as f32 + 0.5) / columns as f32;
+                    let lin = [srgb_dec[rgba[p] as usize], srgb_dec[rgba[p + 1] as usize], srgb_dec[rgba[p + 2] as usize]];
+                    let adj = vig.apply_linear_rgb(lin, u_uv, v_uv);
+                    (srgb_enc(adj[0]), srgb_enc(adj[1]), srgb_enc(adj[2]))
+                } else {
+                    (rgba[p] as usize, rgba[p + 1] as usize, rgba[p + 2] as usize)
+                };
                 histogram.red[r] += 1;
                 histogram.green[g] += 1;
                 histogram.blue[b] += 1;

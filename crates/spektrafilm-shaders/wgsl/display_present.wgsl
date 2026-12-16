@@ -60,6 +60,10 @@ struct View {
     source: vec4<f32>,
     map_x: vec4<f32>,
     map_y: vec4<f32>,
+    // Post-crop vignette (`PreparedVignette` in vignette.rs):
+    // a = [amount, r_inner, inv_span, super_p], b = [sx, sy, inv_norm, super_inv_p].
+    vignette_a: vec4<f32>,
+    vignette_b: vec4<f32>,
 }
 
 // A presentation border around the photograph (`BorderView` in
@@ -149,10 +153,60 @@ fn border_texel(d: vec2<f32>, s: f32) -> vec4<f32> {
     return textureSampleLevel(border_texture, bilinear, uv, max(0.0, log2(texels / s)));
 }
 
+fn srgb_to_linear_ch(x: f32) -> f32 {
+    return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
+}
+
+fn linear_to_srgb_ch(x: f32) -> f32 {
+    let c = clamp(x, 0.0, 1.0);
+    return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, 12.92 * c, c <= 0.0031308);
+}
+
+fn apply_vignette(rgb: vec3<f32>, uv_out: vec2<f32>) -> vec3<f32> {
+    let amount = view.vignette_a.x;
+    if amount == 0.0 || view.source.z < 0.5 {
+        return rgb;
+    }
+    let nx = uv_out.x * 2.0 - 1.0;
+    let ny = uv_out.y * 2.0 - 1.0;
+    var d: f32;
+    if view.vignette_a.w > 0.0 {
+        let ax = abs(nx);
+        let ay = abs(ny);
+        if ax == 0.0 && ay == 0.0 {
+            d = 0.0;
+        } else {
+            let p = view.vignette_a.w;
+            let inv_p = view.vignette_b.w;
+            d = pow(pow(max(ax, 1e-6), p) + pow(max(ay, 1e-6), p), inv_p) * view.vignette_b.z;
+        }
+    } else {
+        let dx = nx * view.vignette_b.x;
+        let dy = ny * view.vignette_b.y;
+        d = sqrt(dx * dx + dy * dy) * view.vignette_b.z;
+    }
+    let s = clamp((d - view.vignette_a.y) * view.vignette_a.z, 0.0, 1.0);
+    let mask = s * s * (3.0 - 2.0 * s);
+    if mask <= 0.0 {
+        return rgb;
+    }
+    let t = clamp(abs(amount) * mask, 0.0, 1.0);
+    var lin = vec3<f32>(srgb_to_linear_ch(rgb.r), srgb_to_linear_ch(rgb.g), srgb_to_linear_ch(rgb.b));
+    if amount < 0.0 {
+        let gain = pow(max(1.0 - t, 0.0), 2.4);
+        lin = lin * gain;
+    } else {
+        let lift = pow(t, 2.4);
+        lin = lin + (vec3<f32>(1.0) - lin) * lift;
+    }
+    return vec3<f32>(linear_to_srgb_ch(lin.r), linear_to_srgb_ch(lin.g), linear_to_srgb_ch(lin.b));
+}
+
 @fragment
 fn fs_view(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let t = (pos.xy - view.origin) / view.scale;
     let uv = source_at(t);
+    let uv_out = t / view.size;
     let in_output = all(t >= vec2<f32>(0.0)) && all(t < view.size);
     let in_photo = all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) && (view.source.z < 0.5 || in_output);
     let b = view.border;
@@ -160,7 +214,8 @@ fn fs_view(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         if !in_photo {
             return view.background;
         }
-        return photo_at(t);
+        let px = photo_at(t);
+        return vec4<f32>(apply_vignette(px.rgb, uv_out), px.a);
     }
     // Photograph pixels: at 100%, whole at the canvas's pixel edges.
     let p = t * b.photo.xy / view.size;
@@ -175,7 +230,7 @@ fn fs_view(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         c = b.line_color.rgb;
     }
     if in_photo {
-        c = photo_at(t).rgb;
+        c = apply_vignette(photo_at(t).rgb, uv_out);
     }
     if b.texture_fit.x > 0.0 && inside(p, b.texture) {
         let s = view.scale.x * view.size.x / b.photo.x;

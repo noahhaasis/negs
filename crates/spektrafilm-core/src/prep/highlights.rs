@@ -1,33 +1,42 @@
-//! Negative Highlights: a shoulder in stops, read off a smoothed map of the
-//! scene's regions and applied as one gain on all three channels.
+//! Highlights: a tone curve in stops above mid grey, read off a smoothed map
+//! of the scene's regions and applied as one gain on all three channels.
 //!
-//! Replaces Resolve's tone table for negative values, which pins the curve
-//! to 1 at the end of its range: just under the end it climbs very steeply
-//! and past it the table is extended at that slope, so a bright sky pushed
-//! there by exposure turned into a hard-edged white shape (pixls.us, Negs
-//! thread #220). Positive Highlights keeps the recovered table.
+//! Replaces Resolve's tone table for both negative and positive values.
+//! Resolve's table pinned its curve to 1 at the end of its range (+4.5 stops
+//! over mid grey) and extrapolated past it linearly: negative values steepened
+//! into a hard-edged white shape (pixls.us, Negs thread #220), and positive
+//! values flattened to a slope below 1 and *darkened* bright HDR highlights
+//! above +4.5 stops while lifting midtones and shadows. Zero is an exact
+//! bypass.
 //!
 //! The aim is the tone equaliser's (darktable's `toneequal.c`, Greycard's
-//! guide plane): each pixel's gain is the shoulder's at its region's
-//! reading, so within a region the gain is one value and texture keeps its
-//! contrast. Their guided filter lets a region's gain spread a few tenths
-//! of a stop past its edge, so the regions here come from a bilateral grid
-//! instead (Chen, Paris and Durand 2007): the log luminance is gathered
-//! into 64 cells along the long edge and quarter-stop steps of brightness,
-//! and a pixel only shares a region with pixels near it in both. An edge's
-//! in-between pixels, too few to be a region, take the shoulder at their
-//! own reading, and each place's curve is made to rise, so no edge grows a
-//! halo, a light line or a flat grey band. What each of these steps buys
-//! over the published grids is measured in `highlights/ablation.rs`.
+//! guide plane): each pixel's gain is the curve's at its region's reading, so
+//! within a region the gain is one value and texture keeps its contrast. Their
+//! guided filter lets a region's gain spread a few tenths of a stop past its
+//! edge, so the regions here come from a bilateral grid instead (Chen, Paris
+//! and Durand 2007): the log luminance is gathered into 64 cells along the
+//! long edge and quarter-stop steps of brightness, and a pixel only shares a
+//! region with pixels near it in both. An edge's in-between pixels, too few to
+//! be a region, take the curve at their own reading, and each place's curve is
+//! made to rise, so no edge grows a halo, a light line or a flat grey band.
+//! What each of these steps buys over the published grids is measured in
+//! `highlights/ablation.rs`.
 //!
-//! The shoulder `g - a·ramp(g - knee)` has a slope between `1 - a` and 1:
-//! it never turns back, never steepens, and never flattens into a ceiling,
-//! so whatever the film is given still has some contrast for its own
-//! shoulder to roll off. Readings are in stops over mid grey after both
-//! exposures, so raising exposure moves a sky further into the shoulder.
+//! Negative Highlights use a soft-knee shoulder `g - a·ramp(g - knee)` whose
+//! slope stays in `[1 - a, 1]`: it never turns back, never steepens, and never
+//! flattens into a ceiling, so whatever the film is given still has some
+//! contrast for its own shoulder to roll off. Positive Highlights use a
+//! C¹-smooth bounded lift `g + b·(1 - (1 + u/s)·e^(-u/s))` whose slope stays
+//! in `[1, 1 + b/(e·s)]` and returns to 1 for bright speculars: zero change at
+//! and below mid grey, never darkens HDR highlights, and never explodes bright
+//! speculars. Readings are in stops over mid grey after both exposures, so
+//! raising exposure moves a sky further into the curve.
 
 use rayon::prelude::*;
-use spektrafilm_math::precision::{Scalar, from_f64, to_f64};
+use spektrafilm_math::{
+    colorspace::mat3_vec_f64,
+    precision::{Scalar, from_f64, to_f64},
+};
 
 /// The scene's mid grey, the reference of the readings.
 const MID_GREY: f64 = 0.184;
@@ -40,60 +49,124 @@ const KNEE: f64 = 0.0;
 /// How gradually it starts: the stops over the knee in which its slope
 /// falls most of the way to its least.
 const SOFTNESS: f64 = 1.0;
-/// How much of the slope over the knee the slider's full travel takes away;
-/// what is left, 0.15, keeps contrast in the brightest regions.
+/// How much of the slope over the knee the slider's full negative travel
+/// takes away; what is left, 0.15, keeps contrast in the brightest regions.
 const MAX_COMPRESSION: f64 = 0.85;
 /// The slider's full negative travel.
 const TRAVEL: f64 = 180.0;
+/// The most a bright region is lifted at the slider's full positive travel,
+/// in stops. Bounded, so speculars far above mid grey do not explode.
+const MAX_LIFT: f64 = 1.5;
+/// The slider's full positive travel.
+const LIFT_TRAVEL: f64 = 100.0;
 
-/// The shoulder for one negative Highlights value.
+/// The highlight curve for one non-zero Highlights value.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Shoulder {
-    compression: f64,
+pub(super) enum Shoulder {
+    Compress(f64),
+    Lift(f64),
 }
 
 impl Shoulder {
-    /// `None` for zero and positive values, which the recovered table keeps.
+    /// `None` for zero (exact bypass).
     pub(super) fn new(highlights: f32) -> Option<Self> {
-        (highlights < 0.0).then(|| Self {
-            compression: MAX_COMPRESSION * (-highlights as f64 / TRAVEL).min(1.0),
-        })
+        if highlights < 0.0 {
+            Some(Self::Compress(
+                MAX_COMPRESSION * (-highlights as f64 / TRAVEL).min(1.0),
+            ))
+        } else if highlights > 0.0 {
+            Some(Self::Lift(
+                MAX_LIFT * (highlights as f64 / LIFT_TRAVEL).min(1.0),
+            ))
+        } else {
+            None
+        }
     }
 
-    /// The shoulder's least slope, far over the knee.
+    /// The curve's least slope anywhere on the real line.
     pub(super) fn least_slope(&self) -> f64 {
-        1.0 - self.compression
+        match *self {
+            Self::Compress(compression) => 1.0 - compression,
+            // Lift's derivative S'(u) = lift · (u/s²) · e^(-u/s) >= 0,
+            // so g + S(g) has slope >= 1 everywhere.
+            Self::Lift(_) => 1.0,
+        }
     }
 
-    /// The stops to add to a region reading `g` stops over mid grey: never
-    /// positive, zero up to the knee. `ramp(u) = u - s·(1 - e^(-u/s))`
-    /// rises from the knee with slope 0 and approaches slope 1, so the
-    /// reading's slope falls smoothly from 1 to `1 - compression`.
+    /// The stops to add to a region reading `g` stops over mid grey:
+    /// zero up to the knee and C¹-continuous across it (`S(0) = S'(0) = 0`).
+    ///
+    /// - Negative (`Compress`): `S(g) = -a · (u - s·(1 - e^(-u/s)))`, whose
+    ///   reading slope falls smoothly from 1 to `1 - a`.
+    /// - Positive (`Lift`): `S(g) = +b · (1 - (1 + u/s)·e^(-u/s))`, bounded
+    ///   above by `+b`, whose reading slope rises smoothly from 1 to
+    ///   `1 + b/(e·s)` at `u = s` and returns to 1 for bright speculars.
     pub(super) fn stops(&self, g: f64) -> f64 {
         let u = g - KNEE;
         if u <= 0.0 {
             return 0.0;
         }
-        let ramp = u + SOFTNESS * (-u / SOFTNESS).exp_m1();
-        -self.compression * ramp
+        let t = u / SOFTNESS;
+        match *self {
+            Self::Compress(compression) => {
+                let ramp = u + SOFTNESS * (-t).exp_m1();
+                -compression * ramp
+            }
+            Self::Lift(lift) => {
+                let e = (-t).exp();
+                lift * (-(-t).exp_m1() - t * e)
+            }
+        }
     }
 }
 
-/// Luminance weights of the input space: Rec. 709's applied after the
-/// conversion `to709`.
-pub(super) fn luminance_weights(to709: &[[f64; 3]; 3]) -> [f64; 3] {
-    const LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722];
-    std::array::from_fn(|j| LUMA[0] * to709[0][j] + LUMA[1] * to709[1][j] + LUMA[2] * to709[2][j])
+/// Converts linear RGB in the input space into Rec. 709 primaries to measure
+/// brightness with darktable's RGB power norm. Skips the matrix when the input
+/// space is already Rec. 709 / sRGB.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Reader {
+    to709: [[f64; 3]; 3],
+    same_space: bool,
 }
 
-/// A pixel's reading: its log luminance in stops over mid grey, floored.
-#[inline]
-pub(super) fn reading(rgb: [f64; 3], weights: [f64; 3]) -> f32 {
-    let y = weights[0] * rgb[0] + weights[1] * rgb[1] + weights[2] * rgb[2];
-    if y > 0.0 {
-        ((y / MID_GREY).log2() as f32).max(FLOOR)
-    } else {
-        FLOOR
+impl Reader {
+    pub(super) fn new(to709: [[f64; 3]; 3], same_space: bool) -> Self {
+        Self { to709, same_space }
+    }
+
+    /// A pixel's reading: log₂ of its Rec. 709 RGB power norm
+    /// `(R³ + G³ + B³) / (R² + G² + B²)` in stops over mid grey, floored.
+    ///
+    /// Evaluated in Rec. 709 primaries so the non-linear norm agrees across
+    /// input colour spaces (sRGB, ProPhoto, P3, ACES, DWG). Negative channels
+    /// clamp to zero before the norm, keeping degree-1 homogeneity
+    /// (`f(k·rgb) = k·f(rgb)` for `k > 0`) so a uniform RGB gain `2^δ̂` still
+    /// shifts every pixel's reading by exactly `δ̂`.
+    #[inline]
+    pub(super) fn reading(&self, rgb: [f64; 3]) -> f32 {
+        if !rgb[0].is_finite() || !rgb[1].is_finite() || !rgb[2].is_finite() {
+            return f32::NAN;
+        }
+        let rgb = if self.same_space {
+            rgb
+        } else {
+            mat3_vec_f64(&self.to709, rgb)
+        };
+        let r = rgb[0].max(0.0);
+        let g = rgb[1].max(0.0);
+        let b = rgb[2].max(0.0);
+        let m = r.max(g).max(b);
+        if m > 0.0 {
+            let norm = if m > 1e100 || m < 1e-100 {
+                let (rn, gn, bn) = (r / m, g / m, b / m);
+                m * (rn * rn * rn + gn * gn * gn + bn * bn * bn) / (rn * rn + gn * gn + bn * bn)
+            } else {
+                (r * r * r + g * g * g + b * b * b) / (r * r + g * g + b * b)
+            };
+            ((norm / MID_GREY).log2() as f32).max(FLOOR)
+        } else {
+            FLOOR
+        }
     }
 }
 
@@ -439,7 +512,20 @@ fn blur(src: &[[f64; 2]], stride: usize, len: usize) -> Vec<[f64; 2]> {
     out
 }
 
-/// The shoulder at a pixel `(x, y)` of linear `rgb`: the pixel times its
+/// Apply the guide at pixel `(x, y)` using its precomputed reading `own`.
+#[inline]
+pub(super) fn apply_reading(
+    rgb: [Scalar; 3],
+    x: usize,
+    y: usize,
+    own: f32,
+    guide: &Guide,
+) -> [Scalar; 3] {
+    let gain = (guide.at(x, y, own) as f64).exp2();
+    rgb.map(|v| from_f64(to_f64(v) * gain))
+}
+
+/// The curve at a pixel `(x, y)` of linear `rgb`: the pixel times its
 /// region's gain. The same for a whole frame and for a tile of it.
 #[inline]
 pub(super) fn apply(
@@ -447,11 +533,10 @@ pub(super) fn apply(
     x: usize,
     y: usize,
     guide: &Guide,
-    weights: [f64; 3],
+    reader: &Reader,
 ) -> [Scalar; 3] {
-    let own = reading(rgb.map(to_f64), weights);
-    let gain = (guide.at(x, y, own) as f64).exp2();
-    rgb.map(|v| from_f64(to_f64(v) * gain))
+    let own = reader.reading(rgb.map(to_f64));
+    apply_reading(rgb, x, y, own, guide)
 }
 
 #[cfg(test)]
@@ -466,24 +551,25 @@ mod tests {
     }
 
     #[test]
-    fn zero_and_positive_values_leave_the_table_in_charge() {
+    fn zero_is_bypass_and_nonzero_uses_the_bilateral_curve() {
         assert_eq!(Shoulder::new(0.0), None);
         assert_eq!(Shoulder::new(-0.0), None);
-        assert_eq!(Shoulder::new(40.0), None);
+        assert!(matches!(Shoulder::new(-40.0), Some(Shoulder::Compress(_))));
+        assert!(matches!(Shoulder::new(40.0), Some(Shoulder::Lift(_))));
     }
 
     #[test]
     fn nothing_under_the_knee_moves() {
-        for h in [-1.0, -90.0, -180.0] {
+        for h in [-180.0, -90.0, -1.0, 1.0, 40.0, 100.0] {
             for g in [-12.0, -4.0, -1.0, KNEE] {
-                assert_eq!(transfer(h, g), g);
+                assert_eq!(transfer(h, g), g, "H {h} at {g}");
             }
         }
     }
 
-    /// Never turns back, never steeper than the scene, never flat: the
-    /// slope stays in `[1 - 0.85, 1]` across the travel and far past any
-    /// real scene, and has no corner at the knee.
+    /// Negative Highlights never turn back, never steepen, and never flatten:
+    /// the slope stays in `[1 - 0.85, 1]` across the travel and has no corner
+    /// at the knee.
     #[test]
     fn the_shoulder_rises_with_bounded_slope_everywhere() {
         let step = 1.0 / 256.0;
@@ -505,13 +591,46 @@ mod tests {
         }
     }
 
+    /// Positive Highlights never darken bright HDR highlights, stay C¹-smooth
+    /// across mid grey, and saturate at a bounded lift for extreme speculars.
     #[test]
-    fn more_travel_takes_more_off_every_bright_region() {
+    fn positive_lift_rises_smoothly_and_stays_bounded_in_hdr() {
+        let step = 1.0 / 256.0;
+        let max_slope = 1.0 + MAX_LIFT / (std::f64::consts::E * SOFTNESS);
+        for h in [1.0, 20.0, 40.0, 70.0, 100.0] {
+            let mut g = -4.0;
+            let mut last_slope = 1.0;
+            while g < 40.0 {
+                let slope = (transfer(h, g + step) - transfer(h, g)) / step;
+                assert!(slope >= 1.0 - 1e-9, "H {h}: slope {slope} at {g}");
+                assert!(slope <= max_slope + 1e-9, "H {h}: slope {slope} at {g}");
+                assert!((slope - last_slope).abs() < 0.01, "H {h}: corner at {g}");
+                last_slope = slope;
+                g += step;
+            }
+            // Lift stays strictly positive above mid grey and bounded by MAX_LIFT.
+            let expected_cap = MAX_LIFT * (h as f64 / LIFT_TRAVEL);
+            for g in [0.5, 2.0, 4.5, 5.0, 6.0, 8.0, 16.0] {
+                let delta = transfer(h, g) - g;
+                assert!(delta > 0.0 && delta <= expected_cap + 1e-12, "H {h} at {g}: {delta}");
+            }
+            assert!((transfer(h, 24.0) - 24.0 - expected_cap).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn more_travel_moves_every_bright_region_monotonically() {
         for g in [0.5, 2.0, 4.0, 8.0] {
             let mut last = g;
             for h in [-20.0, -60.0, -100.0, -140.0, -180.0] {
                 let out = transfer(h, g);
                 assert!(out < last, "H {h} at {g}");
+                last = out;
+            }
+            let mut last = g;
+            for h in [20.0, 40.0, 70.0, 100.0] {
+                let out = transfer(h, g);
+                assert!(out > last, "H {h} at {g}");
                 last = out;
             }
         }
@@ -520,13 +639,15 @@ mod tests {
     #[test]
     fn a_flat_frame_gets_the_shoulder_at_its_level() {
         let (w, h) = (300, 200);
-        let shoulder = Shoulder::new(-120.0).unwrap();
-        let guide = Cells::of_frame(&vec![2.5f32; w * h], w, h)
-            .guide(shoulder)
-            .unwrap();
-        for (x, y) in [(0, 0), (150, 100), (299, 199)] {
-            let got = guide.at(x, y, 2.5) as f64;
-            assert!((got - shoulder.stops(2.5)).abs() < 1e-4, "{got}");
+        for hl in [-120.0, 100.0] {
+            let shoulder = Shoulder::new(hl).unwrap();
+            let guide = Cells::of_frame(&vec![2.5f32; w * h], w, h)
+                .guide(shoulder)
+                .unwrap();
+            for (x, y) in [(0, 0), (150, 100), (299, 199)] {
+                let got = guide.at(x, y, 2.5) as f64;
+                assert!((got - shoulder.stops(2.5)).abs() < 1e-4, "H {hl}: {got}");
+            }
         }
     }
 
@@ -535,14 +656,19 @@ mod tests {
     #[test]
     fn a_hard_edge_keeps_each_side_its_own_change() {
         let (w, h) = (2048, 512);
-        let shoulder = Shoulder::new(-180.0).unwrap();
         let readings: Vec<f32> = (0..w * h)
             .map(|i| if i % w < w / 2 { -3.0 } else { 4.0 })
             .collect();
-        let guide = Cells::of_frame(&readings, w, h).guide(shoulder).unwrap();
         let y = h / 2;
-        assert!(guide.at(w / 2 - 1, y, -3.0).abs() < 0.01);
-        assert!((guide.at(w / 2, y, 4.0) as f64 - shoulder.stops(4.0)).abs() < 0.01);
+        for hl in [-180.0, 100.0] {
+            let shoulder = Shoulder::new(hl).unwrap();
+            let guide = Cells::of_frame(&readings, w, h).guide(shoulder).unwrap();
+            assert!(guide.at(w / 2 - 1, y, -3.0).abs() < 0.01, "H {hl}");
+            assert!(
+                (guide.at(w / 2, y, 4.0) as f64 - shoulder.stops(4.0)).abs() < 0.01,
+                "H {hl}"
+            );
+        }
     }
 
     /// Through a soft edge no pixel comes out darker than the one before it,
@@ -550,24 +676,27 @@ mod tests {
     #[test]
     fn a_soft_edge_never_turns_back() {
         let (w, h) = (3000, 64);
-        for (dark, bright, width) in [
-            (-1.0f32, 3.0f32, 8.0f32),
-            (0.0, 4.0, 12.0),
-            (-2.0, 5.0, 16.0),
-            (1.5, 3.5, 20.0),
-        ] {
-            let level = |x: usize| {
-                dark + (bright - dark) * (((x as f32 - w as f32 / 2.0) / width).tanh() * 0.5 + 0.5)
-            };
-            let readings: Vec<f32> = (0..w * h).map(|i| level(i % w)).collect();
-            let shoulder = Shoulder::new(-180.0).unwrap();
-            let guide = Cells::of_frame(&readings, w, h).guide(shoulder).unwrap();
-            let out = |x: usize| level(x) + guide.at(x, h / 2, level(x));
-            for x in w / 2 - 200..w / 2 + 200 {
-                assert!(
-                    out(x + 1) - out(x) > -1e-3,
-                    "{dark}..{bright}/{width} turns back at {x}"
-                );
+        for hl in [-180.0, 100.0] {
+            let shoulder = Shoulder::new(hl).unwrap();
+            for (dark, bright, width) in [
+                (-1.0f32, 3.0f32, 8.0f32),
+                (0.0, 4.0, 12.0),
+                (-2.0, 5.0, 16.0),
+                (1.5, 3.5, 20.0),
+            ] {
+                let level = |x: usize| {
+                    dark + (bright - dark)
+                        * (((x as f32 - w as f32 / 2.0) / width).tanh() * 0.5 + 0.5)
+                };
+                let readings: Vec<f32> = (0..w * h).map(|i| level(i % w)).collect();
+                let guide = Cells::of_frame(&readings, w, h).guide(shoulder).unwrap();
+                let out = |x: usize| level(x) + guide.at(x, h / 2, level(x));
+                for x in w / 2 - 200..w / 2 + 200 {
+                    assert!(
+                        out(x + 1) - out(x) > -1e-3,
+                        "H {hl} {dark}..{bright}/{width} turns back at {x}"
+                    );
+                }
             }
         }
     }
@@ -592,7 +721,7 @@ mod tests {
                 }
             })
             .collect();
-        for hl in [-60.0, -150.0, -180.0] {
+        for hl in [-180.0, -150.0, -60.0, 40.0, 100.0] {
             let shoulder = Shoulder::new(hl).unwrap();
             let floor = RISE_FLOOR * shoulder.least_slope();
             let guide = Cells::of_frame(&readings, w, h).guide(shoulder).unwrap();
@@ -663,5 +792,42 @@ mod tests {
             rows.add_row(y, &readings[y * w..(y + 1) * w]);
         }
         assert_eq!(whole.sums, rows.sums);
+    }
+
+    #[test]
+    fn power_norm_reading_is_homogeneous_neutral_exact_and_finite_safe() {
+        let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let reader = Reader::new(id, true);
+        // Neutrals read identically to linear luminance.
+        for g in [-4.0f64, 0.0, 2.5, 6.0] {
+            let v = MID_GREY * g.exp2();
+            assert!((reader.reading([v, v, v]) as f64 - g).abs() < 1e-5);
+        }
+        // Degree-1 homogeneity holds for saturated and signed/out-of-gamut pixels.
+        for rgb in [
+            [0.18, 0.45, 1.35],
+            [2.5, 0.8, 0.12],
+            [-0.08, 0.6, 1.4],
+        ] {
+            let r0 = reader.reading(rgb) as f64;
+            for delta in [-1.5f64, 0.75, 2.25] {
+                let k = delta.exp2();
+                let r1 = reader.reading(rgb.map(|c| c * k)) as f64;
+                assert!((r1 - (r0 + delta)).abs() < 1e-5, "{rgb:?} by {delta}: {r1} vs {}", r0 + delta);
+            }
+        }
+        // Vivid blue sky reads near a white cloud beside it (unlike Rec. 709 Y).
+        let cloud = reader.reading([1.20, 1.20, 1.20]);
+        let sky = reader.reading([0.18, 0.45, 1.35]);
+        assert!((sky - cloud).abs() < 0.25, "cloud {cloud}, sky {sky}");
+        // Negative / zero pixels floor cleanly; extreme finite values do not overflow;
+        // non-finite inputs propagate NaN so Guide::with rejects them.
+        assert_eq!(reader.reading([0.0, 0.0, 0.0]), FLOOR);
+        assert_eq!(reader.reading([-0.5, -0.1, 0.0]), FLOOR);
+        assert!(reader.reading([1e200, 1e199, 1e198]).is_finite());
+        assert_eq!(reader.reading([1e-200, 1e-201, 0.0]), FLOOR);
+        assert!(reader.reading([f64::NAN, 0.5, 0.5]).is_nan());
+        assert!(reader.reading([f64::INFINITY, 0.5, 0.5]).is_nan());
+        assert!(reader.reading([f64::NEG_INFINITY, 0.5, 0.5]).is_nan());
     }
 }

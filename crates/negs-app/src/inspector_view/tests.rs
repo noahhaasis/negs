@@ -497,6 +497,37 @@ fn output_rows_follow_the_size_and_the_border() {
 }
 
 #[test]
+fn output_vignette_rows_enable_and_count_edits() {
+    let mut f = full();
+    f.tab = Tab::Output;
+    let view = f.view();
+    let amount = row_of(&view, |k| matches!(k, Kind::Slider(a) if a.path() == "vignette.amount"));
+    let midpoint = row_of(&view, |k| matches!(k, Kind::Slider(a) if a.path() == "vignette.midpoint"));
+    let section = row_of(&view, |k| *k == Kind::Section("Vignette"));
+    assert!(amount.enabled && !amount.changed);
+    assert!(!midpoint.enabled && !midpoint.changed);
+    assert!(!section.changed);
+    assert_eq!(view.count(Tab::Output), 0);
+
+    f.set("vignette.amount", json!(-30.0));
+    f.set("vignette.feather", json!(75.0));
+    let view = f.view();
+    let amount = row_of(&view, |k| matches!(k, Kind::Slider(a) if a.path() == "vignette.amount"));
+    let midpoint = row_of(&view, |k| matches!(k, Kind::Slider(a) if a.path() == "vignette.midpoint"));
+    let section = row_of(&view, |k| *k == Kind::Section("Vignette"));
+    assert!(amount.enabled && amount.changed);
+    assert!(midpoint.enabled && !midpoint.changed);
+    assert!(section.changed);
+    assert_eq!(view.count(Tab::Output), 2);
+    let list = edits::edits(Tab::Output, &f.facts(), '.');
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].title, "Vignette · Amount");
+    assert_eq!(list[0].value, "-30");
+    assert_eq!(list[1].title, "Vignette · Feather");
+    assert_eq!(list[1].value, "75");
+}
+
+#[test]
 fn lists_select_their_value() {
     let mut f = full();
     f.tab = Tab::Lab;

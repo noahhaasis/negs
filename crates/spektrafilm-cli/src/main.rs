@@ -561,6 +561,8 @@ fn cmd_process(
 
     // Run pipeline (with full Hanatos2025 spectral upsampling)
     let t = Instant::now();
+    let vignette = std::mem::take(&mut params.vignette);
+    vignette.validate().map_err(anyhow::Error::msg)?;
     // A missing LUT or invalid configuration must fail the export. Falling
     // back used to silently discard the user's parameters and spectral model.
     let mut pipeline = Pipeline::new_with_spectral(film, print, params, data_dir)
@@ -597,15 +599,18 @@ fn cmd_process(
     // photograph as the file will hold it, so clip first when one applies;
     // otherwise `--raw-out` keeps the unclipped values and the writer clips.
     let mut result = result;
-    if crop.is_some() || border.is_some() || fit.is_some() {
+    if crop.is_some() || !vignette.is_identity() || border.is_some() || fit.is_some() {
         spektrafilm_core::pipeline::clip_to_display(&mut result, encoded);
     }
 
-    // User crop, flip and rotation from the GUI (post-pipeline, matches the preview).
-    let result = match crop {
+    // User crop, vignette, flip and rotation from the GUI (post-pipeline, matches the preview).
+    let mut result = match crop {
         Some(crop) => crop.apply(&result),
         None => result,
     };
+    if !vignette.is_identity() {
+        spektrafilm_io::vignette::apply_image(&mut result, &vignette, finish);
+    }
     let result = result.flipped_rotated_cw(flip, rotate_cw);
     let result = match border {
         Some(style) => {

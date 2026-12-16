@@ -220,6 +220,13 @@ pub fn configure_command_no_window(_command: &mut Command) {}
 
 pub fn configure_command_below_normal(_command: &mut Command) {}
 
+/// Lowers a background thumbnail helper's scheduling priority on Unix (macOS / Linux).
+pub fn apply_background_qos(child: &std::process::Child) {
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, child.id(), 10);
+    }
+}
+
 pub fn lower_gpu_priority(_child: &std::process::Child) {}
 
 pub fn kill_pid(pid: u32) {

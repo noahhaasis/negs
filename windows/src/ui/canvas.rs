@@ -122,6 +122,12 @@ impl View {
                 clip: [c.x as f32, c.y as f32, c.width as f32, c.height as f32],
                 quad: [x0 as f32, y0 as f32, c.width as f32, c.height as f32],
                 extra: [1.0, picture.wide as u8 as f32, scene.flip as u8 as f32, 0.0],
+                vignette: [
+                    scene.vignette.amount,
+                    scene.vignette.midpoint,
+                    scene.vignette.roundness,
+                    scene.vignette.feather,
+                ],
             },
         ))
     }
@@ -213,6 +219,7 @@ pub struct Scene {
     /// Mirrored left to right after the crop, before the turns (`io.flip`).
     pub flip: bool,
     pub crop: CropSettings,
+    pub vignette: spektrafilm_io::vignette::VignetteParams,
     pub border: Option<BorderSettings>,
     pub film: String,
     pub badge: Option<&'static str>,
@@ -588,6 +595,7 @@ pub fn opens_tray_at(x: i32, y: i32) -> bool {
 /// Builds the scene from the model and applies the zoom rules.
 pub fn update_scene(app: &mut App) {
     let model = &app.model;
+    let showing_original = model.original.is_some() && model.image.is_some() && model.crop_session.is_none();
     let (picture, size, developed) = match (&model.original, &model.image, &model.placeholder) {
         (Some(original), Some(_), _) if model.crop_session.is_none() => (Some(original.clone()), model.image_size, false),
         (_, Some(image), _) => (Some(image.clone()), model.image_size, true),
@@ -608,6 +616,7 @@ pub fn update_scene(app: &mut App) {
         let (w, h) = crate::tray_rules::stand_in_size(tile, (cropped.width, cropped.height));
         (trial.picture.clone(), Size::new(w, h))
     });
+    let is_trial = trial.is_some();
     let (picture, size, developed, crop) = match trial {
         Some((picture, size)) => (Some(picture), size, false, CropSettings::default()),
         None => (picture, size, developed, shown_crop),
@@ -624,6 +633,11 @@ pub fn update_scene(app: &mut App) {
         None => (picture, size, crop),
     };
     let border = if whole || stand_in.is_some() { None } else { model.state.border.shown(cropped.width as u32, cropped.height as u32) };
+    let vignette = if whole || showing_original || is_trial || stand_in.is_some() {
+        Default::default()
+    } else {
+        model.state.vignette()
+    };
     let cropping = model.crop_session.as_ref().map(|s| CropScene {
         photo: s.photo,
         rotation: s.rotation,
@@ -639,6 +653,7 @@ pub fn update_scene(app: &mut App) {
         rotation: if stand_in.is_some() { 0 } else { model.rotation() },
         flip: stand_in.is_none() && model.state.flip(),
         crop,
+        vignette,
         border,
         film: model.state.film.clone(),
         badge: model.badge(),
@@ -1473,6 +1488,12 @@ impl View {
             clip: [clip.x as f32, clip.y as f32, clip.width as f32, clip.height as f32],
             quad: screen(px, py, pw, ph),
             extra: [1.0, picture.wide as u8 as f32, scene.flip as u8 as f32, 0.0],
+            vignette: [
+                scene.vignette.amount,
+                scene.vignette.midpoint,
+                scene.vignette.roundness,
+                scene.vignette.feather,
+            ],
         };
         let exact = self.exact_draw(&picture, scene, (ox + px * z, oy + py * z), clip, shown);
         items.push(Draw::Photo(picture, uniform));
@@ -1538,6 +1559,7 @@ impl View {
             clip: [shown.x as f32, shown.y as f32, shown.width as f32, shown.height as f32],
             quad: rect(frame.x + bounds.x * scale - 1.0, frame.y + bounds.y * scale - 1.0, bounds.width * scale + 2.0, bounds.height * scale + 2.0),
             extra: [super::theme::CROP_SHADE_OPACITY, picture.wide as u8 as f32, cropping.flip as u8 as f32, 0.0],
+            vignette: [0.0; 4],
         };
         items.push(Draw::Photo(picture, uniform));
         let c = crop_rect;

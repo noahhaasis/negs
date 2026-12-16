@@ -32,7 +32,7 @@ class MainActivity : ComponentActivity() {
     private fun opened(intent: Intent?) {
         intent ?: return
         val uris: List<Uri> = when (intent.action) {
-            Intent.ACTION_VIEW -> listOfNotNull(intent.data)
+            Intent.ACTION_VIEW, Intent.ACTION_EDIT -> listOfNotNull(intent.data)
             Intent.ACTION_SEND -> listOfNotNull(intent.getParcelableExtra(Intent.EXTRA_STREAM))
             Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
             else -> emptyList()

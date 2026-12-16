@@ -64,7 +64,10 @@ fn stamp(path: &Path) -> Option<(u64, f64)> {
 /// looked up or kept).
 pub fn key(file: &Path, request: &EditState, engine: &str) -> Option<String> {
     let (size, modified) = stamp(file)?;
-    let solved = serde_json::json!({"film": request.film, "paper": request.paper, "params": request.params});
+    let mut params = request.params.clone();
+    // Vignette is post-crop and never enters exposure placement.
+    crate::json::set(&mut params, "vignette", serde_json::Value::Null);
+    let solved = serde_json::json!({"film": request.film, "paper": request.paper, "params": params});
     let text = format!("1|{}|{size}|{modified}|{engine}|{}", file.display(), serde_json::to_string(&solved).ok()?);
     Some(negs_library::sha256::sha256(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect())
 }

@@ -21,24 +21,43 @@
   "Develop a photo on film": "用胶片冲洗一张照片",
   "Open a RAW, JPEG, PNG or TIFF. It stays on your phone.": "打开 RAW、JPEG、PNG 或 TIFF 文件。照片只保存在你的手机上",
   "Open photo": "打开照片",
+  "Browse files / RAW…": "浏览文件 / RAW…",
   "OK": "好",
 
   // ---- The top bar and its menu -------------------------------------------------
 
+  "Undo": "撤销",
+  "Redo": "重做",
   "Crop and straighten": "裁剪与校正",
+  "Show histogram": "显示直方图",
+  "Hide histogram": "隐藏直方图",
   "Hide advanced controls": "隐藏高级控件",
   "Show advanced controls": "显示高级控件",
   "Reset adjustments": "重置调整",
   "Settings…": "设置…",
+  "About Negs…": "关于 Negs…",
   "Share…": "分享…",
 
   // ---- Export ---------------------------------------------------------------------
 
   "Rendering for export…": "正在渲染导出…",
+  "Decoding…": "正在解码…",
+  "Rendering tile {done}/{total}…": "正在渲染分块 {done}/{total}…",
+  "Saving…": "正在保存…",
+  "Cancelling export…": "正在取消导出…",
+  "Export cancelled": "已取消导出",
   "Saved to Pictures/Negs": "已保存到 Pictures/Negs",
   "Export failed: {message}": "导出失败：{message}",
   "LUT exported": "LUT 已导出",
   "Balance Print failed: {message}": "放印平衡失败：{message}",
+  "Format": "格式",
+  "Quality": "画质",
+  "Bit depth": "位深",
+  "8-bit": "8 位",
+  "16-bit": "16 位",
+  "Long edge (px)": "长边 (px)",
+  "Color space": "色彩空间",
+  "Keep EXIF metadata": "保留 EXIF 元数据",
 
   // ---- Inspector ------------------------------------------------------------------
 
@@ -48,12 +67,18 @@
   "The camera preview is too dark or too bright to match.": "相机预览过暗或过亮，无法匹配。",
   "Matching would take more than ±3 EV.": "匹配需要超过 ±3 EV。",
   "The 35mm strip needs a 3:2 or 3:4 photograph. Crop it to one of those to see it.": "35mm 底片条需要 3:2 或 3:4 的照片。裁剪为其中一种比例即可看到",
+  "White": "白色",
+  "Grey": "灰色",
+  "Black": "黑色",
+  "Development time": "显影时间",
+  "Print development time": "相纸显影时间",
   "Search films and papers": "搜索胶片和相纸",
   "Scanned directly: no paper.": "直接扫描：不用相纸。",
 
   // ---- Crop -----------------------------------------------------------------------
 
   "Aspect ratio": "宽高比",
+  "Flip horizontal": "水平翻转",
   "Drag corners or edges to resize, or drag inside to move. Drag the dial below the photograph to level it. Borders are added after cropping.":
     "拖动角或边调整大小，拖动中间移动。拖动照片下方的拨盘校正水平。边框在裁剪之后添加",
 
@@ -110,9 +135,23 @@
   "This preset link is from a newer Negs. Update the app, then open it again.": "此预设链接来自更新版本的 Negs。请更新应用，然后再次打开",
   "There’s no preset link in what was shared.": "分享的内容中没有预设链接。",
 
-  // ---- Settings -------------------------------------------------------------------
+  // ---- Settings & About -----------------------------------------------------------
 
   "Show each film and paper on your photograph. Off, the Stock tab lists them by name, and Negs uses less memory.":
     "在你的照片上预览每种胶片和相纸。关闭时，胶片与相纸页只按名称列出，Negs 占用的内存更少。",
+  "Histogram": "直方图",
+  "Show a live RGB histogram over the photograph.": "在照片上方显示实时 RGB 直方图。",
   "The interface language.": "界面语言。",
+  "Free software by Noah Haasis, distributed under GPL-3.0. Based on spektrafilm by Andrea Volpato and spektrafilm-rs by turbasvin.":
+    "由 Noah Haasis 开发的自由软件，基于 GPL-3.0 协议发布。基于 Andrea Volpato 的 spektrafilm 与 turbasvin 的 spektrafilm-rs。",
+  "Film & paper profiles": "胶片与相纸配置",
+  "spektrafilm profiles and spectral tables by Andrea Volpato (CC BY-SA 4.0). Additional profiles adapted from Fotufilm by MUAStudio Inc. (CC BY-SA 4.0) and prepared for Negs from manufacturers’ datasheets (CC BY-SA 4.0).":
+    "spektrafilm 配置与光谱表由 Andrea Volpato 制作（CC BY-SA 4.0）。部分配置改编自 MUAStudio Inc. 的 Fotufilm（CC BY-SA 4.0），另有部分由 Negs 根据厂商数据表制作（CC BY-SA 4.0）。",
+  "Spectral tables & RAW": "光谱表与 RAW",
+  "Default spectral upsampling by Johannes Hanatos (vkdt); Mallett 2019 by Ian Mallett and Cem Yuksel. RAW decoding via rawler (LGPL-2.1).":
+    "默认光谱上采样由 Johannes Hanatos（vkdt）提供；Mallett 2019 由 Ian Mallett 与 Cem Yuksel 提供。RAW 解码基于 rawler（LGPL-2.1）。",
+  "Borders & fonts": "边框与字体",
+  "120 border from film-borders by romnn (MIT). 35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1).":
+    "120 边框来自 romnn 的 film-borders（MIT）。35mm 底片条基于 Dmitry Makeev 的 Konica VX 10 扫描件（CC BY-SA 4.0）。边缘印字使用 Barlow Condensed，标识字使用 Instrument Serif（SIL OFL 1.1）。",
+  "All photo processing happens locally on your device.": "所有照片处理均在你的设备本地完成。",
 }

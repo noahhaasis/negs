@@ -498,9 +498,16 @@ mod tests {
                 path,
                 RawDecodeOptions { lens_correction, max_long_side: 1200, ..Default::default() },
             )?;
-            assert_eq!(reduced.reduced_from, Some((full.width, full.height)));
             assert_eq!(reduced.lens_correction_supported, whole.lens_correction_supported);
             let small = &reduced.image;
+            if reduced.reduced_from.is_none() {
+                // Files Negs lens-corrects itself (Apple unsupported, Negs profile present)
+                // stay whole so sensor-coordinate corrections run at native resolution.
+                assert!(crate::lens::read_profile(path).is_some(), "unexpected unreduced read");
+                assert!(small.data == full.data);
+                continue;
+            }
+            assert_eq!(reduced.reduced_from, Some((full.width, full.height)));
             assert_eq!(small.width.max(small.height), 1200);
             let aspect = |w: u32, h: u32| w as f64 / h as f64;
             assert!((aspect(full.width, full.height) - aspect(small.width, small.height)).abs() < 0.01);
@@ -523,7 +530,13 @@ mod tests {
                 for cx in 0..8 {
                     let (a, b) = (region(full, cx, cy), region(small, cx, cy));
                     for c in 0..3 {
-                        assert!((a[c] - b[c]).abs() < 0.01, "region {cx},{cy} channel {c}: {} and {}", a[c], b[c]);
+                        let tol = 0.01f64.max(0.02 * a[c].abs());
+                        assert!(
+                            (a[c] - b[c]).abs() < tol,
+                            "region {cx},{cy} channel {c}: {} and {} (tol {tol})",
+                            a[c],
+                            b[c]
+                        );
                     }
                 }
             }

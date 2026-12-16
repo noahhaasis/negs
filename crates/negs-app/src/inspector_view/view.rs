@@ -480,12 +480,15 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
     let catalog = facts.has_catalog();
     let decimal = ui.decimal;
     let border = facts.state().border;
-    let on = catalog && !(row.print && scanning) && !(row.border && !border.enabled) && !row.group.is_some_and(|g| group_off[g]);
+    let vignette_off = facts.state().vignette().is_identity();
+    let on = catalog && !(row.print && scanning) && !(row.border && !border.enabled) && !(row.vignette && vignette_off) && !row.group.is_some_and(|g| group_off[g]);
     let mut v = RowView { id, kind: Some(row.kind), visible: true, enabled: on, title: Cow::Borrowed(row.kind.label()), ..Default::default() };
     match row.kind {
         Kind::Section(title) => {
             if title == "Lab Scanner" {
                 v.changed = edits::lab_scan_count(facts) > 0;
+            } else if title == "Vignette" {
+                v.changed = edits::vignette_count(facts) > 0;
             } else if let Some(s) = section_of(title) {
                 v.changed = edits::section_count(s, facts) > 0;
                 v.skipped = (s == Section::Print && scanning) || (s == Section::Camera && facts.is_negative());

@@ -144,6 +144,17 @@ impl Raster {
     }
     fn photo(&mut self, rgba: &[u8], w: u32, h: u32, p: &PhotoUniform) {
         let (s, k) = p.origin_scale[3].sin_cos();
+        let vig = (p.shown[3] < 0.5 && p.vignette[0].abs() > 1e-6).then(|| {
+            let cw = p.clip[2].max(1.0);
+            let ch = p.clip[3].max(1.0);
+            let vp = spektrafilm_io::vignette::VignetteParams {
+                amount: p.vignette[0],
+                midpoint: p.vignette[1],
+                roundness: p.vignette[2],
+                feather: p.vignette[3],
+            };
+            spektrafilm_io::vignette::PreparedVignette::new(&vp, cw.round() as u32, ch.round() as u32)
+        }).flatten();
         self.area(p.quad, |out, x, y, px, py| {
             let t = [
                 (px - p.origin_scale[0]) / p.origin_scale[2],
@@ -168,6 +179,16 @@ impl Raster {
                 uv[0] = 1.0 - uv[0];
             }
             let mut color = sample(rgba, w, h, uv, &out.decode);
+            if let Some(v) = &vig {
+                let cw = p.clip[2].max(1.0);
+                let ch = p.clip[3].max(1.0);
+                let vu = (t[0] - p.clip[0]) / cw;
+                let vv = (t[1] - p.clip[1]) / ch;
+                let adj = v.apply_linear_rgb([color[0], color[1], color[2]], vu, vv);
+                color[0] = adj[0];
+                color[1] = adj[1];
+                color[2] = adj[2];
+            }
             if p.extra[1] > 0.5 {
                 let m = crate::gpu::REC2020_TO_SRGB;
                 let rgb = [color[0], color[1], color[2]];
@@ -426,6 +447,7 @@ mod tests {
             clip: [0.0, 0.0, 1.0, 1.0],
             quad: [0.0, 0.0, 2.0, 1.0],
             extra: [0.6, 0.0, 0.0, 0.0],
+            vignette: [0.0; 4],
         };
         out.photo(&[255; 8], 2, 1, &p);
         assert_eq!(out.pixels[0], 255);

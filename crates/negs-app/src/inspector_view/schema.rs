@@ -227,6 +227,8 @@ pub struct Row {
     pub print: bool,
     /// Border controls, disabled while the border is off.
     pub border: bool,
+    /// Secondary vignette controls (Midpoint, Roundness, Feather), disabled while Amount is 0.
+    pub vignette: bool,
     /// Prep's tone, colour and detail: on a scene, before the film; a
     /// negative is film already (the convert-film route).
     pub scene: bool,
@@ -244,7 +246,7 @@ pub fn rows() -> &'static [Row] {
 fn build_rows() -> Vec<Row> {
     let mut rows = vec![];
     let add = |rows: &mut Vec<Row>, kind: Kind, tab: Tab, group: Option<usize>, when: When| {
-        rows.push(Row { kind, tab, group, when, print: false, border: false, scene: false, basic: None });
+        rows.push(Row { kind, tab, group, when, print: false, border: false, vignette: false, scene: false, basic: None });
         rows.len() - 1
     };
     let prep = Tab::Prep;
@@ -398,6 +400,13 @@ fn build_rows() -> Vec<Row> {
     add(&mut rows, Kind::Photograph, post, None, When::Always);
     add(&mut rows, Kind::Note(Note::Size), post, None, When::Note);
     add(&mut rows, Kind::Footer("Resizes before film simulation, including halation and grain."), post, None, When::Always);
+    add(&mut rows, Kind::Section("Vignette"), post, None, When::Always);
+    for (i, slider) in state::VIGNETTE.iter().enumerate() {
+        let row = add(&mut rows, Kind::Slider(*slider), post, None, When::Always);
+        if i > 0 {
+            rows[row].vignette = true;
+        }
+    }
     add(&mut rows, Kind::Section("Border"), post, None, When::Always);
     add(&mut rows, Kind::BorderToggle("Add border", 0), post, None, When::Always);
     let border_row = |rows: &mut Vec<Row>, kind: Kind, when: When| {

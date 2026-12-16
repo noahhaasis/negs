@@ -13,6 +13,27 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def validate_feed_url(url, label="The update feed"):
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError(f"{label} must be an HTTPS URL without credentials")
+    return url
+
+
+def windows_feed_url(feed="", repository="", env=os.environ):
+    explicit = env.get("WINDOWS_UPDATE_FEED_URL", "").strip()
+    if explicit:
+        return validate_feed_url(explicit, "WINDOWS_UPDATE_FEED_URL")
+    if feed:
+        parsed = urlparse(validate_feed_url(feed))
+        base = parsed.path.rsplit("/", 1)[0] if "/" in parsed.path else ""
+        return parsed._replace(path=f"{base}/appcast-windows.xml", query="", fragment="").geturl()
+    if repository:
+        owner, name = repository.split("/")
+        return f"https://{owner.lower()}.github.io/{name}/appcast-windows.xml"
+    return ""
+
+
 def metadata(root=ROOT, env=os.environ):
     version = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
@@ -38,9 +59,7 @@ def metadata(root=ROOT, env=os.environ):
         raise ValueError("Update feed and SPARKLE_PUBLIC_KEY must be provided together; "
                          "tagged releases need the SPARKLE_PUBLIC_KEY repository variable")
     if feed:
-        parsed = urlparse(feed)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-            raise ValueError("The update feed must be an HTTPS URL without credentials")
+        validate_feed_url(feed)
         if len(base64.b64decode(key, validate=True)) != 32:
             raise ValueError("SPARKLE_PUBLIC_KEY must be a base64 Ed25519 public key")
     if tag and not feed:
@@ -49,8 +68,9 @@ def metadata(root=ROOT, env=os.environ):
     architecture = env.get("RELEASE_ARCH", "universal")
     if architecture != "universal":
         raise ValueError("The macOS release is a universal (arm64 + x86_64) app")
+    win_feed = windows_feed_url(feed=feed, repository=repository, env=env) if feed else ""
     return dict(version=version, build=build, tag=f"v{version}", repository=repository,
-                feed=feed, public_key=key, architecture=architecture,
+                feed=feed, windows_feed=win_feed, public_key=key, architecture=architecture,
                 name=f"Negs-{version}-macos-{architecture}")
 
 

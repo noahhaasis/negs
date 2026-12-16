@@ -2892,6 +2892,8 @@ pub struct View {
     /// Inverse normalized affine rows, output/source extents, clip and filter.
     /// The page's crop.js maps crop, leveling and rotation without a render.
     pub transform: [f32; 12],
+    /// Post-crop vignette `[amount, midpoint, roundness, feather]`; amount 0 is off.
+    pub vignette: [f32; 4],
 }
 
 /// A presentation border as the view draws it around the photograph
@@ -3354,6 +3356,7 @@ impl WgpuBackend {
             original: false,
             border: BorderView::default(),
             transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0],
+            vignette: [0.0, 50.0, 0.0, 50.0],
         })
     }
 
@@ -3495,6 +3498,8 @@ impl WgpuBackend {
             source: [f32; 4],
             map_x: [f32; 4],
             map_y: [f32; 4],
+            vignette_a: [f32; 4],
+            vignette_b: [f32; 4],
         }
         let texture = Self::drawn(canvas)?.texture.clone();
         let (width, height) = (texture.width(), texture.height());
@@ -3506,6 +3511,33 @@ impl WgpuBackend {
         }
         let frame = self.canvas_frame(canvas, view.width, view.height)?;
         let [r, g, b] = view.background;
+        let out_w = (width as f32 * view.transform[8]).max(1.0);
+        let out_h = (height as f32 * view.transform[9]).max(1.0);
+        let (vignette_a, vignette_b) = if view.original || view.vignette[0].abs() < 1e-6 {
+            ([0.0; 4], [0.0; 4])
+        } else {
+            let amount = (view.vignette[0] / 100.0).clamp(-1.0, 1.0);
+            let m = (view.vignette[1] / 100.0).clamp(0.0, 1.0);
+            let rnd = (view.vignette[2] / 100.0).clamp(-1.0, 1.0);
+            let f = (view.vignette[3] / 100.0).clamp(0.0, 1.0);
+            let r_mid = 0.25 + 0.71 * m;
+            let r_inner = r_mid * (1.0 - f);
+            let r_outer = (r_mid + 0.75 * f).max(r_inner + 1e-3);
+            let inv_span = 1.0 / (r_outer - r_inner);
+            if rnd >= 0.0 {
+                let long_side = out_w.max(out_h);
+                let sx = 1.0 + (out_w / long_side - 1.0) * rnd;
+                let sy = 1.0 + (out_h / long_side - 1.0) * rnd;
+                let inv_norm = 1.0 / (sx * sx + sy * sy).sqrt();
+                ([amount, r_inner, inv_span, 0.0], [sx, sy, inv_norm, 0.0])
+            } else {
+                let t = -rnd;
+                let p = 2.0 + 14.0 * t * t;
+                let inv_p = 1.0 / p;
+                let inv_norm = 2.0_f32.powf(-inv_p);
+                ([amount, r_inner, inv_span, p], [1.0, 1.0, inv_norm, inv_p])
+            }
+        };
         let params = self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("view_params"),
             contents: bytemuck::bytes_of(&Params {
@@ -3519,6 +3551,8 @@ impl WgpuBackend {
                 source: [width as f32, height as f32, view.transform[10], 0.0],
                 map_x: view.transform[0..4].try_into().unwrap(),
                 map_y: view.transform[4..8].try_into().unwrap(),
+                vignette_a,
+                vignette_b,
             }),
             usage: wgpu::BufferUsages::UNIFORM,
         });

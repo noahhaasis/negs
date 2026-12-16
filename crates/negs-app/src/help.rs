@@ -45,6 +45,11 @@ const PATHS: &[(&str, &str)] = &[
     ("io.input_interpretation.linear", "The file holds linear values, without the colour space’s curve."),
     ("io.input_color_space", "The colour space the file’s values are in."),
     ("io.input_cctf_decoding", "Decodes the colour space’s curve (its gamma) to linear light. Turn it off for files that are already linear."),
+    // Output: vignette (post-crop, carried in presets)
+    ("vignette.amount", "Darkens (left) or lightens (right) the edges and corners of the cropped photograph, inside any border. 0 is off. Saved in presets."),
+    ("vignette.midpoint", "How far the vignette reaches toward the centre: left pulls it closer in, right pushes it out to the corners."),
+    ("vignette.roundness", "Shape of the vignette: left follows the rectangular edges, 0 is an ellipse matching the frame, right makes it circular."),
+    ("vignette.feather", "How softly the vignette fades in: 0 gives a sharp edge, higher gives a broad, gradual falloff."),
     // Lab: camera
     ("camera.exposure_compensation_ev", "Over- or underexposes the film. With Enlarger › Exposure compensation on (the default), the print makes up for it: mid-tones keep their brightness while the negative’s density, grain and highlight and shadow detail change. To make the photograph brighter, use Prep › Exposure."),
     ("camera.film_format_mm", "The film the photograph was taken on, by the frame’s long edge. Grain, halation, scatter and diffusion are all sized on the film, so a smaller format shows them larger."),

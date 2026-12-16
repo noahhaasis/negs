@@ -150,9 +150,9 @@ impl Picture {
 
     /// The histogram and waveform of the crop, the waveform across the
     /// photograph as shown, mirrored and turned.
-    pub fn scopes(&self, crop: &CropSettings, orientation: crate::crop::Orientation) -> Scopes {
+    pub fn scopes(&self, crop: &CropSettings, orientation: crate::crop::Orientation, vignette: &spektrafilm_io::vignette::VignetteParams) -> Scopes {
         let (rgba, w, h) = &self.inner.small;
-        Scopes::shown(rgba, *w as usize, *h as usize, crop, orientation, 1 << 20)
+        Scopes::shown_with_vignette(rgba, *w as usize, *h as usize, crop, orientation, vignette, 1 << 20)
     }
 }
 

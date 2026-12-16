@@ -6,12 +6,15 @@ plugins {
 }
 
 // The engine's data (stock profiles, LUTs, borders…), as the desktop apps
-// ship it, less what only builds profiles. Unpacked on first launch
-// (EngineData.kt): the engine reads files.
+// ship it, less what only builds profiles and pre-rendered 35mm border PNGs
+// (rendered on demand via the engine's `border_preview` command). Unpacked on
+// first launch (EngineData.kt): the engine reads files.
 val engineData = layout.buildDirectory.dir("generated/engineData")
 val syncEngineData by tasks.registering(Sync::class) {
     from(rootProject.file("../data")) {
         exclude("profile-sources/**")
+        exclude("borders/35mm/full/**")
+        exclude("borders/35mm/half/**")
     }
     into(engineData.map { it.dir("data") })
 }

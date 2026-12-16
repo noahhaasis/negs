@@ -51,7 +51,7 @@ function english() {
     strings.add(section.title);
     if (section.tab) strings.add(section.tab);
     if (section.footer) strings.add(section.footer);
-    for (const c of section.controls ?? []) for (const label of [c.label, c.bw, c.help]) if (label) strings.add(label);
+    for (const c of section.controls ?? []) for (const label of [c.label, c.bw, c.help, c.fileLabel, c.fileHelp]) if (label) strings.add(label);
     for (const group of section.groups ?? []) {
       strings.add(group.title);
       for (const c of group.controls) {

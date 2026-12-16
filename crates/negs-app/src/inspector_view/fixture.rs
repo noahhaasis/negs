@@ -80,6 +80,7 @@ impl Fixture {
             "io": {"output_cctf_encoding": true, "scan_film": false, "input_interpretation": {"mode": "auto"}, "raw_white_balance": {"mode": "as_shot"}},
             "prep": {"exposure_ev": 0.0, "highlights": 0.0, "shadows": 0.0},
             "film_render": {"grain": {"active": true}},
+            "vignette": {"amount": 0.0, "midpoint": 50.0, "roundness": 0.0, "feather": 50.0},
         });
         let mut state = EditState::default();
         state.params = defaults.clone();

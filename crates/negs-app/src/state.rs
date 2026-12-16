@@ -131,7 +131,7 @@ pub const PREP_EXPOSURE: &str = "prep.exposure_ev";
 pub fn match_inputs(state: &EditState) -> Value {
     let mut params = state.params.clone();
     for path in [
-        "prep", "enlarger.print_exposure", "lab_scan.keys", "post", "film_render.grain", "io.rotate_cw", "io.flip", "io.crop", "io.crop_center",
+        "prep", "enlarger.print_exposure", "lab_scan.keys", "post", "vignette", "film_render.grain", "io.rotate_cw", "io.flip", "io.crop", "io.crop_center",
         "io.crop_size", "io.output_color_space", "io.output_cctf_encoding", "settings.serial_grain",
     ] {
         json::set(&mut params, path, Value::Null);
@@ -157,6 +157,7 @@ impl EditState {
         }
         json::set(&mut state.params, "io.rotate_cw", Value::Null);
         json::set(&mut state.params, FLIP, Value::Null);
+        json::set(&mut state.params, "vignette", Value::Null);
         state
     }
 
@@ -175,6 +176,15 @@ impl EditState {
 
     pub fn orientation(&self) -> crate::crop::Orientation {
         crate::crop::Orientation::new(self.rotation(), self.flip())
+    }
+
+    /// Post-crop finishing vignette (`params.vignette`), defaulting cleanly if absent.
+    pub fn vignette(&self) -> spektrafilm_io::vignette::VignetteParams {
+        let v = self.value("vignette");
+        if v.is_null() {
+            return spektrafilm_io::vignette::VignetteParams::default();
+        }
+        serde_json::from_value(v.clone()).unwrap_or_default()
     }
 }
 
@@ -1178,6 +1188,13 @@ pub const PREP_COLOR: &[Adjustment] = &[
     slider("Saturation", "prep.saturation", -100.0, 100.0, 1.0),
 ];
 pub const PREP_DETAIL: &[Adjustment] = &[slider("Midtone Detail", "prep.midtone_detail", -100.0, 100.0, 1.0)];
+/// Output › Vignette: post-crop finishing vignette, carried in presets.
+pub const VIGNETTE: &[Adjustment] = &[
+    slider("Amount", "vignette.amount", -100.0, 100.0, 1.0),
+    slider("Midpoint", "vignette.midpoint", 0.0, 100.0, 1.0),
+    slider("Roundness", "vignette.roundness", -100.0, 100.0, 1.0),
+    slider("Feather", "vignette.feather", 0.0, 100.0, 1.0),
+];
 /// The engine keeps Prep's exposure within ±3 EV; the slider moves in 0.05 EV.
 pub const PREP_EXPOSURE_RANGE: (f64, f64) = (-3.0, 3.0);
 pub const PREP_EXPOSURE_STEP: f64 = 0.05;

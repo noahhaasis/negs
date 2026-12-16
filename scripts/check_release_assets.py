@@ -19,6 +19,7 @@ def expected(version):
         f'Negs-{v}-macos-universal.dmg', f'Negs-{v}-macos-universal.zip',
         f'Negs-{v}-macos-universal-source.tar.gz',
         # Windows
+        'appcast-windows.xml',
         'SHA256SUMS-windows.txt', f'Negs-{v}-windows-x64-Setup.exe', f'Negs-{v}-windows-x64-portable.zip',
         'SHA256SUMS-windows-arm64.txt', f'Negs-{v}-windows-arm64-Setup.exe', f'Negs-{v}-windows-arm64-portable.zip',
         # Linux: Arch package, per-user bundle, source and downstream recipes
@@ -53,7 +54,7 @@ def check(version, directory):
             with path.open('rb') as stream:
                 if hashlib.file_digest(stream, 'sha256').hexdigest() != digest.lower():
                     problems.append(f'{sums}: checksum mismatch for {name}')
-    binaries = {n for n in wanted if not n.startswith('SHA256SUMS') and n not in {'appcast.xml', 'BUILD-INFO.txt', 'INSTALL.txt'}}
+    binaries = {n for n in wanted if not n.startswith('SHA256SUMS') and n not in {'appcast.xml', 'appcast-windows.xml', 'BUILD-INFO.txt', 'INSTALL.txt'}}
     problems += [f'no checksum for {name}' for name in sorted(binaries - covered)]
     return problems
 

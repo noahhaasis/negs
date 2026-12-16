@@ -25,8 +25,10 @@ async function start(threads) {
 }
 
 // `whiteBalance`: io.raw_white_balance as JSON, which a RAW develops at.
-// With `reference` ({ width, height }: the photograph as decoded), it makes
-// Prep › Match camera brightness's reference from the RAW's preview instead.
+// With `reference` ({ width, height, raw }: the photograph as decoded), it
+// makes Prep › Match camera/original brightness's reference instead: the
+// embedded camera preview for a RAW, or the file's own pixels for a JPEG,
+// PNG or TIFF.
 onmessage = async ({ data: { dispose, threads, bytes, maxDim, maxPixels, rawDevelop, whiteBalance, reference } }) => {
   if (dispose) {
     pool.end(await wasm?.catch(() => null));
@@ -38,7 +40,9 @@ onmessage = async ({ data: { dispose, threads, bytes, maxDim, maxPixels, rawDeve
     const module = await wasm;
     const t = performance.now();
     if (reference) {
-      const made = module.cameraReference(bytes, reference.width, reference.height);
+      const made = reference.raw
+        ? module.cameraReference(bytes, reference.width, reference.height)
+        : module.fileReference(bytes, reference.width, reference.height);
       const pixels = made.takePixels();
       message = [{ result: { pixels, width: made.width, height: made.height, ms: performance.now() - t } }, [pixels.buffer]];
       made.free();

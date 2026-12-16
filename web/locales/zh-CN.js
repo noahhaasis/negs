@@ -95,7 +95,9 @@ window.NEGS_I18N.dict = {
   "Tint": "色调",
   "Brightness": "亮度",
   "Match camera brightness": "匹配相机亮度",
+  "Match original brightness": "匹配原图亮度",
   "Develops the RAW about as bright as the camera’s own preview, and keeps it there when you change film, paper or a preset. Exposure adds to it.": "显影 RAW 时，亮度大致相当于相机自身的预览，更换胶片、相纸或预设后仍保持这一亮度。曝光调整会在此基础上叠加",
+  "Develops the photograph about as bright as the file itself, and keeps it there when you change film, paper or a preset. Exposure adds to it.": "显影照片时，亮度大致相当于原文件本身，更换胶片、相纸或预设后仍保持这一亮度。曝光调整会在此基础上叠加。",
   "Exposure (EV)": "曝光 (EV)",
   "Camera brightness": "相机亮度",
   "Auto exposure": "自动曝光",
@@ -231,8 +233,12 @@ window.NEGS_I18N.dict = {
   "Highlight-Weighted": "高光重点测光",
   "xy Chromaticity": "xy 色度",
 
-  // ---- 输出（Output）：边框 ---------------------------------------------------------
+  // ---- 输出（Output）：暗角与边框 ----------------------------------------------------
 
+  "Vignette": "暗角",
+  "Midpoint": "中点",
+  "Roundness": "圆度",
+  "Feather": "羽化",
   "Border": "边框",
   "Add border": "添加边框",
   "Style": "样式",
@@ -291,9 +297,9 @@ window.NEGS_I18N.dict = {
   "Show Negs-built films": "显示 Negs 自制胶片",
   "Films Negs prepared itself from manufacturers’ datasheets, still being checked: the Eterna cine films; Pro 160S, 160C and 800Z, Superia 1600, True Definition 400 and Reala Ace; Kodak Portra 400NC, 400VC and EXR 100T; Agfa Portrait XPS 160 and Konica Minolta Professional 160; the Velvia 100F, Provia 400F and 400X, Sensia and 64T slides; and the Eterna-CP and Agfa Print CP30 print films. Photos already using one keep it.":
     "Negs 根据厂商数据表自行制作、仍在核查中的胶片：Eterna 电影胶片；Pro 160S、160C 和 800Z、Superia 1600、True Definition 400 与 Reala Ace；柯达 Portra 400NC、400VC 和 EXR 100T；Agfa Portrait XPS 160 与 Konica Minolta Professional 160；Velvia 100F、Provia 400F 和 400X、Sensia 与 64T 反转片；以及 Eterna-CP 与 Agfa Print CP30 电影拷贝片。已在使用其中某款的照片会保留它。",
-  "Match new RAWs to camera brightness": "新 RAW 匹配相机亮度",
-  "Start each RAW you open as bright as the camera showed it (Prep › Match camera brightness).":
-    "打开的每张 RAW 都以相机呈现的亮度起步（预处理 › 匹配相机亮度）。",
+  "Match new photographs to camera brightness": "新照片匹配亮度",
+  "New RAWs match the camera preview; JPEG, PNG and TIFF match the original file.":
+    "新打开的 RAW 匹配相机预览；JPEG、PNG 和 TIFF 匹配原文件。",
   "Engine": "引擎",
   "WebGPU uses the graphics chip and is much faster. CPU works without it.": "WebGPU 使用显卡，速度快得多。CPU 无需显卡也可运行。",
   "Language": "语言",
@@ -386,10 +392,10 @@ window.NEGS_I18N.dict = {
   "In a darkroom, light passes through the negative onto photographic paper. The paper adds its own colour and contrast, changing the final photo. Try a few papers with the same film—the difference can be surprisingly large.":
     "在暗房里，光线穿过负片投到相纸上。相纸会加入自己的色彩和对比度，改变最终照片。用同一卷胶片多试几张相纸——差异可能大得出奇。",
   "Start from the right brightness": "从正确的亮度开始",
-  "For RAWs, Match camera brightness starts the photo about as bright as your camera showed it, and keeps it there when you change film or paper. With it off, Auto exposure meters the photo like a camera: Center-weighted favours the middle; Highlight-weighted favours bright areas and usually gives a darker result.":
-    "对 RAW 照片，“匹配相机亮度”会让照片以接近相机预览的亮度起步，并在你更换胶片或相纸时保持。关闭后，自动曝光会像相机一样测光：中央重点测光偏向中间调，高光重点测光偏向亮部，结果通常更暗。",
-  "Match is on for every new RAW, which hides the meter. Here it starts off: turn it on to compare.":
-    "每张新 RAW 默认开启匹配，因此测光被隐藏。这里默认关闭：打开它对比一下。",
+  "Match camera brightness starts a RAW about as bright as your camera showed it (or a JPEG, PNG or TIFF as bright as the original file), and keeps it there when you change film or paper. With it off, Auto exposure meters the photo like a camera: Center-weighted favours the middle; Highlight-weighted favours bright areas and usually gives a darker result.":
+    "“匹配相机亮度”会让 RAW 以接近相机预览的亮度起步（JPEG、PNG 或 TIFF 则以接近原文件的亮度起步），并在你更换胶片或相纸时保持。关闭后，自动曝光会像相机一样测光：中央重点测光偏向中间调，高光重点测光偏向亮部，结果通常更暗。",
+  "Match is on for every new photo, which hides the meter. Here it starts off: turn it on to compare.":
+    "每张新照片默认开启匹配，因此测光被隐藏。这里默认关闭：打开它对比一下。",
   "Make it brighter or darker": "调亮或调暗",
   "Prep adjusts your photo before the film sees it. Raise Exposure to brighten the photo; lower it to darken it. Tone, Color and Detail, further down in Prep, work the same way.":
     "预处理在胶片“看到”照片之前先调整它。调高曝光使照片变亮，调低变暗。预处理下方的影调、色彩和细节也是同样的用法。",
@@ -441,6 +447,8 @@ window.NEGS_I18N.dict = {
   "Matching…": "匹配中…",
   "Starts at {value} EV to match the camera.": "为匹配相机亮度，起始曝光为 {value} EV。",
   "Starts at {value} EV to match the camera, held back to protect highlights.": "为匹配相机亮度，起始曝光为 {value} EV（为保护高光有所收敛）。",
+  "Starts at {value} EV to match the original.": "为匹配原图亮度，起始曝光为 {value} EV。",
+  "Starts at {value} EV to match the original, held back to protect highlights.": "为匹配原图亮度，起始曝光为 {value} EV（为保护高光有所收敛）。",
   "Click to type a value": "点击输入数值",
   "Reset to {value}": "重置为 {value}",
   "Reset {title}": "重置{title}",
@@ -478,6 +486,7 @@ window.NEGS_I18N.dict = {
   "The RAW white balance couldn't be applied": "无法应用 RAW 白平衡",
   "No reliable brightness match with these settings.": "当前设置下无法可靠地匹配亮度。",
   "The camera preview couldn’t be read.": "无法读取相机预览。",
+  "The photograph couldn’t be read for matching.": "无法读取该照片以进行亮度匹配。",
   "The original couldn't be shown: {message}": "无法显示原图：{message}",
   "The border couldn't be downloaded: {message}": "边框下载失败：{message}",
   "Negs ran out of memory and reloaded. Film and paper previews are now off to save memory.":
@@ -557,6 +566,14 @@ window.NEGS_I18N.dict = {
   "The colour space the file’s values are in.": "文件数值所处的色彩空间。",
   "Decodes the colour space’s curve (its gamma) to linear light. Turn it off for files that are already linear.":
     "把色彩空间的曲线（伽马）解码为线性光。文件本身已是线性时请关闭。",
+  "Darkens (left) or lightens (right) the edges and corners of the cropped photograph, inside any border. 0 is off. Saved in presets.":
+    "压暗（左）或提亮（右）裁剪后照片的边缘与四角，作用于边框之内。0 为关闭。会随预设一起保存。",
+  "How far the vignette reaches toward the centre: left pulls it closer in, right pushes it out to the corners.":
+    "暗角向画面中心延伸的范围：向左更靠近中心，向右退至四角。",
+  "Shape of the vignette: left follows the rectangular edges, 0 is an ellipse matching the frame, right makes it circular.":
+    "暗角的形状：向左贴合矩形边缘，0 为匹配画幅的椭圆，向右趋近正圆。",
+  "How softly the vignette fades in: 0 gives a sharp edge, higher gives a broad, gradual falloff.":
+    "暗角过渡的柔和程度：0 为硬边，数值越高衰减越平缓自然。",
   "Over- or underexposes the film. With Enlarger › Exposure compensation on (the default), the print makes up for it: mid-tones keep their brightness while the negative’s density, grain and highlight and shadow detail change. To make the photograph brighter, use Prep › Exposure.":
     "让胶片过曝或欠曝。放大机的曝光补偿开启（默认）时，放印会随之补偿：中间调保持亮度，而负片的密度、颗粒和高光阴影细节随之变化。想让照片更亮，请用预处理 › 曝光。",
   "The film the photograph was taken on, by the frame’s long edge. Grain, halation, scatter and diffusion are all sized on the film, so a smaller format shows them larger.":

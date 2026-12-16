@@ -1087,6 +1087,9 @@ pub struct RuntimeParams {
     /// Finishing edits on the scan; see [`crate::post`].
     #[serde(default)]
     pub post: crate::post::PostParams,
+    /// Finishing post-crop vignette; see [`spektrafilm_io::vignette`].
+    #[serde(default)]
+    pub vignette: spektrafilm_io::vignette::VignetteParams,
     #[serde(default)]
     pub workflow: WorkflowParams,
     /// Direct lab-scanner output (bypassing paper printing); see [`crate::lab_scan`].
@@ -1266,6 +1269,7 @@ impl Default for RuntimeParams {
             io: IoParams::default(),
             settings: SettingsParams::default(),
             post: crate::post::PostParams::default(),
+            vignette: spektrafilm_io::vignette::VignetteParams::default(),
             workflow: WorkflowParams::default(),
             lab_scan: LabScanParams::default(),
         }

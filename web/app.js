@@ -398,6 +398,9 @@ function helpFor(c) {
       ? "Brighter or darker than the match, in stops. It stays when the match changes with the film, paper or a preset."
       : "Brightens or darkens the scene before the film, in stops. Unlike Negative exposure, the print doesn’t make up for it.";
   }
+  if (c.kind === "match") {
+    return () => (!photo || photo.raw ? c.help : c.fileHelp);
+  }
   return c.help ?? Help.PATHS[c.path] ?? null;
 }
 
@@ -443,11 +446,15 @@ function buildRow(c) {
   }
   if (c.kind === "match") {
     const sw = el("input", { type: "checkbox", className: "switch" });
+    const title = el("span", { textContent: tr(c.label) });
     sw.addEventListener("change", () => setMatch(sw.checked));
-    const row = el("div", { className: "ctl row" }, el("label", {}, el("span", { textContent: tr(c.label) }), sw));
-    // Camera RAWs only, for now: a JPEG's own pixels as the reference isn't
-    // in the browser yet.
-    syncs.push(() => { sw.checked = !!state.match; row.hidden = !photo?.raw; });
+    const row = el("div", { className: "ctl row" }, el("label", {}, title, sw));
+    syncs.push(() => {
+      sw.checked = !!state.match;
+      const label = !photo || photo.raw ? c.label : c.fileLabel;
+      title.textContent = tr(label);
+      row.querySelector(".info")?.setAttribute("aria-label", tr("About {label}", { label: tr(label) }));
+    });
     return row;
   }
   if (c.kind === "filters") return buildColorFilters(c);
@@ -458,8 +465,8 @@ function buildRow(c) {
     return row;
   }
   const b = binding(c);
-  // A border change is a display pass; anything else renders.
-  const changed = c.border ? () => borderChanged() : (mode) => { sync(); schedule(mode); };
+  // A border or vignette change is a display pass; anything else renders.
+  const changed = c.border ? () => borderChanged() : c.vignette ? () => { sync(); showView(); } : (mode) => { sync(); schedule(mode); };
   if (c.kind === "color") {
     const input = el("input", { type: "color" });
     input.setAttribute("aria-label", tr(c.label));
@@ -550,6 +557,12 @@ function buildRow(c) {
     reset.hidden = !b.modified();
     reset.title = tr("Reset to {value}", { value: formatValue(b.initial(), c.step) });
     row.classList.toggle("changed", b.modified());
+    if (c.vignette === "shape") {
+      const off = Math.abs(get("vignette.amount") ?? 0) < 1e-6;
+      range.disabled = off;
+      value.disabled = off;
+      row.classList.toggle("off", off);
+    }
   });
   return row;
 }
@@ -1355,12 +1368,17 @@ function showView() {
       }
     });
 }
-const viewKey = () => JSON.stringify([view.size(), view.rect(), showingOriginal, borderView(), photoGeometry()?.matrix]);
+const vignetteView = () => {
+  const v = state.params?.vignette;
+  if (!v || Math.abs(v.amount ?? 0) < 1e-6) return [];
+  return [v.amount ?? 0, v.midpoint ?? 50, v.roundness ?? 0, v.feather ?? 50];
+};
+const viewKey = () => JSON.stringify([view.size(), view.rect(), showingOriginal, borderView(), photoGeometry()?.matrix, vignetteView()]);
 function sendView() {
   const { width, height } = view.size(), r = view.rect();
   sentView = viewKey();
   sendBorderTexture();
-  return host.call("show", width, height, [r.x, r.y, r.width, r.height], BACKGROUND, showingOriginal, borderView(), photoGeometry()?.matrix ?? []);
+  return host.call("show", width, height, [r.x, r.y, r.width, r.height], BACKGROUND, showingOriginal, borderView(), photoGeometry()?.matrix ?? [], vignetteView());
 }
 
 // Once a zoom, pan or resize stops: render again when the view needs more
@@ -1388,7 +1406,78 @@ function paint() {
   const l = !early && !cropSession && borderLayout(size.width, size.height);
   if (l) Border.paintUnder(ctx, l, r, size.width);
   Crop.paint(ctx, shown.bitmap, r, photoGeometry());
+  if (!early && !cropSession && !showingOriginal) paintVignette2d(ctx, r);
   if (l) Border.paintOver(ctx, l, r, size.width, borderTexture()?.bitmap);
+}
+// 2D-canvas fallback vignette (when WebGPU isn't presenting): exact linear-light
+// superellipse math matching display_present.wgsl and spektrafilm-io/vignette.rs.
+const _srgbDecode256 = Float32Array.from({ length: 256 }, (_, i) => {
+  const c = i / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+});
+const _srgbEncode4096 = Uint8Array.from({ length: 4096 }, (_, i) => {
+  const s = i / 4095, lin = s * s;
+  const enc = lin <= 0.0031308 ? lin * 12.92 : 1.055 * Math.pow(lin, 1 / 2.4) - 0.055;
+  return Math.round(Math.min(1, Math.max(0, enc)) * 255);
+});
+function paintVignette2d(ctx, r) {
+  const v = vignetteView();
+  if (!v.length) return;
+  const rx = Math.max(0, Math.floor(r.x)), ry = Math.max(0, Math.floor(r.y));
+  const rx1 = Math.min(ctx.canvas.width, Math.ceil(r.x + r.width));
+  const ry1 = Math.min(ctx.canvas.height, Math.ceil(r.y + r.height));
+  const rw = rx1 - rx, rh = ry1 - ry;
+  if (rw <= 0 || rh <= 0) return;
+  const amount = Math.max(-1, Math.min(1, v[0] / 100));
+  const mid = Math.max(0, Math.min(1, v[1] / 100));
+  const rnd = Math.max(-1, Math.min(1, v[2] / 100));
+  const fth = Math.max(0, Math.min(1, v[3] / 100));
+  const rMid = 0.25 + 0.71 * mid;
+  const rIn = rMid * (1 - fth);
+  const rOut = Math.max(rMid + 0.75 * fth, rIn + Math.max(2 / Math.max(rw, rh), 1e-3));
+  const invSpan = 1 / (rOut - rIn);
+  const absA = Math.abs(amount), darken = amount < 0;
+  let sx = 1, sy = 1, invNorm = 1, superP = 0, invP = 0;
+  if (rnd >= 0) {
+    const longS = Math.max(r.width, r.height);
+    sx = 1 + (r.width / longS - 1) * rnd;
+    sy = 1 + (r.height / longS - 1) * rnd;
+    invNorm = 1 / Math.hypot(sx, sy);
+  } else {
+    const t = -rnd;
+    superP = 2 + 14 * t * t;
+    invP = 1 / superP;
+    invNorm = Math.pow(2, -invP);
+  }
+  const xs = new Float32Array(rw), ys = new Float32Array(rh);
+  for (let x = 0; x < rw; x++) {
+    const nx = ((rx + x + 0.5 - r.x) / r.width) * 2 - 1;
+    xs[x] = superP > 0 ? Math.pow(Math.abs(nx), superP) : (nx * sx) * (nx * sx);
+  }
+  for (let y = 0; y < rh; y++) {
+    const ny = ((ry + y + 0.5 - r.y) / r.height) * 2 - 1;
+    ys[y] = superP > 0 ? Math.pow(Math.abs(ny), superP) : (ny * sy) * (ny * sy);
+  }
+  const img = ctx.getImageData(rx, ry, rw, rh), data = img.data;
+  for (let y = 0; y < rh; y++) {
+    const yt = ys[y], rowOff = y * rw * 4;
+    for (let x = 0; x < rw; x++) {
+      const sum = xs[x] + yt;
+      const d = sum <= 0 ? 0 : (superP > 0 ? Math.pow(sum, invP) : Math.sqrt(sum)) * invNorm;
+      const mt = Math.max(0, Math.min(1, (d - rIn) * invSpan));
+      if (mt <= 0) continue;
+      const mask = mt * mt * (3 - 2 * mt);
+      const t = Math.min(1, absA * mask);
+      const k = darken ? Math.pow(1 - t, 2.4) : Math.pow(t, 2.4);
+      const off = rowOff + x * 4;
+      for (let c = 0; c < 3; c++) {
+        const lin = _srgbDecode256[data[off + c]];
+        const adj = darken ? lin * k : lin + (1 - lin) * k;
+        data[off + c] = _srgbEncode4096[Math.min(4095, Math.round(Math.sqrt(Math.max(0, Math.min(1, adj))) * 4095))];
+      }
+    }
+  }
+  ctx.putImageData(img, rx, ry);
 }
 
 // ---- Crop, leveling and quarter turns ----------------------------------------
@@ -1829,14 +1918,15 @@ function settingsChanged(mode = "settled") {
   schedule(mode);
 }
 
-// ---- Prep › Match camera brightness ----------------------------------------
+// ---- Prep › Match camera/original brightness -------------------------------
 
-// The macOS model (EditorModel §Camera brightness), for camera RAWs: the
-// reference is the RAW's embedded camera preview (spektrafilm-io
-// brightness.rs, in a short-lived module), the solve the engine's
-// `placeExposure`. New RAWs start with the switch as it was last set.
+// The macOS/desktop model (EditorModel §Camera brightness): for a RAW, the
+// reference is its embedded camera preview; for a JPEG, PNG or TIFF, its own
+// original pixels (spektrafilm-wasm `cameraReference` / `fileReference`, in a
+// short-lived non-threaded module), and the solve is the engine's
+// `placeExposure`. New photographs start with the switch as it was last set.
 const matchNewRaws = () => remembered("matchNewRaws", true);
-const newMatch = () => (!photo || photo.raw) && matchNewRaws() ? { ev: null, inputs: null, limited: false } : null;
+const newMatch = () => matchNewRaws() ? { ev: null, inputs: null, limited: false } : null;
 // A failed match, for `photo`: for the photograph (`inputs` null, the
 // reference is the problem) or until these inputs change.
 let matchFailure = null;
@@ -1846,7 +1936,7 @@ let lastSolve = null;  // how long the last took: { solveMs, totalMs, ev }
 // developed photograph is, except the brightness edits that are the user's
 // own (Prep, and the enlarger's print exposure) and settings that can't
 // change it. A change re-solves the match; Prep edits never do.
-const MATCH_IGNORES = ["prep", "enlarger.print_exposure", "post", "film_render.grain", "io.rotate_cw", "io.crop",
+const MATCH_IGNORES = ["prep", "enlarger.print_exposure", "post", "vignette", "film_render.grain", "io.rotate_cw", "io.crop",
   "io.crop_center", "io.crop_size", "io.output_color_space", "io.output_cctf_encoding", "settings.serial_grain"];
 function matchInputs() {
   const p = structuredClone(state.params);
@@ -1856,20 +1946,27 @@ function matchInputs() {
 const matchUnavailable = () => matchFailure?.photo === photo && matchFailure.inputs === null ? matchFailure.message : null;
 const matchFailedHere = () => matchFailure?.photo === photo && matchFailure.inputs !== null && matchFailure.inputs === matchInputs();
 // On, possible, and not failed for the current settings.
-const matchActive = () => !!state.match && !!photo?.raw && !matchUnavailable() && !matchFailedHere();
+const matchActive = () => !!state.match && !!photo && !matchUnavailable() && !matchFailedHere();
 // On and not yet solved for the current settings. Export waits.
 const matchPending = () => matchActive() && (state.match.ev === null || state.match.inputs !== matchInputs());
 const matchedEv = () => (matchActive() ? state.match.ev ?? 0 : 0);
 // The note under the Exposure slider.
 function matchNote() {
-  if (!state.match || !photo?.raw) return null;
+  if (!state.match || !photo) return null;
   if (matchUnavailable()) return matchUnavailable();
   if (matchFailedHere()) return matchFailure.message;
   if (matchPending() || matching) return tr("Matching…");
   const ev = state.match.ev;
   if (ev === null) return null;
   const value = `${ev >= 0 ? "+" : "−"}${Math.abs(ev).toFixed(2)}`;
-  return state.match.limited ? tr("Starts at {value} EV to match the camera, held back to protect highlights.", { value }) : tr("Starts at {value} EV to match the camera.", { value });
+  if (photo.raw) {
+    return state.match.limited
+      ? tr("Starts at {value} EV to match the camera, held back to protect highlights.", { value })
+      : tr("Starts at {value} EV to match the camera.", { value });
+  }
+  return state.match.limited
+    ? tr("Starts at {value} EV to match the original, held back to protect highlights.", { value })
+    : tr("Starts at {value} EV to match the original.", { value });
 }
 
 // Turns matching on (from the match, Exposure back to 0) or off (the
@@ -1886,18 +1983,19 @@ function setMatch(on) {
   settingsChanged();
 }
 
-// The reference for `target`, made once per photograph by a module that
-// then ends, so the RAW's bytes and preview decode leave its memory.
-function cameraReference(target) {
-  target.reference ??= new Promise((resolve, reject) => {
-    // Embedded preview extraction is single-threaded; using the non-threaded
-    // module avoids an extra 4 GiB shared WebAssembly.Memory reservation in Safari.
+// The reference for `target`, made once per photograph by a short-lived
+// non-threaded module that then ends, so the file's bytes and decode leave its
+// memory without reserving a 4 GiB shared WebAssembly.Memory in Safari.
+function brightnessReference(target) {
+  target.reference ??= (() => {
     const worker = startDecoder(false);
-    worker.onmessage = ({ data: { result, error } }) => error ? reject(new Error(error)) : resolve(result);
-    worker.onerror = (ev) => reject(new Error(ev.message || "the camera preview couldn't be read"));
-    // It ends after its one answer (web/decoder.js).
-    worker.postMessage({ bytes: target.bytes, reference: { width: target.width, height: target.height } });
-  });
+    return new Promise((resolve, reject) => {
+      worker.onmessage = ({ data: { result, error } }) => error ? reject(new Error(error)) : resolve(result);
+      worker.onerror = (ev) => reject(new Error(ev.message || (target.raw ? "the camera preview couldn't be read" : "the photograph couldn't be read for matching")));
+      // It ends after its one answer (web/decoder.js).
+      worker.postMessage({ bytes: target.bytes, reference: { width: target.width, height: target.height, raw: !!target.raw } });
+    }).finally(() => worker.terminate());
+  })();
   return target.reference;
 }
 
@@ -1920,22 +2018,23 @@ async function reconcileMatch({ force = false } = {}) {
   try {
     let reference;
     try {
-      reference = await cameraReference(target);
+      reference = await brightnessReference(target);
     } catch (e) {
       const unusable = /^UNUSABLE: /.test(e.message);
-      throw Object.assign(new Error(unusable ? e.message.slice(10) : tr("The camera preview couldn’t be read.")), { photograph: true, cause: e });
+      const fallback = target.raw ? tr("The camera preview couldn’t be read.") : tr("The photograph couldn’t be read for matching.");
+      throw Object.assign(new Error(unusable ? e.message.slice(10) : fallback), { photograph: true, cause: e });
     }
     if (stale() || running) return;
     matching.engine = true;
     const result = JSON.parse(await engine.call("placeExposure", state.film, state.paper, request, reference.pixels, reference.width, reference.height));
     lastSolve = { solveMs: Math.round(result.elapsed_ms), totalMs: Math.round(performance.now() - t), ev: result.exposure_ev };
-    console.log(`matched camera brightness: ${result.exposure_ev.toFixed(3)} EV${result.highlight_limited ? " (highlight-limited)" : ""} in ${result.elapsed_ms.toFixed(0)} ms (${(performance.now() - t).toFixed(0)} ms with the reference)`);
+    console.log(`matched ${target.raw ? "camera" : "original"} brightness: ${result.exposure_ev.toFixed(3)} EV${result.highlight_limited ? " (highlight-limited)" : ""} in ${result.elapsed_ms.toFixed(0)} ms (${(performance.now() - t).toFixed(0)} ms with the reference)`);
     if (stale() || !state.match || matchInputs() !== inputs) return;
     if (!Number.isFinite(result.exposure_ev) || Math.abs(result.exposure_ev) > 3) throw new Error(tr("No reliable brightness match with these settings."));
     applyMatch(result.exposure_ev, !!result.highlight_limited, inputs);
   } catch (e) {
     if (stale() || e.restarted || matchInputs() !== inputs) return;
-    console.warn(`no camera brightness match: ${e.cause?.message ?? e.message}`);
+    console.warn(`no ${target.raw ? "camera" : "original"} brightness match: ${e.cause?.message ?? e.message}`);
     let message = e.message, photograph = !!e.photograph;
     if (!photograph) [message, photograph] = await engine.call("brightnessFailure", e.message).then(([m, scope]) => [m, scope === "photograph"]).catch(() => [tr("No reliable brightness match with these settings."), false]);
     matchFailure = { photo: target, inputs: photograph ? null : inputs, message, reason: e.cause?.message ?? e.message };
@@ -2763,7 +2862,7 @@ async function exportRender() {
   do await sourceReady(); while (!sourceCurrent());
   const settings = structuredClone(crop), turn = rotation();
   const rendered = await host.call("render", state.film, state.paper, params(), Math.max(photo.exportWidth, photo.exportHeight), false);
-  const r = { ...rendered, ...await host.call("finishPhoto", rendered.rgba, rendered.width, rendered.height, settings, turn) };
+  const r = { ...rendered, ...await host.call("finishPhoto", rendered.rgba, rendered.width, rendered.height, settings, turn, vignetteView()) };
   const b = Border.exported(border, r.width, r.height);
   if (!b) return r;
   sendBorderTexture();

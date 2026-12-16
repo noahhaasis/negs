@@ -714,16 +714,22 @@ impl NegsApp {
             self.model.refresh_lightroom(Duration::from_secs(2));
             // A batch the last session didn't finish: offered at the next frame.
             self.resume_offer = true;
-            // The updater, 3 s later, never during startup.
-            if !self.updates_scheduled && updates::configured() {
-                self.updates_scheduled = true;
-                let automatic = self.model.prefs.check_for_updates;
-                cx.spawn(async move |_, cx| {
-                    cx.background_executor().timer(Duration::from_secs(3)).await;
+        }
+        // The updater, 3 s after the first render (or once the empty editor is
+        // ready / startup fails), never during startup.
+        let updater_settled = (self.model.ready
+            && (self.model.source.is_none() || self.model.first_render_shown || self.model.render_failed))
+            || self.model.error.is_some();
+        if !self.updates_scheduled && updater_settled {
+            self.updates_scheduled = true;
+            let automatic = self.model.prefs.check_for_updates;
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                if updates::configured() {
                     updates::start(automatic);
-                })
-                .detach();
-            }
+                }
+            })
+            .detach();
         }
         // A downloaded update waits for an export or a save.
         updates::set_busy(self.model.exporting || self.model.saving || self.model.batch_running());

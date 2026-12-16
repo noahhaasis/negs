@@ -1,7 +1,9 @@
 package dev.negs.app.ui
 
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.Canvas
@@ -14,26 +16,30 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.RotateLeft
 import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Button
@@ -64,11 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -77,18 +79,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.negs.app.BorderSettings
-import dev.negs.app.BorderStyle
 import dev.negs.app.Editor
+import dev.negs.app.number
 import dev.negs.app.tr
-import kotlin.math.floor
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
  * The editor: on a phone held upright the photograph above and the
@@ -97,10 +93,18 @@ import kotlin.math.roundToInt
  */
 @Composable
 fun EditorScreen(editor: Editor) {
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         uri?.let(editor::open)
     }
-    val open = { pick.launch(arrayOf("image/*", "application/octet-stream")) }
+    val browseFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(editor::open)
+    }
+    val openPhoto = {
+        pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
+    val browse = {
+        browseFiles.launch(arrayOf("image/*", "application/octet-stream"))
+    }
     val saveLut = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         uri?.let(editor::exportLut)
     }
@@ -120,38 +124,61 @@ fun EditorScreen(editor: Editor) {
     }
 
     androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides Palette.fg) {
-    BoxWithConstraints(Modifier.fillMaxSize().background(Palette.bg)) {
-        // The web app's query: the sheet only where a column beside the
-        // photograph doesn't fit (web/app.js SHEET).
-        val sheet = (maxWidth < 900.dp && maxHeight > maxWidth) || maxWidth < 640.dp
-        if (!sheet) {
-            val column = 360.dp
-            Row(Modifier.fillMaxSize()) {
-                Stage(editor, open, exportLut, Modifier.weight(1f).fillMaxHeight())
-                Surface(color = Palette.panel, modifier = Modifier.width(column).fillMaxHeight()) {
-                    Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
-                        InspectorBody(editor, tab, onTab = { tab.value = it })
+        BoxWithConstraints(Modifier.fillMaxSize().background(Palette.bg)) {
+            // The web app's query: the sheet only where a column beside the
+            // photograph doesn't fit (web/app.js SHEET).
+            val sheet = (maxWidth < 900.dp && maxHeight > maxWidth) || maxWidth < 640.dp
+            if (!sheet) {
+                val column = 360.dp
+                Row(Modifier.fillMaxSize()) {
+                    Stage(editor, openPhoto, browse, exportLut, Modifier.weight(1f).fillMaxHeight())
+                    Surface(color = Palette.panel, modifier = Modifier.width(column).fillMaxHeight()) {
+                        Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
+                            InspectorBody(editor, tab, onTab = { tab.value = it })
+                        }
                     }
                 }
-            }
-        } else {
-            Column(Modifier.fillMaxSize()) {
-                Stage(editor, open, exportLut, Modifier.weight(1f).fillMaxWidth())
-                Sheet(editor, snap, tab)
+            } else {
+                Column(Modifier.fillMaxSize()) {
+                    Stage(editor, openPhoto, browse, exportLut, Modifier.weight(1f).fillMaxWidth())
+                    Sheet(editor, snap, tab)
+                }
             }
         }
-    }
     }
 }
 
 /** The photograph and what floats over it. */
 @Composable
-private fun Stage(editor: Editor, open: () -> Unit, exportLut: () -> Unit, modifier: Modifier) {
+private fun Stage(
+    editor: Editor,
+    open: () -> Unit,
+    browse: () -> Unit,
+    exportLut: () -> Unit,
+    modifier: Modifier,
+) {
     val context = LocalContext.current
     BoxWithConstraints(modifier) {
         PhotoView(editor, Modifier.fillMaxSize())
-        if (editor.photo == null) EmptyState(editor, open, Modifier.align(Alignment.Center))
-        if (editor.busy || editor.exporting) {
+        if (editor.photo == null) EmptyState(editor, open, browse, Modifier.align(Alignment.Center))
+        if (editor.exporting) {
+            val fraction = editor.exportProgress?.fraction
+            val barMod = Modifier.fillMaxWidth().height(2.dp).statusBarsPadding().align(Alignment.TopCenter)
+            if (fraction != null) {
+                LinearProgressIndicator(
+                    progress = { fraction.coerceIn(0f, 1f) },
+                    modifier = barMod,
+                    color = Palette.accent,
+                    trackColor = Color.Transparent,
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = barMod,
+                    color = Palette.accent,
+                    trackColor = Color.Transparent,
+                )
+            }
+        } else if (editor.busy) {
             LinearProgressIndicator(
                 Modifier.fillMaxWidth().height(2.dp).statusBarsPadding().align(Alignment.TopCenter),
                 color = Palette.accent, trackColor = Color.Transparent,
@@ -162,12 +189,25 @@ private fun Stage(editor: Editor, open: () -> Unit, exportLut: () -> Unit, modif
             StraightenDial(session, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
             CropBar(editor, Modifier.align(Alignment.TopCenter).statusBarsPadding())
         } else {
-            TopBar(editor, open, exportLut, Modifier.align(Alignment.TopCenter).statusBarsPadding())
+            TopBar(editor, open, browse, exportLut, Modifier.align(Alignment.TopCenter).statusBarsPadding())
+        }
+        if (editor.showHistogram && editor.histogram != null && session == null && editor.photo != null && editor.message == null) {
+            HistogramOverlay(
+                editor.histogram!!,
+                Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(top = 56.dp, end = 12.dp),
+            )
         }
         editor.message?.let { message ->
-            MessageCard(message, onDismiss = editor::dismissMessage, onShare = { uri ->
-                context.startActivity(editor.shareIntent(uri))
-            }, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp))
+            MessageCard(
+                message = message,
+                exporting = editor.exporting,
+                onDismiss = editor::dismissMessage,
+                onCancelExport = editor::cancelExport,
+                onShare = { uri, mime ->
+                    context.startActivity(editor.shareIntent(uri, mime))
+                },
+                modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp),
+            )
         }
         if (editor.status.isNotEmpty() && editor.cropSession == null) {
             Text(
@@ -179,26 +219,45 @@ private fun Stage(editor: Editor, open: () -> Unit, exportLut: () -> Unit, modif
 }
 
 @Composable
-private fun TopBar(editor: Editor, open: () -> Unit, exportLut: () -> Unit, modifier: Modifier) {
+private fun TopBar(
+    editor: Editor,
+    open: () -> Unit,
+    browse: () -> Unit,
+    exportLut: () -> Unit,
+    modifier: Modifier,
+) {
     var menu by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
-    Row(modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        ToolButton(onClick = open) { Icon(Icons.Default.FileOpen, tr("Open photo")) }
+    var about by remember { mutableStateOf(false) }
+    var exportSheet by remember { mutableStateOf(false) }
+
+    Row(modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        ToolButton(onClick = open) { Icon(Icons.Default.FileOpen, tr("Open photo"), modifier = Modifier.size(20.dp)) }
         if (editor.photo != null) {
-            ToolButton(onClick = editor::beginCrop) { Icon(Icons.Default.Crop, tr("Crop and straighten")) }
-            // Show Original while held (macOS square.split.diagonal.fill).
-            Box(
-                Modifier.padding(4.dp).size(40.dp).clip(CircleShape)
-                    .background(if (editor.showingOriginal) Palette.accent.copy(alpha = .25f) else Palette.panel.copy(alpha = .85f))
-                    .pointerInput(Unit) {
-                        detectTapGestures(onPress = {
-                            editor.holdOriginal(true)
-                            tryAwaitRelease()
-                            editor.holdOriginal(false)
-                        })
-                    },
-                contentAlignment = Alignment.Center,
-            ) { Icon(Icons.Default.Compare, tr("Show Original"), tint = if (editor.showingOriginal) Palette.accent else Palette.muted) }
+            ToolButton(onClick = editor::undo, enabled = editor.canUndo) {
+                Icon(
+                    Icons.AutoMirrored.Filled.Undo, tr("Undo"),
+                    tint = if (editor.canUndo) Palette.fg else Palette.faint.copy(alpha = 0.4f),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            ToolButton(onClick = editor::redo, enabled = editor.canRedo) {
+                Icon(
+                    Icons.AutoMirrored.Filled.Redo, tr("Redo"),
+                    tint = if (editor.canRedo) Palette.fg else Palette.faint.copy(alpha = 0.4f),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            ToolButton(onClick = editor::beginCrop) {
+                Icon(Icons.Default.Crop, tr("Crop and straighten"), modifier = Modifier.size(20.dp))
+            }
+            ToolButton(onClick = editor::toggleOriginal, active = editor.showingOriginal) {
+                Icon(
+                    Icons.Default.Compare, tr("Show Original"),
+                    tint = if (editor.showingOriginal) Palette.accent else Palette.muted,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
         Spacer(Modifier.weight(1f))
         // The wordmark while there's room: before a photograph's tools.
@@ -211,19 +270,28 @@ private fun TopBar(editor: Editor, open: () -> Unit, exportLut: () -> Unit, modi
         }
         if (editor.photo != null) {
             Button(
-                onClick = editor::export, enabled = !editor.exporting && editor.frame != null,
+                onClick = { exportSheet = true }, enabled = !editor.exporting && editor.frame != null,
                 colors = ButtonDefaults.buttonColors(containerColor = Palette.accent, contentColor = Palette.bg),
-                contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.height(36.dp),
             ) {
                 if (editor.exporting) CircularProgressIndicator(Modifier.size(16.dp), color = Palette.bg, strokeWidth = 2.dp)
-                else Icon(Icons.Default.IosShare, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(tr("Export"))
+                else Icon(Icons.Default.IosShare, null, Modifier.size(17.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(tr("Export"), fontSize = 13.sp)
             }
         }
         Box {
-            ToolButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, tr("More")) }
+            ToolButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, tr("More"), modifier = Modifier.size(20.dp)) }
             DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(
+                    text = { Text(tr("Browse files / RAW…")) },
+                    onClick = { menu = false; browse() },
+                )
+                DropdownMenuItem(
+                    text = { Text(tr(if (editor.showHistogram) "Hide histogram" else "Show histogram")) },
+                    onClick = { editor.chooseShowHistogram(!editor.showHistogram); menu = false },
+                )
                 DropdownMenuItem(
                     text = { Text(tr(if (editor.advanced) "Hide advanced controls" else "Show advanced controls")) },
                     onClick = { editor.chooseAdvanced(!editor.advanced); menu = false },
@@ -234,20 +302,31 @@ private fun TopBar(editor: Editor, open: () -> Unit, exportLut: () -> Unit, modi
                     onClick = { menu = false; exportLut() },
                 )
                 DropdownMenuItem(text = { Text(tr("Settings…")) }, onClick = { menu = false; settings = true })
+                DropdownMenuItem(text = { Text(tr("About Negs…")) }, onClick = { menu = false; about = true })
             }
         }
         if (settings) SettingsDialog(editor) { settings = false }
+        if (about) AboutDialog { about = false }
+        if (exportSheet) ExportSheet(editor) { exportSheet = false }
     }
 }
 
-/** Crop mode's bar (web #crop-cancel, #crop-done): turn, then apply or cancel. */
+/** Crop mode's bar (web #crop-cancel, #crop-done): turn, flip, then apply or cancel. */
 @Composable
 private fun CropBar(editor: Editor, modifier: Modifier) {
+    val flipped = editor.cropSession?.flip == true
     Row(modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         OutlinedButton(onClick = { editor.endCrop(false) }) { Text(tr("Cancel"), color = Palette.fg) }
         Spacer(Modifier.weight(1f))
-        ToolButton(onClick = { editor.rotate(-1) }) { Icon(Icons.AutoMirrored.Filled.RotateLeft, tr("Rotate counterclockwise")) }
-        ToolButton(onClick = { editor.rotate(1) }) { Icon(Icons.AutoMirrored.Filled.RotateRight, tr("Rotate clockwise")) }
+        ToolButton(onClick = { editor.rotate(-1) }) { Icon(Icons.AutoMirrored.Filled.RotateLeft, tr("Rotate counterclockwise"), modifier = Modifier.size(20.dp)) }
+        ToolButton(onClick = { editor.rotate(1) }) { Icon(Icons.AutoMirrored.Filled.RotateRight, tr("Rotate clockwise"), modifier = Modifier.size(20.dp)) }
+        ToolButton(onClick = editor::toggleFlip, active = flipped) {
+            Icon(
+                Icons.Default.Flip, tr("Flip horizontal"),
+                tint = if (flipped) Palette.accent else Palette.fg,
+                modifier = Modifier.size(20.dp),
+            )
+        }
         Spacer(Modifier.weight(1f))
         Button(
             onClick = { editor.endCrop(true) },
@@ -257,15 +336,25 @@ private fun CropBar(editor: Editor, modifier: Modifier) {
 }
 
 @Composable
-private fun ToolButton(onClick: () -> Unit, content: @Composable () -> Unit) {
+private fun ToolButton(
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    active: Boolean = false,
+    content: @Composable () -> Unit,
+) {
     IconButton(
         onClick = onClick,
-        modifier = Modifier.padding(4.dp).size(40.dp).clip(CircleShape).background(Palette.panel.copy(alpha = .85f)),
+        enabled = enabled,
+        modifier = Modifier
+            .padding(horizontal = 2.dp, vertical = 4.dp)
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(if (active) Palette.accent.copy(alpha = 0.25f) else Palette.panel.copy(alpha = 0.85f)),
     ) { content() }
 }
 
 @Composable
-private fun EmptyState(editor: Editor, open: () -> Unit, modifier: Modifier) {
+private fun EmptyState(editor: Editor, open: () -> Unit, browse: () -> Unit, modifier: Modifier) {
     Column(modifier.padding(24.dp).width(320.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         val error = editor.startupError
         when {
@@ -289,15 +378,25 @@ private fun EmptyState(editor: Editor, open: () -> Unit, modifier: Modifier) {
                     }
                     OutlinedButton(onClick = editor::openSample) { Text(tr("Try a sample photo")) }
                 }
+                TextButton(onClick = browse, modifier = Modifier.padding(top = 6.dp)) {
+                    Text(tr("Browse files / RAW…"), color = Palette.muted, fontSize = 13.sp)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun MessageCard(message: Editor.Message, onDismiss: () -> Unit, onShare: (android.net.Uri) -> Unit, modifier: Modifier) {
-    LaunchedEffect(message) {
-        if (!message.error && message.share == null && !message.text.endsWith("…")) {
+private fun MessageCard(
+    message: Editor.Message,
+    exporting: Boolean,
+    onDismiss: () -> Unit,
+    onCancelExport: () -> Unit,
+    onShare: (Uri, String) -> Unit,
+    modifier: Modifier,
+) {
+    LaunchedEffect(message, exporting) {
+        if (!exporting && !message.error && message.share == null && !message.text.endsWith("…")) {
             kotlinx.coroutines.delay(4000)
             onDismiss()
         }
@@ -314,8 +413,16 @@ private fun MessageCard(message: Editor.Message, onDismiss: () -> Unit, onShare:
                 message.text, color = if (message.error) Palette.danger else Palette.fg, fontSize = 13.sp,
                 modifier = Modifier.weight(1f, fill = false).padding(vertical = 10.dp),
             )
-            message.share?.let { uri -> TextButton(onClick = { onShare(uri); onDismiss() }) { Text(tr("Share…"), color = Palette.accent) } }
-            TextButton(onClick = onDismiss) { Text(tr("OK"), color = Palette.muted) }
+            if (exporting) {
+                TextButton(onClick = onCancelExport) { Text(tr("Cancel"), color = Palette.danger) }
+            } else {
+                message.share?.let { uri ->
+                    TextButton(onClick = { onShare(uri, message.shareMime); onDismiss() }) {
+                        Text(tr("Share…"), color = Palette.accent)
+                    }
+                }
+                TextButton(onClick = onDismiss) { Text(tr("OK"), color = Palette.muted) }
+            }
         }
     }
 }
@@ -378,7 +485,13 @@ private fun PhotoView(editor: Editor, modifier: Modifier) {
                     Modifier.fillMaxSize()
                         .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y),
                 ) {
-                    drawPresented(shownBitmap, editor.crop, editor.rotation, out, border, texture)
+                    val vignette = if (editor.showingOriginal) null else floatArrayOf(
+                        (editor.get("vignette.amount").number() ?: 0.0).toFloat(),
+                        (editor.get("vignette.midpoint").number() ?: 50.0).toFloat(),
+                        (editor.get("vignette.roundness").number() ?: 0.0).toFloat(),
+                        (editor.get("vignette.feather").number() ?: 50.0).toFloat(),
+                    )
+                    drawPresented(shownBitmap, editor.crop, editor.rotation, out, border, texture, vignette, flip = editor.flip)
                 }
             }
         }

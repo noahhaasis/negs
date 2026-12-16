@@ -550,6 +550,7 @@ pub(super) fn solve_match(
     js::set(&mut request.params, "io.output_color_space", Value::String(setup.preview_space.clone()));
     js::set(&mut request.params, "prep", setup.prep.clone());
     js::set(&mut request.params, "enlarger.print_exposure", setup.print_exposure.clone());
+    js::set(&mut request.params, "vignette", json!(spektrafilm_io::vignette::VignetteParams::default()));
     let buffer = engine.directory().join(format!("{name}-decode.rgba"));
     let decode = json!({
         "command": "thumbnail", "input": source, "source_generation": generation,

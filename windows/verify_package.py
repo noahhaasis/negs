@@ -30,7 +30,15 @@ def pe_machine(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=sorted(MACHINES), default="x64")
-    arch = parser.parse_args().arch
+    parser.add_argument("--winsparkle-dll", type=Path, help="Verify WinSparkle.dll architecture when bundled")
+    parser.add_argument("--appcast-url", help="Verify this HTTPS feed URL is compiled into Negs.exe")
+    parser.add_argument("--ed-public-key", help="Verify this Ed25519 public key is compiled into Negs.exe")
+    args = parser.parse_args()
+    arch = args.arch
+    if bool(args.appcast_url) != bool(args.ed_public_key):
+        raise ValueError("Supply both --appcast-url and --ed-public-key")
+    if args.appcast_url and not args.winsparkle_dll:
+        raise ValueError("Configured updates require --winsparkle-dll")
     root = Path(__file__).resolve().parents[1]
     git = ["git", "-c", f"safe.directory={root.as_posix()}", "-C", str(root)]
     commit = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
@@ -51,6 +59,13 @@ def main():
                 raise ValueError(f"Packaged executable differs from build: {name}")
             if pe_machine(data) != MACHINES[arch]:
                 raise ValueError(f"{name} is built for machine {pe_machine(data):#06x}, not {arch}")
+            if name == "Negs.exe" and args.appcast_url:
+                if args.appcast_url.encode("utf-8") not in data:
+                    raise ValueError("Negs.exe is missing the configured NEGS_APPCAST_URL")
+                if args.ed_public_key.encode("utf-8") not in data:
+                    raise ValueError("Negs.exe is missing the configured NEGS_ED_PUBLIC_KEY")
+        if "WinSparkle.dll" in package.namelist():
+            raise ValueError("Portable archive must not bundle WinSparkle.dll")
         if package.read("LICENSE") != (root / "LICENSE").read_bytes():
             raise ValueError("Packaged license differs from source")
         for name, source in [("OFL-Newsreader.txt", "app/fonts/OFL-Newsreader.txt"), ("OFL-BarlowCondensed.txt", "crates/spektrafilm-io/fonts/OFL-BarlowCondensed.txt"),
@@ -66,6 +81,10 @@ def main():
             for name in ["README.md", "app/src/main.rs", "windows/installer.iss", "windows/verify_package.py"]:
                 if source.read(name) != subprocess.check_output(git + ["show", f"HEAD:{name}"]):
                     raise ValueError(f"Source archive differs from HEAD: {name}")
+    if args.winsparkle_dll:
+        dll = args.winsparkle_dll.read_bytes()
+        if pe_machine(dll) != MACHINES[arch]:
+            raise ValueError(f"WinSparkle.dll is built for machine {pe_machine(dll):#06x}, not {arch}")
     setup = dist / "Negs-Setup.exe"
     with setup.open("rb") as stream:
         if stream.read(2) != b"MZ":

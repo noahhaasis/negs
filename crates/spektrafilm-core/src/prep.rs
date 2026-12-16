@@ -333,11 +333,12 @@ fn core(
 }
 
 /// What the recovered controls are given: no exposure (a gain applied
-/// before them) and no negative Highlights ([`highlights`] applies those).
+/// before them) and no Highlights ([`highlights`] applies both negative
+/// and positive Highlights in linear light).
 fn recovered(params: &PrepParams) -> PrepParams {
     PrepParams {
         exposure_ev: 0.0,
-        highlights: params.highlights.max(0.0),
+        highlights: 0.0,
         ..*params
     }
 }
@@ -374,30 +375,32 @@ pub fn apply_linear(
     }
     let space = RgbColourspace::input(input_color_space);
     let to709 = icc_rgb_to_rgb(space, &SRGB);
-    // Negative Highlights first, as a gain in linear light, so the controls
+    let same_space = space.name == SRGB.name;
+    // Highlights first, as a gain in linear light, so the controls
     // after it read the frame it leaves.
     if let Some(shoulder) = highlights::Shoulder::new(params.highlights) {
-        let weights = highlights::luminance_weights(&to709);
+        let reader = highlights::Reader::new(to709, same_space);
         let readings: Vec<f32> = image
             .par_pixels()
-            .map(|p| highlights::reading([to_f64(p[0]), to_f64(p[1]), to_f64(p[2])], weights))
+            .map(|p| reader.reading([to_f64(p[0]), to_f64(p[1]), to_f64(p[2])]))
             .collect();
         let guide = highlights::Cells::of_frame(&readings, w, h).guide(shoulder)?;
-        drop(readings);
         let finite = image
             .data
             .par_chunks_mut(3 * w)
+            .zip(readings.par_chunks(w))
             .enumerate()
-            .map(|(y, row)| {
+            .map(|(y, (row, row_readings))| {
                 let mut finite = true;
-                for (x, p) in row.chunks_exact_mut(3).enumerate() {
-                    let out = highlights::apply([p[0], p[1], p[2]], x, y, &guide, weights);
+                for (x, (p, &own)) in row.chunks_exact_mut(3).zip(row_readings).enumerate() {
+                    let out = highlights::apply_reading([p[0], p[1], p[2]], x, y, own, &guide);
                     finite &= out.iter().all(|v| v.is_finite());
                     p.copy_from_slice(&out);
                 }
                 finite
             })
             .reduce(|| true, |a, b| a && b);
+        drop(readings);
         if !finite {
             return Err("Prep Highlights produced a non-finite result".into());
         }
@@ -410,7 +413,6 @@ pub fn apply_linear(
         return Ok(());
     }
     let from709 = icc_rgb_to_rgb(&SRGB, space);
-    let same_space = space.name == SRGB.name;
     let encoded: Vec<[f32; 3]> = image
         .par_pixels()
         .map(|p| {
@@ -457,7 +459,7 @@ pub fn apply_linear(
 
 /// Whole-frame Prep state for seamless tiled rendering: holds the precomputed
 /// whole-frame guided-filter coefficients `(mean_a, mean_b)` on the `(w/4)×(h/4)`
-/// grid, and negative Highlights' guide, so each tile produces bit-identical
+/// grid, and Highlights' guide, so each tile produces bit-identical
 /// output to `prepare_input_from`.
 pub struct TiledPrep {
     params: PrepParams,
@@ -465,9 +467,9 @@ pub struct TiledPrep {
     input_cctf_decoding: bool,
     autoexposure_ev: f64,
     exposure_compensation_ev: f32,
-    /// Negative Highlights, with the whole frame's guide.
+    /// Highlights, with the whole frame's guide.
     shoulder: Option<highlights::Guide>,
-    weights: [f64; 3],
+    reader: highlights::Reader,
     /// The recovered controls, when any is set.
     recovered: Option<Recovered>,
     to709: [[f64; 3]; 3],
@@ -487,7 +489,7 @@ impl TiledPrep {
     /// Build whole-frame Prep state for a `(full_w, full_h)` image without
     /// materializing the full f32 RGB frame. `fill_band(y0, height)` returns
     /// an upright `full_w × height` RGB `ImageBuf` for rows `y0..y0+height`.
-    /// With negative Highlights and another control set it reads the frame
+    /// With Highlights and another control set it reads the frame
     /// twice: the controls read the frame the Highlights guide leaves.
     pub fn build<E: std::fmt::Display>(
         full_w: u32,
@@ -508,7 +510,7 @@ impl TiledPrep {
         let ae_scale = (autoexposure_ev != 0.0).then(|| from_f64(autoexposure_ev.exp2()));
         let exp_comp = from_f32((runtime.camera.exposure_compensation_ev as f64).exp2() as f32);
         let prep_gain = (params.exposure_ev != 0.0).then(|| from_f64((params.exposure_ev as f64).exp2()));
-        let weights = highlights::luminance_weights(&to709);
+        let reader = highlights::Reader::new(to709, same_space);
 
         let exposed = |p: &[Scalar]| -> Result<[Scalar; 3], String> {
             let mut rgb = [p[0], p[1], p[2]];
@@ -548,7 +550,7 @@ impl TiledPrep {
                     let readings: Vec<f32> = band
                         .data
                         .par_chunks_exact(3)
-                        .map(|p| exposed(p).map(|rgb| highlights::reading(rgb.map(to_f64), weights)))
+                        .map(|p| exposed(p).map(|rgb| reader.reading(rgb.map(to_f64))))
                         .collect::<Result<_, _>>()?;
                     for (r, row) in readings.chunks_exact(w).enumerate() {
                         cells.add_row(y0 + r, row);
@@ -568,7 +570,7 @@ impl TiledPrep {
             let luma_of = |p: &[Scalar], x: usize, y: usize| -> Result<f32, String> {
                 let mut rgb = exposed(p)?;
                 if let Some(guide) = &shoulder {
-                    rgb = highlights::apply(rgb, x, y, guide, weights);
+                    rgb = highlights::apply(rgb, x, y, guide, &reader);
                     if !rgb.iter().all(|v| v.is_finite()) {
                         return Err("Prep Highlights produced a non-finite result".to_owned());
                     }
@@ -626,7 +628,7 @@ impl TiledPrep {
             autoexposure_ev,
             exposure_compensation_ev: runtime.camera.exposure_compensation_ev,
             shoulder,
-            weights,
+            reader,
             recovered,
             to709,
             from709,
@@ -673,7 +675,7 @@ impl TiledPrep {
                             }
                         }
                         if let Some(guide) = &self.shoulder {
-                            px = highlights::apply(px, ox + lx, gy, guide, self.weights);
+                            px = highlights::apply(px, ox + lx, gy, guide, &self.reader);
                         }
                         let result = match &self.recovered {
                             None => px,
@@ -836,6 +838,10 @@ mod tests {
                 ..Default::default()
             },
             PrepParams {
+                highlights: 100.0,
+                ..Default::default()
+            },
+            PrepParams {
                 exposure_ev: 0.45,
                 highlights: -65.0,
                 shadows: 40.0,
@@ -845,6 +851,13 @@ mod tests {
                 color_boost: 30.0,
                 saturation: -12.0,
                 midtone_detail: 45.0,
+            },
+            PrepParams {
+                exposure_ev: 0.25,
+                highlights: 65.0,
+                shadows: -30.0,
+                contrast: 15.0,
+                ..Default::default()
             },
         ] {
             let mut runtime = crate::params::RuntimeParams::default();

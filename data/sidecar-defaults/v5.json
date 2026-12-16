@@ -345,6 +345,12 @@
       "use_fast_stats": false,
       "use_scanner_lut": false
     },
+    "vignette": {
+      "amount": 0.0,
+      "feather": 50.0,
+      "midpoint": 50.0,
+      "roundness": 0.0
+    },
     "workflow": {
       "route": "input > film > print > scan"
     }

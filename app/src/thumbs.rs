@@ -418,9 +418,11 @@ pub struct Thumbs {
     redo: HashSet<String>,
     helpers: Vec<Arc<EngineClient>>,
     busy: usize,
-    /// True once a full non-low-power pump scan found nothing left to develop
-    /// with `busy == 0`; cleared whenever the list, cache, or keys change.
-    pump_exhausted: bool,
+    /// Last `(on_screen, open, low_power)` snapshot where every candidate
+    /// within `DEVELOP_REACH` was already developed, skipped or failed, so
+    /// repeated `pump()` calls skip scanning until the viewport scrolls or the
+    /// list, cache, or keys change.
+    pump_exhausted: Option<(std::ops::Range<usize>, Option<usize>, bool)>,
     generation: Arc<AtomicU64>,
     /// The folder whose thumbnails are cached; another clears them.
     folder: Option<PathBuf>,
@@ -462,7 +464,7 @@ impl Default for Thumbs {
             redo: HashSet::new(),
             helpers: vec![],
             busy: 0,
-            pump_exhausted: false,
+            pump_exhausted: None,
             generation: Arc::default(),
             folder: None,
             revision: 0,
@@ -506,7 +508,7 @@ impl Thumbs {
     /// Marks the pump as having potential new work (called when the cell list,
     /// open photo, sidecar looks, or engine stamp change).
     pub fn reset_pump(&mut self) {
-        self.pump_exhausted = false;
+        self.pump_exhausted = None;
     }
 
     /// Lets every cached image go (each is released from the atlas at the
@@ -526,7 +528,7 @@ impl Thumbs {
         if had_edited {
             self.ratio_revision += 1;
         }
-        self.pump_exhausted = false;
+        self.pump_exhausted = None;
         self.request_revision += 1;
         self.revision += 1;
     }
@@ -540,7 +542,7 @@ impl Thumbs {
         self.cloud_skipped.clear();
         self.looked_up.clear();
         self.redo = self.edited.keys().cloned().collect();
-        self.pump_exhausted = false;
+        self.pump_exhausted = None;
         self.request_revision += 1;
         self.revision += 1;
     }
@@ -673,7 +675,7 @@ impl Thumbs {
                 self.busy = self.busy.saturating_sub(1);
                 self.developing.remove(&key);
                 self.redo.remove(&key);
-                self.pump_exhausted = false;
+                self.pump_exhausted = None;
                 let mut changed = false;
                 match thumb {
                     Some(thumb) => {
@@ -712,7 +714,7 @@ impl Thumbs {
                 self.busy = self.busy.saturating_sub(1);
                 self.developing.remove(&key);
                 self.redo.remove(&key);
-                self.pump_exhausted = false;
+                self.pump_exhausted = None;
                 self.cloud_skipped.insert(path, key);
                 (false, true)
             }
@@ -809,13 +811,17 @@ impl Thumbs {
 
     // MARK: Developing
 
-    /// Develops what's missing, in the exact order of `rules::pump_order`,
-    /// without cloning or sorting all items. `on_screen` and `open` index `cells`.
+    /// Develops what's missing within `on_screen` and `±DEVELOP_REACH`, in the
+    /// exact order of `rules::pump_order`, without cloning or sorting all
+    /// items. `on_screen` and `open` index `cells`.
     pub fn pump(&mut self, model: &Model, cells: &[crate::strip::Cell], on_screen: std::ops::Range<usize>, open: Option<usize>) {
-        if self.held || self.pump_exhausted {
+        if self.held {
             return;
         }
         let low_power = machine::low_power();
+        if self.pump_exhausted.as_ref().is_some_and(|(r, o, lp)| *r == on_screen && *o == open && *lp == low_power) {
+            return;
+        }
         let target = rules::helpers(machine::cores(), machine::memory(), low_power);
         if self.busy >= target {
             return;
@@ -831,7 +837,7 @@ impl Thumbs {
             return;
         }
         let mut hit_target = false;
-        for index in PumpCandidates::new(cells.len(), on_screen, open, low_power) {
+        for index in PumpCandidates::new(cells.len(), on_screen.clone(), open, low_power) {
             if self.busy >= target {
                 hit_target = true;
                 break;
@@ -875,8 +881,8 @@ impl Thumbs {
             let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1_000_000;
             let _ = std::thread::Builder::new().name("negs-develop".into()).spawn(move || run_develop(engine, job, generation));
         }
-        if !hit_target && !low_power && self.busy == 0 && !cells.is_empty() {
-            self.pump_exhausted = true;
+        if !hit_target && self.busy == 0 && !cells.is_empty() && (!on_screen.is_empty() || open.is_some()) {
+            self.pump_exhausted = Some((on_screen, open, low_power));
         }
         // Fewer helpers in Low Power: the spare one goes once it's idle.
         if self.busy == 0 && self.helpers.len() > target {
@@ -1078,7 +1084,11 @@ impl PumpCandidates {
             let raw = start + on_screen_not_open / 2;
             if open.is_some_and(|o| o >= start && o <= raw) { raw + 1 } else { raw }
         };
-        let max_dist = if len == 0 { 0 } else { centre.max((len - 1).saturating_sub(centre)) };
+        let max_dist = if len == 0 {
+            0
+        } else {
+            centre.max((len - 1).saturating_sub(centre)).min(rules::DEVELOP_REACH)
+        };
         Self {
             len,
             on_screen: start..end,
@@ -1537,6 +1547,18 @@ mod tests {
                 }
             }
         }
+        // Also verify bounded reach on a large folder (beyond DEVELOP_REACH).
+        let len = 200;
+        let items: Vec<rules::PumpItem> = (0..len)
+            .map(|i| rules::PumpItem { look: true, on_screen: (100..104).contains(&i), open: i == 101, done: false })
+            .collect();
+        let expected = rules::pump_order(&items, false);
+        let actual: Vec<usize> = PumpCandidates::new(len, 100..104, Some(101), false)
+            .filter(|&i| items[i].look && !items[i].open && !items[i].done)
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(*actual.iter().min().unwrap(), 102 - rules::DEVELOP_REACH);
+        assert_eq!(*actual.iter().max().unwrap(), 102 + rules::DEVELOP_REACH);
     }
 
     #[test]
@@ -1662,9 +1684,12 @@ mod tests {
             assert!(thumbs.helpers.is_empty(), "cloud-only folder must not start helper processes");
             assert_eq!(thumbs.cloud_skipped.len(), 5);
             assert!(thumbs.header_cloud.is_empty());
-            assert!(thumbs.pump_exhausted);
+            assert!(thumbs.pump_exhausted.is_some());
+            // Scrolling to a different viewport clears the exhausted fast path.
+            thumbs.pump(&model, &cells, 1..5, None);
+            assert_eq!(thumbs.pump_exhausted.as_ref().map(|(r, _, _)| r.clone()), Some(1..5));
             thumbs.reset_pump();
-            assert!(!thumbs.pump_exhausted);
+            assert!(thumbs.pump_exhausted.is_none());
         }
         edited_store::thumbnails().set_engine(engine);
     }

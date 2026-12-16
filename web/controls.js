@@ -63,8 +63,9 @@ export const PREP_SECTIONS = [
     { ...slider("Tint", "io.raw_white_balance.tint", 0.01, 4, 0.01), when: ["io.raw_white_balance.mode", "custom"] },
   ] },
   { title: "Brightness", tab: "Prep", controls: [
-    { kind: "match", label: "Match camera brightness", tutorial: "match",
-      help: "Develops the RAW about as bright as the camera’s own preview, and keeps it there when you change film, paper or a preset. Exposure adds to it." },
+    { kind: "match", label: "Match camera brightness", fileLabel: "Match original brightness", tutorial: "match",
+      help: "Develops the RAW about as bright as the camera’s own preview, and keeps it there when you change film, paper or a preset. Exposure adds to it.",
+      fileHelp: "Develops the photograph about as bright as the file itself, and keeps it there when you change film, paper or a preset. Exposure adds to it." },
     { kind: "offset", label: "Exposure (EV)", path: "prep.exposure_ev", min: -3, max: 3, step: 0.05 },
     { kind: "note", label: "Camera brightness" },
     { ...toggle("Auto exposure", "camera.auto_exposure"), metering: true,
@@ -218,6 +219,13 @@ export const SECTIONS = [
 // The Output pane (macOS Inspector `output`): what's added after the film.
 // Post's tone and colour went with the Mac's round 2, for Prep's.
 export const OUTPUT_SECTIONS = [
+  // Post-crop finishing vignette (`params.vignette`), carried in presets.
+  { title: "Vignette", tab: "Output", controls: [
+    { ...slider("Amount", "vignette.amount", -100, 100, 1), vignette: true },
+    { ...slider("Midpoint", "vignette.midpoint", 0, 100, 1), vignette: "shape" },
+    { ...slider("Roundness", "vignette.roundness", -100, 100, 1), vignette: "shape" },
+    { ...slider("Feather", "vignette.feather", 0, 100, 1), vignette: "shape" },
+  ] },
   // macOS Inspector `Section("Border")`: the border's settings
   // (web/border.js), outside the edit's params, so Reset Adjustments keeps
   // them. Everything after "Add border" is off while it is; `styles` shows a

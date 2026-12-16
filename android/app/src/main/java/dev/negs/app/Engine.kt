@@ -50,6 +50,7 @@ class Engine(
     private var process: Process? = null
     private var stdin: BufferedWriter? = null
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonObject>>()
+    private val progressListeners = ConcurrentHashMap<Long, (JsonObject) -> Unit>()
     private val ids = AtomicLong(1)
 
     /** One request at a time, as the engine works: the editor's go first. */
@@ -75,7 +76,8 @@ class Engine(
         fields: JsonObject = JsonObject(emptyMap()),
         urgent: Boolean = true,
         timeoutMs: Long = 0L,
-    ): JsonObject = exclusive(urgent) { send(command, fields, timeoutMs) }
+        onProgress: ((JsonObject) -> Unit)? = null,
+    ): JsonObject = exclusive(urgent) { send(command, fields, timeoutMs, onProgress) }
 
     /**
      * Runs `block` with the engine to itself: requests that must follow each
@@ -96,13 +98,20 @@ class Engine(
             command: String,
             fields: JsonObject = JsonObject(emptyMap()),
             timeoutMs: Long = 0L,
-        ): JsonObject = this@Engine.send(command, fields, timeoutMs)
+            onProgress: ((JsonObject) -> Unit)? = null,
+        ): JsonObject = this@Engine.send(command, fields, timeoutMs, onProgress)
     }
 
-    private suspend fun send(command: String, fields: JsonObject, timeoutMs: Long): JsonObject {
+    private suspend fun send(
+        command: String,
+        fields: JsonObject,
+        timeoutMs: Long,
+        onProgress: ((JsonObject) -> Unit)? = null,
+    ): JsonObject {
         val id = ids.getAndIncrement()
         val answer = CompletableDeferred<JsonObject>()
         pending[id] = answer
+        if (onProgress != null) progressListeners[id] = onProgress
         val line = buildJsonObject {
             put("id", JsonPrimitive(id))
             put("command", JsonPrimitive(command))
@@ -117,19 +126,25 @@ class Engine(
             }
         } catch (e: Exception) {
             pending.remove(id)
+            progressListeners.remove(id)
             throw EngineDied(tr("The engine couldn’t be reached: {message}", "message" to e.message))
         }
-        return if (timeoutMs > 0L) {
-            try {
-                withTimeout(timeoutMs) { answer.await() }
-            } catch (_: TimeoutCancellationException) {
-                pending.remove(id)
-                Log.e(TAG, "command '$command' timed out after ${timeoutMs}ms; killing hung engine")
-                kill()
-                throw EngineDied(tr("The engine stopped responding"))
+        return try {
+            if (timeoutMs > 0L) {
+                try {
+                    withTimeout(timeoutMs) { answer.await() }
+                } catch (_: TimeoutCancellationException) {
+                    pending.remove(id)
+                    progressListeners.remove(id)
+                    Log.e(TAG, "command '$command' timed out after ${timeoutMs}ms; killing hung engine")
+                    kill()
+                    throw EngineDied(tr("The engine stopped responding"))
+                }
+            } else {
+                answer.await()
             }
-        } else {
-            answer.await()
+        } finally {
+            progressListeners.remove(id)
         }
     }
 
@@ -169,6 +184,12 @@ class Engine(
             proc.inputStream.bufferedReader().forEachLine { line ->
                 val answer = runCatching { Json.parseToJsonElement(line).jsonObject }.getOrNull() ?: return@forEachLine
                 val id = answer["id"]?.jsonPrimitive?.longOrNull ?: return@forEachLine
+                val prog = answer["progress"]?.jsonObject
+                if (prog != null) {
+                    runCatching { progressListeners[id]?.invoke(prog) }
+                    return@forEachLine
+                }
+                progressListeners.remove(id)
                 val waiting = pending.remove(id) ?: return@forEachLine
                 val error = answer["error"]
                 if (error != null) waiting.completeExceptionally(EngineError(error.jsonPrimitive.content))
@@ -191,7 +212,11 @@ class Engine(
             Log.w(TAG, reason)
         }
         val died = EngineDied(reason)
-        pending.keys.toList().forEach { id -> pending.remove(id)?.completeExceptionally(died) }
+        pending.keys.toList().forEach { id ->
+            progressListeners.remove(id)
+            pending.remove(id)?.completeExceptionally(died)
+        }
+        progressListeners.clear()
     }
 
     /**

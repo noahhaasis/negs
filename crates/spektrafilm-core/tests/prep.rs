@@ -121,7 +121,44 @@ fn controls_reject_invalid_settings_and_keep_signed_hdr() {
     assert!(frame.data[0] < from_f64(0.));
     // The shoulder brings +5.4 stops down to about +1.7 but has no ceiling:
     // it stays well over mid grey.
-    assert!(frame.data[6] > from_f64(0.18 * 2f64.powf(1.5)));
+    // Positive Highlights: signed/mid-grey pixels stay put, bright HDR
+    // highlights above +4.5 stops lift smoothly and never darken, and hue
+    // ratios stay exact (uniform RGB gain).
+    let mut pos = ImageBuf::from_data(
+        4,
+        1,
+        [
+            -0.2, -0.2, -0.2, // signed negative
+            0.184, 0.184, 0.184, // mid grey
+            8.0, 8.0, 8.0, // +5.44 stops HDR
+            0.18, 0.45, 1.35, // vivid blue sky
+        ]
+        .map(from_f64)
+        .to_vec(),
+    );
+    prep::apply_linear(
+        &mut pos,
+        &PrepParams {
+            highlights: 100.,
+            ..Default::default()
+        },
+        "sRGB",
+    )
+    .unwrap();
+    assert!(pos.data.iter().all(|v| v.is_finite()));
+    assert!((to_f64(pos.data[0]) - (-0.2)).abs() < 1e-6);
+    assert!((to_f64(pos.data[3]) - 0.184).abs() < 1e-5);
+    // +5.44 stops lifts by ~+1.45 stops (between 2^1.2 and 2^1.5), never darkens.
+    let hdr_gain = to_f64(pos.data[6]) / 8.0;
+    assert!(
+        hdr_gain > 2f64.powf(1.2) && hdr_gain <= 2f64.powf(1.5) + 1e-5,
+        "unexpected HDR positive Highlights gain {hdr_gain}"
+    );
+    // Uniform RGB gain preserves exact channel ratios on vivid blue sky.
+    let g_r = to_f64(pos.data[9]) / 0.18;
+    let g_g = to_f64(pos.data[10]) / 0.45;
+    let g_b = to_f64(pos.data[11]) / 1.35;
+    assert!((g_r - g_b).abs() < 1e-5 && (g_g - g_b).abs() < 1e-5);
 }
 #[test]
 fn placement_only_is_a_signed_hdr_gain_without_a_colour_roundtrip() {
@@ -173,30 +210,44 @@ fn placement_precedes_recovered_controls() {
 #[test]
 fn preparation_agrees_across_d50_d65_and_wide_gamut_inputs() {
     let source = image();
-    let mut reference = source.clone();
-    prep::apply_linear(&mut reference, &controls(), "sRGB").unwrap();
-    for name in [
-        "ProPhoto RGB",
-        "Display P3",
-        "ACES2065-1",
-        "DaVinci Wide Gamut",
+    for p in [
+        controls(),
+        PrepParams {
+            highlights: -150.,
+            ..Default::default()
+        },
+        PrepParams {
+            highlights: 100.,
+            ..Default::default()
+        },
     ] {
-        let space = RgbColourspace::find(name).unwrap();
-        let into = icc_rgb_to_rgb(&SRGB, space);
-        let back = icc_rgb_to_rgb(space, &SRGB);
-        let mut converted = source.clone();
-        for p in converted.pixels_mut() {
-            p.copy_from_slice(
-                &mat3_vec_f64(&into, [to_f64(p[0]), to_f64(p[1]), to_f64(p[2])]).map(from_f64),
-            );
+        let mut reference = source.clone();
+        prep::apply_linear(&mut reference, &p, "sRGB").unwrap();
+        for name in [
+            "ProPhoto RGB",
+            "Display P3",
+            "ACES2065-1",
+            "DaVinci Wide Gamut",
+        ] {
+            let space = RgbColourspace::find(name).unwrap();
+            let into = icc_rgb_to_rgb(&SRGB, space);
+            let back = icc_rgb_to_rgb(space, &SRGB);
+            let mut converted = source.clone();
+            for px in converted.pixels_mut() {
+                px.copy_from_slice(
+                    &mat3_vec_f64(&into, [to_f64(px[0]), to_f64(px[1]), to_f64(px[2])])
+                        .map(from_f64),
+                );
+            }
+            prep::apply_linear(&mut converted, &p, name).unwrap();
+            for px in converted.pixels_mut() {
+                px.copy_from_slice(
+                    &mat3_vec_f64(&back, [to_f64(px[0]), to_f64(px[1]), to_f64(px[2])])
+                        .map(from_f64),
+                );
+            }
+            compare(&converted, &reference, 5e-6);
         }
-        prep::apply_linear(&mut converted, &controls(), name).unwrap();
-        for p in converted.pixels_mut() {
-            p.copy_from_slice(
-                &mat3_vec_f64(&back, [to_f64(p[0]), to_f64(p[1]), to_f64(p[2])]).map(from_f64),
-            );
-        }
-        compare(&converted, &reference, 5e-6);
     }
 }
 fn pipeline(params: RuntimeParams) -> Pipeline {
