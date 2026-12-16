@@ -1734,6 +1734,10 @@ impl gpui::Render for NegsApp {
             }))
             .on_action(cx.listener(|this, _: &ToggleImageOnly, _window, cx| {
                 this.canvas.image_only = !this.canvas.image_only && this.model.source.is_some() && !this.model.cropping();
+                if this.canvas.image_only {
+                    this.model.end_tray(true);
+                    this.after_model_update(cx);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &OpenPhoto, window, cx| {

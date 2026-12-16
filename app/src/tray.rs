@@ -255,12 +255,18 @@ impl TrayState {
         self.search_cursor = self.search_cursor.min(self.last_query.chars().count());
     }
 
-    /// The open list's left edge (window DIPs), or `None` while it's closed.
-    pub fn covers_from(&self, model: &Model) -> Option<f64> {
+    /// How many DIPs from the canvas column's right edge the open list covers
+    /// (`GAP` + the list's width), or `None` while it's closed.
+    pub fn cover_width(&self, model: &Model, canvas_width: f64) -> Option<f64> {
         model.tray_shown()?;
-        let c = self.column_place.get()?;
-        let (x, w) = (f32::from(c.origin.x) as f64, f32::from(c.size.width) as f64);
-        Some(x + w - list::GAP - list_width(w))
+        let col_w = self
+            .column_place
+            .get()
+            .map_or(canvas_width, |c| f32::from(c.size.width) as f64);
+        if col_w <= 1.0 {
+            return None;
+        }
+        Some(list::GAP + list_width(col_w))
     }
 
     /// The list's keys while it's open and nothing is typed: ← → ↑ ↓,
@@ -498,9 +504,21 @@ pub fn render_stock_list(
     cx: &mut Context<NegsApp>,
 ) -> Option<AnyElement> {
     // The canvas column's place, measured every frame (the list sits in it).
+    let open = app.model.tray_shown().is_some();
     let column_tracker = {
         let place = app.tray.column_place.clone();
-        canvas(move |b, _, _| place.set(Some(b)), |_, _, _, _| {}).absolute().inset_0()
+        canvas(
+            move |b, window, _| {
+                let prev = place.get();
+                place.set(Some(b));
+                if open && prev != Some(b) {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
     };
     let column = app.tray.column_place.get();
     if let Some(c) = column {
