@@ -112,7 +112,7 @@ fn backends(gpu: &Option<WgpuBackend>) -> Vec<(&'static str, &dyn ComputeBackend
 fn full_strength_is_the_print_exposed_that_much_longer() {
     let gpu = gpu();
     let img = image(64, 40);
-    for (film, paper) in [("kodak_portra_400", "kodak_ultra_endura"), ("kodak_trix", "ilford_mgrc_deluxe_grade2")] {
+    for (film, paper) in [("kodak_portra_400", "kodak_ultra_endura"), ("ilford_hp5_plus", "ilford_mgrc_deluxe_grade2")] {
         for stops in [-2.0, -0.5, 1.0, 2.0] {
             let masked = pipeline(film, paper, plain()).with_dodge_burn(DodgeBurn::new(&[everywhere(stops)]));
             let mut longer = plain();
@@ -177,7 +177,7 @@ fn the_gpu_dodges_and_burns_as_the_cpu_does() {
     let mut diffusion = preflash;
     diffusion.enlarger.diffusion_filter.active = true;
     cases.push(("preflash and diffusion", "kodak_portra_400", "kodak_ultra_endura", diffusion));
-    cases.push(("black and white", "kodak_trix", "ilford_mgrc_deluxe_grade2", plain()));
+    cases.push(("black and white", "ilford_hp5_plus", "ilford_mgrc_deluxe_grade2", plain()));
     let mut scan = plain();
     scan.io.scan_film = true;
     cases.push(("film scan", "kodak_portra_400", "kodak_ultra_endura", scan.clone()));

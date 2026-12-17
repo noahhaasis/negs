@@ -2968,11 +2968,12 @@ mod tests {
         let (_, plain) = ask(&mut session, shoot(&[], None));
         let (plain_under, plain_far) = (at(360, 144, 96), at(360, 300, 200));
         let (_, burned) = ask(&mut session, shoot(&burn, None));
-        assert!(at(360, 144, 96) < plain_under - 20, "{} against {plain_under}", at(360, 144, 96));
+        let burned_under = at(360, 144, 96);
+        assert!(burned_under < plain_under - 20, "{burned_under} against {plain_under}");
         assert_eq!(at(360, 300, 200), plain_far);
         assert_eq!(plain["film_histogram"], burned["film_histogram"], "metered without them");
         ask(&mut session, shoot(&burn, Some(0.5)));
-        assert!((at(180, 144, 96) - at(360, 144, 96)).abs() < 40);
+        assert!((at(180, 144, 96) - burned_under).abs() < 40);
         let (burned_id, _) = ask(&mut session, shoot(&burn, None));
 
         // Both exports hold the preview's picture.
