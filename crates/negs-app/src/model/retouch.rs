@@ -36,8 +36,18 @@ enum Step {
     Nudge,
 }
 
+/// Retouch's two tools, each a word at the top of its pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RetouchTab {
+    #[default]
+    Heal,
+    DodgeBurn,
+}
+
 #[derive(Default)]
 pub struct Retouch {
+    pub(super) tab: RetouchTab,
+    pub(super) burn: super::dodge_burn::Burn,
     /// The selected repair, an index into the edit's.
     selected: Option<usize>,
     dust: bool,
@@ -77,13 +87,16 @@ impl Model {
     pub(super) fn put_down_retouch(&mut self) {
         self.hold_without_retouching(false);
         self.retouch.selected = None;
+        self.retouch.burn.selected = None;
         self.retouch.dust = false;
         self.mark(dirty::CANVAS | dirty::INSPECTOR);
     }
 
     /// Another photograph: nothing of the last one's stays.
     pub(super) fn forget_retouch(&mut self) {
-        self.retouch = Retouch { dust: self.retouch.dust, ..Default::default() };
+        let mut burn = std::mem::take(&mut self.retouch.burn);
+        (burn.selected, burn.step) = (None, None);
+        self.retouch = Retouch { dust: self.retouch.dust, tab: self.retouch.tab, burn, ..Default::default() };
     }
 
     pub fn repairs(&self) -> &[Repair] {
@@ -112,11 +125,34 @@ impl Model {
         if old.repairs.len() != self.state.repairs.len() {
             self.retouch.selected = None;
         }
+        if old.dodge_burn.len() != self.state.dodge_burn.len() {
+            self.retouch.burn.selected = None;
+        }
     }
 
-    /// The grey, very contrasty view.
+    /// The grey, very contrasty view: Heal's.
     pub fn shows_dust(&self) -> bool {
-        self.retouch.dust && self.retouching()
+        self.retouch.dust && self.retouching() && self.retouch.tab == RetouchTab::Heal
+    }
+
+    pub fn retouch_tab(&self) -> RetouchTab {
+        self.retouch.tab
+    }
+
+    /// Heal or Dodge & Burn in the hand; the other's selection is let go.
+    pub fn show_retouch_tab(&mut self, tab: RetouchTab) {
+        if self.retouch.tab == tab {
+            return;
+        }
+        self.retouch.tab = tab;
+        self.retouch.selected = None;
+        self.retouch.burn.selected = None;
+        self.mark(dirty::CANVAS | dirty::INSPECTOR | dirty::STATUS);
+    }
+
+    /// Heal's tool is in the hand.
+    pub fn healing(&self) -> bool {
+        self.retouching() && self.retouch.tab == RetouchTab::Heal
     }
 
     pub fn toggle_dust(&mut self) {
@@ -186,7 +222,7 @@ impl Model {
 
     /// A stroke is let go: it becomes a repair once its source is found.
     pub fn heal(&mut self, points: &[[f64; 2]]) {
-        if points.is_empty() || !self.retouching() {
+        if points.is_empty() || !self.healing() {
             return;
         }
         let (size, radius) = (self.repair_size(), self.brush_radius());
@@ -365,6 +401,14 @@ impl Model {
         self.apply(next, "Remove All Repairs");
     }
 
+    /// Retouch's Reset: every repair and every adjustment, in one step.
+    pub fn remove_all_retouching(&mut self) {
+        let mut next = self.state.clone();
+        next.repairs.clear();
+        next.dodge_burn.clear();
+        self.apply(next, "Remove All Retouching");
+    }
+
     // MARK: Lens corrections
 
     /// How many repairs were made with lens corrections the other way: they
@@ -380,7 +424,7 @@ impl Model {
     /// nothing files them, and the repaired picture is back the moment the
     /// key is up.
     pub fn hold_without_retouching(&mut self, held: bool) {
-        if held == self.retouch.without.is_some() || (held && (!self.retouching() || self.state.repairs.is_empty() || self.interacting())) {
+        if held == self.retouch.without.is_some() || (held && (!self.retouching() || !self.state.retouched() || self.interacting())) {
             return;
         }
         if held {

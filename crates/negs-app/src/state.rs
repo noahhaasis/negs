@@ -33,6 +33,9 @@ pub struct EditState {
     /// Retouch › Heal, in the order made; part of the render.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repairs: Vec<Repair>,
+    /// Retouch › Dodge & Burn, in the order made; part of the render.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dodge_burn: Vec<crate::dodge_burn::Adjustment>,
 }
 
 /// A darkroom roll (§9.2, `NegativeRoll`): frames printed alike, as a
@@ -81,6 +84,7 @@ impl Default for EditState {
             brightness_match: None,
             roll: None,
             repairs: vec![],
+            dodge_burn: vec![],
         }
     }
 }
@@ -96,6 +100,7 @@ impl PartialEq for EditState {
             && self.brightness_match == other.brightness_match
             && self.roll == other.roll
             && self.repairs == other.repairs
+            && self.dodge_burn == other.dodge_burn
     }
 }
 
@@ -146,6 +151,18 @@ pub fn match_inputs(state: &EditState) -> Value {
 }
 
 impl EditState {
+    /// Adds the retouching, repairs and dodging and burning, to a helper
+    /// command: every render of the photograph carries both.
+    pub fn add_retouching(&self, command: &mut Value) {
+        crate::repair::add_to(command, &self.repairs);
+        crate::dodge_burn::add_to(command, &self.dodge_burn);
+    }
+
+    /// Repairs or dodging and burning.
+    pub fn retouched(&self) -> bool {
+        !self.repairs.is_empty() || !self.dodge_burn.is_empty()
+    }
+
     /// The state without presentation-only settings, to decide whether an
     /// edit needs a new render. The preview is never rotated or mirrored:
     /// the canvas turns and mirrors it, and saving and exporting do it to the

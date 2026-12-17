@@ -459,6 +459,7 @@ fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffus
         scanner_lens_blur_px: _,
         enlarger_diffusion: _,
         print_exposure_scale: _,
+        light_mask: _,
         output_cctf_encoding: _,
         output_encode_matrix: _,
     } = p;
@@ -1608,7 +1609,7 @@ impl WgpuBackend {
             n_wavelengths: u32,
             normalization_factor: f32,
             preflash: [f32; 3],
-            _pad: f32,
+            has_light: u32,
         }
         let has_enlarger_diffusion = p.enlarger_diffusion.is_some();
         let print_exposure_scale = p.print_exposure_scale as f32;
@@ -1627,9 +1628,15 @@ impl WgpuBackend {
             n_wavelengths: film_channel_density.len() as u32,
             normalization_factor: print_norm_for_shader,
             preflash: preflash.map(|v| (v * preflash_scale) as f32),
-            _pad: 0.0,
+            has_light: u32::from(p.light_mask.is_some() && !skip_print),
         };
         let print_params_buf = mk_uniform("print_params", bytemuck::bytes_of(&print_params));
+        // Dodging and burning: one multiplier per pixel, or a placeholder
+        // the shaders don't read.
+        if let Some(light) = p.light_mask {
+            assert_eq!(light.len(), n_pixels as usize, "one light value per pixel");
+        }
+        let light_buf = mk_storage("light_mask", bytemuck::cast_slice(p.light_mask.unwrap_or(&[1.0])));
 
         let print_density_params = DensityParams {
             width: image.width,
@@ -1699,6 +1706,7 @@ impl WgpuBackend {
                 wgpu::BufferBindingType::Storage { read_only: true },
                 wgpu::BufferBindingType::Storage { read_only: true },
                 wgpu::BufferBindingType::Storage { read_only: false },
+                wgpu::BufferBindingType::Storage { read_only: true },
             ],
         );
         let scan_pipe = self.cached_pipeline(
@@ -1907,6 +1915,10 @@ impl WgpuBackend {
                     binding: 6,
                     resource: buf_b.as_entire_binding(),
                 }, // log_raw_print
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: light_buf.as_entire_binding(),
+                }, // dodging and burning
             ],
         });
         let bg_density_print = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2213,11 +2225,16 @@ impl WgpuBackend {
                 image.width,
                 image.height,
                 ls,
-                p.gamut.is_none(),
+                p.gamut.is_none() && p.light_mask.is_none(),
                 src_buf,
                 &buf_b,
                 self,
             )
+        });
+        // Dodging and burning with no paper: the scan's light, in place on
+        // buf_b, clipped where the lab scan would have clipped.
+        let scan_light_state = p.light_mask.filter(|_| !sums_only && skip_print).map(|_| {
+            build_scan_light_state(&self.device, &light_buf, &buf_b, n_pixels, p.lab_scan.is_some() && p.gamut.is_none(), self)
         });
         let post_scan_state = (!sums_only && p.output_cctf_encoding).then(|| {
             build_post_scan_state(
@@ -2392,6 +2409,11 @@ impl WgpuBackend {
                 // 6. Scan spectral: buf_a → buf_b (linear rgb, unclamped)
                 dispatch(&mut encoder, &scan_pipe, &bg_scan, n_pixels);
                 profiler.mark("scan_spectral", &mut encoder);
+            }
+            // 6a. Dodging and burning a scan with no paper (in place on buf_b).
+            if let Some(ls) = scan_light_state.as_ref() {
+                dispatch(&mut encoder, &ls.pipeline, &ls.bg, n_pixels);
+                profiler.mark("scan_light", &mut encoder);
             }
             #[cfg(target_os = "android")]
             if n_pixels >= 256 * 256 {
@@ -4177,7 +4199,7 @@ impl ComputeBackend for WgpuBackend {
             n_wavelengths: u32,
             normalization_factor: f32,
             preflash: [f32; 3],
-            _pad: f32,
+            has_light: u32,
         }
 
         let params = Params {
@@ -4186,7 +4208,8 @@ impl ComputeBackend for WgpuBackend {
             n_wavelengths: n_wl as u32,
             normalization_factor: normalization_factor as f32,
             preflash: [preflash[0] as f32, preflash[1] as f32, preflash[2] as f32],
-            _pad: 0.0,
+            // The per-stage path dodges and burns on the CPU, after this.
+            has_light: 0,
         };
 
         // GPU shaders are f32-only — narrow f64 inputs at the shader boundary.
@@ -4211,6 +4234,7 @@ impl ComputeBackend for WgpuBackend {
                 GpuBuffer::storage_ro(bytemuck::cast_slice(&illu_f32)),
                 GpuBuffer::storage_ro(bytemuck::cast_slice(&sens_flat)),
                 GpuBuffer::storage_rw(&output_bytes),
+                GpuBuffer::storage_ro(bytemuck::cast_slice(&[1.0f32])),
             ],
             n_pixels,
             6, // output buffer index
@@ -7020,6 +7044,40 @@ struct GamutState {
 }
 
 #[cfg(feature = "wgpu-backend")]
+fn build_scan_light_state(
+    device: &wgpu::Device,
+    light: &wgpu::Buffer,
+    buf_b: &wgpu::Buffer,
+    n_pixels: u32,
+    clamp_output: bool,
+    backend: &WgpuBackend,
+) -> DispatchJob {
+    let pipeline = backend.cached_pipeline(
+        include_str!("../../spektrafilm-shaders/wgsl/light_mask.wgsl"),
+        &[
+            wgpu::BufferBindingType::Uniform,
+            wgpu::BufferBindingType::Storage { read_only: true },
+            wgpu::BufferBindingType::Storage { read_only: false },
+        ],
+    );
+    let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("scan_light_params"),
+        contents: bytemuck::cast_slice(&[n_pixels, u32::from(clamp_output), 0, 0]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scan_light_bg"),
+        layout: &pipeline.layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: light.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: buf_b.as_entire_binding() },
+        ],
+    });
+    DispatchJob { _params_buf: params_buf, pipeline, bg }
+}
+
+#[cfg(feature = "wgpu-backend")]
 fn build_gamut_state(
     device: &wgpu::Device,
     gp: &crate::GamutGpuParams<'_>,
@@ -8586,6 +8644,7 @@ mod film_cache_tests {
             }),
             enlarger_diffusion: None,
             print_exposure_scale: 1.0,
+            light_mask: None,
             output_cctf_encoding: true,
             output_encode_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         }
@@ -8688,6 +8747,7 @@ mod film_cache_tests {
             ("enlarger diffusion", |p| p.enlarger_diffusion = p.diffusion.clone()),
             ("output encoding", |p| p.output_cctf_encoding = false),
             ("output matrix", |p| p.output_encode_matrix[0][0] = 1.00001),
+            ("dodging and burning", |p| p.light_mask = Some(leak(vec![2.0; 16]).as_slice())),
         ];
         for (what, edit) in after {
             let mut p = params();

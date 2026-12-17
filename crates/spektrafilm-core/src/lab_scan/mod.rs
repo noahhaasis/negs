@@ -156,8 +156,12 @@ pub fn process_cpu(
     backend: &dyn ComputeBackend,
     gamut: &OutputGamutCompress,
     tile: Option<(u32, u32, u32, u32)>,
+    light: Option<&[f32]>,
 ) -> ImageBuf {
     let pixel = LabScanPixel::new(pipeline, meter);
+    if let Some(light) = light {
+        assert_eq!(light.len(), input.pixel_count(), "one light value per pixel");
+    }
     let compress = gamut.is_active();
     let w = input.width;
     let h = input.height;
@@ -185,6 +189,14 @@ pub fn process_cpu(
                     [row[off] as f64, row[off + 1] as f64, row[off + 2] as f64],
                     gd,
                 );
+                // Dodging and burning, with no paper: the scan's linear light,
+                // before the clip (`crate::dodge_burn`).
+                if let Some(light) = light {
+                    let m = f64::from(light[y * w as usize + x]);
+                    for c in &mut out {
+                        *c *= m;
+                    }
+                }
                 if compress {
                     out = gamut.compress(out);
                 } else {

@@ -61,6 +61,7 @@ pub fn to_library(win: &EditState) -> negs_library::EditState {
         brightness_match,
         roll,
         repairs: win.repairs.iter().map(|r| to_json(&serde_json::to_value(r).unwrap_or(Value::Null))).collect(),
+        dodge_burn: win.dodge_burn.iter().map(|a| to_json(&serde_json::to_value(a).unwrap_or(Value::Null))).collect(),
     }
 }
 
@@ -70,6 +71,7 @@ pub fn from_library(edits: &negs_library::EditState, limit_preview: bool) -> Res
     let crop = serde_json::from_value(to_value(&edits.crop)).map_err(|e| format!("crop: {e}"))?;
     let border = serde_json::from_value(to_value(&edits.border)).map_err(|e| format!("border: {e}"))?;
     let repairs = edits.repairs.iter().map(|r| serde_json::from_value(to_value(r))).collect::<Result<_, _>>().map_err(|e| format!("repairs: {e}"))?;
+    let dodge_burn = edits.dodge_burn.iter().map(|a| serde_json::from_value(to_value(a))).collect::<Result<_, _>>().map_err(|e| format!("dodging and burning: {e}"))?;
     let mut win = EditState {
         params: to_value(&edits.params),
         film: edits.film.clone(),
@@ -80,6 +82,7 @@ pub fn from_library(edits: &negs_library::EditState, limit_preview: bool) -> Res
         brightness_match: None,
         roll: edits.roll.as_ref().map(|r| state::Roll { id: r.id.clone(), magenta: r.magenta, yellow: r.yellow, paper: r.paper.clone() }),
         repairs,
+        dodge_burn,
     };
     if let Some(found) = &edits.brightness_match {
         let inputs = (found.solved && found.ev.is_some()).then(|| state::match_inputs(&win));

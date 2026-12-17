@@ -16,6 +16,10 @@ struct Params {
     // Zero unless the enlarger preflash is active. vec3 is 16-byte aligned,
     // so it lands at offset 16 right after the four leading scalars.
     preflash: vec3<f32>,
+    // Dodging and burning: 1 when `light_mask` holds a multiplier per pixel for
+    // the image's exposure, applied before the preflash is added (no card
+    // covers the preflash). 0 leaves `light_mask` unread (one placeholder value).
+    has_light: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -25,6 +29,7 @@ struct Params {
 @group(0) @binding(4) var<storage, read> illuminant: array<f32>;         // [N_WL]
 @group(0) @binding(5) var<storage, read> sensitivity: array<f32>;        // [N_WL*3]
 @group(0) @binding(6) var<storage, read_write> output: array<f32>;       // [H*W*3]
+@group(0) @binding(7) var<storage, read> light_mask: array<f32>;         // [H*W] or [1]
 
 // Threads per workgroup; the host may lower it to what the GPU's
 // compiled pipeline supports (see `WgpuBackend::workgroup_size`).
@@ -66,7 +71,11 @@ fn main(
         raw.z += light * sensitivity[cd_base + 2u];
     }
 
-    raw = raw * params.normalization_factor + params.preflash;
+    if params.has_light != 0u {
+        raw = raw * params.normalization_factor * light_mask[pixel_idx] + params.preflash;
+    } else {
+        raw = raw * params.normalization_factor + params.preflash;
+    }
 
     // Python: log10(np.fmax(raw, 0.0) + 1e-10)
     output[base] = log(max(raw.x, 0.0) + 1e-10) / log(10.0);

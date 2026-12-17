@@ -186,6 +186,14 @@ pub fn build_inspector_view(model: &Model) -> InspectorView {
     inspector_view::build(&facts, &ui)
 }
 
+/// One row's full view whether or not its tab is open (Dodge & Burn borrows
+/// Lab's Print exposure row).
+pub fn build_inspector_row(model: &Model, id: RowId) -> RowView {
+    let facts = model.inspector_facts();
+    let ui = inspector_ui(model);
+    inspector_view::build_row(&facts, &ui, id)
+}
+
 /// Applies one `Effect` to `model`. Returns `Some(effect)` when the effect
 /// requires a UI dialog/popover (`ChooseLightFrame` or `ChooseBorderColor`).
 pub fn apply_model_effect(model: &mut Model, effect: Effect) -> Option<Effect> {
@@ -594,6 +602,17 @@ fn part_enabled(row: &RowView, i: usize) -> bool {
         Some(Kind::BorderStyles) => row.enabled && row.buttons.get(i).copied().unwrap_or(row.enabled),
         _ => row.buttons.get(i).copied().unwrap_or(row.enabled),
     }
+}
+
+/// Lab's Print exposure, for Dodge & Burn's pane: the same row, dimmed
+/// where there's no paper to expose.
+pub(crate) fn print_exposure_row(app: &NegsApp, _view: &InspectorView, enabled: bool, theme: &GpuiTheme, window: &Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
+    let id = schema::rows().iter().position(|r| matches!(&r.kind, Kind::Slider(a) if a.path() == "enlarger.print_exposure"))?;
+    let mut row = build_inspector_row(&app.model, id);
+    row.visible = true;
+    row.enabled &= enabled;
+    row.slider.as_ref()?;
+    Some(render_row(app, &row, false, None, theme, window, cx))
 }
 
 /// Renders a single visible `RowView` with its keyboard stops.
@@ -2113,7 +2132,7 @@ pub fn render_inspector_column(
                 .flex()
                 .flex_col()
                 .child(scopes)
-                .child(crate::retouch_view::render(app, &theme, window, cx))
+                .child(crate::retouch_view::render(app, &view, &theme, window, cx))
                 .into_any_element();
         }
         let cards = crate::stock_cards::render(app, &theme, window, cx);

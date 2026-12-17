@@ -738,6 +738,7 @@ fn fast_render(h: &Harness, state: &crate::state::EditState, destination: &std::
         params,
         scan_film: crate::json::boolean(state.value("io.scan_film")),
         repairs: state.repairs.clone(),
+        dodge_burn: state.dodge_burn.clone(),
         crop: state.crop.cropped().then_some(state.crop),
         border: state.border.exported(photo.width as u32, photo.height as u32),
         size_arguments: vec![],
@@ -3370,6 +3371,99 @@ lifecycle_test! {
             assert_eq!(variant["edits"]["repairs"].as_array().map(Vec::len), Some(1), "{a}");
         }
         assert!(!stored(1).unwrap_or_default().contains("repairs"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
+    /// Dodge & Burn: a stroke makes an adjustment, the next adds to it, each
+    /// is one undo step; every render carries them; `\` leaves them out with
+    /// the repairs; Reset clears both; and they come back from the sidecar,
+    /// copied only when asked.
+    fn dodging_and_burning_paints_one_step_at_a_time() {
+        use crate::dodge_burn::{Shape, Tool};
+        use crate::model::retouch::RetouchTab;
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-burn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(480, 320, image::imageops::FilterType::Triangle);
+        let photos: Vec<std::path::PathBuf> = ["a", "b"].iter().map(|n| dir.join(format!("{n}.png"))).collect();
+        for photo in &photos {
+            small.save(photo).unwrap();
+        }
+        h.model().shelf.enabled = true;
+        h.open(&photos[0]);
+        h.edit(|m| m.show_pane(crate::model::Pane::Retouch));
+        h.edit(|m| m.show_retouch_tab(RetouchTab::DodgeBurn));
+        assert!(h.model().dodging_and_burning() && !h.model().healing());
+        h.edit(|m| m.heal(&[[0.5, 0.5]]));
+        h.idle();
+        assert!(h.model().repairs().is_empty(), "Heal isn't in the hand");
+
+        let steps = h.model().undo.undo.len();
+        h.edit(|m| m.paint(&[[0.2, 0.3], [0.6, 0.4]], false));
+        h.idle();
+        h.edit(|m| m.paint(&[[0.3, 0.6], [0.5, 0.6]], false));
+        h.edit(|m| m.paint(&[[0.4, 0.35]], true));
+        h.idle();
+        let m = h.model();
+        assert_eq!(m.adjustments().len(), 1);
+        assert_eq!(m.adjustments()[0].label(), "Burn 0.5");
+        let Shape::Brush { strokes } = &m.adjustments()[0].shape else { panic!("a brush") };
+        assert_eq!((strokes.len(), strokes[2].erase), (3, true));
+        assert_eq!(m.undo.undo.len(), steps + 3);
+        let last = h.commands().iter().rfind(|c| c["command"] == "render").unwrap().clone();
+        assert_eq!(last["dodge_burn"][0]["shape"]["strokes"].as_array().unwrap().len(), 3);
+        h.edit(|m| m.perform_undo());
+        h.idle();
+        let Shape::Brush { strokes } = &h.model().adjustments()[0].shape else { panic!("a brush") };
+        assert_eq!(strokes.len(), 2, "one stroke at a time");
+        assert_eq!(h.model().selected_adjustment(), Some(0));
+
+        // D dodges it; N and a gradient make another, dodging as chosen.
+        h.edit(|m| m.toggle_burn());
+        assert_eq!(h.model().adjustments()[0].stops, -0.5);
+        h.edit(|m| m.new_adjustment());
+        h.edit(|m| m.choose_burn_tool(Tool::Gradient));
+        h.edit(|m| {
+            m.begin_interaction();
+            let i = m.add_adjustment_live(Shape::Gradient { full: [0.5, 0.1], none: [0.5, 0.2] }).unwrap();
+            m.shape_adjustment_live(i, Shape::Gradient { full: [0.5, 0.1], none: [0.5, 0.4] });
+            m.end_adjustment_drag("Gradient");
+        });
+        h.idle();
+        assert_eq!(h.model().adjustments().len(), 2);
+        assert_eq!(h.model().adjustments()[1].label(), "Dodge 0.5");
+        assert_eq!(h.model().undo_title(), Some("Gradient"));
+
+        // `\`: without them, and the edit as it was after.
+        h.clear_logs();
+        h.edit(|m| m.hold_without_retouching(true));
+        h.run_until("the frame without", |m| m.original.is_some());
+        assert!(h.commands().iter().all(|c| c["dodge_burn"].is_null()));
+        h.edit(|m| m.hold_without_retouching(false));
+        h.idle();
+        assert_eq!(h.model().adjustments().len(), 2);
+
+        // Back from the sidecar; copied with the standard groups, not.
+        let kept = h.model().adjustments().to_vec();
+        h.edit(|m| m.copy_edits(None, None));
+        h.open(&photos[1]);
+        assert!(h.model().adjustments().is_empty() && h.model().selected_adjustment().is_none());
+        h.edit(|m| m.paste_edits());
+        h.idle();
+        assert!(h.model().adjustments().is_empty(), "not in copied edits unless asked");
+        h.open(&photos[0]);
+        assert_eq!(h.model().adjustments(), kept, "read back from the sidecar");
+
+        // Reset clears repairs and adjustments in one step.
+        h.edit(|m| m.remove_all_retouching());
+        h.idle();
+        assert!(h.model().adjustments().is_empty());
+        h.edit(|m| m.perform_undo());
+        assert_eq!(h.model().adjustments(), kept);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(h.errors.is_empty(), "{:?}", h.errors);
     }

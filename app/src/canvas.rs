@@ -2538,6 +2538,12 @@ fn hover(this: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<NegsApp>) 
         cx.notify();
         return;
     }
+    if this.dodge_burn.erasing != event.modifiers.alt {
+        this.dodge_burn.erasing = event.modifiers.alt;
+        if crate::dodge_burn_view::in_use(this) {
+            cx.notify();
+        }
+    }
     crate::retouch_view::hover(this, Some((x, y)), cx);
     let hot = print::hit(&this.canvas.targets, p);
     let over = this.canvas.print_rect.is_some_and(|r| r.contains(p));

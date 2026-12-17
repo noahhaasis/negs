@@ -395,6 +395,9 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
                 }
             } else if stop == Stop::Retouch(crate::retouch_view::SIZE) {
                 crate::retouch_view::nudge_size(app, if forward { steps } else { -steps }, cx);
+            } else if let Stop::Retouch(part) = stop
+                && crate::dodge_burn_view::nudge(app, part, if forward { steps } else { -steps }, cx)
+            {
             } else if stop == Stop::CropAngle {
                 crate::crop_view::nudge_angle(app, f64::from(if forward { steps } else { -steps }) * 0.1);
             } else if let Some(to) = app.inspector.focus.navigate(Some(stop), k, shift, window, cx) {
@@ -406,7 +409,7 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
                 if k == "enter" {
                     inspector::type_slider(app, row_id, window, cx);
                 }
-            } else if stop != Stop::CropAngle && (k == "enter" || stop != Stop::Retouch(crate::retouch_view::SIZE)) {
+            } else if stop != Stop::CropAngle && (k == "enter" || !is_retouch_slider(stop)) {
                 activate(app, stop, window, cx);
             }
         }
@@ -500,7 +503,10 @@ fn swatch_key(app: &mut NegsApp, i: u8, k: &str, shift: bool, window: &mut Windo
 fn slider_of(app: &NegsApp, stop: Stop) -> Option<(RowId, i32, i32)> {
     let Stop::Row(row_id) = stop else { return None };
     let view = inspector::build_inspector_view(&app.model);
-    let row = view.rows.get(row_id)?;
+    let mut row = view.rows.get(row_id)?.clone();
+    if !row.visible {
+        row = inspector::build_inspector_row(&app.model, row_id);
+    }
     if !matches!(row.kind, Some(Kind::Slider(_) | Kind::BorderSlider(..) | Kind::ExposureOffset)) {
         return None;
     }
@@ -524,7 +530,7 @@ fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Context
             }
             (Pane::Presets, _) => crate::presets::PresetsState::prompt_import_presets(window, cx),
             (Pane::Retouch, _) => {
-                app.model.remove_all_repairs();
+                app.model.remove_all_retouching();
                 app.after_model_update(cx);
             }
             _ => {
@@ -569,7 +575,11 @@ fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Context
 
 fn activate_row(app: &mut NegsApp, row_id: RowId, window: &mut Window, cx: &mut Context<NegsApp>) {
     let view = inspector::build_inspector_view(&app.model);
-    let Some(row) = view.rows.get(row_id) else { return };
+    let Some(mut row) = view.rows.get(row_id).cloned() else { return };
+    if !row.visible {
+        row = inspector::build_inspector_row(&app.model, row_id);
+    }
+    let row = &row;
     let Some(kind) = row.kind else { return };
     let action = match kind {
         Kind::Group { .. } if row.skipped => return,
@@ -646,4 +656,9 @@ mod tests {
         let ids: std::collections::HashSet<usize> = stops.iter().map(|s| stop_id(*s)).collect();
         assert_eq!(ids.len(), stops.len());
     }
+}
+
+/// One of Retouch's sliders: Space doesn't type into it, Return does.
+fn is_retouch_slider(stop: Stop) -> bool {
+    matches!(stop, Stop::Retouch(part) if part == crate::retouch_view::SIZE || crate::dodge_burn_view::is_slider(part))
 }

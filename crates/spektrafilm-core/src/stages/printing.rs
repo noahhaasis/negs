@@ -158,7 +158,16 @@ pub fn expose_calibrated(
     exposure_factor: f64,
     preflash: [f64; 3],
     bw_print_correction: f64,
+    light: Option<&[f32]>,
 ) -> ImageBuf {
+    // Dodging and burning (`crate::dodge_burn`) multiply the image's light
+    // per pixel before the preflash is added, so the spectral pass leaves the
+    // preflash out and stage 2 adds it: `(raw × factor × light + preflash) ×
+    // print_exposure × bw`. With no adjustments nothing here changes.
+    if let Some(light) = light {
+        assert_eq!(light.len(), cmy_film.pixel_count(), "one light value per pixel");
+    }
+    let spectral_preflash = if light.is_some() { [0.0; 3] } else { preflash };
     // Python parity — `channel_density` and `base_density` are f64 in the profile JSON.
     let channel_density: Vec<[f64; 3]> = film
         .data
@@ -204,7 +213,7 @@ pub fn expose_calibrated(
             print_illuminant,
             &print_sensitivity,
             exposure_factor,
-            preflash,
+            spectral_preflash,
             backend,
             data_min,
             data_max,
@@ -218,7 +227,7 @@ pub fn expose_calibrated(
             print_illuminant,
             &print_sensitivity,
             exposure_factor,
-            preflash,
+            spectral_preflash,
         );
         drop(cmy_film);
         log_raw
@@ -249,11 +258,21 @@ pub fn expose_calibrated(
     let edf = &params.enlarger.diffusion_filter;
     if edf.active {
         let mut lin = log_raw_print;
-        lin.data.par_chunks_mut(BLOCK).for_each(|chunk| {
+        lin.data.par_chunks_mut(BLOCK).enumerate().for_each(|(n, chunk)| {
             let mut tmp: Vec<f64> = chunk.iter().map(|&v| v as f64).collect();
             spektrafilm_math::vforce::exp10_inplace(&mut tmp);
-            for (out, &raw) in chunk.iter_mut().zip(tmp.iter()) {
-                *out = spektrafilm_math::precision::from_f64(raw * print_exposure * bw);
+            match light {
+                None => {
+                    for (out, &raw) in chunk.iter_mut().zip(tmp.iter()) {
+                        *out = spektrafilm_math::precision::from_f64(raw * print_exposure * bw);
+                    }
+                }
+                Some(light) => {
+                    for (k, (out, &raw)) in chunk.iter_mut().zip(tmp.iter()).enumerate() {
+                        let raw = lit(raw, n * BLOCK + k, light, preflash);
+                        *out = spektrafilm_math::precision::from_f64(raw * print_exposure * bw);
+                    }
+                }
             }
         });
         let pix_um = crate::stages::filming::pixel_size_um(
@@ -279,15 +298,32 @@ pub fn expose_calibrated(
         return lin;
     }
 
-    log_raw_print.data.par_chunks_mut(BLOCK).for_each(|chunk| {
+    log_raw_print.data.par_chunks_mut(BLOCK).enumerate().for_each(|(n, chunk)| {
         let mut tmp: Vec<f64> = chunk.iter().map(|&v| v as f64).collect();
         spektrafilm_math::vforce::exp10_inplace(&mut tmp);
-        for (out, &raw) in chunk.iter_mut().zip(tmp.iter()) {
-            let v = raw * print_exposure * bw;
-            *out = spektrafilm_math::precision::from_f64((v.max(0.0) + 1e-10).log10());
+        match light {
+            None => {
+                for (out, &raw) in chunk.iter_mut().zip(tmp.iter()) {
+                    let v = raw * print_exposure * bw;
+                    *out = spektrafilm_math::precision::from_f64((v.max(0.0) + 1e-10).log10());
+                }
+            }
+            Some(light) => {
+                for (k, (out, &raw)) in chunk.iter_mut().zip(tmp.iter()).enumerate() {
+                    let v = lit(raw, n * BLOCK + k, light, preflash) * print_exposure * bw;
+                    *out = spektrafilm_math::precision::from_f64((v.max(0.0) + 1e-10).log10());
+                }
+            }
         }
     });
     log_raw_print
+}
+
+/// The paper's exposure at value `index` of the image (three to a pixel):
+/// the image's light `raw` (`10^log_raw_print` without the preflash) through
+/// the dodging and burning, then the preflash, which no card covers.
+fn lit(raw: f64, index: usize, light: &[f32], preflash: [f64; 3]) -> f64 {
+    (raw * f64::from(light[index / 3]) + preflash[index % 3]).max(0.0)
 }
 
 pub fn develop(
@@ -339,6 +375,7 @@ pub fn process_with_calibration(
     exposure_factor: f64,
     preflash: [f64; 3],
     bw_print_correction: f64,
+    light: Option<&[f32]>,
 ) -> ImageBuf {
     let log_raw = expose_calibrated(
         cmy_film,
@@ -350,6 +387,7 @@ pub fn process_with_calibration(
         exposure_factor,
         preflash,
         bw_print_correction,
+        light,
     );
     develop(&log_raw, print, params, backend)
 }

@@ -11,6 +11,7 @@ pub mod brightness;
 pub mod compare;
 pub mod crop;
 pub mod display_profile;
+pub mod dodge_burn;
 pub mod edited_store;
 pub mod edits;
 pub mod embedded_preview;

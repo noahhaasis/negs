@@ -162,6 +162,22 @@ pub fn count_words(count: usize) -> &'static str {
     if count == 1 { "edit" } else { "edits" }
 }
 
+/// Builds one row whether or not it shows on the active Adjustments tab:
+/// Dodge & Burn borrows Lab's Print exposure row.
+pub fn build_row(facts: &InspectorFacts, ui: &InspectorUi, id: RowId) -> RowView {
+    let schema = rows();
+    let scanning = skips_print(facts);
+    let group_off: Vec<bool> = schema
+        .iter()
+        .map(|row| {
+            let off = matches!(row.kind, Kind::Group { enable: Some(path), .. } if path != state::ColorFilter::PATH && !switch_on(facts, path));
+            let skip = matches!(row.kind, Kind::Group { title, .. } if negative_skips(facts, title));
+            off || skip
+        })
+        .collect();
+    row_view(facts, ui, id, &schema[id], false, &group_off, scanning)
+}
+
 /// Builds the view.
 pub fn build(facts: &InspectorFacts, ui: &InspectorUi) -> InspectorView {
     let schema = rows();

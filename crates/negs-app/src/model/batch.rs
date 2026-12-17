@@ -496,6 +496,7 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
         params,
         scan_film: js::boolean(state.value("io.scan_film")),
         repairs: state.repairs.clone(),
+        dodge_burn: state.dodge_burn.clone(),
         crop: state.crop.cropped().then_some(state.crop),
         border: state.border.exported(photo.width as u32, photo.height as u32),
         size_arguments: options.size().arguments(),

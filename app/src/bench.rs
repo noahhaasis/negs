@@ -34,6 +34,10 @@
 //! the repairs after each: `NEGS_BENCH_SPECKS` gives the specks as
 //! `x,y;x,y` fractions of the photograph shown. A scratch copy only.
 //!
+//! `NEGS_BENCH_TOUR=burn` works Dodge & Burn the same way: a stroke, one
+//! added to it, one rubbed out, dodge, the mask, a gradient, an oval,
+//! before, and the keys, noting the adjustments after each.
+//!
 //! `NEGS_BENCH_SHOTS=<dir>`: at named moments (the strip, the grid with
 //! its marks and selection, filtered, halfway through an opening and a
 //! fold held still, other themes) it writes `<dir>/<name>.ready` and holds
@@ -155,6 +159,10 @@ enum Step {
     Up(&'static str),
     /// Notes the open photograph's repairs and the pane, as this.
     Repairs(&'static str),
+    /// Notes its dodging and burning, as this.
+    Burn(&'static str),
+    /// Dodge & Burn's shape, as if its word were clicked.
+    BurnShape(negs_app::dodge_burn::Tool),
     /// Reads the open photograph as a scan of a colour negative.
     Negative,
     /// The status bar's Original, pressed or let go.
@@ -167,6 +175,8 @@ enum Pointer {
     Move,
     Drag,
     Down,
+    /// Down with ⌥ (Alt) held.
+    AltDown,
     Up,
 }
 
@@ -284,6 +294,10 @@ fn pointer(what: Pointer, position: gpui::Point<gpui::Pixels>) -> gpui::Platform
         Pointer::Move => PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }),
         Pointer::Drag => PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(MouseButton::Left), modifiers }),
         Pointer::Down => PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false }),
+        Pointer::AltDown => {
+            let modifiers = gpui::Modifiers { alt: true, ..Default::default() };
+            PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false })
+        }
         Pointer::Up => PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }),
     }
 }
@@ -347,6 +361,41 @@ impl Bench {
             }
             steps.extend([Press("escape"), Hold(200), Repairs("escape-twice"), Press("f9"), Repairs("f9"), Press("enter"), Repairs("return")]);
             steps.extend([SaveLibrary, Hold(500), Write]);
+            return Some(Bench::with_steps(out, shots, steps));
+        }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "burn") {
+            use self::Pointer::{AltDown, Down, Drag, Move, Up};
+            use negs_app::dodge_burn::Tool;
+            let line = |from: (f64, f64), to: (f64, f64), down: self::Pointer| {
+                let mut s = vec![Pointer(Move, from.0, from.1), Pointer(down, from.0, from.1)];
+                s.extend((1..=12).map(|i| {
+                    let t = f64::from(i) / 12.0;
+                    Pointer(Drag, from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)
+                }));
+                s.extend([Hold(80), Pointer(Up, to.0, to.1), WaitDeveloped, Hold(200)]);
+                s
+            };
+            let mut steps = vec![WaitLoaded, WaitDeveloped, WaitThumbs(30.0), Hold(400), Shot("adjustments"), Burn("start")];
+            steps.extend([Press("b"), Hold(300), Burn("b"), Shot("burn-empty"), Pointer(Move, 0.3, 0.3), Hold(100), Shot("burn-brush")]);
+            steps.extend(line((0.2, 0.3), (0.6, 0.4), Down));
+            steps.extend([Burn("painted"), Shot("painted")]);
+            steps.extend(line((0.25, 0.6), (0.55, 0.65), Down));
+            steps.extend([Burn("added")]);
+            steps.extend(line((0.38, 0.32), (0.45, 0.36), AltDown));
+            steps.extend([Burn("rubbed"), Press("d"), WaitDeveloped, Burn("dodge"), Press("d"), WaitDeveloped]);
+            steps.extend([Press("."), Press("<"), Burn("keys"), Press("m"), Hold(800), Shot("mask"), Burn("mask"), Press("m")]);
+            steps.extend([Press("n"), BurnShape(Tool::Gradient), Hold(100)]);
+            steps.extend(line((0.5, 0.05), (0.5, 0.4), Down));
+            steps.extend([Burn("gradient"), Shot("gradient"), BurnShape(Tool::Ellipse), Hold(100)]);
+            steps.extend(line((0.75, 0.6), (0.85, 0.7), Down));
+            steps.extend([Burn("oval"), Shot("oval"), Press("right"), Press("right"), WaitDeveloped, Burn("nudged")]);
+            steps.extend([Step::Down("\\"), Hold(2500), Shot("before"), Step::Up("\\"), Hold(500), Burn("after-before")]);
+            steps.extend([Press("delete"), WaitDeveloped, Burn("deleted"), Press("h"), Hold(200), Burn("h"), Press("b"), Hold(200), Burn("b-again")]);
+            for theme in ThemeName::ALL {
+                steps.extend([Theme(theme), Hold(700), Shot(Box::leak(format!("burn-theme-{}", theme.key()).into_boxed_str()))]);
+            }
+            // Escape leaves Retouch when nothing is selected; F9 returns; Return leaves too.
+            steps.extend([Press("escape"), Hold(200), Burn("escape"), Press("f9"), Hold(200), Burn("f9"), Press("enter"), Hold(200), Burn("return"), SaveLibrary, Hold(500), Write]);
             return Some(Bench::with_steps(out, shots, steps));
         }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "look") {
@@ -1140,6 +1189,37 @@ impl Bench {
                     .map(|r| format!("{}p at {:.4},{:.4} r{:.5} from {:+.4},{:+.4}", r.points.len(), r.middle().x, r.middle().y, r.radius, r.source[0], r.source[1]))
                     .collect();
                 self.notes.push(format!("{when}: {pane:?}, selected {:?}, brush {:.5}, {repairs:?}", model.selected_repair(), model.brush_radius()));
+                self.next();
+            }
+            Step::Burn(when) => {
+                let model = &app.model;
+                let adjustments: Vec<String> = model
+                    .adjustments()
+                    .iter()
+                    .map(|a| {
+                        let strokes = match &a.shape {
+                            negs_app::dodge_burn::Shape::Brush { strokes } => format!(" {} strokes ({} rubbing out)", strokes.len(), strokes.iter().filter(|s| s.erase).count()),
+                            _ => String::new(),
+                        };
+                        format!("{} {}{strokes}{}", a.label(), a.tool().word(), if a.on { "" } else { " off" })
+                    })
+                    .collect();
+                self.notes.push(format!(
+                    "{when}: {:?} {:?}, selected {:?}, {} {:?}, brush {:.4} soft {:.2}, mask {}, {adjustments:?}",
+                    model.pane(),
+                    model.retouch_tab(),
+                    model.selected_adjustment(),
+                    if model.burns() { "burn" } else { "dodge" },
+                    model.burn_tool(),
+                    model.burn_radius(),
+                    model.brush_softness(),
+                    model.shows_mask(),
+                ));
+                self.next();
+            }
+            Step::BurnShape(tool) => {
+                app.model.choose_burn_tool(tool);
+                app.after_model_update(cx);
                 self.next();
             }
             Step::Negative => {

@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use spektrafilm_core::{
     flat_field,
+    dodge_burn::{Adjustment, DodgeBurn},
     heal::{self, Healed, Repair},
     image_size,
     params::RuntimeParams,
@@ -144,6 +145,9 @@ enum Command {
         /// made (`spektrafilm_core::heal`).
         #[serde(default)]
         repairs: Vec<Repair>,
+        /// Parts of the print dodged or burned (`spektrafilm_core::dodge_burn`).
+        #[serde(default)]
+        dodge_burn: Vec<Adjustment>,
     },
     /// A small render of the current source with another film/paper or a
     /// preset, for the stock and preset previews. Independent of the main render: it never replaces the
@@ -194,6 +198,9 @@ enum Command {
         /// made (`spektrafilm_core::heal`).
         #[serde(default)]
         repairs: Vec<Repair>,
+        /// Parts of the print dodged or burned (`spektrafilm_core::dodge_burn`).
+        #[serde(default)]
+        dodge_burn: Vec<Adjustment>,
     },
     /// A scanned colour negative's film base (convert-film route): found
     /// in the clear film, or read at `point` (fractions of the whole,
@@ -385,6 +392,9 @@ enum Command {
         /// made (`spektrafilm_core::heal`).
         #[serde(default)]
         repairs: Vec<Repair>,
+        /// Parts of the print dodged or burned (`spektrafilm_core::dodge_burn`).
+        #[serde(default)]
+        dodge_burn: Vec<Adjustment>,
     },
     /// Procedurally render a 35mm film strip preview PNG for a stock and format.
     BorderPreview {
@@ -858,10 +868,12 @@ impl Session {
         colour_space: bool,
         auto_negative: Option<AutoNegative>,
         repairs: &[Repair],
+        dodge_burn: &[Adjustment],
         data: &Path,
     ) -> Result<Value> {
         let started = Instant::now();
         ensure!((16..=1024).contains(&long_side), "Invalid thumbnail size");
+        spektrafilm_core::dodge_burn::validate(dodge_burn).map_err(anyhow::Error::msg)?;
         let preset_applied = preset.is_some();
         let auto_bounds = auto_negative.as_ref().and_then(|auto| auto.bounds);
         if let Some(text) = preset {
@@ -1002,7 +1014,7 @@ impl Session {
         let key = preview_pipeline_cache_key(&film, &paper, &params);
         let (calibrated, cached) =
             self.pipelines.get_or_build(&key, false, || build_pipeline(data, &film, &paper, &params))?;
-        let mut pipeline = calibrated.clone().with_params((*params).clone());
+        let mut pipeline = calibrated.clone().with_params((*params).clone()).with_dodge_burn(DodgeBurn::new(dodge_burn));
         if let Some(metering) = metering {
             pipeline = pipeline.with_metering_preview(metering);
         }
@@ -1254,14 +1266,14 @@ impl Session {
             }
             Command::Thumbnail {
                 input, source_generation, film, paper, mut params, long_side, preview_path, crop, preset, reduced_decode, decode_only,
-                preview_colour_space, read_negative, auto_negative, repairs,
+                preview_colour_space, read_negative, auto_negative, repairs, dodge_burn,
             } => {
                 if let Some(read) = read_negative {
                     self.read_negative_for_tile(&input, source_generation, &film, &paper, &mut params, read.point, data)?;
                 }
                 self.thumbnail(
                     input, source_generation, film, paper, params, long_side, preview_path, crop, preset, reduced_decode, decode_only,
-                    preview_colour_space, auto_negative, &repairs, data,
+                    preview_colour_space, auto_negative, &repairs, &dodge_burn, data,
                 )
             }
             Command::ToneCurve { film, paper, params, count } => {
@@ -1593,7 +1605,9 @@ impl Session {
                 progress,
                 cancel_path,
                 repairs,
+                dodge_burn,
             } => {
+                spektrafilm_core::dodge_burn::validate(&dodge_burn).map_err(anyhow::Error::msg)?;
                 // Release cached preview working copies & GPU film cache before
                 // full-resolution tiled export so low-RAM phones keep headroom.
                 self.output = None;
@@ -1640,6 +1654,7 @@ impl Session {
                     &paper,
                     *params,
                     &repairs,
+                    DodgeBurn::new(&dodge_burn),
                     finish,
                     data,
                     backend.as_ref(),
@@ -1724,8 +1739,10 @@ impl Session {
                 max_source_pixels,
                 retain_output,
                 repairs,
+                dodge_burn,
             } => {
                 let started = Instant::now();
+                spektrafilm_core::dodge_burn::validate(&dodge_burn).map_err(anyhow::Error::msg)?;
                 ensure!(
                     params.io.upscale_factor.is_finite()
                         && (0.1..=1.0).contains(&params.io.upscale_factor),
@@ -1796,7 +1813,7 @@ impl Session {
                     "input": input, "source_generation": source_generation, "film": film,
                     "paper": paper, "params": params, "limit_preview": limit_preview,
                     "interactive_scale": interactive_scale, "working": size.working,
-                    "dimensions": dimensions, "repairs": repairs,
+                    "dimensions": dimensions, "repairs": repairs, "dodge_burn": dodge_burn,
                 });
                 let reused = self.output.take().filter(|last| last.key == render_key);
                 if let Some(last) = reused {
@@ -1823,7 +1840,7 @@ impl Session {
                 let before_build = started.elapsed();
                 let (calibrated, cached_pipeline) =
                     self.pipelines.get_or_build(&key, true, || build_pipeline(data, &film, &paper, &params))?;
-                let mut pipeline = calibrated.clone().with_params((*params).clone());
+                let mut pipeline = calibrated.clone().with_params((*params).clone()).with_dodge_burn(DodgeBurn::new(&dodge_burn));
                 let pipeline_ms = (started.elapsed() - before_build).as_secs_f64() * 1000.0;
                 if let Some(metering) = &self.metering {
                     pipeline = pipeline.with_metering_preview(metering.clone());
@@ -2371,7 +2388,7 @@ mod tests {
         let thumbnail = |session: &mut Session, film: &str, paper: &str, params: RuntimeParams, preset: Option<&str>, name: &str| {
             let preview = dir.join(name);
             let response = session.handle(Request { id: 1, command: Command::Thumbnail {
-                repairs: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: paper.into(),
+                repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: paper.into(),
                 params: Box::new(params), long_side: 24, preview_path: preview.clone(), crop: None,
                 preset: preset.map(str::to_string), reduced_decode: false, decode_only: false, preview_colour_space: false, read_negative: None, auto_negative: None,
             } }, &data).unwrap();
@@ -2453,7 +2470,7 @@ mod tests {
         let mut thumbnail = |reduced_decode: bool| {
             let preview = dir.join(format!("{reduced_decode}.rgba"));
             let response = session.handle(Request { id: 1, command: Command::Thumbnail {
-                repairs: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
+                repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                 paper: "kodak_supra_endura".into(), params: Box::default(), long_side: 24,
                 preview_path: preview.clone(), crop: None, preset: None, reduced_decode, decode_only: false,
                 preview_colour_space: false, read_negative: None, auto_negative: None,
@@ -2470,7 +2487,7 @@ mod tests {
         // Decoded alone: the size, no preview, and nothing declared.
         let preview = dir.join("decoded.rgba");
         let decoded = session.handle(Request { id: 1, command: Command::Thumbnail {
-            repairs: vec![], input: input.clone(), source_generation: 2, film: "kodak_gold_200".into(),
+            repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 2, film: "kodak_gold_200".into(),
             paper: "kodak_supra_endura".into(), params: Box::default(), long_side: 24,
             preview_path: preview.clone(), crop: None, preset: None, reduced_decode: true, decode_only: true,
             preview_colour_space: true, read_negative: None, auto_negative: None,
@@ -2497,7 +2514,7 @@ mod tests {
         let placed = |decode_only: bool| {
             let mut session = Session::default();
             let decoded = session.handle(Request { id: 1, command: Command::Thumbnail {
-                repairs: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
+                repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                 paper: "kodak_supra_endura".into(), params: Box::new(params.clone()), long_side: 512,
                 preview_path: dir.join("thumbnail.rgba"), crop: None, preset: None, reduced_decode: true, decode_only,
                 preview_colour_space: decode_only, read_negative: None, auto_negative: None,
@@ -2542,7 +2559,7 @@ mod tests {
                 let mut session = Session::default();
                 let (width, height) = if decode_first {
                     let decoded = session.handle(Request { id: 1, command: Command::Thumbnail {
-                        repairs: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
+                        repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                         paper: "kodak_supra_endura".into(), params: Box::new(params.clone()), long_side: 16,
                         preview_path: dir.join("decode.rgba"), crop: None, preset: None, reduced_decode: false, decode_only: true,
                         preview_colour_space: true, read_negative: None, auto_negative: None,
@@ -2551,7 +2568,7 @@ mod tests {
                     (decoded["source_width"].as_u64().unwrap() as u32, decoded["source_height"].as_u64().unwrap() as u32)
                 } else {
                     let rendered = session.handle(Request { id: 1, command: Command::Render {
-                        repairs: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
+                        repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                         paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), limit_preview: false,
                         preview_path: Some(dir.join("render.rgba")), interactive_scale: None, crop: None,
                         max_source_pixels: None, retain_output: None,
@@ -2591,7 +2608,7 @@ mod tests {
         let mut session = Session::default();
         let mut thumbnail = |long_side: u32, reduced_decode: bool| {
             session.handle(Request { id: 1, command: Command::Thumbnail {
-                repairs: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
+                repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                 paper: "kodak_supra_endura".into(), params: Box::default(), long_side,
                 preview_path: dir.join("thumbnail.rgba"), crop: None, preset: None, reduced_decode, decode_only: false,
                 preview_colour_space: false, read_negative: None, auto_negative: None,
@@ -2732,7 +2749,7 @@ mod tests {
         params.io.output_color_space = "Display P3".into();
         params.settings.serial_grain = false;
         let command = |params: Box<RuntimeParams>| Command::Render {
-            repairs: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
+            repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params, limit_preview: false,
             preview_path: Some(preview.clone()), interactive_scale: None, crop: None,
             max_source_pixels: None, retain_output: None,
@@ -2780,7 +2797,7 @@ mod tests {
         let mut params = RuntimeParams::default();
         params.io.photo_long_side_px = target;
         Command::Render {
-            repairs: vec![], input: input.into(), source_generation: 1, film: "kodak_portra_400".into(),
+            repairs: vec![], dodge_burn: vec![], input: input.into(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params: Box::new(params), limit_preview: false,
             preview_path: Some(preview.into()), interactive_scale, crop,
             max_source_pixels: None, retain_output: None,
@@ -2826,7 +2843,7 @@ mod tests {
             let Command::Render { input, source_generation, film, paper, limit_preview, preview_path, crop, max_source_pixels, retain_output, .. } =
                 render(&input, &preview, None, None, None) else { unreachable!() };
             Command::Render { input, source_generation, film, paper, params, limit_preview, preview_path, interactive_scale: scale,
-                crop, max_source_pixels, retain_output, repairs: repairs.to_vec() }
+                crop, max_source_pixels, retain_output, repairs: repairs.to_vec(), dodge_burn: vec![] }
         };
         // The speck against the light beside it, in a preview.
         let depth = |width: usize| {
@@ -2876,6 +2893,7 @@ mod tests {
                 input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(), paper: "kodak_portra_endura".into(),
                 params: Box::default(), long_side: 180, preview_path: path.clone(), crop: None, preset: None, reduced_decode: false,
                 decode_only: false, preview_colour_space: false, read_negative: None, auto_negative: None, repairs: repairs.to_vec(),
+                dodge_burn: vec![],
             } }, &data).unwrap();
             std::fs::read(path).unwrap()
         };
@@ -2909,6 +2927,84 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Dodging and burning reach the preview, the drag frame, the thumbnail
+    /// and both exports, which agree; metering never sees them; and a stroke
+    /// keeps the film side the GPU holds.
+    #[test]
+    fn dodging_and_burning_reach_every_render() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let dir = std::env::temp_dir().join(format!("negs-dodge-burn-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, preview) = (dir.join("input.png"), dir.join("preview.rgba"));
+        let (w, h) = (360u32, 240u32);
+        let pixels = (0..w * h)
+            .flat_map(|i| {
+                let light = 0.1 + 0.5 * f64::from(i % w) / f64::from(w);
+                [light * 0.8, light * 0.9, light].map(|v| v as spektrafilm_math::Scalar)
+            })
+            .collect();
+        spektrafilm_io::save_image(&ImageBuf::from_data(w, h, pixels), &input, None).unwrap();
+        let burn: Vec<Adjustment> = serde_json::from_value(json!([{"stops": 1.5, "shape": {"kind": "brush",
+            "strokes": [{"points": [[0.2, 0.3], [0.6, 0.5]], "radius": 0.08, "softness": 0.85}]}}])).unwrap();
+        let shoot = |dodge_burn: &[Adjustment], scale: Option<f32>| {
+            let Command::Render { mut params, input, source_generation, film, paper, limit_preview, preview_path, crop, max_source_pixels, retain_output, .. } =
+                render(&input, &preview, None, None, None) else { unreachable!() };
+            params.film_render.grain.active = false;
+            params.print_render.glare.active = false;
+            Command::Render { input, source_generation, film, paper, params, limit_preview, preview_path, interactive_scale: scale,
+                crop, max_source_pixels, retain_output, repairs: vec![], dodge_burn: dodge_burn.to_vec() }
+        };
+        let mut session = Session::default();
+        let mut id = 0;
+        let mut ask = |session: &mut Session, command: Command| {
+            id += 1;
+            (id, session.handle(Request { id, command }, &data).unwrap())
+        };
+        // Green at a place under the stroke and one far from it.
+        let at = |width: usize, x: usize, y: usize| {
+            let rgba = std::fs::read(&preview).unwrap();
+            i32::from(rgba[(y * width / 360 * width + x * width / 360) * 4 + 1])
+        };
+        let (_, plain) = ask(&mut session, shoot(&[], None));
+        let (plain_under, plain_far) = (at(360, 144, 96), at(360, 300, 200));
+        let (_, burned) = ask(&mut session, shoot(&burn, None));
+        let burned_under = at(360, 144, 96);
+        assert!(burned_under < plain_under - 20, "{burned_under} against {plain_under}");
+        assert_eq!(at(360, 300, 200), plain_far);
+        assert_eq!(plain["film_histogram"], burned["film_histogram"], "metered without them");
+        ask(&mut session, shoot(&burn, Some(0.5)));
+        assert!((at(180, 144, 96) - burned_under).abs() < 40);
+        let (burned_id, _) = ask(&mut session, shoot(&burn, None));
+
+        // Both exports hold the preview's picture.
+        let (saved, tiled) = (dir.join("saved.png"), dir.join("tiled.png"));
+        ask(&mut session, serde_json::from_value(json!({"command": "save", "render_id": burned_id, "output": saved})).unwrap());
+        let Command::Render { params, .. } = shoot(&burn, None) else { unreachable!() };
+        ask(&mut Session::default(), serde_json::from_value(json!({"command": "export_tiled", "input": input, "film": "kodak_portra_400",
+            "paper": "kodak_portra_endura", "params": params, "output": tiled, "dodge_burn": burn, "target_tile_pixels": 65536})).unwrap());
+        let read = |path: &Path| image::open(path).unwrap().to_rgb8().into_raw();
+        let (saved, tiled) = (read(&saved), read(&tiled));
+        let worst = saved.iter().zip(&tiled).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 1, "tiled differs by {worst}");
+
+        let thumbnail = |session: &mut Session, dodge_burn: &[Adjustment]| {
+            let path = dir.join("thumbnail.rgba");
+            session.handle(Request { id: 901, command: Command::Thumbnail {
+                input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(), paper: "kodak_portra_endura".into(),
+                params: Box::default(), long_side: 180, preview_path: path.clone(), crop: None, preset: None, reduced_decode: false,
+                decode_only: false, preview_colour_space: false, read_negative: None, auto_negative: None, repairs: vec![],
+                dodge_burn: dodge_burn.to_vec(),
+            } }, &data).unwrap();
+            std::fs::read(path).unwrap()
+        };
+        assert_ne!(thumbnail(&mut session, &burn), thumbnail(&mut session, &[]));
+
+        // Off again, as if never there.
+        ask(&mut session, shoot(&[], None));
+        assert_eq!((at(360, 144, 96), at(360, 300, 200)), (plain_under, plain_far));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The app renders a film change at canvas size first (ticket 28): the
     /// export-size render that follows matches one made without that step,
     /// in the kept output and in the display buffer.
@@ -2924,7 +3020,7 @@ mod tests {
             let Command::Render { mut params, .. } = render(&input, &preview, None, None, None) else { unreachable!() };
             params.settings.serial_grain = false;
             Command::Render {
-                repairs: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_portra_endura".into(),
+                repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_portra_endura".into(),
                 params, limit_preview: false, preview_path: Some(preview.clone()), interactive_scale, crop: None,
                 max_source_pixels: None, retain_output: None,
             }
@@ -2965,7 +3061,7 @@ mod tests {
             let Command::Render { mut params, .. } = render(&input, &preview, None, None, None) else { unreachable!() };
             params.settings.serial_grain = false;
             Command::Render {
-                repairs: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(), paper: "kodak_portra_endura".into(),
+                repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(), paper: "kodak_portra_endura".into(),
                 params, limit_preview: false, preview_path: Some(preview.clone()), interactive_scale, crop: None,
                 max_source_pixels: None, retain_output: None,
             }
@@ -2975,7 +3071,7 @@ mod tests {
             if decode_first {
                 let Command::Render { params, .. } = command(None) else { unreachable!() };
                 let decoded = session.handle(Request { id: 1, command: Command::Thumbnail {
-                    repairs: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
+                    repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                     paper: "kodak_portra_endura".into(), params, long_side: 16,
                     preview_path: dir.join("decode.rgba"), crop: None, preset: None, reduced_decode: false, decode_only: true,
                     preview_colour_space: false, read_negative: None, auto_negative: None,
@@ -3044,7 +3140,7 @@ mod tests {
         let mixed = {
             let Command::Render { mut params, .. } = render(&input, &preview, Some(60), None, None) else { unreachable!() };
             params.io.upscale_factor = 0.5;
-            Command::Render { repairs: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
+            Command::Render { repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
                 paper: "kodak_portra_endura".into(), params, limit_preview: false, preview_path: Some(preview.clone()),
                 interactive_scale: None, crop: None, max_source_pixels: None, retain_output: None }
         };
@@ -3203,7 +3299,7 @@ mod tests {
         assert!(request(4, meter(Some([0.5, 0.0, 0.4, 1.0]))).is_err());
 
         let response = request(5, Command::Render {
-            repairs: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
+            repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), limit_preview: false,
             preview_path: Some(preview.clone()), interactive_scale: None, crop: None,
             max_source_pixels: None, retain_output: None,
@@ -3253,7 +3349,7 @@ mod tests {
         let check = |session: &mut Session, input: &Path, generation: u64| {
             let preview = dir.join("preview.rgba");
             session.handle(Request { id: 1, command: Command::Render {
-                repairs: vec![], input: input.to_path_buf(), source_generation: generation, film: "kodak_portra_400".into(),
+                repairs: vec![], dodge_burn: vec![], input: input.to_path_buf(), source_generation: generation, film: "kodak_portra_400".into(),
                 paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), limit_preview: false,
                 preview_path: Some(preview), interactive_scale: None, crop: None,
                 max_source_pixels: None, retain_output: None,
@@ -3328,7 +3424,7 @@ mod tests {
         let mut tile = |id, params: &RuntimeParams, read_negative, name: &str| {
             let preview = dir.join(name);
             session.handle(Request { id, command: Command::Thumbnail {
-                repairs: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_portra_endura".into(),
+                repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_portra_endura".into(),
                 params: Box::new(params.clone()), long_side: 32, preview_path: preview.clone(), crop: None, preset: None,
                 reduced_decode: false, decode_only: false, preview_colour_space: false, read_negative, auto_negative: None,
             } }, &data).unwrap();
@@ -3344,7 +3440,7 @@ mod tests {
         let mut paper_tile = |id, params: &RuntimeParams, auto_negative, name: &str| {
             let preview = dir.join(name);
             session.handle(Request { id, command: Command::Thumbnail {
-                repairs: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_endura_premier".into(),
+                repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_endura_premier".into(),
                 params: Box::new(params.clone()), long_side: 32, preview_path: preview.clone(), crop: None, preset: None,
                 reduced_decode: false, decode_only: false, preview_colour_space: false, read_negative: None, auto_negative,
             } }, &data).unwrap();
@@ -3363,7 +3459,7 @@ mod tests {
         let mut paper_tile = |id, params: &RuntimeParams, name: &str| {
             let preview = dir.join(name);
             session.handle(Request { id, command: Command::Thumbnail {
-                repairs: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_endura_premier".into(),
+                repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_endura_premier".into(),
                 params: Box::new(params.clone()), long_side: 32, preview_path: preview.clone(), crop: None, preset: None,
                 reduced_decode: false, decode_only: false, preview_colour_space: false, read_negative: None, auto_negative: None,
             } }, &data).unwrap();
@@ -3408,13 +3504,13 @@ mod tests {
         let mut session = Session::default();
         let request = |session: &mut Session, id, command| session.handle(Request { id, command }, &data).unwrap();
         let render = |params: &RuntimeParams| Command::Render {
-            repairs: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
+            repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), limit_preview: false,
             preview_path: Some(preview.clone()), interactive_scale: None, crop: None,
             max_source_pixels: None, retain_output: None,
         };
         let tile = |params: &RuntimeParams| Command::Thumbnail {
-            repairs: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
+            repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
             paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), long_side: 32,
             preview_path: dir.join("tile.rgba"), crop: None, preset: None, reduced_decode: false, decode_only: false,
             preview_colour_space: false, read_negative: None, auto_negative: None,
@@ -3462,7 +3558,7 @@ mod tests {
         let r_bounded = session.handle(Request {
             id: 1,
             command: Command::Render {
-                repairs: vec![], input: input.clone(),
+                repairs: vec![], dodge_burn: vec![], input: input.clone(),
                 source_generation: 1,
                 film: "kodak_portra_400".into(),
                 paper: "kodak_portra_endura".into(),
@@ -3487,7 +3583,7 @@ mod tests {
         let r_f32 = session.handle(Request {
             id: 2,
             command: Command::Render {
-                repairs: vec![], input: input.clone(),
+                repairs: vec![], dodge_burn: vec![], input: input.clone(),
                 source_generation: 1,
                 film: "kodak_portra_400".into(),
                 paper: "kodak_portra_endura".into(),
@@ -3511,7 +3607,7 @@ mod tests {
         let r_export = session.handle(Request {
             id: 3,
             command: Command::Render {
-                repairs: vec![], input: input.clone(),
+                repairs: vec![], dodge_burn: vec![], input: input.clone(),
                 source_generation: 1,
                 film: "kodak_portra_400".into(),
                 paper: "kodak_portra_endura".into(),
@@ -3636,7 +3732,7 @@ mod tests {
                 Request {
                     id: 1,
                     command: Command::ExportTiled {
-                        repairs: vec![], input: input.clone(),
+                        repairs: vec![], dodge_burn: vec![], input: input.clone(),
                         film: "kodak_portra_400".into(),
                         paper: "kodak_portra_endura".into(),
                         params: Box::new(params.clone()),
@@ -3674,7 +3770,7 @@ mod tests {
                 Request {
                     id: 2,
                     command: Command::ExportTiled {
-                        repairs: vec![], input: input.clone(),
+                        repairs: vec![], dodge_burn: vec![], input: input.clone(),
                         film: "kodak_portra_400".into(),
                         paper: "kodak_portra_endura".into(),
                         params: Box::new(params.clone()),
@@ -3709,7 +3805,7 @@ mod tests {
                 Request {
                     id: 3,
                     command: Command::ExportTiled {
-                        repairs: vec![], input,
+                        repairs: vec![], dodge_burn: vec![], input,
                         film: "kodak_portra_400".into(),
                         paper: "kodak_portra_endura".into(),
                         params: Box::new(params),

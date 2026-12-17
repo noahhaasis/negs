@@ -8,7 +8,8 @@ use gpui::{
     PathBuilder, Pixels, Window, canvas, div, point, prelude::*, px,
 };
 use negs_app::crop::{self, CropSettings, Orientation, Point, Rect, Size};
-use negs_app::inspector_view::{RowAction, RowId, RowView, SliderValue};
+use negs_app::inspector_view::{InspectorView, RowAction, RowId, RowView, SliderValue};
+use negs_app::model::retouch::RetouchTab;
 use negs_app::model::{Model, Pane};
 use negs_app::repair::{self, Repair};
 
@@ -28,6 +29,9 @@ const ANOTHER: u8 = 1;
 const REMOVE: u8 = 2;
 const DUST: u8 = 3;
 const REMOVE_ALL: u8 = 4;
+/// The pane's two words.
+pub const HEAL_TAB: u8 = 14;
+pub const BURN_TAB: u8 = 15;
 
 /// The Size slider's number among the rows.
 const SIZE_ROW: RowId = 60_000;
@@ -45,7 +49,7 @@ enum Drag {
 #[derive(Default)]
 pub struct RetouchState {
     /// The pointer over the canvas, in the window.
-    pointer: Option<(f64, f64)>,
+    pub(crate) pointer: Option<(f64, f64)>,
     drag: Option<Drag>,
     /// The Size slider's track while it's dragged.
     sizing: Option<(f32, f32)>,
@@ -53,7 +57,7 @@ pub struct RetouchState {
     size_hovered: bool,
     typing: Option<InlineTextState>,
     /// A key moved or chose something: the marks show without the pointer.
-    keyed: bool,
+    pub(crate) keyed: bool,
     /// Space held: the pointer moves the photograph.
     pub space: bool,
 }
@@ -73,36 +77,36 @@ pub fn in_hand(app: &NegsApp) -> bool {
 
 /// How the photograph lies on the screen.
 #[derive(Clone, Copy)]
-struct Lie {
-    rect: Rect,
+pub(crate) struct Lie {
+    pub(crate) rect: Rect,
     /// Where the photograph shows; zoomed in, `rect` runs past it.
-    band: Rect,
-    orientation: Orientation,
-    crop: CropSettings,
+    pub(crate) band: Rect,
+    pub(crate) orientation: Orientation,
+    pub(crate) crop: CropSettings,
     /// The whole photograph's size, and as turned.
-    photo: Size,
+    pub(crate) photo: Size,
     turned: Size,
-    upside_down: bool,
+    pub(crate) upside_down: bool,
     /// Screen points a pixel of the photograph takes.
-    scale: f64,
+    pub(crate) scale: f64,
 }
 
 impl Lie {
-    fn of(app: &NegsApp) -> Option<Self> {
+    pub(crate) fn of(app: &NegsApp) -> Option<Self> {
         let photo = app.model.repair_size();
         let rect = app.canvas.last_image_rect;
         let (orientation, crop) = (app.model.state.orientation(), app.model.state.crop);
         Self::new(rect, app.canvas.print_band(), orientation, crop, photo, app.canvas.upside_down)
     }
 
-    fn new(rect: Rect, band: Rect, orientation: Orientation, crop: CropSettings, photo: Size, upside_down: bool) -> Option<Self> {
+    pub(crate) fn new(rect: Rect, band: Rect, orientation: Orientation, crop: CropSettings, photo: Size, upside_down: bool) -> Option<Self> {
         let odd = orientation.turns.rem_euclid(2) == 1;
         let turned = if odd { Size::new(photo.height, photo.width) } else { photo };
         let across = if odd { crop.rect.height } else { crop.rect.width } * turned.width;
         (rect.width > 0.0 && rect.height > 0.0 && across > 0.0).then(|| Self { rect, band, orientation, crop, photo, turned, upside_down, scale: rect.width / across })
     }
 
-    fn to_screen(&self, p: [f64; 2]) -> (f64, f64) {
+    pub(crate) fn to_screen(&self, p: [f64; 2]) -> (f64, f64) {
         let [mut x, mut y] = crop::shown_point(self.orientation, &self.crop, self.turned, Point { x: p[0], y: p[1] });
         if self.upside_down {
             (x, y) = (1.0 - x, 1.0 - y);
@@ -110,7 +114,7 @@ impl Lie {
         (self.rect.x + x * self.rect.width, self.rect.y + y * self.rect.height)
     }
 
-    fn to_photo(&self, (x, y): (f64, f64)) -> Point {
+    pub(crate) fn to_photo(&self, (x, y): (f64, f64)) -> Point {
         let mut f = [(x - self.rect.x) / self.rect.width, (y - self.rect.y) / self.rect.height];
         if self.upside_down {
             f = [1.0 - f[0], 1.0 - f[1]];
@@ -118,16 +122,16 @@ impl Lie {
         crop::unshown_anywhere(self.orientation, &self.crop, self.turned, f)
     }
 
-    fn on_photo(&self, at: (f64, f64)) -> bool {
+    pub(crate) fn on_photo(&self, at: (f64, f64)) -> bool {
         self.rect.contains(Point { x: at.0, y: at.1 }) && self.in_band(at)
     }
 
-    fn in_band(&self, (x, y): (f64, f64)) -> bool {
+    pub(crate) fn in_band(&self, (x, y): (f64, f64)) -> bool {
         self.band.contains(Point { x, y })
     }
 
     /// A radius (a fraction of the long side) on screen.
-    fn radius(&self, radius: f64) -> f64 {
+    pub(crate) fn radius(&self, radius: f64) -> f64 {
         radius * self.photo.width.max(self.photo.height) * self.scale
     }
 
@@ -138,7 +142,7 @@ impl Lie {
 }
 
 /// The smallest radius a press takes for a hit.
-const REACH: f64 = 6.0;
+pub(crate) const REACH: f64 = 6.0;
 
 /// The repair under `at`, the last made first.
 fn repair_at(model: &Model, lie: &Lie, at: (f64, f64)) -> Option<usize> {
@@ -185,6 +189,9 @@ pub fn press(app: &mut NegsApp, event: &MouseDownEvent, cx: &mut Context<NegsApp
         return true;
     }
     app.retouch.pointer = Some(at);
+    if app.model.dodging_and_burning() {
+        return crate::dodge_burn_view::press(app, event, cx);
+    }
     let pressed = lie.to_photo(at);
     if source_at(&app.model, &lie, at) {
         let from = app.model.selected_repair().map(|i| app.model.repairs()[i].clone());
@@ -210,10 +217,13 @@ pub fn press(app: &mut NegsApp, event: &MouseDownEvent, cx: &mut Context<NegsApp
 }
 
 /// How far a press moves before it drags what it's on.
-const DRAG: f64 = 4.0;
+pub(crate) const DRAG: f64 = 4.0;
 
 /// The pointer moved, anywhere in the window. True while the brush drags.
 pub fn drag_move(app: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<NegsApp>) -> bool {
+    if crate::dodge_burn_view::drag_move(app, event, cx) {
+        return true;
+    }
     if let Some((left, width)) = app.retouch.sizing {
         if event.dragging() {
             let fraction = f64::from(((f32::from(event.position.x) - left) / width.max(1.0)).clamp(0.0, 1.0));
@@ -263,6 +273,9 @@ pub fn drag_move(app: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<Neg
 
 /// The button came up: a stroke heals, a dragged repair stays.
 pub fn end(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
+    if crate::dodge_burn_view::end(app, cx) {
+        return;
+    }
     if app.retouch.sizing.take().is_some() {
         app.model.end_interaction("Change Repair Size");
         app.model.prefs.save();
@@ -286,7 +299,12 @@ pub fn scroll(app: &mut NegsApp, modifiers: &Modifiers, dy: f64, cx: &mut Contex
     // Alt let go after this doesn't open the menu bar.
     app.alt.armed = false;
     if dy.abs() > 0.01 {
-        app.model.scale_brush((dy * 0.004).clamp(-0.35, 0.35).exp());
+        let factor = (dy * 0.004).clamp(-0.35, 0.35).exp();
+        if app.model.dodging_and_burning() {
+            app.model.scale_burn_brush(factor);
+        } else {
+            app.model.scale_brush(factor);
+        }
         app.after_model_update(cx);
         cx.notify();
     }
@@ -300,6 +318,9 @@ pub fn scroll(app: &mut NegsApp, modifiers: &Modifiers, dy: f64, cx: &mut Contex
 pub fn key(app: &mut NegsApp, event: &KeyDownEvent, cx: &mut Context<NegsApp>) -> bool {
     if !in_hand(app) {
         return false;
+    }
+    if app.model.dodging_and_burning() {
+        return crate::dodge_burn_view::key(app, event, cx);
     }
     let (k, m) = (event.keystroke.key.as_str(), &event.keystroke.modifiers);
     if m.platform || m.control || m.alt {
@@ -357,10 +378,10 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, cx: &mut Context<NegsApp>) -
     true
 }
 
-/// `\` holds the photograph without the repairs, if there are any to leave
-/// out. True when it does.
+/// `\` holds the photograph without the retouching, repairs and dodging
+/// and burning, if there is any to leave out. True when it does.
 pub fn hold_before(app: &mut NegsApp) -> bool {
-    in_hand(app) && !app.model.repairs().is_empty() && {
+    in_hand(app) && app.model.state.retouched() && {
         app.model.hold_without_retouching(true);
         app.model.without_retouching()
     }
@@ -374,7 +395,7 @@ const MEET: f64 = 6.0;
 /// The outline of a brush of radius `r` run along `points`: the edges of
 /// the strokes between them, less what lies inside another, joined end to
 /// end. Each piece is a line; a ring ends where it began.
-fn outline(points: &[(f64, f64)], r: f64) -> Vec<Vec<(f64, f64)>> {
+pub(crate) fn outline(points: &[(f64, f64)], r: f64) -> Vec<Vec<(f64, f64)>> {
     let segments: Vec<[(f64, f64); 2]> = if points.len() < 2 { points.iter().map(|p| [*p, *p]).collect() } else { points.windows(2).map(|w| [w[0], w[1]]).collect() };
     let within = |p: (f64, f64), [a, b]: &[(f64, f64); 2]| {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -448,7 +469,7 @@ fn outline(points: &[(f64, f64)], r: f64) -> Vec<Vec<(f64, f64)>> {
 
 /// `pieces` as a line `width` wide over a darker, wider one, so it reads on
 /// light and dark.
-fn stroke(window: &mut Window, pieces: &[Vec<(f64, f64)>], width: f32, color: Hsla, dashed: bool) {
+pub(crate) fn stroke(window: &mut Window, pieces: &[Vec<(f64, f64)>], width: f32, color: Hsla, dashed: bool) {
     for (width, color) in [(width + 2.0, gpui::black().opacity(0.45)), (width, color)] {
         let mut path = PathBuilder::stroke(px(width));
         if dashed {
@@ -472,7 +493,7 @@ fn stroke(window: &mut Window, pieces: &[Vec<(f64, f64)>], width: f32, color: Hs
 }
 
 /// A repair or stroke too small to see still gets a ring this size.
-const LEAST_RING: f64 = 3.0;
+pub(crate) const LEAST_RING: f64 = 3.0;
 
 /// The marks over the photograph, and the brush's ring in place of the
 /// pointer. They go when the pointer leaves the photograph's canvas.
@@ -487,6 +508,18 @@ pub fn overlay(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |_: Bounds<Pixels>, hitbox, window, cx| {
                 let app = entity.read(cx);
+                if app.model.dodging_and_burning() {
+                    let band = Lie::of(app).map(|lie| crate::print::bounds(lie.band));
+                    let words = crate::dodge_burn_view::paint(app, hitbox.is_hovered(window), window, &hitbox);
+                    if let Some(band) = band {
+                        window.with_content_mask(Some(gpui::ContentMask { bounds: band }), |window| {
+                            for (line, at) in words {
+                                let _ = line.paint(at, px(13.0), window, cx);
+                            }
+                        });
+                    }
+                    return;
+                }
                 let (Some(lie), state, model) = (Lie::of(app), &app.retouch, &app.model) else { return };
                 // Only what the pointer can be put on is the brush's: around
                 // the print are the canvas's own marks.
@@ -618,7 +651,12 @@ fn size_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &m
 
 /// Space or Return on one of the pane's controls: what a click does.
 pub fn activate(app: &mut NegsApp, part: u8, window: &mut Window, cx: &mut Context<NegsApp>) {
+    if part >= crate::dodge_burn_view::DODGE {
+        return crate::dodge_burn_view::activate(app, part, window, cx);
+    }
     match part {
+        HEAL_TAB => app.model.show_retouch_tab(RetouchTab::Heal),
+        BURN_TAB => app.model.show_retouch_tab(RetouchTab::DodgeBurn),
         SIZE => return type_size(app, window, cx),
         ANOTHER => app.model.another_source(),
         REMOVE => app.model.remove_selected_repair(),
@@ -631,18 +669,18 @@ pub fn activate(app: &mut NegsApp, part: u8, window: &mut Window, cx: &mut Conte
 
 /// The header's right side: Reset.
 pub fn header(app: &NegsApp, theme: &GpuiTheme, nudge: f32, window: &Window, cx: &mut Context<NegsApp>) -> AnyElement {
-    let any = !app.model.repairs().is_empty() && !app.model.cropping();
+    let any = app.model.state.retouched() && !app.model.cropping();
     let look = any.then(|| app.inspector.focus.look(Stop::Header(0), None, theme.paper, window, cx));
     let button = render_word_button(
         "pane-retouch-reset",
         "Reset",
         crate::theme_gpui::scale::WORD_BUTTON,
         any,
-        Some("Remove every repair from this photograph. The rest of its edits stay.".into()),
+        Some("Remove every repair, dodge and burn from this photograph. The rest of its edits stay.".into()),
         theme,
         cx,
         |this, _, cx| {
-            this.model.remove_all_repairs();
+            this.model.remove_all_retouching();
             this.after_model_update(cx);
             cx.notify();
         },
@@ -654,10 +692,93 @@ pub fn header(app: &NegsApp, theme: &GpuiTheme, nudge: f32, window: &Window, cx:
     div().flex().items_center().h(px(inspector::HEADER_LINE)).child(div().relative().top(px(nudge)).child(button)).into_any_element()
 }
 
-/// Heal's controls, under the histogram.
-pub fn render(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut Context<NegsApp>) -> AnyElement {
+/// Retouch's two words, Heal and Dodge & Burn, each with its count.
+fn tab_words(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Context<NegsApp>) -> AnyElement {
     let model = &app.model;
     let usable = model.retouching();
+    let tab = model.retouch_tab();
+    let tabs = [
+        (RetouchTab::Heal, "Heal", model.repairs().len(), HEAL_TAB, "Remove dust, hairs and small distractions (H)"),
+        (RetouchTab::DodgeBurn, "Dodge & Burn", model.adjustments().len(), BURN_TAB, "Lighten or darken a part of the print (B)"),
+    ];
+    let words = tabs.map(|(which, title, count, part, tip)| {
+        let chosen = tab == which;
+        let word = div()
+            .id(title)
+            .when(usable, |d| d.cursor_pointer().active(|s| s.opacity(0.62)).on_click(cx.listener(move |this, _, window, cx| activate(this, part, window, cx))))
+            .tooltip(crate::tooltip::tip(tip, theme))
+            .child(inspector::render_tab_word(title, chosen, theme, window))
+            .into_any_element();
+        let word = match usable.then(|| app.inspector.focus.look(Stop::Retouch(part), None, theme.paper, window, cx)) {
+            Some(look) => look.wrap(word),
+            None => word,
+        };
+        div().flex().items_start().child(word).when(count > 0, |d| {
+            d.child(
+                div()
+                    .pt(px(1.0))
+                    .pl(px(5.0))
+                    .font(theme.ui_font(FontWeight::SEMIBOLD))
+                    .text_size(px(crate::theme_gpui::scale::TAB_COUNT))
+                    .text_color(theme.label)
+                    .child(count.to_string()),
+            )
+        })
+    });
+    div()
+        .flex()
+        .items_start()
+        .w_full()
+        .flex_shrink_0()
+        .h(px(inspector::TAB_ROW_HEIGHT))
+        .px(px(GUTTER))
+        .pt(px(12.0))
+        .gap(px(20.0))
+        .border_t_1()
+        .border_b_1()
+        .border_color(theme.line)
+        .children(words)
+        .into_any_element()
+}
+
+/// Retouch's controls, under the histogram: the two words, and Heal's or
+/// Dodge & Burn's.
+pub fn render(app: &mut NegsApp, view: &InspectorView, theme: &GpuiTheme, window: &mut Window, cx: &mut Context<NegsApp>) -> AnyElement {
+    let head = tab_words(app, theme, window, cx);
+    let rows: Vec<AnyElement> = if app.model.retouch_tab() == RetouchTab::DodgeBurn {
+        let enabled = app.model.dodging_and_burning() && app.model.burn_prints();
+        let print = inspector::print_exposure_row(app, view, enabled, theme, window, cx);
+        crate::dodge_burn_view::rows(app, print, theme, window, cx)
+    } else {
+        heal_rows(app, theme, window, cx)
+    };
+    div()
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(head)
+        .child(
+            div()
+                .id("retouch-rows")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .track_scroll(&app.inspector.scroll_handle)
+                .children(rows)
+                .child(ink_rule(theme)),
+        )
+        .into_any_element()
+}
+
+/// Heal's controls.
+fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut Context<NegsApp>) -> Vec<AnyElement> {
+    let model = &app.model;
+    let usable = model.healing();
     let (count, selected) = (model.repairs().len(), model.selected_repair().is_some() && usable);
     let dust = model.shows_dust();
     let unfitting = if model.unfitting_repairs() > 0 { repair::unfitting_words(&model.state) } else { String::new() };
@@ -676,32 +797,6 @@ pub fn render(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mu
         Some(look) => look.wrap(el),
         None => el,
     };
-
-    // Heal, as a tab's word: Dodge & Burn joins it.
-    let word = inspector::render_tab_word("Heal", true, theme, window);
-    let head = div()
-        .flex()
-        .items_start()
-        .w_full()
-        .flex_shrink_0()
-        .h(px(inspector::TAB_ROW_HEIGHT))
-        .px(px(GUTTER))
-        .pt(px(12.0))
-        .border_t_1()
-        .border_b_1()
-        .border_color(theme.line)
-        .child(word)
-        .when(count > 0, |d| {
-            d.child(
-                div()
-                    .pt(px(1.0))
-                    .pl(px(5.0))
-                    .font(theme.ui_font(FontWeight::SEMIBOLD))
-                    .text_size(px(crate::theme_gpui::scale::TAB_COUNT))
-                    .text_color(theme.label)
-                    .child(count.to_string()),
-            )
-        });
 
     let radius = model.brush_radius();
     let value = size_value(radius);
@@ -821,36 +916,21 @@ pub fn render(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mu
             REMOVE_ALL,
             render_word_button("retouch-remove-all", "Remove all", 14.0, usable && count > 0, Some("Remove every repair from this photograph".into()), theme, cx, act(REMOVE_ALL)),
         )));
-    div()
-        .flex_1()
-        .w_full()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(head)
-        .child(
-            div()
-                .id("retouch-rows")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .overflow_y_scroll()
-                .track_scroll(&app.inspector.scroll_handle)
-                .child(section("Brush", true, theme, window))
-                .child(size)
-                .child(hint(words, false, theme))
-                .child(buttons)
-                .child(dust_row)
-                .child(section("Repairs", false, theme, window))
-                .child(repairs)
-                .when(!unfitting.is_empty(), |d| d.child(hint(unfitting, true, theme)))
-                // Clear of Remove all's underline.
-                .child(div().pt(px(4.0)).child(hint("Repairs are made before the film, so its grain falls over them.", false, theme)))
-                .child(ink_rule(theme)),
-        )
-        .into_any_element()
+    let mut rows = vec![
+        section("Brush", true, theme, window),
+        size,
+        hint(words, false, theme),
+        buttons.into_any_element(),
+        dust_row,
+        section("Repairs", false, theme, window),
+        repairs.into_any_element(),
+    ];
+    if !unfitting.is_empty() {
+        rows.push(hint(unfitting, true, theme));
+    }
+    // Clear of Remove all's underline.
+    rows.push(div().pt(px(4.0)).child(hint("Repairs are made before the film, so its grain falls over them.", false, theme)).into_any_element());
+    rows
 }
 
 fn size_help() -> &'static str {

@@ -210,6 +210,9 @@ pub struct Preferences {
     pub inspector_pane: String,
     /// Heal's brush: its radius as a fraction of the photograph's long side.
     pub heal_radius: f64,
+    /// Dodge & Burn's brush: its radius, as Heal's, and its softness.
+    pub burn_radius: f64,
+    pub burn_softness: f64,
     pub export_engine: String,
     pub output_format: String,
     pub export_edge: String,
@@ -353,6 +356,8 @@ impl Default for Preferences {
             inspector_tab_chosen: false,
             inspector_pane: "Adjustments".into(),
             heal_radius: crate::repair::DEFAULT_RADIUS,
+            burn_radius: crate::dodge_burn::DEFAULT_RADIUS,
+            burn_softness: crate::dodge_burn::DEFAULT_SOFTNESS,
             export_engine: "fast".into(),
             output_format: "png".into(),
             export_edge: "full".into(),

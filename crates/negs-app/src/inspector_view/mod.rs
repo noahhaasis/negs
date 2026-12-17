@@ -35,4 +35,4 @@ pub use output::{BorderWidth, COLOR_SPACES, OutputFormat, PROPHOTO, PROPHOTO_FAL
 #[allow(unused_imports)]
 pub use schema::{Kind, More, Note, Row, RowId, When, rows};
 #[allow(unused_imports)]
-pub use view::{Expanded, InspectorUi, InspectorView, RowView, SliderValue, Swatches, build};
+pub use view::{Expanded, InspectorUi, InspectorView, RowView, SliderValue, Swatches, build, build_row};

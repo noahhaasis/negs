@@ -2294,6 +2294,8 @@ dependencies = [
  "rand_mt",
  "rayon",
  "rustfft",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
