@@ -449,11 +449,31 @@ Tested 2026-12-16:
 - **Wayland** (Hyprland, headless output): Automatic → the Wayland line;
   chosen file → converted to ±1 of the computed values, with the note.
   XWayland: Automatic → the XWayland line; chosen file → its line and note.
-- **Not tested**: Windows (the PC was in Linux), Choose File… itself (the
-  portal and NSOpenPanel; the chosen path was tested through settings.json),
-  KWin and Mutter.
-- **Windows 11 Auto Color Management**: not checked yet; Automatic on
-  Windows is unchanged until it is.
+- **Windows** (2026-12-17, Windows 10 22H2, a Dell P3424WEB with Dell's own
+  matrix/TRC profile, 125%): built from main without changes. Automatic gives
+  "DELL P3424WEB Color Profile, D6500, from Windows", with the photo and the
+  strip pixel-identical to the build before the display profiles
+  (c207b772). Automatic and `wide-gamma22.icc` match the computed conversion
+  to ±1, except for a few pixels outside sRGB, which a screenshot of the sRGB
+  canvas can't predict. sRGB, a LUT-only file and a missing file give their
+  lines and the right pixels. Choose File… opens the native dialog. The
+  choice redraws the canvas (fitted and at 100%) and the strip at once and
+  survives a restart. One bug, on every platform: Compare kept the old
+  profile's colours while it was open; fixed in `compare_view.rs`
+  (`display_changed`).
+- **Not tested**: the portal's and the Mac's Choose File… dialog (there the
+  chosen path was tested through settings.json), moving between two monitors
+  on Windows, changing the monitor's profile in Windows while Negs runs, KWin
+  and Mutter with a real profile.
+- **Windows 11 Auto Color Management**: not tried, as the PC runs Windows 10.
+  By Microsoft's documentation ([ICC profile behavior with Advanced
+  Color](https://learn.microsoft.com/en-us/windows/win32/wcs/advanced-color-icc-profiles))
+  Automatic is already right: with Advanced Color on, asking for a display's
+  default profile returns "no profile", and Windows treats an 8-bit window as
+  sRGB and converts it. So Automatic should stay sRGB ("sRGB: no display
+  profile found") and correct once. A chosen file would be corrected twice,
+  and the row has no note about that on Windows yet. To confirm on a Windows
+  11 machine: the line with ACM on.
 
 ### Wayland colour management, as built
 

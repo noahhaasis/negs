@@ -176,6 +176,8 @@ mod tests {
         })
     }
 
+    // Linux paths aren't absolute on Windows, so they would be left out.
+    #[cfg(not(windows))]
     #[test]
     fn the_gtk_settings_become_preferences() {
         let prefs = preferences_from_gtk(&gtk_session());
