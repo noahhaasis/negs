@@ -212,6 +212,9 @@ pub struct Rendered {
     pub result: Value,
     pub picture: Picture,
     pub cached: Option<(String, Frame)>,
+    /// The pixels again, for Compare's side of the open photograph, when
+    /// `cached` hasn't got them: a frame rendered while a slider moves.
+    pub live: Option<Vec<u8>>,
 }
 
 /// What kind of frame the canvas shows.
@@ -371,6 +374,8 @@ pub struct RenderRequest {
 /// A settled develop's pixels, for `edited_store::renders` and the open
 /// photograph's thumbnail.
 struct KeptDevelop {
+    /// The `Picture::id` it was shown as: newer pictures have higher ones.
+    picture: u64,
     pixels: Arc<Vec<u8>>,
     width: u32,
     height: u32,
@@ -2941,6 +2946,7 @@ impl Model {
         crate::trace::event("render_request", || json!({"kind": kind.name(), "revision": revision, "generation": generation, "interactive_scale": interactive_scale, "reuses_output": reuses_output}));
         let started = Instant::now();
         let paths = self.paths.clone();
+        let comparing = self.comparison().is_some();
         std::thread::spawn(move || {
             // The rendered-preview cache's name stats the helper and its
             // data files: worked out while the helper renders (ticket 39).
@@ -2972,6 +2978,7 @@ impl Model {
                         lens_correction_supported: json::boolean(&result["lens_correction_supported"]),
                         pixels: pixels.clone(),
                     }));
+                    let live = (comparing && cached.is_none()).then(|| pixels.clone());
                     let picture = Picture::new(pixels, w, h).in_display_space(json::string(&result["display_color_space"]));
                     // A long GPU render may have outlived a driver reset.
                     if engine::elapsed_ms(started) > 1500.0
@@ -2980,7 +2987,7 @@ impl Model {
                     {
                         return Err(anyhow!("The graphics driver reset while developing the photograph, so this preview was discarded. Edit again to retry."));
                     }
-                    Ok(Rendered { id, revision, generation, interactive: interactive_scale.is_some(), result, picture, cached })
+                    Ok(Rendered { id, revision, generation, interactive: interactive_scale.is_some(), result, picture, cached, live })
                 });
                 host::post(move |model: &mut Model| {
                     // Renders run one at a time: nothing replaced it since.
@@ -3134,6 +3141,7 @@ impl Model {
             self.preview_scale = if self.working_size.width > 0.0 { (json::number(&result["width"]) / self.working_size.width).min(1.0) } else { 1.0 };
         }
         self.showing_interactive_frame = rendered.interactive;
+        let picture = (rendered.picture.id, rendered.picture.width, rendered.picture.height, rendered.picture.wide);
         self.image = Some(rendered.picture);
         self.placeholder = None;
         self.stand_in = None;
@@ -3162,7 +3170,9 @@ impl Model {
             self.render_on_gpu = ExportEngine::ran_on_gpu(json::string(&result["backend"]));
             self.showing_cached_preview = false;
             if let Some((key, frame)) = rendered.cached {
+                self.compare.live = None;
                 self.kept = Some(KeptDevelop {
+                    picture: picture.0,
                     pixels: Arc::new(frame.pixels.clone()),
                     width: frame.width,
                     height: frame.height,
@@ -3172,10 +3182,15 @@ impl Model {
                     generation,
                 });
                 self.preview_cache.save(key, frame);
+            } else {
+                self.compare_live_frame(picture, rendered.live, rendered.interactive);
             }
             self.reconcile_brightness_match();
             // Compare's other photograph develops once this one has settled.
             self.pump_compared();
+        } else {
+            let pixels = rendered.live.or(rendered.cached.map(|(_, frame)| frame.pixels));
+            self.compare_live_frame(picture, pixels, rendered.interactive);
         }
         let seconds = json::number(&result["elapsed_ms"]) / 1000.0;
         let time = format!("developed in {seconds:.*} s", if seconds < 10.0 { 2 } else { 1 });
@@ -4252,7 +4267,7 @@ mod tests {
             "output_width": width, "output_height": height, "elapsed_ms": 10, "backend": "wgpu",
         });
         let picture = Picture::new(vec![0; width as usize * height as usize * 4], width, height);
-        Rendered { id: 1, revision: model.revision, generation: model.source_generation, interactive, result, picture, cached: None }
+        Rendered { id: 1, revision: model.revision, generation: model.source_generation, interactive, result, picture, cached: None, live: None }
     }
 
     /// Settings › Fotufilm films: From datasheets hides the sampled ports,

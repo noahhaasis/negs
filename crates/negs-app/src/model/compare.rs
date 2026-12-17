@@ -9,8 +9,8 @@ use super::*;
 use crate::compare::{self as rules, Comparison, Layout, Origin, OriginalMode, OriginalReference, Side};
 use negs_library::Item;
 
-/// What the open photograph's picture is made from: its develop's
-/// generation and revision, and the crop and turn.
+/// What the open photograph's picture is made from: its source's
+/// generation, the frame (`Picture::id`), and the crop and turn.
 pub type OpenKey = (u64, u64, String);
 
 /// The longest side a picture in the view keeps.
@@ -25,11 +25,34 @@ pub struct Shown {
     pub wide: bool,
     /// Never the same for two pictures: what the view's pictures are made from.
     pub id: u64,
+    /// The size it is laid out at: its own, or for a frame rendered smaller
+    /// while a slider moves, the settled develop's, so neither the frame nor
+    /// the zoom at 100% moves with it.
+    pub full: (u32, u32),
+    /// The open photograph's develop: its `source_generation`. Pictures with
+    /// the same one show the same photograph, so an older one may stand in
+    /// for a newer one until that is made.
+    pub open: Option<u64>,
+}
+
+/// A frame of the open photograph for its side: a settled develop's pixels,
+/// or those of the last frame rendered since (a slider moving, a discrete
+/// edit's quick frame).
+#[derive(Clone)]
+pub(super) struct OpenFrame {
+    picture: u64,
+    generation: u64,
+    pixels: Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+    wide: bool,
+    /// The settled develop's size.
+    full: (u32, u32),
 }
 
 impl Shown {
     pub fn aspect(&self) -> f64 {
-        self.width as f64 / self.height.max(1) as f64
+        self.full.0 as f64 / self.full.1.max(1) as f64
     }
 
     /// `rgba` (width × height) cropped to `pixels` and straightened by the
@@ -88,7 +111,36 @@ impl Shown {
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(Shown { rgba: Arc::new(raw), width, height, wide, id })
+        Some(Shown { rgba: Arc::new(raw), width, height, wide, id, full: (width, height), open: None })
+    }
+
+    /// The size `of` gives a `width` × `height` photograph (cropped) turned by `turns`.
+    fn size_of(mut width: u32, mut height: u32, turns: i32) -> (u32, u32) {
+        while width.max(height) > MAX_SHOWN && width.max(height) / 2 >= MAX_SHOWN * 3 / 4 {
+            (width, height) = ((width / 2).max(1), (height / 2).max(1));
+        }
+        if turns.rem_euclid(2) == 1 {
+            (width, height) = (height, width);
+        }
+        let long = width.max(height);
+        if long <= MAX_SHOWN {
+            return (width, height);
+        }
+        let scaled = |side: u32| ((side as f64 * (MAX_SHOWN as f64 / long as f64)).round() as u32).max(1);
+        (scaled(width), scaled(height))
+    }
+}
+
+/// The size `Shown::of` cuts `pixels` to.
+fn cut_size(pixels: Option<(crate::crop::Rect, f64)>, width: u32, height: u32) -> (u32, u32) {
+    match pixels {
+        Some((r, angle)) if angle != 0.0 => ((r.width.round() as u32).max(1), (r.height.round() as u32).max(1)),
+        Some((r, _)) => {
+            let x = (r.x.round().max(0.0) as u32).min(width.saturating_sub(1));
+            let y = (r.y.round().max(0.0) as u32).min(height.saturating_sub(1));
+            ((r.width.round() as u32).clamp(1, width - x), (r.height.round() as u32).clamp(1, height - y))
+        }
+        None => (width, height),
     }
 }
 
@@ -148,6 +200,9 @@ pub struct Memory {
     shown: Option<(Item, Shown)>,
     /// What the picture being made off the UI thread is made from.
     making: Option<(u64, u64, String)>,
+    /// The frame shown since the last settled develop (`KeptDevelop`), while
+    /// comparing: a slider moves, or an edit's quick frame is up.
+    pub(super) live: Option<OpenFrame>,
     /// The original as shown, with what it was made from: the decode's id
     /// and the crop and turn; and what the one being made is made from.
     original_shown: Option<((u64, String), Shown)>,
@@ -289,7 +344,7 @@ impl Model {
             self.compare.shown = None;
             self.compare.shown_key = None;
         }
-        self.compare.making = None;
+        self.compare.live = None;
         self.compare.original_shown = None;
         self.compare.making_original = None;
         self.compare.request += 1;
@@ -346,12 +401,17 @@ impl Model {
             return;
         }
         // The one open until now keeps its picture; the other's is the open one's stand-in.
+        // A frame of an edit that hasn't settled only stands in: developed
+        // again once the photograph opened now has settled (`prepare_compared`).
         let open = self.library_item();
+        let settled = self.preview_current && self.kept.as_ref().is_some_and(|k| k.revision == self.revision && k.generation == self.source_generation);
         let shown = self.compared_open_now();
         let other = self.compare.other.take();
         if let (Some(open), Some(shown)) = (open, shown) {
             self.compare.kept = Some((open.clone(), shown.clone()));
-            self.compare.other = Some((open, Some(shown)));
+            if settled {
+                self.compare.other = Some((open, Some(shown)));
+            }
         }
         if let Some((other, Some(picture))) = other {
             self.compare.shown = Some((other, picture));
@@ -444,11 +504,9 @@ impl Model {
     fn load_compared_stand_in(&self, item: &Item, state: &EditState, target: StandInFor) {
         let (kept, thumbnail) = (self.kept_key(item), self.filed_key(crate::edited_store::thumbnails(), item));
         let (crop, orientation, vignette, photo, item) = (state.crop, state.orientation(), state.vignette(), item.photo.clone(), item.clone());
-        // A develop to an Image Size is cropped by the helper already.
-        let cropped_render = state::size_mode(&state.params) == state::SizeMode::LongestSide && crop.cropped();
         // Pictures leave the CPU once on the GPU: these are read as pixels.
-        let as_shown = move |(rgba, width, height): (Vec<u8>, u32, u32), wide: bool, crop_it: bool| {
-            let pixels = (crop_it && crop.cropped()).then(|| (crop.pixels(Size::new(width as f64, height as f64)), crop.angle));
+        let as_shown = move |(rgba, width, height): (Vec<u8>, u32, u32), wide: bool| {
+            let pixels = crop.cropped().then(|| (crop.pixels(Size::new(width as f64, height as f64)), crop.angle));
             Shown::of(&rgba, width, height, pixels, orientation, vignette, wide)
         };
         #[cfg(test)]
@@ -458,7 +516,7 @@ impl Model {
             let _background = background;
             let shown = kept
                 .and_then(|(key, loose)| KeptDevelop::pixels(&key, loose.as_deref()))
-                .and_then(|(rgba, w, h, space, _)| as_shown((rgba, w, h), crate::picture::is_wide(&space), !cropped_render))
+                .and_then(|(rgba, w, h, space, _)| as_shown((rgba, w, h), crate::picture::is_wide(&space)))
                 .map(|shown| (shown, "kept"))
                 .or_else(|| {
                     // Finished: cropped, turned, vignetted and bordered.
@@ -467,7 +525,7 @@ impl Model {
                 })
                 .or_else(|| {
                     let (rgba, w, h, _) = crate::thumbnail::placeholder_pixels(&photo)?;
-                    Some((as_shown((rgba, w, h), false, true)?, "embedded"))
+                    Some((as_shown((rgba, w, h), false)?, "embedded"))
                 });
             crate::trace::event("compare_stand_in", || json!({"for": format!("{target:?}"), "shown": shown.as_ref().map(|(_, kind)| *kind)}));
             let Some((shown, _)) = shown else { return };
@@ -547,8 +605,8 @@ impl Model {
                 "limit_preview": rendered.limit_preview, "preview_path": buffer,
             });
             let crop = state.crop;
-            let cropped_render = state::size_mode(&state.params) == state::SizeMode::LongestSide && crop.cropped();
-            if cropped_render {
+            // It sizes the frame from the crop, and renders the whole frame.
+            if state::size_mode(&state.params) == state::SizeMode::LongestSide && crop.cropped() {
                 let r = crop.rect;
                 command["crop"] = json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height, "angle": crop.angle});
             }
@@ -564,7 +622,7 @@ impl Model {
             let shown = result.ok().and_then(|(_, r)| {
                 let rgba = std::fs::read(&buffer).ok()?;
                 let (w, h) = (json::number(&r["width"]) as u32, json::number(&r["height"]) as u32);
-                let pixels = (!cropped_render && crop.cropped()).then(|| (crop.pixels(Size::new(w as f64, h as f64)), crop.angle));
+                let pixels = crop.cropped().then(|| (crop.pixels(Size::new(w as f64, h as f64)), crop.angle));
                 Shown::of(&rgba, w, h, pixels, state.orientation(), state.vignette(), crate::picture::is_wide(json::string(&r["display_color_space"])))
             });
             let _ = std::fs::remove_file(&buffer);
@@ -600,13 +658,45 @@ impl Model {
         }
     }
 
-    /// The open photograph as shown: its settled develop (the preview's
-    /// pixels leave memory once on the GPU), cropped, mirrored and turned.
-    /// Made off the UI thread (a develop is cropped, turned and scaled down
-    /// in about a second): the picture last made shows until then.
+    /// Keeps a frame the canvas would show now for the open photograph's
+    /// side: `picture` is its id, size and whether it's wide.
+    pub(super) fn compare_live_frame(&mut self, (picture, width, height, wide): (u64, u32, u32, bool), pixels: Option<Vec<u8>>, interactive: bool) {
+        let Some(pixels) = pixels.filter(|_| self.comparison().is_some()) else { return };
+        let photo = (self.image_size.width, self.image_size.height);
+        // As large as it settles: the last develop's size if it's of the same frame.
+        let settled = self.kept.as_ref().filter(|k| k.generation == self.source_generation && k.photo == photo).map(|k| (k.width, k.height));
+        let full = if interactive { settled.unwrap_or(((photo.0 as u32).max(1), (photo.1 as u32).max(1))) } else { (width, height) };
+        self.compare.live = Some(OpenFrame { picture, generation: self.source_generation, pixels: Arc::new(pixels), width, height, wide, full });
+        self.mark(dirty::COMPARE);
+    }
+
+    /// The open photograph's last frame: the one a moving slider rendered,
+    /// else its settled develop (the preview's pixels leave memory once on
+    /// the GPU).
+    fn open_frame(&self) -> Option<OpenFrame> {
+        if let Some(live) = self.compare.live.as_ref().filter(|f| f.generation == self.source_generation) {
+            return Some(live.clone());
+        }
+        let k = self.kept.as_ref().filter(|k| k.generation == self.source_generation)?;
+        Some(OpenFrame {
+            picture: k.picture,
+            generation: k.generation,
+            pixels: k.pixels.clone(),
+            width: k.width,
+            height: k.height,
+            wide: crate::picture::is_wide(&k.space),
+            full: (k.width, k.height),
+        })
+    }
+
+    /// The open photograph as shown: its last frame (`open_frame`), cropped,
+    /// mirrored and turned. Made off the UI thread, one at a time: the
+    /// picture last made shows until then, and the next is made from the
+    /// newest frame, so a moving slider neither queues pictures up nor shows
+    /// an older one after a newer one.
     pub fn compared_open(&mut self) -> Option<Shown> {
         let Some((key, job)) = self.open_shown_job() else { return self.open_picture() };
-        if self.compare.making.as_ref() != Some(&key) {
+        if self.compare.making.as_ref().is_none_or(|(generation, ..)| *generation != key.0) {
             self.compare.making = Some(key.clone());
             #[cfg(test)]
             let background = host::testing::background();
@@ -672,6 +762,7 @@ impl Model {
     /// `compared_open` at once, for a photograph about to be closed.
     fn compared_open_now(&mut self) -> Option<Shown> {
         if let Some((key, job)) = self.open_shown_job() {
+            self.compare.making = Some(key.clone());
             self.compared_open_made(key, job());
         }
         self.open_picture()
@@ -683,23 +774,29 @@ impl Model {
         let orientation = self.state.orientation();
         let crop = self.state.crop;
         let vignette = self.state.vignette();
-        let cropped_render = self.size_mode() == state::SizeMode::LongestSide && crop.cropped();
-        let kept = self.kept.as_ref().filter(|k| k.generation == self.source_generation)?;
-        let key = (kept.generation, kept.revision, format!("{crop:?}{orientation:?}{:?}", vignette.to_bits()));
+        let OpenFrame { picture, generation, pixels: rgba, width, height, wide, full } = self.open_frame()?;
+        let key = (generation, picture, format!("{crop:?}{orientation:?}{:?}", vignette.to_bits()));
         if self.compare.shown_key.as_ref() == Some(&key) {
             return None;
         }
-        let pixels = (!cropped_render && crop.cropped()).then(|| (crop.pixels(Size::new(kept.width as f64, kept.height as f64)), crop.angle));
-        let (rgba, width, height, wide) = (kept.pixels.clone(), kept.width, kept.height, crate::picture::is_wide(&kept.space));
-        Some((key, move || Shown::of(&rgba, width, height, pixels, orientation, vignette, wide)))
+        let cut = move |(w, h): (u32, u32)| crop.cropped().then(|| (crop.pixels(Size::new(w as f64, h as f64)), crop.angle));
+        let (cw, ch) = cut_size(cut(full), full.0, full.1);
+        let laid_out = Shown::size_of(cw, ch, orientation.turns);
+        Some((key, move || {
+            let shown = Shown::of(&rgba, width, height, cut((width, height)), orientation, vignette, wide)?;
+            Some(Shown { full: laid_out, open: Some(generation), ..shown })
+        }))
     }
 
     pub fn compared_open_made(&mut self, key: OpenKey, shown: Option<Shown>) {
-        if self.compare.making.as_ref() == Some(&key) {
-            self.compare.making = None;
+        // Superseded (`compared_open_now`, another photograph opened): never
+        // over a newer one.
+        if self.compare.making.as_ref() != Some(&key) {
+            return;
         }
-        // Made from a develop of the photograph still open: in this
-        // comparison, or ahead of one (`prepare_compared_open`).
+        self.compare.making = None;
+        // Made from a frame of the photograph still open: in this
+        // comparison, or ahead of one (`open_job_ahead`).
         let current = key.0 == self.source_generation;
         if let (Some(shown), Some(open), true) = (shown, self.library_item(), current) {
             self.compare.shown_key = Some(key);
@@ -971,6 +1068,25 @@ mod tests {
         let (w, h) = (MAX_SHOWN + 100, 2u32);
         let shown = Shown::of(&vec![9u8; (w * h * 4) as usize], w, h, None, Default::default(), Default::default(), false).unwrap();
         assert_eq!((shown.width, shown.rgba[0]), (MAX_SHOWN, 9));
+    }
+
+    /// The size a smaller frame is laid out at is the one the settled
+    /// develop's picture has: cropped, halved, turned and scaled alike.
+    #[test]
+    fn a_laid_out_size_is_the_pictures_size() {
+        let rect = |x: f64, y: f64, width: f64, height: f64| crate::crop::Rect { x, y, width, height };
+        for (w, h) in [(600u32, 400u32), (3072, 20), (3073, 21), (4000, 30), (4607, 31), (4608, 33), (6145, 17), (9300, 25), (12289, 9), (15, 6001)] {
+            let (fw, fh) = (w as f64, h as f64);
+            for cut in [None, Some((rect(0.4, 0.6, fw * 0.8, fh * 0.7), 0.0)), Some((rect(fw - 2.0, fh - 2.0, 9.0, 9.0), 0.0)), Some((rect(fw * 0.1, fh * 0.1, fw * 0.7, fh * 0.6), 1.5))] {
+                for turns in 0..4 {
+                    let orientation = crate::crop::Orientation { turns, flip: turns == 2 };
+                    let shown = Shown::of(&vec![7u8; (w * h * 4) as usize], w, h, cut, orientation, Default::default(), false).unwrap();
+                    let (cw, ch) = cut_size(cut, w, h);
+                    assert_eq!(Shown::size_of(cw, ch, turns), (shown.width, shown.height), "{w} × {h}, {cut:?}, {turns} turns");
+                    assert_eq!(shown.full, (shown.width, shown.height));
+                }
+            }
+        }
     }
 
     #[test]

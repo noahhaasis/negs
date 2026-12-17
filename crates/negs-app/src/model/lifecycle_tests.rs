@@ -2430,6 +2430,195 @@ lifecycle_test! {
     }
 }
 
+/// Two copies of the test photograph (the second mirrored) in a folder of
+/// their own, compared, both developed and the view's pictures made.
+fn compared_pair(h: &mut Harness, name: &str) -> (std::path::PathBuf, [crate::compare::Side; 2]) {
+    use crate::compare::{Origin, Side};
+    let dir = std::env::temp_dir().join(format!("negs-harness-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+    std::fs::copy(&h.photo, &a).unwrap();
+    image::open(&h.photo).unwrap().fliph().save(&b).unwrap();
+    h.model().shelf.enabled = true;
+    h.open(&a);
+    let items = h.model().shown_items();
+    assert_eq!(items.len(), 2);
+    h.edit(|m| m.compare(items[0].clone(), items[1].clone(), Origin::Photo));
+    h.idle();
+    let sides = [Side::Photo(items[0].clone()), Side::Photo(items[1].clone())];
+    synced(h, &sides);
+    (dir, sides)
+}
+
+/// What the view does at each frame, until nothing more is made.
+fn synced(h: &mut Harness, sides: &[crate::compare::Side; 2]) -> [super::compare::Shown; 2] {
+    for _ in 0..3 {
+        h.edit(|m| sides.each_ref().map(|s| m.compared_side(s)));
+        h.idle();
+    }
+    h.edit(|m| sides.each_ref().map(|s| m.compared_side(s).expect("shown")))
+}
+
+lifecycle_test! {
+    /// A slider dragged in compare shows its frames on the open photograph's
+    /// side before it's let go, laid out at the settled develop's size; the
+    /// other side keeps its picture. Letting go shows the settled develop,
+    /// which the thumbnail and the preview cache are still made from.
+    fn a_drag_in_compare_shows_its_frames_before_release() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let (dir, sides) = compared_pair(&mut h, "compare-drag");
+        crate::host::testing::set_fixed_scale(Some(0.25));
+        let before = synced(&mut h, &sides);
+        assert_eq!((before[0].width, before[0].height, before[0].full), (3072, 2048, (3072, 2048)));
+
+        h.edit(|m| m.begin_interaction());
+        let mut last = before[0].clone();
+        for shadows in [30, 60] {
+            h.edit(|m| m.set("prep.shadows", serde_json::json!(shadows)));
+            let dragged = synced(&mut h, &sides);
+            assert!(dragged[0].id > last.id && *dragged[0].rgba != *last.rgba, "shadows {shadows}: the drag's frame shows");
+            assert_eq!((dragged[0].width, dragged[0].height), (768, 512), "as many pixels as the canvas shows");
+            assert_eq!((dragged[0].full, dragged[0].open), (before[0].full, before[0].open), "laid out as before");
+            assert_eq!(dragged[1].id, before[1].id, "the other side stays");
+            last = dragged[0].clone();
+        }
+        assert!(h.model().showing_interactive_frame && !h.model().preview_current);
+        assert_eq!(h.model().kept.as_ref().map(|k| (k.width, k.height)), Some((3072, 2048)), "thumbnails still come from a settled develop");
+
+        h.edit(|m| m.end_interaction("Change Adjustment"));
+        let settled = synced(&mut h, &sides);
+        assert!(h.model().preview_current && h.model().compare.live.is_none());
+        assert_eq!((settled[0].width, settled[0].height, settled[0].full), (3072, 2048, (3072, 2048)));
+        assert!(settled[0].id > last.id);
+        assert!(*settled[0].rgba == *h.model().kept.as_ref().unwrap().pixels, "the settled develop's own pixels");
+        assert_eq!(synced(&mut h, &sides)[0].id, settled[0].id, "made once");
+
+        // Back where it was: a quick frame, then the first develop again.
+        h.clear_logs();
+        h.edit(|m| m.perform_undo());
+        let undone = synced(&mut h, &sides);
+        assert!(h.renders().iter().any(|r| r.kind == FrameKind::Quick), "{:?}", h.renders());
+        assert!(*undone[0].rgba == *h.model().kept.as_ref().unwrap().pixels);
+        h.edit(|m| m.leave_compare());
+        h.idle();
+        assert!(h.model().compare.live.is_none());
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// A slider that keeps moving, an edit at every step: pictures keep
+    /// coming while it does, none older than the one before it, and the last
+    /// is of the last edit. Also with the canvas at 100% or more, where a
+    /// drag renders whole frames that are all of an older edit once done.
+    fn a_moving_slider_in_compare_never_shows_an_older_frame() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let (dir, sides) = compared_pair(&mut h, "compare-moving");
+        for scale in [0.25, 1.0] {
+            crate::host::testing::set_fixed_scale(Some(scale));
+            let first = synced(&mut h, &sides)[0].clone();
+            h.edit(|m| m.begin_interaction());
+            let (mut shown, mut pictures, mut value) = (first.id, 0, 0.0f64);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while pictures < 4 {
+                assert!(std::time::Instant::now() < deadline, "scale {scale}: {pictures} pictures while the slider moved");
+                value = if value > 99.0 { 0.0 } else { value + 0.5 };
+                h.edit(|m| m.set("prep.shadows", serde_json::json!(value)));
+                h.step();
+                let now = h.edit(|m| m.compared_side(&sides[0])).expect("never blank");
+                assert!(now.id >= shown, "scale {scale}: picture {} after {shown}", now.id);
+                assert_eq!(now.full, first.full);
+                pictures += (now.id > shown) as u32;
+                shown = now.id;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(h.model().interacting());
+            h.edit(|m| m.end_interaction("Change Adjustment"));
+            let settled = synced(&mut h, &sides);
+            let m = h.model();
+            assert!(m.preview_current && m.kept.as_ref().is_some_and(|k| k.revision == m.revision));
+            assert!(settled[0].id > shown && *settled[0].rgba == *m.kept.as_ref().unwrap().pixels, "scale {scale}: the last edit, settled");
+        }
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// The other photograph clicked before an edit's develop has settled:
+    /// the one left shows its last frame, then is developed again in full.
+    fn leaving_a_side_before_it_settles_develops_it_again() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let (dir, sides) = compared_pair(&mut h, "compare-leave-side");
+        crate::host::testing::set_fixed_scale(Some(0.25));
+        h.edit(|m| m.begin_interaction());
+        h.edit(|m| m.set("prep.shadows", serde_json::json!(60)));
+        synced(&mut h, &sides);
+        // Let go and clicked away within one event: nothing has settled.
+        let left = h.edit(|m| {
+            m.end_interaction("Change Adjustment");
+            m.activate_compared(false);
+            m.compared_side(&sides[0]).expect("its last frame")
+        });
+        assert_eq!((left.width, left.full), (768, (3072, 2048)));
+        let settled = synced(&mut h, &sides);
+        assert_eq!(h.model().library_item().as_ref(), Some(sides[1].item()));
+        assert_eq!((settled[0].width, settled[0].height), (3072, 2048), "developed again, in full");
+        // The same pixels as opening it again develops.
+        h.edit(|m| m.activate_compared(true));
+        synced(&mut h, &sides);
+        assert_eq!(h.model().value("prep.shadows"), &serde_json::json!(60));
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// A crop shows on the open photograph's side, dragged and settled, at
+    /// either Image Size.
+    fn a_cropped_photograph_is_compared_cropped() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let (dir, sides) = compared_pair(&mut h, "compare-cropped");
+        crate::host::testing::set_fixed_scale(Some(0.25));
+        for target in [None, Some(1500)] {
+            if let Some(target) = target {
+                h.edit(|m| m.set(state::SIZE_TARGET, serde_json::json!(target)));
+            }
+            h.edit(|m| {
+                m.begin_crop();
+                m.crop_session.as_mut().unwrap().choose(crate::crop::CropAspect::Square);
+                m.crop_changed();
+                m.end_crop(true);
+            });
+            let settled = synced(&mut h, &sides);
+            assert!((settled[0].aspect() - 1.0).abs() < 0.01, "target {target:?}: {:?}", settled[0].full);
+            h.edit(|m| m.begin_interaction());
+            h.edit(|m| m.set("prep.shadows", serde_json::json!(if target.is_some() { 20 } else { 40 })));
+            let dragged = synced(&mut h, &sides);
+            assert!(dragged[0].id > settled[0].id && dragged[0].width < settled[0].width, "target {target:?}");
+            assert_eq!(dragged[0].full, settled[0].full, "target {target:?}");
+            h.edit(|m| m.end_interaction("Change Adjustment"));
+            synced(&mut h, &sides);
+        }
+        // The other side, developed from its sidecar in Compare's own helper.
+        h.edit(|m| m.leave_compare());
+        h.open(sides[1].item().photo.clone().as_path());
+        h.edit(|m| m.compare(sides[0].item().clone(), sides[1].item().clone(), crate::compare::Origin::Photo));
+        let pair = synced(&mut h, &sides);
+        assert_eq!(h.model().library_item().as_ref(), Some(sides[1].item()));
+        assert!(h.model().compare_commands().contains(&"render".to_string()));
+        assert!((pair[0].aspect() - 1.0).abs() < 0.01, "the other side: {:?}", pair[0].full);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 // MARK: The film side's release (ticket 41)
 
 lifecycle_test! {
