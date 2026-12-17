@@ -70,7 +70,7 @@ enum Commands {
         /// printing on paper: frontier, noritsu, or neutral.
         #[arg(long, value_parser = ["frontier", "noritsu", "neutral"], conflicts_with = "scan_film")]
         lab_scan: Option<String>,
-        /// With --lab-scan: auto balance mode (density, color, off).
+        /// With --lab-scan: auto balance mode (density, color, off); off unless --negative, which starts on color.
         #[arg(long, requires = "lab_scan", value_parser = ["density", "color", "off"])]
         lab_auto: Option<String>,
         /// With --lab-scan: operator keypad clicks as C,M,Y,D (e.g. 0,2,-1,1).
@@ -95,9 +95,14 @@ enum Commands {
         /// frame, origin top left) instead of finding it.
         #[arg(long, requires = "negative")]
         base_point: Option<String>,
-        /// With --negative: print the frame as a minilab's auto printer
-        /// would, its median a neutral mid-grey.
+        /// With --negative: print the film's own mid-grey neutral, the same
+        /// filtration for every frame of a film and base, and meter only the
+        /// print exposure. Without it each frame is printed as a minilab's
+        /// auto printer would, as the app does.
         #[arg(long, requires = "negative")]
+        neutral_print: bool,
+        /// What --negative does anyway; kept for scripts that pass it.
+        #[arg(long, requires = "negative", hide = true, conflicts_with = "neutral_print")]
         auto_print: bool,
         /// With --negative: crop to the picture inside the film's clear
         /// edges (the rebate and the gaps between frames), levelled by
@@ -237,7 +242,8 @@ fn main() -> Result<()> {
             negative,
             scan_light,
             base_point,
-            auto_print,
+            neutral_print,
+            auto_print: _,
             crop_to_picture,
             flat_field,
             cast_removal,
@@ -295,7 +301,7 @@ fn main() -> Result<()> {
                     contrast: lab_contrast,
                     hypertone: lab_hypertone,
                 },
-                NegativeOptions { on: negative, scan_light, base_point, auto_print, crop_to_picture, flat_field, cast_removal },
+                NegativeOptions { on: negative, scan_light, base_point, neutral_print, crop_to_picture, flat_field, cast_removal },
                 timings,
                 params_file.as_deref(),
                 raw_wb.as_deref(),
@@ -428,6 +434,9 @@ fn cmd_process(
         if let Some(ref auto_str) = lab_opts.auto {
             params.lab_scan.auto = spektrafilm_core::params::LabAutoBalance::from_id(auto_str)
                 .with_context(|| format!("unknown lab auto mode: {auto_str}"))?;
+        } else if negative.on {
+            // As the app starts a real negative on a scanner.
+            params.lab_scan.auto = spektrafilm_core::params::LabAutoBalance::Color;
         }
         if let Some(ref keys_str) = lab_opts.keys {
             let parts: Vec<f32> = keys_str
@@ -837,7 +846,7 @@ struct NegativeOptions {
     on: bool,
     scan_light: Option<String>,
     base_point: Option<String>,
-    auto_print: bool,
+    neutral_print: bool,
     crop_to_picture: bool,
     flat_field: Option<PathBuf>,
     cast_removal: Option<f32>,
@@ -845,10 +854,10 @@ struct NegativeOptions {
 
 impl NegativeOptions {
     /// What the app does on choosing "Your negative": detect the base (or
-    /// read it at --base-point), balance the print for the film, base and
-    /// paper and meter its print exposure, or with --auto-print print the
-    /// frame as an auto printer would; both read the picture inside the
-    /// film's edges when it was found, else the frame less a border.
+    /// read it at --base-point) and print the frame as an auto printer
+    /// would, or with --neutral-print balance the print for the film, base
+    /// and paper alone and meter its exposure; both read the picture inside
+    /// the film's edges when it was found, else the frame less a border.
     /// Returns that picture as a crop, if found.
     fn prepare(
         &self,
@@ -871,10 +880,15 @@ impl NegativeOptions {
                 }
             })
             .transpose()?;
+        if let Some(cr) = self.cast_removal {
+            if !cr.is_finite() {
+                return Err(anyhow::anyhow!("--cast-removal must be a finite number between 0 and 1"));
+            }
+            params.film_render.convert.cast_removal = cr.clamp(0.0, 1.0);
+        }
         let frame = negative::analysis_frame(image);
-        let found = negative::detect_base(film, params, &frame, point).map_err(anyhow::Error::msg)?;
-        params.film_render.base = found.base.clone();
-        params.film_render.convert.exposure_compensation_ev = found.exposure_ev;
+        let read = negative::read_and_print(film.clone(), print.clone(), params, data_dir, &frame, point).map_err(anyhow::Error::msg)?;
+        let found = &read.found;
         let rgb = found.verdict.rgb.map(|v| (v * 1000.0).round() / 1000.0);
         if found.picked {
             eprintln!("Film base: picked, clear film RGB {rgb:?}");
@@ -908,51 +922,28 @@ impl NegativeOptions {
         if picture.is_none() {
             eprintln!("Picture: the film's edges weren't found");
         }
-        // The app's bounds: the picture, when it lies inside the frame.
-        let bounds = picture
-            .filter(|crop| crop.validate().is_ok())
-            .and_then(|c| negative::PictureBounds::new([c.x, c.y, c.x + c.width, c.y + c.height]).ok())
-            .unwrap_or_default();
-        if let Some(cr) = self.cast_removal {
-            if !cr.is_finite() {
-                return Err(anyhow::anyhow!("--cast-removal must be a finite number between 0 and 1"));
-            }
-            params.film_render.convert.cast_removal = cr.clamp(0.0, 1.0);
-        }
-        let cast_fit = negative::measure_cast(film.clone(), print.clone(), params, data_dir, &frame, &bounds)
-            .map_err(anyhow::Error::msg)?;
-        params.film_render.convert.cast_fit = Some(cast_fit);
         eprintln!(
             "Cast removal: confidence {:.2}, strength {:.0}%",
-            cast_fit.confidence,
+            read.cast_fit.confidence,
             params.film_render.convert.cast_removal * 100.0
         );
-        // As the app balances a negative it reads (`negative_base`).
-        let neutral = spektrafilm_core::negative::neutral_balance(film.clone(), print.clone(), params, data_dir)
-            .map_err(anyhow::Error::msg)?;
-        let (m, y) = (neutral.m_filter_shift, neutral.y_filter_shift);
-        params.enlarger.m_filter_shift = m as f32;
-        params.enlarger.y_filter_shift = y as f32;
-        eprintln!("Print balanced: magenta {m:+.3}, yellow {y:+.3}");
-        if self.auto_print {
-            let auto = negative::auto_print(film.clone(), print.clone(), params, data_dir, &frame, &bounds).map_err(anyhow::Error::msg)?;
-            params.enlarger.m_filter_shift = auto.m_filter_shift as f32;
-            params.enlarger.y_filter_shift = auto.y_filter_shift as f32;
-            params.enlarger.print_exposure = auto.print_exposure as f32;
-            eprintln!(
-                "Auto print: magenta {:+.3}, yellow {:+.3}, print exposure {:.3}",
-                auto.m_filter_shift, auto.y_filter_shift, auto.print_exposure
-            );
-        } else {
-            // Each frame gets its own print exposure, as the app meters it.
-            match negative::meter_print_exposure(film.clone(), print.clone(), params, data_dir, &frame, &bounds) {
-                Ok(exposure) => {
-                    params.enlarger.print_exposure = exposure as f32;
-                    eprintln!("Print exposure metered: {exposure:.3}");
-                }
-                Err(reason) => eprintln!("Print exposure not metered ({reason}); kept at {:.3}", params.enlarger.print_exposure),
+        if !read.metered {
+            eprintln!("Print exposure not metered (no picture to meter); kept at {:.3}", params.enlarger.print_exposure);
+        }
+        if self.neutral_print {
+            let neutral = negative::neutral_balance(film.clone(), print.clone(), params, data_dir).map_err(anyhow::Error::msg)?;
+            params.enlarger.m_filter_shift = neutral.m_filter_shift as f32;
+            params.enlarger.y_filter_shift = neutral.y_filter_shift as f32;
+            if read.metered {
+                let exposure = read.reading.print_exposure(film.clone(), print.clone(), params, data_dir, &read.bounds).map_err(anyhow::Error::msg)?;
+                params.enlarger.print_exposure = exposure as f32;
             }
         }
+        eprintln!(
+            "{}: magenta {:+.3}, yellow {:+.3}, print exposure {:.3}",
+            if self.neutral_print { "Neutral print" } else { "Auto print" },
+            params.enlarger.m_filter_shift, params.enlarger.y_filter_shift, params.enlarger.print_exposure
+        );
         eprintln!("Negative prepared: {} ms", t.elapsed().as_millis());
         Ok(picture.filter(|crop| crop.validate().is_ok()))
     }

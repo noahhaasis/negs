@@ -384,7 +384,18 @@ impl Pipeline {
             crate::lab_scan::to_stops_image(&rgb, None)
         } else {
             let lut = crate::lab_scan::lut::LabExposureLut::for_pipeline(self);
-            crate::lab_scan::to_stops_image(&filmed, Some(&lut))
+            let mut stops = crate::lab_scan::to_stops_image(&filmed, Some(&lut));
+            if meter_pipe.params.workflow.converts_film() {
+                // A scanned negative comes with its holder, which reads as the
+                // brightest light there is, and its rebate: neither is metered.
+                let range = meter_pipe.film_converter().density_range();
+                for (stops, cmy) in stops.data.chunks_exact_mut(3).zip(filmed.data.chunks_exact(3)) {
+                    if !crate::negative::picture_density([0, 1, 2].map(|c| spektrafilm_math::precision::to_f64(cmy[c])), range) {
+                        stops.fill(spektrafilm_math::precision::from_f64(f64::NAN));
+                    }
+                }
+            }
+            stops
         };
         crate::lab_scan::meter::LabMeter::from_stops_image(&stops, kind.is_bw())
     }

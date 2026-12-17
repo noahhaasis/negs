@@ -726,6 +726,7 @@ pub fn choosing_lab_scanner(state: &EditState, scanner: &str) -> EditState {
     let mut next = state.clone();
     json::set(&mut next.params, "lab_scan.active", Value::Bool(true));
     json::set(&mut next.params, "lab_scan.scanner", Value::String(scanner.into()));
+    crate::negative::balance_scanner(&mut next, state);
     next
 }
 
@@ -1114,7 +1115,7 @@ pub const ADJUSTMENT_GROUPS: &[AdjustmentGroup] = &[
             },
             Adjustment::BalancePrint {
                 title: "Balance Print",
-                help: "Sets the magenta and yellow shifts so a mid-grey prints neutral with the current film, bases, paper and enlarger. Use it after changing the film base.",
+                help: "Sets the magenta and yellow shifts so a mid-grey prints neutral with the current film, bases, paper and enlarger. Use it after changing the film base. On a negative it does what Prep’s Auto does.",
             },
             toggle("Exposure compensation", "enlarger.print_exposure_compensation"),
             slider("Preflash exposure", "enlarger.preflash_exposure", 0.0, 0.5, 0.01),

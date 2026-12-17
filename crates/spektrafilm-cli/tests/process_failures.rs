@@ -40,11 +40,10 @@ fn invalid_spectral_setup_fails_without_writing_a_fallback_render() {
     fs::remove_dir_all(directory).unwrap();
 }
 
-/// `--negative` prints as the app does: the print exposure metered for the
-/// frame (inside the picture the film's edges bound), or with --auto-print
-/// a minilab's print of it.
+/// `--negative` prints as the app does, like a minilab's auto printer;
+/// --auto-print is that too, and --neutral-print the film's own balance.
 #[test]
-fn a_negative_meters_its_print_exposure_as_the_app_does() {
+fn a_negative_prints_as_the_app_does() {
     let directory = std::env::temp_dir().join(format!("spektrafilm-cli-negative-{}", std::process::id()));
     fs::create_dir_all(&directory).unwrap();
     let input = directory.join("negative.png");
@@ -79,8 +78,10 @@ fn a_negative_meters_its_print_exposure_as_the_app_does() {
     };
     let plain = run(&[]);
     assert!(plain.contains("Film base: found along the left edge"), "{plain}");
-    assert!(plain.contains("Print exposure metered: "), "{plain}");
-    let auto = run(&["--auto-print"]);
-    assert!(auto.contains("Auto print: ") && !auto.contains("Print exposure metered"), "{auto}");
+    let printed = |log: &str, word: &str| log.lines().find(|l| l.starts_with(word)).unwrap_or_else(|| panic!("no {word} in {log}")).to_string();
+    let auto = printed(&plain, "Auto print: ");
+    assert_eq!(printed(&run(&["--auto-print"]), "Auto print: "), auto);
+    let neutral = printed(&run(&["--neutral-print"]), "Neutral print: ");
+    assert_ne!(neutral.trim_start_matches("Neutral"), auto.trim_start_matches("Auto"));
     fs::remove_dir_all(directory).unwrap();
 }

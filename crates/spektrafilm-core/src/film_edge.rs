@@ -25,6 +25,10 @@
 //! - The picture's rectangle comes from the same bands, never from what the
 //!   picture shows: their inner edges, levelled by the long edges' slope (or
 //!   the short ends' without them), cut [`INSET`] inside.
+//! - A mask cut close to the picture leaves only a sliver of clear film (or
+//!   none) at an edge, too thin to measure. There the holder bounds the
+//!   picture: black from the frame's edge to a straight line, and the sliver
+//!   just inside it.
 //!
 //! Everything is tuned in pixels of a frame [`GRID_SIDE`] on its long side;
 //! another size is resampled to it first, so the answer doesn't depend on
@@ -75,6 +79,16 @@ const THINNER: f64 = 0.1;
 const SIDES_AGREE: f64 = 0.12;
 /// A band within this of the base bounds the picture.
 const BOUND_TOL: f64 = 0.15;
+/// Black this far under the clear film (log10, channel mean) is the holder:
+/// the densest highlight a colour negative holds lets more light through.
+const HOLDER_STEP: f64 = 1.5;
+/// The holder is at least this deep, in pixels ...
+const HOLDER_MIN: usize = 8;
+/// ... a slit or a light leak in it is at most this wide ...
+const HOLDER_GAP: usize = 5;
+/// ... and the clear film between it and the picture, with the mask's
+/// blurred edge, at most this.
+const SLIVER: usize = 24;
 /// The picture is cut this far inside its edges, as a fraction of the frame.
 pub const INSET: f64 = 0.006;
 /// Levelling angles under this (degrees) are left alone: about a pixel
@@ -102,7 +116,7 @@ pub struct Picture {
     pub x1: f64,
     pub y1: f64,
     pub angle_deg: f64,
-    /// The edges found on the film; the others are the frame's own.
+    /// The edges found on the film or the holder; the others are the frame's own.
     pub edges: Vec<Edge>,
 }
 
@@ -132,7 +146,7 @@ pub fn find(image: &ImageBuf) -> FilmEdges {
     let clear_film = ClearFilm { rgb, edges: base_sides.iter().map(|(e, _)| *e).collect() };
     // Every edge with a band at the base's level bounds the picture; where
     // the picture is as thin as the base at the gate, fewer places show it.
-    let bounds: Vec<(Edge, Band)> = bands
+    let mut bounds: Vec<(Edge, Band)> = bands
         .iter()
         .filter_map(|(edge, list)| {
             let band = list
@@ -147,6 +161,12 @@ pub fn find(image: &ImageBuf) -> FilmEdges {
             Some((*edge, band))
         })
         .collect();
+    let held: Vec<(Edge, Band)> = Edge::ALL
+        .iter()
+        .filter(|edge| !bounds.iter().any(|(e, _)| e == *edge))
+        .filter_map(|&edge| grid.holder_edge(edge, base_level).map(|band| (edge, band)))
+        .collect();
+    bounds.extend(held);
     let picture = grid.picture(&bounds);
     FilmEdges { clear_film: Some(clear_film), picture }
 }
@@ -359,6 +379,45 @@ impl Grid {
         let thinner = middle.len() - middle.partition_point(|&v| v <= mean_of(level) + THINNER);
         let picture_like = thinner as f64 > THINNER_SHARE * middle.len() as f64;
         Some(Band { level, runs: on_line, slope, intercept, picture_like })
+    }
+
+    /// The picture's edge beside the holder: where the black from the
+    /// frame's edge ends, past the sliver of clear film at the `base` level
+    /// inside it, on one straight line in at least [`SUPPORT`] of the places.
+    fn holder_edge(&self, edge: Edge, base: [f64; 3]) -> Option<Band> {
+        let depth = (self.across_len(edge) as f64 * DEPTH).round() as usize;
+        let black = mean_of(base) - HOLDER_STEP;
+        let runs: Vec<Run> = (0..PLACES)
+            .filter_map(|place| {
+                let p = self.profile(edge, place, depth);
+                let mut end = 0;
+                for (t, v) in p.iter().enumerate() {
+                    if mean_of(*v) < black {
+                        end = t + 1;
+                    } else if t >= end + HOLDER_GAP {
+                        break;
+                    }
+                }
+                if end < HOLDER_MIN || end + SLIVER >= depth {
+                    return None;
+                }
+                // The sliver's inner side. Clear film that goes on past it
+                // is a thin picture: then the holder's own edge will do.
+                let clear = |t: usize| mean_of(p[t]) > mean_of(base) - BOUND_TOL;
+                let inner = (end..end + SLIVER).rev().find(|&t| clear(t)).map_or(end, |t| t + 1);
+                let inner = if inner >= end + SLIVER { end } else { inner };
+                Some(Run { place, start: 0, end, level: p[0], edge: inner as f64 })
+            })
+            .collect();
+        let points: Vec<(usize, f64, f64)> = runs.iter().map(|r| (r.place, self.centre(edge, r.place), r.edge)).collect();
+        let (slope, intercept) = consensus_line(&points)?;
+        let on_line: Vec<Run> =
+            runs.into_iter().filter(|r| (r.edge - (slope * self.centre(edge, r.place) + intercept)).abs() <= EDGE_TOL).collect();
+        if (on_line.len() as f64) < SUPPORT * PLACES as f64 {
+            return None;
+        }
+        let (slope, intercept) = least_squares(&on_line.iter().map(|r| (self.centre(edge, r.place), r.edge)).collect::<Vec<_>>());
+        Some(Band { level: base, runs: on_line, slope, intercept, picture_like: false })
     }
 
     /// The mean linear RGB of the clear film in the middle of the bands'
@@ -868,6 +927,24 @@ mod tests {
         assert!(close(clear.rgb, BASE, 0.005), "{:?}", clear.rgb);
         let p = found.picture.expect("picture");
         assert!((p.x1 - (760.0 / 900.0 - INSET)).abs() < 0.002, "{p:?}");
+    }
+
+    #[test]
+    fn a_mask_close_to_the_picture_bounds_it() {
+        // Rebate top and bottom; at the left a mask a fifth of the way in,
+        // with a slit in it and four pixels of clear film inside it.
+        let image = scan(1024, 600, |x, y| {
+            if x < 200.0 && !(100.0..103.0).contains(&x) {
+                HOLDER
+            } else if x < 204.0 || !(40.0..560.0).contains(&y) {
+                BASE
+            } else {
+                picture(x, y)
+            }
+        });
+        let found = find(&image).picture.expect("picture");
+        assert!((found.x0 - (204.0 / 1024.0 + INSET)).abs() < 0.003, "{found:?}");
+        assert!(found.edges.contains(&Edge::Left) && !found.edges.contains(&Edge::Right), "{found:?}");
     }
 
     #[test]
