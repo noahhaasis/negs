@@ -24,8 +24,20 @@ pub const TILE_TEXT: &str = "Read the photograph as a scan of a colour negative"
 /// photograph is printed as a scene again.
 pub const OWN_PATHS: [&str; 6] = [ROUTE_PATH, "film_render.base", "film_render.convert", "enlarger.m_filter_shift", "enlarger.y_filter_shift", "enlarger.print_exposure"];
 
-/// What finding the base sets: this frame's measurements.
-pub const FOUND_PATHS: [&str; 5] = ["film_render.base", "film_render.convert.exposure_compensation_ev", "enlarger.m_filter_shift", "enlarger.y_filter_shift", "enlarger.print_exposure"];
+/// What finding the base sets: this frame's frozen measurements (excluding
+/// user-adjustable `cast_removal` so resetting that slider never re-detects).
+pub const FOUND_PATHS: [&str; 6] = [
+    "film_render.base",
+    "film_render.convert.exposure_compensation_ev",
+    "film_render.convert.cast_fit",
+    "enlarger.m_filter_shift",
+    "enlarger.y_filter_shift",
+    "enlarger.print_exposure",
+];
+
+/// Strength of automatic 3-band crossover removal on a scanned negative.
+pub const CAST_REMOVAL: crate::state::Adjustment =
+    crate::state::Adjustment::Slider { title: "Cast removal", path: "film_render.convert.cast_removal", low: 0.0, high: 1.0, step: 0.01 };
 
 /// What a preset never changes on a negative (decision 6): how it's read
 /// (the film, base, backlight, route and how the file is read: a RAW's
@@ -324,5 +336,18 @@ pub fn same_base(a: &Value, b: &Value) -> bool {
             }
         }),
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cast_fit_is_frozen_measurement_and_cast_removal_slider_does_not_refind() {
+        assert!(is_found("film_render.convert.cast_fit"));
+        assert!(!is_found(CAST_REMOVAL.path()), "resetting cast_removal must not trigger base re-detection");
+        assert!(OWN_PATHS.contains(&"film_render.convert"));
+        assert!(PRESET_KEEPS.contains(&"film_render.convert"));
     }
 }

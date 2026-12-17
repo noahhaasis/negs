@@ -32,7 +32,7 @@ use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{from_f64, to_f64};
 use spektrafilm_math::spectral::{CMF_X_F64, CMF_Y_F64, CMF_Z_F64, N_WAVELENGTHS};
 
-use crate::params::{FilmBaseParams, RuntimeParams};
+use crate::params::{ConvertCastChannel, ConvertCastFit, FilmBaseParams, RuntimeParams};
 use crate::profile::Profile;
 
 const LN10: f64 = std::f64::consts::LN_10;
@@ -139,6 +139,55 @@ impl ScanModel {
     }
 }
 
+/// Apply a single-channel density-space crossover curve at effective strength
+/// `scale` (`cast_removal * confidence`). Preserves `d = 0 -> 0` (clear film
+/// rebate) and `d = d_mid -> d_mid` (midtone invariance), continues smoothly
+/// along the shadow/highlight tangents outside `[d_lo, d_hi]`, transitions to
+/// `(0, 0)` via a C1 quadratic bridge whose derivative stays in `[0.35, 2.50]`
+/// so thin fog/rebate noise is never amplified, and clamps strictly into `[0, x_hi]`.
+#[inline]
+pub fn apply_cast_channel(d: f64, ch: &ConvertCastChannel, scale: f64, x_hi: f64) -> f64 {
+    if !(scale > 0.0) || !(d > 0.0) || !(ch.d_mid > 1e-4) || !d.is_finite() {
+        return d;
+    }
+    let d_lo = (ch.d_mid + ch.u_lo).max(1e-4);
+    let d_hi = (ch.d_mid + ch.u_hi).max(d_lo + 1e-4);
+    let u_lo = d_lo - ch.d_mid;
+    let u_hi = d_hi - ch.d_mid;
+    let out = if d < d_lo {
+        let y_lo = d_lo + scale * (ch.a * u_lo + ch.b * u_lo * u_lo);
+        let slope_lo = (1.0 + scale * (ch.a + 2.0 * ch.b * u_lo)).clamp(0.35, 2.50);
+        let y0 = y_lo - slope_lo * d_lo;
+        let min_bridge = 0.06_f64.min(d_lo);
+        let d_bridge = if y0 > 1e-9 && slope_lo < 2.50 {
+            (2.0 * y0 / (2.50 - slope_lo)).clamp(min_bridge, d_lo)
+        } else if y0 < -1e-9 && slope_lo > 0.35 {
+            (-2.0 * y0 / (slope_lo - 0.35)).clamp(min_bridge, d_lo)
+        } else {
+            min_bridge
+        };
+        if d < d_bridge {
+            let y_b = (y0 + slope_lo * d_bridge).clamp(0.35 * d_bridge, 2.50 * d_bridge);
+            let m0 = 2.0 * (y_b / d_bridge) - slope_lo;
+            if (0.35..=2.50).contains(&m0) {
+                d * (m0 + 0.5 * (slope_lo - m0) * (d / d_bridge))
+            } else {
+                d * (y_b / d_bridge)
+            }
+        } else {
+            y0 + slope_lo * d
+        }
+    } else if d <= d_hi {
+        let u = d - ch.d_mid;
+        d + scale * (ch.a * u + ch.b * u * u)
+    } else {
+        let y_hi = d_hi + scale * (ch.a * u_hi + ch.b * u_hi * u_hi);
+        let slope_hi = (1.0 + scale * (ch.a + 2.0 * ch.b * u_hi)).clamp(0.35, 2.50);
+        y_hi + slope_hi * (d - d_hi)
+    };
+    out.clamp(0.0, x_hi)
+}
+
 /// The exact inverse of the film scan: input RGB → film CMY density.
 pub struct FilmConverter {
     model: ScanModel,
@@ -150,6 +199,8 @@ pub struct FilmConverter {
     cmy0: [f64; 3],
     logrgb0: [f64; 3],
     ginv: Mat3,
+    cast_scale: f64,
+    cast_fit: ConvertCastFit,
 }
 
 impl FilmConverter {
@@ -172,6 +223,13 @@ impl FilmConverter {
             let hi = values.fold(f64::NEG_INFINITY, f64::max);
             x_hi[c] = if hi > lo { hi - lo } else { 3.0 };
         }
+        let (cast_scale, cast_fit) = match convert.cast_fit {
+            Some(fit) if fit.confidence.is_finite() && fit.confidence > 0.0 => {
+                let s = (convert.cast_removal as f64).clamp(0.0, 1.0) * fit.confidence.clamp(0.0, 1.0);
+                (s, fit)
+            }
+            _ => (0.0, ConvertCastFit::default()),
+        };
         let mut converter = Self {
             model,
             illum,
@@ -182,6 +240,8 @@ impl FilmConverter {
             cmy0: [0.0; 3],
             logrgb0: [0.0; 3],
             ginv: IDENTITY,
+            cast_scale,
+            cast_fit,
         };
         converter.refresh_seed();
         Ok(converter)
@@ -304,6 +364,13 @@ impl FilmConverter {
             })
             .collect();
         let dye_base = (0..m.illum.len()).map(|i| [m.dye[i][0], m.dye[i][1], m.dye[i][2], self.base[i]]).collect();
+        let ch_gpu = |ch: &ConvertCastChannel| spektrafilm_gpu::ConvertCastGpuChannel {
+            d_mid: ch.d_mid,
+            a: ch.a,
+            b: ch.b,
+            u_lo: ch.u_lo,
+            u_hi: ch.u_hi,
+        };
         spektrafilm_gpu::ConvertGpuParams {
             pretransform,
             cmy0: self.cmy0,
@@ -312,14 +379,43 @@ impl FilmConverter {
             x_hi: self.x_hi,
             dye_base,
             weights,
+            cast_scale: self.cast_scale,
+            cast_r: ch_gpu(&self.cast_fit.r),
+            cast_b: ch_gpu(&self.cast_fit.b),
         }
     }
 
-    /// Converts a linear input image to film density, in place.
-    pub fn convert_image(&self, image: &mut ImageBuf) {
+    /// Apply the frozen 3-band crossover correction to a single film density
+    /// triple (leaves `convert` strictly physical for `looks_negative` and
+    /// base detection).
+    #[inline]
+    pub fn apply_cast(&self, mut cmy: [f64; 3]) -> [f64; 3] {
+        if self.cast_scale > 0.0 {
+            cmy[0] = apply_cast_channel(cmy[0], &self.cast_fit.r, self.cast_scale, self.x_hi[0]);
+            cmy[2] = apply_cast_channel(cmy[2], &self.cast_fit.b, self.cast_scale, self.x_hi[2]);
+        }
+        cmy
+    }
+
+    /// Converts a linear input image to raw physical film density, in place,
+    /// bypassing any frozen `cast_fit` (used by `negative::measure_cast`).
+    pub fn convert_image_raw(&self, image: &mut ImageBuf) {
         image.data.par_chunks_mut(3 * 64).for_each(|chunk| {
             for p in chunk.chunks_exact_mut(3) {
                 let cmy = self.convert([to_f64(p[0]), to_f64(p[1]), to_f64(p[2])]);
+                for c in 0..3 {
+                    p[c] = from_f64(cmy[c]);
+                }
+            }
+        });
+    }
+
+    /// Converts a linear input image to film density (including any active
+    /// 3-band crossover cast removal), in place.
+    pub fn convert_image(&self, image: &mut ImageBuf) {
+        image.data.par_chunks_mut(3 * 64).for_each(|chunk| {
+            for p in chunk.chunks_exact_mut(3) {
+                let cmy = self.apply_cast(self.convert([to_f64(p[0]), to_f64(p[1]), to_f64(p[2])]));
                 for c in 0..3 {
                     p[c] = from_f64(cmy[c]);
                 }

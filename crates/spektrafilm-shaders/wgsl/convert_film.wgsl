@@ -29,6 +29,11 @@ struct Params {
     cmy0: vec4<f32>,
     logrgb0: vec4<f32>,
     x_hi: vec4<f32>,
+    // [d_mid, a, b, u_lo] for red/cyan and blue/yellow crossover curves.
+    cast_r0: vec4<f32>,
+    cast_b0: vec4<f32>,
+    // [cast_scale, r.u_hi, b.u_hi, 0.0]
+    cast_hi: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -50,6 +55,51 @@ const LAMBDA: f32 = 1e-7;
 fn finite3(v: vec3<f32>) -> bool {
     // NaN fails both comparisons; infinities fail the bound.
     return all(abs(v) <= vec3<f32>(3.0e38));
+}
+
+fn apply_cast_channel(d: f32, ch0: vec4<f32>, u_hi_raw: f32, scale: f32, x_hi: f32) -> f32 {
+    let d_mid = ch0.x;
+    if !(scale > 0.0) || !(d > 0.0) || !(d_mid > 1e-4) {
+        return d;
+    }
+    let a = ch0.y;
+    let b = ch0.z;
+    let d_lo = max(d_mid + ch0.w, 1e-4);
+    let d_hi = max(d_mid + u_hi_raw, d_lo + 1e-4);
+    let u_lo = d_lo - d_mid;
+    let u_hi = d_hi - d_mid;
+    var out = d;
+    if d < d_lo {
+        let y_lo = d_lo + scale * (a * u_lo + b * u_lo * u_lo);
+        let slope_lo = clamp(1.0 + scale * (a + 2.0 * b * u_lo), 0.35, 2.50);
+        let y0 = y_lo - slope_lo * d_lo;
+        let min_bridge = min(0.06, d_lo);
+        var d_bridge = min_bridge;
+        if y0 > 1e-9 && slope_lo < 2.50 {
+            d_bridge = clamp((2.0 * y0) / (2.50 - slope_lo), min_bridge, d_lo);
+        } else if y0 < -1e-9 && slope_lo > 0.35 {
+            d_bridge = clamp((-2.0 * y0) / (slope_lo - 0.35), min_bridge, d_lo);
+        }
+        if d < d_bridge {
+            let y_b = clamp(y0 + slope_lo * d_bridge, 0.35 * d_bridge, 2.50 * d_bridge);
+            let m0 = 2.0 * (y_b / d_bridge) - slope_lo;
+            if m0 >= 0.35 && m0 <= 2.50 {
+                out = d * (m0 + 0.5 * (slope_lo - m0) * (d / d_bridge));
+            } else {
+                out = d * (y_b / d_bridge);
+            }
+        } else {
+            out = y0 + slope_lo * d;
+        }
+    } else if d <= d_hi {
+        let u = d - d_mid;
+        out = d + scale * (a * u + b * u * u);
+    } else {
+        let y_hi = d_hi + scale * (a * u_hi + b * u_hi * u_hi);
+        let slope_hi = clamp(1.0 + scale * (a + 2.0 * b * u_hi), 0.35, 2.50);
+        out = y_hi + slope_hi * (d - d_hi);
+    }
+    return clamp(out, 0.0, x_hi);
 }
 
 @compute @workgroup_size(WORKGROUP_SIZE)
@@ -116,6 +166,12 @@ fn main(
             break;
         }
         x = clamp(x - dx, vec3<f32>(0.0), x_hi);
+    }
+
+    let cast_scale = params.cast_hi.x;
+    if cast_scale > 0.0 {
+        x.x = apply_cast_channel(x.x, params.cast_r0, params.cast_hi.y, cast_scale, x_hi.x);
+        x.z = apply_cast_channel(x.z, params.cast_b0, params.cast_hi.z, cast_scale, x_hi.z);
     }
 
     data[i] = x.x;

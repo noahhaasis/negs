@@ -220,12 +220,24 @@ fn gpu_and_cpu_lab_scan_match_within_tolerance_and_reuse_film_cache() {
         assert_eq!(used, gpu.name(), "expected GPU backend for {stock}/{scanner:?}");
 
         let mut max_diff = 0.0f64;
-        for (&a, &b) in cpu_out.data.iter().zip(gpu_out.data.iter()) {
-            max_diff = max_diff.max((a as f64 - b as f64).abs());
+        let mut worst = (0usize, 0.0f64, 0.0f64);
+        let mut nonzero_gpu = 0usize;
+        for (i, (&a, &b)) in cpu_out.data.iter().zip(gpu_out.data.iter()).enumerate() {
+            if b != 0.0 {
+                nonzero_gpu += 1;
+            }
+            let d = (a as f64 - b as f64).abs();
+            if d > max_diff {
+                max_diff = d;
+                worst = (i, a as f64, b as f64);
+            }
         }
         assert!(
             max_diff < 0.01,
-            "{stock} on {scanner:?}: GPU vs CPU max diff {max_diff:.5} exceeds 0.01"
+            "{stock} on {scanner:?}: GPU vs CPU max diff {max_diff:.5} at idx={} (px={} ch={}) cpu={:.5} gpu={:.5} nonzero_gpu={}/{} px0=({:.4},{:.4},{:.4}) vs ({:.4},{:.4},{:.4})",
+            worst.0, worst.0 / 3, worst.0 % 3, worst.1, worst.2, nonzero_gpu, gpu_out.data.len(),
+            cpu_out.data[0], cpu_out.data[1], cpu_out.data[2],
+            gpu_out.data[0], gpu_out.data[1], gpu_out.data[2],
         );
     }
 
@@ -349,5 +361,484 @@ fn lab_meter_does_not_overbrighten_smooth_sky_over_textured_ground_and_rescues_u
         (bal[0] - 0.75 * under.density_stops).abs() < 1e-6,
         "expected 75% partial density correction, got {bal:?} for density_stops={:.4}",
         under.density_stops
+    );
+}
+
+fn luma709(rgb: [f64; 3]) -> f64 {
+    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+}
+
+fn oklab_chroma(rgb: [f64; 3]) -> f64 {
+    let l = (0.4121764592 * rgb[0] + 0.5362739743 * rgb[1] + 0.0514403723 * rgb[2]).cbrt();
+    let m = (0.2119091996 * rgb[0] + 0.6807178710 * rgb[1] + 0.1073998439 * rgb[2]).cbrt();
+    let s = (0.0883448141 * rgb[0] + 0.2818539631 * rgb[1] + 0.6302808688 * rgb[2]).cbrt();
+    let a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+    let b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+    a.hypot(b)
+}
+
+#[test]
+fn lab_scan_midtone_contrast_is_monotone_and_pins_midgrey() {
+    for kind in [
+        FilmKind::ColorNegative,
+        FilmKind::BlackAndWhite { positive: false },
+        FilmKind::BlackAndWhite { positive: true },
+        FilmKind::Slide,
+    ] {
+        for scanner in [LabScannerModel::Neutral, LabScannerModel::Frontier, LabScannerModel::Noritsu] {
+            for clicks in [-5.0f32, -2.0, 0.0, 2.0, 5.0] {
+                let mut p = base_lab_params(scanner);
+                p.lab_scan.midtone_contrast = clicks;
+                let look = ScannerLook::resolve(&p.lab_scan, kind);
+
+                // Mid-grey must stay pinned at 0.18 linear (and strictly neutral).
+                let mid = look.apply([0.0; 3]);
+                for c in 0..3 {
+                    assert!(
+                        (mid[c] - 0.18).abs() < 1e-4 || kind.is_bw(),
+                        "mid-grey drifted on {scanner:?}/{kind:?} clicks={clicks}: {mid:?}"
+                    );
+                }
+                if !kind.is_bw() {
+                    assert!(
+                        (mid[0] - mid[1]).abs() < 1e-5 && (mid[1] - mid[2]).abs() < 1e-5,
+                        "mid-grey lost neutrality: {mid:?}"
+                    );
+                }
+
+                // Strictly monotone across -6..+6 stops with no NaN/Inf.
+                let mut prev = -1.0f64;
+                for i in -24..=24 {
+                    let s = i as f64 * 0.25;
+                    let y = luma709(look.apply([s; 3]));
+                    assert!(y.is_finite() && y > 0.0, "non-finite output at s={s}");
+                    assert!(
+                        y > prev,
+                        "non-monotone at s={s} ({y:.6} <= {prev:.6}) for {scanner:?}/{kind:?} clicks={clicks}"
+                    );
+                    prev = y;
+                }
+            }
+        }
+    }
+
+    // Positive midtone_contrast steepens slope at 0 stops vs negative midtone_contrast.
+    let mut lo = base_lab_params(LabScannerModel::Neutral);
+    lo.lab_scan.midtone_contrast = -3.0;
+    let mut hi = base_lab_params(LabScannerModel::Neutral);
+    hi.lab_scan.midtone_contrast = 3.0;
+    let l_lo = ScannerLook::resolve(&lo.lab_scan, FilmKind::ColorNegative);
+    let l_hi = ScannerLook::resolve(&hi.lab_scan, FilmKind::ColorNegative);
+    let slope_lo = luma709(l_lo.apply([0.5; 3])) - luma709(l_lo.apply([-0.5; 3]));
+    let slope_hi = luma709(l_hi.apply([0.5; 3])) - luma709(l_hi.apply([-0.5; 3]));
+    assert!(slope_hi > slope_lo * 1.25, "midtone contrast should steepen midtone slope: {slope_hi:.4} vs {slope_lo:.4}");
+}
+
+#[test]
+fn lab_scan_subtractive_saturation_deepens_and_desaturation_preserves_luminance() {
+    let mut p_base = base_lab_params(LabScannerModel::Neutral);
+    p_base.lab_scan.tuning.saturation = Some(1.0);
+    let base_look = ScannerLook::resolve(&p_base.lab_scan, FilmKind::ColorNegative);
+
+    let mut p_sat = p_base.clone();
+    p_sat.lab_scan.tuning.saturation = Some(1.5);
+    let sat_look = ScannerLook::resolve(&p_sat.lab_scan, FilmKind::ColorNegative);
+
+    // Above 1.0: subtractive saturation increases chroma while deepening (lowering) luminance.
+    for patch in [[0.8, -0.4, -0.5], [-0.4, 0.7, -0.5], [-0.5, -0.2, 0.9]] {
+        let y0 = base_look.apply(patch);
+        let y1 = sat_look.apply(patch);
+        assert!(
+            oklab_chroma(y1) > oklab_chroma(y0) * 1.15,
+            "subtractive sat should increase chroma: {:.4} -> {:.4}",
+            oklab_chroma(y0),
+            oklab_chroma(y1)
+        );
+        assert!(
+            luma709(y1) < luma709(y0),
+            "subtractive sat should deepen (lower) luminance: {:.4} -> {:.4}",
+            luma709(y0),
+            luma709(y1)
+        );
+    }
+
+    // Below 1.0 (0.5 and 0.0): linear Rec.709 desaturation preserves true luminance on vivid primaries!
+    let vivid_inputs = [
+        [-2.5, 1.5, -2.5],  // vivid green
+        [1.6, 1.4, -2.5],   // bright yellow
+        [1.5, -2.5, -2.5],  // vivid red
+    ];
+    for sat in [0.5f32, 0.0] {
+        let mut p_desat = p_base.clone();
+        p_desat.lab_scan.tuning.saturation = Some(sat);
+        let desat_look = ScannerLook::resolve(&p_desat.lab_scan, FilmKind::ColorNegative);
+        for patch in vivid_inputs {
+            let y0 = base_look.apply(patch);
+            let y1 = desat_look.apply(patch);
+            assert!(
+                (luma709(y1) - luma709(y0)).abs() < 1e-3,
+                "desaturation (sat={sat}) collapsed luminance on {patch:?}: {:.5} -> {:.5}",
+                luma709(y0),
+                luma709(y1)
+            );
+            if sat == 0.0 {
+                assert!(
+                    (y1[0] - y1[1]).abs() < 1e-5 && (y1[1] - y1[2]).abs() < 1e-5,
+                    "sat=0.0 must be strictly neutral, got {y1:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lab_scan_saturation_damping_skin_and_blue_protection() {
+    let mut p_un = base_lab_params(LabScannerModel::Neutral);
+    p_un.lab_scan.tuning.saturation = Some(1.0);
+    let look_1 = ScannerLook::resolve(&p_un.lab_scan, FilmKind::ColorNegative);
+
+    let mut p_boost = p_un.clone();
+    p_boost.lab_scan.tuning.saturation = Some(1.45);
+    let look_boost = ScannerLook::resolve(&p_boost.lab_scan, FilmKind::ColorNegative);
+
+    // 1. Saturation damping: muted colour receives strictly larger % chroma boost than vivid colour,
+    //    and vivid colour never drops below 1.0x base chroma.
+    let mut p_damp = p_boost.clone();
+    p_damp.lab_scan.tuning.sat_damping = Some(0.8);
+    let look_damp = ScannerLook::resolve(&p_damp.lab_scan, FilmKind::ColorNegative);
+
+    let muted = [0.20, 0.0, -0.18];
+    let vivid = [1.30, -0.1, -1.40];
+    let muted_ratio = oklab_chroma(look_damp.apply(muted)) / oklab_chroma(look_1.apply(muted));
+    let vivid_ratio = oklab_chroma(look_damp.apply(vivid)) / oklab_chroma(look_1.apply(vivid));
+    assert!(
+        muted_ratio > vivid_ratio && vivid_ratio >= 1.0,
+        "damping should favour muted ({muted_ratio:.3}x) over vivid ({vivid_ratio:.3}x >= 1.0)"
+    );
+
+    // 2. Skin protection: curbs moderate skin tone while letting foliage and vivid red boost.
+    let mut p_skin = p_boost.clone();
+    p_skin.lab_scan.tuning.skin_protect = Some(1.0);
+    let look_skin = ScannerLook::resolve(&p_skin.lab_scan, FilmKind::ColorNegative);
+
+    let skin = [0.75, 0.30, -0.05];      // warm medium skin (~50° Oklab, moderate chroma)
+    let foliage = [-0.45, 0.35, -0.55];  // green foliage (~140° Oklab)
+    let vivid_red = [1.4, -1.2, -1.4];   // vivid red (high chroma above skin window)
+
+    let skin_gain_un = oklab_chroma(look_boost.apply(skin)) - oklab_chroma(look_1.apply(skin));
+    let skin_gain_pr = oklab_chroma(look_skin.apply(skin)) - oklab_chroma(look_1.apply(skin));
+    let fol_gain_un = oklab_chroma(look_boost.apply(foliage)) - oklab_chroma(look_1.apply(foliage));
+    let fol_gain_pr = oklab_chroma(look_skin.apply(foliage)) - oklab_chroma(look_1.apply(foliage));
+    let red_gain_un = oklab_chroma(look_boost.apply(vivid_red)) - oklab_chroma(look_1.apply(vivid_red));
+    let red_gain_pr = oklab_chroma(look_skin.apply(vivid_red)) - oklab_chroma(look_1.apply(vivid_red));
+    assert!(
+        skin_gain_pr < 0.25 * skin_gain_un,
+        "skin protection should strongly curb skin gain: {skin_gain_pr:.4} vs {skin_gain_un:.4}"
+    );
+    assert!(
+        fol_gain_pr > 0.90 * fol_gain_un && red_gain_pr > 0.85 * red_gain_un,
+        "skin protection must not dampen foliage ({fol_gain_pr:.4}/{fol_gain_un:.4}) or vivid red ({red_gain_pr:.4}/{red_gain_un:.4})"
+    );
+
+    // 3. Blue protection: curbs cobalt/sky blue while keeping foliage boosted & no negative channels.
+    let mut p_blue = p_boost.clone();
+    p_blue.lab_scan.tuning.blue_protect = Some(1.0);
+    let look_blue = ScannerLook::resolve(&p_blue.lab_scan, FilmKind::ColorNegative);
+
+    let blue = [-0.60, -0.10, 0.90];
+    let blue_gain_un = oklab_chroma(look_boost.apply(blue)) - oklab_chroma(look_1.apply(blue));
+    let blue_gain_pr = oklab_chroma(look_blue.apply(blue)) - oklab_chroma(look_1.apply(blue));
+    let blue_out = look_blue.apply(blue);
+    assert!(
+        blue_gain_pr < 0.20 * blue_gain_un,
+        "blue protection should strongly curb blue gain: {blue_gain_pr:.4} vs {blue_gain_un:.4}"
+    );
+    assert!(blue_out.iter().all(|&v| v > 0.0), "blue output must stay strictly positive: {blue_out:?}");
+}
+
+#[test]
+fn lab_scan_tone_end_drain_is_independent_of_black_floor_and_preserves_midtones() {
+    for black in [0.0002f32, 0.001, 0.0045, 0.04] {
+        let mut p_off = base_lab_params(LabScannerModel::Neutral);
+        p_off.lab_scan.tuning.black = Some(black);
+        let look_off = ScannerLook::resolve(&p_off.lab_scan, FilmKind::ColorNegative);
+
+        let mut p_on = p_off.clone();
+        p_on.lab_scan.tuning.highlight_desat = Some(0.8);
+        p_on.lab_scan.tuning.shadow_desat = Some(0.8);
+        let look_on = ScannerLook::resolve(&p_on.lab_scan, FilmKind::ColorNegative);
+
+        // Midtones (0 EV) and normal bright skin (+0.5 EV) must have exact zero highlight drain!
+        for mid_patch in [[0.3, 0.0, -0.3], [0.7, 0.45, 0.2]] {
+            let y0 = look_off.apply(mid_patch);
+            let y1 = look_on.apply(mid_patch);
+            if black <= 0.005 {
+                for c in 0..3 {
+                    assert!(
+                        (y1[c] - y0[c]).abs() < 1e-6,
+                        "mid/skin patch leaked into tone drain at black={black}: {y0:?} vs {y1:?}"
+                    );
+                }
+            }
+        }
+
+        // Near-white highlight (+3.0 EV tinted) loses >50% chroma while preserving luminance.
+        let hot = [3.4, 2.9, 2.5];
+        let h0 = look_off.apply(hot);
+        let h1 = look_on.apply(hot);
+        assert!(
+            oklab_chroma(h1) < 0.5 * oklab_chroma(h0),
+            "highlight drain too weak at black={black}: {:.4} -> {:.4}",
+            oklab_chroma(h0),
+            oklab_chroma(h1)
+        );
+        assert!(
+            (luma709(h1) - luma709(h0)).abs() < 1e-3,
+            "highlight drain must preserve luminance: {:.5} vs {:.5}",
+            luma709(h0),
+            luma709(h1)
+        );
+
+        // Deep shadow (-4.5 EV tinted) loses substantial chroma when black floor allows
+        // shadows below -3 EV, while always preserving Rec.709 luminance.
+        let deep = [-4.0, -4.5, -5.0];
+        let s0 = look_off.apply(deep);
+        let s1 = look_on.apply(deep);
+        if black <= 0.005 {
+            assert!(
+                oklab_chroma(s1) < 0.70 * oklab_chroma(s0),
+                "shadow drain too weak at black={black}: {:.4} -> {:.4}",
+                oklab_chroma(s0),
+                oklab_chroma(s1)
+            );
+        }
+        assert!(
+            (luma709(s1) - luma709(s0)).abs() < 1e-3,
+            "shadow drain must preserve luminance: {:.5} vs {:.5}",
+            luma709(s0),
+            luma709(s1)
+        );
+    }
+}
+
+#[test]
+fn lab_scan_three_zone_timing_isolates_zones_and_sat_in_film_does_not_amplify_tints() {
+    let base = base_lab_params(LabScannerModel::Neutral);
+    let look_0 = ScannerLook::resolve(&base.lab_scan, FilmKind::ColorNegative);
+
+    // Shadow tint affects -2.5 stops, leaves 0.0 and +2.5 stops untouched.
+    let mut p_sh = base.clone();
+    p_sh.lab_scan.tuning.shadow_tint = Some([0.15, 0.0, -0.15]);
+    let look_sh = ScannerLook::resolve(&p_sh.lab_scan, FilmKind::ColorNegative);
+    assert!((look_sh.apply([0.0; 3])[0] - look_0.apply([0.0; 3])[0]).abs() < 1e-6);
+    assert!((look_sh.apply([2.5; 3])[0] - look_0.apply([2.5; 3])[0]).abs() < 1e-6);
+    assert!(look_sh.apply([-2.5; 3])[0] > look_sh.apply([-2.5; 3])[2]);
+
+    // Highlight tint affects +2.5 stops, leaves 0.0 and -2.5 stops untouched.
+    let mut p_hl = base.clone();
+    p_hl.lab_scan.tuning.highlight_tint = Some([0.15, 0.0, -0.15]);
+    let look_hl = ScannerLook::resolve(&p_hl.lab_scan, FilmKind::ColorNegative);
+    assert!((look_hl.apply([0.0; 3])[0] - look_0.apply([0.0; 3])[0]).abs() < 1e-6);
+    assert!((look_hl.apply([-2.5; 3])[0] - look_0.apply([-2.5; 3])[0]).abs() < 1e-6);
+    assert!(look_hl.apply([2.5; 3])[0] > look_hl.apply([2.5; 3])[2]);
+
+    // Midtone tint shifts 0.0 stops and tapers to exact 0 at -2.5 and +2.5 stops.
+    let mut p_mid = base.clone();
+    p_mid.lab_scan.tuning.midtone_tint = Some([0.15, 0.0, -0.15]);
+    let look_mid = ScannerLook::resolve(&p_mid.lab_scan, FilmKind::ColorNegative);
+    assert!(look_mid.apply([0.0; 3])[0] > look_mid.apply([0.0; 3])[2]);
+    assert!((look_mid.apply([-2.5; 3])[0] - look_0.apply([-2.5; 3])[0]).abs() < 1e-6);
+    assert!((look_mid.apply([2.5; 3])[0] - look_0.apply([2.5; 3])[0]).abs() < 1e-6);
+
+    // sat_in_film must NOT amplify split-toning tints on a neutral grey ramp!
+    let mut p_sif_1 = p_hl.clone();
+    p_sif_1.lab_scan.tuning.sat_in_film = Some(true);
+    p_sif_1.lab_scan.tuning.saturation = Some(1.0);
+    let mut p_sif_hi = p_sif_1.clone();
+    p_sif_hi.lab_scan.tuning.saturation = Some(1.6);
+    let y_1 = ScannerLook::resolve(&p_sif_1.lab_scan, FilmKind::ColorNegative).apply([2.0; 3]);
+    let y_hi = ScannerLook::resolve(&p_sif_hi.lab_scan, FilmKind::ColorNegative).apply([2.0; 3]);
+    for c in 0..3 {
+        assert!(
+            (y_hi[c] - y_1[c]).abs() < 1e-6,
+            "sat_in_film amplified highlight tint on neutral grey: {y_1:?} vs {y_hi:?}"
+        );
+    }
+}
+
+#[test]
+fn lab_scan_gpu_cpu_parity_stress_edges_and_all_controls() {
+    let gpu = spektrafilm_gpu::select_backend();
+    if !gpu.is_gpu() {
+        return;
+    }
+
+    // Build a 64x32 stress image covering every edge case:
+    // pure black/white, exact neutral greys (a=b=0 WGSL atan2 guard!), deep shadows,
+    // bright highlights, skin tones, blue sky, red wrapping 0/360 deg, vivid primaries.
+    let (w, h) = (64u32, 32u32);
+    let edge_colors: &[[f64; 3]] = &[
+        [0.0, 0.0, 0.0],
+        [0.001, 0.001, 0.001],
+        [0.04, 0.04, 0.04],
+        [0.18, 0.18, 0.18],
+        [0.50, 0.50, 0.50],
+        [0.95, 0.95, 0.95],
+        [0.45, 0.28, 0.19], // medium skin
+        [0.14, 0.08, 0.05], // dark skin
+        [0.72, 0.58, 0.48], // light skin
+        [0.06, 0.16, 0.65], // cobalt blue
+        [0.25, 0.48, 0.88], // sky blue
+        [0.65, 0.06, 0.10], // crimson near 0/360 deg
+        [0.80, 0.12, 0.05], // red-orange
+        [0.04, 0.60, 0.08], // vivid green
+        [0.82, 0.76, 0.04], // bright yellow
+        [0.60, 0.08, 0.55], // magenta
+    ];
+    let mut data = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let c = edge_colors[((y as usize) * 3 + (x as usize / 4)) % edge_colors.len()];
+            let scale = if y < 16 { 1.0 } else { (0.25 + 1.5 * (x as f64 / (w - 1) as f64)).clamp(0.05, 1.5) };
+            for ch in 0..3 {
+                data.push(from_f64((c[ch] * scale).clamp(0.0, 1.0)));
+            }
+        }
+    }
+    let img = ImageBuf::from_data(w, h, data);
+
+    let dir = data_dir();
+    let film = load_profile_by_name(&dir, "kodak_portra_400").unwrap();
+    let paper = load_profile_by_name(&dir, "kodak_portra_endura").unwrap();
+
+    for (label, sat, sat_in_film, space, gamut) in [
+        ("frontier_all_controls_srgb", 1.4, true, "sRGB", "oklch"),
+        ("frontier_post_curve_p3", 1.35, false, "Display P3", "oklch"),
+        ("desat_linear_luma", 0.30, false, "sRGB", "none"),
+    ] {
+        let mut p = base_lab_params(LabScannerModel::Frontier);
+        p.lab_scan.midtone_contrast = 2.0;
+        p.lab_scan.contrast = 1.0;
+        p.lab_scan.hypertone = Some(0.4);
+        p.lab_scan.tuning.saturation = Some(sat);
+        p.lab_scan.tuning.sat_damping = Some(0.6);
+        p.lab_scan.tuning.skin_protect = Some(0.75);
+        p.lab_scan.tuning.blue_protect = Some(0.75);
+        p.lab_scan.tuning.shadow_desat = Some(0.5);
+        p.lab_scan.tuning.highlight_desat = Some(0.4);
+        p.lab_scan.tuning.sat_in_film = Some(sat_in_film);
+        p.lab_scan.tuning.shadow_tint = Some([-0.06, 0.01, 0.05]);
+        p.lab_scan.tuning.midtone_tint = Some([0.02, -0.01, -0.01]);
+        p.lab_scan.tuning.highlight_tint = Some([0.04, 0.01, -0.05]);
+        p.io.output_color_space = space.into();
+        p.io.output_gamut_compress.algorithm = gamut.into();
+        p.io.output_cctf_encoding = true;
+
+        let pipe = Pipeline::new_with_spectral(film.clone(), paper.clone(), p, &dir).unwrap();
+        let meter = Arc::new(pipe.meter_lab_scan(&img, 0.0));
+        let pipe = pipe.with_lab_meter(meter);
+
+        let (cpu_out, _) = pipe.process_with_backend(img.clone(), &CpuBackend);
+        let (gpu_out, used) = pipe.process_with_backend(img.clone(), gpu.as_ref());
+        assert_eq!(used, gpu.name());
+
+        let mut max_diff = 0.0f64;
+        let mut sum_diff = 0.0f64;
+        for (&a, &b) in cpu_out.data.iter().zip(gpu_out.data.iter()) {
+            assert!(a.is_finite() && b.is_finite(), "{label}: non-finite output");
+            let d = (a as f64 - b as f64).abs();
+            max_diff = max_diff.max(d);
+            sum_diff += d;
+        }
+        let mean_diff = sum_diff / cpu_out.data.len() as f64;
+        assert!(
+            max_diff < 1.5e-3 && mean_diff < 2e-4,
+            "{label}: GPU vs CPU parity failed: max={max_diff:.6}, mean={mean_diff:.6}"
+        );
+    }
+}
+
+#[test]
+fn lab_scan_high_iso_grain_with_skin_and_blue_protection_has_no_speckle_inflation() {
+    let dir = data_dir();
+    let film = load_profile_by_name(&dir, "kodak_vision3_500t").unwrap();
+    let paper = load_profile_by_name(&dir, "kodak_portra_endura").unwrap();
+    // 512x128 on 35mm (~70 um/px) produces realistic visible Vision3 500T grain.
+    let (w, h) = (512u32, 128u32);
+    // Left half skin tone, right half sky blue.
+    let mut data = Vec::with_capacity((w * h * 3) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let rgb = if x < w / 2 { [0.42, 0.26, 0.17] } else { [0.16, 0.34, 0.72] };
+            for c in rgb {
+                data.push(from_f64(c));
+            }
+        }
+    }
+    let img = ImageBuf::from_data(w, h, data);
+
+    // Measure BOTH luminance CV and Oklab (a, b) chroma std so per-pixel hue
+    // masks cannot secretly inflate chroma speckle on grainy high-ISO film.
+    let grain_stats = |buf: &ImageBuf, x0: usize, x1: usize| {
+        let mut lums = Vec::new();
+        let mut ok_a = Vec::new();
+        let mut ok_b = Vec::new();
+        for y in 8..(h as usize - 8) {
+            for x in x0..x1 {
+                let i = (y * w as usize + x) * 3;
+                let rgb = [buf.data[i] as f64, buf.data[i + 1] as f64, buf.data[i + 2] as f64];
+                lums.push(luma709(rgb));
+                let l = (0.4121764592 * rgb[0] + 0.5362739743 * rgb[1] + 0.0514403723 * rgb[2]).cbrt();
+                let m = (0.2119091996 * rgb[0] + 0.6807178710 * rgb[1] + 0.1073998439 * rgb[2]).cbrt();
+                let s = (0.0883448141 * rgb[0] + 0.2818539631 * rgb[1] + 0.6302808688 * rgb[2]).cbrt();
+                ok_a.push(1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s);
+                ok_b.push(0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s);
+            }
+        }
+        let n = lums.len() as f64;
+        let mean_l = (lums.iter().sum::<f64>() / n).max(1e-6);
+        let cv_l = (lums.iter().map(|v| (v - mean_l).powi(2)).sum::<f64>() / n).sqrt() / mean_l;
+        let mean_a = ok_a.iter().sum::<f64>() / n;
+        let mean_b = ok_b.iter().sum::<f64>() / n;
+        let chroma_std = (ok_a
+            .iter()
+            .zip(&ok_b)
+            .map(|(a, b)| (a - mean_a).powi(2) + (b - mean_b).powi(2))
+            .sum::<f64>()
+            / n)
+            .sqrt();
+        (cv_l, chroma_std)
+    };
+
+    let mut p_un = base_lab_params(LabScannerModel::Frontier);
+    p_un.film_render.grain.active = true;
+    p_un.lab_scan.tuning.skin_protect = Some(0.0);
+    p_un.lab_scan.tuning.blue_protect = Some(0.0);
+    let mut p_pr = p_un.clone();
+    p_pr.lab_scan.tuning.skin_protect = Some(0.8);
+    p_pr.lab_scan.tuning.blue_protect = Some(0.8);
+
+    let (un_out, _) = Pipeline::new_with_spectral(film.clone(), paper.clone(), p_un, &dir)
+        .unwrap()
+        .process_with_backend(img.clone(), &CpuBackend);
+    let (pr_out, _) = Pipeline::new_with_spectral(film, paper, p_pr, &dir)
+        .unwrap()
+        .process_with_backend(img, &CpuBackend);
+
+    let (cv_skin_un, ch_skin_un) = grain_stats(&un_out, 16, 240);
+    let (cv_skin_pr, ch_skin_pr) = grain_stats(&pr_out, 16, 240);
+    let (cv_blue_un, ch_blue_un) = grain_stats(&un_out, 272, 496);
+    let (cv_blue_pr, ch_blue_pr) = grain_stats(&pr_out, 272, 496);
+    assert!(
+        cv_skin_un > 0.005 && cv_blue_un > 0.005,
+        "test should have visible grain: skin={cv_skin_un:.5}, blue={cv_blue_un:.5}"
+    );
+    assert!(
+        cv_skin_pr <= cv_skin_un * 1.10 && cv_blue_pr <= cv_blue_un * 1.10,
+        "protection should not inflate luma grain speckle: skin {cv_skin_un:.5}->{cv_skin_pr:.5}, blue {cv_blue_un:.5}->{cv_blue_pr:.5}"
+    );
+    assert!(
+        ch_skin_pr <= ch_skin_un * 1.10 && ch_blue_pr <= ch_blue_un * 1.10,
+        "protection should not inflate Oklab chroma speckle: skin {ch_skin_un:.5}->{ch_skin_pr:.5}, blue {ch_blue_un:.5}->{ch_blue_pr:.5}"
     );
 }

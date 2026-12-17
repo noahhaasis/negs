@@ -360,6 +360,19 @@ pub fn note_text(facts: &InspectorFacts, note: Note) -> String {
             _ => String::new(),
         },
         Note::Roll => String::new(),
+        Note::CastRemoval => {
+            let fit = facts.value("film_render.convert.cast_fit");
+            if fit.is_null() {
+                "Find the base again to measure colour crossover.".into()
+            } else {
+                let conf = json::number(&fit["confidence"]);
+                if conf <= 1e-4 {
+                    "No reliable neutral tones found for crossover correction.".into()
+                } else {
+                    format!("Crossover measured ({:.0}% confidence).", (conf * 100.0).clamp(0.0, 100.0))
+                }
+            }
+        }
         Note::NegativeDaylight => {
             if facts.is_raw && json::string(facts.value("io.raw_white_balance.mode")) != "daylight" {
                 "Set White balance to Daylight for a negative on a daylight backlight; As shot can tint it.".into()
@@ -408,7 +421,8 @@ fn group_summary(facts: &InspectorFacts, index: usize, decimal: char) -> Option<
 /// A slider row's value, default, range and step, as now: the Exposure's
 /// range follows the match.
 /// Effective scanner default for nullable `lab_scan.*` sliders (`hypertone`,
-/// `tuning.*`), so the slider thumb tracks the chosen scanner's own preset.
+/// `tuning.*`), kept in lockstep with `spektrafilm_core::lab_scan::look::ScannerLook::base`
+/// so the slider thumb tracks the chosen scanner's own preset.
 fn lab_slider_default(facts: &InspectorFacts, path: &str) -> Option<f64> {
     let scanner = state::lab_scanner_id(&facts.state().params);
     let film = facts.stocks().iter().find(|s| !s.paper && s.id == facts.state().film);
@@ -417,32 +431,79 @@ fn lab_slider_default(facts: &InspectorFacts, path: &str) -> Option<f64> {
     match path {
         "lab_scan.hypertone" => Some(state::lab_default_hypertone(scanner, positive, bw)),
         "lab_scan.tuning.gamma" => Some(if bw {
-            if positive { 1.0 } else { match scanner { "frontier" => 1.30, "noritsu" => 1.10, _ => 1.15 } }
+            if positive { 1.0 } else { match scanner { "frontier" => 1.44, "noritsu" => 1.20, _ => 1.30 } }
         } else if positive {
             match scanner { "frontier" => 1.06, "noritsu" => 0.98, _ => 1.0 }
         } else {
-            match scanner { "frontier" => 1.35, "noritsu" => 1.15, _ => 1.20 }
+            match scanner { "frontier" => 1.46, "noritsu" => 1.24, _ => 1.32 }
         }),
-        "lab_scan.tuning.shoulder" => Some(if positive && !bw {
+        "lab_scan.tuning.shoulder" => Some(if bw {
+            match scanner { "frontier" => 1.6, "noritsu" => 2.5, _ => 2.2 }
+        } else if positive {
             match scanner { "frontier" => 2.2, "noritsu" => 2.8, _ => 3.0 }
         } else {
-            match scanner { "frontier" => 1.6, "noritsu" => 2.4, _ => 2.0 }
+            match scanner { "frontier" => 1.5, "noritsu" => 2.6, _ => 2.2 }
         }),
-        "lab_scan.tuning.toe" => Some(if positive && !bw {
+        "lab_scan.tuning.toe" => Some(if bw {
+            match scanner { "frontier" => 3.0, "noritsu" => 1.5, _ => 2.2 }
+        } else if positive {
             match scanner { "frontier" => 2.8, "noritsu" => 2.2, _ => 3.0 }
         } else {
-            match scanner { "frontier" => 2.6, "noritsu" => 1.5, _ => 2.0 }
+            match scanner { "frontier" => 3.2, "noritsu" => 1.45, _ => 2.2 }
         }),
-        "lab_scan.tuning.saturation" => Some(1.0),
-        "lab_scan.tuning.white" => Some(if positive && !bw {
+        "lab_scan.tuning.saturation" => Some(if bw || positive {
+            1.0
+        } else {
+            match scanner { "frontier" => 1.22, "noritsu" => 1.10, _ => 1.0 }
+        }),
+        "lab_scan.tuning.sat_damping" => Some(if bw {
+            0.0
+        } else if positive {
+            match scanner { "frontier" => 0.25, _ => 0.0 }
+        } else {
+            match scanner { "frontier" => 0.45, "noritsu" => 0.35, _ => 0.0 }
+        }),
+        "lab_scan.tuning.skin_protect" => Some(if bw {
+            0.0
+        } else if positive {
+            match scanner { "frontier" => 0.40, _ => 0.0 }
+        } else {
+            match scanner { "frontier" => 0.55, "noritsu" => 0.65, _ => 0.0 }
+        }),
+        "lab_scan.tuning.blue_protect" => Some(if bw {
+            0.0
+        } else if positive {
+            match scanner { "frontier" => 0.30, _ => 0.0 }
+        } else {
+            match scanner { "frontier" => 0.45, "noritsu" => 0.35, _ => 0.0 }
+        }),
+        "lab_scan.tuning.shadow_desat" => Some(if bw {
+            0.0
+        } else if positive {
+            match scanner { "frontier" => 0.10, _ => 0.0 }
+        } else {
+            match scanner { "frontier" => 0.25, "noritsu" => 0.15, _ => 0.0 }
+        }),
+        "lab_scan.tuning.highlight_desat" => Some(if bw {
+            0.0
+        } else if positive {
+            match scanner { "frontier" => 0.08, _ => 0.0 }
+        } else {
+            match scanner { "frontier" => 0.20, "noritsu" => 0.10, _ => 0.0 }
+        }),
+        "lab_scan.tuning.white" => Some(if bw {
+            match scanner { "frontier" => 0.97, "noritsu" => 0.99, _ => 0.985 }
+        } else if positive {
             match scanner { "frontier" => 0.985, _ => 0.995 }
         } else {
-            match scanner { "frontier" => 0.97, "noritsu" => 0.99, _ => 0.98 }
+            match scanner { "frontier" => 0.965, "noritsu" => 0.99, _ => 0.98 }
         }),
-        "lab_scan.tuning.black" => Some(if positive && !bw {
+        "lab_scan.tuning.black" => Some(if bw {
+            match scanner { "frontier" => 0.0010, "noritsu" => 0.0045, _ => 0.0020 }
+        } else if positive {
             match scanner { "frontier" => 0.0015, "noritsu" => 0.002, _ => 0.001 }
         } else {
-            match scanner { "frontier" => 0.0025, "noritsu" => 0.006, _ => 0.004 }
+            match scanner { "frontier" => 0.0010, "noritsu" => 0.0045, _ => 0.0020 }
         }),
         _ => None,
     }
@@ -550,10 +611,33 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
         }
         Kind::Slider(_) | Kind::BorderSlider(..) | Kind::ExposureOffset => {
             if let Some((value, default, low, high, step)) = slider_value(facts, &row.kind) {
-                if let Kind::Slider(Adjustment::Slider { title, path, .. }) = row.kind
-                    && let Some(bw) = state::bw_title(path)
-                {
-                    v.title = Cow::Borrowed(if facts.film_is_bw() { bw } else { title });
+                if let Kind::Slider(Adjustment::Slider { title, path, .. }) = row.kind {
+                    if let Some(bw) = state::bw_title(path) {
+                        v.title = Cow::Borrowed(if facts.film_is_bw() { bw } else { title });
+                    }
+                    if path == "film_render.convert.cast_removal" {
+                        let fit = facts.value("film_render.convert.cast_fit");
+                        let conf = if fit.is_null() { 0.0 } else { json::number(&fit["confidence"]) };
+                        if conf <= 1e-4 {
+                            v.enabled = false;
+                        }
+                    }
+                    if matches!(
+                        path,
+                        "lab_scan.tuning.sat_damping"
+                            | "lab_scan.tuning.skin_protect"
+                            | "lab_scan.tuning.blue_protect"
+                    ) {
+                        let sat_raw = facts.value("lab_scan.tuning.saturation");
+                        let eff_sat = if sat_raw.is_null() {
+                            lab_slider_default(facts, "lab_scan.tuning.saturation").unwrap_or(1.0)
+                        } else {
+                            json::number(sat_raw)
+                        };
+                        if eff_sat <= 1.0 + 1e-6 {
+                            v.enabled = false;
+                        }
+                    }
                 }
                 let position = ((value - low) / step).round() as isize;
                 let default_position = ((default - low) / step).round() as isize;

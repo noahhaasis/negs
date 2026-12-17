@@ -15,6 +15,13 @@ pub const MIDGRAY: f64 = 0.18;
 /// Contrast click multiplier (`1.08^contrast` on γ).
 pub const CONTRAST_STEP: f64 = 1.08;
 
+/// Midtone contrast shift per click (added to `midtone_contrast`, clamped to
+/// `[-0.45, 0.45]` so the variable-gamma curve stays strictly monotone).
+pub const MIDTONE_CONTRAST_STEP: f64 = 0.06;
+
+/// Half-width in stops around mid-grey where midtone contrast acts most strongly.
+pub const MIDTONE_CONTRAST_WIDTH: f64 = 1.5;
+
 /// Highlight/Shadow Soft↔Hard click multiplier (`1.25^clicks` on `p_s` / `p_t`).
 pub const KNEE_STEP: f64 = 1.25;
 
@@ -22,6 +29,33 @@ pub const KNEE_STEP: f64 = 1.25;
 /// Bounded well below 0.5 so even 100% HyperTone lifts blocked shadows and
 /// rescues bright highlights without ever inverting a bright orb or haloing.
 pub const HYPERTONE_MAX_GAIN: f64 = 0.35;
+
+/// Reference RMS density-stop spread for saturation damping (vibrance).
+const SAT_DAMPING_REF_STOPS: f64 = 1.2;
+
+/// Highlight colour-drain reach in stops below the white ceiling.
+const HIGHLIGHT_DRAIN_STOPS: f64 = 1.2;
+
+/// Shadow colour-drain onset and full-strength stops below mid-grey (`0.18`).
+/// Anchored to mid-grey rather than `black` so shadow cleanup behaves
+/// consistently even when the black floor is very low (`0.0002`–`0.001`).
+const SHADOW_DRAIN_START_STOPS: f64 = 2.5;
+const SHADOW_DRAIN_FULL_STOPS: f64 = 5.0;
+
+/// Linear Rec.709 (sRGB D65) -> Oklab LMS matrix (`M1_XYZ_TO_LMS * SRGB.rgb_to_xyz`),
+/// shared verbatim with `lab_scan.wgsl`.
+const REC709_TO_LMS: [[f64; 3]; 3] = [
+    [0.4121764592, 0.5362739743, 0.0514403723],
+    [0.2119091996, 0.6807178710, 0.1073998439],
+    [0.0883448141, 0.2818539631, 0.6302808688],
+];
+
+/// Oklab `M2` (cube-root LMS -> `(L, a, b)`), shared verbatim with `lab_scan.wgsl`.
+const LMS_TO_OKLAB: [[f64; 3]; 3] = [
+    [0.2104542553, 0.7936177850, -0.0040720468],
+    [1.9779984951, -2.4285922050, 0.4505937099],
+    [0.0259040371, 0.7827717662, -0.8086757660],
+];
 
 /// Broad film category for lab scanning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,12 +88,14 @@ impl FilmKind {
 }
 
 /// Resolved rendering parameters for one scanner on one film type, after
-/// combining the scanner preset with operator Contrast/Highlights/Shadows,
+/// combining the scanner preset with operator Contrast/Midtone/Highlights/Shadows,
 /// HyperTone, and any sparse custom tuning overrides.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScannerLook {
     /// Midtone slope γ in stop space.
     pub gamma: f64,
+    /// Variable-gamma midtone contrast pinned at mid-grey (`-0.45..=0.45`).
+    pub midtone_contrast: f64,
     /// Upper linear asymptote (white ceiling, e.g. 0.98).
     pub white: f64,
     /// Lower linear asymptote (black floor, e.g. 0.004).
@@ -72,10 +108,29 @@ pub struct ScannerLook {
     pub matrix: [[f64; 3]; 3],
     /// Shadow tint in stops `(R, G, B)` applied smoothly below mid-grey.
     pub shadow_tint: [f64; 3],
+    /// Midtone tint in stops `(R, G, B)` applied around mid-grey, easing out at extremes.
+    pub midtone_tint: [f64; 3],
     /// Highlight tint in stops `(R, G, B)` applied smoothly above mid-grey.
     pub highlight_tint: [f64; 3],
     /// Subtle overall tint for B&W scans (0 on colour).
     pub bw_tint: [f64; 3],
+    /// Subtractive dye saturation (`1.0` = neutral, `0.0..=2.0`).
+    pub subtractive_sat: f64,
+    /// Saturation damping / density-space vibrance (`0.0..=1.0`).
+    pub sat_damping: f64,
+    /// Skin-tone saturation protection (`0.0..=1.0`).
+    pub skin_protect: f64,
+    /// Blue/violet saturation protection (`0.0..=1.0`).
+    pub blue_protect: f64,
+    /// Deep-shadow colour drain toward neutral (`0.0..=1.0`).
+    pub shadow_desat: f64,
+    /// Near-white highlight colour drain toward neutral (`0.0..=1.0`).
+    pub highlight_desat: f64,
+    /// When true and `subtractive_sat > 1.0`, apply subtractive expansion before
+    /// the soft-clip curve so saturated highlights roll off smoothly into pastels.
+    pub sat_in_film: bool,
+    /// True for B&W film (skips colour-only saturation/protection/drain passes).
+    pub is_bw: bool,
     /// HyperTone local dynamic-range compression strength (`0..=1`).
     pub hypertone: f64,
 }
@@ -94,22 +149,67 @@ pub fn normalize_rows(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     })
 }
 
-/// Apply a density/stop-domain saturation factor `sat` (`1.0` = identity) on
-/// top of a row-normalized matrix: `S(sat) · M`, where every row still sums to 1.
-fn apply_saturation(m: [[f64; 3]; 3], sat: f64) -> [[f64; 3]; 3] {
-    let a = (1.0 - sat) / 3.0;
-    let s = [
-        [sat + a, a, a],
-        [a, sat + a, a],
-        [a, a, sat + a],
-    ];
-    let mut out = [[0.0; 3]; 3];
+/// Safe `smoothstep(lo, hi, x)` requiring `lo < hi` (matching WGSL constraints).
+#[inline]
+fn smoothstep(lo: f64, hi: f64, x: f64) -> f64 {
+    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Shortest angular distance in degrees on the 360° circle (`0..=180`).
+#[inline]
+fn hue_distance_deg(hue: f64, target: f64) -> f64 {
+    let d = (hue - target).rem_euclid(360.0);
+    if d > 180.0 { 360.0 - d } else { d }
+}
+
+/// Linear Rec.709 RGB -> Oklab `(L, a, b)`.
+#[inline]
+fn rec709_to_oklab(rgb: [f64; 3]) -> [f64; 3] {
+    let mut lms = [0.0; 3];
     for r in 0..3 {
-        for c in 0..3 {
-            out[r][c] = s[r][0] * m[0][c] + s[r][1] * m[1][c] + s[r][2] * m[2][c];
-        }
+        let v = REC709_TO_LMS[r][0] * rgb[0]
+            + REC709_TO_LMS[r][1] * rgb[1]
+            + REC709_TO_LMS[r][2] * rgb[2];
+        lms[r] = v.cbrt();
     }
-    normalize_rows(out)
+    [
+        LMS_TO_OKLAB[0][0] * lms[0] + LMS_TO_OKLAB[0][1] * lms[1] + LMS_TO_OKLAB[0][2] * lms[2],
+        LMS_TO_OKLAB[1][0] * lms[0] + LMS_TO_OKLAB[1][1] * lms[1] + LMS_TO_OKLAB[1][2] * lms[2],
+        LMS_TO_OKLAB[2][0] * lms[0] + LMS_TO_OKLAB[2][1] * lms[1] + LMS_TO_OKLAB[2][2] * lms[2],
+    ]
+}
+
+/// Oklab skin-tone and blue/violet protection weights in `[0, 1]`.
+/// Short-circuits cleanly for near-achromatic pixels so `atan2(0, 0)` is never called.
+#[inline]
+fn protection_weights(rgb: [f64; 3]) -> (f64, f64) {
+    let [l, a, b] = rec709_to_oklab(rgb);
+    let chroma = a.hypot(b);
+    if chroma <= 1e-6 {
+        return (0.0, 0.0);
+    }
+    let hue_deg = b.atan2(a).to_degrees().rem_euclid(360.0);
+
+    // Common noise-floor chroma ramp so near-greys never pick up noisy hue angles.
+    let w_noise = smoothstep(0.004, 0.015, chroma);
+
+    // Skin: Gaussian around Oklab ~50° (σ = 20°), moderate chroma window so vivid
+    // oranges/reds keep full saturation, smooth lightness window across skin tones.
+    let dh_skin = hue_distance_deg(hue_deg, 50.0);
+    let w_skin_hue = (-0.5 * (dh_skin / 20.0).powi(2)).exp();
+    let w_skin_chroma = w_noise * (1.0 - smoothstep(0.095, 0.155, chroma));
+    let w_skin_luma = smoothstep(0.10, 0.25, l) * (1.0 - smoothstep(0.85, 0.98, l));
+    let w_skin = w_skin_hue * w_skin_chroma * w_skin_luma;
+
+    // Blue/violet: full across Oklab 205°..285° (covering film cyan-blue skies,
+    // cobalt blues, pure Rec.709 blue, and violets), fading smoothly out over
+    // 180°..205° and 285°..310° so foliage greens (~140°–155°) are untouched.
+    let dh_blue = hue_distance_deg(hue_deg, 245.0);
+    let w_blue_hue = 1.0 - smoothstep(40.0, 65.0, dh_blue);
+    let w_blue = w_blue_hue * w_noise;
+
+    (w_skin, w_blue)
 }
 
 impl ScannerLook {
@@ -117,10 +217,11 @@ impl ScannerLook {
     pub fn base(model: LabScannerModel, kind: FilmKind) -> Self {
         match kind {
             FilmKind::ColorNegative => match model {
-                // Clean, faithful inversion with subtle cross-channel cleanup
+                // Clean, faithful reference with subtle cross-channel cleanup
                 // and balanced filmic roll-off.
                 LabScannerModel::Neutral => Self {
                     gamma: 1.32,
+                    midtone_contrast: 0.0,
                     white: 0.98,
                     black: 0.0020,
                     p_s: 2.2,
@@ -131,69 +232,109 @@ impl ScannerLook {
                         [-0.01, -0.04, 1.05],
                     ]),
                     shadow_tint: [0.0, 0.0, 0.0],
+                    midtone_tint: [0.0, 0.0, 0.0],
                     highlight_tint: [0.0, 0.0, 0.0],
                     bw_tint: [0.0, 0.0, 0.0],
+                    subtractive_sat: 1.0,
+                    sat_damping: 0.0,
+                    skin_protect: 0.0,
+                    blue_protect: 0.0,
+                    shadow_desat: 0.0,
+                    highlight_desat: 0.0,
+                    sat_in_film: false,
+                    is_bw: false,
                     hypertone: 0.0,
                 },
                 // Fujifilm Frontier SP-3000-inspired character:
-                // Snappier midtone S-curve, creamy highlight roll-off (low p_s),
-                // firm deep blacks (high p_t), richer emerald-leaning greens and
-                // golden-warm mids/highlights, subtle cool-cyan shadow depth.
+                // Snappier midtone punch, creamy pastel highlight roll-off (low p_s +
+                // sat_in_film), firm deep blacks (high p_t), richer subtractive dye
+                // colour with skin & blue guardrails, clean extremes, subtle emerald
+                // green separation, warm highlights, and cool-cyan shadow depth.
                 LabScannerModel::Frontier => Self {
-                    gamma: 1.50,
+                    gamma: 1.46,
+                    midtone_contrast: 0.12,
                     white: 0.965,
                     black: 0.0010,
                     p_s: 1.5,
                     p_t: 3.2,
                     matrix: normalize_rows([
-                        [1.16, -0.10, -0.06],
-                        [-0.08, 1.16, -0.08],
-                        [-0.04, -0.10, 1.14],
+                        [1.09, -0.06, -0.03],
+                        [-0.05, 1.10, -0.05],
+                        [-0.02, -0.06, 1.08],
                     ]),
-                    shadow_tint: [-0.08, 0.015, 0.065],
-                    highlight_tint: [0.045, 0.015, -0.06],
+                    shadow_tint: [-0.07, 0.015, 0.055],
+                    midtone_tint: [0.0, 0.0, 0.0],
+                    highlight_tint: [0.04, 0.015, -0.055],
                     bw_tint: [0.0, 0.0, 0.0],
+                    subtractive_sat: 1.22,
+                    sat_damping: 0.45,
+                    skin_protect: 0.55,
+                    blue_protect: 0.45,
+                    shadow_desat: 0.25,
+                    highlight_desat: 0.20,
+                    sat_in_film: true,
+                    is_bw: false,
                     hypertone: 0.35,
                 },
                 // Noritsu HS-1800-inspired character:
-                // Airier, editorial open-shadow curve (low p_t, crisp p_s),
-                // natural restrained greens, soft peachy skin separation,
-                // gentle warm-amber shadow lift and crisp clean highlights.
+                // Airier editorial open-shadow curve (low p_t, crisp p_s), gentle
+                // midtone snap, restrained subtractive saturation with strong skin
+                // protection, gentle warm-amber shadow lift, and crisp clean highlights.
                 LabScannerModel::Noritsu => Self {
                     gamma: 1.24,
+                    midtone_contrast: 0.04,
                     white: 0.99,
                     black: 0.0045,
                     p_s: 2.6,
                     p_t: 1.45,
                     matrix: normalize_rows([
-                        [1.07, -0.06, -0.01],
+                        [1.05, -0.04, -0.01],
                         [-0.02, 1.03, -0.01],
-                        [0.00, -0.05, 1.05],
+                        [0.00, -0.04, 1.04],
                     ]),
-                    shadow_tint: [0.045, 0.01, -0.055],
+                    shadow_tint: [0.04, 0.01, -0.05],
+                    midtone_tint: [0.0, 0.0, 0.0],
                     highlight_tint: [-0.015, 0.0, 0.015],
                     bw_tint: [0.0, 0.0, 0.0],
+                    subtractive_sat: 1.10,
+                    sat_damping: 0.35,
+                    skin_protect: 0.65,
+                    blue_protect: 0.35,
+                    shadow_desat: 0.15,
+                    highlight_desat: 0.10,
+                    sat_in_film: false,
+                    is_bw: false,
                     hypertone: 0.15,
                 },
             },
             FilmKind::BlackAndWhite { positive } => {
-                let (gamma, white, black, p_s, p_t, bw_tint, hypertone) = match model {
-                    LabScannerModel::Neutral => (1.30, 0.985, 0.0020, 2.2, 2.2, [0.0; 3], 0.0),
+                let (gamma, midtone_contrast, white, black, p_s, p_t, bw_tint, hypertone) = match model {
+                    LabScannerModel::Neutral => (1.30, 0.0, 0.985, 0.0020, 2.2, 2.2, [0.0; 3], 0.0),
                     LabScannerModel::Frontier => {
-                        (1.48, 0.97, 0.0010, 1.6, 3.0, [-0.01, -0.005, 0.015], 0.30)
+                        (1.44, 0.10, 0.97, 0.0010, 1.6, 3.0, [-0.01, -0.005, 0.015], 0.30)
                     }
-                    LabScannerModel::Noritsu => (1.20, 0.99, 0.0045, 2.5, 1.5, [0.0; 3], 0.15),
+                    LabScannerModel::Noritsu => (1.20, 0.03, 0.99, 0.0045, 2.5, 1.5, [0.0; 3], 0.15),
                 };
                 Self {
                     gamma: if positive { 1.0 } else { gamma },
+                    midtone_contrast: if positive { 0.0 } else { midtone_contrast },
                     white,
                     black,
                     p_s,
                     p_t,
                     matrix: IDENTITY,
                     shadow_tint: [0.0; 3],
+                    midtone_tint: [0.0; 3],
                     highlight_tint: [0.0; 3],
                     bw_tint,
+                    subtractive_sat: 1.0,
+                    sat_damping: 0.0,
+                    skin_protect: 0.0,
+                    blue_protect: 0.0,
+                    shadow_desat: 0.0,
+                    highlight_desat: 0.0,
+                    sat_in_film: false,
+                    is_bw: true,
                     hypertone: if positive { 0.0 } else { hypertone },
                 }
             }
@@ -202,18 +343,29 @@ impl ScannerLook {
             FilmKind::Slide => match model {
                 LabScannerModel::Neutral => Self {
                     gamma: 1.0,
+                    midtone_contrast: 0.0,
                     white: 0.995,
                     black: 0.001,
                     p_s: 3.0,
                     p_t: 3.0,
                     matrix: IDENTITY,
                     shadow_tint: [0.0; 3],
+                    midtone_tint: [0.0; 3],
                     highlight_tint: [0.0; 3],
                     bw_tint: [0.0; 3],
+                    subtractive_sat: 1.0,
+                    sat_damping: 0.0,
+                    skin_protect: 0.0,
+                    blue_protect: 0.0,
+                    shadow_desat: 0.0,
+                    highlight_desat: 0.0,
+                    sat_in_film: false,
+                    is_bw: false,
                     hypertone: 0.0,
                 },
                 LabScannerModel::Frontier => Self {
                     gamma: 1.06,
+                    midtone_contrast: 0.0,
                     white: 0.985,
                     black: 0.0015,
                     p_s: 2.2,
@@ -224,20 +376,39 @@ impl ScannerLook {
                         [-0.01, -0.02, 1.03],
                     ]),
                     shadow_tint: [-0.015, 0.0, 0.015],
+                    midtone_tint: [0.0; 3],
                     highlight_tint: [0.01, 0.0, -0.01],
                     bw_tint: [0.0; 3],
+                    subtractive_sat: 1.0,
+                    sat_damping: 0.25,
+                    skin_protect: 0.40,
+                    blue_protect: 0.30,
+                    shadow_desat: 0.10,
+                    highlight_desat: 0.08,
+                    sat_in_film: false,
+                    is_bw: false,
                     hypertone: 0.15,
                 },
                 LabScannerModel::Noritsu => Self {
                     gamma: 0.98,
+                    midtone_contrast: 0.0,
                     white: 0.995,
                     black: 0.002,
                     p_s: 2.8,
                     p_t: 2.2,
                     matrix: IDENTITY,
                     shadow_tint: [0.0; 3],
+                    midtone_tint: [0.0; 3],
                     highlight_tint: [0.0; 3],
                     bw_tint: [0.0; 3],
+                    subtractive_sat: 1.0,
+                    sat_damping: 0.0,
+                    skin_protect: 0.0,
+                    blue_protect: 0.0,
+                    shadow_desat: 0.0,
+                    highlight_desat: 0.0,
+                    sat_in_film: false,
+                    is_bw: false,
                     hypertone: 0.05,
                 },
             },
@@ -269,25 +440,45 @@ impl ScannerLook {
         if let Some(pt) = t.toe {
             look.p_t = (pt as f64).clamp(0.6, 8.0);
         }
-        if let Some(sat) = t.saturation {
-            if !kind.is_bw() {
-                look.matrix = apply_saturation(look.matrix, (sat as f64).clamp(0.0, 2.0));
+        if !kind.is_bw() {
+            if let Some(sat) = t.saturation {
+                look.subtractive_sat = (sat as f64).clamp(0.0, 2.0);
             }
-        }
-        if let Some(st) = t.shadow_tint {
-            if !kind.is_bw() {
+            if let Some(d) = t.sat_damping {
+                look.sat_damping = (d as f64).clamp(0.0, 1.0);
+            }
+            if let Some(sp) = t.skin_protect {
+                look.skin_protect = (sp as f64).clamp(0.0, 1.0);
+            }
+            if let Some(bp) = t.blue_protect {
+                look.blue_protect = (bp as f64).clamp(0.0, 1.0);
+            }
+            if let Some(sd) = t.shadow_desat {
+                look.shadow_desat = (sd as f64).clamp(0.0, 1.0);
+            }
+            if let Some(hd) = t.highlight_desat {
+                look.highlight_desat = (hd as f64).clamp(0.0, 1.0);
+            }
+            if let Some(sif) = t.sat_in_film {
+                look.sat_in_film = sif;
+            }
+            if let Some(st) = t.shadow_tint {
                 look.shadow_tint = st.map(|v| (v as f64).clamp(-0.3, 0.3));
             }
-        }
-        if let Some(ht) = t.highlight_tint {
-            if !kind.is_bw() {
+            if let Some(mt) = t.midtone_tint {
+                look.midtone_tint = mt.map(|v| (v as f64).clamp(-0.3, 0.3));
+            }
+            if let Some(ht) = t.highlight_tint {
                 look.highlight_tint = ht.map(|v| (v as f64).clamp(-0.3, 0.3));
             }
         }
 
-        // Operator Contrast and Highlight/Shadow Soft↔Hard steppers layer cleanly
-        // on top of either the scanner preset or custom base values.
+        // Operator Contrast, Midtone Contrast, and Highlight/Shadow Soft↔Hard
+        // steppers layer cleanly on top of either the scanner preset or custom base.
         look.gamma = (look.gamma * CONTRAST_STEP.powf(params.contrast as f64)).clamp(0.3, 3.5);
+        look.midtone_contrast =
+            (look.midtone_contrast + params.midtone_contrast as f64 * MIDTONE_CONTRAST_STEP)
+                .clamp(-0.45, 0.45);
         look.p_s = (look.p_s * KNEE_STEP.powf(params.highlights as f64)).clamp(0.5, 10.0);
         look.p_t = (look.p_t * KNEE_STEP.powf(params.shadows as f64)).clamp(0.5, 10.0);
 
@@ -330,8 +521,9 @@ impl ScannerLook {
         }
     }
 
-    /// Apply colour matrix, shadow/highlight tints, B&W tint, and soft-clip
-    /// tone curve to balanced/hypertone-adjusted scene stops `e` -> linear Rec.709 RGB.
+    /// Apply colour matrix, midtone contrast, 3-zone colour timing, soft-clip
+    /// tone curve, subtractive saturation (with damping + skin/blue protection),
+    /// and tone-end colour drain -> linear Rec.709 RGB.
     #[inline]
     pub fn apply(&self, e: [f64; 3]) -> [f64; 3] {
         // 1. Row-normalized 3×3 matrix in stop space (preserves all greys).
@@ -342,32 +534,120 @@ impl ScannerLook {
             m[2][0] * e[0] + m[2][1] * e[1] + m[2][2] * e[2],
         ];
 
-        // 2. Smooth shadow & highlight tints weighted by luminance stops (zero at mid-grey).
-        let luma = 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2];
-        if luma < 0.0 {
-            let t = (-luma / 2.5).clamp(0.0, 1.0);
-            let w = t * t;
+        // 2. Variable-gamma midtone contrast pinned at mid-grey (strictly monotone).
+        if self.midtone_contrast != 0.0 {
+            let mc = self.midtone_contrast * MIDTONE_CONTRAST_WIDTH;
             for c in 0..3 {
-                s[c] += w * self.shadow_tint[c];
-            }
-        } else if luma > 0.0 {
-            let t = (luma / 2.5).clamp(0.0, 1.0);
-            let w = t * t;
-            for c in 0..3 {
-                s[c] += w * self.highlight_tint[c];
+                s[c] += mc * (s[c] / MIDTONE_CONTRAST_WIDTH).tanh();
             }
         }
 
-        // 3. Optional subtle B&W lab tint.
-        for c in 0..3 {
-            s[c] += self.bw_tint[c];
+        // 3. Smooth C1 3-zone colour timing offset (computed separately so
+        //    pre-curve `sat_in_film` never amplifies scanner split-toning).
+        let mut tint_off = self.bw_tint;
+        if !self.is_bw {
+            let luma = 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2];
+            let w_sh = smoothstep(0.0, 2.5, -luma);
+            let w_hl = smoothstep(0.0, 2.5, luma);
+            let w_mid = 1.0 - w_sh - w_hl;
+            for c in 0..3 {
+                tint_off[c] += w_sh * self.shadow_tint[c]
+                    + w_mid * self.midtone_tint[c]
+                    + w_hl * self.highlight_tint[c];
+            }
         }
 
-        // 4. Soft-clip tone curve -> linear Rec.709 RGB.
-        [0, 1, 2].map(|c| {
-            let f = self.soft_clip(s[c]);
+        // 4. Base soft-clip tone curve -> linear Rec.709 RGB.
+        let y_base = [0, 1, 2].map(|c| {
+            let f = self.soft_clip(s[c] + tint_off[c]);
             MIDGRAY * f.exp2()
-        })
+        });
+
+        if self.is_bw {
+            return y_base;
+        }
+
+        let need_sat = (self.subtractive_sat - 1.0).abs() > 1e-6;
+        let need_drain = self.shadow_desat > 0.0 || self.highlight_desat > 0.0;
+        if !need_sat && !need_drain {
+            return y_base;
+        }
+
+        // 5. Subtractive dye saturation with damping and Oklab skin/blue protection.
+        let mut rec709 = y_base;
+        if need_sat {
+            let k_raw = self.subtractive_sat;
+            let k_eff = if k_raw >= 1.0 {
+                let d_base = y_base.map(|v| -v.max(1e-6).log2());
+                let d01 = d_base[0] - d_base[1];
+                let d12 = d_base[1] - d_base[2];
+                let d02 = d_base[0] - d_base[2];
+                let spread = ((d01 * d01 + d12 * d12 + d02 * d02) / 3.0).sqrt();
+                let r = spread / SAT_DAMPING_REF_STOPS;
+                let damp = 1.0 / (1.0 + self.sat_damping * r * r);
+                let mut excess = (k_raw - 1.0) * damp;
+                if self.skin_protect > 0.0 || self.blue_protect > 0.0 {
+                    let (w_skin, w_blue) = protection_weights(y_base);
+                    excess *= 1.0 - self.skin_protect * w_skin;
+                    excess *= 1.0 - self.blue_protect * w_blue;
+                }
+                1.0 + excess
+            } else {
+                k_raw
+            };
+
+            if k_eff > 1.0 {
+                if self.sat_in_film {
+                    // Expand untinted stop spread downward from brightest channel,
+                    // then add timing tints and run through soft_clip so bright
+                    // saturated highlights roll off smoothly into creamy pastels.
+                    let s_max = s[0].max(s[1]).max(s[2]);
+                    rec709 = [0, 1, 2].map(|c| {
+                        let s_sat = s_max - k_eff * (s_max - s[c]);
+                        MIDGRAY * self.soft_clip(s_sat + tint_off[c]).exp2()
+                    });
+                } else {
+                    // Post-curve subtractive dye deepening from the lightest channel.
+                    let d_base = y_base.map(|v| -v.max(1e-6).log2());
+                    let d_min = d_base[0].min(d_base[1]).min(d_base[2]);
+                    let d_white = -self.white.max(1e-6).log2();
+                    let d_black = -self.black.max(1e-6).log2();
+                    rec709 = [0, 1, 2].map(|c| {
+                        let d_sat = (d_min + k_eff * (d_base[c] - d_min)).clamp(d_white, d_black);
+                        (-d_sat).exp2()
+                    });
+                }
+            } else if k_eff < 1.0 {
+                // Intentional desaturation in linear Rec.709 preserves true luminance.
+                let y_lum = 0.2126 * y_base[0] + 0.7152 * y_base[1] + 0.0722 * y_base[2];
+                rec709 = [0, 1, 2].map(|c| y_lum + k_eff * (y_base[c] - y_lum));
+            }
+        }
+
+        // 6. Tone-end colour drain in linear Rec.709 using independent stop thresholds
+        //    so highlight drain never couples to `black` and preserves luminance.
+        if need_drain {
+            let y_lum = (0.2126 * rec709[0] + 0.7152 * rec709[1] + 0.0722 * rec709[2]).max(1e-6);
+            let mut drain = 0.0;
+            if self.highlight_desat > 0.0 {
+                let stops_below_white = (self.white / y_lum).max(1.0).log2();
+                let t_hl = 1.0 - smoothstep(0.0, HIGHLIGHT_DRAIN_STOPS, stops_below_white);
+                drain += self.highlight_desat * t_hl * t_hl;
+            }
+            if self.shadow_desat > 0.0 {
+                let stops_below_mid = (MIDGRAY / y_lum).max(1.0).log2();
+                let t_sh = smoothstep(SHADOW_DRAIN_START_STOPS, SHADOW_DRAIN_FULL_STOPS, stops_below_mid);
+                drain += self.shadow_desat * t_sh * t_sh;
+            }
+            drain = drain.clamp(0.0, 1.0);
+            if drain > 0.0 {
+                for c in 0..3 {
+                    rec709[c] = (rec709[c] + drain * (y_lum - rec709[c])).clamp(self.black, self.white);
+                }
+            }
+        }
+
+        rec709
     }
 }
 

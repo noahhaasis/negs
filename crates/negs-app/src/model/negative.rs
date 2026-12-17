@@ -207,21 +207,36 @@ fn read_roll_frame(
     if !frame.looks_negative {
         return Ok(frame);
     }
+    let bounds = neg::bounds(&found["picture"]).map(|b| ("bounds", b));
     if json::boolean(&found["found"]) {
         frame.changes.push(("film_render.base".into(), found["base"].clone()));
         frame.changes.push(("film_render.convert.exposure_compensation_ev".into(), found["exposure_ev"].clone()));
+        // Frame used its own detected base & exposure, matching `found["cast_fit"]`.
+        frame.changes.push(("film_render.convert.cast_fit".into(), found["cast_fit"].clone()));
     } else {
         let light = |f: Option<&crate::photo_facts::PhotoFacts>| f.map_or((None, None, None), |f| (f.exposure, f.aperture, f.iso));
         let own = crate::photo_facts::PhotoFacts::read(photo);
         let stops = neg::scan_stops(light(own.as_ref()), light(facts));
         let ev = neg::exposure_ev(json::number(reference.value("film_render.convert.exposure_compensation_ev")), stops);
         frame.changes.push(("film_render.convert.exposure_compensation_ev".into(), json!(ev)));
+        // Rebate-free roll frames inherit the reference base and EXIF-adjusted
+        // exposure, so measure crossover against those settled params instead
+        // of reusing the fallback-base fit returned by `negative_base`.
+        let mut settled = joined.params.clone();
+        for (path, value) in &frame.changes {
+            json::set(&mut settled, path, value.clone());
+        }
+        let cast_fit = ask("negative_cast", &settled, bounds.clone())
+            .ok()
+            .map(|r| r["cast_fit"].clone())
+            .filter(|v| !v.is_null())
+            .unwrap_or(Value::Null);
+        frame.changes.push(("film_render.convert.cast_fit".into(), cast_fit));
     }
     let mut metered = joined.params.clone();
     for (path, value) in &frame.changes {
         json::set(&mut metered, path, value.clone());
     }
-    let bounds = neg::bounds(&found["picture"]).map(|b| ("bounds", b));
     if let Ok(result) = ask("negative_meter", &metered, bounds) {
         if !result["print_exposure"].is_null() {
             frame.changes.push(("enlarger.print_exposure".into(), result["print_exposure"].clone()));
@@ -561,6 +576,7 @@ impl Model {
                 let mut changes: Vec<(String, Value)> = vec![
                     ("film_render.base".into(), reply["base"].clone()),
                     ("film_render.convert.exposure_compensation_ev".into(), reply["exposure_ev"].clone()),
+                    ("film_render.convert.cast_fit".into(), reply["cast_fit"].clone()),
                     ("enlarger.m_filter_shift".into(), reply["m_filter_shift"].clone()),
                     ("enlarger.y_filter_shift".into(), reply["y_filter_shift"].clone()),
                 ];

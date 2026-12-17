@@ -2434,8 +2434,8 @@ impl CudaBackend {
         p: &FilmChainParams<'_>,
     ) -> Result<Option<ImageBuf>, Box<dyn std::error::Error + Send + Sync>> {
         // TODO(ticket 33): a CUDA convert kernel. Until then a scanned
-        // negative renders per stage, its conversion on the CPU.
-        if matches!(p.front, FrontPass::ConvertFilm(_)) {
+        // negative or lab scan renders per stage on the CPU.
+        if matches!(p.front, FrontPass::ConvertFilm(_)) || p.lab_scan.is_some() {
             return Ok(None);
         }
         let image = p.image;

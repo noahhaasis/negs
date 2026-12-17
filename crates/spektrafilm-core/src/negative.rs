@@ -22,7 +22,7 @@ use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{from_f64, to_f64};
 
 use crate::convert::{base_verdict, fit_base_params, levenberg_marquardt_with_step, sample_point_rgb, BaseVerdict};
-use crate::params::{FilmBaseParams, RuntimeParams};
+use crate::params::{ConvertCastChannel, ConvertCastFit, FilmBaseParams, RuntimeParams};
 use crate::pipeline::Pipeline;
 use crate::print_balance::MIDGRAY;
 use crate::profile::Profile;
@@ -449,6 +449,457 @@ fn mean_rgb(image: &ImageBuf) -> [f64; 3] {
     }
     let n = (image.data.len() / 3).max(1) as f64;
     acc.map(|v| v / n)
+}
+
+/// `frame` read back to raw physical film density (bypassing any frozen `cast_fit`).
+fn frame_density_raw(pipeline: &Pipeline, frame: &ImageBuf) -> ImageBuf {
+    let mut density = frame.clone();
+    crate::stages::filming::decode_input_cctf(&mut density, &pipeline.params);
+    pipeline.film_converter().convert_image_raw(&mut density);
+    density
+}
+
+/// Long-edge grid size for 3-band cast-removal block-median analysis.
+const CAST_GRID_LONG: usize = 64;
+/// Minimum selected blocks required per band to trust a neutral reference.
+const CAST_MIN_BAND_BLOCKS: usize = 12;
+/// Lowest-chroma quantile kept per tonal band as near-neutral candidates.
+const CAST_CHROMA_QUANTILE: f64 = 0.20;
+/// Loose Pass-1 median chroma ceiling (stops) before rough affine alignment.
+const CAST_PASS1_CHROMA_CAP: f64 = 1.15;
+/// Strict Pass-2 median chroma ceiling (stops) after rough affine alignment.
+const CAST_PASS2_CHROMA_CAP: f64 = 0.28;
+/// Maximum clamped per-band crossover residual (density units).
+const CAST_MAX_RESIDUAL: f64 = 0.35;
+/// Allowed density-curve derivative range `[MIN_SLOPE, MAX_SLOPE]` guaranteeing
+/// global monotonicity and safe clear-film bridging.
+const CAST_MIN_SLOPE: f64 = 0.45;
+const CAST_MAX_SLOPE: f64 = 1.80;
+
+#[inline]
+fn rms_chroma3(r: f64, g: f64, b: f64) -> f64 {
+    let rg = r - g;
+    let gb = g - b;
+    let rb = r - b;
+    ((rg * rg + gb * gb + rb * rb) / 3.0).sqrt()
+}
+
+fn median_f64(vals: &mut [f64]) -> f64 {
+    let n = vals.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let mid = n / 2;
+    *vals.select_nth_unstable_by(mid, f64::total_cmp).1
+}
+
+fn quantile_f64(vals: &mut [f64], q: f64) -> f64 {
+    let n = vals.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let idx = ((q.clamp(0.0, 1.0) * (n - 1) as f64).round() as usize).min(n - 1);
+    *vals.select_nth_unstable_by(idx, f64::total_cmp).1
+}
+
+struct CastBlock {
+    cmy: [f64; 3],
+    stops: [f64; 3],
+    luma: f64,
+}
+
+struct BandSelection {
+    indices: Vec<usize>,
+    median_chroma: f64,
+}
+
+fn select_band(
+    u_vals: &[f64],
+    chroma: &[f64],
+    lo: f64,
+    hi: f64,
+    cap: f64,
+) -> Option<BandSelection> {
+    let mut pairs: Vec<(f64, usize)> = Vec::new();
+    for (i, (&u, &c)) in u_vals.iter().zip(chroma).enumerate() {
+        if u >= lo && u <= hi {
+            pairs.push((c, i));
+        }
+    }
+    if pairs.len() < CAST_MIN_BAND_BLOCKS {
+        return None;
+    }
+    let nsel = ((pairs.len() as f64 * CAST_CHROMA_QUANTILE).ceil() as usize)
+        .max(CAST_MIN_BAND_BLOCKS)
+        .min(pairs.len());
+    pairs.select_nth_unstable_by(nsel - 1, |a, b| a.0.total_cmp(&b.0));
+    pairs.truncate(nsel);
+    let mut chs: Vec<f64> = pairs.iter().map(|(c, _)| *c).collect();
+    let med = median_f64(&mut chs);
+    if med > cap {
+        return None;
+    }
+    Some(BandSelection {
+        indices: pairs.into_iter().map(|(_, i)| i).collect(),
+        median_chroma: med,
+    })
+}
+
+fn band_median_stops(blocks: &[CastBlock], indices: &[usize]) -> [f64; 3] {
+    let mut out = [0.0; 3];
+    let mut buf = Vec::with_capacity(indices.len());
+    for c in 0..3 {
+        buf.clear();
+        for &idx in indices {
+            buf.push(blocks[idx].stops[c]);
+        }
+        out[c] = median_f64(&mut buf);
+    }
+    out
+}
+
+/// Per-block density and neutral-axis density error computed before taking
+/// the band median so intra-band luminance spread never mixes bright R with dark G.
+fn band_median_density_and_err(
+    blocks: &[CastBlock],
+    indices: &[usize],
+    axis: &NeutralAxis,
+    channel: usize,
+) -> (f64, f64) {
+    let mut ds = Vec::with_capacity(indices.len());
+    let mut errs = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        let b = &blocks[idx];
+        let d_ideal = axis.density([b.stops[1]; 3])[channel];
+        ds.push(b.cmy[channel]);
+        errs.push(d_ideal - b.cmy[channel]);
+    }
+    (median_f64(&mut ds), median_f64(&mut errs))
+}
+
+fn max_safe_scale(a: f64, b: f64, d_mid: f64, u_lo: f64, u_hi: f64) -> f64 {
+    let d_lo = (d_mid + u_lo).max(1e-4);
+    let k_lo = a + 2.0 * b * u_lo;
+    let k_hi = a + 2.0 * b * u_hi;
+    // Endpoint derivative at d=0 of the C1 quadratic bridge on [0, d_lo]:
+    //   m0(scale) = 2 * (y_lo / d_lo) - slope_lo = 1 + scale * k_m0
+    // Bounding m0 in [0.35, 2.50] guarantees the bridge never amplifies thin
+    // film fog/rebate noise above 2.5x or drops below 0.35x at any slider level.
+    let k_m0 = 2.0 * (a * u_lo + b * u_lo * u_lo) / d_lo - k_lo;
+    let mut alpha = 1.0f64;
+    for k in [k_lo, k_hi] {
+        if !k.is_finite() {
+            return 0.0;
+        }
+        if k < -1e-9 {
+            alpha = alpha.min((1.0 - CAST_MIN_SLOPE) / (-k));
+        } else if k > 1e-9 {
+            alpha = alpha.min((CAST_MAX_SLOPE - 1.0) / k);
+        }
+    }
+    if !k_m0.is_finite() {
+        return 0.0;
+    }
+    if k_m0 < -1e-9 {
+        alpha = alpha.min((1.0 - 0.35) / (-k_m0));
+    } else if k_m0 > 1e-9 {
+        alpha = alpha.min((2.50 - 1.0) / k_m0);
+    }
+    alpha.clamp(0.0, 1.0)
+}
+
+fn fit_cast_channel(
+    blocks: &[CastBlock],
+    sh: &BandSelection,
+    mid: &BandSelection,
+    hl: Option<&BandSelection>,
+    axis: &NeutralAxis,
+    channel: usize,
+) -> Option<(ConvertCastChannel, f64)> {
+    let (d_mid, err_mid) = band_median_density_and_err(blocks, &mid.indices, axis, channel);
+    if !(d_mid > 0.08) || !d_mid.is_finite() {
+        return None;
+    }
+    let (d_sh, err_sh_raw) = band_median_density_and_err(blocks, &sh.indices, axis, channel);
+    let u_sh = d_sh - d_mid;
+    if !(u_sh <= -0.05) {
+        return None;
+    }
+    let err_sh = (err_sh_raw - err_mid).clamp(-CAST_MAX_RESIDUAL, CAST_MAX_RESIDUAL);
+
+    let hl_fit = hl.and_then(|sel| {
+        let (d_hl, err_hl_raw) = band_median_density_and_err(blocks, &sel.indices, axis, channel);
+        let u_hl = d_hl - d_mid;
+        if u_hl >= 0.05 {
+            let err_hl = (err_hl_raw - err_mid).clamp(-CAST_MAX_RESIDUAL, CAST_MAX_RESIDUAL);
+            Some((u_hl, err_hl))
+        } else {
+            None
+        }
+    });
+
+    let u_lo = u_sh.max(0.05 - d_mid).min(-0.05);
+    let (mut a, mut b, u_hi) = if let Some((u_hl, err_hl)) = hl_fit {
+        let det = u_sh * u_hl * (u_hl - u_sh);
+        if u_sh <= -0.09 && u_hl >= 0.09 && det.abs() > 1e-9 {
+            let b_raw = (err_hl * u_sh - err_sh * u_hl) / det;
+            let b = b_raw.clamp(-0.65, 0.65);
+            let a = if (b - b_raw).abs() < 1e-12 {
+                (err_sh * u_hl * u_hl - err_hl * u_sh * u_sh) / det
+            } else {
+                (u_sh * (err_sh - b * u_sh * u_sh) + u_hl * (err_hl - b * u_hl * u_hl))
+                    / (u_sh * u_sh + u_hl * u_hl)
+            };
+            (a, b, u_hl.max(0.05))
+        } else {
+            ((err_hl - err_sh) / (u_hl - u_sh), 0.0, u_hl.max(0.05))
+        }
+    } else {
+        // Without neutral highlights, keep positive-side slope conservative so
+        // shadow-only fits don't extrapolate aggressively into bright highlights.
+        (err_sh / u_sh, 0.0, (-u_lo).max(0.15))
+    };
+
+    // Enforce global monotonicity and C1 clear-film bridge slope bounds.
+    // If strong curvature forces excessive damping, relax quadratic curvature first.
+    let mut alpha = max_safe_scale(a, b, d_mid, u_lo, u_hi);
+    if b != 0.0 && alpha < 0.5 {
+        let a_lin = if let Some((u_hl, err_hl)) = hl_fit {
+            (err_hl - err_sh) / (u_hl - u_sh)
+        } else {
+            err_sh / u_sh
+        };
+        let b_half = 0.5 * b;
+        let alpha_half = max_safe_scale(a, b_half, d_mid, u_lo, u_hi);
+        if alpha_half >= 0.5 {
+            b = b_half;
+            alpha = alpha_half;
+        } else {
+            a = a_lin;
+            b = 0.0;
+            alpha = max_safe_scale(a, b, d_mid, u_lo, u_hi);
+        }
+    }
+    a *= alpha;
+    b *= alpha;
+
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    Some((ConvertCastChannel { d_mid, a, b, u_lo, u_hi }, -u_sh))
+}
+
+/// Measures per-channel 3-band neutral-axis colour crossover on a real negative
+/// scan (`frame`, small, in its input CCTF) inside `bounds`.
+///
+/// Always reads raw physical densities (bypassing any existing `cast_fit` in
+/// `params`) so re-detecting the base is idempotent. Returns a frozen
+/// [`ConvertCastFit`] with `confidence` in `[0, 1]` that corrects red/cyan and
+/// blue/yellow slope/curvature crossover relative to green while preserving
+/// clear film (`d = 0 -> 0`) and anchoring midtones (`d = d_mid -> d_mid`).
+pub fn measure_cast(
+    film: Profile,
+    print: Profile,
+    params: &RuntimeParams,
+    data_dir: &Path,
+    frame: &ImageBuf,
+    bounds: &PictureBounds,
+) -> Result<ConvertCastFit, String> {
+    let mut raw_params = params.clone();
+    raw_params.film_render.convert.cast_fit = None;
+    raw_params.film_render.convert.cast_removal = 0.0;
+    let pipeline = balance_pipeline(film, print, &raw_params, data_dir)?;
+    let axis = NeutralAxis::new(&pipeline);
+    let density = frame_density_raw(&pipeline, frame);
+    let range = pipeline.film_converter().density_range();
+
+    let (w, h) = (density.width as usize, density.height as usize);
+    let (xs, ys) = bounds.pixels(w, h);
+    let pw = xs.len();
+    let ph = ys.len();
+    let block_px = (pw.max(ph) / CAST_GRID_LONG).max(1);
+    let gx = pw.div_ceil(block_px);
+    let gy = ph.div_ceil(block_px);
+
+    let mut blocks: Vec<CastBlock> = Vec::with_capacity(gx * gy);
+    let mut ch_buf = [[0.0f64; 25]; 3];
+    for by in 0..gy {
+        let y0 = ys.start + by * block_px;
+        let y1 = (y0 + block_px).min(ys.end);
+        for bx in 0..gx {
+            let x0 = xs.start + bx * block_px;
+            let x1 = (x0 + block_px).min(xs.end);
+            let bw = x1 - x0;
+            let bh = y1 - y0;
+            let sx_n = bw.min(5);
+            let sy_n = bh.min(5);
+            let mut total = 0usize;
+            let mut valid = 0usize;
+            for sy in 0..sy_n {
+                let py = y0 + (sy * bh) / sy_n;
+                for sx in 0..sx_n {
+                    let px = x0 + (sx * bw) / sx_n;
+                    let idx = (py * w + px) * 3;
+                    let cmy = [0, 1, 2].map(|c| to_f64(density.data[idx + c]));
+                    total += 1;
+                    if picture_density(cmy, range) {
+                        for c in 0..3 {
+                            ch_buf[c][valid] = cmy[c];
+                        }
+                        valid += 1;
+                    }
+                }
+            }
+            if valid == 0 || 2 * valid < total {
+                continue;
+            }
+            let cmy = [0, 1, 2].map(|c| median_f64(&mut ch_buf[c][..valid]));
+            let stops = axis.stops(cmy);
+            // Exclude blocks clipped at NeutralAxis's STOPS bounds (which report fake 0 chroma).
+            if stops.iter().any(|&s| s <= STOPS.0 + 0.05 || s >= STOPS.1 - 0.05) {
+                continue;
+            }
+            let luma = 0.2126 * stops[0] + 0.7152 * stops[1] + 0.0722 * stops[2];
+            blocks.push(CastBlock { cmy, stops, luma });
+        }
+    }
+
+    if blocks.len() < 48 {
+        return Ok(ConvertCastFit::default());
+    }
+
+    let mut lumas: Vec<f64> = blocks.iter().map(|b| b.luma).collect();
+    let p2 = quantile_f64(&mut lumas, 0.02);
+    let p98 = quantile_f64(&mut lumas, 0.98);
+    let span = p98 - p2;
+    if !(span >= 0.8) {
+        return Ok(ConvertCastFit::default());
+    }
+
+    let u_vals: Vec<f64> = blocks.iter().map(|b| (b.luma - p2) / span).collect();
+    let chroma1: Vec<f64> = blocks
+        .iter()
+        .map(|b| rms_chroma3(b.stops[0], b.stops[1], b.stops[2]))
+        .collect();
+
+    // Pass 1: loose neutral selection in Shadow & Midtone bands.
+    let Some(sh1) = select_band(&u_vals, &chroma1, 0.10, 0.30, CAST_PASS1_CHROMA_CAP) else {
+        return Ok(ConvertCastFit::default());
+    };
+    let Some(mid1) = select_band(&u_vals, &chroma1, 0.40, 0.60, CAST_PASS1_CHROMA_CAP) else {
+        return Ok(ConvertCastFit::default());
+    };
+
+    let sh1_s = band_median_stops(&blocks, &sh1.indices);
+    let mid1_s = band_median_stops(&blocks, &mid1.indices);
+
+    let mut p1_slope = [1.0f64; 3];
+    let mut p1_off = [0.0f64; 3];
+    for ch in [0usize, 2usize] {
+        let du = mid1_s[ch] - sh1_s[ch];
+        let s = if du.abs() >= 0.35 {
+            ((mid1_s[1] - sh1_s[1]) / du).clamp(0.70, 1.45)
+        } else {
+            1.0
+        };
+        p1_slope[ch] = s;
+        p1_off[ch] = mid1_s[1] - s * mid1_s[ch];
+    }
+
+    // Pass 2: re-measure chroma after Pass-1 rough alignment so strong global
+    // casts or linear crossover don't disqualify genuine neutral surfaces.
+    let chroma2: Vec<f64> = blocks
+        .iter()
+        .map(|b| {
+            let sr = p1_slope[0] * b.stops[0] + p1_off[0];
+            let sg = b.stops[1];
+            let sb = p1_slope[2] * b.stops[2] + p1_off[2];
+            rms_chroma3(sr, sg, sb)
+        })
+        .collect();
+
+    let Some(sh2) = select_band(&u_vals, &chroma2, 0.10, 0.30, CAST_PASS2_CHROMA_CAP) else {
+        return Ok(ConvertCastFit::default());
+    };
+    let Some(mid2) = select_band(&u_vals, &chroma2, 0.40, 0.60, CAST_PASS2_CHROMA_CAP) else {
+        return Ok(ConvertCastFit::default());
+    };
+    let hl2 = select_band(&u_vals, &chroma2, 0.70, 0.90, CAST_PASS2_CHROMA_CAP);
+
+    // Measure neutral-cluster tightness against Pass 2's own (sh2, mid2) line
+    // so a rough Pass-1 pre-alignment never artificially depresses confidence.
+    let sh2_s = band_median_stops(&blocks, &sh2.indices);
+    let mid2_s = band_median_stops(&blocks, &mid2.indices);
+    let mut p2_slope = [1.0f64; 3];
+    let mut p2_off = [0.0f64; 3];
+    for ch in [0usize, 2usize] {
+        let du = mid2_s[ch] - sh2_s[ch];
+        let s = if du.abs() >= 0.35 {
+            ((mid2_s[1] - sh2_s[1]) / du).clamp(0.60, 1.65)
+        } else {
+            1.0
+        };
+        p2_slope[ch] = s;
+        p2_off[ch] = mid2_s[1] - s * mid2_s[ch];
+    }
+    let band_residual_chroma = |indices: &[usize]| -> f64 {
+        let mut res: Vec<f64> = indices
+            .iter()
+            .map(|&idx| {
+                let b = &blocks[idx];
+                rms_chroma3(
+                    p2_slope[0] * b.stops[0] + p2_off[0],
+                    b.stops[1],
+                    p2_slope[2] * b.stops[2] + p2_off[2],
+                )
+            })
+            .collect();
+        median_f64(&mut res)
+    };
+    let c2_worst = band_residual_chroma(&sh2.indices).max(band_residual_chroma(&mid2.indices));
+    let tight = (1.0 - ((c2_worst - 0.06).max(0.0)) / (CAST_PASS2_CHROMA_CAP - 0.06)).clamp(0.0, 1.0);
+    let min_n = sh2.indices.len().min(mid2.indices.len()) as f64;
+    let support = min_n / (min_n + 12.0);
+    let min_c1 = sh1.median_chroma.min(mid1.median_chroma);
+    let raw_sanity = 1.0 - 0.50 * ((min_c1 - 0.70) / 0.45).clamp(0.0, 1.0);
+
+    // Compare shadow-vs-midtone neutral deviation in density units rather than
+    // stops so curved film shoulders don't falsely penalize valid overexposed scans.
+    let spread_d = [0usize, 2usize]
+        .into_iter()
+        .map(|c| {
+            let (_, e_sh) = band_median_density_and_err(&blocks, &sh2.indices, &axis, c);
+            let (_, e_mid) = band_median_density_and_err(&blocks, &mid2.indices, &axis, c);
+            (e_mid - e_sh).abs()
+        })
+        .fold(0.0f64, f64::max);
+    let agree = 1.0 - ((spread_d - 0.25) / 0.30).clamp(0.0, 1.0);
+
+    // Fit both channels together so a degenerate baseline on one channel fades
+    // both smoothly instead of correcting red while leaving blue untouched.
+    let Some((r, base_r)) = fit_cast_channel(&blocks, &sh2, &mid2, hl2.as_ref(), &axis, 0) else {
+        return Ok(ConvertCastFit::default());
+    };
+    let Some((b, base_b)) = fit_cast_channel(&blocks, &sh2, &mid2, hl2.as_ref(), &axis, 2) else {
+        return Ok(ConvertCastFit::default());
+    };
+    // Portra/C-41 film gamma is ~0.55 (~0.16 density/stop), so 0.10 density is
+    // already a ~0.6-stop shadow baseline; ramp smoothly over 0.04..0.10.
+    let baseline_w = ((base_r.min(base_b) - 0.04) / 0.06).clamp(0.0, 1.0);
+    let hl_w = match hl2.as_ref() {
+        Some(sel) => {
+            let n = sel.indices.len() as f64;
+            0.75 + 0.25 * (n / (n + 8.0))
+        }
+        None => 0.75,
+    };
+
+    let confidence = (tight * support * raw_sanity * agree * baseline_w * hl_w).clamp(0.0, 1.0);
+    if !(confidence > 1e-4) {
+        return Ok(ConvertCastFit::default());
+    }
+
+    Ok(ConvertCastFit { confidence, r, b })
 }
 
 /// The grey the auto printer prints as mid-grey for `metered`: on the

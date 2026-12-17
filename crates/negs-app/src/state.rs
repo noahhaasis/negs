@@ -701,8 +701,8 @@ pub fn lab_default_hypertone(scanner: &str, positive: bool, bw: bool) -> f64 {
             0.0
         } else {
             match scanner {
-                "frontier" => 0.25,
-                "noritsu" => 0.10,
+                "frontier" => 0.30,
+                "noritsu" => 0.15,
                 _ => 0.0,
             }
         }
@@ -714,8 +714,8 @@ pub fn lab_default_hypertone(scanner: &str, positive: bool, bw: bool) -> f64 {
         }
     } else {
         match scanner {
-            "frontier" => 0.30,
-            "noritsu" => 0.10,
+            "frontier" => 0.35,
+            "noritsu" => 0.15,
             _ => 0.0,
         }
     }
@@ -747,15 +747,46 @@ pub const LAB_TUNING_PATHS: &[&str] = &[
     "lab_scan.tuning.shoulder",
     "lab_scan.tuning.toe",
     "lab_scan.tuning.saturation",
+    "lab_scan.tuning.sat_damping",
+    "lab_scan.tuning.skin_protect",
+    "lab_scan.tuning.blue_protect",
+    "lab_scan.tuning.shadow_desat",
+    "lab_scan.tuning.highlight_desat",
+    "lab_scan.tuning.sat_in_film",
+    "lab_scan.tuning.shadow_tint",
+    "lab_scan.tuning.midtone_tint",
+    "lab_scan.tuning.highlight_tint",
     "lab_scan.tuning.white",
     "lab_scan.tuning.black",
 ];
+
+/// True when a `lab_scan.tuning.*` path only applies to colour film.
+pub fn lab_tuning_color_only(path: &str) -> bool {
+    matches!(
+        path,
+        "lab_scan.tuning.saturation"
+            | "lab_scan.tuning.sat_damping"
+            | "lab_scan.tuning.skin_protect"
+            | "lab_scan.tuning.blue_protect"
+            | "lab_scan.tuning.shadow_desat"
+            | "lab_scan.tuning.highlight_desat"
+            | "lab_scan.tuning.sat_in_film"
+            | "lab_scan.tuning.shadow_tint"
+            | "lab_scan.tuning.midtone_tint"
+            | "lab_scan.tuning.highlight_tint"
+    )
+}
 
 pub const LAB_TUNING_SLIDERS: &[Adjustment] = &[
     slider("Gamma", "lab_scan.tuning.gamma", 0.6, 2.2, 0.02),
     slider("Shoulder", "lab_scan.tuning.shoulder", 0.8, 5.0, 0.05),
     slider("Toe", "lab_scan.tuning.toe", 0.8, 5.0, 0.05),
-    slider("Separation", "lab_scan.tuning.saturation", 0.5, 1.6, 0.02),
+    slider("Saturation", "lab_scan.tuning.saturation", 0.0, 2.0, 0.02),
+    slider("Vibrance damping", "lab_scan.tuning.sat_damping", 0.0, 1.0, 0.02),
+    slider("Skin protection", "lab_scan.tuning.skin_protect", 0.0, 1.0, 0.02),
+    slider("Blue protection", "lab_scan.tuning.blue_protect", 0.0, 1.0, 0.02),
+    slider("Shadow desat", "lab_scan.tuning.shadow_desat", 0.0, 1.0, 0.02),
+    slider("Highlight desat", "lab_scan.tuning.highlight_desat", 0.0, 1.0, 0.02),
     slider("White ceiling", "lab_scan.tuning.white", 0.85, 0.999, 0.005),
     slider("Black floor", "lab_scan.tuning.black", 0.0005, 0.04, 0.0005),
 ];

@@ -228,6 +228,19 @@ enum Command {
         #[serde(default)]
         bounds: Option<[f64; 4]>,
     },
+    /// Measures 3-band neutral-axis crossover on this negative using the
+    /// caller's settled base and exposure (`negative::measure_cast`): used by
+    /// roll frames that inherit the reference frame's base and EXIF exposure.
+    NegativeCast {
+        input: PathBuf,
+        #[serde(default)]
+        source_generation: u64,
+        film: String,
+        paper: String,
+        params: Box<RuntimeParams>,
+        #[serde(default)]
+        bounds: Option<[f64; 4]>,
+    },
     /// The print exposure alone for this frame, metered as `negative_auto`
     /// meters it, keeping the enlarger's filtration
     /// (`negative::meter_print_exposure`): a darkroom roll shares its
@@ -986,9 +999,19 @@ impl Session {
         let found = spektrafilm_core::negative::detect_base(&film, &read, &frame, point.map(|[x, y]| (x, y))).map_err(anyhow::Error::msg)?;
         read.film_render.base = found.base.clone();
         read.film_render.convert.exposure_compensation_ev = found.exposure_ev;
+        let bounds = found
+            .verdict
+            .picture
+            .as_ref()
+            .and_then(|p| spektrafilm_core::negative::PictureBounds::new([p.x0, p.y0, p.x1, p.y1]).ok())
+            .unwrap_or_default();
+        let cast_fit = spektrafilm_core::negative::measure_cast(film.clone(), paper.clone(), &read, data, &frame, &bounds)
+            .map_err(anyhow::Error::msg)?;
+        read.film_render.convert.cast_fit = Some(cast_fit);
         let neutral = spektrafilm_core::negative::neutral_balance(film, paper, &read, data).map_err(anyhow::Error::msg)?;
         params.film_render.base = found.base;
         params.film_render.convert.exposure_compensation_ev = found.exposure_ev;
+        params.film_render.convert.cast_fit = Some(cast_fit);
         (params.enlarger.m_filter_shift, params.enlarger.y_filter_shift) = (neutral.m_filter_shift as f32, neutral.y_filter_shift as f32);
         Ok(())
     }
@@ -1184,6 +1207,15 @@ impl Session {
                 let found = spektrafilm_core::negative::detect_base(&film, &params, &frame, point).map_err(anyhow::Error::msg)?;
                 params.film_render.base = found.base.clone();
                 params.film_render.convert.exposure_compensation_ev = found.exposure_ev;
+                let bounds = found
+                    .verdict
+                    .picture
+                    .as_ref()
+                    .and_then(|p| spektrafilm_core::negative::PictureBounds::new([p.x0, p.y0, p.x1, p.y1]).ok())
+                    .unwrap_or_default();
+                let cast_fit = spektrafilm_core::negative::measure_cast(film.clone(), paper.clone(), &params, data, &frame, &bounds)
+                    .map_err(anyhow::Error::msg)?;
+                params.film_render.convert.cast_fit = Some(cast_fit);
                 let neutral = spektrafilm_core::negative::neutral_balance(film, paper, &params, data).map_err(anyhow::Error::msg)?;
                 let (m, y) = (neutral.m_filter_shift, neutral.y_filter_shift);
                 // The picture inside the film's clear edges, in the decoded
@@ -1195,6 +1227,7 @@ impl Session {
                 }));
                 Ok(json!({
                     "base": found.base, "exposure_ev": found.exposure_ev,
+                    "cast_fit": cast_fit,
                     "found": found.verdict.found, "picked": found.picked,
                     "edge": found.verdict.edge.map(|e| e.name()),
                     "edges": found.verdict.edges.iter().map(|e| e.name()).collect::<Vec<_>>(),
@@ -1225,6 +1258,18 @@ impl Session {
                 Ok(json!({
                     "m_filter_shift": auto.m_filter_shift, "y_filter_shift": auto.y_filter_shift,
                     "print_exposure": auto.print_exposure,
+                    "flat_field": self.flat_answer(),
+                    "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            Command::NegativeCast { input, source_generation, film, paper, mut params, bounds } => {
+                let started = Instant::now();
+                let bounds = picture_bounds(bounds)?;
+                let (film, paper, frame) = self.negative_frame(&input, source_generation, &film, &paper, &mut params, data)?;
+                let cast_fit = spektrafilm_core::negative::measure_cast(film, paper, &params, data, &frame, &bounds)
+                    .map_err(anyhow::Error::msg)?;
+                Ok(json!({
+                    "cast_fit": cast_fit,
                     "flat_field": self.flat_answer(),
                     "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                 }))

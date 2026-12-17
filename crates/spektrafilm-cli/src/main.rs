@@ -111,6 +111,9 @@ enum Commands {
         /// the camera, lens and aperture match.
         #[arg(long, requires = "negative")]
         flat_field: Option<PathBuf>,
+        /// With --negative: strength of 3-band crossover cast removal (0..1, default 0.5).
+        #[arg(long, requires = "negative")]
+        cast_removal: Option<f32>,
         /// Print per-stage timing information.
         #[arg(long)]
         timings: bool,
@@ -237,6 +240,7 @@ fn main() -> Result<()> {
             auto_print,
             crop_to_picture,
             flat_field,
+            cast_removal,
             timings,
             params: params_file,
             raw_wb,
@@ -291,7 +295,7 @@ fn main() -> Result<()> {
                     contrast: lab_contrast,
                     hypertone: lab_hypertone,
                 },
-                NegativeOptions { on: negative, scan_light, base_point, auto_print, crop_to_picture, flat_field },
+                NegativeOptions { on: negative, scan_light, base_point, auto_print, crop_to_picture, flat_field, cast_removal },
                 timings,
                 params_file.as_deref(),
                 raw_wb.as_deref(),
@@ -836,6 +840,7 @@ struct NegativeOptions {
     auto_print: bool,
     crop_to_picture: bool,
     flat_field: Option<PathBuf>,
+    cast_removal: Option<f32>,
 }
 
 impl NegativeOptions {
@@ -903,6 +908,25 @@ impl NegativeOptions {
         if picture.is_none() {
             eprintln!("Picture: the film's edges weren't found");
         }
+        // The app's bounds: the picture, when it lies inside the frame.
+        let bounds = picture
+            .filter(|crop| crop.validate().is_ok())
+            .and_then(|c| negative::PictureBounds::new([c.x, c.y, c.x + c.width, c.y + c.height]).ok())
+            .unwrap_or_default();
+        if let Some(cr) = self.cast_removal {
+            if !cr.is_finite() {
+                return Err(anyhow::anyhow!("--cast-removal must be a finite number between 0 and 1"));
+            }
+            params.film_render.convert.cast_removal = cr.clamp(0.0, 1.0);
+        }
+        let cast_fit = negative::measure_cast(film.clone(), print.clone(), params, data_dir, &frame, &bounds)
+            .map_err(anyhow::Error::msg)?;
+        params.film_render.convert.cast_fit = Some(cast_fit);
+        eprintln!(
+            "Cast removal: confidence {:.2}, strength {:.0}%",
+            cast_fit.confidence,
+            params.film_render.convert.cast_removal * 100.0
+        );
         // As the app balances a negative it reads (`negative_base`).
         let neutral = spektrafilm_core::negative::neutral_balance(film.clone(), print.clone(), params, data_dir)
             .map_err(anyhow::Error::msg)?;
@@ -910,11 +934,6 @@ impl NegativeOptions {
         params.enlarger.m_filter_shift = m as f32;
         params.enlarger.y_filter_shift = y as f32;
         eprintln!("Print balanced: magenta {m:+.3}, yellow {y:+.3}");
-        // The app's bounds: the picture, when it lies inside the frame.
-        let bounds = picture
-            .filter(|crop| crop.validate().is_ok())
-            .and_then(|c| negative::PictureBounds::new([c.x, c.y, c.x + c.width, c.y + c.height]).ok())
-            .unwrap_or_default();
         if self.auto_print {
             let auto = negative::auto_print(film.clone(), print.clone(), params, data_dir, &frame, &bounds).map_err(anyhow::Error::msg)?;
             params.enlarger.m_filter_shift = auto.m_filter_shift as f32;

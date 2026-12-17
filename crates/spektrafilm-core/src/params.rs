@@ -625,6 +625,37 @@ impl Default for FilmRenderingParams {
     }
 }
 
+/// Per-channel (Red/Cyan or Blue/Yellow) density-space crossover curve
+/// centered at the frame's metered midtone density `d_mid`.
+///
+/// Inside `[u_lo, u_hi]` (`u = d - d_mid`), `delta(u) = a * u + b * u^2` so
+/// midtones (`d = d_mid`) are strictly invariant. Below `d_lo = d_mid + u_lo`,
+/// continues along the shadow tangent and transitions smoothly via a C1
+/// quadratic bridge to `(0, 0)` with slope bounded in `[0.35, 2.50]` so bare
+/// film rebate `[0, 0, 0]` stays strictly zero and thin fog is never amplified.
+/// Above `d_hi = d_mid + u_hi`, continues along the highlight tangent slope.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConvertCastChannel {
+    pub d_mid: f64,
+    pub a: f64,
+    pub b: f64,
+    pub u_lo: f64,
+    pub u_hi: f64,
+}
+
+/// Frozen 3-band neutral-axis crossover measurement for a real negative scan.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConvertCastFit {
+    /// Measurement confidence in `[0.0, 1.0]`; `0.0` disables crossover correction.
+    pub confidence: f64,
+    /// Cyan (red-sensitive) layer crossover correction relative to green.
+    pub r: ConvertCastChannel,
+    /// Yellow (blue-sensitive) layer crossover correction relative to green.
+    pub b: ConvertCastChannel,
+}
+
 /// `film_render.convert`, upstream experimental's `ConvertFilmParams`
 /// (`runtime/params_schema.py`, 28bf883): reading a scan of a real negative
 /// back to film density. See [`crate::convert`].
@@ -651,6 +682,11 @@ pub struct ConvertFilmParams {
     /// ([`crate::flat_field`]). Empty is off. Always written, so the apps'
     /// defaults carry the key and an edit's light frame is kept on reopening.
     pub flat_field: String,
+    /// Strength of automatic 3-band crossover removal (`0.0..=1.0`, default `0.5`).
+    /// Has no effect until `cast_fit` is populated with `confidence > 0`.
+    pub cast_removal: f32,
+    /// Frozen per-frame 3-band crossover measurement (`negative::measure_cast`).
+    pub cast_fit: Option<ConvertCastFit>,
 }
 
 impl Default for ConvertFilmParams {
@@ -661,6 +697,8 @@ impl Default for ConvertFilmParams {
             base_percentile: 99.0,
             calibration: "1 0 0  0 1 0  0 0 1".into(),
             flat_field: String::new(),
+            cast_removal: default_half(),
+            cast_fit: None,
         }
     }
 }
@@ -1206,11 +1244,32 @@ pub struct LabTuningParams {
     pub shoulder: Option<f32>,
     #[serde(default)]
     pub toe: Option<f32>,
-    /// Colour separation scale relative to the scanner's matrix (`1.0` = default).
+    /// Subtractive colour saturation (`1.0` = neutral, `0.0..=2.0`).
     #[serde(default)]
     pub saturation: Option<f32>,
+    /// Density-space saturation damping / vibrance (`0.0..=1.0`).
+    #[serde(default)]
+    pub sat_damping: Option<f32>,
+    /// Skin-tone saturation protection (`0.0..=1.0`).
+    #[serde(default)]
+    pub skin_protect: Option<f32>,
+    /// Blue/violet saturation protection (`0.0..=1.0`).
+    #[serde(default)]
+    pub blue_protect: Option<f32>,
+    /// Deep-shadow colour drain toward neutral (`0.0..=1.0`).
+    #[serde(default)]
+    pub shadow_desat: Option<f32>,
+    /// Near-white highlight colour drain toward neutral (`0.0..=1.0`).
+    #[serde(default)]
+    pub highlight_desat: Option<f32>,
+    /// Apply subtractive saturation before the soft-clip curve so saturated
+    /// highlights roll off smoothly into creamy pastels.
+    #[serde(default)]
+    pub sat_in_film: Option<bool>,
     #[serde(default)]
     pub shadow_tint: Option<[f32; 3]>,
+    #[serde(default)]
+    pub midtone_tint: Option<[f32; 3]>,
     #[serde(default)]
     pub highlight_tint: Option<[f32; 3]>,
 }
@@ -1223,7 +1282,14 @@ impl LabTuningParams {
             || self.shoulder.is_some()
             || self.toe.is_some()
             || self.saturation.is_some()
+            || self.sat_damping.is_some()
+            || self.skin_protect.is_some()
+            || self.blue_protect.is_some()
+            || self.shadow_desat.is_some()
+            || self.highlight_desat.is_some()
+            || self.sat_in_film.is_some()
             || self.shadow_tint.is_some()
+            || self.midtone_tint.is_some()
             || self.highlight_tint.is_some()
     }
 }
@@ -1241,6 +1307,10 @@ pub struct LabScanParams {
     /// Overall contrast clicks (Soft ↔ Hard, `1.08^contrast` on γ).
     #[serde(default)]
     pub contrast: f32,
+    /// Midtone contrast clicks (`-5..=5`, variable-gamma punch pinned at
+    /// mid-grey so blacks and whites stay anchored).
+    #[serde(default)]
+    pub midtone_contrast: f32,
     /// Highlight shoulder clicks (Soft ↔ Hard, `1.25^highlights` on `p_s`).
     #[serde(default)]
     pub highlights: f32,

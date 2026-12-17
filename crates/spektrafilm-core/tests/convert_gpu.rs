@@ -83,6 +83,31 @@ fn a_scanned_negative_keeps_its_film_side_while_only_the_print_changes() {
         ("scan light", false, Box::new(|p| p.film_render.convert.scan_illuminant = "D50".into())),
         ("scan exposure", false, Box::new(|p| p.film_render.convert.exposure_compensation_ev = -0.4)),
         ("film base", false, Box::new(|p| p.film_render.base.magenta = 0.9)),
+        (
+            "cast fit set",
+            false,
+            Box::new(|p| {
+                p.film_render.convert.cast_fit = Some(spektrafilm_core::params::ConvertCastFit {
+                    confidence: 0.9,
+                    r: spektrafilm_core::params::ConvertCastChannel {
+                        d_mid: 0.75,
+                        a: 0.14,
+                        b: -0.06,
+                        u_lo: -0.45,
+                        u_hi: 0.55,
+                    },
+                    b: spektrafilm_core::params::ConvertCastChannel {
+                        d_mid: 0.70,
+                        a: -0.12,
+                        b: 0.08,
+                        u_lo: -0.40,
+                        u_hi: 0.50,
+                    },
+                });
+            }),
+        ),
+        ("cast removal 1.0", false, Box::new(|p| p.film_render.convert.cast_removal = 1.0)),
+        ("cast removal 0.0", false, Box::new(|p| p.film_render.convert.cast_removal = 0.0)),
         ("yellow filter", true, Box::new(|p| p.enlarger.y_filter_shift = -3.0)),
         // Not the convert route's: the film side doesn't change.
         ("grain", true, Box::new(|p| p.film_render.grain.active = !p.film_render.grain.active)),
@@ -100,5 +125,70 @@ fn a_scanned_negative_keeps_its_film_side_while_only_the_print_changes() {
         let whole = pipeline(&params).process_resident_borrowed(&source, &gpu).expect("resident render");
         assert!(bits(&kept) == bits(&whole), "{what}: kept film side renders differently");
         assert_eq!(hit, *expected, "{what}: hit {hit}, expected {expected}");
+    }
+}
+
+#[test]
+fn a_scanned_negative_with_cast_fit_matches_cpu_on_paper_and_lab_scan() {
+    let Some(gpu) = WgpuBackend::new() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let source = negative(96, 64);
+    let fit = spektrafilm_core::params::ConvertCastFit {
+        confidence: 0.92,
+        r: spektrafilm_core::params::ConvertCastChannel {
+            d_mid: 0.75,
+            a: 0.16,
+            b: -0.09,
+            u_lo: -0.45,
+            u_hi: 0.60,
+        },
+        b: spektrafilm_core::params::ConvertCastChannel {
+            d_mid: 0.72,
+            a: -0.15,
+            b: 0.10,
+            u_lo: -0.42,
+            u_hi: 0.55,
+        },
+    };
+
+    // Paper Print route with active cast_fit.
+    let mut p_paper = params();
+    p_paper.film_render.convert.cast_fit = Some(fit);
+    p_paper.film_render.convert.cast_removal = 0.85;
+    let pipe_paper = pipeline(&p_paper);
+    let on_gpu = pipe_paper.process_resident_borrowed(&source, &gpu).expect("resident convert+print");
+    let (on_cpu, _) = pipe_paper.process_with_backend(source.clone(), &CpuBackend);
+    let worst_paper = on_gpu.data.iter().zip(&on_cpu.data).map(|(g, c)| (to_f64(*g) - to_f64(*c)).abs()).fold(0.0, f64::max);
+    assert!(worst_paper < 1.5e-3, "paper GPU vs CPU max diff {worst_paper:.6}");
+
+    // Lab Scanner route (Frontier) with active cast_fit.
+    let mut p_lab = p_paper.clone();
+    p_lab.lab_scan.active = true;
+    p_lab.lab_scan.scanner = spektrafilm_core::params::LabScannerModel::Frontier;
+    p_lab.lab_scan.hypertone = Some(0.35);
+    let pipe_lab = pipeline(&p_lab);
+    let meter = std::sync::Arc::new(pipe_lab.meter_lab_scan(&source, 0.0));
+    let pipe_lab = pipe_lab.with_lab_meter(meter);
+    let on_gpu_lab = pipe_lab.process_resident_borrowed(&source, &gpu).expect("resident convert+lab_scan");
+    let (on_cpu_lab, _) = pipe_lab.process_with_backend(source.clone(), &CpuBackend);
+    let worst_lab = on_gpu_lab.data.iter().zip(&on_cpu_lab.data).map(|(g, c)| (to_f64(*g) - to_f64(*c)).abs()).fold(0.0, f64::max);
+    assert!(worst_lab < 1.5e-3, "lab_scan GPU vs CPU max diff {worst_lab:.6}");
+
+    // Verify clear film rebate (x < 0.08) stays strictly at [0, 0, 0] density after cast_fit!
+    let mut converted = source.clone();
+    pipe_paper.convert_film(&mut converted);
+    for y in 0..64usize {
+        for x in 0..6usize {
+            let i = (y * 96 + x) * 3;
+            for c in 0..3 {
+                assert!(
+                    converted.data[i + c].abs() < 1e-4,
+                    "rebate pixel ({x},{y}) ch {c} shifted to {}",
+                    converted.data[i + c]
+                );
+            }
+        }
     }
 }

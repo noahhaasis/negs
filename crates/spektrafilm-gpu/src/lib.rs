@@ -391,20 +391,32 @@ pub struct FilmChainParams<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct LabScanGpuParams<'a> {
     pub is_slide: bool,
+    pub is_bw: bool,
+    pub sat_in_film: bool,
     pub lut_rgba: &'a [f32],
     pub lut_steps: u32,
     pub lut_min: [f32; 3],
     pub lut_inv: [f32; 3],
     pub total_offset: [f32; 3],
     pub gamma: f32,
+    pub midtone_contrast: f32,
+    pub white: f32,
+    pub black: f32,
     pub s_white: f32,
     pub s_black: f32,
     pub p_s: f32,
     pub p_t: f32,
     pub matrix: [[f32; 3]; 3],
     pub shadow_tint: [f32; 3],
+    pub midtone_tint: [f32; 3],
     pub highlight_tint: [f32; 3],
     pub bw_tint: [f32; 3],
+    pub subtractive_sat: f32,
+    pub sat_damping: f32,
+    pub skin_protect: f32,
+    pub blue_protect: f32,
+    pub shadow_desat: f32,
+    pub highlight_desat: f32,
     pub hypertone: f32,
     pub guide: &'a [f32],
     pub guide_w: u32,
@@ -474,10 +486,21 @@ pub enum FrontPass<'a> {
     ConvertFilm(ConvertGpuParams),
 }
 
+/// Per-channel density-space crossover curve for `convert_film.wgsl`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ConvertCastGpuChannel {
+    pub d_mid: f64,
+    pub a: f64,
+    pub b: f64,
+    pub u_lo: f64,
+    pub u_hi: f64,
+}
+
 /// The film converter (`spektrafilm_core::convert::FilmConverter`) as the
 /// convert front pass runs it: per pixel, `y = pretransform · rgb`, the
 /// analytic seed, then the box-bounded damped Gauss–Newton on the scan
-/// model `rgb = Σ_λ weight(λ) · 10^−(base(λ) + cmy · dye(λ))`. The same
+/// model `rgb = Σ_λ weight(λ) · 10^−(base(λ) + cmy · dye(λ))`, followed by
+/// optional 3-band crossover cast removal on R/B density. The same
 /// iteration and stopping rule as the CPU's f64 solve, in f32 (upstream's
 /// default precision).
 #[derive(Debug, Clone, PartialEq)]
@@ -494,6 +517,12 @@ pub struct ConvertGpuParams {
     pub dye_base: Vec<[f64; 4]>,
     /// Per kept wavelength: its light's share of the scan RGB, `M · illuminant · cmf / norm`.
     pub weights: Vec<[f64; 3]>,
+    /// Effective 3-band cast-removal scale (`cast_removal * confidence`; `0.0` disables).
+    pub cast_scale: f64,
+    /// Red/cyan layer crossover curve.
+    pub cast_r: ConvertCastGpuChannel,
+    /// Blue/yellow layer crossover curve.
+    pub cast_b: ConvertCastGpuChannel,
 }
 
 /// Pre-computed plan for the GPU-resident diffusion filter. The per-channel

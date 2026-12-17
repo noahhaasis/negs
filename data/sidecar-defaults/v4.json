@@ -93,6 +93,8 @@
       "convert": {
         "base_percentile": 99.0,
         "calibration": "1 0 0  0 1 0  0 0 1",
+        "cast_fit": null,
+        "cast_removal": 0.5,
         "exposure_compensation_ev": 0.0,
         "flat_field": "",
         "scan_illuminant": "D55"
@@ -253,15 +255,23 @@
         "m": 0.0,
         "y": 0.0
       },
+      "midtone_contrast": 0.0,
       "scanner": "frontier",
       "shadows": 0.0,
       "tuning": {
         "black": null,
+        "blue_protect": null,
         "gamma": null,
+        "highlight_desat": null,
         "highlight_tint": null,
+        "midtone_tint": null,
+        "sat_damping": null,
+        "sat_in_film": null,
         "saturation": null,
+        "shadow_desat": null,
         "shadow_tint": null,
         "shoulder": null,
+        "skin_protect": null,
         "toe": null,
         "white": null
       }

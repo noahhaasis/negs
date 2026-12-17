@@ -491,6 +491,9 @@ fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffus
             x_hi,
             dye_base,
             weights,
+            cast_scale,
+            cast_r,
+            cast_b,
         }) => {
             s.bytes(b"convert film");
             s.f64s(pretransform.as_flattened());
@@ -501,6 +504,19 @@ fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffus
             s.u64(dye_base.len() as u64);
             s.f64s(dye_base.as_flattened());
             s.f64s(weights.as_flattened());
+            s.f64s(&[
+                *cast_scale,
+                cast_r.d_mid,
+                cast_r.a,
+                cast_r.b,
+                cast_r.u_lo,
+                cast_r.u_hi,
+                cast_b.d_mid,
+                cast_b.a,
+                cast_b.b,
+                cast_b.u_lo,
+                cast_b.u_hi,
+            ]);
         }
     }
     s.f64s(film_log_exposure);
@@ -659,6 +675,12 @@ struct ConvertParams {
     cmy0: [f32; 4],
     logrgb0: [f32; 4],
     x_hi: [f32; 4],
+    // [d_mid, a, b, u_lo] for red/cyan channel
+    cast_r0: [f32; 4],
+    // [d_mid, a, b, u_lo] for blue/yellow channel
+    cast_b0: [f32; 4],
+    // [cast_scale, r.u_hi, b.u_hi, 0.0]
+    cast_hi: [f32; 4],
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -674,6 +696,9 @@ impl ConvertParams {
             cmy0: v4(p.cmy0),
             logrgb0: v4(p.logrgb0),
             x_hi: v4(p.x_hi),
+            cast_r0: [p.cast_r.d_mid as f32, p.cast_r.a as f32, p.cast_r.b as f32, p.cast_r.u_lo as f32],
+            cast_b0: [p.cast_b.d_mid as f32, p.cast_b.a as f32, p.cast_b.b as f32, p.cast_b.u_lo as f32],
+            cast_hi: [p.cast_scale as f32, p.cast_r.u_hi as f32, p.cast_b.u_hi as f32, 0.0],
         }
     }
 }
@@ -6100,14 +6125,24 @@ fn build_lab_scan_state(
         lut_inv_ht: [f32; 4],
         offset_gamma: [f32; 4],
         curve: [f32; 4],
+        // [midtone_contrast, white, black, subtractive_sat]
+        tone_sat: [f32; 4],
+        // [sat_damping, skin_protect, blue_protect, shadow_desat]
+        protect_drain: [f32; 4],
+        // [highlight_desat, 0, 0, 0]
+        extra: [f32; 4],
         matrix: [[f32; 4]; 3],
         shadow_tint: [f32; 4],
+        midtone_tint: [f32; 4],
         highlight_tint: [f32; 4],
         bw_tint: [f32; 4],
         to_output: [[f32; 4]; 3],
     }
     let pad3 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
-    let flags = u32::from(ls.is_slide) | (u32::from(clamp_output) << 1);
+    let flags = u32::from(ls.is_slide)
+        | (u32::from(clamp_output) << 1)
+        | (u32::from(ls.sat_in_film) << 2)
+        | (u32::from(ls.is_bw) << 3);
     let uniform = LabScanUniform {
         dims: [width, height, ls.full_w, ls.full_h],
         tile_flags: [ls.tile_ox, ls.tile_oy, ls.lut_steps.max(2), flags],
@@ -6116,8 +6151,12 @@ fn build_lab_scan_state(
         lut_inv_ht: [ls.lut_inv[0], ls.lut_inv[1], ls.lut_inv[2], ls.hypertone],
         offset_gamma: [ls.total_offset[0], ls.total_offset[1], ls.total_offset[2], ls.gamma],
         curve: [ls.s_white, ls.s_black, ls.p_s, ls.p_t],
+        tone_sat: [ls.midtone_contrast, ls.white, ls.black, ls.subtractive_sat],
+        protect_drain: [ls.sat_damping, ls.skin_protect, ls.blue_protect, ls.shadow_desat],
+        extra: [ls.highlight_desat, 0.0, 0.0, 0.0],
         matrix: [pad3(ls.matrix[0]), pad3(ls.matrix[1]), pad3(ls.matrix[2])],
         shadow_tint: pad3(ls.shadow_tint),
+        midtone_tint: pad3(ls.midtone_tint),
         highlight_tint: pad3(ls.highlight_tint),
         bw_tint: pad3(ls.bw_tint),
         to_output: [pad3(ls.to_output[0]), pad3(ls.to_output[1]), pad3(ls.to_output[2])],

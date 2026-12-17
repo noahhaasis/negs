@@ -83,6 +83,7 @@ pub const LAB_SCAN_EDITS: &[(&str, &str)] = &[
     ("Yellow key", "lab_scan.keys.y"),
     ("Density key", "lab_scan.keys.d"),
     ("Contrast", "lab_scan.contrast"),
+    ("Midtone contrast", "lab_scan.midtone_contrast"),
     ("Highlights", "lab_scan.highlights"),
     ("Shadows", "lab_scan.shadows"),
     ("HyperTone", "lab_scan.hypertone"),
@@ -90,7 +91,16 @@ pub const LAB_SCAN_EDITS: &[(&str, &str)] = &[
     ("Scanner gamma", "lab_scan.tuning.gamma"),
     ("Scanner shoulder", "lab_scan.tuning.shoulder"),
     ("Scanner toe", "lab_scan.tuning.toe"),
-    ("Scanner separation", "lab_scan.tuning.saturation"),
+    ("Scanner saturation", "lab_scan.tuning.saturation"),
+    ("Vibrance damping", "lab_scan.tuning.sat_damping"),
+    ("Skin protection", "lab_scan.tuning.skin_protect"),
+    ("Blue protection", "lab_scan.tuning.blue_protect"),
+    ("Shadow desat", "lab_scan.tuning.shadow_desat"),
+    ("Highlight desat", "lab_scan.tuning.highlight_desat"),
+    ("Film-stage saturation", "lab_scan.tuning.sat_in_film"),
+    ("Shadow tint", "lab_scan.tuning.shadow_tint"),
+    ("Midtone tint", "lab_scan.tuning.midtone_tint"),
+    ("Highlight tint", "lab_scan.tuning.highlight_tint"),
     ("Scanner white", "lab_scan.tuning.white"),
     ("Scanner black", "lab_scan.tuning.black"),
 ];
@@ -99,7 +109,11 @@ pub fn lab_scan_count(facts: &InspectorFacts) -> usize {
     if !state::lab_scan_active(&facts.state().params) {
         return 0;
     }
-    LAB_SCAN_EDITS.iter().filter(|(_, p)| facts.is_modified(p)).count()
+    let bw = facts.film_is_bw();
+    LAB_SCAN_EDITS
+        .iter()
+        .filter(|(_, p)| !(bw && state::lab_tuning_color_only(p)) && facts.is_modified(p))
+        .count()
 }
 const CAMERA_LOOSE: [&str; 4] = ["camera.exposure_compensation_ev", "camera.film_format_mm", "camera.lens_blur_um", state::ColorFilter::PATH];
 
@@ -151,6 +165,9 @@ pub fn brightness_count(facts: &InspectorFacts) -> usize {
 
 fn prep_count(facts: &InspectorFacts) -> usize {
     let mut count = brightness_count(facts);
+    if facts.is_negative() && facts.is_modified(crate::negative::CAST_REMOVAL.path()) {
+        count += 1;
+    }
     count += state::PREP_TONE.iter().chain(state::PREP_COLOR).chain(state::PREP_DETAIL).filter(|c| control_modified(c, facts)).count();
     if facts.is_raw {
         count += WHITE_BALANCE_PATHS.iter().filter(|p| facts.is_modified(p)).count();
@@ -207,6 +224,9 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
                 path(&mut out, "Temperature (K)", WHITE_BALANCE_PATHS[1], "");
                 path(&mut out, "Tint", WHITE_BALANCE_PATHS[2], "");
             }
+            if facts.is_negative() {
+                path(&mut out, "Cast removal", crate::negative::CAST_REMOVAL.path(), "");
+            }
             if facts.matches_brightness() != facts.prefs.match_new_photos {
                 out.push(Edit { title: "Match camera brightness".into(), value: on_off(facts.matches_brightness()), target: Target::MatchBrightness });
             }
@@ -254,8 +274,11 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
                     Section::Print if facts.scan_tab => path(&mut out, "Print development", PRINT_DEVELOPMENT, " min"),
                     Section::Print => {
                         if state::lab_scan_active(&facts.state().params) {
+                            let bw = facts.film_is_bw();
                             for &(title, p) in LAB_SCAN_EDITS {
-                                path(&mut out, title, p, "");
+                                if !(bw && state::lab_tuning_color_only(p)) {
+                                    path(&mut out, title, p, "");
+                                }
                             }
                         } else {
                             if scan_film_modified(facts) {
@@ -267,8 +290,11 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
                     Section::Scan => {
                         if facts.scan_tab {
                             if state::lab_scan_active(&facts.state().params) {
+                                let bw = facts.film_is_bw();
                                 for &(title, p) in LAB_SCAN_EDITS {
-                                    path(&mut out, title, p, "");
+                                    if !(bw && state::lab_tuning_color_only(p)) {
+                                        path(&mut out, title, p, "");
+                                    }
                                 }
                             }
                             if scan_film_modified(facts) {

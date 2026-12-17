@@ -165,6 +165,8 @@ pub enum Note {
     Roll,
     /// A frame of a roll with its own filtration: why.
     OwnFiltration,
+    /// Status or confidence of the frozen 3-band colour crossover measurement.
+    CastRemoval,
 }
 
 /// What a "N more" line folds: a module's controls, a section's modules
@@ -272,6 +274,8 @@ fn build_rows() -> Vec<Row> {
     add(&mut rows, Kind::Section("Balance"), prep, None, When::Negative);
     add(&mut rows, Kind::Footer("Balance Print ran when the base was found, and the print exposure was metered. Auto prints this frame as a minilab would, and runs again on each new paper; the picker balances on something grey. Both set Lab › Enlarger."), prep, None, When::Negative);
     add(&mut rows, Kind::Actions(BALANCE_BUTTONS), prep, None, When::Negative);
+    add(&mut rows, Kind::Slider(crate::negative::CAST_REMOVAL), prep, None, When::Negative);
+    add(&mut rows, Kind::Note(Note::CastRemoval), prep, None, When::Note);
     add(&mut rows, Kind::Note(Note::OwnFiltration), prep, None, When::Note);
     add(&mut rows, Kind::Actions(ROLL_FILTRATION_BUTTONS), prep, None, When::OwnFiltration);
     add(&mut rows, Kind::Note(Note::NegativeDaylight), prep, None, When::Note);
@@ -375,12 +379,13 @@ fn build_rows() -> Vec<Row> {
     add(&mut rows, Kind::Choice("Auto balance", "lab_scan.auto", state::LAB_AUTO_MODES), scan, None, When::LabScan);
     add(&mut rows, Kind::LabKeypad, scan, None, When::LabScan);
     add(&mut rows, Kind::LabStepper("Contrast", "lab_scan.contrast", -5.0, 5.0), scan, None, When::LabScan);
+    add(&mut rows, Kind::LabStepper("Midtone contrast", "lab_scan.midtone_contrast", -5.0, 5.0), scan, None, When::LabScan);
     add(&mut rows, Kind::Slider(state::LAB_HYPERTONE), scan, None, When::LabScan);
     let lab_tuning = add(&mut rows, Kind::Group { title: "Tone & Tuning", enable: None }, scan, None, When::LabScan);
     add(&mut rows, Kind::LabStepper("Highlights", "lab_scan.highlights", -4.0, 4.0), scan, Some(lab_tuning), When::LabScan);
     add(&mut rows, Kind::LabStepper("Shadows", "lab_scan.shadows", -4.0, 4.0), scan, Some(lab_tuning), When::LabScan);
     for slider in state::LAB_TUNING_SLIDERS {
-        let when = if slider.path() == "lab_scan.tuning.saturation" { When::ColorFilm } else { When::LabScan };
+        let when = if state::lab_tuning_color_only(slider.path()) { When::ColorFilm } else { When::LabScan };
         add(&mut rows, Kind::Slider(*slider), scan, Some(lab_tuning), when);
     }
 
