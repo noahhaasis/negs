@@ -343,6 +343,8 @@ pub fn note_text(facts: &InspectorFacts, note: Note) -> String {
     match note {
         Note::Size => size_note(facts),
         Note::Brightness => facts.brightness.note().unwrap_or_default(),
+        Note::Repairs if facts.is_raw && facts.lens_supported => crate::repair::unfitting_words(state),
+        Note::Repairs => String::new(),
         _ if negative.is_none() => String::new(),
         Note::NegativeBase => negative.map(|n| n.sentence.clone()).unwrap_or_default(),
         Note::NegativeWarning => negative.and_then(|n| n.warning).unwrap_or_default().into(),

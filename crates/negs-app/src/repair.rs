@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::crop::{Point, Size};
+use crate::state::EditState;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Repair {
@@ -57,6 +58,25 @@ fn rounded(v: f64) -> f64 {
 /// A point the engine takes: a stroke may run a little past the edge.
 pub fn point(p: Point) -> [f64; 2] {
     [rounded(p.x.clamp(-0.5, 1.5)), rounded(p.y.clamp(-0.5, 1.5))]
+}
+
+/// How many of an edit's repairs were made with lens corrections switched
+/// the other way. Only a photograph with corrections for its lens is bent by
+/// them, so ask for those alone.
+pub fn unfitting(state: &EditState) -> usize {
+    let on = crate::json::boolean(state.value(crate::state::LENS_CORRECTION));
+    state.repairs.iter().filter(|r| r.lens.is_some_and(|made| made != on)).count()
+}
+
+/// The warning about them, under Prep's switch and in Retouch; empty
+/// without any.
+pub fn unfitting_words(state: &EditState) -> String {
+    let made = if crate::json::boolean(state.value(crate::state::LENS_CORRECTION)) { "off" } else { "on" };
+    match unfitting(state) {
+        0 => String::new(),
+        1 => format!("A repair was made with lens corrections {made} and may no longer cover its dust. Check it in Retouch."),
+        n => format!("{n} repairs were made with lens corrections {made} and may no longer cover their dust. Check them in Retouch."),
+    }
 }
 
 /// Adds `repairs` to a helper command, when there are any: without them a

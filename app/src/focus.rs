@@ -34,7 +34,7 @@ pub const CONTEXT: &str = "InspectorControl";
 /// Something that can hold the keys.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Stop {
-    /// Adjustments (0) or Presets (1).
+    /// The rail's tabs: Adjustments (0), Presets (1) or Retouch (2).
     Pane(u8),
     /// The header's word buttons: Reset, or New and Import….
     Header(u8),
@@ -68,6 +68,8 @@ pub enum Stop {
     CropAngle,
     /// Crop: Flip left to right.
     CropFlip,
+    /// Retouch: one of its controls (`retouch_view::SIZE`, …).
+    Retouch(u8),
     /// Settings: a page's word.
     SettingsTab(u8),
     /// Settings: the page's row `.0`, its part `.1` (a theme's place).
@@ -194,6 +196,7 @@ fn stop_id(stop: Stop) -> usize {
         Stop::SettingsTab(i) => (16, 0, usize::from(i)),
         Stop::Setting(r, i) => (17, r, usize::from(i)),
         Stop::Welcome(i) => (18, 0, usize::from(i)),
+        Stop::Retouch(i) => (19, 0, usize::from(i)),
     };
     (a << 16) | (b << 5) | kind
 }
@@ -326,7 +329,7 @@ pub fn reveal(scroll: &ScrollHandle, b: Bounds<Pixels>) {
 fn reveal_in_app(app: &NegsApp, stop: Stop) {
     let Some(b) = app.inspector.focus.bounds_of(stop) else { return };
     match stop {
-        Stop::Row(_) | Stop::Part(..) => reveal(&app.inspector.scroll_handle, b),
+        Stop::Row(_) | Stop::Part(..) | Stop::Retouch(_) => reveal(&app.inspector.scroll_handle, b),
         Stop::Preset(_) => reveal(&app.presets.scroll, b),
         Stop::CropAspect(_) | Stop::CropRatio(_) | Stop::CropOrient(_) | Stop::CropAngle | Stop::CropFlip => {
             reveal(&app.crop_panel.scroll, b)
@@ -390,6 +393,8 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
                 if to != position {
                     inspector::dispatch_row(app, row_id, RowAction::Track(to, negs_app::inspector_view::Track::Step), window, cx);
                 }
+            } else if stop == Stop::Retouch(crate::retouch_view::SIZE) {
+                crate::retouch_view::nudge_size(app, if forward { steps } else { -steps }, cx);
             } else if stop == Stop::CropAngle {
                 crate::crop_view::nudge_angle(app, f64::from(if forward { steps } else { -steps }) * 0.1);
             } else if let Some(to) = app.inspector.focus.navigate(Some(stop), k, shift, window, cx) {
@@ -401,7 +406,7 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
                 if k == "enter" {
                     inspector::type_slider(app, row_id, window, cx);
                 }
-            } else if stop != Stop::CropAngle {
+            } else if stop != Stop::CropAngle && (k == "enter" || stop != Stop::Retouch(crate::retouch_view::SIZE)) {
                 activate(app, stop, window, cx);
             }
         }
@@ -507,13 +512,21 @@ fn slider_of(app: &NegsApp, stop: Stop) -> Option<(RowId, i32, i32)> {
 /// Space or Return on a control: what a click on it does.
 fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Context<NegsApp>) {
     match stop {
-        Stop::Pane(i) => inspector::show_pane(app, if i == 0 { Pane::Adjustments } else { Pane::Presets }, cx),
+        Stop::Pane(i) => {
+            if let Some(&pane) = crate::rail::PANES.get(usize::from(i)) {
+                inspector::show_pane(app, pane, cx);
+            }
+        }
         Stop::Header(i) => match (app.model.pane(), i) {
             (Pane::Presets, 0) => {
                 app.model.new_preset();
                 app.after_model_update(cx);
             }
             (Pane::Presets, _) => crate::presets::PresetsState::prompt_import_presets(window, cx),
+            (Pane::Retouch, _) => {
+                app.model.remove_all_repairs();
+                app.after_model_update(cx);
+            }
             _ => {
                 app.inspector.close_popovers();
                 app.model.reset();
@@ -548,6 +561,7 @@ fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Context
         | Stop::CropOrient(_)
         | Stop::CropAngle
         | Stop::CropFlip => crate::crop_view::activate(app, stop, window, cx),
+        Stop::Retouch(part) => crate::retouch_view::activate(app, part, window, cx),
         Stop::SettingsTab(_) | Stop::Setting(..) | Stop::Welcome(_) => {}
     }
     cx.notify();

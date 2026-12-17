@@ -322,18 +322,43 @@ pub fn unshown_point(orientation: Orientation, crop: &CropSettings, turned: Size
     if !(0.0..=1.0).contains(&shown[0]) || !(0.0..=1.0).contains(&shown[1]) || turned.width <= 0.0 || turned.height <= 0.0 {
         return None;
     }
-    let r = crop.rect;
-    let (a, b) = (orientation.shown(Point { x: r.x, y: r.y }), orientation.shown(Point { x: r.x + r.width, y: r.y + r.height }));
-    let (x0, y0, x1, y1) = (a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y));
+    let p = unshown_anywhere(orientation, crop, turned, shown);
+    ((0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y)).then_some(p)
+}
+
+/// `unshown_point` also beyond the photograph's edges, where a brush stroke
+/// may run. `turned` isn't empty.
+pub fn unshown_anywhere(orientation: Orientation, crop: &CropSettings, turned: Size, shown: [f64; 2]) -> Point {
+    let (x0, y0, x1, y1) = shown_crop(orientation, crop);
     // In the turned photograph's pixels, about its centre.
     let (cx, cy) = (turned.width / 2.0, turned.height / 2.0);
     let (dx, dy) = ((x0 + shown[0] * (x1 - x0)) * turned.width - cx, (y0 + shown[1] * (y1 - y0)) * turned.height - cy);
-    // Straightened in the unflipped photograph: the other way round as shown.
-    let angle = if orientation.flip { -crop.angle } else { crop.angle };
-    let (s, k) = angle.to_radians().sin_cos();
-    let g = Point { x: (cx + dx * k + dy * s) / turned.width, y: (cy - dx * s + dy * k) / turned.height };
-    let p = orientation.unshown(g);
-    ((0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y)).then_some(p)
+    let (s, k) = shown_angle(orientation, crop).to_radians().sin_cos();
+    orientation.unshown(Point { x: (cx + dx * k + dy * s) / turned.width, y: (cy - dx * s + dy * k) / turned.height })
+}
+
+/// The inverse of `unshown_anywhere`: where a point of the whole photograph
+/// is shown, as fractions of the photograph as the canvas shows it.
+pub fn shown_point(orientation: Orientation, crop: &CropSettings, turned: Size, point: Point) -> [f64; 2] {
+    let (x0, y0, x1, y1) = shown_crop(orientation, crop);
+    let (cx, cy) = (turned.width / 2.0, turned.height / 2.0);
+    let g = orientation.shown(point);
+    let (dx, dy) = (g.x * turned.width - cx, g.y * turned.height - cy);
+    let (s, k) = shown_angle(orientation, crop).to_radians().sin_cos();
+    let (x, y) = ((cx + dx * k - dy * s) / turned.width, (cy + dx * s + dy * k) / turned.height);
+    [(x - x0) / (x1 - x0).max(f64::MIN_POSITIVE), (y - y0) / (y1 - y0).max(f64::MIN_POSITIVE)]
+}
+
+/// The crop's corners in the turned photograph: left, top, right, bottom.
+fn shown_crop(orientation: Orientation, crop: &CropSettings) -> (f64, f64, f64, f64) {
+    let r = crop.rect;
+    let (a, b) = (orientation.shown(Point { x: r.x, y: r.y }), orientation.shown(Point { x: r.x + r.width, y: r.y + r.height }));
+    (a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y))
+}
+
+/// Straightened in the unflipped photograph: the other way round as shown.
+fn shown_angle(orientation: Orientation, crop: &CropSettings) -> f64 {
+    if orientation.flip { -crop.angle } else { crop.angle }
 }
 
 /// An edge or corner: -1 is the left or top edge, 1 the right or bottom,
@@ -963,5 +988,27 @@ mod tests {
         assert_eq!(crop.rect, Rect::new(0.1, 0.2, 0.5, 0.25));
         let again: CropSettings = serde_json::from_str(&serde_json::to_string(&crop).unwrap()).unwrap();
         assert_eq!(again, crop);
+    }
+
+    #[test]
+    fn a_mark_is_shown_where_the_pointer_put_it() {
+        let crop = CropSettings { rect: Rect::new(0.2, 0.1, 0.5, 0.6), angle: 7.0, ..Default::default() };
+        let photo = Size::new(6000.0, 4000.0);
+        for turns in 0..4 {
+            for flip in [false, true] {
+                let o = Orientation::new(turns, flip);
+                let turned = if turns % 2 == 1 { Size::new(photo.height, photo.width) } else { photo };
+                for shown in [[0.0, 0.0], [0.3, 0.8], [1.0, 0.5], [1.2, -0.1]] {
+                    let p = unshown_anywhere(o, &crop, turned, shown);
+                    let back = shown_point(o, &crop, turned, p);
+                    assert!((back[0] - shown[0]).abs() < 1e-9 && (back[1] - shown[1]).abs() < 1e-9, "{turns} {flip} {shown:?} {back:?}");
+                    if let Some(inside) = unshown_point(o, &crop, turned, shown) {
+                        assert_eq!((inside.x, inside.y), (p.x, p.y));
+                    }
+                }
+            }
+        }
+        // Uncropped and unturned, they're the same point.
+        assert_eq!(shown_point(Orientation::new(0, false), &CropSettings::default(), photo, Point { x: 0.25, y: 0.75 }), [0.25, 0.75]);
     }
 }

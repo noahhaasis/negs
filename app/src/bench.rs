@@ -29,6 +29,11 @@
 //! border on a black sheet (the light table), cropping and straightening,
 //! Image Only and upside down.
 //!
+//! `NEGS_BENCH_TOUR=retouch` works the healing brush on the open photograph
+//! with events of its own (a speck, a drag, a source, the keys), and notes
+//! the repairs after each: `NEGS_BENCH_SPECKS` gives the specks as
+//! `x,y;x,y` fractions of the photograph shown. A scratch copy only.
+//!
 //! `NEGS_BENCH_SHOTS=<dir>`: at named moments (the strip, the grid with
 //! its marks and selection, filtered, halfway through an opening and a
 //! fold held still, other themes) it writes `<dir>/<name>.ready` and holds
@@ -140,7 +145,25 @@ enum Step {
     /// A small state for its picture: 1 Updating, 2 a failed develop,
     /// 3 the empty window (the photograph only hidden), 0 back to normal.
     Small(u8),
+    /// The pointer, at fractions of the photograph as it lies.
+    Pointer(Pointer, f64, f64),
+    /// ⌥-scroll over the middle of the photograph.
+    AltScroll(f32),
+    /// A key down and up, as `Keystroke::parse` has it; or only down, or up.
+    Press(&'static str),
+    Down(&'static str),
+    Up(&'static str),
+    /// Notes the open photograph's repairs and the pane, as this.
+    Repairs(&'static str),
     Write,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pointer {
+    Move,
+    Drag,
+    Down,
+    Up,
 }
 
 pub struct Bench {
@@ -250,6 +273,26 @@ pub fn thread_cpu() -> Option<f64> {
     None
 }
 
+fn pointer(what: Pointer, position: gpui::Point<gpui::Pixels>) -> gpui::PlatformInput {
+    use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let modifiers = gpui::Modifiers::default();
+    match what {
+        Pointer::Move => PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }),
+        Pointer::Drag => PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(MouseButton::Left), modifiers }),
+        Pointer::Down => PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false }),
+        Pointer::Up => PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }),
+    }
+}
+
+/// Events as if from the system, once this frame is done.
+fn send(window: &mut Window, cx: &mut Context<NegsApp>, events: Vec<gpui::PlatformInput>) {
+    window.defer(cx, move |window, cx| {
+        for event in events {
+            window.dispatch_event(event, cx);
+        }
+    });
+}
+
 impl Bench {
     pub fn from_env() -> Option<Bench> {
         let out = PathBuf::from(std::env::var_os("NEGS_FRAME_BENCH")?);
@@ -261,6 +304,41 @@ impl Bench {
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "hold") {
             // The window idle for 20 s, for checks from outside (hit tests).
             return Some(Bench::with_steps(out, shots, vec![WaitLoaded, WaitDeveloped, Hold(20_000), Write]));
+        }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "retouch") {
+            let specks: Vec<(f64, f64)> = std::env::var("NEGS_BENCH_SPECKS")
+                .unwrap_or_default()
+                .split(';')
+                .filter_map(|p| p.split_once(',').and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?))))
+                .collect();
+            let (x, y) = specks.first().copied().unwrap_or((0.5, 0.5));
+            let mut steps = vec![WaitLoaded, WaitDeveloped, WaitThumbs(30.0), Hold(400), Shot("adjustments"), Repairs("start")];
+            steps.extend([Press("h"), Hold(300), Shot("retouch-empty"), Pointer(self::Pointer::Move, x, y), Hold(100), Shot("brush")]);
+            for &(x, y) in &specks {
+                steps.extend([Pointer(self::Pointer::Move, x, y), Pointer(self::Pointer::Down, x, y), Pointer(self::Pointer::Up, x, y), Hold(60)]);
+            }
+            steps.extend([WaitDeveloped, Hold(300), Repairs("clicked"), Shot("healed")]);
+            // The last one's source dragged off, another asked for, nudged.
+            steps.extend([Press("r"), WaitDeveloped, Repairs("another")]);
+            let (x, y) = specks.last().copied().unwrap_or((0.5, 0.5));
+            steps.extend([Pointer(self::Pointer::Move, x, y), Pointer(self::Pointer::Down, x, y)]);
+            steps.extend((1..=8).map(|i| Pointer(self::Pointer::Drag, x + 0.004 * f64::from(i), y)));
+            steps.extend([Hold(100), Shot("dragging"), Pointer(self::Pointer::Up, x + 0.032, y), WaitDeveloped, Repairs("dragged")]);
+            steps.extend([Press("right"), Press("right"), WaitDeveloped, Repairs("nudged"), AltScroll(60.0), Repairs("scrolled")]);
+            steps.extend([Press(","), Press("."), Press("."), WaitDeveloped, Repairs("sized"), Press("delete"), WaitDeveloped, Repairs("deleted")]);
+            // A hair; then Show dust, and before.
+            steps.extend([Pointer(self::Pointer::Move, 0.3, 0.3), Pointer(self::Pointer::Down, 0.3, 0.3)]);
+            steps.extend((1..=20).map(|i| Pointer(self::Pointer::Drag, 0.3 + 0.008 * f64::from(i), 0.3 + 0.05 * (f64::from(i) * 0.35).sin())));
+            steps.extend([Hold(100), Shot("hair-drawing"), Pointer(self::Pointer::Up, 0.46, 0.33), WaitDeveloped, Hold(300), Repairs("hair"), Shot("hair")]);
+            steps.extend([Press("d"), Hold(1500), Shot("dust"), Down("\\"), Hold(2500), Shot("dust-before"), Up("\\"), Press("d"), Hold(500)]);
+            steps.extend([Down("\\"), Hold(2500), Shot("before"), Up("\\"), Hold(500), Repairs("after-before")]);
+            steps.extend([Press("escape"), Repairs("escape-once"), ZoomActual(true), Hold(1500), Shot("actual"), ZoomActual(false), Hold(500)]);
+            for theme in ThemeName::ALL {
+                steps.extend([Theme(theme), Hold(700), Shot(Box::leak(format!("theme-{}", theme.key()).into_boxed_str()))]);
+            }
+            steps.extend([Press("escape"), Hold(200), Repairs("escape-twice"), Press("f9"), Repairs("f9"), Press("enter"), Repairs("return")]);
+            steps.extend([SaveLibrary, Hold(500), Write]);
+            return Some(Bench::with_steps(out, shots, steps));
         }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "look") {
             // The look-parity states in every theme (`NEGS_BENCH_THEMES`,
@@ -1015,6 +1093,44 @@ impl Bench {
                     Some(crate::menu_bar::Open { menu, sub, hot: sub, ..crate::menu_bar::Open::mouse(menu) })
                 });
                 cx.notify();
+                self.next();
+            }
+            Step::Pointer(what, x, y) => {
+                let rect = app.canvas.last_image_rect;
+                let position = gpui::point(gpui::px((rect.x + x * rect.width) as f32), gpui::px((rect.y + y * rect.height) as f32));
+                send(window, cx, vec![pointer(what, position)]);
+                self.next();
+            }
+            Step::AltScroll(dy) => {
+                let rect = app.canvas.last_image_rect;
+                let position = gpui::point(gpui::px(rect.mid_x() as f32), gpui::px(rect.mid_y() as f32));
+                let modifiers = gpui::Modifiers { alt: true, ..Default::default() };
+                let delta = gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy)));
+                send(window, cx, vec![gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent { position, delta, modifiers, ..Default::default() })]);
+                self.next();
+            }
+            Step::Press(key) | Step::Down(key) | Step::Up(key) => {
+                if let Ok(keystroke) = gpui::Keystroke::parse(key) {
+                    let keystroke = keystroke.with_simulated_ime();
+                    let mut events = vec![];
+                    if !matches!(step, Step::Up(_)) {
+                        events.push(gpui::PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: false }));
+                    }
+                    if !matches!(step, Step::Down(_)) {
+                        events.push(gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
+                    }
+                    send(window, cx, events);
+                }
+                self.next();
+            }
+            Step::Repairs(when) => {
+                let (model, pane) = (&app.model, app.model.pane());
+                let repairs: Vec<String> = model
+                    .repairs()
+                    .iter()
+                    .map(|r| format!("{}p at {:.4},{:.4} r{:.5} from {:+.4},{:+.4}", r.points.len(), r.middle().x, r.middle().y, r.radius, r.source[0], r.source[1]))
+                    .collect();
+                self.notes.push(format!("{when}: {pane:?}, selected {:?}, brush {:.5}, {repairs:?}", model.selected_repair(), model.brush_radius()));
                 self.next();
             }
             Step::Write => self.write(app, cx),

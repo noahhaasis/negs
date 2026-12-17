@@ -152,6 +152,9 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     if is!(ShowPresets) {
         return tick(true, model.inspector_visible && model.pane() == Pane::Presets);
     }
+    if is!(ShowRetouch) {
+        return tick(model.can_heal(), model.inspector_visible && model.pane() == Pane::Retouch);
+    }
     if is!(ToggleInspector) {
         return tick(true, model.inspector_visible);
     }
