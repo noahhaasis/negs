@@ -76,6 +76,8 @@ struct Picture {
     id: u64,
     /// Physical pixels: the frame's for a fitted one, the picture's own whole.
     size: (u32, u32),
+    /// `CompareView::display` it was converted for.
+    display: u32,
     image: Arc<RenderImage>,
 }
 
@@ -86,6 +88,7 @@ struct Made {
     open: Option<u64>,
     size: (u32, u32),
     whole: bool,
+    display: u32,
     bgra: Vec<u8>,
 }
 
@@ -97,6 +100,8 @@ struct Making {
     open: Option<u64>,
     size: (u32, u32),
     whole: bool,
+    /// `CompareView::display` then.
+    display: u32,
 }
 
 impl Making {
@@ -104,7 +109,7 @@ impl Making {
     /// the open photograph. One at a time, the newest next: while a slider
     /// moves, each one made is shown rather than overtaken by the next.
     fn holds(&self, wanted: &Making) -> bool {
-        self == wanted || self.whole == wanted.whole && same_open(self.open, wanted.open)
+        self == wanted || self.display == wanted.display && self.whole == wanted.whole && same_open(self.open, wanted.open)
     }
 }
 
@@ -137,6 +142,9 @@ pub struct CompareView {
     /// What's being made, by side.
     making: [Vec<Making>; 2],
     made: Arc<Mutex<Vec<Made>>>,
+    /// Counts the canvas' display profiles: a picture converted for an
+    /// earlier one stands in until it is made again.
+    display: u32,
     pub words: [Words; 2],
     aspects: [f64; 2],
     /// Where the photographs were last drawn, in window DIPs.
@@ -187,14 +195,20 @@ impl CompareView {
         self.targets.clear();
     }
 
+    /// The canvas converts to another display profile now: both sides are
+    /// made again.
+    pub fn display_changed(&mut self) {
+        self.display = self.display.wrapping_add(1);
+    }
+
     /// Makes side `i`'s picture of `shown` off the UI thread: at `size`, or whole.
     fn request(&mut self, i: usize, shown: &Shown, size: (u32, u32), whole: bool, profile: &DisplayColorProfile) {
-        let making = Making { id: shown.id, open: shown.open, size, whole };
+        let making = Making { id: shown.id, open: shown.open, size, whole, display: self.display };
         if self.making[i].iter().any(|m| m.holds(&making)) {
             return;
         }
         self.making[i].push(making);
-        let (shown, made, cm) = (shown.clone(), self.made.clone(), profile.transform.clone());
+        let (shown, made, cm, display) = (shown.clone(), self.made.clone(), profile.transform.clone(), self.display);
         let started = std::thread::Builder::new()
             .name("compare-picture".into())
             .spawn(move || {
@@ -204,7 +218,7 @@ impl CompareView {
                 } else {
                     resample_and_color_manage_bgra(&shown.rgba, shown.width, shown.height, shown.wide, Orientation::default(), &CropSettings::default(), size.0, size.1, cm.as_deref())
                 };
-                made.lock().unwrap().push(Made { side: i, id: shown.id, open: shown.open, size, whole, bgra });
+                made.lock().unwrap().push(Made { side: i, id: shown.id, open: shown.open, size, whole, display, bgra });
                 negs_app::host::post(|m| m.dirty |= dirty::COMPARE);
             });
         if started.is_err() {
@@ -216,11 +230,11 @@ impl CompareView {
     fn take_made(&mut self) {
         let made: Vec<Made> = std::mem::take(&mut *self.made.lock().unwrap());
         for m in made {
-            self.making[m.side].retain(|k| *k != Making { id: m.id, open: m.open, size: m.size, whole: m.whole });
-            if !self.shown[m.side].as_ref().is_some_and(|s| s.id == m.id || same_open(s.open, m.open)) {
+            self.making[m.side].retain(|k| *k != Making { id: m.id, open: m.open, size: m.size, whole: m.whole, display: m.display });
+            if m.display != self.display || !self.shown[m.side].as_ref().is_some_and(|s| s.id == m.id || same_open(s.open, m.open)) {
                 continue;
             }
-            let picture = Picture { id: m.id, size: m.size, image: bgra_to_render_image(m.bgra, m.size.0, m.size.1) };
+            let picture = Picture { id: m.id, size: m.size, display: m.display, image: bgra_to_render_image(m.bgra, m.size.0, m.size.1) };
             let old = if m.whole { self.whole[m.side].replace(picture) } else { self.fitted[m.side].replace(picture) };
             self.drop_picture(old);
         }
@@ -434,7 +448,7 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
                 let (sx, sy, sw, _) = shown_part((frame.width * sf, frame.height * sf), image, relative, centre);
                 let scale = frame.width / sw;
                 let at = Rect::new(frame.x - sx * scale, frame.y - sy * scale, image.0 * scale, image.1 * scale);
-                if v.whole[i].as_ref().is_none_or(|w| w.id != shown.id) {
+                if v.whole[i].as_ref().is_none_or(|w| w.id != shown.id || w.display != v.display) {
                     v.request(i, &shown, (shown.width, shown.height), true, &profile);
                 }
                 let picture = v.whole[i].as_ref().or(v.fitted[i].as_ref());
@@ -444,7 +458,7 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
                 // The second on the slider fits into the first's frame.
                 let at = if slider && i == 1 { fitted(frame, image) } else { frame };
                 let size = (((at.width * sf).round() as u32).max(1), ((at.height * sf).round() as u32).max(1));
-                if v.fitted[i].as_ref().is_none_or(|f| f.id != shown.id || (!in_motion && f.size != size)) {
+                if v.fitted[i].as_ref().is_none_or(|f| f.id != shown.id || f.display != v.display || (!in_motion && f.size != size)) {
                     v.request(i, &shown, size, false, &profile);
                 }
                 let picture = v.fitted[i].as_ref().filter(|f| f.id == shown.id).or(v.whole[i].as_ref().filter(|w| w.id == shown.id)).or(v.fitted[i].as_ref());
@@ -1015,7 +1029,7 @@ mod tests {
     /// only the open photograph's own older pictures may stand in.
     #[test]
     fn the_open_photographs_pictures_are_made_one_at_a_time() {
-        let making = |id, open, size, whole| Making { id, open, size: (size, size), whole };
+        let making = |id, open, size, whole| Making { id, open, size: (size, size), whole, display: 0 };
         let running = making(1, Some(7), 100, false);
         assert!(running.holds(&making(1, Some(7), 100, false)) && running.holds(&making(2, Some(7), 100, false)) && running.holds(&making(2, Some(7), 90, false)));
         assert!(!running.holds(&making(2, Some(7), 100, true)), "100% has its own");
@@ -1023,6 +1037,32 @@ mod tests {
         let other = making(1, None, 100, false);
         assert!(other.holds(&other) && !other.holds(&making(2, None, 100, false)) && !other.holds(&making(1, None, 90, false)));
         assert!(same_open(Some(7), Some(7)) && !same_open(Some(7), Some(8)) && !same_open(None, None));
+    }
+
+    /// Settings › Look › Display profile, or the window on another monitor,
+    /// while compare is open: what was made for the old profile is made
+    /// again, and one still on its way is dropped.
+    #[test]
+    fn another_display_profile_makes_both_sides_again() {
+        let mut v = CompareView::default();
+        let shown = Shown { rgba: Arc::new(vec![0; 4]), width: 1, height: 1, wide: false, id: 3, full: (1, 1), open: Some(7) };
+        v.shown[0] = Some(shown.clone());
+        let made = |display| Made { side: 0, id: 3, open: Some(7), size: (1, 1), whole: false, display, bgra: vec![0; 4] };
+        v.made.lock().unwrap().push(made(0));
+        v.take_made();
+        assert_eq!(v.fitted[0].as_ref().map(|p| p.display), Some(0));
+
+        let running = Making { id: 3, open: Some(7), size: (1, 1), whole: false, display: 0 };
+        v.making[0].push(running);
+        v.display_changed();
+        assert!(!running.holds(&Making { display: v.display, ..running }), "the old profile's doesn't hold up the new one's");
+        v.made.lock().unwrap().push(made(0));
+        v.take_made();
+        assert!(v.making[0].is_empty());
+        assert!(v.fitted[0].as_ref().is_some_and(|p| p.display != v.display), "the old one only stands in");
+        v.made.lock().unwrap().push(made(1));
+        v.take_made();
+        assert!(v.fitted[0].as_ref().is_some_and(|p| p.display == v.display));
     }
 
     #[test]

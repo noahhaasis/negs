@@ -656,6 +656,7 @@ impl NegsApp {
             log_display_profile(&next);
             self.canvas.display_profile = next.clone();
             self.canvas.invalidate_images();
+            self.compare.display_changed();
             self.presets.tile_cache.invalidate();
             self.tray.tile_cache.invalidate();
             self.thumbs.set_display(next.transform.clone());
