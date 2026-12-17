@@ -31,7 +31,8 @@ use crate::color_display::{DisplayColorProfile, bgra_to_render_image, color_mana
 use crate::print;
 use crate::sheet::SheetInk;
 use crate::theme_gpui::{GpuiTheme, hex, hex_alpha};
-use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_section_header, render_tick_box, render_word_button};
+use crate::widgets::baseline::{caps_nudge, label_drop, row_nudge};
+use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_row_value, render_section_header, render_tick_box, render_word_button, word_button_nudge};
 use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextInputStyle, render_text_input};
 
 /// `LabeledSlider`'s label and value columns (`Theme.Size.sliderLabel`,
@@ -530,6 +531,10 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
     let turns = session.aspect.turns();
     let (format_font, format_size) = theme.serif_spec(13.5, 400.0, true);
     let (word_font, word_size) = theme.serif_spec(14.5, 400.0, false);
+    // Beside the rows' labels, on their baseline.
+    let format_nudge = row_nudge(window, &theme, ROW_HEIGHT - 3.0, &format_font, format_size);
+    let word_nudge = row_nudge(window, &theme, ROW_HEIGHT, &word_font, word_size);
+    let orientation_nudge = row_nudge(window, &theme, ROW_HEIGHT + 4.0, &word_font, word_size);
 
     // Keyboard stops, registered in reading order: Reset Crop in the
     // header first.
@@ -571,7 +576,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             )
             .child(row_label(aspect.title(), chosen, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)));
         if let Some(format) = aspect.format() {
-            row = row.child(div().font(format_font.clone()).text_size(px(format_size)).text_color(theme.dim).child(format.to_string()));
+            row = row.child(div().relative().top(px(format_nudge)).font(format_font.clone()).text_size(px(format_size)).text_color(theme.dim).child(format.to_string()));
         }
         rows = rows.child(ring.look(Stop::CropAspect(i as u8), None, ink, window, cx).wrap(row));
     }
@@ -586,7 +591,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 .h(px(ROW_HEIGHT))
                 .child(row_label("Ratio", false, &theme).flex_1())
                 .child(ring.look(Stop::CropRatio(0), None, ink, window, cx).wrap(render_text_input("crop-ratio-w", &app.crop_panel.width, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, _w, cx| ratio_key(this, e, true, cx), |this, w, _cx| this.crop_panel.width.focus_handle.focus(w))))
-                .child(div().font(word_font.clone()).text_size(px(word_size)).text_color(theme.dim).child("×"))
+                .child(div().relative().top(px(word_nudge)).font(word_font.clone()).text_size(px(word_size)).text_color(theme.dim).child("×"))
                 .child(ring.look(Stop::CropRatio(1), None, ink, window, cx).wrap(render_text_input("crop-ratio-h", &app.crop_panel.height, style, &theme, window, cx, |this, e: &KeyDownEvent, _w, cx| ratio_key(this, e, false, cx), |this, w, _cx| this.crop_panel.height.focus_handle.focus(w)))),
         );
     }
@@ -626,7 +631,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                         None => word.into_any_element(),
                     }
                 });
-                div().flex().items_center().gap(px(14.0)).children(words)
+                div().relative().top(px(orientation_nudge)).flex().items_center().gap(px(14.0)).children(words)
             }),
     );
     // Straighten: a LabeledSlider (label, hairline, value, ↺ in the gutter).
@@ -669,7 +674,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
         },
     )
     .size_full();
-    let (value_font, value_size) = theme.serif_spec(14.5, if modified { 700.0 } else { 400.0 }, false);
+    let value_font = theme.serif_spec(14.5, if modified { 700.0 } else { 400.0 }, false);
     let angle_help = "Turns the photograph to level a crooked horizon. The crop shrinks to stay on the photograph.";
     let angle_look = ring.look(Stop::CropAngle, None, ink, window, cx);
     let angle_boxed = angle_look.boxed;
@@ -679,7 +684,8 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .items_center()
             .h(px(ROW_HEIGHT))
             .pl(px(GUTTER))
-            .pr(px(GUTTER - 10.0))
+            // The 18 px reset sits in the gutter, so the value ends at it.
+            .pr(px(GUTTER - 18.0))
             .child(div().id("crop-angle-label").w(px(SLIDER_LABEL)).tooltip(crate::tooltip::tip(angle_help, &theme)).child(row_label("Angle", modified, &theme)))
             .child(
                 div()
@@ -708,13 +714,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             )
             .child(
                 div().w(px(SLIDER_VALUE)).flex().justify_end().child(
-                    div()
-                        .relative()
-                        .when(modified, |d| d.child(pencil_underline(&theme, 5.0, 4.0)))
-                        .font(value_font)
-                        .text_size(px(value_size))
-                        .text_color(if modified { theme.paper } else { theme.dim })
-                        .child(format!("{}°", angle_text(session.angle, decimal))),
+                    render_row_value(format!("{}°", angle_text(session.angle, decimal)), value_font, if modified { theme.paper } else { theme.dim }, modified, &theme, window),
                 ),
             )
             .child(
@@ -762,7 +762,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .child(row_label("Flip left to right", session.flip, &theme).flex_1().group_hover("crop-flip", move |s| s.text_color(paper)))
             .child(render_tick_box("crop-flip-box".into(), session.flip, false, &theme, cx, |_: &mut NegsApp, _, _, _| {})),
     ));
-    let (readout_font, readout_size) = theme.serif_spec(14.5, 400.0, false);
+    let readout_font = theme.serif_spec(14.5, 400.0, false);
     rows = rows
         .child(section("", false, &theme, window))
         .child(
@@ -773,23 +773,26 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 .px(px(GUTTER))
                 .gap(px(8.0))
                 .child(row_label("Size", false, &theme).flex_1())
-                .child(div().font(readout_font).text_size(px(readout_size)).text_color(theme.paper).child(size_text)),
+                .child(render_row_value(size_text, readout_font, theme.paper, false, &theme, window)),
         )
         .child(hint("The exported photograph’s size, before the border.", false, &theme))
         .when(!note.is_empty(), |d| d.child(hint(note, warn, &theme)))
         .child(hint("Drag the corners or edges to crop, or inside to move it. Drag the dial under the photograph to straighten it; the arrows at its ends turn it a quarter. The border is added after cropping.", false, &theme))
         .child(ink_rule(&theme));
 
+    // As the inspector's own header, so the words don't move on cropping.
+    let word_font = theme.ui_font(gpui::FontWeight::MEDIUM);
+    let reset_nudge = word_button_nudge(14.0, label_drop(window, &word_font, 12.0, crate::inspector::HEADER_LINE), &theme, cx);
     let header = div()
         .flex()
-        .items_baseline()
+        .items_start()
         .justify_between()
         .px(px(GUTTER))
         .pt(px(13.0))
         .h(px(crate::inspector::PANE_HEADER_HEIGHT))
         .border_b_1()
         .border_color(theme.line)
-        .child(div().font(theme.ui_font(gpui::FontWeight::MEDIUM)).text_size(px(12.0)).text_color(theme.paper).child("Crop"))
+        .child(div().flex().items_center().h(px(crate::inspector::HEADER_LINE)).font(word_font).text_size(px(12.0)).text_color(theme.paper).child("Crop"))
         .child({
             let button = render_word_button(
             "crop-reset",
@@ -807,16 +810,18 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 cx.notify();
             },
         );
-            match &reset_look {
+            let button = match &reset_look {
                 Some(look) => look.wrap(button),
                 None => button,
-            }
+            };
+            div().flex().items_center().h(px(crate::inspector::HEADER_LINE)).child(div().relative().top(px(reset_nudge)).child(button))
         });
     // Done is twice Cancel's width.
     let third = ((app.inspector_width - 2.0 * GUTTER - 10.0) / 3.0).max(1.0);
     let (hint_font, hint_size) = theme.serif_spec(14.0, 400.0, true);
     let (cancel_font, cancel_size) = theme.serif_spec(16.0, 500.0, false);
     let (done_font, done_size) = theme.serif_spec(18.0, 700.0, false);
+    let (cancel_nudge, done_nudge) = (caps_nudge(cx.text_system(), &cancel_font, cancel_size), caps_nudge(cx.text_system(), &done_font, done_size));
     let (hover_bg, press_bg, hover_border) = (theme.paper.opacity(0.04), theme.paper.opacity(0.09), theme.dim);
     let foot = div()
         .flex()
@@ -840,7 +845,6 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                         .tooltip(crate::tooltip::tip("Discard the crop (Esc)", &theme))
                         .w(px(third))
                         .h_full()
-                        .pb(px(1.0))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -858,7 +862,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                             this.after_model_update(cx);
                             cx.notify();
                         }))
-                        .child("Cancel"),
+                        .child(div().relative().top(px(cancel_nudge)).child("Cancel")),
                 )
                 .child(
                     div()
@@ -866,7 +870,6 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                         .tooltip(crate::tooltip::tip("Apply the crop (Return)", &theme))
                         .w(px(third * 2.0))
                         .h_full()
-                        .pb(px(2.0))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -883,7 +886,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                             this.after_model_update(cx);
                             cx.notify();
                         }))
-                        .child("Done"),
+                        .child(div().relative().top(px(done_nudge)).child("Done")),
                 ),
         );
     Some(

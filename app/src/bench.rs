@@ -121,6 +121,18 @@ enum Step {
     Scanner(Option<&'static str>),
     /// The inspector on this tab.
     InspectorTab(negs_app::edits::Tab),
+    /// An inspector module opened or folded, by its title.
+    Expand(&'static str, bool),
+    /// Every module and every extra control open, or all of them folded.
+    ExpandAll(bool),
+    /// A text parameter of the open photograph.
+    Text(&'static str, &'static str),
+    /// The open photograph on this film.
+    Film(&'static str),
+    /// A border in this style, or none.
+    Border(Option<negs_app::border::BorderStyle>),
+    /// The inspector's rows scrolled down by this much.
+    ScrollRows(f32),
     /// The inspector's Adjustments or Presets pane.
     Pane(negs_app::model::Pane),
     /// Applies the `n`th preset.
@@ -278,7 +290,42 @@ impl Bench {
                 }
                 if want("scan") {
                     use negs_app::edits::Tab as T;
-                    steps.extend([Scanner(Some("noritsu")), WaitDeveloped, InspectorTab(T::Scan), Hold(600), Shot(name("scan-tab")), InspectorTab(T::Lab), Hold(400), Shot(name("scan-lab")), Tray(Some(true)), WaitThumbs(20.0), Hold(800), Shot(name("scan-paper-list")), Tray(None), Scanner(None), InspectorTab(T::Prep), WaitDeveloped, Hold(200)]);
+                    steps.extend([Scanner(Some("noritsu")), WaitDeveloped, InspectorTab(T::Scan), Hold(600), Shot(name("scan-tab"))]);
+                    steps.extend([InspectorTab(T::Lab), Hold(400), Shot(name("scan-lab")), Tray(Some(true)), WaitThumbs(20.0), Hold(800), Shot(name("scan-paper-list")), Tray(None)]);
+                    // Edited, with its module open: marks, resets, an end of the range.
+                    steps.extend([InspectorTab(T::Scan), Num("lab_scan.keys.c", 3.0), Num("lab_scan.keys.d", -10.0), Num("lab_scan.contrast", 2.0), Num("lab_scan.midtone_contrast", -5.0), Num("lab_scan.hypertone", 0.4), Num("lab_scan.highlights", -1.0)]);
+                    steps.extend([Expand("Tone & Tuning", true), WaitDeveloped, Hold(400), Shot(name("scan-tab-edited")), ScrollRows(330.0), Hold(400), Shot(name("scan-tab-tuning")), Expand("Tone & Tuning", false)]);
+                    steps.extend([Scanner(None), InspectorTab(T::Prep), WaitDeveloped, Hold(200)]);
+                }
+                // Every inspector row, page by page: only when asked for (it
+                // leaves its edits behind).
+                if only.is_some() && want("rows") {
+                    use negs_app::border::BorderStyle;
+                    use negs_app::edits::Tab as T;
+                    let pages = |steps: &mut Vec<Step>, what: &str, n: usize| {
+                        for i in 0..n {
+                            steps.extend([ScrollRows(i as f32 * 420.0), Hold(300), Shot(name(&format!("rows-{what}-{i}")))]);
+                        }
+                        steps.push(ScrollRows(0.0));
+                    };
+                    steps.extend([ExpandAll(true), Num("prep.contrast", 0.2), Num("prep.warmth", -0.1), Num("camera.exposure_compensation_ev", 0.5), Num("print_render.density_curves_morph.gamma_factor", 1.2)]);
+                    steps.extend([Text("io.input_interpretation.mode", "assume"), Num("io.photo_long_side_px", 3000.0), Border(Some(BorderStyle::Keyline)), InspectorTab(T::Prep), WaitDeveloped]);
+                    pages(&mut steps, "prep", 3);
+                    steps.push(InspectorTab(T::Lab));
+                    pages(&mut steps, "lab", 9);
+                    steps.push(InspectorTab(T::Scan));
+                    pages(&mut steps, "scan", 2);
+                    steps.push(InspectorTab(T::Output));
+                    pages(&mut steps, "output", 2);
+                    steps.extend([Scanner(Some("noritsu")), Num("lab_scan.contrast", 2.0), Num("lab_scan.hypertone", 0.4), InspectorTab(T::Scan), WaitDeveloped]);
+                    pages(&mut steps, "labscan", 3);
+                    steps.extend([Text(negs_app::negative::ROUTE_PATH, negs_app::negative::ROUTE), InspectorTab(T::Prep), WaitDeveloped]);
+                    pages(&mut steps, "negative", 2);
+                    steps.extend([ExpandAll(false), InspectorTab(T::Lab), Hold(300)]);
+                    pages(&mut steps, "folded", 2);
+                    // Black and white: the colour filters.
+                    steps.extend([Text(negs_app::negative::ROUTE_PATH, negs_app::negative::SCENE_ROUTE), Film("ilford_hp5_plus"), Expand("Color Filter", true), Text("camera.color_filter", "yellow"), WaitDeveloped]);
+                    pages(&mut steps, "bw", 1);
                 }
                 if want("presets") {
                     steps.extend([Pane(Pane::Presets), WaitThumbs(20.0), Hold(600), Shot(name("presets")), ApplyPreset(1), WaitDeveloped, Hold(600), Shot(name("presets-applied")), Pane(Pane::Adjustments), Hold(200)]);
@@ -839,7 +886,12 @@ impl Bench {
             Step::Scanner(scanner) => {
                 match scanner {
                     Some(id) => app.model.choose_lab_scanner(id),
-                    None => app.model.perform_undo(),
+                    // The edits made while scanning go too.
+                    None => {
+                        while app.model.lab_scan_active() && app.model.undo_title().is_some() {
+                            app.model.perform_undo();
+                        }
+                    }
                 }
                 app.after_model_update(cx);
                 cx.notify();
@@ -847,6 +899,47 @@ impl Bench {
             }
             Step::InspectorTab(tab) => {
                 crate::inspector::choose_tab(app, tab, cx);
+                self.next();
+            }
+            Step::Expand(title, open) => {
+                app.model.prefs.set_expanded(title, open);
+                cx.notify();
+                self.next();
+            }
+            Step::ExpandAll(open) => {
+                let prefs = &mut app.model.prefs;
+                prefs.lab_all_controls = open;
+                let own = ["Color Filter", "Tone & Tuning", "Output", "Input Colour"];
+                for title in negs_app::state::ADJUSTMENT_GROUPS.iter().map(|g| g.title).chain(own) {
+                    prefs.set_expanded(title, open);
+                }
+                cx.notify();
+                self.next();
+            }
+            Step::Text(path, v) => {
+                app.model.set(path, serde_json::json!(v));
+                app.after_model_update(cx);
+                self.next();
+            }
+            Step::Film(stock) => {
+                app.model.choose_film(stock);
+                app.after_model_update(cx);
+                self.next();
+            }
+            Step::Border(style) => {
+                app.model.set_border(
+                    |b| {
+                        b.enabled = style.is_some();
+                        b.style = style.unwrap_or(b.style);
+                    },
+                    "Border",
+                );
+                app.after_model_update(cx);
+                self.next();
+            }
+            Step::ScrollRows(y) => {
+                app.inspector.scroll_handle.set_offset(gpui::point(gpui::px(0.0), gpui::px(-y)));
+                cx.notify();
                 self.next();
             }
             Step::Tray(how) => {

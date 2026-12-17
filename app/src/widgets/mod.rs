@@ -1,5 +1,6 @@
 //! Reusable darkroom UI widgets for Negs' GPUI desktop app.
 
+pub mod baseline;
 pub mod color_filter;
 pub mod controls;
 pub mod lab_keypad;

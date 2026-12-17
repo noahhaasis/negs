@@ -25,13 +25,14 @@ use crate::NegsApp;
 use crate::focus::{Look, Stop, WrapPart};
 use crate::marks_gpui::{paint_highlighter, paint_pencil};
 use crate::theme_gpui::{GpuiTheme, scale, tab_tracking};
+use crate::widgets::baseline::{baseline_drop, caps_nudge, label_drop};
 use crate::widgets::color_filter::render_color_filter;
 use crate::widgets::controls::{
     BORDER_COLOR_PRESETS, GUTTER, border_color_hsla, render_actions_row,
     render_balance_print_row, render_border_styles_row, render_choice_row, render_color_row,
     render_edit_dot, render_flat_field_row, render_group_header, render_longest_side_row,
     render_more_row, render_note_row, render_photograph_row, render_section_header,
-    render_toggle_row, render_word_button,
+    render_toggle_row, render_word_button, word_button_nudge,
 };
 use crate::widgets::scopes::{
     ScopeHeightDrag, ScopesCache, render_scopes, scopes_total_height,
@@ -47,6 +48,8 @@ pub const INSPECTOR_MIN_WIDTH: f32 = 390.0;
 pub const INSPECTOR_MAX_WIDTH: f32 = 490.0;
 pub const CANVAS_MIN_WIDTH: f32 = 640.0;
 pub const PANE_HEADER_HEIGHT: f32 = 42.0;
+/// The header's line of words, `13 px` down.
+pub const HEADER_LINE: f32 = 20.0;
 pub const TAB_ROW_HEIGHT: f32 = 50.0;
 
 /// Y coordinate (column-local DIPs) where the Tab Edits popover anchors directly
@@ -652,7 +655,9 @@ fn render_row_body(
             row,
             enable.is_some(),
             group_is_ruled(prev_visible_kind),
+            !matches!(prev_visible_kind, Some(Kind::Group { .. })),
             theme,
+            window,
             cx,
             move |this, window, cx| dispatch_row(this, row_id, RowAction::Press(0), window, cx),
             move |this, on, window, cx| {
@@ -765,6 +770,7 @@ fn render_row_body(
                 &options,
                 menu_open,
                 theme,
+                window,
                 cx,
                 move |this, anchor_y, _window, cx| {
                     let already = this
@@ -868,6 +874,7 @@ fn render_row_body(
         Kind::FlatField => render_flat_field_row(
             row,
             theme,
+            window,
             cx,
             move |this, window, cx| {
                 dispatch_row(this, row_id, RowAction::Press(0), window, cx);
@@ -910,6 +917,7 @@ fn render_row_body(
             row_id,
             row,
             theme,
+            window,
             cx,
             move |this, idx, window, cx| {
                 dispatch_row(this, row_id, RowAction::Press(idx), window, cx);
@@ -942,7 +950,7 @@ fn render_row_body(
             .into_any_element()
         }
 
-        Kind::Color(_) => render_color_row(row, theme, cx, move |this, window, cx| {
+        Kind::Color(_) => render_color_row(row, theme, window, cx, move |this, window, cx| {
             dispatch_row(this, row_id, RowAction::Press(0), window, cx);
         })
         .into_any_element(),
@@ -982,7 +990,7 @@ fn render_row_body(
         )
         .into_any_element(),
 
-        Kind::Photograph => render_photograph_row(row, theme).into_any_element(),
+        Kind::Photograph => render_photograph_row(row, theme, window).into_any_element(),
     }
 }
 
@@ -1006,18 +1014,26 @@ fn render_pane_header(
     let word_font = theme.ui_font(FontWeight::MEDIUM);
     let (count_num_font, count_size) = theme.serif_spec(scale::EDIT_COUNT, 700.0, true);
     let (count_word_font, _) = theme.serif_spec(scale::EDIT_COUNT, 400.0, true);
+    // Everything in the header on the pane words' baseline, whichever of
+    // them show (GPUI's `items_baseline` would line up the boxes' feet).
+    let text = cx.text_system();
+    let word_drop = label_drop(window, &word_font, scale::PANE_HEADER, HEADER_LINE);
+    let count_nudge = word_drop - baseline_drop(text, &count_word_font, count_size);
+    let button_nudge = word_button_nudge(scale::WORD_BUTTON, word_drop, theme, cx);
     let ring = &app.inspector.focus;
     let looks = [Stop::Pane(0), Stop::Pane(1)].map(|stop| ring.look(stop, None, theme.paper, window, cx));
     let header_enabled = if is_presets { [can_presets, can_presets] } else { [can_reset && has_photo, false] };
     let header_looks = [0u8, 1].map(|i| header_enabled[usize::from(i)].then(|| ring.look(Stop::Header(i), None, theme.paper, window, cx)));
-    let header = |i: usize, el: AnyElement| match &header_looks[i] {
-        Some(look) => look.wrap(el),
-        None => el,
+    let header = |i: usize, el: AnyElement| {
+        div().relative().top(px(button_nudge)).child(match &header_looks[i] {
+            Some(look) => look.wrap(el),
+            None => el,
+        })
     };
 
     div()
         .flex()
-        .items_baseline()
+        .items_start()
         .justify_between()
         .w_full()
         .h(px(PANE_HEADER_HEIGHT))
@@ -1027,7 +1043,8 @@ fn render_pane_header(
         .child(
             div()
                 .flex()
-                .items_baseline()
+                .items_center()
+                .h(px(HEADER_LINE))
                 .gap(px(16.0))
                 .child(looks[0].wrap(
                     div()
@@ -1060,7 +1077,8 @@ fn render_pane_header(
         .child(if is_presets {
             div()
                 .flex()
-                .items_baseline()
+                .items_center()
+                .h(px(HEADER_LINE))
                 .gap(px(16.0))
                 .child(header(
                     0,
@@ -1100,13 +1118,16 @@ fn render_pane_header(
         } else if has_photo {
             div()
                 .flex()
-                .items_baseline()
+                .items_center()
+                .h(px(HEADER_LINE))
                 .gap(px(14.0))
                 .when(view.total > 0, |el| {
                     el.child(
                         div()
+                            .relative()
+                            .top(px(count_nudge))
                             .flex()
-                            .items_baseline()
+                            .items_center()
                             .child(
                                 div()
                                     .font(count_num_font)
@@ -1346,7 +1367,8 @@ fn render_tab_bar(
                                 theme,
                             ))
                             .flex()
-                            .items_start()
+                            .items_center()
+                            .pt(px(1.0))
                             .cursor_pointer()
                             .active(|s| s.opacity(0.62))
                             .on_mouse_down(
@@ -1367,12 +1389,10 @@ fn render_tab_bar(
                                 div()
                                     .pl(px(5.0))
                                     .pr(px(3.0))
-                                    .pt(px(6.0))
                                     .child(render_edit_dot(theme)),
                             )
                             .child(
                                 div()
-                                    .pt(px(1.0))
                                     .font(count_font.clone())
                                     .text_size(px(scale::TAB_COUNT))
                                     .text_color(theme.label)
@@ -1404,6 +1424,7 @@ fn render_output_foot(
     };
     let (sum_font, sum_size) = theme.serif_spec(scale::EXPORT_SUMMARY, 400.0, true);
     let (btn_font, btn_size) = theme.serif_spec(scale::EXPORT_BUTTON, 700.0, false);
+    let btn_nudge = caps_nudge(cx.text_system(), &btn_font, btn_size);
     let lightroom_kinds = app.model.lightroom_kinds();
     let targets = app.model.export_targets().len();
     let ring = &app.inspector.focus;
@@ -1441,7 +1462,6 @@ fn render_output_foot(
                 .tooltip(crate::tooltip::tip(export_tip, theme))
                 .w_full()
                 .h(px(36.0))
-                .pb(px(2.0))
                 .rounded(px(3.0))
                 .flex()
                 .items_center()
@@ -1459,7 +1479,7 @@ fn render_output_foot(
                             crate::export_card::open(this, true, cx);
                         }))
                 })
-                .child(export_title);
+                .child(div().relative().top(px(btn_nudge)).child(export_title));
             match &export_look {
                 Some(look) => look.wrap_wide(button),
                 None => button.into_any_element(),

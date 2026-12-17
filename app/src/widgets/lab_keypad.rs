@@ -7,9 +7,17 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use negs_app::inspector_view::RowView;
-use negs_app::theme::mix;
+use negs_app::theme::{DISABLED_OPACITY, mix};
 
-use crate::theme_gpui::{GpuiTheme, hex};
+use crate::theme_gpui::{GpuiTheme, hex, scale};
+use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_gutter_reset, render_row_value};
+use crate::widgets::slider::{SLIDER_LABEL_WIDTH, SLIDER_VALUE_WIDTH};
+
+/// Side padding of a readout channel or its Reset, for the hover fill. The
+/// readout reaches out by it, so the letters themselves sit on the gutter.
+const READOUT_PAD: f32 = 4.0;
+/// A readout channel's width: room for `M +10`, so the others stay put.
+const READOUT_CHANNEL: f32 = 46.0;
 
 /// Live values of the four lab operator keys in clicks.
 #[derive(Clone, Copy, Debug, Default)]
@@ -92,10 +100,10 @@ pub fn render_lab_keypad<V: 'static>(
         .flex()
         .items_center()
         .justify_between()
-        .w_full()
-        .mb(px(6.0));
+        .h(px(ROW_HEIGHT))
+        .mx(px(-READOUT_PAD));
 
-    let mut readout_left = div().flex().items_center().gap(px(10.0));
+    let mut readout_left = div().flex().items_center().gap(px(4.0));
     for (ci, &(letter, path, val, tip)) in channels.iter().enumerate() {
         let nonzero = val.abs() > 1e-4;
         let on_reset = on_reset_key.clone();
@@ -105,7 +113,8 @@ pub fn render_lab_keypad<V: 'static>(
                 .flex()
                 .items_center()
                 .gap(px(3.0))
-                .px(px(4.0))
+                .min_w(px(READOUT_CHANNEL))
+                .px(px(READOUT_PAD))
                 .py(px(1.5))
                 .rounded(px(3.0))
                 .font(mono_font.clone())
@@ -136,7 +145,7 @@ pub fn render_lab_keypad<V: 'static>(
         readout = readout.child(
             div()
                 .id(SharedString::from(format!("lab-keys-reset-{row_id}")))
-                .px(px(5.0))
+                .px(px(READOUT_PAD))
                 .py(px(1.0))
                 .rounded(px(3.0))
                 .cursor_pointer()
@@ -185,7 +194,9 @@ pub fn render_lab_keypad<V: 'static>(
             .when(!enabled, |el| el.opacity(0.45))
             .child(
                 div()
-                    .px(px(7.0))
+                    .w(px(32.0))
+                    .flex()
+                    .justify_center()
                     .py(px(1.5))
                     .rounded(px(3.0))
                     .bg(chip_bg)
@@ -275,7 +286,8 @@ pub fn render_lab_keypad<V: 'static>(
         .flex()
         .flex_col()
         .w_full()
-        .py(px(4.0))
+        .px(px(GUTTER))
+        .pb(px(6.0))
         .child(readout)
         .child(
             div()
@@ -295,13 +307,14 @@ pub fn render_lab_keypad<V: 'static>(
         .into_any_element()
 }
 
-/// Renders a stepped Soft ↔ Hard tone control (`Kind::LabStepper`) with
-/// label, changed dot, `−`, live signed click value, and `+`.
-#[allow(clippy::too_many_arguments)]
+/// Renders a stepped Soft ↔ Hard tone control (`Kind::LabStepper`) on the
+/// slider row's grid: the label, `Soft − + Hard` where the track would be,
+/// and the signed clicks in the value column.
 pub fn render_lab_stepper<V: 'static>(
     row_id: usize,
     row: &RowView,
     theme: &GpuiTheme,
+    window: &Window,
     cx: &Context<V>,
     on_press: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
     on_reset: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
@@ -311,21 +324,16 @@ pub fn render_lab_stepper<V: 'static>(
     let btn_bg = hex(mix(h.panel, h.paper, if dark { 0.08 } else { 0.04 }));
     let btn_hover = hex(mix(h.panel, h.paper, if dark { 0.16 } else { 0.09 }));
     let btn_border = hex(mix(h.panel, h.paper, if dark { 0.18 } else { 0.20 }));
-    let enabled = row.enabled;
-    let can_dec = row.buttons.first().copied().unwrap_or(enabled);
-    let can_inc = row.buttons.get(1).copied().unwrap_or(enabled);
+    let (enabled, changed) = (row.enabled, row.changed);
+    let resets = enabled && changed;
+    let medium = theme.ui_font(gpui::FontWeight::MEDIUM);
 
-    let (label_font, label_sz) = theme.serif_spec(13.5, 400.0, false);
-    let ui_font = theme.ui_font(gpui::FontWeight::MEDIUM);
-
-    let on_dec = on_press.clone();
-    let on_inc = on_press;
-    let on_rst = on_reset;
-
-    let make_step_btn = |idx: usize, symbol: &'static str, active: bool, handler: Box<dyn Fn(&mut V, &mut Window, &mut Context<V>)>| {
+    let step_button = |idx: usize, symbol: &'static str| {
+        let active = row.buttons.get(idx).copied().unwrap_or(enabled);
+        let on_press = on_press.clone();
         div()
             .id(SharedString::from(format!("lab-step-{row_id}-{idx}")))
-            .w(px(24.0))
+            .flex_1()
             .h(px(22.0))
             .flex()
             .items_center()
@@ -334,82 +342,88 @@ pub fn render_lab_stepper<V: 'static>(
             .bg(btn_bg)
             .border_1()
             .border_color(btn_border)
-            .font(ui_font.clone())
+            .font(medium.clone())
             .text_size(px(13.0))
-            .text_color(if active { theme.paper } else { theme.dim })
+            .text_color(theme.paper)
             .when(active, |el| {
                 el.cursor_pointer()
                     .hover(move |s| s.bg(btn_hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        handler(this, window, cx);
-                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| on_press(this, idx, window, cx)))
             })
-            .when(!active, |el| el.opacity(0.4))
+            // The whole row fades when it's disabled; alone, an end of the range.
+            .when(!active && enabled, |el| el.opacity(0.4))
             .child(symbol)
     };
+    let end_word = |word: &'static str| {
+        div()
+            .flex_shrink_0()
+            .font(theme.ui_font(gpui::FontWeight::NORMAL))
+            .text_size(px(10.5))
+            .text_color(theme.dim)
+            .child(word)
+    };
 
-    let dec_btn = make_step_btn(
-        0,
-        "−",
-        can_dec,
-        Box::new(move |this, win, cx| on_dec(this, 0, win, cx)),
-    );
-    let inc_btn = make_step_btn(
-        1,
-        "+",
-        can_inc,
-        Box::new(move |this, win, cx| on_inc(this, 1, win, cx)),
-    );
-
-    let val_color = if row.changed { theme.accent } else { theme.label };
-    let val_box = div()
-        .id(SharedString::from(format!("lab-step-val-{row_id}")))
-        .w(px(30.0))
-        .text_center()
-        .font(ui_font.clone())
-        .text_size(px(12.0))
-        .text_color(val_color)
-        .when(enabled && row.changed, |el| {
-            el.cursor_pointer()
-                .tooltip(crate::tooltip::tip("Double-click to reset to 0", theme))
-                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                    if ev.click_count() >= 2 {
-                        on_rst(this, window, cx);
-                    }
-                }))
+    let on_double_click = on_reset.clone();
+    let label = div()
+        .id(SharedString::from(format!("lab-step-label-{row_id}")))
+        .w(px(SLIDER_LABEL_WIDTH))
+        .flex_shrink_0()
+        .pr(px(4.0))
+        .font(theme.ui_font(gpui::FontWeight::NORMAL))
+        .text_size(px(scale::ROW_LABEL))
+        .text_color(if changed { theme.paper } else { theme.label })
+        .truncate()
+        .when(resets, |el| {
+            el.cursor_pointer().on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                if ev.click_count() >= 2 {
+                    on_double_click(this, window, cx);
+                }
+            }))
         })
-        .child(row.value.clone());
+        .child(row.title.to_string());
 
-    div()
+    let val_font = theme.serif_spec(scale::VALUE, if changed { 700.0 } else { 400.0 }, false);
+    let value = div()
+        .w(px(SLIDER_VALUE_WIDTH))
+        .h(px(ROW_HEIGHT))
+        .flex_shrink_0()
         .flex()
         .items_center()
-        .justify_between()
+        .justify_end()
+        .child(render_row_value(row.value.clone(), val_font, if changed { theme.paper } else { theme.dim }, changed, theme, window));
+
+    div()
+        .relative()
+        .flex()
+        .items_center()
         .w_full()
-        .h(px(26.0))
+        .h(px(ROW_HEIGHT))
+        .px(px(GUTTER))
+        .when(!enabled, |el| el.opacity(DISABLED_OPACITY as f32))
+        .child(label)
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .font(label_font)
-                        .text_size(px(label_sz))
-                        .text_color(if enabled { theme.label } else { theme.dim })
-                        .child(row.title.to_string()),
-                )
-                .when(row.changed, |el| el.child(crate::widgets::controls::render_edit_dot(theme))),
+                .gap(px(5.0))
+                // The slider track's own inset, so both end at the same x.
+                .px(px(5.0))
+                .child(end_word("Soft"))
+                .child(step_button(0, "−"))
+                .child(step_button(1, "+"))
+                .child(end_word("Hard")),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(div().text_size(px(10.5)).text_color(theme.dim).mr(px(2.0)).child("Soft"))
-                .child(dec_btn)
-                .child(val_box)
-                .child(inc_btn)
-                .child(div().text_size(px(10.5)).text_color(theme.dim).ml(px(2.0)).child("Hard")),
-        )
+        .child(value)
+        .when(resets, |el| {
+            el.child(render_gutter_reset(
+                SharedString::from(format!("lab-step-reset-{row_id}")),
+                Some("Reset to 0".into()),
+                theme,
+                cx,
+                on_reset,
+            ))
+        })
         .into_any_element()
 }

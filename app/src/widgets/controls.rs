@@ -15,6 +15,7 @@ use negs_app::theme::DISABLED_OPACITY;
 
 use crate::marks_gpui::{paint_dot, paint_highlighter, paint_pencil, paint_ring};
 use crate::theme_gpui::{GpuiTheme, hex, scale};
+use crate::widgets::baseline::{baseline_drop, caps_drop, caps_nudge, row_nudge, snap_drop};
 use crate::widgets::text_input::{InlineTextState, TextInputStyle, render_text_input};
 
 /// Shared horizontal gutter for all inspector rows (`Theme.Size.gutter`, `L13`).
@@ -48,6 +49,97 @@ pub fn render_edit_dot(theme: &GpuiTheme) -> impl IntoElement {
         .flex_shrink_0()
         .rounded_full()
         .bg(theme.accent)
+}
+
+/// A row's value in the serif, on its label's baseline, for an
+/// `items_center` row [`ROW_HEIGHT`] tall; `marked` adds the pencil stroke
+/// under a changed one. The box has a clear rule at its foot for a hover.
+pub fn render_row_value(
+    value: impl Into<SharedString>,
+    (font, size): (gpui::Font, f32),
+    color: Hsla,
+    marked: bool,
+    theme: &GpuiTheme,
+    window: &Window,
+) -> gpui::Div {
+    const UNDER: f32 = 2.0;
+    const RULE: f32 = 1.0;
+    let nudge = row_nudge(window, theme, ROW_HEIGHT, &font, size) + (UNDER + RULE) / 2.0;
+    div()
+        .relative()
+        .top(px(nudge))
+        .min_w_0()
+        .pb(px(UNDER))
+        .border_b_1()
+        .border_color(gpui::transparent_black())
+        .when(marked, |el| el.child(render_value_mark(theme)))
+        .child(
+            div()
+                .relative()
+                .font(font)
+                .text_size(px(size))
+                .line_height(px(18.0))
+                .text_color(color)
+                .truncate()
+                .child(value.into()),
+        )
+}
+
+/// The pencil stroke (or highlighter) under a changed value, laid over the
+/// value's own box ([`render_row_value`]).
+fn render_value_mark(theme: &GpuiTheme) -> impl IntoElement {
+    let plain = theme.tokens.plain;
+    let highlighter = theme.tokens.highlighter;
+    let accent = theme.accent;
+    let highlighter_ink = theme.highlighter_ink;
+    canvas(
+        |_b, _w, _cx| {},
+        move |bounds: Bounds<Pixels>, (), window, _cx| {
+            let r = Bounds {
+                origin: point(bounds.origin.x, bounds.origin.y + bounds.size.height - px(4.0)),
+                size: size(bounds.size.width, px(5.0)),
+            };
+            if highlighter {
+                paint_highlighter(window, r, plain, 5.0, highlighter_ink);
+            } else {
+                paint_pencil(window, r, plain, negs_marks::PENCIL_WIDTH as f32, accent);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// The `↺` in the right gutter of a changed slider or stepper row (the row is
+/// `relative()` and [`ROW_HEIGHT`] tall).
+pub fn render_gutter_reset<V: 'static>(
+    id: SharedString,
+    help: Option<SharedString>,
+    theme: &GpuiTheme,
+    cx: &Context<V>,
+    on_reset: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    let hover_paper = theme.paper;
+    div()
+        .id(id)
+        .when_some(help, |d, help| d.tooltip(crate::tooltip::tip(help, theme)))
+        .absolute()
+        .right(px(3.0))
+        .top(px(5.0))
+        .w(px(18.0))
+        .h(px(18.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font(theme.ui_font(FontWeight::NORMAL))
+        .text_size(px(12.0))
+        .text_color(theme.dim)
+        .cursor_pointer()
+        .hover(move |s| s.text_color(hover_paper))
+        .active(|s| s.opacity(0.62))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, window, cx| on_reset(this, window, cx)))
+        .child("↺")
 }
 
 /// Editorial link word (`WordButton`, `L14`, `L17`, `L24`): italic Newsreader
@@ -92,6 +184,13 @@ pub fn render_word_button<V: 'static>(
         .into_any_element()
 }
 
+/// How far down [`render_word_button`] goes in an `items_center` row to have
+/// its baseline `drop` under the row's middle (past the underline's 2 px).
+pub fn word_button_nudge(size_pt: f32, drop: f32, theme: &GpuiTheme, cx: &gpui::App) -> f32 {
+    let (font, size) = theme.serif_spec(size_pt, 400.0, true);
+    drop - baseline_drop(cx.text_system(), &font, size) + 1.0
+}
+
 /// Capsule outlined button (`OutlinedButtonStyle`, `L24`): `23 px` tall, full
 /// pill, `1 px` `track` border (`dim` on hover), `paper @ 0.04/0.09` hover/press
 /// fill, Newsreader `13.5 pt` `500` in `paper`.
@@ -106,6 +205,7 @@ pub fn render_outlined_button<V: 'static>(
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> AnyElement {
     let (font, sz) = theme.serif_spec(scale::OUTLINED_BUTTON, 500.0, false);
+    let nudge = caps_nudge(cx.text_system(), &font, sz);
     let hover_bg = theme.paper.opacity(0.04);
     let active_bg = theme.paper.opacity(0.09);
     let hover_border = theme.dim;
@@ -115,7 +215,6 @@ pub fn render_outlined_button<V: 'static>(
         .when_some(tooltip, |d, tip| d.tooltip(crate::tooltip::tip(tip, theme)))
         .h(px(23.0))
         .px(px(12.0))
-        .pt(px(1.5))
         .rounded_full()
         .flex()
         .items_center()
@@ -135,7 +234,7 @@ pub fn render_outlined_button<V: 'static>(
                     on_click(this, window, cx);
                 }))
         })
-        .child(label.into())
+        .child(div().relative().top(px(nudge)).child(label.into()))
         .into_any_element()
 }
 
@@ -277,12 +376,13 @@ pub(crate) fn tracked_caps(
         }
     }
     let height = (sz + 5.0).ceil();
+    let nudge = caps_nudge(window.text_system(), &font, sz);
 
     canvas(
         |_b, _w, _cx| {},
         move |bounds: Bounds<Pixels>, (), window, cx| {
             let mut x = f32::from(bounds.origin.x);
-            let y = bounds.origin.y + px(1.0);
+            let y = bounds.origin.y + px(nudge);
             for (i, ch) in chars.iter().enumerate() {
                 let run = TextRun {
                     len: ch.len(),
@@ -343,6 +443,9 @@ pub fn render_section_header(
     }
 
     let (skip_font, skip_size) = theme.serif_spec(scale::HINT, 400.0, true);
+    let (title_font, title_size) = theme.serif_spec(scale::SECTION_HEAD, 700.0, false);
+    let text = window.text_system();
+    let skip_nudge = caps_drop(text, &title_font, title_size) - baseline_drop(text, &skip_font, skip_size);
 
     div()
         .w_full()
@@ -366,6 +469,8 @@ pub fn render_section_header(
                 .when(row.skipped, |el| {
                     el.child(
                         div()
+                            .relative()
+                            .top(px(skip_nudge))
                             .pl(px(10.0))
                             .font(skip_font)
                             .text_size(px(skip_size))
@@ -374,7 +479,7 @@ pub fn render_section_header(
                     )
                 })
                 .when(row.changed, |el| {
-                    el.child(div().pl(px(8.0)).pt(px(1.0)).child(render_edit_dot(theme)))
+                    el.child(div().pl(px(8.0)).child(render_edit_dot(theme)))
                 }),
         )
         .into_any_element()
@@ -385,12 +490,15 @@ pub fn render_section_header(
 /// gutter, crisp vector disclosure chevron, Newsreader `16 pt` (`600 paper` on
 /// / `400 dim` off or skipped), `PencilStroke` strike when skipped, right
 /// `5 px` yellow dot + Newsreader `14 pt` summary + `13 × 13` `TickBox`.
+/// `after_rows` leaves the `9 px` a section ends with over the rule.
 #[allow(clippy::too_many_arguments)]
 pub fn render_group_header<V: 'static>(
     row: &RowView,
     has_switch: bool,
     ruled: bool,
+    after_rows: bool,
     theme: &GpuiTheme,
+    window: &Window,
     cx: &mut Context<V>,
     on_toggle_open: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     on_toggle_switch: impl Fn(&mut V, bool, &mut Window, &mut Context<V>) + 'static,
@@ -415,6 +523,12 @@ pub fn render_group_header<V: 'static>(
     } else {
         row.summary.clone()
     };
+    // Both on the baseline that centres the title's capitals on the chevron
+    // and the tick box.
+    let text = window.text_system();
+    let baseline = snap_drop(window, MODULE_HEIGHT, caps_drop(text, &title_font, title_size));
+    let title_nudge = baseline - baseline_drop(text, &title_font, title_size);
+    let sum_nudge = baseline - baseline_drop(text, &sum_font, sum_size);
     let show_summary = !summary_text.is_empty() && (!row.open || skipped);
 
     let chevron_col = theme.dim;
@@ -451,7 +565,7 @@ pub fn render_group_header<V: 'static>(
         .w_full()
         .flex()
         .flex_col()
-        .when(ruled, |el| el.child(div().w_full().h(px(1.0)).bg(theme.line)))
+        .when(ruled, |el| el.child(div().w_full().when(after_rows, |d| d.pt(px(9.0))).child(div().w_full().h(px(1.0)).bg(theme.line))))
         .child(
             div()
                 .id(SharedString::from(format!("group-hdr-{row_id}")))
@@ -470,6 +584,7 @@ pub fn render_group_header<V: 'static>(
                 .child(
                     div()
                         .relative()
+                        .top(px(title_nudge))
                         .min_w_0()
                         .child(
                             div()
@@ -501,11 +616,13 @@ pub fn render_group_header<V: 'static>(
                 )
                 .child(div().flex_1().min_w(px(8.0)))
                 .when(row.changed, |el| {
-                    el.child(div().pr(px(8.0)).child(render_edit_dot(theme)))
+                    el.child(div().when(show_summary || has_switch, |d| d.pr(px(8.0))).child(render_edit_dot(theme)))
                 })
                 .when(show_summary, |el| {
                     el.child(
                         div()
+                            .relative()
+                            .top(px(sum_nudge))
                             .pr(px(if has_switch { 11.0 } else { 0.0 }))
                             .font(sum_font)
                             .text_size(px(sum_size))
@@ -622,6 +739,7 @@ pub fn render_choice_row<V: 'static>(
     options: &[String],
     _menu_open: bool,
     theme: &GpuiTheme,
+    window: &Window,
     cx: &mut Context<V>,
     on_toggle_menu: impl Fn(&mut V, f32, &mut Window, &mut Context<V>) + 'static,
     on_reset: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
@@ -635,12 +753,7 @@ pub fn render_choice_row<V: 'static>(
         .cloned()
         .unwrap_or_else(|| "—".to_string());
     let label_color = if changed { theme.paper } else { theme.label };
-    let (val_font, val_size) =
-        theme.serif_spec(scale::VALUE, if changed { 700.0 } else { 400.0 }, false);
-    let plain = theme.tokens.plain;
-    let highlighter = theme.tokens.highlighter;
-    let accent = theme.accent;
-    let highlighter_ink = theme.highlighter_ink;
+    let val_font = theme.serif_spec(scale::VALUE, if changed { 700.0 } else { 400.0 }, false);
     let caret_col = theme.dim;
 
     let caret_canvas = render_caret(caret_col);
@@ -684,49 +797,7 @@ pub fn render_choice_row<V: 'static>(
                 .items_center()
                 .gap(px(6.0))
                 .flex_shrink_0()
-                .child(
-                    div()
-                        .relative()
-                        .pb(px(2.0))
-                        .when(changed, |el| {
-                            el.child(
-                                canvas(
-                                    |_b, _w, _cx| {},
-                                    move |bounds: Bounds<Pixels>, (), window, _cx| {
-                                        let r = Bounds {
-                                            origin: point(
-                                                bounds.origin.x,
-                                                bounds.origin.y + bounds.size.height - px(4.0),
-                                            ),
-                                            size: size(bounds.size.width, px(5.0)),
-                                        };
-                                        if highlighter {
-                                            paint_highlighter(window, r, plain, 5.0, highlighter_ink);
-                                        } else {
-                                            paint_pencil(
-                                                window,
-                                                r,
-                                                plain,
-                                                negs_marks::PENCIL_WIDTH as f32,
-                                                accent,
-                                            );
-                                        }
-                                    },
-                                )
-                                .absolute()
-                                .inset_0(),
-                            )
-                        })
-                        .child(
-                            div()
-                                .relative()
-                                .font(val_font)
-                                .text_size(px(val_size))
-                                .text_color(theme.paper)
-                                .whitespace_nowrap()
-                                .child(current),
-                        ),
-                )
+                .child(render_row_value(current, val_font, theme.paper, changed, theme, window).flex_shrink_0())
                 .child(caret_canvas),
         )
 }
@@ -857,6 +928,7 @@ pub fn render_balance_print_row<V: 'static>(
 pub fn render_flat_field_row<V: 'static>(
     row: &RowView,
     theme: &GpuiTheme,
+    window: &Window,
     cx: &mut Context<V>,
     on_choose: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     on_clear: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
@@ -865,7 +937,7 @@ pub fn render_flat_field_row<V: 'static>(
     let row_id = row.id;
     let can_choose = row.buttons.first().copied().unwrap_or(row.enabled);
     let can_clear = row.buttons.get(1).copied().unwrap_or(false);
-    let (val_font, val_size) = theme.serif_spec(scale::VALUE, 400.0, !row.changed);
+    let val_font = theme.serif_spec(scale::VALUE, 400.0, !row.changed);
 
     div()
         .w_full()
@@ -888,14 +960,7 @@ pub fn render_flat_field_row<V: 'static>(
                         .text_color(if row.changed { theme.paper } else { theme.label })
                         .child(SharedString::from(row.title.clone())),
                 )
-                .child(
-                    div()
-                        .font(val_font)
-                        .text_size(px(val_size))
-                        .text_color(if row.changed { theme.paper } else { theme.dim })
-                        .truncate()
-                        .child(row.value.clone()),
-                ),
+                .child(render_row_value(row.value.clone(), val_font, if row.changed { theme.paper } else { theme.dim }, false, theme, window)),
         )
         .child(
             div()
@@ -1159,13 +1224,14 @@ pub fn render_border_styles_row<V: 'static>(
 pub fn render_color_row<V: 'static>(
     row: &RowView,
     theme: &GpuiTheme,
+    window: &Window,
     cx: &mut Context<V>,
     on_press: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
     let row_id = row.id;
     let enabled = row.enabled;
     let color = row.color.unwrap_or(BorderColor::WHITE);
-    let (val_font, val_size) = theme.serif_spec(scale::VALUE, 400.0, false);
+    let val_font = theme.serif_spec(scale::VALUE, 400.0, false);
 
     div()
         .id(SharedString::from(format!("color-row-{row_id}")))
@@ -1208,13 +1274,7 @@ pub fn render_color_row<V: 'static>(
                         .border_1()
                         .border_color(theme.track),
                 )
-                .child(
-                    div()
-                        .font(val_font)
-                        .text_size(px(val_size))
-                        .text_color(theme.paper)
-                        .child(row.summary.clone()),
-                ),
+                .child(render_row_value(row.summary.clone(), val_font, theme.paper, false, theme, window)),
         )
 }
 
@@ -1231,6 +1291,7 @@ pub fn render_longest_side_row<V: 'static>(
 ) -> impl IntoElement {
     let row_id = row.id;
     let (unit_font, unit_size) = theme.serif_spec(scale::HINT, 400.0, true);
+    let unit_nudge = row_nudge(window, theme, ROW_HEIGHT, &unit_font, unit_size);
 
     div()
         .id(SharedString::from(format!("longside-row-{row_id}")))
@@ -1252,7 +1313,7 @@ pub fn render_longest_side_row<V: 'static>(
         .child(
             div()
                 .flex()
-                .items_baseline()
+                .items_center()
                 .gap(px(6.0))
                 .child(render_text_input(
                     SharedString::from(format!("longside-input-{row_id}")),
@@ -1276,6 +1337,8 @@ pub fn render_longest_side_row<V: 'static>(
                 ))
                 .child(
                     div()
+                        .relative()
+                        .top(px(unit_nudge))
                         .font(unit_font)
                         .text_size(px(unit_size))
                         .text_color(theme.dim)
@@ -1285,8 +1348,8 @@ pub fn render_longest_side_row<V: 'static>(
 }
 
 /// Renders `Kind::Photograph` formatted pixel & megapixel readout row (`ReadoutRow`, `L23`).
-pub fn render_photograph_row(row: &RowView, theme: &GpuiTheme) -> impl IntoElement {
-    let (val_font, val_size) = theme.serif_spec(scale::VALUE, 400.0, false);
+pub fn render_photograph_row(row: &RowView, theme: &GpuiTheme, window: &Window) -> impl IntoElement {
+    let val_font = theme.serif_spec(scale::VALUE, 400.0, false);
 
     div()
         .flex()
@@ -1303,11 +1366,5 @@ pub fn render_photograph_row(row: &RowView, theme: &GpuiTheme) -> impl IntoEleme
                 .text_color(theme.label)
                 .child(SharedString::from(row.title.clone())),
         )
-        .child(
-            div()
-                .font(val_font)
-                .text_size(px(val_size))
-                .text_color(theme.paper)
-                .child(row.value.clone()),
-        )
+        .child(render_row_value(row.value.clone(), val_font, theme.paper, false, theme, window))
 }

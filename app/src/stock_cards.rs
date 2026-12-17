@@ -105,6 +105,9 @@ pub fn render(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Contex
     let tracker = |place: Place| {
         canvas(move |b, _, _| place.set(Some(b)), |_, _, _, _| {}).absolute().inset_0()
     };
+    // As much over the capitals as under the last line's baseline, which
+    // Newsreader has higher in its line box than the system font.
+    let top_pad = if theme.tokens.plain { 8.5 } else { 10.0 };
     let card = |id: &'static str, open: bool| {
         div()
             .id(id)
@@ -115,8 +118,8 @@ pub fn render(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Contex
             .items_start()
             .gap(px(1.0))
             .px(px(12.0))
-            .pt(px(8.0))
-            .pb(px(9.0))
+            .pt(px(top_pad))
+            .pb(px(17.0 - top_pad))
             .rounded(px(8.0))
             .bg(theme.canvas)
             .border_1()

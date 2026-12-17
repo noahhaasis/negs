@@ -503,6 +503,13 @@ pub fn render_text_input<V: 'static>(
         (theme.ui_font(gpui::FontWeight::NORMAL), style.font_size)
     };
 
+    // A ruled serif field stands in for a row's value: on its baseline too,
+    // past the half pixel the rule takes.
+    let nudge = if style.serif && style.ruled {
+        crate::widgets::baseline::row_nudge(window, theme, crate::widgets::controls::ROW_HEIGHT, &font, eff_size) + 0.5
+    } else {
+        0.0
+    };
     let text = &state.buffer.text;
     let cursor = floor_char_boundary(text, state.buffer.cursor.min(text.len()));
     let sel = state.buffer.selection();
@@ -587,7 +594,7 @@ pub fn render_text_input<V: 'static>(
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             on_key(this, event, window, cx);
         }))
-        .child(content)
+        .child(content.relative().top(px(nudge)))
 }
 
 /// Parses a typed decimal number, accepting both `.` and `,` decimal separators

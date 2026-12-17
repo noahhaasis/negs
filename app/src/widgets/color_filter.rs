@@ -15,6 +15,7 @@ use negs_app::theme::DISABLED_OPACITY;
 
 use crate::marks_gpui::paint_ring;
 use crate::theme_gpui::{GpuiTheme, hex, hex_alpha, scale};
+use crate::widgets::baseline::baseline_drop;
 use crate::widgets::controls::GUTTER;
 
 const DISC_SIZE: f32 = 26.0;
@@ -56,6 +57,8 @@ pub fn render_color_filter<V: 'static>(
     let label_hover = theme.label;
     let (title_font, title_size) = theme.serif_spec(15.0, 600.0, false);
     let (glass_font, glass_size) = theme.serif_spec(scale::HINT, 400.0, true);
+    let text = cx.text_system();
+    let glass_nudge = baseline_drop(text, &title_font, title_size) - baseline_drop(text, &glass_font, glass_size);
     let (hint_font, hint_size) = theme.serif_spec(scale::HINT, 400.0, true);
 
     div()
@@ -203,7 +206,7 @@ pub fn render_color_filter<V: 'static>(
                 .pt(px(10.0))
                 .pb(px(3.0))
                 .flex()
-                .items_baseline()
+                .items_center()
                 .gap(px(7.0))
                 .child(
                     div()
@@ -215,6 +218,8 @@ pub fn render_color_filter<V: 'static>(
                 .when_some(chosen_glass, |el, glass| {
                     el.child(
                         div()
+                            .relative()
+                            .top(px(glass_nudge))
                             .font(glass_font)
                             .text_size(px(glass_size))
                             .text_color(theme.dim)

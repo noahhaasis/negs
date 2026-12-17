@@ -27,9 +27,8 @@ use gpui::{
 use negs_app::inspector_view::{RowAction, RowId, RowView, SliderValue};
 use negs_app::theme::DISABLED_OPACITY;
 
-use crate::marks_gpui::{paint_highlighter, paint_pencil};
 use crate::theme_gpui::{GpuiTheme, scale};
-use crate::widgets::controls::{GUTTER, ROW_HEIGHT};
+use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_gutter_reset, render_row_value};
 use crate::widgets::text_input::{InlineTextState, TextInputStyle, render_text_input};
 
 /// Label column width — wide enough for `"Negative exposure (EV)"` without clipping (`L18`).
@@ -309,12 +308,8 @@ pub fn render_ink_slider<V: 'static>(
 
     let label_color = if changed || hot { theme.paper } else { theme.label };
     let val_color = if changed || hot { theme.paper } else { theme.dim };
-    let (val_font, val_size) = theme.serif_spec(scale::VALUE, if changed { 700.0 } else { 400.0 }, false);
-    let highlighter = theme.tokens.highlighter;
-    let accent = theme.accent;
-    let highlighter_ink = theme.highlighter_ink;
+    let val_font = theme.serif_spec(scale::VALUE, if changed { 700.0 } else { 400.0 }, false);
     let dim_hover = theme.dim;
-    let paper_hover = theme.paper;
 
     let value_cell = if let Some(input_state) = editing_state {
         render_text_input(
@@ -347,13 +342,11 @@ pub fn render_ink_slider<V: 'static>(
             .items_center()
             .justify_end()
             .child(
-                div()
+                render_row_value(value_text, val_font, val_color, changed, theme, window)
                     .id(SharedString::from(format!("slider-val-{row_id}")))
-                    .relative()
-                    .pb(px(2.0))
                     .when(enabled, |el| {
                         el.cursor_text()
-                            .when(!changed, |e| e.hover(move |s| s.border_b_1().border_color(dim_hover)))
+                            .when(!changed, |e| e.hover(move |s| s.border_color(dim_hover)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _event, window, cx| {
@@ -361,37 +354,7 @@ pub fn render_ink_slider<V: 'static>(
                                     on_begin_edit(this, row_id, value_for_click.clone(), window, cx);
                                 }),
                             )
-                    })
-                    .when(changed, |el| {
-                        el.child(
-                            canvas(
-                                |_b, _w, _cx| {},
-                                move |bounds: Bounds<Pixels>, (), window, _cx| {
-                                    let mark_rect = Bounds {
-                                        origin: point(bounds.origin.x, bounds.origin.y + bounds.size.height - px(4.0)),
-                                        size: size(bounds.size.width, px(5.0)),
-                                    };
-                                    if highlighter {
-                                        paint_highlighter(window, mark_rect, plain, 5.0, highlighter_ink);
-                                    } else {
-                                        paint_pencil(window, mark_rect, plain, negs_marks::PENCIL_WIDTH as f32, accent);
-                                    }
-                                },
-                            )
-                            .absolute()
-                            .inset_0(),
-                        )
-                    })
-                    .child(
-                        div()
-                            .relative()
-                            .font(val_font)
-                            .text_size(px(val_size))
-                            .line_height(px(18.0))
-                            .text_color(val_color)
-                            .whitespace_nowrap()
-                            .child(value_text),
-                    ),
+                    }),
             )
             .into_any_element()
     };
@@ -466,38 +429,15 @@ pub fn render_ink_slider<V: 'static>(
         .child(value_cell)
         // Reset glyph tucked into the 22 px right gutter when modified & not typing
         .when(changed && enabled && editing_state.is_none(), |el| {
-            el.child(
-                div()
-                    .id(SharedString::from(format!("slider-reset-{row_id}")))
-                    .when_some(reset_help.clone(), |d, help| {
-                        d.tooltip(crate::tooltip::tip(help, theme))
-                    })
-                    .absolute()
-                    .right(px(3.0))
-                    .top(px(5.0))
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font(theme.ui_font(FontWeight::NORMAL))
-                    .text_size(px(12.0))
-                    .text_color(theme.dim)
-                    .cursor_pointer()
-                    .hover(move |s| s.text_color(paper_hover))
-                    .active(|s| s.opacity(0.62))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on_action_reset(
-                            this,
-                            row_id,
-                            RowAction::Reset { double_click: false },
-                            window,
-                            cx,
-                        );
-                    }))
-                    .child("↺"),
-            )
+            el.child(render_gutter_reset(
+                SharedString::from(format!("slider-reset-{row_id}")),
+                reset_help.clone(),
+                theme,
+                cx,
+                move |this, window, cx| {
+                    on_action_reset(this, row_id, RowAction::Reset { double_click: false }, window, cx);
+                },
+            ))
         })
 }
 
