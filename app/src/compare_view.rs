@@ -83,9 +83,34 @@ struct Picture {
 struct Made {
     side: usize,
     id: u64,
+    open: Option<u64>,
     size: (u32, u32),
     whole: bool,
     bgra: Vec<u8>,
+}
+
+/// A picture being made: what `request` asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Making {
+    id: u64,
+    /// `Shown::open`.
+    open: Option<u64>,
+    size: (u32, u32),
+    whole: bool,
+}
+
+impl Making {
+    /// `wanted` waits for this one: it is the same, or an older picture of
+    /// the open photograph. One at a time, the newest next: while a slider
+    /// moves, each one made is shown rather than overtaken by the next.
+    fn holds(&self, wanted: &Making) -> bool {
+        self == wanted || self.whole == wanted.whole && same_open(self.open, wanted.open)
+    }
+}
+
+/// Both are pictures of the open photograph, from the same opening.
+fn same_open(a: Option<u64>, b: Option<u64>) -> bool {
+    a.is_some() && a == b
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,8 +134,8 @@ pub struct CompareView {
     shown: [Option<Shown>; 2],
     fitted: [Option<Picture>; 2],
     whole: [Option<Picture>; 2],
-    /// What's being made, by side: (id, size, whole).
-    making: [Vec<(u64, (u32, u32), bool)>; 2],
+    /// What's being made, by side.
+    making: [Vec<Making>; 2],
     made: Arc<Mutex<Vec<Made>>>,
     pub words: [Words; 2],
     aspects: [f64; 2],
@@ -164,12 +189,13 @@ impl CompareView {
 
     /// Makes side `i`'s picture of `shown` off the UI thread: at `size`, or whole.
     fn request(&mut self, i: usize, shown: &Shown, size: (u32, u32), whole: bool, profile: &DisplayColorProfile) {
-        if self.making[i].contains(&(shown.id, size, whole)) {
+        let making = Making { id: shown.id, open: shown.open, size, whole };
+        if self.making[i].iter().any(|m| m.holds(&making)) {
             return;
         }
-        self.making[i].push((shown.id, size, whole));
+        self.making[i].push(making);
         let (shown, made, cm) = (shown.clone(), self.made.clone(), profile.transform.clone());
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("compare-picture".into())
             .spawn(move || {
                 let bgra = if whole {
@@ -178,18 +204,20 @@ impl CompareView {
                 } else {
                     resample_and_color_manage_bgra(&shown.rgba, shown.width, shown.height, shown.wide, Orientation::default(), &CropSettings::default(), size.0, size.1, cm.as_deref())
                 };
-                made.lock().unwrap().push(Made { side: i, id: shown.id, size, whole, bgra });
+                made.lock().unwrap().push(Made { side: i, id: shown.id, open: shown.open, size, whole, bgra });
                 negs_app::host::post(|m| m.dirty |= dirty::COMPARE);
-            })
-            .ok();
+            });
+        if started.is_err() {
+            self.making[i].retain(|m| *m != making);
+        }
     }
 
     /// Pictures made since the last frame, into textures if still wanted.
     fn take_made(&mut self) {
         let made: Vec<Made> = std::mem::take(&mut *self.made.lock().unwrap());
         for m in made {
-            self.making[m.side].retain(|k| *k != (m.id, m.size, m.whole));
-            if self.shown[m.side].as_ref().map(|s| s.id) != Some(m.id) {
+            self.making[m.side].retain(|k| *k != Making { id: m.id, open: m.open, size: m.size, whole: m.whole });
+            if !self.shown[m.side].as_ref().is_some_and(|s| s.id == m.id || same_open(s.open, m.open)) {
                 continue;
             }
             let picture = Picture { id: m.id, size: m.size, image: bgra_to_render_image(m.bgra, m.size.0, m.size.1) };
@@ -381,7 +409,7 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
         let (relative, centre) = match (&v.shown[open], v.actual) {
             (Some(s), true) => {
                 let f = frames[open];
-                let (frame, image) = ((f.width * sf, f.height * sf), (s.width as f64, s.height as f64));
+                let (frame, image) = ((f.width * sf, f.height * sf), (s.full.0 as f64, s.full.1 as f64));
                 if let Some(q) = v.anchor.take() {
                     v.centre = anchored_centre(frame, image, q);
                 }
@@ -395,9 +423,11 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
         v.relative = relative;
         // Each side: where its picture goes, and which picture.
         let mut draws: [Option<(Rect, Arc<RenderImage>)>; 2] = [None, None];
+        // The whole photographs' widths on screen, in physical pixels.
+        let mut widths = [0.0; 2];
         for i in 0..2 {
             let Some(shown) = v.shown[i].clone() else { continue };
-            let image = (shown.width as f64, shown.height as f64);
+            let image = (shown.full.0 as f64, shown.full.1 as f64);
             let frame = frames[i];
             if relative > 1.0 {
                 // Whole, placed so its shown part fills the frame.
@@ -409,6 +439,7 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
                 }
                 let picture = v.whole[i].as_ref().or(v.fitted[i].as_ref());
                 draws[i] = picture.map(|p| (at, p.image.clone()));
+                widths[i] = at.width * sf;
             } else {
                 // The second on the slider fits into the first's frame.
                 let at = if slider && i == 1 { fitted(frame, image) } else { frame };
@@ -418,7 +449,14 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
                 }
                 let picture = v.fitted[i].as_ref().filter(|f| f.id == shown.id).or(v.whole[i].as_ref().filter(|w| w.id == shown.id)).or(v.fitted[i].as_ref());
                 draws[i] = picture.map(|p| (at, p.image.clone()));
+                widths[i] = at.width * sf;
             }
+        }
+        // A moving slider renders as many pixels as this side shows.
+        let photo = app.model.photo_size();
+        let across = if app.model.rotation().rem_euclid(2) == 1 { photo.height } else { photo.width };
+        if widths[v.open] > 0.0 && across > 0.0 {
+            app.host.set_canvas_scale(Some(widths[v.open] / across));
         }
         let phase = v.loading.map(|_| (v.running.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64() / 1.1).fract());
         (frames, v.words.clone(), relative, centre, draws, v.loading, phase, column_changed)
@@ -970,6 +1008,21 @@ mod tests {
         assert_eq!((sx, sy, sw, sh), (1200.0, 800.0, 600.0, 400.0));
         // A small picture is never enlarged past its fit.
         assert_eq!(actual((600.0, 400.0), (300.0, 200.0), (0.5, 0.5)).0, 1.0);
+    }
+
+    /// While a slider moves, one picture is made at a time and the next waits
+    /// for it, whole and fitted apart; another photograph's never waits, and
+    /// only the open photograph's own older pictures may stand in.
+    #[test]
+    fn the_open_photographs_pictures_are_made_one_at_a_time() {
+        let making = |id, open, size, whole| Making { id, open, size: (size, size), whole };
+        let running = making(1, Some(7), 100, false);
+        assert!(running.holds(&making(1, Some(7), 100, false)) && running.holds(&making(2, Some(7), 100, false)) && running.holds(&making(2, Some(7), 90, false)));
+        assert!(!running.holds(&making(2, Some(7), 100, true)), "100% has its own");
+        assert!(!running.holds(&making(2, Some(8), 100, false)) && !running.holds(&making(2, None, 100, false)), "another photograph");
+        let other = making(1, None, 100, false);
+        assert!(other.holds(&other) && !other.holds(&making(2, None, 100, false)) && !other.holds(&making(1, None, 90, false)));
+        assert!(same_open(Some(7), Some(7)) && !same_open(Some(7), Some(8)) && !same_open(None, None));
     }
 
     #[test]
