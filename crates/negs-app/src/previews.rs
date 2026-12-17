@@ -29,6 +29,7 @@ pub fn stock_command(state: &EditState, stock: &Stock, stocks: &[Stock], keep_pa
         "command": "thumbnail", "input": source, "source_generation": generation,
         "film": chosen.film, "paper": chosen.paper, "params": chosen.params, "long_side": LONG_SIDE,
     });
+    crate::repair::add_to(&mut command, &chosen.repairs);
     if let Some(crop) = crop(&chosen) {
         command["crop"] = crop;
     }
@@ -46,6 +47,7 @@ pub fn scanner_command(state: &EditState, tile_id: &str, source: &Path, generati
         "command": "thumbnail", "input": source, "source_generation": generation,
         "film": chosen.film, "paper": chosen.paper, "params": chosen.params, "long_side": LONG_SIDE,
     });
+    crate::repair::add_to(&mut command, &chosen.repairs);
     if let Some(crop) = crop(&chosen) {
         command["crop"] = crop;
     }
@@ -59,6 +61,7 @@ pub fn preset_command(text: &str, state: &EditState, source: &Path, generation: 
         "command": "thumbnail", "input": source, "source_generation": generation,
         "film": state.film, "paper": state.paper, "params": state.params, "long_side": LONG_SIDE, "preset": text,
     });
+    crate::repair::add_to(&mut command, &state.repairs);
     if let Some(crop) = crop(state) {
         command["crop"] = crop;
     }

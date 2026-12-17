@@ -1269,9 +1269,13 @@ impl Window {
     }
 }
 
+// Negs: public, as `Window::dispatch_event` is, so the app's bench can send events.
+/// What became of a dispatched event.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DispatchEventResult {
+pub struct DispatchEventResult {
+    /// Nothing stopped it.
     pub propagate: bool,
+    /// A handler called `prevent_default`.
     pub default_prevented: bool,
 }
 
@@ -2994,6 +2998,78 @@ impl Window {
                 color: color.opacity(element_opacity),
                 tile,
                 transformation: TransformationMatrix::unit(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Negs: paints a glyph turned a quarter clockwise about `origin`, its
+    /// baseline's start: the line reads downwards, as on a side tab.
+    /// Otherwise as [`Window::paint_glyph`].
+    pub fn paint_glyph_sideways(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        let element_opacity = self.element_opacity();
+        let scale_factor = self.scale_factor();
+        let glyph_origin = origin.scale(scale_factor);
+        // The line advances downwards, so that is where its fraction goes.
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant: Point {
+                x: (glyph_origin.y.0.fract() * SUBPIXEL_VARIANTS_X as f32).floor() as u8,
+                y: 0,
+            },
+            scale_factor,
+            is_emoji: false,
+        };
+
+        let raster_bounds = self.text_system().raster_bounds(&params)?;
+        if !raster_bounds.is_zero() {
+            let tile = self
+                .sprite_atlas
+                .get_or_insert_with(&params.clone().into(), &mut || {
+                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
+                    Ok(Some((size, Cow::Owned(bytes))))
+                })?
+                .expect("Callback above only errors or returns Some");
+            // Turned about its own centre, which lies where the turned glyph
+            // does: the scene clips and orders by the unturned bounds. From
+            // a whole pixel, so the glyph's pixels stay pixels.
+            let pivot = glyph_origin.map(|px| px.floor());
+            let raster = raster_bounds.map(|v| v.0 as f32);
+            let size = tile.bounds.size.map(Into::<ScaledPixels>::into);
+            let centre = point(
+                ScaledPixels(pivot.x.0 - raster.origin.y - size.height.0 / 2.),
+                ScaledPixels(pivot.y.0 + raster.origin.x + size.width.0 / 2.),
+            );
+            let bounds = Bounds {
+                origin: point(
+                    ScaledPixels(centre.x.0 - size.width.0 / 2.),
+                    ScaledPixels(centre.y.0 - size.height.0 / 2.),
+                ),
+                size,
+            };
+            let content_mask = self.content_mask().scale(scale_factor);
+            self.next_frame.scene.insert_primitive(MonochromeSprite {
+                order: 0,
+                pad: 0,
+                bounds,
+                content_mask,
+                color: color.opacity(element_opacity),
+                tile,
+                transformation: TransformationMatrix {
+                    rotation_scale: [[0.0, -1.0], [1.0, 0.0]],
+                    translation: [centre.x.0 + centre.y.0, centre.y.0 - centre.x.0],
+                },
             });
         }
         Ok(())

@@ -226,7 +226,8 @@ fn status_tools(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
     let failed = app.model.render_failed;
     let can_original = app.model.can_show_original() && !failed;
     let mode = app.model.original_mode();
-    let original_on = app.canvas.before_after || app.canvas.split_mode;
+    // Retouch's `\\` is the photograph without its repairs, not the original.
+    let original_on = (app.canvas.before_after || app.canvas.split_mode) && !app.model.without_retouching();
     let original_word = app.model.original_word();
     let original_phrase = if app.model.shows_camera_jpeg() {
         "camera JPEG"

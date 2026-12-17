@@ -84,9 +84,10 @@ pub fn group_is_ruled(prev_visible_kind: Option<Kind>) -> bool {
 }
 
 /// Clamps the resizable inspector column width (`390..=490 DIP`, `L6`),
-/// leaving at least `CANVAS_MIN_WIDTH` for the canvas whenever the window can.
+/// the rail's tabs beside it, leaving at least `CANVAS_MIN_WIDTH` for the
+/// canvas whenever the window can.
 pub fn clamp_inspector_width(desired: f32, viewport_w: f32) -> f32 {
-    let max_for_window = (viewport_w - CANVAS_MIN_WIDTH).max(INSPECTOR_MIN_WIDTH);
+    let max_for_window = (viewport_w - crate::rail::RAIL_WIDTH - CANVAS_MIN_WIDTH).max(INSPECTOR_MIN_WIDTH);
     desired
         .clamp(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH)
         .min(max_for_window)
@@ -995,9 +996,9 @@ fn render_row_body(
 }
 
 /// Top header bar of the Inspector column (`PaneHeader`, `L14`):
-/// `42 px` tall, `pt: 13`, `px: 22`, NO bottom border; `Adjustments` · `Presets`
-/// in UI `12 pt` w500 (`gap: 16`), right side italic Newsreader `14 pt` edit
-/// count + `WordButton`s (`Reset`, or `New` + `Import…`).
+/// `42 px` tall, `pt: 13`, `px: 22`, NO bottom border; the pane's name in UI
+/// `12 pt` w500, right side italic Newsreader `14 pt` edit count +
+/// `WordButton`s (`Reset`, or `New` + `Import…`).
 fn render_pane_header(
     app: &NegsApp,
     view: &InspectorView,
@@ -1010,7 +1011,6 @@ fn render_pane_header(
     let has_photo = app.model.source.is_some();
     let can_reset = has_photo && !app.model.stocks.is_empty() && !app.model.cropping();
     let can_presets = app.model.can_change_presets();
-    let hover_paper = theme.paper;
     let word_font = theme.ui_font(FontWeight::MEDIUM);
     let (count_num_font, count_size) = theme.serif_spec(scale::EDIT_COUNT, 700.0, true);
     let (count_word_font, _) = theme.serif_spec(scale::EDIT_COUNT, 400.0, true);
@@ -1021,8 +1021,12 @@ fn render_pane_header(
     let count_nudge = word_drop - baseline_drop(text, &count_word_font, count_size);
     let button_nudge = word_button_nudge(scale::WORD_BUTTON, word_drop, theme, cx);
     let ring = &app.inspector.focus;
-    let looks = [Stop::Pane(0), Stop::Pane(1)].map(|stop| ring.look(stop, None, theme.paper, window, cx));
-    let header_enabled = if is_presets { [can_presets, can_presets] } else { [can_reset && has_photo, false] };
+    // Retouch's is `retouch_view::header`.
+    let header_enabled = match pane {
+        Pane::Presets => [can_presets, can_presets],
+        Pane::Adjustments => [can_reset && has_photo, false],
+        Pane::Retouch => [false, false],
+    };
     let header_looks = [0u8, 1].map(|i| header_enabled[usize::from(i)].then(|| ring.look(Stop::Header(i), None, theme.paper, window, cx)));
     let header = |i: usize, el: AnyElement| {
         div().relative().top(px(button_nudge)).child(match &header_looks[i] {
@@ -1039,42 +1043,21 @@ fn render_pane_header(
         .h(px(PANE_HEADER_HEIGHT))
         .pt(px(13.0))
         .px(px(GUTTER))
-        // Left: Adjustments · Presets
+        // Left: the pane's name (the rail's tabs choose it)
         .child(
             div()
                 .flex()
                 .items_center()
                 .h(px(HEADER_LINE))
-                .gap(px(16.0))
-                .child(looks[0].wrap(
-                    div()
-                        .id("pane-tab-adjustments")
-                        .tooltip(crate::tooltip::tip("Show the adjustments (F7)", theme))
-                        .cursor_pointer()
-                        .font(word_font.clone())
-                        .text_size(px(scale::PANE_HEADER))
-                        .text_color(if !is_presets { theme.paper } else { theme.dim })
-                        .hover(move |s| s.text_color(hover_paper))
-                        .active(|s| s.opacity(0.62))
-                        .on_click(cx.listener(|this, _, _window, cx| show_pane(this, Pane::Adjustments, cx)))
-                        .child("Adjustments"),
-                ))
-                .child(looks[1].wrap(
-                    div()
-                        .id("pane-tab-presets")
-                        .tooltip(crate::tooltip::tip("Show the presets (F8)", theme))
-                        .cursor_pointer()
-                        .font(word_font)
-                        .text_size(px(scale::PANE_HEADER))
-                        .text_color(if is_presets { theme.paper } else { theme.dim })
-                        .hover(move |s| s.text_color(hover_paper))
-                        .active(|s| s.opacity(0.62))
-                        .on_click(cx.listener(|this, _, _window, cx| show_pane(this, Pane::Presets, cx)))
-                        .child("Presets"),
-                )),
+                .font(word_font)
+                .text_size(px(scale::PANE_HEADER))
+                .text_color(theme.paper)
+                .child(crate::rail::pane_title(pane)),
         )
         // Right: edit count + Reset (only when a photo is open), or New + Import…
-        .child(if is_presets {
+        .child(if pane == Pane::Retouch {
+            crate::retouch_view::header(app, theme, button_nudge, window, cx)
+        } else if is_presets {
             div()
                 .flex()
                 .items_center()
@@ -2068,7 +2051,8 @@ pub fn render_inspector_column(
     let original_active = compare_words.as_ref().is_some_and(|w| w.0);
     let compare_note = compare_words.map(|words| crate::compare_note(app, words, cx));
 
-    let body = if is_presets {
+    let body = 'body: {
+        if is_presets {
         crate::presets::render_presets(app, window, cx).into_any_element()
     } else if app.model.source.is_none() {
         // Empty inspector (`InspectorEmptyLine`, `L13`): top rule + italic serif sentence.
@@ -2121,6 +2105,17 @@ pub fn render_inspector_column(
             },
             &scope_wrap,
         );
+        if app.model.pane() == Pane::Retouch {
+            break 'body div()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(scopes)
+                .child(crate::retouch_view::render(app, &theme, window, cx))
+                .into_any_element();
+        }
         let cards = crate::stock_cards::render(app, &theme, window, cx);
         let tab_bar = render_tab_bar(app, &view, &theme, window, cx);
 
@@ -2216,6 +2211,7 @@ pub fn render_inspector_column(
             .child(scroll_area)
             .when_some(output_foot, |el, foot| el.child(foot))
             .into_any_element()
+        }
     };
 
     let tab_edits_popover = app
@@ -2298,8 +2294,9 @@ mod tests {
         assert_eq!(clamp_inspector_width(300.0, 1380.0), INSPECTOR_MIN_WIDTH);
         assert_eq!(clamp_inspector_width(430.0, 1380.0), 430.0);
         assert_eq!(clamp_inspector_width(550.0, 1380.0), INSPECTOR_MAX_WIDTH);
-        // Window of 1060 px: max inspector leaving 640 px canvas is 420 px.
-        assert_eq!(clamp_inspector_width(460.0, 1060.0), 420.0);
+        // Window of 1094 px: beside the rail's 34, the widest inspector that
+        // leaves a 640 px canvas is 420 px.
+        assert_eq!(clamp_inspector_width(460.0, 1094.0), 420.0);
         // Narrow window: never goes below minimum 390 px.
         assert_eq!(clamp_inspector_width(460.0, 950.0), INSPECTOR_MIN_WIDTH);
     }

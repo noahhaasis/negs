@@ -96,6 +96,8 @@ struct ContentKey {
     film: String,
     icc_label: String,
     display_key: u64,
+    /// Retouch › Show dust (`dust.rs`).
+    dust: bool,
 }
 
 impl ContentKey {
@@ -125,6 +127,7 @@ impl ContentKey {
             film: film.to_string(),
             icc_label: profile.label.clone(),
             display_key: profile.display_key,
+            dust: false,
         }
     }
 
@@ -142,6 +145,7 @@ impl ContentKey {
             && self.film == other.film
             && self.icc_label == other.icc_label
             && self.display_key == other.display_key
+            && self.dust == other.dust
     }
 }
 
@@ -441,6 +445,8 @@ pub struct CanvasState {
     pending_drops: Vec<Arc<RenderImage>>,
     /// The film border (Film, 35mm) drawn over the photograph.
     frame: FrameSlot,
+    /// The photograph is drawn as Retouch › Show dust has it.
+    dust: bool,
 }
 
 impl Default for CanvasState {
@@ -486,6 +492,7 @@ impl Default for CanvasState {
             original: ImageSlot::default(),
             pending_drops: Vec::new(),
             frame: FrameSlot::default(),
+            dust: false,
         }
     }
 }
@@ -573,14 +580,20 @@ impl CanvasState {
         self.last_motion_at = Some(Instant::now());
     }
 
+    /// Where the print shows: the canvas less the caption and the label, and
+    /// less an open stock list.
+    pub fn print_band(&self) -> Rect {
+        let (stage, _) = print::uncovered(rect_of(self.last_canvas_bounds), self.cover_inset);
+        print::band(stage)
+    }
+
     /// Internal zoom-about-anchor used by both direct zoom and smooth glide ticks.
     fn apply_zoom_at(&mut self, factor: f64, at: (f64, f64)) {
         let before = self.zoom.max(MIN_ZOOM);
         self.fit = false;
         self.zoom = (before * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         // The print centres in its band, `pan` (document pixels) off it.
-        let (stage, _) = print::uncovered(rect_of(self.last_canvas_bounds), self.cover_inset);
-        let band = print::band(stage);
+        let band = self.print_band();
         let sf = self.scale_factor.max(1.0) as f64;
         let (dx, dy) = ((at.0 - band.mid_x()) * sf, (at.1 - band.mid_y()) * sf);
         let change = 1.0 / self.zoom - 1.0 / before;
@@ -608,8 +621,7 @@ impl CanvasState {
 
     /// Smoothly glides zoom by `factor` about the centre of the print band (keyboard `⌘+`/`⌘-`).
     pub fn zoom_step(&mut self, factor: f64) {
-        let (stage, _) = print::uncovered(rect_of(self.last_canvas_bounds), self.cover_inset);
-        let band = print::band(stage);
+        let band = self.print_band();
         self.glide_zoom_at(factor, (band.mid_x(), band.mid_y()));
     }
 
@@ -911,9 +923,38 @@ fn slot_satisfies(
     }
 }
 
-/// Builds a `PreparedImage` for `spec` on whichever thread calls it.
+/// Builds a `PreparedImage` for `spec` on whichever thread calls it, with
+/// `dust` as Retouch's grey view.
 #[allow(clippy::too_many_arguments)]
 fn build_spec(
+    picture: &Picture,
+    orientation: Orientation,
+    crop: &CropSettings,
+    vignette: VignetteParams,
+    border: Option<BorderSettings>,
+    film: &str,
+    spec: &DetailSpec,
+    cm: Option<&negs_app::icc::Transform>,
+    dust: bool,
+) -> Option<PreparedImage> {
+    let mut built = build_photo(picture, orientation, crop, vignette, border, film, spec, cm)?;
+    if dust {
+        // Output pixels a pixel of the photograph takes.
+        let scale = match *spec {
+            DetailSpec::WholeExact { target_w, .. } => target_w as f32 / oriented_cropped_dimensions(picture.width, picture.height, orientation, crop).0.max(1) as f32,
+            DetailSpec::RegionExact { region, target_w, .. } => target_w as f32 / region.width.max(1) as f32,
+            DetailSpec::RegionNative { .. } => 1.0,
+        };
+        let long = picture.width.max(picture.height) as f32 * scale;
+        if let Some(grey) = crate::dust::view(&built.render_image, long) {
+            built.render_image = grey;
+        }
+    }
+    Some(built)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_photo(
     picture: &Picture,
     orientation: Orientation,
     crop: &CropSettings,
@@ -959,6 +1000,7 @@ fn spawn_slot_job(
     slot.generation = slot.generation.wrapping_add(1);
     let generation = slot.generation;
     slot.in_flight = Some((content.clone(), spec.clone()));
+    let dust = content.dust;
 
     let spec_bg = spec.clone();
     let bg = cx.background_executor().spawn(async move {
@@ -971,6 +1013,7 @@ fn spawn_slot_job(
             &film,
             &spec_bg,
             profile.transform.as_deref(),
+            dust,
         )
     });
     cx.spawn(async move |this, cx| {
@@ -1018,7 +1061,8 @@ fn resolve_slot(
     profile: &DisplayColorProfile,
     cx: &mut Context<NegsApp>,
 ) -> (Option<CachedWhole>, Option<CachedDetail>) {
-    let content = ContentKey::new(picture, orientation, crop, vignette, border, film, profile);
+    let dust = canvas.dust;
+    let content = ContentKey { dust, ..ContentKey::new(picture, orientation, crop, vignette, border, film, profile) };
     let mut drops = std::mem::take(&mut canvas.pending_drops);
     canvas
         .slot_mut(slot_kind)
@@ -1043,7 +1087,7 @@ fn resolve_slot(
     if slot.whole.is_none() && slot.detail.is_none() {
         let cm = profile.transform.as_deref();
         if matches!(wanted, DetailSpec::RegionNative { .. }) {
-            if let Some(prepared) = build_spec(picture, orientation, crop, vignette, border, film, &wanted, cm) {
+            if let Some(prepared) = build_spec(picture, orientation, crop, vignette, border, film, &wanted, cm, dust) {
                 let actual_spec = match (wanted.clone(), prepared.region) {
                     (DetailSpec::RegionNative { .. }, Some(region)) => {
                         DetailSpec::RegionNative { region }
@@ -1080,7 +1124,7 @@ fn resolve_slot(
                 target_w: fit_w,
                 target_h: fit_h,
             };
-            if let Some(prepared) = build_spec(picture, orientation, crop, vignette, border, film, &init_spec, cm) {
+            if let Some(prepared) = build_spec(picture, orientation, crop, vignette, border, film, &init_spec, cm, dust) {
                 slot.whole = Some(CachedWhole {
                     content: content.clone(),
                     size: (fit_w, fit_h),
@@ -1351,6 +1395,7 @@ pub fn render_canvas(
     };
     app.canvas.step_cover(window, comparing);
     let cover_inset = app.canvas.cover_inset;
+    app.canvas.dust = app.model.shows_dust() && !app.canvas.image_only;
     app.canvas.sheet = sheet::from_prefs(&app.model.prefs);
     let ink = sheet::ink(app.canvas.sheet, &theme.tokens);
 
@@ -1408,6 +1453,7 @@ pub fn render_canvas(
     };
     let whole = app.model.negative_pick() == Some(negs_app::negative::Pick::Base);
 
+    let retouch_marks = crate::retouch_view::overlay(app, cx);
     let photo_canvas = canvas(
         {
             let entity = entity.clone();
@@ -2118,6 +2164,9 @@ pub fn render_canvas(
                 ScrollDelta::Pixels(p) => (f32::from(p.y) as f64, false),
                 ScrollDelta::Lines(l) => (l.y as f64 * 28.0, true),
             };
+            if crate::retouch_view::scroll(this, &event.modifiers, dy, cx) {
+                return;
+            }
             if dy.abs() > 0.01 && this.model.source.is_some() {
                 let factor = (dy * 0.0025).clamp(-0.35, 0.35).exp();
                 let anchor = xy(event.position);
@@ -2189,6 +2238,9 @@ pub fn render_canvas(
             }),
         )
         .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+            if !*hovered {
+                crate::retouch_view::hover(this, None, cx);
+            }
             if !*hovered && (this.canvas.hot.is_some() || this.canvas.over_print) {
                 this.canvas.hot = None;
                 this.canvas.over_print = false;
@@ -2196,6 +2248,7 @@ pub fn render_canvas(
             }
         }))
         .child(photo_canvas)
+        .children(retouch_marks)
         // Couldn't develop: said where the photograph would be.
         .when_some(failure.filter(|_| !dropping), |el, reason| el.child(develop_failure(&photo_name, reason, &ink, &theme, cx)))
         // Files over the canvas: the photograph gives way to where it'd go.
@@ -2420,6 +2473,10 @@ fn mouse_down(this: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, c
         }
         return;
     }
+    // The brush in the hand takes the photograph.
+    if crate::retouch_view::press(this, event, cx) {
+        return;
+    }
     if let Some(target) = print::hit(&this.canvas.targets, p) {
         this.canvas.pressed = Some((target, (x, y)));
         cx.notify();
@@ -2481,6 +2538,7 @@ fn hover(this: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<NegsApp>) 
         cx.notify();
         return;
     }
+    crate::retouch_view::hover(this, Some((x, y)), cx);
     let hot = print::hit(&this.canvas.targets, p);
     let over = this.canvas.print_rect.is_some_and(|r| r.contains(p));
     let crop_hover = match (&this.model.crop_session, this.canvas.crop_drag) {

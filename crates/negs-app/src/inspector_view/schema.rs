@@ -167,6 +167,8 @@ pub enum Note {
     OwnFiltration,
     /// Status or confidence of the frozen 3-band colour crossover measurement.
     CastRemoval,
+    /// Repairs made with lens corrections switched the other way.
+    Repairs,
 }
 
 /// What a "N more" line folds: a module's controls, a section's modules
@@ -298,6 +300,7 @@ fn build_rows() -> Vec<Row> {
     // How the file is read; set once per photograph.
     add(&mut rows, Kind::Section("Lens"), prep, None, When::LensCorrection);
     add(&mut rows, Kind::Toggle("Lens corrections", state::LENS_CORRECTION), prep, None, When::LensCorrection);
+    add(&mut rows, Kind::Note(Note::Repairs), prep, None, When::Note);
     add(&mut rows, Kind::Section(""), prep, None, When::NotRaw);
     let input = add(&mut rows, Kind::Group { title: "Input Colour", enable: None }, prep, None, When::NotRaw);
     add(&mut rows, Kind::Choice("Read as", "io.input_interpretation.mode", state::INPUT_MODES), prep, Some(input), When::NotRaw);

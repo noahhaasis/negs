@@ -35,6 +35,7 @@ pub mod platform;
 pub mod presets;
 pub mod previews;
 pub mod rendered_preview;
+pub mod repair;
 pub mod session;
 pub mod sheet_rules;
 pub mod state;

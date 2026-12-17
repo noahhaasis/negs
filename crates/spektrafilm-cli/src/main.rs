@@ -145,6 +145,13 @@ enum Commands {
         /// io.flip and io.rotate_cw), then degrees to straighten it clockwise.
         #[arg(long)]
         crop: Option<spektrafilm_io::crop::Crop>,
+        /// Dust and hairs to cover with clean patches before the film: a JSON
+        /// file with a list of {"points": [[x, y], ...], "radius": r,
+        /// "source": [dx, dy]}. Points and source are fractions of the
+        /// unrotated photograph's width and height, the radius of its long
+        /// side.
+        #[arg(long)]
+        repairs: Option<PathBuf>,
         /// Add a border around the result (after rotation and crop).
         #[arg(long, value_parser = ["solid", "white", "film", "keyline", "35mm"])]
         border: Option<String>,
@@ -254,6 +261,7 @@ fn main() -> Result<()> {
             raw_tint,
             raw_out,
             crop,
+            repairs,
             border,
             border_width,
             border_color,
@@ -309,6 +317,7 @@ fn main() -> Result<()> {
                 raw_tint,
                 raw_out.as_deref(),
                 crop,
+                &repairs.as_deref().map(read_repairs).transpose()?.unwrap_or_default(),
                 border,
                 &border_options,
                 instagram,
@@ -344,6 +353,12 @@ fn read_params(path: &Path) -> Result<RuntimeParams> {
     let params: RuntimeParams = serde_json::from_value(value).context("parsing params file")?;
     params.prep.validate().map_err(anyhow::Error::msg)?;
     Ok(params)
+}
+
+/// A `--repairs` file.
+fn read_repairs(path: &Path) -> Result<Vec<spektrafilm_core::heal::Repair>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("opening repairs file: {}", path.display()))?;
+    serde_json::from_str(&text).context("parsing repairs file")
 }
 
 /// `--input-colour`: auto, manual, or a colour space to assume.
@@ -392,6 +407,7 @@ fn cmd_process(
     raw_tint: Option<f64>,
     raw_out: Option<&Path>,
     mut crop: Option<spektrafilm_io::crop::Crop>,
+    repairs: &[spektrafilm_core::heal::Repair],
     border: Option<spektrafilm_io::border::BorderStyle>,
     border_options: &spektrafilm_io::border::BorderOptions,
     instagram: bool,
@@ -546,10 +562,15 @@ fn cmd_process(
 
     // Auto exposure meters the full source, before any resize, as the native
     // preview does, so an export has the preview's exposure.
-    let metering = params
-        .camera
-        .auto_exposure
+    // It and the lab scanner meter the photograph without its repairs.
+    let metering = (params.camera.auto_exposure || !repairs.is_empty())
         .then(|| spektrafilm_core::stages::filming::metering_preview(&image));
+
+    if !repairs.is_empty() {
+        let t = Instant::now();
+        spektrafilm_core::heal::apply(&mut image, repairs);
+        eprintln!("Healed: {} repairs, {} ms", repairs.len(), t.elapsed().as_millis());
+    }
 
     // Image Size: resize the source before the film, so grain and halation
     // form at the working size. A Longest side target in the params describes

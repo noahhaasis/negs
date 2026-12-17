@@ -88,7 +88,9 @@ on Linux. One change: `src/sys/mod.rs` uses `ENODATA` on Linux and Android.
 `resources`, `tests`, the licence and README. Left out: `examples` (4.7 MB of
 sample code and images) and their `[[example]]` entries in `Cargo.toml`.
 
-One change, in `src/platform/linux/wayland/window.rs` (marked `Negs:`): a
+Three changes, each marked `Negs:`.
+
+In `src/platform/linux/wayland/window.rs`: a
 Wayland window goes back to its floating size when the compositor un-tiles
 it without a size. GNOME sends a 0×0 configure ("the client picks") for
 Super+Down on a tiled window and for a drag off the screen edge, and GPUI
@@ -97,6 +99,11 @@ window that was tiled first gave the tiled size back too. `window_bounds` now
 holds only untiled sizes, as GTK's floating size does, and is used for those
 configures; an explicit size from the compositor still wins.
 
+In `src/window.rs`: `Window::paint_glyph_sideways`, a glyph turned a quarter
+clockwise, for the words on the inspector's side tabs. The shaders already
+take a transformation; only `paint_glyph` didn't. And `DispatchEventResult` is
+public, as `dispatch_event` already was, so `app/src/bench.rs` can call it.
+
 To update: take the new crate from `~/.cargo/registry/src/*/gpui-*`, drop
-`examples` and the `[[example]]` tables, and carry the `Negs:` change over
-(or drop it once GPUI does the same).
+`examples` and the `[[example]]` tables, and carry the `Negs:` changes over
+(or drop one once GPUI does the same).

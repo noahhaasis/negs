@@ -45,6 +45,10 @@ pub struct EditState {
     pub border: Json,
     pub brightness_match: Option<BrightnessMatch>,
     pub roll: Option<Roll>,
+    /// Retouch › Heal: each repair's path, size and source, in the order
+    /// they were made (`docs/heal.md`). Each photograph's own: never copied,
+    /// pasted or in a preset.
+    pub repairs: Vec<Json>,
 }
 
 impl EditState {
@@ -58,6 +62,7 @@ impl EditState {
             border: table.border.clone(),
             brightness_match: None,
             roll: None,
+            repairs: Vec::new(),
         }
     }
 
@@ -72,6 +77,7 @@ impl EditState {
             border: Json::object(),
             brightness_match: None,
             roll: None,
+            repairs: Vec::new(),
         }
     }
 
@@ -170,6 +176,18 @@ fn decode_border(border: &Json, defaults: &Json) -> Option<Json> {
     Some(Json::Object(out))
 }
 
+/// A repair the engine can make (`Repair::validate` in `spektrafilm-core`,
+/// the same limits): what else it holds is kept as found.
+fn is_repair(repair: &Json) -> bool {
+    let within = |p: [f64; 2], low: f64, high: f64| p.iter().all(|v| (low..=high).contains(v));
+    let points = repair.get("points").as_array().is_some_and(|points| {
+        (1..=2000).contains(&points.len()) && points.iter().all(|p| pair(p).is_some_and(|p| within(p, -0.5, 1.5)))
+    });
+    points
+        && finite(repair.get("radius")).is_some_and(|r| r > 0.0 && r <= 0.1)
+        && pair(repair.get("source")).is_some_and(|s| within(s, -1.0, 1.0))
+}
+
 /// Values a saved edit can't have: a crop outside the photograph, a
 /// rotation that isn't a quarter turn, a flip that isn't yes or no
 /// (`EditState.validate`).
@@ -231,6 +249,9 @@ pub fn encode_edits(state: &EditState, match_solved: bool, table: &DefaultsTable
         }
         edits.insert("roll".into(), Json::Object(stored));
     }
+    if !state.repairs.is_empty() {
+        edits.insert("repairs".into(), Json::Array(state.repairs.clone()));
+    }
     Json::Object(edits)
 }
 
@@ -277,7 +298,12 @@ pub fn decode_edits(edits: &Json, table: &DefaultsTable) -> Result<SavedEdits, P
         };
         roll = Some(Roll { id: id.to_string(), magenta, yellow, paper });
     }
-    let state = EditState { film, paper, params, crop, border, brightness_match, roll };
+    let repairs = match fields.get("repairs") {
+        None => Vec::new(),
+        Some(Json::Array(items)) if items.iter().all(is_repair) => items.clone(),
+        Some(_) => return Err(unreadable("repairs")),
+    };
+    let state = EditState { film, paper, params, crop, border, brightness_match, roll, repairs };
     if !validate(&state) {
         return Err(unreadable("edits out of range"));
     }
@@ -483,6 +509,7 @@ impl EditDefaults {
         next.crop = self.crop.clone();
         next.brightness_match = if self.match_new_photos { Some(BrightnessMatch::default()) } else { None };
         next.roll = None;
+        next.repairs = Vec::new();
         next
     }
 
@@ -534,6 +561,36 @@ mod tests {
         )
         .unwrap();
         DefaultsTable::from_json(&json, 1).unwrap()
+    }
+
+    #[test]
+    fn repairs_are_stored_as_found_and_only_when_there_are_some() {
+        let table = table();
+        let stored = Json::parse(
+            br#"{"film": "kodak_gold_200", "paper": "kodak_portra_endura", "repairs": [
+                {"points": [[0.435, 0.102]], "radius": 0.006, "source": [0.03, 0.001], "lens": true, "later": {"opacity": 0.5}},
+                {"points": [[-0.01, 0.2], [0.3, 1.02]], "radius": 0.1, "source": [-0.03, 0]}]}"#,
+        )
+        .unwrap();
+        let state = decode_edits(&stored, &table).unwrap().state;
+        assert_eq!(state.repairs.len(), 2);
+        // A newer version's key survives.
+        assert_eq!(encode_edits(&state, false, &table), stored);
+        // None left: no key, as a photograph never retouched.
+        let none = EditState { repairs: vec![], ..state };
+        assert_eq!(encode_edits(&none, false, &table), Json::parse(br#"{"film": "kodak_gold_200", "paper": "kodak_portra_endura"}"#).unwrap());
+        // What the engine would refuse isn't read as something else.
+        for bad in [
+            r#"{}"#,
+            r#"[{"points": [], "radius": 0.01, "source": [0, 0]}]"#,
+            r#"[{"points": [[0.5, 0.5]], "radius": 0, "source": [0, 0]}]"#,
+            r#"[{"points": [[0.5, 0.5]], "radius": 0.2, "source": [0, 0]}]"#,
+            r#"[{"points": [[0.5, 2]], "radius": 0.01, "source": [0, 0]}]"#,
+            r#"[{"points": [[0.5, 0.5]], "radius": 0.01}]"#,
+        ] {
+            let stored = format!(r#"{{"film": "kodak_gold_200", "paper": "kodak_portra_endura", "repairs": {bad}}}"#);
+            assert!(decode_edits(&Json::parse(stored.as_bytes()).unwrap(), &table).is_err(), "{bad}");
+        }
     }
 
     #[test]

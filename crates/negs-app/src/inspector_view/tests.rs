@@ -738,3 +738,20 @@ fn rows_are_fixed_and_say_their_help() {
     g.stocks = vec![stock("other", "Other", false, false)];
     assert!(g.facts().stock_times(false).is_empty() && !g.facts().has_catalog() == g.stocks.is_empty());
 }
+
+/// Repairs lie on the photograph as lens corrections bend it: switched, a
+/// line under the switch says they may no longer fit.
+#[test]
+fn switching_lens_corrections_warns_of_repairs() {
+    let mut f = Fixture::new();
+    f.is_raw = true;
+    f.lens_supported = true;
+    let warning = |f: &Fixture| f.view().rows.iter().find(|r| r.visible && r.kind == Some(Kind::Note(Note::Repairs))).map(|r| r.hint.clone());
+    f.state.repairs = vec![crate::repair::Repair::new(vec![[0.2, 0.2]], 0.01, [0.1, 0.0], true); 2];
+    f.set(state::LENS_CORRECTION, json!(true));
+    assert_eq!(warning(&f), None);
+    f.set(state::LENS_CORRECTION, json!(false));
+    assert!(warning(&f).unwrap().starts_with("2 repairs were made with lens corrections on"));
+    f.lens_supported = false;
+    assert_eq!(warning(&f), None, "nothing bends this photograph");
+}

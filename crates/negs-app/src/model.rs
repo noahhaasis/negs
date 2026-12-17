@@ -23,6 +23,7 @@ use crate::presets::{self, PresetFile, Status as PresetStatus};
 use crate::previews::{self, Previews, Target};
 use crate::session::{CatalogCache, EditorSession, Preferences};
 use crate::rendered_preview::{self, Frame, RenderedPreviewCache};
+use crate::repair;
 use crate::state::{self, EditState, Stock};
 use crate::tone_graph::{self, Controls, Curve, FilmHistogram};
 use spektrafilm_io::image_size::PHOTO_LONG_SIDE_RANGE;
@@ -643,6 +644,8 @@ pub struct Model {
     match_reference: Option<(u64, (u32, u32), Arc<Vec<u8>>)>,
     /// The match cache's engine stamp for a helper and data folder.
     match_engine: Option<(PathBuf, PathBuf, String)>,
+    /// Retouch › Heal (`model/retouch.rs`).
+    retouch: retouch::Retouch,
     /// The batch export running or last run (`model/batch.rs`), and its
     /// worker's controls while it runs.
     pub batch: Option<crate::batch::Run>,
@@ -694,6 +697,18 @@ pub struct Model {
 pub enum Pane {
     Adjustments,
     Presets,
+    /// The retouching tools: in hand while it shows (`model/retouch.rs`).
+    Retouch,
+}
+
+impl Pane {
+    fn key(self) -> &'static str {
+        match self {
+            Pane::Adjustments => "Adjustments",
+            Pane::Presets => "Presets",
+            Pane::Retouch => "Retouch",
+        }
+    }
 }
 
 /// Files being imported, one engine check at a time.
@@ -710,6 +725,10 @@ impl Model {
         // Each launch starts with both editing panels available, even if they
         // were hidden in the previous session. F6/F7 still toggle them in use.
         prefs.filmstrip_visible = true;
+        // Nor does a launch start with a tool in hand.
+        if prefs.inspector_pane == Pane::Retouch.key() {
+            prefs.inspector_pane = Pane::Adjustments.key().into();
+        }
         let lightroom = lightroom::State::remembered(&prefs);
         Self {
             state: EditState::default(),
@@ -799,6 +818,7 @@ impl Model {
             previews: Previews::default(),
             negative: Default::default(),
             compare: Default::default(),
+            retouch: Default::default(),
             custom_film_format: false,
             matching_brightness: false,
             match_request: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1632,6 +1652,7 @@ impl Model {
         let rotation_changed = next.orientation() != self.state.orientation();
         let vignette_changed = !json::same(next.value("vignette"), self.state.value("vignette"));
         let old = std::mem::replace(&mut self.state, next);
+        self.follow_repairs(&old);
         if rotation_changed {
             let (shown, rotation, flip) = (self.shown_image_size(), self.rotation(), self.state.flip());
             if let Some(session) = &mut self.crop_session {
@@ -1680,6 +1701,9 @@ impl Model {
 
     pub fn perform_undo(&mut self) {
         if self.cropping() {
+            return;
+        }
+        if self.undo_pending_stroke() {
             return;
         }
         let Some((step, action)) = self.undo.undo.pop() else { return };
@@ -1792,7 +1816,7 @@ impl Model {
     // MARK: Presets
 
     pub fn pane(&self) -> Pane {
-        if self.prefs.inspector_pane == "Presets" { Pane::Presets } else { Pane::Adjustments }
+        [Pane::Presets, Pane::Retouch].into_iter().find(|p| self.prefs.inspector_pane == p.key()).unwrap_or(Pane::Adjustments)
     }
 
     /// The toolbar's Adjustments and Presets buttons: show that panel, or
@@ -1823,7 +1847,10 @@ impl Model {
         let opening = !self.inspector_visible || self.pane() != pane;
         self.inspector_visible = true;
         if self.pane() != pane {
-            self.prefs.inspector_pane = if pane == Pane::Presets { "Presets" } else { "Adjustments" }.into();
+            if self.pane() == Pane::Retouch {
+                self.put_down_retouch();
+            }
+            self.prefs.inspector_pane = pane.key().into();
             self.prefs.save();
         }
         if opening && pane == Pane::Presets {
@@ -2266,6 +2293,7 @@ impl Model {
         self.brightness_failure = None;
         self.source_generation += 1;
         self.forget_negative();
+        self.forget_retouch();
         let generation = self.source_generation;
         let restoring = session.is_some();
         let fit = session.as_ref().map_or(true, |s| s.fit_image);
@@ -2320,6 +2348,7 @@ impl Model {
             // Lens corrections are per photograph: on for a new one.
             json::set(&mut self.state.params, state::LENS_CORRECTION, json::get(&self.defaults, state::LENS_CORRECTION).clone());
             self.state.crop = CropSettings::default();
+            self.state.repairs.clear();
             self.state.brightness_match = self.new_match();
             if !self.prefs.fresh_edits {
                 let (low, high) = state::PREP_EXPOSURE_RANGE;
@@ -2812,6 +2841,9 @@ impl Model {
     pub fn render_state(&self) -> EditState {
         let mut state = self.state.clone();
         json::set(&mut state.params, "io.output_color_space", Value::String(self.preview_space().into()));
+        if self.without_retouching() {
+            state.repairs.clear();
+        }
         state
     }
 
@@ -2914,6 +2946,7 @@ impl Model {
             "film": state.film, "paper": state.paper, "params": state.params,
             "limit_preview": self.state.limit_preview, "preview_path": buffer,
         });
+        repair::add_to(&mut command, &state.repairs);
         // The target describes the cropped photograph; the helper sizes the frame from the crop.
         if self.size_mode() == state::SizeMode::LongestSide && self.state.crop.cropped() {
             let r = self.state.crop.rect;
@@ -3133,6 +3166,9 @@ impl Model {
     /// Shows an accepted frame: everything `render_finished` did before the
     /// held frame, in the same order.
     fn present(&mut self, rendered: Rendered, kind: FrameKind) {
+        if self.show_without(&rendered) {
+            return;
+        }
         let (revision, generation) = (rendered.revision, rendered.generation);
         self.shown_frame = Some(FrameTag { request: rendered.id, revision, generation, kind });
         #[cfg(test)]
@@ -4147,6 +4183,7 @@ impl Model {
             paper: self.state.paper.clone(),
             params,
             scan_film: json::boolean(self.state.value("io.scan_film")),
+            repairs: self.state.repairs.clone(),
             crop: self.state.crop.cropped().then_some(self.state.crop),
             border: self.state.border.exported(photo.width as u32, photo.height as u32),
             size_arguments: size.arguments(),
@@ -5107,6 +5144,9 @@ pub mod negative;
 
 // Compare and Original ⌄.
 pub mod compare;
+
+// Retouch › Heal.
+pub mod retouch;
 
 #[cfg(test)]
 pub mod harness;

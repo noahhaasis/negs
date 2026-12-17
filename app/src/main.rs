@@ -17,6 +17,7 @@ mod compare_view;
 mod export_card;
 mod crop_view;
 mod facts;
+mod dust;
 mod focus;
 mod grid;
 mod host_gpui;
@@ -32,6 +33,8 @@ mod pinch;
 mod place;
 mod presets;
 mod print;
+mod rail;
+mod retouch_view;
 mod menu_bar;
 mod menu_state;
 mod settings_window;
@@ -170,6 +173,8 @@ actions!(
         ToggleInspector,
         ShowAdjustments,
         ShowPresets,
+        ShowRetouch,
+        HealTool,
         ToggleGrid,
         ToggleFilmstrip,
         ToggleCrop,
@@ -323,6 +328,8 @@ pub struct NegsApp {
     /// The key holding the original in Original ⌄'s Hold (`\`, or O off
     /// the Mac), let go by its key up.
     original_key: Option<String>,
+    /// Retouch's brush, on the photograph and in its pane.
+    pub retouch: retouch_view::RetouchState,
     /// `NEGS_FRAME_BENCH`: the app driving itself and timing its frames.
     bench: Option<bench::Bench>,
     pub startup: StartupReport,
@@ -502,6 +509,7 @@ impl NegsApp {
                     this.canvas.upside_down = false;
                     cx.notify();
                 }
+                this.retouch.space = false;
             }
             // A profile chosen in the system's settings meanwhile.
             if window.is_window_active() {
@@ -558,6 +566,7 @@ impl NegsApp {
             main_window: window.window_handle(),
             original_menu_open: false,
             original_key: None,
+            retouch: Default::default(),
             bench: bench::Bench::from_env(),
             startup,
             focus_handle,
@@ -870,6 +879,16 @@ impl NegsApp {
         cx.notify();
     }
 
+    /// H: the healing brush in the hand, or put down again.
+    fn heal_tool(&mut self, cx: &mut Context<Self>) {
+        if !self.model.can_heal() || self.model.cropping() || self.grid.covers() {
+            return;
+        }
+        let held = retouch_view::in_hand(self);
+        self.canvas.image_only = false;
+        inspector::show_pane(self, if held { Pane::Adjustments } else { Pane::Retouch }, cx);
+    }
+
     pub fn set_hold_original(&mut self, held: bool, cx: &mut Context<Self>) {
         if held && !self.model.can_show_original() {
             return;
@@ -879,7 +898,15 @@ impl NegsApp {
         }
         self.canvas.split_mode = false;
         self.canvas.before_after = held;
-        self.model.hold_original(held);
+        // With the brush in hand, the key shows the photograph unhealed; the
+        // status bar's word is still the original.
+        if !held {
+            self.model.hold_without_retouching(false);
+            self.model.hold_original(false);
+        } else if self.original_key.is_none() || !retouch_view::hold_before(self) {
+            self.model.hold_original(true);
+        }
+        self.after_model_update(cx);
         cx.notify();
     }
 
@@ -1251,6 +1278,7 @@ impl NegsApp {
     /// print's words that wandered off.
     fn end_crop_drags(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         canvas::crop_drag_end(self, cx);
+        retouch_view::end(self, cx);
         let p = negs_app::crop::Point { x: f32::from(position.x) as f64, y: f32::from(position.y) as f64 };
         if compare_view::mouse_up(self, p) {
             self.after_model_update(cx);
@@ -1330,6 +1358,9 @@ impl NegsApp {
                 return true;
             }
         }
+        if retouch_view::key(self, event, cx) {
+            return true;
+        }
         // The open grid's Esc is its own (`grid::key_down`, below).
         if key == "escape" && plain && !self.grid.covers() {
             if self.model.cancel_negative_pick() {
@@ -1359,7 +1390,7 @@ impl NegsApp {
         };
         if original_key && !self.grid.covers() {
             if !event.is_held && self.model.source.is_some() && !self.model.cropping() {
-                if self.model.original_mode() == negs_app::compare::OriginalMode::Hold {
+                if self.model.original_mode() == negs_app::compare::OriginalMode::Hold || retouch_view::in_hand(self) && !self.model.repairs().is_empty() {
                     if self.original_key.is_none() && self.model.can_show_original() {
                         self.original_key = Some(key.to_string());
                         self.set_hold_original(true, cx);
@@ -1498,6 +1529,9 @@ impl gpui::Render for NegsApp {
         };
         let strip_el = strip::render_strip(self, window, cx);
         let image_only = self.canvas.image_only && !covered;
+        // The rail's tabs, before the panel beside them: Tab starts there.
+        let rail_el = ((self.model.inspector_visible || self.model.cropping()) && !image_only)
+            .then(|| rail::render(self, !covered && !self.model.cropping(), window, cx));
         let inspector_el = if covered && self.model.inspector_visible {
             Some(div().w(px(self.inspector_width)).h_full().flex_shrink_0().bg(self.theme.panel).border_t_1().border_l_1().border_color(self.theme.line).into_any_element())
         } else if self.model.cropping() {
@@ -1594,6 +1628,10 @@ impl gpui::Render for NegsApp {
                 }
             }))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _window, cx| {
+                if event.keystroke.key == "space" && this.retouch.space {
+                    this.retouch.space = false;
+                    cx.notify();
+                }
                 if event.keystroke.key == "t" && this.canvas.upside_down {
                     this.canvas.upside_down = false;
                     cx.notify();
@@ -1633,7 +1671,7 @@ impl gpui::Render for NegsApp {
                         trace_ui::record("move", moved);
                     }
                 }
-                if canvas::crop_drag_move(this, event.position, cx) {
+                if canvas::crop_drag_move(this, event.position, cx) || retouch_view::drag_move(this, event, cx) {
                     return;
                 }
                 if event.pressed_button == Some(MouseButton::Left) {
@@ -1864,6 +1902,14 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &ShowPresets, _window, cx| {
                 this.toggle_pane(Pane::Presets, cx);
             }))
+            .on_action(cx.listener(|this, _: &ShowRetouch, _window, cx| {
+                if this.model.can_heal() {
+                    this.toggle_pane(Pane::Retouch, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &HealTool, _window, cx| {
+                this.heal_tool(cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleGrid, window, cx| {
                 this.toggle_grid(window, cx);
             }))
@@ -2054,6 +2100,7 @@ impl gpui::Render for NegsApp {
                                 .flex()
                                 .flex_row()
                                 .child(col)
+                                .when_some(rail_el, |d, rail| d.child(rail))
                                 // 5 px invisible drag splitter straddling the inspector's left border (`L6`).
                                 .when(!covered, |d| {
                                     d.child(
@@ -2188,6 +2235,10 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new(&format!("{modifier}-1"), ZoomActual, non_modal),
         KeyBinding::new("i", ToggleInspector, non_text),
         KeyBinding::new("g", ToggleGrid, non_text),
+        KeyBinding::new("h", HealTool, non_text),
+        KeyBinding::new("f9", ShowRetouch, non_modal),
+        KeyBinding::new("f7", ShowAdjustments, non_modal),
+        KeyBinding::new("f8", ShowPresets, non_modal),
         KeyBinding::new(&format!("{modifier}-q"), QuitApp, None),
         // Outside a text field, Copy and Paste copy and paste the
         // photograph's edits, as on the Mac (`EditorWindowController.copy`);
@@ -2213,8 +2264,6 @@ fn bind_shortcuts(cx: &mut App) {
     } else {
         cx.bind_keys([
             KeyBinding::new("f6", ToggleFilmstrip, non_modal),
-            KeyBinding::new("f7", ShowAdjustments, non_modal),
-            KeyBinding::new("f8", ShowPresets, non_modal),
         ]);
         if cfg!(not(windows)) {
             cx.bind_keys([KeyBinding::new("ctrl-alt-o", OpenFolder, non_modal)]);
@@ -2356,6 +2405,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::action("&Film Strip", ToggleFilmstrip),
             MenuItem::action("&Adjustments", ShowAdjustments),
             MenuItem::action("&Presets", ShowPresets),
+            MenuItem::action("R&etouch", ShowRetouch),
             MenuItem::action("I&nspector", ToggleInspector),
             MenuItem::action("&Image Only", ToggleImageOnly),
             MenuItem::action("F&ull Screen", ToggleFullScreen),

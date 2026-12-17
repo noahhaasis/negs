@@ -737,6 +737,7 @@ fn fast_render(h: &Harness, state: &crate::state::EditState, destination: &std::
         paper: state.paper.clone(),
         params,
         scan_film: crate::json::boolean(state.value("io.scan_film")),
+        repairs: state.repairs.clone(),
         crop: state.crop.cropped().then_some(state.crop),
         border: state.border.exported(photo.width as u32, photo.height as u32),
         size_arguments: vec![],
@@ -3147,5 +3148,229 @@ lifecycle_test! {
         assert!(h.errors.is_empty(), "{:?}", h.errors);
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// Retouch › Heal on a photograph: strokes become repairs in order, each
+    /// its own undo step, and every one of the tool's actions develops,
+    /// undoes and leaves the rest of the edit alone.
+    fn healing_makes_one_undo_step_a_stroke() {
+        use crate::model::Pane;
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let photo = h.photo.clone();
+        h.open(&photo);
+        assert!(h.model().can_heal() && !h.model().retouching());
+        // Not in hand: nothing happens.
+        h.edit(|m| m.heal(&[[0.5, 0.5]]));
+        h.idle();
+        assert!(h.model().repairs().is_empty());
+
+        h.edit(|m| m.show_pane(Pane::Retouch));
+        assert!(h.model().retouching());
+        let plain = h.model().state.clone();
+        h.clear_logs();
+        // Two strokes drawn before the first has its source.
+        h.edit(|m| {
+            m.heal(&[[0.5, 0.5]]);
+            m.heal(&[[0.2, 0.3], [0.25, 0.3], [0.3, 0.3]]);
+        });
+        assert_eq!(h.model().pending_strokes().count(), 2);
+        h.idle();
+        let m = h.model();
+        assert_eq!((m.repairs().len(), m.pending_strokes().count(), m.selected_repair()), (2, 0, Some(1)));
+        assert_eq!(m.repairs()[0].points, [[0.5, 0.5]]);
+        assert_eq!(m.repairs()[1].points, [[0.2, 0.3], [0.3, 0.3]], "a straight hair needs two points");
+        assert!(m.repairs().iter().all(|r| r.lens == Some(true) && r.source != [0.0, 0.0]));
+        assert!(m.preview_current);
+        let commands = h.commands();
+        let asked: Vec<_> = commands.iter().filter(|c| c["command"] == "heal_sources").map(|c| c["repairs"].as_array().unwrap().len()).collect();
+        assert_eq!(asked, [0, 1], "the second sees the first");
+        let last = commands.iter().rfind(|c| c["command"] == "render").unwrap();
+        assert_eq!(last["repairs"].as_array().unwrap().len(), 2);
+
+        // Undo goes back a stroke at a time; redo brings it back.
+        let two = h.model().state.clone();
+        h.edit(|m| m.perform_undo());
+        assert_eq!((h.model().repairs().len(), h.model().selected_repair()), (1, None));
+        h.edit(|m| m.perform_undo());
+        h.idle();
+        assert_eq!(h.model().state, plain);
+        let commands = h.commands();
+        assert!(commands.iter().rfind(|c| c["command"] == "render").unwrap()["repairs"].is_null(), "none, as before there were any");
+        h.edit(|m| m.perform_redo());
+        h.edit(|m| m.perform_redo());
+        h.idle();
+        assert_eq!(h.model().state, two);
+
+        // Presses in a row of a size or an arrow key are one step.
+        h.edit(|m| m.select_repair(Some(0)));
+        let before = h.model().undo.undo.len();
+        for _ in 0..3 {
+            h.edit(|m| m.step_brush(true));
+        }
+        assert_eq!(h.model().undo.undo.len(), before + 1);
+        assert!((h.model().repairs()[0].radius / two.repairs[0].radius - 1.15f64.powi(3)).abs() < 1e-3);
+        for _ in 0..4 {
+            h.edit(|m| m.nudge_repair(1.0 / 3072.0, 0.0));
+        }
+        assert_eq!(h.model().undo.undo.len(), before + 2);
+        assert!((h.model().repairs()[0].points[0][0] - (0.5 + 4.0 / 3072.0)).abs() < 1e-5);
+        h.edit(|m| m.perform_undo());
+        h.edit(|m| m.perform_undo());
+        assert_eq!(h.model().state, two);
+
+        // Another source: another place, and it's the repair's alone.
+        h.edit(|m| m.select_repair(Some(0)));
+        h.edit(|m| m.another_source());
+        h.idle();
+        let moved = h.model().repairs()[0].clone();
+        assert_ne!(moved.source, two.repairs[0].source);
+        assert_eq!(moved.points, two.repairs[0].points);
+
+        // A drag is one step, however many frames.
+        let from = moved.clone();
+        let before = h.model().undo.undo.len();
+        h.edit(|m| m.begin_interaction());
+        for i in 1..=5 {
+            h.edit(|m| m.drag_repair(0, &from, 0.01 * i as f64, 0.0, false));
+        }
+        h.edit(|m| m.end_repair_drag(false));
+        h.idle();
+        assert_eq!(h.model().undo.undo.len(), before + 1);
+        assert!((h.model().repairs()[0].points[0][0] - 0.55).abs() < 1e-5);
+        assert_eq!(h.model().repairs()[0].source, from.source, "its source comes along");
+
+        // Removing.
+        h.edit(|m| m.remove_selected_repair());
+        assert_eq!((h.model().repairs().len(), h.model().selected_repair()), (1, None));
+        h.edit(|m| m.remove_all_repairs());
+        h.idle();
+        assert_eq!(h.model().state, plain);
+
+        // Undo while a stroke waits for its source takes the stroke back.
+        let steps = h.model().undo.undo.len();
+        h.edit(|m| m.heal(&[[0.7, 0.7]]));
+        h.edit(|m| m.perform_undo());
+        h.idle();
+        assert_eq!((h.model().repairs().len(), h.model().undo.undo.len()), (0, steps));
+
+        // Another tab puts the tool down, and a launch doesn't pick it up.
+        h.edit(|m| m.heal(&[[0.7, 0.7]]));
+        h.idle();
+        h.edit(|m| m.toggle_dust());
+        assert!(h.model().shows_dust());
+        let prefs = h.model().prefs.clone();
+        assert_eq!(prefs.inspector_pane, "Retouch");
+        assert_eq!(super::Model::new(prefs).pane(), Pane::Adjustments);
+        h.edit(|m| m.show_pane(Pane::Adjustments));
+        assert!(!h.model().shows_dust() && h.model().selected_repair().is_none());
+        assert_eq!(h.model().repairs().len(), 1, "the work stays");
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
+    /// `\` in Retouch: frames without the repairs over the photograph, the
+    /// repaired picture untouched beneath and back at once, and no undo step.
+    fn holding_before_shows_the_photograph_without_its_repairs() {
+        use crate::model::Pane;
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let photo = h.photo.clone();
+        h.open(&photo);
+        h.edit(|m| m.show_pane(Pane::Retouch));
+        h.edit(|m| m.hold_without_retouching(true));
+        assert!(!h.model().without_retouching(), "nothing to leave out");
+        h.edit(|m| m.heal(&[[0.5, 0.5]]));
+        h.idle();
+        for scale in [None, Some(0.25)] {
+        crate::host::testing::set_fixed_scale(scale);
+        let (state, picture) = (h.model().state.clone(), h.model().image.as_ref().unwrap().id);
+        let steps = h.model().undo.undo.len();
+        h.clear_logs();
+        h.edit(|m| m.hold_without_retouching(true));
+        h.run_until("the frame without", |m| m.original.is_some());
+        assert_eq!(h.model().image.as_ref().unwrap().id, picture);
+        assert!(h.commands().iter().all(|c| c["repairs"].is_null()));
+        assert!(h.model().repairs().len() == 1 && h.model().without_retouching());
+        h.edit(|m| m.hold_without_retouching(false));
+        assert!(h.model().original.is_none() && h.model().image.as_ref().unwrap().id == picture);
+        h.idle();
+        let m = h.model();
+        assert!(m.preview_current && m.original.is_none() && m.can_save());
+        assert_eq!((&m.state, m.undo.undo.len()), (&state, steps));
+        let commands = h.commands();
+        assert_eq!(commands.iter().rfind(|c| c["command"] == "render").unwrap()["repairs"].as_array().unwrap().len(), 1);
+        }
+        // Another photograph opened while held starts with its own.
+        h.edit(|m| m.hold_without_retouching(true));
+        h.open(&photo);
+        assert!(!h.model().without_retouching() && h.model().original.is_none());
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
+    /// Repairs are the photograph's own: pasted edits leave each with what
+    /// it has, the next photograph opens without, a duplicate keeps them,
+    /// and they come back from the sidecar.
+    fn repairs_stay_with_their_photograph() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-repairs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(480, 320, image::imageops::FilterType::Triangle);
+        let photos: Vec<std::path::PathBuf> = ["a", "b"].iter().map(|n| dir.join(format!("{n}.png"))).collect();
+        for photo in &photos {
+            small.save(photo).unwrap();
+        }
+        let item = |i: usize| negs_library::Item::photo(&photos[i]);
+        let stored = |i: usize| std::fs::read_to_string(negs_library::sidecar::sidecar_path(&photos[i])).ok();
+        h.model().shelf.enabled = true;
+        h.open(&photos[0]);
+        h.idle();
+        let film = other(&h.model().state.film);
+        h.edit(|m| m.choose_film(film.clone()));
+        h.edit(|m| m.show_pane(crate::model::Pane::Retouch));
+        h.edit(|m| m.heal(&[[0.5, 0.5]]));
+        h.idle();
+        let repairs = h.model().repairs().to_vec();
+        assert_eq!(repairs.len(), 1);
+
+        // Copied, with everything there is to copy, onto b.
+        h.edit(|m| m.copy_edits(None, None));
+        h.open(&photos[1]);
+        h.idle();
+        assert!(h.model().repairs().is_empty() && h.model().selected_repair().is_none());
+        h.edit(|m| m.paste_edits());
+        h.idle();
+        assert_eq!(h.model().state.film, film);
+        assert!(h.model().repairs().is_empty());
+
+        // Pasted onto a from b: the film changes, the repairs stay.
+        h.edit(|m| m.choose_film(GOLD.into()));
+        h.idle();
+        h.edit(|m| m.copy_edits(None, None));
+        h.open(&photos[0]);
+        h.idle();
+        assert_eq!(h.model().repairs(), repairs, "read back from the sidecar");
+        h.edit(|m| m.paste_edits());
+        h.idle();
+        assert_eq!(h.model().state.film, GOLD);
+        assert_eq!(h.model().repairs(), repairs);
+        assert_eq!(h.model().library_item(), Some(item(0)));
+
+        // A duplicate is the same photograph, repaired.
+        h.edit(|m| m.duplicate_photos());
+        h.idle();
+        let a: serde_json::Value = serde_json::from_str(&stored(0).expect("a's sidecar")).unwrap();
+        let variants = a["variants"].as_array().unwrap();
+        assert_eq!(variants.len(), 2, "{a}");
+        for variant in variants {
+            assert_eq!(variant["edits"]["repairs"].as_array().map(Vec::len), Some(1), "{a}");
+        }
+        assert!(!stored(1).unwrap_or_default().contains("repairs"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
     }
 }

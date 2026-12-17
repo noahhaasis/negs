@@ -54,7 +54,7 @@ use spektrafilm_math::{
 use web_time::Instant;
 
 use crate::{
-    image_size,
+    heal, image_size,
     params::RuntimeParams,
     pipeline::{Pipeline, clip_to_display},
     post::{PostParams, PostProcess},
@@ -90,9 +90,37 @@ pub enum ExportSource {
         interpretation: InputInterpretation,
     },
     Full(ImageBuf),
+    /// Another source with its repairs on it; see [`ExportSource::healed`].
+    Healed {
+        source: Box<ExportSource>,
+        patches: heal::Patches,
+        /// The photograph's metering frame, once `source` can no longer give
+        /// it: resized, its repairs are already in its pixels.
+        metering: Option<ImageBuf>,
+    },
+}
+
+/// Reads an export source's pixels for its repairs.
+struct HealReader<'a>(&'a ExportSource);
+impl heal::Read for HealReader<'_> {
+    type Error = anyhow::Error;
+    fn read(&self, (x, y, w, h): heal::Rect) -> Result<ImageBuf> {
+        self.0.extract_rect(x, y, w, h)
+    }
 }
 
 impl ExportSource {
+    /// This photograph with `repairs`, solved from the rectangles they touch.
+    /// Metering still reads it without them. Without repairs, unchanged.
+    pub fn healed(self, repairs: &[heal::Repair]) -> Result<Self> {
+        if repairs.is_empty() {
+            return Ok(self);
+        }
+        let (width, height) = self.full_size();
+        let patches = heal::patches(repairs, &HealReader(&self), width, height)?;
+        Ok(Self::Healed { source: Box::new(self), patches, metering: None })
+    }
+
     /// Wrap an already-decoded `ImageBuf` (useful for tests and small inputs).
     pub fn from_image(image: ImageBuf) -> Self {
         Self::Full(image)
@@ -159,6 +187,7 @@ impl ExportSource {
             Self::CompactRaw(s) => s.full_size(),
             Self::RasterRgb8 { img, .. } => img.dimensions(),
             Self::Full(buf) => (buf.width, buf.height),
+            Self::Healed { source, .. } => source.full_size(),
         }
     }
 
@@ -167,6 +196,7 @@ impl ExportSource {
             Self::CompactRaw(s) => s.kind(),
             Self::RasterRgb8 { .. } => "raster-rgb8",
             Self::Full(_) => "full-f32",
+            Self::Healed { source, .. } => source.kind(),
         }
     }
 
@@ -227,6 +257,11 @@ impl ExportSource {
                 });
                 Ok(ImageBuf::from_data(w, h, data))
             }
+            Self::Healed { source, patches, .. } => {
+                let mut tile = source.extract_rect(ox, oy, w, h)?;
+                patches.write(&mut tile, ox, oy);
+                Ok(tile)
+            }
         }
     }
 
@@ -236,6 +271,8 @@ impl ExportSource {
     pub fn metering_preview(&self) -> Result<ImageBuf> {
         match self {
             Self::Full(buf) => Ok(stages::filming::metering_preview(buf)),
+            Self::Healed { metering: Some(metering), .. } => Ok(metering.clone()),
+            Self::Healed { source, .. } => source.metering_preview(),
             _ => {
                 let (w, h) = self.full_size();
                 stages::filming::metering_preview_streaming(w, h, |y0, rows| {
@@ -1018,6 +1055,7 @@ pub fn export_tiled_to_file(
         film_name,
         paper_name,
         params,
+        &[],
         finish,
         data_dir,
         backend,
@@ -1028,8 +1066,9 @@ pub fn export_tiled_to_file(
     )
 }
 
-/// Full native tiled export with streaming progress updates (`"decode"`,
-/// `"tiles"`, `"finish"`) and cooperative cancellation checks.
+/// Full native tiled export with the photograph's repairs, streaming progress
+/// updates (`"decode"`, `"tiles"`, `"finish"`) and cooperative cancellation
+/// checks.
 #[allow(clippy::too_many_arguments)]
 pub fn export_tiled_to_file_with_progress(
     input_path: &Path,
@@ -1037,6 +1076,7 @@ pub fn export_tiled_to_file_with_progress(
     film_name: &str,
     paper_name: &str,
     mut params: RuntimeParams,
+    repairs: &[heal::Repair],
     finish: ExportFinish,
     data_dir: &Path,
     backend: &dyn ComputeBackend,
@@ -1080,6 +1120,7 @@ pub fn export_tiled_to_file_with_progress(
         &params.io.input_interpretation,
         COMPACT_RAW_MIN_PIXELS,
     )?;
+    let source = source.healed(repairs)?;
     let source_kind = source.kind();
     let (full_w, full_h) = source.full_size();
     let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
@@ -1095,7 +1136,13 @@ pub fn export_tiled_to_file_with_progress(
     // different from the source, resample once before tiling.
     let source = if size.working != (full_w, full_h) {
         let full = source.extract_rect(0, 0, full_w, full_h)?;
-        ExportSource::Full(spektrafilm_io::resize::catmull_rom(&full, size.working))
+        let resized = ExportSource::Full(spektrafilm_io::resize::catmull_rom(&full, size.working));
+        if repairs.is_empty() {
+            resized
+        } else {
+            let metering = Some(source.metering_preview()?);
+            ExportSource::Healed { source: Box::new(resized), patches: Default::default(), metering }
+        }
     } else {
         source
     };

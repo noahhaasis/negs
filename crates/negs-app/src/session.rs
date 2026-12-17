@@ -205,8 +205,11 @@ pub struct Preferences {
     /// A tab was clicked. Before Prep every settings file saved "Lab" as the
     /// default, so without this a "Lab" opens on Prep, as on the Mac.
     pub inspector_tab_chosen: bool,
-    /// What the adjustments column shows: "Adjustments" or "Presets".
+    /// What the adjustments column shows: "Adjustments", "Presets" or
+    /// "Retouch" (which no launch starts on: `Model::new`).
     pub inspector_pane: String,
+    /// Heal's brush: its radius as a fraction of the photograph's long side.
+    pub heal_radius: f64,
     pub export_engine: String,
     pub output_format: String,
     pub export_edge: String,
@@ -349,6 +352,7 @@ impl Default for Preferences {
             inspector_tab: "Prep".into(),
             inspector_tab_chosen: false,
             inspector_pane: "Adjustments".into(),
+            heal_radius: crate::repair::DEFAULT_RADIUS,
             export_engine: "fast".into(),
             output_format: "png".into(),
             export_edge: "full".into(),
