@@ -79,6 +79,9 @@ Through the helper, 51 MP photograph (`M50R3197.dng`):
 | 100 spots solved at once, drag frame | 151 |
 | A hair across half the frame | 167 |
 
+Memory: a full command-line export of the same photograph peaks at 4.42–4.44 GB without repairs and 4.41–4.43 GB with 100
+(three runs each). The 100 repairs take about 0.1 s there.
+
 ## Known limits
 
 - A brush smaller than the speck leaves a faint ring where the speck's soft edge shows.
