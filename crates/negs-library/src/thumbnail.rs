@@ -34,6 +34,9 @@ pub fn unedited_look(state: &crate::EditState) -> String {
     if !plain.repairs.is_empty() {
         edits.set_at("repairs", Json::Array(plain.repairs));
     }
+    if !plain.dodge_burn.is_empty() {
+        edits.set_at("dodgeBurn", Json::Array(plain.dodge_burn));
+    }
     digest16(Json::from_pairs([("unedited", edits)]).to_compact_sorted().as_bytes())
 }
 

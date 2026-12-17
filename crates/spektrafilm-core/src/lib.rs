@@ -6,6 +6,7 @@ pub mod convert;
 pub mod couplers_presets;
 pub mod data;
 pub mod data_fs;
+pub mod dodge_burn;
 pub mod enlarger;
 pub mod exposure_placement;
 pub mod film_edge;

@@ -1056,6 +1056,7 @@ pub fn export_tiled_to_file(
         paper_name,
         params,
         &[],
+        None,
         finish,
         data_dir,
         backend,
@@ -1066,7 +1067,8 @@ pub fn export_tiled_to_file(
     )
 }
 
-/// Full native tiled export with the photograph's repairs, streaming progress
+/// Full native tiled export with the photograph's repairs and its dodging and
+/// burning, streaming progress
 /// updates (`"decode"`, `"tiles"`, `"finish"`) and cooperative cancellation
 /// checks.
 #[allow(clippy::too_many_arguments)]
@@ -1077,6 +1079,7 @@ pub fn export_tiled_to_file_with_progress(
     paper_name: &str,
     mut params: RuntimeParams,
     repairs: &[heal::Repair],
+    dodge_burn: Option<crate::dodge_burn::DodgeBurn>,
     finish: ExportFinish,
     data_dir: &Path,
     backend: &dyn ComputeBackend,
@@ -1151,7 +1154,8 @@ pub fn export_tiled_to_file_with_progress(
     let film = crate::profile::load_profile_by_name(data_dir, film_name)?;
     let paper = crate::profile::load_profile_by_name(data_dir, paper_name)?;
     let pipeline = Pipeline::new_with_spectral(film, paper, params.clone(), data_dir)
-        .map_err(anyhow::Error::msg)?;
+        .map_err(anyhow::Error::msg)?
+        .with_dodge_burn(dodge_burn);
 
     let ae_ev = if !params.workflow.converts_film() && params.camera.auto_exposure {
         let preview = source.metering_preview()?;

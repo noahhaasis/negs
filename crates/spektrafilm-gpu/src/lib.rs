@@ -377,6 +377,13 @@ pub struct FilmChainParams<'a> {
     /// when `enlarger_diffusion` is active so it can preserve the CPU
     /// print-stage ordering around preflash.
     pub print_exposure_scale: f64,
+    /// Dodging and burning (`spektrafilm_core::dodge_burn`): what each
+    /// pixel's light is multiplied by. On paper it multiplies the image's
+    /// exposure in print spectral, before the preflash is added; with no
+    /// paper (`scan_film` or `lab_scan`) the scan's linear light, before
+    /// glare and gamut compression. One value per pixel. Print side only: it
+    /// never changes the kept film side.
+    pub light_mask: Option<&'a [f32]>,
     /// Whether the final output should be sRGB-encoded (unclipped). The
     /// pipeline sets it only when the output space's curve is sRGB's and
     /// encodes other curves on the CPU.

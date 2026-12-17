@@ -394,6 +394,7 @@ mod tests {
             pipeline.print_exposure_factor(),
             pipeline.preflash_raw(),
             1.0,
+            None,
         );
         check(
             "log_e_print",

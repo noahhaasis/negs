@@ -49,6 +49,11 @@ pub struct EditState {
     /// they were made (`docs/heal.md`). Each photograph's own: never copied,
     /// pasted or in a preset.
     pub repairs: Vec<Json>,
+    /// Retouch › Dodge & Burn: parts of the print given less light or more,
+    /// in the order they were made (`docs/sidecar-format.md`). Each
+    /// photograph's own and never in a preset; copied only when Copy Edits
+    /// Choosing… is asked to.
+    pub dodge_burn: Vec<Json>,
 }
 
 impl EditState {
@@ -63,6 +68,7 @@ impl EditState {
             brightness_match: None,
             roll: None,
             repairs: Vec::new(),
+            dodge_burn: Vec::new(),
         }
     }
 
@@ -78,6 +84,7 @@ impl EditState {
             brightness_match: None,
             roll: None,
             repairs: Vec::new(),
+            dodge_burn: Vec::new(),
         }
     }
 
@@ -188,6 +195,13 @@ fn is_repair(repair: &Json) -> bool {
         && pair(repair.get("source")).is_some_and(|s| within(s, -1.0, 1.0))
 }
 
+/// An adjustment as Negs makes them: its strength and its shape. The engine
+/// checks the rest.
+fn is_adjustment(adjustment: &Json) -> bool {
+    finite(adjustment.get("stops")).is_some_and(|s| (-2.0..=2.0).contains(&s))
+        && adjustment.get("shape").get("kind").as_str().is_some_and(|k| !k.is_empty())
+}
+
 /// Values a saved edit can't have: a crop outside the photograph, a
 /// rotation that isn't a quarter turn, a flip that isn't yes or no
 /// (`EditState.validate`).
@@ -252,6 +266,9 @@ pub fn encode_edits(state: &EditState, match_solved: bool, table: &DefaultsTable
     if !state.repairs.is_empty() {
         edits.insert("repairs".into(), Json::Array(state.repairs.clone()));
     }
+    if !state.dodge_burn.is_empty() {
+        edits.insert("dodgeBurn".into(), Json::Array(state.dodge_burn.clone()));
+    }
     Json::Object(edits)
 }
 
@@ -303,7 +320,12 @@ pub fn decode_edits(edits: &Json, table: &DefaultsTable) -> Result<SavedEdits, P
         Some(Json::Array(items)) if items.iter().all(is_repair) => items.clone(),
         Some(_) => return Err(unreadable("repairs")),
     };
-    let state = EditState { film, paper, params, crop, border, brightness_match, roll, repairs };
+    let dodge_burn = match fields.get("dodgeBurn") {
+        None => Vec::new(),
+        Some(Json::Array(items)) if items.iter().all(is_adjustment) => items.clone(),
+        Some(_) => return Err(unreadable("dodging and burning")),
+    };
+    let state = EditState { film, paper, params, crop, border, brightness_match, roll, repairs, dodge_burn };
     if !validate(&state) {
         return Err(unreadable("edits out of range"));
     }
@@ -321,11 +343,21 @@ pub enum EditGroup {
     Output,
     CropAndRotation,
     File,
+    /// Retouch's dodging and burning: never in a plain Copy Edits.
+    DodgeBurn,
 }
 
 impl EditGroup {
-    pub const ALL: [EditGroup; 7] =
-        [EditGroup::FilmAndPaper, EditGroup::Prep, EditGroup::Lab, EditGroup::Border, EditGroup::Output, EditGroup::CropAndRotation, EditGroup::File];
+    pub const ALL: [EditGroup; 8] = [
+        EditGroup::FilmAndPaper,
+        EditGroup::Prep,
+        EditGroup::Lab,
+        EditGroup::Border,
+        EditGroup::Output,
+        EditGroup::CropAndRotation,
+        EditGroup::File,
+        EditGroup::DodgeBurn,
+    ];
 
     /// What a plain Copy Edits copies: crop and rotation, and how the file
     /// was read, belong to each photograph.
@@ -343,6 +375,7 @@ impl EditGroup {
             EditGroup::Output => "Image size and output",
             EditGroup::CropAndRotation => "Crop, rotation and flip",
             EditGroup::File => "Lens correction and input interpretation",
+            EditGroup::DodgeBurn => "Dodging and burning",
         }
     }
 
@@ -356,6 +389,7 @@ impl EditGroup {
             EditGroup::Output => "output",
             EditGroup::CropAndRotation => "cropAndRotation",
             EditGroup::File => "file",
+            EditGroup::DodgeBurn => "dodgeBurn",
         }
     }
 
@@ -400,6 +434,9 @@ impl EditGroup {
         }
         if groups.contains(&EditGroup::CropAndRotation) {
             merged.crop = source.crop.clone();
+        }
+        if groups.contains(&EditGroup::DodgeBurn) {
+            merged.dodge_burn = source.dodge_burn.clone();
         }
         // Match camera brightness on or off goes with Prep; the match itself
         // is solved again for the photograph it lands on.
@@ -510,6 +547,7 @@ impl EditDefaults {
         next.brightness_match = if self.match_new_photos { Some(BrightnessMatch::default()) } else { None };
         next.roll = None;
         next.repairs = Vec::new();
+        next.dodge_burn = Vec::new();
         next
     }
 
@@ -591,6 +629,31 @@ mod tests {
             let stored = format!(r#"{{"film": "kodak_gold_200", "paper": "kodak_portra_endura", "repairs": {bad}}}"#);
             assert!(decode_edits(&Json::parse(stored.as_bytes()).unwrap(), &table).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn dodging_and_burning_is_stored_as_found_and_copied_only_when_asked() {
+        let table = table();
+        let stored = Json::parse(
+            br#"{"film": "kodak_gold_200", "paper": "kodak_portra_endura", "dodgeBurn": [
+                {"stops": 0.7, "on": true, "acts": "print", "shape": {"kind": "gradient", "full": [0.5, 0.1], "none": [0.5, 0.4]}, "later": 1},
+                {"stops": -0.5, "on": false, "acts": "print", "shape": {"kind": "brush", "strokes": []}}]}"#,
+        )
+        .unwrap();
+        let state = decode_edits(&stored, &table).unwrap().state;
+        assert_eq!(state.dodge_burn.len(), 2);
+        assert_eq!(encode_edits(&state, false, &table), stored);
+        let none = EditState { dodge_burn: vec![], ..state.clone() };
+        assert_eq!(encode_edits(&none, false, &table), Json::parse(br#"{"film": "kodak_gold_200", "paper": "kodak_portra_endura"}"#).unwrap());
+        for bad in [r#"{}"#, r#"[{"stops": 3, "shape": {"kind": "brush"}}]"#, r#"[{"stops": 1}]"#] {
+            let stored = format!(r#"{{"film": "kodak_gold_200", "paper": "kodak_portra_endura", "dodgeBurn": {bad}}}"#);
+            assert!(decode_edits(&Json::parse(stored.as_bytes()).unwrap(), &table).is_err(), "{bad}");
+        }
+        // A plain Copy Edits leaves them; ticking the box takes them along.
+        assert!(!EditGroup::standard().contains(&EditGroup::DodgeBurn));
+        let target = EditState::from_table(&table);
+        assert!(EditGroup::merge(&EditGroup::ALL.into_iter().filter(|g| *g != EditGroup::DodgeBurn).collect(), &state, &target).dodge_burn.is_empty());
+        assert_eq!(EditGroup::merge(&BTreeSet::from([EditGroup::DodgeBurn]), &state, &target).dodge_burn, state.dodge_burn);
     }
 
     #[test]

@@ -152,6 +152,11 @@ enum Commands {
         /// side.
         #[arg(long)]
         repairs: Option<PathBuf>,
+        /// Parts of the print to dodge or burn: a JSON file with a list of
+        /// adjustments, as in the sidecar's `dodgeBurn`
+        /// (`docs/sidecar-format.md`).
+        #[arg(long)]
+        dodge_burn: Option<PathBuf>,
         /// Add a border around the result (after rotation and crop).
         #[arg(long, value_parser = ["solid", "white", "film", "keyline", "35mm"])]
         border: Option<String>,
@@ -262,6 +267,7 @@ fn main() -> Result<()> {
             raw_out,
             crop,
             repairs,
+            dodge_burn,
             border,
             border_width,
             border_color,
@@ -318,6 +324,7 @@ fn main() -> Result<()> {
                 raw_out.as_deref(),
                 crop,
                 &repairs.as_deref().map(read_repairs).transpose()?.unwrap_or_default(),
+                &dodge_burn.as_deref().map(read_dodge_burn).transpose()?.unwrap_or_default(),
                 border,
                 &border_options,
                 instagram,
@@ -353,6 +360,14 @@ fn read_params(path: &Path) -> Result<RuntimeParams> {
     let params: RuntimeParams = serde_json::from_value(value).context("parsing params file")?;
     params.prep.validate().map_err(anyhow::Error::msg)?;
     Ok(params)
+}
+
+/// A `--dodge-burn` file.
+fn read_dodge_burn(path: &Path) -> Result<Vec<spektrafilm_core::dodge_burn::Adjustment>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("opening dodge and burn file: {}", path.display()))?;
+    let list: Vec<spektrafilm_core::dodge_burn::Adjustment> = serde_json::from_str(&text).context("parsing dodge and burn file")?;
+    spektrafilm_core::dodge_burn::validate(&list).map_err(anyhow::Error::msg)?;
+    Ok(list)
 }
 
 /// A `--repairs` file.
@@ -408,6 +423,7 @@ fn cmd_process(
     raw_out: Option<&Path>,
     mut crop: Option<spektrafilm_io::crop::Crop>,
     repairs: &[spektrafilm_core::heal::Repair],
+    dodge_burn: &[spektrafilm_core::dodge_burn::Adjustment],
     border: Option<spektrafilm_io::border::BorderStyle>,
     border_options: &spektrafilm_io::border::BorderOptions,
     instagram: bool,
@@ -601,7 +617,8 @@ fn cmd_process(
     // back used to silently discard the user's parameters and spectral model.
     let mut pipeline = Pipeline::new_with_spectral(film, print, params, data_dir)
         .map_err(anyhow::Error::msg)
-        .context("building spectral pipeline")?;
+        .context("building spectral pipeline")?
+        .with_dodge_burn(spektrafilm_core::dodge_burn::DodgeBurn::new(dodge_burn));
     if let Some(metering) = metering {
         pipeline = pipeline.with_metering_preview(metering);
     }

@@ -19,7 +19,7 @@ pub const MAXIMUM_SIZE: usize = 1_048_576;
 /// `data/sidecar-defaults` gets a newer one.
 pub const LATEST_DEFAULTS: i64 = 5;
 /// The `edits` keys this version reads and writes; others are kept as found.
-pub const EDIT_KEYS: [&str; 8] = ["film", "paper", "params", "crop", "border", "brightnessMatch", "roll", "repairs"];
+pub const EDIT_KEYS: [&str; 9] = ["film", "paper", "params", "crop", "border", "brightnessMatch", "roll", "repairs", "dodgeBurn"];
 /// What the top of a file may hold for a write to remove it once its one
 /// variant holds nothing.
 const PLAIN_TOP_KEYS: [&str; 4] = ["negs", "app", "defaultsVersion", "variants"];

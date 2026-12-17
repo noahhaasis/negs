@@ -226,7 +226,7 @@ pub fn scan(
     color_ref: &crate::color_reference::ColorReference,
     gamut: &crate::gamut_compression::OutputGamutCompress,
 ) -> ImageBuf {
-    scan_tiled(density_cmy, profile, params, backend, color_ref, gamut, None)
+    scan_tiled(density_cmy, profile, params, backend, color_ref, gamut, None, None)
 }
 
 /// Colorimetric film scan to unclamped linear Rec.709 (sRGB primaries, D65),
@@ -294,6 +294,7 @@ pub(crate) fn scan_tiled(
     color_ref: &crate::color_reference::ColorReference,
     gamut: &crate::gamut_compression::OutputGamutCompress,
     tile: Option<(u32, u32, u32, u32)>,
+    light: Option<&[f32]>,
 ) -> ImageBuf {
     // Python parity — channel_density / base_density are f64 in the JSON profile.
     let channel_density: Vec<[f64; 3]> = profile
@@ -376,6 +377,12 @@ pub(crate) fn scan_tiled(
         drop(density_cmy);
         rgb
     };
+
+    // Dodging and burning a scan with no paper (`crate::dodge_burn`): its
+    // linear light, before glare, gamut compression and the output's curve.
+    if let Some(light) = light {
+        multiply_light(&mut rgb, light);
+    }
 
     // White/black correction is fully handled by color_ref's XYZ luminance
     // remap (applied inside the scan paths above). For the combos where no
@@ -487,6 +494,16 @@ pub(crate) fn scan_tiled(
     }
 
     rgb
+}
+
+/// Each pixel's three values times its `light`.
+pub(crate) fn multiply_light(rgb: &mut ImageBuf, light: &[f32]) {
+    assert_eq!(light.len(), rgb.pixel_count(), "one light value per pixel");
+    rgb.data.par_chunks_exact_mut(3).zip(light.par_iter()).for_each(|(px, &m)| {
+        for v in px {
+            *v = from_f64(*v as f64 * f64::from(m));
+        }
+    });
 }
 
 /// The scan's CCTF encoding, without a clip: like Python, the scan returns
