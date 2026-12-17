@@ -564,6 +564,36 @@ mod tests {
     }
 
     #[test]
+    fn repairs_are_stored_as_found_and_only_when_there_are_some() {
+        let table = table();
+        let stored = Json::parse(
+            br#"{"film": "kodak_gold_200", "paper": "kodak_portra_endura", "repairs": [
+                {"points": [[0.435, 0.102]], "radius": 0.006, "source": [0.03, 0.001], "lens": true, "later": {"opacity": 0.5}},
+                {"points": [[-0.01, 0.2], [0.3, 1.02]], "radius": 0.1, "source": [-0.03, 0]}]}"#,
+        )
+        .unwrap();
+        let state = decode_edits(&stored, &table).unwrap().state;
+        assert_eq!(state.repairs.len(), 2);
+        // A newer version's key survives.
+        assert_eq!(encode_edits(&state, false, &table), stored);
+        // None left: no key, as a photograph never retouched.
+        let none = EditState { repairs: vec![], ..state };
+        assert_eq!(encode_edits(&none, false, &table), Json::parse(br#"{"film": "kodak_gold_200", "paper": "kodak_portra_endura"}"#).unwrap());
+        // What the engine would refuse isn't read as something else.
+        for bad in [
+            r#"{}"#,
+            r#"[{"points": [], "radius": 0.01, "source": [0, 0]}]"#,
+            r#"[{"points": [[0.5, 0.5]], "radius": 0, "source": [0, 0]}]"#,
+            r#"[{"points": [[0.5, 0.5]], "radius": 0.2, "source": [0, 0]}]"#,
+            r#"[{"points": [[0.5, 2]], "radius": 0.01, "source": [0, 0]}]"#,
+            r#"[{"points": [[0.5, 0.5]], "radius": 0.01}]"#,
+        ] {
+            let stored = format!(r#"{{"film": "kodak_gold_200", "paper": "kodak_portra_endura", "repairs": {bad}}}"#);
+            assert!(decode_edits(&Json::parse(stored.as_bytes()).unwrap(), &table).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn edits_round_trip_through_the_stored_form() {
         let table = table();
         let mut state = EditState::from_table(&table);

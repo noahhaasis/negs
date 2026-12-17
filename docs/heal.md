@@ -1,7 +1,7 @@
 # Heal
 
 Dust, hairs and small distractions covered with a clean patch from elsewhere in the photograph. Ticket 32, and
-`docs/handoff-heal-dodge-burn-build.md`. This is the engine; the app's Retouch tab comes next.
+`docs/handoff-heal-dodge-burn-build.md`. The engine is here first, then the app's Retouch tab.
 
 Code: `crates/spektrafilm-core/src/heal.rs` (the repair) and `heal/search.rs` (where it copies from). Tests:
 `tests/heal.rs` and `repairs_reach_every_render_and_leave_the_photograph_alone` in the helper.
@@ -56,6 +56,29 @@ No repairs: the step is skipped and nothing changes by a bit (checked with all 4
   repair; step through the others for *Another source*.
 - `catalog`'s `capabilities.heal` says the helper knows all this.
 - The command line takes `--repairs FILE`, a JSON list.
+
+## In the app
+
+Retouch is the third tab down the inspector's outer edge (`app/src/rail.rs`). While it's open over a photograph the brush is
+in the hand; another tab, Return or Esc puts it down and keeps the work.
+
+| What | Where |
+|---|---|
+| A repair and its arithmetic, the slider's sizes | `crates/negs-app/src/repair.rs` |
+| What the tool does to the edits: strokes waiting for a source, undo, selection, before | `crates/negs-app/src/model/retouch.rs` |
+| The pane, the marks, the pointer and the keys | `app/src/retouch_view.rs` |
+| Show dust | `app/src/dust.rs`, made from the pixels about to be shown |
+| Stored as | `repairs` in the edits (`docs/sidecar-format.md`), each with `lens`: whether lens corrections were on |
+
+- A stroke shows at once and becomes a repair when the helper answers with its sources. Undo before that takes the stroke back.
+- Positions are mapped through the crop, the straightening and the turns by `crop::shown_point` and `unshown_anywhere`.
+- With the brush in the hand `\` holds the photograph without its repairs. Those frames are only shown, never kept.
+- Switching lens corrections with repairs made the other way shows a warning under the switch and in the pane. The repairs stay
+  where they were; moving them along is a later step.
+- Keys: F9 Retouch, H the brush, D Show dust, `,` `.` or ⌥-scroll its size, N lets the repair go, R another source, Delete
+  removes, the arrows nudge by a point on the screen (Shift: ten), Space moves the photograph.
+
+`NEGS_FRAME_BENCH=… NEGS_BENCH_TOUR=retouch NEGS_BENCH_SPECKS="x,y;x,y"` works the brush by itself on a scratch copy.
 
 ## Measured (17 December 2026, M-series Mac)
 

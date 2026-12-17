@@ -814,7 +814,8 @@ pub fn render(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mu
                 .child(section("Repairs", false, theme, window))
                 .child(repairs)
                 .when(!unfitting.is_empty(), |d| d.child(hint(unfitting, true, theme)))
-                .child(hint("Repairs are made before the film, so its grain falls over them.", false, theme))
+                // Clear of Remove all's underline.
+                .child(div().pt(px(4.0)).child(hint("Repairs are made before the film, so its grain falls over them.", false, theme)))
                 .child(ink_rule(theme)),
         )
         .into_any_element()

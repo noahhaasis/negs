@@ -3309,3 +3309,68 @@ lifecycle_test! {
         assert!(h.errors.is_empty(), "{:?}", h.errors);
     }
 }
+
+lifecycle_test! {
+    /// Repairs are the photograph's own: pasted edits leave each with what
+    /// it has, the next photograph opens without, a duplicate keeps them,
+    /// and they come back from the sidecar.
+    fn repairs_stay_with_their_photograph() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-repairs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(480, 320, image::imageops::FilterType::Triangle);
+        let photos: Vec<std::path::PathBuf> = ["a", "b"].iter().map(|n| dir.join(format!("{n}.png"))).collect();
+        for photo in &photos {
+            small.save(photo).unwrap();
+        }
+        let item = |i: usize| negs_library::Item::photo(&photos[i]);
+        let stored = |i: usize| std::fs::read_to_string(negs_library::sidecar::sidecar_path(&photos[i])).ok();
+        h.model().shelf.enabled = true;
+        h.open(&photos[0]);
+        h.idle();
+        let film = other(&h.model().state.film);
+        h.edit(|m| m.choose_film(film.clone()));
+        h.edit(|m| m.show_pane(crate::model::Pane::Retouch));
+        h.edit(|m| m.heal(&[[0.5, 0.5]]));
+        h.idle();
+        let repairs = h.model().repairs().to_vec();
+        assert_eq!(repairs.len(), 1);
+
+        // Copied, with everything there is to copy, onto b.
+        h.edit(|m| m.copy_edits(None, None));
+        h.open(&photos[1]);
+        h.idle();
+        assert!(h.model().repairs().is_empty() && h.model().selected_repair().is_none());
+        h.edit(|m| m.paste_edits());
+        h.idle();
+        assert_eq!(h.model().state.film, film);
+        assert!(h.model().repairs().is_empty());
+
+        // Pasted onto a from b: the film changes, the repairs stay.
+        h.edit(|m| m.choose_film(GOLD.into()));
+        h.idle();
+        h.edit(|m| m.copy_edits(None, None));
+        h.open(&photos[0]);
+        h.idle();
+        assert_eq!(h.model().repairs(), repairs, "read back from the sidecar");
+        h.edit(|m| m.paste_edits());
+        h.idle();
+        assert_eq!(h.model().state.film, GOLD);
+        assert_eq!(h.model().repairs(), repairs);
+        assert_eq!(h.model().library_item(), Some(item(0)));
+
+        // A duplicate is the same photograph, repaired.
+        h.edit(|m| m.duplicate_photos());
+        h.idle();
+        let a: serde_json::Value = serde_json::from_str(&stored(0).expect("a's sidecar")).unwrap();
+        let variants = a["variants"].as_array().unwrap();
+        assert_eq!(variants.len(), 2, "{a}");
+        for variant in variants {
+            assert_eq!(variant["edits"]["repairs"].as_array().map(Vec::len), Some(1), "{a}");
+        }
+        assert!(!stored(1).unwrap_or_default().contains("repairs"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}

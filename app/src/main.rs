@@ -509,6 +509,7 @@ impl NegsApp {
                     this.canvas.upside_down = false;
                     cx.notify();
                 }
+                this.retouch.space = false;
             }
             // A profile chosen in the system's settings meanwhile.
             if window.is_window_active() {
