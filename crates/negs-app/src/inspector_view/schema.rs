@@ -188,7 +188,7 @@ pub const FIND_BUTTONS: &[(&str, &str)] = &[
 pub const CROP_BUTTONS: &[(&str, &str)] = &[("Crop to picture", "Crops to the picture inside the clear film, levelled by the rebate.")];
 pub const ROLL_BUTTONS: &[(&str, &str)] = &[(
     "Use for whole roll",
-    "Prints every photograph in view as a frame of this roll: this film, backlight, base and filtration, each frame with its own exposure. Frames that set their own filtration keep it.",
+    "Prints every photograph in view as a frame of this roll: this film, paper or lab scanner, backlight, base and filtration, each frame with its own exposure. Frames that set their own filtration keep it.",
 )];
 pub const ROLL_FILTRATION_BUTTONS: &[(&str, &str)] = &[("Roll\u{2019}s filtration", "Prints this frame with the roll\u{2019}s magenta and yellow again, and meters its exposure.")];
 pub const BALANCE_BUTTONS: &[(&str, &str)] = &[
@@ -272,7 +272,7 @@ fn build_rows() -> Vec<Row> {
     add(&mut rows, Kind::Note(Note::Roll), prep, None, When::Note);
     add(&mut rows, Kind::Actions(ROLL_BUTTONS), prep, None, When::Negative);
     add(&mut rows, Kind::Section("Balance"), prep, None, When::Negative);
-    add(&mut rows, Kind::Footer("Balance Print ran when the base was found, and the print exposure was metered. Auto prints this frame as a minilab would, and runs again on each new paper; the picker balances on something grey. Both set Lab › Enlarger."), prep, None, When::Negative);
+    add(&mut rows, Kind::Footer("Each frame is printed as a minilab would: magenta, yellow and print exposure are set when its base is found, and again for a new film or paper. After your own changes, Auto goes back to that; the picker balances on something grey. All set Lab › Enlarger."), prep, None, When::Negative);
     add(&mut rows, Kind::Actions(BALANCE_BUTTONS), prep, None, When::Negative);
     add(&mut rows, Kind::Slider(crate::negative::CAST_REMOVAL), prep, None, When::Negative);
     add(&mut rows, Kind::Note(Note::CastRemoval), prep, None, When::Note);

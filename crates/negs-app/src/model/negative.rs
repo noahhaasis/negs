@@ -39,6 +39,13 @@ pub struct Memory {
     /// Answers folded into the edit that asked: undo or redo putting that
     /// edit back puts the answer back too.
     folded: Vec<(u64, EditState, Vec<(String, Value)>)>,
+    /// What `fold_auto` is reading now: the paths, and the state it asked for.
+    folding: Option<(Vec<&'static str>, EditState)>,
+    /// Edits whose answer hasn't come, and what they asked for: the
+    /// enlarger's paths, or None for the base and all. One undone or
+    /// followed by another change before its answer is asked again when
+    /// undo or redo puts it back.
+    unanswered: Vec<(u64, EditState, Option<Vec<&'static str>>)>,
     /// Your negative was tried in the tray: crop to the picture if it's kept.
     crop_pending: Option<u64>,
     /// The next `replace_state` is Undo or Redo putting an edit back.
@@ -153,6 +160,10 @@ impl Asker {
 fn answer_key(state: &EditState) -> Option<String> {
     neg::key(state).map(|k| format!("{k}|{}", state.paper))
 }
+
+const MAGENTA: &str = "enlarger.m_filter_shift";
+const YELLOW: &str = "enlarger.y_filter_shift";
+const EXPOSURE: &str = "enlarger.print_exposure";
 
 fn filtration(state: &EditState) -> (Value, Value) {
     (state.value("enlarger.m_filter_shift").clone(), state.value("enlarger.y_filter_shift").clone())
@@ -280,6 +291,7 @@ impl Model {
         json::set(&mut next.params, "io.scan_film", json!(false));
         // The camera's preview is of the orange negative: nothing to match.
         next.brightness_match = None;
+        neg::balance_scanner(&mut next, from);
         next
     }
 
@@ -316,7 +328,7 @@ impl Model {
     }
 
     /// The label's "Your negative" outside the tray: reads the photograph
-    /// as a negative, finds its base and balances the print, one undo step.
+    /// as a negative, finds its base and prints it as Auto does, one undo step.
     pub fn choose_negative(&mut self) {
         if self.is_negative() || self.source.is_none() || self.cropping() {
             return;
@@ -463,7 +475,7 @@ impl Model {
             return;
         }
         match pick {
-            Pick::Base => self.detect_negative_base(Some(point), true, false),
+            Pick::Base => self.detect_negative_base(Some(point), true, false, self.kept_roll()),
             Pick::Neutral => self.negative_print("negative_neutral", Some(point), "Balancing on the grey…", "Pick Neutral"),
         }
     }
@@ -472,6 +484,7 @@ impl Model {
         let request = self.negative.request.fetch_add(1, Ordering::Relaxed) + 1;
         self.negative.working = Some(working.into());
         self.negative.detecting = detecting;
+        self.negative.folding = None;
         self.mark(dirty::INSPECTOR);
         request
     }
@@ -480,6 +493,7 @@ impl Model {
         if self.negative.request.load(Ordering::Relaxed) == request {
             self.negative.working = None;
             self.negative.detecting = false;
+            self.negative.folding = None;
             self.mark(dirty::INSPECTOR);
         }
     }
@@ -547,12 +561,19 @@ impl Model {
             .ok();
     }
 
+    /// The roll this frame prints with the filtration of: finding its base
+    /// again keeps that, so the roll stays alike.
+    pub(super) fn kept_roll(&self) -> Option<state::Roll> {
+        self.state.roll.clone().filter(|r| r.filtered(&self.state) && r.paper.as_ref().is_none_or(|p| *p == self.state.paper))
+    }
+
     /// Finds the film base (or reads it at `point`, fractions of the whole
-    /// photograph), balances the print for it and meters the print
-    /// exposure. `undoable`: its own undo step (Find again, a pick); else
-    /// folded into the edit that asked. `crop`: then crops to the picture
-    /// found, as its own undo step, unless the photograph is cropped.
-    pub fn detect_negative_base(&mut self, point: Option<[f64; 2]>, undoable: bool, crop: bool) {
+    /// photograph) and prints the frame as Auto does, or with `roll`'s
+    /// filtration and its own metered exposure. `undoable`: its own undo
+    /// step (Find again, a pick); else folded into the edit that asked.
+    /// `crop`: then crops to the picture found, as its own undo step,
+    /// unless the photograph is cropped.
+    fn detect_negative_base(&mut self, point: Option<[f64; 2]>, undoable: bool, crop: bool, roll: Option<state::Roll>) {
         if !self.is_negative() {
             return;
         }
@@ -562,6 +583,9 @@ impl Model {
         }
         let point = point.or_else(|| self.negative.point.filter(|(g, _)| *g == generation).map(|(_, p)| p));
         let asked = self.state.clone();
+        if !undoable {
+            self.note_unanswered(None);
+        }
         let working = if point.is_none() { "Finding the film base…" } else { "Reading the base…" };
         self.run_negative(
             working,
@@ -577,23 +601,23 @@ impl Model {
                     ("film_render.base".into(), reply["base"].clone()),
                     ("film_render.convert.exposure_compensation_ev".into(), reply["exposure_ev"].clone()),
                     ("film_render.convert.cast_fit".into(), reply["cast_fit"].clone()),
-                    ("enlarger.m_filter_shift".into(), reply["m_filter_shift"].clone()),
-                    ("enlarger.y_filter_shift".into(), reply["y_filter_shift"].clone()),
                 ];
-                // Each frame gets its own print exposure, as a printer exposes each frame.
-                if let Some(exposure) = asker.meter(&changes) {
-                    changes.push(("enlarger.print_exposure".into(), exposure));
-                }
+                // No exposure when there was no picture to meter: it stays.
+                let exposure = if let Some(roll) = roll {
+                    changes.extend([(MAGENTA.into(), json!(roll.magenta)), (YELLOW.into(), json!(roll.yellow))]);
+                    asker.meter(&changes)
+                } else {
+                    changes.extend([(MAGENTA.into(), reply["m_filter_shift"].clone()), (YELLOW.into(), reply["y_filter_shift"].clone())]);
+                    Some(reply["print_exposure"].clone()).filter(|v| !v.is_null())
+                };
+                changes.extend(exposure.map(|e| (EXPOSURE.to_string(), e)));
                 Ok((reply, changes))
             },
             move |model, (reply, changes)| {
                 let status = BaseStatus::of(&reply);
                 model.record_base(reply["base"].clone(), status.clone(), generation);
                 if undoable {
-                    let mut next = model.state.clone();
-                    for (path, value) in &changes {
-                        json::set(&mut next.params, path, value.clone());
-                    }
+                    let next = model.answered(&changes, &asked);
                     model.apply(next, if point.is_none() { "Detect Film Base" } else { "Pick Film Base" });
                 } else {
                     model.fold_negative(changes, asked, generation);
@@ -611,15 +635,35 @@ impl Model {
         );
     }
 
-    fn fold_negative(&mut self, changes: Vec<(String, Value)>, asked: EditState, generation: u64) {
-        self.negative.folded.retain(|(g, a, _)| *g == generation && *a != asked);
-        self.negative.folded.push((generation, asked, changes.clone()));
-        if self.negative.folded.len() > 16 {
-            self.negative.folded.remove(0);
+    /// The edit now shown waits for `paths` of the enlarger, or its base.
+    fn note_unanswered(&mut self, paths: Option<Vec<&'static str>>) {
+        let (generation, state) = (self.source_generation, self.state.clone());
+        self.negative.unanswered.retain(|(g, a, _)| *g == generation && *a != state);
+        self.negative.unanswered.push((generation, state, paths));
+        if self.negative.unanswered.len() > 16 {
+            self.negative.unanswered.remove(0);
         }
+    }
+
+    /// The state with an answer's `changes`, except where a value was set
+    /// since it was `asked` for: the newer hand wins.
+    fn answered(&self, changes: &[(String, Value)], asked: &EditState) -> EditState {
         let mut next = self.state.clone();
         for (path, value) in changes {
-            json::set(&mut next.params, &path, value);
+            if json::same(self.state.value(path), asked.value(path)) {
+                json::set(&mut next.params, path, value.clone());
+            }
+        }
+        next
+    }
+
+    fn fold_negative(&mut self, changes: Vec<(String, Value)>, asked: EditState, generation: u64) {
+        let next = self.answered(&changes, &asked);
+        self.negative.unanswered.retain(|(g, a, _)| *g == generation && *a != asked);
+        self.negative.folded.retain(|(g, a, _)| *g == generation && *a != asked);
+        self.negative.folded.push((generation, asked, changes));
+        if self.negative.folded.len() > 16 {
+            self.negative.folded.remove(0);
         }
         self.replace_state(next);
     }
@@ -637,13 +681,17 @@ impl Model {
                 json::set(&mut next.params, &path, value);
             }
             self.replace_state(next);
-        } else if neg::same_base(self.state.value("film_render.base"), json::get(&self.defaults, "film_render.base")) {
-            self.detect_negative_base(None, false, false);
+        } else if let Some((_, _, Some(paths))) = self.negative.unanswered.iter().find(|(g, a, _)| *g == generation && *a == self.state).cloned() {
+            self.fold_auto(&paths);
+        } else if self.negative.unanswered.iter().any(|(g, a, _)| *g == generation && *a == self.state)
+            || neg::same_base(self.state.value("film_render.base"), json::get(&self.defaults, "film_render.base"))
+        {
+            self.detect_negative_base(None, false, false, None);
         }
     }
 
     /// After an edit (`replace_state`): entering negative mode, or a new
-    /// film, scan light or white balance, finds the base and balance again;
+    /// film, scan light or white balance, finds the base and prints it as Auto does;
     /// a new paper prints it as Auto does there. Both are part of that edit.
     /// Entering also crops to the picture, as a step of its own.
     pub(super) fn follow_negative(&mut self, old: &EditState, undoing: bool) {
@@ -671,52 +719,76 @@ impl Model {
         }
         let before = neg::key(old);
         if before.as_deref() != Some(key.as_str()) {
-            self.detect_negative_base(None, false, before.is_none());
+            self.detect_negative_base(None, false, before.is_none(), None);
         } else if self.state.paper != old.paper {
             if self.negative.detecting && self.negative_busy() {
-                // A detection still running balances for the old paper.
-                self.detect_negative_base(None, false, false);
+                // A detection still running prints for the old paper.
+                self.detect_negative_base(None, false, false, None);
             } else if filtration(&self.state) == filtration(old) {
-                self.auto_print_for_paper();
+                self.fold_auto(&[MAGENTA, YELLOW, EXPOSURE]);
             }
         }
     }
 
     /// After a reset on a negative that put back its base, balance or print
     /// exposure (`paths`, None for all): found again as part of the reset.
-    pub(super) fn refind_negative(&mut self, paths: Option<&[&str]>) {
-        if !self.is_negative() || paths.is_some_and(|p| !p.iter().any(|p| neg::is_found(p))) {
+    /// The filtration or print exposure alone is Auto's for those on the
+    /// base it has, so the rest stays as set. `roll`: the roll whose
+    /// filtration it had before (`kept_roll`).
+    pub(super) fn refind_negative(&mut self, paths: Option<&[&str]>, roll: Option<state::Roll>) {
+        if !self.is_negative() {
             return;
         }
-        self.detect_negative_base(None, false, false);
+        let found: Option<Vec<&str>> = paths.map(|p| p.iter().copied().filter(|p| neg::is_found(p)).collect());
+        match found {
+            Some(found) if found.is_empty() => {}
+            Some(found) if found.iter().all(|p| [MAGENTA, YELLOW, EXPOSURE].contains(p)) && !(self.negative.detecting && self.negative_busy()) => {
+                let asked = [MAGENTA, YELLOW, EXPOSURE].into_iter().filter(|p| found.contains(p)).collect::<Vec<_>>();
+                self.fold_auto(&asked);
+            }
+            _ => self.detect_negative_base(None, false, false, roll),
+        }
     }
 
-    /// A new paper on the same base: printed as Auto prints it there,
-    /// folded into the edit that changed the paper.
-    fn auto_print_for_paper(&mut self) {
+    /// `paths` of the enlarger as Auto prints this frame on the base it
+    /// has, folded into the edit that asked: a new paper, or a reset. The
+    /// print exposure alone is metered for the filtration as it is.
+    fn fold_auto(&mut self, paths: &[&'static str]) {
         let (asked, generation) = (self.state.clone(), self.source_generation);
         let decimal = host::decimal_separator();
+        let mut paths = paths.to_vec();
+        // One still on its way is cancelled by this: its paths come too,
+        // unless set by hand since.
+        if let Some((owing, before)) = self.negative.folding.take().filter(|_| self.negative_busy()) {
+            paths.extend(owing.into_iter().filter(|p| json::same(self.state.value(p), before.value(p))));
+            paths = [MAGENTA, YELLOW, EXPOSURE].into_iter().filter(|p| paths.contains(p)).collect();
+        }
+        self.note_unanswered(Some(paths.clone()));
+        let folding = (paths.clone(), asked.clone());
         self.run_negative(
             "Printing like a minilab…",
             false,
             true,
-            |asker| {
+            move |asker| {
                 let bounds = asker.bounds();
                 let extra: Vec<(&str, Value)> = bounds.into_iter().map(|b| ("bounds", b)).collect();
-                let reply = asker.ask("negative_auto", &[], &extra)?;
-                Ok(["m_filter_shift", "y_filter_shift", "print_exposure"].map(|k| (format!("enlarger.{k}"), reply[k].clone())).to_vec())
+                let name = if paths == [EXPOSURE] { "negative_meter" } else { "negative_auto" };
+                let reply = asker.ask(name, &[], &extra)?;
+                Ok(paths.iter().map(|p| (p.to_string(), reply[p.trim_start_matches("enlarger.")].clone())).collect::<Vec<_>>())
             },
             move |model, changes| {
-                model.status = balance_sentence(&changes, decimal);
+                model.negative.folding = None;
                 model.fold_negative(changes, asked, generation);
+                model.status = model.enlarger_sentence(decimal);
             },
         );
+        self.negative.folding = Some(folding);
     }
 
     /// Prep › Find again, forgetting a picked point.
     pub fn redetect_negative_base(&mut self) {
         self.negative.point = None;
-        self.detect_negative_base(None, true, false);
+        self.detect_negative_base(None, true, false, self.kept_roll());
     }
 
     /// Prep › Auto: a minilab's print of this frame.
@@ -731,6 +803,7 @@ impl Model {
             return;
         }
         let decimal = host::decimal_separator();
+        let asked = self.state.clone();
         self.run_negative(
             working,
             false,
@@ -748,14 +821,16 @@ impl Model {
                 Ok(changes)
             },
             move |model, changes| {
-                let mut next = model.state.clone();
-                for (path, value) in &changes {
-                    json::set(&mut next.params, path, value.clone());
-                }
+                let next = model.answered(&changes, &asked);
                 model.apply(next, action);
-                model.status = balance_sentence(&changes, decimal);
+                model.status = model.enlarger_sentence(decimal);
             },
         );
+    }
+
+    /// The enlarger as set now, for the status line.
+    fn enlarger_sentence(&self, decimal: char) -> String {
+        balance_sentence(&[MAGENTA, YELLOW, EXPOSURE].map(|p| (p.to_string(), self.value(p).clone())), decimal)
     }
 
     /// Prep › Crop to picture: the picture inside the clear film, levelled

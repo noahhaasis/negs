@@ -2056,8 +2056,9 @@ lifecycle_test! {
 
 lifecycle_test! {
     /// Your negative from the film's menu: read as Portra 400 (the photograph's
-    /// film isn't a colour negative), its base found and the print balanced
-    /// and metered as part of the same undo step; Auto is a step of its own;
+    /// film isn't a colour negative), its base found and printed as Auto
+    /// prints it as part of the same undo step, so Auto itself changes
+    /// nothing after it and puts back a hand's change as a step of its own;
     /// another film prints it as a scene again, and Undo brings the negative
     /// back with its base, without asking again.
     fn your_negative_reads_the_scan_and_undo_brings_it_back() {
@@ -2079,11 +2080,22 @@ lifecycle_test! {
         assert!(m.negative_base().is_some() && !m.negative_busy());
         let found = m.state.clone();
         let names = h.command_names();
-        assert!(names.iter().any(|c| c == "negative_base") && names.iter().any(|c| c == "negative_meter"), "{names:?}");
+        assert!(names.iter().any(|c| c == "negative_base") && names.iter().all(|c| c != "negative_meter"), "one request: {names:?}");
 
         h.edit(|m| m.auto_print_negative());
         h.idle();
+        assert!(h.model().state == found, "it's Auto's print already");
+        assert_eq!(h.model().undo_title(), Some("Read as Negative"));
+        h.edit(|m| m.set("enlarger.m_filter_shift", serde_json::json!(33.0)));
+        let by_hand = h.model().state.clone();
+        // Lab's Balance Print is Auto on a negative.
+        h.edit(|m| m.balance_print());
+        h.idle();
         assert_eq!(h.model().undo_title(), Some("Auto Print"));
+        assert_eq!(h.model().state, found);
+        h.edit(|m| m.perform_undo());
+        h.idle();
+        assert_eq!(h.model().state, by_hand);
         h.edit(|m| m.perform_undo());
         h.idle();
         assert_eq!(h.model().state, found);
@@ -2096,6 +2108,92 @@ lifecycle_test! {
         h.idle();
         assert_eq!(h.model().state, found, "Undo brings the negative back as it was");
         assert!(h.command_names().iter().all(|c| c != "negative_base"), "{:?}", h.command_names());
+    }
+}
+
+lifecycle_test! {
+    /// On a negative the enlarger's defaults are Auto's. Resetting one value
+    /// puts back that one and leaves the rest, a base set by hand too; a
+    /// value set while an answer is on its way keeps the hand's; and a film
+    /// or paper left before its answer came gets it when Undo goes back.
+    fn a_negatives_hand_set_values_survive_what_auto_answers() {
+        const M: &str = "enlarger.m_filter_shift";
+        const Y: &str = "enlarger.y_filter_shift";
+        const E: &str = "enlarger.print_exposure";
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let photo = h.photo.clone();
+        h.open(&photo);
+        h.edit(|m| m.choose_negative());
+        h.idle();
+        let found = h.model().state.clone();
+
+        // One value reset, the others left.
+        h.edit(|m| m.set_filter_link(crate::state::FilterLink::Separate));
+        for (path, value) in [(M, 21.0), (Y, -17.0), (E, 2.5)] {
+            h.edit(|m| m.set(path, serde_json::json!(value)));
+        }
+        h.clear_logs();
+        h.edit(|m| m.reset_value(M));
+        h.idle();
+        assert_eq!(h.model().value(M), found.value(M), "Auto's magenta");
+        assert_eq!([Y, E].map(|p| crate::json::number(h.model().value(p))), [-17.0, 2.5], "the rest as set");
+        assert!(h.command_names().iter().all(|c| c != "negative_base"), "the base it has: {:?}", h.command_names());
+        h.edit(|m| m.reset_value(Y));
+        h.edit(|m| m.reset_value(E));
+        h.idle();
+        for path in [M, Y] {
+            assert_eq!(h.model().value(path), found.value(path), "{path}");
+        }
+        let exposure = crate::json::number(h.model().value(E));
+        assert!((exposure / crate::json::number(found.value(E)) - 1.0).abs() < 1e-3, "{exposure}");
+        // Linked, both shifts go back to Auto's, never to no filtration.
+        h.edit(|m| m.set_filter_link(crate::state::FilterLink::Together));
+        h.edit(|m| m.set_filter_shift(M, 30.0));
+        h.edit(|m| m.reset_filter_shift(M));
+        h.idle();
+        for path in [M, Y] {
+            assert_eq!(h.model().value(path), found.value(path), "{path} linked");
+        }
+
+        // A value set while the base is being found.
+        let read_as: Vec<String> = h.model().stocks.iter().filter(|s| crate::negative::readable(s) && s.id != found.film).map(|s| s.id.clone()).take(2).collect();
+        h.edit(|m| m.choose_negative_film(&read_as[0]));
+        h.edit(|m| m.set(E, serde_json::json!(1.75)));
+        h.idle();
+        assert_eq!(crate::json::number(h.model().value(E)), 1.75, "the newer hand wins");
+        assert_ne!(h.model().value(M), found.value(M), "the rest is the new film's");
+        h.edit(|m| m.perform_undo());
+        h.idle();
+        let first = h.model().state.clone();
+        assert_ne!(crate::json::number(first.value(E)), 1.75);
+
+        // A film and a paper passed through before their answers came.
+        h.edit(|m| m.perform_undo());
+        h.idle();
+        let start = h.model().state.clone();
+        h.edit(|m| m.choose_negative_film(&read_as[1]));
+        let film_asked = h.model().state.clone();
+        h.edit(|m| m.choose_negative_film(&read_as[0]));
+        h.idle();
+        h.edit(|m| m.perform_undo());
+        h.idle();
+        assert_eq!(h.model().state.film, read_as[1]);
+        assert_ne!(h.model().state, film_asked, "its answer, not the film before's base");
+        assert!(!crate::negative::same_base(h.model().value("film_render.base"), start.value("film_render.base")));
+        h.edit(|m| m.perform_undo());
+        h.idle();
+        assert_eq!(h.model().state, start);
+        let paper = h.model().stocks.iter().find(|s| s.paper && s.id != start.paper).map(|s| s.id.clone()).expect("another paper");
+        h.edit(|m| m.choose_paper(&paper));
+        let paper_asked = h.model().state.clone();
+        h.edit(|m| m.perform_undo());
+        h.idle();
+        assert_eq!(h.model().state, start);
+        h.edit(|m| m.perform_redo());
+        h.idle();
+        assert_eq!(h.model().state.paper, paper);
+        assert_ne!(h.model().state, paper_asked, "printed for the paper");
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
     }
 }
 

@@ -39,6 +39,25 @@ pub const FOUND_PATHS: [&str; 6] = [
 pub const CAST_REMOVAL: crate::state::Adjustment =
     crate::state::Adjustment::Slider { title: "Cast removal", path: "film_render.convert.cast_removal", low: 0.0, high: 1.0, step: 0.01 };
 
+/// The lab scanner's auto balance.
+pub const LAB_AUTO: &str = "lab_scan.auto";
+
+/// A real negative starts on the lab scanner with Color auto balance, as a
+/// minilab scans one: its own dyes, age and development leave a cast that
+/// Auto takes out of a paper print too. `was` is the state before: a
+/// scanner already in use keeps what was chosen on it.
+pub fn balance_scanner(state: &mut EditState, was: &EditState) {
+    let scanning = |s: &EditState| is_negative(s) && crate::state::lab_scan_active(&s.params);
+    if !scanning(state) {
+        return;
+    }
+    if scanning(was) {
+        json::set(&mut state.params, LAB_AUTO, was.value(LAB_AUTO).clone());
+    } else if json::string(state.value(LAB_AUTO)) == "off" {
+        json::set(&mut state.params, LAB_AUTO, Value::String("color".into()));
+    }
+}
+
 /// What a preset never changes on a negative (decision 6): how it's read
 /// (the film, base, backlight, route and how the file is read: a RAW's
 /// white balance and lens correction, a TIFF's interpretation) and its
@@ -57,16 +76,23 @@ pub const SCAN_READING: [&str; 3] = ["io.raw_white_balance", "io.lens_correction
 // MARK: Darkroom roll (§9.2)
 
 /// `target` joining `roll`, printed like `reference` (`NegativeScan.joining`):
-/// the read-as film, paper, backlight, how the scan is read and base
-/// tuning are the reference frame's, and the filtration the roll's unless
-/// `target` is a frame of this roll that set its own. Its print exposure,
-/// crop and own base are measured for it afterwards.
+/// the read-as film, paper or lab scanner, backlight, how the scan is read
+/// and base tuning are the reference frame's, and the filtration the roll's
+/// unless `target` is a frame of this roll that set its own. Its print
+/// exposure, crop and own base are measured for it afterwards; its density
+/// key on the scanner is its own for the same reason.
 pub fn joining(roll: &Roll, reference: &EditState, target: &EditState) -> EditState {
     let mut next = target.clone();
     next.film = reference.film.clone();
     next.paper = reference.paper.clone();
     for path in ["workflow", "film_render.base", "film_render.convert", "film_render.development_time", "print_render.development_time"].into_iter().chain(SCAN_READING) {
         json::set(&mut next.params, path, reference.value(path).clone());
+    }
+    // A scanner stands where the paper does: on it, or off it, like the roll.
+    if !reference.value("lab_scan").is_null() {
+        json::set(&mut next.params, "lab_scan", reference.value("lab_scan").clone());
+        let density = target.value("lab_scan.keys.d");
+        json::set(&mut next.params, "lab_scan.keys.d", if density.is_null() { 0.0.into() } else { density.clone() });
     }
     let own = target.roll.as_ref().is_some_and(|r| r.id == roll.id && !r.filtered(target));
     if !own {
@@ -136,6 +162,9 @@ pub fn leaving(state: &EditState, defaults: &Value) -> EditState {
             json::set(&mut next.params, path, value);
         }
     }
+    if crate::state::lab_scan_active(&next.params) {
+        json::set(&mut next.params, LAB_AUTO, json::get(defaults, LAB_AUTO).clone());
+    }
     next.roll = None;
     next
 }
@@ -152,6 +181,7 @@ pub fn keeping_negative(applied: &EditState, current: &EditState) -> EditState {
     }
     json::set(&mut next.params, "io.scan_film", Value::Bool(false));
     next.roll = current.roll.clone();
+    balance_scanner(&mut next, current);
     next
 }
 
@@ -349,5 +379,50 @@ mod tests {
         assert!(!is_found(CAST_REMOVAL.path()), "resetting cast_removal must not trigger base re-detection");
         assert!(OWN_PATHS.contains(&"film_render.convert"));
         assert!(PRESET_KEEPS.contains(&"film_render.convert"));
+    }
+
+    #[test]
+    fn a_roll_shares_its_lab_scanner_or_its_paper() {
+        let with = |active: bool, density: f64| {
+            let mut state = EditState::default();
+            json::set(&mut state.params, ROUTE_PATH, Value::String(ROUTE.into()));
+            json::set(&mut state.params, "lab_scan", serde_json::json!({"active": active, "auto": "color", "scanner": "noritsu", "contrast": 1.0, "keys": {"c": 0.0, "m": 2.0, "y": 0.0, "d": density}}));
+            state
+        };
+        let roll = Roll { id: "r".into(), magenta: 1.0, yellow: 2.0, paper: None };
+        let scanning = |s: &EditState| crate::state::lab_scan_active(&s.params);
+        let mut plain = with(false, 0.0);
+        json::set(&mut plain.params, "lab_scan", serde_json::json!({"active": false, "auto": "off", "scanner": "frontier", "contrast": 0.0, "keys": {"c": 0.0, "m": 0.0, "y": 0.0, "d": -1.0}}));
+        let joined = joining(&roll, &with(true, 3.0), &plain);
+        assert!(scanning(&joined), "on the roll's scanner");
+        let mut want = with(true, -1.0).value("lab_scan").clone();
+        assert!(json::same(joined.value("lab_scan"), &want), "set as the roll's, with its own density: {}", joined.value("lab_scan"));
+        // And a frame on a scanner goes to the roll's paper.
+        want = plain.value("lab_scan.scanner").clone();
+        let printed = joining(&roll, &plain, &with(true, 0.0));
+        assert!(!scanning(&printed) && json::same(printed.value("lab_scan.scanner"), &want));
+    }
+
+    #[test]
+    fn a_negative_starts_on_a_lab_scanner_with_its_colour_balanced() {
+        use crate::state::choosing_lab_scanner;
+        let with = |route: &str| {
+            let mut state = EditState::default();
+            json::set(&mut state.params, ROUTE_PATH, Value::String(route.into()));
+            json::set(&mut state.params, "lab_scan", serde_json::json!({"active": false, "auto": "off", "scanner": "frontier"}));
+            state
+        };
+        let auto = |s: &EditState| json::string(s.value(LAB_AUTO)).to_string();
+        assert_eq!(auto(&choosing_lab_scanner(&with(SCENE_ROUTE), "frontier")), "off", "a scene keeps its exposure");
+        let mut negative = choosing_lab_scanner(&with(ROUTE), "frontier");
+        assert_eq!(auto(&negative), "color");
+        // Off chosen on the scanner stays, on another scanner and under a preset.
+        json::set(&mut negative.params, LAB_AUTO, "off".into());
+        assert_eq!(auto(&choosing_lab_scanner(&negative, "noritsu")), "off");
+        let preset = choosing_lab_scanner(&with(SCENE_ROUTE), "noritsu");
+        assert_eq!(auto(&keeping_negative(&preset, &negative)), "off");
+        assert_eq!(auto(&keeping_negative(&preset, &with(ROUTE))), "color");
+        let left = leaving(&choosing_lab_scanner(&with(ROUTE), "frontier"), &with(SCENE_ROUTE).params);
+        assert_eq!(auto(&left), "off");
     }
 }

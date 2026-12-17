@@ -959,6 +959,7 @@ impl Model {
             json::set(&mut next.params, shift, self.default_value(shift).clone());
         }
         self.apply(next, "Change Adjustment");
+        self.refind_negative(Some(&[state::FilterLink::MAGENTA, state::FilterLink::YELLOW]), None);
     }
     pub fn papers(&self) -> Vec<&Stock> {
         self.stocks.iter().filter(|s| s.paper).collect()
@@ -991,7 +992,7 @@ impl Model {
         self.has_catalog() && self.engine.is_some() && !self.saving && !self.exporting && !self.cropping()
     }
     pub fn can_balance_print(&self) -> bool {
-        self.has_catalog() && self.engine.is_some() && !self.balancing_print && !self.cropping() && !json::boolean(self.value("io.scan_film"))
+        self.has_catalog() && self.engine.is_some() && !self.balancing_print && !self.cropping() && !(self.is_negative() && self.negative_busy()) && !json::boolean(self.value("io.scan_film"))
     }
     pub fn can_show_original(&self) -> bool {
         self.image.is_some() && !self.cropping()
@@ -1258,19 +1259,21 @@ impl Model {
                 }
             }
         }
+        let roll = self.kept_roll();
         self.apply(next, action);
         if space {
             self.choose_preview_space(COLOR_SPACES[0]);
         }
         // A negative's base and balance are this frame's measurements: found again.
         let paths: Vec<&str> = targets.iter().filter_map(|t| if let Target::Param(p) = t { Some(*p) } else { None }).collect();
-        self.refind_negative(Some(&paths));
+        self.refind_negative(Some(&paths), roll);
         self.mark(dirty::INSPECTOR | dirty::STRUCTURE);
     }
     pub fn reset_value(&mut self, path: &str) {
         let value = self.default_value(path).clone();
+        let roll = self.kept_roll();
         self.set(path, value);
-        self.refind_negative(Some(&[path]));
+        self.refind_negative(Some(&[path]), roll);
     }
 
     /// True if the currently selected film is a positive/slide stock.
@@ -1598,9 +1601,10 @@ impl Model {
         }
         self.custom_film_format = false;
         self.mark(dirty::STRUCTURE);
+        let roll = self.kept_roll();
         self.apply(next, "Reset Adjustments");
         if negative {
-            self.refind_negative(None);
+            self.refind_negative(None, roll);
         }
     }
 
@@ -3979,10 +3983,15 @@ impl Model {
 
     /// Solves the enlarger's magenta and yellow shifts so a mid-grey prints
     /// neutral with the current settings (upstream's print balance), and
-    /// sets them as one undoable edit. Doesn't depend on the photograph.
+    /// sets them as one undoable edit. Doesn't depend on the photograph. A
+    /// negative is printed as Prep's Auto prints it instead: a grey card
+    /// at the exposure its frame was metered to says little about it.
     pub fn balance_print(&mut self) {
         if !self.can_balance_print() {
             return;
+        }
+        if self.is_negative() {
+            return self.auto_print_negative();
         }
         let Some(engine) = self.engine.clone() else { return };
         let command = json!({"command": "balance_print", "film": self.state.film,

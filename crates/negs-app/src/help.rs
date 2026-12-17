@@ -141,7 +141,7 @@ const PATHS: &[(&str, &str)] = &[
     ("scanner.black_level", "The darkest tone with Black correction on. 0 is true black; higher lifts and fades the blacks."),
     // Lab Scanner
     ("lab_scan.scanner", "Which virtual minilab scanner renders the developed film: Frontier (punchy mids, creamy highlights), Noritsu (airy open shadows, natural colour), or Neutral (clean reference)."),
-    ("lab_scan.auto", "Automatic per-frame metering on the scanner: Off keeps your exposure as-is, Density balances frame brightness, Color also trims overall colour cast."),
+    ("lab_scan.auto", "Automatic per-frame metering on the scanner: Off keeps your exposure as-is, Density balances frame brightness, Color also trims overall colour cast. A real negative starts on Color."),
     ("lab_scan.contrast", "Overall midtone slope of the scanner curve, in clicks."),
     ("lab_scan.midtone_contrast", "Variable-gamma midtone punch pinned at middle grey: adds snap to midtones without crushing blacks or blowing highlights."),
     ("lab_scan.hypertone", "Local dynamic-range compression: softly pulls blocked shadows and hot highlights back toward mid-grey without haloing."),

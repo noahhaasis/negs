@@ -353,7 +353,7 @@ pub fn note_text(facts: &InspectorFacts, note: Note) -> String {
         },
         Note::FlatField => negative.and_then(|n| n.flat_field.hint()).unwrap_or_default(),
         Note::Roll if state.roll.is_some() => {
-            "A frame of a roll: the film, backlight, base and filtration are the roll\u{2019}s; the print exposure is this frame\u{2019}s own.".into()
+            "A frame of a roll: the film, paper or lab scanner, backlight, base and filtration are the roll\u{2019}s; the print exposure is this frame\u{2019}s own.".into()
         }
         Note::OwnFiltration => match &state.roll {
             Some(roll) if !roll.filtered(state) => roll.own_filtration(state).into(),
