@@ -28,6 +28,37 @@ pub fn gaussian_blur_channel(data: &[Scalar], w: u32, h: u32, sigma: f32) -> Vec
     chan
 }
 
+/// The steps of an exact blur: blurring this many times with the returned
+/// sigma blurs once with `sigma`. One step up to σ = 16 (a radius of 48
+/// pixels), which is as wide as the GPU's kernel goes
+/// (`ref_blur_fir_wide.wgsl`).
+pub fn exact_blur_steps(sigma: f64) -> (usize, f64) {
+    const STEP_SIGMA_MAX: f64 = 16.0;
+    let steps = (sigma / STEP_SIGMA_MAX).powi(2).ceil().max(1.0);
+    (steps as usize, sigma / steps.sqrt())
+}
+
+/// [`gaussian_blur_channel`] with a true Gaussian kernel at every sigma, where
+/// that one switches to a recursive filter from σ = 3 on. The recursive
+/// filter runs a little wide. Upstream uses it, so whatever mirrors upstream
+/// must too; the grain's clumps mirror darktable's recipe instead.
+pub fn gaussian_blur_channel_exact(data: &[Scalar], w: u32, h: u32, sigma: f32) -> Vec<Scalar> {
+    if sigma < 3.0 {
+        return gaussian_blur_channel(data, w, h, sigma);
+    }
+    let (wu, hu) = (w as usize, h as usize);
+    assert_eq!(data.len(), wu * hu);
+    let (steps, step_sigma) = exact_blur_steps(sigma as f64);
+    let step_sigma = from_f64(step_sigma);
+    let mut chan = data.to_vec();
+    let mut tmp = vec![ZERO; wu * hu];
+    for _ in 0..steps {
+        fir_blur_1d(&chan, &mut tmp, wu, hu, step_sigma, true);
+        fir_blur_1d(&tmp, &mut chan, wu, hu, step_sigma, false);
+    }
+    chan
+}
+
 /// Sum-of-3-Gaussians approximation of an isotropic 2D exponential PSF
 /// `exp(-r / decay) / (2π · decay²)`. Matches Python's
 /// `fast_exponential_filter` with `n_gaussians=3` bit-for-bit (same

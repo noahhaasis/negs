@@ -1045,11 +1045,11 @@ fn apply_grain_mods_channel(
             .enumerate()
             .map(|(i, g)| from_f64(compute_delta(i, g)))
             .collect();
-        blur_plane(&mut band, w, h, ms);
+        band = gaussian::gaussian_blur_channel_exact(&band, w, h, ms as f32);
         for (g, &m) in grain.iter_mut().zip(&band) {
             *g += k1 * m;
         }
-        blur_plane(&mut band, w, h, step_s);
+        band = gaussian::gaussian_blur_channel_exact(&band, w, h, step_s as f32);
         for (g, &c) in grain.iter_mut().zip(&band) {
             *g += k2 * c;
         }
