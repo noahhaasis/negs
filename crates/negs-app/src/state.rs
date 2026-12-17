@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use crate::border::BorderSettings;
 use crate::crop::CropSettings;
 use crate::json;
+use crate::repair::Repair;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +30,9 @@ pub struct EditState {
     /// A scanned negative printed as a frame of a darkroom roll (§9.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll: Option<Roll>,
+    /// Retouch › Heal, in the order made; part of the render.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repairs: Vec<Repair>,
 }
 
 /// A darkroom roll (§9.2, `NegativeRoll`): frames printed alike, as a
@@ -76,6 +80,7 @@ impl Default for EditState {
             crop: CropSettings::default(),
             brightness_match: None,
             roll: None,
+            repairs: vec![],
         }
     }
 }
@@ -90,6 +95,7 @@ impl PartialEq for EditState {
             && self.crop == other.crop
             && self.brightness_match == other.brightness_match
             && self.roll == other.roll
+            && self.repairs == other.repairs
     }
 }
 

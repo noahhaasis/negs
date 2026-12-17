@@ -737,6 +737,7 @@ fn fast_render(h: &Harness, state: &crate::state::EditState, destination: &std::
         paper: state.paper.clone(),
         params,
         scan_film: crate::json::boolean(state.value("io.scan_film")),
+        repairs: state.repairs.clone(),
         crop: state.crop.cropped().then_some(state.crop),
         border: state.border.exported(photo.width as u32, photo.height as u32),
         size_arguments: vec![],

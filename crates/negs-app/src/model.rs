@@ -23,6 +23,7 @@ use crate::presets::{self, PresetFile, Status as PresetStatus};
 use crate::previews::{self, Previews, Target};
 use crate::session::{CatalogCache, EditorSession, Preferences};
 use crate::rendered_preview::{self, Frame, RenderedPreviewCache};
+use crate::repair;
 use crate::state::{self, EditState, Stock};
 use crate::tone_graph::{self, Controls, Curve, FilmHistogram};
 use spektrafilm_io::image_size::PHOTO_LONG_SIDE_RANGE;
@@ -2320,6 +2321,7 @@ impl Model {
             // Lens corrections are per photograph: on for a new one.
             json::set(&mut self.state.params, state::LENS_CORRECTION, json::get(&self.defaults, state::LENS_CORRECTION).clone());
             self.state.crop = CropSettings::default();
+            self.state.repairs.clear();
             self.state.brightness_match = self.new_match();
             if !self.prefs.fresh_edits {
                 let (low, high) = state::PREP_EXPOSURE_RANGE;
@@ -2914,6 +2916,7 @@ impl Model {
             "film": state.film, "paper": state.paper, "params": state.params,
             "limit_preview": self.state.limit_preview, "preview_path": buffer,
         });
+        repair::add_to(&mut command, &state.repairs);
         // The target describes the cropped photograph; the helper sizes the frame from the crop.
         if self.size_mode() == state::SizeMode::LongestSide && self.state.crop.cropped() {
             let r = self.state.crop.rect;
@@ -4147,6 +4150,7 @@ impl Model {
             paper: self.state.paper.clone(),
             params,
             scan_film: json::boolean(self.state.value("io.scan_film")),
+            repairs: self.state.repairs.clone(),
             crop: self.state.crop.cropped().then_some(self.state.crop),
             border: self.state.border.exported(photo.width as u32, photo.height as u32),
             size_arguments: size.arguments(),

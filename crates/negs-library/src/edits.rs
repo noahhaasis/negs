@@ -45,6 +45,10 @@ pub struct EditState {
     pub border: Json,
     pub brightness_match: Option<BrightnessMatch>,
     pub roll: Option<Roll>,
+    /// Retouch › Heal: each repair's path, size and source, in the order
+    /// they were made (`docs/heal.md`). Each photograph's own: never copied,
+    /// pasted or in a preset.
+    pub repairs: Vec<Json>,
 }
 
 impl EditState {
@@ -58,6 +62,7 @@ impl EditState {
             border: table.border.clone(),
             brightness_match: None,
             roll: None,
+            repairs: Vec::new(),
         }
     }
 
@@ -72,6 +77,7 @@ impl EditState {
             border: Json::object(),
             brightness_match: None,
             roll: None,
+            repairs: Vec::new(),
         }
     }
 
@@ -170,6 +176,18 @@ fn decode_border(border: &Json, defaults: &Json) -> Option<Json> {
     Some(Json::Object(out))
 }
 
+/// A repair the engine can make (`Repair::validate` in `spektrafilm-core`,
+/// the same limits): what else it holds is kept as found.
+fn is_repair(repair: &Json) -> bool {
+    let within = |p: [f64; 2], low: f64, high: f64| p.iter().all(|v| (low..=high).contains(v));
+    let points = repair.get("points").as_array().is_some_and(|points| {
+        (1..=2000).contains(&points.len()) && points.iter().all(|p| pair(p).is_some_and(|p| within(p, -0.5, 1.5)))
+    });
+    points
+        && finite(repair.get("radius")).is_some_and(|r| r > 0.0 && r <= 0.1)
+        && pair(repair.get("source")).is_some_and(|s| within(s, -1.0, 1.0))
+}
+
 /// Values a saved edit can't have: a crop outside the photograph, a
 /// rotation that isn't a quarter turn, a flip that isn't yes or no
 /// (`EditState.validate`).
@@ -231,6 +249,9 @@ pub fn encode_edits(state: &EditState, match_solved: bool, table: &DefaultsTable
         }
         edits.insert("roll".into(), Json::Object(stored));
     }
+    if !state.repairs.is_empty() {
+        edits.insert("repairs".into(), Json::Array(state.repairs.clone()));
+    }
     Json::Object(edits)
 }
 
@@ -277,7 +298,12 @@ pub fn decode_edits(edits: &Json, table: &DefaultsTable) -> Result<SavedEdits, P
         };
         roll = Some(Roll { id: id.to_string(), magenta, yellow, paper });
     }
-    let state = EditState { film, paper, params, crop, border, brightness_match, roll };
+    let repairs = match fields.get("repairs") {
+        None => Vec::new(),
+        Some(Json::Array(items)) if items.iter().all(is_repair) => items.clone(),
+        Some(_) => return Err(unreadable("repairs")),
+    };
+    let state = EditState { film, paper, params, crop, border, brightness_match, roll, repairs };
     if !validate(&state) {
         return Err(unreadable("edits out of range"));
     }
@@ -483,6 +509,7 @@ impl EditDefaults {
         next.crop = self.crop.clone();
         next.brightness_match = if self.match_new_photos { Some(BrightnessMatch::default()) } else { None };
         next.roll = None;
+        next.repairs = Vec::new();
         next
     }
 

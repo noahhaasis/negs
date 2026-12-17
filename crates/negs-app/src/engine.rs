@@ -551,6 +551,7 @@ pub struct ExportRequest {
     pub paper: String,
     pub params: Value,
     pub scan_film: bool,
+    pub repairs: Vec<crate::repair::Repair>,
     pub crop: Option<crate::crop::CropSettings>,
     pub border: Option<crate::border::BorderSettings>,
     pub size_arguments: Vec<String>,
@@ -632,6 +633,11 @@ pub fn run_export(request: &ExportRequest, handle: &ExportHandle) -> Result<Expo
             .arg(&request.data);
         if request.scan_film {
             command.arg("--scan-film");
+        }
+        if !request.repairs.is_empty() {
+            let repairs = work.join("repairs.json");
+            std::fs::write(&repairs, serde_json::to_vec(&request.repairs)?)?;
+            command.arg("--repairs").arg(&repairs);
         }
         if let Some(crop) = request.crop {
             let r = crop.rect;

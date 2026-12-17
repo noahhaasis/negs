@@ -604,6 +604,7 @@ impl Model {
                 "film": rendered.film, "paper": rendered.paper, "params": rendered.params,
                 "limit_preview": rendered.limit_preview, "preview_path": buffer,
             });
+            crate::repair::add_to(&mut command, &rendered.repairs);
             let crop = state.crop;
             // It sizes the frame from the crop, and renders the whole frame.
             if state::size_mode(&state.params) == state::SizeMode::LongestSide && crop.cropped() {

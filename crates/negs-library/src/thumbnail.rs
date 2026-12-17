@@ -22,7 +22,7 @@ pub fn unedited_look(state: &crate::EditState) -> String {
     for path in [crate::edits::IMAGE_SIZE_PATH, "io.output_color_space", "io.output_cctf_encoding"] {
         plain.params.set_at(path, Json::Null);
     }
-    let edits = Json::from_pairs([
+    let mut edits = Json::from_pairs([
         ("film", Json::string(&plain.film)),
         ("paper", Json::string(&plain.paper)),
         ("params", plain.params),
@@ -30,6 +30,10 @@ pub fn unedited_look(state: &crate::EditState) -> String {
         ("border", plain.border),
         ("match", Json::Bool(plain.brightness_match.is_some())),
     ]);
+    // Only when there are some, so every other photograph keeps its name.
+    if !plain.repairs.is_empty() {
+        edits.set_at("repairs", Json::Array(plain.repairs));
+    }
     digest16(Json::from_pairs([("unedited", edits)]).to_compact_sorted().as_bytes())
 }
 

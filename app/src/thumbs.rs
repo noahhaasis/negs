@@ -979,6 +979,7 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
         "command": "thumbnail", "input": source, "film": state.film, "paper": state.paper,
         "params": state.params, "long_side": rules::EDITED_LONG_SIDE, "reduced_decode": true,
     });
+    negs_app::repair::add_to(&mut command, &state.repairs);
     if state.crop.cropped() {
         let r = state.crop.rect;
         command["crop"] = json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height, "angle": state.crop.angle});
