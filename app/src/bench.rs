@@ -155,6 +155,10 @@ enum Step {
     Up(&'static str),
     /// Notes the open photograph's repairs and the pane, as this.
     Repairs(&'static str),
+    /// Reads the open photograph as a scan of a colour negative.
+    Negative,
+    /// The status bar's Original, pressed or let go.
+    HoldOriginal(bool),
     Write,
 }
 
@@ -312,7 +316,11 @@ impl Bench {
                 .filter_map(|p| p.split_once(',').and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?))))
                 .collect();
             let (x, y) = specks.first().copied().unwrap_or((0.5, 0.5));
-            let mut steps = vec![WaitLoaded, WaitDeveloped, WaitThumbs(30.0), Hold(400), Shot("adjustments"), Repairs("start")];
+            let mut steps = vec![WaitLoaded, WaitDeveloped, WaitThumbs(30.0), Hold(400)];
+            if std::env::var_os("NEGS_BENCH_NEGATIVE").is_some() {
+                steps.extend([Negative, Hold(500), WaitDeveloped, Hold(1500), WaitDeveloped]);
+            }
+            steps.extend([Shot("adjustments"), Repairs("start")]);
             steps.extend([Press("h"), Hold(300), Shot("retouch-empty"), Pointer(self::Pointer::Move, x, y), Hold(100), Shot("brush")]);
             for &(x, y) in &specks {
                 steps.extend([Pointer(self::Pointer::Move, x, y), Pointer(self::Pointer::Down, x, y), Pointer(self::Pointer::Up, x, y), Hold(60)]);
@@ -332,6 +340,7 @@ impl Bench {
             steps.extend([Hold(100), Shot("hair-drawing"), Pointer(self::Pointer::Up, 0.46, 0.33), WaitDeveloped, Hold(300), Repairs("hair"), Shot("hair")]);
             steps.extend([Press("d"), Hold(1500), Shot("dust"), Down("\\"), Hold(2500), Shot("dust-before"), Up("\\"), Press("d"), Hold(500)]);
             steps.extend([Down("\\"), Hold(2500), Shot("before"), Up("\\"), Hold(500), Repairs("after-before")]);
+            steps.extend([HoldOriginal(true), Hold(2000), Shot("original"), HoldOriginal(false), WaitDeveloped, Hold(300), Repairs("after-original")]);
             steps.extend([Press("escape"), Repairs("escape-once"), ZoomActual(true), Hold(1500), Shot("actual"), ZoomActual(false), Hold(500)]);
             for theme in ThemeName::ALL {
                 steps.extend([Theme(theme), Hold(700), Shot(Box::leak(format!("theme-{}", theme.key()).into_boxed_str()))]);
@@ -1131,6 +1140,15 @@ impl Bench {
                     .map(|r| format!("{}p at {:.4},{:.4} r{:.5} from {:+.4},{:+.4}", r.points.len(), r.middle().x, r.middle().y, r.radius, r.source[0], r.source[1]))
                     .collect();
                 self.notes.push(format!("{when}: {pane:?}, selected {:?}, brush {:.5}, {repairs:?}", model.selected_repair(), model.brush_radius()));
+                self.next();
+            }
+            Step::Negative => {
+                app.model.choose_negative();
+                app.after_model_update(cx);
+                self.next();
+            }
+            Step::HoldOriginal(held) => {
+                app.set_hold_original(held, cx);
                 self.next();
             }
             Step::Write => self.write(app, cx),

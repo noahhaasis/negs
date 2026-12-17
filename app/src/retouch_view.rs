@@ -75,6 +75,8 @@ pub fn in_hand(app: &NegsApp) -> bool {
 #[derive(Clone, Copy)]
 struct Lie {
     rect: Rect,
+    /// Where the photograph shows; zoomed in, `rect` runs past it.
+    band: Rect,
     orientation: Orientation,
     crop: CropSettings,
     /// The whole photograph's size, and as turned.
@@ -90,14 +92,14 @@ impl Lie {
         let photo = app.model.repair_size();
         let rect = app.canvas.last_image_rect;
         let (orientation, crop) = (app.model.state.orientation(), app.model.state.crop);
-        Self::new(rect, orientation, crop, photo, app.canvas.upside_down)
+        Self::new(rect, app.canvas.print_band(), orientation, crop, photo, app.canvas.upside_down)
     }
 
-    fn new(rect: Rect, orientation: Orientation, crop: CropSettings, photo: Size, upside_down: bool) -> Option<Self> {
+    fn new(rect: Rect, band: Rect, orientation: Orientation, crop: CropSettings, photo: Size, upside_down: bool) -> Option<Self> {
         let odd = orientation.turns.rem_euclid(2) == 1;
         let turned = if odd { Size::new(photo.height, photo.width) } else { photo };
         let across = if odd { crop.rect.height } else { crop.rect.width } * turned.width;
-        (rect.width > 0.0 && rect.height > 0.0 && across > 0.0).then(|| Self { rect, orientation, crop, photo, turned, upside_down, scale: rect.width / across })
+        (rect.width > 0.0 && rect.height > 0.0 && across > 0.0).then(|| Self { rect, band, orientation, crop, photo, turned, upside_down, scale: rect.width / across })
     }
 
     fn to_screen(&self, p: [f64; 2]) -> (f64, f64) {
@@ -116,8 +118,12 @@ impl Lie {
         crop::unshown_anywhere(self.orientation, &self.crop, self.turned, f)
     }
 
-    fn on_photo(&self, (x, y): (f64, f64)) -> bool {
-        self.rect.contains(Point { x, y })
+    fn on_photo(&self, at: (f64, f64)) -> bool {
+        self.rect.contains(Point { x: at.0, y: at.1 }) && self.in_band(at)
+    }
+
+    fn in_band(&self, (x, y): (f64, f64)) -> bool {
+        self.band.contains(Point { x, y })
     }
 
     /// A radius (a fraction of the long side) on screen.
@@ -136,14 +142,14 @@ const REACH: f64 = 6.0;
 
 /// The repair under `at`, the last made first.
 fn repair_at(model: &Model, lie: &Lie, at: (f64, f64)) -> Option<usize> {
-    (0..model.repairs().len()).rev().find(|&i| {
+    (0..model.repairs().len()).rev().filter(|_| lie.in_band(at)).find(|&i| {
         let r = &model.repairs()[i];
         lie.distance(r, at, false) <= lie.radius(r.radius).max(REACH)
     })
 }
 
 fn source_at(model: &Model, lie: &Lie, at: (f64, f64)) -> bool {
-    model.selected_repair().is_some_and(|i| {
+    model.selected_repair().filter(|_| lie.in_band(at)).is_some_and(|i| {
         let r = &model.repairs()[i];
         lie.distance(r, at, true) <= lie.radius(r.radius).max(REACH)
     })
@@ -362,11 +368,13 @@ pub fn hold_before(app: &mut NegsApp) -> bool {
 
 // MARK: The marks
 
+/// The farthest apart two ends of the outline may be and still meet.
+const MEET: f64 = 6.0;
+
 /// The outline of a brush of radius `r` run along `points`: the edges of
-/// the strokes between them, less what lies inside another. Each piece is a
-/// line; a ring ends where it began.
+/// the strokes between them, less what lies inside another, joined end to
+/// end. Each piece is a line; a ring ends where it began.
 fn outline(points: &[(f64, f64)], r: f64) -> Vec<Vec<(f64, f64)>> {
-    const ARC: usize = 18;
     let segments: Vec<[(f64, f64); 2]> = if points.len() < 2 { points.iter().map(|p| [*p, *p]).collect() } else { points.windows(2).map(|w| [w[0], w[1]]).collect() };
     let within = |p: (f64, f64), [a, b]: &[(f64, f64); 2]| {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -374,44 +382,68 @@ fn outline(points: &[(f64, f64)], r: f64) -> Vec<Vec<(f64, f64)>> {
         let t = if l > 0.0 { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l).clamp(0.0, 1.0) } else { 0.0 };
         (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
     };
-    let mut pieces = vec![];
+    // Two strokes share the edge round the point they meet at: it's the
+    // earlier one's.
+    let hidden = |i: usize, p: (f64, f64)| segments.iter().enumerate().any(|(j, s)| j != i && within(p, s) < if j < i { r + 0.05 } else { r - 0.05 });
+    // Points on the edge itself, about 3 apart, so another stroke crossing
+    // it cuts it there.
+    let arc = (std::f64::consts::PI * r / 3.0).ceil().clamp(18.0, 400.0) as usize;
+    let mut pieces: Vec<Vec<(f64, f64)>> = vec![];
     for (i, [a, b]) in segments.iter().enumerate() {
         let along = (b.1 - a.1).atan2(b.0 - a.0);
-        // Round b from one side to the other, then round a, and back.
-        let mut ring: Vec<(f64, f64)> = vec![];
+        let side = ((b.0 - a.0).hypot(b.1 - a.1) / 3.0).ceil().clamp(1.0, 400.0) as usize;
+        // Round b from one side to the other, along to a, round it, and back.
         let quarter = std::f64::consts::FRAC_PI_2;
-        for (centre, from) in [(b, along - quarter), (a, along + quarter)] {
-            ring.extend((0..=ARC).map(|k| {
-                let t = from + std::f64::consts::PI * k as f64 / ARC as f64;
-                (centre.0 + r * t.cos(), centre.1 + r * t.sin())
+        let mut ring: Vec<(f64, f64)> = vec![];
+        for (centre, next, from) in [(b, a, along - quarter), (a, b, along + quarter)] {
+            let at = |k: usize| {
+                let t = from + std::f64::consts::PI * k as f64 / arc as f64;
+                (r * t.cos(), r * t.sin())
+            };
+            ring.extend((0..=arc).map(|k| (centre.0 + at(k).0, centre.1 + at(k).1)));
+            let (x, y) = at(arc);
+            ring.extend((1..side).map(|k| {
+                let t = k as f64 / side as f64;
+                (centre.0 + (next.0 - centre.0) * t + x, centre.1 + (next.1 - centre.1) * t + y)
             }));
         }
         ring.push(ring[0]);
-        // The long sides in short steps, so another stroke crossing one cuts it there.
-        let mut fine: Vec<(f64, f64)> = vec![ring[0]];
-        for w in ring.windows(2) {
-            let steps = ((w[1].0 - w[0].0).hypot(w[1].1 - w[0].1) / 3.0).ceil().clamp(1.0, 400.0) as usize;
-            fine.extend((1..=steps).map(|k| {
-                let t = k as f64 / steps as f64;
-                (w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t)
-            }));
-        }
         let mut piece: Vec<(f64, f64)> = vec![];
-        for p in fine {
-            if segments.iter().enumerate().any(|(j, s)| j != i && within(p, s) < r - 0.05) {
-                if piece.len() > 1 {
-                    pieces.push(std::mem::take(&mut piece));
-                }
-                piece.clear();
-            } else {
+        for p in ring {
+            if !hidden(i, p) {
                 piece.push(p);
+            } else if !piece.is_empty() {
+                pieces.push(std::mem::take(&mut piece));
             }
         }
-        if piece.len() > 1 {
+        if !piece.is_empty() {
             pieces.push(piece);
         }
     }
-    pieces
+    // Every piece runs the same way round, so where one ends the next begins.
+    let mut lines = vec![];
+    while !pieces.is_empty() {
+        let mut line = pieces.remove(0);
+        loop {
+            let end = line[line.len() - 1];
+            let far = |p: (f64, f64)| (p.0 - end.0).hypot(p.1 - end.1);
+            let own = if line.len() > 2 { far(line[0]) } else { f64::INFINITY };
+            let next = (0..pieces.len()).map(|i| (far(pieces[i][0]), i)).min_by(|a, b| a.0.total_cmp(&b.0));
+            match next {
+                Some((d, i)) if d <= MEET && d <= own => line.extend(pieces.remove(i)),
+                _ => {
+                    if own <= MEET && own > 0.0 {
+                        line.push(line[0]);
+                    }
+                    break;
+                }
+            }
+        }
+        if line.len() > 1 {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 /// `pieces` as a line `width` wide over a darker, wider one, so it reads on
@@ -453,7 +485,7 @@ pub fn overlay(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
     Some(
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-            move |bounds: Bounds<Pixels>, hitbox, window, cx| {
+            move |_: Bounds<Pixels>, hitbox, window, cx| {
                 let app = entity.read(cx);
                 let (Some(lie), state, model) = (Lie::of(app), &app.retouch, &app.model) else { return };
                 // Only what the pointer can be put on is the brush's: around
@@ -484,13 +516,13 @@ pub fn overlay(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
                 if let Some(cursor) = cursor {
                     window.set_cursor_style(cursor, &hitbox);
                 }
-                if pointer.is_none() && !state.keyed && state.sizing.is_none() || model.without_retouching() {
+                if pointer.is_none() && !state.keyed && state.sizing.is_none() || app.canvas.before_after {
                     return;
                 }
                 let cream: Hsla = gpui::rgb(0xf2ebdd).into();
                 let screen = |points: &[[f64; 2]], by: [f64; 2]| -> Vec<(f64, f64)> { points.iter().map(|p| lie.to_screen([p[0] + by[0], p[1] + by[1]])).collect() };
                 let size = |r: f64| lie.radius(r).max(LEAST_RING);
-                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                window.with_content_mask(Some(gpui::ContentMask { bounds: crate::print::bounds(lie.band) }), |window| {
                     for (i, r) in model.repairs().iter().enumerate() {
                         let chosen = model.selected_repair() == Some(i);
                         let lit = chosen || over == Some(i);
@@ -527,7 +559,7 @@ pub fn overlay(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
                         stroke(window, &outline(&[p], brush), 1.3, cream, false);
                     } else if state.sizing.is_some() && model.selected_repair().is_none() {
                         // The slider's, in the middle of what shows.
-                        let shown = lie.rect.intersection(&crate::canvas::rect_of(bounds));
+                        let shown = lie.rect.intersection(&lie.band);
                         stroke(window, &outline(&[(shown.mid_x(), shown.mid_y())], brush), 1.3, cream, false);
                     }
                 });
@@ -839,7 +871,7 @@ mod tests {
         let crop = CropSettings { rect: Rect::new(0.25, 0.0, 0.5, 1.0), angle: 0.0, ..Default::default() };
         // The cropped 3000 × 4000, at a tenth.
         let rect = if turns % 2 == 1 { Rect::new(50.0, 20.0, 400.0, 300.0) } else { Rect::new(50.0, 20.0, 300.0, 400.0) };
-        Lie::new(rect, Orientation::new(turns, flip), crop, PHOTO, upside_down).unwrap()
+        Lie::new(rect, rect, Orientation::new(turns, flip), crop, PHOTO, upside_down).unwrap()
     }
 
     #[test]
@@ -872,8 +904,34 @@ mod tests {
         let hair = [(0.0, 0.0), (100.0, 0.0), (100.0, 80.0)];
         let length = |pieces: &[Vec<(f64, f64)>]| pieces.iter().flat_map(|p| p.windows(2)).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum::<f64>();
         let pieces = outline(&hair, 10.0);
+        assert_eq!(pieces.len(), 1);
         // Two long sides each, a half circle at either end and the bend.
         let expected = 2.0 * 180.0 + 2.0 * std::f64::consts::PI * 10.0;
         assert!((length(&pieces) - expected).abs() < 25.0, "{} against {expected}", length(&pieces));
+    }
+
+    /// Drawn at 100%, where the bends are gentle and the brush large: the
+    /// outline ran into pieces there.
+    #[test]
+    fn a_long_gentle_hair_is_one_closed_line_at_any_size() {
+        let hair: Vec<(f64, f64)> = (0..24).map(|i| (f64::from(i) * 25.0, 160.0 * (f64::from(i) * 0.3).sin())).collect();
+        for r in [3.0, 10.0, 67.0, 300.0] {
+            let pieces = outline(&hair, r);
+            // A wide brush may leave a hole in a bend, itself a closed line.
+            assert!(pieces.len() <= 2, "{} pieces at {r}", pieces.len());
+            for piece in &pieces {
+                assert_eq!(piece.first(), piece.last(), "open at {r}");
+                assert!(piece.windows(2).all(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1) <= MEET), "a gap at {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn zoomed_in_only_what_shows_takes_the_brush() {
+        let (rect, band) = (Rect::new(-500.0, -400.0, 2000.0, 1500.0), Rect::new(0.0, 60.0, 800.0, 500.0));
+        let lie = Lie::new(rect, band, Orientation::default(), CropSettings::default(), PHOTO, false).unwrap();
+        assert!(lie.on_photo((400.0, 300.0)));
+        assert!(!lie.on_photo((400.0, 30.0)), "the caption above");
+        assert!(!lie.on_photo((400.0, 590.0)), "the label below");
     }
 }

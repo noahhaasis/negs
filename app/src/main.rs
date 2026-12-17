@@ -898,11 +898,12 @@ impl NegsApp {
         }
         self.canvas.split_mode = false;
         self.canvas.before_after = held;
-        // With the brush in hand, before is the photograph unhealed.
+        // With the brush in hand, the key shows the photograph unhealed; the
+        // status bar's word is still the original.
         if !held {
             self.model.hold_without_retouching(false);
             self.model.hold_original(false);
-        } else if !retouch_view::hold_before(self) {
+        } else if self.original_key.is_none() || !retouch_view::hold_before(self) {
             self.model.hold_original(true);
         }
         self.after_model_update(cx);

@@ -580,14 +580,20 @@ impl CanvasState {
         self.last_motion_at = Some(Instant::now());
     }
 
+    /// Where the print shows: the canvas less the caption and the label, and
+    /// less an open stock list.
+    pub fn print_band(&self) -> Rect {
+        let (stage, _) = print::uncovered(rect_of(self.last_canvas_bounds), self.cover_inset);
+        print::band(stage)
+    }
+
     /// Internal zoom-about-anchor used by both direct zoom and smooth glide ticks.
     fn apply_zoom_at(&mut self, factor: f64, at: (f64, f64)) {
         let before = self.zoom.max(MIN_ZOOM);
         self.fit = false;
         self.zoom = (before * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         // The print centres in its band, `pan` (document pixels) off it.
-        let (stage, _) = print::uncovered(rect_of(self.last_canvas_bounds), self.cover_inset);
-        let band = print::band(stage);
+        let band = self.print_band();
         let sf = self.scale_factor.max(1.0) as f64;
         let (dx, dy) = ((at.0 - band.mid_x()) * sf, (at.1 - band.mid_y()) * sf);
         let change = 1.0 / self.zoom - 1.0 / before;
@@ -615,8 +621,7 @@ impl CanvasState {
 
     /// Smoothly glides zoom by `factor` about the centre of the print band (keyboard `⌘+`/`⌘-`).
     pub fn zoom_step(&mut self, factor: f64) {
-        let (stage, _) = print::uncovered(rect_of(self.last_canvas_bounds), self.cover_inset);
-        let band = print::band(stage);
+        let band = self.print_band();
         self.glide_zoom_at(factor, (band.mid_x(), band.mid_y()));
     }
 
