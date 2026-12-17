@@ -166,17 +166,22 @@ pub fn grain_settings(film: &Profile, params: &GrainParams) -> GrainSettings {
             0.0
         },
         scan_usm: None,
+        scan_blur: 0.0,
+        pixel_scale: 1.0,
     }
 }
 
 /// Like [`grain_settings`], plus the active scanner unsharp mask so clumping
-/// variance normalization accounts for both the grain and scanner sharpening.
-pub fn grain_settings_for_runtime(film: &Profile, params: &RuntimeParams) -> GrainSettings {
+/// variance normalization accounts for both the grain and scanner sharpening,
+/// and the frame's [`crate::pipeline::Pipeline::with_pixel_scale`].
+pub fn grain_settings_for_runtime(film: &Profile, params: &RuntimeParams, pixel_scale: f64) -> GrainSettings {
     let mut settings = grain_settings(film, &params.film_render.grain);
     let [sigma, amount] = params.scanner.unsharp_mask;
     if sigma > 0.0 && amount > 0.0 {
         settings.scan_usm = Some([sigma as f64, amount as f64]);
     }
+    settings.scan_blur = params.scanner.lens_blur.max(0.0) as f64;
+    settings.pixel_scale = pixel_scale;
     settings
 }
 

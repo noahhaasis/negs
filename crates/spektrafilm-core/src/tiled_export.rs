@@ -399,7 +399,7 @@ pub fn required_halo(pipeline: &Pipeline, full_w: u32, full_h: u32, max_halo: u3
     if film_effects && crate::grain::grain_active(params) {
         let gp = spektrafilm_model::grain::gpu_params(
             &crate::grain::grain_curves(&pipeline.film),
-            &crate::grain::grain_settings_for_runtime(&pipeline.film, params),
+            &crate::grain::grain_settings_for_runtime(&pipeline.film, params, pipeline.pixel_scale()),
             stages::filming::grain_pixel_size_um(params, full_w, full_h),
             pipeline.film.is_positive(),
             params.film_render.grain.monochrome,

@@ -70,8 +70,10 @@ export function client(wasm, kind) {
       return { ...r, ...applyRgba(r.rgba, r.width, r.height, crop, rotation), memoryMiB: Math.round(wasm.memoryBytes() / 2 ** 20) };
     },
     releaseThumbnails: () => engine.releaseThumbnails(),
-    async render(film, paper, params, maxDim, interactive, present = false) {
-      return dataResult(wasm, () => engine.render(film, paper, params, maxDim, interactive, present), (r) =>
+    // `exportSide`: the longer side of this edit's export, whose grain a
+    // smaller frame then shows at its size.
+    async render(film, paper, params, maxDim, interactive, present = false, exportSide) {
+      return dataResult(wasm, () => engine.render(film, paper, params, maxDim, interactive, present, exportSide), (r) =>
         ({ width: r.width, height: r.height, rgba: r.rgba, presented: r.presented, backend: r.backend, elapsedMs: r.elapsedMs, stages: r.stages,
           memoryMiB: Math.round(wasm.memoryBytes() / 2 ** 20) }));
     },

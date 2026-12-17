@@ -199,15 +199,16 @@ pub fn process_cpu(
         });
 
     let params: &RuntimeParams = &pipeline.params;
+    use crate::stages::scanning::sigma_px;
     if params.scanner.lens_blur > 0.0 {
-        input = backend.gaussian_blur_owned(input, params.scanner.lens_blur);
+        input = backend.gaussian_blur_owned(input, sigma_px(params.scanner.lens_blur, pipeline.pixel_scale()));
     }
     if let Some(cd) = crate::stages::scanning::chroma_denoise_params(params, full_w, full_h) {
         spektrafilm_gpu::chroma_denoise::apply(&mut input, &cd);
     }
     let [usm_sigma, usm_amount] = params.scanner.unsharp_mask;
     if usm_sigma > 0.0 && usm_amount > 0.0 {
-        input = spektrafilm_model::diffusion::apply_unsharp_mask(input, usm_sigma, usm_amount, backend);
+        input = spektrafilm_model::diffusion::apply_unsharp_mask(input, sigma_px(usm_sigma, pipeline.pixel_scale()), usm_amount, backend);
     }
     if params.io.output_cctf_encoding {
         crate::stages::scanning::encode_output(&mut input, &params.io.output_color_space);

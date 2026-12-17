@@ -700,6 +700,9 @@ impl Engine {
     /// object; empty means the defaults. An `interactive` frame, drawn while
     /// a slider moves, reduces the source with a cheaper filter, as the
     /// desktop apps do. `present` draws it on the canvas, if there is one.
+    /// `export_side` is the longer side an export of this edit would have:
+    /// lengths set in the export's pixels (the grain's, the glare's and the
+    /// scanner's blurs) shrink with a smaller frame. Omitted, they don't.
     pub fn render(
         &self,
         film: String,
@@ -708,10 +711,11 @@ impl Engine {
         max_dim: u32,
         interactive: bool,
         present: bool,
+        export_side: Option<u32>,
     ) -> js_sys::Promise {
         let state = self.state.clone();
         wasm_bindgen_futures::future_to_promise(async move {
-            render(&state, &film, &paper, &params_json, max_dim, interactive, present, false)
+            render(&state, &film, &paper, &params_json, max_dim, interactive, present, false, export_side)
                 .await
                 .map(JsValue::from)
                 .map_err(JsValue::from)
@@ -725,7 +729,7 @@ impl Engine {
     pub fn render_raw(&self, film: String, paper: String, params_json: String, max_dim: u32) -> js_sys::Promise {
         let state = self.state.clone();
         wasm_bindgen_futures::future_to_promise(async move {
-            render(&state, &film, &paper, &params_json, max_dim, false, false, true)
+            render(&state, &film, &paper, &params_json, max_dim, false, false, true, None)
                 .await
                 .map(JsValue::from)
                 .map_err(JsValue::from)
@@ -1380,12 +1384,13 @@ async fn render(
     interactive: bool,
     present: bool,
     raw: bool,
+    export_side: Option<u32>,
 ) -> Result<Rendered, JsError> {
     let started = web_time::Instant::now();
     let mut params = parse_params(params_json).map_err(js_error)?;
     params.vignette = Default::default();
     let mut stages = Stages::new(started);
-    if present && let Some(rendered) = repost(state, film, paper, &params, max_dim, interactive, started).await? {
+    if present && let Some(rendered) = repost(state, film, paper, &params, max_dim, interactive, export_side, started).await? {
         return Ok(rendered);
     }
     let (pipeline, (source, source_key), backend, gpu) = {
@@ -1427,6 +1432,9 @@ async fn render(
         }
         let mut pipeline = state.pipeline.as_ref().unwrap().1.clone().with_params(params.clone())
             .with_prepared_frame(state.prepared[interactive as usize].clone());
+        if let Some(side) = export_side.filter(|&side| side > 0) {
+            pipeline = pipeline.with_pixel_scale(preview::export_scale((source.0.width, source.0.height), (side, side)));
+        }
         if let Some(metering) = state.metering.clone().filter(|_| params.camera.auto_exposure) {
             pipeline = pipeline.with_metering_preview(metering);
             let metered = metered_key(film, &params);
@@ -1508,7 +1516,7 @@ async fn render(
     {
         let mut state = state.borrow_mut();
         if presented {
-            state.shown = Some((look_key(&state, film, paper, &params), (width, height)));
+            state.shown = Some((look_key(&state, film, paper, &params, export_side), (width, height)));
         } else if gpu.is_some() {
             state.shown = None;
         }
@@ -1544,6 +1552,7 @@ async fn repost(
     params: &RuntimeParams,
     max_dim: u32,
     interactive: bool,
+    export_side: Option<u32>,
     started: web_time::Instant,
 ) -> Result<Option<Rendered>, JsError> {
     let (gpu, post) = {
@@ -1558,7 +1567,7 @@ async fn repost(
         if let Some(colour) = &state.input_colour {
             params.io.apply_input_colour(colour);
         }
-        if *key != look_key(&state, film, paper, &params) || !(interactive || state.size_at(max_dim) == Some(*size)) {
+        if *key != look_key(&state, film, paper, &params, export_side) || !(interactive || state.size_at(max_dim) == Some(*size)) {
             return Ok(None);
         }
         let post = (!params.post.is_identity()).then(|| {
@@ -1594,12 +1603,12 @@ async fn repost(
 
 /// What a frame is rendered from but its Post settings: the photograph, the
 /// stocks and every other parameter.
-fn look_key(state: &State, film: &str, paper: &str, params: &RuntimeParams) -> String {
+fn look_key(state: &State, film: &str, paper: &str, params: &RuntimeParams, export_side: Option<u32>) -> String {
     let mut params = params.clone();
     params.post = Default::default();
     params.vignette = Default::default();
     let photo = state.source.as_ref().map_or(0, |(_, key)| *key);
-    serde_json::json!([photo, film, paper, params]).to_string()
+    serde_json::json!([photo, film, paper, params, export_side]).to_string()
 }
 
 struct Stages {

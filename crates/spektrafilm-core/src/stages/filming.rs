@@ -757,7 +757,7 @@ pub fn develop(
     params: &RuntimeParams,
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
-    develop_tiled(log_raw, film, params, backend, None, None)
+    develop_tiled(log_raw, film, params, backend, None, None, 1.0)
 }
 
 pub(crate) fn develop_pre_grain_tiled(
@@ -810,6 +810,7 @@ pub(crate) fn develop_tiled(
     backend: &dyn ComputeBackend,
     tile: Option<(u32, u32, u32, u32)>,
     grain_usm_sums: Option<[f32; 6]>,
+    pixel_scale: f64,
 ) -> ImageBuf {
     let stage_timings = stage_timings_enabled();
     let phys_size = tile.map(|(fw, fh, _, _)| (fw, fh));
@@ -825,7 +826,7 @@ pub(crate) fn develop_tiled(
             density_cmy = spektrafilm_model::grain::apply_grain_tiled(
                 density_cmy,
                 pixel_size_um,
-                &crate::grain::grain_settings_for_runtime(film, params),
+                &crate::grain::grain_settings_for_runtime(film, params, pixel_scale),
                 &crate::grain::grain_curves(film),
                 film.is_positive(),
                 params.film_render.grain.monochrome,
@@ -836,7 +837,7 @@ pub(crate) fn develop_tiled(
             density_cmy = spektrafilm_model::grain::apply_grain(
                 density_cmy,
                 pixel_size_um,
-                &crate::grain::grain_settings_for_runtime(film, params),
+                &crate::grain::grain_settings_for_runtime(film, params, pixel_scale),
                 &crate::grain::grain_curves(film),
                 film.is_positive(),
                 params.film_render.grain.monochrome,
