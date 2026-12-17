@@ -13,6 +13,7 @@ pub mod flat_field;
 pub mod illuminants;
 pub mod gamut_compression;
 pub mod grain;
+pub mod heal;
 pub mod image_size;
 pub mod input_gamut;
 pub mod lab_scan;
