@@ -175,7 +175,7 @@ enum Command {
         #[serde(default)]
         preview_colour_space: bool,
         /// A negative's tile for another film it could be read as: its
-        /// base is found and its print balanced for that film first, as
+        /// base is found and it's printed as Auto prints it first, as
         /// choosing it does (`negative_base`).
         #[serde(default)]
         read_negative: Option<ReadNegative>,
@@ -188,9 +188,10 @@ enum Command {
     },
     /// A scanned colour negative's film base (convert-film route): found
     /// in the clear film, or read at `point` (fractions of the whole,
-    /// uncropped photograph), then the print balanced for it
-    /// (`negative::neutral_balance`: the film's mid-grey printed neutral,
-    /// whatever the enlarger settings were).
+    /// uncropped photograph), then the frame printed as `negative_auto`
+    /// prints it, whatever the enlarger settings were
+    /// (`negative::read_and_print`). `print_exposure` is null when there was
+    /// no picture to meter.
     NegativeBase {
         input: PathBuf,
         #[serde(default)]
@@ -410,6 +411,10 @@ struct Session {
     /// The source reduced for a negative's base and auto print
     /// (`negative::analysis_frame`), until the source changes.
     negative_frame: Option<ImageBuf>,
+    /// The last reading of `negative_frame` (film density and the film's
+    /// greys), under its film and `FrameReading::key`: each paper tried on a
+    /// negative is printed from it.
+    negative_reading: Option<(String, spektrafilm_core::negative::FrameReading)>,
     /// Counts the sources decoded: with a slot and a size it names a working
     /// frame's pixels for the backend's film-side cache (ticket 41).
     source_loads: u64,
@@ -697,6 +702,7 @@ impl Session {
             self.film_stops = None;
             self.lab_meter = None;
             self.negative_frame = None;
+            self.negative_reading = None;
             self.source_loads += 1;
             if let Some(backend) = &self.backend {
                 backend.release_film_cache();
@@ -976,13 +982,9 @@ impl Session {
         Ok(result)
     }
 
-    /// `params` with the base found (or read at `point`) and the print
-    /// balanced for `film`, as `negative_base` answers and the app writes
-    /// them on choosing it: what a read-as tile shows. About 0.2 s on the
-    /// analysis frame. The print exposure stays the current one: metering it
-    /// again (as the app does after) takes about 0.9 s a film, too long for
-    /// every tile of the tray, so a tile can print a little lighter or
-    /// darker than the film will once chosen.
+    /// `params` with the base found (or read at `point`) and the frame
+    /// printed as Auto prints it, as `negative_base` answers and the app
+    /// writes them on choosing the film: what a read-as tile shows.
     #[allow(clippy::too_many_arguments)]
     fn read_negative_for_tile(
         &mut self,
@@ -996,23 +998,10 @@ impl Session {
     ) -> Result<()> {
         let mut read = params.clone();
         let (film, paper, frame) = self.negative_frame(input, source_generation, film, paper, &mut read, data)?;
-        let found = spektrafilm_core::negative::detect_base(&film, &read, &frame, point.map(|[x, y]| (x, y))).map_err(anyhow::Error::msg)?;
-        read.film_render.base = found.base.clone();
-        read.film_render.convert.exposure_compensation_ev = found.exposure_ev;
-        let bounds = found
-            .verdict
-            .picture
-            .as_ref()
-            .and_then(|p| spektrafilm_core::negative::PictureBounds::new([p.x0, p.y0, p.x1, p.y1]).ok())
-            .unwrap_or_default();
-        let cast_fit = spektrafilm_core::negative::measure_cast(film.clone(), paper.clone(), &read, data, &frame, &bounds)
-            .map_err(anyhow::Error::msg)?;
-        read.film_render.convert.cast_fit = Some(cast_fit);
-        let neutral = spektrafilm_core::negative::neutral_balance(film, paper, &read, data).map_err(anyhow::Error::msg)?;
-        params.film_render.base = found.base;
-        params.film_render.convert.exposure_compensation_ev = found.exposure_ev;
-        params.film_render.convert.cast_fit = Some(cast_fit);
-        (params.enlarger.m_filter_shift, params.enlarger.y_filter_shift) = (neutral.m_filter_shift as f32, neutral.y_filter_shift as f32);
+        spektrafilm_core::negative::read_and_print(film, paper, &mut read, data, &frame, point.map(|[x, y]| (x, y))).map_err(anyhow::Error::msg)?;
+        params.film_render.base = read.film_render.base;
+        params.film_render.convert = read.film_render.convert;
+        params.enlarger = read.enlarger;
         Ok(())
     }
 
@@ -1028,14 +1017,37 @@ impl Session {
         bounds: Option<[f64; 4]>,
         data: &Path,
     ) -> Result<()> {
-        let bounds = picture_bounds(bounds)?;
-        let mut read = params.clone();
-        let (film, paper, frame) = self.negative_frame(input, source_generation, film, paper, &mut read, data)?;
-        let auto = spektrafilm_core::negative::auto_print(film, paper, &read, data, &frame, &bounds).map_err(anyhow::Error::msg)?;
+        let auto = self.auto_negative(input, source_generation, film, paper, &mut params.clone(), bounds, data)?;
         params.enlarger.m_filter_shift = auto.m_filter_shift as f32;
         params.enlarger.y_filter_shift = auto.y_filter_shift as f32;
         params.enlarger.print_exposure = auto.print_exposure as f32;
         Ok(())
+    }
+
+    /// Auto's print of `input` on `paper`. A frame already read with these
+    /// settings isn't read again: the papers of a tray share one reading.
+    #[allow(clippy::too_many_arguments)]
+    fn auto_negative(
+        &mut self,
+        input: &Path,
+        source_generation: u64,
+        film: &str,
+        paper: &str,
+        params: &mut RuntimeParams,
+        bounds: Option<[f64; 4]>,
+        data: &Path,
+    ) -> Result<spektrafilm_core::negative::PrintSettings> {
+        use spektrafilm_core::negative::FrameReading;
+        let bounds = picture_bounds(bounds)?;
+        let film_id = film;
+        let (film, paper, frame) = self.negative_frame(input, source_generation, film, paper, params, data)?;
+        let key = format!("{film_id}|{}", FrameReading::key(params));
+        if self.negative_reading.as_ref().is_none_or(|(kept, _)| *kept != key) {
+            let reading = FrameReading::new(film.clone(), paper.clone(), params, data, &frame).map_err(anyhow::Error::msg)?;
+            self.negative_reading = Some((key, reading));
+        }
+        let (_, reading) = self.negative_reading.as_ref().expect("just read");
+        reading.auto_print(film, paper, params, data, &bounds).map_err(anyhow::Error::msg)
     }
 
     /// The film and paper profiles and the reduced frame a negative's base
@@ -1197,27 +1209,18 @@ impl Session {
                     "elapsed_ms": ms(started.elapsed()),
                 }))
             }
-            Command::NegativeBase { input, source_generation, film, paper, mut params, point } => {
+            Command::NegativeBase { input, source_generation, film: film_id, paper, mut params, point } => {
                 let started = Instant::now();
-                let (film, paper, frame) = self.negative_frame(&input, source_generation, &film, &paper, &mut params, data)?;
+                let (film, paper, frame) = self.negative_frame(&input, source_generation, &film_id, &paper, &mut params, data)?;
                 let point = point.map(|[x, y]| (x, y));
                 if let Some((x, y)) = point {
                     ensure!((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y), "The point is outside the photograph");
                 }
-                let found = spektrafilm_core::negative::detect_base(&film, &params, &frame, point).map_err(anyhow::Error::msg)?;
-                params.film_render.base = found.base.clone();
-                params.film_render.convert.exposure_compensation_ev = found.exposure_ev;
-                let bounds = found
-                    .verdict
-                    .picture
-                    .as_ref()
-                    .and_then(|p| spektrafilm_core::negative::PictureBounds::new([p.x0, p.y0, p.x1, p.y1]).ok())
-                    .unwrap_or_default();
-                let cast_fit = spektrafilm_core::negative::measure_cast(film.clone(), paper.clone(), &params, data, &frame, &bounds)
-                    .map_err(anyhow::Error::msg)?;
-                params.film_render.convert.cast_fit = Some(cast_fit);
-                let neutral = spektrafilm_core::negative::neutral_balance(film, paper, &params, data).map_err(anyhow::Error::msg)?;
-                let (m, y) = (neutral.m_filter_shift, neutral.y_filter_shift);
+                let read = spektrafilm_core::negative::read_and_print(film, paper, &mut params, data, &frame, point).map_err(anyhow::Error::msg)?;
+                let (found, cast_fit) = (read.found, read.cast_fit);
+                self.negative_reading = Some((format!("{film_id}|{}", spektrafilm_core::negative::FrameReading::key(&params)), read.reading));
+                let (m, y) = (read.print.m_filter_shift, read.print.y_filter_shift);
+                let exposure = read.metered.then_some(read.print.print_exposure);
                 // The picture inside the film's clear edges, in the decoded
                 // photograph's own frame (as `point`): the crop rectangle
                 // x0..x1, y0..y1 after straightening by angle_deg (clockwise).
@@ -1234,7 +1237,7 @@ impl Session {
                     "picture": picture,
                     "looks_negative": found.looks_negative,
                     "flat_field": self.flat_answer(),
-                    "m_filter_shift": m, "y_filter_shift": y,
+                    "m_filter_shift": m, "y_filter_shift": y, "print_exposure": exposure,
                     "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                 }))
             }
@@ -1252,9 +1255,7 @@ impl Session {
             }
             Command::NegativeAuto { input, source_generation, film, paper, mut params, bounds } => {
                 let started = Instant::now();
-                let bounds = picture_bounds(bounds)?;
-                let (film, paper, frame) = self.negative_frame(&input, source_generation, &film, &paper, &mut params, data)?;
-                let auto = spektrafilm_core::negative::auto_print(film, paper, &params, data, &frame, &bounds).map_err(anyhow::Error::msg)?;
+                let auto = self.auto_negative(&input, source_generation, &film, &paper, &mut params, bounds, data)?;
                 Ok(json!({
                     "m_filter_shift": auto.m_filter_shift, "y_filter_shift": auto.y_filter_shift,
                     "print_exposure": auto.print_exposure,
@@ -1515,6 +1516,7 @@ impl Session {
                 self.thumbnail_source = None;
                 self.thumbnail_wb_sources.clear();
                 self.negative_frame = None;
+                self.negative_reading = None;
                 self.source = None;
                 self.metering = None;
                 self.lab_meter = None;
@@ -3064,9 +3066,9 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A read-as tile finds the base and balances the print for its film,
-    /// as choosing that film does: the same picture as a tile of the
-    /// detection's answer.
+    /// A read-as tile finds the base and prints the frame as Auto does for
+    /// its film, as choosing that film does: the same picture as a tile of
+    /// the detection's answer, which is Auto's own.
     #[test]
     fn a_read_as_tile_reads_the_negative_for_its_film() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -3098,6 +3100,18 @@ mod tests {
         chosen.film_render.convert.exposure_compensation_ev = found["exposure_ev"].as_f64().unwrap();
         chosen.enlarger.m_filter_shift = found["m_filter_shift"].as_f64().unwrap() as f32;
         chosen.enlarger.y_filter_shift = found["y_filter_shift"].as_f64().unwrap() as f32;
+        chosen.enlarger.print_exposure = found["print_exposure"].as_f64().unwrap() as f32;
+        chosen.film_render.convert.cast_fit = serde_json::from_value(found["cast_fit"].clone()).unwrap();
+        // Prep's Auto, in the picture found, changes nothing after it.
+        let side = |k: &str| found["picture"][k].as_f64();
+        let picture = side("x0").map(|x0| [x0, side("y0").unwrap(), side("x1").unwrap(), side("y1").unwrap()]);
+        let pressed = session.handle(Request { id: 10, command: Command::NegativeAuto {
+            input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_portra_endura".into(),
+            params: Box::new(chosen.clone()), bounds: picture,
+        } }, &data).unwrap();
+        for key in ["m_filter_shift", "y_filter_shift", "print_exposure"] {
+            assert_eq!(pressed[key], found[key], "{key}");
+        }
         let mut tile = |id, params: &RuntimeParams, read_negative, name: &str| {
             let preview = dir.join(name);
             session.handle(Request { id, command: Command::Thumbnail {

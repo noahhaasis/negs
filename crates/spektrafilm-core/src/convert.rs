@@ -397,17 +397,9 @@ impl FilmConverter {
         cmy
     }
 
-    /// Converts a linear input image to raw physical film density, in place,
-    /// bypassing any frozen `cast_fit` (used by `negative::measure_cast`).
-    pub fn convert_image_raw(&self, image: &mut ImageBuf) {
-        image.data.par_chunks_mut(3 * 64).for_each(|chunk| {
-            for p in chunk.chunks_exact_mut(3) {
-                let cmy = self.convert([to_f64(p[0]), to_f64(p[1]), to_f64(p[2])]);
-                for c in 0..3 {
-                    p[c] = from_f64(cmy[c]);
-                }
-            }
-        });
+    /// Whether [`Self::apply_cast`] does anything.
+    pub fn removes_cast(&self) -> bool {
+        self.cast_scale > 0.0
     }
 
     /// Converts a linear input image to film density (including any active

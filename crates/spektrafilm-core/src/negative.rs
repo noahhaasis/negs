@@ -7,7 +7,11 @@
 //! - [`auto_print`]: a frame's print, as a minilab's auto printer makes it:
 //!   the enlarger's magenta and yellow and the print exposure, from the
 //!   frame metered in zones on the film's neutral axis ([`meter`]). Written
-//!   to the visible enlarger settings, never applied hidden.
+//!   to the visible enlarger settings, never applied hidden. What every
+//!   negative is printed with when it's read, and again on a new film,
+//!   base or paper.
+//! - [`FrameReading`]: the frame read back to film density, which the cast
+//!   fit, Auto and the meter share.
 //! - [`meter_print_exposure`]: the print exposure alone, metered the same
 //!   way, for a roll that shares its filtration (the darkroom way).
 //! - [`neutral_print`]: the magenta and yellow that print one point of the
@@ -85,7 +89,7 @@ pub fn detect_base(film: &Profile, params: &RuntimeParams, frame: &ImageBuf, poi
     fitted.film_render.base = base.clone();
     fitted.film_render.convert.exposure_compensation_ev = exposure_ev;
     let converter = crate::convert::FilmConverter::new(film, &fitted)?;
-    let looks_negative = looks_negative(&converter, target, &linear);
+    let looks_negative = looks_negative(&converter, target, &linear, &verdict_bounds(&verdict));
     Ok(DetectedBase { base, exposure_ev, verdict, picked: point.is_some(), looks_negative })
 }
 
@@ -99,40 +103,51 @@ const GAMUT_OFF: f64 = 0.02;
 /// ... and a negative has few of those.
 const GAMUT_SHARE: f64 = 0.1;
 
+/// Film within this of the clear film (log10, every channel) is clear film:
+/// the light falling off across a deep shadow reads as thinner than it.
+const NEAR_CLEAR: f64 = 0.1;
+/// At least this share of what's checked has to be picture.
+const PICTURE_SHARE: f64 = 0.05;
+
 /// Negs' check that a scan looks like a colour negative: its clear film
 /// (`base_rgb`, linear) is orange, red over green over blue, and the
-/// picture (`linear`, the frame less its margin) reads back as film
-/// density the film can hold, scanning back to what was read.
+/// picture (`linear` inside `bounds`) reads back as film density the film
+/// can hold, scanning back to what was read. The holder is outside the
+/// bounds (a scan can show more holder than picture); clear film inside
+/// them says nothing either way and isn't counted.
 ///
 /// The orange shows when the scan is white-balanced for the light (or
 /// daylight); a scan white-balanced on the film base itself reads as not
 /// a negative.
-pub fn looks_negative(converter: &crate::convert::FilmConverter, base_rgb: [f64; 3], linear: &ImageBuf) -> bool {
+pub fn looks_negative(converter: &crate::convert::FilmConverter, base_rgb: [f64; 3], linear: &ImageBuf, bounds: &PictureBounds) -> bool {
     let l = base_rgb.map(|v| v.max(1e-9).log10());
     let orange = l[0] - l[2] >= ORANGE_RED_BLUE && l[0] - l[1] >= ORANGE_STEP && l[1] - l[2] >= ORANGE_STEP;
     if !orange {
         return false;
     }
-    let (w, h) = (linear.width, linear.height);
-    let (mx, my) = ((w as f64 * AUTO_MARGIN) as u32, (h as f64 * AUTO_MARGIN) as u32);
+    let (xs, ys) = bounds.pixels(linear.width as usize, linear.height as usize);
     // About 8000 pixels, evenly.
-    let step = ((((w - 2 * mx) as f64 * (h - 2 * my) as f64) / 8000.0).sqrt().floor() as u32).max(1);
-    let (mut n, mut off) = (0usize, 0usize);
-    for y in (my..h - my).step_by(step as usize) {
-        for x in (mx..w - mx).step_by(step as usize) {
-            let p = linear.get(x, y);
+    let step = (((xs.len() * ys.len()) as f64 / 8000.0).sqrt().floor() as usize).max(1);
+    let (mut n, mut picture, mut off) = (0usize, 0usize, 0usize);
+    for y in ys.step_by(step) {
+        for x in xs.clone().step_by(step) {
+            let p = linear.get(x as u32, y as u32);
             let rgb = [to_f64(p[0]), to_f64(p[1]), to_f64(p[2])];
             if !rgb.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            n += 1;
+            if (0..3).all(|c| (rgb[c].max(1e-9).log10() - l[c]).abs() <= NEAR_CLEAR) {
                 continue;
             }
             let wanted = converter.pretransform(rgb);
             let back = converter.forward(converter.convert(rgb));
             let worst = (0..3).map(|c| (back[c].max(1e-9).log10() - wanted[c].max(1e-9).log10()).abs()).fold(0.0, f64::max);
-            n += 1;
+            picture += 1;
             off += (worst > GAMUT_OFF) as usize;
         }
     }
-    n > 0 && (off as f64) <= GAMUT_SHARE * n as f64
+    picture as f64 > PICTURE_SHARE * n as f64 && (off as f64) <= GAMUT_SHARE * picture as f64
 }
 
 /// The enlarger's magenta and yellow shifts and its print exposure.
@@ -149,6 +164,9 @@ pub struct PrintSettings {
 fn balance_pipeline(film: Profile, print: Profile, params: &RuntimeParams, data_dir: &Path) -> Result<Pipeline, String> {
     let mut p = params.clone();
     p.io.scan_film = false;
+    // The enlarger's settings are a paper's: a lab scanner has none, and
+    // solving through one finds nothing.
+    p.lab_scan.active = false;
     p.settings.use_enlarger_lut = false;
     p.settings.use_scanner_lut = false;
     p.io.output_cctf_encoding = false;
@@ -172,6 +190,69 @@ fn frame_density(pipeline: &Pipeline, frame: &ImageBuf) -> ImageBuf {
     density
 }
 
+/// A frame read back to film density and its film's [`NeutralAxis`], once
+/// for everything that meters it: the cast fit, Auto and the print exposure
+/// on any paper. Almost all their time goes into these two.
+#[derive(Debug, Clone)]
+pub struct FrameReading {
+    axis: NeutralAxis,
+    /// Physical film density, before any cast removal.
+    density: ImageBuf,
+    density_range: [f64; 3],
+}
+
+impl FrameReading {
+    pub fn new(film: Profile, print: Profile, params: &RuntimeParams, data_dir: &Path, frame: &ImageBuf) -> Result<Self, String> {
+        let mut params = params.clone();
+        params.film_render.convert.cast_fit = None;
+        let pipeline = balance_pipeline(film, print, &params, data_dir)?;
+        Ok(Self {
+            axis: NeutralAxis::new(&pipeline),
+            density: frame_density(&pipeline, frame),
+            density_range: pipeline.film_converter().density_range(),
+        })
+    }
+
+    /// What a reading of one frame depends on besides its film: the same
+    /// key, the same reading. A negative film is developed alike whatever
+    /// paper it's printed on, so the paper, the enlarger, the output and
+    /// the cast removal aren't in it.
+    pub fn key(params: &RuntimeParams) -> String {
+        let mut p = params.clone();
+        p.film_render.convert.cast_fit = None;
+        p.film_render.convert.cast_removal = 0.0;
+        (p.enlarger, p.print_render, p.scanner) = Default::default();
+        (p.prep, p.post, p.vignette, p.lab_scan) = Default::default();
+        serde_json::to_string(&p).unwrap_or_default()
+    }
+
+    /// The film density `pipeline`'s converter reads, its cast removal included.
+    fn density(&self, pipeline: &Pipeline) -> std::borrow::Cow<'_, ImageBuf> {
+        let converter = pipeline.film_converter();
+        if !converter.removes_cast() {
+            return std::borrow::Cow::Borrowed(&self.density);
+        }
+        let mut density = self.density.clone();
+        for p in density.data.chunks_exact_mut(3) {
+            let cmy = converter.apply_cast([to_f64(p[0]), to_f64(p[1]), to_f64(p[2])]);
+            for c in 0..3 {
+                p[c] = from_f64(cmy[c]);
+            }
+        }
+        std::borrow::Cow::Owned(density)
+    }
+
+    /// [`measure_cast`] on this reading.
+    pub fn cast(&self, bounds: &PictureBounds) -> ConvertCastFit {
+        fit_cast(&self.axis, &self.density, self.density_range, bounds)
+    }
+
+    /// [`meter`] as `pipeline` reads the frame.
+    fn meter(&self, pipeline: &Pipeline, bounds: &PictureBounds) -> Result<Metered, String> {
+        meter(&self.axis, &self.density(pipeline), self.density_range, bounds)
+    }
+}
+
 /// The picture inside a scan, as fractions of the whole frame. A rebate
 /// finder gives it; without one it's the frame less [`AUTO_MARGIN`] all
 /// round, where the film holder, the rebate and light leaks live.
@@ -187,6 +268,11 @@ impl Default for PictureBounds {
     fn default() -> Self {
         Self { left: AUTO_MARGIN, top: AUTO_MARGIN, right: 1.0 - AUTO_MARGIN, bottom: 1.0 - AUTO_MARGIN }
     }
+}
+
+/// The picture `verdict` found, or the frame less its margin.
+pub fn verdict_bounds(verdict: &BaseVerdict) -> PictureBounds {
+    verdict.picture.as_ref().and_then(|p| PictureBounds::new([p.x0, p.y0, p.x1, p.y1]).ok()).unwrap_or_default()
 }
 
 impl PictureBounds {
@@ -227,7 +313,9 @@ pub struct NeutralAxis {
 
 impl NeutralAxis {
     /// Films greys with `pipeline`'s film and settings, without the camera:
-    /// a negative's exposure is in the film already.
+    /// a negative's exposure is in the film already. So are its couplers
+    /// and halation: the film's own, not the settings a negative skips (a
+    /// preset may bring some), which don't change what Auto prints.
     pub fn new(pipeline: &Pipeline) -> Self {
         let mut params = pipeline.params.clone();
         params.camera.auto_exposure = false;
@@ -237,6 +325,8 @@ impl NeutralAxis {
         params.io.crop = false;
         params.io.photo_long_side_px = None;
         params.io.upscale_factor = 1.0;
+        params.film_render.dir_couplers = Default::default();
+        params.film_render.halation = Default::default();
         params.film_render.grain.active = false;
         params.film_render.glare.active = false;
         let filming = pipeline.clone().with_params(params);
@@ -323,7 +413,7 @@ pub fn film_stops(pipeline: &Pipeline, frame: &ImageBuf) -> Vec<[f32; 3]> {
 
 /// Film with some density and still letting light through: not the clear
 /// film of the rebate and not the dark holder (read as the densest film).
-fn picture_density(cmy: [f64; 3], density_range: [f64; 3]) -> bool {
+pub(crate) fn picture_density(cmy: [f64; 3], density_range: [f64; 3]) -> bool {
     cmy.iter().all(|v| v.is_finite())
         && cmy.iter().any(|v| *v > CLEAR_DENSITY)
         && (0..3).all(|c| cmy[c] < density_range[c] - OPAQUE_MARGIN)
@@ -431,11 +521,6 @@ pub fn meter(axis: &NeutralAxis, density: &ImageBuf, density_range: [f64; 3], bo
     Ok(Metered { key, colour, zones: zones.len() })
 }
 
-/// The neutral axis and the frame's density for `pipeline`.
-fn read_frame(pipeline: &Pipeline, frame: &ImageBuf) -> (NeutralAxis, ImageBuf, [f64; 3]) {
-    (NeutralAxis::new(pipeline), frame_density(pipeline, frame), pipeline.film_converter().density_range())
-}
-
 fn patch(cmy: [f64; 3]) -> ImageBuf {
     ImageBuf::from_data(2, 2, [cmy; 4].iter().flatten().map(|v| from_f64(*v)).collect())
 }
@@ -449,14 +534,6 @@ fn mean_rgb(image: &ImageBuf) -> [f64; 3] {
     }
     let n = (image.data.len() / 3).max(1) as f64;
     acc.map(|v| v / n)
-}
-
-/// `frame` read back to raw physical film density (bypassing any frozen `cast_fit`).
-fn frame_density_raw(pipeline: &Pipeline, frame: &ImageBuf) -> ImageBuf {
-    let mut density = frame.clone();
-    crate::stages::filming::decode_input_cctf(&mut density, &pipeline.params);
-    pipeline.film_converter().convert_image_raw(&mut density);
-    density
 }
 
 /// Long-edge grid size for 3-band cast-removal block-median analysis.
@@ -705,14 +782,11 @@ pub fn measure_cast(
     frame: &ImageBuf,
     bounds: &PictureBounds,
 ) -> Result<ConvertCastFit, String> {
-    let mut raw_params = params.clone();
-    raw_params.film_render.convert.cast_fit = None;
-    raw_params.film_render.convert.cast_removal = 0.0;
-    let pipeline = balance_pipeline(film, print, &raw_params, data_dir)?;
-    let axis = NeutralAxis::new(&pipeline);
-    let density = frame_density_raw(&pipeline, frame);
-    let range = pipeline.film_converter().density_range();
+    Ok(FrameReading::new(film, print, params, data_dir, frame)?.cast(bounds))
+}
 
+/// [`measure_cast`] on a frame's physical `density`.
+fn fit_cast(axis: &NeutralAxis, density: &ImageBuf, range: [f64; 3], bounds: &PictureBounds) -> ConvertCastFit {
     let (w, h) = (density.width as usize, density.height as usize);
     let (xs, ys) = bounds.pixels(w, h);
     let pw = xs.len();
@@ -765,7 +839,7 @@ pub fn measure_cast(
     }
 
     if blocks.len() < 48 {
-        return Ok(ConvertCastFit::default());
+        return ConvertCastFit::default();
     }
 
     let mut lumas: Vec<f64> = blocks.iter().map(|b| b.luma).collect();
@@ -773,7 +847,7 @@ pub fn measure_cast(
     let p98 = quantile_f64(&mut lumas, 0.98);
     let span = p98 - p2;
     if !(span >= 0.8) {
-        return Ok(ConvertCastFit::default());
+        return ConvertCastFit::default();
     }
 
     let u_vals: Vec<f64> = blocks.iter().map(|b| (b.luma - p2) / span).collect();
@@ -784,10 +858,10 @@ pub fn measure_cast(
 
     // Pass 1: loose neutral selection in Shadow & Midtone bands.
     let Some(sh1) = select_band(&u_vals, &chroma1, 0.10, 0.30, CAST_PASS1_CHROMA_CAP) else {
-        return Ok(ConvertCastFit::default());
+        return ConvertCastFit::default();
     };
     let Some(mid1) = select_band(&u_vals, &chroma1, 0.40, 0.60, CAST_PASS1_CHROMA_CAP) else {
-        return Ok(ConvertCastFit::default());
+        return ConvertCastFit::default();
     };
 
     let sh1_s = band_median_stops(&blocks, &sh1.indices);
@@ -819,10 +893,10 @@ pub fn measure_cast(
         .collect();
 
     let Some(sh2) = select_band(&u_vals, &chroma2, 0.10, 0.30, CAST_PASS2_CHROMA_CAP) else {
-        return Ok(ConvertCastFit::default());
+        return ConvertCastFit::default();
     };
     let Some(mid2) = select_band(&u_vals, &chroma2, 0.40, 0.60, CAST_PASS2_CHROMA_CAP) else {
-        return Ok(ConvertCastFit::default());
+        return ConvertCastFit::default();
     };
     let hl2 = select_band(&u_vals, &chroma2, 0.70, 0.90, CAST_PASS2_CHROMA_CAP);
 
@@ -868,8 +942,8 @@ pub fn measure_cast(
     let spread_d = [0usize, 2usize]
         .into_iter()
         .map(|c| {
-            let (_, e_sh) = band_median_density_and_err(&blocks, &sh2.indices, &axis, c);
-            let (_, e_mid) = band_median_density_and_err(&blocks, &mid2.indices, &axis, c);
+            let (_, e_sh) = band_median_density_and_err(&blocks, &sh2.indices, axis, c);
+            let (_, e_mid) = band_median_density_and_err(&blocks, &mid2.indices, axis, c);
             (e_mid - e_sh).abs()
         })
         .fold(0.0f64, f64::max);
@@ -877,11 +951,11 @@ pub fn measure_cast(
 
     // Fit both channels together so a degenerate baseline on one channel fades
     // both smoothly instead of correcting red while leaving blue untouched.
-    let Some((r, base_r)) = fit_cast_channel(&blocks, &sh2, &mid2, hl2.as_ref(), &axis, 0) else {
-        return Ok(ConvertCastFit::default());
+    let Some((r, base_r)) = fit_cast_channel(&blocks, &sh2, &mid2, hl2.as_ref(), axis, 0) else {
+        return ConvertCastFit::default();
     };
-    let Some((b, base_b)) = fit_cast_channel(&blocks, &sh2, &mid2, hl2.as_ref(), &axis, 2) else {
-        return Ok(ConvertCastFit::default());
+    let Some((b, base_b)) = fit_cast_channel(&blocks, &sh2, &mid2, hl2.as_ref(), axis, 2) else {
+        return ConvertCastFit::default();
     };
     // Portra/C-41 film gamma is ~0.55 (~0.16 density/stop), so 0.10 density is
     // already a ~0.6-stop shadow baseline; ramp smoothly over 0.04..0.10.
@@ -896,10 +970,10 @@ pub fn measure_cast(
 
     let confidence = (tight * support * raw_sanity * agree * baseline_w * hl_w).clamp(0.0, 1.0);
     if !(confidence > 1e-4) {
-        return Ok(ConvertCastFit::default());
+        return ConvertCastFit::default();
     }
 
-    Ok(ConvertCastFit { confidence, r, b })
+    ConvertCastFit { confidence, r, b }
 }
 
 /// The grey the auto printer prints as mid-grey for `metered`: on the
@@ -925,11 +999,72 @@ pub fn auto_print(
     frame: &ImageBuf,
     bounds: &PictureBounds,
 ) -> Result<PrintSettings, String> {
-    let mut pipeline = balance_pipeline(film, print, params, data_dir)?;
-    let (axis, density, range) = read_frame(&pipeline, frame);
-    let metered = meter(&axis, &density, range, bounds)?;
-    let target = patch(printed_grey(&axis, &metered, true));
-    Ok(print_grey(&mut pipeline, target, [0.0, 0.0, 1.0]))
+    FrameReading::new(film.clone(), print.clone(), params, data_dir, frame)?.auto_print(film, print, params, data_dir, bounds)
+}
+
+impl FrameReading {
+    /// [`auto_print`] on this reading, for any paper.
+    pub fn auto_print(&self, film: Profile, print: Profile, params: &RuntimeParams, data_dir: &Path, bounds: &PictureBounds) -> Result<PrintSettings, String> {
+        let mut pipeline = balance_pipeline(film, print, params, data_dir)?;
+        let metered = self.meter(&pipeline, bounds)?;
+        let target = patch(printed_grey(&self.axis, &metered, true));
+        print_grey(&mut pipeline, target)
+    }
+}
+
+/// A negative read and printed as it first shows ([`read_and_print`]).
+#[derive(Debug, Clone)]
+pub struct ReadNegative {
+    pub found: DetectedBase,
+    /// The picture it was metered in.
+    pub bounds: PictureBounds,
+    pub cast_fit: ConvertCastFit,
+    /// The enlarger as written to the params, unrounded.
+    pub print: PrintSettings,
+    /// Metered as Auto does; false when there was no picture to meter, and
+    /// the print is the film's [`neutral_balance`] at the exposure it had.
+    pub metered: bool,
+    /// The frame's reading, for another paper after.
+    pub reading: FrameReading,
+}
+
+/// What reading a negative does, everywhere it's done (the app, its tiles
+/// and the CLI): finds the base (or reads it at `point`), fits the cast
+/// removal and prints the frame as [`auto_print`] does, all written to
+/// `params`.
+pub fn read_and_print(
+    film: Profile,
+    print: Profile,
+    params: &mut RuntimeParams,
+    data_dir: &Path,
+    frame: &ImageBuf,
+    point: Option<(f64, f64)>,
+) -> Result<ReadNegative, String> {
+    let found = detect_base(&film, params, frame, point)?;
+    params.film_render.base = found.base.clone();
+    params.film_render.convert.exposure_compensation_ev = found.exposure_ev;
+    let bounds = verdict_bounds(&found.verdict);
+    let reading = FrameReading::new(film.clone(), print.clone(), params, data_dir, frame)?;
+    let cast_fit = reading.cast(&bounds);
+    params.film_render.convert.cast_fit = Some(cast_fit);
+    let auto = reading.auto_print(film.clone(), print.clone(), params, data_dir, &bounds);
+    let metered = auto.is_ok();
+    let printed = match auto {
+        Ok(auto) => auto,
+        // The base is worth having even when no filtration is neutral.
+        Err(_) => {
+            let was = PrintSettings {
+                m_filter_shift: params.enlarger.m_filter_shift as f64,
+                y_filter_shift: params.enlarger.y_filter_shift as f64,
+                print_exposure: params.enlarger.print_exposure as f64,
+            };
+            neutral_balance(film, print, params, data_dir).map_or(was, |n| PrintSettings { print_exposure: was.print_exposure, ..n })
+        }
+    };
+    params.enlarger.m_filter_shift = printed.m_filter_shift as f32;
+    params.enlarger.y_filter_shift = printed.y_filter_shift as f32;
+    params.enlarger.print_exposure = printed.print_exposure as f32;
+    Ok(ReadNegative { found, bounds, cast_fit, print: printed, metered, reading })
 }
 
 /// The negative's neutral print: the magenta, yellow and print exposure
@@ -943,28 +1078,51 @@ pub fn auto_print(
 pub fn neutral_balance(film: Profile, print: Profile, params: &RuntimeParams, data_dir: &Path) -> Result<PrintSettings, String> {
     let mut pipeline = balance_pipeline(film, print, params, data_dir)?;
     let target = patch(NeutralAxis::new(&pipeline).density([0.0; 3]));
-    Ok(print_grey(&mut pipeline, target, [0.0, 0.0, 1.0]))
+    print_grey(&mut pipeline, target)
+}
+
+/// How far from a neutral mid-grey (the residuals' root sum of squares) a
+/// solved print may be: under what the eye sees.
+const SOLVED: f64 = 1e-2;
+
+/// The print exposure (in stops) that prints `target` nearest mid-grey with
+/// the filtration `pipeline` has, to an eighth of a stop. Where a solve
+/// starts: away from it the print lies on the paper's white or black, which
+/// passes for neutral at any filtration and has no slope to follow.
+fn grey_exposure(pipeline: &mut Pipeline, target: &ImageBuf) -> f64 {
+    let mut lighter = |stops: f64| {
+        pipeline.params.enlarger.print_exposure = stops.exp2() as f32;
+        let [r, g, b] = mean_rgb(&pipeline.print_film_density(target.clone()));
+        luminance(r, g, b) > MIDGRAY
+    };
+    // More exposure prints darker.
+    let (mut lo, mut hi) = (-10.0, 10.0);
+    while hi - lo > 0.125 {
+        let mid = 0.5 * (lo + hi);
+        if lighter(mid) { lo = mid } else { hi = mid }
+    }
+    0.5 * (lo + hi)
 }
 
 /// The magenta, yellow and print exposure that print film density
-/// `target` as a neutral mid-grey, starting from `x0` (magenta, yellow,
-/// exposure).
-fn print_grey(pipeline: &mut Pipeline, target: ImageBuf, x0: [f64; 3]) -> PrintSettings {
-    let x0 = vec![x0[0], x0[1], x0[2].max(1e-3).log2()];
-    let x = levenberg_marquardt_with_step(
-        |x| {
-            pipeline.set_print_filter_shifts(x[0], x[1]);
-            pipeline.params.enlarger.print_exposure = x[2].exp2() as f32;
-            let [r, g, b] = mean_rgb(&pipeline.print_film_density(target.clone()));
-            let g = g.max(1e-6);
-            vec![(r - g) / g, (b - g) / g, (g / MIDGRAY).log2()]
-        },
-        x0,
-        1e-6,
-        50,
-        Some(0.05),
-    );
-    PrintSettings { m_filter_shift: x[0], y_filter_shift: x[1], print_exposure: x[2].exp2() }
+/// `target` as a neutral mid-grey, whatever the enlarger was. An error when
+/// nothing does.
+fn print_grey(pipeline: &mut Pipeline, target: ImageBuf) -> Result<PrintSettings, String> {
+    pipeline.set_print_filter_shifts(0.0, 0.0);
+    let x0 = vec![0.0, 0.0, grey_exposure(pipeline, &target)];
+    let mut off = |x: &[f64]| {
+        pipeline.set_print_filter_shifts(x[0], x[1]);
+        pipeline.params.enlarger.print_exposure = x[2].exp2() as f32;
+        let [r, g, b] = mean_rgb(&pipeline.print_film_density(target.clone()));
+        let g = g.max(1e-6);
+        vec![(r - g) / g, (b - g) / g, (g / MIDGRAY).log2()]
+    };
+    let x = levenberg_marquardt_with_step(&mut off, x0, 1e-6, 50, Some(0.05));
+    let left = off(&x).iter().map(|v| v * v).sum::<f64>().sqrt();
+    if left.is_nan() || left > SOLVED {
+        return Err("No filtration prints this film's grey neutral on this paper.".into());
+    }
+    Ok(PrintSettings { m_filter_shift: x[0], y_filter_shift: x[1], print_exposure: x[2].exp2() })
 }
 
 /// The print exposure for `frame`, metered inside `bounds` as
@@ -978,23 +1136,29 @@ pub fn meter_print_exposure(
     frame: &ImageBuf,
     bounds: &PictureBounds,
 ) -> Result<f64, String> {
-    let mut pipeline = balance_pipeline(film, print, params, data_dir)?;
-    let (axis, density, range) = read_frame(&pipeline, frame);
-    let metered = meter(&axis, &density, range, bounds)?;
-    let target = patch(printed_grey(&axis, &metered, false));
-    let x0 = vec![(params.enlarger.print_exposure as f64).max(1e-3).log2()];
-    let x = levenberg_marquardt_with_step(
-        |x| {
-            pipeline.params.enlarger.print_exposure = x[0].exp2() as f32;
-            let [r, g, b] = mean_rgb(&pipeline.print_film_density(target.clone()));
-            vec![(luminance(r, g, b) / MIDGRAY).max(1e-9).log2()]
-        },
-        x0,
-        1e-6,
-        50,
-        Some(0.05),
-    );
-    Ok(x[0].exp2())
+    FrameReading::new(film.clone(), print.clone(), params, data_dir, frame)?.print_exposure(film, print, params, data_dir, bounds)
+}
+
+impl FrameReading {
+    /// [`meter_print_exposure`] on this reading.
+    pub fn print_exposure(&self, film: Profile, print: Profile, params: &RuntimeParams, data_dir: &Path, bounds: &PictureBounds) -> Result<f64, String> {
+        let mut pipeline = balance_pipeline(film, print, params, data_dir)?;
+        let metered = self.meter(&pipeline, bounds)?;
+        let target = patch(printed_grey(&self.axis, &metered, false));
+        let x0 = vec![grey_exposure(&mut pipeline, &target)];
+        let x = levenberg_marquardt_with_step(
+            |x| {
+                pipeline.params.enlarger.print_exposure = x[0].exp2() as f32;
+                let [r, g, b] = mean_rgb(&pipeline.print_film_density(target.clone()));
+                vec![(luminance(r, g, b) / MIDGRAY).max(1e-9).log2()]
+            },
+            x0,
+            1e-6,
+            50,
+            Some(0.05),
+        );
+        Ok(x[0].exp2())
+    }
 }
 
 /// Rec. 709 luminance of linear RGB.
@@ -1003,7 +1167,11 @@ fn luminance(r: f64, g: f64, b: f64) -> f64 {
 }
 
 /// The magenta and yellow that print the film at `point` (fractions of
-/// `frame`) neutral, keeping the print exposure: something that should be grey.
+/// `frame`) neutral: something that should be grey. The print exposure
+/// stays as it was. Like [`auto_print`], it's solved with the picked tone
+/// printed mid-grey and from no filtration: at the frame's own exposure a
+/// white wall prints near the paper's white, which passes for neutral at
+/// almost any filtration.
 pub fn neutral_print(
     film: Profile,
     print: Profile,
@@ -1014,21 +1182,13 @@ pub fn neutral_print(
 ) -> Result<PrintSettings, String> {
     let mut pipeline = balance_pipeline(film, print, params, data_dir)?;
     let density = frame_density(&pipeline, frame);
-    let target = patch(sample_point_rgb(&density, point.0, point.1, POINT_SIZE));
-    let x0 = vec![params.enlarger.m_filter_shift as f64, params.enlarger.y_filter_shift as f64];
-    let x = levenberg_marquardt_with_step(
-        |x| {
-            pipeline.set_print_filter_shifts(x[0], x[1]);
-            let [r, g, b] = mean_rgb(&pipeline.print_film_density(target.clone()));
-            let g = g.max(1e-6);
-            vec![(r - g) / g, (b - g) / g]
-        },
-        x0,
-        1e-6,
-        50,
-        Some(0.05),
-    );
-    Ok(PrintSettings { m_filter_shift: x[0], y_filter_shift: x[1], print_exposure: params.enlarger.print_exposure as f64 })
+    let picked = sample_point_rgb(&density, point.0, point.1, POINT_SIZE);
+    let range = pipeline.film_converter().density_range();
+    if !(0..3).all(|c| picked[c] < range[c] - OPAQUE_MARGIN) {
+        return Err("No light came through the film there: pick something grey in the picture.".into());
+    }
+    let neutral = print_grey(&mut pipeline, patch(picked))?;
+    Ok(PrintSettings { print_exposure: params.enlarger.print_exposure as f64, ..neutral })
 }
 
 #[cfg(test)]
@@ -1305,6 +1465,174 @@ mod tests {
                 assert_eq!(auto_on(paper, &from), own, "{paper} from {m} {y} {exposure}");
             }
         }
+    }
+
+    #[test]
+    fn picking_a_grey_finds_its_filtration_however_bright_it_prints() {
+        // A wall under a slightly warm light, from deep shadow to blown out,
+        // printed short (dense negative) or not, from any filtration: the
+        // solve at the frame's exposure gave Y +96 and M -52 Y -76 here.
+        let params = linear_params();
+        let axis = NeutralAxis::new(&portra(&params));
+        let converter = portra(&params).film_converter();
+        for paper in PAPERS {
+            let mut first: Option<PrintSettings> = None;
+            for stops in [0.0, -1.5, 1.5, 3.0] {
+                let wall = converter.forward(axis.density([stops + 0.15, stops, stops - 0.2]));
+                let frame = ImageBuf::from_data(20, 20, wall.repeat(400).iter().map(|v| from_f64(*v)).collect());
+                for (m, y, exposure) in [(0.0, 0.0, 1.0), (-60.0, -87.0, 0.36)] {
+                    let mut from = params.clone();
+                    (from.enlarger.m_filter_shift, from.enlarger.y_filter_shift, from.enlarger.print_exposure) = (m, y, exposure);
+                    let found = neutral_print(load("kodak_portra_400"), load(paper), &from, &data(), &frame, (0.5, 0.5)).unwrap();
+                    assert_eq!(found.print_exposure, exposure as f64, "the exposure is metered, not picked");
+                    let at = first.get_or_insert(found);
+                    // The film's layers differ in contrast a little along the scale.
+                    let off = (found.m_filter_shift - at.m_filter_shift).abs().max((found.y_filter_shift - at.y_filter_shift).abs());
+                    assert!(off < 3.0, "{paper} {stops} stops from {m}/{y}: {found:?} {at:?}");
+                }
+            }
+        }
+        let black = ImageBuf::from_data(20, 20, vec![from_f64(1e-7); 1200]);
+        assert!(neutral_print(load("kodak_portra_400"), load("kodak_portra_endura"), &params, &data(), &black, (0.5, 0.5)).is_err());
+    }
+
+    #[test]
+    fn a_dense_negative_prints_alike_on_every_paper() {
+        // Overexposed by stops, it prints at a third of the usual exposure
+        // or less: solved from the usual one, some papers' white passed for
+        // neutral and the filtration ran off into the hundreds.
+        let params = linear_params();
+        for film in ["kodak_gold_200", "fujifilm_superia_200", "harman_phoenix_200"] {
+            let at = |paper: &str, stops: f64| {
+                let mut pipeline = balance_pipeline(load(film), load(paper), &params, &data()).unwrap();
+                let target = patch(NeutralAxis::new(&pipeline).density([stops; 3]));
+                print_grey(&mut pipeline, target).unwrap()
+            };
+            for paper in PAPERS {
+                let normal = at(paper, 0.0);
+                for stops in [-3.0, 2.0, 4.0] {
+                    let found = at(paper, stops);
+                    let off = (found.m_filter_shift - normal.m_filter_shift).abs().max((found.y_filter_shift - normal.y_filter_shift).abs());
+                    assert!(off < 40.0, "{film} {paper} {stops}: {found:?} {normal:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lab_scanner_as_the_output_doesnt_change_the_papers_balance() {
+        let params = linear_params();
+        let frame = negative_of(&params, 60, 40, false, |x, y| {
+            let [r, g, b] = greys(0.3)(x, y);
+            [r * 1.2, g, b * 0.85]
+        });
+        let mut scanning = params.clone();
+        scanning.lab_scan.active = true;
+        assert_eq!(auto(&scanning, &frame), auto(&params, &frame));
+        let neutral = |p: &RuntimeParams| neutral_balance(load("kodak_portra_400"), load("kodak_portra_endura"), p, &data()).unwrap();
+        assert_eq!(neutral(&scanning), neutral(&params));
+    }
+
+    #[test]
+    fn the_lab_scanner_meters_the_picture_not_the_holder() {
+        let mut params = linear_params();
+        params.lab_scan.active = true;
+        let picture = negative_of(&params, 80, 60, false, greys(0.3));
+        let pipeline = portra(&params);
+        let alone = pipeline.meter_lab_scan(&picture, 0.0);
+        let (w, h) = (120u32, 100u32);
+        let mut held = ImageBuf::new(w, h);
+        held.data.iter_mut().for_each(|v| *v = from_f64(1e-5));
+        for y in 0..60 {
+            for x in 0..80 {
+                let i = (((y + 20) * w + x + 20) * 3) as usize;
+                held.data[i..i + 3].copy_from_slice(&picture.get(x, y));
+            }
+        }
+        let held = pipeline.meter_lab_scan(&held, 0.0);
+        assert!((held.density_stops - alone.density_stops).abs() < 0.15, "{} {}", held.density_stops, alone.density_stops);
+        for c in 0..3 {
+            assert!((held.color_stops[c] - alone.color_stops[c]).abs() < 0.05, "{:?} {:?}", held.color_stops, alone.color_stops);
+        }
+        assert!(held.guide.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn one_reading_serves_every_paper() {
+        let mut params = linear_params();
+        let frame = negative_of(&params, 60, 40, false, greys(0.3));
+        let film = || load("kodak_portra_400");
+        let bounds = PictureBounds::default();
+        let reading = FrameReading::new(film(), load("kodak_portra_endura"), &params, &data(), &frame).unwrap();
+        let key = FrameReading::key(&params);
+        params.film_render.convert.cast_fit = Some(ConvertCastFit { confidence: 1.0, ..reading.cast(&bounds) });
+        params.enlarger.m_filter_shift = 12.0;
+        assert_eq!(FrameReading::key(&params), key);
+        for paper in PAPERS {
+            let fresh = auto_print(film(), load(paper), &params, &data(), &frame, &bounds).unwrap();
+            assert_eq!(reading.auto_print(film(), load(paper), &params, &data(), &bounds).unwrap(), fresh, "{paper}");
+            let exposure = meter_print_exposure(film(), load(paper), &params, &data(), &frame, &bounds).unwrap();
+            assert_eq!(reading.print_exposure(film(), load(paper), &params, &data(), &bounds).unwrap(), exposure, "{paper}");
+        }
+        // The couplers a negative skips don't change it (a preset's, say).
+        let before = auto_print(film(), load(PAPERS[0]), &params, &data(), &frame, &bounds).unwrap();
+        params.film_render.dir_couplers.amount = 2.0;
+        assert_eq!(auto_print(film(), load(PAPERS[0]), &params, &data(), &frame, &bounds).unwrap(), before);
+        params.film_render.base.cyan = 1.1;
+        assert_ne!(FrameReading::key(&params), key, "another base is another reading");
+    }
+
+    #[test]
+    fn reading_a_negative_prints_it_as_auto_does() {
+        let params = linear_params();
+        let frame = negative_of(&params, 100, 60, true, |x, y| {
+            let [r, g, b] = greys(0.3)(x, y);
+            [r * 1.2, g, b * 0.85]
+        });
+        let (film, paper) = (|| load("kodak_portra_400"), || load("kodak_portra_endura"));
+        let mut read = params.clone();
+        // Whatever the enlarger and the last cast fit were.
+        (read.enlarger.m_filter_shift, read.enlarger.y_filter_shift, read.enlarger.print_exposure) = (-60.0, -87.0, 0.36);
+        let found = read_and_print(film(), paper(), &mut read, &data(), &frame, None).unwrap();
+        assert!(found.metered && found.found.verdict.found);
+        let auto = auto_print(film(), paper(), &read, &data(), &frame, &found.bounds).unwrap();
+        assert_eq!(read.enlarger.m_filter_shift, auto.m_filter_shift as f32);
+        assert_eq!(read.enlarger.y_filter_shift, auto.y_filter_shift as f32);
+        assert_eq!(read.enlarger.print_exposure, auto.print_exposure as f32);
+        let mut again = read.clone();
+        read_and_print(film(), paper(), &mut again, &data(), &frame, None).unwrap();
+        assert_eq!(serde_json::to_string(&again).unwrap(), serde_json::to_string(&read).unwrap(), "reading again changes nothing");
+        // Clear film alone: nothing to meter, so the film's neutral print
+        // at the exposure it had.
+        let converter = portra(&params).film_converter();
+        let clear = ImageBuf::from_data(60, 40, converter.forward([0.0; 3]).repeat(2400).iter().map(|v| from_f64(*v)).collect());
+        let mut blank = params.clone();
+        blank.enlarger.print_exposure = 0.7;
+        assert!(!read_and_print(film(), paper(), &mut blank, &data(), &clear, None).unwrap().metered);
+        assert!(blank.enlarger.print_exposure == 0.7 && blank.enlarger.m_filter_shift.abs() < 20.0);
+    }
+
+    #[test]
+    fn a_holder_wider_than_the_picture_doesnt_hide_a_negative() {
+        // A 6x6 frame in a wide mask: inside the margin a fifth is holder.
+        let params = linear_params();
+        let film = load("kodak_portra_400");
+        let scan = scanned_negative(&params);
+        let (w, h) = (200u32, 120u32);
+        let mut held = ImageBuf::new(w, h);
+        held.data.iter_mut().for_each(|v| *v = from_f64(1e-5));
+        let converter = crate::convert::FilmConverter::new(&film, &params).unwrap();
+        let clear = converter.forward([0.0; 3]).map(|v| v * 0.6);
+        for y in 6..114 {
+            for x in 36..164 {
+                // Clear film all round, the picture inside it.
+                let p = if (46..154).contains(&x) && (20..100).contains(&y) { scan.get(10 + (x - 46) / 2, (y - 20) / 2) } else { clear.map(from_f64) };
+                let i = ((y * w + x) * 3) as usize;
+                held.data[i..i + 3].copy_from_slice(&p);
+            }
+        }
+        let found = detect_base(&film, &params, &held, None).unwrap();
+        assert!(found.verdict.found && found.looks_negative, "{:?}", found.verdict);
     }
 
     #[test]

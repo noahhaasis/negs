@@ -128,6 +128,8 @@ impl LabMeter {
 
     /// Compute `LabMeter` from an image of scene-exposure stops (`[r, g, b]`
     /// per pixel, already inverted for negatives or `log2(rgb/0.18)` for slides).
+    /// Pixels that aren't finite are no part of the picture (a scanned
+    /// negative's holder and rebate) and aren't metered.
     pub fn from_stops_image(stops: &ImageBuf, is_bw: bool) -> Self {
         let w = stops.width as usize;
         let h = stops.height as usize;
@@ -148,7 +150,7 @@ impl LabMeter {
                     + 0.0722 * b.clamp(-12.0, 14.0).exp2();
                 luma[i] = y_lin.max(1e-12).log2();
             } else {
-                luma[i] = 0.0;
+                luma[i] = f64::NAN;
             }
         }
 
@@ -164,6 +166,9 @@ impl LabMeter {
             let ny = ((y as f64 + 0.5) / h as f64 - 0.5) * (h as f64 / max_dim);
             let ny2 = ny * ny;
             for x in 0..w {
+                if luma[y * w + x].is_nan() {
+                    continue;
+                }
                 let nx = ((x as f64 + 0.5) / w as f64 - 0.5) * (w as f64 / max_dim);
                 let weight = CENTER_WEIGHT_FLOOR
                     + (1.0 - CENTER_WEIGHT_FLOOR) * (-(nx * nx + ny2) * inv_2sigma2).exp();
@@ -181,7 +186,9 @@ impl LabMeter {
             estimate_color_cast(stops, &luma, density_stops)
         };
 
-        // 3. Downsampled blurred luminance guide for HyperTone.
+        // 3. Downsampled blurred luminance guide for HyperTone; what isn't
+        //    picture is as bright as the picture, so its edge isn't dodged.
+        luma.iter_mut().filter(|v| v.is_nan()).for_each(|v| *v = density_stops);
         let (guide_w, guide_h, mut guide_f64) = downsample_luma(&luma, w, h, GUIDE_MAX_LONG as usize);
         let sigma = (guide_w.min(guide_h) as f64 * GUIDE_SIGMA_FRAC).max(1.0);
         gaussian_blur_2d(&mut guide_f64, guide_w, guide_h, sigma);
@@ -248,7 +255,7 @@ fn estimate_color_cast(stops: &ImageBuf, luma: &[f64], mid_luma: f64) -> [f64; 3
         for (i, px) in stops.data.chunks_exact(3).enumerate() {
             let y = luma[i];
             // Ignore extreme clipped highlights or deep blocked shadows.
-            if (y - mid_luma).abs() > 2.8 {
+            if y.is_nan() || (y - mid_luma).abs() > 2.8 {
                 continue;
             }
             let r = px[0] as f64;
