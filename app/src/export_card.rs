@@ -799,7 +799,8 @@ fn render_row(row: Row, extra: Option<AnyElement>, focused: Option<usize>, theme
     let (word_font, word_size) = word;
     let mut line = div().flex().flex_wrap().items_center().gap_x(px(14.0)).gap_y(px(4.0)).flex_1().min_w_0();
     if row.ticks {
-        line = div().flex().flex_col().gap(px(5.0)).flex_1().min_w_0().pt(px(2.0));
+        // Each tick box with its words, as wide as they are: the focus box hugs them.
+        line = div().flex().flex_col().items_start().gap(px(5.0)).flex_1().min_w_0().pt(px(2.0));
     }
     let any_focus = focused.is_some();
     for (i, w) in row.words.into_iter().enumerate() {
