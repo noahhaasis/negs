@@ -206,6 +206,12 @@ fn decode_with_fallback(
     }
 }
 
+/// True when [`RawDecoderPreference::Auto`] tries Apple RAW before rawler on
+/// this target and feature set.
+pub const fn prefers_apple_raw() -> bool {
+    cfg!(all(target_os = "macos", feature = "apple-raw"))
+}
+
 /// On macOS Auto tries Apple RAW 9, Apple RAW 8, then rawler, per file.
 /// Unsupported versions and incompatible renders permit fallback; I/O and
 /// resource failures remain errors. Apple stays within those two Apple versions;

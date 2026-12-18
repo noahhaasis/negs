@@ -446,3 +446,51 @@ fn compact_linear_raw_sensor_matches_full_decode_on_bundled_dng() {
         }
     }
 }
+
+#[test]
+fn export_source_open_path_matches_load_image_colour_on_bundled_dng() {
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/sample/DSC_6377.dng");
+    if !sample.exists() {
+        return;
+    }
+    let wb = RawWhiteBalance::default();
+    let lens = LensCorrection::default();
+    let interp = spektrafilm_io::InputInterpretation::default();
+    let whole = spektrafilm_io::load_image_colour(
+        &sample,
+        spektrafilm_io::Formats::Any,
+        wb,
+        lens,
+        &interp,
+    )
+    .unwrap();
+    let (tiled, tiled_colour, _) = ExportSource::open_path(
+        &sample,
+        wb,
+        lens,
+        &interp,
+        spektrafilm_core::tiled_export::COMPACT_RAW_MIN_PIXELS,
+    )
+    .unwrap();
+    assert_eq!(tiled_colour, whole.colour, "tiled export must use the same RAW decoder as whole render");
+    assert_eq!(tiled.full_size(), (whole.image.width, whole.image.height));
+    let (fw, fh) = tiled.full_size();
+    for (ox, oy, w, h) in [(0, 0, 128, 128), (1234, 987, 128, 128), (fw - 128, fh - 128, 128, 128)] {
+        let rect = tiled.extract_rect(ox, oy, w, h).unwrap();
+        for ly in 0..h as usize {
+            for lx in 0..w as usize {
+                let ti = (ly * w as usize + lx) * 3;
+                let fi = ((oy as usize + ly) * fw as usize + (ox as usize + lx)) * 3;
+                for c in 0..3 {
+                    assert_eq!(
+                        to_f32(rect.data[ti + c]).to_bits(),
+                        to_f32(whole.image.data[fi + c]).to_bits(),
+                        "open_path vs load_image_colour mismatch at ({}, {}, ch={c})",
+                        ox as usize + lx,
+                        oy as usize + ly
+                    );
+                }
+            }
+        }
+    }
+}
