@@ -231,15 +231,22 @@ pub const UPSAMPLING: &str = "settings.rgb_to_raw_method";
 
 /// A saved edit's params on today's defaults. A session from before lens
 /// corrections was developed without them, so they stay off and its crop
-/// keeps its place. Athanor beta 2 (0.21.0) was replaced by beta 2.1, which
-/// its edits now develop with.
+/// keeps its place. Replaced upsamplers (earlier Athanor 2026 betas and
+/// Arctic alpha 02) switch to their current successors.
 pub fn restored_params(defaults: &Value, saved: &Value, nullable: &[String]) -> Value {
     let mut params = json::restoring(defaults, saved, nullable);
     if json::get(saved, LENS_CORRECTION).is_null() {
         json::set(&mut params, LENS_CORRECTION, Value::Bool(false));
     }
-    if json::get(&params, UPSAMPLING).as_str() == Some("athanor2026beta2") {
-        json::set(&mut params, UPSAMPLING, Value::String("athanor2026beta2_1".into()));
+    if let Some(method) = json::get(&params, UPSAMPLING).as_str() {
+        let replacement = match method {
+            "arctic2026alpha02" => Some("arctic2026beta04"),
+            "athanor2026beta1" | "athanor2026beta2" | "athanor2026beta2_1" => Some("athanor2027"),
+            _ => None,
+        };
+        if let Some(next) = replacement {
+            json::set(&mut params, UPSAMPLING, Value::String(next.into()));
+        }
     }
     params
 }
@@ -920,7 +927,7 @@ pub fn option_title(option: &str) -> String {
         "hanatos2025" => "Hanatos 2025",
         "arctic2026beta04" => "Arctic 2026 (Beta 04)",
         "mallett2019" => "Mallett 2019",
-        "athanor2026beta2_1" => "Athanor 2026 (Beta 2.1)",
+        "athanor2027" => "Athanor 2027",
         "frontier" => "Frontier",
         "noritsu" => "Noritsu",
         "neutral" => "Neutral",
@@ -1209,7 +1216,7 @@ pub const ADJUSTMENT_GROUPS: &[AdjustmentGroup] = &[
             choice("Output gamut", "io.output_gamut_compress.algorithm", &["off", "oklch", "oklrab", "cam16ucs", "aces_rgc"]),
             choice("Input gamut", "io.input_gamut_compress.algorithm", &["off", "xy"]),
             toggle("CAT16 adaptation", "settings.use_cat16"),
-            choice("Spectral upsampling", "settings.rgb_to_raw_method", &["hanatos2025", "arctic2026beta04", "mallett2019", "athanor2026beta2_1"]),
+            choice("Spectral upsampling", "settings.rgb_to_raw_method", &["hanatos2025", "arctic2026beta04", "mallett2019", "athanor2027"]),
         ],
     },
 ];
@@ -1294,10 +1301,14 @@ mod tests {
     }
 
     #[test]
-    fn athanor_beta2_edits_get_beta2_1() {
+    fn old_athanor_edits_get_athanor2027() {
         let defaults = serde_json::json!({"settings": {"rgb_to_raw_method": "hanatos2025"}});
-        let old = serde_json::json!({"settings": {"rgb_to_raw_method": "athanor2026beta2"}});
-        assert_eq!(json::get(&restored_params(&defaults, &old, &[]), UPSAMPLING), "athanor2026beta2_1");
+        for old_method in ["athanor2026beta1", "athanor2026beta2", "athanor2026beta2_1"] {
+            let old = serde_json::json!({"settings": {"rgb_to_raw_method": old_method}});
+            assert_eq!(json::get(&restored_params(&defaults, &old, &[]), UPSAMPLING), "athanor2027");
+        }
+        let arctic = serde_json::json!({"settings": {"rgb_to_raw_method": "arctic2026alpha02"}});
+        assert_eq!(json::get(&restored_params(&defaults, &arctic, &[]), UPSAMPLING), "arctic2026beta04");
     }
     use serde_json::json;
 

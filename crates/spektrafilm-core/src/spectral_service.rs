@@ -74,7 +74,7 @@ pub struct UpsamplingMethod {
 }
 
 /// The methods Negs ships: experimental 28bf883's default and its two GUI
-/// options, and Athanor 2026 beta 2.1 (Paulo Cunha Martins, Alchemy Color),
+/// options, and Athanor 2027 (Paulo Cunha Martins, Alchemy Color),
 /// which uses Arctic's format. The descriptors are hard-coded; a test checks them against the
 /// `.toml` sidecars shipped next to each `.npy`.
 pub const UPSAMPLING_METHODS: [UpsamplingMethod; 4] = [
@@ -94,8 +94,8 @@ pub const UPSAMPLING_METHODS: [UpsamplingMethod; 4] = [
         kind: LutKind::Reflectance { scene_illuminant: "D65" },
     },
     UpsamplingMethod {
-        identifier: "athanor2026beta2_1",
-        file: "athanor2026beta2_1_reflectance_xy_tc.npy",
+        identifier: "athanor2027",
+        file: "athanor2027_reflectance_xy_tc.npy",
         kind: LutKind::Reflectance { scene_illuminant: "D65" },
     },
 ];
@@ -106,7 +106,7 @@ pub const UPSAMPLING_METHODS: [UpsamplingMethod; 4] = [
 pub fn canonical_upsampling_identifier(identifier: &str) -> &str {
     match identifier {
         "arctic2026alpha02" => "arctic2026beta04",
-        "athanor2026beta2" => "athanor2026beta2_1",
+        "athanor2026beta1" | "athanor2026beta2" | "athanor2026beta2_1" => "athanor2027",
         other => other,
     }
 }
@@ -115,7 +115,7 @@ pub fn canonical_upsampling_identifier(identifier: &str) -> &str {
 ///
 /// `arctic2026alpha02`, which upstream deleted along with its LUT, resolves
 /// to its successor `arctic2026beta04` so saved settings keep rendering, and
-/// Athanor beta 2 (Negs 0.21.0) to beta 2.1, which replaced it.
+/// earlier Athanor 2026 betas resolve to Athanor 2027, which replaced them.
 pub fn upsampling_method(identifier: &str) -> Result<&'static UpsamplingMethod, String> {
     let identifier = canonical_upsampling_identifier(identifier);
     UPSAMPLING_METHODS
@@ -527,10 +527,12 @@ mod tests {
             upsampling_method("arctic2026alpha02").unwrap().identifier,
             "arctic2026beta04"
         );
-        assert_eq!(
-            upsampling_method("athanor2026beta2").unwrap().identifier,
-            "athanor2026beta2_1"
-        );
+        for old in ["athanor2026beta1", "athanor2026beta2", "athanor2026beta2_1"] {
+            assert_eq!(
+                upsampling_method(old).unwrap().identifier,
+                "athanor2027"
+            );
+        }
         assert!(upsampling_method("jakob2019").is_err());
     }
 }

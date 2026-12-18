@@ -291,7 +291,7 @@ object HelpTexts {
         "settings.use_cat16" to
             "Adapts the photograph’s white to the light the film was characterised in, with CAT16. Off uses CAT02.",
         "settings.rgb_to_raw_method" to
-            "How each colour is turned into the spectrum of light the film is exposed to. Hanatos 2025 covers every visible colour; Mallett 2019 only sRGB, clipping the rest; Arctic 2026 is a newer method in testing; Athanor 2026, also in testing, is built from measured colour charts and skin.",
+            "How each colour is turned into the spectrum of light the film is exposed to. Hanatos 2025 covers every visible colour; Mallett 2019 only sRGB, clipping the rest; Arctic 2026 is a newer method in testing; Athanor 2027 is built from measured colour charts and skin.",
     )
 
     val GROUPS: Map<String, String> = mapOf(

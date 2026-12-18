@@ -132,6 +132,9 @@ pub fn import(text: &str, data_dir: &Path) -> Result<Preset, String> {
     let paper_stock = load_stock(data_dir, &paper, true)?;
     let mut params = translate(&state)?;
     check(&state, &params)?;
+    params.settings.rgb_to_raw_method =
+        crate::spectral_service::canonical_upsampling_identifier(&params.settings.rgb_to_raw_method)
+            .to_string();
     params.film_render.development_time = listed_time(&film_stock, params.film_render.development_time);
     params.print_render.development_time = listed_time(&paper_stock, params.print_render.development_time);
     Ok(Preset { film, paper, params })
@@ -765,6 +768,17 @@ mod tests {
         assert_eq!(preset.params.enlarger.print_exposure, 1.5);
         assert!(preset.params.io.scan_film);
         assert_eq!(preset.params.io.raw_white_balance.mode, spektrafilm_io::RawWhiteBalanceMode::AsShot);
+    }
+
+    #[test]
+    fn replaced_upsamplers_canonicalise_on_import() {
+        for old in ["athanor2026beta1", "athanor2026beta2", "athanor2026beta2_1"] {
+            let text = format!(r#"{{"input_image": {{"rgb_to_raw_method": "{old}"}}}}"#);
+            let preset = import(&text, &data_dir()).unwrap_or_else(|e| panic!("{old}: {e}"));
+            assert_eq!(preset.params.settings.rgb_to_raw_method, "athanor2027");
+        }
+        let preset = import(r#"{"input_image": {"rgb_to_raw_method": "arctic2026alpha02"}}"#, &data_dir()).unwrap();
+        assert_eq!(preset.params.settings.rgb_to_raw_method, "arctic2026beta04");
     }
 
     #[test]

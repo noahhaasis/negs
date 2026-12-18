@@ -571,6 +571,17 @@ impl EditDefaults {
         if !post.is_null() {
             restored.params.set_at("post", post.clone());
         }
+        // Replaced upsamplers switch to their current successors.
+        if let Some(method) = restored.params.at("settings.rgb_to_raw_method").as_str() {
+            let replacement = match method {
+                "arctic2026alpha02" => Some("arctic2026beta04"),
+                "athanor2026beta1" | "athanor2026beta2" | "athanor2026beta2_1" => Some("athanor2027"),
+                _ => None,
+            };
+            if let Some(next) = replacement {
+                restored.params.set_at("settings.rgb_to_raw_method", Json::string(next));
+            }
+        }
         restored
     }
 
@@ -765,5 +776,24 @@ mod tests {
         assert_eq!(next.params.at("io.rotate_cw"), &Json::Number(0.0));
         assert_eq!(next.params.at("io.flip"), &Json::Bool(false));
         assert_eq!(next.brightness_match, None);
+    }
+
+    #[test]
+    fn restored_sidecars_upgrade_replaced_upsamplers() {
+        let mut table = table();
+        table.params.set_at("settings.rgb_to_raw_method", Json::string("hanatos2025"));
+        let defaults = EditDefaults::for_table(&table);
+        for old in ["athanor2026beta1", "athanor2026beta2", "athanor2026beta2_1"] {
+            let mut saved = EditState::from_table(&table);
+            saved.params.set_at("settings.rgb_to_raw_method", Json::string(old));
+            let restored = defaults.restored(&saved);
+            assert_eq!(restored.params.at("settings.rgb_to_raw_method"), &Json::string("athanor2027"));
+        }
+        let mut saved = EditState::from_table(&table);
+        saved.params.set_at("settings.rgb_to_raw_method", Json::string("arctic2026alpha02"));
+        assert_eq!(
+            defaults.restored(&saved).params.at("settings.rgb_to_raw_method"),
+            &Json::string("arctic2026beta04")
+        );
     }
 }

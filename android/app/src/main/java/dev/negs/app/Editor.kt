@@ -266,6 +266,14 @@ class Editor(app: Application) : AndroidViewModel(app) {
         val film = if (loaded.stock(saved.film) != null) saved.film else edit.film
         val paper = if (loaded.stock(saved.paper) != null) saved.paper else edit.paper
         var params = mergeJsonObjects(loaded.defaults, saved.params)
+        val upsampler = when (params.at("settings.rgb_to_raw_method").text()) {
+            "arctic2026alpha02" -> "arctic2026beta04"
+            "athanor2026beta1", "athanor2026beta2", "athanor2026beta2_1" -> "athanor2027"
+            else -> null
+        }
+        if (upsampler != null) {
+            params = params.with("settings.rgb_to_raw_method", upsampler.json())
+        }
         if (saved.matchEnabled && saved.raw) {
             params = params.with("prep.exposure_ev", saved.matchOffset.coerceIn(-3.0, 3.0).json())
         }
