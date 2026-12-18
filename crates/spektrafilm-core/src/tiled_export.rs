@@ -137,7 +137,15 @@ impl ExportSource {
     ) -> Result<(Self, InputColour, bool)> {
         if spektrafilm_io::is_raw(path) {
             wb.validate()?;
-            if let Some(sensor) = CompactRawSensor::try_open_path(path, wb, lens, compact_min_pixels)? {
+            // On macOS builds with Apple RAW enabled, whole-frame `render`
+            // decodes RAWs through `RawDecoderPreference::Auto` (Apple RAW,
+            // falling back to rawler), whereas `CompactRawSensor` always uses
+            // rawler. Skip the compact rawler fast-path there so tiled exports
+            // match whole-frame renders for RAWs of every size; Android, Linux
+            // and Windows keep bounded `CompactRawSensor`.
+            if !spektrafilm_io::raw::prefers_apple_raw()
+                && let Some(sensor) = CompactRawSensor::try_open_path(path, wb, lens, compact_min_pixels)?
+            {
                 let colour = InputColour::raw(sensor.decoder_name());
                 let lens_supported = sensor.lens_correction_supported();
                 return Ok((Self::CompactRaw(sensor), colour, lens_supported));

@@ -68,7 +68,7 @@ fn run_whole(
             lens_correction: LensCorrection::default(),
             max_long_side: 0,
         },
-        RawDecoderPreference::Rawler,
+        RawDecoderPreference::Auto,
     )
     .unwrap();
     let t_dec = t0.elapsed();
