@@ -291,6 +291,48 @@ impl Path {
     }
 }
 
+/// Coverage of a slice of non-erase paint strokes on `grid`, over their tight
+/// bounding box; `None` if nothing in `grid` is covered.
+pub fn paint_coverage(strokes: &[Stroke], grid: &Grid) -> Option<Coverage> {
+    let paths: Vec<_> = strokes.iter().filter(|s| !s.erase).map(|s| Path::new(s, grid)).collect();
+    let painted = paths.iter().map(Path::bounds).reduce(|a, b| {
+        [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+    })?;
+    let rect = grid.rect(painted[0], painted[1], painted[2], painted[3])?;
+    let mut out = Coverage { rect, values: vec![0.0; rect.2 as usize * rect.3 as usize] };
+    for path in &paths {
+        let b = path.bounds();
+        let Some(drawn) = grid.rect(b[0], b[1], b[2], b[3]).and_then(|r| intersect(r, rect)) else { continue };
+        let stroke = path.draw(grid, drawn);
+        let (dx, dy, dw, _) = drawn;
+        for (j, row) in stroke.values.chunks(dw as usize).enumerate() {
+            let start = (dy - rect.1 + j as u32) as usize * rect.2 as usize + (dx - rect.0) as usize;
+            for (o, s) in out.values[start..start + dw as usize].iter_mut().zip(row) {
+                *o = o.max(*s);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Multiplies `out` in place by `(1 - s)` for each erase stroke in `strokes`.
+pub fn apply_erases(out: &mut Coverage, erases: &[Stroke], grid: &Grid) {
+    let rect = out.rect;
+    for s in erases {
+        let path = Path::new(s, grid);
+        let b = path.bounds();
+        let Some(drawn) = grid.rect(b[0], b[1], b[2], b[3]).and_then(|r| intersect(r, rect)) else { continue };
+        let stroke = path.draw(grid, drawn);
+        let (dx, dy, dw, _) = drawn;
+        for (j, row) in stroke.values.chunks(dw as usize).enumerate() {
+            let start = (dy - rect.1 + j as u32) as usize * rect.2 as usize + (dx - rect.0) as usize;
+            for (o, e) in out.values[start..start + dw as usize].iter_mut().zip(row) {
+                *o *= 1.0 - *e;
+            }
+        }
+    }
+}
+
 fn brush(strokes: &[Stroke], grid: &Grid) -> Option<Coverage> {
     let paths: Vec<_> = strokes.iter().map(|s| (Path::new(s, grid), s.erase)).collect();
     // Only what is painted can be rubbed out.

@@ -460,6 +460,13 @@ struct Session {
     /// The last light frame read for a negative's flat field, under its
     /// [`light_frame_key`], or why it couldn't be: read once, not per render.
     light_frame: Option<(String, std::result::Result<std::sync::Arc<flat_field::FlatField>, String>)>,
+    /// Pre-Prep edge guide for the held source, built lazily when a brush
+    /// adjustment asks for `edges: true`, keyed by
+    /// `(source_loads, input_color_space, input_cctf_decoding)`.
+    edge_guide: Option<((u64, String, bool), std::sync::Arc<spektrafilm_math::edge_mask::EdgeGuide>)>,
+    /// Guided-filter coefficients cached per brush stroke list against
+    /// `edge_guide`, so changing `stops`, `on`, film, paper, or Prep reuses them.
+    edge_brushes: spektrafilm_core::dodge_burn::EdgeBrushCache,
 }
 
 /// A read-as tile's base detection: at `point` when the base was picked
@@ -756,6 +763,8 @@ impl Session {
             self.lab_meter = None;
             self.negative_frame = None;
             self.negative_reading = None;
+            self.edge_guide = None;
+            self.edge_brushes.clear();
             self.source_loads += 1;
             if let Some(backend) = &self.backend {
                 backend.release_film_cache();
@@ -827,8 +836,44 @@ impl Session {
             self.prepared_photo = Default::default();
             self.prepared_interactive = Default::default();
             self.thumbnail_source = None;
+            self.edge_guide = None;
+            self.edge_brushes.clear();
             self.source_loads += 1;
         }
+    }
+
+    /// Prepares `adjustments` for the held source, lazily building and caching
+    /// the pre-Prep [`EdgeGuide`] and per-brush guided-filter coefficients when
+    /// any brush adjustment has `edges: true`.
+    fn prepare_dodge_burn(
+        &mut self,
+        adjustments: &[Adjustment],
+        params: &RuntimeParams,
+    ) -> Option<DodgeBurn> {
+        let db = DodgeBurn::new(adjustments)?;
+        if !db.needs_guide() {
+            return Some(db);
+        }
+        let key = (
+            self.source_loads,
+            params.io.input_color_space.clone(),
+            params.io.input_cctf_decoding,
+        );
+        let guide = match &self.edge_guide {
+            Some((k, g)) if *k == key => std::sync::Arc::clone(g),
+            _ => {
+                let source = &self.source.as_ref().unwrap().image;
+                let g = std::sync::Arc::new(spektrafilm_math::edge_mask::EdgeGuide::from_image(
+                    source,
+                    &params.io.input_color_space,
+                    params.io.input_cctf_decoding,
+                ));
+                self.edge_guide = Some((key, std::sync::Arc::clone(&g)));
+                self.edge_brushes.clear();
+                g
+            }
+        };
+        Some(db.with_edges(guide, Some(&mut self.edge_brushes)))
     }
 
     /// The held source's [`Source::flat_answer`].
@@ -1014,7 +1059,13 @@ impl Session {
         let key = preview_pipeline_cache_key(&film, &paper, &params);
         let (calibrated, cached) =
             self.pipelines.get_or_build(&key, false, || build_pipeline(data, &film, &paper, &params))?;
-        let mut pipeline = calibrated.clone().with_params((*params).clone()).with_dodge_burn(DodgeBurn::new(dodge_burn));
+        let mut pipeline = calibrated.clone().with_params((*params).clone());
+        let prepared_db = if own_decode {
+            DodgeBurn::new(dodge_burn)
+        } else {
+            self.prepare_dodge_burn(dodge_burn, &params)
+        };
+        pipeline = pipeline.with_dodge_burn(prepared_db);
         if let Some(metering) = metering {
             pipeline = pipeline.with_metering_preview(metering);
         }
@@ -1619,6 +1670,8 @@ impl Session {
                 self.thumbnail_wb_sources.clear();
                 self.negative_frame = None;
                 self.negative_reading = None;
+                self.edge_guide = None;
+                self.edge_brushes.clear();
                 self.source = None;
                 self.metering = None;
                 self.lab_meter = None;
@@ -1840,7 +1893,7 @@ impl Session {
                 let before_build = started.elapsed();
                 let (calibrated, cached_pipeline) =
                     self.pipelines.get_or_build(&key, true, || build_pipeline(data, &film, &paper, &params))?;
-                let mut pipeline = calibrated.clone().with_params((*params).clone()).with_dodge_burn(DodgeBurn::new(&dodge_burn));
+                let mut pipeline = calibrated.clone().with_params((*params).clone());
                 let pipeline_ms = (started.elapsed() - before_build).as_secs_f64() * 1000.0;
                 if let Some(metering) = &self.metering {
                     pipeline = pipeline.with_metering_preview(metering.clone());
@@ -1916,6 +1969,7 @@ impl Session {
                         pipeline = pipeline.with_lab_meter(std::sync::Arc::clone(m));
                     }
                 }
+                pipeline = pipeline.with_dodge_burn(self.prepare_dodge_burn(&dodge_burn, &params));
                 self.refresh_backend();
                 let source_entry = self.source.as_ref().unwrap();
                 let source = &source_entry.image;
@@ -3002,6 +3056,126 @@ mod tests {
         // Off again, as if never there.
         ask(&mut session, shoot(&[], None));
         assert_eq!((at(360, 144, 96), at(360, 300, 200)), (plain_under, plain_far));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn edge_following_reaches_every_render_and_caches_coefficients() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let dir = std::env::temp_dir().join(format!("negs-edge-burn-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, preview) = (dir.join("input.png"), dir.join("preview.rgba"));
+        let (w, h) = (360u32, 240u32);
+        // Bright blue sky on top half, dark roof on bottom half.
+        let pixels = (0..w * h)
+            .flat_map(|i| {
+                let y = i / w;
+                let rgb = if y < h / 2 { [0.16, 0.36, 0.76] } else { [0.025, 0.022, 0.02] };
+                rgb.map(|v| v as spektrafilm_math::Scalar)
+            })
+            .collect();
+        spektrafilm_io::save_image(&ImageBuf::from_data(w, h, pixels), &input, None).unwrap();
+        let make_burn = |stops: f64| -> Vec<Adjustment> {
+            serde_json::from_value(json!([{
+                "stops": stops,
+                "edges": true,
+                "shape": {
+                    "kind": "brush",
+                    "strokes": [{"points": [[0.1, 0.38], [0.9, 0.38]], "radius": 0.25, "softness": 0.7}]
+                }
+            }]))
+            .unwrap()
+        };
+        let burn = make_burn(1.5);
+        let shoot = |dodge_burn: &[Adjustment], scale: Option<f32>| {
+            let Command::Render { mut params, input, source_generation, film, paper, limit_preview, preview_path, crop, max_source_pixels, retain_output, .. } =
+                render(&input, &preview, None, None, None) else { unreachable!() };
+            params.film_render.grain.active = false;
+            params.print_render.glare.active = false;
+            params.prep.highlights = -40.0;
+            params.prep.shadows = 30.0;
+            Command::Render { input, source_generation, film, paper, params, limit_preview, preview_path, interactive_scale: scale,
+                crop, max_source_pixels, retain_output, repairs: vec![], dodge_burn: dodge_burn.to_vec() }
+        };
+        let mut session = Session::default();
+        let mut id = 0;
+        let mut ask = |session: &mut Session, command: Command| {
+            id += 1;
+            (id, session.handle(Request { id, command }, &data).unwrap())
+        };
+        let at = |width: usize, x: usize, y: usize| {
+            let rgba = std::fs::read(&preview).unwrap();
+            i32::from(rgba[(y * width / 360 * width + x * width / 360) * 4 + 1])
+        };
+
+        let (_, _) = ask(&mut session, shoot(&[], None));
+        let (plain_sky, plain_roof) = (at(360, 180, 90), at(360, 180, 145));
+        assert!(session.edge_guide.is_none(), "guide not built without edges: true");
+
+        let (_, _) = ask(&mut session, shoot(&burn, None));
+        let (burned_sky, burned_roof) = (at(360, 180, 90), at(360, 180, 145));
+        assert!(burned_sky < plain_sky - 25, "sky burned: {burned_sky} vs {plain_sky}");
+        assert!((burned_roof - plain_roof).abs() <= 2, "roof untouched: {burned_roof} vs {plain_roof}");
+        assert!(session.edge_guide.is_some());
+        assert_eq!(session.edge_brushes.len(), 1);
+
+        // Changing stops alone must reuse cached coefficients (no extra cache entry).
+        ask(&mut session, shoot(&make_burn(0.8), None));
+        assert_eq!(session.edge_brushes.len(), 1);
+
+        // Interactive scale reuses the same guide & coefficients.
+        ask(&mut session, shoot(&burn, Some(0.5)));
+        assert!((at(180, 180, 90) - burned_sky).abs() <= 3);
+        assert!((at(180, 180, 145) - plain_roof).abs() <= 3);
+
+        // Saved whole render matches tiled export (even with Prep active!).
+        let (burned_id, _) = ask(&mut session, shoot(&burn, None));
+        let (saved, tiled) = (dir.join("saved.png"), dir.join("tiled.png"));
+        ask(&mut session, serde_json::from_value(json!({"command": "save", "render_id": burned_id, "output": saved})).unwrap());
+        let Command::Render { params, .. } = shoot(&burn, None) else { unreachable!() };
+        ask(&mut Session::default(), serde_json::from_value(json!({
+            "command": "export_tiled", "input": input, "film": "kodak_portra_400",
+            "paper": "kodak_portra_endura", "params": params, "output": tiled,
+            "dodge_burn": burn, "target_tile_pixels": 65536
+        })).unwrap());
+        let read = |path: &Path| image::open(path).unwrap().to_rgb8().into_raw();
+        let (saved, tiled) = (read(&saved), read(&tiled));
+        let worst = saved.iter().zip(&tiled).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 1, "tiled edge-following export differs from whole by {worst}");
+
+        // Thumbnail route also applies edge-following mask.
+        let thumb = |session: &mut Session, dodge_burn: &[Adjustment]| {
+            let path = dir.join("thumb_edge.rgba");
+            session
+                .handle(
+                    Request {
+                        id: 950,
+                        command: Command::Thumbnail {
+                            input: input.clone(),
+                            source_generation: 1,
+                            film: "kodak_portra_400".into(),
+                            paper: "kodak_portra_endura".into(),
+                            params: Box::default(),
+                            long_side: 180,
+                            preview_path: path.clone(),
+                            crop: None,
+                            preset: None,
+                            reduced_decode: false,
+                            decode_only: false,
+                            preview_colour_space: false,
+                            read_negative: None,
+                            auto_negative: None,
+                            repairs: vec![],
+                            dodge_burn: dodge_burn.to_vec(),
+                        },
+                    },
+                    &data,
+                )
+                .unwrap();
+            std::fs::read(path).unwrap()
+        };
+        assert_ne!(thumb(&mut session, &burn), thumb(&mut session, &[]));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 

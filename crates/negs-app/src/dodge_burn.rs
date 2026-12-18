@@ -44,6 +44,9 @@ pub struct Adjustment {
     pub on: bool,
     #[serde(default = "print")]
     pub acts: String,
+    /// Keep brush strokes to edges in the photograph.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edges: bool,
     pub shape: Shape,
     /// What a newer version keeps with an adjustment.
     #[serde(flatten)]
@@ -89,7 +92,7 @@ impl Tool {
 
 impl Adjustment {
     pub fn new(stops: f64, shape: Shape) -> Self {
-        Self { stops: clamp_stops(stops), on: true, acts: print(), shape, other: Map::new() }
+        Self { stops: clamp_stops(stops), on: true, acts: print(), edges: false, shape, other: Map::new() }
     }
 
     /// "Burn 0.7", "Dodge 0.5": words, not a sign.

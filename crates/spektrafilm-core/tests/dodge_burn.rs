@@ -60,7 +60,29 @@ fn plain() -> RuntimeParams {
 }
 
 fn adjustment(stops: f64, shape: Shape) -> Adjustment {
-    Adjustment { stops, on: true, acts: Acts::Print, shape }
+    Adjustment { stops, on: true, acts: Acts::Print, edges: false, shape }
+}
+
+fn edge_adjustment(stops: f64, shape: Shape) -> Adjustment {
+    Adjustment { stops, on: true, acts: Acts::Print, edges: true, shape }
+}
+
+/// High-contrast skyline: bright blue sky above `h / 2`, dark roof below.
+fn skyline_image(w: u32, h: u32) -> ImageBuf {
+    let mut data = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        let sky = y < h / 2;
+        for x in 0..w {
+            let fx = x as f64 / (w - 1).max(1) as f64;
+            let rgb = if sky {
+                [0.14 + 0.04 * fx, 0.32 + 0.05 * fx, 0.72 + 0.08 * fx]
+            } else {
+                [0.025 + 0.01 * fx, 0.022 + 0.01 * fx, 0.020 + 0.01 * fx]
+            };
+            data.extend(rgb.map(from_f64));
+        }
+    }
+    ImageBuf::from_data(w, h, data)
 }
 
 /// Full strength over the whole photograph: a gradient whose full line is
@@ -261,4 +283,149 @@ fn metering_doesn_t_see_the_adjustments() {
     let painted = pipe.clone().with_dodge_burn(DodgeBurn::new(&[everywhere(2.0)]));
     assert_eq!(painted.autoexposure_ev(&img), ev);
     assert_eq!(painted.frame_autoexposure_ev(&img), pipe.frame_autoexposure_ev(&img));
+}
+
+#[test]
+fn edge_following_stops_at_skyline_and_gpu_matches_cpu() {
+    let gpu = gpu();
+    let img = skyline_image(128, 84);
+    let brush = vec![edge_adjustment(
+        1.5,
+        Shape::Brush {
+            strokes: vec![
+                Stroke { points: vec![[0.1, 0.36], [0.9, 0.36]], radius: 0.25, softness: 0.7, erase: false },
+                Stroke { points: vec![[0.2, 0.36]], radius: 0.07, softness: 0.2, erase: true },
+            ],
+        },
+    )];
+
+    let mut cases: Vec<(&str, &str, &str, RuntimeParams)> = vec![
+        ("print", "kodak_portra_400", "kodak_ultra_endura", plain()),
+        ("black and white", "ilford_hp5_plus", "ilford_mgrc_deluxe_grade2", plain()),
+    ];
+    let mut with_prep = plain();
+    with_prep.prep.highlights = -50.0;
+    with_prep.prep.shadows = 40.0;
+    with_prep.prep.contrast = 25.0;
+    cases.push(("print with prep", "kodak_portra_400", "kodak_ultra_endura", with_prep));
+    let mut scan = plain();
+    scan.io.scan_film = true;
+    cases.push(("film scan", "kodak_portra_400", "kodak_ultra_endura", scan));
+    let mut lab = plain();
+    lab.lab_scan.active = true;
+    cases.push(("lab scan", "kodak_portra_400", "kodak_ultra_endura", lab));
+
+    for (name, film, paper, params) in cases {
+        let base_pipe = pipeline(film, paper, params);
+        let edge_pipe = base_pipe.clone().with_dodge_burn(DodgeBurn::new(&brush));
+        let plain_out = base_pipe.process(img.clone(), &CpuBackend);
+        let cpu = edge_pipe.process(img.clone(), &CpuBackend);
+
+        // Sky on the non-erased side changed strongly; roof directly under the
+        // brush (y = 50, inside radius of stroke at y = 30) stayed virtually untouched;
+        // erased sky spot (x = 26, y = 30) stayed untouched.
+        let px_diff = |a: &ImageBuf, b: &ImageBuf, x: u32, y: u32| {
+            let (pa, pb) = (a.get(x, y), b.get(x, y));
+            (0..3).map(|c| (f64::from(pa[c]) - f64::from(pb[c])).abs()).fold(0.0, f64::max)
+        };
+        let sky_change = px_diff(&plain_out, &cpu, 90, 30);
+        let roof_change = px_diff(&plain_out, &cpu, 90, 50);
+        let erased_change = px_diff(&plain_out, &cpu, 26, 30);
+        assert!(sky_change > 0.08, "{name}: sky barely changed ({sky_change})");
+        assert!(roof_change < 0.005, "{name}: roof bled ({roof_change})");
+        assert!(erased_change < 1e-6, "{name}: erase left residue ({erased_change})");
+
+        if let Some(gpu) = &gpu {
+            let gpu_out = edge_pipe.process(img.clone(), gpu);
+            let d = max_diff(&cpu, &gpu_out);
+            eprintln!("edge {name}: |gpu - cpu| {d:.2e}, sky={sky_change:.3}, roof={roof_change:.4}");
+            assert!(d < 2e-4, "edge {name}: GPU differs from CPU by {d}");
+        }
+    }
+}
+
+#[test]
+fn edge_following_mask_is_invariant_to_film_paper_and_prep() {
+    let img = skyline_image(128, 84);
+    let brush = vec![edge_adjustment(
+        1.0,
+        Shape::Brush {
+            strokes: vec![Stroke { points: vec![[0.1, 0.36], [0.9, 0.36]], radius: 0.22, softness: 0.75, erase: false }],
+        },
+    )];
+    let p1 = pipeline("kodak_portra_400", "kodak_ultra_endura", plain()).with_dodge_burn(DodgeBurn::new(&brush));
+
+    let mut heavy = plain();
+    heavy.prep.exposure_ev = 1.5;
+    heavy.prep.highlights = -80.0;
+    heavy.prep.shadows = 60.0;
+    heavy.prep.contrast = 50.0;
+    heavy.prep.saturation = 40.0;
+    heavy.enlarger.print_exposure = 2.0;
+    let p2 = pipeline("ilford_hp5_plus", "ilford_mgrc_deluxe_grade2", heavy).with_dodge_burn(DodgeBurn::new(&brush));
+
+    let (l1, m1) = p1.light_mask_for(&img).unwrap();
+    let (l2, m2) = p2.light_mask_for(&img).unwrap();
+    assert_eq!(l1, l2);
+    assert_eq!(m1, m2, "changing film, paper, print exposure, or Prep must not shift an edge-following mask");
+}
+
+#[test]
+fn edge_following_tile_matches_whole_with_and_without_prep() {
+    let gpu = gpu();
+    let (w, h) = (160u32, 108u32);
+    let img = skyline_image(w, h);
+    let (ox, oy, tw, th) = (45u32, 23u32, 72u32, 64u32);
+    let mut tile_raw = ImageBuf::new(tw, th);
+    for y in 0..th {
+        for x in 0..tw {
+            tile_raw.set(x, y, img.get(ox + x, oy + y));
+        }
+    }
+    let guide = std::sync::Arc::new(spektrafilm_math::edge_mask::EdgeGuide::from_image(&img, "sRGB", false));
+    let brush = vec![edge_adjustment(
+        1.2,
+        Shape::Brush {
+            strokes: vec![Stroke { points: vec![[0.1, 0.36], [0.9, 0.42]], radius: 0.24, softness: 0.75, erase: false }],
+        },
+    )];
+    let db = DodgeBurn::new(&brush).unwrap().with_edges(guide, None);
+
+    for with_prep in [false, true] {
+        let mut params = plain();
+        if with_prep {
+            params.prep.highlights = -60.0;
+            params.prep.shadows = 50.0;
+            params.prep.contrast = 35.0;
+        }
+        let pipe = pipeline("kodak_portra_400", "kodak_ultra_endura", params.clone()).with_dodge_burn(Some(db.clone()));
+        let tiled_prep = with_prep.then(|| {
+            spektrafilm_core::prep::TiledPrep::build(w, h, &params, 0.0, |y0, rows| -> Result<_, String> {
+                let start = (y0 * w * 3) as usize;
+                let end = ((y0 + rows) * w * 3) as usize;
+                Ok(ImageBuf::from_data(w, rows, img.data[start..end].to_vec()))
+            })
+            .unwrap()
+        });
+
+        for (name, backend) in backends(&gpu) {
+            let whole = pipe.process(img.clone(), backend);
+            let mut tile_buf = tile_raw.clone();
+            let mut tpipe = pipe.clone().with_tile(w, h, ox, oy);
+            if let Some(prep) = &tiled_prep {
+                let pre_light = tpipe.light_mask_for(&tile_buf);
+                tpipe = tpipe.with_precomputed_light_mask(pre_light);
+                prep.apply_tile(&mut tile_buf, ox, oy).unwrap();
+                tpipe = tpipe.with_prep_applied();
+            }
+            let part = tpipe.process(tile_buf, backend);
+            for y in 0..th {
+                for x in 0..tw {
+                    let (a, b) = (part.get(x, y), whole.get(ox + x, oy + y));
+                    let d = (0..3).map(|c| (f64::from(a[c]) - f64::from(b[c])).abs()).fold(0.0, f64::max);
+                    assert!(d < 1e-6, "prep={with_prep}, {name}: tile mismatch at {x},{y}: {d}");
+                }
+            }
+        }
+    }
 }
