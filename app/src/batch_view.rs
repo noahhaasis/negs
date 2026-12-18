@@ -328,6 +328,7 @@ mod tests {
                     status: *s,
                     reason: (*s == Status::Failed).then(|| "Out of memory".into()),
                     written: None,
+                    marks: None,
                 }
             })
             .collect();

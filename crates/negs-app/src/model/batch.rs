@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::host;
 use super::{Model, Output, dirty, is_raw, library_map as map};
-use crate::batch::{self, Existing, Item, Journal, Options, Run, Status};
+use crate::batch::{self, Existing, Item, Journal, Options, Run, SheetMarks, Status};
 use crate::engine::{self, EngineClient, EnginePaths, ExportHandle, ExportRequest};
 use crate::state::{self, EditState};
 use crate::json as js;
@@ -123,6 +123,49 @@ impl Model {
         if count > 1 { format!("Export {count} Photographs…") } else { "Export Photograph…".into() }
     }
 
+    /// What a contact sheet shows: the grid's selection, if it's more than
+    /// one photograph, else every photograph the filter shows, in the
+    /// grid's order.
+    pub fn sheet_targets(&self) -> Vec<negs_library::Item> {
+        let chosen = self.rating_targets();
+        if chosen.len() > 1 { chosen } else { self.shown_items() }
+    }
+
+    pub fn can_export_sheet(&self) -> bool {
+        self.can_start_batch() && !self.sheet_targets().is_empty()
+    }
+
+    /// The sheet's heading: the folder's name.
+    pub fn sheet_heading(&self) -> String {
+        let folder = self.shelf.library.as_ref().map(|l| l.folder().to_path_buf()).unwrap_or_default();
+        folder.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// Starts a contact sheet of `targets`, saved as `output`: each is
+    /// developed with its edits as they are now, then laid out.
+    pub fn export_sheet(&mut self, mut targets: Vec<negs_library::Item>, output: PathBuf, options: negs_sheet::Options) {
+        // Rejects left off aren't developed at all.
+        if let (false, Some(library)) = (options.rejects, &self.shelf.library) {
+            targets.retain(|t| library.summary(t).flag != Some(negs_library::Flag::Reject));
+        }
+        if targets.is_empty() {
+            self.error = Some("Every photograph here is rejected, and rejected photographs are left off.".into());
+            self.mark(dirty::ERROR);
+            return;
+        }
+        let sheet = batch::Sheet { options, output, title: self.sheet_heading(), date: negs_sheet::today(), written: vec![], reason: None };
+        let options = sheet.batch_options(self.prefs.export_engine.clone(), self.prefs.low_memory_export);
+        let folder = sheet_frames_folder();
+        // A sheet before it, unfinished, is forgotten with its frames.
+        let _ = std::fs::remove_dir_all(&folder);
+        if let Err(error) = std::fs::create_dir_all(&folder) {
+            self.error = Some(format!("The contact sheet couldn’t start ({error})."));
+            self.mark(dirty::ERROR);
+            return;
+        }
+        self.export_batch(targets, folder, options, None);
+    }
+
     /// Each target's edits as they are now, and the name it gets.
     pub fn batch_items(&self, targets: &[negs_library::Item], options: &Options) -> Vec<Item> {
         let Some(library) = &self.shelf.library else { return vec![] };
@@ -141,13 +184,14 @@ impl Model {
                     state: self.state.clone(),
                     needs_match: false,
                     stores_match: false,
-                    rating: negs_library::xmp::export_rating(&library.summary(target)),
+                    rating: if options.sheet.is_some() { None } else { negs_library::xmp::export_rating(&library.summary(target)) },
                     file_name: String::new(),
                     size: None,
                     look: None,
                     status: Status::Waiting,
                     reason: None,
                     written: None,
+                    marks: None,
                 };
                 let matchable =
                     |s: &EditState| s.brightness_match.is_some() && (raw || js::string(s.value("io.input_interpretation.mode")) == "auto");
@@ -179,9 +223,21 @@ impl Model {
                     item.needs_match = matchable(&item.state);
                 }
                 item.file_name = options.file_name(&batch::batch_name(&target.photo, &title), &item.state.film);
+                if options.sheet.is_some() {
+                    let film = self.stocks.iter().find(|s| !s.paper && s.id == item.state.film).map_or_else(|| item.state.film.clone(), |s| s.name.clone());
+                    item.marks = Some(SheetMarks::of(&library.summary(target), film));
+                }
                 item
             })
             .collect();
+        if options.sheet.is_some() {
+            // Frames by their place on the sheet: names from users needn't
+            // be files' here.
+            for (index, item) in items.iter_mut().enumerate() {
+                item.file_name = format!("frame-{:04}.jpg", index + 1);
+            }
+            return items;
+        }
         let names = batch::unique(&items.iter().map(|i| i.file_name.clone()).collect::<Vec<_>>());
         for (item, name) in items.iter_mut().zip(names) {
             item.file_name = name;
@@ -286,6 +342,9 @@ impl Model {
         run.running = false;
         run.current = None;
         Journal::remove(&self.batch_journal);
+        if run.sheet().is_some_and(|s| !s.written.is_empty() || run.cancelled) {
+            let _ = std::fs::remove_dir_all(&run.journal.destination);
+        }
         let run = self.batch.as_ref().unwrap();
         self.status = run.finished_words();
         crate::trace::event("batch_finished", || json!({"exported": run.exported(), "failed": run.failures().len(), "skipped": run.skipped(), "cancelled": run.cancelled}));
@@ -299,6 +358,19 @@ impl Model {
         host::batch_refresh();
         if let Some(kind) = lightroom {
             self.lightroom_batch_finished(kind, written, failed, cancelled);
+        }
+    }
+
+    /// The worker laid out the sheet: what it wrote, or why it couldn't.
+    fn sheet_made(&mut self, outcome: Result<Vec<PathBuf>, String>) {
+        let path = self.batch_journal.clone();
+        let Some(sheet) = self.batch.as_mut().and_then(|r| r.journal.options.sheet.as_mut()) else { return };
+        match outcome {
+            Ok(written) => (sheet.written, sheet.reason) = (written, None),
+            Err(reason) => (sheet.written, sheet.reason) = (vec![], Some(reason)),
+        }
+        if let Some(run) = &self.batch {
+            let _ = run.journal.write(&path);
         }
     }
 
@@ -347,6 +419,10 @@ impl Model {
     /// The batch's files, or its folder.
     pub fn batch_written(&self) -> (PathBuf, Vec<PathBuf>) {
         let Some(run) = &self.batch else { return (PathBuf::new(), vec![]) };
+        if let Some(sheet) = run.sheet() {
+            let folder = sheet.output.parent().map(PathBuf::from).unwrap_or_default();
+            return (folder, sheet.written.iter().filter(|p| p.exists()).cloned().collect());
+        }
         let written = run.journal.items.iter().filter_map(|i| i.written.clone()).filter(|p| p.exists()).collect();
         (run.journal.destination.clone(), written)
     }
@@ -394,6 +470,7 @@ fn store_match(model: &mut Model, item: &Item) {
 fn run_batch(journal: Journal, setup: Setup, control: Arc<Control>) {
     let mut helper: Option<EngineClient> = None;
     let generation = AtomicU64::new(0);
+    let mut items = journal.items.clone();
     for (index, item) in journal.items.iter().enumerate() {
         if control.stopped() {
             break;
@@ -407,12 +484,96 @@ fn run_batch(journal: Journal, setup: Setup, control: Arc<Control>) {
         if done.status == Status::Waiting {
             break;
         }
+        items[index] = done.clone();
         host::post(move |model: &mut Model| model.batch_progress(index, Some(done)));
     }
     if let Some(helper) = helper {
         helper.stop();
     }
+    if let Some(sheet) = &journal.options.sheet {
+        let all_done = items.iter().all(|i| i.status != Status::Waiting);
+        if all_done && !control.stopped() {
+            let outcome = make_sheet(sheet, &items, &control);
+            if !control.stopped() {
+                host::post(move |model: &mut Model| model.sheet_made(outcome.map_err(|e| format!("{e:#}"))));
+            }
+        }
+    }
     host::post(|model: &mut Model| model.batch_ended());
+}
+
+/// Where a contact sheet's frames are developed, until it's made.
+pub(crate) fn sheet_frames_folder() -> PathBuf {
+    crate::session::settings_dir().join("contact-sheet-frames")
+}
+
+/// What the sheet's edge print says for `film`, as `film35.rs` prints it on
+/// a 35mm border, and its ink.
+pub(crate) fn sheet_edge(film: &str) -> (String, negs_sheet::Ink, bool) {
+    use spektrafilm_io::film35::{EdgePrint, Kind, STOCKS};
+    let Some(&(_, kind, print)) = STOCKS.iter().find(|(id, ..)| *id == film) else { return (String::new(), negs_sheet::Ink::Negative, false) };
+    let ink = match kind {
+        Kind::Negative => negs_sheet::Ink::Negative,
+        Kind::Slide => negs_sheet::Ink::Slide,
+        Kind::BlackAndWhite => negs_sheet::Ink::BlackAndWhite,
+    };
+    match print {
+        EdgePrint::Still(words) => (words.join(" "), ink, false),
+        EdgePrint::Cine { product, .. } => {
+            let maker = film.split('_').next().unwrap_or_default();
+            let maker = if maker == "fujifilm" { "FUJI".to_string() } else { maker.to_uppercase() };
+            (format!("{maker} {product}"), ink, true)
+        }
+        EdgePrint::Print(code) => (code.to_string(), ink, false),
+    }
+}
+
+/// Lays out the developed frames and writes the sheet: the frames that
+/// couldn't be developed are left off.
+fn make_sheet(sheet: &batch::Sheet, items: &[Item], control: &Control) -> Result<Vec<PathBuf>> {
+    let started = std::time::Instant::now();
+    let mut frames = Vec::new();
+    for item in items.iter().filter(|i| i.status == Status::Done) {
+        let Some(path) = &item.written else { continue };
+        let jpeg = std::fs::read(path)?;
+        let (width, height) = image::ImageReader::new(std::io::Cursor::new(&jpeg)).with_guessed_format()?.into_dimensions()?;
+        let marks = item.marks.clone().unwrap_or_default();
+        let (edge, ink, cine) = sheet_edge(&item.state.film);
+        frames.push(negs_sheet::Frame {
+            name: item.title.clone(),
+            film_name: marks.film_name,
+            edge,
+            ink,
+            cine,
+            flag: match marks.flag.as_deref() {
+                Some("pick") => Some(negs_sheet::Flag::Pick),
+                Some("reject") => Some(negs_sheet::Flag::Reject),
+                _ => None,
+            },
+            stars: marks.stars,
+            jpeg,
+            width,
+            height,
+        });
+    }
+    if negs_sheet::included(&frames, &sheet.options).is_empty() {
+        return Err(anyhow!("None of the photographs could be developed."));
+    }
+    let heading = negs_sheet::Heading { title: sheet.title.clone(), date: sheet.date.clone() };
+    let fonts = negs_sheet::Fonts::new(true);
+    let output = negs_sheet::render(&frames, &heading, &sheet.options, &fonts, &|| control.stopped())?;
+    let pages = match output {
+        negs_sheet::Output::Pdf(bytes) => vec![bytes],
+        negs_sheet::Output::Jpegs(pages) => pages,
+    };
+    let files = sheet.files(pages.len());
+    for (file, bytes) in files.iter().zip(&pages) {
+        let staging = file.with_extension("negs-partial");
+        std::fs::write(&staging, bytes)?;
+        crate::platform::replace_file(&staging, file)?;
+    }
+    crate::trace::event("contact_sheet", || json!({"frames": frames.len(), "pages": pages.len(), "ms": started.elapsed().as_millis() as u64}));
+    Ok(files)
 }
 
 /// One photograph: its match solved if it needs one, then the exporter.
@@ -497,7 +658,8 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
         scan_film: js::boolean(state.value("io.scan_film")),
         repairs: state.repairs.clone(),
         crop: state.crop.cropped().then_some(state.crop),
-        border: state.border.exported(photo.width as u32, photo.height as u32),
+        // A sheet draws the film round its frames itself.
+        border: if options.sheet.is_some() { None } else { state.border.exported(photo.width as u32, photo.height as u32) },
         size_arguments: options.size().arguments(),
         save_arguments: options.save().arguments(),
     };

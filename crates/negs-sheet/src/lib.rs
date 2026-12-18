@@ -63,6 +63,28 @@ pub struct Heading {
     pub date: String,
 }
 
+/// "17 December 2026" for a time in seconds since 1970, in UTC: the day
+/// the sheet is made, for its heading.
+pub fn date_words(seconds: u64) -> String {
+    // Howard Hinnant's days-to-civil.
+    let z = (seconds / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    format!("{day} {} {year}", MONTHS[(month - 1) as usize])
+}
+
+/// Today, as `date_words` says it.
+pub fn today() -> String {
+    date_words(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+}
+
 /// The frames that go on the sheet: rejected ones only when they're included.
 pub fn included<'a>(frames: &'a [Frame], options: &Options) -> Vec<&'a Frame> {
     frames.iter().filter(|f| options.rejects || f.flag != Some(Flag::Reject)).collect()
@@ -270,6 +292,13 @@ mod tests {
         let rgb = img.to_rgb8();
         let corner = rgb.get_pixel(20, 20);
         assert!(corner[0] < 20 && corner[1] < 20, "black ground: {corner:?}");
+    }
+
+    #[test]
+    fn dates_in_words() {
+        assert_eq!(date_words(0), "1 January 1970");
+        assert_eq!(date_words(1_797_465_600), "17 December 2026");
+        assert_eq!(date_words(951_782_400), "29 February 2000");
     }
 
     #[test]

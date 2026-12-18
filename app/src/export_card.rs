@@ -1,4 +1,5 @@
-//! Save Preview, Export and Batch Export: an options card in the window,
+//! Save Preview, Export, Batch Export and Export Contact Sheet: an options
+//! card in the window,
 //! then the platform's own save or folder dialog (Noah, 2026-11-25: GPUI's
 //! dialogs can't hold controls, so the options come first, Lightroom-style;
 //! `docs/windows-ui-features.md` §11). The choices and their words are pure
@@ -27,6 +28,8 @@ pub enum Job {
     /// The grid's selection, each with its own edits, into a folder. `first`
     /// is the first photograph's `{name}` and `{film}`, for the example.
     Batch { targets: Vec<negs_library::Item>, first: (String, String) },
+    /// A contact sheet of these (ticket 37); `rejects` of them are rejected.
+    Sheet { targets: Vec<negs_library::Item>, rejects: usize },
 }
 
 impl Job {
@@ -36,12 +39,13 @@ impl Job {
             Job::Export => "Export Photograph".into(),
             Job::Batch { targets, .. } if targets.len() == 1 => "Export Photograph".into(),
             Job::Batch { targets, .. } => format!("Export {} Photographs", targets.len()),
+            Job::Sheet { .. } => "Export Contact Sheet".into(),
         }
     }
     /// The card's button: it opens the save dialog, or the folder chooser.
     pub fn button(&self) -> &'static str {
         match self {
-            Job::Preview => "Save…",
+            Job::Preview | Job::Sheet { .. } => "Save…",
             Job::Export => "Export…",
             Job::Batch { .. } => "Choose Folder…",
         }
@@ -67,6 +71,8 @@ pub struct Choices {
     pub naming: Naming,
     pub custom: String,
     pub existing: Existing,
+    /// The contact sheet's.
+    pub sheet: negs_sheet::Options,
 }
 
 impl Choices {
@@ -84,12 +90,20 @@ impl Choices {
             naming: Naming::from_key(&p.batch_naming),
             custom: if p.batch_custom_name.is_empty() { "{name}_{film}".into() } else { p.batch_custom_name.clone() },
             existing: Existing::from_key(&p.batch_existing),
+            sheet: p.contact_sheet.clone(),
         }
     }
 
     /// Remembers the choices; the engine only when the job exported, the
     /// naming only for a batch, as the Windows dialogs do.
     pub fn store(&self, p: &mut Preferences, job: &Job, folder: Option<PathBuf>) {
+        if matches!(job, Job::Sheet { .. }) {
+            p.contact_sheet = self.sheet.clone();
+            if folder.is_some() {
+                p.last_save_folder = folder;
+            }
+            return;
+        }
         p.output_format = self.format.key().into();
         p.color_space = COLOR_SPACES[self.space.min(COLOR_SPACES.len() - 1)].into();
         p.png_bit_depth = self.png_depth;
@@ -148,6 +162,10 @@ impl Choices {
         if let Job::Batch { targets, .. } = job {
             return batch::message(targets.len(), self.engine, self.size(), self.settings(), preview_space);
         }
+        if let Job::Sheet { targets, rejects } = job {
+            let count = if self.sheet.rejects { targets.len() } else { targets.len() - rejects };
+            return batch::sheet_message(count, &self.sheet);
+        }
         let lead = Model::save_lead(job.exports().then_some(self.engine));
         let size = self.size().summary().map(|s| format!(" {s}.")).unwrap_or_default();
         let space = self.settings().summary(job.exports(), preview_space).map(|s| format!(" {s}.")).unwrap_or_default();
@@ -174,8 +192,166 @@ impl Choices {
             existing: self.existing,
             low_memory,
             lightroom: None,
+            sheet: None,
         }
     }
+}
+
+/// What a word does when it's chosen (or a tick box when it's ticked).
+type Pick = std::rc::Rc<dyn Fn(&mut Choices)>;
+
+/// One of a row's words to choose from, or a tick box.
+pub struct Word {
+    /// Its tooltip's key (`help::sheet`), for those that have one.
+    pub id: String,
+    pub title: String,
+    /// Chosen, or ticked.
+    pub chosen: bool,
+    pub enabled: bool,
+    pick: Pick,
+}
+
+fn word(id: impl Into<String>, title: impl Into<String>, chosen: bool, enabled: bool, pick: impl Fn(&mut Choices) + 'static) -> Word {
+    Word { id: id.into(), title: title.into(), chosen, enabled, pick: std::rc::Rc::new(pick) }
+}
+
+/// A row of the card: its label, then words to choose one of, or tick
+/// boxes. Drawn and walked by the keyboard from the same list.
+pub struct Row {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub ticks: bool,
+    pub words: Vec<Word>,
+}
+
+impl Row {
+    fn choice(id: &'static str, label: &'static str, words: Vec<Word>) -> Row {
+        Row { id, label, ticks: false, words }
+    }
+}
+
+/// The card's rows for `job` as `c` has them. The fields (pixels, quality,
+/// a custom name) go beside their rows when it's drawn.
+pub fn rows(job: &Job, c: &Choices) -> Vec<Row> {
+    if matches!(job, Job::Sheet { .. }) {
+        return sheet_rows(&c.sheet);
+    }
+    let mut rows = Vec::new();
+    let words = |id: &str, items: Vec<(String, bool, bool, Pick)>| -> Vec<Word> {
+        items.into_iter().enumerate().map(|(i, (title, chosen, enabled, pick))| Word { id: format!("{id}-{i}"), title, chosen, enabled, pick }).collect()
+    };
+    let pick = |f: fn(&mut Choices, usize), i: usize| -> Pick { std::rc::Rc::new(move |c: &mut Choices| f(c, i)) };
+    let formats = OutputFormat::ALL.into_iter().enumerate().map(|(i, f)| (f.title().to_string(), f == c.format, true, pick(|c, i| c.format = OutputFormat::ALL[i], i))).collect();
+    rows.push(Row::choice("export-format", "Format", words("export-format", formats)));
+    if job.exports() {
+        const ENGINES: [ExportEngine; 2] = [ExportEngine::Fast, ExportEngine::Reference];
+        let engines = ENGINES.into_iter().enumerate().map(|(i, e)| (e.title().to_string(), e == c.engine, true, pick(|c, i| c.engine = ENGINES[i], i))).collect();
+        rows.push(Row::choice("export-engine", "Engine", words("export-engine", engines)));
+    }
+    let edges = Edge::ALL.into_iter().enumerate().map(|(i, e)| (e.title().to_string(), e == c.edge, true, pick(|c, i| c.edge = Edge::ALL[i], i))).collect();
+    rows.push(Row::choice("export-size", "Size", words("export-size", edges)));
+    let jpeg = c.format == OutputFormat::Jpeg;
+    let depths = [8u32, 16]
+        .into_iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let set = pick(
+                |c, i| {
+                    c.set_depth([8, 16][i]);
+                    if !c.space_enabled(c.space) {
+                        c.space = negs_app::inspector_view::output::PROPHOTO_FALLBACK;
+                    }
+                },
+                i,
+            );
+            (format!("{d}-bit"), c.depth() == d, !jpeg, set)
+        })
+        .collect();
+    rows.push(Row::choice("export-depth", "Bit depth", words("export-depth", depths)));
+    let effective = c.settings().color_space;
+    let spaces = (0..COLOR_SPACES.len())
+        .map(|i| {
+            let title = if i == PROPHOTO { "ProPhoto RGB (16-bit)".to_string() } else { COLOR_SPACES[i].to_string() };
+            (title, i == effective, c.space_enabled(i), pick(|c, i| c.space = i, i))
+        })
+        .collect();
+    rows.push(Row::choice("export-space", "Colour space", words("export-space", spaces)));
+    if jpeg {
+        rows.push(Row::choice("export-quality-row", "JPEG quality", vec![]));
+    }
+    if matches!(job, Job::Batch { .. }) {
+        let namings = Naming::ALL.into_iter().enumerate().map(|(i, n)| (n.title().to_string(), n == c.naming, true, pick(|c, i| c.naming = Naming::ALL[i], i))).collect();
+        rows.push(Row::choice("export-naming", "File name", words("export-naming", namings)));
+        let existing = Existing::ALL.into_iter().enumerate().map(|(i, e)| (e.title().to_string(), e == c.existing, true, pick(|c, i| c.existing = Existing::ALL[i], i))).collect();
+        rows.push(Row::choice("export-existing", "If a file exists", words("export-existing", existing)));
+    }
+    rows
+}
+
+/// The contact sheet's rows (`design/proposals/r34-contact-sheet.html`).
+fn sheet_rows(o: &negs_sheet::Options) -> Vec<Row> {
+    use negs_sheet::{Format, FrameSize, Ground, Paper, Upright};
+    let papers = Paper::ALL.into_iter().map(|v| word("", v.title(), v == o.paper, true, move |c| c.sheet.paper = v)).collect();
+    let sizes = FrameSize::ALL
+        .into_iter()
+        .map(|v| word(if v == FrameSize::Actual { "sheet-size-actual" } else { "sheet-size-roll" }, v.title(), v == o.size, true, move |c| c.sheet.size = v))
+        .collect();
+    let grounds = Ground::ALL.into_iter().map(|v| word("", v.title(), v == o.ground, true, move |c| c.sheet.ground = v)).collect();
+    let uprights = Upright::ALL.into_iter().map(|v| word("", v.title(), v == o.upright, true, move |c| c.sheet.upright = v)).collect();
+    let formats = Format::ALL.into_iter().map(|v| word("", v.title(), v == o.format, true, move |c| c.sheet.format = v)).collect();
+    let include = vec![
+        word("sheet-rejects", "Rejected photographs", o.rejects, true, |c| c.sheet.rejects = !c.sheet.rejects),
+        word("sheet-flags", "Pick boxes and reject crosses", o.flags, true, |c| c.sheet.flags = !c.sheet.flags),
+        word("sheet-stars", "Stars", o.stars, true, |c| c.sheet.stars = !c.sheet.stars),
+        word("sheet-names", "File names along the film", o.names, true, |c| c.sheet.names = !c.sheet.names),
+    ];
+    vec![
+        Row::choice("sheet-paper", "Paper", papers),
+        Row::choice("sheet-size", "Frames", sizes),
+        Row::choice("sheet-ground", "Around film", grounds),
+        Row::choice("sheet-upright", "Upright", uprights),
+        Row::choice("sheet-format", "Format", formats),
+        Row { id: "sheet-include", label: "Include", ticks: true, words: include },
+    ]
+}
+
+/// The keyboard's stops through `rows`: a row of words is one stop (its
+/// chosen word), each tick box is one.
+fn stops(rows: &[Row]) -> Vec<(usize, usize)> {
+    let mut stops = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        if row.ticks {
+            stops.extend((0..row.words.len()).filter(|&w| row.words[w].enabled).map(|w| (r, w)));
+        } else if row.words.iter().any(|w| w.enabled) {
+            stops.push((r, row.words.iter().position(|w| w.chosen).unwrap_or(0)));
+        }
+    }
+    stops
+}
+
+/// Moves the card's keyboard focus one stop on (`back`: one back),
+/// wrapping, from where it is (from outside: the first, or the last).
+pub fn step_focus(focus: Option<(usize, usize)>, rows: &[Row], back: bool) -> Option<(usize, usize)> {
+    let stops = stops(rows);
+    if stops.is_empty() {
+        return None;
+    }
+    // A row of words is one stop, whichever word is chosen.
+    let here = focus.and_then(|(r, w)| stops.iter().position(|&(sr, sw)| sr == r && (sw == w || !rows[r].ticks)));
+    let next = match (here, back) {
+        (None, false) => 0,
+        (None, true) => stops.len() - 1,
+        (Some(i), false) => (i + 1) % stops.len(),
+        (Some(i), true) => (i + stops.len() - 1) % stops.len(),
+    };
+    Some(stops[next])
+}
+
+/// ← or → on a focused row of words: the word before or after the chosen
+/// one that can be chosen, without wrapping.
+pub fn neighbour(row: &Row, forward: bool) -> Option<usize> {
+    let chosen = row.words.iter().position(|w| w.chosen)?;
+    if forward { (chosen + 1..row.words.len()).find(|&i| row.words[i].enabled) } else { (0..chosen).rev().find(|&i| row.words[i].enabled) }
 }
 
 /// The file the save dialog gave back and its format: a known extension
@@ -209,6 +385,9 @@ pub struct ExportCard {
     pixels: InlineTextState,
     quality: InlineTextState,
     custom: InlineTextState,
+    /// The keyboard's place among the rows (`stops`): row, word. Shown only
+    /// when the keyboard put it there.
+    focus: Option<(usize, usize)>,
 }
 
 /// Opens the card for Save Preview (`export` false) or File › Export: the
@@ -247,18 +426,67 @@ pub fn open(app: &mut NegsApp, export: bool, cx: &mut Context<NegsApp>) {
         extras,
         job,
         choices,
+        focus: None,
     });
     cx.notify();
 }
 
-/// Esc closes, Return goes on (fields take their own keys first).
-pub fn key(app: &mut NegsApp, key: &str, window: &mut Window, cx: &mut Context<NegsApp>) -> bool {
-    if app.export_card.is_none() {
-        return false;
+/// Opens the card for File › Export Contact Sheet: the grid's selection
+/// if it's more than one photograph, else what the filter shows.
+pub fn open_sheet(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
+    if app.export_card.is_some() || !app.model.can_export_sheet() {
+        return;
     }
+    let model = &app.model;
+    let targets = model.sheet_targets();
+    let rejects = model.shelf.library.as_ref().map_or(0, |l| targets.iter().filter(|t| l.summary(t).flag == Some(negs_library::Flag::Reject)).count());
+    let choices = Choices::from_prefs(&model.prefs);
+    app.export_card = Some(ExportCard {
+        pixels: InlineTextState::new(cx.focus_handle(), choices.pixels.to_string()),
+        quality: InlineTextState::new(cx.focus_handle(), choices.quality.to_string()),
+        custom: InlineTextState::new(cx.focus_handle(), choices.custom.clone()),
+        preview_space: model.preview_space().to_string(),
+        extras: String::new(),
+        job: Job::Sheet { targets, rejects },
+        choices,
+        focus: None,
+    });
+    cx.notify();
+}
+
+/// Esc closes, Return goes on (fields take their own keys first). Tab ⇧Tab
+/// ↑ ↓ step through the rows and tick boxes, wrapping; ← → choose in a row;
+/// Space ticks.
+pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<NegsApp>) -> bool {
+    let Some(card) = app.export_card.as_mut() else { return false };
+    let key = event.keystroke.key.as_str();
+    let shift = event.keystroke.modifiers.shift;
     match key {
         "escape" => close(app, cx),
         "enter" => confirm(app, window, cx),
+        "tab" | "up" | "down" => {
+            let rows = rows(&card.job, &card.choices);
+            card.focus = step_focus(card.focus, &rows, key == "up" || (key == "tab" && shift));
+            cx.notify();
+        }
+        "left" | "right" | "space" => {
+            take_fields(card);
+            let rows = rows(&card.job, &card.choices);
+            let Some((r, w)) = card.focus.filter(|&(r, _)| r < rows.len()) else { return true };
+            let row = &rows[r];
+            let target = match (key, row.ticks) {
+                ("space", true) => Some(w),
+                ("left" | "right", false) => neighbour(row, key == "right"),
+                _ => None,
+            };
+            if let Some(word) = target.and_then(|i| row.words.get(i)).filter(|w| w.enabled) {
+                (word.pick)(&mut card.choices);
+                if !row.ticks {
+                    card.focus = Some((r, target.unwrap_or(w)));
+                }
+            }
+            cx.notify();
+        }
         _ => {}
     }
     true
@@ -311,6 +539,26 @@ pub fn confirm(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
         .detach();
         return;
     }
+    if let Job::Sheet { targets, .. } = job {
+        let extension = choices.sheet.format.extension();
+        let heading = app.model.sheet_heading();
+        let name = format!("{} contact sheet.{extension}", if heading.is_empty() { "Negs" } else { heading.as_str() });
+        let receiver = cx.prompt_for_new_path(&folder, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(chosen))) = receiver.await else { return };
+            let _ = this.update(cx, |app, cx| {
+                let path = sheet_destination(chosen, choices.sheet.format);
+                let job = Job::Sheet { targets: vec![], rejects: 0 };
+                choices.store(&mut app.model.prefs, &job, path.parent().map(Path::to_path_buf));
+                app.model.prefs.save();
+                app.model.export_sheet(targets, path, choices.sheet.clone());
+                app.after_model_update(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        return;
+    }
     let name = app.model.default_name(choices.format);
     let receiver = cx.prompt_for_new_path(&folder, Some(&name));
     cx.spawn(async move |this, cx| {
@@ -331,6 +579,21 @@ pub fn confirm(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
         });
     })
     .detach();
+}
+
+/// The sheet's file as chosen, with the format's extension: one typed
+/// that isn't the format's is kept and the format's added (`Roll.v2.pdf`).
+pub fn sheet_destination(chosen: PathBuf, format: negs_sheet::Format) -> PathBuf {
+    let wanted = format.extension();
+    let has = chosen.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+    match has.as_deref() {
+        Some(e) if e == wanted || (wanted == "jpg" && e == "jpeg") => chosen,
+        _ => {
+            let mut name = chosen.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+            name.push(format!(".{wanted}"));
+            chosen.with_file_name(name)
+        }
+    }
 }
 
 /// The LUT's suggested name: film and paper, or "direct_scan" when the
@@ -400,157 +663,57 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
     let (word_font, word_size) = theme.serif_spec(14.5, 400.0, false);
     let (italic_font, italic_size) = theme.serif_spec(13.5, 400.0, true);
 
-    // A row: its label, then words to choose from (the chosen one in paper,
-    // underlined), each `(title, chosen, enabled, on_click)`.
-    type Pick = Box<dyn Fn(&mut Choices)>;
-    let row = |id: &'static str, label: &'static str, words: Vec<(String, bool, bool, Pick)>, extra: Option<AnyElement>, cx: &mut Context<NegsApp>| {
-        let mut line = div().flex().flex_wrap().items_center().gap_x(px(14.0)).gap_y(px(4.0)).flex_1().min_w_0();
-        for (i, (title, chosen, enabled, pick)) in words.into_iter().enumerate() {
-            let pick = std::rc::Rc::new(pick);
-            line = line.child(
-                div()
-                    .id((id, i))
-                    .flex()
-                    .flex_col()
-                    .when(enabled, |d| d.cursor_pointer())
-                    .when(!enabled, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
-                    .when(enabled, |d| {
-                        let pick = pick.clone();
-                        d.on_click(cx.listener(move |this, _, _w, cx| {
-                            if let Some(card) = this.export_card.as_mut() {
-                                take_fields(card);
-                                pick(&mut card.choices);
-                            }
-                            cx.notify();
-                        }))
-                    })
-                    .relative()
-                    .pb(px(2.0))
-                    // Under the word, so Light Table's highlighter doesn't cover it.
-                    .when(chosen, |d| d.child(crate::crop_view::pencil_underline(&theme, 5.0, 1.0)))
-                    .child(div().font(word_font.clone()).text_size(px(word_size)).text_color(if chosen { theme.paper } else { theme.dim }).hover(|s| s.text_color(theme.label)).child(title)),
-            );
-        }
-        if let Some(extra) = extra {
-            line = line.child(extra);
-        }
-        div()
-            .flex()
-            .items_start()
-            .gap(px(12.0))
-            .py(px(5.0))
-            .child(div().w(px(96.0)).flex_shrink_0().pt(px(3.0)).font(theme.ui_font(gpui::FontWeight::NORMAL)).text_size(px(12.0)).text_color(theme.label).child(label))
-            .child(line)
-            .into_any_element()
-    };
-
-    let mut body = div().flex().flex_col().w_full();
-    let formats = OutputFormat::ALL
-        .into_iter()
-        .map(|f| {
-            let pick: Pick = Box::new(move |c: &mut Choices| c.format = f);
-            (f.title().to_string(), f == choices.format, true, pick)
-        })
-        .collect();
-    body = body.child(row("export-format", "Format", formats, None, cx));
-    if job.exports() {
-        let engines = [ExportEngine::Fast, ExportEngine::Reference]
-            .into_iter()
-            .map(|e| {
-                let pick: Pick = Box::new(move |c: &mut Choices| c.engine = e);
-                (e.title().to_string(), e == choices.engine, true, pick)
-            })
-            .collect();
-        body = body.child(row("export-engine", "Engine", engines, None, cx));
-    }
+    // Each row: its label, then words to choose from (the chosen one in
+    // paper, underlined) or tick boxes; fields beside the rows they size.
+    let focus = card.focus;
+    let rows = rows(&job, &choices);
     let style = TextInputStyle { width: 64.0, height: 22.0, font_size: 12.5, align_right: true, ..Default::default() };
-    let card = app.export_card.as_ref()?;
-    let pixels = (choices.edge != Edge::Full).then(|| {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(render_text_input("export-pixels", &card.pixels, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, w, cx| field_key(this, e, 0, w, cx), |this, w, _cx| {
-                if let Some(c) = &this.export_card {
-                    c.pixels.focus_handle.focus(w)
-                }
-            }))
-            .child(div().text_size(px(12.0)).text_color(theme.dim).child("px"))
-            .into_any_element()
-    });
-    let edges = Edge::ALL
-        .into_iter()
-        .map(|e| {
-            let pick: Pick = Box::new(move |c: &mut Choices| c.edge = e);
-            (e.title().to_string(), e == choices.edge, true, pick)
-        })
-        .collect();
-    body = body.child(row("export-size", "Size", edges, pixels, cx));
-    let jpeg = choices.format == OutputFormat::Jpeg;
-    let depths = [8, 16]
-        .into_iter()
-        .map(|d| {
-            let pick: Pick = Box::new(move |c: &mut Choices| {
-                c.set_depth(d);
-                if !c.space_enabled(c.space) {
-                    c.space = negs_app::inspector_view::output::PROPHOTO_FALLBACK;
-                }
-            });
-            (format!("{d}-bit"), choices.depth() == d, !jpeg, pick)
-        })
-        .collect();
-    body = body.child(row("export-depth", "Bit depth", depths, None, cx));
-    let effective = choices.settings().color_space;
-    let spaces = (0..COLOR_SPACES.len())
-        .map(|i| {
-            let pick: Pick = Box::new(move |c: &mut Choices| c.space = i);
-            let title = if i == PROPHOTO { "ProPhoto RGB (16-bit)".to_string() } else { COLOR_SPACES[i].to_string() };
-            (title, i == effective, choices.space_enabled(i), pick)
-        })
-        .collect();
-    body = body.child(row("export-space", "Colour space", spaces, None, cx));
-    if jpeg {
+    let mut body = div().flex().flex_col().w_full();
+    for (r, row) in rows.into_iter().enumerate() {
         let card = app.export_card.as_ref()?;
-        let field = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(render_text_input("export-quality", &card.quality, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, w, cx| field_key(this, e, 1, w, cx), |this, w, _cx| {
-                if let Some(c) = &this.export_card {
-                    c.quality.focus_handle.focus(w)
-                }
-            }))
-            .child(div().text_size(px(12.0)).text_color(theme.dim).child(format!("({}–{})", QUALITY_RANGE.0, QUALITY_RANGE.1)))
-            .into_any_element();
-        body = body.child(row("export-quality-row", "JPEG quality", vec![], Some(field), cx));
-    }
-    if let Job::Batch { first, .. } = &job {
-        let card = app.export_card.as_ref()?;
-        let custom = (choices.naming == Naming::Custom).then(|| {
-            render_text_input("export-custom", &card.custom, TextInputStyle { width: 150.0, height: 22.0, font_size: 12.5, ..Default::default() }, &theme, window, cx, |this, e: &KeyDownEvent, w, cx| field_key(this, e, 2, w, cx), |this, w, _cx| {
-                if let Some(c) = &this.export_card {
-                    c.custom.focus_handle.focus(w)
-                }
-            })
-            .into_any_element()
-        });
-        let namings = Naming::ALL
-            .into_iter()
-            .map(|n| {
-                let pick: Pick = Box::new(move |c: &mut Choices| c.naming = n);
-                (n.title().to_string(), n == choices.naming, true, pick)
-            })
-            .collect();
-        body = body.child(row("export-naming", "File name", namings, custom, cx));
-        body = body.child(div().pl(px(108.0)).pb(px(4.0)).font(italic_font.clone()).text_size(px(italic_size)).text_color(theme.dim).child(choices.example(first)));
-        let existing = Existing::ALL
-            .into_iter()
-            .map(|e| {
-                let pick: Pick = Box::new(move |c: &mut Choices| c.existing = e);
-                (e.title().to_string(), e == choices.existing, true, pick)
-            })
-            .collect();
-        body = body.child(row("export-existing", "If a file exists", existing, None, cx));
+        let extra = match row.id {
+            "export-size" if choices.edge != Edge::Full => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(render_text_input("export-pixels", &card.pixels, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, w, cx| field_key(this, e, 0, w, cx), |this, w, _cx| {
+                        if let Some(c) = &this.export_card {
+                            c.pixels.focus_handle.focus(w)
+                        }
+                    }))
+                    .child(div().text_size(px(12.0)).text_color(theme.dim).child("px"))
+                    .into_any_element(),
+            ),
+            "export-quality-row" => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(render_text_input("export-quality", &card.quality, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, w, cx| field_key(this, e, 1, w, cx), |this, w, _cx| {
+                        if let Some(c) = &this.export_card {
+                            c.quality.focus_handle.focus(w)
+                        }
+                    }))
+                    .child(div().text_size(px(12.0)).text_color(theme.dim).child(format!("({}–{})", QUALITY_RANGE.0, QUALITY_RANGE.1)))
+                    .into_any_element(),
+            ),
+            "export-naming" if choices.naming == Naming::Custom => Some(
+                render_text_input("export-custom", &card.custom, TextInputStyle { width: 150.0, height: 22.0, font_size: 12.5, ..Default::default() }, &theme, window, cx, |this, e: &KeyDownEvent, w, cx| field_key(this, e, 2, w, cx), |this, w, _cx| {
+                    if let Some(c) = &this.export_card {
+                        c.custom.focus_handle.focus(w)
+                    }
+                })
+                .into_any_element(),
+            ),
+            _ => None,
+        };
+        let focused = focus.filter(|&(fr, _)| fr == r).map(|(_, w)| w);
+        let id = row.id;
+        body = body.child(render_row(row, extra, focused, &theme, (&word_font, word_size), cx));
+        if let (Job::Batch { first, .. }, "export-naming") = (&job, id) {
+            body = body.child(div().pl(px(108.0)).pb(px(4.0)).font(italic_font.clone()).text_size(px(italic_size)).text_color(theme.dim).child(choices.example(first)));
+        }
     }
 
     // The alert sheet's dress (`AlertSheet`): r 10, padding 22/26/20/26,
@@ -628,6 +791,92 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
             .child(card_el)
             .into_any_element(),
     )
+}
+
+/// One row: its label (with its tooltip, if it has one), then its words
+/// or tick boxes. `focused`: the keyboard's word or tick box in it.
+fn render_row(row: Row, extra: Option<AnyElement>, focused: Option<usize>, theme: &crate::theme_gpui::GpuiTheme, word: (&gpui::Font, f32), cx: &mut Context<NegsApp>) -> AnyElement {
+    let (word_font, word_size) = word;
+    let mut line = div().flex().flex_wrap().items_center().gap_x(px(14.0)).gap_y(px(4.0)).flex_1().min_w_0();
+    if row.ticks {
+        line = div().flex().flex_col().gap(px(5.0)).flex_1().min_w_0().pt(px(2.0));
+    }
+    let any_focus = focused.is_some();
+    for (i, w) in row.words.into_iter().enumerate() {
+        let Word { id, title, chosen, enabled, pick } = w;
+        let help = negs_app::help::sheet(&id);
+        // Any word of a focused row of words shows the box on the chosen one.
+        let boxed = any_focus && (if row.ticks { focused == Some(i) } else { chosen });
+        let choose = {
+            let pick = pick.clone();
+            move |this: &mut NegsApp, cx: &mut Context<NegsApp>| {
+                if let Some(card) = this.export_card.as_mut() {
+                    take_fields(card);
+                    pick(&mut card.choices);
+                    card.focus = None;
+                }
+                cx.notify();
+            }
+        };
+        if row.ticks {
+            let toggle = choose.clone();
+            let tick = crate::widgets::controls::render_tick_box(SharedString::from(format!("{}-{i}-box", row.id)), chosen, enabled, theme, cx, move |this, _next, _w, cx| toggle(this, cx));
+            line = line.child(
+                div()
+                    .id((row.id, i))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when_some(help, |d, h| d.tooltip(crate::tooltip::tip(h, theme)))
+                    .when(enabled, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _w, cx| choose(this, cx))))
+                    .when(!enabled, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
+                    .when(boxed, |d| d.child(crate::focus::focus_box(theme.paper, 3.0, 2.0)))
+                    .child(tick)
+                    .child(div().font(word_font.clone()).text_size(px(word_size)).text_color(if chosen { theme.paper } else { theme.label }).child(title)),
+            );
+            continue;
+        }
+        line = line.child(
+            div()
+                .id((row.id, i))
+                .flex()
+                .flex_col()
+                .when_some(help, |d, h| d.tooltip(crate::tooltip::tip(h, theme)))
+                .when(enabled, |d| d.cursor_pointer())
+                .when(!enabled, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
+                .when(enabled, |d| d.on_click(cx.listener(move |this, _, _w, cx| choose(this, cx))))
+                .relative()
+                .pb(px(2.0))
+                // Under the word, so Light Table's highlighter doesn't cover it.
+                .when(chosen, |d| d.child(crate::crop_view::pencil_underline(theme, 5.0, 1.0)))
+                .when(boxed, |d| d.child(crate::focus::focus_box(theme.paper, 3.0, 1.0)))
+                .child(div().font(word_font.clone()).text_size(px(word_size)).text_color(if chosen { theme.paper } else { theme.dim }).hover(|s| s.text_color(theme.label)).child(title)),
+        );
+    }
+    if let Some(extra) = extra {
+        line = line.child(extra);
+    }
+    let help = negs_app::help::sheet(row.id);
+    div()
+        .flex()
+        .items_start()
+        .gap(px(12.0))
+        .py(px(5.0))
+        .child(
+            div()
+                .id(SharedString::from(format!("{}-label", row.id)))
+                .w(px(96.0))
+                .flex_shrink_0()
+                .pt(px(3.0))
+                .font(theme.ui_font(gpui::FontWeight::NORMAL))
+                .text_size(px(12.0))
+                .text_color(theme.label)
+                .when_some(help, |d, h| d.tooltip(crate::tooltip::tip(h, theme)))
+                .child(row.label),
+        )
+        .child(line)
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -725,5 +974,72 @@ mod tests {
         c.naming = Naming::Custom;
         c.custom = "{film}-{name}".into();
         assert_eq!(c.example(&first), "For example: kodak_gold_200-DSC_1.jpg");
+    }
+
+    #[test]
+    fn the_sheet_card_has_the_mockups_rows_and_remembers_them() {
+        let mut p = prefs();
+        let c = Choices::from_prefs(&p);
+        let job = Job::Sheet { targets: vec![], rejects: 0 };
+        let rows = rows(&job, &c);
+        let labels: Vec<_> = rows.iter().map(|r| r.label).collect();
+        assert_eq!(labels, ["Paper", "Frames", "Around film", "Upright", "Format", "Include"]);
+        let include: Vec<_> = rows[5].words.iter().map(|w| (w.title.as_str(), w.chosen)).collect();
+        assert_eq!(include, [("Rejected photographs", true), ("Pick boxes and reject crosses", true), ("Stars", true), ("File names along the film", true)]);
+        // Every row and every word that needs one has a tooltip.
+        for row in &rows {
+            assert!(negs_app::help::sheet(row.id).is_some(), "{}", row.id);
+        }
+        for w in rows[1].words.iter().chain(&rows[5].words) {
+            assert!(negs_app::help::sheet(&w.id).is_some(), "{}", w.id);
+        }
+        assert_eq!((job.title().as_str(), job.button()), ("Export Contact Sheet", "Save…"));
+
+        let mut c = c;
+        (rows[0].words[1].pick)(&mut c);
+        (rows[5].words[2].pick)(&mut c);
+        assert_eq!((c.sheet.paper, c.sheet.stars), (negs_sheet::Paper::Letter, false));
+        let before = p.output_format.clone();
+        c.store(&mut p, &job, Some(PathBuf::from("/tmp/sheets")));
+        assert_eq!(p.contact_sheet, c.sheet);
+        assert_eq!(p.output_format, before, "a sheet leaves Export's choices be");
+        assert_eq!(p.last_save_folder, Some(PathBuf::from("/tmp/sheets")));
+        assert_eq!(Choices::from_prefs(&p).sheet, c.sheet);
+    }
+
+    #[test]
+    fn the_keyboard_walks_rows_and_tick_boxes_and_wraps() {
+        let c = Choices::from_prefs(&prefs());
+        let rows = rows(&Job::Sheet { targets: vec![], rejects: 0 }, &c);
+        let mut focus = None;
+        let mut seen = vec![];
+        for _ in 0..10 {
+            focus = step_focus(focus, &rows, false);
+            seen.push(focus.unwrap());
+        }
+        // Five rows of words, four tick boxes, then round again.
+        assert_eq!(&seen[..9], [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (5, 1), (5, 2), (5, 3)]);
+        assert_eq!(seen[9], (0, 0));
+        assert_eq!(step_focus(None, &rows, true), Some((5, 3)));
+        assert_eq!(step_focus(Some((0, 0)), &rows, true), Some((5, 3)));
+        assert_eq!((neighbour(&rows[0], true), neighbour(&rows[0], false)), (Some(1), None));
+        // Export's rows too: a disabled bit depth (JPEG) is no stop.
+        let jpeg = Choices { format: OutputFormat::Jpeg, ..c.clone() };
+        let export = super::rows(&Job::Export, &jpeg);
+        let depth = export.iter().position(|r| r.id == "export-depth").unwrap();
+        let mut f = None;
+        for _ in 0..export.len() {
+            f = step_focus(f, &export, false);
+            assert_ne!(f.map(|f| f.0), Some(depth), "JPEG has no bit depth to choose");
+        }
+    }
+
+    #[test]
+    fn the_sheets_file_gets_its_formats_extension() {
+        use negs_sheet::Format;
+        assert_eq!(sheet_destination(PathBuf::from("/t/Roll.pdf"), Format::Pdf), PathBuf::from("/t/Roll.pdf"));
+        assert_eq!(sheet_destination(PathBuf::from("/t/Roll"), Format::Pdf), PathBuf::from("/t/Roll.pdf"));
+        assert_eq!(sheet_destination(PathBuf::from("/t/Roll.v2"), Format::Jpeg), PathBuf::from("/t/Roll.v2.jpg"));
+        assert_eq!(sheet_destination(PathBuf::from("/t/Roll.JPEG"), Format::Jpeg), PathBuf::from("/t/Roll.JPEG"));
     }
 }

@@ -26,6 +26,8 @@ spektrafilm-math = { path = "../spektrafilm-math" }
 negs-library = { path = "../negs-library" }
 # Hand-drawn marks geometry.
 negs-marks = { path = "../negs-marks" }
+# The contact sheet's layout, PDF and JPEGs (ticket 37).
+negs-sheet = { path = "../negs-sheet" }
 serde = { version = "1", features = ["derive"] }
 # Exact float reading: the catalog's defaults must equal the sidecar tables' to the bit.
 serde_json = { version = "1", features = ["float_roundtrip"] }

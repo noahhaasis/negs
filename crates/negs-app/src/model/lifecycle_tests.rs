@@ -3051,6 +3051,84 @@ lifecycle_test! {
     }
 }
 
+// MARK: Contact sheet
+
+lifecycle_test! {
+    /// Ticket 37: File › Export Contact Sheet develops the filter's
+    /// photographs, each with its own edits, then lays them out as one PDF
+    /// with their marks; the frames' scratch folder goes, the sidecars are
+    /// as they were (no border, no rating written anywhere), and with
+    /// rejects left off a reject isn't developed into it. JPEG: a file a
+    /// sheet, 300 dpi.
+    fn a_contact_sheet_develops_the_shown_photographs_into_one_pdf() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-sheet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photos = dir.join("Roll 12 – 京都");
+        std::fs::create_dir_all(&photos).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(480, 320, image::imageops::FilterType::Triangle);
+        let upright = small.rotate90();
+        let (a, b, c) = (photos.join("a.png"), photos.join("b.png"), photos.join("c.png"));
+        small.save(&a).unwrap();
+        upright.save(&b).unwrap();
+        // Not a's twin: a PDF keeps one copy of the same picture.
+        small.fliph().save(&c).unwrap();
+        let b_sidecar = r#"{"negs": 1, "defaultsVersion": 1, "variants": [{"id": "b1", "rating": 4, "flag": "pick", "edits": {"film": "ilford_hp5_plus", "paper": "kodak_portra_endura", "params": {}, "border": {"enabled": true, "export": true, "style": "35mm"}}}]}"#;
+        std::fs::write(negs_library::sidecar::sidecar_path(&b), b_sidecar).unwrap();
+        std::fs::write(negs_library::sidecar::sidecar_path(&c), r#"{"negs": 1, "defaultsVersion": 1, "variants": [{"id": "c1", "flag": "reject"}]}"#).unwrap();
+        let before: Vec<_> = [&b, &c].iter().map(|p| std::fs::read(negs_library::sidecar::sidecar_path(p)).unwrap()).collect();
+        h.model().batch_journal = dir.join("journal").join("active-export.json");
+        h.model().shelf.enabled = true;
+        h.open(&a);
+        h.idle();
+        h.edit(|m| m.shelf.in_grid = true);
+        // One selected: the sheet is of everything the filter shows.
+        let targets = h.model().sheet_targets();
+        assert_eq!(targets.len(), 3);
+        assert!(h.model().can_export_sheet());
+        assert_eq!(h.model().sheet_heading(), "Roll 12 – 京都");
+
+        let pdf = dir.join("sheet.pdf");
+        h.edit(|m| m.export_sheet(targets.clone(), pdf.clone(), negs_sheet::Options::default()));
+        {
+            let run = h.model().batch.as_ref().expect("started");
+            let names: Vec<_> = run.journal.items.iter().map(|i| i.file_name.as_str()).collect();
+            assert_eq!(names, ["frame-0001.jpg", "frame-0002.jpg", "frame-0003.jpg"]);
+            let marks: Vec<_> = run.journal.items.iter().map(|i| i.marks.clone().unwrap()).collect();
+            assert_eq!((marks[1].flag.as_deref(), marks[1].stars), (Some("pick"), 4));
+            assert_eq!(marks[1].film_name, "Ilford HP5 Plus");
+            assert_eq!(marks[2].flag.as_deref(), Some("reject"));
+            assert!(run.journal.items.iter().all(|i| i.rating.is_none()));
+            assert!(run.progress_words().starts_with("Developing 1 of 3 for the contact sheet"), "{}", run.progress_words());
+        }
+        h.run_until("the sheet", |m| !m.batch_running());
+        h.idle();
+        assert_eq!(h.model().status, "Contact sheet saved as “sheet.pdf”");
+        assert!(h.model().batch.is_none(), "nothing to look at afterwards");
+        let bytes = std::fs::read(&pdf).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(bytes.starts_with(b"%PDF-") && text.contains("/Count 1"));
+        assert_eq!(bytes.windows(10).filter(|w| w == b"/DCTDecode").count(), 3, "three frames");
+        assert!(!super::batch::sheet_frames_folder().exists(), "the frames go");
+        let after: Vec<_> = [&b, &c].iter().map(|p| std::fs::read(negs_library::sidecar::sidecar_path(p)).unwrap()).collect();
+        assert_eq!(before, after, "the sidecars are untouched");
+
+        // Rejects left off, as JPEG: the reject isn't developed.
+        let jpeg = dir.join("sheet.jpg");
+        let options = negs_sheet::Options { rejects: false, format: negs_sheet::Format::Jpeg, ..negs_sheet::Options::default() };
+        h.edit(|m| m.export_sheet(targets, jpeg.clone(), options));
+        assert_eq!(h.model().batch.as_ref().map(|r| r.total()), Some(2), "the reject isn't developed");
+        h.run_until("the JPEG sheet", |m| !m.batch_running());
+        h.idle();
+        assert_eq!(h.model().status, "Contact sheet saved as “sheet.jpg”");
+        let image = image::open(&jpeg).unwrap();
+        assert_eq!((image.width(), image.height()), (2480, 3508));
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 // MARK: Open in Lightroom
 
 lifecycle_test! {
