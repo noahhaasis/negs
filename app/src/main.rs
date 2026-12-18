@@ -35,6 +35,7 @@ mod presets;
 mod print;
 mod rail;
 mod retouch_view;
+mod dodge_burn_view;
 mod menu_bar;
 mod menu_state;
 mod settings_window;
@@ -175,6 +176,7 @@ actions!(
         ShowPresets,
         ShowRetouch,
         HealTool,
+        BurnTool,
         ToggleGrid,
         ToggleFilmstrip,
         ToggleCrop,
@@ -330,6 +332,8 @@ pub struct NegsApp {
     original_key: Option<String>,
     /// Retouch's brush, on the photograph and in its pane.
     pub retouch: retouch_view::RetouchState,
+    /// Dodge & Burn's tool, on the photograph and in its pane.
+    pub dodge_burn: dodge_burn_view::DodgeBurnState,
     /// `NEGS_FRAME_BENCH`: the app driving itself and timing its frames.
     bench: Option<bench::Bench>,
     pub startup: StartupReport,
@@ -567,6 +571,7 @@ impl NegsApp {
             original_menu_open: false,
             original_key: None,
             retouch: Default::default(),
+            dodge_burn: Default::default(),
             bench: bench::Bench::from_env(),
             startup,
             focus_handle,
@@ -879,13 +884,15 @@ impl NegsApp {
         cx.notify();
     }
 
-    /// H: the healing brush in the hand, or put down again.
-    fn heal_tool(&mut self, cx: &mut Context<Self>) {
+    /// H: the healing brush in the hand, or put down again; B the same for
+    /// dodging and burning. One of them in hand, the other's key swaps.
+    fn retouch_tool(&mut self, tab: negs_app::model::retouch::RetouchTab, cx: &mut Context<Self>) {
         if !self.model.can_heal() || self.model.cropping() || self.grid.covers() {
             return;
         }
-        let held = retouch_view::in_hand(self);
+        let held = retouch_view::in_hand(self) && self.model.retouch_tab() == tab;
         self.canvas.image_only = false;
+        self.model.show_retouch_tab(tab);
         inspector::show_pane(self, if held { Pane::Adjustments } else { Pane::Retouch }, cx);
     }
 
@@ -1390,7 +1397,7 @@ impl NegsApp {
         };
         if original_key && !self.grid.covers() {
             if !event.is_held && self.model.source.is_some() && !self.model.cropping() {
-                if self.model.original_mode() == negs_app::compare::OriginalMode::Hold || retouch_view::in_hand(self) && !self.model.repairs().is_empty() {
+                if self.model.original_mode() == negs_app::compare::OriginalMode::Hold || retouch_view::in_hand(self) && self.model.state.retouched() {
                     if self.original_key.is_none() && self.model.can_show_original() {
                         self.original_key = Some(key.to_string());
                         self.set_hold_original(true, cx);
@@ -1598,6 +1605,13 @@ impl gpui::Render for NegsApp {
                 }
             }))
             .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, window, cx| {
+                // ⌥ turns Dodge & Burn's brush to rubbing out.
+                if this.dodge_burn.erasing != event.modifiers.alt {
+                    this.dodge_burn.erasing = event.modifiers.alt;
+                    if dodge_burn_view::in_use(this) {
+                        cx.notify();
+                    }
+                }
                 menu_bar::modifiers_changed(this, &event.modifiers, window, cx);
             }))
             // Any press hides the focus box; a control that had the keys gives them back.
@@ -1908,7 +1922,10 @@ impl gpui::Render for NegsApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &HealTool, _window, cx| {
-                this.heal_tool(cx);
+                this.retouch_tool(negs_app::model::retouch::RetouchTab::Heal, cx);
+            }))
+            .on_action(cx.listener(|this, _: &BurnTool, _window, cx| {
+                this.retouch_tool(negs_app::model::retouch::RetouchTab::DodgeBurn, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleGrid, window, cx| {
                 this.toggle_grid(window, cx);
@@ -2236,6 +2253,7 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("i", ToggleInspector, non_text),
         KeyBinding::new("g", ToggleGrid, non_text),
         KeyBinding::new("h", HealTool, non_text),
+        KeyBinding::new("b", BurnTool, non_text),
         KeyBinding::new("f9", ShowRetouch, non_modal),
         KeyBinding::new("f7", ShowAdjustments, non_modal),
         KeyBinding::new("f8", ShowPresets, non_modal),

@@ -596,6 +596,17 @@ fn part_enabled(row: &RowView, i: usize) -> bool {
     }
 }
 
+/// Lab's Print exposure, for Dodge & Burn's pane: the same row, dimmed
+/// where there's no paper to expose.
+pub(crate) fn print_exposure_row(app: &NegsApp, view: &InspectorView, enabled: bool, theme: &GpuiTheme, window: &Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
+    let id = schema::rows().iter().position(|r| matches!(&r.kind, Kind::Slider(a) if a.path() == "enlarger.print_exposure"))?;
+    let mut row = view.row(id).clone();
+    row.visible = true;
+    row.enabled &= enabled;
+    row.slider.as_ref()?;
+    Some(render_row(app, &row, false, None, theme, window, cx))
+}
+
 /// Renders a single visible `RowView` with its keyboard stops.
 #[allow(clippy::too_many_arguments)]
 fn render_row(
@@ -2113,7 +2124,7 @@ pub fn render_inspector_column(
                 .flex()
                 .flex_col()
                 .child(scopes)
-                .child(crate::retouch_view::render(app, &theme, window, cx))
+                .child(crate::retouch_view::render(app, &view, &theme, window, cx))
                 .into_any_element();
         }
         let cards = crate::stock_cards::render(app, &theme, window, cx);

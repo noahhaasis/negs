@@ -48,7 +48,7 @@ fn tooltip(pane: Pane) -> &'static str {
         Pane::Adjustments => "Show the adjustments (F7)",
         Pane::Presets if mac => "Show the presets (F8 or ⌥⌘P)",
         Pane::Presets => "Show the presets (F8)",
-        Pane::Retouch => "Heal dust and hairs (F9 or H)",
+        Pane::Retouch => "Heal, dodge and burn (F9, or H and B)",
     }
 }
 
@@ -59,7 +59,7 @@ pub fn render(app: &NegsApp, active: bool, window: &Window, cx: &mut Context<Neg
     let open = app.model.pane();
     let retouch = app.model.can_heal() || !app.model.has_catalog();
     let tabs = PANES.into_iter().enumerate().filter(|(_, pane)| *pane != Pane::Retouch || retouch).map(|(i, pane)| {
-        let count = if pane == Pane::Retouch { app.model.repairs().len() } else { 0 };
+        let count = if pane == Pane::Retouch { app.model.repairs().len() + app.model.adjustments().len() } else { 0 };
         let tab = tab(pane, pane == open, count, active, &theme, window, cx);
         if !active {
             return tab;

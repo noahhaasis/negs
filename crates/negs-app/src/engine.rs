@@ -552,6 +552,7 @@ pub struct ExportRequest {
     pub params: Value,
     pub scan_film: bool,
     pub repairs: Vec<crate::repair::Repair>,
+    pub dodge_burn: Vec<crate::dodge_burn::Adjustment>,
     pub crop: Option<crate::crop::CropSettings>,
     pub border: Option<crate::border::BorderSettings>,
     pub size_arguments: Vec<String>,
@@ -638,6 +639,11 @@ pub fn run_export(request: &ExportRequest, handle: &ExportHandle) -> Result<Expo
             let repairs = work.join("repairs.json");
             std::fs::write(&repairs, serde_json::to_vec(&request.repairs)?)?;
             command.arg("--repairs").arg(&repairs);
+        }
+        if !request.dodge_burn.is_empty() {
+            let dodge_burn = work.join("dodge_burn.json");
+            std::fs::write(&dodge_burn, serde_json::to_vec(&request.dodge_burn)?)?;
+            command.arg("--dodge-burn").arg(&dodge_burn);
         }
         if let Some(crop) = request.crop {
             let r = crop.rect;
