@@ -20,6 +20,13 @@ mod apple;
 #[cfg(all(target_os = "macos", feature = "apple-raw"))]
 pub use apple::AppleRawDecoder;
 
+/// Drop any platform RAW decoder cache (e.g. macOS's held `CIRAWFilter`) when
+/// switching or closing a photograph.
+pub fn clear_decoder_cache() {
+    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    apple::clear_cache();
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RawDecoderPreference {
     #[default]
@@ -594,6 +601,59 @@ mod tests {
                 assert_eq!(chosen.lens_correction_supported, tried.lens_correction_supported);
             }
         }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[test]
+    fn apple_raw_filter_cache_is_bit_identical_across_settings() -> Result<()> {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let photo_a = repo.join("web/sample/DSC_6028.dng");
+        let photo_b = repo.join("web/sample/DSC_6008.dng");
+        let cases = [
+            RawDecodeOptions::default(),
+            RawDecodeOptions { max_long_side: 512, ..Default::default() },
+            RawDecodeOptions {
+                white_balance: RawWhiteBalance {
+                    mode: crate::RawWhiteBalanceMode::Custom,
+                    temperature: 4500.0,
+                    tint: 1.15,
+                },
+                ..Default::default()
+            },
+            RawDecodeOptions {
+                white_balance: RawWhiteBalance {
+                    mode: crate::RawWhiteBalanceMode::Daylight,
+                    ..Default::default()
+                },
+                lens_correction: LensCorrection { enabled: true },
+                ..Default::default()
+            },
+            RawDecodeOptions { apply_orientation: false, ..Default::default() },
+            RawDecodeOptions::default(), // back to As Shot after WB mutation
+        ];
+        // Reference: fresh filter per decode.
+        let mut refs = Vec::new();
+        for &opts in &cases {
+            clear_decoder_cache();
+            refs.push(AppleRawDecoder.decode(&photo_a, opts)?);
+        }
+        // Cached sequence, interleaved with a thumbnail read of another photo.
+        clear_decoder_cache();
+        for (i, (&opts, want)) in cases.iter().zip(&refs).enumerate() {
+            let got = AppleRawDecoder.decode(&photo_a, opts)?;
+            assert_eq!((got.image.width, got.image.height), (want.image.width, want.image.height), "case {i}");
+            assert_eq!(got.image.data, want.image.data, "case {i} pixel mismatch with cached CIRAWFilter");
+            assert_eq!(got.reduced_from, want.reduced_from, "case {i}");
+            assert_eq!(got.lens_correction_supported, want.lens_correction_supported, "case {i}");
+            if i == 2 {
+                let _ = AppleRawDecoder.decode(
+                    &photo_b,
+                    RawDecodeOptions { max_long_side: 256, ..Default::default() },
+                )?;
+            }
+        }
+        clear_decoder_cache();
         Ok(())
     }
 }

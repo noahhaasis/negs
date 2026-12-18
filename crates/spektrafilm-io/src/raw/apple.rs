@@ -42,6 +42,12 @@ unsafe extern "C" {
         output: *mut NativeImage,
     ) -> i32;
     fn sf_apple_raw_free(pixels: *mut f32);
+    fn sf_apple_raw_clear_cache();
+}
+
+/// Release any cached Apple `CIRAWFilter` (dropping its decoded sensor memory).
+pub fn clear_cache() {
+    unsafe { sf_apple_raw_clear_cache() };
 }
 
 impl Drop for NativeImage {

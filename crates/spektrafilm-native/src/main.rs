@@ -460,6 +460,18 @@ struct Session {
     /// The last light frame read for a negative's flat field, under its
     /// [`light_frame_key`], or why it couldn't be: read once, not per render.
     light_frame: Option<(String, std::result::Result<std::sync::Arc<flat_field::FlatField>, String>)>,
+    /// Drops the platform RAW decoder cache (macOS `CIRAWFilter`) when the
+    /// session ends, without preventing `..Default::default()` struct updates.
+    _decoder_cache_guard: DecoderCacheGuard,
+}
+
+#[derive(Default)]
+struct DecoderCacheGuard;
+
+impl Drop for DecoderCacheGuard {
+    fn drop(&mut self) {
+        spektrafilm_io::raw::clear_decoder_cache();
+    }
 }
 
 /// A read-as tile's base detection: at `point` when the base was picked
@@ -841,7 +853,11 @@ impl Session {
             return Ok(());
         }
         // Release the last source's caches before decoding the next.
+        let switching_photo = self.source.as_ref().is_some_and(|s| s.path != input);
         self.source = None;
+        if switching_photo {
+            spektrafilm_io::raw::clear_decoder_cache();
+        }
         self.thumbnail_wb_sources = Vec::new();
         self.invalidate_source_derived();
         let defer_wb = flat.is_none();
