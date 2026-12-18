@@ -146,6 +146,18 @@ fn soft_clip(x: f32) -> f32 {
     }
 }
 
+fn shoulder_slope(x: f32) -> f32 {
+    let gx = p.offset_gamma.w * x;
+    if gx <= 0.0 {
+        return 1.0;
+    }
+    let sw = p.curve.x;
+    let ps = p.curve.z;
+    let u = min(gx / sw, 100.0);
+    let r = pow(u, ps);
+    return pow(1.0 + r, -(1.0 + 1.0 / ps));
+}
+
 fn cbrt_signed(x: f32) -> f32 {
     if x == 0.0 {
         return 0.0;
@@ -270,11 +282,12 @@ fn main(
 
     // 4. Base soft-clip tone curve -> linear Rec.709 RGB.
     let s_tinted = s + tint_off;
-    let y_base = vec3<f32>(
-        MIDGRAY * exp2(soft_clip(s_tinted.x)),
-        MIDGRAY * exp2(soft_clip(s_tinted.y)),
-        MIDGRAY * exp2(soft_clip(s_tinted.z)),
+    let f_base = vec3<f32>(
+        soft_clip(s_tinted.x),
+        soft_clip(s_tinted.y),
+        soft_clip(s_tinted.z),
     );
+    let y_base = MIDGRAY * exp2(f_base);
 
     var rec709 = y_base;
     let white = p.tone_sat.y;
@@ -312,13 +325,16 @@ fn main(
 
             if k_eff > 1.0 {
                 if sat_in_film {
-                    let s_max = max(s.x, max(s.y, s.z));
-                    let s_sat = vec3<f32>(s_max) - k_eff * (vec3<f32>(s_max) - s) + tint_off;
-                    rec709 = vec3<f32>(
-                        MIDGRAY * exp2(soft_clip(s_sat.x)),
-                        MIDGRAY * exp2(soft_clip(s_sat.y)),
-                        MIDGRAY * exp2(soft_clip(s_sat.z)),
+                    let f_s = vec3<f32>(
+                        soft_clip(s.x),
+                        soft_clip(s.y),
+                        soft_clip(s.z),
                     );
+                    let f_max = max(f_s.x, max(f_s.y, f_s.z));
+                    let s_max = max(s.x, max(s.y, s.z));
+                    let excess_hl = (k_eff - 1.0) * shoulder_slope(s_max);
+                    let f_sat = max(f_base - excess_hl * (vec3<f32>(f_max) - f_s), vec3<f32>(-p.curve.y));
+                    rec709 = MIDGRAY * exp2(f_sat);
                 } else {
                     let d_base = -log2(max(y_base, vec3<f32>(1e-6)));
                     let d_min = min(d_base.x, min(d_base.y, d_base.z));

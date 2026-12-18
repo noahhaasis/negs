@@ -126,8 +126,9 @@ pub struct ScannerLook {
     pub shadow_desat: f64,
     /// Near-white highlight colour drain toward neutral (`0.0..=1.0`).
     pub highlight_desat: f64,
-    /// When true and `subtractive_sat > 1.0`, apply subtractive expansion before
-    /// the soft-clip curve so saturated highlights roll off smoothly into pastels.
+    /// When true and `subtractive_sat > 1.0`, taper subtractive dye expansion
+    /// by the highlight shoulder slope so saturated highlights roll off
+    /// smoothly into pastels instead of amplifying off the shoulder.
     pub sat_in_film: bool,
     /// True for B&W film (skips colour-only saturation/protection/drain passes).
     pub is_bw: bool,
@@ -521,6 +522,24 @@ impl ScannerLook {
         }
     }
 
+    /// Normalized highlight shoulder slope `f'(x) / gamma` in `(0, 1]`.
+    /// Equals `1.0` at and below mid-grey (`x <= 0`) and decays smoothly to
+    /// `0` as `x` climbs onto the highlight shoulder (`x > 0`), matching the
+    /// derivative of `soft_clip`.
+    #[inline]
+    fn shoulder_slope(&self, x: f64) -> f64 {
+        let gx = self.gamma * x;
+        if !gx.is_finite() {
+            return 0.0;
+        }
+        if gx <= 0.0 {
+            return 1.0;
+        }
+        let u = (gx / self.s_white()).min(100.0);
+        let r = u.powf(self.p_s);
+        (1.0 + r).powf(-(1.0 + 1.0 / self.p_s))
+    }
+
     /// Apply colour matrix, midtone contrast, 3-zone colour timing, soft-clip
     /// tone curve, subtractive saturation (with damping + skin/blue protection),
     /// and tone-end colour drain -> linear Rec.709 RGB.
@@ -558,10 +577,8 @@ impl ScannerLook {
         }
 
         // 4. Base soft-clip tone curve -> linear Rec.709 RGB.
-        let y_base = [0, 1, 2].map(|c| {
-            let f = self.soft_clip(s[c] + tint_off[c]);
-            MIDGRAY * f.exp2()
-        });
+        let f_base = [0, 1, 2].map(|c| self.soft_clip(s[c] + tint_off[c]));
+        let y_base = f_base.map(|f| MIDGRAY * f.exp2());
 
         if self.is_bw {
             return y_base;
@@ -598,13 +615,22 @@ impl ScannerLook {
 
             if k_eff > 1.0 {
                 if self.sat_in_film {
-                    // Expand untinted stop spread downward from brightest channel,
-                    // then add timing tints and run through soft_clip so bright
-                    // saturated highlights roll off smoothly into creamy pastels.
+                    // Subtractive dye deepening on untinted post-curve stops,
+                    // tapered by the highlight shoulder slope at `s_max`.
+                    // Expanding downward in pre-curve stops before a concave
+                    // shoulder pulls dimmer channels off the shoulder into
+                    // steeper midtones and amplifies highlight chroma; working
+                    // on post-curve untinted stops with the shoulder derivative
+                    // rolls bright highlights smoothly into pastels while still
+                    // keeping scanner split-toning unamplified on neutral greys.
+                    let f_s = [0, 1, 2].map(|c| self.soft_clip(s[c]));
+                    let f_max = f_s[0].max(f_s[1]).max(f_s[2]);
                     let s_max = s[0].max(s[1]).max(s[2]);
+                    let excess_hl = (k_eff - 1.0) * self.shoulder_slope(s_max);
+                    let f_black = -self.s_black();
                     rec709 = [0, 1, 2].map(|c| {
-                        let s_sat = s_max - k_eff * (s_max - s[c]);
-                        MIDGRAY * self.soft_clip(s_sat + tint_off[c]).exp2()
+                        let f_sat = (f_base[c] - excess_hl * (f_max - f_s[c])).max(f_black);
+                        MIDGRAY * f_sat.exp2()
                     });
                 } else {
                     // Post-curve subtractive dye deepening from the lightest channel.

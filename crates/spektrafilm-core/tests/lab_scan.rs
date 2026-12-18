@@ -842,3 +842,71 @@ fn lab_scan_high_iso_grain_with_skin_and_blue_protection_has_no_speckle_inflatio
         "protection should not inflate Oklab chroma speckle: skin {ch_skin_un:.5}->{ch_skin_pr:.5}, blue {ch_blue_un:.5}->{ch_blue_pr:.5}"
     );
 }
+
+#[test]
+fn lab_scan_sat_in_film_rolls_off_highlights_into_pastels() {
+    let make = |sat: f32, sat_in_film: bool| {
+        let mut p = base_lab_params(LabScannerModel::Frontier);
+        p.lab_scan.tuning.saturation = Some(sat);
+        p.lab_scan.tuning.sat_in_film = Some(sat_in_film);
+        p.lab_scan.tuning.shadow_tint = Some([0.0; 3]);
+        p.lab_scan.tuning.midtone_tint = Some([0.0; 3]);
+        p.lab_scan.tuning.highlight_tint = Some([0.0; 3]);
+        ScannerLook::resolve(&p.lab_scan, FilmKind::ColorNegative)
+    };
+
+    let look_base = make(1.0, false);
+    let look_post = make(1.35, false);
+    let look_film = make(1.35, true);
+
+    // Across bright highlights climbing onto the shoulder, sat_in_film must
+    // yield strictly less chroma than post-curve saturation (pastel roll-off),
+    // while staying at or above the unsaturated base and strictly subtractive.
+    let mut prev_excess_ratio = f64::INFINITY;
+    for level in [1.0, 2.0, 3.0, 4.0] {
+        let patches = [
+            [level + 0.6, level, level],
+            [level, level + 0.6, level],
+            [level, level, level + 0.6],
+            [level + 0.5, level + 0.25, level],
+        ];
+        let mut level_ratio_sum = 0.0;
+        for patch in patches {
+            let y_base = look_base.apply(patch);
+            let y_post = look_post.apply(patch);
+            let y_film = look_film.apply(patch);
+            let c_base = oklab_chroma(y_base);
+            let c_post = oklab_chroma(y_post);
+            let c_film = oklab_chroma(y_film);
+            assert!(
+                c_film > c_base && c_film < c_post,
+                "highlight {patch:?} should roll off between base ({c_base:.5}) and post-curve ({c_post:.5}), got {c_film:.5}"
+            );
+            assert!(
+                luma709(y_film) <= luma709(y_base) + 1e-9,
+                "sat_in_film must stay subtractive on {patch:?}: {:.5} vs {:.5}",
+                luma709(y_film),
+                luma709(y_base)
+            );
+            level_ratio_sum += (c_film - c_base) / (c_post - c_base);
+        }
+        let mean_ratio = level_ratio_sum / patches.len() as f64;
+        assert!(
+            mean_ratio < prev_excess_ratio,
+            "highlight saturation taper must decrease with exposure: level={level}, ratio={mean_ratio:.3} vs prev={prev_excess_ratio:.3}"
+        );
+        prev_excess_ratio = mean_ratio;
+    }
+
+    // In shadows (s_max <= 0, untinted), sat_in_film matches post-curve deepening.
+    for shadow in [[-1.0, -1.6, -1.8], [-1.8, -1.1, -1.7], [-1.6, -1.5, -0.9]] {
+        let y_post = look_post.apply(shadow);
+        let y_film = look_film.apply(shadow);
+        for c in 0..3 {
+            assert!(
+                (y_film[c] - y_post[c]).abs() < 1e-9,
+                "untinted shadow {shadow:?} should match post-curve: {y_film:?} vs {y_post:?}"
+            );
+        }
+    }
+}
