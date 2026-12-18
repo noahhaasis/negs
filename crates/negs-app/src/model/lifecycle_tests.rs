@@ -3129,6 +3129,63 @@ lifecycle_test! {
     }
 }
 
+lifecycle_test! {
+    /// Not a check: ticket 37's time and memory for a sheet of every
+    /// photograph in `NEGS_SHEET_BENCH` (a folder of copies), A4 at actual
+    /// size, Reference. Peak memory: the most this process and its export
+    /// processes held at once, sampled every 100 ms.
+    /// `NEGS_SHEET_BENCH=… cargo test --release sheet_bench -- --nocapture`;
+    /// without it, it returns at once. (Not `#[ignore]`: the harness reruns
+    /// each test in a child process, which would skip it.)
+    fn sheet_bench() {
+        let Ok(folder) = std::env::var("NEGS_SHEET_BENCH") else { return };
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let folder = std::path::PathBuf::from(folder);
+        let first = negs_library::folder::listing(&folder, false).ok().and_then(|l| l.photos.iter().map(|p| p.path.clone()).min()).expect("photographs");
+        h.model().batch_journal = std::env::temp_dir().join(format!("negs-sheet-bench-{}.json", std::process::id()));
+        h.model().shelf.enabled = true;
+        h.open(&first);
+        h.idle();
+        h.edit(|m| m.shelf.in_grid = true);
+        let targets = h.model().sheet_targets();
+        let out = std::env::temp_dir().join(format!("negs-sheet-bench-{}.pdf", std::process::id()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sampler = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let me = std::process::id();
+                let mut peak = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let ps = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,rss="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+                    let rows: Vec<(u32, u32, u64)> = ps.lines().filter_map(|l| { let mut f = l.split_whitespace().map(|x| x.parse::<u64>().ok()); Some((f.next()?? as u32, f.next()?? as u32, f.next()??)) }).collect();
+                    let mut family = vec![me];
+                    let mut i = 0;
+                    while i < family.len() {
+                        let parent = family[i];
+                        family.extend(rows.iter().filter(|r| r.1 == parent).map(|r| r.0));
+                        i += 1;
+                    }
+                    let total: u64 = rows.iter().filter(|r| family.contains(&r.0)).map(|r| r.2).sum();
+                    peak = peak.max(total);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                peak
+            })
+        };
+        let started = std::time::Instant::now();
+        h.edit(|m| m.export_sheet(targets.clone(), out.clone(), negs_sheet::Options::default()));
+        h.run_until("the sheet", |m| !m.batch_running());
+        let elapsed = started.elapsed();
+        h.idle();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let peak = sampler.join().unwrap();
+        let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        println!("SHEET_BENCH frames={} seconds={:.1} per_frame={:.2} peak_mb={} pdf_mb={:.1} status={:?}", targets.len(), elapsed.as_secs_f64(), elapsed.as_secs_f64() / targets.len() as f64, peak / 1024, size as f64 / 1e6, h.model().status);
+        let _ = std::fs::copy(&out, std::env::temp_dir().join("negs-sheet-bench-last.pdf"));
+        let _ = std::fs::remove_file(&out);
+    }
+}
+
 // MARK: Open in Lightroom
 
 lifecycle_test! {

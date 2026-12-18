@@ -20,13 +20,17 @@ fn main() -> anyhow::Result<()> {
     files.sort();
     let frames: Vec<Frame> = files
         .iter()
-        .take(36)
+        .take(std::env::var("FRAMES").ok().and_then(|n| n.parse().ok()).unwrap_or(36))
         .enumerate()
         .map(|(i, path)| {
             let jpeg = std::fs::read(path).unwrap();
             let (width, height) = image::ImageReader::new(std::io::Cursor::new(&jpeg)).with_guessed_format().unwrap().into_dimensions().unwrap();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let name = match i { 4 => "京都・夜の路地_0042.ARW".into(), 9 => "🌊 beach day – final final (2).CR2".into(), _ => name };
+            let name = match i {
+                4 => "京都・夜の路地_0042.ARW".into(),
+                9 => "🌊 beach day – final final (2).CR2".into(),
+                _ => name,
+            };
             Frame {
                 name,
                 film_name: "Kodak Portra 400".into(),

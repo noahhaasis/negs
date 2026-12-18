@@ -445,6 +445,9 @@ impl Model {
     pub fn resume_batch(&mut self, journal: Journal, resume: bool) -> bool {
         if !resume {
             Journal::remove(&self.batch_journal);
+            if journal.options.sheet.is_some() {
+                let _ = std::fs::remove_dir_all(&journal.destination);
+            }
             return true;
         }
         if self.start_batch(journal) {
