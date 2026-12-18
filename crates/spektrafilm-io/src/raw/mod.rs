@@ -72,6 +72,11 @@ pub struct RawDecodeOptions {
     /// sensor. A decoder that can't returns it all, so a caller still reduces
     /// what it gets.
     pub max_long_side: u32,
+    /// When true, the decoder may skip the final 3×3 white-balance adjustment
+    /// matrix and return the unadjusted D65 base (`wb_base == D65Unadjusted`)
+    /// whenever applying that matrix afterwards is proven bit-identical to a
+    /// full decode. Defaults to `false`.
+    pub defer_wb_adjustment: bool,
 }
 
 impl Default for RawDecodeOptions {
@@ -81,6 +86,7 @@ impl Default for RawDecodeOptions {
             apply_orientation: true,
             lens_correction: LensCorrection::default(),
             max_long_side: 0,
+            defer_wb_adjustment: false,
         }
     }
 }
@@ -114,6 +120,8 @@ pub struct RawImage {
     pub lens_correction_supported: bool,
     /// Actual Apple decoder identifier, including the DNG suffix where used.
     pub decoder_version: Option<String>,
+    /// Whether `image` can be re-balanced across white balances without re-decoding.
+    pub wb_base: crate::RawWbBase,
 }
 
 pub struct RawlerDecoder;
@@ -125,12 +133,20 @@ impl RawDecoder for RawlerDecoder {
     /// Applies the corrections in DNG opcodes and Sony and Fujifilm
     /// metadata ([`crate::lens`]).
     fn decode(&self, path: &Path, options: RawDecodeOptions) -> Result<RawImage> {
-        let raw = crate::load_raw_rawler(path, options.apply_orientation, options.white_balance, options.lens_correction)?;
+        let raw = crate::load_raw_rawler_with_deferred(
+            path,
+            options.apply_orientation,
+            options.white_balance,
+            options.lens_correction,
+            crate::Unpacker::Rawler,
+            options.defer_wb_adjustment,
+        )?;
         Ok(RawImage {
             image: raw.image,
             reduced_from: None,
             lens_correction_supported: raw.lens.is_some(),
             decoder_version: raw.libraw,
+            wb_base: raw.wb_base,
         })
     }
 }
@@ -142,6 +158,7 @@ pub struct DecodedRaw {
     pub decoder: &'static str,
     pub lens_correction_supported: bool,
     pub decoder_version: Option<String>,
+    pub wb_base: crate::RawWbBase,
 }
 
 impl DecodedRaw {
@@ -157,6 +174,7 @@ impl DecodedRaw {
             },
             lens_correction_supported: raw.lens_correction_supported,
             decoder_version: raw.decoder_version,
+            wb_base: raw.wb_base,
         }
     }
 }
@@ -235,8 +253,8 @@ pub fn decode_raw(
         #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
         {
             let unpacker = if preference == RawDecoderPreference::LibRaw { crate::Unpacker::LibRaw } else { crate::Unpacker::LibRawOnly };
-            let raw = crate::load_raw_rawler_with(path, options.apply_orientation, options.white_balance, options.lens_correction, unpacker)?;
-            let raw = RawImage { image: raw.image, reduced_from: None, lens_correction_supported: false, decoder_version: raw.libraw };
+            let raw = crate::load_raw_rawler_with_deferred(path, options.apply_orientation, options.white_balance, options.lens_correction, unpacker, options.defer_wb_adjustment)?;
+            let raw = RawImage { image: raw.image, reduced_from: None, lens_correction_supported: false, decoder_version: raw.libraw, wb_base: raw.wb_base };
             return Ok(DecodedRaw::new(raw, &RawlerDecoder));
         }
         #[cfg(not(all(feature = "libraw", not(target_arch = "wasm32"))))]
@@ -272,6 +290,7 @@ mod tests {
                     reduced_from: None,
                     lens_correction_supported: false,
                     decoder_version: None,
+                    wb_base: crate::RawWbBase::Fixed,
                 }),
             }
         }

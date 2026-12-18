@@ -17,6 +17,49 @@ fn scalars_to_f32(v: &[spektrafilm_math::precision::Scalar]) -> std::borrow::Cow
     std::borrow::Cow::Borrowed(v)
 }
 
+/// Apply a 3×3 linear white-balance matrix to one pixel with the exact
+/// `f64 -> f32` arithmetic of `spektrafilm_io::white_balance::apply_pixel`.
+#[inline]
+fn apply_input_matrix(m: &[[f64; 3]; 3], p: [f32; 3]) -> [f32; 3] {
+    let v = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+    m.map(|r| r.iter().zip(v).map(|(a, b)| a * b).sum::<f64>() as f32)
+}
+
+/// Fill `dst` (`f32` RGB) from `src` (`Scalar` RGB), optionally applying `m`
+/// in parallel without allocating an intermediate full-frame buffer.
+fn write_input_f32(
+    dst: &mut [f32],
+    src: &[spektrafilm_math::precision::Scalar],
+    matrix: Option<[[f64; 3]; 3]>,
+) {
+    use rayon::prelude::*;
+    use spektrafilm_math::precision::to_f32;
+    if let Some(m) = matrix {
+        dst.par_chunks_exact_mut(3)
+            .zip(src.par_chunks_exact(3))
+            .for_each(|(out, px)| {
+                let rgb = apply_input_matrix(&m, [to_f32(px[0]), to_f32(px[1]), to_f32(px[2])]);
+                out.copy_from_slice(&rgb);
+            });
+    } else {
+        dst.copy_from_slice(&scalars_to_f32(src));
+    }
+}
+
+/// Convert `src` (`Scalar` RGB) to `f32`, optionally applying `matrix`.
+fn input_scalars_to_f32(
+    src: &[spektrafilm_math::precision::Scalar],
+    matrix: Option<[[f64; 3]; 3]>,
+) -> std::borrow::Cow<'_, [f32]> {
+    if let Some(m) = matrix {
+        let mut out = vec![0.0f32; src.len()];
+        write_input_f32(&mut out, src, Some(m));
+        std::borrow::Cow::Owned(out)
+    } else {
+        scalars_to_f32(src)
+    }
+}
+
 /// Default `WORKGROUP_SIZE` of the flat per-pixel shaders (one thread per
 /// pixel or value, `idx = gid.y * groups.x * WORKGROUP_SIZE + gid.x`). Each
 /// pipeline's actual size is [`WgpuBackend::workgroup_size`].
@@ -422,6 +465,7 @@ fn film_cache_budget(device: &wgpu::Device, admission: Option<u64>) -> u64 {
 fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffusion_grid_budget: u64) -> Vec<u8> {
     let crate::FilmChainParams {
         image,
+        input_matrix,
         // How the input is uploaded, not what it is.
         image_key: _,
         film_cache: _,
@@ -469,6 +513,12 @@ fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffus
     s.u64(image.width as u64);
     s.u64(image.height as u64);
     s.u64(image.data.len() as u64);
+    s.bool(input_matrix.is_some());
+    if let Some(m) = input_matrix {
+        for row in m {
+            s.f64s(row);
+        }
+    }
     s.bool(tile_origin.is_some());
     if let Some((ox, oy, fw)) = tile_origin {
         s.u64(*ox as u64);
@@ -1403,7 +1453,7 @@ impl WgpuBackend {
         // (~0.5 GB/s) blit on this unified-memory GPU. With
         // MAPPABLE_PRIMARY_BUFFERS we create buf_a already mapped (MAP_WRITE)
         // and memcpy the input straight into its (shared) memory — no staging.
-        let input_f32 = || scalars_to_f32(&image.data);
+        let input_f32 = || input_scalars_to_f32(&image.data, p.input_matrix);
         // A keyed input stays uploaded for the next chain with its key, and
         // is copied to buf_a on the GPU first thing (see `input_copy`).
         let mut resident_input = None;
@@ -1420,9 +1470,14 @@ impl WgpuBackend {
                     | wgpu::BufferUsages::MAP_WRITE,
                 mapped_at_creation: true,
             });
-            buf.slice(..)
-                .get_mapped_range_mut()
-                .copy_from_slice(bytemuck::cast_slice(&input_f32()));
+            {
+                let mut mapped = buf.slice(..).get_mapped_range_mut();
+                write_input_f32(
+                    bytemuck::cast_slice_mut(&mut mapped),
+                    &image.data,
+                    p.input_matrix,
+                );
+            }
             buf.unmap();
             buf
         } else if let Some(key) = p.image_key {
@@ -8553,6 +8608,7 @@ mod film_cache_tests {
         let langmuir = crate::LangmuirGpuParams { k: [1.0, 2.0, 3.0], x_ref: [0.5; 3], saturating: [true, true, false] };
         crate::FilmChainParams {
             image: leak(ImageBuf::new(4, 2)),
+            input_matrix: None,
             image_key: None,
             film_cache: None,
             tile_origin: None,

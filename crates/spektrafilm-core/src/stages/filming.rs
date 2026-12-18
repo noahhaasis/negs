@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::colorspace::{self, RgbColourspace};
 use spektrafilm_math::image::ImageBuf;
-use spektrafilm_math::precision::{from_f32, from_f64, to_f64};
+use spektrafilm_math::precision::{from_f32, from_f64, to_f32, to_f64};
 use spektrafilm_math::spectral::TcLut;
 use web_time::Instant;
 
@@ -56,11 +56,22 @@ pub fn grain_pixel_size_um(params: &RuntimeParams, width: u32, height: u32) -> f
 /// runs before the nearest-neighbour sampling, and the result is clipped to
 /// the input's range. The filter is only evaluated at the sampled pixels.
 pub fn metering_preview(image: &ImageBuf) -> ImageBuf {
+    metering_preview_with_matrix(image, None)
+}
+
+/// [`metering_preview`], optionally applying a 3×3 linear white-balance matrix
+/// per pixel (`f64 -> f32`) as source pixels are read, bit-identical to
+/// applying [`spektrafilm_io::apply_wb_image`] first without allocating a full
+/// copy.
+pub fn metering_preview_with_matrix(image: &ImageBuf, matrix: Option<[[f64; 3]; 3]>) -> ImageBuf {
     const MAX_SIZE: f64 = 256.0;
     let (w, h) = (image.width as usize, image.height as usize);
     let max_dim = w.max(h);
     if max_dim as f64 <= MAX_SIZE {
-        return image.clone();
+        return match matrix {
+            Some(m) => spektrafilm_io::applied_wb_image(image, &m),
+            None => image.clone(),
+        };
     }
     let scale = MAX_SIZE / max_dim as f64;
     let out_dim = |dim: usize| ((scale * dim as f64).round_ties_even() as usize).max(1);
@@ -79,7 +90,6 @@ pub fn metering_preview(image: &ImageBuf) -> ImageBuf {
     };
     let (rows, row_kernel) = axis(out_h, h);
     let (cols, col_kernel) = axis(out_w, w);
-    let pixel = |y: usize, x: usize, c: usize| to_f64(image.data[(y * w + x) * 3 + c]);
     // scipy `correlate1d` with a symmetric kernel: the centre tap, then the
     // pairs from the outermost in.
     let correlate = |kernel: &[f64], at: usize, dim: usize, sample: &dyn Fn(usize) -> f64| {
@@ -92,22 +102,144 @@ pub fn metering_preview(image: &ImageBuf) -> ImageBuf {
         }
         acc
     };
-    // Axis 0 (rows) at the sampled rows, every column.
-    let filtered_rows: Vec<f64> = rows
-        .par_iter()
-        .flat_map_iter(|&y| {
-            let correlate = &correlate;
-            let row_kernel = &row_kernel;
-            (0..w).flat_map(move |x| {
-                (0..3).map(move |c| correlate(row_kernel, y, h, &|yy| pixel(yy, x, c)))
+    // Axis 0 (rows) at the sampled rows, every column, accumulated row-major
+    // for sequential memory access while preserving the exact per-channel
+    // floating-point addition order (`center * k[r]`, then `j = r..=1` pairs).
+    let r = row_kernel.len() / 2;
+    let kr = row_kernel[r];
+    let (filtered_rows, lo, hi): (Vec<f64>, f64, f64) = if let Some(m) = matrix {
+        // Compute which source rows each output row touches so we transform
+        // every source row 0..h through `apply_wb_pixel` exactly once (and
+        // collect `(lo, hi)` in the same pass) while keeping only a small
+        // sliding window of transformed rows in memory.
+        let row_spans: Vec<(usize, usize)> = rows
+            .iter()
+            .map(|&y| {
+                let (mut mn, mut mx) = (y, y);
+                for j in 1..=r {
+                    let a = mirror_index(y as isize - j as isize, h);
+                    let b = mirror_index(y as isize + j as isize, h);
+                    mn = mn.min(a).min(b);
+                    mx = mx.max(a).max(b);
+                }
+                (mn, mx)
             })
-        })
-        .collect();
-    let (lo, hi) = image
-        .data
-        .iter()
-        .map(|&v| to_f64(v))
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            .collect();
+        let mut suffix_min = vec![h; out_h + 1];
+        for i in (0..out_h).rev() {
+            suffix_min[i] = suffix_min[i + 1].min(row_spans[i].0);
+        }
+        const BATCH: usize = 8;
+        let mut cache: Vec<Option<Vec<f32>>> = vec![None; h];
+        // Reuse row buffers across batches so 60 MP images don't churn thousands
+        // of large heap allocations per white-balance drag step.
+        let mut free_rows: Vec<Vec<f32>> = Vec::new();
+        let mut next_row = 0usize;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut filtered_rows = vec![0.0f64; out_h * w * 3];
+        for o0 in (0..out_h).step_by(BATCH) {
+            let o1 = (o0 + BATCH).min(out_h);
+            let need_hi = if o1 == out_h {
+                h - 1
+            } else {
+                row_spans[o0..o1].iter().map(|&(_, mx)| mx).max().unwrap_or(0)
+            };
+            if next_row <= need_hi {
+                let count = need_hi - next_row + 1;
+                let mut jobs: Vec<(usize, Vec<f32>)> = Vec::with_capacity(count);
+                for ry in next_row..=need_hi {
+                    let buf = free_rows.pop().unwrap_or_else(|| vec![0.0f32; w * 3]);
+                    jobs.push((ry, buf));
+                }
+                let batch_rows: Vec<(usize, Vec<f32>, f64, f64)> = jobs
+                    .into_par_iter()
+                    .map(|(ry, mut dst)| {
+                        let src = &image.data[ry * w * 3..(ry + 1) * w * 3];
+                        let (mut rlo, mut rhi) = (f64::INFINITY, f64::NEG_INFINITY);
+                        for (out_px, in_px) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+                            let rgb = spektrafilm_io::apply_wb_pixel(
+                                &m,
+                                [to_f32(in_px[0]), to_f32(in_px[1]), to_f32(in_px[2])],
+                            );
+                            out_px.copy_from_slice(&rgb);
+                            for v in rgb {
+                                let vf = f64::from(v);
+                                rlo = rlo.min(vf);
+                                rhi = rhi.max(vf);
+                            }
+                        }
+                        (ry, dst, rlo, rhi)
+                    })
+                    .collect();
+                for (ry, dst, rlo, rhi) in batch_rows {
+                    lo = lo.min(rlo);
+                    hi = hi.max(rhi);
+                    cache[ry] = Some(dst);
+                }
+                next_row = need_hi + 1;
+            }
+            filtered_rows[o0 * w * 3..o1 * w * 3]
+                .par_chunks_exact_mut(w * 3)
+                .zip(rows[o0..o1].par_iter())
+                .for_each(|(acc, &y)| {
+                    let center = cache[y].as_deref().unwrap();
+                    for (a, &v) in acc.iter_mut().zip(center) {
+                        *a = f64::from(v) * kr;
+                    }
+                    for j in (1..=r).rev() {
+                        let lo_row = cache[mirror_index(y as isize - j as isize, h)].as_deref().unwrap();
+                        let hi_row = cache[mirror_index(y as isize + j as isize, h)].as_deref().unwrap();
+                        let kw = row_kernel[r - j];
+                        for ((a, &lv), &hv) in acc.iter_mut().zip(lo_row).zip(hi_row) {
+                            *a += (f64::from(lv) + f64::from(hv)) * kw;
+                        }
+                    }
+                });
+            let drop_before = suffix_min[o1];
+            for slot in &mut cache[..drop_before] {
+                if let Some(buf) = slot.take() {
+                    free_rows.push(buf);
+                }
+            }
+        }
+        (filtered_rows, lo, hi)
+    } else {
+        let mut filtered_rows = vec![0.0f64; out_h * w * 3];
+        filtered_rows
+            .par_chunks_exact_mut(w * 3)
+            .zip(rows.par_iter())
+            .for_each(|(acc, &y)| {
+                let center = &image.data[y * w * 3..(y + 1) * w * 3];
+                for (a, &v) in acc.iter_mut().zip(center) {
+                    *a = to_f64(v) * kr;
+                }
+                for j in (1..=r).rev() {
+                    let lo_y = mirror_index(y as isize - j as isize, h);
+                    let hi_y = mirror_index(y as isize + j as isize, h);
+                    let lo_row = &image.data[lo_y * w * 3..(lo_y + 1) * w * 3];
+                    let hi_row = &image.data[hi_y * w * 3..(hi_y + 1) * w * 3];
+                    let kw = row_kernel[r - j];
+                    for ((a, &lv), &hv) in acc.iter_mut().zip(lo_row).zip(hi_row) {
+                        *a += (to_f64(lv) + to_f64(hv)) * kw;
+                    }
+                }
+            });
+        let (lo, hi) = image
+            .data
+            .par_chunks(16_384)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .map(|&v| to_f64(v))
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)))
+            })
+            .reduce(
+                || (f64::INFINITY, f64::NEG_INFINITY),
+                |(lo0, hi0), (lo1, hi1)| (lo0.min(lo1), hi0.max(hi1)),
+            );
+        (filtered_rows, lo, hi)
+    };
     let mut data = Vec::with_capacity(out_w * out_h * 3);
     for r in 0..out_h {
         let row = &filtered_rows[r * w * 3..(r + 1) * w * 3];
@@ -553,22 +685,43 @@ pub(crate) fn prepare_input_from(
     image: &ImageBuf,
     params: &RuntimeParams,
     autoexposure_ev: f64,
+    input_matrix: Option<[[f64; 3]; 3]>,
 ) -> Result<ImageBuf, String> {
     let cctf = RgbColourspace::input(&params.io.input_color_space).cctf;
     let decode = params.io.input_cctf_decoding && cctf != colorspace::Cctf::Linear;
     let scale = (autoexposure_ev != 0.0).then(|| from_f64(autoexposure_ev.exp2()));
     let exp_comp = from_f32(exp2_f32(params.camera.exposure_compensation_ev));
-    let data = image
-        .data
-        .par_iter()
-        .map(|&v| {
-            let mut v = if decode { from_f64(cctf.decode(to_f64(v))) } else { v };
-            if let Some(scale) = scale {
-                v *= scale;
-            }
-            v * exp_comp
-        })
-        .collect();
+    let data = if let Some(m) = input_matrix {
+        let mut out = vec![from_f32(0.0); image.data.len()];
+        out.par_chunks_exact_mut(3)
+            .zip(image.data.par_chunks_exact(3))
+            .for_each(|(dst, px)| {
+                let rgb = spektrafilm_io::apply_wb_pixel(&m, [to_f32(px[0]), to_f32(px[1]), to_f32(px[2])]);
+                for c in 0..3 {
+                    let mut v = from_f32(rgb[c]);
+                    if decode {
+                        v = from_f64(cctf.decode(to_f64(v)));
+                    }
+                    if let Some(scale) = scale {
+                        v *= scale;
+                    }
+                    dst[c] = v * exp_comp;
+                }
+            });
+        out
+    } else {
+        image
+            .data
+            .par_iter()
+            .map(|&v| {
+                let mut v = if decode { from_f64(cctf.decode(to_f64(v))) } else { v };
+                if let Some(scale) = scale {
+                    v *= scale;
+                }
+                v * exp_comp
+            })
+            .collect()
+    };
     let mut rgb = ImageBuf::from_data(image.width, image.height, data);
     crate::prep::apply_linear(&mut rgb, &params.prep, &params.io.input_color_space)?;
     Ok(rgb)
@@ -917,6 +1070,68 @@ mod tests {
                 want.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "bit mismatch for {w}x{h}"
             );
+        }
+    }
+
+    #[test]
+    fn wb_matrix_fused_operations_are_bit_identical() {
+        let wbs = [
+            spektrafilm_io::RawWhiteBalance {
+                mode: spektrafilm_io::RawWhiteBalanceMode::Tungsten,
+                temperature: 2850.0,
+                tint: 1.0,
+            },
+            spektrafilm_io::RawWhiteBalance {
+                mode: spektrafilm_io::RawWhiteBalanceMode::Custom,
+                temperature: 10_000.0,
+                tint: 1.35,
+            },
+            spektrafilm_io::RawWhiteBalance {
+                mode: spektrafilm_io::RawWhiteBalanceMode::Custom,
+                temperature: 2500.0,
+                tint: 0.72,
+            },
+        ];
+        for (w, h) in [(64u32, 48u32), (600, 400), (401, 603)] {
+            let mut data = Vec::with_capacity((w * h * 3) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let r = ((x as f64 * 0.37 + y as f64 * 0.19).sin() * 0.5 + 0.5) * 1.3 - 0.05;
+                    let g = ((x as f64 * 0.13 - y as f64 * 0.41).cos() * 0.5 + 0.5) * 0.9;
+                    let b = ((x ^ y) as f64 % 97.0) / 97.0;
+                    data.extend_from_slice(&[from_f32(r as f32), from_f32(g as f32), from_f32(b as f32)]);
+                }
+            }
+            let img = ImageBuf::from_data(w, h, data);
+            for wb in wbs {
+                let m = spektrafilm_io::wb_adjustment_matrix(wb).unwrap();
+                let adjusted = spektrafilm_io::applied_wb_image(&img, &m);
+
+                let want_meter = metering_preview(&adjusted);
+                let got_meter = metering_preview_with_matrix(&img, Some(m));
+                assert_eq!(
+                    got_meter.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want_meter.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "metering_preview_with_matrix mismatch for {w}x{h} {wb:?}"
+                );
+
+                let target = (w / 3, h / 3);
+                let want_area = crate::preview::downsample_area(&adjusted, target);
+                let got_area = crate::preview::downsample_area_with_matrix(&img, target, Some(m));
+                assert_eq!(
+                    got_area.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want_area.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "downsample_area_with_matrix mismatch for {w}x{h} {wb:?}"
+                );
+
+                let want_cr = spektrafilm_io::resize::catmull_rom(&adjusted, target);
+                let got_cr = spektrafilm_io::resize::catmull_rom_with_matrix(&img, target, Some(m));
+                assert_eq!(
+                    got_cr.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want_cr.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "catmull_rom_with_matrix mismatch for {w}x{h} {wb:?}"
+                );
+            }
         }
     }
 }

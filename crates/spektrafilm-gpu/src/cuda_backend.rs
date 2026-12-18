@@ -2440,7 +2440,21 @@ impl CudaBackend {
         }
         let image = p.image;
         let n_pixels = image.pixel_count() as u32;
-        let input_f32 = scalars_to_f32(&image.data);
+        let input_f32 = if let Some(m) = p.input_matrix {
+            use rayon::prelude::*;
+            use spektrafilm_math::precision::to_f32;
+            let mut out = vec![0.0f32; image.data.len()];
+            out.par_chunks_exact_mut(3)
+                .zip(image.data.par_chunks_exact(3))
+                .for_each(|(dst, px)| {
+                    let v = [f64::from(to_f32(px[0])), f64::from(to_f32(px[1])), f64::from(to_f32(px[2]))];
+                    let rgb = m.map(|r| r.iter().zip(v).map(|(a, b)| a * b).sum::<f64>() as f32);
+                    dst.copy_from_slice(&rgb);
+                });
+            std::borrow::Cow::Owned(out)
+        } else {
+            scalars_to_f32(&image.data)
+        };
         let mut buf_a = self.stream.clone_htod(input_f32.as_ref())?;
         let mut buf_b = self.alloc_f32(n_pixels as usize * 3)?;
 

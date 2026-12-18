@@ -39,7 +39,11 @@ pub use metadata::{ImageMetadata, read_metadata};
 pub use save::save_image;
 pub use raw::LensCorrection;
 pub use rawler::imgop::develop::XTransDemosaic;
-pub use white_balance::{RawWhiteBalance, RawWhiteBalanceMode};
+pub use white_balance::{
+    RawWbBase, RawWhiteBalance, RawWhiteBalanceMode, adjustment_matrix_for as wb_adjustment_matrix,
+    applied_image as applied_wb_image, apply_image as apply_wb_image,
+    apply_pixel as apply_wb_pixel,
+};
 
 use std::path::Path;
 
@@ -128,6 +132,10 @@ pub struct LoadedImage {
     /// The size of the whole photograph: `image`'s, unless a reduced read
     /// ([`load_image_colour_limited`]) returned less.
     pub full_size: (u32, u32),
+    /// Whether `image` is a reusable WB base (`D65Unadjusted` / `Monochrome`)
+    /// or `Fixed`. Always `Fixed` unless requested via
+    /// [`load_image_colour_bounded_deferred_wb`].
+    pub wb_base: RawWbBase,
 }
 
 /// Shared preview/export loader. RAW WB applies to RAW files only, and the
@@ -155,11 +163,29 @@ pub fn load_image_colour_limited(
     interpretation: &InputInterpretation,
     max_long_side: u32,
 ) -> Result<LoadedImage> {
+    load_image_colour_limited_inner(path, formats, wb, lens, interpretation, max_long_side, false)
+}
+
+fn load_image_colour_limited_inner(
+    path: &Path,
+    formats: Formats,
+    wb: RawWhiteBalance,
+    lens: LensCorrection,
+    interpretation: &InputInterpretation,
+    max_long_side: u32,
+    defer_wb_adjustment: bool,
+) -> Result<LoadedImage> {
     let ext = extension(path);
     if is_raw_extension(&ext) {
         let decoded = raw::decode_raw(
             path,
-            raw::RawDecodeOptions { white_balance: wb, apply_orientation: true, lens_correction: lens, max_long_side },
+            raw::RawDecodeOptions {
+                white_balance: wb,
+                apply_orientation: true,
+                lens_correction: lens,
+                max_long_side,
+                defer_wb_adjustment,
+            },
             raw::RawDecoderPreference::Auto,
         )?;
         let full_size = decoded.reduced_from.unwrap_or((decoded.image.width, decoded.image.height));
@@ -168,6 +194,7 @@ pub fn load_image_colour_limited(
             colour: InputColour::raw(decoded.decoder),
             lens_correction_supported: decoded.lens_correction_supported,
             full_size,
+            wb_base: decoded.wb_base,
         });
     }
     if formats == Formats::TiffPngRaw && !matches!(ext.as_str(), "tif" | "tiff" | "png") {
@@ -176,7 +203,7 @@ pub fn load_image_colour_limited(
     let (img, info, format) = decode_no_limits(path)?;
     let (image, colour) = colour::convert(img, &info, interpretation, format == image::ImageFormat::Png)?;
     let full_size = (image.width, image.height);
-    Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size })
+    Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size, wb_base: RawWbBase::Fixed })
 }
 
 /// As [`load_image_colour_limited`], optionally bounding the kept working copy
@@ -194,8 +221,35 @@ pub fn load_image_colour_bounded(
     max_long_side: u32,
     max_pixels: usize,
 ) -> Result<LoadedImage> {
+    load_image_colour_bounded_deferred_wb(path, formats, wb, lens, interpretation, max_long_side, max_pixels, false)
+}
+
+/// Like [`load_image_colour_bounded`], optionally allowing the RAW decoder to
+/// skip the final 3×3 white-balance adjustment matrix (`defer_wb_adjustment`)
+/// whenever applying it later is proven bit-identical to a full decode.
+/// Check [`LoadedImage::wb_base`] to know whether the returned pixels still
+/// need [`wb_adjustment_matrix`] applied.
+#[allow(clippy::too_many_arguments)]
+pub fn load_image_colour_bounded_deferred_wb(
+    path: &Path,
+    formats: Formats,
+    wb: RawWhiteBalance,
+    lens: LensCorrection,
+    interpretation: &InputInterpretation,
+    max_long_side: u32,
+    max_pixels: usize,
+    defer_wb_adjustment: bool,
+) -> Result<LoadedImage> {
     if max_pixels == 0 {
-        return load_image_colour_limited(path, formats, wb, lens, interpretation, max_long_side);
+        return load_image_colour_limited_inner(
+            path,
+            formats,
+            wb,
+            lens,
+            interpretation,
+            max_long_side,
+            defer_wb_adjustment,
+        );
     }
     let ext = extension(path);
     if is_raw_extension(&ext) {
@@ -212,6 +266,7 @@ pub fn load_image_colour_bounded(
             colour: InputColour::raw(kept.decoder),
             lens_correction_supported: kept.lens_correction_supported,
             full_size: kept.full_size,
+            wb_base: RawWbBase::Fixed,
         });
     }
     if formats == Formats::TiffPngRaw && !matches!(ext.as_str(), "tif" | "tiff" | "png") {
@@ -226,7 +281,7 @@ pub fn load_image_colour_bounded(
     } else {
         bounded::downsample_reference(&image, target)
     };
-    Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size })
+    Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size, wb_base: RawWbBase::Fixed })
 }
 
 /// Decode with the `image` crate's memory limits disabled and apply the
@@ -310,10 +365,9 @@ pub(crate) struct RawlerImage {
     pub libraw: Option<String>,
     /// The EXIF orientation (1 to 8), applied or not.
     pub orientation: u16,
-}
-
-fn load_raw_rawler(path: &Path, orient: bool, wb: RawWhiteBalance, lens: LensCorrection) -> Result<RawlerImage> {
-    load_raw_rawler_with(path, orient, wb, lens, Unpacker::Rawler)
+    /// Whether `image` is a reusable WB base (`D65Unadjusted` / `Monochrome`)
+    /// or `Fixed`.
+    pub wb_base: RawWbBase,
 }
 
 /// Who unpacks the sensor.
@@ -329,13 +383,20 @@ pub(crate) enum Unpacker {
     LibRawOnly,
 }
 
-/// [`load_raw_rawler`], with the sensor unpacked as `unpacker` says.
-pub(crate) fn load_raw_rawler_with(path: &Path, orient: bool, wb: RawWhiteBalance, lens: LensCorrection, unpacker: Unpacker) -> Result<RawlerImage> {
+/// [`load_raw_rawler_with_deferred`] with the sensor unpacked as `unpacker` says.
+pub(crate) fn load_raw_rawler_with_deferred(
+    path: &Path,
+    orient: bool,
+    wb: RawWhiteBalance,
+    lens: LensCorrection,
+    unpacker: Unpacker,
+    defer_wb: bool,
+) -> Result<RawlerImage> {
     use rawler::rawsource::RawSource;
     wb.validate()?;
     let src =
         RawSource::new(path).with_context(|| format!("opening RAW file: {}", path.display()))?;
-    develop_rawler_with(&src, orient, wb, lens, |_| XTransDemosaic::default(), unpacker)
+    develop_rawler_with(&src, orient, wb, lens, |_| XTransDemosaic::default(), unpacker, defer_wb)
 }
 
 /// [`load_raw_with_wb`] from the file's bytes, with rawler: for browsers,
@@ -373,7 +434,7 @@ fn develop_rawler(
     lens_correction: LensCorrection,
     xtrans: impl FnOnce(usize) -> XTransDemosaic,
 ) -> Result<RawlerImage> {
-    develop_rawler_with(src, orient, wb, lens_correction, xtrans, Unpacker::Rawler)
+    develop_rawler_with(src, orient, wb, lens_correction, xtrans, Unpacker::Rawler, false)
 }
 
 fn develop_rawler_with(
@@ -383,6 +444,7 @@ fn develop_rawler_with(
     lens_correction: LensCorrection,
     xtrans: impl FnOnce(usize) -> XTransDemosaic,
     unpacker: Unpacker,
+    defer_wb: bool,
 ) -> Result<RawlerImage> {
     use rawler::decoders::RawDecodeParams;
     let decode_params = RawDecodeParams::default();
@@ -407,12 +469,12 @@ fn develop_rawler_with(
     let gain_maps = if libraw.is_none() { gain_map::read_from(src) } else { Vec::new() };
     let area = lens_area(&raw);
     let xtrans = xtrans(raw.width * raw.height);
-    let mut img = develop_decoded_with(raw, wb, xtrans, &gain_maps)?;
     // Lens corrections are defined in sensor coordinates: before orientation.
-    // Their placement is rawler's frame, so none for LibRaw's (Nikon carries
-    // none anyway).
+    // Read profile beforehand so we know whether `lens::apply` will run after WB.
     let profile = if libraw.is_none() { lens::read_profile_from(src) } else { None };
-    if lens_correction.enabled && let Some(profile) = &profile {
+    let will_apply_lens = lens_correction.enabled && profile.is_some();
+    let (mut img, wb_base) = develop_decoded_with_deferred(raw, wb, xtrans, &gain_maps, defer_wb && !will_apply_lens)?;
+    if will_apply_lens && let Some(profile) = &profile {
         let area = area.filter(|a| a.developed == (img.width as usize, img.height as usize)).map(|a| a.area);
         lens::apply(&mut img, profile, area);
     }
@@ -424,7 +486,7 @@ fn develop_rawler_with(
         None => (None, raw_exif_orientation(src, &decode_params)),
     };
     let image = if orient { img.oriented(orientation) } else { img };
-    Ok(RawlerImage { image, lens, libraw, orientation })
+    Ok(RawlerImage { image, lens, libraw, orientation, wb_base })
 }
 
 /// The active area (where DNG lens opcodes are defined) relative to the image
@@ -458,11 +520,21 @@ fn develop_decoded(raw: rawler::RawImage, wb: RawWhiteBalance) -> Result<ImageBu
 }
 
 fn develop_decoded_with(
-    mut raw: rawler::RawImage,
+    raw: rawler::RawImage,
     wb: RawWhiteBalance,
     xtrans: XTransDemosaic,
     gain_maps: &[gain_map::GainMap],
 ) -> Result<ImageBuf> {
+    Ok(develop_decoded_with_deferred(raw, wb, xtrans, gain_maps, false)?.0)
+}
+
+fn develop_decoded_with_deferred(
+    mut raw: rawler::RawImage,
+    wb: RawWhiteBalance,
+    xtrans: XTransDemosaic,
+    gain_maps: &[gain_map::GainMap],
+    defer_wb: bool,
+) -> Result<(ImageBuf, RawWbBase)> {
     use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
     let mut dev = RawDevelop { xtrans, ..RawDevelop::default() };
     // Our `calibrate` replaces rawler's, which clips (see there).
@@ -476,9 +548,10 @@ fn develop_decoded_with(
     // files (e.g. Fuji SuperCCD with an active area, non-3x3 colour matrices
     // without a D65 entry). The GUI loads on its UI thread, so turn a panic
     // into an error instead of taking the app down.
-    let intermediate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
+    let (intermediate, wb_base) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
         white_balance::prepare(&mut raw, wb)?;
         let highlights = highlights::Highlights::new(&raw, wb, gain_maps);
+        let has_hl_recon = highlights.has_reconstruction();
         raw.apply_scaling().map_err(|e| anyhow::anyhow!("{e:?}"))?;
         highlights.develop_full(&mut raw, gain_maps, pre_gain);
         // The develop consumes the sensor data, so it never holds a second
@@ -498,12 +571,25 @@ fn develop_decoded_with(
             }
         }
         let mut intermediate = calibrate(&meta, intermediate);
-        white_balance::finish(&mut intermediate, wb, white_balance::is_monochrome(&meta))?;
-        Ok(intermediate)
+        let mono = white_balance::is_monochrome(&meta);
+        // Defer `white_balance::finish` only when no step before it read
+        // temperature/tint: monochrome sensors ignore WB altogether; D65 color
+        // sensors only read temperature/tint when highlight reconstruction ran.
+        let wb_base = if mono {
+            RawWbBase::Monochrome
+        } else if defer_wb && wb.mode != RawWhiteBalanceMode::AsShot && !has_hl_recon {
+            RawWbBase::D65Unadjusted
+        } else {
+            RawWbBase::Fixed
+        };
+        if wb_base != RawWbBase::D65Unadjusted {
+            white_balance::finish(&mut intermediate, wb, mono)?;
+        }
+        Ok((intermediate, wb_base))
     }))
     .map_err(|p| anyhow::anyhow!("RAW develop failed: panicked: {}", panic_message(&p)))?
     .context("RAW develop failed")?;
-    Ok(intermediate_to_image_buf(intermediate))
+    Ok((intermediate_to_image_buf(intermediate), wb_base))
 }
 
 /// A copy of `raw` without its sensor data.

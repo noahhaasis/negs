@@ -134,6 +134,17 @@ fn taps(src: usize, dst: usize) -> Vec<(usize, Vec<f64>)> {
 /// Both sizes must be at least one pixel; [`crate::image_size::resolve`]
 /// validates a requested size before anything is allocated.
 pub fn catmull_rom(image: &ImageBuf, (width, height): (u32, u32)) -> ImageBuf {
+    catmull_rom_with_matrix(image, (width, height), None)
+}
+
+/// [`catmull_rom`], optionally multiplying each source pixel by a 3×3 linear
+/// white-balance matrix (`f64 -> f32`) as rows are read, bit-identical to
+/// applying [`crate::apply_wb_image`] first without allocating a full copy.
+pub fn catmull_rom_with_matrix(
+    image: &ImageBuf,
+    (width, height): (u32, u32),
+    matrix: Option<[[f64; 3]; 3]>,
+) -> ImageBuf {
     assert!(image.width > 0 && image.height > 0 && width > 0 && height > 0);
     let (sw, dw) = (image.width as usize, width as usize);
     let (columns, rows) = (catmull_rom_taps(image.width, width), catmull_rom_taps(image.height, height));
@@ -145,10 +156,22 @@ pub fn catmull_rom(image: &ImageBuf, (width, height): (u32, u32)) -> ImageBuf {
             |down, (line, (first, weights))| {
                 // Down: this output row from the source rows it covers.
                 down.fill(0.0);
-                for (k, &w) in weights.iter().enumerate() {
-                    let row = &image.data[(first + k) * sw * 3..(first + k + 1) * sw * 3];
-                    for (d, &v) in down.iter_mut().zip(row) {
-                        *d += to_f32(v) * w;
+                if let Some(m) = matrix {
+                    for (k, &w) in weights.iter().enumerate() {
+                        let row = &image.data[(first + k) * sw * 3..(first + k + 1) * sw * 3];
+                        for (d, p) in down.chunks_exact_mut(3).zip(row.chunks_exact(3)) {
+                            let px = crate::white_balance::apply_pixel(&m, [to_f32(p[0]), to_f32(p[1]), to_f32(p[2])]);
+                            d[0] += px[0] * w;
+                            d[1] += px[1] * w;
+                            d[2] += px[2] * w;
+                        }
+                    }
+                } else {
+                    for (k, &w) in weights.iter().enumerate() {
+                        let row = &image.data[(first + k) * sw * 3..(first + k + 1) * sw * 3];
+                        for (d, &v) in down.iter_mut().zip(row) {
+                            *d += to_f32(v) * w;
+                        }
                     }
                 }
                 // Across.

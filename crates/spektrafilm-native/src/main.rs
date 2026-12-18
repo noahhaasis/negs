@@ -567,11 +567,16 @@ struct Source {
     /// Whether the read was reduced by long side or pixel budget.
     decode_limit: DecodeLimit,
     wb: spektrafilm_io::RawWhiteBalance,
+    /// Whether `image` is a reusable WB base (`D65Unadjusted` / `Monochrome`)
+    /// or `Fixed` (already balanced for `wb`, or non-reusable).
+    wb_base: spektrafilm_io::RawWbBase,
     lens: spektrafilm_io::LensCorrection,
     lens_correction_supported: bool,
     interpretation: spektrafilm_io::InputInterpretation,
     colour: spektrafilm_io::InputColour,
-    /// The decoded photograph, with the repairs `healed` holds.
+    /// The decoded photograph, with the repairs `healed` holds. When `wb_base`
+    /// is `D65Unadjusted`, holds the unadjusted D65 pixels (`healed` is empty
+    /// and `flat` is `None`); consumers apply [`Self::wb_matrix`] on the fly.
     image: ImageBuf,
     healed: Healed,
     /// The light frame a negative asked to be divided by
@@ -607,6 +612,60 @@ impl Source {
         self.healed.without(&mut self.image, read)
     }
 
+    /// The 3×3 matrix that turns `self.image` into the current `self.wb`'s
+    /// pixels, or `None` when `self.image` already holds them.
+    fn wb_matrix(&self) -> Option<[[f64; 3]; 3]> {
+        match self.wb_base {
+            spektrafilm_io::RawWbBase::D65Unadjusted => {
+                spektrafilm_io::wb_adjustment_matrix(self.wb)
+            }
+            spektrafilm_io::RawWbBase::Fixed | spektrafilm_io::RawWbBase::Monochrome => None,
+        }
+    }
+
+    /// True if this source can switch to `wb` without decoding the RAW again,
+    /// producing pixels bit-identical to a fresh decode.
+    fn can_rebalance_to(
+        &self,
+        path: &Path,
+        wb: spektrafilm_io::RawWhiteBalance,
+        lens: spektrafilm_io::LensCorrection,
+        flat: Option<&LightFrame>,
+    ) -> bool {
+        self.path == path
+            && spektrafilm_io::is_raw(path)
+            && self.lens == lens
+            && self.flat.is_none()
+            && flat.is_none()
+            && self.healed.is_empty()
+            && match self.wb_base {
+                spektrafilm_io::RawWbBase::Monochrome => true,
+                spektrafilm_io::RawWbBase::D65Unadjusted => {
+                    wb.mode != spektrafilm_io::RawWhiteBalanceMode::AsShot
+                }
+                spektrafilm_io::RawWbBase::Fixed => false,
+            }
+    }
+
+    /// Materialize `self.wb` into `self.image` in place before any operation
+    /// that mutates or indexes `self.image` directly (Heal).
+    fn bake_wb(&mut self) {
+        if self.wb_base == spektrafilm_io::RawWbBase::D65Unadjusted {
+            if let Some(matrix) = spektrafilm_io::wb_adjustment_matrix(self.wb) {
+                spektrafilm_io::apply_wb_image(&mut self.image, &matrix);
+            }
+            self.wb_base = spektrafilm_io::RawWbBase::Fixed;
+        }
+    }
+
+    /// Auto-exposure metering preview of this source under its active WB.
+    fn metering_preview(&self) -> ImageBuf {
+        spektrafilm_core::stages::filming::metering_preview_with_matrix(
+            &self.image,
+            self.wb_matrix(),
+        )
+    }
+
     fn current(
         &self,
         path: &Path,
@@ -618,7 +677,7 @@ impl Source {
         self.path == path
             && self.flat.as_ref().map(|(light, _)| light) == flat
             && if spektrafilm_io::is_raw(path) {
-                self.wb == wb && self.lens == lens
+                self.wb.effective() == wb.effective() && self.lens == lens
             } else {
                 &self.interpretation == interpretation
             }
@@ -724,6 +783,26 @@ impl Session {
         }
     }
 
+    /// Drop every cache derived from the held source's pixels (working copies,
+    /// Prep frames, metering, histogram stops, lab meter, negative readings,
+    /// thumbnail source, GPU film cache) and advance `source_loads`.
+    fn invalidate_source_derived(&mut self) {
+        self.scaled = None;
+        self.interactive = None;
+        self.prepared_photo = Default::default();
+        self.prepared_interactive = Default::default();
+        self.metering = None;
+        self.thumbnail_source = None;
+        self.film_stops = None;
+        self.lab_meter = None;
+        self.negative_frame = None;
+        self.negative_reading = None;
+        self.source_loads += 1;
+        if let Some(backend) = &self.backend {
+            backend.release_film_cache();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn load_source(
         &mut self,
@@ -737,78 +816,90 @@ impl Session {
         params: &RuntimeParams,
     ) -> Result<()> {
         let flat = LightFrame::requested(params);
-        let reload = self.source_generation != source_generation
-            || self.source.as_ref().is_none_or(|source| {
-                !source.current(input, wb, lens, &interpretation, flat.as_ref())
-                    || !source.covers(max_long_side, max_pixels)
+        let current = self.source_generation == source_generation
+            && self.source.as_ref().is_some_and(|source| {
+                source.current(input, wb, lens, &interpretation, flat.as_ref())
+                    && source.covers(max_long_side, max_pixels)
             });
-        if reload {
-            // Release the last source's caches before decoding the next.
-            self.source = None;
-            self.scaled = None;
-            self.interactive = None;
-            self.prepared_photo = Default::default();
-            self.prepared_interactive = Default::default();
-            self.metering = None;
-            self.thumbnail_source = None;
-            self.thumbnail_wb_sources = Vec::new();
-            self.film_stops = None;
-            self.lab_meter = None;
-            self.negative_frame = None;
-            self.negative_reading = None;
-            self.source_loads += 1;
-            if let Some(backend) = &self.backend {
-                backend.release_film_cache();
-            }
-            let loaded = spektrafilm_io::load_image_colour_bounded(
-                input,
-                spektrafilm_io::Formats::Any,
-                wb,
-                lens,
-                &interpretation,
-                max_long_side,
-                max_pixels,
-            )?;
-            let reduced = loaded.full_size != (loaded.image.width, loaded.image.height);
-            if reduced && max_pixels > 0 {
-                eprintln!(
-                    "INFO bounded preview decode: {}x{} -> {}x{} (cap {} px)",
-                    loaded.full_size.0,
-                    loaded.full_size.1,
-                    loaded.image.width,
-                    loaded.image.height,
-                    max_pixels
-                );
-            }
-            let decode_limit = if !reduced {
-                DecodeLimit::Full
-            } else if max_pixels > 0 {
-                DecodeLimit::Pixels(max_pixels)
-            } else {
-                DecodeLimit::LongSide(max_long_side)
-            };
-            let mut image = loaded.image;
-            let flat = flat.map(|light| {
-                let mut params = params.clone();
-                params.io.apply_input_colour(&loaded.colour);
-                let applied = self.flatten(&mut image, input, &light.path, &params);
-                (light, applied)
-            });
-            self.source = Some(Source {
-                path: input.to_path_buf(),
-                full: loaded.full_size,
-                decode_limit,
-                wb,
-                lens,
-                lens_correction_supported: loaded.lens_correction_supported,
-                interpretation,
-                colour: loaded.colour,
-                image,
-                healed: Healed::default(),
-                flat,
-            });
-            self.source_generation = source_generation;
+        if current {
+            return Ok(());
         }
+        // Fast path: reuse the unadjusted D65 (or monochrome) decoded source
+        // across white balance changes when proven bit-identical to a reload.
+        let rebalance = self.source_generation == source_generation
+            && self.source.as_ref().is_some_and(|source| {
+                source.can_rebalance_to(input, wb, lens, flat.as_ref())
+                    && source.covers(max_long_side, max_pixels)
+            });
+        if rebalance {
+            wb.validate()?;
+            let monochrome = self.source.as_ref().unwrap().wb_base == spektrafilm_io::RawWbBase::Monochrome;
+            self.source.as_mut().unwrap().wb = wb;
+            if !monochrome {
+                self.invalidate_source_derived();
+            }
+            return Ok(());
+        }
+        // Release the last source's caches before decoding the next.
+        self.source = None;
+        self.thumbnail_wb_sources = Vec::new();
+        self.invalidate_source_derived();
+        let defer_wb = flat.is_none();
+        let loaded = spektrafilm_io::load_image_colour_bounded_deferred_wb(
+            input,
+            spektrafilm_io::Formats::Any,
+            wb,
+            lens,
+            &interpretation,
+            max_long_side,
+            max_pixels,
+            defer_wb,
+        )?;
+        let reduced = loaded.full_size != (loaded.image.width, loaded.image.height);
+        if reduced && max_pixels > 0 {
+            eprintln!(
+                "INFO bounded preview decode: {}x{} -> {}x{} (cap {} px)",
+                loaded.full_size.0,
+                loaded.full_size.1,
+                loaded.image.width,
+                loaded.image.height,
+                max_pixels
+            );
+        }
+        let decode_limit = if !reduced {
+            DecodeLimit::Full
+        } else if max_pixels > 0 {
+            DecodeLimit::Pixels(max_pixels)
+        } else {
+            DecodeLimit::LongSide(max_long_side)
+        };
+        let mut image = loaded.image;
+        let wb_base = if flat.is_some() {
+            spektrafilm_io::RawWbBase::Fixed
+        } else {
+            loaded.wb_base
+        };
+        let flat = flat.map(|light| {
+            let mut params = params.clone();
+            params.io.apply_input_colour(&loaded.colour);
+            let applied = self.flatten(&mut image, input, &light.path, &params);
+            (light, applied)
+        });
+        self.source = Some(Source {
+            path: input.to_path_buf(),
+            full: loaded.full_size,
+            decode_limit,
+            wb,
+            wb_base,
+            lens,
+            lens_correction_supported: loaded.lens_correction_supported,
+            interpretation,
+            colour: loaded.colour,
+            image,
+            healed: Healed::default(),
+            flat,
+        });
+        self.source_generation = source_generation;
         Ok(())
     }
 
@@ -816,10 +907,13 @@ impl Session {
     /// its old pixels when they change.
     fn heal(&mut self, repairs: &[Repair]) {
         let source = self.source.as_mut().unwrap();
+        if !repairs.is_empty() {
+            source.bake_wb();
+        }
         // Metered before its first repair, so wherever else the metering frame
         // is made, the source has none.
         if source.healed.is_empty() && !repairs.is_empty() && self.metering.is_none() {
-            self.metering = Some(spektrafilm_core::stages::filming::metering_preview(&source.image));
+            self.metering = Some(source.metering_preview());
         }
         if source.healed.set(&mut source.image, repairs) {
             self.scaled = None;
@@ -996,17 +1090,34 @@ impl Session {
             if !decode_only {
                 self.heal(repairs);
             }
-            let Source { image: source, colour, .. } = self.source.as_ref().unwrap();
+            let source_entry = self.source.as_ref().unwrap();
+            let wb_matrix = source_entry.wb_matrix();
+            let Source { image: source, colour, .. } = source_entry;
             params.io.apply_input_colour(colour);
             if params.camera.auto_exposure && self.metering.is_none() {
-                self.metering = Some(spektrafilm_core::stages::filming::metering_preview(source));
+                self.metering = Some(source_entry.metering_preview());
             }
             // A decode alone develops nothing, so it has no frame to shrink.
             let working = if decode_only {
                 ImageBuf::from_data(1, 1, vec![Default::default(); 3])
             } else {
                 let dimensions = within(dimensions, source);
-                working_source(source, &mut self.thumbnail_source, dimensions, downsample_area).clone()
+                if dimensions == (source.width, source.height) {
+                    self.thumbnail_source = None;
+                    match wb_matrix {
+                        Some(m) => spektrafilm_io::applied_wb_image(source, &m),
+                        None => source.clone(),
+                    }
+                } else {
+                    working_source_with_matrix(
+                        source,
+                        &mut self.thumbnail_source,
+                        dimensions,
+                        downsample_area_with_matrix,
+                        wb_matrix,
+                    )
+                    .clone()
+                }
             };
             (working, self.metering.clone())
         };
@@ -1165,7 +1276,10 @@ impl Session {
         params.io.apply_input_colour(&source.colour);
         ensure!(RgbColourspace::find(&params.io.input_color_space).is_some(),
             "Unknown input colour space: {}", params.io.input_color_space);
-        Ok(self.negative_frame.get_or_insert_with(|| source.unhealed(spektrafilm_core::negative::analysis_frame)).clone())
+        let matrix = source.wb_matrix();
+        Ok(self.negative_frame.get_or_insert_with(|| {
+            source.unhealed(|img| spektrafilm_core::negative::analysis_frame_with_matrix(img, matrix))
+        }).clone())
     }
 
     #[cfg(test)]
@@ -1241,13 +1355,16 @@ impl Session {
                         params.io.lens_correction, &params.io.input_interpretation, 0, max_pixels,
                     )?)
                 };
-                let show = |source: &ImageBuf, colour: &spektrafilm_io::InputColour| -> Result<Value> {
+                let show = |source: &ImageBuf, colour: &spektrafilm_io::InputColour, wb_matrix: Option<[[f64; 3]; 3]>| -> Result<Value> {
                     // Never enlarged: an Image Size target is ignored, and the
                     // canvas fits the original to the developed photograph.
                     let factor = if params.io.photo_long_side_px.is_some() { 1.0 } else { params.io.upscale_factor };
                     let dimensions = preview_dimensions(source.width, source.height, factor, limit_preview);
-                    let resized = (dimensions != (source.width, source.height))
-                        .then(|| rescale_preview_input_fast(source, dimensions));
+                    let resized = if dimensions != (source.width, source.height) {
+                        Some(rescale_preview_input_fast_with_matrix(source, dimensions, wb_matrix))
+                    } else {
+                        wb_matrix.map(|m| spektrafilm_io::applied_wb_image(source, &m))
+                    };
                     let working = resized.as_ref().unwrap_or(source);
                     let (encoding, converted) = original_encoding(&params, colour, working);
                     let working = converted.as_ref().unwrap_or(working);
@@ -1256,11 +1373,12 @@ impl Session {
                               "display_color_space": DisplaySpace::of(encoding).name()}))
                 };
                 match &owned_loaded {
-                    Some(loaded) => show(&loaded.image, &loaded.colour),
+                    Some(loaded) => show(&loaded.image, &loaded.colour, None),
                     None => {
                         let source = self.source.as_mut().unwrap();
                         let colour = source.colour.clone();
-                        source.unhealed(|image| show(image, &colour))
+                        let wb_matrix = source.wb_matrix();
+                        source.unhealed(|image| show(image, &colour, wb_matrix))
                     }
                 }
             }
@@ -1395,6 +1513,7 @@ impl Session {
                 let max_pixels = default_preview_max_source_pixels().unwrap_or(0);
                 self.load_source(&input, source_generation, wb, lens, params.io.input_interpretation.clone(), 0, max_pixels, &params)?;
                 self.heal(&repairs);
+                self.source.as_mut().unwrap().bake_wb();
                 let sources = heal::find_sources(&self.source.as_ref().unwrap().image, &points, radius, HEAL_SOURCES);
                 Ok(json!({"sources": sources, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0}))
             }
@@ -1446,6 +1565,7 @@ impl Session {
                     && source.current(&input, params.io.raw_white_balance, params.io.lens_correction,
                                       &params.io.input_interpretation, LightFrame::requested(&params).as_ref()),
                     "The photograph or RAW settings changed; wait for its current preview and try again");
+                let wb_matrix = source.wb_matrix();
                 let reference = placement_reference(&reference_path, &source.image)?;
                 params.io.apply_input_colour(&source.colour);
                 ensure!(RgbColourspace::find(&params.io.input_color_space).is_some(),
@@ -1458,6 +1578,7 @@ impl Session {
                     Some(pipeline) => pipeline.clone().with_params((*params).clone()),
                     None => build_pipeline(data, &film, &paper, &params)?,
                 };
+                pipeline = pipeline.with_input_wb_matrix(wb_matrix);
                 if let Some(metering) = &self.metering {
                     pipeline = pipeline.with_metering_preview(metering.clone());
                 }
@@ -1785,7 +1906,7 @@ impl Session {
                 // pass-through keeps the params' input fields, as 0.8 did.
                 params.io.apply_input_colour(input_colour);
                 if params.camera.auto_exposure && self.metering.is_none() {
-                    self.metering = Some(spektrafilm_core::stages::filming::metering_preview(source));
+                    self.metering = Some(source_entry.metering_preview());
                 }
                 let source_img_size = (source.width, source.height);
                 // The uncapped frame an export develops, and the photograph the
@@ -1856,7 +1977,7 @@ impl Session {
                     // axis, on the same stops. Nothing shifts it.
                     let metering = self
                         .metering
-                        .get_or_insert_with(|| spektrafilm_core::stages::filming::metering_preview(source));
+                        .get_or_insert_with(|| source_entry.metering_preview());
                     let stops_key = format!(
                         "negative|{}|{source_generation}|{}|{}",
                         input.display(),
@@ -1871,7 +1992,7 @@ impl Session {
                 } else {
                     let metering = self
                         .metering
-                        .get_or_insert_with(|| spektrafilm_core::stages::filming::metering_preview(source));
+                        .get_or_insert_with(|| source_entry.metering_preview());
                     let ae = if params.camera.auto_exposure { pipeline.metering_film_raw(metering).1 } else { 0.0 };
                     let reshaped = !spektrafilm_core::prep::PrepParams { exposure_ev: 0.0, ..params.prep }.is_identity();
                     let mut stops_key = format!("{}|{source_generation}|{}", input.display(), key);
@@ -1893,7 +2014,7 @@ impl Session {
                 if params.lab_scan.active {
                     let metering = self
                         .metering
-                        .get_or_insert_with(|| spektrafilm_core::stages::filming::metering_preview(source));
+                        .get_or_insert_with(|| source_entry.metering_preview());
                     let ae = if !params.workflow.converts_film() && params.camera.auto_exposure {
                         pipeline.metering_film_raw(metering).1
                     } else {
@@ -1918,20 +2039,41 @@ impl Session {
                 }
                 self.refresh_backend();
                 let source_entry = self.source.as_ref().unwrap();
+                let wb_matrix = source_entry.wb_matrix();
                 let source = &source_entry.image;
                 let input_colour = source_entry.colour.clone();
                 let lens_correction_supported = source_entry.lens_correction_supported;
+                let is_full_unscaled = dimensions == (source.width, source.height);
                 let working = if dimensions == photo_dimensions {
                     pipeline = pipeline.with_prepared_frame(self.prepared_photo.clone()).with_film_cache(0, self.source_loads);
-                    working_source(
-                        source,
-                        &mut self.scaled,
-                        dimensions,
-                        rescale_preview_input_fast,
-                    )
+                    if is_full_unscaled {
+                        pipeline = pipeline.with_input_wb_matrix(wb_matrix);
+                        self.scaled = None;
+                        source
+                    } else {
+                        working_source_with_matrix(
+                            source,
+                            &mut self.scaled,
+                            dimensions,
+                            rescale_preview_input_fast_with_matrix,
+                            wb_matrix,
+                        )
+                    }
                 } else {
                     pipeline = pipeline.with_prepared_frame(self.prepared_interactive.clone()).with_film_cache(1, self.source_loads);
-                    working_source(source, &mut self.interactive, dimensions, downsample_area)
+                    if is_full_unscaled {
+                        pipeline = pipeline.with_input_wb_matrix(wb_matrix);
+                        self.interactive = None;
+                        source
+                    } else {
+                        working_source_with_matrix(
+                            source,
+                            &mut self.interactive,
+                            dimensions,
+                            downsample_area_with_matrix,
+                            wb_matrix,
+                        )
+                    }
                 };
                 let backend = self
                     .backend
@@ -2138,6 +2280,7 @@ fn build_pipeline(data: &Path, film: &str, paper: &str, params: &RuntimeParams) 
 
 /// The source at `dimensions`. A resampled copy is kept until the source or
 /// the size changes, so ordinary edits don't resample the full image again.
+#[cfg(test)]
 fn working_source<'a>(
     source: &'a ImageBuf,
     scaled: &'a mut Option<((u32, u32), ImageBuf)>,
@@ -2151,6 +2294,23 @@ fn working_source<'a>(
     if scaled.as_ref().is_none_or(|(size, _)| *size != dimensions) {
         *scaled = None; // release the previous size before allocating
         *scaled = Some((dimensions, resample(source, dimensions)));
+    }
+    &scaled.as_ref().unwrap().1
+}
+
+/// [`working_source`], passing an optional white-balance adjustment matrix to
+/// the resampler so the matrix is fused on the fly with zero extra copy.
+fn working_source_with_matrix<'a>(
+    source: &'a ImageBuf,
+    scaled: &'a mut Option<((u32, u32), ImageBuf)>,
+    dimensions: (u32, u32),
+    resample: fn(&ImageBuf, (u32, u32), Option<[[f64; 3]; 3]>) -> ImageBuf,
+    matrix: Option<[[f64; 3]; 3]>,
+) -> &'a ImageBuf {
+    debug_assert_ne!(dimensions, (source.width, source.height));
+    if scaled.as_ref().is_none_or(|(size, _)| *size != dimensions) {
+        *scaled = None; // release the previous size before allocating
+        *scaled = Some((dimensions, resample(source, dimensions, matrix)));
     }
     &scaled.as_ref().unwrap().1
 }
@@ -3831,6 +3991,98 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("Export cancelled"), "{err}");
         assert!(!output_cancelled.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Order-independence & bit-identity test for Item 1 (white balance without
+    /// re-decoding): stepping across As Shot, Daylight, Tungsten, Custom
+    /// temperatures/tints, lens correction on/off, Prep, drag/full scale, and
+    /// switching to another photo and back in a single Session must produce
+    /// frames and histograms bit-identical to a fresh Session for each step.
+    #[test]
+    fn white_balance_reuse_is_order_independent_and_bit_identical() {
+        use spektrafilm_io::{LensCorrection, RawWhiteBalance, RawWhiteBalanceMode};
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let data = repo.join("data");
+        let photo_a = repo.join("web/sample/DSC_6028.dng");
+        let photo_b = repo.join("web/sample/DSC_6008.dng");
+        assert!(photo_a.is_file() && photo_b.is_file(), "sample DNGs missing");
+
+        let dir = std::env::temp_dir().join(format!("negs-wb-order-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_params = |wb: RawWhiteBalance, lens: bool, prep_highlights: f32| {
+            let mut p = RuntimeParams::default();
+            p.io.raw_white_balance = wb;
+            p.io.lens_correction = LensCorrection { enabled: lens };
+            p.camera.auto_exposure = true;
+            p.prep.highlights = prep_highlights;
+            p
+        };
+
+        let wb_as_shot = RawWhiteBalance::default();
+        let wb_daylight = RawWhiteBalance { mode: RawWhiteBalanceMode::Daylight, temperature: 5500.0, tint: 1.0 };
+        let wb_tungsten = RawWhiteBalance { mode: RawWhiteBalanceMode::Tungsten, temperature: 5500.0, tint: 1.0 };
+        let wb_3000 = RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: 3000.0, tint: 0.85 };
+        let wb_8000 = RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: 8000.0, tint: 1.3 };
+
+        // Deterministic sequence exercising every cache transition & photo switch.
+        let steps: Vec<(&Path, RawWhiteBalance, bool, Option<f32>, f32)> = vec![
+            (&photo_a, wb_as_shot, false, Some(0.5), 0.0),
+            (&photo_a, wb_3000, false, Some(0.5), 0.0),
+            (&photo_a, wb_8000, false, Some(0.5), 0.0),
+            (&photo_a, wb_daylight, false, None, 0.0),
+            (&photo_a, wb_tungsten, false, None, -30.0),
+            (&photo_a, wb_3000, true, Some(0.5), 0.0),
+            (&photo_a, wb_8000, true, None, 0.0),
+            (&photo_a, wb_3000, false, None, -30.0),
+            (&photo_a, wb_as_shot, false, None, 0.0),
+            (&photo_b, wb_3000, false, Some(0.5), 0.0),
+            (&photo_b, wb_8000, false, None, 0.0),
+            (&photo_a, wb_8000, false, Some(0.5), 0.0),
+            (&photo_a, wb_3000, false, None, 0.0),
+            (&photo_a, wb_daylight, false, Some(0.5), 0.0),
+        ];
+
+        let mut reused_session = Session::default();
+        for (i, &(photo, wb, lens, scale, prep_hl)) in steps.iter().enumerate() {
+            let params = make_params(wb, lens, prep_hl);
+            let out_reused = dir.join(format!("reused_{i}.rgba"));
+            let out_fresh = dir.join(format!("fresh_{i}.rgba"));
+            let req = |id, preview_path| Request {
+                id,
+                command: Command::Render {
+                    input: photo.to_path_buf(),
+                    source_generation: 0,
+                    film: "kodak_portra_400".into(),
+                    paper: "kodak_portra_endura".into(),
+                    params: Box::new(params.clone()),
+                    limit_preview: false,
+                    preview_path: Some(preview_path),
+                    interactive_scale: scale,
+                    crop: None,
+                    max_source_pixels: None,
+                    retain_output: Some(true),
+                    repairs: vec![],
+                    dodge_burn: vec![],
+                },
+            };
+            let ans_reused = reused_session.handle(req((i + 1) as u64, out_reused.clone()), &data).unwrap();
+            let mut fresh_session = Session::default();
+            let ans_fresh = fresh_session.handle(req(1, out_fresh.clone()), &data).unwrap();
+            let bytes_reused = std::fs::read(&out_reused).unwrap();
+            let bytes_fresh = std::fs::read(&out_fresh).unwrap();
+            assert_eq!(
+                bytes_reused, bytes_fresh,
+                "step {i} ({}, wb={wb:?}, lens={lens}, scale={scale:?}, prep_hl={prep_hl}): pixel mismatch vs fresh session",
+                photo.display()
+            );
+            assert_eq!(
+                ans_reused["film_histogram"], ans_fresh["film_histogram"],
+                "step {i}: histogram mismatch vs fresh session"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
