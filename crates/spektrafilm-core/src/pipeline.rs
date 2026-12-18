@@ -200,6 +200,8 @@ pub struct Pipeline {
     /// Tile geometry when rendering a sub-rectangle of a larger full-resolution
     /// photograph: `(full_width, full_height, origin_x, origin_y)`.
     tile: Option<(u32, u32, u32, u32)>,
+    /// The frame's size over its export's; see [`Self::with_pixel_scale`].
+    pixel_scale: f64,
     /// Pre-computed global multiplicative unsharp mask `[sum_before_rgb, sum_after_rgb]`
     /// for tiled grain renormalization (`None` reduces over the image itself).
     grain_usm_sums: Option<[f32; 6]>,
@@ -372,7 +374,7 @@ impl Pipeline {
                 None,
                 false,
             );
-            stages::filming::develop_tiled(log_raw, &meter_pipe.film, &meter_pipe.params, &CPU, None, None)
+            stages::filming::develop_tiled(log_raw, &meter_pipe.film, &meter_pipe.params, &CPU, None, None, 1.0)
         };
 
         let stops = if kind.is_positive() {
@@ -446,6 +448,18 @@ impl Pipeline {
     pub fn with_tile(mut self, full_width: u32, full_height: u32, origin_x: u32, origin_y: u32) -> Self {
         self.tile = Some((full_width, full_height, origin_x, origin_y));
         self
+    }
+
+    /// Render a reduced frame of an export: `scale` is this frame's size over
+    /// the export's, at most 1.
+    pub fn with_pixel_scale(mut self, scale: f64) -> Self {
+        self.pixel_scale = if scale.is_finite() && scale > 0.0 { scale.min(1.0) } else { 1.0 };
+        self
+    }
+
+    /// See [`Self::with_pixel_scale`].
+    pub fn pixel_scale(&self) -> f64 {
+        self.pixel_scale
     }
 
     /// Override the grain multiplicative unsharp mask `[sum_before_rgb, sum_after_rgb]`
@@ -638,6 +652,7 @@ impl Pipeline {
             prepared_frame: None,
             film_cache: None,
             tile: None,
+            pixel_scale: 1.0,
             grain_usm_sums: None,
             prep_applied: false,
             dodge_burn: None,
@@ -837,6 +852,7 @@ impl Pipeline {
             prepared_frame: None,
             film_cache: None,
             tile: None,
+            pixel_scale: 1.0,
             grain_usm_sums: None,
             prep_applied: false,
             dodge_burn: None,
@@ -1113,6 +1129,7 @@ impl Pipeline {
             backend,
             self.tile,
             self.grain_usm_sums,
+            self.pixel_scale,
         );
         print_stage_timing(stage_timings, "filming_develop", t);
         filmed.assert_size(work_w, work_h);
@@ -1151,6 +1168,7 @@ impl Pipeline {
                 &self.output_gamut,
                 self.tile,
                 light,
+                self.pixel_scale,
             );
             print_stage_timing(stage_timings, "scanning", t);
             tracing::info!("pipeline: scanning complete (film scan)");
@@ -1206,7 +1224,7 @@ impl Pipeline {
         spektrafilm_model::grain::grain_usm_sums_tiled(
             &density_cmy,
             pixel_size_um,
-            &crate::grain::grain_settings_for_runtime(&self.film, &self.params),
+            &crate::grain::grain_settings_for_runtime(&self.film, &self.params, self.pixel_scale),
             &crate::grain::grain_curves(&self.film),
             self.film.is_positive(),
             self.params.film_render.grain.monochrome,
@@ -1253,6 +1271,7 @@ impl Pipeline {
             &self.output_gamut,
             self.tile,
             None,
+            self.pixel_scale,
         );
         print_stage_timing(stage_timings, "scanning", t);
         result.assert_size(work_w, work_h);
@@ -1970,7 +1989,7 @@ impl Pipeline {
         let grain = (film_effects && crate::grain::grain_active(&self.params)).then(|| {
             let mut gp = spektrafilm_model::grain::gpu_params(
                 &crate::grain::grain_curves(&self.film),
-                &crate::grain::grain_settings_for_runtime(&self.film, &self.params),
+                &crate::grain::grain_settings_for_runtime(&self.film, &self.params, self.pixel_scale),
                 stages::filming::grain_pixel_size_um(&self.params, phys_w, phys_h),
                 self.film.is_positive(),
                 self.params.film_render.grain.monochrome,
@@ -1992,7 +2011,8 @@ impl Pipeline {
             let g = glare_params;
             // LogNormal parameters (same derivation as `compute_random_glare_amount`).
             let m = g.percent as f64;
-            let s = (g.roughness * g.percent) as f64;
+            let (roughness, blur) = stages::scanning::glare_px(g, &self.params.scanner, self.pixel_scale);
+            let s = (roughness * g.percent) as f64;
             let sigma2 = (1.0 + (s * s) / (m * m)).ln();
             let sigma = sigma2.sqrt();
             let mu = m.ln() - sigma2 / 2.0;
@@ -2016,7 +2036,7 @@ impl Pipeline {
             Some(spektrafilm_gpu::GlareGpuParams {
                 mu: mu as f32,
                 sigma: sigma as f32,
-                blur_px: g.blur,
+                blur_px: blur,
                 base_seed: 42,
                 rgb_offset: offset_rgb,
             })
@@ -2028,7 +2048,7 @@ impl Pipeline {
         let [usm_sigma, usm_amount] = self.params.scanner.unsharp_mask;
         let unsharp = if usm_sigma > 0.0 && usm_amount > 0.0 {
             Some(spektrafilm_gpu::UnsharpGpuParams {
-                sigma_px: usm_sigma,
+                sigma_px: stages::scanning::sigma_px(usm_sigma, self.pixel_scale),
                 amount: usm_amount,
             })
         } else {
@@ -2042,7 +2062,7 @@ impl Pipeline {
         };
 
         let scanner_lens_blur_px = if self.params.scanner.lens_blur > 0.0 {
-            Some(self.params.scanner.lens_blur)
+            Some(stages::scanning::sigma_px(self.params.scanner.lens_blur, self.pixel_scale))
         } else {
             None
         };

@@ -147,6 +147,13 @@ pub fn interactive_dimensions(photo: (u32, u32), scale: f32, source: (u32, u32))
     )
 }
 
+/// A frame's size over its export's, at most 1, for
+/// [`Pipeline::with_pixel_scale`](crate::pipeline::Pipeline::with_pixel_scale):
+/// the export is the uncapped working frame, not a limited preview of it.
+pub fn export_scale(frame: (u32, u32), export: (u32, u32)) -> f64 {
+    (f64::from(frame.0.max(frame.1)) / f64::from(export.0.max(export.1))).min(1.0)
+}
+
 /// The source resampled for a settled preview, with the same Catmull–Rom
 /// as exports (`spektrafilm_io::resize::catmull_rom`): parallel, and
 /// highlights above 1 are kept.

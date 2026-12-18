@@ -77,6 +77,24 @@ pub struct GrainSettings {
     /// Active scanner unsharp mask `(sigma_px, amount)` if on, so clumping
     /// weights preserve RMS after both grain USM and scanner USM.
     pub scan_usm: Option<[f64; 2]>,
+    /// The scanner's lens blur σ, 0 when off. Only a reduced frame's noise
+    /// reads it.
+    pub scan_blur: f64,
+    /// The frame's size over the export's ([`crate::preview_scale`]); the pixel
+    /// lengths above are the export's.
+    pub pixel_scale: f64,
+}
+
+impl GrainSettings {
+    /// The pixel blur σ in this frame's pixels.
+    fn blur_px(&self) -> f64 {
+        crate::preview_scale::sigma(self.blur, self.pixel_scale)
+    }
+
+    /// The multiplicative unsharp mask's σ in this frame's pixels.
+    fn mult_usm_px(&self) -> f64 {
+        crate::preview_scale::sigma(self.mult_usm_sigma, self.pixel_scale)
+    }
 }
 
 /// The density curves the grain reads.
@@ -130,6 +148,9 @@ pub struct LayerGrainParams {
     /// `_coarsest_area_from_curves`).
     pub coarsest_area_um2: [f64; 3],
     pub particle_scale_sublayers: Vec<f64>,
+    /// In a reduced frame, what `n_particles_per_pixel` was multiplied by to
+    /// give its noise the averaged export's RMS ([`crate::preview_scale`]).
+    pub preview_particles: Option<Vec<[f64; 3]>>,
 }
 
 impl LayerGrainParams {
@@ -150,7 +171,14 @@ impl LayerGrainParams {
     /// Dye-cloud blur σ in pixels. Upstream blurs each sub-layer by
     /// `blur_dye_clouds_um · sqrt(od_particle)` (as written there, in pixels).
     pub fn dye_cloud_sigma(&self, blur_dye_clouds_um: f64, layer: usize, ch: usize) -> f64 {
-        blur_dye_clouds_um * self.od_particle(layer, ch).sqrt()
+        let od = self.od_particle(layer, ch) * self.preview_particles.as_ref().map_or(1.0, |p| p[layer][ch]);
+        blur_dye_clouds_um * od.sqrt()
+    }
+
+    /// [`Self::dye_cloud_sigma`] in the export's pixels.
+    fn dye_cloud_sigma_export(&self, settings: &GrainSettings, layer: usize, ch: usize) -> f64 {
+        let sigma = self.dye_cloud_sigma(settings.blur_dye_clouds_um, layer, ch);
+        if settings.pixel_scale < 1.0 { sigma / settings.pixel_scale } else { sigma }
     }
 }
 
@@ -265,13 +293,53 @@ pub fn layer_grain_params(
         .zip(&scales)
         .map(|(f, &scale)| std::array::from_fn(|ch| pixel_area * f[ch] / (coarsest[ch] * scale)))
         .collect();
-    LayerGrainParams {
+    let mut lp = LayerGrainParams {
         density_min_layers,
         density_max_layers,
         n_particles_per_pixel,
         coarsest_area_um2: coarsest,
         particle_scale_sublayers: scales,
+        preview_particles: None,
+    };
+    if settings.pixel_scale < 1.0 {
+        let particles = preview_particles(settings, &lp);
+        for (n, p) in lp.n_particles_per_pixel.iter_mut().zip(&particles) {
+            for ch in 0..3 {
+                n[ch] *= p[ch];
+            }
+        }
+        lp.preview_particles = Some(particles);
     }
+    lp
+}
+
+/// The particle counts of a reduced frame over its film area's, `1 / gain²`:
+/// its noise then has the RMS of the export's averaged down, after every
+/// filter from the dye clouds to the scanner's sharpening. Finer grains, not a
+/// weaker residual, so a frame without the grain mods stays on the plain path.
+fn preview_particles(settings: &GrainSettings, lp: &LayerGrainParams) -> Vec<[f64; 3]> {
+    let clump = export_clump_plan(settings, lp);
+    let usm_grain = (settings.mult_usm_amount > 0.0 && settings.mult_usm_sigma > 0.0)
+        .then_some([settings.mult_usm_sigma, settings.mult_usm_amount]);
+    (0..lp.n_layers())
+        .map(|l| {
+            std::array::from_fn(|ch| {
+                let filters = crate::preview_scale::NoiseFilters {
+                    blurs: vec![
+                        lp.dye_cloud_sigma_export(settings, l, ch),
+                        settings.blur.max(0.0),
+                        settings.scan_blur,
+                    ],
+                    unsharp: usm_grain.into_iter().chain(settings.scan_usm).collect(),
+                    bands: clump.map_or(Vec::new(), |(ms, step_s, w)| {
+                        let w = w[ch];
+                        vec![(w[0], vec![]), (w[1], vec![ms]), (w[2], vec![ms, step_s])]
+                    }),
+                };
+                crate::preview_scale::noise_gain(&filters, settings.pixel_scale).powi(-2)
+            })
+        })
+        .collect()
 }
 
 /// Maps a channel's density onto its sub-layer densities: upstream
@@ -604,13 +672,13 @@ pub fn apply_grain(
             pixel_size_um,
             100 + ch as u32,
         );
-        blur_plane(&mut grain, w, h, settings.blur);
+        blur_plane(&mut grain, w, h, settings.blur_px());
         if settings.mult_usm_amount > 0.0 && settings.mult_usm_sigma > 0.0 {
             multiplicative_unsharp_mask(
                 &mut grain,
                 w,
                 h,
-                settings.mult_usm_sigma,
+                settings.mult_usm_px(),
                 settings.mult_usm_amount,
             );
         }
@@ -841,8 +909,19 @@ pub fn clump_weights(
 }
 
 /// Resolved clumping cascade `(medium_sigma, coarse_step_sigma, weights[ch])`
-/// when `settings.clump_spread > 0`.
+/// when `settings.clump_spread > 0`, in this frame's pixels.
+///
+/// The weights stay the export's: averaging an export down averages each of
+/// its bands, it doesn't weigh them again. Weights that kept a reduced frame's
+/// own RMS would leave its clumps too faint.
 fn clump_plan(settings: &GrainSettings, lp: &LayerGrainParams) -> Option<(f64, f64, [[f64; 3]; 3])> {
+    let (ms, step_s, weights) = export_clump_plan(settings, lp)?;
+    let px = |sigma| crate::preview_scale::sigma(sigma, settings.pixel_scale);
+    Some((px(ms), px(step_s), weights))
+}
+
+/// [`clump_plan`] in the export's pixels.
+fn export_clump_plan(settings: &GrainSettings, lp: &LayerGrainParams) -> Option<(f64, f64, [[f64; 3]; 3])> {
     if !settings.clump_spread.is_finite() || settings.clump_spread <= 0.0 {
         return None;
     }
@@ -860,7 +939,7 @@ fn clump_plan(settings: &GrainSettings, lp: &LayerGrainParams) -> Option<(f64, f
     let usm_grain = (settings.mult_usm_amount > 0.0 && settings.mult_usm_sigma > 0.0)
         .then_some([settings.mult_usm_sigma, settings.mult_usm_amount]);
     let weights = std::array::from_fn(|ch| {
-        let dye_sigma = lp.dye_cloud_sigma(settings.blur_dye_clouds_um, 0, ch);
+        let dye_sigma = lp.dye_cloud_sigma_export(settings, 0, ch);
         clump_weights(spread, range, blur_sigma, clump_sigma, dye_sigma, usm_grain, settings.scan_usm)
     });
     Some((ms, step_s, weights))
@@ -966,11 +1045,11 @@ fn apply_grain_mods_channel(
             .enumerate()
             .map(|(i, g)| from_f64(compute_delta(i, g)))
             .collect();
-        blur_plane(&mut band, w, h, ms);
+        band = gaussian::gaussian_blur_channel_exact(&band, w, h, ms as f32);
         for (g, &m) in grain.iter_mut().zip(&band) {
             *g += k1 * m;
         }
-        blur_plane(&mut band, w, h, step_s);
+        band = gaussian::gaussian_blur_channel_exact(&band, w, h, step_s as f32);
         for (g, &c) in grain.iter_mut().zip(&band) {
             *g += k2 * c;
         }
@@ -1285,7 +1364,7 @@ pub fn apply_grain_tiled(
             }
         }
 
-        blur_plane(&mut grain, w, h, settings.blur);
+        blur_plane(&mut grain, w, h, settings.blur_px());
 
         if settings.mult_usm_amount > 0.0 && settings.mult_usm_sigma > 0.0 {
             const EPS: f64 = 1e-6;
@@ -1293,7 +1372,7 @@ pub fn apply_grain_tiled(
                 *v = v.max(ZERO);
             }
             let mut blur = grain.clone();
-            blur_plane(&mut blur, w, h, settings.mult_usm_sigma);
+            blur_plane(&mut blur, w, h, settings.mult_usm_px());
             let (eps, a, a1) = (from_f64(EPS), from_f64(settings.mult_usm_amount), from_f64(1.0 + settings.mult_usm_amount));
             blur.par_iter_mut().zip(grain.par_iter()).for_each(|(g, &d)| {
                 *g = if d <= ZERO { ZERO } else { d.max(eps).powf(a1) / g.max(eps).powf(a) };
@@ -1442,12 +1521,12 @@ pub fn grain_usm_sums_tiled(
                 *v *= *c;
             }
         }
-        blur_plane(&mut grain, w, h, settings.blur);
+        blur_plane(&mut grain, w, h, settings.blur_px());
         for v in grain.iter_mut() {
             *v = v.max(ZERO);
         }
         let mut blur = grain.clone();
-        blur_plane(&mut blur, w, h, settings.mult_usm_sigma);
+        blur_plane(&mut blur, w, h, settings.mult_usm_px());
         let (eps, a, a1) = (from_f64(1e-6), from_f64(settings.mult_usm_amount), from_f64(1.0 + settings.mult_usm_amount));
         blur.par_iter_mut().zip(grain.par_iter()).for_each(|(g, &d)| {
             *g = if d <= ZERO { ZERO } else { d.max(eps).powf(a1) / g.max(eps).powf(a) };
@@ -1548,9 +1627,9 @@ pub fn gpu_params(
         grain_uniformity: f32x3(settings.uniformity),
         density_min: f32x3(settings.density_min),
         micro_structure: micro,
-        blur_px: settings.blur.max(0.0) as f32,
+        blur_px: settings.blur_px().max(0.0) as f32,
         mult_usm: (settings.mult_usm_amount > 0.0 && settings.mult_usm_sigma > 0.0)
-            .then_some([settings.mult_usm_sigma as f32, settings.mult_usm_amount as f32]),
+            .then_some([settings.mult_usm_px() as f32, settings.mult_usm_amount as f32]),
         mult_usm_sums_override: None,
         base_seed: 0,
         monochrome,
@@ -1605,6 +1684,8 @@ mod tests {
             clump_range: 4.0,
             sparkle: 0.0,
             scan_usm: None,
+            scan_blur: 0.0,
+            pixel_scale: 1.0,
         }
     }
 

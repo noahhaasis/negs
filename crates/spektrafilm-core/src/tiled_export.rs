@@ -403,6 +403,11 @@ pub fn required_halo(pipeline: &Pipeline, full_w: u32, full_h: u32, max_halo: u3
             5.5 * sigma
         }
     };
+    // The clumps' blur, FIR at every σ (`gaussian_blur_channel_exact`).
+    let exact_radius = |sigma: f64| -> f64 {
+        let (steps, step_sigma) = spektrafilm_math::gaussian::exact_blur_steps(sigma);
+        steps as f64 * (3.0 * step_sigma + 0.5).floor()
+    };
     let mut halo = 0.0_f64;
 
     if film_effects && params.camera.diffusion_filter.active {
@@ -444,7 +449,7 @@ pub fn required_halo(pipeline: &Pipeline, full_w: u32, full_h: u32, max_halo: u3
     if film_effects && crate::grain::grain_active(params) {
         let gp = spektrafilm_model::grain::gpu_params(
             &crate::grain::grain_curves(&pipeline.film),
-            &crate::grain::grain_settings_for_runtime(&pipeline.film, params),
+            &crate::grain::grain_settings_for_runtime(&pipeline.film, params, pipeline.pixel_scale()),
             stages::filming::grain_pixel_size_um(params, full_w, full_h),
             pipeline.film.is_positive(),
             params.film_render.grain.monochrome,
@@ -460,8 +465,8 @@ pub fn required_halo(pipeline: &Pipeline, full_w: u32, full_h: u32, max_halo: u3
             halo += gauss_radius(blur as f64);
         }
         if let Some(clump) = gp.clump {
-            halo += gauss_radius(clump.medium_sigma_px as f64)
-                + gauss_radius(clump.coarse_step_sigma_px as f64);
+            halo += exact_radius(clump.medium_sigma_px as f64)
+                + exact_radius(clump.coarse_step_sigma_px as f64);
         }
         halo += gauss_radius(gp.blur_px as f64);
         if let Some([sigma, _]) = gp.mult_usm {

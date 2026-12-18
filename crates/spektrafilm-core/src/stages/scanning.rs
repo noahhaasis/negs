@@ -226,7 +226,7 @@ pub fn scan(
     color_ref: &crate::color_reference::ColorReference,
     gamut: &crate::gamut_compression::OutputGamutCompress,
 ) -> ImageBuf {
-    scan_tiled(density_cmy, profile, params, backend, color_ref, gamut, None, None)
+    scan_tiled(density_cmy, profile, params, backend, color_ref, gamut, None, None, 1.0)
 }
 
 /// Colorimetric film scan to unclamped linear Rec.709 (sRGB primaries, D65),
@@ -286,6 +286,36 @@ pub(crate) fn scan_film_linear_rec709(
     }
 }
 
+/// A scanner length in the export's pixels, in this frame's
+/// ([`Pipeline::with_pixel_scale`](crate::pipeline::Pipeline::with_pixel_scale)).
+pub(crate) fn sigma_px(sigma: f32, pixel_scale: f64) -> f32 {
+    if pixel_scale >= 1.0 {
+        return sigma;
+    }
+    spektrafilm_model::preview_scale::sigma(sigma as f64, pixel_scale) as f32
+}
+
+/// The glare's roughness and blur in a frame `pixel_scale` the export's size.
+/// Its unevenness is drawn per pixel with one spread whatever the pixel's
+/// size, so a reduced frame's is weakened to what averaging leaves of it.
+pub(crate) fn glare_px(
+    glare: &crate::params::GlareParams,
+    scanner: &crate::params::ScannerParams,
+    pixel_scale: f64,
+) -> (f32, f32) {
+    if pixel_scale >= 1.0 {
+        return (glare.roughness, glare.blur);
+    }
+    let [usm_sigma, usm_amount] = scanner.unsharp_mask.map(f64::from);
+    let filters = spektrafilm_model::preview_scale::NoiseFilters {
+        blurs: vec![glare.blur.max(0.0) as f64, scanner.lens_blur.max(0.0) as f64],
+        unsharp: if usm_sigma > 0.0 && usm_amount > 0.0 { vec![[usm_sigma, usm_amount]] } else { Vec::new() },
+        bands: Vec::new(),
+    };
+    let spread = pixel_scale * spektrafilm_model::preview_scale::noise_gain(&filters, pixel_scale);
+    ((glare.roughness as f64 * spread) as f32, sigma_px(glare.blur, pixel_scale))
+}
+
 pub(crate) fn scan_tiled(
     density_cmy: ImageBuf,
     profile: &Profile,
@@ -295,6 +325,7 @@ pub(crate) fn scan_tiled(
     gamut: &crate::gamut_compression::OutputGamutCompress,
     tile: Option<(u32, u32, u32, u32)>,
     light: Option<&[f32]>,
+    pixel_scale: f64,
 ) -> ImageBuf {
     // Python parity — channel_density / base_density are f64 in the JSON profile.
     let channel_density: Vec<[f64; 3]> = profile
@@ -403,6 +434,7 @@ pub(crate) fn scan_tiled(
         &params.print_render.glare
     };
     if glare.active && glare.percent > 0.0 {
+        let (roughness, blur) = glare_px(glare, &params.scanner, pixel_scale);
         // Illuminant XYZ (Y=1) from the SPD (matches Python `contract('k,kl->l', illu, CMFs)/norm`).
         // Use the unnormalized integration here — the scaling cancels because we apply M next.
         let mut illu_xyz = [0.0f64; 3];
@@ -443,8 +475,8 @@ pub(crate) fn scan_tiled(
                 rgb.width,
                 rgb.height,
                 glare.percent,
-                glare.roughness,
-                glare.blur,
+                roughness,
+                blur,
                 42,
                 (ox, oy, fw),
             )
@@ -453,8 +485,8 @@ pub(crate) fn scan_tiled(
                 rgb.width,
                 rgb.height,
                 glare.percent,
-                glare.roughness,
-                glare.blur,
+                roughness,
+                blur,
                 42, // fixed seed for reproducible parity tests; Python uses np.random which differs
             )
         };
@@ -474,7 +506,7 @@ pub(crate) fn scan_tiled(
 
     // Lens blur
     if params.scanner.lens_blur > 0.0 {
-        rgb = backend.gaussian_blur_owned(rgb, params.scanner.lens_blur);
+        rgb = backend.gaussian_blur_owned(rgb, sigma_px(params.scanner.lens_blur, pixel_scale));
     }
 
     // Colour noise reduction: the scanner software's, before it sharpens.
@@ -486,7 +518,7 @@ pub(crate) fn scan_tiled(
     // Unsharp mask
     let [usm_sigma, usm_amount] = params.scanner.unsharp_mask;
     if usm_sigma > 0.0 && usm_amount > 0.0 {
-        rgb = spektrafilm_model::diffusion::apply_unsharp_mask(rgb, usm_sigma, usm_amount, backend);
+        rgb = spektrafilm_model::diffusion::apply_unsharp_mask(rgb, sigma_px(usm_sigma, pixel_scale), usm_amount, backend);
     }
 
     if params.io.output_cctf_encoding {

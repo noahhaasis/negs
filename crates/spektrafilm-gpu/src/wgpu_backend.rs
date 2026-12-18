@@ -89,6 +89,7 @@ fn relaxed_loop_bounding(shader_source: &str) -> bool {
     [
         include_str!("../../spektrafilm-shaders/wgsl/ref_blur_fir_rows.wgsl"),
         include_str!("../../spektrafilm-shaders/wgsl/ref_blur_fir_cols.wgsl"),
+        include_str!("../../spektrafilm-shaders/wgsl/ref_blur_fir_wide.wgsl"),
         include_str!("../../spektrafilm-shaders/wgsl/ref_blur_iir_rows.wgsl"),
         include_str!("../../spektrafilm-shaders/wgsl/ref_blur_iir_cols.wgsl"),
     ]
@@ -4847,6 +4848,110 @@ fn build_ref_blur_channels(
     RefBlur { passes }
 }
 
+/// [`build_ref_blur`] with a true Gaussian kernel at every σ, reproducing the
+/// CPU's `gaussian_blur_channel_exact`; all channels share σ. Beyond σ = 16 it
+/// blurs in steps, and then `src` is left overwritten.
+#[cfg(feature = "wgpu-backend")]
+#[allow(clippy::too_many_arguments)]
+fn build_exact_blur(
+    device: &wgpu::Device,
+    backend: &WgpuBackend,
+    width: u32,
+    height: u32,
+    src: &wgpu::Buffer,
+    mid: &wgpu::Buffer,
+    out: &wgpu::Buffer,
+    sigma: f32,
+    scale: [f32; 3],
+    accumulate: bool,
+    label: &str,
+) -> RefBlur {
+    if sigma < 3.0 {
+        return build_ref_blur(device, backend, width, height, src, mid, out, [sigma; 3], scale, accumulate, label);
+    }
+    let pipeline = backend.cached_pipeline(
+        include_str!("../../spektrafilm-shaders/wgsl/ref_blur_fir_wide.wgsl"),
+        &[
+            wgpu::BufferBindingType::Uniform,
+            wgpu::BufferBindingType::Storage { read_only: true },
+            wgpu::BufferBindingType::Storage { read_only: true },
+            wgpu::BufferBindingType::Storage { read_only: false },
+        ],
+    );
+    #[repr(C)]
+    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+    struct Params {
+        width: u32,
+        height: u32,
+        vertical: u32,
+        accumulate: u32,
+        radius: u32,
+        _pad: [u32; 3],
+        scale: [f32; 4],
+    }
+    let (steps, s) = spektrafilm_math::gaussian::exact_blur_steps(sigma as f64);
+    let radius = (3.0 * s + 0.5) as u32;
+    assert!(radius <= 48, "the wide blur's kernel ends at 48 pixels");
+    let kernel: Vec<f64> = (0..=2 * radius)
+        .map(|i| {
+            let x = i as f64 - radius as f64;
+            (-x * x / (2.0 * s * s)).exp()
+        })
+        .collect();
+    let sum: f64 = kernel.iter().sum();
+    let kernel: Vec<f32> = kernel.iter().map(|v| (v / sum) as f32).collect();
+    let kernel_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(&format!("{label}_wide_kernel")),
+        contents: bytemuck::cast_slice(&kernel),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let mut passes = Vec::with_capacity(2 * steps);
+    for step in 0..steps {
+        let last = step + 1 == steps;
+        for vertical in [false, true] {
+            let (input, output) = match (vertical, last) {
+                (false, _) => (src, mid),
+                (true, false) => (mid, src),
+                (true, true) => (mid, out),
+            };
+            let params = Params {
+                width,
+                height,
+                vertical: vertical as u32,
+                accumulate: (vertical && last && accumulate) as u32,
+                radius,
+                _pad: [0; 3],
+                scale: if vertical && last { [scale[0], scale[1], scale[2], 0.0] } else { [1.0; 4] },
+            };
+            let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("{label}_wide_params")),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("{label}_wide_bg")),
+                layout: &pipeline.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: input.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: kernel_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: output.as_entire_binding() },
+                ],
+            });
+            // Groups of 128 pixels along the blur × 4 lines.
+            let (along, lines) = if vertical { (height, width) } else { (width, height) };
+            passes.push(RefBlurPass {
+                _params_buf: params_buf,
+                _kernel_buf: Some(kernel_buf.clone()),
+                pipeline: pipeline.clone(),
+                bg,
+                workgroups: (along.div_ceil(128), lines.div_ceil(4)),
+            });
+        }
+    }
+    RefBlur { passes }
+}
+
 /// The third-order Young–van Vliet recursion of `iir_blur_1d`,
 /// `w = a·x + b1·w₁ + b2·w₂ + b3·w₃`, factored into a first-order section
 /// (its real pole p) and a second-order section (its complex pole pair),
@@ -7422,8 +7527,8 @@ fn build_grain_state(
         if let Some(clump) = gp.clump {
             let k1 = [clump.weights[0][1], clump.weights[1][1], clump.weights[2][1]];
             let k2 = [clump.weights[0][2], clump.weights[1][2], clump.weights[2][2]];
-            passes.push(GrainPass::Blur(build_ref_blur(
-                device, backend, width, height, layer_buf, mid, layer_buf, [clump.medium_sigma_px; 3], [1.0; 3], false, "grain_clump_med",
+            passes.push(GrainPass::Blur(build_exact_blur(
+                device, backend, width, height, layer_buf, mid, layer_buf, clump.medium_sigma_px, [1.0; 3], false, "grain_clump_med",
             )));
             passes.push(GrainPass::Linear(
                 job(
@@ -7434,8 +7539,8 @@ fn build_grain_state(
                 ),
                 n_pixels,
             ));
-            passes.push(GrainPass::Blur(build_ref_blur(
-                device, backend, width, height, layer_buf, mid, acc, [clump.coarse_step_sigma_px; 3], k2, true, "grain_clump_coarse",
+            passes.push(GrainPass::Blur(build_exact_blur(
+                device, backend, width, height, layer_buf, mid, acc, clump.coarse_step_sigma_px, k2, true, "grain_clump_coarse",
             )));
         }
     }
@@ -8214,6 +8319,41 @@ mod grain_tests {
                     let err = (0..w * h).map(|i| (got[i * 3 + c] as f64 - expected[i * 3 + c]).abs()).fold(0.0, f64::max);
                     eprintln!("{w}×{h} σ {}: max |GPU − f64| = {err:.1e}", sigma[c]);
                     assert!(err < 5e-6, "{w}×{h} σ {}: max error {err}", sigma[c]);
+                }
+            }
+        }
+    }
+
+    /// The clumps' blur matches the CPU's at every σ: below 3, at the widest
+    /// single step, and where it takes several; in place and adding.
+    #[test]
+    fn exact_blur_matches_the_cpu() {
+        use spektrafilm_math::precision::{from_f32, to_f32};
+        let Some(backend) = WgpuBackend::new() else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        for (w, h) in [(300usize, 37usize), (131, 259), (5, 3)] {
+            let src: Vec<f32> = (0..w * h * 3).map(|i| ((i as u64 * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+            let mk = || {
+                backend.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&src), usage })
+            };
+            for sigma in [1.78f32, 3.08, 13.8, 16.0, 40.0] {
+                for accumulate in [false, true] {
+                    let (buf, mid, other) = (mk(), mk(), mk());
+                    let out = if accumulate { &other } else { &buf };
+                    let blur = build_exact_blur(&backend.device, &backend, w as u32, h as u32, &buf, &mid, out, sigma, [0.5, 1.0, 2.0], accumulate, "exact_test");
+                    let got = run_and_read(&backend, out, w * h * 3 * 4, |encoder| blur.encode(encoder));
+                    for c in 0..3 {
+                        let plane: Vec<_> = (0..w * h).map(|i| from_f32(src[i * 3 + c])).collect();
+                        let blurred = spektrafilm_math::gaussian::gaussian_blur_channel_exact(&plane, w as u32, h as u32, sigma);
+                        for i in 0..w * h {
+                            let want = [0.5, 1.0, 2.0][c] * to_f32(blurred[i]) + if accumulate { src[i * 3 + c] } else { 0.0 };
+                            let diff = (got[i * 3 + c] - want).abs();
+                            assert!(diff < 2e-6, "{w}×{h} σ {sigma} accumulate {accumulate}: {diff}");
+                        }
+                    }
                 }
             }
         }

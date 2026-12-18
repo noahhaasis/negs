@@ -1921,6 +1921,9 @@ impl Session {
                 let source = &source_entry.image;
                 let input_colour = source_entry.colour.clone();
                 let lens_correction_supported = source_entry.lens_correction_supported;
+                // The grain, the glare and the scanner's blurs keep the size
+                // they have in the export, however small this frame is.
+                pipeline = pipeline.with_pixel_scale(export_scale(dimensions, size.working));
                 let working = if dimensions == photo_dimensions {
                     pipeline = pipeline.with_prepared_frame(self.prepared_photo.clone()).with_film_cache(0, self.source_loads);
                     working_source(

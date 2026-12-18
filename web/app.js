@@ -1202,7 +1202,7 @@ async function pump() {
     try {
       // The engine presents with the view it was last sent.
       if (presenting && viewKey() !== sentView) sendView().catch(() => {});
-      const r = await host.call("render", state.film, state.paper, params(), maxDim, interactive, presenting);
+      const r = await host.call("render", state.film, state.paper, params(), maxDim, interactive, presenting, exportSide());
       await draw(r);
       if (interactive) {
         interactiveScale = Math.min(1, Math.max(minScale, interactiveScale * Math.sqrt(BUDGET_MS / Math.max(r.elapsedMs, 1))));
@@ -1317,6 +1317,8 @@ const opened = (name, bytes, size) => ({
   get exportWidth() { return fullExportActive() ? this.width : this.keptWidth; },
   get exportHeight() { return fullExportActive() ? this.height : this.keptHeight; },
 });
+// The longer side an export develops, which a smaller frame sizes its grain by.
+const exportSide = () => Math.max(photo.exportWidth, photo.exportHeight);
 function renderSide() {
   const long = Math.max(photo.width, photo.height), short = Math.min(photo.width, photo.height);
   const sideAt = (zoom) => Math.min(long, Math.round(long * zoom));
@@ -2172,6 +2174,7 @@ function setFullExport(on) {
   if (photo) {
     $("export").title = photo.exportWidth < photo.width ? `${exportNote()}.` : "";
     if (lastHud) hud(...lastHud);
+    schedule("settled"); // the export's size sizes the preview's grain
   }
 }
 
@@ -2861,7 +2864,7 @@ async function exportRender() {
   // turn as the check, so the engine renders it before any later change.
   do await sourceReady(); while (!sourceCurrent());
   const settings = structuredClone(crop), turn = rotation();
-  const rendered = await host.call("render", state.film, state.paper, params(), Math.max(photo.exportWidth, photo.exportHeight), false);
+  const rendered = await host.call("render", state.film, state.paper, params(), exportSide(), false, false, exportSide());
   const r = { ...rendered, ...await host.call("finishPhoto", rendered.rgba, rendered.width, rendered.height, settings, turn, vignetteView()) };
   const b = Border.exported(border, r.width, r.height);
   if (!b) return r;
@@ -3166,7 +3169,7 @@ globalThis.negs = {
   // changing the edit.
   balance: (film, paper, params) => host.call("balancePrint", film, paper, params),
   // The edit rendered at `maxDim`, read back as bytes; the page shows nothing.
-  read: (maxDim) => host.call("render", state.film, state.paper, params(), maxDim, false, false),
+  read: (maxDim) => host.call("render", state.film, state.paper, params(), maxDim, false, false, exportSide()),
   // Measurement only: one frame at `maxDim`, presented as the editor's are,
   // with `patch` merged over the edit's params; the whole frame's time too.
   async frame(maxDim, interactive = false, patch = {}, film = state.film, paper = state.paper) {
@@ -3174,7 +3177,7 @@ globalThis.negs = {
     const merge = (into, from) => { for (const [k, v] of Object.entries(from)) v && typeof v === "object" && !Array.isArray(v) && into[k] && typeof into[k] === "object" ? merge(into[k], v) : (into[k] = v); };
     merge(merged, patch);
     const t = performance.now();
-    const r = await host.call("render", film, paper, JSON.stringify({ ...merged, io: { ...merged.io, rotate_cw: 0 } }), maxDim, interactive, presenting);
+    const r = await host.call("render", film, paper, JSON.stringify({ ...merged, io: { ...merged.io, rotate_cw: 0 } }), maxDim, interactive, presenting, exportSide());
     await draw(r);
     return { wallMs: performance.now() - t, elapsedMs: r.elapsedMs, width: r.width, height: r.height, stages: r.stages, presented: r.presented, backend: r.backend, memoryMiB: r.memoryMiB };
   },

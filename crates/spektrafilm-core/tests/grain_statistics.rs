@@ -100,6 +100,8 @@ fn case(stock: &str) -> Case {
         clump_range: 4.0,
         sparkle: 0.0,
         scan_usm: None,
+        scan_blur: 0.0,
+        pixel_scale: 1.0,
     };
     Case {
         curves: GrainCurves::new(total, &layers),
