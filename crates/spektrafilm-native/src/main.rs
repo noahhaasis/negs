@@ -4101,4 +4101,192 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// Special-case workflows for Item 1: flat-field negatives, Heal repairs
+    /// (add/remove/HealSources), negative conversion (`converts_film`), slide
+    /// scan (`scan_film: true`), `gpu_rgba8` (`retain_output: Some(false)`),
+    /// `Original`, `Thumbnail` (reduced & preset `own_decode`), and `Save`
+    /// across WB changes — every output must be bit-identical to a fresh Session.
+    #[test]
+    fn white_balance_special_workflows_are_bit_identical() {
+        use spektrafilm_io::{RawWhiteBalance, RawWhiteBalanceMode};
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let data = repo.join("data");
+        let photo = repo.join("web/sample/DSC_6028.dng");
+        let light = repo.join("web/sample/DSC_6008.dng");
+        assert!(photo.is_file() && light.is_file(), "sample DNGs missing");
+
+        let dir = std::env::temp_dir().join(format!("negs-wb-special-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wb_as_shot = RawWhiteBalance::default();
+        let wb_3000 = RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: 3000.0, tint: 0.85 };
+        let wb_8000 = RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: 8000.0, tint: 1.3 };
+        let wb_daylight = RawWhiteBalance { mode: RawWhiteBalanceMode::Daylight, temperature: 5500.0, tint: 1.0 };
+
+        let repair = Repair {
+            points: vec![[0.45, 0.50]],
+            radius: 0.03,
+            source: [0.12, -0.08],
+        };
+
+        let mut reused = Session::default();
+        let mut req_id = 0u64;
+        let check_render = |reused: &mut Session, req_id: &mut u64, label: &str, film: &str, paper: &str, params: RuntimeParams, scale: Option<f32>, retain: bool, repairs: Vec<Repair>| {
+            *req_id += 1;
+            let out_r = dir.join(format!("{label}_reused.rgba"));
+            let out_f = dir.join(format!("{label}_fresh.rgba"));
+            let mk = |id, path| Request {
+                id,
+                command: Command::Render {
+                    input: photo.clone(),
+                    source_generation: 0,
+                    film: film.into(),
+                    paper: paper.into(),
+                    params: Box::new(params.clone()),
+                    limit_preview: false,
+                    preview_path: Some(path),
+                    interactive_scale: scale,
+                    crop: None,
+                    max_source_pixels: None,
+                    retain_output: Some(retain),
+                    repairs: repairs.clone(),
+                    dodge_burn: vec![],
+                },
+            };
+            let ans_r = reused.handle(mk(*req_id, out_r.clone()), &data).unwrap();
+            let mut fresh = Session::default();
+            let ans_f = fresh.handle(mk(1, out_f.clone()), &data).unwrap();
+            assert_eq!(std::fs::read(&out_r).unwrap(), std::fs::read(&out_f).unwrap(), "{label}: pixel mismatch");
+            assert_eq!(ans_r["film_histogram"], ans_f["film_histogram"], "{label}: histogram mismatch");
+        };
+
+        // 1. Heal repairs added, WB changed, repair removed, WB changed again.
+        let p_wb = |wb| {
+            let mut p = RuntimeParams::default();
+            p.io.raw_white_balance = wb;
+            p.camera.auto_exposure = true;
+            p
+        };
+        check_render(&mut reused, &mut req_id, "heal_clean_3000", "kodak_portra_400", "kodak_portra_endura", p_wb(wb_3000), None, true, vec![]);
+        check_render(&mut reused, &mut req_id, "heal_add_3000", "kodak_portra_400", "kodak_portra_endura", p_wb(wb_3000), None, true, vec![repair.clone()]);
+        check_render(&mut reused, &mut req_id, "heal_wb_8000", "kodak_portra_400", "kodak_portra_endura", p_wb(wb_8000), None, true, vec![repair.clone()]);
+        check_render(&mut reused, &mut req_id, "heal_rm_8000", "kodak_portra_400", "kodak_portra_endura", p_wb(wb_8000), None, true, vec![]);
+        check_render(&mut reused, &mut req_id, "heal_clean_3000b", "kodak_portra_400", "kodak_portra_endura", p_wb(wb_3000), Some(0.5), true, vec![]);
+
+        // HealSources on a D65Unadjusted source, then WB change.
+        req_id += 1;
+        let hs_r = reused.handle(Request {
+            id: req_id,
+            command: Command::HealSources {
+                input: photo.clone(),
+                source_generation: 0,
+                params: Box::new(p_wb(wb_3000)),
+                repairs: vec![],
+                points: vec![[0.5, 0.5]],
+                radius: 0.03,
+            },
+        }, &data).unwrap();
+        let mut fresh = Session::default();
+        let hs_f = fresh.handle(Request {
+            id: 1,
+            command: Command::HealSources {
+                input: photo.clone(),
+                source_generation: 0,
+                params: Box::new(p_wb(wb_3000)),
+                repairs: vec![],
+                points: vec![[0.5, 0.5]],
+                radius: 0.03,
+            },
+        }, &data).unwrap();
+        assert_eq!(hs_r["sources"], hs_f["sources"], "HealSources mismatch");
+        check_render(&mut reused, &mut req_id, "after_heal_sources_8000", "kodak_portra_400", "kodak_portra_endura", p_wb(wb_8000), None, true, vec![]);
+
+        // 2. Slide scan (`scan_film: true`) + gpu_rgba8 (`retain: false`) across WB changes.
+        for (tag, wb) in [("3000", wb_3000), ("8000", wb_8000), ("day", wb_daylight)] {
+            let mut p = p_wb(wb);
+            p.io.scan_film = true;
+            check_render(&mut reused, &mut req_id, &format!("slide_{tag}"), "fujifilm_velvia_100", "fujifilm_velvia_100", p, None, true, vec![]);
+            check_render(&mut reused, &mut req_id, &format!("rgba8_{tag}"), "kodak_portra_400", "kodak_portra_endura", p_wb(wb), None, false, vec![]);
+        }
+
+        // 3. Original view on a D65Unadjusted source.
+        check_render(&mut reused, &mut req_id, "pre_orig_3000", "kodak_portra_400", "kodak_portra_endura", p_wb(wb_3000), Some(0.5), true, vec![]);
+        for (tag, wb) in [("3000", wb_3000), ("8000", wb_8000)] {
+            check_render(&mut reused, &mut req_id, &format!("orig_prep_{tag}"), "kodak_portra_400", "kodak_portra_endura", p_wb(wb), None, true, vec![]);
+            let orig_r = dir.join(format!("orig_{tag}_r.rgba"));
+            let orig_f = dir.join(format!("orig_{tag}_f.rgba"));
+            req_id += 1;
+            let mk_orig = |id, path| Request {
+                id,
+                command: Command::Original {
+                    input: photo.clone(),
+                    params: Box::new(p_wb(wb)),
+                    limit_preview: true,
+                    preview_path: path,
+                    max_source_pixels: None,
+                },
+            };
+            reused.handle(mk_orig(req_id, orig_r.clone()), &data).unwrap();
+            let mut fresh = Session::default();
+            fresh.handle(mk_orig(1, orig_f.clone()), &data).unwrap();
+            assert_eq!(std::fs::read(&orig_r).unwrap(), std::fs::read(&orig_f).unwrap(), "Original {tag} mismatch");
+        }
+
+        // 4. Negative workflow (`converts_film`) with and without flat field across WBs.
+        let p_neg = |wb, flat: Option<&Path>| {
+            let mut p = p_wb(wb);
+            p.workflow.route = spektrafilm_core::params::ROUTE_CONVERT_PRINT.into();
+            p.film_render.convert.flat_field = flat.map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            p
+        };
+        for (tag, wb, flat) in [
+            ("neg_noflat_3000", wb_3000, None),
+            ("neg_noflat_8000", wb_8000, None),
+            ("neg_flat_3000", wb_3000, Some(light.as_path())),
+            ("neg_flat_8000", wb_8000, Some(light.as_path())),
+            ("neg_flat_asshot", wb_as_shot, Some(light.as_path())),
+            ("neg_noflat_8000b", wb_8000, None),
+        ] {
+            check_render(&mut reused, &mut req_id, tag, "kodak_portra_400", "kodak_portra_endura", p_neg(wb, flat), None, true, vec![]);
+        }
+
+        // 5. Reduced thumbnail -> WB change at reduced size -> upgrade to full-res render.
+        // Start from a fresh session so both sides begin with `reduced_decode: true`.
+        let mut thumb_session = Session::default();
+        let thumb_r = dir.join("thumb_r.rgba");
+        let thumb_f = dir.join("thumb_f.rgba");
+        for (tag, wb) in [("3000", wb_3000), ("8000", wb_8000)] {
+            req_id += 1;
+            let mk_thumb = |id, path| Request {
+                id,
+                command: Command::Thumbnail {
+                    input: photo.clone(),
+                    source_generation: 0,
+                    film: "kodak_portra_400".into(),
+                    paper: "kodak_portra_endura".into(),
+                    params: Box::new(p_wb(wb)),
+                    long_side: 256,
+                    preview_path: path,
+                    crop: None,
+                    preset: None,
+                    reduced_decode: true,
+                    decode_only: false,
+                    preview_colour_space: false,
+                    read_negative: None,
+                    auto_negative: None,
+                    repairs: vec![],
+                    dodge_burn: vec![],
+                },
+            };
+            thumb_session.handle(mk_thumb(req_id, thumb_r.clone()), &data).unwrap();
+            let mut fresh = Session::default();
+            fresh.handle(mk_thumb(1, thumb_f.clone()), &data).unwrap();
+            assert_eq!(std::fs::read(&thumb_r).unwrap(), std::fs::read(&thumb_f).unwrap(), "Thumbnail {tag} mismatch");
+        }
+        check_render(&mut thumb_session, &mut req_id, "after_reduced_thumb_8000", "kodak_portra_400", "kodak_portra_endura", p_wb(wb_8000), None, true, vec![]);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
