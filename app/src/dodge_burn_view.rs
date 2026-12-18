@@ -38,6 +38,7 @@ pub const SOFTNESS: u8 = 23;
 const OUTSIDE: u8 = 24;
 const NEW: u8 = 25;
 const MASK: u8 = 26;
+pub const EDGES: u8 = 27;
 /// Each adjustment in the list: its tick, its name and its ×.
 const LIST: u8 = 40;
 const LISTED: usize = (255 - LIST as usize) / 3;
@@ -580,30 +581,31 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, cx: &mut Context<NegsApp>) -
 const CELL: f64 = 3.0;
 /// The most cells across the mask.
 const MOST_CELLS: f64 = 480.0;
+/// Show mask tint colours: always burning red, dodging blue across all themes
+/// (including Plain / Plain Dark, where `theme.accent` is blue).
+const MASK_BURN: gpui::Rgba = gpui::Rgba { r: 0.88, g: 0.25, b: 0.22, a: 1.0 };
+const MASK_DODGE: gpui::Rgba = gpui::Rgba { r: 0.35, g: 0.60, b: 1.0, a: 1.0 };
 
 /// The tint over the part being changed: the chosen adjustment's, or every
-/// one's. Burning in the accent, dodging in blue.
-fn mask_picture(model: &Model, lie: &Lie, accent: Hsla) -> Option<(String, Bounds<Pixels>, Box<dyn FnOnce() -> Arc<RenderImage>>)> {
+/// one's. Burning in red, dodging in blue. Uses the helper's pre-Prep edge
+/// stops map when any displayed brush has `edges: true`.
+fn mask_picture(model: &Model, lie: &Lie) -> Option<(String, Bounds<Pixels>, Box<dyn FnOnce() -> Arc<RenderImage>>)> {
     let shown = lie.rect.intersection(&lie.band);
     if shown.width < 1.0 || shown.height < 1.0 {
         return None;
     }
-    let adjustments: Vec<Adjustment> = match model.selected_adjustment() {
-        Some(i) => {
-            let mut a = model.adjustments()[i].clone();
-            a.on = true;
-            if a.stops == 0.0 {
-                a.stops = if model.burns() { 1.0 } else { -1.0 };
-            }
-            vec![a]
-        }
-        None => model.adjustments().to_vec(),
-    };
+    let adjustments = model.mask_adjustments();
     let cell = CELL.max(shown.width.max(shown.height) / MOST_CELLS);
     let (nx, ny) = ((shown.width / cell).ceil() as u32, (shown.height / cell).ceil() as u32);
-    let burn = accent.to_rgb();
+    let helper_map = model
+        .mask_map_key()
+        .and_then(|(ek, _)| model.edge_mask_map().filter(|m| m.key == ek));
+    let helper_tag = match &helper_map {
+        Some(m) => format!("edge:{}x{}:{}", m.width, m.height, m.key),
+        None => "geom".into(),
+    };
     let key = format!(
-        "{}|{:?}|{nx}x{ny}|{:.2},{:.2},{:.2},{:.2}|{:.2},{:.2},{:.2},{:.2}|{:?}|{:?}|{}|{:.3},{:.3},{:.3}",
+        "{}|{:?}|{helper_tag}|{nx}x{ny}|{:.2},{:.2},{:.2},{:.2}|{:.2},{:.2},{:.2},{:.2}|{:?}|{:?}|{}",
         serde_json::to_string(&adjustments).unwrap_or_default(),
         model.selected_adjustment(),
         lie.rect.x,
@@ -617,19 +619,20 @@ fn mask_picture(model: &Model, lie: &Lie, accent: Hsla) -> Option<(String, Bound
         lie.orientation,
         lie.crop,
         lie.upside_down,
-        burn.r,
-        burn.g,
-        burn.b,
     );
     let bounds = crate::print::bounds(negs_app::crop::Rect::new(shown.x, shown.y, f64::from(nx) * cell, f64::from(ny) * cell));
     let lie = *lie;
     let make = move || {
-        // The photograph's map at about 512 on its long side, read per cell.
-        let k = 512.0 / long(&lie);
-        let (w, h) = (((lie.photo.width * k).round() as u32).max(1), ((lie.photo.height * k).round() as u32).max(1));
-        let map = db::stops_map(&adjustments, w, h).unwrap_or_default();
+        let (w, h, map) = match helper_map {
+            Some(m) => (m.width, m.height, m.stops.clone()),
+            None => {
+                // Pure geometry at about 512 on its long side, read per cell.
+                let k = 512.0 / long(&lie);
+                let (w, h) = (((lie.photo.width * k).round() as u32).max(1), ((lie.photo.height * k).round() as u32).max(1));
+                (w, h, db::stops_map(&adjustments, w, h).unwrap_or_default())
+            }
+        };
         let most = map.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
-        let dodge = gpui::Rgba { r: 0.35, g: 0.6, b: 1.0, a: 1.0 };
         let mut bgra = vec![0u8; (nx * ny * 4) as usize];
         for y in 0..ny {
             for x in 0..nx {
@@ -640,7 +643,7 @@ fn mask_picture(model: &Model, lie: &Lie, accent: Hsla) -> Option<(String, Bound
                     continue;
                 }
                 let s = map[(py_ as u32 * w + px_ as u32) as usize];
-                let ink = if s >= 0.0 { burn } else { dodge };
+                let ink = if s >= 0.0 { MASK_BURN } else { MASK_DODGE };
                 let alpha = 0.6 * (s.abs() / most).min(1.0);
                 let o = ((y * nx + x) * 4) as usize;
                 bgra[o..o + 4].copy_from_slice(&[(ink.b * 255.0) as u8, (ink.g * 255.0) as u8, (ink.r * 255.0) as u8, (alpha * 255.0) as u8]);
@@ -700,7 +703,7 @@ pub fn paint(app: &NegsApp, hovered: bool, window: &mut Window, hitbox: &gpui::H
     let screen = |points: &[[f64; 2]]| -> Vec<(f64, f64)> { points.iter().map(|p| lie.to_screen(*p)).collect() };
     window.with_content_mask(Some(gpui::ContentMask { bounds: crate::print::bounds(lie.band) }), |window| {
         if model.shows_mask()
-            && let Some((key, bounds, make)) = mask_picture(model, &lie, accent)
+            && let Some((key, bounds, make)) = mask_picture(model, &lie)
         {
             let mut cached = state.mask.borrow_mut();
             if cached.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -872,6 +875,10 @@ pub fn activate(app: &mut NegsApp, part: u8, window: &mut Window, cx: &mut Conte
             let on = model.burn_outside().unwrap_or(false);
             model.set_burn_outside(!on);
         }
+        EDGES => {
+            let on = model.burn_edges();
+            model.set_burn_edges(!on);
+        }
         NEW => model.new_adjustment(),
         MASK => model.toggle_mask(),
         p if p >= LIST => {
@@ -999,6 +1006,24 @@ pub fn rows(app: &NegsApp, print_exposure: Option<AnyElement>, theme: &GpuiTheme
         out.push(el);
     }
     let model = &app.model;
+    if model.burn_edges_shows() {
+        let edges = model.burn_edges();
+        let paper = theme.paper;
+        let row = div()
+            .id("burn-edges")
+            .group("burn-edges")
+            .tooltip(crate::tooltip::tip("Keeps brush strokes to edges in the photograph: a sky along a roofline or trees", theme))
+            .flex()
+            .items_center()
+            .h(px(ROW_HEIGHT))
+            .px(px(GUTTER))
+            .when(!usable, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
+            .when(usable, |d| d.cursor_pointer().on_click(cx.listener(|this, _, window, cx| activate(this, EDGES, window, cx))))
+            .child(row_label("Keep to edges", edges, theme).flex_1().group_hover("burn-edges", move |s| s.text_color(paper)))
+            .child(render_tick_box("burn-edges-box".into(), edges, usable, theme, cx, |_: &mut NegsApp, _, _, _| {}))
+            .into_any_element();
+        out.push(wrap(look(EDGES, true, window, cx), row));
+    }
     if let Some(outside) = model.burn_outside() {
         let paper = theme.paper;
         let row = div()
@@ -1233,5 +1258,11 @@ mod tests {
         let Shape::Ellipse { radii, .. } = shape else { unreachable!() };
         // 600 px across and 400 down, of a 6000 px long side.
         assert!((radii[0] - 0.1).abs() < 1e-9 && (radii[1] - 400.0 / 6000.0).abs() < 1e-6, "{radii:?}");
+    }
+
+    #[test]
+    fn mask_burn_is_red_and_dodge_is_blue() {
+        assert!(MASK_BURN.r > 0.7 && MASK_BURN.b < 0.4, "burn mask must stay red: {MASK_BURN:?}");
+        assert!(MASK_DODGE.b > 0.8 && MASK_DODGE.r < 0.5, "dodge mask must stay blue: {MASK_DODGE:?}");
     }
 }

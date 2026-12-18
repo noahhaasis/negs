@@ -46,7 +46,7 @@ CUDA hands a chain with a mask to the per-stage path for now (`TODO(cuda)`).
 ## In the app
 
 Retouch › Dodge & Burn (B; H is Heal). The pane: **Tool** (Light: Dodge, Burn; Shape: Brush, Gradient, Ellipse), the
-chosen adjustment's sliders (strength, and the brush's size and softness or the oval's softness and Outside the oval),
+chosen adjustment's sliders (strength, and the brush's size, softness and **Keep to edges**, or the oval's softness and Outside the oval),
 **This print** (Lab's Print exposure, the list with on/off, name, shape and ×, and Show mask).
 
 - A new adjustment is half a stop, burning or dodging as last chosen. Painting with a brush adjustment chosen adds to it;
@@ -56,11 +56,11 @@ chosen adjustment's sliders (strength, and the brush's size and softness or the 
 - Keys: B, D (dodge/burn), `,` `.` and ⌥-scroll (size), `<` `>` (softness), M (mask), N, Delete, arrows (nudge, ⇧ ten),
   Space (move the photograph), `\` (without the retouching), Return and Esc (keep the work and put the tool down).
 - Each stroke, drag or change is one undo step. The header's Reset clears repairs and adjustments together.
+- **Keep to edges** defaults off, applies to brush adjustments only, and remembers the last choice for new brush adjustments. When Show mask (`M`) is on with an edge-following brush, the app requests a 512 px stops map from the helper (`dodge_burn_mask`) so the overlay shows the real edge-following mask (burning red, dodging blue in every theme).
 - Saved beside `repairs` as `dodgeBurn` ([sidecar-format.md](sidecar-format.md)). Never in a preset; Copy Edits
   Choosing… has a tick box for it, off unless chosen.
 
 ## Known limits
 
-- Keep to edges: engine implemented (`edges: true`); GPUI app control and edge-aware Show mask are next after engine review.
 - Pen pressure isn't read.
 - Web and Android don’t show it yet.

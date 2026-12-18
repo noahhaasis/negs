@@ -163,6 +163,8 @@ enum Step {
     Burn(&'static str),
     /// Dodge & Burn's shape, as if its word were clicked.
     BurnShape(negs_app::dodge_burn::Tool),
+    /// Dodge & Burn's Keep to edges tick box.
+    BurnEdges(bool),
     /// Reads the open photograph as a scan of a colour negative.
     Negative,
     /// The status bar's Original, pressed or let go.
@@ -383,7 +385,8 @@ impl Bench {
             steps.extend([Burn("added")]);
             steps.extend(line((0.38, 0.32), (0.45, 0.36), AltDown));
             steps.extend([Burn("rubbed"), Press("d"), WaitDeveloped, Burn("dodge"), Press("d"), WaitDeveloped]);
-            steps.extend([Press("."), Press("<"), Burn("keys"), Press("m"), Hold(800), Shot("mask"), Burn("mask"), Press("m")]);
+            steps.extend([Press("."), Press("<"), Burn("keys"), Press("m"), Hold(800), Shot("mask"), Burn("mask")]);
+            steps.extend([BurnEdges(true), WaitDeveloped, Hold(800), Shot("mask-edges"), Burn("mask-edges"), Press("m")]);
             steps.extend([Press("n"), BurnShape(Tool::Gradient), Hold(100)]);
             steps.extend(line((0.5, 0.05), (0.5, 0.4), Down));
             steps.extend([Burn("gradient"), Shot("gradient"), BurnShape(Tool::Ellipse), Hold(100)]);
@@ -1201,7 +1204,13 @@ impl Bench {
                             negs_app::dodge_burn::Shape::Brush { strokes } => format!(" {} strokes ({} rubbing out)", strokes.len(), strokes.iter().filter(|s| s.erase).count()),
                             _ => String::new(),
                         };
-                        format!("{} {}{strokes}{}", a.label(), a.tool().word(), if a.on { "" } else { " off" })
+                        format!(
+                            "{} {}{}{strokes}{}",
+                            a.label(),
+                            a.tool().word(),
+                            if a.edges { " edges" } else { "" },
+                            if a.on { "" } else { " off" }
+                        )
                     })
                     .collect();
                 self.notes.push(format!(
@@ -1219,6 +1228,11 @@ impl Bench {
             }
             Step::BurnShape(tool) => {
                 app.model.choose_burn_tool(tool);
+                app.after_model_update(cx);
+                self.next();
+            }
+            Step::BurnEdges(on) => {
+                app.model.set_burn_edges(on);
                 app.after_model_update(cx);
                 self.next();
             }

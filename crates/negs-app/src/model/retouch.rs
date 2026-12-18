@@ -95,7 +95,7 @@ impl Model {
     /// Another photograph: nothing of the last one's stays.
     pub(super) fn forget_retouch(&mut self) {
         let mut burn = std::mem::take(&mut self.retouch.burn);
-        (burn.selected, burn.step) = (None, None);
+        (burn.selected, burn.step, burn.mask_map, burn.mask_pending) = (None, None, None, None);
         self.retouch = Retouch { dust: self.retouch.dust, tab: self.retouch.tab, burn, ..Default::default() };
     }
 

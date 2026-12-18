@@ -298,6 +298,22 @@ enum Command {
         points: Vec<[f64; 2]>,
         radius: f64,
     },
+    /// Evaluates a downsampled stops map (`width * height` little-endian `f32`
+    /// values written to `output_path`) for Show mask when any adjustment uses
+    /// `edges: true`, reusing the session's cached pre-Prep edge guide and
+    /// guided-filter coefficients.
+    DodgeBurnMask {
+        input: PathBuf,
+        #[serde(default)]
+        source_generation: u64,
+        params: Box<RuntimeParams>,
+        #[serde(default)]
+        repairs: Vec<Repair>,
+        dodge_burn: Vec<Adjustment>,
+        #[serde(default = "default_mask_long_side")]
+        long_side: u32,
+        output_path: PathBuf,
+    },
     /// Frees the thumbnails' caches (the previews were turned off).
     ReleaseThumbnails,
     /// Frees the GPU's kept film sides (ticket 41): the editor closed or
@@ -411,6 +427,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_mask_long_side() -> u32 {
+    512
+}
+
 #[derive(Default)]
 struct Session {
     source_generation: u64,
@@ -467,6 +487,8 @@ struct Session {
     /// Guided-filter coefficients cached per brush stroke list against
     /// `edge_guide`, so changing `stops`, `on`, film, paper, or Prep reuses them.
     edge_brushes: spektrafilm_core::dodge_burn::EdgeBrushCache,
+    /// Downsampled pre-Prep source for `dodge_burn_mask` (Show mask).
+    mask_source: Option<((u32, u32), ImageBuf)>,
 }
 
 /// A read-as tile's base detection: at `point` when the base was picked
@@ -765,6 +787,7 @@ impl Session {
             self.negative_reading = None;
             self.edge_guide = None;
             self.edge_brushes.clear();
+            self.mask_source = None;
             self.source_loads += 1;
             if let Some(backend) = &self.backend {
                 backend.release_film_cache();
@@ -838,6 +861,7 @@ impl Session {
             self.thumbnail_source = None;
             self.edge_guide = None;
             self.edge_brushes.clear();
+            self.mask_source = None;
             self.source_loads += 1;
         }
     }
@@ -1449,6 +1473,68 @@ impl Session {
                 let sources = heal::find_sources(&self.source.as_ref().unwrap().image, &points, radius, HEAL_SOURCES);
                 Ok(json!({"sources": sources, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0}))
             }
+            Command::DodgeBurnMask {
+                input,
+                source_generation,
+                mut params,
+                repairs,
+                dodge_burn,
+                long_side,
+                output_path,
+            } => {
+                let started = Instant::now();
+                ensure!((16..=1024).contains(&long_side), "Invalid mask size");
+                spektrafilm_core::dodge_burn::validate(&dodge_burn).map_err(anyhow::Error::msg)?;
+                params.io.raw_white_balance.validate()?;
+                params.io.input_interpretation.validate()?;
+                let (wb, lens) = (params.io.raw_white_balance, params.io.lens_correction);
+                let max_pixels = default_preview_max_source_pixels().unwrap_or(0);
+                self.load_source(&input, source_generation, wb, lens, params.io.input_interpretation.clone(), 0, max_pixels, &params)?;
+                self.heal(&repairs);
+                let (full, input_colour) = {
+                    let s = self.source.as_ref().unwrap();
+                    (s.full, s.colour.clone())
+                };
+                params.io.apply_input_colour(&input_colour);
+                let prepared = self.prepare_dodge_burn(&dodge_burn, &params);
+                let scale = f64::from(long_side) / f64::from(full.0.max(full.1).max(1));
+                let dims = (
+                    ((f64::from(full.0) * scale).round() as u32).max(1),
+                    ((f64::from(full.1) * scale).round() as u32).max(1),
+                );
+                let source_ref = &self.source.as_ref().unwrap().image;
+                let dims = within(dims, source_ref);
+                let grid = spektrafilm_math::light_mask::Grid::whole(dims.0, dims.1);
+                let stops = match prepared {
+                    Some(db) if db.needs_guide() => {
+                        let small = working_source(source_ref, &mut self.mask_source, dims, downsample_area);
+                        db.stops_with_image(
+                            &grid,
+                            Some(small),
+                            &params.io.input_color_space,
+                            params.io.input_cctf_decoding,
+                        )
+                    }
+                    Some(db) => db.stops(&grid),
+                    None => None,
+                };
+                if let Some(parent) = output_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let empty = stops.is_none();
+                let bytes: Vec<u8> = match stops {
+                    Some(values) => values.into_iter().flat_map(f32::to_le_bytes).collect(),
+                    None => Vec::new(),
+                };
+                std::fs::write(&output_path, &bytes)
+                    .with_context(|| format!("writing mask {}", output_path.display()))?;
+                Ok(json!({
+                    "width": dims.0,
+                    "height": dims.1,
+                    "empty": empty,
+                    "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
             Command::ReleaseThumbnails => {
                 self.thumbnail_source = None;
                 self.pipelines.release_unpinned();
@@ -1672,6 +1758,7 @@ impl Session {
                 self.negative_reading = None;
                 self.edge_guide = None;
                 self.edge_brushes.clear();
+                self.mask_source = None;
                 self.source = None;
                 self.metering = None;
                 self.lab_meter = None;
@@ -3175,6 +3262,32 @@ mod tests {
             std::fs::read(path).unwrap()
         };
         assert_ne!(thumb(&mut session, &burn), thumb(&mut session, &[]));
+
+        // `dodge_burn_mask` returns the real edge-following stops map and reuses cached coefficients.
+        let mask_path = dir.join("mask.f32");
+        let (_, mask_resp) = ask(
+            &mut session,
+            Command::DodgeBurnMask {
+                input: input.clone(),
+                source_generation: 1,
+                params: Box::default(),
+                repairs: vec![],
+                dodge_burn: burn.clone(),
+                long_side: 180,
+                output_path: mask_path.clone(),
+            },
+        );
+        let (mw, mh) = (mask_resp["width"].as_u64().unwrap() as usize, mask_resp["height"].as_u64().unwrap() as usize);
+        assert_eq!((mw, mh), (180, 120));
+        assert_eq!(mask_resp["empty"].as_bool(), Some(false));
+        let raw = std::fs::read(&mask_path).unwrap();
+        let stops: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(stops.len(), mw * mh);
+        let sky_stops = stops[45 * mw + 90];
+        let roof_stops = stops[72 * mw + 90];
+        assert!(sky_stops > 1.2, "mask sky stops: {sky_stops}");
+        assert!(roof_stops < 0.05, "mask roof stops: {roof_stops}");
+        assert_eq!(session.edge_brushes.len(), 1);
 
         let _ = std::fs::remove_dir_all(dir);
     }
