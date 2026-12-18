@@ -1719,6 +1719,7 @@ impl gpui::Render for NegsApp {
                     if this.inspector.has_active_drag() {
                         handle_root_mouse_up(this, window, cx);
                     }
+                    this.dodge_burn.erasing = event.modifiers.alt;
                     this.end_crop_drags(event.position, cx);
                 }),
             )
@@ -1735,6 +1736,7 @@ impl gpui::Render for NegsApp {
                     if this.inspector.has_active_drag() {
                         handle_root_mouse_up(this, window, cx);
                     }
+                    this.dodge_burn.erasing = event.modifiers.alt;
                     this.end_crop_drags(event.position, cx);
                 }),
             )

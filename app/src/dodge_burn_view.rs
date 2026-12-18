@@ -17,7 +17,7 @@ use negs_app::inspector_view::{RowAction, RowView, SliderValue};
 use negs_app::model::{Model, Pane};
 
 use crate::NegsApp;
-use crate::crop_view::{hint, pencil_underline, row_label, section};
+use crate::crop_view::{hint, ink_rule, pencil_underline, row_label, section};
 use crate::focus::Stop;
 use crate::retouch_view::{DRAG, LEAST_RING, Lie, REACH, in_hand, outline, stroke};
 use crate::theme_gpui::GpuiTheme;
@@ -371,6 +371,7 @@ pub fn press(app: &mut NegsApp, event: &MouseDownEvent, cx: &mut Context<NegsApp
 
 /// A slider's drag, or the photograph's. True while either drags.
 pub fn drag_move(app: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<NegsApp>) -> bool {
+    app.dodge_burn.erasing = event.modifiers.alt;
     if let Some((slide, left, width)) = app.dodge_burn.sliding {
         if event.dragging() {
             let fraction = f64::from(((f32::from(event.position.x) - left) / width.max(1.0)).clamp(0.0, 1.0));
@@ -600,8 +601,9 @@ fn mask_picture(model: &Model, lie: &Lie, accent: Hsla) -> Option<(String, Bound
     };
     let cell = CELL.max(shown.width.max(shown.height) / MOST_CELLS);
     let (nx, ny) = ((shown.width / cell).ceil() as u32, (shown.height / cell).ceil() as u32);
+    let burn = accent.to_rgb();
     let key = format!(
-        "{}|{:?}|{nx}x{ny}|{:.2},{:.2},{:.2},{:.2}|{:.2},{:.2},{:.2},{:.2}|{:?}|{:?}|{}",
+        "{}|{:?}|{nx}x{ny}|{:.2},{:.2},{:.2},{:.2}|{:.2},{:.2},{:.2},{:.2}|{:?}|{:?}|{}|{:.3},{:.3},{:.3}",
         serde_json::to_string(&adjustments).unwrap_or_default(),
         model.selected_adjustment(),
         lie.rect.x,
@@ -615,6 +617,9 @@ fn mask_picture(model: &Model, lie: &Lie, accent: Hsla) -> Option<(String, Bound
         lie.orientation,
         lie.crop,
         lie.upside_down,
+        burn.r,
+        burn.g,
+        burn.b,
     );
     let bounds = crate::print::bounds(negs_app::crop::Rect::new(shown.x, shown.y, f64::from(nx) * cell, f64::from(ny) * cell));
     let lie = *lie;
@@ -624,7 +629,7 @@ fn mask_picture(model: &Model, lie: &Lie, accent: Hsla) -> Option<(String, Bound
         let (w, h) = (((lie.photo.width * k).round() as u32).max(1), ((lie.photo.height * k).round() as u32).max(1));
         let map = db::stops_map(&adjustments, w, h).unwrap_or_default();
         let most = map.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
-        let (burn, dodge) = (accent.to_rgb(), gpui::Rgba { r: 0.35, g: 0.6, b: 1.0, a: 1.0 });
+        let dodge = gpui::Rgba { r: 0.35, g: 0.6, b: 1.0, a: 1.0 };
         let mut bgra = vec![0u8; (nx * ny * 4) as usize];
         for y in 0..ny {
             for x in 0..nx {
@@ -761,13 +766,16 @@ fn marks(window: &mut Window, lie: &Lie, a: &Adjustment, screen: &dyn Fn(&[[f64;
             }
         }
         Shape::Gradient { full, none } => {
-            for (through, dashed) in [(full, false), (none, true)] {
-                if let Some(line) = gradient_line(lie, *full, *none, *through) {
-                    stroke(window, &[screen(&line)], 1.8, accent, dashed);
+            let photo = crate::print::bounds(lie.rect.intersection(&lie.band));
+            window.with_content_mask(Some(gpui::ContentMask { bounds: photo }), |window| {
+                for (through, dashed) in [(full, false), (none, true)] {
+                    if let Some(line) = gradient_line(lie, *full, *none, *through) {
+                        stroke(window, &[screen(&line)], 1.8, accent, dashed);
+                    }
                 }
-            }
-            let (a, b) = (lie.to_screen(*full), lie.to_screen(*none));
-            stroke(window, &[vec![a, b]], 1.0, cream.opacity(0.7), true);
+                let (a, b) = (lie.to_screen(*full), lie.to_screen(*none));
+                stroke(window, &[vec![a, b]], 1.0, cream.opacity(0.7), true);
+            });
         }
         Shape::Ellipse { centre, radii, angle, softness, .. } => {
             stroke(window, &[screen(&oval(lie, *centre, *radii, *angle, 1.0))], 1.8, accent, false);
@@ -969,12 +977,13 @@ pub fn rows(app: &NegsApp, print_exposure: Option<AnyElement>, theme: &GpuiTheme
         let button = render_word_button("burn-new", "New", 14.0, usable, Some("Leave this one and start another (N)".into()), theme, cx, |this, window, cx| activate(this, NEW, window, cx));
         wrap(new_look, button)
     });
+    out.push(ink_rule(theme).into_any_element());
     out.push(
         div()
             .flex()
             .items_end()
             .justify_between()
-            .child(div().flex_1().child(section_owned(&title, theme, window)))
+            .child(div().flex_1().child(section(&title, true, theme, window)))
             .children(new.map(|b| div().pr(px(GUTTER)).pb(px(2.0)).child(b)))
             .into_any_element(),
     );
@@ -1042,10 +1051,6 @@ pub fn rows(app: &NegsApp, print_exposure: Option<AnyElement>, theme: &GpuiTheme
         out.push(hint("There’s no paper in a film scan, so this lightens and darkens the scan itself.", false, theme));
     }
     out
-}
-
-fn section_owned(title: &str, theme: &GpuiTheme, window: &Window) -> AnyElement {
-    section(title, false, theme, window)
 }
 
 /// One of the adjustment's sliders.
@@ -1148,8 +1153,7 @@ fn list_row(app: &NegsApp, i: usize, usable: bool, theme: &GpuiTheme, window: &m
     let tick = div().id(("burn-on-tip", i)).tooltip(crate::tooltip::tip("Switch this adjustment off and on, to see what it does", theme)).child(tick).into_any_element();
     let name_el = div()
         .id(("burn-name", i))
-        .flex_1()
-        .pl(px(10.0))
+        .w_full()
         .when(usable, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| activate(this, part(1), window, cx))))
         .font(label_font.clone())
         .text_size(px(12.0))
@@ -1164,7 +1168,7 @@ fn list_row(app: &NegsApp, i: usize, usable: bool, theme: &GpuiTheme, window: &m
         .font(label_font.clone())
         .text_size(px(13.0))
         .text_color(theme.dim)
-        .hover(|s| s.text_color(gpui::white()))
+        .hover(|s| s.text_color(theme.paper))
         .child("×")
         .into_any_element();
     div()
@@ -1175,7 +1179,7 @@ fn list_row(app: &NegsApp, i: usize, usable: bool, theme: &GpuiTheme, window: &m
         .when(chosen, |d| d.bg(theme.line.opacity(0.35)))
         .when(!usable, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
         .child(wrap(tick))
-        .child(wrap(name_el))
+        .child(div().flex_1().min_w_0().pl(px(10.0)).child(wrap(name_el)))
         .child(div().font(label_font).text_size(px(12.0)).text_color(theme.dim).pr(px(10.0)).child(shape))
         .child(wrap(x))
         .into_any_element()

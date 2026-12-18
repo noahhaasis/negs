@@ -503,7 +503,10 @@ fn swatch_key(app: &mut NegsApp, i: u8, k: &str, shift: bool, window: &mut Windo
 fn slider_of(app: &NegsApp, stop: Stop) -> Option<(RowId, i32, i32)> {
     let Stop::Row(row_id) = stop else { return None };
     let view = inspector::build_inspector_view(&app.model);
-    let row = view.rows.get(row_id)?;
+    let mut row = view.rows.get(row_id)?.clone();
+    if !row.visible {
+        row = inspector::build_inspector_row(&app.model, row_id);
+    }
     if !matches!(row.kind, Some(Kind::Slider(_) | Kind::BorderSlider(..) | Kind::ExposureOffset)) {
         return None;
     }
@@ -572,7 +575,11 @@ fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Context
 
 fn activate_row(app: &mut NegsApp, row_id: RowId, window: &mut Window, cx: &mut Context<NegsApp>) {
     let view = inspector::build_inspector_view(&app.model);
-    let Some(row) = view.rows.get(row_id) else { return };
+    let Some(mut row) = view.rows.get(row_id).cloned() else { return };
+    if !row.visible {
+        row = inspector::build_inspector_row(&app.model, row_id);
+    }
+    let row = &row;
     let Some(kind) = row.kind else { return };
     let action = match kind {
         Kind::Group { .. } if row.skipped => return,

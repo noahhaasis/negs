@@ -755,3 +755,16 @@ fn switching_lens_corrections_warns_of_repairs() {
     f.lens_supported = false;
     assert_eq!(warning(&f), None, "nothing bends this photograph");
 }
+
+#[test]
+fn print_exposure_builds_off_the_lab_tab_and_on_film_scans() {
+    let mut f = Fixture::new();
+    let id = rows().iter().position(|r| matches!(&r.kind, Kind::Slider(a) if a.path() == "enlarger.print_exposure")).unwrap();
+    f.tab = Tab::Prep;
+    assert!(f.view().rows[id].slider.is_none(), "off-tab row is unpopulated in the full view");
+    let row = build_row(&f.facts(), &f.ui(), id);
+    assert!(row.slider.is_some() && row.enabled, "populated for Dodge & Burn even on Prep");
+    f.set("io.scan_film", json!(true));
+    let dimmed = build_row(&f.facts(), &f.ui(), id);
+    assert!(dimmed.slider.is_some() && !dimmed.enabled, "populated but dimmed when scanning film");
+}

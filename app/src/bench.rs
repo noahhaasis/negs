@@ -394,8 +394,8 @@ impl Bench {
             for theme in ThemeName::ALL {
                 steps.extend([Theme(theme), Hold(700), Shot(Box::leak(format!("burn-theme-{}", theme.key()).into_boxed_str()))]);
             }
-            steps.extend([Press("escape"), Hold(200), Burn("escape-once"), Press("escape"), Hold(200), Burn("escape-twice")]);
-            steps.extend([Press("f9"), Burn("f9"), Press("enter"), Burn("return"), SaveLibrary, Hold(500), Write]);
+            // Escape leaves Retouch when nothing is selected; F9 returns; Return leaves too.
+            steps.extend([Press("escape"), Hold(200), Burn("escape"), Press("f9"), Hold(200), Burn("f9"), Press("enter"), Hold(200), Burn("return"), SaveLibrary, Hold(500), Write]);
             return Some(Bench::with_steps(out, shots, steps));
         }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "look") {

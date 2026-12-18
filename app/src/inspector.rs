@@ -186,6 +186,14 @@ pub fn build_inspector_view(model: &Model) -> InspectorView {
     inspector_view::build(&facts, &ui)
 }
 
+/// One row's full view whether or not its tab is open (Dodge & Burn borrows
+/// Lab's Print exposure row).
+pub fn build_inspector_row(model: &Model, id: RowId) -> RowView {
+    let facts = model.inspector_facts();
+    let ui = inspector_ui(model);
+    inspector_view::build_row(&facts, &ui, id)
+}
+
 /// Applies one `Effect` to `model`. Returns `Some(effect)` when the effect
 /// requires a UI dialog/popover (`ChooseLightFrame` or `ChooseBorderColor`).
 pub fn apply_model_effect(model: &mut Model, effect: Effect) -> Option<Effect> {
@@ -598,9 +606,9 @@ fn part_enabled(row: &RowView, i: usize) -> bool {
 
 /// Lab's Print exposure, for Dodge & Burn's pane: the same row, dimmed
 /// where there's no paper to expose.
-pub(crate) fn print_exposure_row(app: &NegsApp, view: &InspectorView, enabled: bool, theme: &GpuiTheme, window: &Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
+pub(crate) fn print_exposure_row(app: &NegsApp, _view: &InspectorView, enabled: bool, theme: &GpuiTheme, window: &Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
     let id = schema::rows().iter().position(|r| matches!(&r.kind, Kind::Slider(a) if a.path() == "enlarger.print_exposure"))?;
-    let mut row = view.row(id).clone();
+    let mut row = build_inspector_row(&app.model, id);
     row.visible = true;
     row.enabled &= enabled;
     row.slider.as_ref()?;
