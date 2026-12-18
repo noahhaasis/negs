@@ -240,25 +240,30 @@ fn evaluate_lab_scanner_looks_and_real_negative_cast_removal() {
                 let i = (y * buf.width as usize + x) * 3;
                 [to_f64(buf.data[i]), to_f64(buf.data[i + 1]), to_f64(buf.data[i + 2])]
             };
-            let mut p_un = RuntimeParams::default();
-            p_un.camera.auto_exposure = false;
-            p_un.film_render.grain.active = false;
-            p_un.lab_scan.active = true;
-            p_un.lab_scan.scanner = LabScannerModel::Frontier;
+            let mut p_prot = RuntimeParams::default();
+            p_prot.camera.auto_exposure = false;
+            p_prot.film_render.grain.active = false;
+            p_prot.lab_scan.active = true;
+            p_prot.lab_scan.scanner = LabScannerModel::Frontier;
+            p_prot.lab_scan.tuning.saturation = Some(1.30);
+            let pipe_prot = Pipeline::new_with_spectral(portra.clone(), endura.clone(), p_prot.clone(), &dir).unwrap();
+            let m = Arc::new(pipe_prot.meter_lab_scan(img, 0.0));
+            let fr_prot = pipe_prot.with_lab_meter(Arc::clone(&m)).process_with_backend(img.clone(), &CpuBackend).0;
+
+            let mut p_un = p_prot;
             p_un.lab_scan.tuning.skin_protect = Some(0.0);
             p_un.lab_scan.tuning.blue_protect = Some(0.0);
             let pipe_un = Pipeline::new_with_spectral(portra.clone(), endura.clone(), p_un, &dir).unwrap();
-            let m = Arc::new(pipe_un.meter_lab_scan(img, 0.0));
             let fr_un = pipe_un.with_lab_meter(m).process_with_backend(img.clone(), &CpuBackend).0;
 
             let (_, skin_c_n, skin_h_n) = oklab_lch_srgb(patch_avg(&neutral_out, 1, 2));
-            let (_, skin_c_f, _) = oklab_lch_srgb(patch_avg(&frontier_out, 1, 2));
+            let (_, skin_c_f, _) = oklab_lch_srgb(patch_avg(&fr_prot, 1, 2));
             let (_, skin_c_u, _) = oklab_lch_srgb(patch_avg(&fr_un, 1, 2));
             let (_, fol_c_n, fol_h_n) = oklab_lch_srgb(patch_avg(&neutral_out, 2, 0));
-            let (_, fol_c_f, _) = oklab_lch_srgb(patch_avg(&frontier_out, 2, 0));
-            let (_, sky_c_f, sky_h_f) = oklab_lch_srgb(patch_avg(&frontier_out, 2, 1));
+            let (_, fol_c_f, _) = oklab_lch_srgb(patch_avg(&fr_prot, 2, 0));
+            let (_, sky_c_f, sky_h_f) = oklab_lch_srgb(patch_avg(&fr_prot, 2, 1));
             let (_, sky_c_u, _) = oklab_lch_srgb(patch_avg(&fr_un, 2, 1));
-            let (_, blue_c_f, blue_h_f) = oklab_lch_srgb(patch_avg(&frontier_out, 2, 2));
+            let (_, blue_c_f, blue_h_f) = oklab_lch_srgb(patch_avg(&fr_prot, 2, 2));
             let (_, blue_c_u, _) = oklab_lch_srgb(patch_avg(&fr_un, 2, 2));
             println!(
                 "  [chart protection] medium skin (h={skin_h_n:.1}°): Neutral={skin_c_n:.4}, Frontier(prot)={skin_c_f:.4}, Frontier(unprot)={skin_c_u:.4}"
@@ -268,7 +273,7 @@ fn evaluate_lab_scanner_looks_and_real_negative_cast_removal() {
             );
             assert!(skin_c_f < skin_c_u, "skin protection should reduce medium skin chroma on Frontier");
             assert!(blue_c_f < blue_c_u, "blue protection should reduce cobalt chroma on Frontier");
-            assert!(fol_c_f > fol_c_n, "Frontier should still enrich green foliage");
+            assert!(fol_c_f > fol_c_n, "Frontier with saturation boost should still enrich green foliage");
         }
     }
 

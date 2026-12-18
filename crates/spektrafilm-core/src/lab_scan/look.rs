@@ -1,11 +1,17 @@
-//! Parametric lab-scanner looks: Neutral, Frontier, and Noritsu presets across
-//! colour negative, B&W, and slide film, plus operator tone controls and sparse
+//! Lab-scanner looks: Neutral, Frontier, and Noritsu presets across colour
+//! negative, B&W, and slide film, plus operator tone controls and sparse
 //! custom tuning.
 //!
-//! All looks are clean-room hand-tuned parametric models (not copied from
-//! proprietary scanner tables or unlicensed chart scans). Every colour matrix
-//! is row-normalized to sum to 1 so neutral greys stay strictly neutral.
+//! Neutral and Noritsu are clean-room parametric models with row-normalized
+//! colour matrices (every row sums to 1 so neutral greys stay strictly neutral).
+//! Frontier colour-negative rendering uses the bundled 33³ linear Rec.709
+//! colour LUT derived from NegPy's `frontier.npz` (GPL-3.0, Fujifilm Frontier
+//! 350/370 file-output tables), whose grey axis is strictly neutral and
+//! luminance-preserving (`Y(LUT(d, d, d)) = 10^-d`).
 
+use std::f64::consts::LOG10_2;
+
+use super::frontier_lut::FrontierColorLut;
 use crate::params::{LabScanParams, LabScannerModel};
 use crate::profile::Profile;
 
@@ -87,6 +93,14 @@ impl FilmKind {
     }
 }
 
+/// Optional bundled 3D colour table applied after the per-channel tone curve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScannerColorLut {
+    None,
+    /// 33³ linear Rec.709 LUT derived from NegPy's Frontier 350/370 table.
+    Frontier350,
+}
+
 /// Resolved rendering parameters for one scanner on one film type, after
 /// combining the scanner preset with operator Contrast/Midtone/Highlights/Shadows,
 /// HyperTone, and any sparse custom tuning overrides.
@@ -130,6 +144,8 @@ pub struct ScannerLook {
     /// by the highlight shoulder slope so saturated highlights roll off
     /// smoothly into pastels instead of amplifying off the shoulder.
     pub sat_in_film: bool,
+    /// Optional bundled 3D colour table applied on post-curve print densities.
+    pub color_lut: ScannerColorLut,
     /// True for B&W film (skips colour-only saturation/protection/drain passes).
     pub is_bw: bool,
     /// HyperTone local dynamic-range compression strength (`0..=1`).
@@ -243,37 +259,38 @@ impl ScannerLook {
                     shadow_desat: 0.0,
                     highlight_desat: 0.0,
                     sat_in_film: false,
+                    color_lut: ScannerColorLut::None,
                     is_bw: false,
                     hypertone: 0.0,
                 },
-                // Fujifilm Frontier SP-3000-inspired character:
-                // Snappier midtone punch, creamy pastel highlight roll-off (low p_s +
-                // sat_in_film), firm deep blacks (high p_t), richer subtractive dye
-                // colour with skin & blue guardrails, clean extremes, subtle emerald
-                // green separation, warm highlights, and cool-cyan shadow depth.
+                // Fujifilm Frontier 350/370 look (derived from NegPy's `frontier.npz`
+                // and Frontier tone profile, GPL-3.0):
+                // Neutral grey axis, soft creamy highlight shoulder (`p_s = 1.45`,
+                // `d_min ≈ 0.005` -> `white = 0.988`), firm crisp blacks (`p_t = 3.4`,
+                // `d_max ≈ 2.52` -> `black = 0.003`), punchy midtones, and the full
+                // 33³ Frontier 350/370 linear Rec.709 colour LUT for authentic hue
+                // separation (golden skin, emerald greens, restrained chroma) without
+                // artificial split-toning or post-curve saturation boost.
                 LabScannerModel::Frontier => Self {
-                    gamma: 1.46,
-                    midtone_contrast: 0.12,
-                    white: 0.965,
-                    black: 0.0010,
-                    p_s: 1.5,
-                    p_t: 3.2,
-                    matrix: normalize_rows([
-                        [1.09, -0.06, -0.03],
-                        [-0.05, 1.10, -0.05],
-                        [-0.02, -0.06, 1.08],
-                    ]),
-                    shadow_tint: [-0.07, 0.015, 0.055],
+                    gamma: 1.40,
+                    midtone_contrast: 0.08,
+                    white: 0.988,
+                    black: 0.0030,
+                    p_s: 1.45,
+                    p_t: 3.4,
+                    matrix: IDENTITY,
+                    shadow_tint: [0.0, 0.0, 0.0],
                     midtone_tint: [0.0, 0.0, 0.0],
-                    highlight_tint: [0.04, 0.015, -0.055],
+                    highlight_tint: [0.0, 0.0, 0.0],
                     bw_tint: [0.0, 0.0, 0.0],
-                    subtractive_sat: 1.22,
+                    subtractive_sat: 1.0,
                     sat_damping: 0.45,
                     skin_protect: 0.55,
                     blue_protect: 0.45,
-                    shadow_desat: 0.25,
-                    highlight_desat: 0.20,
+                    shadow_desat: 0.0,
+                    highlight_desat: 0.0,
                     sat_in_film: true,
+                    color_lut: ScannerColorLut::Frontier350,
                     is_bw: false,
                     hypertone: 0.35,
                 },
@@ -304,6 +321,7 @@ impl ScannerLook {
                     shadow_desat: 0.15,
                     highlight_desat: 0.10,
                     sat_in_film: false,
+                    color_lut: ScannerColorLut::None,
                     is_bw: false,
                     hypertone: 0.15,
                 },
@@ -335,6 +353,7 @@ impl ScannerLook {
                     shadow_desat: 0.0,
                     highlight_desat: 0.0,
                     sat_in_film: false,
+                    color_lut: ScannerColorLut::None,
                     is_bw: true,
                     hypertone: if positive { 0.0 } else { hypertone },
                 }
@@ -361,6 +380,7 @@ impl ScannerLook {
                     shadow_desat: 0.0,
                     highlight_desat: 0.0,
                     sat_in_film: false,
+                    color_lut: ScannerColorLut::None,
                     is_bw: false,
                     hypertone: 0.0,
                 },
@@ -387,6 +407,7 @@ impl ScannerLook {
                     shadow_desat: 0.10,
                     highlight_desat: 0.08,
                     sat_in_film: false,
+                    color_lut: ScannerColorLut::None,
                     is_bw: false,
                     hypertone: 0.15,
                 },
@@ -409,6 +430,7 @@ impl ScannerLook {
                     shadow_desat: 0.0,
                     highlight_desat: 0.0,
                     sat_in_film: false,
+                    color_lut: ScannerColorLut::None,
                     is_bw: false,
                     hypertone: 0.05,
                 },
@@ -576,9 +598,17 @@ impl ScannerLook {
             }
         }
 
-        // 4. Base soft-clip tone curve -> linear Rec.709 RGB.
+        // 4. Base soft-clip tone curve -> linear Rec.709 RGB (via bundled colour
+        //    LUT when enabled).
         let f_base = [0, 1, 2].map(|c| self.soft_clip(s[c] + tint_off[c]));
-        let y_base = f_base.map(|f| MIDGRAY * f.exp2());
+        let y_base = if !self.is_bw && self.color_lut == ScannerColorLut::Frontier350 {
+            let sw = self.s_white();
+            let d = [0, 1, 2].map(|c| ((sw - f_base[c]) * LOG10_2).max(0.0));
+            let rgb_rel = FrontierColorLut::global().lookup(d);
+            [rgb_rel[0] * self.white, rgb_rel[1] * self.white, rgb_rel[2] * self.white]
+        } else {
+            f_base.map(|f| MIDGRAY * f.exp2())
+        };
 
         if self.is_bw {
             return y_base;
@@ -614,30 +644,28 @@ impl ScannerLook {
             };
 
             if k_eff > 1.0 {
+                let d_base = y_base.map(|v| -v.max(1e-6).log2());
+                let d_white = -self.white.max(1e-6).log2();
+                let d_black = -self.black.max(1e-6).log2();
                 if self.sat_in_film {
                     // Subtractive dye deepening on untinted post-curve stops,
                     // tapered by the highlight shoulder slope at `s_max`.
-                    // Expanding downward in pre-curve stops before a concave
-                    // shoulder pulls dimmer channels off the shoulder into
-                    // steeper midtones and amplifies highlight chroma; working
-                    // on post-curve untinted stops with the shoulder derivative
-                    // rolls bright highlights smoothly into pastels while still
-                    // keeping scanner split-toning unamplified on neutral greys.
+                    // Subtracting `f_base - f_s` cancels split-toning on neutral
+                    // greys while preserving exact post-curve parity in shadows
+                    // both with and without a 3D colour LUT.
                     let f_s = [0, 1, 2].map(|c| self.soft_clip(s[c]));
-                    let f_max = f_s[0].max(f_s[1]).max(f_s[2]);
+                    let d_un = [0, 1, 2].map(|c| d_base[c] + (f_base[c] - f_s[c]));
+                    let d_un_min = d_un[0].min(d_un[1]).min(d_un[2]);
                     let s_max = s[0].max(s[1]).max(s[2]);
                     let excess_hl = (k_eff - 1.0) * self.shoulder_slope(s_max);
-                    let f_black = -self.s_black();
                     rec709 = [0, 1, 2].map(|c| {
-                        let f_sat = (f_base[c] - excess_hl * (f_max - f_s[c])).max(f_black);
-                        MIDGRAY * f_sat.exp2()
+                        let d_sat =
+                            (d_base[c] + excess_hl * (d_un[c] - d_un_min)).clamp(d_white, d_black);
+                        (-d_sat).exp2()
                     });
                 } else {
                     // Post-curve subtractive dye deepening from the lightest channel.
-                    let d_base = y_base.map(|v| -v.max(1e-6).log2());
                     let d_min = d_base[0].min(d_base[1]).min(d_base[2]);
-                    let d_white = -self.white.max(1e-6).log2();
-                    let d_black = -self.black.max(1e-6).log2();
                     rec709 = [0, 1, 2].map(|c| {
                         let d_sat = (d_min + k_eff * (d_base[c] - d_min)).clamp(d_white, d_black);
                         (-d_sat).exp2()
