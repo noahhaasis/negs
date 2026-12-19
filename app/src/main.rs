@@ -679,6 +679,7 @@ impl NegsApp {
     }
 
     pub fn after_model_update(&mut self, cx: &mut Context<Self>) {
+        self.model.ensure_edge_mask();
         self.keep_ticking(cx);
         // File's Lightroom items follow what's installed.
         // File's Lightroom items and Open Recent follow the model.

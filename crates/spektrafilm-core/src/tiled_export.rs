@@ -1164,6 +1164,20 @@ pub fn export_tiled_to_file_with_progress(
     };
     let (work_w, work_h) = source.full_size();
 
+    let dodge_burn = match dodge_burn {
+        Some(db) if db.needs_guide() && !db.has_prepared_edges() => {
+            let guide = spektrafilm_math::edge_mask::EdgeGuide::from_bands(
+                work_w,
+                work_h,
+                &params.io.input_color_space,
+                params.io.input_cctf_decoding,
+                |y0, rows| source.extract_rect(0, y0, work_w, rows),
+            )?;
+            Some(db.with_edges(std::sync::Arc::new(guide), None))
+        }
+        other => other,
+    };
+
     let film = crate::profile::load_profile_by_name(data_dir, film_name)?;
     let paper = crate::profile::load_profile_by_name(data_dir, paper_name)?;
     let pipeline = Pipeline::new_with_spectral(film, paper, params.clone(), data_dir)
@@ -1283,6 +1297,10 @@ pub fn export_tiled_to_file_with_progress(
                 tpipe = tpipe.with_grain_usm_sums(sums);
             }
             if let Some(prep) = &tiled_prep {
+                if tpipe.dodge_burn().is_some_and(crate::dodge_burn::DodgeBurn::needs_guide) {
+                    let pre_light = tpipe.light_mask_for(&tile_buf);
+                    tpipe = tpipe.with_precomputed_light_mask(pre_light);
+                }
                 prep.apply_tile(&mut tile_buf, tile.ox, tile.oy).map_err(anyhow::Error::msg)?;
                 tpipe = tpipe.with_prep_applied();
             }
@@ -1415,6 +1433,10 @@ pub fn export_tiled_to_file_with_progress(
                 tpipe = tpipe.with_grain_usm_sums(sums);
             }
             if let Some(prep) = &tiled_prep {
+                if tpipe.dodge_burn().is_some_and(crate::dodge_burn::DodgeBurn::needs_guide) {
+                    let pre_light = tpipe.light_mask_for(&tile_buf);
+                    tpipe = tpipe.with_precomputed_light_mask(pre_light);
+                }
                 prep.apply_tile(&mut tile_buf, tile.ox, tile.oy).map_err(anyhow::Error::msg)?;
                 tpipe = tpipe.with_prep_applied();
             }
@@ -1501,6 +1523,10 @@ pub fn export_tiled_to_file_with_progress(
                 tpipe = tpipe.with_grain_usm_sums(sums);
             }
             if let Some(prep) = &tiled_prep {
+                if tpipe.dodge_burn().is_some_and(crate::dodge_burn::DodgeBurn::needs_guide) {
+                    let pre_light = tpipe.light_mask_for(&tile_buf);
+                    tpipe = tpipe.with_precomputed_light_mask(pre_light);
+                }
                 prep.apply_tile(&mut tile_buf, tile.ox, tile.oy).map_err(anyhow::Error::msg)?;
                 tpipe = tpipe.with_prep_applied();
             }
@@ -1596,6 +1622,10 @@ pub fn export_tiled_to_file_with_progress(
                 tpipe = tpipe.with_grain_usm_sums(sums);
             }
             if let Some(prep) = &tiled_prep {
+                if tpipe.dodge_burn().is_some_and(crate::dodge_burn::DodgeBurn::needs_guide) {
+                    let pre_light = tpipe.light_mask_for(&tile_buf);
+                    tpipe = tpipe.with_precomputed_light_mask(pre_light);
+                }
                 prep.apply_tile(&mut tile_buf, tile.ox, tile.oy).map_err(anyhow::Error::msg)?;
                 tpipe = tpipe.with_prep_applied();
             }

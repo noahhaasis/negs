@@ -209,12 +209,16 @@ pub struct Pipeline {
     /// `autoexposure_ev`, `camera.exposure_compensation_ev`, and `prep`
     /// (e.g. via [`crate::prep::TiledPrep`]).
     prep_applied: bool,
-    /// The photograph's dodging and burning; see [`Self::light_mask`].
+    /// The photograph's dodging and burning; see [`Self::light_mask_for`].
     dodge_burn: Option<crate::dodge_burn::DodgeBurn>,
     /// Optional 3×3 linear white-balance adjustment matrix applied on the fly
     /// to borrowed input pixels (`f64 -> f32`, matching
     /// [`spektrafilm_io::apply_wb_pixel`]), avoiding a full-resolution copy.
     input_matrix: Option<[[f64; 3]; 3]>,
+    /// Pre-evaluated light mask for a tile whose input buffer already had
+    /// [`crate::prep::TiledPrep`] applied (`prep_applied == true`), so edge-
+    /// following masks still read the pre-Prep photograph.
+    precomputed_light: Option<(crate::dodge_burn::Light, std::sync::Arc<Vec<f32>>)>,
 }
 
 impl Pipeline {
@@ -478,11 +482,23 @@ impl Pipeline {
     /// metering, the tone graph and a negative's Auto never see them.
     pub fn with_dodge_burn(mut self, dodge_burn: Option<crate::dodge_burn::DodgeBurn>) -> Self {
         self.dodge_burn = dodge_burn;
+        self.precomputed_light = None;
         self
     }
 
     pub fn dodge_burn(&self) -> Option<&crate::dodge_burn::DodgeBurn> {
         self.dodge_burn.as_ref()
+    }
+
+    /// Supply a pre-evaluated light mask for this tile (used by tiled export
+    /// when `TiledPrep` mutates the tile buffer before handing it to the
+    /// pipeline, so edge-following masks still read pre-Prep pixels).
+    pub fn with_precomputed_light_mask(
+        mut self,
+        mask: Option<(crate::dodge_burn::Light, Vec<f32>)>,
+    ) -> Self {
+        self.precomputed_light = mask.map(|(l, v)| (l, std::sync::Arc::new(v)));
+        self
     }
 
     /// Whether the photograph is printed on paper: not a film scan, a slide
@@ -496,6 +512,9 @@ impl Pipeline {
     /// working size, or this tile), and whether that is the paper's exposure
     /// or, with no paper, the scan's light. `None` changes nothing.
     pub fn light_mask(&self, width: u32, height: u32) -> Option<(crate::dodge_burn::Light, Vec<f32>)> {
+        if let Some((light, values)) = &self.precomputed_light {
+            return Some((*light, values.as_ref().clone()));
+        }
         let dodge_burn = self.dodge_burn.as_ref()?;
         let grid = match self.tile {
             Some((fw, fh, ox, oy)) => spektrafilm_math::light_mask::Grid { full: (fw, fh), origin: (ox, oy), size: (width, height) },
@@ -503,6 +522,45 @@ impl Pipeline {
         };
         let light = if self.prints() { crate::dodge_burn::Light::Print } else { crate::dodge_burn::Light::Scan };
         Some((light, dodge_burn.light(&grid, light)?))
+    }
+
+    /// Like [`Self::light_mask`], passing the pre-Prep input image (at the
+    /// working or tile size) so `edges: true` brush adjustments follow edges
+    /// in the pre-Prep photograph.
+    pub fn light_mask_for(&self, pre_prep: &ImageBuf) -> Option<(crate::dodge_burn::Light, Vec<f32>)> {
+        if let Some((light, values)) = &self.precomputed_light {
+            return Some((*light, values.as_ref().clone()));
+        }
+        let dodge_burn = self.dodge_burn.as_ref()?;
+        let grid = match self.tile {
+            Some((fw, fh, ox, oy)) => spektrafilm_math::light_mask::Grid {
+                full: (fw, fh),
+                origin: (ox, oy),
+                size: (pre_prep.width, pre_prep.height),
+            },
+            None => spektrafilm_math::light_mask::Grid::whole(pre_prep.width, pre_prep.height),
+        };
+        let light = if self.prints() { crate::dodge_burn::Light::Print } else { crate::dodge_burn::Light::Scan };
+        let wb_adjusted;
+        let guide_image = if dodge_burn.needs_guide() {
+            match self.input_matrix {
+                Some(m) => {
+                    wb_adjusted = spektrafilm_io::applied_wb_image(pre_prep, &m);
+                    &wb_adjusted
+                }
+                None => pre_prep,
+            }
+        } else {
+            pre_prep
+        };
+        let values = dodge_burn.light_with_image(
+            &grid,
+            light,
+            Some(guide_image),
+            &self.params.io.input_color_space,
+            self.params.io.input_cctf_decoding,
+        )?;
+        Some((light, values))
     }
 
     /// Mark input decoding, camera/auto exposure and Prep as already applied
@@ -673,6 +731,7 @@ impl Pipeline {
             prep_applied: false,
             dodge_burn: None,
             input_matrix: None,
+            precomputed_light: None,
         };
         pipeline.apply_film_curves_morph();
         pipeline
@@ -874,6 +933,7 @@ impl Pipeline {
             prep_applied: false,
             dodge_burn: None,
             input_matrix: None,
+            precomputed_light: None,
         };
         // The enlarger illuminant with its dichroic filters, and the preflash.
         pipeline.filter_enlarger();
@@ -1120,6 +1180,9 @@ impl Pipeline {
         }
 
         let lab_meter_cpu = self.params.lab_scan.active.then(|| self.frame_lab_meter(&image, autoexposure_ev));
+        // Compute dodge & burn light mask against the pre-Prep working image
+        // before `expose_tiled` consumes it.
+        let light = self.light_mask_for(&image);
         let t = Instant::now();
         let phys_size = self.tile.map(|(fw, fh, _, _)| (fw, fh));
         let log_raw = stages::filming::expose_tiled(
@@ -1152,7 +1215,6 @@ impl Pipeline {
         tracing::info!("pipeline: filming complete");
         dump_if_env("SPEKTRAFILM_DUMP_FILM_DENSITY", &filmed);
 
-        let light = self.light_mask(work_w, work_h);
         let light = light.as_ref().map(|(_, v)| v.as_slice());
         let result = if let Some(meter) = lab_meter_cpu {
             let t = Instant::now();
@@ -1357,12 +1419,12 @@ impl Pipeline {
         }
         let t = Instant::now();
         let meter = self.params.lab_scan.active.then(|| self.frame_lab_meter(&image, 0.0));
+        let light = self.light_mask_for(&image);
         self.convert_film(&mut image);
         print_stage_timing(stage_timings, "converting", t);
         image.assert_size(work_w, work_h);
         dump_if_env("SPEKTRAFILM_DUMP_FILM_DENSITY", &image);
         tracing::info!("pipeline: converting complete");
-        let light = self.light_mask(work_w, work_h);
         let light = light.as_ref().map(|(_, v)| v.as_slice());
         if let Some(meter) = meter {
             return Ok((
@@ -1703,6 +1765,7 @@ impl Pipeline {
         // Other Prep changes the upload, including through its whole-frame spatial base.
         // A source-image cache key cannot identify these newly prepared pixels;
         // a kept prepared frame has its own, so a Lab edit doesn't upload it again.
+        let pre_prep_image = image;
         let mut image_key = image_key.filter(|_| !self.params.io.input_cctf_decoding && !prep_active && !self.prep_applied && input_matrix.is_none());
         let mut gpu_input_matrix = input_matrix;
         let image = if prep_active {
@@ -2144,7 +2207,7 @@ impl Pipeline {
 
         // Dodging and burning: the chain prints exactly when the pipeline
         // does (`Self::prints`), so it knows which light this is.
-        let light = self.light_mask(image.width, image.height);
+        let light = self.light_mask_for(pre_prep_image);
         debug_assert!(light.as_ref().is_none_or(|(l, _)| (*l == crate::dodge_burn::Light::Print) == !(scan_film || lab_scan_active)));
         let params = spektrafilm_gpu::FilmChainParams {
             image,

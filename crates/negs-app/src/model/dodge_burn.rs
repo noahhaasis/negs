@@ -3,12 +3,26 @@
 //! drag and change is one undo step, as in Heal. What they do to the print
 //! is the engine's (`spektrafilm_core::dodge_burn`).
 
+use std::sync::Arc;
+
+use serde_json::json;
+
 use super::retouch::RetouchTab;
 use super::{Model, dirty};
 use crate::crop::Size;
 use crate::dodge_burn::{self as db, Adjustment, Shape, Stroke, Tool};
-use crate::repair;
+use crate::{engine, host, repair};
 use crate::state::EditState;
+
+/// A downsampled stops map computed by the helper (`dodge_burn_mask`) so Show
+/// mask renders the real edge-following mask.
+#[derive(Clone, Debug)]
+pub struct MaskMap {
+    pub key: String,
+    pub width: u32,
+    pub height: u32,
+    pub stops: Vec<f32>,
+}
 
 /// Keys and sliders that repeat: changes in a row to one adjustment are
 /// one undo step.
@@ -27,13 +41,29 @@ pub(super) struct Burn {
     tool: Tool,
     /// A new adjustment's strength, in stops.
     next: f64,
+    /// A new brush adjustment keeps to edges, as last chosen (defaults off).
+    edges: bool,
     mask: bool,
+    /// Last edge-following Show mask map returned by the helper.
+    pub(super) mask_map: Option<Arc<MaskMap>>,
+    /// Key of an in-flight `dodge_burn_mask` request, if any.
+    pub(super) mask_pending: Option<String>,
     pub(super) step: Option<(Step, usize, u64)>,
 }
 
 impl Default for Burn {
     fn default() -> Self {
-        Self { selected: None, burn: true, tool: Tool::Brush, next: db::NEW_STOPS, mask: false, step: None }
+        Self {
+            selected: None,
+            burn: true,
+            tool: Tool::Brush,
+            next: db::NEW_STOPS,
+            edges: false,
+            mask: false,
+            mask_map: None,
+            mask_pending: None,
+            step: None,
+        }
     }
 }
 
@@ -83,8 +113,12 @@ impl Model {
             if a.stops != 0.0 {
                 self.retouch.burn.burn = a.stops > 0.0;
             }
+            if matches!(a.shape, Shape::Brush { .. }) {
+                self.retouch.burn.edges = a.edges;
+            }
         }
         self.mark(dirty::CANVAS | dirty::INSPECTOR);
+        self.ensure_edge_mask();
     }
 
     /// N: the next stroke or drag starts another adjustment.
@@ -228,6 +262,36 @@ impl Model {
         self.set_burn_softness(self.burn_softness() + step);
     }
 
+    /// The Keep to edges tick box shows for brush adjustments and the brush tool.
+    pub fn burn_edges_shows(&self) -> bool {
+        match self.selected_ref() {
+            Some(a) => matches!(a.shape, Shape::Brush { .. }),
+            None => self.retouch.burn.tool == Tool::Brush,
+        }
+    }
+
+    /// Whether the selected brush (or the next brush) keeps to edges.
+    pub fn burn_edges(&self) -> bool {
+        match self.selected_ref() {
+            Some(a) if matches!(a.shape, Shape::Brush { .. }) => a.edges,
+            _ => self.retouch.burn.edges,
+        }
+    }
+
+    pub fn set_burn_edges(&mut self, on: bool) {
+        self.retouch.burn.edges = on;
+        self.mark(dirty::CANVAS | dirty::INSPECTOR);
+        if let Some(i) = self.selected_adjustment()
+            && matches!(self.state.dodge_burn[i].shape, Shape::Brush { .. })
+            && self.state.dodge_burn[i].edges != on
+        {
+            let mut next = self.state.clone();
+            next.dodge_burn[i].edges = on;
+            self.apply(next, "Keep to Edges");
+        }
+        self.ensure_edge_mask();
+    }
+
     /// The chosen oval works outside itself; None for any other.
     pub fn burn_outside(&self) -> Option<bool> {
         match self.selected_ref().map(|a| &a.shape) {
@@ -296,7 +360,11 @@ impl Model {
 
     fn new_from(&self, shape: Shape) -> Adjustment {
         let stops = if self.retouch.burn.burn { self.retouch.burn.next } else { -self.retouch.burn.next };
-        Adjustment::new(stops, shape)
+        let mut a = Adjustment::new(stops, shape);
+        if matches!(a.shape, Shape::Brush { .. }) {
+            a.edges = self.retouch.burn.edges;
+        }
+        a
     }
 
     /// A new adjustment, chosen, as one undo step.
@@ -393,6 +461,109 @@ impl Model {
     pub fn toggle_mask(&mut self) {
         self.retouch.burn.mask = !self.retouch.burn.mask;
         self.mark(dirty::CANVAS | dirty::INSPECTOR);
+        self.ensure_edge_mask();
+    }
+
+    /// The adjustments Show mask visualises: the chosen one (forced on, and
+    /// given a unit sign if at 0 stops), or every adjustment when none is chosen.
+    pub fn mask_adjustments(&self) -> Vec<Adjustment> {
+        match self.selected_adjustment() {
+            Some(i) => {
+                let mut a = self.state.dodge_burn[i].clone();
+                a.on = true;
+                if a.stops == 0.0 {
+                    a.stops = if self.burns() { 1.0 } else { -1.0 };
+                }
+                vec![a]
+            }
+            None => self.state.dodge_burn.clone(),
+        }
+    }
+
+    /// Key and adjustments when Show mask needs the helper's pre-Prep edge
+    /// guide (`edges: true` on at least one displayed brush). `None` when pure
+    /// geometry suffices locally.
+    pub fn mask_map_key(&self) -> Option<(String, Vec<Adjustment>)> {
+        let adjustments = self.mask_adjustments();
+        if !adjustments.iter().any(|a| a.acts() && a.edges && matches!(a.shape, Shape::Brush { .. })) {
+            return None;
+        }
+        let source = self.source.as_ref()?;
+        let params = &self.render_state().params;
+        let key = json!({
+            "source": source,
+            "gen": self.source_generation,
+            "repairs": &self.state.repairs,
+            "wb": crate::json::get(params, "io.raw_white_balance"),
+            "lens": crate::json::get(params, "io.lens_correction"),
+            "interp": crate::json::get(params, "io.input_interpretation"),
+            "adjustments": &adjustments,
+        })
+        .to_string();
+        Some((key, adjustments))
+    }
+
+    /// The cached helper mask map, if any, and whether it matches the current
+    /// state.
+    pub fn edge_mask_map(&self) -> Option<Arc<MaskMap>> {
+        self.retouch.burn.mask_map.clone()
+    }
+
+    /// Requests a ~512 px edge-following stops map from the helper whenever
+    /// Show mask is on and any displayed brush uses `edges: true`.
+    pub fn ensure_edge_mask(&mut self) {
+        if !self.shows_mask() {
+            return;
+        }
+        let Some((key, adjustments)) = self.mask_map_key() else { return };
+        if self.retouch.burn.mask_map.as_ref().is_some_and(|m| m.key == key)
+            || self.retouch.burn.mask_pending.as_deref() == Some(key.as_str())
+        {
+            return;
+        }
+        let (Some(source), Some(engine)) = (self.source.clone(), self.engine.clone()) else { return };
+        let generation = self.source_generation;
+        let output_path = engine.directory().join(format!("burn-mask-{}.f32", engine::unique_id()));
+        let command = json!({
+            "command": "dodge_burn_mask",
+            "input": source,
+            "source_generation": generation,
+            "params": self.render_state().params,
+            "repairs": self.state.repairs,
+            "dodge_burn": adjustments,
+            "long_side": 512,
+            "output_path": output_path,
+        });
+        self.retouch.burn.mask_pending = Some(key.clone());
+        engine.request(command, engine::timeout_for("dodge_burn_mask"), move |result| {
+            let loaded = result.and_then(|(_, r)| {
+                let w = r["width"].as_u64().unwrap_or(0) as u32;
+                let h = r["height"].as_u64().unwrap_or(0) as u32;
+                let empty = r["empty"].as_bool().unwrap_or(false);
+                let stops = if empty {
+                    Vec::new()
+                } else {
+                    let bytes = std::fs::read(&output_path)?;
+                    bytes
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect()
+                };
+                let _ = std::fs::remove_file(&output_path);
+                Ok((w, h, stops))
+            });
+            let _ = std::fs::remove_file(&output_path);
+            host::post(move |model: &mut Model| {
+                if model.retouch.burn.mask_pending.as_deref() == Some(key.as_str()) {
+                    model.retouch.burn.mask_pending = None;
+                }
+                if let Ok((width, height, stops)) = loaded {
+                    model.retouch.burn.mask_map = Some(Arc::new(MaskMap { key: key.clone(), width, height, stops }));
+                    model.mark(dirty::CANVAS);
+                }
+                model.ensure_edge_mask();
+            });
+        });
     }
 
     /// Printed on paper: Dodge & Burn changes the print. Otherwise the scan.

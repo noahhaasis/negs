@@ -3422,11 +3422,31 @@ lifecycle_test! {
         assert_eq!(strokes.len(), 2, "one stroke at a time");
         assert_eq!(h.model().selected_adjustment(), Some(0));
 
+        // Keep to edges defaults off, only shows for brush, has its own undo
+        // step, and Show mask fetches the real edge-following mask from the helper.
+        assert!(h.model().burn_edges_shows() && !h.model().burn_edges());
+        assert!(h.model().mask_map_key().is_none());
+        h.edit(|m| m.set_burn_edges(true));
+        assert!(h.model().burn_edges() && h.model().adjustments()[0].edges);
+        assert_eq!(h.model().undo_title(), Some("Keep to Edges"));
+        assert!(h.model().mask_map_key().is_some());
+        h.edit(|m| m.toggle_mask());
+        h.run_until("edge mask from helper", |m| {
+            m.mask_map_key().is_some_and(|(k, _)| m.edge_mask_map().is_some_and(|map| map.key == k && !map.stops.is_empty()))
+        });
+        assert!(h.commands().iter().any(|c| c["command"] == "dodge_burn_mask"));
+        h.edit(|m| m.toggle_mask());
+        h.edit(|m| m.perform_undo());
+        assert!(!h.model().adjustments()[0].edges, "Keep to edges undoes cleanly");
+        h.edit(|m| m.set_burn_edges(true));
+        h.idle();
+
         // D dodges it; N and a gradient make another, dodging as chosen.
         h.edit(|m| m.toggle_burn());
         assert_eq!(h.model().adjustments()[0].stops, -0.5);
         h.edit(|m| m.new_adjustment());
         h.edit(|m| m.choose_burn_tool(Tool::Gradient));
+        assert!(!h.model().burn_edges_shows(), "Keep to edges is brush-only");
         h.edit(|m| {
             m.begin_interaction();
             let i = m.add_adjustment_live(Shape::Gradient { full: [0.5, 0.1], none: [0.5, 0.2] }).unwrap();
