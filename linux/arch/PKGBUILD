@@ -26,9 +26,9 @@ build() {
 
 check() {
     cd "$srcdir/negs-$pkgver"
-    cargo +1.93.1 test --locked --offline -p spektrafilm-native
+    cargo +1.93.1 test --release --locked --offline -p spektrafilm-native
     # The app and its shared model; NEGS_TRASH_DIR and friends stay test-only.
-    bash linux/cargo.sh test --locked --offline -p negs-gpui -p negs-app
+    bash linux/cargo.sh test --release --locked --offline -p negs-gpui -p negs-app
 }
 
 package() {

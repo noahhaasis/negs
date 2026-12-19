@@ -8,6 +8,7 @@ launcher; Flatpak and AppImage supply their own launchers. Never includes
 target photos.
 """
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,8 +21,10 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--destdir', type=Path, required=True)
 parser.add_argument('--prefix', default='/usr')
 parser.add_argument('--format', choices=['native', 'flatpak', 'appimage'], default='native')
-parser.add_argument('--engine-target', type=Path, default=root / 'target')
-parser.add_argument('--ui-target', type=Path, default=root / 'app/target')
+parser.add_argument('--engine-target', type=Path,
+                    default=Path(os.environ.get('NEGS_ENGINE_TARGET_DIR') or root / 'target'))
+parser.add_argument('--ui-target', type=Path,
+                    default=Path(os.environ.get('NEGS_UI_TARGET_DIR') or root / 'app/target'))
 parser.add_argument('--source-archive', type=Path)
 parser.add_argument('--bundle-openblas', type=Path, help='Optional extracted official OpenBLAS /usr tree')
 parser.add_argument('--notices', type=Path, help='Pre-generated Rust crate notices (default: generate)')

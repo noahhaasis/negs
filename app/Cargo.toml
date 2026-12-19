@@ -71,6 +71,11 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-cli
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 
+# Keep source locations and backtraces without full type/variable debug info
+# for every dependency and worktree. Tests inherit the development profile.
+[profile.dev]
+debug = 1
+
 # Shipping profile (matches the root workspace and windows/). Local dev builds
 # override via CARGO_PROFILE_RELEASE_* env vars for fast incremental links.
 [profile.release]

@@ -34,21 +34,59 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
     steps:
       - name: Install Arch build and runtime dependencies
+        id: arch-env
         run: |
           # The PKGBUILD's depends; lavapipe stands in for a GPU's Vulkan driver.
           pacman -Syu --noconfirm --needed git python rustup pkgconf wayland libxkbcommon libxkbcommon-x11 libxcb fontconfig openblas vulkan-icd-loader vulkan-swrast xdg-desktop-portal hicolor-icon-theme desktop-file-utils
           useradd --create-home builder
+          echo "sys=$(pacman -Q gcc glibc openblas | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+      - name: Cache Arch Rust toolchain and crate downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/arch-cache/rustup
+            target/arch-cache/cargo/registry
+          key: arch-rust-1.93.1-${{ hashFiles('Cargo.lock', 'app/Cargo.lock') }}
+          restore-keys: arch-rust-1.93.1-
+      - name: Cache Arch compiled dependency crates
+        id: arch-target-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/arch-cache/target
+            target/arch-cache/app-target
+          key: arch-target-1.93.1-${{ steps.arch-env.outputs.sys }}-${{ hashFiles('Cargo.lock', 'app/Cargo.lock', 'Cargo.toml', 'app/Cargo.toml', 'vendor/**') }}
       - name: Give the build user ownership of the checkout
-        run: chown -R builder:builder "$GITHUB_WORKSPACE"
+        run: |
+          mkdir -p target/arch-cache/rustup target/arch-cache/cargo target/arch-cache/target target/arch-cache/app-target
+          chown -R builder:builder "$GITHUB_WORKSPACE"
       - name: Test release metadata and recipe generation
         run: runuser -u builder -- python3 -I -m unittest discover -s linux -p 'test_release.py'
       - name: Archive this commit and prepare local recipe
         run: runuser -u builder -- python3 linux/release.py prepare
       - name: Build and test both workspaces as an unprivileged user
+        env:
+          RUSTUP_HOME: ${{ github.workspace }}/target/arch-cache/rustup
+          CARGO_HOME: ${{ github.workspace }}/target/arch-cache/cargo
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/arch-cache/target
+          NEGS_ENGINE_TARGET_DIR: ${{ github.workspace }}/target/arch-cache/target
+          NEGS_UI_TARGET_DIR: ${{ github.workspace }}/target/arch-cache/app-target
+          SPEKTRAFILM_NATIVE_HELPER: ${{ github.workspace }}/target/arch-cache/target/release/spektrafilm-native
+          SPEKTRAFILM_F64_CLI: ${{ github.workspace }}/target/arch-cache/target/release/spektrafilm-f64
+          SPEKTRAFILM_F32_CLI: ${{ github.workspace }}/target/arch-cache/target/release/spektrafilm
         run: |
           cd target/linux-release/build
           runuser -u builder -- makepkg --cleanbuild --force --noconfirm
+      - name: Prune workspace artifacts before saving target cache
+        if: steps.arch-target-cache.outputs.cache-hit != 'true'
+        run: |
+          for dir in target/arch-cache/target target/arch-cache/app-target; do
+            rm -rf "$dir/release/incremental" "$dir/release/examples"
+            rm -f "$dir/release/spektrafilm" "$dir/release/spektrafilm-f64" "$dir/release/spektrafilm-native" "$dir/release/Negs"
+            find "$dir/release/deps" "$dir/release/.fingerprint" "$dir/release/build" -maxdepth 1 \
+              \( -name '*spektrafilm*' -o -name '*negs*' -o -name 'Negs*' \) -exec rm -rf {} + 2>/dev/null || true
+          done
       - name: Verify the packaged engine and desktop integration files
         run: runuser -u builder -- python3 linux/verify_package.py target/linux-release/build/negs-*.pkg.tar.zst
       - name: Generate checksummed assets, AUR recipes and Omarchy submission
@@ -95,8 +133,8 @@ jobs:
           path: |
             target/flatpak/state/cache
             target/flatpak/state/downloads
-          key: flatpak-${{ hashFiles('linux/flatpak/*.json') }}-${{ github.sha }}
-          restore-keys: flatpak-${{ hashFiles('linux/flatpak/*.json') }}-
+          key: flatpak-${{ hashFiles('linux/flatpak/*.json') }}
+          restore-keys: flatpak-
       - name: Build the Flatpak bundle offline from this checkout
         run: bash linux/flatpak/build.sh target/flatpak/out
       - name: Install and verify inside the sandbox

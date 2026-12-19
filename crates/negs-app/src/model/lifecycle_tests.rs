@@ -19,6 +19,13 @@ fn other(film: &str) -> &'static str {
     if film == GOLD { PORTRA } else { GOLD }
 }
 
+/// Fast export reports either GPU completion or the CPU fallback note when no
+/// hardware GPU is available (as on headless Linux CI).
+fn is_exported(status: &str, name: &str) -> bool {
+    status == format!("Exported {name}")
+        || status == format!("Exported {name} on the CPU (32-bit): no GPU was available for Fast export")
+}
+
 lifecycle_test! {
     /// A film change renders the new revision once, at export size, and
     /// shows it: one settled render, one frame, the preview current. With no
@@ -799,7 +806,7 @@ lifecycle_test! {
         assert!(h.model().waiting_output.is_some());
         h.idle();
         let m = h.model();
-        assert!(m.waiting_output.is_none() && m.status == "Exported exported.tif", "{}", m.status);
+        assert!(m.waiting_output.is_none() && is_exported(&m.status, "exported.tif"), "{}", m.status);
         assert_eq!(m.revision, edited + 1, "the match moved back");
         let matched_state = m.state.clone();
         assert_eq!(h.command_names(), ["render", "save"], "the kept solve, then exported from the matched preview");
@@ -1454,7 +1461,7 @@ lifecycle_test! {
         assert_eq!(h.renders().last(), Some(&settled(undone, generation)));
         assert!(h.renders().iter().all(|r| r.kind != FrameKind::Settled || r.revision == undone), "{:?}", h.renders());
         let m = h.model();
-        assert!(m.waiting_output.is_none() && m.status == "Exported exported.tif" && file.exists(), "{}", m.status);
+        assert!(m.waiting_output.is_none() && is_exported(&m.status, "exported.tif") && file.exists(), "{}", m.status);
         assert!(h.errors.is_empty(), "{:?}", h.errors);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1497,7 +1504,7 @@ lifecycle_test! {
         assert!(m.preview_current && m.held_frame().is_none(), "the quick frame settles after the failed match");
         assert_eq!(h.renders(), [quick(edited, generation), settled(edited, generation)]);
         let m = h.model();
-        assert!(m.waiting_output.is_none() && m.status == "Exported exported.tif" && file.exists(), "{}", m.status);
+        assert!(m.waiting_output.is_none() && is_exported(&m.status, "exported.tif") && file.exists(), "{}", m.status);
         assert!(h.errors.is_empty(), "{:?}", h.errors);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1762,7 +1769,7 @@ lifecycle_test! {
         assert!(h.model().waiting_output.is_some());
         h.idle();
         let m = h.model();
-        assert!(m.waiting_output.is_none() && m.status == "Exported exported.tif", "{}", m.status);
+        assert!(m.waiting_output.is_none() && is_exported(&m.status, "exported.tif"), "{}", m.status);
         let state = m.state.clone();
         assert_eq!(h.command_names(), ["render", "render", "save"], "the settled preview was saved");
         assert!(std::fs::read(&exported).unwrap() == fast_render(&h, &state, &dir.join("fast-2.tif"), save));
