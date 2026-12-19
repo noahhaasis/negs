@@ -233,6 +233,9 @@ pub struct GridState {
     pub request_synced: u64,
     /// `Thumbs::folder_generation` for which `read_headers` has already checked `cells`.
     headers_asked_gen: Option<u64>,
+    /// True when opening the grid before the window's size was measured, so
+    /// the open photograph is centred once the first layout succeeds.
+    needs_centre: bool,
     /// A touchpad pinch under way: the size it began at, how far it has
     /// scaled that, where the fingers are (window DIPs), and when it last
     /// moved.
@@ -263,6 +266,7 @@ impl Default for GridState {
             ratio_synced: u64::MAX,
             request_synced: u64::MAX,
             headers_asked_gen: None,
+            needs_centre: false,
             pinch: None,
         }
     }
@@ -349,6 +353,108 @@ impl GridState {
         let since = self.scrolled_at.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64() * 1000.0);
         (rules::bar_opacity(since) as f32, false)
     }
+
+    fn clear_glide(&mut self) {
+        self.glide = None;
+        self.ticked = None;
+    }
+
+    fn centre_open(&mut self) -> bool {
+        let Some(row) = self.cells.iter().position(|c| c.open).and_then(|i| self.layout.row_of(i)) else {
+            return false;
+        };
+        self.clear_glide();
+        self.scroll = self.layout.centre_row(row, self.viewport());
+        self.clamp();
+        self.needs_centre = false;
+        true
+    }
+
+    /// Applies `layout`, keeping the visible anchor photograph at the same
+    /// viewport Y (by item when `old_cells` is provided after a list change,
+    /// or by index when only ratios/size changed) and shifting any active
+    /// wheel glide target by the same offset so gliding never pulls backward.
+    fn apply_layout(&mut self, layout: SheetLayout, old_cells: Option<&[Cell]>, ratio_revision: u64) -> bool {
+        let (width, viewport) = (self.width(), self.viewport());
+        self.ratio_synced = ratio_revision;
+        if layout == self.layout {
+            return false;
+        }
+        let old_scroll = self.scroll;
+        // A pinch keeps the photograph under the fingers; otherwise the one a
+        // third of the way down stays.
+        let (ax, ay) = match self.pinch.filter(|p| p.moved.elapsed() < Duration::from_millis(500)) {
+            Some(p) => (p.at.0.clamp(0.0, width), self.scroll + (p.at.1 - TOP - rules::SENTENCE).clamp(0.0, viewport)),
+            None => (width / 2.0, self.scroll + viewport / 3.0),
+        };
+        let anchor_old = self.layout.hit(ax, ay).or_else(|| self.layout.nearest(ax, ay));
+        let mapped = anchor_old.and_then(|old_idx| match old_cells {
+            None if self.layout.frames.len() == layout.frames.len() => Some((old_idx, old_idx)),
+            Some(old) if !old.is_empty() && !self.cells.is_empty() && old.len() == self.layout.frames.len() && self.cells.len() == layout.frames.len() => {
+                let item = &old[old_idx].want.item;
+                if let Some(new_idx) = self.cells.iter().position(|c| &c.want.item == item) {
+                    Some((old_idx, new_idx))
+                } else {
+                    let index_by_item: HashMap<&Item, usize> = self.cells.iter().enumerate().map(|(i, c)| (&c.want.item, i)).collect();
+                    (old_idx + 1..old.len())
+                        .chain((0..old_idx).rev())
+                        .find_map(|idx| index_by_item.get(&old[idx].want.item).map(|&new_idx| (idx, new_idx)))
+                }
+            }
+            _ => None,
+        });
+        if let Some((old_idx, new_idx)) = mapped {
+            let f = self.layout.frames[old_idx];
+            let down = ((ay - f.y) / f.h.max(1.0)).clamp(0.0, 1.0);
+            self.scroll = rules::keep_anchor(&layout, new_idx, down, f.y + f.h * down - old_scroll, viewport);
+        }
+        self.layout = layout;
+        self.clamp();
+        if let Some(to) = self.glide.as_mut() {
+            let max_scroll = (self.layout.height - viewport).max(0.0);
+            let delta = self.scroll - old_scroll;
+            *to = (*to + delta).clamp(0.0, max_scroll);
+        }
+        true
+    }
+
+    /// Advances an active notched-wheel glide. Returns `(gliding, moved)`.
+    fn step_glide(&mut self, now: Instant) -> (bool, bool) {
+        let Some(to) = self.glide else {
+            return (false, false);
+        };
+        let dt = self.ticked.map_or(16.0, |t| (now - t).as_secs_f64() * 1000.0);
+        self.ticked = Some(now);
+        let before = self.scroll;
+        self.scroll = rules::wheel_glide(self.scroll, to, dt);
+        self.clamp();
+        let moved = self.scroll != before;
+        if self.scroll == to || !moved {
+            self.glide = None;
+        }
+        self.scrolled_at = Some(now);
+        (true, moved)
+    }
+}
+
+/// Rebuilds `cells` and packs the rows anew without issuing thumbnail requests
+/// yet (so `open` can centre the open photograph's row first).
+fn sync_cells_and_layout(app: &mut NegsApp) {
+    let cells = strip::cells(&app.model, &[]);
+    let same_items = app.grid.cells.len() == cells.len() && app.grid.cells.iter().zip(&cells).all(|(a, b)| a.want.item == b.want.item);
+    let same_keys = same_items && app.grid.cells.iter().zip(&cells).all(|(a, b)| a.want.key == b.want.key);
+    if !same_keys {
+        app.grid.headers_asked_gen = None;
+    }
+    let old_cells = if same_items {
+        app.grid.cells = cells;
+        None
+    } else {
+        Some(std::mem::replace(&mut app.grid.cells, cells))
+    };
+    app.grid.list_dirty = false;
+    app.thumbs.reset_pump();
+    relayout_with(app, old_cells.as_deref());
 }
 
 /// Follows the model: the photographs, their marks and shapes; packs the rows
@@ -360,15 +466,7 @@ pub fn sync(app: &mut NegsApp) {
     if app.model.shelf.library.is_none() {
         return finish(app, false);
     }
-    let cells = strip::cells(&app.model, &[]);
-    let same_list = app.grid.cells.len() == cells.len() && app.grid.cells.iter().zip(&cells).all(|(a, b)| a.want.item == b.want.item);
-    if !same_list {
-        app.grid.headers_asked_gen = None;
-    }
-    app.grid.cells = cells;
-    app.grid.list_dirty = false;
-    app.thumbs.reset_pump();
-    relayout(app);
+    sync_cells_and_layout(app);
     request(app);
 }
 
@@ -394,33 +492,18 @@ pub fn pump_now(app: &mut NegsApp) {
 /// Packs the rows anew; true if they moved. The photograph a third of the
 /// way down the view keeps its place (`keep_anchor`).
 fn relayout(app: &mut NegsApp) -> bool {
+    relayout_with(app, None)
+}
+
+fn relayout_with(app: &mut NegsApp, old_cells: Option<&[Cell]>) -> bool {
     let size = app.model.prefs.grid_size;
     let ratios: Vec<f64> = app.grid.cells.iter().map(|c| app.thumbs.ratio(&c.want).unwrap_or(rules::FALLBACK_RATIO)).collect();
-    let grid = &mut app.grid;
-    let (width, viewport) = (grid.width(), grid.viewport());
+    let width = app.grid.width();
     if width <= 0.0 {
         return false;
     }
     let layout = SheetLayout::new(&ratios, width, size);
-    grid.ratio_synced = app.thumbs.ratio_revision;
-    if layout == grid.layout {
-        return false;
-    }
-    // A pinch keeps the photograph under the fingers; otherwise the one a
-    // third of the way down stays.
-    let (ax, ay) = match grid.pinch.filter(|p| p.moved.elapsed() < Duration::from_millis(500)) {
-        Some(p) => (p.at.0.clamp(0.0, width), grid.scroll + (p.at.1 - TOP - rules::SENTENCE).clamp(0.0, viewport)),
-        None => (width / 2.0, grid.scroll + viewport / 3.0),
-    };
-    let anchor = grid.layout.hit(ax, ay).or_else(|| grid.layout.nearest(ax, ay));
-    if let (Some(index), true) = (anchor, grid.layout.frames.len() == layout.frames.len()) {
-        let f = grid.layout.frames[index];
-        let down = ((ay - f.y) / f.h.max(1.0)).clamp(0.0, 1.0);
-        grid.scroll = rules::keep_anchor(&layout, index, down, f.y + f.h * down - grid.scroll, viewport);
-    }
-    grid.layout = layout;
-    grid.clamp();
-    true
+    app.grid.apply_layout(layout, old_cells, app.thumbs.ratio_revision)
 }
 
 /// Asks for the thumbnails in view now (the bench's scrolling).
@@ -477,18 +560,19 @@ pub fn open(app: &mut NegsApp) {
     let opened_from = app.model.library_item();
     let grid = &mut app.grid;
     grid.flight = None;
+    grid.clear_glide();
     grid.shown = true;
     grid.opened_from = opened_from;
     if !returning {
         grid.cells.clear();
         grid.layout = SheetLayout::default();
+        grid.needs_centre = true;
     }
-    sync(app);
-    let grid = &mut app.grid;
-    if !returning && let Some(row) = grid.cells.iter().position(|c| c.open).and_then(|i| grid.layout.row_of(i)) {
-        grid.scroll = grid.layout.centre_row(row, grid.viewport());
-        grid.clamp();
+    sync_cells_and_layout(app);
+    if !returning && app.grid.width() > 0.0 {
+        app.grid.centre_open();
     }
+    request(app);
     start_flight(app, true);
 }
 
@@ -509,6 +593,7 @@ pub fn close(app: &mut NegsApp, open_anchor: bool) {
     app.model.dirty |= dirty::STRIP | dirty::CHROME;
     // The strip on the photograph opened, laid out under the folding sheet.
     strip::settle(app);
+    app.grid.clear_glide();
     app.grid.flight = None;
     start_flight(app, false);
 }
@@ -669,6 +754,8 @@ fn finish(app: &mut NegsApp, opening: bool) {
         app.grid.dragging = None;
         app.grid.sliding = false;
         app.grid.bar_drag = None;
+        app.grid.clear_glide();
+        app.grid.needs_centre = false;
     }
     app.thumbs.held = false;
     if opening {
@@ -693,6 +780,7 @@ fn set_size_live(app: &mut NegsApp, size: f64) -> bool {
         return false;
     }
     app.model.prefs.grid_size = size;
+    app.grid.clear_glide();
     relayout(app);
     request(app);
     true
@@ -764,9 +852,8 @@ fn reveal(app: &mut NegsApp, index: usize) {
     request(app);
 }
 
-/// The flight's end, the glide's next step and the bar's fade: asks for the
-/// next frame while any of them moves, or a wake-up for the bar's fade.
-fn step(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
+/// Advances an active opening or folding flight.
+fn step_flight(app: &mut NegsApp, window: &mut Window) {
     if let Some(f) = &app.grid.flight {
         let (e, opening) = (f.elapsed(), f.opening);
         if f.done(e) {
@@ -777,26 +864,23 @@ fn step(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
             window.request_animation_frame();
         }
     }
+}
+
+/// The glide's next step and the bar's fade: runs once `cells` and `layout`
+/// are up to date, and only glides when no flight is under way.
+fn step_scroll(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
     if !app.grid.shown {
         return;
     }
     let now = Instant::now();
-    if let Some(to) = app.grid.glide {
-        let grid = &mut app.grid;
-        let dt = grid.ticked.map_or(16.0, |t| (now - t).as_secs_f64() * 1000.0);
-        grid.ticked = Some(now);
-        let before = grid.scroll;
-        grid.scroll = rules::wheel_glide(grid.scroll, to, dt);
-        grid.clamp();
-        let moved = grid.scroll != before;
-        if grid.scroll == to || !moved {
-            grid.glide = None;
+    if app.grid.flight.is_none() {
+        let (gliding, moved) = app.grid.step_glide(now);
+        if gliding {
+            if moved {
+                request(app);
+            }
+            window.request_animation_frame();
         }
-        grid.scrolled_at = Some(now);
-        if moved {
-            request(app);
-        }
-        window.request_animation_frame();
     }
     let grid = &mut app.grid;
     let held = grid.bar_hover || grid.bar_drag.is_some();
@@ -804,7 +888,7 @@ fn step(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
         let since = (now - at).as_secs_f64() * 1000.0;
         if since < rules::BAR_SHOWN_MS {
             let wake = at + Duration::from_millis(rules::BAR_SHOWN_MS as u64);
-            if grid.wake != Some(wake) {
+            if grid.wake.is_none_or(|scheduled| scheduled <= now) {
                 grid.wake = Some(wake);
                 let wait = wake.saturating_duration_since(now);
                 cx.spawn(async move |this, cx| {
@@ -1108,9 +1192,12 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
         app.grid.window = win;
         app.grid.scale = scale;
         relayout(app);
+        if app.grid.needs_centre && app.grid.width() > 0.0 {
+            app.grid.centre_open();
+        }
         request(app);
     }
-    step(app, window, cx);
+    step_flight(app, window);
     if !app.grid.shown {
         return None;
     }
@@ -1124,6 +1211,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
     } else if app.grid.request_synced != app.thumbs.request_revision {
         request(app);
     }
+    step_scroll(app, window, cx);
     let inks = Inks::of(&app.theme);
     let theme = app.theme.clone();
     let model = &app.model;
@@ -1563,5 +1651,122 @@ mod tests {
         assert_eq!(f.cell_alpha(0, 0.0).0, 0.0);
         assert!(f.cell_alpha(0, 0.0).1 > 0.99);
         assert!(f.done(DURATION));
+    }
+
+    #[test]
+    fn relayout_shifts_active_wheel_glide_instead_of_pulling_backward() {
+        let (_, cells) = roll(80);
+        let width = 1200.0;
+        let height = 900.0;
+        let mut grid = GridState {
+            shown: true,
+            window: (width, height),
+            scale: 2.0,
+            cells,
+            ..Default::default()
+        };
+        let initial_ratios = vec![1.5; 80];
+        let initial_layout = SheetLayout::new(&initial_ratios, width, rules::GRID_DEFAULT);
+        assert!(grid.apply_layout(initial_layout, None, 1));
+        grid.scroll = 1200.0;
+        grid.clamp();
+        let start_scroll = grid.scroll;
+        // User scrolls down by one wheel notch (+100 DIP).
+        let now = Instant::now();
+        grid.glide = Some(start_scroll + rules::WHEEL_STEP);
+        grid.ticked = Some(now - Duration::from_millis(16));
+
+        // Photos above the viewport turn out to be wide panoramas (3:1), adding rows
+        // above the anchor so `keep_anchor` shifts `scroll` down by > 100 DIP.
+        let mut updated_ratios = initial_ratios;
+        for r in updated_ratios.iter_mut().take(20) {
+            *r = 3.0;
+        }
+        let updated_layout = SheetLayout::new(&updated_ratios, width, rules::GRID_DEFAULT);
+        assert!(grid.apply_layout(updated_layout, None, 2));
+        assert!(grid.scroll > start_scroll + rules::WHEEL_STEP, "relayout shifted scroll past the old glide target");
+
+        // The glide target shifted with `scroll`, so the next frame continues downward
+        // instead of pulling the viewport backward.
+        let scroll_after_relayout = grid.scroll;
+        let (gliding, moved) = grid.step_glide(now);
+        assert!(gliding && moved);
+        assert!(
+            grid.scroll > scroll_after_relayout,
+            "glide must continue downward ({} -> {}), not jump backward",
+            scroll_after_relayout,
+            grid.scroll
+        );
+    }
+
+    #[test]
+    fn relayout_after_deleting_photos_keeps_visible_anchor_and_adjusts_glide() {
+        let (_, cells) = roll(80);
+        let width = 1200.0;
+        let height = 900.0;
+        let mut grid = GridState {
+            shown: true,
+            window: (width, height),
+            scale: 2.0,
+            cells: cells.clone(),
+            ..Default::default()
+        };
+        let initial_layout = SheetLayout::new(&vec![1.5; 80], width, rules::GRID_DEFAULT);
+        assert!(grid.apply_layout(initial_layout, None, 1));
+        grid.scroll = 1200.0;
+        grid.clamp();
+        let viewport = grid.viewport();
+        let ay = grid.scroll + viewport / 3.0;
+        let anchor_old = grid.layout.hit(width / 2.0, ay).or_else(|| grid.layout.nearest(width / 2.0, ay)).unwrap();
+        let anchor_item = grid.cells[anchor_old].want.item.clone();
+        let anchor_screen_y_before = grid.layout.frames[anchor_old].y - grid.scroll;
+
+        // Active downward wheel glide.
+        let now = Instant::now();
+        grid.glide = Some(grid.scroll + rules::WHEEL_STEP);
+        grid.ticked = Some(now - Duration::from_millis(16));
+
+        // Delete 8 photos above the viewport (0..8).
+        let surviving: Vec<Cell> = cells.into_iter().skip(8).collect();
+        let old_cells = std::mem::replace(&mut grid.cells, surviving);
+        let shorter_layout = SheetLayout::new(&vec![1.5; grid.cells.len()], width, rules::GRID_DEFAULT);
+        assert!(grid.apply_layout(shorter_layout, Some(&old_cells), 2));
+
+        let anchor_new = grid.cells.iter().position(|c| c.want.item == anchor_item).unwrap();
+        let anchor_screen_y_after = grid.layout.frames[anchor_new].y - grid.scroll;
+        assert!(
+            (anchor_screen_y_after - anchor_screen_y_before).abs() < 1.0,
+            "visible anchor photo stays in place across delete ({anchor_screen_y_before} -> {anchor_screen_y_after})"
+        );
+
+        let scroll_after_delete = grid.scroll;
+        let (gliding, moved) = grid.step_glide(now);
+        assert!(gliding && moved);
+        assert!(grid.scroll > scroll_after_delete, "glide still moves downward smoothly");
+    }
+
+    #[test]
+    fn centre_open_clears_stale_glide_and_centres_open_row() {
+        let (_, mut cells) = roll(60);
+        cells[5].open = true;
+        let width = 1200.0;
+        let height = 900.0;
+        let mut grid = GridState {
+            shown: true,
+            window: (width, height),
+            scale: 2.0,
+            cells,
+            scroll: 2000.0,
+            glide: Some(2300.0),
+            ticked: Some(Instant::now()),
+            needs_centre: true,
+            ..Default::default()
+        };
+        let layout = SheetLayout::new(&vec![1.5; 60], width, rules::GRID_DEFAULT);
+        grid.layout = layout;
+        assert!(grid.centre_open());
+        assert!(grid.glide.is_none(), "stale glide cleared on open");
+        assert!(!grid.needs_centre);
+        assert!(grid.on_screen().contains(&5), "open photo is on screen before thumbnail request");
     }
 }

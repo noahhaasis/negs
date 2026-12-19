@@ -381,6 +381,25 @@ pub fn pump_now(app: &mut NegsApp) {
     app.thumbs.pump(&mut app.model, &app.strip.cells, range, open);
 }
 
+/// Keeps `anchor` at the same on-screen X across a strip layout update,
+/// shifting any active glide target by the same offset so gliding never pulls
+/// backward.
+fn hold_with_glide(strip: &mut StripState, layout: &StripLayout, anchor: usize, visible: f64) {
+    let old_scroll = strip.scroll;
+    strip.scroll = rules::hold(&strip.layout, layout, anchor, strip.scroll, visible);
+    let delta = strip.scroll - old_scroll;
+    let max_scroll = (layout.width - visible).max(0.0);
+    if let Some(glide) = &mut strip.glide {
+        match glide {
+            Glide::Wheel { to, .. } => *to = (*to + delta).clamp(0.0, max_scroll),
+            Glide::Centre { from, to, .. } => {
+                *from = (*from + delta).clamp(0.0, max_scroll);
+                *to = (*to + delta).clamp(0.0, max_scroll);
+            }
+        }
+    }
+}
+
 fn relayout(app: &mut NegsApp) {
     let widths: Vec<f64> = app.strip.cells.iter().map(|c| rules::frame_width(app.thumbs.ratio(&c.want))).collect();
     let strip = &mut app.strip;
@@ -390,7 +409,7 @@ fn relayout(app: &mut NegsApp) {
         if visible > 0.0 && strip.layout.count() == layout.count() {
             let anchor = strip.open_index().or_else(|| strip.layout.index_at(strip.scroll + visible / 2.0)).unwrap_or(0);
             if anchor < layout.count() {
-                strip.scroll = rules::hold(&strip.layout, &layout, anchor, strip.scroll, visible);
+                hold_with_glide(strip, &layout, anchor, visible);
             }
         }
         strip.layout = layout;
@@ -410,6 +429,7 @@ fn relist(app: &mut NegsApp) {
     let open_index = cells.iter().position(|c| c.open);
     let open_item = open_index.map(|i| cells[i].want.item.clone());
     let same_list = strip.cells.len() == cells.len() && strip.cells.iter().zip(&cells).all(|(a, b)| a.want.item == b.want.item);
+    let same_keys = same_list && strip.cells.iter().zip(&cells).all(|(a, b)| a.want.key == b.want.key);
     if open_item != strip.open {
         // Another photograph opened: it glides to the middle (at once the
         // first time, or when it's far away). If real bounds haven't arrived
@@ -436,10 +456,10 @@ fn relist(app: &mut NegsApp) {
         // Shapes were read: the frame in the middle stays where it is.
         let anchor = open_index.or_else(|| strip.layout.index_at(strip.scroll + visible / 2.0)).unwrap_or(0);
         if anchor < layout.count() {
-            strip.scroll = rules::hold(&strip.layout, &layout, anchor, strip.scroll, visible);
+            hold_with_glide(strip, &layout, anchor, visible);
         }
     }
-    if !same_list {
+    if !same_keys {
         strip.headers_asked_gen = None;
     }
     strip.cells = cells;
@@ -1436,5 +1456,30 @@ mod tests {
         assert_eq!(model.dirty, dirty::CHROME);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hold_with_glide_shifts_wheel_target_instead_of_pulling_backward() {
+        let mut strip = StripState::default();
+        strip.layout = StripLayout::new(vec![150.0; 20]);
+        strip.bounds.set(Bounds { origin: point(px(0.0), px(0.0)), size: size(px(600.0), px(rules::STRIP as f32)) });
+        strip.scroll = 1000.0;
+        let now = Instant::now();
+        strip.glide = Some(Glide::Wheel { to: 1100.0, ticked: now - Duration::from_millis(16) });
+
+        // Frames to the left widen by +100 each (total +500), shifting anchor right.
+        let mut widths = vec![150.0; 20];
+        for w in widths.iter_mut().take(5) {
+            *w = 250.0;
+        }
+        let next = StripLayout::new(widths);
+        hold_with_glide(&mut strip, &next, 10, 600.0);
+        strip.layout = next;
+        let after_hold = strip.scroll;
+        assert!(after_hold > 1100.0, "hold shifted scroll past old wheel target");
+
+        let (gliding, moved) = step_glide(&mut strip, now);
+        assert!(gliding && moved);
+        assert!(strip.scroll > after_hold, "strip wheel glide continues right instead of jumping back");
     }
 }

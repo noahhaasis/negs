@@ -102,10 +102,10 @@ impl Host for GpuiHost {
         let _ = self.timer_tx.try_send(due);
     }
 
-    fn thumbnail_filed(&self, key: String, bgra: Vec<u8>, width: u32, height: u32) {
+    fn thumbnail_filed(&self, item: negs_library::Item, key: String, bgra: Vec<u8>, width: u32, height: u32) {
         // Colour-managed here, on the filing thread, then shown in the strip
         // and grid at once (`thumbs::filed_from_host` wakes the UI).
-        crate::thumbs::filed_from_host(key, bgra, width, height);
+        crate::thumbs::filed_from_host(item, key, bgra, width, height);
     }
 
     fn batch_refresh(&self) {

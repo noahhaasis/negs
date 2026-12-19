@@ -1,14 +1,15 @@
-//! The film and paper cards over the inspector's tabs (after the
-//! ctruett fork): the film, and the paper it's printed on, each a card
-//! that opens its list beside the inspector (`tray.rs`). While the film is
-//! scanned (a lab scanner, Raw, or a slide) the paper card dims and says
-//! what scans it instead; choosing a paper prints it again.
+//! The film and output cards over the inspector's tabs (after the
+//! ctruett fork): the film, and the paper or scanner route it goes
+//! through, each a card that opens its list beside the inspector
+//! (`tray.rs`). While the film is scanned (a lab scanner, Raw, or a
+//! slide) the second card swaps to the active scan route and omits the
+//! unused paper; choosing a paper prints it again.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Context, MouseButton, MouseDownEvent, Pixels, SharedString, Window, canvas, div,
+    AnyElement, Bounds, Context, MouseButton, MouseDownEvent, Pixels, Window, canvas, div,
     prelude::*, px,
 };
 use negs_app::model::Model;
@@ -21,34 +22,36 @@ use crate::widgets::controls::{GUTTER, tracked_section_title};
 /// level with it.
 pub type Place = Rc<Cell<Option<Bounds<Pixels>>>>;
 
-/// The paper's opacity while the film is scanned instead.
-const DIMMED: f32 = 0.38;
-
 /// What the cards say.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardWords {
     pub film: String,
     /// A negative: the film it's read as.
     pub read_as: Option<String>,
-    pub paper: String,
-    /// Scanned, not printed: what scans it, under the dimmed paper.
-    pub instead: Option<String>,
+    /// Heading for the second card (`"Paper"`, `"Lab Scanner"`, or `"Film Scan"`).
+    pub output_title: &'static str,
+    /// Active paper or scan route shown on the second card.
+    pub output: String,
+    /// True when the film is scanned rather than printed on paper.
+    pub scanned: bool,
 }
 
 pub fn card_words(model: &Model) -> CardWords {
     let negative = model.is_negative();
-    let instead = if model.lab_scan_active() {
-        Some(format!("scanned on {} instead", model.lab_scanner_label()))
+    let (output_title, output, scanned) = if model.lab_scan_active() {
+        ("Lab Scanner", model.lab_scanner_label(), true)
     } else if negs_app::json::boolean(model.value("io.scan_film")) {
-        Some(if model.film_is_positive() { "the slide is scanned, not printed".into() } else { "scanned raw instead".into() })
+        let route = if model.film_is_positive() { "Direct slide scan" } else { "Raw negative" };
+        ("Film Scan", route.into(), true)
     } else {
-        None
+        ("Paper", model.paper_name(), false)
     };
     CardWords {
         film: if negative { negs_app::negative::NAME.into() } else { model.film_name() },
         read_as: negative.then(|| model.film_name()),
-        paper: model.paper_name(),
-        instead,
+        output_title,
+        output,
+        scanned,
     }
 }
 
@@ -174,19 +177,15 @@ pub fn render(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Contex
             )
         });
 
-    // The paper, dimmed while the film is scanned instead.
-    let scanned = words.instead.is_some();
+    // The paper, or the active scanner / film-scan route when not printing.
     let paper = card("stock-card-paper", paper_open)
         .tooltip(crate::tooltip::tip(
-            if scanned { "Choose a paper to print the film, or another scanner" } else { "Choose the paper, or a scanner to scan the film instead" },
+            if words.scanned { "Choose a paper to print the film, or another scanner" } else { "Choose the paper, or a scanner to scan the film instead" },
             theme,
         ))
         .child(tracker(app.tray.card_places[1].clone()))
-        .child(div().when(scanned, |d| d.opacity(DIMMED)).child(tracked_section_title("Paper".into(), false, theme, window)))
-        .child(div().max_w_full().when(scanned, |d| d.opacity(DIMMED)).child(name(&words.paper, 19.0, theme.paper)))
-        .when_some(words.instead.clone(), |d, line| {
-            d.child(div().font(sub_font.clone()).text_size(px(sub_size)).text_color(theme.paper).child(SharedString::from(line)))
-        })
+        .child(tracked_section_title(words.output_title.into(), false, theme, window))
+        .child(name(&words.output, 19.0, theme.paper))
         .when(enabled, |d| {
             d.on_mouse_down(
                 MouseButton::Left,
@@ -247,17 +246,26 @@ mod tests {
     }
 
     #[test]
-    fn the_paper_card_says_what_scans_it_instead() {
+    fn the_output_card_swaps_to_the_active_scan_route() {
         let mut model = model();
         let words = card_words(&model);
-        assert_eq!((words.film.as_str(), words.paper.as_str(), words.instead.clone(), words.read_as.clone()), ("Kodak Portra 400", "Kodak Endura", None, None));
+        assert_eq!(
+            (words.film.as_str(), words.output_title, words.output.as_str(), words.scanned, words.read_as.clone()),
+            ("Kodak Portra 400", "Paper", "Kodak Endura", false, None)
+        );
+
         negs_app::json::set(&mut model.state.params, "lab_scan.active", json!(true));
         negs_app::json::set(&mut model.state.params, "lab_scan.scanner", json!("noritsu"));
-        assert_eq!(card_words(&model).instead.as_deref(), Some("scanned on Noritsu instead"));
+        let words = card_words(&model);
+        assert_eq!((words.output_title, words.output.as_str(), words.scanned), ("Lab Scanner", "Noritsu", true));
+
         negs_app::json::set(&mut model.state.params, "lab_scan.active", json!(false));
         negs_app::json::set(&mut model.state.params, "io.scan_film", json!(true));
-        assert_eq!(card_words(&model).instead.as_deref(), Some("scanned raw instead"));
+        let words = card_words(&model);
+        assert_eq!((words.output_title, words.output.as_str(), words.scanned), ("Film Scan", "Raw negative", true));
+
         model.state.film = "velvia".into();
-        assert_eq!(card_words(&model).instead.as_deref(), Some("the slide is scanned, not printed"));
+        let words = card_words(&model);
+        assert_eq!((words.output_title, words.output.as_str(), words.scanned), ("Film Scan", "Direct slide scan", true));
     }
 }

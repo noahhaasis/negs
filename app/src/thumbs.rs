@@ -27,7 +27,7 @@
 //!   GPUI's sprite atlas with `window.drop_image` before the next paint.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -211,10 +211,10 @@ fn make_thumb(mut bgra: Vec<u8>, width: u32, height: u32, stale: bool, cm: Optio
 // MARK: Arrivals
 
 enum Arrived {
-    Edited { key: String, thumb: Arc<Thumb>, read: Option<(PathBuf, ThumbSize)>, epoch: u64 },
+    Edited { item: Item, key: String, thumb: Arc<Thumb>, read: Option<(PathBuf, ThumbSize)>, epoch: u64 },
     Embedded { path: PathBuf, size: ThumbSize, thumb: Option<Arc<Thumb>>, epoch: u64 },
-    Headers { ratios: Vec<(PathBuf, f64)>, cloud_placeholders: Vec<PathBuf> },
-    Developed { key: String, path: PathBuf, thumb: Option<Arc<Thumb>>, found: bool, epoch: u64 },
+    Headers { ratios: Vec<(PathBuf, f64)>, edited_ratios: Vec<(Item, String, f64)>, cloud_placeholders: Vec<PathBuf> },
+    Developed { item: Item, key: String, thumb: Option<Arc<Thumb>>, found: bool, epoch: u64 },
     /// A cloud-only placeholder file skipped by the background develop worker.
     CloudSkipped { path: PathBuf, key: String },
     /// A developed thumbnail looked for on disk (its embedded preview
@@ -284,10 +284,10 @@ static WAKES: AtomicU64 = AtomicU64::new(0);
 
 /// `Host::thumbnail_filed`: the open photograph's thumbnail, filed from its
 /// preview as it was left; converted here, on the filing thread.
-pub fn filed_from_host(key: String, bgra: Vec<u8>, width: u32, height: u32) {
+pub fn filed_from_host(item: Item, key: String, bgra: Vec<u8>, width: u32, height: u32) {
     let (epoch, cm) = display();
     if let Some(thumb) = make_thumb(bgra, width, height, false, cm.as_deref()) {
-        deliver(Arrived::Edited { key, thumb, read: None, epoch });
+        deliver(Arrived::Edited { item, key, thumb, read: None, epoch });
     }
 }
 
@@ -356,7 +356,7 @@ pub fn unedited_look(model: &Model) -> Option<&str> {
 // MARK: The cache
 
 struct Job {
-    path: PathBuf,
+    item: Item,
     size: ThumbSize,
     /// Only the developed thumbnail on disk: the embedded one's shown.
     edited_only: bool,
@@ -382,6 +382,10 @@ pub struct Stats {
 pub struct Thumbs {
     embedded: [Lru<PathBuf, Arc<Thumb>>; 3],
     edited: Lru<String, Arc<Thumb>>,
+    /// Each item's most recently shown edited thumbnail, kept across edit saves
+    /// until the new key's thumbnail arrives so cropped/rotated/negative frames
+    /// never flash back to the raw embedded preview or jump in width.
+    last_edited: Lru<Item, Arc<Thumb>>,
     /// Each photograph's shape as its embedded preview has it.
     ratios: HashMap<PathBuf, f64>,
     /// Each photograph's shape from its header, read before its thumbnail
@@ -411,10 +415,15 @@ pub struct Thumbs {
     /// Cloud placeholders detected off the UI thread by `negs-headers`, so
     /// `pump` skips them immediately without spawning helpers or develop jobs.
     header_cloud: HashSet<PathBuf>,
-    /// Keys in `edited` whose aspect ratio overrides the photo's uncropped
-    /// `known` ratio (e.g. cropped/turned): if evicted from `edited`, layout
-    /// must re-run because `ratio()` falls back to `known`.
-    cropped_keys: HashSet<String>,
+    /// Remembered aspect ratios of developed thumbnails by key and by item,
+    /// kept across pixel LRU evictions and display profile changes so scrolling
+    /// never flips cropped/rotated/bordered photos back to their uncropped
+    /// ratio and triggers mid-scroll layout jumps.
+    edited_ratios: HashMap<String, f64>,
+    last_edited_ratios: HashMap<Item, f64>,
+    /// Keys of edited cells whose on-disk developed thumbnail header has
+    /// already been checked by `negs-headers`.
+    edited_headers_asked: HashSet<String>,
     /// Shown when the cache was emptied: they stay on screen until each is
     /// developed again (`emptyThumbnailCache`).
     redo: HashSet<String>,
@@ -450,6 +459,7 @@ impl Default for Thumbs {
         Self {
             embedded: [lru(ThumbSize::Strip), lru(ThumbSize::Medium), lru(ThumbSize::Large)],
             edited: Lru::new(160 << 20, 600),
+            last_edited: Lru::new(160 << 20, 600),
             ratios: HashMap::new(),
             header_ratios: HashMap::new(),
             headers_asked: HashSet::new(),
@@ -463,7 +473,9 @@ impl Default for Thumbs {
             failed: HashSet::new(),
             cloud_skipped: HashMap::new(),
             header_cloud: HashSet::new(),
-            cropped_keys: HashSet::new(),
+            edited_ratios: HashMap::new(),
+            last_edited_ratios: HashMap::new(),
+            edited_headers_asked: HashSet::new(),
             redo: HashSet::new(),
             helpers: vec![],
             busy: 0,
@@ -485,10 +497,45 @@ fn slot(size: ThumbSize) -> usize {
 }
 
 impl Thumbs {
-    /// The thumbnail to paint for `want` at `size`: its developed one, else
-    /// its embedded preview at this size or another.
+    /// The edited thumbnail currently representing `want`: the exact match for
+    /// `want.key`, else the last edited thumbnail shown for `want.item` while
+    /// its new key is being filed or developed.
+    fn edited_for(&self, want: &Want) -> Option<&Arc<Thumb>> {
+        let key = want.key.as_ref()?;
+        self.edited.peek(key).or_else(|| self.last_edited.peek(&want.item))
+    }
+
+    fn edited_ratio_for(&self, item: &Item, key: &String) -> Option<f64> {
+        self.edited
+            .peek(key)
+            .map(|t| t.ratio())
+            .or_else(|| self.edited_ratios.get(key).copied())
+            .or_else(|| self.last_edited.peek(item).map(|t| t.ratio()))
+            .or_else(|| self.last_edited_ratios.get(item).copied())
+    }
+
+    fn in_folder(&self, path: &Path) -> bool {
+        self.folder.as_ref().is_none_or(|f| path.parent().is_some_and(|p| negs_app::session::same_path(p, f)))
+    }
+
+    fn insert_edited(&mut self, item: Item, key: String, thumb: Arc<Thumb>) -> bool {
+        let known = self.ratios.get(&item.photo).or_else(|| self.header_ratios.get(&item.photo)).copied();
+        let old = self.edited_ratio_for(&item, &key).map(|r| rules::kept_ratio(known, r)).or(known);
+        let thumb_ratio = thumb.ratio();
+        let new = rules::kept_ratio(known, thumb_ratio);
+        self.edited_ratios.insert(key.clone(), thumb_ratio);
+        self.last_edited_ratios.insert(item.clone(), thumb_ratio);
+        let bytes = thumb.bytes();
+        self.edited.insert(key, thumb.clone(), bytes);
+        self.last_edited.insert(item, thumb, bytes);
+        old != Some(new)
+    }
+
+    /// The thumbnail to paint for `want` at `size`: its developed one (or the
+    /// last developed one shown for this item while a new edit is being filed),
+    /// else its embedded preview at this size or another.
     pub fn shown(&self, want: &Want, size: ThumbSize) -> Option<Arc<Thumb>> {
-        if let Some(t) = want.key.as_ref().and_then(|k| self.edited.peek(k)) {
+        if let Some(t) = self.edited_for(want) {
             return Some(t.clone());
         }
         let path = &want.item.photo;
@@ -502,8 +549,8 @@ impl Thumbs {
     pub fn ratio(&self, want: &Want) -> Option<f64> {
         let path = &want.item.photo;
         let known = self.ratios.get(path).or_else(|| self.header_ratios.get(path)).copied();
-        match want.key.as_ref().and_then(|k| self.edited.peek(k)) {
-            Some(t) => Some(rules::kept_ratio(known, t.ratio())),
+        match want.key.as_ref().and_then(|k| self.edited_ratio_for(&want.item, k)) {
+            Some(r) => Some(rules::kept_ratio(known, r)),
             None => known,
         }
     }
@@ -523,20 +570,16 @@ impl Thumbs {
     /// Lets every cached image go (each is released from the atlas at the
     /// next paint), and forgets what's being read.
     pub fn clear(&mut self) {
-        let had_edited = self.edited.keys().next().is_some();
         for lru in &mut self.embedded {
             lru.clear();
         }
         self.edited.clear();
-        self.cropped_keys.clear();
+        self.last_edited.clear();
         self.reading.clear();
         self.looked_up.clear();
         self.filing.clear();
         if let Some(queue) = &self.queue {
             queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        }
-        if had_edited {
-            self.ratio_revision += 1;
         }
         self.pump_exhausted = None;
         self.request_revision += 1;
@@ -578,6 +621,9 @@ impl Thumbs {
             self.ratios.clear();
             self.header_ratios.clear();
             self.headers_asked.clear();
+            self.edited_ratios.clear();
+            self.last_edited_ratios.clear();
+            self.edited_headers_asked.clear();
             self.unreadable.clear();
             self.cloud_skipped.clear();
             self.header_cloud.clear();
@@ -601,19 +647,38 @@ impl Thumbs {
         let now = display_epoch();
         self.revision += 1;
         let (ratios_changed, pump_freed) = match arrived {
-            Arrived::Headers { ratios, cloud_placeholders } => {
-                self.header_cloud.extend(cloud_placeholders);
+            Arrived::Headers { ratios, edited_ratios, cloud_placeholders } => {
+                for p in cloud_placeholders {
+                    if self.in_folder(&p) {
+                        self.header_cloud.insert(p);
+                    }
+                }
                 let mut changed = false;
                 for (path, ratio) in ratios {
+                    if !self.in_folder(&path) {
+                        continue;
+                    }
                     let prev = self.header_ratios.insert(path.clone(), ratio);
                     if !self.ratios.contains_key(&path) && prev != Some(ratio) {
                         changed = true;
                     }
                 }
+                for (item, key, ratio) in edited_ratios {
+                    if !self.in_folder(&item.photo) {
+                        continue;
+                    }
+                    let known = self.ratios.get(&item.photo).or_else(|| self.header_ratios.get(&item.photo)).copied();
+                    let old = self.edited_ratio_for(&item, &key).map(|r| rules::kept_ratio(known, r)).or(known);
+                    let new = rules::kept_ratio(known, ratio);
+                    self.edited_ratios.insert(key, ratio);
+                    self.last_edited_ratios.entry(item).or_insert(ratio);
+                    if old != Some(new) {
+                        changed = true;
+                    }
+                }
                 (changed, false)
             }
-            Arrived::Edited { key, thumb, read, epoch } => {
-                let path = read.as_ref().map(|(p, _)| p.clone());
+            Arrived::Edited { item, key, thumb, read, epoch } => {
                 let filed = read.is_none();
                 if let Some(read) = read {
                     self.reading.remove(&read);
@@ -625,35 +690,12 @@ impl Thumbs {
                     self.failed.remove(&key);
                     self.redo.remove(&key);
                 }
-                if epoch != now {
+                if epoch != now || !self.in_folder(&item.photo) {
                     self.stats.dropped_stale += 1;
                     return (false, false);
                 }
-                let mut changed = match path {
-                    Some(path) => {
-                        let known = self.ratios.get(&path).or_else(|| self.header_ratios.get(&path)).copied();
-                        let old = self.edited.peek(&key).map(|t| rules::kept_ratio(known, t.ratio())).or(known);
-                        let new = rules::kept_ratio(known, thumb.ratio());
-                        if known != Some(new) {
-                            self.cropped_keys.insert(key.clone());
-                        } else {
-                            self.cropped_keys.remove(&key);
-                        }
-                        old != Some(new)
-                    }
-                    // Filed from the open photograph (may have just been cropped/turned).
-                    None => {
-                        self.cropped_keys.insert(key.clone());
-                        true
-                    }
-                };
                 self.stats.read += 1;
-                let bytes = thumb.bytes();
-                for evicted in self.edited.insert_evicting(key, thumb, bytes) {
-                    if self.cropped_keys.remove(&evicted) {
-                        changed = true;
-                    }
-                }
+                let changed = self.insert_edited(item, key, thumb);
                 (changed, false)
             }
             Arrived::Missed { path, size } => {
@@ -684,7 +726,7 @@ impl Thumbs {
                     }
                 }
             }
-            Arrived::Developed { key, path, thumb, found, epoch } => {
+            Arrived::Developed { item, key, thumb, found, epoch } => {
                 self.busy = self.busy.saturating_sub(1);
                 self.developing.remove(&key);
                 self.redo.remove(&key);
@@ -694,22 +736,8 @@ impl Thumbs {
                     Some(thumb) => {
                         self.stats.developed += 1;
                         self.on_disk.insert(key.clone());
-                        if epoch == now {
-                            let known = self.ratios.get(&path).or_else(|| self.header_ratios.get(&path)).copied();
-                            let old = self.edited.peek(&key).map(|t| rules::kept_ratio(known, t.ratio())).or(known);
-                            let new = rules::kept_ratio(known, thumb.ratio());
-                            if known != Some(new) {
-                                self.cropped_keys.insert(key.clone());
-                            } else {
-                                self.cropped_keys.remove(&key);
-                            }
-                            changed = old != Some(new);
-                            let bytes = thumb.bytes();
-                            for evicted in self.edited.insert_evicting(key, thumb, bytes) {
-                                if self.cropped_keys.remove(&evicted) {
-                                    changed = true;
-                                }
-                            }
+                        if epoch == now && self.in_folder(&item.photo) {
+                            changed = self.insert_edited(item, key, thumb);
                         } else {
                             self.stats.dropped_stale += 1;
                         }
@@ -739,35 +767,65 @@ impl Thumbs {
     }
 
     /// Reads the shapes (and detects cloud-only placeholders) of `cells` not
-    /// known yet from their headers, nearest `centre` first, on a thread, a
-    /// batch at a time (`PhotoAspects.read`).
+    /// known yet from their headers — and for edited cells, from any cached
+    /// developed thumbnail header on disk — nearest `centre` first, on a
+    /// thread, a batch at a time (`PhotoAspects.read`).
     pub fn read_headers(&mut self, cells: &[crate::strip::Cell], centre: usize) {
-        let missing: Vec<(usize, PathBuf)> = cells
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| !self.ratios.contains_key(&c.want.item.photo) && !self.headers_asked.contains(&c.want.item.photo))
-            .map(|(i, c)| (i, c.want.item.photo.clone()))
-            .collect();
+        struct HeaderTask {
+            path: PathBuf,
+            read_source: bool,
+            edited: Option<(Item, String, Option<String>)>,
+        }
+        let mut missing: Vec<(usize, HeaderTask)> = Vec::new();
+        for (i, c) in cells.iter().enumerate() {
+            let path = &c.want.item.photo;
+            let read_source = !self.ratios.contains_key(path) && !self.headers_asked.contains(path);
+            let edited = (c.summary.edited || c.want.item.variant.is_some())
+                .then(|| c.want.key.as_ref())
+                .flatten()
+                .filter(|k| !self.edited.contains(*k) && !self.edited_ratios.contains_key(*k) && !self.edited_headers_asked.contains(*k))
+                .map(|k| (c.want.item.clone(), k.clone(), c.want.loose.clone()));
+            if read_source || edited.is_some() {
+                missing.push((i, HeaderTask { path: path.clone(), read_source, edited }));
+            }
+        }
         if missing.is_empty() {
             return;
         }
         let order = rules::outward(missing, centre);
-        self.headers_asked.extend(order.iter().cloned());
+        for task in &order {
+            if task.read_source {
+                self.headers_asked.insert(task.path.clone());
+            }
+            if let Some((_, key, _)) = &task.edited {
+                self.edited_headers_asked.insert(key.clone());
+            }
+        }
         let _ = std::thread::Builder::new().name("negs-headers".into()).spawn(move || {
             negs_app::thumbnail::com_thread();
+            let store = edited_store::thumbnails();
             for batch in order.chunks(rules::HEADER_BATCH) {
                 let mut ratios = Vec::new();
+                let mut edited_ratios = Vec::new();
                 let mut cloud_placeholders = Vec::new();
-                for p in batch {
-                    if negs_app::platform::is_cloud_placeholder(p) {
-                        cloud_placeholders.push(p.clone());
-                        continue;
+                for task in batch {
+                    if task.read_source {
+                        if negs_app::platform::is_cloud_placeholder(&task.path) {
+                            cloud_placeholders.push(task.path.clone());
+                        } else if let Some(r) = negs_app::thumbnail::header_ratio(&task.path) {
+                            ratios.push((task.path.clone(), r));
+                        }
                     }
-                    if let Some(r) = negs_app::thumbnail::header_ratio(p) {
-                        ratios.push((p.clone(), r));
+                    if let Some((item, key, loose)) = &task.edited {
+                        let found = store.contains(key).then(|| key.clone()).or_else(|| loose.as_deref().and_then(|l| store.previous(l)));
+                        if let Some(found) = found
+                            && let Some(r) = negs_app::thumbnail::header_ratio(&store.path(&found))
+                        {
+                            edited_ratios.push((item.clone(), key.clone(), r));
+                        }
                     }
                 }
-                deliver(Arrived::Headers { ratios, cloud_placeholders });
+                deliver(Arrived::Headers { ratios, edited_ratios, cloud_placeholders });
             }
         });
     }
@@ -784,7 +842,7 @@ impl Thumbs {
                 if let Some(key) = &job.key {
                     self.looked_up.remove(key);
                 }
-                self.reading.remove(&(job.path, job.size));
+                self.reading.remove(&(job.item.photo, job.size));
             } else {
                 kept.push(job);
             }
@@ -793,12 +851,15 @@ impl Thumbs {
         for want in wants {
             let path = &want.item.photo;
             let has_edited = want.key.as_ref().is_some_and(|k| self.edited.contains(k));
-            // The strip's (432) serves the grid's smaller size (384) as well.
-            let covered = ThumbSize::ALL.iter().any(|s| s.pixels() >= size.pixels() && self.embedded[slot(*s)].contains(path));
+            // The strip's (432) serves the grid's smaller size (384) as well;
+            // a previous edited thumbnail for this item already covers it too.
+            let covered = self.last_edited.contains(&want.item)
+                || ThumbSize::ALL.iter().any(|s| s.pixels() >= size.pixels() && self.embedded[slot(*s)].contains(path));
             if has_edited || self.unreadable.contains(path) {
                 continue;
             }
-            // Covered by an embedded preview: only its developed one, once.
+            // Covered by an embedded preview or a previous edited thumbnail:
+            // only check for the new developed thumbnail on disk, once.
             let edited_only = covered;
             if edited_only {
                 let Some(key) = &want.key else { continue };
@@ -812,7 +873,7 @@ impl Thumbs {
             if let Some(key) = &want.key {
                 self.looked_up.insert(key.clone());
             }
-            queued.push(Job { path: path.clone(), size, edited_only, key: want.key.clone(), loose: want.loose.clone() });
+            queued.push(Job { item: want.item.clone(), size, edited_only, key: want.key.clone(), loose: want.loose.clone() });
         }
         queue.ready.notify_all();
     }
@@ -954,6 +1015,7 @@ impl Thumbs {
 /// The developing request for `want`, made on the UI thread from its
 /// sidecar as it is now.
 struct DevelopJob {
+    item: Item,
     key: String,
     loose: Option<String>,
     source: PathBuf,
@@ -985,15 +1047,15 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
         command["crop"] = json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height, "angle": state.crop.angle});
     }
     let finish = negs_app::thumb_compose::Finish::of(&state, model.engine_paths().map(|p| p.data.clone()));
-    Some(DevelopJob { key, loose: want.loose.clone(), source: source.clone(), command, solve, raw: negs_app::model::is_raw(&source), finish })
+    Some(DevelopJob { item: want.item.clone(), key, loose: want.loose.clone(), source: source.clone(), command, solve, raw: negs_app::model::is_raw(&source), finish })
 }
 
 fn run_develop(engine: Arc<EngineClient>, mut job: DevelopJob, generation: u64) {
     let store = edited_store::thumbnails();
     let key = job.key.clone();
-    let path = job.source.clone();
+    let item = job.item.clone();
     let (epoch, cm) = display();
-    let finish = move |thumb: Option<Arc<Thumb>>, found: bool| deliver(Arrived::Developed { key, path, thumb, found, epoch });
+    let finish = move |thumb: Option<Arc<Thumb>>, found: bool| deliver(Arrived::Developed { item, key, thumb, found, epoch });
     if store.contains(&job.key) {
         return finish(None, true);
     }
@@ -1097,19 +1159,21 @@ fn read_one(job: Job) -> Arrived {
                     store.touch(&found);
                 }
                 if let Some(thumb) = make_thumb(bgra, w, h, stale, cm.as_deref()) {
-                    return Arrived::Edited { key: key.clone(), thumb, read: Some((job.path, job.size)), epoch };
+                    let path = job.item.photo.clone();
+                    return Arrived::Edited { item: job.item, key: key.clone(), thumb, read: Some((path, job.size)), epoch };
                 }
             }
         }
     }
+    let path = job.item.photo;
     if job.edited_only {
-        return Arrived::Missed { path: job.path, size: job.size };
+        return Arrived::Missed { path, size: job.size };
     }
-    if negs_app::platform::is_cloud_placeholder(&job.path) {
-        return Arrived::Embedded { path: job.path, size: job.size, thumb: None, epoch };
+    if negs_app::platform::is_cloud_placeholder(&path) {
+        return Arrived::Embedded { path, size: job.size, thumb: None, epoch };
     }
-    let thumb = negs_app::thumbnail::read(&job.path, job.size.pixels()).and_then(|(bgra, w, h)| make_thumb(bgra, w, h, false, cm.as_deref()));
-    Arrived::Embedded { path: job.path, size: job.size, thumb, epoch }
+    let thumb = negs_app::thumbnail::read(&path, job.size.pixels()).and_then(|(bgra, w, h)| make_thumb(bgra, w, h, false, cm.as_deref()));
+    Arrived::Embedded { path, size: job.size, thumb, epoch }
 }
 
 /// Zero-allocation iterator yielding indices in the exact order of
@@ -1408,7 +1472,7 @@ mod tests {
         thumbs.drain();
         let wakes = WAKES.load(Ordering::Relaxed);
         let workers: Vec<_> = (0..4)
-            .map(|_| std::thread::spawn(|| (0..50).for_each(|_| deliver(Arrived::Headers { ratios: vec![], cloud_placeholders: vec![] }))))
+            .map(|_| std::thread::spawn(|| (0..50).for_each(|_| deliver(Arrived::Headers { ratios: vec![], edited_ratios: vec![], cloud_placeholders: vec![] }))))
             .collect();
         workers.into_iter().for_each(|w| w.join().unwrap());
         std::thread::sleep(DELIVERY_WAIT * 4);
@@ -1419,7 +1483,7 @@ mod tests {
         assert!(!thumbs.drain().any);
         // Taken in early (another update drained them): the next result
         // wakes the UI thread again.
-        deliver(Arrived::Headers { ratios: vec![], cloud_placeholders: vec![] });
+        deliver(Arrived::Headers { ratios: vec![], edited_ratios: vec![], cloud_placeholders: vec![] });
         std::thread::sleep(DELIVERY_WAIT * 4);
         assert_eq!(WAKES.load(Ordering::Relaxed) - wakes, woken + 1);
         thumbs.drain();
@@ -1500,14 +1564,15 @@ mod tests {
         let _serial = serial();
         let mut thumbs = Thumbs::default();
         let path = PathBuf::from("/nonexistent/negs-test/DSC_0002.NEF");
-        thumbs.arrived(Arrived::Edited { key: "k2".into(), thumb: make_thumb(vec![5; 16], 2, 2, false, None).unwrap(), read: None, epoch: display_epoch() });
+        let item = Item::photo(&path);
+        thumbs.arrived(Arrived::Edited { item: item.clone(), key: "k2".into(), thumb: make_thumb(vec![5; 16], 2, 2, false, None).unwrap(), read: None, epoch: display_epoch() });
         assert!(thumbs.on_disk.contains("k2"));
         thumbs.emptied();
-        let want = Want { item: Item::photo(&path), key: Some("k2".into()), loose: None };
+        let want = Want { item: item.clone(), key: Some("k2".into()), loose: None };
         assert!(thumbs.shown(&want, ThumbSize::Strip).is_some(), "still shown");
         assert!(!thumbs.on_disk.contains("k2") && thumbs.redo.contains("k2"), "and due again");
         thumbs.busy = 1;
-        thumbs.arrived(Arrived::Developed { key: "k2".into(), path, thumb: make_thumb(vec![6; 16], 2, 2, false, None), found: false, epoch: display_epoch() });
+        thumbs.arrived(Arrived::Developed { item, key: "k2".into(), thumb: make_thumb(vec![6; 16], 2, 2, false, None), found: false, epoch: display_epoch() });
         assert!(!thumbs.redo.contains("k2") && thumbs.on_disk.contains("k2"), "developed again");
     }
 
@@ -1563,7 +1628,7 @@ mod tests {
         let want = Want { item: Item::photo(&path), key: Some("k".into()), loose: None };
         assert!((thumbs.ratio(&want).unwrap() - 1.5).abs() < 1e-9);
         // 512×341 rounds to 1.501…: the strip keeps 1.5, frames don't move.
-        thumbs.arrived(Arrived::Developed { key: "k".into(), path, thumb: make_thumb(vec![2; 512 * 341 * 4], 512, 341, false, None), found: false, epoch });
+        thumbs.arrived(Arrived::Developed { item: Item::photo(&path), key: "k".into(), thumb: make_thumb(vec![2; 512 * 341 * 4], 512, 341, false, None), found: false, epoch });
         assert_eq!(thumbs.shown(&want, ThumbSize::Strip).unwrap().width, 512);
         assert!((thumbs.ratio(&want).unwrap() - 1.5).abs() < 1e-9);
         assert_eq!(thumbs.busy, 0);
@@ -1624,7 +1689,7 @@ mod tests {
         let rev0 = thumbs.ratio_revision;
 
         // Header introduces initial ratio: bumps ratio_revision.
-        let (changed, freed) = thumbs.arrived(Arrived::Headers { ratios: vec![(path.clone(), 1.5)], cloud_placeholders: vec![] });
+        let (changed, freed) = thumbs.arrived(Arrived::Headers { ratios: vec![(path.clone(), 1.5)], edited_ratios: vec![], cloud_placeholders: vec![] });
         assert!(changed && !freed);
         assert_eq!(thumbs.ratio_revision, rev0 + 1);
 
@@ -1642,8 +1707,8 @@ mod tests {
         thumbs.busy = 1;
         thumbs.developing.insert("k1".into());
         let (changed, freed) = thumbs.arrived(Arrived::Developed {
+            item: Item::photo(&path),
             key: "k1".into(),
-            path: path.clone(),
             thumb: make_thumb(vec![2; 512 * 341 * 4], 512, 341, false, None),
             found: false,
             epoch,
@@ -1656,28 +1721,33 @@ mod tests {
         thumbs.busy = 1;
         thumbs.developing.insert("k2".into());
         let (changed, freed) = thumbs.arrived(Arrived::Developed {
+            item: Item::photo(&path),
             key: "k2".into(),
-            path: path.clone(),
             thumb: make_thumb(vec![3; 512 * 512 * 4], 512, 512, false, None),
             found: false,
             epoch,
         });
         assert!(changed && freed);
         assert_eq!(thumbs.ratio_revision, rev0 + 2);
-        assert!(thumbs.cropped_keys.contains("k2"));
+        assert_eq!(thumbs.edited_ratios.get("k2").copied(), Some(1.0));
 
-        // Evicting a cropped thumbnail from `edited` bumps ratio_revision; evicting uncropped ones does not.
+        // Evicting a cropped thumbnail's bitmap from `edited`/`last_edited` preserves its
+        // remembered edited ratio and MUST NOT bump ratio_revision (no mid-scroll relayout).
         thumbs.edited = Lru::new(160 << 20, 2);
+        thumbs.last_edited = Lru::new(160 << 20, 2);
         let rev_before_evict = thumbs.ratio_revision;
         let cropped_path = PathBuf::from("/scratch/cropped.jpg");
+        let cropped_want = Want { item: Item::photo(&cropped_path), key: Some("crop".into()), loose: None };
         thumbs.header_ratios.insert(cropped_path.clone(), 1.5);
         thumbs.arrived(Arrived::Edited {
+            item: Item::photo(&cropped_path),
             key: "crop".into(),
             thumb: make_thumb(vec![1; 4 * 4 * 4], 4, 4, false, None).unwrap(),
             read: Some((cropped_path, ThumbSize::Strip)),
             epoch,
         });
         assert_eq!(thumbs.ratio_revision, rev_before_evict + 1);
+        assert_eq!(thumbs.ratio(&cropped_want), Some(1.0));
         let plain_a = PathBuf::from("/scratch/plain-a.jpg");
         let plain_b = PathBuf::from("/scratch/plain-b.jpg");
         let plain_c = PathBuf::from("/scratch/plain-c.jpg");
@@ -1685,28 +1755,33 @@ mod tests {
             thumbs.header_ratios.insert(p.clone(), 1.5);
         }
         thumbs.arrived(Arrived::Edited {
+            item: Item::photo(&plain_a),
             key: "pa".into(),
             thumb: make_thumb(vec![1; 6 * 4 * 4], 6, 4, false, None).unwrap(),
             read: Some((plain_a, ThumbSize::Strip)),
             epoch,
         });
         assert_eq!(thumbs.ratio_revision, rev_before_evict + 1, "uncropped insert does not change ratio");
-        // Inserting `pb` evicts `crop` -> MUST bump ratio_revision.
+        // Inserting `pb` evicts `crop`'s bitmap, but its ratio stays 1.0 without bumping ratio_revision.
         thumbs.arrived(Arrived::Edited {
+            item: Item::photo(&plain_b),
             key: "pb".into(),
             thumb: make_thumb(vec![1; 6 * 4 * 4], 6, 4, false, None).unwrap(),
             read: Some((plain_b, ThumbSize::Strip)),
             epoch,
         });
-        assert_eq!(thumbs.ratio_revision, rev_before_evict + 2, "evicting cropped thumb bumps ratio_revision");
-        // Inserting `pc` evicts `pa` (uncropped) -> MUST NOT bump ratio_revision.
+        assert!(!thumbs.edited.contains(&"crop".to_string()), "cropped bitmap was evicted from LRU");
+        assert_eq!(thumbs.ratio(&cropped_want), Some(1.0), "cropped ratio remembered across bitmap eviction");
+        assert_eq!(thumbs.ratio_revision, rev_before_evict + 1, "evicting cropped bitmap does not trigger relayout");
+        // Inserting `pc` evicts `pa` (uncropped) -> also does not bump ratio_revision.
         thumbs.arrived(Arrived::Edited {
+            item: Item::photo(&plain_c),
             key: "pc".into(),
             thumb: make_thumb(vec![1; 6 * 4 * 4], 6, 4, false, None).unwrap(),
             read: Some((plain_c, ThumbSize::Strip)),
             epoch,
         });
-        assert_eq!(thumbs.ratio_revision, rev_before_evict + 2, "evicting uncropped thumb does not bump ratio_revision");
+        assert_eq!(thumbs.ratio_revision, rev_before_evict + 1, "evicting uncropped thumb does not bump ratio_revision");
 
         // CloudSkipped frees pump, clears developing, records cloud_skipped, does NOT bump ratio_revision.
         let rev_before_cloud = thumbs.ratio_revision;
@@ -1730,7 +1805,7 @@ mod tests {
         let cells = crate::strip::cells(&model, &[]);
         let mut thumbs = Thumbs::default();
         let cloud_paths: Vec<PathBuf> = cells.iter().map(|c| c.want.item.photo.clone()).collect();
-        thumbs.arrived(Arrived::Headers { ratios: vec![], cloud_placeholders: cloud_paths.clone() });
+        thumbs.arrived(Arrived::Headers { ratios: vec![], edited_ratios: vec![], cloud_placeholders: cloud_paths.clone() });
         assert_eq!(thumbs.header_cloud.len(), 5);
         if model.engine_paths().is_some() {
             thumbs.pump(&mut model, &cells, 0..5, None);
@@ -1761,9 +1836,103 @@ mod tests {
             negs_app::host::TestHost.after(delay, task);
         }
 
-        fn thumbnail_filed(&self, key: String, bgra: Vec<u8>, width: u32, height: u32) {
-            filed_from_host(key, bgra, width, height);
+        fn thumbnail_filed(&self, item: Item, key: String, bgra: Vec<u8>, width: u32, height: u32) {
+            filed_from_host(item, key, bgra, width, height);
         }
+    }
+
+    /// Regression test: editing a cropped or rotated negative changes its
+    /// thumbnail key on save. Until the new key's thumbnail is filed, the strip
+    /// and grid must keep showing the previous edited thumbnail and its cropped
+    /// aspect ratio rather than flashing back to the raw uncropped embedded
+    /// preview and jumping in width.
+    #[test]
+    fn editing_a_cropped_negative_keeps_its_previous_thumbnail_and_width_until_filed() {
+        let _serial = serial();
+        let mut thumbs = Thumbs::default();
+        let folder = PathBuf::from("/scratch/negatives");
+        let path = folder.join("DSC_0001.NEF");
+        let item = Item::photo(&path);
+        let duplicate = Item { photo: path.clone(), variant: Some("dup".into()) };
+        let epoch = display_epoch();
+        thumbs.set_folder(Some(folder.clone()));
+
+        // Raw 3:2 landscape DSLR scan of a vertical negative (embedded preview is 300×200).
+        thumbs.arrived(Arrived::Headers { ratios: vec![(path.clone(), 1.5)], edited_ratios: vec![], cloud_placeholders: vec![] });
+        thumbs.arrived(Arrived::Embedded {
+            path: path.clone(),
+            size: ThumbSize::Strip,
+            thumb: make_thumb(vec![10; 300 * 200 * 4], 300, 200, false, None),
+            epoch,
+        });
+
+        // Negative is auto-cropped & rotated 90° to 2:3 portrait (340×512) under key `k1`.
+        thumbs.arrived(Arrived::Edited {
+            item: item.clone(),
+            key: "k1".into(),
+            thumb: make_thumb(vec![20; 340 * 512 * 4], 340, 512, false, None).unwrap(),
+            read: None,
+            epoch,
+        });
+        let want_k1 = Want { item: item.clone(), key: Some("k1".into()), loose: None };
+        let portrait_ratio = 340.0 / 512.0;
+        assert_eq!(thumbs.shown(&want_k1, ThumbSize::Strip).unwrap().width, 340);
+        assert!((thumbs.ratio(&want_k1).unwrap() - portrait_ratio).abs() < 1e-9);
+        let rev_before_edit = thumbs.ratio_revision;
+
+        // User edits exposure -> sidecar saves -> key changes from `k1` to `k2`.
+        // Before `k2` is filed, `shown` and `ratio` must keep `k1` (NOT fall back to 300×200 / 1.5).
+        let want_k2 = Want { item: item.clone(), key: Some("k2".into()), loose: None };
+        let shown_mid_edit = thumbs.shown(&want_k2, ThumbSize::Strip).unwrap();
+        assert_eq!((shown_mid_edit.width, shown_mid_edit.height), (340, 512), "must not flash back to uncropped embedded preview");
+        assert!((thumbs.ratio(&want_k2).unwrap() - portrait_ratio).abs() < 1e-9, "strip width must not jump to raw scan aspect ratio");
+        assert_eq!(
+            rules::frame_width(thumbs.ratio(&want_k2)),
+            rules::frame_width(thumbs.ratio(&want_k1)),
+        );
+
+        // A duplicate of the same negative file has independent `last_edited` state.
+        let want_dup = Want { item: duplicate.clone(), key: Some("dup-k1".into()), loose: None };
+        assert_eq!(thumbs.shown(&want_dup, ThumbSize::Strip).unwrap().width, 300, "duplicate still uses embedded preview until its own edit is filed");
+        assert!((thumbs.ratio(&want_dup).unwrap() - 1.5).abs() < 1e-9);
+
+        // New edited thumbnail `k2` arrives with the same portrait crop: ratio_revision does not bump.
+        let (changed, _) = thumbs.arrived(Arrived::Edited {
+            item: item.clone(),
+            key: "k2".into(),
+            thumb: make_thumb(vec![30; 340 * 512 * 4], 340, 512, false, None).unwrap(),
+            read: None,
+            epoch,
+        });
+        assert!(!changed, "same crop aspect ratio after edit must not trigger strip relayout");
+        assert_eq!(thumbs.ratio_revision, rev_before_edit);
+        assert_eq!(thumbs.shown(&want_k2, ThumbSize::Strip).unwrap().width, 340);
+
+        // An actual crop change (to 1:1 square under `k3`) bumps ratio_revision once when filed.
+        let want_k3 = Want { item: item.clone(), key: Some("k3".into()), loose: None };
+        assert!((thumbs.ratio(&want_k3).unwrap() - portrait_ratio).abs() < 1e-9, "holds old ratio while k3 is filing");
+        let (changed, _) = thumbs.arrived(Arrived::Edited {
+            item: item.clone(),
+            key: "k3".into(),
+            thumb: make_thumb(vec![40; 512 * 512 * 4], 512, 512, false, None).unwrap(),
+            read: None,
+            epoch,
+        });
+        assert!(changed, "new crop aspect ratio updates layout once");
+        assert_eq!(thumbs.ratio_revision, rev_before_edit + 1);
+        assert!((thumbs.ratio(&want_k3).unwrap() - 1.0).abs() < 1e-9);
+
+        // Switching folders clears `last_edited` and ignores stale arrivals from the old folder.
+        thumbs.set_folder(Some(PathBuf::from("/scratch/other-roll")));
+        assert!(thumbs.shown(&want_k3, ThumbSize::Strip).is_none());
+        thumbs.arrived(Arrived::Edited {
+            item: item.clone(),
+            key: "k4".into(),
+            thumb: make_thumb(vec![50; 512 * 512 * 4], 512, 512, false, None).unwrap(),
+            read: None,
+            epoch,
+        });
+        assert!(thumbs.shown(&Want { item, key: Some("k4".into()), loose: None }, ThumbSize::Strip).is_none());
     }
 
     /// Reproduces opening a folder of photographs: the first photograph is open
@@ -1917,6 +2086,63 @@ mod tests {
             let _ = std::fs::remove_file(edited_store::thumbnails().path(key));
         }
         edited_store::thumbnails().set_engine(old_engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_headers_reads_cached_edited_thumbnail_ratio_upfront() {
+        let _serial = serial();
+        let dir = std::env::temp_dir().join(format!("negs-gpui-edited-headers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("DSC0001.jpg");
+        // Source photo is 3:2 landscape (90×60).
+        image::RgbImage::from_pixel(90, 60, image::Rgb([128, 128, 128])).save(&photo).unwrap();
+
+        // Its cached developed thumbnail is cropped to 1:1 square (64×64).
+        let key = format!("test-edited-hdr-{}", std::process::id());
+        let square = image::RgbaImage::from_pixel(64, 64, image::Rgba([128, 128, 128, 255]));
+        let jpeg = edited_store::jpeg(square.as_raw(), 64, 64, 512).unwrap();
+        edited_store::thumbnails().save(&jpeg, &key, None).unwrap();
+
+        let item = Item::photo(&photo);
+        let want = Want { item: item.clone(), key: Some(key.clone()), loose: None };
+        let cell = crate::strip::Cell {
+            want: want.clone(),
+            name: "DSC0001.jpg".into(),
+            summary: negs_library::Summary { edited: true, ..Default::default() },
+            open: false,
+            pair: false,
+        };
+
+        let mut thumbs = Thumbs::default();
+        thumbs.drain();
+        thumbs.set_folder(Some(dir.clone()));
+        thumbs.read_headers(&[cell], 0);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while thumbs.ratio(&want).is_none_or(|r| (r - 1.0).abs() > 1e-3) && std::time::Instant::now() < deadline {
+            thumbs.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            thumbs.ratio(&want).is_some_and(|r| (r - 1.0).abs() < 1e-3),
+            "read_headers must learn cropped ratio upfront from cached edited thumbnail, got {:?}",
+            thumbs.ratio(&want)
+        );
+        // Once the actual edited bitmap arrives later, ratio_revision must NOT bump again.
+        let rev_before = thumbs.ratio_revision;
+        let (changed, _) = thumbs.arrived(Arrived::Edited {
+            item,
+            key: key.clone(),
+            thumb: make_thumb(vec![1; 64 * 64 * 4], 64, 64, false, None).unwrap(),
+            read: Some((photo, ThumbSize::Medium)),
+            epoch: display_epoch(),
+        });
+        assert!(!changed, "loading cached edited bitmap after read_headers must not relayout");
+        assert_eq!(thumbs.ratio_revision, rev_before);
+
+        let _ = std::fs::remove_file(edited_store::thumbnails().path(&key));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

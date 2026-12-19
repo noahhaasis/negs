@@ -389,6 +389,7 @@ struct KeptDevelop {
 /// left (`saveOpenThumbnail`): composed and saved off the UI thread, then
 /// shown in the strip and grid at once.
 pub struct OpenThumbnail {
+    item: negs_library::Item,
     pixels: Arc<Vec<u8>>,
     width: u32,
     height: u32,
@@ -416,7 +417,7 @@ impl OpenThumbnail {
             let Some((bgra, w, h)) = crate::edited_store::decode(&jpeg) else { return };
             crate::trace::event("thumbnail_filed", || json!({"key": self.key, "width": w, "height": h}));
             let key = self.key;
-            host::thumbnail_filed(key, bgra, w, h);
+            host::thumbnail_filed(self.item, key, bgra, w, h);
             host::post(|model| model.dirty |= dirty::STRIP);
         });
     }
@@ -2470,7 +2471,7 @@ impl Model {
         let key = crate::edited_store::thumbnails().key(file, &item, look)?;
         let loose = crate::edited_store::Store::loose_key(file, &item, look);
         let finish = crate::thumb_compose::Finish::of(&self.state, self.engine_paths().map(|p| p.data.clone()));
-        Some(OpenThumbnail { pixels, width, height, wide, crop: self.state.crop, finish, key, loose })
+        Some(OpenThumbnail { item, pixels, width, height, wide, crop: self.state.crop, finish, key, loose })
     }
 
     /// The name `item`'s kept develop is filed under, with its edits as saved.

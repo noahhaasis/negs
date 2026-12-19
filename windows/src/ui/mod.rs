@@ -1496,7 +1496,7 @@ impl negs_app::host::Host for Win32Host {
         after(delay, move |app: &mut App| task(&mut app.model));
     }
 
-    fn thumbnail_filed(&self, key: String, bgra: Vec<u8>, width: u32, height: u32) {
+    fn thumbnail_filed(&self, _item: negs_library::Item, key: String, bgra: Vec<u8>, width: u32, height: u32) {
         post(move |app: &mut App| {
             app.thumbs.filed(key, bgra, width, height);
             app.model.dirty |= dirty::STRIP;

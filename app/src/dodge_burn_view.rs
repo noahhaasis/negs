@@ -48,8 +48,10 @@ const SLIDER_ROWS: usize = 60_100;
 
 /// What a press on the photograph began.
 enum Drag {
-    /// A stroke: the brush's path so far; ⌥ rubs out.
-    Paint { points: Vec<[f64; 2]>, erase: bool },
+    /// A stroke: the brush's path so far (`tail` holds the latest pointer
+    /// position below the step threshold so short zoomed-in strokes don't lose
+    /// their end); ⌥ rubs out.
+    Paint { points: Vec<[f64; 2]>, tail: Option<[f64; 2]>, erase: bool },
     /// A gradient or an oval being dragged out from `from`; `made` once it
     /// has moved far enough to be one.
     New { tool: Tool, from: Point, at: (f64, f64), made: Option<usize> },
@@ -356,7 +358,7 @@ pub fn press(app: &mut NegsApp, event: &MouseDownEvent, cx: &mut Context<NegsApp
                 // Rubbing out needs a brush adjustment to rub out of.
                 let erase = event.modifiers.alt;
                 if !erase || selected.is_some() {
-                    app.dodge_burn.drag = Some(Drag::Paint { points: vec![negs_app::repair::point(pressed)], erase });
+                    app.dodge_burn.drag = Some(Drag::Paint { points: vec![negs_app::repair::point(pressed)], tail: None, erase });
                 }
             }
             tool => {
@@ -399,10 +401,14 @@ pub fn drag_move(app: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<Neg
     let mut live: Option<(usize, Shape)> = None;
     let mut begin: Option<Shape> = None;
     match app.dodge_burn.drag.as_mut() {
-        Some(Drag::Paint { points, .. }) => {
+        Some(Drag::Paint { points, tail, .. }) => {
             let last = lie.to_screen(points[points.len() - 1]);
-            if (to.0 - last.0).hypot(to.1 - last.1) > (brush * 0.25).max(2.0) {
-                points.push(negs_app::repair::point(p));
+            let q = negs_app::repair::point(p);
+            if (to.0 - last.0).hypot(to.1 - last.1) > (brush * 0.25).clamp(2.0, 8.0) {
+                points.push(q);
+                *tail = None;
+            } else {
+                *tail = Some(q);
             }
         }
         Some(Drag::New { tool, from, at, made }) => {
@@ -496,7 +502,12 @@ pub fn end(app: &mut NegsApp, cx: &mut Context<NegsApp>) -> bool {
         app.model.prefs.save();
     } else {
         match app.dodge_burn.drag.take() {
-            Some(Drag::Paint { points, erase }) => app.model.paint(&points, erase),
+            Some(Drag::Paint { mut points, tail, erase }) => {
+                if let Some(q) = tail && points.last().copied() != Some(q) {
+                    points.push(q);
+                }
+                app.model.paint(&points, erase);
+            }
             Some(Drag::New { tool, made: Some(_), .. }) => {
                 app.model.end_adjustment_drag(if tool == Tool::Ellipse { "Oval" } else { "Gradient" });
             }
@@ -667,7 +678,7 @@ pub fn paint(app: &NegsApp, hovered: bool, window: &mut Window, hitbox: &gpui::H
     let pointer = shared.pointer.filter(|_| hovered || state.drag.is_some());
     let on_photo = pointer.is_some_and(|p| lie.on_photo(p));
     let moving = app.canvas.dragging_pan.is_some();
-    let over_label = pointer.and_then(|p| label_at(state, p)).filter(|_| on_photo);
+    let over_label = pointer.filter(|_| state.drag.is_none()).and_then(|p| label_at(state, p)).filter(|_| on_photo);
     let grip = pointer.filter(|_| state.drag.is_none()).and_then(|p| grip_at(model, &lie, p));
     let dragging = matches!(state.drag, Some(Drag::Grip { .. } | Drag::New { .. }));
     let painting = matches!(state.drag, Some(Drag::Paint { .. }));
@@ -689,7 +700,7 @@ pub fn paint(app: &NegsApp, hovered: bool, window: &mut Window, hitbox: &gpui::H
         Some(CursorStyle::Arrow).filter(|_| app.canvas.hot.is_none())
     };
     if let Some(cursor) = cursor {
-        window.set_cursor_style(cursor, hitbox);
+        crate::retouch_view::set_cursor(cursor, hovered, window, hitbox);
     }
     // Old masks go when the next frame paints.
     for image in state.drops.borrow_mut().drain(..) {
@@ -732,29 +743,43 @@ pub fn paint(app: &NegsApp, hovered: bool, window: &mut Window, hitbox: &gpui::H
                 words.push(word);
             }
         }
-        let r = lie.radius(model.burn_radius()).max(LEAST_RING);
         let soft = model.brush_softness();
-        if let Some(Drag::Paint { points, erase }) = &state.drag {
+        let (half, feather) = brush_rings(&lie, model.burn_radius(), soft);
+        if let Some(Drag::Paint { points, tail, erase }) = &state.drag {
             let tolerance = (model.burn_radius() * long(&lie) * 0.1).max(0.5);
-            let points = negs_app::repair::simplified(points, lie.photo, tolerance);
-            stroke(window, &outline(&screen(&points), r), 1.6, if *erase { cream } else { accent }, *erase);
+            let mut full = points.clone();
+            if let Some(q) = *tail && full.last().copied() != Some(q) {
+                full.push(q);
+            }
+            let points = negs_app::repair::simplified(&full, lie.photo, tolerance);
+            stroke(window, &outline(&screen(&points), half), 1.6, if *erase { cream } else { accent }, *erase);
         }
         if ring && let Some(p) = pointer {
-            let erase = state.erasing;
-            stroke(window, &outline(&[p], r), 1.3, cream, erase);
-            if soft > 0.02 && r * (1.0 - soft) > 2.0 {
-                stroke(window, &outline(&[p], r * (1.0 - soft)), 1.0, cream.opacity(0.6), true);
-            }
+            paint_brush_rings(window, p, half, feather, cream, state.erasing);
         } else if state.sliding.is_some_and(|(s, ..)| s != Slide::Strength) && brush && chosen.is_none_or(|i| model.adjustments()[i].tool() == Tool::Brush) {
             let shown = lie.rect.intersection(&lie.band);
             let middle = (shown.mid_x(), shown.mid_y());
-            stroke(window, &outline(&[middle], r), 1.3, cream, false);
-            if soft > 0.02 && r * (1.0 - soft) > 2.0 {
-                stroke(window, &outline(&[middle], r * (1.0 - soft)), 1.0, cream.opacity(0.6), true);
-            }
+            paint_brush_rings(window, middle, half, feather, cream, false);
         }
     });
     words
+}
+
+/// The brush's drawn radii on screen: its primary half-strength edge (matching
+/// both the live stroke and the committed outline) and, when softened, the
+/// outer zero-coverage feather edge.
+fn brush_rings(lie: &Lie, radius: f64, softness: f64) -> (f64, Option<f64>) {
+    let outer = lie.radius(radius).max(LEAST_RING);
+    let half = lie.radius(radius * (1.0 - softness * 0.5)).max(LEAST_RING);
+    let feather = (softness > 0.02 && outer - half > 2.0).then_some(outer);
+    (half, feather)
+}
+
+fn paint_brush_rings(window: &mut Window, at: (f64, f64), half: f64, feather: Option<f64>, cream: Hsla, erase: bool) {
+    stroke(window, &outline(&[at], half), 1.3, cream, erase);
+    if let Some(outer) = feather {
+        stroke(window, &outline(&[at], outer), 1.0, cream.opacity(0.55), true);
+    }
 }
 
 /// The chosen adjustment's lines: a brush's strokes, a gradient's two lines,
@@ -763,9 +788,8 @@ fn marks(window: &mut Window, lie: &Lie, a: &Adjustment, screen: &dyn Fn(&[[f64;
     match &a.shape {
         Shape::Brush { strokes } => {
             for s in strokes.iter().filter(|s| !s.erase) {
-                // Where it's at half strength.
-                let r = lie.radius(s.radius * (1.0 - s.softness * 0.5)).max(LEAST_RING);
-                stroke(window, &outline(&screen(&s.points), r), 1.6, accent, false);
+                let (half, _) = brush_rings(lie, s.radius, s.softness);
+                stroke(window, &outline(&screen(&s.points), half), 1.6, accent, false);
             }
         }
         Shape::Gradient { full, none } => {
@@ -1264,5 +1288,25 @@ mod tests {
     fn mask_burn_is_red_and_dodge_is_blue() {
         assert!(MASK_BURN.r > 0.7 && MASK_BURN.b < 0.4, "burn mask must stay red: {MASK_BURN:?}");
         assert!(MASK_DODGE.b > 0.8 && MASK_DODGE.r < 0.5, "dodge mask must stay blue: {MASK_DODGE:?}");
+    }
+
+    #[test]
+    fn brush_rings_align_half_strength_primary_and_outer_feather() {
+        let lie = lie();
+        // Hard brush: single ring at full radius (0.1 * 6000 * 0.1 = 60 pt), no feather ring.
+        let (half, feather) = brush_rings(&lie, 0.1, 0.0);
+        assert!((half - 60.0).abs() < 1e-9);
+        assert_eq!(feather, None);
+
+        // Soft brush (default 85%): primary ring at 50% coverage (0.575 * 60 = 34.5 pt),
+        // dashed outer ring at 0% coverage (60 pt).
+        let (half, feather) = brush_rings(&lie, 0.1, 0.85);
+        assert!((half - 34.5).abs() < 1e-9);
+        assert!((feather.unwrap() - 60.0).abs() < 1e-9);
+
+        // 100% softness still keeps a visible half-strength primary ring (never collapses to 0).
+        let (half, feather) = brush_rings(&lie, 0.1, 1.0);
+        assert!((half - 30.0).abs() < 1e-9);
+        assert!((feather.unwrap() - 60.0).abs() < 1e-9);
     }
 }

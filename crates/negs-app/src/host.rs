@@ -24,7 +24,7 @@ pub trait Host: Send + Sync + 'static {
     fn after(&self, delay: Duration, task: TimedModelTask);
 
     /// Delivers a newly filed edited thumbnail (BGRA pixels) to the strip/grid cache.
-    fn thumbnail_filed(&self, _key: String, _bgra: Vec<u8>, _width: u32, _height: u32) {}
+    fn thumbnail_filed(&self, _item: negs_library::Item, _key: String, _bgra: Vec<u8>, _width: u32, _height: u32) {}
 
     /// Notifies the UI that batch export progress or status changed.
     fn batch_refresh(&self) {}
@@ -89,8 +89,8 @@ pub fn after(delay: Duration, task: impl FnOnce(&mut Model) + 'static) {
     current().after(delay, Box::new(task));
 }
 
-pub fn thumbnail_filed(key: String, bgra: Vec<u8>, width: u32, height: u32) {
-    current().thumbnail_filed(key, bgra, width, height);
+pub fn thumbnail_filed(item: negs_library::Item, key: String, bgra: Vec<u8>, width: u32, height: u32) {
+    current().thumbnail_filed(item, key, bgra, width, height);
 }
 
 pub fn batch_refresh() {

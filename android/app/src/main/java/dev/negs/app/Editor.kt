@@ -1354,8 +1354,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
      * photographs) or "off". Only the lists: an edit or preset keeps its film.
      */
     var fotufilmFilms by mutableStateOf(prefs.getString("fotufilmFilms", "all").takeIf { it in FOTUFILM_FILMS } ?: "all"); private set
-    /** Settings › Show Negs-built films (web `showNegsBuilt`): off, they stay out of the lists. */
-    var showNegsBuilt by mutableStateOf(prefs.getBoolean("showNegsBuiltFilms", false)); private set
+    /** Settings › Show Negs-built films (web `showNegsBuilt`): on by default; off, they stay out of the lists. */
+    var showNegsBuilt by mutableStateOf(prefs.getBoolean("showNegsBuiltFilms", true)); private set
 
     fun chooseFotufilmFilms(choice: String) {
         if (choice !in FOTUFILM_FILMS) return

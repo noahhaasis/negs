@@ -7,7 +7,6 @@ const query = new URLSearchParams(location.search);
 // The app's path namespace (as web/sw.js): /try and /beta share one origin,
 // so their caches and channels carry it. "" for /try/ and the dev server.
 const NS = ((seg) => (seg && seg !== "try" ? `${seg}:` : ""))(new URL("./", location.href).pathname.split("/")[1]);
-const BETA = NS === "beta:";
 
 import { PREP_SECTIONS, SECTIONS, OUTPUT_SECTIONS, optionTitle, snap, formatValue } from "./controls.js";
 import { createView } from "./view.js";
@@ -920,9 +919,8 @@ function stockGroups(stocks, order, kind) {
 const FOTUFILM_FILMS = ["all", "datasheets", "off"];
 let fotufilmFilms = FOTUFILM_FILMS.find((choice) => choice === remembered("fotufilmFilms", "all")) ?? "all";
 // Settings › Show Negs-built films (macOS NegsBuiltFilms): the films and
-// print films Negs prepared itself from datasheets stay out of the lists
-// until shown.
-let showNegsBuilt = remembered("showNegsBuiltFilms", BETA) === true; // shown by default in the beta
+// print films Negs prepared itself from datasheets (on by default).
+let showNegsBuilt = remembered("showNegsBuiltFilms", true) !== false;
 const listsFotufilm = (s) => !s.fotufilm || fotufilmFilms === "all" || (fotufilmFilms === "datasheets" && s.manufacturer_data !== false);
 const listsFilm = (s) => listsFotufilm(s) && (showNegsBuilt || s.negs_built !== true);
 const listedFilms = () => films().filter((s) => listsFilm(s) || s.id === state.film);

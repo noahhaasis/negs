@@ -828,14 +828,118 @@ fn pad_region(
     }
 }
 
-/// True if a `RegionExact` tile's pixel density matches `effective_zoom` closely enough
+/// Source-buffer sampling geometry for one image slot (`Primary` or `Original`)
+/// mapped onto the photograph's reference display rectangle.
+///
+/// Interactive drag frames and quick preview frames have fewer pixels than
+/// `model.image_size`, while display layout (`effective_zoom`, `pan`,
+/// `last_image_rect`) stays anchored to the full photograph dimensions so the
+/// image never shrinks or jumps under the cursor while updating.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SlotView {
+    /// Oriented cropped dimensions of this slot's pixel buffer.
+    pic_w: u32,
+    pic_h: u32,
+    /// Physical screen pixels per pixel of this slot's oriented buffer.
+    zoom_x: f64,
+    zoom_y: f64,
+    /// Visible region of this slot's oriented buffer inside `band`.
+    visible_region: SourceRegion,
+    /// True when native source tiles (no downsampling) should be painted.
+    use_native: bool,
+}
+
+impl SlotView {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        pic_w: u32,
+        pic_h: u32,
+        photo_ox_phys: f64,
+        photo_oy_phys: f64,
+        photo_w_phys: f64,
+        photo_h_phys: f64,
+        band: Rect,
+        sf_f64: f64,
+        force_exact_fit: bool,
+    ) -> Self {
+        let pic_w = pic_w.max(1);
+        let pic_h = pic_h.max(1);
+        let zoom_x = photo_w_phys / pic_w as f64;
+        let zoom_y = photo_h_phys / pic_h as f64;
+        let vp_x0 = band.x * sf_f64;
+        let vp_y0 = band.y * sf_f64;
+        let vp_x1 = vp_x0 + band.width * sf_f64;
+        let vp_y1 = vp_y0 + band.height * sf_f64;
+        let sx0 = (((vp_x0 - photo_ox_phys) / zoom_x).floor() as i64)
+            .clamp(0, pic_w.saturating_sub(1) as i64) as u32;
+        let sy0 = (((vp_y0 - photo_oy_phys) / zoom_y).floor() as i64)
+            .clamp(0, pic_h.saturating_sub(1) as i64) as u32;
+        let sx1 = (((vp_x1 - photo_ox_phys) / zoom_x).ceil() as i64)
+            .clamp(sx0 as i64 + 1, pic_w as i64) as u32;
+        let sy1 = (((vp_y1 - photo_oy_phys) / zoom_y).ceil() as i64)
+            .clamp(sy0 as i64 + 1, pic_h as i64) as u32;
+        let photo_target_w = (photo_w_phys.round() as u32).max(1);
+        let photo_target_h = (photo_h_phys.round() as u32).max(1);
+        let use_native = !force_exact_fit
+            && (zoom_x.max(zoom_y) >= 0.999
+                || (pic_w <= photo_target_w && pic_h <= photo_target_h));
+        Self {
+            pic_w,
+            pic_h,
+            zoom_x,
+            zoom_y,
+            visible_region: SourceRegion {
+                x: sx0,
+                y: sy0,
+                width: (sx1 - sx0).max(1),
+                height: (sy1 - sy0).max(1),
+            },
+            use_native,
+        }
+    }
+}
+
+/// Reference oriented cropped dimensions of the displayed photograph.
+///
+/// For developed frames (including interactive drag frames and quick previews
+/// rendered at `interactive_scale < 1.0`), layout uses `model.image_size`
+/// (`photo_width × photo_height`) so the photograph stays the exact same size
+/// and position on screen across interactive and settled frames.
+fn reference_oriented_dimensions(
+    primary_w: u32,
+    primary_h: u32,
+    model_image_size: negs_app::crop::Size,
+    is_developed_frame: bool,
+    is_trial_stand_in: bool,
+    trial_photo_dims: (f64, f64),
+    orientation: Orientation,
+    crop: &CropSettings,
+    primary_crop: &CropSettings,
+) -> (u32, u32) {
+    if is_trial_stand_in {
+        let (tw, th) = oriented_cropped_dimensions(primary_w, primary_h, orientation, primary_crop);
+        let (sw, sh) = negs_app::tray_rules::stand_in_size((tw, th), trial_photo_dims);
+        ((sw.round() as u32).max(1), (sh.round() as u32).max(1))
+    } else if is_developed_frame && model_image_size.width > 0.0 && model_image_size.height > 0.0 {
+        oriented_cropped_dimensions(
+            model_image_size.width.round() as u32,
+            model_image_size.height.round() as u32,
+            orientation,
+            crop,
+        )
+    } else {
+        oriented_cropped_dimensions(primary_w, primary_h, orientation, crop)
+    }
+}
+
+/// True if a `RegionExact` tile's pixel density matches `(zoom_x, zoom_y)` closely enough
 /// to render 1:1 without noticeable scaling softness.
-fn region_scale_matches(region: SourceRegion, target_w: u32, target_h: u32, effective_zoom: f64) -> bool {
-    if region.width == 0 || region.height == 0 || effective_zoom <= 0.0 {
+fn region_scale_matches(region: SourceRegion, target_w: u32, target_h: u32, zoom_x: f64, zoom_y: f64) -> bool {
+    if region.width == 0 || region.height == 0 || zoom_x <= 0.0 || zoom_y <= 0.0 {
         return false;
     }
-    let sx = (target_w as f64 / region.width as f64) / effective_zoom;
-    let sy = (target_h as f64 / region.height as f64) / effective_zoom;
+    let sx = (target_w as f64 / region.width as f64) / zoom_x;
+    let sy = (target_h as f64 / region.height as f64) / zoom_y;
     (sx - 1.0).abs() < 0.004 && (sy - 1.0).abs() < 0.004
 }
 
@@ -843,14 +947,11 @@ fn region_scale_matches(region: SourceRegion, target_w: u32, target_h: u32, effe
 #[allow(clippy::too_many_arguments)]
 fn wanted_detail_spec(
     fit: bool,
-    effective_zoom: f64,
-    oriented_w: u32,
-    oriented_h: u32,
+    view: SlotView,
     target_w: u32,
     target_h: u32,
     fit_w: u32,
     fit_h: u32,
-    visible_region: SourceRegion,
     force_exact_fit: bool,
 ) -> DetailSpec {
     if force_exact_fit {
@@ -859,20 +960,19 @@ fn wanted_detail_spec(
             target_h: fit_h,
         };
     }
-    let use_native = effective_zoom >= 0.999 || (oriented_w <= target_w && oriented_h <= target_h);
-    if use_native {
-        let small_photo = oriented_w <= MAX_WHOLE_EXACT_DIM
-            && oriented_h <= MAX_WHOLE_EXACT_DIM
-            && (oriented_w as u64 * oriented_h as u64) <= MAX_WHOLE_EXACT_PIXELS;
+    if view.use_native {
+        let small_photo = view.pic_w <= MAX_WHOLE_EXACT_DIM
+            && view.pic_h <= MAX_WHOLE_EXACT_DIM
+            && (view.pic_w as u64 * view.pic_h as u64) <= MAX_WHOLE_EXACT_PIXELS;
         let region = if small_photo {
             SourceRegion {
                 x: 0,
                 y: 0,
-                width: oriented_w,
-                height: oriented_h,
+                width: view.pic_w,
+                height: view.pic_h,
             }
         } else {
-            pad_region(visible_region, oriented_w, oriented_h, 0.40, 128)
+            pad_region(view.visible_region, view.pic_w, view.pic_h, 0.40, 128)
         };
         return DetailSpec::RegionNative { region };
     }
@@ -883,9 +983,9 @@ fn wanted_detail_spec(
     if whole_compact {
         DetailSpec::WholeExact { target_w, target_h }
     } else {
-        let padded = pad_region(visible_region, oriented_w, oriented_h, 0.30, 64);
-        let tile_tw = ((padded.width as f64 * effective_zoom).round() as u32).max(1);
-        let tile_th = ((padded.height as f64 * effective_zoom).round() as u32).max(1);
+        let padded = pad_region(view.visible_region, view.pic_w, view.pic_h, 0.30, 64);
+        let tile_tw = ((padded.width as f64 * view.zoom_x).round() as u32).max(1);
+        let tile_th = ((padded.height as f64 * view.zoom_y).round() as u32).max(1);
         DetailSpec::RegionExact {
             region: padded,
             target_w: tile_tw,
@@ -899,8 +999,7 @@ fn slot_satisfies(
     slot: &ImageSlot,
     content: &ContentKey,
     wanted: &DetailSpec,
-    visible_region: SourceRegion,
-    effective_zoom: f64,
+    view: SlotView,
 ) -> bool {
     match wanted {
         DetailSpec::WholeExact { target_w, target_h } => {
@@ -909,15 +1008,15 @@ fn slot_satisfies(
         }
         DetailSpec::RegionNative { .. } => slot.detail.as_ref().is_some_and(|d| {
             &d.content == content
-                && matches!(d.spec, DetailSpec::RegionNative { region } if region_contains(region, visible_region))
+                && matches!(d.spec, DetailSpec::RegionNative { region } if region_contains(region, view.visible_region))
         }),
         DetailSpec::RegionExact { .. } => slot.detail.as_ref().is_some_and(|d| {
             &d.content == content
                 && matches!(
                     d.spec,
                     DetailSpec::RegionExact { region, target_w, target_h }
-                        if region_contains(region, visible_region)
-                            && region_scale_matches(region, target_w, target_h, effective_zoom)
+                        if region_contains(region, view.visible_region)
+                            && region_scale_matches(region, target_w, target_h, view.zoom_x, view.zoom_y)
                 )
         }),
     }
@@ -1048,14 +1147,11 @@ fn resolve_slot(
     border: Option<BorderSettings>,
     film: &str,
     fit: bool,
-    effective_zoom: f64,
-    oriented_w: u32,
-    oriented_h: u32,
+    view: SlotView,
     target_w: u32,
     target_h: u32,
     fit_w: u32,
     fit_h: u32,
-    visible_region: SourceRegion,
     force_exact_fit: bool,
     in_motion: bool,
     profile: &DisplayColorProfile,
@@ -1071,14 +1167,11 @@ fn resolve_slot(
 
     let wanted = wanted_detail_spec(
         fit,
-        effective_zoom,
-        oriented_w,
-        oriented_h,
+        view,
         target_w,
         target_h,
         fit_w,
         fit_h,
-        visible_region,
         force_exact_fit,
     );
 
@@ -1136,7 +1229,7 @@ fn resolve_slot(
 
     // Check whether cached textures already satisfy the current frame.
     let slot = canvas.slot_mut(slot_kind);
-    let satisfied = slot_satisfies(slot, &content, &wanted, visible_region, effective_zoom);
+    let satisfied = slot_satisfies(slot, &content, &wanted, view);
     let has_in_flight = slot.in_flight.is_some();
 
     if !satisfied && !has_in_flight {
@@ -1500,6 +1593,7 @@ pub fn render_canvas(
                 let (
                     developed_pic,
                     original_pic,
+                    model_image_size,
                     is_developed_frame,
                     is_trial_stand_in,
                     is_filed_stand_in,
@@ -1563,6 +1657,7 @@ pub fn render_canvas(
                     (
                         primary,
                         original,
+                        this.model.image_size,
                         is_dev,
                         is_trial,
                         is_stand_in,
@@ -1594,23 +1689,17 @@ pub fn render_canvas(
                 } else {
                     crop
                 };
-                let (oriented_w, oriented_h) = if is_trial_stand_in {
-                    let (tw, th) = oriented_cropped_dimensions(
-                        primary_pic.width,
-                        primary_pic.height,
-                        orientation,
-                        &primary_crop,
-                    );
-                    let (sw, sh) = negs_app::tray_rules::stand_in_size((tw, th), trial_photo_dims);
-                    ((sw.round() as u32).max(1), (sh.round() as u32).max(1))
-                } else {
-                    oriented_cropped_dimensions(
-                        primary_pic.width,
-                        primary_pic.height,
-                        orientation,
-                        &crop,
-                    )
-                };
+                let (oriented_w, oriented_h) = reference_oriented_dimensions(
+                    primary_pic.width,
+                    primary_pic.height,
+                    model_image_size,
+                    is_developed_frame,
+                    is_trial_stand_in,
+                    trial_photo_dims,
+                    orientation,
+                    &crop,
+                    &primary_crop,
+                );
                 let active_border = border.and_then(|b| {
                     b.shown(oriented_w, oriented_h)
                         .filter(|s| matches!(s.style, BorderStyle::Solid | BorderStyle::Keyline))
@@ -1682,36 +1771,39 @@ pub fn render_canvas(
                     photo_h_phys / sf_f64,
                 );
 
-                // Always compute the visible source region of the oriented photo in `band`
-                // (used for both >= 100% native tiles and large zoomed < 100% exact tiles).
-                let visible_region = {
-                    let vp_x0 = band.x * sf_f64;
-                    let vp_y0 = band.y * sf_f64;
-                    let vp_x1 = vp_x0 + band.width * sf_f64;
-                    let vp_y1 = vp_y0 + band.height * sf_f64;
-
-                    let sx0 = (((vp_x0 - photo_ox_phys) / effective_zoom).floor() as i64)
-                        .clamp(0, oriented_w.saturating_sub(1) as i64)
-                        as u32;
-                    let sy0 = (((vp_y0 - photo_oy_phys) / effective_zoom).floor() as i64)
-                        .clamp(0, oriented_h.saturating_sub(1) as i64)
-                        as u32;
-                    let sx1 = (((vp_x1 - photo_ox_phys) / effective_zoom).ceil() as i64)
-                        .clamp(sx0 as i64 + 1, oriented_w as i64)
-                        as u32;
-                    let sy1 = (((vp_y1 - photo_oy_phys) / effective_zoom).ceil() as i64)
-                        .clamp(sy0 as i64 + 1, oriented_h as i64)
-                        as u32;
-                    SourceRegion {
-                        x: sx0,
-                        y: sy0,
-                        width: (sx1 - sx0).max(1),
-                        height: (sy1 - sy0).max(1),
-                    }
-                };
-                let use_native = !is_trial_stand_in
-                    && (effective_zoom >= 0.999
-                        || (oriented_w <= target_w && oriented_h <= target_h));
+                // Per-slot source sampling geometry onto the reference photo rectangle
+                // (so lower-res interactive/quick frames stay anchored without shrinking or jumping).
+                let (primary_pic_w, primary_pic_h) = oriented_cropped_dimensions(
+                    primary_pic.width,
+                    primary_pic.height,
+                    orientation,
+                    &primary_crop,
+                );
+                let primary_view = SlotView::new(
+                    primary_pic_w,
+                    primary_pic_h,
+                    photo_ox_phys,
+                    photo_oy_phys,
+                    photo_w_phys,
+                    photo_h_phys,
+                    band,
+                    sf_f64,
+                    is_trial_stand_in,
+                );
+                let original_view = original_pic.as_ref().map(|orig_pic| {
+                    let (ow, oh) = oriented_cropped_dimensions(orig_pic.width, orig_pic.height, orientation, &crop);
+                    SlotView::new(
+                        ow,
+                        oh,
+                        photo_ox_phys,
+                        photo_oy_phys,
+                        photo_w_phys,
+                        photo_h_phys,
+                        band,
+                        sf_f64,
+                        false,
+                    )
+                });
                 let band_size = (
                     (band.width * sf_f64).round().max(1.0) as u32,
                     (band.height * sf_f64).round().max(1.0) as u32,
@@ -1808,14 +1900,11 @@ pub fn render_canvas(
                             active_border,
                             &film,
                             fit,
-                            effective_zoom,
-                            oriented_w,
-                            oriented_h,
+                            primary_view,
                             target_w,
                             target_h,
                             fit_w,
                             fit_h,
-                            visible_region,
                             is_trial_stand_in,
                             in_motion,
                             &profile,
@@ -1826,7 +1915,7 @@ pub fn render_canvas(
                     };
 
                     let orig = if need_original {
-                        if let Some(orig_pic) = original_pic.as_ref() {
+                        if let (Some(orig_pic), Some(orig_view)) = (original_pic.as_ref(), original_view) {
                             resolve_slot(
                                 &mut this.canvas,
                                 ImageSlotKind::Original,
@@ -1837,14 +1926,11 @@ pub fn render_canvas(
                                 active_border,
                                 &film,
                                 fit,
-                                effective_zoom,
-                                oriented_w,
-                                oriented_h,
+                                orig_view,
                                 target_w,
                                 target_h,
                                 fit_w,
                                 fit_h,
-                                visible_region,
                                 false,
                                 in_motion,
                                 &profile,
@@ -1915,14 +2001,14 @@ pub fn render_canvas(
                         }
                     };
 
-                    let paint_slot = |window: &mut Window, (whole, detail): &(Option<CachedWhole>, Option<CachedDetail>)| {
+                    let paint_slot = |window: &mut Window, (whole, detail): &(Option<CachedWhole>, Option<CachedDetail>), view: SlotView| {
                         if hide_photo {
                             return;
                         }
                         if let Some(d) = detail {
                             match d.spec {
                                 DetailSpec::WholeExact { target_w: ew, target_h: eh }
-                                    if !use_native =>
+                                    if !view.use_native =>
                                 {
                                     let b = physical_rect_to_dip_bounds(
                                         slot_ox_phys,
@@ -1945,15 +2031,15 @@ pub fn render_canvas(
                                     region,
                                     target_w: ew,
                                     target_h: eh,
-                                } if !use_native
-                                    && region_contains(region, visible_region)
-                                    && region_scale_matches(region, ew, eh, effective_zoom) =>
+                                } if !view.use_native
+                                    && region_contains(region, view.visible_region)
+                                    && region_scale_matches(region, ew, eh, view.zoom_x, view.zoom_y) =>
                                 {
                                     paint_border_quads(window);
-                                    let tile_ox = photo_ox_phys + region.x as f64 * effective_zoom;
-                                    let tile_oy = photo_oy_phys + region.y as f64 * effective_zoom;
-                                    let tile_w = region.width as f64 * effective_zoom;
-                                    let tile_h = region.height as f64 * effective_zoom;
+                                    let tile_ox = photo_ox_phys + region.x as f64 * view.zoom_x;
+                                    let tile_oy = photo_oy_phys + region.y as f64 * view.zoom_y;
+                                    let tile_w = region.width as f64 * view.zoom_x;
+                                    let tile_h = region.height as f64 * view.zoom_y;
                                     let b = physical_rect_to_dip_bounds(
                                         tile_ox,
                                         tile_oy,
@@ -1971,8 +2057,8 @@ pub fn render_canvas(
                                     );
                                     return;
                                 }
-                                DetailSpec::RegionNative { region } if use_native => {
-                                    let covers_visible = region_contains(region, visible_region);
+                                DetailSpec::RegionNative { region } if view.use_native => {
+                                    let covers_visible = region_contains(region, view.visible_region);
                                     if !covers_visible {
                                         if let Some(w) = whole {
                                             let wb = physical_rect_to_dip_bounds(
@@ -1996,11 +2082,11 @@ pub fn render_canvas(
                                     } else {
                                         paint_border_quads(window);
                                     }
-                                    let tile_ox = photo_ox_phys + region.x as f64 * effective_zoom;
-                                    let tile_oy = photo_oy_phys + region.y as f64 * effective_zoom;
-                                    let tile_w = region.width as f64 * effective_zoom;
-                                    let tile_h = region.height as f64 * effective_zoom;
-                                    let exact = ((effective_zoom - 1.0).abs() < 1e-4)
+                                    let tile_ox = photo_ox_phys + region.x as f64 * view.zoom_x;
+                                    let tile_oy = photo_oy_phys + region.y as f64 * view.zoom_y;
+                                    let tile_w = region.width as f64 * view.zoom_x;
+                                    let tile_h = region.height as f64 * view.zoom_y;
+                                    let exact = ((view.zoom_x - 1.0).abs() < 1e-4 && (view.zoom_y - 1.0).abs() < 1e-4)
                                         .then_some((region.width, region.height));
                                     let b = physical_rect_to_dip_bounds(
                                         tile_ox, tile_oy, tile_w, tile_h, exact, sf_f64,
@@ -2040,10 +2126,12 @@ pub fn render_canvas(
                         window.paint_quad(fill(photo_bounds, gpui::black()));
                     }
                     if split_mode {
-                        paint_slot(window, &primary_slot);
+                        paint_slot(window, &primary_slot, primary_view);
                         let div_x =
                             photo_bounds.origin.x + photo_bounds.size.width * split_fraction;
-                        if original_slot.0.is_some() || original_slot.1.is_some() {
+                        if let Some(orig_view) = original_view
+                            && (original_slot.0.is_some() || original_slot.1.is_some())
+                        {
                             let left_mask = Bounds {
                                 origin: bounds.origin,
                                 size: size(
@@ -2054,7 +2142,7 @@ pub fn render_canvas(
                             window.with_content_mask(
                                 Some(ContentMask { bounds: left_mask }),
                                 |window| {
-                                    paint_slot(window, &original_slot);
+                                    paint_slot(window, &original_slot, orig_view);
                                 },
                             );
                         }
@@ -2082,13 +2170,15 @@ pub fn render_canvas(
                             gpui::BorderStyle::Solid,
                         ));
                     } else if before_after {
-                        if original_slot.0.is_some() || original_slot.1.is_some() {
-                            paint_slot(window, &original_slot);
+                        if let Some(orig_view) = original_view
+                            && (original_slot.0.is_some() || original_slot.1.is_some())
+                        {
+                            paint_slot(window, &original_slot, orig_view);
                         } else {
-                            paint_slot(window, &primary_slot);
+                            paint_slot(window, &primary_slot, primary_view);
                         }
                     } else {
-                        paint_slot(window, &primary_slot);
+                        paint_slot(window, &primary_slot, primary_view);
                     }
                     // The film border over the photograph, stretched to the
                     // document while a sharper one is built.
@@ -2998,28 +3088,77 @@ mod tests {
     #[test]
     fn wanted_detail_spec_avoids_oversized_whole_resamples() {
         let vis = SourceRegion { x: 1800, y: 1200, width: 1600, height: 1000 };
+        let view = |z: f64, use_native: bool| SlotView {
+            pic_w: 6000,
+            pic_h: 4000,
+            zoom_x: z,
+            zoom_y: z,
+            visible_region: vis,
+            use_native,
+        };
         // At Fit, always exact whole document.
         assert_eq!(
-            wanted_detail_spec(true, 0.3, 6000, 4000, 1800, 1200, 1800, 1200, vis, false),
+            wanted_detail_spec(true, view(0.3, false), 1800, 1200, 1800, 1200, false),
             DetailSpec::WholeExact { target_w: 1800, target_h: 1200 }
         );
         // Zoomed to 0.85× on a 24MP photo (5100×3400 whole doc) -> visible-region exact tile.
-        match wanted_detail_spec(false, 0.85, 6000, 4000, 5100, 3400, 1800, 1200, vis, false) {
+        match wanted_detail_spec(false, view(0.85, false), 5100, 3400, 1800, 1200, false) {
             DetailSpec::RegionExact { region, target_w, target_h } => {
                 assert!(region_contains(region, vis));
                 assert!(target_w < 5100 && target_h < 3400);
-                assert!(region_scale_matches(region, target_w, target_h, 0.85));
+                assert!(region_scale_matches(region, target_w, target_h, 0.85, 0.85));
             }
             other => panic!("expected RegionExact, got {other:?}"),
         }
         // Zoomed >= 1.0 -> native region tile covering visible region with margin.
-        match wanted_detail_spec(false, 1.5, 6000, 4000, 9000, 6000, 1800, 1200, vis, false) {
+        match wanted_detail_spec(false, view(1.5, true), 9000, 6000, 1800, 1200, false) {
             DetailSpec::RegionNative { region } => {
                 assert!(region_contains(region, vis));
                 assert!(region.width > vis.width && region.height > vis.height);
             }
             other => panic!("expected RegionNative, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn interactive_frame_keeps_reference_layout_size_and_maps_tiles_one_to_one() {
+        let crop = CropSettings::default();
+        let full = negs_app::crop::Size::new(6000.0, 4000.0);
+        // A 0.5× interactive drag frame of a 6000×4000 photograph stays 6000×4000 in layout
+        // coordinates (never shrinking to 3000×2000 * 0.5 = 1500×1000 under the cursor).
+        let (ref_w, ref_h) = reference_oriented_dimensions(
+            3000,
+            2000,
+            full,
+            true,
+            false,
+            (0.0, 0.0),
+            Orientation::default(),
+            &crop,
+            &crop,
+        );
+        assert_eq!((ref_w, ref_h), (6000, 4000));
+
+        // Zoomed to 0.5× (photo is 3000×2000 physical px), the 3000×2000 drag buffer maps 1:1.
+        let band = Rect::new(0.0, 54.0, 1000.0, 600.0);
+        let sf = 2.0;
+        let photo_w_phys = ref_w as f64 * 0.5;
+        let photo_h_phys = ref_h as f64 * 0.5;
+        let photo_ox_phys = band.mid_x() * sf - photo_w_phys * 0.5;
+        let photo_oy_phys = band.mid_y() * sf - photo_h_phys * 0.5;
+        let view = SlotView::new(3000, 2000, photo_ox_phys, photo_oy_phys, photo_w_phys, photo_h_phys, band, sf, false);
+        assert!((view.zoom_x - 1.0).abs() < 1e-9);
+        assert!((view.zoom_y - 1.0).abs() < 1e-9);
+        assert!(view.use_native);
+        assert!(view.visible_region.x + view.visible_region.width <= 3000);
+        assert!(view.visible_region.y + view.visible_region.height <= 2000);
+        // Painting the visible region lands on the exact same physical pixels as the settled frame.
+        let settled_view = SlotView::new(6000, 4000, photo_ox_phys, photo_oy_phys, photo_w_phys, photo_h_phys, band, sf, false);
+        assert!((settled_view.zoom_x - 0.5).abs() < 1e-9);
+        assert_eq!(
+            (view.pic_w as f64 * view.zoom_x).round(),
+            (settled_view.pic_w as f64 * settled_view.zoom_x).round(),
+        );
     }
 
     #[test]
