@@ -453,26 +453,26 @@ fn lab_slider_default(facts: &InspectorFacts, path: &str) -> Option<f64> {
         } else if positive {
             match scanner { "frontier" => 1.06, "noritsu" => 0.98, _ => 1.0 }
         } else {
-            match scanner { "frontier" => 1.46, "noritsu" => 1.24, _ => 1.32 }
+            match scanner { "frontier" => 1.40, "noritsu" => 1.24, _ => 1.32 }
         }),
         "lab_scan.tuning.shoulder" => Some(if bw {
             match scanner { "frontier" => 1.6, "noritsu" => 2.5, _ => 2.2 }
         } else if positive {
             match scanner { "frontier" => 2.2, "noritsu" => 2.8, _ => 3.0 }
         } else {
-            match scanner { "frontier" => 1.5, "noritsu" => 2.6, _ => 2.2 }
+            match scanner { "frontier" => 1.45, "noritsu" => 2.6, _ => 2.2 }
         }),
         "lab_scan.tuning.toe" => Some(if bw {
             match scanner { "frontier" => 3.0, "noritsu" => 1.5, _ => 2.2 }
         } else if positive {
             match scanner { "frontier" => 2.8, "noritsu" => 2.2, _ => 3.0 }
         } else {
-            match scanner { "frontier" => 3.2, "noritsu" => 1.45, _ => 2.2 }
+            match scanner { "frontier" => 3.4, "noritsu" => 1.45, _ => 2.2 }
         }),
         "lab_scan.tuning.saturation" => Some(if bw || positive {
             1.0
         } else {
-            match scanner { "frontier" => 1.22, "noritsu" => 1.10, _ => 1.0 }
+            match scanner { "frontier" => 1.0, "noritsu" => 1.10, _ => 1.0 }
         }),
         "lab_scan.tuning.sat_damping" => Some(if bw {
             0.0
@@ -500,28 +500,28 @@ fn lab_slider_default(facts: &InspectorFacts, path: &str) -> Option<f64> {
         } else if positive {
             match scanner { "frontier" => 0.10, _ => 0.0 }
         } else {
-            match scanner { "frontier" => 0.25, "noritsu" => 0.15, _ => 0.0 }
+            match scanner { "frontier" => 0.0, "noritsu" => 0.15, _ => 0.0 }
         }),
         "lab_scan.tuning.highlight_desat" => Some(if bw {
             0.0
         } else if positive {
             match scanner { "frontier" => 0.08, _ => 0.0 }
         } else {
-            match scanner { "frontier" => 0.20, "noritsu" => 0.10, _ => 0.0 }
+            match scanner { "frontier" => 0.0, "noritsu" => 0.10, _ => 0.0 }
         }),
         "lab_scan.tuning.white" => Some(if bw {
             match scanner { "frontier" => 0.97, "noritsu" => 0.99, _ => 0.985 }
         } else if positive {
             match scanner { "frontier" => 0.985, _ => 0.995 }
         } else {
-            match scanner { "frontier" => 0.965, "noritsu" => 0.99, _ => 0.98 }
+            match scanner { "frontier" => 0.988, "noritsu" => 0.99, _ => 0.98 }
         }),
         "lab_scan.tuning.black" => Some(if bw {
             match scanner { "frontier" => 0.0010, "noritsu" => 0.0045, _ => 0.0020 }
         } else if positive {
             match scanner { "frontier" => 0.0015, "noritsu" => 0.002, _ => 0.001 }
         } else {
-            match scanner { "frontier" => 0.0010, "noritsu" => 0.0045, _ => 0.0020 }
+            match scanner { "frontier" => 0.0030, "noritsu" => 0.0045, _ => 0.0020 }
         }),
         _ => None,
     }

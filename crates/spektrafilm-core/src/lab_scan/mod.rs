@@ -14,6 +14,7 @@
 //! 5. **Output:** convert linear Rec.709 → output colour space, then run the
 //!    existing gamut compression, scanner blur/denoise/USM, and output curve.
 
+pub mod frontier_lut;
 pub mod look;
 pub mod lut;
 pub mod meter;
@@ -30,7 +31,8 @@ use spektrafilm_math::precision::from_f64;
 use crate::gamut_compression::OutputGamutCompress;
 use crate::params::{LabKeysParams, RuntimeParams};
 use crate::pipeline::Pipeline;
-use look::{hypertone_phi, FilmKind, ScannerLook, HYPERTONE_MAX_GAIN, MIDGRAY};
+use frontier_lut::{FrontierColorLut, FRONTIER_LUT_EMAX, FRONTIER_LUT_STEPS};
+use look::{hypertone_phi, FilmKind, ScannerColorLut, ScannerLook, HYPERTONE_MAX_GAIN, MIDGRAY};
 use lut::LabExposureLut;
 use meter::LabMeter;
 
@@ -233,10 +235,14 @@ pub struct OwnedLabScanGpu {
     pub is_slide: bool,
     pub is_bw: bool,
     pub sat_in_film: bool,
+    pub has_color_lut: bool,
     pub lut_rgba: Vec<f32>,
     pub lut_steps: u32,
     pub lut_min: [f32; 3],
     pub lut_inv: [f32; 3],
+    pub color_lut_rgba: &'static [f32],
+    pub color_lut_steps: u32,
+    pub color_lut_emax: f32,
     pub total_offset: [f32; 3],
     pub gamma: f32,
     pub midtone_contrast: f32,
@@ -288,16 +294,31 @@ impl OwnedLabScanGpu {
             ),
             None => (true, vec![0.0f32; 4], 1, [0.0; 3], [0.0; 3]),
         };
+        let (has_color_lut, color_lut_rgba, color_lut_steps, color_lut_emax) =
+            if !pixel.look.is_bw && pixel.look.color_lut == ScannerColorLut::Frontier350 {
+                (
+                    true,
+                    FrontierColorLut::global().gpu_rgba_f32(),
+                    FRONTIER_LUT_STEPS as u32,
+                    FRONTIER_LUT_EMAX as f32,
+                )
+            } else {
+                (false, &[][..], 1, 1.0)
+            };
         let (full_w, full_h, tile_ox, tile_oy) = tile.unwrap_or((width, height, 0, 0));
         let f3 = |v: [f64; 3]| v.map(|x| x as f32);
         Self {
             is_slide,
             is_bw: pixel.look.is_bw,
             sat_in_film: pixel.look.sat_in_film,
+            has_color_lut,
             lut_rgba,
             lut_steps,
             lut_min,
             lut_inv,
+            color_lut_rgba,
+            color_lut_steps,
+            color_lut_emax,
             total_offset: f3(pixel.total_offset),
             gamma: pixel.look.gamma as f32,
             midtone_contrast: pixel.look.midtone_contrast as f32,
@@ -336,10 +357,14 @@ impl OwnedLabScanGpu {
             is_slide: self.is_slide,
             is_bw: self.is_bw,
             sat_in_film: self.sat_in_film,
+            has_color_lut: self.has_color_lut,
             lut_rgba: &self.lut_rgba,
             lut_steps: self.lut_steps,
             lut_min: self.lut_min,
             lut_inv: self.lut_inv,
+            color_lut_rgba: self.color_lut_rgba,
+            color_lut_steps: self.color_lut_steps,
+            color_lut_emax: self.color_lut_emax,
             total_offset: self.total_offset,
             gamma: self.gamma,
             midtone_contrast: self.midtone_contrast,

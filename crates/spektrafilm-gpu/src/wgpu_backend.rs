@@ -6216,6 +6216,7 @@ fn build_post_scan_state(
 struct LabScanState {
     _lut_buf: wgpu::Buffer,
     _guide_buf: wgpu::Buffer,
+    _color_lut_buf: wgpu::Buffer,
     job: DispatchJob,
 }
 
@@ -6271,18 +6272,22 @@ fn build_lab_scan_state(
     let flags = u32::from(ls.is_slide)
         | (u32::from(clamp_output) << 1)
         | (u32::from(ls.sat_in_film) << 2)
-        | (u32::from(ls.is_bw) << 3);
+        | (u32::from(ls.is_bw) << 3)
+        | (u32::from(ls.has_color_lut) << 4);
+    let color_lut_steps = ls.color_lut_steps.max(2);
+    let color_lut_emax = ls.color_lut_emax.max(1e-6);
+    let color_lut_scale = (color_lut_steps - 1) as f32 / color_lut_emax;
     let uniform = LabScanUniform {
         dims: [width, height, ls.full_w, ls.full_h],
         tile_flags: [ls.tile_ox, ls.tile_oy, ls.lut_steps.max(2), flags],
-        guide_dims: [ls.guide_w, ls.guide_h, 0, 0],
+        guide_dims: [ls.guide_w, ls.guide_h, color_lut_steps, 0],
         lut_min_mid: [ls.lut_min[0], ls.lut_min[1], ls.lut_min[2], ls.guide_mid],
         lut_inv_ht: [ls.lut_inv[0], ls.lut_inv[1], ls.lut_inv[2], ls.hypertone],
         offset_gamma: [ls.total_offset[0], ls.total_offset[1], ls.total_offset[2], ls.gamma],
         curve: [ls.s_white, ls.s_black, ls.p_s, ls.p_t],
         tone_sat: [ls.midtone_contrast, ls.white, ls.black, ls.subtractive_sat],
         protect_drain: [ls.sat_damping, ls.skin_protect, ls.blue_protect, ls.shadow_desat],
-        extra: [ls.highlight_desat, 0.0, 0.0, 0.0],
+        extra: [ls.highlight_desat, color_lut_emax, color_lut_scale, 0.0],
         matrix: [pad3(ls.matrix[0]), pad3(ls.matrix[1]), pad3(ls.matrix[2])],
         shadow_tint: pad3(ls.shadow_tint),
         midtone_tint: pad3(ls.midtone_tint),
@@ -6297,6 +6302,7 @@ fn build_lab_scan_state(
             wgpu::BufferBindingType::Uniform,
             wgpu::BufferBindingType::Storage { read_only: true },
             wgpu::BufferBindingType::Storage { read_only: false },
+            wgpu::BufferBindingType::Storage { read_only: true },
             wgpu::BufferBindingType::Storage { read_only: true },
             wgpu::BufferBindingType::Storage { read_only: true },
         ],
@@ -6318,6 +6324,12 @@ fn build_lab_scan_state(
         contents: bytemuck::cast_slice(guide_slice),
         usage: wgpu::BufferUsages::STORAGE,
     });
+    let color_lut_slice = if ls.color_lut_rgba.is_empty() { &[0.0f32; 4][..] } else { ls.color_lut_rgba };
+    let color_lut_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("lab_scan_color_lut"),
+        contents: bytemuck::cast_slice(color_lut_slice),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("lab_scan_bg"),
         layout: &pipe.layout,
@@ -6327,11 +6339,13 @@ fn build_lab_scan_state(
             wgpu::BindGroupEntry { binding: 2, resource: dst.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 3, resource: lut_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 4, resource: guide_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 5, resource: color_lut_buf.as_entire_binding() },
         ],
     });
     LabScanState {
         _lut_buf: lut_buf,
         _guide_buf: guide_buf,
+        _color_lut_buf: color_lut_buf,
         job: DispatchJob {
             _params_buf: params_buf,
             pipeline: pipe,

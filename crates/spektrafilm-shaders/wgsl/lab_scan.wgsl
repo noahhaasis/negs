@@ -16,9 +16,10 @@ struct LabScanUniform {
     // [width, height, full_w, full_h]
     dims: vec4<u32>,
     // [tile_ox, tile_oy, lut_steps, flags]
-    // bit 0 = is_slide, bit 1 = clamp_output, bit 2 = sat_in_film, bit 3 = is_bw
+    // bit 0 = is_slide, bit 1 = clamp_output, bit 2 = sat_in_film, bit 3 = is_bw,
+    // bit 4 = has_color_lut
     tile_flags: vec4<u32>,
-    // [guide_w, guide_h, 0, 0]
+    // [guide_w, guide_h, color_lut_steps, 0]
     guide_dims: vec4<u32>,
     // [lut_min.xyz, guide_mid]
     lut_min_mid: vec4<f32>,
@@ -32,7 +33,7 @@ struct LabScanUniform {
     tone_sat: vec4<f32>,
     // [sat_damping, skin_protect, blue_protect, shadow_desat]
     protect_drain: vec4<f32>,
-    // [highlight_desat, 0, 0, 0]
+    // [highlight_desat, color_lut_emax, color_lut_scale, 0]
     extra: vec4<f32>,
     matrix: array<vec4<f32>, 3>,
     shadow_tint: vec4<f32>,
@@ -47,8 +48,10 @@ struct LabScanUniform {
 @group(0) @binding(2) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(3) var<storage, read> lut: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> guide: array<f32>;
+@group(0) @binding(5) var<storage, read> color_lut: array<vec4<f32>>;
 
 const MIDGRAY: f32 = 0.18;
+const LOG10_2: f32 = 0.3010299956639812;
 const MIDTONE_CONTRAST_WIDTH: f32 = 1.5;
 const SAT_DAMPING_REF_STOPS: f32 = 1.2;
 const HIGHLIGHT_DRAIN_STOPS: f32 = 1.2;
@@ -103,6 +106,53 @@ fn tetra_interp(cmy: vec3<f32>) -> vec3<f32> {
     }
 }
 
+fn color_lut_at(size: u32, i: u32, j: u32, k: u32) -> vec3<f32> {
+    return color_lut[(i * size + j) * size + k].xyz;
+}
+
+fn tetra_interp_color(d: vec3<f32>) -> vec3<f32> {
+    let size = p.guide_dims.z;
+    let max_idx = f32(size - 1u);
+    let q = clamp(d * p.extra.z, vec3<f32>(0.0), vec3<f32>(max_idx));
+    let i0 = min(u32(floor(q.x)), size - 2u);
+    let j0 = min(u32(floor(q.y)), size - 2u);
+    let k0 = min(u32(floor(q.z)), size - 2u);
+    let fr = q.x - f32(i0);
+    let fg = q.y - f32(j0);
+    let fb = q.z - f32(k0);
+
+    let c000 = color_lut_at(size, i0, j0, k0);
+    let c111 = color_lut_at(size, i0 + 1u, j0 + 1u, k0 + 1u);
+
+    if fr > fg {
+        if fg > fb {
+            let c100 = color_lut_at(size, i0 + 1u, j0, k0);
+            let c110 = color_lut_at(size, i0 + 1u, j0 + 1u, k0);
+            return c000 + fr * (c100 - c000) + fg * (c110 - c100) + fb * (c111 - c110);
+        } else if fr > fb {
+            let c100 = color_lut_at(size, i0 + 1u, j0, k0);
+            let c101 = color_lut_at(size, i0 + 1u, j0, k0 + 1u);
+            return c000 + fr * (c100 - c000) + fb * (c101 - c100) + fg * (c111 - c101);
+        } else {
+            let c001 = color_lut_at(size, i0, j0, k0 + 1u);
+            let c101 = color_lut_at(size, i0 + 1u, j0, k0 + 1u);
+            return c000 + fb * (c001 - c000) + fr * (c101 - c001) + fg * (c111 - c101);
+        }
+    } else if fb > fg {
+        let c001 = color_lut_at(size, i0, j0, k0 + 1u);
+        let c011 = color_lut_at(size, i0, j0 + 1u, k0 + 1u);
+        return c000 + fb * (c001 - c000) + fg * (c011 - c001) + fr * (c111 - c011);
+    } else if fb > fr {
+        let c010 = color_lut_at(size, i0, j0 + 1u, k0);
+        let c011 = color_lut_at(size, i0, j0 + 1u, k0 + 1u);
+        return c000 + fg * (c010 - c000) + fb * (c011 - c010) + fr * (c111 - c011);
+    } else {
+        let c010 = color_lut_at(size, i0, j0 + 1u, k0);
+        let c110 = color_lut_at(size, i0 + 1u, j0 + 1u, k0);
+        return c000 + fg * (c010 - c000) + fr * (c110 - c010) + fb * (c111 - c110);
+    }
+}
+
 fn sample_guide(u: f32, v: f32) -> f32 {
     let gw = p.guide_dims.x;
     let gh = p.guide_dims.y;
@@ -144,6 +194,18 @@ fn soft_clip(x: f32) -> f32 {
         let r = pow(a / sb, pt);
         return -a / pow(1.0 + r, 1.0 / pt);
     }
+}
+
+fn shoulder_slope(x: f32) -> f32 {
+    let gx = p.offset_gamma.w * x;
+    if gx <= 0.0 {
+        return 1.0;
+    }
+    let sw = p.curve.x;
+    let ps = p.curve.z;
+    let u = min(gx / sw, 100.0);
+    let r = pow(u, ps);
+    return pow(1.0 + r, -(1.0 + 1.0 / ps));
 }
 
 fn cbrt_signed(x: f32) -> f32 {
@@ -219,6 +281,7 @@ fn main(
     let clamp_out = (p.tile_flags.w & 2u) != 0u;
     let sat_in_film = (p.tile_flags.w & 4u) != 0u;
     let is_bw = (p.tile_flags.w & 8u) != 0u;
+    let has_color_lut = (p.tile_flags.w & 16u) != 0u;
 
     var raw_stops: vec3<f32>;
     if is_slide {
@@ -268,13 +331,25 @@ fn main(
             + w_hl * p.highlight_tint.xyz;
     }
 
-    // 4. Base soft-clip tone curve -> linear Rec.709 RGB.
+    // 4. Base soft-clip tone curve -> linear Rec.709 RGB (via bundled colour
+    //    LUT when enabled).
     let s_tinted = s + tint_off;
-    let y_base = vec3<f32>(
-        MIDGRAY * exp2(soft_clip(s_tinted.x)),
-        MIDGRAY * exp2(soft_clip(s_tinted.y)),
-        MIDGRAY * exp2(soft_clip(s_tinted.z)),
+    let f_base = vec3<f32>(
+        soft_clip(s_tinted.x),
+        soft_clip(s_tinted.y),
+        soft_clip(s_tinted.z),
     );
+    var y_base = MIDGRAY * exp2(f_base);
+    if !is_bw && has_color_lut {
+        let d = max((vec3<f32>(p.curve.x) - f_base) * LOG10_2, vec3<f32>(0.0));
+        var rgb_rel = tetra_interp_color(d);
+        let emax = p.extra.y;
+        let beyond = (max(d.x - emax, 0.0) + max(d.y - emax, 0.0) + max(d.z - emax, 0.0)) / 3.0;
+        if beyond > 0.0 {
+            rgb_rel = rgb_rel * pow(10.0, -beyond);
+        }
+        y_base = rgb_rel * p.tone_sat.y;
+    }
 
     var rec709 = y_base;
     let white = p.tone_sat.y;
@@ -311,19 +386,23 @@ fn main(
             }
 
             if k_eff > 1.0 {
+                let d_base = -log2(max(y_base, vec3<f32>(1e-6)));
+                let d_white = -log2(max(white, 1e-6));
+                let d_black = -log2(max(black, 1e-6));
                 if sat_in_film {
-                    let s_max = max(s.x, max(s.y, s.z));
-                    let s_sat = vec3<f32>(s_max) - k_eff * (vec3<f32>(s_max) - s) + tint_off;
-                    rec709 = vec3<f32>(
-                        MIDGRAY * exp2(soft_clip(s_sat.x)),
-                        MIDGRAY * exp2(soft_clip(s_sat.y)),
-                        MIDGRAY * exp2(soft_clip(s_sat.z)),
+                    let f_s = vec3<f32>(
+                        soft_clip(s.x),
+                        soft_clip(s.y),
+                        soft_clip(s.z),
                     );
+                    let d_un = d_base + (f_base - f_s);
+                    let d_un_min = min(d_un.x, min(d_un.y, d_un.z));
+                    let s_max = max(s.x, max(s.y, s.z));
+                    let excess_hl = (k_eff - 1.0) * shoulder_slope(s_max);
+                    let d_sat = clamp(d_base + excess_hl * (d_un - vec3<f32>(d_un_min)), vec3<f32>(d_white), vec3<f32>(d_black));
+                    rec709 = exp2(-d_sat);
                 } else {
-                    let d_base = -log2(max(y_base, vec3<f32>(1e-6)));
                     let d_min = min(d_base.x, min(d_base.y, d_base.z));
-                    let d_white = -log2(max(white, 1e-6));
-                    let d_black = -log2(max(black, 1e-6));
                     let d_sat = clamp(vec3<f32>(d_min) + k_eff * (d_base - vec3<f32>(d_min)), vec3<f32>(d_white), vec3<f32>(d_black));
                     rec709 = exp2(-d_sat);
                 }

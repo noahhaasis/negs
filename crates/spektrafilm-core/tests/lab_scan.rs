@@ -391,11 +391,12 @@ fn lab_scan_midtone_contrast_is_monotone_and_pins_midgrey() {
                 p.lab_scan.midtone_contrast = clicks;
                 let look = ScannerLook::resolve(&p.lab_scan, kind);
 
-                // Mid-grey must stay pinned at 0.18 linear (and strictly neutral).
+                // Mid-grey must stay pinned at 0.18 linear (within 33³ linear LUT
+                // chord tolerance ~0.0005) and strictly neutral.
                 let mid = look.apply([0.0; 3]);
                 for c in 0..3 {
                     assert!(
-                        (mid[c] - 0.18).abs() < 1e-4 || kind.is_bw(),
+                        (mid[c] - 0.18).abs() < 1e-3 || kind.is_bw(),
                         "mid-grey drifted on {scanner:?}/{kind:?} clicks={clicks}: {mid:?}"
                     );
                 }
@@ -812,6 +813,7 @@ fn lab_scan_high_iso_grain_with_skin_and_blue_protection_has_no_speckle_inflatio
 
     let mut p_un = base_lab_params(LabScannerModel::Frontier);
     p_un.film_render.grain.active = true;
+    p_un.lab_scan.tuning.saturation = Some(1.30);
     p_un.lab_scan.tuning.skin_protect = Some(0.0);
     p_un.lab_scan.tuning.blue_protect = Some(0.0);
     let mut p_pr = p_un.clone();
@@ -840,5 +842,145 @@ fn lab_scan_high_iso_grain_with_skin_and_blue_protection_has_no_speckle_inflatio
     assert!(
         ch_skin_pr <= ch_skin_un * 1.10 && ch_blue_pr <= ch_blue_un * 1.10,
         "protection should not inflate Oklab chroma speckle: skin {ch_skin_un:.5}->{ch_skin_pr:.5}, blue {ch_blue_un:.5}->{ch_blue_pr:.5}"
+    );
+}
+
+#[test]
+fn lab_scan_sat_in_film_rolls_off_highlights_into_pastels() {
+    let make = |sat: f32, sat_in_film: bool| {
+        let mut p = base_lab_params(LabScannerModel::Frontier);
+        p.lab_scan.tuning.saturation = Some(sat);
+        p.lab_scan.tuning.sat_in_film = Some(sat_in_film);
+        p.lab_scan.tuning.shadow_tint = Some([0.0; 3]);
+        p.lab_scan.tuning.midtone_tint = Some([0.0; 3]);
+        p.lab_scan.tuning.highlight_tint = Some([0.0; 3]);
+        ScannerLook::resolve(&p.lab_scan, FilmKind::ColorNegative)
+    };
+
+    let look_base = make(1.0, false);
+    let look_post = make(1.35, false);
+    let look_film = make(1.35, true);
+
+    // Across bright highlights climbing onto the shoulder, sat_in_film must
+    // yield strictly less chroma than post-curve saturation (pastel roll-off),
+    // while staying at or above the unsaturated base and strictly subtractive.
+    let mut prev_excess_ratio = f64::INFINITY;
+    for level in [1.0, 2.0, 3.0, 4.0] {
+        let patches = [
+            [level + 0.6, level, level],
+            [level, level + 0.6, level],
+            [level, level, level + 0.6],
+            [level + 0.5, level + 0.25, level],
+        ];
+        let mut level_ratio_sum = 0.0;
+        for patch in patches {
+            let y_base = look_base.apply(patch);
+            let y_post = look_post.apply(patch);
+            let y_film = look_film.apply(patch);
+            let c_base = oklab_chroma(y_base);
+            let c_post = oklab_chroma(y_post);
+            let c_film = oklab_chroma(y_film);
+            assert!(
+                c_film > c_base && c_film < c_post,
+                "highlight {patch:?} should roll off between base ({c_base:.5}) and post-curve ({c_post:.5}), got {c_film:.5}"
+            );
+            assert!(
+                luma709(y_film) <= luma709(y_base) + 1e-9,
+                "sat_in_film must stay subtractive on {patch:?}: {:.5} vs {:.5}",
+                luma709(y_film),
+                luma709(y_base)
+            );
+            level_ratio_sum += (c_film - c_base) / (c_post - c_base);
+        }
+        let mean_ratio = level_ratio_sum / patches.len() as f64;
+        assert!(
+            mean_ratio < prev_excess_ratio,
+            "highlight saturation taper must decrease with exposure: level={level}, ratio={mean_ratio:.3} vs prev={prev_excess_ratio:.3}"
+        );
+        prev_excess_ratio = mean_ratio;
+    }
+
+    // In shadows (s_max <= 0, untinted), sat_in_film matches post-curve deepening.
+    for shadow in [[-1.0, -1.6, -1.8], [-1.8, -1.1, -1.7], [-1.6, -1.5, -0.9]] {
+        let y_post = look_post.apply(shadow);
+        let y_film = look_film.apply(shadow);
+        for c in 0..3 {
+            assert!(
+                (y_film[c] - y_post[c]).abs() < 1e-9,
+                "untinted shadow {shadow:?} should match post-curve: {y_film:?} vs {y_post:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn frontier_color_lut_preserves_neutral_grey_axis_and_turns_red_and_green_hues() {
+    use spektrafilm_core::lab_scan::frontier_lut::FrontierColorLut;
+
+    let lut = FrontierColorLut::global();
+    // 1. Grey axis neutrality and luminance Y(LUT(d, d, d)) = 10^-d across 0..=3.6 D.
+    let mut prev_y = f64::INFINITY;
+    for i in 0..=36 {
+        let d = i as f64 * 0.1;
+        let rgb = lut.lookup([d, d, d]);
+        let spread = rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2]);
+        assert!(spread < 1e-5, "Frontier LUT grey axis not neutral at D={d:.1}: {rgb:?}");
+        let y = luma709(rgb);
+        let expected = 10f64.powf(-d);
+        let log_err = (y.max(1e-12).log10() - expected.log10()).abs();
+        assert!(
+            log_err < 5e-3,
+            "Frontier LUT luminance drifted at D={d:.1}: got {y:.6}, expected {expected:.6}"
+        );
+        assert!(y < prev_y, "Frontier LUT non-monotone past D={d:.1}: {y} >= {prev_y}");
+        prev_y = y;
+    }
+
+    // 2. Frontier ScannerLook keeps neutral greys neutral across -6..+6 stops even with low black floor.
+    let mut p = base_lab_params(LabScannerModel::Frontier);
+    p.lab_scan.tuning.black = Some(0.0002);
+    let look_low_black = ScannerLook::resolve(&p.lab_scan, FilmKind::ColorNegative);
+    let mut prev = -1.0;
+    for i in -24..=24 {
+        let s = i as f64 * 0.25;
+        let rgb = look_low_black.apply([s; 3]);
+        let spread = rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2]);
+        assert!(spread < 1e-4, "Frontier grey lost neutrality at s={s}: {rgb:?}");
+        let y = luma709(rgb);
+        assert!(y > prev, "Frontier non-monotone at s={s} with black=0.0002: {y} <= {prev}");
+        prev = y;
+    }
+
+    // 3. Signature Frontier 350/370 hue turns vs achromatic baseline (same tone curve, no colour LUT):
+    //    warm red/skin shifts counter-clockwise (higher Oklab hue, toward golden-orange),
+    //    and yellow-green foliage shifts counter-clockwise (higher Oklab hue, toward emerald).
+    let oklab_hue_deg = |rgb: [f64; 3]| {
+        let l = (0.4121764592 * rgb[0] + 0.5362739743 * rgb[1] + 0.0514403723 * rgb[2]).cbrt();
+        let m = (0.2119091996 * rgb[0] + 0.6807178710 * rgb[1] + 0.1073998439 * rgb[2]).cbrt();
+        let s = (0.0883448141 * rgb[0] + 0.2818539631 * rgb[1] + 0.6302808688 * rgb[2]).cbrt();
+        let a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+        let b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+        b.atan2(a).to_degrees().rem_euclid(360.0)
+    };
+    let frontier = ScannerLook::base(LabScannerModel::Frontier, FilmKind::ColorNegative);
+    let mut flat_ref = frontier;
+    flat_ref.color_lut = spektrafilm_core::lab_scan::look::ScannerColorLut::None;
+
+    let red_skin = [0.6, 0.0, -0.5];
+    let dh_red = (oklab_hue_deg(frontier.apply(red_skin)) - oklab_hue_deg(flat_ref.apply(red_skin)) + 540.0)
+        .rem_euclid(360.0)
+        - 180.0;
+    assert!(
+        dh_red > 5.0 && dh_red < 25.0,
+        "Frontier should turn warm red/skin counter-clockwise toward golden-orange, got {dh_red:+.2}°"
+    );
+
+    let green = [-0.4, 0.5, -0.5];
+    let dh_green = (oklab_hue_deg(frontier.apply(green)) - oklab_hue_deg(flat_ref.apply(green)) + 540.0)
+        .rem_euclid(360.0)
+        - 180.0;
+    assert!(
+        dh_green > 5.0 && dh_green < 25.0,
+        "Frontier should turn foliage green counter-clockwise toward emerald, got {dh_green:+.2}°"
     );
 }
