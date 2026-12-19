@@ -59,7 +59,7 @@
   <releases>
     <release version="0.22.0" date="2026-12-19">
       <description>
-        <p>Unified desktop app with full parity across macOS, Windows and Linux, direct Lab Scanner looks (Frontier, Noritsu and Neutral), Dodge &amp; Burn and Heal in Retouch, new grain options, colour noise reduction, Vignette, Athanor 2027, performance improvements, and Android parity updates.</p>
+        <p>Unified desktop app with full parity across macOS, Windows and Linux, direct Lab Scanner looks (Frontier, Noritsu and Neutral), Dodge &amp; Burn and Heal in Retouch, contact-sheet PDF/JPEG export, colour sampler, new grain options, colour noise reduction, Vignette, Athanor 2027, performance improvements, and Android parity updates.</p>
       </description>
     </release>
     <release version="0.21.0" date="2026-11-30">

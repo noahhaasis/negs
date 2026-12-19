@@ -99,6 +99,12 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     if is!(ToggleOriginal) {
         return tick(model.can_show_original() && !cropping, model.holding_original);
     }
+    if is!(ToggleSample) {
+        return tick(
+            photo && !cropping && !model.render_failed && model.comparison().is_none() && !app.grid.covers(),
+            app.sampler.active,
+        );
+    }
     for (stars, hit) in [is!(Rate0), is!(Rate1), is!(Rate2), is!(Rate3), is!(Rate4), is!(Rate5)].into_iter().enumerate() {
         if hit {
             return tick(has_rating, rating == Some(stars as i64));

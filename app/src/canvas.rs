@@ -425,7 +425,7 @@ pub struct CanvasState {
     /// How many DIPs of the canvas's right side the open stock list wants to
     /// cover, and how many are currently reserved for it.
     pub cover: Option<f64>,
-    cover_inset: f64,
+    pub(crate) cover_inset: f64,
     cover_tick: Option<Instant>,
     /// True while a touchpad pinch gesture is actively in progress on the canvas.
     pinching: bool,
@@ -1519,6 +1519,8 @@ pub fn render_canvas(
         crop_view::cursor_for(app.canvas.crop_hover)
     } else if picking {
         CursorStyle::Crosshair
+    } else if let Some(c) = crate::sampler_view::cursor(app) {
+        c
     } else if app.canvas.hot.is_some() {
         CursorStyle::PointingHand
     } else if !app.canvas.fit {
@@ -1547,6 +1549,7 @@ pub fn render_canvas(
     let whole = app.model.negative_pick() == Some(negs_app::negative::Pick::Base);
 
     let retouch_marks = crate::retouch_view::overlay(app, cx);
+    let sampler_marks = crate::sampler_view::overlay(app, cx);
     let photo_canvas = canvas(
         {
             let entity = entity.clone();
@@ -2330,6 +2333,7 @@ pub fn render_canvas(
         .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
             if !*hovered {
                 crate::retouch_view::hover(this, None, cx);
+                crate::sampler_view::hover_leave(this, cx);
             }
             if !*hovered && (this.canvas.hot.is_some() || this.canvas.over_print) {
                 this.canvas.hot = None;
@@ -2339,6 +2343,7 @@ pub fn render_canvas(
         }))
         .child(photo_canvas)
         .children(retouch_marks)
+        .children(sampler_marks)
         // Couldn't develop: said where the photograph would be.
         .when_some(failure.filter(|_| !dropping), |el, reason| el.child(develop_failure(&photo_name, reason, &ink, &theme, cx)))
         // Files over the canvas: the photograph gives way to where it'd go.
@@ -2563,8 +2568,14 @@ fn mouse_down(this: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, c
         }
         return;
     }
+    if this.sampler.active && crate::sampler_view::mouse_down(this, event, cx) {
+        return;
+    }
     // The brush in the hand takes the photograph.
     if crate::retouch_view::press(this, event, cx) {
+        return;
+    }
+    if !this.sampler.active && crate::sampler_view::mouse_down(this, event, cx) {
         return;
     }
     if let Some(target) = print::hit(&this.canvas.targets, p) {
@@ -2604,6 +2615,9 @@ fn right_down(this: &mut NegsApp, event: &MouseDownEvent, _window: &mut Window, 
     {
         return;
     }
+    if crate::sampler_view::right_down(this, event, cx) {
+        return;
+    }
     let (x, y) = xy(event.position);
     let p = negs_app::crop::Point { x, y };
     if !this.canvas.print_rect.is_some_and(|r| r.contains(p)) {
@@ -2635,6 +2649,7 @@ fn hover(this: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<NegsApp>) 
         }
     }
     crate::retouch_view::hover(this, Some((x, y)), cx);
+    crate::sampler_view::hover_move(this, event, cx);
     let hot = print::hit(&this.canvas.targets, p);
     let over = this.canvas.print_rect.is_some_and(|r| r.contains(p));
     let crop_hover = match (&this.model.crop_session, this.canvas.crop_drag) {

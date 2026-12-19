@@ -148,6 +148,18 @@ impl Picture {
         cpu.as_deref().map(f)
     }
 
+    /// Borrows full-resolution retained pixels when present, falling back to
+    /// the downsampled copy if CPU pixels were released after GPU upload.
+    pub fn with_sampling_pixels<R>(&self, f: impl FnOnce(&[u8], u32, u32) -> R) -> Option<R> {
+        let cpu = self.inner.cpu.lock().unwrap();
+        if let Some(rgba) = cpu.as_deref() {
+            return Some(f(rgba, self.width, self.height));
+        }
+        let (rgba, w, h) = &self.inner.small;
+        (*w > 0 && *h > 0 && rgba.len() >= *w as usize * *h as usize * 4)
+            .then(|| f(rgba, *w, *h))
+    }
+
     /// The histogram and waveform of the crop, the waveform across the
     /// photograph as shown, mirrored and turned.
     pub fn scopes(&self, crop: &CropSettings, orientation: crate::crop::Orientation, vignette: &spektrafilm_io::vignette::VignetteParams) -> Scopes {

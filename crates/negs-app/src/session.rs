@@ -316,6 +316,11 @@ pub struct Preferences {
     /// "sideBySide"; "raw" or "cameraJPEG".
     pub original_mode: String,
     pub original_reference: String,
+    /// Colour sampler readout format ("rgb", "rgbPercent", "lab", "lch", "hsl"),
+    /// averaging patch side in pixels (5, 11, 25), and skin-tone hue indicator toggle.
+    pub sample_format: String,
+    pub sample_patch: u32,
+    pub sample_skin_indicator: bool,
     /// The Settings tab last shown (the Mac's `settingsTab`).
     pub settings_tab: String,
     /// The batch dialog's File Name, its Custom text and If a File Exists,
@@ -402,6 +407,9 @@ impl Default for Preferences {
             filter_shift_link: "separate".into(),
             original_mode: "hold".into(),
             original_reference: "raw".into(),
+            sample_format: crate::sampler::SampleFormat::default().key().into(),
+            sample_patch: crate::sampler::PatchSize::default().key(),
+            sample_skin_indicator: true,
             batch_naming: "nameFilm".into(),
             batch_custom_name: "{name}_{film}".into(),
             batch_existing: "number".into(),
@@ -764,5 +772,36 @@ mod tests {
             let again: Preferences = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
             assert_eq!((again.favorite_films, again.favorite_papers), (prefs.favorite_films, prefs.favorite_papers));
         }
+    }
+
+    #[test]
+    fn sampler_preferences_default_and_round_trip() {
+        let fresh = Preferences::default();
+        assert_eq!(fresh.sample_format, "rgb");
+        assert_eq!(fresh.sample_patch, 11);
+        assert!(fresh.sample_skin_indicator);
+        let older: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            (older.sample_format, older.sample_patch, older.sample_skin_indicator),
+            ("rgb".to_string(), 11, true)
+        );
+        let custom = Preferences {
+            sample_format: "lab".into(),
+            sample_patch: 25,
+            sample_skin_indicator: false,
+            ..Preferences::default()
+        };
+        let text = serde_json::to_string(&custom).unwrap();
+        assert!(
+            text.contains(r#""sampleFormat":"lab""#)
+                && text.contains(r#""samplePatch":25"#)
+                && text.contains(r#""sampleSkinIndicator":false"#),
+            "{text}"
+        );
+        let back: Preferences = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (back.sample_format, back.sample_patch, back.sample_skin_indicator),
+            ("lab".to_string(), 25, false)
+        );
     }
 }

@@ -35,6 +35,7 @@ mod presets;
 mod print;
 mod rail;
 mod retouch_view;
+mod sampler_view;
 mod dodge_burn_view;
 mod menu_bar;
 mod menu_state;
@@ -158,6 +159,7 @@ actions!(
         WindowZoom,
         ToggleOriginal,
         ToggleSplit,
+        ToggleSample,
         ToggleZoomFit,
         ZoomIn,
         ZoomOut,
@@ -333,6 +335,8 @@ pub struct NegsApp {
     original_key: Option<String>,
     /// Retouch's brush, on the photograph and in its pane.
     pub retouch: retouch_view::RetouchState,
+    /// Colour sampler tool state (active toggle, menu, up to 4 pins, hover).
+    pub sampler: sampler_view::SamplerState,
     /// Dodge & Burn's tool, on the photograph and in its pane.
     pub dodge_burn: dodge_burn_view::DodgeBurnState,
     /// `NEGS_FRAME_BENCH`: the app driving itself and timing its frames.
@@ -515,6 +519,7 @@ impl NegsApp {
                     cx.notify();
                 }
                 this.retouch.space = false;
+                this.sampler.space = false;
             }
             // A profile chosen in the system's settings meanwhile.
             if window.is_window_active() {
@@ -572,6 +577,7 @@ impl NegsApp {
             original_menu_open: false,
             original_key: None,
             retouch: Default::default(),
+            sampler: Default::default(),
             dodge_burn: Default::default(),
             bench: bench::Bench::from_env(),
             startup,
@@ -706,11 +712,16 @@ impl NegsApp {
             self.canvas.invalidate_images();
             self.inspector.close_popovers();
             self.inspector.editing_slider = None;
+            self.sampler.clear_for_photo(self.model.source.is_some());
         }
         // Cropping and closing the photograph end Image Only and upside down.
         if self.model.cropping() || self.model.source.is_none() {
             self.canvas.image_only = false;
             self.canvas.upside_down = false;
+            self.sampler.deactivate();
+        }
+        if self.model.render_failed || self.model.comparison().is_some() {
+            self.sampler.deactivate();
         }
         if !self.model.cropping() {
             self.canvas.crop_drag = None;
@@ -893,6 +904,9 @@ impl NegsApp {
             return;
         }
         let held = retouch_view::in_hand(self) && self.model.retouch_tab() == tab;
+        if !held {
+            self.sampler.deactivate();
+        }
         self.canvas.image_only = false;
         self.model.show_retouch_tab(tab);
         inspector::show_pane(self, if held { Pane::Adjustments } else { Pane::Retouch }, cx);
@@ -1287,6 +1301,7 @@ impl NegsApp {
     /// print's words that wandered off.
     fn end_crop_drags(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         canvas::crop_drag_end(self, cx);
+        sampler_view::mouse_up(self, cx);
         retouch_view::end(self, cx);
         let p = negs_app::crop::Point { x: f32::from(position.x) as f64, y: f32::from(position.y) as f64 };
         if compare_view::mouse_up(self, p) {
@@ -1334,6 +1349,11 @@ impl NegsApp {
             cx.notify();
             return true;
         }
+        if self.sampler.menu_open && key == "escape" {
+            self.sampler.menu_open = false;
+            cx.notify();
+            return true;
+        }
         if self.menu.is_some() && key == "escape" {
             self.close_menu();
             cx.notify();
@@ -1373,6 +1393,8 @@ impl NegsApp {
         // The open grid's Esc is its own (`grid::key_down`, below).
         if key == "escape" && plain && !self.grid.covers() {
             if self.model.cancel_negative_pick() {
+            } else if self.sampler.active {
+                self.sampler.deactivate();
             } else if self.canvas.image_only {
                 self.canvas.image_only = false;
             } else if cfg!(target_os = "macos") && self.model.source.is_some() && self.model.shelf.library.is_some() && !self.model.cropping() {
@@ -1384,6 +1406,14 @@ impl NegsApp {
             }
             self.after_model_update(cx);
             cx.notify();
+            return true;
+        }
+        // Space held while Sample is active lets the pointer pan when zoomed in.
+        if key == "space" && plain && self.sampler.active && !self.grid.covers() {
+            if !self.sampler.space {
+                self.sampler.space = true;
+                cx.notify();
+            }
             return true;
         }
         // \ (by the character typed, so ⌥⇧7 on a German Mac and AltGr on
@@ -1573,6 +1603,8 @@ impl gpui::Render for NegsApp {
         let show_status = !image_only;
         let status_el = if show_status { render_status_bar(self, cx) } else { None };
         let strip_leader_el = strip::render_strip_leader(self, cx);
+        let sample_card_el = if show_status { sampler_view::render_card(self, cx) } else { None };
+        let sample_menu_el = if show_status { sampler_view::render_menu(self, cx) } else { None };
         let original_menu_el = if show_status { status::render_original_menu(self, cx) } else { None };
         if let Some(bench) = self.bench.as_mut() {
             bench.frame_end();
@@ -1644,9 +1676,19 @@ impl gpui::Render for NegsApp {
                 }
             }))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _window, cx| {
-                if event.keystroke.key == "space" && this.retouch.space {
-                    this.retouch.space = false;
-                    cx.notify();
+                if event.keystroke.key == "space" {
+                    let mut changed = false;
+                    if this.retouch.space {
+                        this.retouch.space = false;
+                        changed = true;
+                    }
+                    if this.sampler.space {
+                        this.sampler.space = false;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
                 }
                 if event.keystroke.key == "t" && this.canvas.upside_down {
                     this.canvas.upside_down = false;
@@ -1687,7 +1729,10 @@ impl gpui::Render for NegsApp {
                         trace_ui::record("move", moved);
                     }
                 }
-                if canvas::crop_drag_move(this, event.position, cx) || retouch_view::drag_move(this, event, cx) {
+                if canvas::crop_drag_move(this, event.position, cx)
+                    || sampler_view::drag_move(this, event, cx)
+                    || retouch_view::drag_move(this, event, cx)
+                {
                     return;
                 }
                 if event.pressed_button == Some(MouseButton::Left) {
@@ -1853,6 +1898,9 @@ impl gpui::Render for NegsApp {
             }))
             .on_action(cx.listener(|this, _: &ToggleSplit, _window, cx| {
                 this.toggle_split_mode(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSample, _window, cx| {
+                sampler_view::toggle(this, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleZoomFit, _window, cx| {
                 this.toggle_zoom_fit(None, cx);
@@ -2112,6 +2160,8 @@ impl gpui::Render for NegsApp {
                             )
                             .when_some(strip_el, |el, strip| el.child(strip))
                             .when_some(status_el, |el, status| el.child(status))
+                            .when_some(sample_card_el, |el, card| el.child(card))
+                            .when_some(sample_menu_el, |el, menu| el.child(menu))
                             .when_some(original_menu_el, |el, menu| el.child(menu))
                             .when_some(list_el, |el, list| el.child(list)),
                     )
@@ -2258,6 +2308,7 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("c", ToggleCompare, non_text),
         KeyBinding::new(&format!("{modifier}-1"), ZoomActual, non_modal),
         KeyBinding::new("i", ToggleInspector, non_text),
+        KeyBinding::new("shift-i", ToggleSample, non_text),
         KeyBinding::new("g", ToggleGrid, non_text),
         KeyBinding::new("h", HealTool, non_text),
         KeyBinding::new("b", BurnTool, non_text),
@@ -2438,6 +2489,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::action("&Grid", ToggleGrid),
             MenuItem::action("C&ompare", ToggleCompare),
             MenuItem::action("S&plit Before/After", ToggleSplit),
+            MenuItem::action("Sample Co&lour", ToggleSample),
             MenuItem::action("Show A&ll Controls", ToggleAllControls),
             MenuItem::separator(),
             MenuItem::action("Fi&t Photograph", ZoomFit),

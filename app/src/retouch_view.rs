@@ -70,7 +70,12 @@ impl RetouchState {
 
 /// The brush is in the hand: the pane shows beside the photograph.
 pub fn in_hand(app: &NegsApp) -> bool {
-    app.model.retouching() && !app.canvas.image_only && !app.grid.covers() && !app.canvas.hide_photo && !app.model.render_failed
+    app.model.retouching()
+        && !app.sampler.active
+        && !app.canvas.image_only
+        && !app.grid.covers()
+        && !app.canvas.hide_photo
+        && !app.model.render_failed
 }
 
 // MARK: Where things are

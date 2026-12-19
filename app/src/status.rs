@@ -219,11 +219,19 @@ pub fn render_status_bar(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<Any
 }
 
 /// Right-hand photo tools (`StatusTools`, `L27`):
-/// `Original ⌄` | `1 × 10` `track` rule | `Fit` | `100%`.
+/// `Sample ⌄` | `Original ⌄` | `1 × 10` `track` rule | `Fit` | `100%`.
 fn status_tools(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
     let theme = &app.theme;
     let cropping = app.model.cropping();
     let failed = app.model.render_failed;
+    let can_sample = !cropping && !failed;
+    let sample_on = app.sampler.active && can_sample;
+    let has_pins = !app.sampler.pins.is_empty();
+    let sample_tip = if cfg!(target_os = "macos") {
+        "Sample colours (⇧I)"
+    } else {
+        "Sample colours (Shift+I)"
+    };
     let can_original = app.model.can_show_original() && !failed;
     let mode = app.model.original_mode();
     // Retouch's `\\` is the photograph without its repairs, not the original.
@@ -246,22 +254,24 @@ fn status_tools(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
     let accent = theme.accent;
     let highlighter_ink = theme.highlighter_ink;
 
-    let caret_canvas = canvas(
-        |_b, _w, _cx| {},
-        move |bounds: Bounds<Pixels>, (), window, _cx| {
-            let cx_p = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
-            let cy_p = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
-            let mut b = PathBuilder::stroke(px(1.15));
-            b.move_to(point(px(cx_p - 3.0), px(cy_p - 1.5)));
-            b.line_to(point(px(cx_p), px(cy_p + 1.5)));
-            b.line_to(point(px(cx_p + 3.0), px(cy_p - 1.5)));
-            if let Ok(path) = b.build() {
-                window.paint_path(path, dim);
-            }
-        },
-    )
-    .w(px(10.0))
-    .h(px(12.0));
+    let make_caret = || {
+        canvas(
+            |_b, _w, _cx| {},
+            move |bounds: Bounds<Pixels>, (), window, _cx| {
+                let cx_p = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+                let cy_p = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+                let mut b = PathBuilder::stroke(px(1.15));
+                b.move_to(point(px(cx_p - 3.0), px(cy_p - 1.5)));
+                b.line_to(point(px(cx_p), px(cy_p + 1.5)));
+                b.line_to(point(px(cx_p + 3.0), px(cy_p - 1.5)));
+                if let Ok(path) = b.build() {
+                    window.paint_path(path, dim);
+                }
+            },
+        )
+        .w(px(10.0))
+        .h(px(12.0))
+    };
 
     div()
         .flex()
@@ -269,6 +279,98 @@ fn status_tools(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
         .gap(px(14.0))
         .flex_shrink_0()
         .when(failed, |el| el.opacity(0.38))
+        // Sample ⌄
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .when(cropping && !failed, |el| el.opacity(0.38))
+                .child(
+                    div()
+                        .id("status-sample")
+                        .tooltip(crate::tooltip::tip(sample_tip, theme))
+                        .relative()
+                        .pb(px(1.0))
+                        .when(can_sample, |el| {
+                            el.cursor_pointer().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    crate::sampler_view::toggle(this, cx);
+                                }),
+                            )
+                        })
+                        .when(sample_on, |el| {
+                            el.child(
+                                canvas(
+                                    |_b, _w, _cx| {},
+                                    move |bounds: Bounds<Pixels>, (), window, _cx| {
+                                        let r = Bounds {
+                                            origin: point(
+                                                bounds.origin.x,
+                                                bounds.origin.y + bounds.size.height - px(2.0),
+                                            ),
+                                            size: size(bounds.size.width, px(5.0)),
+                                        };
+                                        if highlighter {
+                                            paint_highlighter(window, r, plain, 5.0, highlighter_ink);
+                                        } else {
+                                            paint_pencil(
+                                                window,
+                                                r,
+                                                plain,
+                                                negs_marks::PENCIL_WIDTH as f32,
+                                                accent,
+                                            );
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                        })
+                        .child(
+                            div()
+                                .relative()
+                                .text_color(if sample_on {
+                                    paper
+                                } else if has_pins {
+                                    label
+                                } else {
+                                    dim
+                                })
+                                .when(can_sample && !sample_on, |d| {
+                                    d.hover(move |s| s.text_color(label))
+                                })
+                                .child("Sample"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("status-sample-menu-btn")
+                        .tooltip(crate::tooltip::tip("Sampler format, patch size, and skin-tone indicator", theme))
+                        .w(px(12.0))
+                        .h(px(18.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(can_sample, |el| {
+                            el.cursor_pointer().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.original_menu_open = false;
+                                    this.sampler.menu_open = !this.sampler.menu_open;
+                                    cx.notify();
+                                }),
+                            )
+                        })
+                        .child(make_caret()),
+                ),
+        )
+        // 1 × 10 vertical track rule
+        .child(div().w(px(1.0)).h(px(10.0)).bg(track))
         // Original ⌄
         .child(
             div()
@@ -294,6 +396,7 @@ fn status_tools(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
                                     cx.listener(move |this, _event, _window, cx| {
                                         cx.stop_propagation();
                                         this.original_menu_open = false;
+                                        this.sampler.menu_open = false;
                                         if mode == OriginalMode::Hold {
                                             this.set_hold_original(true, cx);
                                         } else {
@@ -373,12 +476,13 @@ fn status_tools(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
                                 MouseButton::Left,
                                 cx.listener(|this, _event, _window, cx| {
                                     cx.stop_propagation();
+                                    this.sampler.menu_open = false;
                                     this.original_menu_open = !this.original_menu_open;
                                     cx.notify();
                                 }),
                             )
                         })
-                        .child(caret_canvas),
+                        .child(make_caret()),
                 ),
         )
         // 1 × 10 vertical track rule
