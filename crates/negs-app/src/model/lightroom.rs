@@ -86,6 +86,7 @@ impl Model {
             existing: Existing::Number,
             low_memory: self.prefs.low_memory_export,
             lightroom: Some(kind.key().into()),
+            sheet: None,
         }
     }
 

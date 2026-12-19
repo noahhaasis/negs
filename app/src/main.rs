@@ -114,6 +114,7 @@ actions!(
         OpenFolder,
         SavePreview,
         ExportPhoto,
+        ExportContactSheet,
         ExportLut,
         OpenSettings,
         AboutNegs,
@@ -1319,7 +1320,7 @@ impl NegsApp {
             return false;
         }
         // The export card is modal: Esc and Return are its, the rest wait.
-        if export_card::key(self, event.keystroke.key.as_str(), window, cx) {
+        if export_card::key(self, event, window, cx) {
             return true;
         }
         let key = event.keystroke.key.as_str();
@@ -1830,6 +1831,9 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &AboutNegs, window, cx| {
                 this.about(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ExportContactSheet, _window, cx| {
+                export_card::open_sheet(this, cx);
+            }))
             .on_action(cx.listener(|this, _: &ExportLut, _window, cx| {
                 export_card::export_lut(this, cx);
             }))
@@ -2323,6 +2327,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
     file.extend([
         MenuItem::action("&Save Preview…", SavePreview),
         MenuItem::action("&Export Photograph…", ExportPhoto),
+        MenuItem::action("Export &Contact Sheet…", ExportContactSheet),
         MenuItem::action("Export &LUT…", ExportLut),
     ]);
     // Open in Lightroom, Open in Lightroom Classic: only those installed.

@@ -323,6 +323,8 @@ pub struct Preferences {
     pub batch_naming: String,
     pub batch_custom_name: String,
     pub batch_existing: String,
+    /// File › Export Contact Sheet's choices (ticket 37).
+    pub contact_sheet: negs_sheet::Options,
     /// The first-run welcome card (theme, sheet, films) was closed. Old
     /// settings files lack it, so people updating see the card once too.
     pub welcome_seen: bool,
@@ -403,6 +405,7 @@ impl Default for Preferences {
             batch_naming: "nameFilm".into(),
             batch_custom_name: "{name}_{film}".into(),
             batch_existing: "number".into(),
+            contact_sheet: negs_sheet::Options::default(),
             settings_tab: "Photographs".into(),
             welcome_seen: false,
         }

@@ -43,6 +43,9 @@ pub enum Command {
     FilterUnedited,
     /// "Export 3 Photographs…": the export card (ticket 48).
     Export,
+    /// Export Contact Sheet…: of these, if more than one, else of what the
+    /// filter shows (ticket 37).
+    ContactSheet,
     Lightroom(negs_app::lightroom::Kind),
     /// The `index`th entry of the film's or paper's stock menu, with the
     /// tiles off (`stock_entries`); `read_as`: Read as's films.
@@ -262,6 +265,10 @@ pub fn context_entries(app: &NegsApp, targets: &[Item], in_grid: bool, offer: &n
     out.push(rule());
     // Ticket 48: the batch card for these, and Lightroom when installed.
     out.push(entry(if count > 1 { format!("Export {count} Photographs…") } else { "Export…".into() }, None, model.can_export_any(), false, Command::Export));
+    if in_grid {
+        let sheet = if count > 1 { format!("Export Contact Sheet of {count}…") } else { "Export Contact Sheet…".into() };
+        out.push(entry(sheet, None, model.can_export_sheet(), false, Command::ContactSheet));
+    }
     for kind in model.lightroom_kinds() {
         out.push(entry(negs_app::lightroom::menu_title(kind, count), None, model.can_open_in_lightroom(kind), false, Command::Lightroom(kind)));
     }
@@ -474,6 +481,7 @@ impl NegsApp {
         match command {
             Command::CompareOffer | Command::Edit | Command::Reveal | Command::Preset(..) => {}
             Command::Export => return crate::export_card::open(self, true, cx),
+            Command::ContactSheet => return crate::export_card::open_sheet(self, cx),
             Command::Lightroom(kind) => model.open_in_lightroom(kind),
             Command::Negative => model.choose_negative(),
             Command::Stock { paper, read_as, index } => {

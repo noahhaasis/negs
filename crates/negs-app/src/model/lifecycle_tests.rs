@@ -3052,6 +3052,141 @@ lifecycle_test! {
     }
 }
 
+// MARK: Contact sheet
+
+lifecycle_test! {
+    /// Ticket 37: File › Export Contact Sheet develops the filter's
+    /// photographs, each with its own edits, then lays them out as one PDF
+    /// with their marks; the frames' scratch folder goes, the sidecars are
+    /// as they were (no border, no rating written anywhere), and with
+    /// rejects left off a reject isn't developed into it. JPEG: a file a
+    /// sheet, 300 dpi.
+    fn a_contact_sheet_develops_the_shown_photographs_into_one_pdf() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-sheet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photos = dir.join("Roll 12 – 京都");
+        std::fs::create_dir_all(&photos).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(480, 320, image::imageops::FilterType::Triangle);
+        let upright = small.rotate90();
+        let (a, b, c) = (photos.join("a.png"), photos.join("b.png"), photos.join("c.png"));
+        small.save(&a).unwrap();
+        upright.save(&b).unwrap();
+        // Not a's twin: a PDF keeps one copy of the same picture.
+        small.fliph().save(&c).unwrap();
+        let b_sidecar = r#"{"negs": 1, "defaultsVersion": 1, "variants": [{"id": "b1", "rating": 4, "flag": "pick", "edits": {"film": "ilford_hp5_plus", "paper": "kodak_portra_endura", "params": {}, "border": {"enabled": true, "export": true, "style": "35mm"}}}]}"#;
+        std::fs::write(negs_library::sidecar::sidecar_path(&b), b_sidecar).unwrap();
+        std::fs::write(negs_library::sidecar::sidecar_path(&c), r#"{"negs": 1, "defaultsVersion": 1, "variants": [{"id": "c1", "flag": "reject"}]}"#).unwrap();
+        let before: Vec<_> = [&b, &c].iter().map(|p| std::fs::read(negs_library::sidecar::sidecar_path(p)).unwrap()).collect();
+        h.model().batch_journal = dir.join("journal").join("active-export.json");
+        h.model().shelf.enabled = true;
+        h.open(&a);
+        h.idle();
+        h.edit(|m| m.shelf.in_grid = true);
+        // One selected: the sheet is of everything the filter shows.
+        let targets = h.model().sheet_targets();
+        assert_eq!(targets.len(), 3);
+        assert!(h.model().can_export_sheet());
+        assert_eq!(h.model().sheet_heading(), "Roll 12 – 京都");
+
+        let pdf = dir.join("sheet.pdf");
+        h.edit(|m| m.export_sheet(targets.clone(), pdf.clone(), negs_sheet::Options::default()));
+        {
+            let run = h.model().batch.as_ref().expect("started");
+            let names: Vec<_> = run.journal.items.iter().map(|i| i.file_name.as_str()).collect();
+            assert_eq!(names, ["frame-0001.jpg", "frame-0002.jpg", "frame-0003.jpg"]);
+            let marks: Vec<_> = run.journal.items.iter().map(|i| i.marks.clone().unwrap()).collect();
+            assert_eq!((marks[1].flag.as_deref(), marks[1].stars), (Some("pick"), 4));
+            assert_eq!(marks[1].film_name, "Ilford HP5 Plus");
+            assert_eq!(marks[2].flag.as_deref(), Some("reject"));
+            assert!(run.journal.items.iter().all(|i| i.rating.is_none()));
+            assert!(run.progress_words().starts_with("Developing 1 of 3 for the contact sheet"), "{}", run.progress_words());
+        }
+        h.run_until("the sheet", |m| !m.batch_running());
+        h.idle();
+        assert_eq!(h.model().status, "Contact sheet saved as “sheet.pdf”");
+        assert!(h.model().batch.is_none(), "nothing to look at afterwards");
+        let bytes = std::fs::read(&pdf).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(bytes.starts_with(b"%PDF-") && text.contains("/Count 1"));
+        assert_eq!(bytes.windows(10).filter(|w| w == b"/DCTDecode").count(), 3, "three frames");
+        assert!(!super::batch::sheet_frames_folder().exists(), "the frames go");
+        let after: Vec<_> = [&b, &c].iter().map(|p| std::fs::read(negs_library::sidecar::sidecar_path(p)).unwrap()).collect();
+        assert_eq!(before, after, "the sidecars are untouched");
+
+        // Rejects left off, as JPEG: the reject isn't developed.
+        let jpeg = dir.join("sheet.jpg");
+        let options = negs_sheet::Options { rejects: false, format: negs_sheet::Format::Jpeg, ..negs_sheet::Options::default() };
+        h.edit(|m| m.export_sheet(targets, jpeg.clone(), options));
+        assert_eq!(h.model().batch.as_ref().map(|r| r.total()), Some(2), "the reject isn't developed");
+        h.run_until("the JPEG sheet", |m| !m.batch_running());
+        h.idle();
+        assert_eq!(h.model().status, "Contact sheet saved as “sheet.jpg”");
+        let image = image::open(&jpeg).unwrap();
+        assert_eq!((image.width(), image.height()), (2480, 3508));
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// Not a check: ticket 37's time and memory for a sheet of every
+    /// photograph in `NEGS_SHEET_BENCH` (a folder of copies), A4 at actual
+    /// size, Reference. Peak memory: the most this process and its export
+    /// processes held at once, sampled every 100 ms.
+    /// `NEGS_SHEET_BENCH=… cargo test --release sheet_bench -- --nocapture`;
+    /// without it, it returns at once. (Not `#[ignore]`: the harness reruns
+    /// each test in a child process, which would skip it.)
+    fn sheet_bench() {
+        let Ok(folder) = std::env::var("NEGS_SHEET_BENCH") else { return };
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let folder = std::path::PathBuf::from(folder);
+        let first = negs_library::folder::listing(&folder, false).ok().and_then(|l| l.photos.iter().map(|p| p.path.clone()).min()).expect("photographs");
+        h.model().batch_journal = std::env::temp_dir().join(format!("negs-sheet-bench-{}.json", std::process::id()));
+        h.model().shelf.enabled = true;
+        h.open(&first);
+        h.idle();
+        h.edit(|m| m.shelf.in_grid = true);
+        let targets = h.model().sheet_targets();
+        let out = std::env::temp_dir().join(format!("negs-sheet-bench-{}.pdf", std::process::id()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sampler = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let me = std::process::id();
+                let mut peak = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let ps = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,rss="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+                    let rows: Vec<(u32, u32, u64)> = ps.lines().filter_map(|l| { let mut f = l.split_whitespace().map(|x| x.parse::<u64>().ok()); Some((f.next()?? as u32, f.next()?? as u32, f.next()??)) }).collect();
+                    let mut family = vec![me];
+                    let mut i = 0;
+                    while i < family.len() {
+                        let parent = family[i];
+                        family.extend(rows.iter().filter(|r| r.1 == parent).map(|r| r.0));
+                        i += 1;
+                    }
+                    let total: u64 = rows.iter().filter(|r| family.contains(&r.0)).map(|r| r.2).sum();
+                    peak = peak.max(total);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                peak
+            })
+        };
+        let started = std::time::Instant::now();
+        h.edit(|m| m.export_sheet(targets.clone(), out.clone(), negs_sheet::Options::default()));
+        h.run_until("the sheet", |m| !m.batch_running());
+        let elapsed = started.elapsed();
+        h.idle();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let peak = sampler.join().unwrap();
+        let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        println!("SHEET_BENCH frames={} seconds={:.1} per_frame={:.2} peak_mb={} pdf_mb={:.1} status={:?}", targets.len(), elapsed.as_secs_f64(), elapsed.as_secs_f64() / targets.len() as f64, peak / 1024, size as f64 / 1e6, h.model().status);
+        let _ = std::fs::copy(&out, std::env::temp_dir().join("negs-sheet-bench-last.pdf"));
+        let _ = std::fs::remove_file(&out);
+    }
+}
+
 // MARK: Open in Lightroom
 
 lifecycle_test! {

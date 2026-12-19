@@ -78,6 +78,9 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     if is!(ExportPhoto) {
         return Some(State { enabled: model.can_export_any(), checked: false, title: Some(format!("&{}", model.export_title())) });
     }
+    if is!(ExportContactSheet) {
+        return on(model.can_export_sheet());
+    }
     if is!(ExportLut) {
         return on(model.can_export_lut());
     }

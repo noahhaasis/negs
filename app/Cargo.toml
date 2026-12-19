@@ -21,6 +21,7 @@ path = "src/main.rs"
 gpui = { version = "0.2.2", default-features = false, features = ["runtime_shaders", "font-kit", "wayland", "x11"] }
 negs-app = { path = "../crates/negs-app" }
 negs-marks = { path = "../crates/negs-marks" }
+negs-sheet = { path = "../crates/negs-sheet" }
 negs-library = { path = "../crates/negs-library" }
 spektrafilm-io = { path = "../crates/spektrafilm-io", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }

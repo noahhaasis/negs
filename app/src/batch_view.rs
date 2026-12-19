@@ -46,12 +46,17 @@ impl View {
     pub fn of(run: &negs_app::batch::Run) -> View {
         let current = run.current.filter(|_| run.running).and_then(|i| run.journal.items.get(i));
         let folder = run.journal.destination.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        // A sheet's frames go to a scratch folder: its file is what to name.
+        let to = match run.sheet() {
+            Some(sheet) => format!("For “{}”", sheet.output.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()),
+            None => format!("To “{folder}”"),
+        };
         let all: Vec<(String, String)> = run.failures().iter().map(|i| (i.title.clone(), i.reason.clone().unwrap_or_else(|| "Unknown error".into()))).collect();
         let more = all.len().saturating_sub(LISTED);
         View {
             title: run.title(),
             rule: run.rule_parts(),
-            line: current.map_or_else(|| format!("To “{folder}”"), |i| i.title.clone()),
+            line: current.map_or(to, |i| i.title.clone()),
             failures: all.into_iter().take(LISTED).collect(),
             more,
             skipped: run.skipped(),
@@ -154,7 +159,11 @@ pub fn offer_resume(app: &mut NegsApp, window: &mut gpui::Window, cx: &mut Conte
     let answer = app.ask(
         crate::alert::Alert::new(
             title,
-            Some("Negs quit before the export finished. Each photograph exports with its edits as they were when you chose Export."),
+            Some(if journal.options.sheet.is_some() {
+                "Negs quit before the contact sheet was made. Each photograph is developed with its edits as they were when you chose Export Contact Sheet."
+            } else {
+                "Negs quit before the export finished. Each photograph exports with its edits as they were when you chose Export."
+            }),
             vec![crate::alert::Button::new("Resume"), crate::alert::Button::new("Discard")],
         ),
         cx,
@@ -174,6 +183,10 @@ pub fn resume_title(journal: &negs_app::batch::Journal) -> String {
     let count = journal.remaining();
     let photographs = if count == 1 { "1 photograph".to_string() } else { format!("{count} photographs") };
     let folder = journal.destination.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(sheet) = &journal.options.sheet {
+        let file = sheet.output.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        return format!("Resume the contact sheet “{file}”, with {photographs} still to develop?");
+    }
     match journal.options.lightroom.as_deref() {
         Some(kind) => format!("Resume sending {photographs} to {}?", negs_app::batch::lightroom_title(kind)),
         None => format!("Resume exporting {photographs} to “{folder}”?"),
@@ -328,6 +341,7 @@ mod tests {
                     status: *s,
                     reason: (*s == Status::Failed).then(|| "Out of memory".into()),
                     written: None,
+                    marks: None,
                 }
             })
             .collect();
@@ -349,6 +363,18 @@ mod tests {
         let mut one = run(&[Status::Done, Status::Waiting], false);
         one.journal.options.lightroom = Some("classic".into());
         assert_eq!(resume_title(&one.journal), "Resume sending 1 photograph to Lightroom Classic?");
+        let mut sheet = run(&[Status::Done, Status::Waiting, Status::Waiting], true);
+        sheet.journal.options.sheet = Some(negs_app::batch::Sheet {
+            options: negs_sheet::Options::default(),
+            output: PathBuf::from("/out/Roll 12.pdf"),
+            title: "Roll 12".into(),
+            date: String::new(),
+            written: vec![],
+            reason: None,
+        });
+        assert_eq!(resume_title(&sheet.journal), "Resume the contact sheet “Roll 12.pdf”, with 2 photographs still to develop?");
+        sheet.current = None;
+        assert_eq!(View::of(&sheet).line, "For “Roll 12.pdf”", "not the frames' scratch folder");
     }
 
     #[test]

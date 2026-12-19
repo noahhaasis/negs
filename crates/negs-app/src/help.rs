@@ -218,3 +218,25 @@ mod tests {
         assert_eq!(text("film_render.grain.uniformity.2"), text("film_render.grain.uniformity"));
     }
 }
+
+/// File › Export Contact Sheet's card (ticket 37): its rows, by the card's
+/// ids, then each of their words. The web app has no contact sheet.
+pub const SHEET: &[(&str, &str)] = &[
+    ("sheet-paper", "The paper the sheet is laid out for. Printed at 100 %, without fitting to the page, frames come out at their size."),
+    ("sheet-size", "How large the frames are."),
+    ("sheet-size-actual", "Frames at their real size, 36 × 24 mm: five to a strip, seven strips to an upright page, 35 a sheet, as an 8 × 10 contact print."),
+    ("sheet-size-roll", "A roll of 36 on one sideways page, six strips of six, at about 90 % of their real size."),
+    ("sheet-ground", "What’s round the strips: black, as on a contact print, or white paper, which takes less ink."),
+    ("sheet-upright", "Upright photographs on their side in the frame, as they are on the film, or standing in its middle."),
+    ("sheet-format", "PDF: one file, a page a sheet, with the film, the words and the marks sharp at any size. JPEG: a file a sheet, at 300 dpi."),
+    ("sheet-include", "What goes on the sheet besides the photographs."),
+    ("sheet-rejects", "Photographs marked rejected go on the sheet too. Left off, they aren’t developed."),
+    ("sheet-flags", "The grid’s pick boxes and reject crosses, in red pencil over the frames."),
+    ("sheet-stars", "Each photograph’s stars, in red pencil by its frame number."),
+    ("sheet-names", "Each photograph’s file name along the bottom edge of the film, where a film has its DX code."),
+];
+
+/// A contact sheet card's row or word's tooltip.
+pub fn sheet(id: &str) -> Option<&'static str> {
+    SHEET.iter().find(|(key, _)| *key == id).map(|(_, text)| *text)
+}
