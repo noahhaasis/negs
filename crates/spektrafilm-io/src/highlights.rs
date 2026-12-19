@@ -212,6 +212,12 @@ impl Highlights {
         }
     }
 
+    /// True when highlight reconstruction will run (which depends on the chosen
+    /// white balance temperature/tint via [`correction`]).
+    pub(crate) fn has_reconstruction(&self) -> bool {
+        self.recon.is_some()
+    }
+
     /// The learned chrominance correction, when anything is reconstructed.
     #[cfg(test)]
     pub(crate) fn learned_chroma(&self) -> Option<[f32; 3]> {

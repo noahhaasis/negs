@@ -114,18 +114,25 @@ pub struct PreparedKey {
     size: (u32, u32),
     input_cctf_decoding: bool,
     input_color_space: String,
+    input_matrix: Option<[[u64; 3]; 3]>,
     autoexposure_ev: u64,
     exposure_compensation_ev: u32,
     prep: [u32; 9],
 }
 
 impl PreparedKey {
-    pub fn new(image: &ImageBuf, params: &crate::params::RuntimeParams, autoexposure_ev: f64) -> Self {
+    pub fn new(
+        image: &ImageBuf,
+        params: &crate::params::RuntimeParams,
+        autoexposure_ev: f64,
+        input_matrix: Option<[[f64; 3]; 3]>,
+    ) -> Self {
         let p = &params.prep;
         Self {
             size: (image.width, image.height),
             input_cctf_decoding: params.io.input_cctf_decoding,
             input_color_space: params.io.input_color_space.clone(),
+            input_matrix: input_matrix.map(|m| m.map(|r| r.map(f64::to_bits))),
             autoexposure_ev: autoexposure_ev.to_bits(),
             exposure_compensation_ev: params.camera.exposure_compensation_ev.to_bits(),
             prep: [
@@ -866,7 +873,7 @@ mod tests {
             runtime.prep = prep;
             let ae_ev = -0.25;
             let expected =
-                crate::stages::filming::prepare_input_from(&source, &runtime, ae_ev).unwrap();
+                crate::stages::filming::prepare_input_from(&source, &runtime, ae_ev, None).unwrap();
             let tiled =
                 TiledPrep::build(w, h, &runtime, ae_ev, |y0, bh| -> Result<ImageBuf, String> {
                     let start = y0 as usize * w as usize * 3;

@@ -279,6 +279,10 @@ pub enum ChainResult {
 /// DIR couplers, …) doesn't churn every callsite.
 pub struct FilmChainParams<'a> {
     pub image: &'a ImageBuf,
+    /// Optional 3×3 linear white-balance adjustment matrix applied per pixel
+    /// (`f64 -> f32`, matching `spektrafilm_io::apply_wb_pixel`) while
+    /// uploading `image` to the GPU, avoiding a full-resolution copy.
+    pub input_matrix: Option<[[f64; 3]; 3]>,
     /// The caller's name for `image`'s pixels, if it renders them again: a
     /// backend may keep them uploaded for the next chain with the same key.
     pub image_key: Option<u64>,

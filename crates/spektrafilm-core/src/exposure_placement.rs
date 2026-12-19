@@ -284,12 +284,15 @@ fn valid_dimensions(image: &ImageBuf) -> bool {
             == Some(image.data.len())
 }
 fn proxy(image: &ImageBuf) -> ImageBuf {
+    proxy_with_matrix(image, None)
+}
+fn proxy_with_matrix(image: &ImageBuf, matrix: Option<[[f64; 3]; 3]>) -> ImageBuf {
     let scale = (EDGE as f64 / image.width.max(image.height) as f64).min(1.0);
     let size = (
         (image.width as f64 * scale).round().max(1.) as u32,
         (image.height as f64 * scale).round().max(1.) as u32,
     );
-    preview::downsample_area(image, size)
+    preview::downsample_area_with_matrix(image, size, matrix)
 }
 fn rgba(image: &ImageBuf) -> Vec<[f32; 4]> {
     image
@@ -379,18 +382,24 @@ pub async fn place_exposure_with(
     if !fixed_ev.is_finite() {
         return Err("Source auto exposure is not finite".into());
     }
-    let mut meter = pipeline.clone().with_autoexposure_ev(fixed_ev);
+    let mut meter = pipeline.clone().with_autoexposure_ev(fixed_ev).with_input_wb_matrix(None);
     deterministic(&mut meter);
     meter.params.prep.exposure_ev = 0.;
     // Average in linear light, while retaining the original frame's AE value.
     let decoded = if pipeline.params.io.input_cctf_decoding {
-        let mut image = source.clone();
+        let mut image = match pipeline.input_wb_matrix() {
+            Some(m) => spektrafilm_io::applied_wb_image(source, &m),
+            None => source.clone(),
+        };
         filming::decode_input_cctf(&mut image, &pipeline.params);
         Some(image)
     } else {
         None
     };
-    let source = proxy(decoded.as_ref().unwrap_or(source));
+    let source = match &decoded {
+        Some(img) => proxy(img),
+        None => proxy_with_matrix(source, pipeline.input_wb_matrix()),
+    };
     if source.data.iter().any(|v| !v.is_finite()) {
         return Err("Source has non-finite pixels for exposure placement".into());
     }

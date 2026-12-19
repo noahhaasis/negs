@@ -45,13 +45,22 @@ pub const ANALYSIS_SIDE: u32 = 1024;
 
 /// The whole photograph, reduced for detecting the base and the auto print.
 pub fn analysis_frame(image: &ImageBuf) -> ImageBuf {
+    analysis_frame_with_matrix(image, None)
+}
+
+/// [`analysis_frame`], optionally applying a 3×3 white-balance matrix per pixel
+/// on the fly without allocating a full-resolution copy.
+pub fn analysis_frame_with_matrix(image: &ImageBuf, matrix: Option<[[f64; 3]; 3]>) -> ImageBuf {
     let long = image.width.max(image.height);
     if long <= ANALYSIS_SIDE {
-        return image.clone();
+        return match matrix {
+            Some(m) => spektrafilm_io::applied_wb_image(image, &m),
+            None => image.clone(),
+        };
     }
     let scale = ANALYSIS_SIDE as f64 / long as f64;
     let size = |v: u32| ((v as f64 * scale).round() as u32).max(1);
-    crate::preview::downsample_area(image, (size(image.width), size(image.height)))
+    crate::preview::downsample_area_with_matrix(image, (size(image.width), size(image.height)), matrix)
 }
 
 /// The base, as [`detect_base`] found it.

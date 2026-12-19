@@ -409,3 +409,282 @@ fn xtrans_demosaic_is_markesteijn_unless_asked() {
     assert_ne!(rgb(XTransDemosaic::Markesteijn), rgb(XTransDemosaic::Bilinear));
     assert_eq!(rgb(XTransDemosaic::Markesteijn), rgb(XTransDemosaic::default()));
 }
+
+fn write_bayer_dng_fixture(clipped: bool) -> TempFile {
+    let mut camera = Camera::new();
+    camera.clean_make = "Spektrafilm".into();
+    camera.clean_model = if clipped { "Clipped Bayer" } else { "Unclipped Bayer" }.into();
+    camera.cfa = rawler::cfa::CFA::new("RGGB");
+    camera.color_matrix.insert(Illuminant::D65, vec![0.55, 0.05, -0.02, -0.03, 1.0, 0.04, 0.01, -0.05, 0.78]);
+    let (width, height) = (96, 64);
+    let data: Vec<u16> = (0..width * height)
+        .map(|i| {
+            let (x, y) = (i % width, i / width);
+            if clipped && x >= 32 && x < 64 && y >= 16 && y < 48 {
+                65535
+            } else {
+                (2000 + (i * 7919) % 30000) as u16
+            }
+        })
+        .collect();
+    let raw = RawImage::new(
+        camera.clone(),
+        PixU16::new_with(data, width, height),
+        1,
+        [2.1, 1.0, 1.5, 1.0],
+        RawPhotometricInterpretation::Cfa(rawler::rawimage::CFAConfig::new_from_camera(&camera)),
+        Some(BlackLevel::zero(1, 1, 1)),
+        Some(WhiteLevel::new_bits(16, 1)),
+        false,
+    );
+    let file = TempFile::new("DNG");
+    let mut writer = DngWriter::new(std::fs::File::create(&file.0).unwrap(), [1, 4, 0, 0]).unwrap();
+    writer.load_base_tags(&raw).unwrap();
+    let mut frame = writer.subframe_on_root(0);
+    frame
+        .raw_image(&raw, CropMode::None, DngCompression::Uncompressed, DngPhotometricConversion::Original, 1)
+        .unwrap();
+    frame.finalize().unwrap();
+    writer.close().unwrap();
+    file
+}
+
+fn write_monochrome_dng_fixture() -> TempFile {
+    let mut camera = Camera::new();
+    camera.clean_make = "Spektrafilm".into();
+    camera.clean_model = "Mono test".into();
+    let (width, height) = (64, 48);
+    let data: Vec<u16> = (0..width * height)
+        .map(|i| (1000 + (i * 4093) % 50000) as u16)
+        .collect();
+    let raw = RawImage::new(
+        camera,
+        PixU16::new_with(data, width, height),
+        1,
+        [1.0, 1.0, 1.0, 1.0],
+        RawPhotometricInterpretation::LinearRaw,
+        Some(BlackLevel::zero(1, 1, 1)),
+        Some(WhiteLevel::new_bits(16, 1)),
+        false,
+    );
+    let file = TempFile::new("DNG");
+    let mut writer = DngWriter::new(std::fs::File::create(&file.0).unwrap(), [1, 4, 0, 0]).unwrap();
+    writer.load_base_tags(&raw).unwrap();
+    let mut frame = writer.subframe_on_root(0);
+    frame
+        .raw_image(&raw, CropMode::None, DngCompression::Uncompressed, DngPhotometricConversion::Original, 1)
+        .unwrap();
+    frame.finalize().unwrap();
+    writer.close().unwrap();
+    file
+}
+
+/// Proves rawler's deferred-WB classification and bit-identity on the three
+/// critical sensor cases: unclipped Bayer (reusable D65), blown-highlight Bayer
+/// (must fall back to Fixed because `highlights::correction` uses temperature/tint),
+/// and monochrome (reusable across all modes including As Shot).
+#[test]
+fn deferred_wb_rawler_special_cases_are_bit_identical() {
+    use crate::raw::{RawDecodeOptions, RawDecoderPreference, decode_raw};
+    let unclipped = write_bayer_dng_fixture(false);
+    let clipped = write_bayer_dng_fixture(true);
+    let mono = write_monochrome_dng_fixture();
+
+    let wbs = [
+        RawWhiteBalance::default(),
+        RawWhiteBalance { mode: RawWhiteBalanceMode::Daylight, temperature: 5500.0, tint: 1.0 },
+        RawWhiteBalance { mode: RawWhiteBalanceMode::Tungsten, temperature: 5500.0, tint: 1.0 },
+        RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: 2500.0, tint: 0.72 },
+        RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: 10000.0, tint: 1.35 },
+    ];
+
+    // 1. Unclipped Bayer: non-AsShot defers to D65Unadjusted and matches bit-for-bit.
+    let mut d65_base = None;
+    for wb in wbs {
+        let direct = decode_raw(
+            &unclipped.0,
+            RawDecodeOptions { white_balance: wb, defer_wb_adjustment: false, ..Default::default() },
+            RawDecoderPreference::Rawler,
+        )
+        .unwrap();
+        let deferred = decode_raw(
+            &unclipped.0,
+            RawDecodeOptions { white_balance: wb, defer_wb_adjustment: true, ..Default::default() },
+            RawDecoderPreference::Rawler,
+        )
+        .unwrap();
+        if wb.mode == RawWhiteBalanceMode::AsShot {
+            assert_eq!(deferred.wb_base, RawWbBase::Fixed);
+            assert_eq!(deferred.image.data, direct.image.data);
+        } else {
+            assert_eq!(deferred.wb_base, RawWbBase::D65Unadjusted);
+            let base = d65_base.get_or_insert_with(|| deferred.image.clone());
+            assert_eq!(deferred.image.data, base.data, "D65 base must not depend on temperature/tint");
+            let reconstructed = match wb_adjustment_matrix(wb) {
+                Some(m) => applied_wb_image(base, &m),
+                None => base.clone(),
+            };
+            assert_eq!(reconstructed.data, direct.image.data, "unclipped Bayer mismatch for {wb:?}");
+        }
+    }
+
+    // 2. Blown-highlight Bayer: MUST NOT defer (highlights::correction uses WB).
+    for wb in wbs {
+        let direct = decode_raw(
+            &clipped.0,
+            RawDecodeOptions { white_balance: wb, defer_wb_adjustment: false, ..Default::default() },
+            RawDecoderPreference::Rawler,
+        )
+        .unwrap();
+        let deferred = decode_raw(
+            &clipped.0,
+            RawDecodeOptions { white_balance: wb, defer_wb_adjustment: true, ..Default::default() },
+            RawDecoderPreference::Rawler,
+        )
+        .unwrap();
+        assert_eq!(deferred.wb_base, RawWbBase::Fixed, "clipped rawler RAW must fall back to Fixed for {wb:?}");
+        assert_eq!(deferred.image.data, direct.image.data, "clipped Bayer mismatch for {wb:?}");
+    }
+
+    // 3. Monochrome: reusable across every mode including As Shot, zero matrix.
+    let mut mono_base = None;
+    for wb in wbs {
+        let direct = decode_raw(
+            &mono.0,
+            RawDecodeOptions { white_balance: wb, defer_wb_adjustment: false, ..Default::default() },
+            RawDecoderPreference::Rawler,
+        )
+        .unwrap();
+        let deferred = decode_raw(
+            &mono.0,
+            RawDecodeOptions { white_balance: wb, defer_wb_adjustment: true, ..Default::default() },
+            RawDecoderPreference::Rawler,
+        )
+        .unwrap();
+        assert_eq!(deferred.wb_base, RawWbBase::Monochrome);
+        let base = mono_base.get_or_insert_with(|| deferred.image.clone());
+        assert_eq!(base.data, direct.image.data, "monochrome mismatch for {wb:?}");
+    }
+}
+
+/// Exhaustive real-RAW verification across both Auto (Apple RAW) and Rawler,
+/// lens on/off, reduced/full reads, and CIRAWFilter cache reuse.
+#[test]
+#[ignore = "requires local camera RAW files in SPEKTRAFILM_TEST_RAWS"]
+fn deferred_wb_and_filter_cache_real_raw_special_cases() {
+    use crate::raw::{RawDecodeOptions, RawDecoderPreference, clear_decoder_cache, decode_raw};
+    let paths = std::env::var_os("SPEKTRAFILM_TEST_RAWS").expect("set SPEKTRAFILM_TEST_RAWS");
+    let wbs = [
+        RawWhiteBalance::default(),
+        RawWhiteBalance { mode: RawWhiteBalanceMode::Daylight, temperature: 5500.0, tint: 1.0 },
+        RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: 2500.0, tint: 0.72 },
+        RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: 10000.0, tint: 1.35 },
+        RawWhiteBalance { mode: RawWhiteBalanceMode::Tungsten, temperature: 5500.0, tint: 1.0 },
+        RawWhiteBalance::default(),
+    ];
+    for path in std::env::split_paths(&paths) {
+        let name = path.file_name().unwrap().to_string_lossy();
+        for pref in [RawDecoderPreference::Auto, RawDecoderPreference::Rawler] {
+            for lens_enabled in [false, true] {
+                let lens = LensCorrection { enabled: lens_enabled };
+                let sizes: &[u32] = if pref == RawDecoderPreference::Auto { &[1024, 0] } else { &[0] };
+                for &max_long_side in sizes {
+                    // First decode fresh uncached references (exact baseline path).
+                    let mut refs = Vec::new();
+                    for &wb in &wbs {
+                        clear_decoder_cache();
+                        let opts = RawDecodeOptions {
+                            white_balance: wb,
+                            apply_orientation: true,
+                            lens_correction: lens,
+                            max_long_side,
+                            defer_wb_adjustment: false,
+                        };
+                        match decode_raw(&path, opts, pref) {
+                            Ok(d) => refs.push(d),
+                            Err(e) => {
+                                eprintln!("SKIP {name} pref={pref:?} lens={lens_enabled} side={max_long_side}: {e:#}");
+                                refs.clear();
+                                break;
+                            }
+                        }
+                    }
+                    if refs.is_empty() {
+                        continue;
+                    }
+                    // Now run the exact sequence WITH CIRAWFilter cache AND deferred WB reuse!
+                    clear_decoder_cache();
+                    let mut held_d65: Option<ImageBuf> = None;
+                    let mut bases = Vec::new();
+                    for (idx, (&wb, want)) in wbs.iter().zip(&refs).enumerate() {
+                        let got_img = if let Some(ref base) = held_d65 && wb.mode != RawWhiteBalanceMode::AsShot {
+                            match wb_adjustment_matrix(wb) {
+                                Some(m) => applied_wb_image(base, &m),
+                                None => base.clone(),
+                            }
+                        } else {
+                            let opts = RawDecodeOptions {
+                                white_balance: wb,
+                                apply_orientation: true,
+                                lens_correction: lens,
+                                max_long_side,
+                                defer_wb_adjustment: true,
+                            };
+                            let d = decode_raw(&path, opts, pref).unwrap();
+                            bases.push(d.wb_base);
+                            assert_eq!(d.decoder, want.decoder, "{name}");
+                            assert_eq!(d.lens_correction_supported, want.lens_correction_supported, "{name}");
+                            assert_eq!(d.reduced_from, want.reduced_from, "{name}");
+                            match d.wb_base {
+                                RawWbBase::D65Unadjusted => {
+                                    let img = match wb_adjustment_matrix(wb) {
+                                        Some(m) => applied_wb_image(&d.image, &m),
+                                        None => d.image.clone(),
+                                    };
+                                    held_d65 = Some(d.image);
+                                    img
+                                }
+                                RawWbBase::Monochrome => {
+                                    held_d65 = Some(d.image.clone());
+                                    d.image
+                                }
+                                RawWbBase::Fixed => {
+                                    held_d65 = None;
+                                    d.image
+                                }
+                            }
+                        };
+                        assert_eq!(
+                            (got_img.width, got_img.height),
+                            (want.image.width, want.image.height),
+                            "{name} pref={pref:?} lens={lens_enabled} side={max_long_side} step={idx} wb={wb:?}: dim mismatch"
+                        );
+                        if got_img.data != want.image.data {
+                            let max_diff = got_img
+                                .data
+                                .iter()
+                                .zip(&want.image.data)
+                                .map(|(a, b)| (a - b).abs())
+                                .fold(0.0f32, f32::max);
+                            let diff_count = got_img
+                                .data
+                                .iter()
+                                .zip(&want.image.data)
+                                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                                .count();
+                            panic!(
+                                "MISMATCH {name} pref={pref:?} decoder={} lens={lens_enabled} (sup={}) side={max_long_side} step={idx} wb={wb:?}: {diff_count} floats differ, max_diff={max_diff:.3e}",
+                                want.decoder, want.lens_correction_supported
+                            );
+                        }
+                    }
+                    eprintln!(
+                        "OK {name:<50} pref={pref:?} decoder={} lens={lens_enabled}(sup={}) side={max_long_side:<4} bases={bases:?}",
+                        refs[0].decoder, refs[0].lens_correction_supported
+                    );
+                }
+            }
+        }
+    }
+    clear_decoder_cache();
+}

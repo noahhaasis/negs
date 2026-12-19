@@ -42,6 +42,12 @@ unsafe extern "C" {
         output: *mut NativeImage,
     ) -> i32;
     fn sf_apple_raw_free(pixels: *mut f32);
+    fn sf_apple_raw_clear_cache();
+}
+
+/// Release any cached Apple `CIRAWFilter` (dropping its decoded sensor memory).
+pub fn clear_cache() {
+    unsafe { sf_apple_raw_clear_cache() };
 }
 
 impl Drop for NativeImage {
@@ -211,32 +217,54 @@ fn decode_generation(major: i32, path: &Path, options: RawDecodeOptions, attempt
     let decoder_version = Some(unsafe { CStr::from_ptr(native.version.as_ptr()) }
         .to_string_lossy().into_owned());
     drop(native);
+    // Decide before `finish_rgb` whether Negs will run its own lens warp after
+    // WB: when it does, the warp mixes R/G/B across shifted coordinates so WB
+    // cannot be deferred past it without changing pixels.
+    let negs_lens = if !lens_correction_supported {
+        let profile = if profile_read { profile } else { crate::lens::read_profile(file) };
+        profile.and_then(|profile| {
+            let (w, h) = (width as usize, height as usize);
+            let size = if transposed { (h, w) } else { (w, h) };
+            crate::lens_placement(file, &profile, size).map(|area| {
+                lens_correction_supported = true;
+                (profile, area)
+            })
+        })
+    } else {
+        None
+    };
+    let apply_negs_lens = options.lens_correction.enabled && negs_lens.is_some();
+    let wb_base = if monochrome {
+        crate::RawWbBase::Monochrome
+    } else if options.defer_wb_adjustment
+        && options.white_balance.mode != crate::RawWhiteBalanceMode::AsShot
+        && !apply_negs_lens
+    {
+        crate::RawWbBase::D65Unadjusted
+    } else {
+        crate::RawWbBase::Fixed
+    };
     // Unclamped: colours outside sRGB arrive as negative coordinates and
     // the spectral model takes them; only non-finite values are refused.
-    crate::white_balance::finish_rgb(&mut rgb, options.white_balance, monochrome)?;
+    if wb_base != crate::RawWbBase::D65Unadjusted {
+        crate::white_balance::finish_rgb(&mut rgb, options.white_balance, monochrome)?;
+    }
     #[cfg(not(feature = "precision-f64"))]
     let data: Vec<Scalar> = rgb;
     #[cfg(feature = "precision-f64")]
     let data: Vec<Scalar> = rgb.into_par_iter().map(from_f32).collect();
     let mut image = ImageBuf::from_data(width, height, data);
-    if !lens_correction_supported {
-        let profile = if profile_read { profile } else { crate::lens::read_profile(file) };
-        if let Some(profile) = profile {
-            let (w, h) = (image.width as usize, image.height as usize);
-            let size = if transposed { (h, w) } else { (w, h) };
-            if let Some(area) = crate::lens_placement(file, &profile, size) {
-                lens_correction_supported = true;
-                // Enabled with a profile means Apple left the image unoriented.
-                if options.lens_correction.enabled {
-                    crate::lens::apply(&mut image, &profile, area);
-                }
-            }
-        }
+    if apply_negs_lens
+        && let Some((profile, area)) = negs_lens
+    {
+        // Enabled with a profile means Apple left the image unoriented.
+        crate::lens::apply(&mut image, &profile, area);
     }
     Ok(RawImage {
         image: image.oriented(pending),
         reduced_from,
         lens_correction_supported,
         decoder_version,
+        wb_base,
     })
 }

@@ -415,6 +415,7 @@ fn compact_linear_raw_sensor_matches_full_decode_on_bundled_dng() {
             apply_orientation: true,
             lens_correction: LensCorrection::default(),
             max_long_side: 0,
+            ..Default::default()
         },
         RawDecoderPreference::Rawler,
     )

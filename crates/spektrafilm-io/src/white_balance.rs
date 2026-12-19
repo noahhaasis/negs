@@ -6,6 +6,25 @@ use rawler::{RawImage, imgop::develop::Intermediate};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+/// Whether a decoded image can be re-balanced for another [`RawWhiteBalance`]
+/// by multiplying its pixels with [`adjustment_matrix_for`] without decoding
+/// the RAW file again — bit-identical to a fresh decode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RawWbBase {
+    /// Cannot reuse across white balances (non-RAW, As Shot, Negs lens warp
+    /// applied after WB, rawler with active highlight reconstruction, or
+    /// bounded banded decode).
+    #[default]
+    Fixed,
+    /// Pixels are the unadjusted D65 development (before `finish` / `finish_rgb`).
+    /// Multiplying by [`adjustment_matrix_for`] is bit-identical to decoding
+    /// with any non-AsShot [`RawWhiteBalance`] (Daylight, Tungsten, Custom).
+    D65Unadjusted,
+    /// Monochrome sensor: every [`RawWhiteBalance`] mode (including As Shot)
+    /// produces these exact pixels with no matrix.
+    Monochrome,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RawWhiteBalanceMode {
@@ -302,6 +321,56 @@ fn adjustment_matrix(temperature: f64, tint: f64) -> Matrix {
     )
 }
 
+/// The 3×3 linear sRGB adjustment matrix for `settings` relative to the D65
+/// development, or `None` when no matrix is applied (As Shot, Daylight, or
+/// Custom 6504 K with tint 1.0).
+pub fn adjustment_matrix_for(settings: RawWhiteBalance) -> Option<[[f64; 3]; 3]> {
+    let (temperature, tint) = settings.adjustment()?;
+    if temperature == 6504.0 && tint == 1.0 {
+        return None;
+    }
+    Some(adjustment_matrix(temperature, tint))
+}
+
+/// Multiply one linear sRGB pixel by a white-balance adjustment matrix using
+/// the exact `f64 -> f32` arithmetic of [`finish`] and [`finish_rgb`].
+#[inline]
+pub fn apply_pixel(matrix: &[[f64; 3]; 3], pixel: [f32; 3]) -> [f32; 3] {
+    let out = mv(*matrix, [f64::from(pixel[0]), f64::from(pixel[1]), f64::from(pixel[2])]);
+    [out[0] as f32, out[1] as f32, out[2] as f32]
+}
+
+/// Apply a white-balance adjustment matrix to an [`spektrafilm_math::image::ImageBuf`]
+/// in place with the exact `f64 -> f32` rounding of [`finish_rgb`].
+pub fn apply_image(image: &mut spektrafilm_math::image::ImageBuf, matrix: &[[f64; 3]; 3]) {
+    use spektrafilm_math::precision::{from_f32, to_f32};
+    image.data.par_chunks_exact_mut(3).for_each(|p| {
+        let out = apply_pixel(matrix, [to_f32(p[0]), to_f32(p[1]), to_f32(p[2])]);
+        p[0] = from_f32(out[0]);
+        p[1] = from_f32(out[1]);
+        p[2] = from_f32(out[2]);
+    });
+}
+
+/// Return a copy of `image` multiplied by `matrix` with the exact `f64 -> f32`
+/// rounding of [`finish_rgb`].
+pub fn applied_image(
+    image: &spektrafilm_math::image::ImageBuf,
+    matrix: &[[f64; 3]; 3],
+) -> spektrafilm_math::image::ImageBuf {
+    use spektrafilm_math::precision::{from_f32, to_f32};
+    let mut data = vec![from_f32(0.0); image.data.len()];
+    data.par_chunks_exact_mut(3)
+        .zip(image.data.par_chunks_exact(3))
+        .for_each(|(dst, src)| {
+            let out = apply_pixel(matrix, [to_f32(src[0]), to_f32(src[1]), to_f32(src[2])]);
+            dst[0] = from_f32(out[0]);
+            dst[1] = from_f32(out[1]);
+            dst[2] = from_f32(out[2]);
+        });
+    spektrafilm_math::image::ImageBuf::from_data(image.width, image.height, data)
+}
+
 /// The inverse of the sRGB adjustment [`finish`] applies for `settings`, if
 /// any (tungsten and custom; as shot and daylight balance in camera space).
 pub(crate) fn adjustment_inverse(settings: RawWhiteBalance) -> Option<Matrix> {
@@ -355,10 +424,8 @@ pub(crate) fn finish_rgb(
     }
     let matrix = adjustment_matrix(temperature, tint);
     rgb.par_chunks_exact_mut(3).for_each(|p| {
-        let out = mv(matrix, [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
-        for (v, result) in p.iter_mut().zip(out) {
-            *v = result as f32;
-        }
+        let out = apply_pixel(&matrix, [p[0], p[1], p[2]]);
+        p.copy_from_slice(&out);
     });
     Ok(())
 }
