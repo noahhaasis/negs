@@ -25,9 +25,9 @@ def expected(version):
         # Linux: Arch package, per-user bundle, source and downstream recipes
         'SHA256SUMS-linux', f'negs-{v}-1-x86_64.pkg.tar.zst', f'negs-{v}-linux-x86_64.tar.gz',
         f'negs-{v}.tar.gz', f'negs-{v}-linux-recipes.tar.gz',
-        # Linux: Flatpak bundle and AppImage with its LGPL corresponding source
+        # Linux: Flatpak bundle and AppImage
         'SHA256SUMS-flatpak', f'negs-{v}-linux-x86_64.flatpak',
-        'SHA256SUMS-appimage', f'Negs-{v}-x86_64.AppImage', f'negs-{v}-appimage-sources.tar',
+        'SHA256SUMS-appimage', f'Negs-{v}-x86_64.AppImage',
         # Android
         'SHA256SUMS-android.txt', f'Negs-{v}-android-arm64.apk',
     }

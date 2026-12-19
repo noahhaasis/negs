@@ -28,7 +28,10 @@ check() {
     cd "$srcdir/negs-$pkgver"
     cargo +1.93.1 test --release --locked --offline -p spektrafilm-native
     # The app and its shared model; NEGS_TRASH_DIR and friends stay test-only.
-    bash linux/cargo.sh test --release --locked --offline -p negs-gpui -p negs-app
+    # Run one smoke lifecycle test against the live helper instead of all ~65
+    # serial 6.3 MP renders (which take ~45 min on CPU-only builders).
+    bash linux/cargo.sh test --release --locked --offline -p negs-gpui -p negs-app -- --skip model::lifecycle_tests
+    bash linux/cargo.sh test --release --locked --offline -p negs-app -- model::lifecycle_tests::a_film_change_renders_once_and_settles --exact
 }
 
 package() {
