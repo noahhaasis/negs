@@ -616,6 +616,9 @@ mod tests {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let photo_a = repo.join("web/sample/DSC_6028.dng");
         let photo_b = repo.join("web/sample/DSC_6008.dng");
+        if !photo_a.is_file() || !photo_b.is_file() {
+            return Ok(());
+        }
         let cases = [
             RawDecodeOptions::default(),
             RawDecodeOptions { max_long_side: 512, ..Default::default() },

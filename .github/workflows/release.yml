@@ -282,14 +282,20 @@ jobs:
           if ($env:IS_TAG -eq 'true' -and -not $env:SPARKLE_PUBLIC_KEY) {
             throw 'Tagged releases require the SPARKLE_PUBLIC_KEY repository variable for Windows updates.'
           }
-          $pkgArgs = @('-Iscc', $iscc, '-Prebuilt', '-Arch', '${{ matrix.arch }}')
+          $pkgArgs = @{
+            Iscc     = $iscc
+            Prebuilt = $true
+            Arch     = '${{ matrix.arch }}'
+          }
           $verifyArgs = @('--arch', '${{ matrix.arch }}')
           if ($env:SPARKLE_PUBLIC_KEY) {
             $feed = (python scripts/macos_release.py --field windows_feed).Trim()
             if ($LASTEXITCODE -ne 0 -or -not $feed) { throw 'Failed to resolve Windows update feed URL.' }
             $dll = (./scripts/fetch_winsparkle.ps1 -Arch ${{ matrix.arch }}).Trim()
             $key = $env:SPARKLE_PUBLIC_KEY.Trim()
-            $pkgArgs += @('-WinSparkleDll', $dll, '-AppcastUrl', $feed, '-EdPublicKey', $key)
+            $pkgArgs['WinSparkleDll'] = $dll
+            $pkgArgs['AppcastUrl'] = $feed
+            $pkgArgs['EdPublicKey'] = $key
             $verifyArgs += @('--winsparkle-dll', $dll, '--appcast-url', $feed, '--ed-public-key', $key)
           }
           ./windows/package.ps1 @pkgArgs
