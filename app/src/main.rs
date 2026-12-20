@@ -1037,15 +1037,16 @@ impl NegsApp {
         self.prompt_open(true, cx);
     }
 
-    /// The open dialog. The Mac's and Windows' pick a photograph or a
-    /// folder; the portal's FileChooser on Linux picks one or the other, so
-    /// there Open… asks for a photograph and File › Open Folder… (`files`
-    /// false) for a folder.
+    /// The open dialog. The Mac's picks a photograph or a folder; Windows'
+    /// and the portal's FileChooser on Linux pick one or the other (GPUI's
+    /// Windows dialog asked for both picks only folders), so there File ›
+    /// Open Folder… (`files` false, Ctrl+O: Negs works on rolls) asks for a
+    /// folder and Open Photograph… (Ctrl+Alt+O) for a photograph.
     pub fn prompt_open(&mut self, files: bool, cx: &mut Context<Self>) {
-        let linux = cfg!(not(any(target_os = "macos", windows)));
+        let either = cfg!(target_os = "macos");
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files,
-            directories: !files || !linux,
+            directories: !files || either,
             multiple: false,
             prompt: Some(SharedString::from(if files { "Open Photograph" } else { "Open Folder" })),
         });
@@ -2267,7 +2268,6 @@ fn bind_shortcuts(cx: &mut App) {
     let non_text = Some("NegsApp && !TextInput && !Modal && !MenuBar");
     let non_modal = Some("NegsApp && !Modal && !MenuBar");
     cx.bind_keys([
-        KeyBinding::new(&format!("{modifier}-o"), OpenPhoto, non_modal),
         KeyBinding::new(&format!("{modifier}-s"), SavePreview, non_modal),
         KeyBinding::new(&format!("{modifier}-shift-e"), ExportPhoto, non_modal),
         KeyBinding::new(&format!("{modifier}-shift-l"), ExportLut, non_modal),
@@ -2328,6 +2328,7 @@ fn bind_shortcuts(cx: &mut App) {
     // Mac, `windows/src/ui/mod.rs`' accelerators elsewhere.
     if cfg!(target_os = "macos") {
         cx.bind_keys([
+            KeyBinding::new("cmd-o", OpenPhoto, non_modal),
             KeyBinding::new("alt-cmd-a", DeselectAll, non_text),
             KeyBinding::new("alt-shift-cmd-c", CopyEditsChoosing, non_text),
             KeyBinding::new("alt-shift-cmd-v", PastePrevious, non_text),
@@ -2341,9 +2342,12 @@ fn bind_shortcuts(cx: &mut App) {
         cx.bind_keys([
             KeyBinding::new("f6", ToggleFilmstrip, non_modal),
         ]);
-        if cfg!(not(windows)) {
-            cx.bind_keys([KeyBinding::new("ctrl-alt-o", OpenFolder, non_modal)]);
-        }
+        // Folder first: Negs works on rolls. Ctrl+Alt is AltGr on Windows,
+        // which types ó on some layouts: not in a text field there.
+        cx.bind_keys([
+            KeyBinding::new("ctrl-o", OpenFolder, non_modal),
+            KeyBinding::new("ctrl-alt-o", OpenPhoto, if cfg!(windows) { non_text } else { non_modal }),
+        ]);
     }
 }
 
@@ -2357,11 +2361,13 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
     let mac = cfg!(target_os = "macos");
     let trash = if mac { "Move to Trash…" } else if cfg!(target_os = "windows") { "&Move to Recycle Bin…" } else { "&Move to Trash…" };
     let recent_actions: [Box<dyn gpui::Action>; 10] = [Box::new(Recent0), Box::new(Recent1), Box::new(Recent2), Box::new(Recent3), Box::new(Recent4), Box::new(Recent5), Box::new(Recent6), Box::new(Recent7), Box::new(Recent8), Box::new(Recent9)];
-    let mut file = vec![MenuItem::action("&Open…", OpenPhoto)];
-    // The portal's file chooser picks files or folders, not either.
-    if cfg!(not(any(target_os = "macos", windows))) {
-        file.push(MenuItem::action("Open &Folder…", OpenFolder));
-    }
+    // Windows' open dialog and the portal's file chooser pick files or
+    // folders, not either: the folder first, as Negs works on rolls.
+    let mut file = if mac {
+        vec![MenuItem::action("Open…", OpenPhoto)]
+    } else {
+        vec![MenuItem::action("&Open Folder…", OpenFolder), MenuItem::action("Open &Photograph…", OpenPhoto)]
+    };
     if !recent.is_empty() {
         let items = recent
             .iter()

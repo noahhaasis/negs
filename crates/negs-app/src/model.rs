@@ -4670,7 +4670,7 @@ mod tests {
         assert!(model.film_histogram.is_none());
     }
 
-    /// Ctrl+O's Open Folder and a dropped folder open its first photograph in
+    /// Open Folder and a dropped folder open its first photograph in
     /// name order, a RAW for its camera JPEG; a folder without one says so.
     #[test]
     fn a_folder_opens_on_its_first_photograph() {

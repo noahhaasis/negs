@@ -31,9 +31,9 @@ FileChooser backend (gtk, gnome, kde or hyprland's); Show in Files uses
   constant changed (`vendor/xattr`, `vendor/README.md`), patched in through
   `app/Cargo.toml`.
 - **Open**: the portal's file chooser picks files *or* folders, so on Linux
-  File › Open… (Ctrl+O) asks for a photograph and File › Open Folder…
-  (Ctrl+Alt+O) for a folder; the empty canvas says so. Folder drops work as
-  before.
+  (and Windows) File › Open Folder… (Ctrl+O) asks for a folder and Open
+  Photograph… (Ctrl+Alt+O) for a photograph; the empty canvas says so.
+  Folder drops work as before.
 - **Titlebar**: GPUI hit-tests `WindowControlArea` only on Windows. On Linux
   the title area moves the window on a press (`start_window_move`),
   maximises on a double click and shows the compositor's window menu on a
