@@ -458,6 +458,32 @@ after relaunch. Not yet checked: Photos and Files pickers, Save to Photos
 and Files, the brightness match note, hold for original, and large RAWs on
 the iPhone 15 Pro.
 
+## Phase 4 results
+
+- **Presets:** the last tab, as on Android. `Model/Presets.swift` ports
+  Android's PresetName, PresetLibrary (the same files and `.order.json` as
+  desktop and Android, in Application Support/presets) and PresetLink (the
+  web's links: a version byte and raw DEFLATE, here Apple's Compression).
+  New, apply, rename, delete, move, import `.json` from Files, share (the
+  file and its web link), save to Files, and paste a link with a
+  PasteButton, which reads the clipboard only when tapped, so iOS doesn't
+  ask. Tiles preview the photograph through each preset.
+- **LUT:** More › Export LUT… writes a 33³ `.cube` through the engine and
+  saves it to Files.
+- **Language:** iOS's own: the phone's language, or Settings › Negs ›
+  Language. `ios/sync-strings.py` makes `zh-Hans.lproj/Localizable.strings`
+  from the web's dictionary, Android's and `ios/Negs/zh-CN.ios.jsonc` (iOS's
+  own 45 strings), keeping only keys the Swift sources use: 321 now.
+  `--check` fails if the file is stale or a shown label has no translation.
+  `tr()` keeps the web's English keys and `{name}` holes; SwiftUI's literal
+  labels read the same table.
+
+Checked in the iPhone 18 Pro simulator: save a preset, its tile and ring,
+apply it over another film (with undo), share and copy its link, paste the
+link back as "Kodak Ektar 100 2", export a LUT (35,949 lines), and the
+interface in 简体中文 after choosing it in Settings. Installed on the iPhone
+15 Pro; not checked there.
+
 ## Open questions
 
 1. **Agree the engine split with Noah** before phase 1 lands upstream: it
