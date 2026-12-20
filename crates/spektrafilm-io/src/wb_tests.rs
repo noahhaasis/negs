@@ -688,3 +688,74 @@ fn deferred_wb_and_filter_cache_real_raw_special_cases() {
     }
     clear_decoder_cache();
 }
+
+/// Moves rawler's default crop 8 px past the sensor's right edge, as rawler
+/// reads a GFX100 II RAF (issue #50). Smaller than the sensor, or the develop
+/// skips it.
+#[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+fn crop_past_the_width(raw: &mut RawImage) {
+    use rawler::imgop::{Dim2, Point, Rect};
+    raw.crop_area = Some(Rect::new(Point::new(16, 0), Dim2::new(raw.width - 8, raw.height - 2)));
+}
+
+/// Applies `hook` to what rawler decodes on this thread until dropped.
+#[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+struct RawlerDecodedHook;
+#[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+impl RawlerDecodedHook {
+    fn set(hook: fn(&mut RawImage)) -> Self {
+        RAWLER_DECODED_HOOK.set(Some(hook));
+        Self
+    }
+}
+#[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+impl Drop for RawlerDecodedHook {
+    fn drop(&mut self) {
+        RAWLER_DECODED_HOOK.set(None);
+    }
+}
+
+#[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+#[test]
+fn a_raw_rawler_decodes_but_cannot_develop_develops_with_libraw() {
+    let file = write_bayer_dng_fixture(false);
+    let options = raw::RawDecodeOptions::default();
+    assert_eq!(raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Rawler).unwrap().decoder, "rawler");
+
+    // rawler alone: the crop assertion fires in the develop.
+    let src = rawler::rawsource::RawSource::new(&file.0).unwrap();
+    let mut decoded = rawler::decode(&src, &Default::default()).unwrap();
+    crop_past_the_width(&mut decoded);
+    let error = format!("{:#}", develop_decoded(decoded, RawWhiteBalance::default()).unwrap_err());
+    assert!(error.contains("panicked: assertion failed: area.x() + area.width() <= width"), "{error}");
+
+    let _hook = RawlerDecodedHook::set(crop_past_the_width);
+    let fallback = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Rawler).unwrap();
+    let libraw = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::LibRawOnly).unwrap();
+    assert_eq!(fallback.decoder, libraw::NAME);
+    assert_eq!(fallback.decoder_version, libraw.decoder_version);
+    assert!(fallback.decoder_version.as_deref().is_some_and(|v| v.starts_with(libraw::VERSION_PREFIX)));
+    assert!(!fallback.lens_correction_supported);
+    assert_eq!((fallback.image.width, fallback.image.height), (libraw.image.width, libraw.image.height));
+    assert!(fallback.image.data == libraw.image.data);
+
+    // The thumbnail path too.
+    let bytes = std::fs::read(&file.0).unwrap();
+    let (thumbnail, _) = load_raw_bytes_unoriented(&bytes, RawWhiteBalance::default()).unwrap();
+    let unoriented = raw::RawDecodeOptions { apply_orientation: false, ..options };
+    let libraw = raw::decode_raw(&file.0, unoriented, raw::RawDecoderPreference::LibRawOnly).unwrap();
+    assert!(thumbnail.data == libraw.image.data);
+}
+
+#[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+#[test]
+fn a_failed_libraw_fallback_names_rawlers_develop_error_then_libraws() {
+    // A tiny linear DNG, which LibRaw doesn't read.
+    let file = write_fixture();
+    let _hook = RawlerDecodedHook::set(crop_past_the_width);
+    let error = raw::decode_raw(&file.0, raw::RawDecodeOptions::default(), raw::RawDecoderPreference::Rawler).err().unwrap();
+    let error = format!("{error:#}");
+    let rawler = error.find("RAW develop failed: panicked").unwrap_or_else(|| panic!("{error}"));
+    let libraw = error.find("; LibRaw: ").unwrap_or_else(|| panic!("{error}"));
+    assert!(rawler < libraw, "{error}");
+}

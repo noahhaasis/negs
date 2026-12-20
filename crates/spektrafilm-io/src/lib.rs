@@ -454,7 +454,7 @@ fn develop_rawler_with(
         Err(rawler::RawlerError::DecoderFailed("LibRaw requested".into()))
     };
     let (raw, libraw) = match decoded {
-        Ok(raw) => (raw, None),
+        Ok(raw) => (after_rawler_decode(raw), None),
         #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
         Err(e) => {
             let metadata = if unpacker == Unpacker::LibRawOnly { libraw::Metadata::LibRaw } else { libraw::Metadata::Best };
@@ -466,9 +466,60 @@ fn develop_rawler_with(
         #[cfg(not(all(feature = "libraw", not(target_arch = "wasm32"))))]
         Err(e) => bail!("RAW decode failed: {e:?}"),
     };
+    let xtrans = xtrans(raw.width * raw.height);
+    #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+    let rawler_decoded = libraw.is_none();
+    let developed = develop_unpacked(src, raw, libraw, orient, wb, lens_correction, xtrans, defer_wb);
+    match developed {
+        // rawler decoded the file but couldn't develop it, as when it reads a
+        // crop past the sensor's edge (issue #50): its metadata is suspect, so
+        // LibRaw unpacks the file again with its own.
+        #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+        Err(rawler_error) if rawler_decoded => {
+            eprintln!("rawler could not develop this RAW ({rawler_error:#}); developing it with LibRaw");
+            let unpacked = libraw::unpack(src, libraw::Metadata::LibRaw).map_err(|e| anyhow::anyhow!("{rawler_error:#}; {e}"))?;
+            develop_unpacked(src, unpacked.raw, Some((unpacked.version, unpacked.orientation)), orient, wb, lens_correction, xtrans, defer_wb)
+                .map_err(|e| anyhow::anyhow!("{rawler_error:#}; LibRaw: {e:#}"))
+        }
+        developed => developed,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test break what rawler decoded, as a misread crop would.
+    static RAWLER_DECODED_HOOK: std::cell::Cell<Option<fn(&mut rawler::RawImage)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn after_rawler_decode(mut raw: rawler::RawImage) -> rawler::RawImage {
+    if let Some(hook) = RAWLER_DECODED_HOOK.get() {
+        hook(&mut raw);
+    }
+    raw
+}
+
+#[cfg(not(test))]
+fn after_rawler_decode(raw: rawler::RawImage) -> rawler::RawImage {
+    raw
+}
+
+/// The develop after [`develop_rawler_with`]'s unpack: `libraw` holds LibRaw's
+/// version and orientation when LibRaw unpacked the sensor.
+#[allow(clippy::too_many_arguments)]
+fn develop_unpacked(
+    src: &rawler::rawsource::RawSource,
+    raw: rawler::RawImage,
+    libraw: Option<(String, Option<u16>)>,
+    orient: bool,
+    wb: RawWhiteBalance,
+    lens_correction: LensCorrection,
+    xtrans: XTransDemosaic,
+    defer_wb: bool,
+) -> Result<RawlerImage> {
+    let decode_params = rawler::decoders::RawDecodeParams::default();
     let gain_maps = if libraw.is_none() { gain_map::read_from(src) } else { Vec::new() };
     let area = lens_area(&raw);
-    let xtrans = xtrans(raw.width * raw.height);
     // Lens corrections are defined in sensor coordinates: before orientation.
     // Read profile beforehand so we know whether `lens::apply` will run after WB.
     let profile = if libraw.is_none() { lens::read_profile_from(src) } else { None };
