@@ -484,6 +484,29 @@ link back as "Kodak Ektar 100 2", export a LUT (35,949 lines), and the
 interface in 简体中文 after choosing it in Settings. Installed on the iPhone
 15 Pro; not checked there.
 
+## Phase 5 results so far
+
+- **Sidebar:** at regular width (iPad, and large iPhones in landscape) the
+  inspector is a sidebar, 320–400 pt wide, beside the photograph; crop
+  mode puts its bar under the photograph and dims the sidebar. Compact
+  width keeps the phone's three-height panel. The app now lists every
+  orientation for iPad, which iPad multitasking needs.
+- **Keyboard:** `Views/EditorCommands.swift` fills iPadOS's menu bar and
+  the ⌘ shortcut list: Open from Photos ⌘O, Open from Files ⇧⌘O, Undo ⌘Z,
+  Redo ⇧⌘Z, Export ⌘E, Export LUT ⌥⌘E, Crop ⌘K (as the web), Rotate ⌘R and
+  ⇧⌘R, the inspector's tabs ⌘1–⌘9. Return and Escape finish or cancel a
+  crop; `\` held shows the original, as on the web. The web's bare C and
+  R would fire while typing in the stock search, so they take ⌘ here.
+- **Pencil and pointer:** in crop mode, a hovering Pencil tip or trackpad
+  pointer highlights the corner, edge or frame a touch would grab. Pencil
+  squeeze shows the original while held; double-tap switches to it and
+  back, unless the user set double-tap to do nothing.
+
+Checked in the iPad Air 11-inch simulator: the sidebar with the sample
+open, its stock tiles, crop mode. The iPhone 18 Pro layout is unchanged.
+Not checked: the shortcuts, hover and Pencil, which need a hardware
+keyboard, trackpad or Pencil (the simulator here runs without its window).
+
 ## Open questions
 
 1. **Agree the engine split with Noah** before phase 1 lands upstream: it
