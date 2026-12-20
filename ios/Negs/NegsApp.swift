@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import Metal
+import ImageIO
 import os
 
 @main
@@ -147,15 +148,33 @@ final class Spike: ObservableObject {
                     + " \(r["total_tiles"] ?? "?") tiles of \(r["tile_width"] ?? "?")×\(r["tile_height"] ?? "?") on \(r["backend"] ?? "?"),"
                     + " decode \(ms("decode_ms")) ms, render \(ms("render_ms")) ms, \(bytes >> 20) MiB JPEG"
             }
+            // Region-by-region Apple development must export what the whole
+            // frame does. Without the memory policy the export holds the
+            // whole frame, so only for photos that fit comfortably.
+            if Self.compareExports, let size = Self.pixelCount(input), size <= 40_000_000 {
+                try await step("check: region export = whole-frame export") {
+                    var files: [URL] = []
+                    for (name, bounded) in [("whole", false), ("region", true)] {
+                        let out = tmp.appendingPathComponent("check-\(name).png")
+                        try? FileManager.default.removeItem(at: out)
+                        if bounded { policy.apply() } else { unsetenv("SPEKTRAFILM_MAX_PREVIEW_SOURCE_PIXELS") }
+                        let r = try await engine.call("export_tiled", [
+                            "input": input.path, "film": "kodak_ektar_100", "paper": "kodak_portra_endura",
+                            "params": edited, "output": out.path, "crop_after_post": true,
+                            "target_tile_pixels": policy.exportTilePixels, "max_halo": policy.exportMaxHalo,
+                        ])
+                        say("    \(name): \(r["source_kind"] ?? "?")")
+                        files.append(out)
+                    }
+                    policy.apply()
+                    return try Self.compare(files[0], files[1])
+                }
+            }
             await engine.releaseCachesNow()
             let metal = MTLCreateSystemDefaultDevice()
             say("After release_caches: \(Footprint.mib(Footprint.now().current)) MiB, Metal allocated \((metal?.currentAllocatedSize ?? 0) >> 20) MiB")
             try await Task.sleep(for: .seconds(2))
             say("  2 s later: \(Footprint.mib(Footprint.now().current)) MiB, Metal allocated \((metal?.currentAllocatedSize ?? 0) >> 20) MiB")
-            // Core Image alone, outside the engine, for the native export path.
-            try await step("Core Image, preview") { try CoreImageProbe.preview(input, longSide: policy.previewLongSide) }
-            let tile = Int(Double(policy.exportTilePixels).squareRoot())
-            try await step("Core Image, export tiles") { try CoreImageProbe.tiles(input, tile: tile) }
         } catch {
             say("Failed: \(error.localizedDescription)")
         }
@@ -182,6 +201,47 @@ final class Spike: ObservableObject {
                                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         else { return nil }
         return UIImage(cgImage: cg)
+    }
+
+    /// Phase 2's region-vs-whole-frame export check (slow: a whole-frame
+    /// export per RAW). Results are in docs/ios-app-plan.md.
+    private static let compareExports = false
+
+    private static func pixelCount(_ url: URL) -> Int? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int
+        else { return nil }
+        return w * h
+    }
+
+    /// "identical", or how far apart two exports' pixels are.
+    private static func compare(_ a: URL, _ b: URL) throws -> String {
+        if try Data(contentsOf: a) == Data(contentsOf: b) { return "identical files" }
+        func pixels(_ url: URL) -> (Int, Int, [UInt16])? {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+            let (w, h) = (image.width, image.height)
+            var data = [UInt16](repeating: 0, count: w * h * 4)
+            let ok = data.withUnsafeMutableBytes { buffer -> Bool in
+                guard let context = CGContext(data: buffer.baseAddress, width: w, height: h, bitsPerComponent: 16,
+                                              bytesPerRow: w * 8, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                                                  | CGBitmapInfo.byteOrder16Little.rawValue) else { return false }
+                context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            return ok ? (w, h, data) : nil
+        }
+        guard let (wa, ha, pa) = pixels(a), let (wb, hb, pb) = pixels(b) else { return "could not read the exports" }
+        guard (wa, ha) == (wb, hb) else { return "sizes differ: \(wa)×\(ha) vs \(wb)×\(hb)" }
+        var worst = 0, differing = 0
+        for i in 0..<pa.count where i % 4 != 3 {
+            let d = abs(Int(pa[i]) - Int(pb[i]))
+            if d > 0 { differing += 1; worst = max(worst, d) }
+        }
+        let levels = Double(worst) / 257
+        return "pixels differ: \(differing) of \(pa.count / 4 * 3) samples, worst \(String(format: "%.2f", levels)) of 255"
     }
 
     static func model() -> String {

@@ -116,7 +116,7 @@ app grows a library view.
 
 ### 6. Project setup
 
-- `ios/project.yml` (XcodeGen): app target `Negs`, iOS 18+, iPhone and iPad,
+- `ios/project.yml` (XcodeGen): app target `Negs`, iOS 26+, iPhone and iPad,
   linking `NegsEngine.xcframework`; `data/` as a bundle resource.
 - `ios/build-engine.sh` (like `android/build-engine.sh`): builds
   `spektrafilm-ffi` for device and simulator and wraps them with
@@ -355,12 +355,84 @@ held. Fujifilm RAFs get RAW 8 here, not 9. The probe uses Core Image's
 default settings; `apple_raw.m`'s white balance, highlight recovery and lens
 correction still have to carry over.
 
-**Next: a native export source.** `apple_raw.m` gains open / render-rect /
-close over a held `CIRAWFilter`, and `ExportSource` an `AppleRaw` variant
-whose `extract_rect` renders the tile with its halo. Under a memory policy
-it replaces the compact sensor when Apple's decoder takes the file; tiled
-output must match a whole-frame Apple render (`tiled_export` already checks
-that for the other sources).
+### Native export source
+
+`apple_raw.m` now shares its filter setup (`configure_filter`) between
+whole-frame reads and new region reads (`sf_apple_raw_open` / `_render` /
+`_close`): one held `CIRAWFilter`, developed full size and upright, rendered
+a tile at a time; tiles past the edges repeat the edge pixels.
+`spektrafilm_io::raw::AppleRawRegion` wraps it (and declines everything where
+Apple RAW isn't built), and `ExportSource::AppleRaw` (`source_kind:
+apple-region`) uses it under a memory policy, falling back to the compact
+sensor when Apple declines the file, or when Negs would lens-correct it
+itself, which needs the whole frame. Desktop is unchanged.
+
+iPhone 15 Pro, export peak footprint (MiB) and time:
+
+| RAW | `full-f32` | Compact | `apple-region` |
+|---|---|---|---|
+| Sample DNG | 675 | | 691, 0.9 s |
+| GFX 100 II, uncompressed | 3321, 48 s | ~1300, 71 s+ | **1025, 46 s** |
+| GFX 100 II, compressed | 3589, 53 s | ~1300, 86 s+ | **858, 51 s** |
+| X-Trans 26 MP | 1280, 19 s | ~820, 29 s | 724, 21 s |
+
+As fast as holding the whole frame, at under a third of its memory.
+
+**Does it match a whole-frame Apple export?** The spike exports each RAW
+both ways (memory policy off, then on) and compares the pixels:
+
+- Sample DNG (1 tile) and X-Trans (12 tiles): identical files.
+- GFX 100 II (48 tiles): 0.23% and 0.49% of samples differ, by up to 34 and
+  55 of 255.
+
+`CoreImageProbe.compareRegions` traces that to Core Image itself: for the
+GFX RAF (RAW 8), the whole frame twice is identical, but tiles of 2121,
+tiles of 1000 and the whole frame all differ from each other in ~2.2% of
+pixels (worst 0.027 in linear light), spread through the frame, not at the
+seams, and not from highlight recovery. Core Image's development of this
+file depends on the region rendered, so no margin makes tiles match. The
+`tiled_export` rule that tiles match the whole frame can't hold exactly for
+such files; the differences are Core Image's, at its own precision.
+
+`crates/spektrafilm-io/tests/apple_raw_region.rs` checks regions against the
+whole frame on the sample DNG; it needs Core Image rendering, so it runs on
+macOS outside a sandbox (it fails inside one, at the whole-frame read, as
+`apple_raw_filter_cache_is_bit_identical_across_settings` does).
+
+### Apple previews under a memory policy
+
+Under a preview cap, where Apple RAW is built in, the engine now asks Apple
+first: `raw::decode_apple_capped` develops the RAW no larger than the cap
+through Core Image's `scaleFactor` (a pixel cap alongside `max_long_side` in
+`apple_raw.m`). Whatever Apple declines falls back to bounded rawler, with an
+`INFO apple declined … for a bounded preview` line. Desktop sends no cap, so
+it is unchanged. Previews and `apple-region` exports now come from the same
+decoder.
+
+iPhone 15 Pro, iOS 27, preview cap 4.4 MP (peak MiB):
+
+| RAW | Quick preview | Settled | Edit | Export (`apple-region`) |
+|---|---|---|---|---|
+| Sample DNG, 4 MP | 488 ms, 359 | 435 ms, 545 | 522 ms, 603 | 0.7 s, 657 |
+| GFX 100 II, 102 MP, 198 MiB | 1688 ms, 593 | 411 ms, 581 | 421 ms, 644 | 45 s, 876 |
+| GFX 100 II, 102 MP, 58 MiB | 1443 ms, 936 | 408 ms, 870 | 418 ms, 911 | 120 s, 1376 |
+| X-Trans, 26 MP | 2132 ms, 1192 | 488 ms, 1330 | 438 ms, 1482 | 14 s, 1489 |
+
+- The first frame of a 102 MP RAW takes 1.4–1.7 s, down from rawler's
+  2.5–3 s. All four files read "developed by apple".
+- The 58 MiB GFX export's 92 s render (46 s before) came last in a long run,
+  likely heat; it needs a cool rerun before it counts.
+- Peaks rise across the run as files are opened one after another in one
+  process; the first file's numbers are the clean ones.
+
+### Minimum iOS 26
+
+The app now targets iOS 26 (`project.yml`, the Xcode target and
+`build-engine.sh`): highlight recovery on `CIRAWFilter` needs no
+availability check. iOS 27 adds Apple RAW 9 for more cameras (its models
+download on demand, `downloadResources`), and `plannedPeakMemory` on
+`CIRenderInfo`, which could size tiles from Core Image's own estimate. These
+can be used behind `#available(iOS 27, *)` without raising the minimum again.
 
 ## Open questions
 
