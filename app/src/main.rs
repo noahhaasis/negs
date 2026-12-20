@@ -31,6 +31,7 @@ mod motion;
 #[cfg(target_os = "macos")]
 mod pinch;
 mod place;
+mod gpui_os;
 mod presets;
 mod print;
 mod rail;
@@ -64,7 +65,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, AppContext, Application, Context, FocusHandle, Focusable, IntoElement, KeyBinding,
+    AnyElement, App, AppContext, Context, FocusHandle, Focusable, IntoElement, KeyBinding,
     KeyDownEvent, Menu, MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
     Pixels, Point, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
     prelude::*, px, size,
@@ -2669,7 +2670,10 @@ fn main() {
     host::register(gpui_host.clone());
 
     let mut startup = startup;
-    let application = Application::new();
+    // Closing the main window quits, on macOS too, where the app would
+    // otherwise stay in the Dock with no window to bring back. Closing it
+    // also closes Settings (`on_window_should_close` below).
+    let application = crate::gpui_os::application().with_quit_mode(gpui::QuitMode::LastWindowClosed);
     startup.stamp("platform_ready");
     #[cfg(target_os = "macos")]
     application.on_open_urls(|urls| {
@@ -2716,13 +2720,13 @@ fn main() {
 
         let host_for_win = gpui_host.clone();
         startup.stamp("window_opening");
-        let window_handle = cx
+        cx
             .open_window(options, move |window, cx| {
                 let view = cx.new(|cx| {
                     NegsApp::new(host_for_win, channels, cli_path, startup, window, cx)
                 });
                 let view_for_focus = view.clone();
-                window.focus(&view_for_focus.read(cx).focus_handle(cx));
+                window.focus(&view_for_focus.read(cx).focus_handle(cx), cx);
 
                 let view_for_close = view.clone();
                 window.on_window_should_close(cx, move |window, cx| {
@@ -2745,16 +2749,7 @@ fn main() {
 
                 view
             })
-            .expect("failed to open Negs GPUI window");
-
-        // Closing the main window quits, on macOS too, where the app would
-        // otherwise stay in the Dock with no window to bring back.
-        cx.on_window_closed(move |cx| {
-            if !cx.windows().contains(&window_handle.into()) {
-                cx.quit();
-            }
-        })
-        .detach();
+            .detach_and_log_err(cx);
     });
 }
 

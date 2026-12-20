@@ -17,8 +17,10 @@ path = "src/main.rs"
 
 [dependencies]
 # GPUI's own Windows manifest (windows-manifest) lacks longPathAware and the
-# supported-OS entry: app/build.rs embeds negs.manifest instead.
-gpui = { version = "0.2.2", default-features = false, features = ["runtime_shaders", "font-kit", "wayland", "x11"] }
+# supported-OS entry: app/build.rs embeds negs.manifest instead. That is also
+# why the platform crates are named here rather than through gpui_platform,
+# which turns windows-manifest on (src/platform.rs picks the platform).
+gpui = { version = "0.3.0", default-features = false }
 negs-app = { path = "../crates/negs-app" }
 negs-marks = { path = "../crates/negs-marks" }
 negs-sheet = { path = "../crates/negs-sheet" }
@@ -52,6 +54,20 @@ windows = { version = "0.58", features = [
 
 # CLOCK_MONOTONIC for NEGS_LAUNCH_MONOTONIC_US (main.rs); Wayland colour
 # management on GPUI's connection (src/wayland_cm.rs). All already in the lock.
+[target.'cfg(target_os = "macos")'.dependencies.gpui_platform_macos]
+version = "0.3.0"
+default-features = false
+features = ["runtime_shaders", "font-kit"]
+
+[target.'cfg(target_os = "windows")'.dependencies.gpui_platform_windows]
+version = "0.3.0"
+default-features = false
+
+[target.'cfg(target_os = "linux")'.dependencies.gpui_platform_linux]
+version = "0.3.0"
+default-features = false
+features = ["wayland", "x11"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 wayland-client = "0.31"
@@ -85,10 +101,10 @@ opt-level = 3
 
 [patch.crates-io]
 rawler = { path = "../vendor/rawler" }
-# GPUI's http client's tar reader: xattr 0.2.3 names libc::ENOATTR, which
-# libc 0.2.187+ no longer has on Linux (vendor/xattr/src/sys/mod.rs).
-xattr = { path = "../vendor/xattr" }
-# GNOME (Wayland): a window un-tiled without a size from the compositor goes
-# back to its floating size (vendor/gpui/src/platform/linux/wayland/window.rs,
-# vendor/README.md).
+# Window::paint_glyph_sideways for the inspector's side tabs
+# (vendor/gpui/src/window.rs, vendor/README.md).
 gpui = { path = "../vendor/gpui" }
+# GNOME (Wayland): a window un-tiled without a size from the compositor goes
+# back to its floating size
+# (vendor/gpui_platform_linux/src/linux/wayland/window.rs, vendor/README.md).
+gpui_platform_linux = { path = "../vendor/gpui_platform_linux" }
