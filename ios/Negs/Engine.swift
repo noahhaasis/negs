@@ -37,6 +37,16 @@ final class Engine {
         queue.async { [handle] in negs_engine_release_caches(handle) }
     }
 
+    /// `releaseCaches`, returning once the engine has let go.
+    func releaseCachesNow() async {
+        await withCheckedContinuation { continuation in
+            queue.async { [handle] in
+                negs_engine_release_caches(handle)
+                continuation.resume()
+            }
+        }
+    }
+
     private final class Lines { var items: [Data] = [] }
 
     private func callNow(_ command: String, _ fields: [String: Any],

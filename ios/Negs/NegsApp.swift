@@ -1,7 +1,8 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
+import Metal
 import os
-import CoreImage
 
 @main
 struct NegsApp: App {
@@ -10,96 +11,166 @@ struct NegsApp: App {
     }
 }
 
-/// Phase 0 of docs/ios-app-plan.md: the bundled sample through the engine,
-/// with the numbers the plan records.
+/// Phase 2 of docs/ios-app-plan.md: Android's memory policy in-process, and
+/// the peak footprint of opening, editing and exporting large RAWs.
+///
+/// Runs the bundled sample, then every RAW in the app's Documents folder
+/// (Files › On My iPhone › Negs, Finder, or `devicectl device copy to`), then
+/// whatever "Choose RAWs" picks. Each step is logged to Documents/phase2.log
+/// before it runs, so a run that iOS kills still shows where.
 @MainActor
 final class Spike: ObservableObject {
     @Published var image: UIImage?
-    @Published var lines: [String] = ["Starting the engine…"] {
-        // Also to stdout, so `devicectl … --console` shows a device run.
-        didSet { for line in lines where !oldValue.contains(line) { print("NEGS-SPIKE \(line)") } }
-    }
+    @Published var lines: [String] = ["Starting the engine…"]
+    @Published var busy = true
 
     private let launched = Date()
     private var engine: Engine?
+    private var policy: MemoryPolicy?
+    private var defaults: Any = [:]
+    private let log = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("phase2.log")
 
-    func run() async {
+    func say(_ line: String) {
+        lines.append(line)
+        print("NEGS-SPIKE \(line)")
+        let stamped = "\(ISO8601DateFormatter().string(from: Date())) \(line)\n"
+        if let handle = try? FileHandle(forWritingTo: log) {
+            handle.seekToEndOfFile(); handle.write(Data(stamped.utf8)); try? handle.close()
+        } else {
+            try? Data(stamped.utf8).write(to: log)
+        }
+    }
+
+    func start(screenLongSide: Int) async {
+        lines = []
+        say("— launch \(Self.model()), screen \(screenLongSide) px")
+        let policy = MemoryPolicy.measure(screenLongSide: screenLongSide)
+        policy.apply()
+        self.policy = policy
+        say("Policy: \(policy.summary)")
         do {
             let resources = Bundle.main.resourceURL!
             let engine = try Engine(dataDirectory: resources.appendingPathComponent("data"))
             self.engine = engine
-            var started = Date()
             let catalog = try await engine.call("catalog")
-            let profiles = (catalog["profiles"] as? [[String: Any]])?.count ?? 0
-            lines = ["Device: \(Self.model()), \(ProcessInfo.processInfo.physicalMemory >> 20) MiB RAM, \(os_proc_available_memory() >> 20) MiB available to the app",
-                     "Catalog: \(profiles) profiles in \(ms(started))"]
-
-            let preview = FileManager.default.temporaryDirectory.appendingPathComponent("preview.rgba")
-            started = Date()
-            let result = try await engine.call("render", [
-                "input": resources.appendingPathComponent("DSC_2498.dng").path,
-                "film": "kodak_portra_400",
-                "paper": "kodak_portra_endura",
-                "params": catalog["defaults"] ?? [:],
-                "limit_preview": true,
-                "max_source_pixels": 4_400_000,
-                "preview_path": preview.path,
-            ])
-            let width = result["width"] as? Int ?? 0, height = result["height"] as? Int ?? 0
-            image = try Self.image(rgba: preview, width: width, height: height)
-            lines.append("Render: \(width)×\(height) on \(result["backend"] as? String ?? "?") in \(ms(started))")
-            lines.append("First frame \(ms(launched)) after launch")
-            lines.append("Memory: \(Self.footprintMiB()) MiB now")
-            started = Date()
-            _ = try await engine.call("render", [
-                "input": resources.appendingPathComponent("DSC_2498.dng").path,
-                "film": "kodak_ektar_100",
-                "paper": "kodak_portra_endura",
-                "params": catalog["defaults"] ?? [:],
-                "limit_preview": true,
-                "max_source_pixels": 4_400_000,
-                "preview_path": preview.path,
-            ])
-            image = try Self.image(rgba: preview, width: width, height: height)
-            lines.append("Second film (Ektar 100): \(ms(started)); memory \(Self.footprintMiB()) MiB")
-            started = Date()
-            let original = try await engine.call("original", [
-                "input": resources.appendingPathComponent("DSC_2498.dng").path,
-                "params": catalog["defaults"] ?? [:],
-                "limit_preview": true,
-                "max_source_pixels": 4_400_000,
-                "preview_path": FileManager.default.temporaryDirectory.appendingPathComponent("original.rgba").path,
-            ])
-            let colour = original["input_colour"] as? [String: Any]
-            lines.append("Original: \(colour?["summary"] as? String ?? "?") in \(ms(started))")
-            lines.append(Self.coreImageRAW(resources.appendingPathComponent("DSC_2498.dng")))
-            // Without max_source_pixels, as desktop asks: RAWs go through
-            // Auto (Apple RAW, then rawler) instead of the bounded rawler path.
-            engine.releaseCaches()
-            started = Date()
-            let uncapped = try await engine.call("render", [
-                "input": resources.appendingPathComponent("DSC_2498.dng").path,
-                "film": "kodak_portra_400",
-                "paper": "kodak_portra_endura",
-                "params": catalog["defaults"] ?? [:],
-                "limit_preview": true,
-                "preview_path": preview.path,
-            ])
-            image = try Self.image(rgba: preview, width: uncapped["width"] as? Int ?? 0, height: uncapped["height"] as? Int ?? 0)
-            let decodedBy = try await engine.call("original", [
-                "input": resources.appendingPathComponent("DSC_2498.dng").path,
-                "params": catalog["defaults"] ?? [:],
-                "limit_preview": true,
-                "preview_path": FileManager.default.temporaryDirectory.appendingPathComponent("original.rgba").path,
-            ])["input_colour"] as? [String: Any]
-            lines.append("Uncapped render: \(ms(started)), \(decodedBy?["summary"] as? String ?? "?"); memory \(Self.footprintMiB()) MiB")
-            lines.append("Done")
+            defaults = catalog["defaults"] ?? [:]
+            var inputs = [resources.appendingPathComponent("DSC_2498.dng")]
+            let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let found = (try? FileManager.default.contentsOfDirectory(at: documents, includingPropertiesForKeys: nil)) ?? []
+            inputs += found.filter { UTType(filenameExtension: $0.pathExtension)?.conforms(to: .rawImage) == true }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            for input in inputs { await measure(input) }
+            say("Done. Kernel peak since launch \(Footprint.mib(Footprint.now().peak)) MiB")
         } catch {
-            lines.append("Failed: \(error.localizedDescription)")
+            say("Failed: \(error.localizedDescription)")
+        }
+        busy = false
+    }
+
+    func measure(picked urls: [URL]) async {
+        busy = true
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            await measure(url)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+        say("Done. Kernel peak since launch \(Footprint.mib(Footprint.now().peak)) MiB")
+        busy = false
+    }
+
+    /// Open (quick, then settled preview), edit (film and exposure), and a
+    /// full-resolution tiled export, as Android's editor sends them.
+    private func measure(_ input: URL) async {
+        guard let engine, let policy else { return }
+        let size = (try? input.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { $0 >> 20 } ?? 0
+        say("== \(input.lastPathComponent) (\(size) MiB)")
+        let tmp = FileManager.default.temporaryDirectory
+        let preview = tmp.appendingPathComponent("preview.rgba")
+        var fields: [String: Any] = [
+            "input": input.path, "source_generation": 1,
+            "film": "kodak_portra_400", "paper": "kodak_portra_endura",
+            "params": defaults, "limit_preview": true, "preview_path": preview.path,
+        ]
+        do {
+            // Open: Android's first frame is a quarter-scale render, then the
+            // settled one at the screen-sized long side.
+            var first: [String: Any] = [:]
+            try await step("open, quick preview") {
+                first = try await engine.call("render", fields.merging(["interactive_scale": 0.25]) { $1 })
+                return "\(first["width"] ?? "?")×\(first["height"] ?? "?") on \(first["backend"] ?? "?")"
+            }
+            // Android scales against photo_* (what the engine renders from);
+            // source_* is the photograph's whole size.
+            let photoW = first["photo_width"] as? Int ?? 0
+            let photoH = first["photo_height"] as? Int ?? 0
+            let fullW = first["source_width"] as? Int ?? 0, fullH = first["source_height"] as? Int ?? 0
+            say("Photo \(fullW)×\(fullH) (\((fullW * fullH) / 1_000_000) MP), rendered from \(photoW)×\(photoH)")
+            let long = Double(max(photoW, photoH, 1)), short = Double(max(min(photoW, photoH), 1))
+            let byPixels = (Double(policy.maxPreviewSourcePixels) * long / short).squareRoot().rounded(.down)
+            let settled = min(long, byPixels, Double(policy.previewLongSide))
+            let scale = min(settled / long, 1)
+            fields["interactive_scale"] = scale < 1 ? scale : nil
+            try await step("open, settled preview") {
+                let r = try await engine.call("render", fields)
+                let w = r["width"] as? Int ?? 0, h = r["height"] as? Int ?? 0
+                image = try Self.image(rgba: preview, width: w, height: h)
+                return "\(w)×\(h)"
+            }
+            let original = try await engine.call("original", ["input": input.path, "params": defaults, "limit_preview": true,
+                                                              "preview_path": tmp.appendingPathComponent("original.rgba").path])
+            say("Decoded by: \((original["input_colour"] as? [String: Any])?["summary"] as? String ?? "?")")
+            // Edit: another film and a stop more exposure.
+            var edited = defaults as? [String: Any] ?? [:]
+            var camera = edited["camera"] as? [String: Any] ?? [:]
+            camera["exposure_compensation_ev"] = 1.0
+            edited["camera"] = camera
+            fields["film"] = "kodak_ektar_100"
+            fields["params"] = edited
+            try await step("edit, settled preview") {
+                let r = try await engine.call("render", fields)
+                let w = r["width"] as? Int ?? 0, h = r["height"] as? Int ?? 0
+                image = try Self.image(rgba: preview, width: w, height: h)
+                return "\(w)×\(h)"
+            }
+            // Export: full resolution, in tiles, to a JPEG.
+            let output = tmp.appendingPathComponent("export.jpg")
+            try? FileManager.default.removeItem(at: output)
+            try await step("export_tiled, full resolution") {
+                let r = try await engine.call("export_tiled", [
+                    "input": input.path, "film": "kodak_ektar_100", "paper": "kodak_portra_endura",
+                    "params": edited, "output": output.path, "crop_after_post": true,
+                    "target_tile_pixels": policy.exportTilePixels, "max_halo": policy.exportMaxHalo, "progress": true,
+                ])
+                let bytes = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                func ms(_ key: String) -> Int { Int(r[key] as? Double ?? 0) }
+                return "\(r["output_width"] ?? "?")×\(r["output_height"] ?? "?") from \(r["source_kind"] ?? "?"),"
+                    + " \(r["total_tiles"] ?? "?") tiles of \(r["tile_width"] ?? "?")×\(r["tile_height"] ?? "?") on \(r["backend"] ?? "?"),"
+                    + " decode \(ms("decode_ms")) ms, render \(ms("render_ms")) ms, \(bytes >> 20) MiB JPEG"
+            }
+            await engine.releaseCachesNow()
+            let metal = MTLCreateSystemDefaultDevice()
+            say("After release_caches: \(Footprint.mib(Footprint.now().current)) MiB, Metal allocated \((metal?.currentAllocatedSize ?? 0) >> 20) MiB")
+            try await Task.sleep(for: .seconds(2))
+            say("  2 s later: \(Footprint.mib(Footprint.now().current)) MiB, Metal allocated \((metal?.currentAllocatedSize ?? 0) >> 20) MiB")
+            // Core Image alone, outside the engine, for the native export path.
+            try await step("Core Image, preview") { try CoreImageProbe.preview(input, longSide: policy.previewLongSide) }
+            let tile = Int(Double(policy.exportTilePixels).squareRoot())
+            try await step("Core Image, export tiles") { try CoreImageProbe.tiles(input, tile: tile) }
+        } catch {
+            say("Failed: \(error.localizedDescription)")
         }
     }
 
-    private func ms(_ since: Date) -> String { "\(Int(Date().timeIntervalSince(since) * 1000)) ms" }
+    private func step(_ name: String, _ work: () async throws -> String) async throws {
+        say("→ \(name)")
+        let sampler = PeakSampler()
+        sampler.start()
+        let started = Date()
+        let detail = try await work()
+        let peak = sampler.stop()
+        let now = Footprint.now()
+        say("  \(name): \(detail) in \(Int(Date().timeIntervalSince(started) * 1000)) ms; peak \(Footprint.mib(peak)) MiB, now \(Footprint.mib(now.current)) MiB, \(now.remaining >> 20) MiB left")
+    }
 
     private static func image(rgba url: URL, width: Int, height: Int) throws -> UIImage? {
         let data = try Data(contentsOf: url)
@@ -113,36 +184,16 @@ final class Spike: ObservableObject {
         return UIImage(cgImage: cg)
     }
 
-    /// What Core Image itself says about the file, apart from the engine.
-    static func coreImageRAW(_ url: URL) -> String {
-        guard let filter = CIRAWFilter(imageURL: url) else { return "Core Image: CIRAWFilter(imageURL:) returned nil" }
-        let versions = filter.supportedDecoderVersions.map(\.rawValue).joined(separator: ", ")
-        let size = filter.nativeSize
-        let output = filter.outputImage
-        return "Core Image: decoders [\(versions)], native \(Int(size.width))×\(Int(size.height)), output \(output == nil ? "nil" : "ok")"
-    }
-
     static func model() -> String {
         var info = utsname()
         uname(&info)
         return withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
     }
-
-    /// What iOS counts against the app's memory limit.
-    static func footprintMiB() -> Int {
-        var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
-        let status = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
-            }
-        }
-        return status == KERN_SUCCESS ? Int(info.phys_footprint >> 20) : -1
-    }
 }
 
 struct SpikeView: View {
     @StateObject private var spike = Spike()
+    @State private var picking = false
 
     var body: some View {
         VStack(spacing: 12) {
@@ -151,13 +202,44 @@ struct SpikeView: View {
             } else {
                 ProgressView().frame(maxHeight: .infinity)
             }
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(spike.lines, id: \.self) { Text($0).font(.footnote.monospaced()) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(spike.lines.enumerated()), id: \.offset) { Text($0.element).font(.caption2.monospaced()) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxHeight: 260)
             .accessibilityIdentifier("spike-log")
+            Button("Choose RAWs…") { picking = true }
+                .disabled(spike.busy)
+                .fileImporter(isPresented: $picking, allowedContentTypes: [.rawImage], allowsMultipleSelection: true) { result in
+                    if case let .success(urls) = result { Task { await spike.measure(picked: urls) } }
+                }
         }
         .padding()
-        .task { await spike.run() }
+        .background(ScreenReader { side in Task { await spike.start(screenLongSide: side) } })
+    }
+}
+
+/// The window scene's screen, once the view is in a window (`UIScreen.main`
+/// is deprecated as of iOS 26).
+private struct ScreenReader: UIViewRepresentable {
+    let found: (Int) -> Void
+
+    func makeUIView(context: Context) -> Probe { Probe(found: found) }
+    func updateUIView(_ view: Probe, context: Context) {}
+
+    final class Probe: UIView {
+        let found: (Int) -> Void
+        private var reported = false
+        init(found: @escaping (Int) -> Void) { self.found = found; super.init(frame: .zero) }
+        required init?(coder: NSCoder) { nil }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard !reported, let screen = window?.windowScene?.screen else { return }
+            reported = true
+            let bounds = screen.nativeBounds
+            found(Int(max(bounds.width, bounds.height)))
+        }
     }
 }

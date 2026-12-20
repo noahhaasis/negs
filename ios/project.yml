@@ -12,6 +12,7 @@ targets:
     platform: iOS
     sources:
       - path: Negs
+        excludes: [Info.plist, Negs.entitlements]
       - path: ../target/ios/data
         type: folder
         buildPhase: resources
@@ -40,6 +41,12 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: Negs/Negs-Bridging-Header.h
         HEADER_SEARCH_PATHS: $(SRCROOT)/../crates/spektrafilm-ffi/include
         GENERATE_INFOPLIST_FILE: YES
+        # Generated keys merge into Negs/Info.plist (UIFileSharingEnabled:
+        # the spike reads RAWs from Documents, via Files or devicectl).
+        INFOPLIST_FILE: Negs/Info.plist
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
+        # increased-memory-limit: phase 2 in docs/ios-app-plan.md.
+        CODE_SIGN_ENTITLEMENTS: Negs/Negs.entitlements
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_CFBundleDisplayName: Negs
         TARGETED_DEVICE_FAMILY: "1,2"

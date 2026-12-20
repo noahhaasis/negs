@@ -273,6 +273,95 @@ scripts/check_native_macos.py                                   # the helper
 scripts/check_native_macos.py --helper target/release/examples/ffi_helper
 ```
 
+## Phase 2 results
+
+`ios/Negs/MemoryPolicy.swift` is Android's `MemoryPolicy.kt`, applied the same
+way: environment variables, set before the engine opens. Two iOS changes:
+GPU memory counts against the app's own limit (`phys_footprint`), so the GPU
+budget is the smaller of Metal's `recommendedMaxWorkingSetSize` and two fifths
+of the app's limit (Android: two fifths of the RAM); and the app requests
+`com.apple.developer.kernel.increased-memory-limit`. The spike opens (quarter
+preview, then the screen-sized one), edits (film + 1 EV) and `export_tiled`s
+each RAW with Android's fields, and records each step's peak footprint
+(sampled every 20 ms) and the kernel's peak since launch
+(`ledger_phys_footprint_peak`).
+
+iPhone 15 Pro (`iPhone16,1`, 7681 MiB RAM). The entitlement raised the app's
+limit from 3360 to **6144 MiB**; Metal's working set is 5461 MiB, so the GPU
+budget is 2457 MiB. Peak footprint per step, MiB:
+
+| RAW | Size | Open | Edit | Export (tiles, time) | After `release_caches` |
+|---|---|---|---|---|---|
+| Sample DNG | 4 MP | 556 | 577 | 675 (1, 0.9 s) | 171 |
+| GFX 100 II, uncompressed, 198 MiB | 102 MP | 808 | 794 | **3321** (48, 48 s) | 1632 |
+| GFX 100 II, compressed, 58 MiB | 102 MP | 869 | 1016 | **3589** (48, 53 s) | 1676 |
+| X-Trans, 56 MiB | 26 MP | 607 | 603 | 1280 (12, 19 s) | 581 |
+
+Previews (Android's 4.4 MP cap, bounded rawler) stay under ~1 GiB even at
+102 MP: 2.5–3 s for the first frame, ~440 ms per edit. Nothing was killed.
+
+Findings:
+
+- **Exports decode the whole frame to `f32` on iOS.** `ExportSource::open_path`
+  skips the compact 16-bit `CompactRawSensor` (Android's path) wherever
+  `prefers_apple_raw()`, so tiled exports match whole-frame renders from
+  Apple's decoder on macOS. Phase 0 made that true on iOS, so a 102 MP export
+  holds a 1.2 GiB `f32` source (`source_kind: full-f32`) before rendering.
+  3.3–3.6 GiB fits the 15 Pro's 6 GiB limit, but not the ~3.3 GiB limit
+  without the entitlement, nor smaller iPhones'. And with the preview cap on,
+  previews come from rawler while exports come from Apple's decoder.
+- **Memory stays high after an export.** `release_caches` resets the engine
+  session, but 1.6 GiB stays until the next render; likely Apple's cached
+  `CIRAWFilter` / Core Image caches (`apple_raw.m`) or wgpu's buffer pool.
+  To check before phase 3.
+- The X-Trans test file is 26 MP, not 40 MP; the plan's 40 MP X-Trans case is
+  still untested.
+
+### Compact exports under a memory policy
+
+`ExportSource::open_path` now takes the compact sensor wherever a memory
+policy is set (`SPEKTRAFILM_MAX_PREVIEW_SOURCE_PIXELS`), Apple RAW or not;
+desktop is unchanged (`tests/tiled_export_memory_bounded.rs`). On the same
+iPhone, export peak footprint, MiB:
+
+| RAW | `full-f32` before | Compact (`bayer-sensor` / `xtrans-sensor`) |
+|---|---|---|
+| GFX 100 II, uncompressed | 3321 (48 s) | 1271–1309 (71–152 s) |
+| GFX 100 II, compressed | 3589 (53 s) | 1133–1385 (86–188 s) |
+| X-Trans 26 MP | 1280 (19 s) | 788–842 (29–33 s) |
+
+Under half the memory, but slower: each tile is demosaiced from the sensor
+on the CPU. Times rose across back-to-back runs as the phone warmed up, so
+take the lower figures. Metal reports 1 MiB allocated after
+`release_caches`; the 400–700 MiB the app keeps is CPU memory (static
+engine tables and the allocator), not the GPU.
+
+### Core Image, in tiles
+
+`ios/Negs/CoreImageProbe.swift` asks Core Image alone (no engine) for what a
+native `ExportSource` would need: `CIRAWFilter` rendered region by region
+into one reused RGBA float buffer, and a `scaleFactor` preview.
+
+| RAW | Preview (time, peak) | Export tiles (tiles, time, peak) | Decoder |
+|---|---|---|---|
+| GFX 100 II, uncompressed | 1.5 s, 951 | 30 × 2121², 2.4 s, 523 | RAW 8 |
+| GFX 100 II, compressed | 1.7 s, 1290 | 30 × 2121², 9.0 s, 1218 | RAW 8 |
+| X-Trans 26 MP | 5.4 s, 391 | 6 × 2121², 0.6 s, 526 | RAW 8 |
+
+Peaks include 300–900 MiB that the engine run before it left behind; Core
+Image's own share is ~300 MiB per file. Developing all 102 MP takes seconds
+where the compact source spends most of a minute, and no full frame is ever
+held. Fujifilm RAFs get RAW 8 here, not 9. The probe uses Core Image's
+default settings; `apple_raw.m`'s white balance, highlight recovery and lens
+correction still have to carry over.
+
+**Next: a native export source.** `apple_raw.m` gains open / render-rect /
+close over a held `CIRAWFilter`, and `ExportSource` an `AppleRaw` variant
+whose `extract_rect` renders the tile with its halo. Under a memory policy
+it replaces the compact sensor when Apple's decoder takes the file; tiled
+output must match a whole-frame Apple render (`tiled_export` already checks
+that for the other sources).
+
 ## Open questions
 
 1. **Agree the engine split with Noah** before phase 1 lands upstream: it
