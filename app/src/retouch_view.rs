@@ -995,7 +995,7 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
             .when(!usable, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
             .when(usable, |d| d.cursor_pointer().on_click(cx.listener(|this, _, window, cx| activate(this, DUST, window, cx))))
             .child(row_label("Show dust", dust, theme).flex_1().group_hover("retouch-dust", move |s| s.text_color(paper)))
-            .child(render_tick_box("retouch-dust-box".into(), dust, usable, theme, cx, |_: &mut NegsApp, _, _, _| {}))
+            .child(render_tick_box("retouch-dust-box".into(), dust, usable, theme, cx, |this: &mut NegsApp, _, window, cx| activate(this, DUST, window, cx)))
             .into_any_element(),
     );
     let counted = match count {

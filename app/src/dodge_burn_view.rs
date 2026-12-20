@@ -1044,7 +1044,7 @@ pub fn rows(app: &NegsApp, print_exposure: Option<AnyElement>, theme: &GpuiTheme
             .when(!usable, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
             .when(usable, |d| d.cursor_pointer().on_click(cx.listener(|this, _, window, cx| activate(this, EDGES, window, cx))))
             .child(row_label("Keep to edges", edges, theme).flex_1().group_hover("burn-edges", move |s| s.text_color(paper)))
-            .child(render_tick_box("burn-edges-box".into(), edges, usable, theme, cx, |_: &mut NegsApp, _, _, _| {}))
+            .child(render_tick_box("burn-edges-box".into(), edges, usable, theme, cx, |this: &mut NegsApp, _, window, cx| activate(this, EDGES, window, cx)))
             .into_any_element();
         out.push(wrap(look(EDGES, true, window, cx), row));
     }
@@ -1061,7 +1061,7 @@ pub fn rows(app: &NegsApp, print_exposure: Option<AnyElement>, theme: &GpuiTheme
             .when(!usable, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
             .when(usable, |d| d.cursor_pointer().on_click(cx.listener(|this, _, window, cx| activate(this, OUTSIDE, window, cx))))
             .child(row_label("Outside the oval", outside, theme).flex_1().group_hover("burn-outside", move |s| s.text_color(paper)))
-            .child(render_tick_box("burn-outside-box".into(), outside, usable, theme, cx, |_: &mut NegsApp, _, _, _| {}))
+            .child(render_tick_box("burn-outside-box".into(), outside, usable, theme, cx, |this: &mut NegsApp, _, window, cx| activate(this, OUTSIDE, window, cx)))
             .into_any_element();
         out.push(wrap(look(OUTSIDE, true, window, cx), row));
     }
@@ -1092,7 +1092,7 @@ pub fn rows(app: &NegsApp, print_exposure: Option<AnyElement>, theme: &GpuiTheme
             .when(!usable, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
             .when(usable, |d| d.cursor_pointer().on_click(cx.listener(|this, _, window, cx| activate(this, MASK, window, cx))))
             .child(row_label("Show mask", mask, theme).flex_1().group_hover("burn-mask", move |s| s.text_color(paper)))
-            .child(render_tick_box("burn-mask-box".into(), mask, usable, theme, cx, |_: &mut NegsApp, _, _, _| {}))
+            .child(render_tick_box("burn-mask-box".into(), mask, usable, theme, cx, |this: &mut NegsApp, _, window, cx| activate(this, MASK, window, cx)))
             .into_any_element();
         out.push(wrap(look(MASK, true, window, cx), row));
     }
