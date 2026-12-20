@@ -15,7 +15,7 @@ targets=(aarch64-apple-ios aarch64-apple-ios-sim)
 
 # The repo's build env sets the macOS deployment target; iOS has its own.
 unset MACOSX_DEPLOYMENT_TARGET
-export IPHONEOS_DEPLOYMENT_TARGET=18.0
+export IPHONEOS_DEPLOYMENT_TARGET=26.0
 
 cd "$root"
 args=()
