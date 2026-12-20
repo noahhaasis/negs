@@ -18,7 +18,31 @@ pub use dng::is_dng_file;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
 mod apple;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
-pub use apple::AppleRawDecoder;
+pub use apple::{AppleRawDecoder, AppleRawRegion};
+
+/// Without Apple RAW, a region reader that declines every file, so callers
+/// need no platform gates.
+#[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw")))]
+pub struct AppleRawRegion(std::convert::Infallible);
+
+#[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw")))]
+impl AppleRawRegion {
+    pub fn open(_: &Path, _: RawWhiteBalance, _: crate::LensCorrection) -> anyhow::Result<Self> {
+        Err(UnsupportedRaw("Apple RAW is not built in".into()).into())
+    }
+    pub fn full_size(&self) -> (u32, u32) {
+        match self.0 {}
+    }
+    pub fn lens_correction_supported(&self) -> bool {
+        match self.0 {}
+    }
+    pub fn decoder_version(&self) -> &str {
+        match self.0 {}
+    }
+    pub fn extract_rect(&self, _: u32, _: u32, _: u32, _: u32) -> anyhow::Result<spektrafilm_math::image::ImageBuf> {
+        match self.0 {}
+    }
+}
 
 /// Drop any platform RAW decoder cache (e.g. macOS's held `CIRAWFilter`) when
 /// switching or closing a photograph.
@@ -228,6 +252,21 @@ fn decode_with_fallback(
                 .map_err(|other| anyhow::anyhow!("{error}; {} fallback also failed: {other:#}", fallback.name()))
         }
         Err(error) => Err(error),
+    }
+}
+
+/// Apple RAW's development, no larger than `max_pixels` (a preview cap) or
+/// `options.max_long_side`: Core Image reduces it as it develops. Declines
+/// ([`UnsupportedRaw`]) whatever Apple RAW declines, and everything where it
+/// isn't built in, so the caller falls back to its bounded decode.
+pub fn decode_apple_capped(path: &Path, options: RawDecodeOptions, max_pixels: usize) -> Result<DecodedRaw> {
+    options.white_balance.validate()?;
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
+    return apple::decode_capped(path, options, max_pixels as u64).map(|raw| DecodedRaw::new(raw, &AppleRawDecoder));
+    #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw")))]
+    {
+        let _ = (path, max_pixels);
+        Err(UnsupportedRaw("Apple RAW is not built in".into()).into())
     }
 }
 
