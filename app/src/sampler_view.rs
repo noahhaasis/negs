@@ -648,7 +648,7 @@ pub fn overlay(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
                         let th = f32::from(shaped.ascent + shaped.descent);
                         let tx = bx + (badge_size - tw) * 0.5;
                         let ty = by + (badge_size - th) * 0.5 - 0.5;
-                        let _ = shaped.paint(point(px(tx), px(ty)), px(th), window, cx);
+                        let _ = shaped.paint(point(px(tx), px(ty)), px(th), gpui::TextAlign::Left, None, window, cx);
                     }
                 });
             },

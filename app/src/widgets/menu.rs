@@ -40,8 +40,8 @@ pub fn panel(theme: &GpuiTheme) -> Div {
         .border_color(theme.line)
         .rounded(px(RADIUS))
         .shadow(vec![
-            BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.40), offset: point(px(0.0), px(10.0)), blur_radius: px(28.0), spread_radius: px(0.0) },
-            BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.25), offset: point(px(0.0), px(1.0)), blur_radius: px(3.0), spread_radius: px(0.0) },
+            BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.40), offset: point(px(0.0), px(10.0)), blur_radius: px(28.0), spread_radius: px(0.0), inset: false },
+            BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.25), offset: point(px(0.0), px(1.0)), blur_radius: px(3.0), spread_radius: px(0.0), inset: false },
         ])
         .font_family(theme.ui_family.clone())
         .text_size(px(TEXT))

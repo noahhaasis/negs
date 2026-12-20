@@ -276,7 +276,7 @@ impl Painter<'_> {
                 let glyph = self.shape(s, &style, color);
                 let gw = f32::from(glyph.width) as f64;
                 if gw > 0.0 {
-                    let _ = glyph.paint(point(px(cursor as f32), px(baseline as f32 - ascent)), px(ascent + descent), self.window, self.cx);
+                    let _ = glyph.paint(point(px(cursor as f32), px(baseline as f32 - ascent)), px(ascent + descent), gpui::TextAlign::Left, None, self.window, self.cx);
                 }
                 cursor += gw;
                 if i + 1 < count {
@@ -289,7 +289,7 @@ impl Painter<'_> {
         let (ascent, descent) = (f32::from(line.ascent), f32::from(line.descent));
         let m = Metrics { width: f32::from(line.width) as f64, height: (ascent + descent) as f64, baseline: ascent as f64 };
         if m.width > 0.0 {
-            let _ = line.paint(point(px(x as f32), px(baseline as f32 - ascent)), px(ascent + descent), self.window, self.cx);
+            let _ = line.paint(point(px(x as f32), px(baseline as f32 - ascent)), px(ascent + descent), gpui::TextAlign::Left, None, self.window, self.cx);
         }
         m
     }

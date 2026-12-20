@@ -700,7 +700,7 @@ pub fn paint(app: &NegsApp, hovered: bool, window: &mut Window, hitbox: &gpui::H
         Some(CursorStyle::Arrow).filter(|_| app.canvas.hot.is_none())
     };
     if let Some(cursor) = cursor {
-        crate::retouch_view::set_cursor(cursor, hovered, window, hitbox);
+        crate::retouch_view::set_cursor(cursor, window, hitbox);
     }
     // Old masks go when the next frame paints.
     for image in state.drops.borrow_mut().drain(..) {

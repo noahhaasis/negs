@@ -851,6 +851,13 @@ impl WaylandClientState {
             return;
         };
         let serial = self.serial_tracker.get(SerialKind::MouseEnter);
+        // Negs: still hidden, for `CursorStyle::None`.
+        if style == CursorStyle::None {
+            if let Some(wl_pointer) = self.wl_pointer.clone() {
+                wl_pointer.set_cursor(serial.as_raw(), None, 0, 0);
+            }
+            return;
+        }
         if let Some(cursor_shape_device) = &self.cursor_shape_device {
             cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
             return;
@@ -1396,7 +1403,12 @@ impl WaylandConnection {
         }
 
         let serial = state.serial_tracker.get(SerialKind::MouseEnter);
-        if let Some(cursor_shape_device) = &state.cursor_shape_device {
+        // Negs: no cursor surface hides the pointer.
+        if style == CursorStyle::None {
+            if let Some(wl_pointer) = state.wl_pointer.clone() {
+                wl_pointer.set_cursor(serial.as_raw(), None, 0, 0);
+            }
+        } else if let Some(cursor_shape_device) = &state.cursor_shape_device {
             cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
         } else if let Some(focused_window) = &state.mouse_focused_window {
             // cursor-shape-v1 isn't supported, set the cursor using a surface.
@@ -2436,7 +2448,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.enter_token = None;
                     state.restore_cursor_after_hide();
                     if let Some(style) = state.cursor_style {
-                        if let Some(cursor_shape_device) = &state.cursor_shape_device {
+                        // Negs: entering with `CursorStyle::None`.
+                        if style == CursorStyle::None {
+                            wl_pointer.set_cursor(serial, None, 0, 0);
+                        } else if let Some(cursor_shape_device) = &state.cursor_shape_device {
                             cursor_shape_device.set_shape(serial, to_shape(style));
                         } else {
                             let scale = window.primary_output_scale();

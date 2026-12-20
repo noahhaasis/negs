@@ -47,8 +47,8 @@ jobs:
           path: |
             target/arch-cache/rustup
             target/arch-cache/cargo/registry
-          key: arch-rust-1.93.1-${{ hashFiles('Cargo.lock', 'app/Cargo.lock') }}
-          restore-keys: arch-rust-1.93.1-
+          key: arch-rust-1.100.0-${{ hashFiles('Cargo.lock', 'app/Cargo.lock') }}
+          restore-keys: arch-rust-1.100.0-
       - name: Cache Arch compiled dependency crates
         id: arch-target-cache
         uses: actions/cache@v4
@@ -56,7 +56,7 @@ jobs:
           path: |
             target/arch-cache/target
             target/arch-cache/app-target
-          key: arch-target-1.93.1-${{ steps.arch-env.outputs.sys }}-${{ hashFiles('Cargo.lock', 'app/Cargo.lock', 'Cargo.toml', 'app/Cargo.toml', 'vendor/**') }}
+          key: arch-target-1.100.0-${{ steps.arch-env.outputs.sys }}-${{ hashFiles('Cargo.lock', 'app/Cargo.lock', 'Cargo.toml', 'app/Cargo.toml', 'vendor/**') }}
       - name: Give the build user ownership of the checkout
         run: |
           mkdir -p target/arch-cache/rustup target/arch-cache/cargo target/arch-cache/target target/arch-cache/app-target

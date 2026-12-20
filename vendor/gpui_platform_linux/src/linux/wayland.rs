@@ -17,6 +17,8 @@ use gpui::CursorStyle;
 
 pub(super) fn to_shape(style: CursorStyle) -> Shape {
     match style {
+        // Negs: never sent; the client sets no cursor surface instead.
+        CursorStyle::None => Shape::Default,
         CursorStyle::Arrow => Shape::Default,
         CursorStyle::IBeam => Shape::Text,
         CursorStyle::Crosshair => Shape::Crosshair,

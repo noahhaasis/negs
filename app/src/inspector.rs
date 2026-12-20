@@ -306,7 +306,7 @@ pub fn apply_effects(
                     hex_input,
                     hex_error: false,
                 });
-                window.focus(&focus);
+                window.focus(&focus, cx);
             }
             _ => {}
         }
@@ -476,7 +476,7 @@ fn begin_slider_edit(
     state.begin(initial, true);
     let focus = state.focus_handle.clone();
     app.inspector.editing_slider = Some((row_id, state));
-    window.focus(&focus);
+    window.focus(&focus, cx);
     cx.notify();
 }
 
@@ -497,7 +497,7 @@ fn handle_slider_edit_key(
     match outcome {
         TextInputOutcome::Commit(text) => {
             app.inspector.editing_slider = None;
-            window.focus(&app.focus_handle(cx));
+            window.focus(&app.focus_handle(cx), cx);
             if let Some(value) = parse_number(&text) {
                 dispatch_row(app, row_id, RowAction::Set(value), window, cx);
             } else {
@@ -506,7 +506,7 @@ fn handle_slider_edit_key(
         }
         TextInputOutcome::Cancel => {
             app.inspector.editing_slider = None;
-            window.focus(&app.focus_handle(cx));
+            window.focus(&app.focus_handle(cx), cx);
             cx.notify();
         }
         TextInputOutcome::Changed | TextInputOutcome::Handled => {
@@ -728,9 +728,9 @@ fn render_row_body(
                     on_edit_key: Box::new(|this, id, ev, win, cx| {
                         handle_slider_edit_key(this, id, ev, win, cx);
                     }),
-                    on_edit_focus: Box::new(|this, win, _cx| {
+                    on_edit_focus: Box::new(|this, win, cx| {
                         if let Some((_, st)) = &this.inspector.editing_slider {
-                            win.focus(&st.focus_handle);
+                            win.focus(&st.focus_handle, cx);
                         }
                     }),
                     on_hover: Box::new(|this, id, inside, cx| {
@@ -987,7 +987,7 @@ fn render_row_body(
                 match outcome {
                     TextInputOutcome::Commit(_) => {
                         commit_longest_side(this, cx);
-                        window.focus(&this.focus_handle(cx));
+                        window.focus(&this.focus_handle(cx), cx);
                     }
                     TextInputOutcome::Cancel => {
                         this.model.size_error = None;
@@ -995,7 +995,7 @@ fn render_row_body(
                             .map_or_else(String::new, |v| v.to_string());
                         this.inspector.longest_side_input.sync_external(current.clone());
                         this.inspector.longest_side_synced = current;
-                        window.focus(&this.focus_handle(cx));
+                        window.focus(&this.focus_handle(cx), cx);
                         cx.notify();
                     }
                     TextInputOutcome::Changed | TextInputOutcome::Handled => cx.notify(),
@@ -1004,7 +1004,7 @@ fn render_row_body(
             },
             |this, window, cx| {
                 this.inspector.close_popovers();
-                window.focus(&this.inspector.longest_side_input.focus_handle);
+                window.focus(&this.inspector.longest_side_input.focus_handle, cx);
                 cx.notify();
             },
         )
@@ -1272,7 +1272,7 @@ pub(crate) fn render_tab_word(
                         &[run],
                         None,
                     );
-                    let _ = shaped.paint(point(px(x), bounds.origin.y), px(text_h), window, cx);
+                    let _ = shaped.paint(point(px(x), bounds.origin.y), px(text_h), gpui::TextAlign::Left, None, window, cx);
                     x += char_widths[i] + track;
                 }
             } else {
@@ -1290,7 +1290,7 @@ pub(crate) fn render_tab_word(
                     &[run],
                     None,
                 );
-                let _ = shaped.paint(bounds.origin, px(text_h), window, cx);
+                let _ = shaped.paint(bounds.origin, px(text_h), gpui::TextAlign::Left, None, window, cx);
             }
 
             if chosen && !highlighter {
@@ -1962,7 +1962,7 @@ fn render_color_picker_popover(
                                     let l = p.line;
                                     this.model.set_border_color(l, color);
                                     this.inspector.open_color_picker = None;
-                                    window.focus(&this.focus_handle(cx));
+                                    window.focus(&this.focus_handle(cx), cx);
                                     this.after_model_update(cx);
                                 } else {
                                     p.hex_error = true;
@@ -1971,7 +1971,7 @@ fn render_color_picker_popover(
                             }
                             TextInputOutcome::Cancel => {
                                 this.inspector.open_color_picker = None;
-                                window.focus(&this.focus_handle(cx));
+                                window.focus(&this.focus_handle(cx), cx);
                                 cx.notify();
                             }
                             TextInputOutcome::Changed => {
@@ -1982,9 +1982,9 @@ fn render_color_picker_popover(
                             TextInputOutcome::Ignored => {}
                         }
                     },
-                    |this, window, _cx| {
+                    |this, window, cx| {
                         if let Some(p) = &this.inspector.open_color_picker {
-                            window.focus(&p.hex_input.focus_handle);
+                            window.focus(&p.hex_input.focus_handle, cx);
                         }
                     },
                 ))
@@ -2005,7 +2005,7 @@ fn render_color_picker_popover(
                                     let l = p.line;
                                     this.model.set_border_color(l, color);
                                     this.inspector.open_color_picker = None;
-                                    window.focus(&this.focus_handle(cx));
+                                    window.focus(&this.focus_handle(cx), cx);
                                     this.after_model_update(cx);
                                 } else {
                                     p.hex_error = true;

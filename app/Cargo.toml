@@ -101,10 +101,11 @@ opt-level = 3
 
 [patch.crates-io]
 rawler = { path = "../vendor/rawler" }
-# Window::paint_glyph_sideways for the inspector's side tabs
-# (vendor/gpui/src/window.rs, vendor/README.md).
+# GPUI 0.3.0 with Negs patches, each marked `Negs:` (vendor/README.md):
+# Window::paint_glyph_sideways for the inspector's side tabs, CursorStyle::None
+# for the brush ring on every platform, and on GNOME (Wayland) a window
+# un-tiled without a size goes back to its floating size.
 gpui = { path = "../vendor/gpui" }
-# GNOME (Wayland): a window un-tiled without a size from the compositor goes
-# back to its floating size
-# (vendor/gpui_platform_linux/src/linux/wayland/window.rs, vendor/README.md).
+gpui_platform_macos = { path = "../vendor/gpui_platform_macos" }
+gpui_platform_windows = { path = "../vendor/gpui_platform_windows" }
 gpui_platform_linux = { path = "../vendor/gpui_platform_linux" }

@@ -222,29 +222,29 @@ impl Ring {
     /// After a frame: a focused control that wasn't drawn (the grid opened,
     /// its module folded, the pane changed) hands the keys back to the
     /// window, and handles of stops gone are dropped.
-    pub fn settle(&self, root: &FocusHandle, window: &mut Window) {
+    pub fn settle(&self, root: &FocusHandle, window: &mut Window, cx: &mut App) {
         let order = self.order.borrow();
         let mut handles = self.handles.borrow_mut();
         let lost = handles.iter().any(|(s, h)| h.is_focused(window) && !order.iter().any(|(o, _)| o == s));
         if lost {
-            window.focus(root);
+            window.focus(root, cx);
         }
         handles.retain(|s, _| order.iter().any(|(o, _)| o == s));
         self.bounds.borrow_mut().retain(|s, _| order.iter().any(|(o, _)| o == s));
     }
 
     /// Gives `stop` the keys without the box (a click on a slider).
-    pub fn focus(&self, stop: Stop, window: &mut Window) {
+    pub fn focus(&self, stop: Stop, window: &mut Window, cx: &mut App) {
         if let Some(handle) = self.handle(stop) {
-            window.focus(&handle);
+            window.focus(&handle, cx);
         }
     }
 
     /// Gives `stop` the keys as the keyboard does, with the box; one not
     /// drawn yet (a popover's, opening) gets its handle now.
-    pub fn keyboard_to(&self, stop: Stop, window: &mut Window, cx: &App) {
+    pub fn keyboard_to(&self, stop: Stop, window: &mut Window, cx: &mut App) {
         let handle = self.handles.borrow_mut().entry(stop).or_insert_with(|| cx.focus_handle()).clone();
-        window.focus(&handle);
+        window.focus(&handle, cx);
         self.keyboard.set(true);
     }
 
@@ -256,16 +256,16 @@ impl Ring {
     /// A mouse press anywhere: the box goes, and a control that had the
     /// keys gives them back to the window (a click on a slider takes them
     /// again after this).
-    pub fn mouse_down(&self, root: &FocusHandle, window: &mut Window) {
+    pub fn mouse_down(&self, root: &FocusHandle, window: &mut Window, cx: &mut App) {
         self.keyboard.set(false);
         if self.handles.borrow().values().any(|h| h.is_focused(window)) {
-            window.focus(root);
+            window.focus(root, cx);
         }
     }
 
     /// Tab, ⇧Tab, ↑ ↓ (and ← → in a row of choices) from `from` (or from
     /// outside, for Tab): where the keys went, if anywhere.
-    pub fn navigate(&self, from: Option<Stop>, key: &str, shift: bool, window: &mut Window, cx: &App) -> Option<Stop> {
+    pub fn navigate(&self, from: Option<Stop>, key: &str, shift: bool, window: &mut Window, cx: &mut App) -> Option<Stop> {
         let order = self.order.borrow().clone();
         let plain: Vec<Stop> = order.iter().map(|(s, _)| *s).collect();
         let to = match (key, from) {
@@ -321,7 +321,7 @@ pub fn reveal(scroll: &ScrollHandle, b: Bounds<Pixels>) {
         return;
     };
     let offset = scroll.offset();
-    let max = f32::from(scroll.max_offset().height);
+    let max = f32::from(scroll.max_offset().y);
     let y = (f32::from(offset.y) + shift).clamp(-max, 0.0);
     scroll.set_offset(point(offset.x, px(y)));
 }
@@ -422,7 +422,7 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
         }
         "escape" => {
             let root = app.focus_handle.clone();
-            window.focus(&root);
+            window.focus(&root, cx);
             // Cropping, Esc also cancels, as it would have reached the window.
             if app.model.cropping() {
                 cx.notify();

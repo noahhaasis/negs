@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     BoxShadow, Bounds, ContentMask, Context, Corners, CursorStyle, DragMoveEvent, ExternalPaths, HitboxBehavior, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent,
     Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use negs_app::border::{BorderSettings, BorderStyle};
@@ -1971,10 +1971,10 @@ pub fn render_canvas(
                     && let Some(light) = sheet::light_table::light(scene.ink.sheet, light_edge)
                 {
                     use sheet::light_table::{BLUR, CORNER_RADIUS, SPREAD};
-                    window.paint_shadows(
+                    window.paint_drop_shadows(
                         print::bounds(print),
                         Corners::all(px(CORNER_RADIUS as f32)),
-                        &[BoxShadow { color: hex(light), offset: point(px(0.0), px(0.0)), blur_radius: px(BLUR as f32), spread_radius: px(SPREAD as f32) }],
+                        &[BoxShadow { color: hex(light), offset: point(px(0.0), px(0.0)), blur_radius: px(BLUR as f32), spread_radius: px(SPREAD as f32), inset: false }],
                     );
                 }
 
@@ -2023,6 +2023,7 @@ pub fn render_canvas(
                                     );
                                     let _ = window.paint_image(
                                         b,
+                                        b,
                                         Corners::default(),
                                         d.image.clone(),
                                         0,
@@ -2053,6 +2054,7 @@ pub fn render_canvas(
                                     );
                                     let _ = window.paint_image(
                                         b,
+                                        b,
                                         Corners::default(),
                                         d.image.clone(),
                                         0,
@@ -2073,6 +2075,7 @@ pub fn render_canvas(
                                                 sf_f64,
                                             );
                                             let _ = window.paint_image(
+                                                wb,
                                                 wb,
                                                 Corners::default(),
                                                 w.image.clone(),
@@ -2096,6 +2099,7 @@ pub fn render_canvas(
                                     );
                                     let _ = window.paint_image(
                                         b,
+                                        b,
                                         Corners::default(),
                                         d.image.clone(),
                                         0,
@@ -2116,6 +2120,7 @@ pub fn render_canvas(
                                 sf_f64,
                             );
                             let _ = window.paint_image(
+                                b,
                                 b,
                                 Corners::default(),
                                 w.image.clone(),
@@ -2194,7 +2199,7 @@ pub fn render_canvas(
                             Some(frame.size),
                             sf_f64,
                         );
-                        let _ = window.paint_image(b, Corners::default(), frame.image.clone(), 0, false);
+                        let _ = window.paint_image(b, b, Corners::default(), frame.image.clone(), 0, false);
                     }
                     // Couldn't develop: the last develop all but gone under
                     // the sheet (SwiftUI greys it at 0.12).
@@ -2249,7 +2254,7 @@ pub fn render_canvas(
             this.canvas.dropping = false;
             this.open_dropped_paths(paths.paths(), cx);
         }))
-        .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
             if this.model.cropping() {
                 return;
             }
@@ -2444,7 +2449,7 @@ fn develop_tag(title: impl Into<gpui::SharedString>, theme: &crate::theme_gpui::
         .bg(hex_alpha(theme.tokens.hex.bg, 0.78))
         .border_1()
         .border_color(theme.paper.opacity(0.08))
-        .shadow(vec![BoxShadow { color: gpui::black().opacity(0.4 * theme.tokens.shadow_strength()), offset: point(px(0.0), px(4.0)), blur_radius: px(8.0), spread_radius: px(0.0) }])
+        .shadow(vec![BoxShadow { color: gpui::black().opacity(0.4 * theme.tokens.shadow_strength()), offset: point(px(0.0), px(4.0)), blur_radius: px(8.0), spread_radius: px(0.0), inset: false }])
         .child(div().font(font).text_size(px(size_)).text_color(theme.paper).whitespace_nowrap().child(title.into()))
         .child(line)
 }

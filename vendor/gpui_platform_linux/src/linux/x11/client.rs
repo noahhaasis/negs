@@ -2099,6 +2099,10 @@ impl X11ClientState {
         if let Some(cursor) = self.cursor_cache.get(&style) {
             return *cursor;
         }
+        // Negs: `CursorStyle::None` is X11's invisible cursor.
+        if style == CursorStyle::None {
+            return self.get_or_create_invisible_cursor();
+        }
 
         let result = 'outer: {
             let mut errors = String::new();

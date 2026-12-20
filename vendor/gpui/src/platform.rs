@@ -3242,6 +3242,10 @@ impl From<&str> for PromptButton {
     Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, EnumIter,
 )]
 pub enum CursorStyle {
+    /// Negs: no pointer at all, while a brush ring stands in for it (GPUI
+    /// 0.2.2 had this; 0.3.0 only hides it until the mouse moves).
+    None,
+
     /// The default cursor
     #[default]
     Arrow,

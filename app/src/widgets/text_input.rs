@@ -384,7 +384,7 @@ impl InlineTextState {
     /// Handles a GPUI `KeyDownEvent`, integrating clipboard Copy/Cut/Paste.
     pub fn handle_key_event(&mut self, event: &KeyDownEvent, cx: &mut App) -> TextInputOutcome {
         let ks = &event.keystroke;
-        let cmd_or_ctrl = ks.modifiers.secondary() || ks.modifiers.control;
+        let cmd_or_ctrl = ks.modifiers.secondary(cx) || ks.modifiers.control;
         let paste_text = if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("v") {
             cx.read_from_clipboard().and_then(|item| item.text())
         } else {

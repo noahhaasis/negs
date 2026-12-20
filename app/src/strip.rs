@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, Font, FontWeight, Hsla, InteractiveElement, IntoElement, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, ScrollDelta,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, TextRun, Window, canvas, div, fill, font, point,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TextRun, Window, canvas, div, fill, font, point,
     px, size,
 };
 use negs_app::model::{Model, dirty, is_photo};
@@ -782,7 +782,7 @@ pub fn paint_picture(window: &mut Window, thumb: Option<&Arc<Thumb>>, r: Bounds<
     match thumb {
         Some(t) => {
             window.with_content_mask(Some(ContentMask { bounds: r }), |window| {
-                let _ = window.paint_image(cover_bounds(r, t.width, t.height), Default::default(), t.image().clone(), 0, false);
+                let _ = window.paint_image(cover_bounds(r, t.width, t.height), cover_bounds(r, t.width, t.height), Default::default(), t.image().clone(), 0, false);
                 if opacity < 0.999 {
                     window.paint_quad(fill(r, under.opacity(1.0 - opacity)));
                 }
@@ -843,7 +843,7 @@ pub fn paint_marks(window: &mut Window, cx: &mut App, f: &FramePaint, r: Bounds<
         let inset = if in_strip { 5.0 } else { 7.0 };
         let badge = Bounds { origin: point(px(x + w - inset - tw - 8.0), px(y + h - inset - 15.0)), size: size(px(tw + 8.0), px(15.0)) };
         window.paint_quad(fill(badge, gpui::black().opacity(0.6)).corner_radii(px(3.0)));
-        let _ = line.paint(point(badge.origin.x + px(4.0), badge.origin.y + px(1.5)), px(12.0), window, cx);
+        let _ = line.paint(point(badge.origin.x + px(4.0), badge.origin.y + px(1.5)), px(12.0), gpui::TextAlign::Left, None, window, cx);
     }
 }
 
@@ -1182,7 +1182,7 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.close_menu();
-                    window.focus(&this.focus_handle.clone());
+                    window.focus(&this.focus_handle.clone(), cx);
                     if this.strip.on_bar(event.position) {
                         if let Some((left, length)) = this.strip.knob() {
                             let local_x = f32::from(event.position.x - this.strip.bounds.get().origin.x) as f64;
@@ -1238,7 +1238,7 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                     this.open_library_menu(item, event.position, cx);
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let (dx, dy, notch) = match event.delta {
                     ScrollDelta::Pixels(p) => (f32::from(p.x) as f64, f32::from(p.y) as f64, false),
                     ScrollDelta::Lines(l) => (l.x as f64, l.y as f64, true),

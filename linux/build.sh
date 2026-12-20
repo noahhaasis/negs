@@ -7,7 +7,7 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 source linux/core-env.sh
 export CARGO_TARGET_DIR="${NEGS_ENGINE_TARGET_DIR:-$root/target}"
-read -r -a toolchain <<< "${NEGS_TOOLCHAIN-+1.93.1}"
+read -r -a toolchain <<< "${NEGS_TOOLCHAIN-+1.100.0}"
 extra=()
 if [ "${NEGS_CARGO_OFFLINE:-0}" = 1 ]; then extra=(--offline); fi
 cargo "${toolchain[@]}" -vV

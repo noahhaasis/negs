@@ -304,7 +304,7 @@ impl PresetsState {
         self.drag = None;
         self.press = None;
         self.renaming = Some(InlineRename::new(file.clone()));
-        window.focus(&self.rename_focus);
+        window.focus(&self.rename_focus, cx);
         cx.notify();
     }
 
@@ -327,7 +327,7 @@ impl PresetsState {
         }
         let trimmed = draft.draft.trim().to_owned();
         model.rename_preset(&draft.file, &trimmed);
-        window.blur();
+        window.blur(cx);
         cx.notify();
     }
 
@@ -342,7 +342,7 @@ impl PresetsState {
             return;
         };
         model.cancel_rename(&draft.file);
-        window.blur();
+        window.blur(cx);
         cx.notify();
     }
 
@@ -368,7 +368,7 @@ impl PresetsState {
         if let Some(rename) = self.renaming.as_mut() {
             if rename.needs_focus {
                 rename.needs_focus = false;
-                window.focus(&self.rename_focus);
+                window.focus(&self.rename_focus, cx);
             }
         }
         if let Some(sel) = self.selected_index {
@@ -844,6 +844,7 @@ fn render_preset_tile(
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         let draw_bounds = cover_bounds(bounds, img_w, img_h);
                         let _ = window.paint_image(
+                            draw_bounds,
                             draw_bounds,
                             Corners::default(),
                             render_img.clone(),
