@@ -1,0 +1,11 @@
+// Signing for device builds. Each developer puts their own team (and a
+// bundle ID their team can register) in ios/signing.local.xcconfig, which
+// git ignores:
+//
+//   DEVELOPMENT_TEAM = ABCDE12345
+//   PRODUCT_BUNDLE_IDENTIFIER = com.example.negs
+//
+// Without it the app still builds for the simulator.
+PRODUCT_BUNDLE_IDENTIFIER = com.negs.ios
+CODE_SIGN_STYLE = Automatic
+#include? "signing.local.xcconfig"

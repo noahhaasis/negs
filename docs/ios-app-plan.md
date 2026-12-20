@@ -1,0 +1,245 @@
+# Native iOS/iPadOS app: plan
+
+Prepared 2026-12-20 against upstream `main` at `6fecaa11` (0.22.0).
+Phase 0 is done, on the simulator and an iPhone 15 Pro; see [Phase 0 results](#phase-0-results).
+
+Decided: built and signed with Boyan's paid Apple developer account, and
+contributed back to `noahhaasis/negs`, so engine changes must leave the
+desktop and Android helpers unchanged.
+
+## Where things stand
+
+- There is no iOS target. iPhone and iPad users get the web app (`web/`,
+  WASM + WebGPU in Safari).
+- The desktop apps are one Rust GPUI app (`app/`) over the shared Rust core
+  `crates/negs-app`. The Swift macOS app and the Odin core are gone.
+- **The Android app (`android/`, `docs/android-app.md`) is the template.** It
+  is Kotlin + Compose with the web app's one-photo workflow: open, develop,
+  export. Its engine is the desktop helper `spektrafilm-native`, unchanged,
+  built for `aarch64-linux-android` and **run as a separate process**, JSON
+  lines over stdin/stdout.
+- **iOS apps cannot start processes.** That is the one real blocker. On iOS
+  the engine has to run inside the app, and most of this plan follows from it.
+
+## What carries over from Android
+
+| Android piece | iOS equivalent | Work |
+|---|---|---|
+| `spektrafilm-native` as a child process | The same request handling, called in-process | Split the crate into lib + bin; add a small C ABI (below) |
+| Vulkan through wgpu | Metal through wgpu (already enabled on macOS) | Add `target_os = "ios"` where the engine has Apple cfgs |
+| `MemoryPolicy.kt`: GPU budget, FFT grid budget, preview sizes, export tiles, from measured RAM | Same numbers from `ProcessInfo.physicalMemory` and `os_proc_available_memory()` | Port the file; pass the same `SPEKTRAFILM_*` settings before opening the engine |
+| `export_tiled` to disk, with progress and cancel | Same command | None; it is what makes 60 MP exports fit on a phone |
+| `border_preview` on demand (no 50 MB border PNGs) | Same | None |
+| `onTrimMemory` → engine drops caches / exits | `didReceiveMemoryWarning` / backgrounding → engine releases caches | A `release_caches` call |
+| `Editor.kt`, `Controls.kt`, `Crop.kt`, `Border.kt`, `Presets.kt`, `Params.kt`, `UndoStack.kt` (ports of `web/*.js`) | SwiftUI equivalents | Port from the Kotlin, which is already shaped for touch |
+| Presets as `<name>.json` + `.order.json` | Same files in the app's Documents | Files move between all the apps unchanged |
+| `I18n.kt` + `web/locales/zh-CN.js` | Same string tables | Port; reuse the check script |
+
+## Key decisions
+
+### 1. Engine in-process, same protocol
+
+Move `Session`, `parse_request` and `handle` out of
+`crates/spektrafilm-native/src/main.rs` into `lib.rs`. The helper binary
+(desktop, Android) becomes a thin stdin/stdout loop over the library, so its
+protocol and the golden renders don't change.
+
+A new crate, `crates/spektrafilm-ffi` (`crate-type = ["staticlib"]`), built
+for `aarch64-apple-ios` and `aarch64-apple-ios-sim`:
+
+```c
+NegsEngine *negs_engine_open(const char *data_dir);
+/* One JSON request in, one JSON response (or progress line) out: the
+   helper's protocol, so Swift can mirror Android's Engine.kt. */
+void negs_engine_call(NegsEngine *, const uint8_t *json, size_t len,
+                      void (*on_line)(void *ctx, const uint8_t *, size_t), void *ctx);
+void negs_engine_cancel(NegsEngine *);          /* export_tiled's cancel */
+void negs_engine_release_caches(NegsEngine *);  /* memory warning, background */
+void negs_engine_close(NegsEngine *);           /* = helper EOF */
+```
+
+Keep `main`'s `catch_unwind` + session reset. Swift calls it from one serial
+queue, as the helper is serial today. Check how pixels come back today
+(`render`, `thumbnail`): Android reads them from files or the JSON; an
+in-process build can hand over a buffer instead, but only change that once
+v1 works.
+
+**What iOS loses: crash isolation.** On Android a killed engine leaves the
+editor up and restarts. On iOS an engine crash or an out-of-memory kill takes
+the whole app down. So: restore the edit on launch (Android's process-death
+restoration does this already), and keep budgets on the safe side.
+
+### 2. Memory
+
+iOS kills apps over a per-device limit, with no swap. Android measured about
+450 MB resident for a 24 MP photo.
+
+- Port `MemoryPolicy.kt` as is: preview at screen size, at most 4.4 MP
+  preview source, export in tiles.
+- Request `com.apple.developer.kernel.increased-memory-limit`.
+- Phase 2 measures peak footprint on the smallest supported iPhone before
+  building UI on top.
+
+### 3. RAW decoding
+
+- rawler: pure Rust, nothing to do.
+- Apple's RAW decoder (`spektrafilm-io`, `apple_raw.m`, Core Image, with a
+  cached `CIRAWFilter`): built for iOS as for macOS (done in phase 0, see
+  below). **Decision for phase 2:** requests with `max_source_pixels` (what
+  Android sends, from `MemoryPolicy`) take `bounded.rs`'s rawler-only path and
+  never reach Apple's decoder. iOS should probably not send it and let Apple
+  decode at the preview size (`max_long_side`), which Core Image does
+  cheaply; measure memory on large RAWs before deciding.
+- LibRaw (`negs-libraw`, C++ through `cc`): should cross-compile. If it fights
+  the iOS SDK, ship without it at first; rawler and Core Image cover most
+  cameras.
+
+### 4. UI: SwiftUI, not GPUI
+
+GPUI 0.2 has no iOS backend that we know of; confirm in phase 0. A
+SwiftUI app ported from the Android screens is the direct route. `negs-app`
+(the desktop core) is built around the desktop library, grid and `Host`
+trait; the phone app, like Android, doesn't need it for v1. Revisit if the iOS
+app grows a library view.
+
+### 5. Files and Photos
+
+- **Open:** `PHPickerViewController` (Photos, including ProRAW and RAW) and
+  the Files document picker.
+- **Export:** to Photos (`PHAssetCreationRequest`), Files, or the share sheet,
+  as Android's export + Share.
+- **Presets and LUTs:** import from Files / share sheet; `.cube` export
+  through the document picker.
+
+### 6. Project setup
+
+- `ios/project.yml` (XcodeGen): app target `Negs`, iOS 18+, iPhone and iPad,
+  linking `NegsEngine.xcframework`; `data/` as a bundle resource.
+- `ios/build-engine.sh` (like `android/build-engine.sh`): builds
+  `spektrafilm-ffi` for device and simulator and wraps them with
+  `xcodebuild -create-xcframework`.
+- One-time: `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`.
+- **Signing:** the simulator needs nothing. Device builds, TestFlight and
+  the App Store use Boyan's paid developer account (upstream has none: the
+  README says the Mac app isn't notarized for that reason).
+
+## Phases
+
+| # | Phase | Done when |
+|---|---|---|
+| 0 | **Toolchain spike** | `spektrafilm-ffi` builds for iOS device and simulator; a blank SwiftUI app renders the sample DNG through it on Metal, in the simulator and on one device. Record app size and time to first frame. |
+| 1 | **Engine library split** | `spektrafilm-native` is lib + thin bin; desktop and Android helpers unchanged; Rust tests and goldens byte-identical; a Rust test drives the FFI with the helper's own test requests. |
+| 2 | **Memory budget** | `MemoryPolicy` ported; open, edit and `export_tiled` the large test RAWs (56 MB Fuji, 40 MP X-Trans, 60 MP) on the smallest supported iPhone and an iPad without being killed. Peaks recorded in this doc. |
+| 3 | **Editor, Android scope** | Open, stocks with tile previews, controls, crop and straighten, borders, brightness match, hold for original, export to Photos/Files/Share, undo/redo, restore after relaunch. |
+| 4 | **Presets, LUT, language** | Presets library (same files as desktop/Android), web preset links, `.cube` export, English and 简体中文. |
+| 5 | **iPad layout and polish** | Sidebar inspector on iPad, keyboard shortcuts, Pencil for crop. |
+
+Phase 0 is the go/no-go: wgpu on iOS Metal, the Core Image decoder and the
+static link all show up there in a day or two, before any UI work.
+
+## Phase 0 results
+
+2026-12-20, branch `ios-phase0`, iPhone 18 Pro simulator (iOS 27.2) on an
+Apple silicon Mac. Engine release build, app Debug build.
+
+| | |
+|---|---|
+| Catalog (90 profiles) | 54 ms |
+| First render, sample DSC_2498.dng, 1709×2560, Portra 400 | 1519 ms, backend `wgpu (GPU)` (Metal) |
+| First frame after launch | 1625 ms |
+| Memory after first render (`phys_footprint`) | 149 MiB |
+| Second render, Ektar 100 (cached source) | 114 ms; 183 MiB |
+| Engine static library (`libspektrafilm_ffi.a`) | 93 MB per arch, before stripping and dead-code removal |
+| Bundled engine data (`target/ios/data`) | 40 MB |
+
+What it took:
+
+- `spektrafilm-native` is a library (`Engine::handle_line`) plus a thin
+  stdin/stdout binary. The helper's 33 tests pass and it answers the protocol
+  as before.
+- `crates/spektrafilm-ffi`: the C ABI in `include/spektrafilm_ffi.h`, with a
+  round-trip test.
+- iOS uses Accelerate for BLAS, as macOS does (`spektrafilm-core` and
+  `spektrafilm-gpu` Cargo.toml): OpenBLAS doesn't build for iOS.
+- `ios/build-engine.sh`, `ios/project.yml` (XcodeGen) and the spike app in
+  `ios/Negs/`.
+
+### On a device
+
+2026-12-20, iPhone 15 Pro (`iPhone16,1`, A17 Pro), 7681 MiB RAM, of which
+iOS lets the app use 3360 MiB (`os_proc_available_memory` at launch). Same
+builds, run from Xcode, signed with Boyan's team.
+
+| | Device | Simulator |
+|---|---|---|
+| Catalog | 58 ms | 54 ms |
+| First render, 1709×2560 | 2622 ms, `wgpu (GPU)` | 1519 ms |
+| First frame after launch | 2735 ms | 1625 ms |
+| Memory after first render | 480 MiB | 149 MiB |
+| Second film (Ektar 100) | 472 ms; 526 MiB | 114 ms; 183 MiB |
+
+- The engine works on a real iPhone GPU. Phase 0's go/no-go is a **go**.
+- Memory on the device is about 3× the simulator's: on iOS, GPU buffers count
+  toward the app's footprint. 526 MiB for a 4.4 MP photo leaves room under
+  3.3 GiB, but a 24–60 MP RAW will need Android's budgets (phase 2).
+- The first render includes compiling the Metal shaders; Xcode's console
+  shows wgpu's shader warnings (unused `OKLRAB_K2_`, `MAX_RADIUS`). A shader
+  cache or pipeline warm-up at launch is worth checking in phase 2.
+- The console also shows `fopen failed for data file: errno = 2` several
+  times after the catalog. The string isn't in the engine or its crates; it
+  is probably an iOS framework. Renders were unaffected. Worth one look.
+
+### Apple's RAW decoder on iOS
+
+`apple_raw.m` now builds for iOS (`spektrafilm-io/build.rs`; the 16
+`target_os = "macos"` gates around it include `ios`), and the app links Core
+Image, ImageIO and CoreGraphics. When Apple's decoder declines a file, the
+engine now says why on stderr (`INFO Apple RAW declined …; using rawler`)
+instead of falling back silently.
+
+The sample DNG, decoded without `max_source_pixels` after the caches were
+released (decode + render):
+
+| | Decoder | Time | Memory after |
+|---|---|---|---|
+| iPhone 15 Pro | Apple RAW | 679 ms | 560 MiB |
+| Simulator | Apple RAW | 519 ms | 199 MiB |
+
+With `max_source_pixels` the same file goes through rawler (see decision 3).
+Core Image on iOS 27 offers decoders 6.dng–9.dng for it. The
+`fopen failed for data file` lines didn't appear in this run.
+
+Not covered yet:
+
+- **Metal threadgroup limits** in `wgpu_backend.rs` are macOS-only
+  (`unused mut` warning at `size` on iOS); check whether iOS GPUs need them.
+- **Golden comparison:** the iOS render wasn't compared with the desktop
+  goldens.
+
+Building in a Claude session: the session sandbox blocks Xcode's build system,
+the simulator service and XcodeGen's file writes. With Xcode's MCP server
+(`claude mcp add --transport stdio xcode -- xcrun mcpbridge`, Xcode open on
+`ios/Negs.xcodeproj`) a session can build and run on the simulator or a
+device and read the console. `ios/build-engine.sh` runs in the sandbox with
+`CFLAGS="-fmodules-cache-path=$TMPDIR/clang-modules"` (clang's module cache is
+otherwise outside it). Without the MCP server, from a terminal:
+
+```sh
+ios/build-engine.sh --sim
+cd ios && xcodegen generate && cd ..
+xcodebuild -project ios/Negs.xcodeproj -scheme Negs -sdk iphonesimulator -arch arm64 \
+    -derivedDataPath target/ios/DerivedData CODE_SIGNING_ALLOWED=NO build
+xcrun simctl install booted target/ios/DerivedData/Build/Products/Debug-iphonesimulator/Negs.app
+xcrun simctl launch booted com.negs.ios
+```
+
+## Open questions
+
+1. **Agree the engine split with Noah** before phase 1 lands upstream: it
+   moves `spektrafilm-native/src/main.rs` into `lib.rs`.
+2. **iPhone first or iPad first?** The plan follows Android (phone first,
+   iPad layout later).
+3. **Minimum iOS:** 18 assumed.
+4. **Bundle ID for release:** local device builds use
+   `com.boyangeorgiev.negs`; `project.yml` keeps the placeholder
+   `com.negs.ios` for the simulator. Pick the App Store ID before TestFlight.
