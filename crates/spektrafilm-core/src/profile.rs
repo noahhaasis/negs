@@ -825,4 +825,55 @@ mod tests {
         assert_eq!(profile.data.log_exposure.len(), 256);
         assert_eq!(profile.data.density_curves.len(), 256);
     }
+
+    /// Bundled colour profile JSONs store `density_curves_layers` in
+    /// `[n_le][layer][channel]` order matching `density_curves_model`.
+    /// `load_profile` refreshes the field from the model, so this checks the
+    /// raw JSON on disk to prevent regressions for external consumers.
+    #[test]
+    fn bundled_colour_profiles_store_layers_in_layer_channel_order() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("data/profiles");
+        if !dir.exists() {
+            eprintln!("Skipping test — profiles dir not found at {}", dir.display());
+            return;
+        }
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let mut profile: Profile = serde_json::from_slice(&bytes).unwrap();
+            if profile.is_bw() || profile.data.density_curves_layers.is_empty() {
+                continue;
+            }
+            let raw_layers = profile.data.density_curves_layers.clone();
+            refresh_density_curves_from_model(&mut profile).unwrap();
+            let expected = &profile.data.density_curves_layers;
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert_eq!(raw_layers.len(), expected.len(), "{name}: log_exposure length mismatch");
+            let mut max_err = 0.0f64;
+            for (raw_row, exp_row) in raw_layers.iter().zip(expected) {
+                assert_eq!(raw_row.len(), exp_row.len(), "{name}: layer count mismatch");
+                for (raw_l, exp_l) in raw_row.iter().zip(exp_row) {
+                    assert_eq!(raw_l.len(), exp_l.len(), "{name}: channel count mismatch");
+                    for (&r, &e) in raw_l.iter().zip(exp_l) {
+                        max_err = max_err.max((r - e).abs());
+                    }
+                }
+            }
+            assert!(
+                max_err <= 1e-4,
+                "{name}: raw density_curves_layers diverges from density_curves_model by {max_err:.6} (swapped axes?)"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "expected at least one bundled colour profile");
+    }
 }
