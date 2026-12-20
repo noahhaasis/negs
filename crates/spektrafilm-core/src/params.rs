@@ -253,6 +253,10 @@ pub struct GrainParams {
     /// 0 (off) to 100 (all sparkle) at matched RMS. Negs extension.
     #[serde(default)]
     pub sparkle: f64,
+    /// Opt-in anisotropic hexagonal crystal-cluster mosaic scaled to each
+    /// stock's granularity, variance-matched to the default grain model.
+    #[serde(default)]
+    pub crystal_grain: bool,
 }
 
 fn default_grain_blur() -> f64 {
@@ -296,6 +300,7 @@ impl Default for GrainParams {
             clumping: 0.0,
             clump_range: default_clump_range(),
             sparkle: 0.0,
+            crystal_grain: false,
         }
     }
 }

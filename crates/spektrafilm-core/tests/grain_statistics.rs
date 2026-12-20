@@ -94,6 +94,7 @@ fn case(stock: &str) -> Case {
         mult_usm_amount: g["mult_usm_amount"].as_f64().unwrap(),
         blur_dye_clouds_um: g["blur_dye_clouds_um"].as_f64().unwrap(),
         micro_structure: lanes(&f64s(&g["micro_structure"]))[..2].try_into().unwrap(),
+        crystal_grain: false,
         amount: 1.0,
         luma_grain: 0.0,
         clump_spread: 0.0,
