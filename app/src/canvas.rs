@@ -2888,8 +2888,6 @@ fn render_empty_state(app: &NegsApp, ink: &SheetInk, window: &mut Window, cx: &m
     let (track, dim) = (hex(ink.track), hex(ink.dim));
     let open_help = if cfg!(target_os = "macos") {
         "Open a photograph or a folder (⌘O)"
-    } else if cfg!(windows) {
-        "Open a photograph or a folder (Ctrl+O)"
     } else {
         "Open a photograph (Ctrl+O) or a folder (Ctrl+Alt+O)"
     };
