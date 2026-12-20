@@ -2889,8 +2889,10 @@ fn render_empty_state(app: &NegsApp, ink: &SheetInk, window: &mut Window, cx: &m
     let open_help = if cfg!(target_os = "macos") {
         "Open a photograph or a folder (⌘O)"
     } else {
-        "Open a photograph (Ctrl+O) or a folder (Ctrl+Alt+O)"
+        "Open a folder (Ctrl+O) or a photograph (Ctrl+Alt+O)"
     };
+    // Off the Mac the dialog picks one or the other: the folder first.
+    let mac = cfg!(target_os = "macos");
     // The words, centred on the whole canvas, 24 in from its sides.
     root = root.child(
         div()
@@ -2917,11 +2919,11 @@ fn render_empty_state(app: &NegsApp, ink: &SheetInk, window: &mut Window, cx: &m
                             .cursor_pointer()
                             .tooltip(crate::tooltip::tip(open_help, theme))
                             .group("empty-open")
-                            .on_click(cx.listener(|this, _, window, cx| this.prompt_open_photo(window, cx)))
+                            .on_click(cx.listener(move |this, _, _window, cx| this.prompt_open(mac, cx)))
                             .child(div().absolute().left_0().right_0().bottom(px(-1.0)).h(px(1.5)).bg(track).group_hover("empty-open", move |s| s.bg(dim)))
                             .child("Open"),
                     )
-                    .child(div().child("\u{a0}a photograph or a folder")),
+                    .child(div().child(if mac { "\u{a0}a photograph or a folder" } else { "\u{a0}a folder or a photograph" })),
             )
             .child(div().pt(px(10.0)).font(tag_font).text_size(px(tag_size)).text_color(hex(ink.label)).child("Explore film stocks, shape the print, and make it your own."))
             .child(div().pt(px(16.0)).font(drop_font.clone()).text_size(px(drop_size)).text_color(dim).child("or drop a RAW, TIFF, PNG or JPEG file, or a folder of them, here")),

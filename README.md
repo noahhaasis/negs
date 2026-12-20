@@ -207,7 +207,8 @@ Native Android app (arm64-v8a, Android 10 / Vulkan 1.1 or later) on the same fil
 
 | | Mac | Windows & Linux |
 |---|---|---|
-| Open a photo | ⌘O | Ctrl+O |
+| Open a folder | ⌘O | Ctrl+O |
+| Open a photo | ⌘O | Ctrl+Alt+O |
 | Export | ⇧⌘E | Ctrl+Shift+E |
 | Save the preview | ⌘S | Ctrl+S |
 | Rotate | ⌘R | Ctrl+R |
