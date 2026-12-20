@@ -8,7 +8,10 @@ import os
 @main
 struct NegsApp: App {
     var body: some Scene {
-        WindowGroup { SpikeView() }
+        // `-spike` runs the phase 2 measurements instead of the editor.
+        WindowGroup {
+            if ProcessInfo.processInfo.arguments.contains("-spike") { SpikeView() } else { EditorView() }
+        }
     }
 }
 
@@ -53,7 +56,7 @@ final class Spike: ObservableObject {
             let resources = Bundle.main.resourceURL!
             let engine = try Engine(dataDirectory: resources.appendingPathComponent("data"))
             self.engine = engine
-            let catalog = try await engine.call("catalog")
+            let catalog = try await engine.callAny("catalog")
             defaults = catalog["defaults"] ?? [:]
             var inputs = [resources.appendingPathComponent("DSC_2498.dng")]
             let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -97,7 +100,7 @@ final class Spike: ObservableObject {
             // settled one at the screen-sized long side.
             var first: [String: Any] = [:]
             try await step("open, quick preview") {
-                first = try await engine.call("render", fields.merging(["interactive_scale": 0.25]) { $1 })
+                first = try await engine.callAny("render", fields.merging(["interactive_scale": 0.25]) { $1 })
                 return "\(first["width"] ?? "?")×\(first["height"] ?? "?") on \(first["backend"] ?? "?")"
             }
             // Android scales against photo_* (what the engine renders from);
@@ -112,12 +115,12 @@ final class Spike: ObservableObject {
             let scale = min(settled / long, 1)
             fields["interactive_scale"] = scale < 1 ? scale : nil
             try await step("open, settled preview") {
-                let r = try await engine.call("render", fields)
+                let r = try await engine.callAny("render", fields)
                 let w = r["width"] as? Int ?? 0, h = r["height"] as? Int ?? 0
                 image = try Self.image(rgba: preview, width: w, height: h)
                 return "\(w)×\(h)"
             }
-            let original = try await engine.call("original", ["input": input.path, "params": defaults, "limit_preview": true,
+            let original = try await engine.callAny("original", ["input": input.path, "params": defaults, "limit_preview": true,
                                                               "preview_path": tmp.appendingPathComponent("original.rgba").path])
             say("Decoded by: \((original["input_colour"] as? [String: Any])?["summary"] as? String ?? "?")")
             // Edit: another film and a stop more exposure.
@@ -128,7 +131,7 @@ final class Spike: ObservableObject {
             fields["film"] = "kodak_ektar_100"
             fields["params"] = edited
             try await step("edit, settled preview") {
-                let r = try await engine.call("render", fields)
+                let r = try await engine.callAny("render", fields)
                 let w = r["width"] as? Int ?? 0, h = r["height"] as? Int ?? 0
                 image = try Self.image(rgba: preview, width: w, height: h)
                 return "\(w)×\(h)"
@@ -137,7 +140,7 @@ final class Spike: ObservableObject {
             let output = tmp.appendingPathComponent("export.jpg")
             try? FileManager.default.removeItem(at: output)
             try await step("export_tiled, full resolution") {
-                let r = try await engine.call("export_tiled", [
+                let r = try await engine.callAny("export_tiled", [
                     "input": input.path, "film": "kodak_ektar_100", "paper": "kodak_portra_endura",
                     "params": edited, "output": output.path, "crop_after_post": true,
                     "target_tile_pixels": policy.exportTilePixels, "max_halo": policy.exportMaxHalo, "progress": true,
@@ -158,7 +161,7 @@ final class Spike: ObservableObject {
                         let out = tmp.appendingPathComponent("check-\(name).png")
                         try? FileManager.default.removeItem(at: out)
                         if bounded { policy.apply() } else { unsetenv("SPEKTRAFILM_MAX_PREVIEW_SOURCE_PIXELS") }
-                        let r = try await engine.call("export_tiled", [
+                        let r = try await engine.callAny("export_tiled", [
                             "input": input.path, "film": "kodak_ektar_100", "paper": "kodak_portra_endura",
                             "params": edited, "output": out.path, "crop_after_post": true,
                             "target_tile_pixels": policy.exportTilePixels, "max_halo": policy.exportMaxHalo,
@@ -170,7 +173,7 @@ final class Spike: ObservableObject {
                     return try Self.compare(files[0], files[1])
                 }
             }
-            await engine.releaseCachesNow()
+            await engine.releaseCaches()
             let metal = MTLCreateSystemDefaultDevice()
             say("After release_caches: \(Footprint.mib(Footprint.now().current)) MiB, Metal allocated \((metal?.currentAllocatedSize ?? 0) >> 20) MiB")
             try await Task.sleep(for: .seconds(2))

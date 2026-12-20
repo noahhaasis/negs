@@ -1,16 +1,39 @@
 import Foundation
+import os
 
 /// The film engine in this process (crates/spektrafilm-ffi): the helper's
-/// JSON-lines protocol as function calls. Calls run one at a time on `queue`.
-final class Engine {
+/// JSON-lines protocol as function calls. One request runs at a time, as the
+/// engine works; waiting `urgent` requests (the photograph's renders, export)
+/// go before waiting background ones (stock previews), as Android's Engine does.
+final class Engine: @unchecked Sendable {
     struct Failure: LocalizedError {
         let message: String
         var errorDescription: String? { message }
     }
 
+    typealias Progress = @Sendable (_ stage: String, _ done: Int, _ total: Int) -> Void
+
     private let handle: OpaquePointer
-    private let queue = DispatchQueue(label: "engine", qos: .userInitiated)
+    private let thread = DispatchQueue(label: "engine", qos: .userInitiated)
+    private let lock = NSLock()
+    private var scheduler = Scheduler()
     private var nextID: UInt64 = 1
+
+    private struct Job {
+        let run: () -> Void
+    }
+
+    private struct Scheduler {
+        var urgent: [Job] = []
+        var background: [Job] = []
+        var running = false
+
+        mutating func next() -> Job? {
+            if !urgent.isEmpty { return urgent.removeFirst() }
+            if !background.isEmpty { return background.removeFirst() }
+            return nil
+        }
+    }
 
     init(dataDirectory: URL) throws {
         guard let handle = negs_engine_open(dataDirectory.path) else {
@@ -21,57 +44,87 @@ final class Engine {
 
     deinit { negs_engine_close(handle) }
 
-    /// Sends `command` with `fields`; `progress` gets each update (on the
-    /// engine's queue) before the result arrives.
-    func call(_ command: String, _ fields: [String: Any] = [:],
-              progress: ((_ stage: String, _ done: Int, _ total: Int) -> Void)? = nil) async throws -> [String: Any] {
+    /// Sends `command` with `fields`; `progress` gets each update, on the
+    /// engine's thread, while the request runs.
+    func call(_ command: String, _ fields: [String: JSON] = [:], urgent: Bool = true,
+              progress: Progress? = nil) async throws -> JSON {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async { [self] in
+            enqueue(urgent: urgent) { [self] in
                 do { continuation.resume(returning: try callNow(command, fields, progress: progress)) }
                 catch { continuation.resume(throwing: error) }
             }
         }
     }
 
-    func releaseCaches() {
-        queue.async { [handle] in negs_engine_release_caches(handle) }
+    /// For the measurement spike: JSONSerialization's values in and out.
+    func callAny(_ command: String, _ fields: [String: Any] = [:]) async throws -> [String: Any] {
+        let result = try await call(command, fields.mapValues { JSON(foundation: $0) })
+        return result.plain as? [String: Any] ?? [:]
     }
 
-    /// `releaseCaches`, returning once the engine has let go.
-    func releaseCachesNow() async {
+    /// Drops every cache, once the requests before it have run.
+    func releaseCaches() async {
         await withCheckedContinuation { continuation in
-            queue.async { [handle] in
+            enqueue(urgent: false) { [handle] in
                 negs_engine_release_caches(handle)
                 continuation.resume()
             }
         }
     }
 
-    private final class Lines { var items: [Data] = [] }
+    private func enqueue(urgent: Bool, _ run: @escaping () -> Void) {
+        let start = lock.withLock { () -> Bool in
+            if urgent { scheduler.urgent.append(Job(run: run)) } else { scheduler.background.append(Job(run: run)) }
+            if scheduler.running { return false }
+            scheduler.running = true
+            return true
+        }
+        if start { thread.async { [self] in drain() } }
+    }
 
-    private func callNow(_ command: String, _ fields: [String: Any],
-                         progress: ((String, Int, Int) -> Void)?) throws -> [String: Any] {
+    private func drain() {
+        while let job = lock.withLock({ () -> Job? in
+            let job = scheduler.next()
+            if job == nil { scheduler.running = false }
+            return job
+        }) {
+            job.run()
+        }
+    }
+
+    private final class Lines {
+        var items: [Data] = []
+        let progress: Progress?
+        init(progress: Progress?) { self.progress = progress }
+    }
+
+    private func callNow(_ command: String, _ fields: [String: JSON], progress: Progress?) throws -> JSON {
         var request = fields
-        request["command"] = command
-        request["id"] = nextID
+        request["command"] = .string(command)
+        request["id"] = .number(Double(nextID))
         nextID += 1
-        let json = try JSONSerialization.data(withJSONObject: request)
-        let lines = Lines()
+        let json = try JSONSerialization.data(withJSONObject: JSON.object(request).plain)
+        let lines = Lines(progress: progress)
         json.withUnsafeBytes { bytes in
             negs_engine_call(handle, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, { context, line, length in
                 guard let context, let line else { return }
-                Unmanaged<Lines>.fromOpaque(context).takeUnretainedValue().items.append(Data(bytes: line, count: length))
+                let lines = Unmanaged<Lines>.fromOpaque(context).takeUnretainedValue()
+                let data = Data(bytes: line, count: length)
+                // Progress as it comes, so an export's bar moves.
+                if let progress = lines.progress,
+                   let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let update = message["progress"] as? [String: Any] {
+                    progress(update["stage"] as? String ?? "", update["done"] as? Int ?? 0, update["total"] as? Int ?? 0)
+                    return
+                }
+                lines.items.append(data)
             }, Unmanaged.passUnretained(lines).toOpaque())
         }
         for line in lines.items {
-            guard let message = try JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
-            if let update = message["progress"] as? [String: Any] {
-                progress?(update["stage"] as? String ?? "", update["done"] as? Int ?? 0, update["total"] as? Int ?? 0)
-            } else if let error = message["error"] as? String {
-                throw Failure(message: error)
-            } else if let result = message["result"] as? [String: Any] {
-                return result
-            }
+            let message = JSON(foundation: try JSONSerialization.jsonObject(with: line))
+            if message["progress"] != nil { continue }
+            if let error = message["error"]?.text { throw Failure(message: error) }
+            if let result = message["result"] { return result }
         }
         throw Failure(message: "The engine gave no answer to \(command).")
     }
