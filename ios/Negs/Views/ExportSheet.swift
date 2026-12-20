@@ -23,7 +23,9 @@ struct ExportSheet: View {
                     }
                     .pickerStyle(.segmented)
                     if editor.exportOptions.format == .jpeg {
-                        Stepper("Quality \(editor.exportOptions.jpegQuality)", value: $editor.exportOptions.jpegQuality, in: 50...100, step: 1)
+                        Stepper(value: $editor.exportOptions.jpegQuality, in: 50...100, step: 1) {
+                            Text(verbatim: "\(tr("Quality")) \(editor.exportOptions.jpegQuality)")
+                        }
                     } else {
                         Picker("Bit depth", selection: $editor.exportOptions.bitDepth) {
                             Text("8-bit").tag(8)
@@ -34,14 +36,14 @@ struct ExportSheet: View {
                         ForEach(ExportColorSpace.allCases) { Text($0.label).tag($0) }
                     }
                     Picker("Size", selection: $editor.exportOptions.longEdge) {
-                        ForEach(Self.edges, id: \.self) { Text($0 == 0 ? "Full size" : "\($0) px long edge").tag($0) }
+                        ForEach(Self.edges, id: \.self) { Text($0 == 0 ? tr("Full size") : tr("{n} px long edge", ["n": $0])).tag($0) }
                     }
                     Toggle("Copy camera metadata", isOn: $editor.exportOptions.copyMetadata)
                 } footer: {
                     if let size = editor.outputSize {
                         let (w, h) = size
                         let (ow, oh) = editor.exportOptions.outputDimensions(w, h)
-                        Text("\(ow) × \(oh) px\(editor.border.exported(w, h) ? ", plus the border" : "")")
+                        Text(editor.border.exported(w, h) ? tr("{width} × {height} px, plus the border", ["width": ow, "height": oh]) : tr("{width} × {height} px", ["width": ow, "height": oh]))
                     }
                 }
                 Section {
@@ -61,7 +63,7 @@ struct ExportSheet: View {
             dismiss()
             start(d)
         } label: {
-            Label(title, systemImage: icon)
+            Label(tr(title), systemImage: icon)
         }
         .disabled(editor.exporting || editor.photo == nil)
     }
@@ -89,11 +91,13 @@ struct DocumentExporter: UIViewControllerRepresentable {
     }
 }
 
-/// The share sheet for an exported file.
+/// The share sheet for an exported file, or a preset and its link.
 struct ShareSheet: UIViewControllerRepresentable {
-    let url: URL
+    let items: [Any]
+    init(url: URL) { items = [url] }
+    init(items: [Any]) { self.items = items }
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

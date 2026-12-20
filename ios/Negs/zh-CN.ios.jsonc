@@ -1,0 +1,57 @@
+// The iOS app's Simplified Chinese strings that the web's dictionary
+// (web/locales/zh-CN.js) and Android's (zh-CN.android.jsonc) don't have.
+// Keys are the English in the Swift sources; ios/sync-strings.py merges the
+// three into zh-Hans.lproj/Localizable.strings. iOS titles its buttons and
+// menus in title case, so some keys differ from Android's only in case.
+{
+
+  // ---- Opening and the toolbar ----------------------------------------------------
+  "Open": "打开",
+  "Photos": "照片",
+  "Files": "文件",
+  "Sample": "示例",
+  "Sample Photo": "示例照片",
+  "Open a photo to develop it on film.": "打开一张照片，将它显影在胶片上。",
+  "Choose RAWs…": "选择 RAW…",
+  "Dismiss": "关闭",
+  "Resize controls": "调整面板高度",
+  "Advanced Controls": "高级控件",
+  "Stock Previews": "胶片预览",
+  "Negs-Built Stocks": "Negs 自建胶片",
+  "Fotufilm Films": "Fotufilm 胶片",
+  "With Data Sheets": "有数据表的",
+  "Search": "搜索",
+  "Standard": "标准",
+  "Add to Favorites": "添加到收藏",
+  "Remove from Favorites": "取消收藏",
+
+  // ---- Crop -----------------------------------------------------------------------
+  "Aspect": "宽高比",
+  "Rotate": "旋转",
+  "Flip": "翻转",
+  "35mm needs a 3:2 or 3:4 photograph. Crop it to show the strip.": "35mm 需要 3:2 或 3:4 的照片。裁剪后即可显示片边。",
+
+  // ---- Export -------------------------------------------------------------------
+  "Full size": "原始尺寸",
+  "{n} px long edge": "长边 {n} 像素",
+  "{width} × {height} px": "{width} × {height} 像素",
+  "{width} × {height} px, plus the border": "{width} × {height} 像素，另加边框",
+  "Copy camera metadata": "复制相机元数据",
+  "Save to Photos": "存储到照片",
+  "Save to Files": "存储到文件",
+  "Saved to Photos": "已存储到照片",
+  "Saved to Files": "已存储到文件",
+  "Couldn’t save to Photos: {message}": "无法存储到照片：{message}",
+  "Negs can’t add to Photos. Allow it in Settings › Privacy › Photos.": "Negs 无法添加到照片。请在“设置 › 隐私 › 照片”中允许。",
+
+  // ---- Presets ------------------------------------------------------------------
+  "New Preset": "新建预设",
+  "Paste Preset Link": "粘贴预设链接",
+  "The clipboard has no preset link.": "剪贴板中没有预设链接。",
+  "Save to Files…": "存储到文件…",
+  "Move Earlier": "前移",
+  "Move Later": "后移",
+  "Couldn’t save the preset.": "无法保存预设。",
+  "The engine didn’t write the preset.": "引擎没有写出预设。",
+  "The engine isn’t running.": "引擎没有运行。"
+}

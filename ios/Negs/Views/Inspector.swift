@@ -4,7 +4,7 @@ import SwiftUI
 @MainActor
 enum InspectorTabs {
     static func tabs(_ editor: Editor) -> [String] {
-        let order = ["Prep", "Stock"] + (Controls.lab + Controls.output).map(\.tab)
+        let order = ["Prep", "Stock"] + (Controls.lab + Controls.output).map(\.tab) + ["Presets"]
         var seen = Set<String>()
         return order.filter { seen.insert($0).inserted }.filter { tab in
             // Scan is all advanced: it shows with Advanced, or once changed.
@@ -59,6 +59,8 @@ struct InspectorView: View {
     var body: some View {
         if tab == "Stock" {
             StockPane(editor: editor)
+        } else if tab == "Presets" {
+            PresetsPane(editor: editor)
         } else {
             List {
                 ForEach(Controls.all.filter { $0.tab == tab && (!$0.raw || editor.raw) }, id: \.title) { section in
@@ -90,9 +92,9 @@ struct InspectorView: View {
                 }
             }
         } header: {
-            Text(section.title)
+            Text(tr(section.title))
         } footer: {
-            if skipped, let footer = section.footer { Text(footer) }
+            if skipped, let footer = section.footer { Text(tr(footer)) }
         }
     }
 }
@@ -108,14 +110,14 @@ private struct GroupHeader: View {
             Button(action: toggle) {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold)).rotationEffect(.degrees(open ? 90 : 0))
-                    Text(group.title).font(.body.weight(.medium))
+                    Text(tr(group.title)).font(.body.weight(.medium))
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             Spacer()
             if let enable = group.enable {
-                Toggle(group.title, isOn: Binding(get: { editor.get(enable)?.bool == true }, set: { editor.set(enable, .bool($0)) }))
+                Toggle(tr(group.title), isOn: Binding(get: { editor.get(enable)?.bool == true }, set: { editor.set(enable, .bool($0)) }))
                     .labelsHidden()
             }
         }
@@ -142,7 +144,7 @@ struct ControlRow: View {
             }
         case .choice(let label, let path, let options, _, _):
             Picker(label, selection: Binding(get: { editor.get(path)?.text ?? options.first ?? "" }, set: { editor.set(path, .string($0)) })) {
-                ForEach(options, id: \.self) { Text(Controls.optionTitle($0)).tag($0) }
+                ForEach(options, id: \.self) { Text(tr(Controls.optionTitle($0))).tag($0) }
             }
         case .matchSwitch(let label, let helpText):
             Toggle(isOn: Binding(get: { editor.match != nil }, set: { editor.setMatch($0) })) { Labelled(label, help: helpText) }
@@ -181,7 +183,7 @@ struct Labelled: View {
     init(_ label: String, help: String?) { self.label = label; self.help = help }
     var body: some View {
         HStack(spacing: 4) {
-            Text(label)
+            Text(tr(label))
             HelpButton(title: label, help: help)
         }
     }
@@ -195,9 +197,9 @@ struct HelpButton: View {
         if let help {
             Button { shown = true } label: { Image(systemName: "info.circle").foregroundStyle(.secondary) }
                 .buttonStyle(.borderless)
-                .accessibilityLabel("About \(title)")
+                .accessibilityLabel(tr("About {label}", ["label": tr(title)]))
                 .popover(isPresented: $shown) {
-                    Text(help).font(.callout).padding().frame(idealWidth: 300).presentationCompactAdaptation(.popover)
+                    Text(tr(help)).font(.callout).padding().frame(idealWidth: 300).presentationCompactAdaptation(.popover)
                 }
         }
     }
@@ -218,7 +220,7 @@ struct ValueSlider: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text(label).foregroundStyle(modified ? Color.primary : Color.primary.opacity(0.85))
+                Text(tr(label)).foregroundStyle(modified ? Color.primary : Color.primary.opacity(0.85))
                 if modified { Circle().fill(.tint).frame(width: 5, height: 5) }
                 Spacer()
                 Text(Controls.format(value, step: step)).monospacedDigit().foregroundStyle(.secondary)
@@ -250,11 +252,11 @@ private struct ColorFilterRow: View {
         VStack(alignment: .leading, spacing: 6) {
             Picker("Filter", selection: Binding(get: { current }, set: { editor.set(path, .string($0)) })) {
                 ForEach(glasses, id: \.key) { g in
-                    Text(g.glass.isEmpty ? g.name : "\(g.name) · \(g.glass)").tag(g.key)
+                    Text(g.glass.isEmpty ? tr(g.name) : "\(tr(g.name)) · \(g.glass)").tag(g.key)
                 }
             }
             if let effect = Controls.colorFilterEffects[current] {
-                Text(effect).font(.footnote).foregroundStyle(.secondary)
+                Text(tr(effect)).font(.footnote).foregroundStyle(.secondary)
             }
         }
     }
@@ -274,7 +276,7 @@ private struct BorderRow: View {
         case .instagram: toggle(b.instagram) { $0.instagram = $1 }
         case .style:
             Picker(selection: Binding(get: { b.style }, set: { s in editor.updateBorder { $0.style = s } })) {
-                ForEach(BorderStyle.allCases, id: \.self) { Text($0.title).tag($0) }
+                ForEach(BorderStyle.allCases, id: \.self) { Text(tr($0.title)).tag($0) }
             } label: { Labelled(label, help: help) }
             if b.style == .strip35, let size = editor.outputSize, !b.fits(size.0, size.1) {
                 Text("35mm needs a 3:2 or 3:4 photograph. Crop it to show the strip.").font(.footnote).foregroundStyle(.secondary)

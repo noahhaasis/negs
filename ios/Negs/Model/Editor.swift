@@ -120,6 +120,17 @@ final class Editor {
     @ObservationIgnored private var started = false
     @ObservationIgnored private var openedExplicitly = false
 
+    // Presets (EditorPresets.swift): the folder's files, what the engine
+    // made of each, and their previews.
+    @ObservationIgnored let presetLibrary = PresetLibrary(folder: Storage.support.appendingPathComponent("presets"))
+    var presetsBusy = false
+    var presets: [PresetFile] = []
+    var presetStatus: [PresetFile: PresetStatus] = [:]
+    /// The name key of the preset applied or saved last: its tile is ringed.
+    var appliedPreset: String?
+    var presetThumbnails: [URL: (key: String, image: CGImage)] = [:]
+    @ObservationIgnored var presetThumbnailJobs: Set<URL> = []
+
     static let budgetMS = 90.0
     static let minInteractiveSide = 256
 
@@ -136,7 +147,7 @@ final class Editor {
         let (stream, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
         dirty = continuation
         do {
-            status = "Starting the engine…"
+            status = tr("Starting the engine…")
             let data = Bundle.main.resourceURL!.appendingPathComponent("data")
             let engine = try Engine(dataDirectory: data)
             self.engine = engine
@@ -145,6 +156,7 @@ final class Editor {
             edit = filmEdit(Edit(film: "", paper: "kodak_portra_endura", params: loaded.defaults), "kodak_portra_400")
             status = ""
             if !openedExplicitly && photo == nil { restoreSession(loaded) }
+            Task { await reloadPresets() }
         } catch {
             startupError = error.localizedDescription
             return
@@ -260,7 +272,7 @@ final class Editor {
         border = saved.border
         match = saved.matchEnabled && saved.raw ? Match() : nil
         forgetPhotoState()
-        status = "Developing \(saved.photoName)…"
+        status = tr("Developing {name}…", ["name": saved.photoName])
         markDirty()
     }
 
@@ -314,6 +326,12 @@ final class Editor {
         }
         scheduleSave()
         markDirty()
+    }
+
+    /// Replaces the film, paper and settings (a preset), as one undo step.
+    func replaceEdit(_ new: Edit) {
+        withUndo { edit = new }
+        changed()
     }
 
     /// A slider's drag ended: the settled frame follows.
@@ -511,11 +529,11 @@ final class Editor {
             match = nil
             edit.params = edit.params.with("prep.exposure_ev", .number(min(max(offset, -3), 3)))
             forgetPhotoState()
-            status = "Developing \(name)…"
+            status = tr("Developing {name}…", ["name": name])
             changed()
             _ = try? await engine?.call("release_thumbnails", urgent: false)
         } catch {
-            message = Message(text: "Couldn’t open the photo: \(error.localizedDescription)", error: true)
+            message = Message(text: tr("Couldn’t open the photo: {message}", ["message": error.localizedDescription]), error: true)
         }
     }
 
@@ -681,9 +699,9 @@ final class Editor {
                 let m = r["m_filter_shift"]?.number ?? 0, y = r["y_filter_shift"]?.number ?? 0
                 withUndo { edit.params = edit.params.with("enlarger.m_filter_shift", .number(m)).with("enlarger.y_filter_shift", .number(y)) }
                 changed()
-                message = Message(text: String(format: "Print balanced: magenta %.2f, yellow %.2f", m, y))
+                message = Message(text: tr("Print balanced: magenta {m}, yellow {y}", ["m": String(format: "%.2f", m), "y": String(format: "%.2f", y)]))
             } catch {
-                message = Message(text: "Balance Print failed: \(error.localizedDescription)", error: true)
+                message = Message(text: tr("Balance Print failed: {message}", ["message": error.localizedDescription]), error: true)
             }
         }
     }
@@ -716,7 +734,7 @@ final class Editor {
             let out = dir.appendingPathComponent(exportName)
             let cancel = dir.appendingPathComponent("cancel.flag")
             exportCancel = cancel
-            message = Message(text: "Rendering for export…", cancellable: true)
+            message = Message(text: tr("Rendering for export…"), cancellable: true)
             defer {
                 exporting = false
                 exportProgress = nil
@@ -748,9 +766,9 @@ final class Editor {
                         guard self.exporting else { return }
                         self.exportProgress = (done, total)
                         let text: String? = switch stage {
-                        case "decode": "Decoding…"
-                        case "tiles", "pass1", "render": total > 0 ? "Rendering tile \(done) of \(total)…" : "Rendering for export…"
-                        case "finish", "save": "Saving…"
+                        case "decode": tr("Decoding…")
+                        case "tiles", "pass1", "render": total > 0 ? tr("Rendering tile {done}/{total}…", ["done": done, "total": total]) : tr("Rendering for export…")
+                        case "finish", "save": tr("Saving…")
                         default: nil
                         }
                         if let text { self.message = Message(text: text, cancellable: true) }
@@ -761,17 +779,43 @@ final class Editor {
             } catch {
                 let text = error.localizedDescription
                 if text.localizedCaseInsensitiveContains("cancel") || FileManager.default.fileExists(atPath: cancel.path) {
-                    message = Message(text: "Export cancelled")
+                    message = Message(text: tr("Export cancelled"))
                 } else {
-                    message = Message(text: "Export failed: \(text)", error: true)
+                    message = Message(text: tr("Export failed: {message}", ["message": text]), error: true)
                 }
+            }
+        }
+    }
+
+    /// The `.cube` name desktop suggests (File › Export LUT…).
+    var lutName: String { "\(edit.film)_\(edit.paper).cube" }
+
+    /// A 33³ `.cube` of the film and paper as set; `then` gets the file.
+    func exportLut(then deliver: @escaping @MainActor (URL) async -> Void) {
+        guard let engine, catalog != nil, !exporting else { return }
+        let asked = edit
+        Task {
+            let dir = Storage.cache("lut")
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let out = dir.appendingPathComponent(lutName)
+            message = Message(text: tr("Exporting LUT…"))
+            do {
+                _ = try await engine.call("export_lut", [
+                    "film": .string(asked.film), "paper": .string(asked.paper), "params": asked.params,
+                    "size": 33, "output": .string(out.path),
+                ])
+                message = nil
+                await deliver(out)
+            } catch {
+                message = Message(text: tr("Couldn’t export the LUT: {message}", ["message": error.localizedDescription]), error: true)
             }
         }
     }
 
     func cancelExport() {
         guard exporting, let cancel = exportCancel else { return }
-        message = Message(text: "Cancelling export…")
+        message = Message(text: tr("Cancelling export…"))
         FileManager.default.createFile(atPath: cancel.path, contents: nil)
     }
 
@@ -779,16 +823,16 @@ final class Editor {
     func saveToPhotos(_ file: URL) async {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
-            message = Message(text: "Negs can’t add to Photos. Allow it in Settings › Privacy › Photos.", error: true, file: file)
+            message = Message(text: tr("Negs can’t add to Photos. Allow it in Settings › Privacy › Photos."), error: true, file: file)
             return
         }
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: file, options: nil)
             }
-            message = Message(text: "Saved to Photos", file: file)
+            message = Message(text: tr("Saved to Photos"), file: file)
         } catch {
-            message = Message(text: "Couldn’t save to Photos: \(error.localizedDescription)", error: true, file: file)
+            message = Message(text: tr("Couldn’t save to Photos: {message}", ["message": error.localizedDescription]), error: true, file: file)
         }
     }
 
@@ -847,13 +891,13 @@ final class Editor {
     /// The note under the Exposure slider.
     var matchNote: String? {
         guard let m = match, raw else { return nil }
-        if let unavailable = matchUnavailable { return unavailable }
-        if matchFailedHere { return matchFailure?.message }
-        if matchPending || matching { return "Matching…" }
+        if let unavailable = matchUnavailable { return tr(unavailable) }
+        if matchFailedHere { return matchFailure.map { tr($0.message) } }
+        if matchPending || matching { return tr("Matching…") }
         guard let ev = m.ev else { return nil }
         let value = String(format: "%@%.2f", ev >= 0 ? "+" : "−", abs(ev))
-        return m.limited ? "Starts at \(value) EV to match the camera, held back to protect highlights."
-            : "Starts at \(value) EV to match the camera."
+        return m.limited ? tr("Starts at {value} EV to match the camera, held back to protect highlights.", ["value": value])
+            : tr("Starts at {value} EV to match the camera.", ["value": value])
     }
 
     /// On: from the match, Exposure back to 0. Off: the brightness stays, all of it Exposure's.

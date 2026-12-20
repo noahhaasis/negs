@@ -70,7 +70,7 @@ struct EditorView: View {
                     await editor.open(picked.url)
                     try? FileManager.default.removeItem(at: picked.url.deletingLastPathComponent())
                 } catch {
-                    editor.message = Message(text: "Couldn’t open the photo: \(error.localizedDescription)", error: true)
+                    editor.message = Message(text: tr("Couldn’t open the photo: {message}", ["message": error.localizedDescription]), error: true)
                 }
             }
         }
@@ -89,7 +89,7 @@ struct EditorView: View {
             if item.to == .files {
                 DocumentExporter(url: item.url) { saved in
                     exported = nil
-                    if saved { editor.message = Message(text: "Saved to Files") }
+                    if saved { editor.message = Message(text: tr("Saved to Files")) }
                 }
             } else {
                 ShareSheet(url: item.url).presentationDetents([.medium, .large])
@@ -249,7 +249,7 @@ struct EditorView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(InspectorTabs.tabs(editor), id: \.self) { t in
-                        Button(t) {
+                        Button(tr(t)) {
                             tab = t
                             if panel == .compact { withAnimation(.snappy) { panel = .medium } }
                         }
@@ -305,6 +305,15 @@ struct EditorView: View {
                 Text("All").tag("all")
                 Text("With Data Sheets").tag("datasheets")
                 Text("None").tag("none")
+            }
+            Divider()
+            Button("Export LUT…", systemImage: "cube") {
+                editor.exportLut { url in exported = (url, .files) }
+            }
+            .disabled(editor.catalog == nil || editor.exporting)
+            // The interface language is iOS's: Settings › Negs › Language.
+            Button("Language", systemImage: "globe") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
             }
             Divider()
             Button("Reset Adjustments", systemImage: "arrow.counterclockwise", role: .destructive) { editor.resetAdjustments() }

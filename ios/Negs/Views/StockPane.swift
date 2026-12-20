@@ -29,7 +29,7 @@ struct StockPane: View {
 
                 ForEach(groups, id: \.title) { group in
                     let (title, stocks) = (group.title, group.stocks)
-                    Text(title).font(.footnote.weight(.semibold)).foregroundStyle(.secondary).textCase(.uppercase)
+                    Text(tr(title)).font(.footnote.weight(.semibold)).foregroundStyle(.secondary).textCase(.uppercase)
                     LazyVGrid(columns: columns, spacing: 10) {
                         ForEach(stocks) { stock in tile(stock) }
                     }
@@ -62,7 +62,7 @@ struct StockPane: View {
                 if papers { editor.setPaperDevelopmentTime($0) } else { editor.setFilmDevelopmentTime($0) }
             })) {
                 Text("Standard").tag(Double?.none)
-                ForEach(stock.developmentTimes, id: \.self) { t in Text("\(Controls.format(t, step: 0.1)) min").tag(Double?.some(t)) }
+                ForEach(stock.developmentTimes, id: \.self) { t in Text(tr("{n} min", ["n": Controls.format(t, step: 0.1)])).tag(Double?.some(t)) }
             }
         }
         if !papers, editor.advanced || editor.isModified("io.scan_film") || editor.currentFilm?.positive == true {

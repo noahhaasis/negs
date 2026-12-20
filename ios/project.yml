@@ -6,13 +6,15 @@ options:
   deploymentTarget:
     iOS: "26.0"
   createIntermediateGroups: true
+  developmentLanguage: en
 targets:
   Negs:
     type: application
     platform: iOS
     sources:
       - path: Negs
-        excludes: [Info.plist, Negs.entitlements]
+        # zh-CN.ios.jsonc: input to sync-strings.py, which makes zh-Hans.lproj.
+        excludes: [Info.plist, Negs.entitlements, zh-CN.ios.jsonc]
       - path: ../target/ios/data
         type: folder
         buildPhase: resources
