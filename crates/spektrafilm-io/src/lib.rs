@@ -605,7 +605,7 @@ fn without_data(raw: &mut rawler::RawImage) -> rawler::RawImage {
 /// profiles), `Some(Some(area))` for a DNG frame. `None` when rawler would
 /// develop a different frame, so the profile cannot be placed with confidence.
 /// Reads metadata only.
-#[cfg(all(target_os = "macos", feature = "apple-raw"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
 pub(crate) fn lens_placement(path: &Path, profile: &lens::Profile, size: (usize, usize)) -> Option<Option<lens::Area>> {
     let src = rawler::rawsource::RawSource::new(path).ok()?;
     let params = rawler::decoders::RawDecodeParams::default();

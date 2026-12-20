@@ -1,4 +1,4 @@
-// macOS-only bridge. No Swift runtime, external helper or image file roundtrip.
+// macOS and iOS bridge. No Swift runtime, external helper or image file roundtrip.
 #import <Foundation/Foundation.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreGraphics/CoreGraphics.h>

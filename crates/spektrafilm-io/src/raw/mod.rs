@@ -15,15 +15,15 @@ pub use dng::is_dng;
 #[cfg(not(target_arch = "wasm32"))]
 pub use dng::is_dng_file;
 
-#[cfg(all(target_os = "macos", feature = "apple-raw"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
 mod apple;
-#[cfg(all(target_os = "macos", feature = "apple-raw"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
 pub use apple::AppleRawDecoder;
 
 /// Drop any platform RAW decoder cache (e.g. macOS's held `CIRAWFilter`) when
 /// switching or closing a photograph.
 pub fn clear_decoder_cache() {
-    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
     apple::clear_cache();
 }
 
@@ -209,7 +209,7 @@ fn decode_compatible(
     Err(UnsupportedRaw(failures.join("; ")).into())
 }
 
-#[cfg(any(test, all(target_os = "macos", feature = "apple-raw")))]
+#[cfg(any(test, all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw")))]
 fn decode_with_fallback(
     primary: &dyn RawDecoder,
     fallback: &dyn RawDecoder,
@@ -234,7 +234,7 @@ fn decode_with_fallback(
 /// True when [`RawDecoderPreference::Auto`] tries Apple RAW before rawler on
 /// this target and feature set.
 pub const fn prefers_apple_raw() -> bool {
-    cfg!(all(target_os = "macos", feature = "apple-raw"))
+    cfg!(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))
 }
 
 /// On macOS Auto tries Apple RAW 9, Apple RAW 8, then rawler, per file.
@@ -247,7 +247,7 @@ pub fn decode_raw(
     preference: RawDecoderPreference,
 ) -> Result<DecodedRaw> {
     options.white_balance.validate()?;
-    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
     if preference == RawDecoderPreference::Auto {
         return decode_with_fallback(&AppleRawDecoder, &RawlerDecoder, path, options);
     } else if preference == RawDecoderPreference::Apple {
@@ -281,7 +281,7 @@ pub fn decode_raw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
     use anyhow::Context;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -385,7 +385,7 @@ mod tests {
         assert!(error.to_string().contains("temperature"));
     }
 
-    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
     #[test]
     #[ignore = "requires a local camera RAW: set SPEKTRAFILM_RAW_TEST_FILE"]
     fn apple_raw_orientation_white_balance_and_highlights() -> Result<()> {
@@ -465,7 +465,7 @@ mod tests {
 
     /// Apple corrects within the same extent, so a crop keeps its size. A
     /// file without correction data is unchanged by the request.
-    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
     #[test]
     #[ignore = "requires a local camera RAW: set SPEKTRAFILM_RAW_TEST_FILE"]
     fn apple_raw_lens_correction() -> Result<()> {
@@ -492,7 +492,7 @@ mod tests {
     /// Where Apple cannot correct a file, Negs corrects it unoriented and
     /// orients it itself. That orientation must equal Apple's to the bit, so
     /// the developed photograph is the same as Apple orienting it.
-    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
     #[test]
     #[ignore = "requires a local camera RAW: set SPEKTRAFILM_RAW_TEST_FILE"]
     fn apple_orientation_matches_negs() -> Result<()> {
@@ -515,7 +515,7 @@ mod tests {
     /// A read limited in size is a smaller copy of the same picture: the same
     /// shape and the same colours region by region, and it reports the whole
     /// read's size. No limit, or one the sensor is within, is the whole read.
-    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
     #[test]
     #[ignore = "requires a local camera RAW: set SPEKTRAFILM_RAW_TEST_FILE"]
     fn apple_raw_reduced_read_matches_the_whole_one() -> Result<()> {
@@ -584,7 +584,7 @@ mod tests {
 
     /// Ticket 39: choosing RAW 9 or 8 from one filter decodes each file as
     /// trying 9 and then 8 did: the same generation, pixels and facts.
-    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
     #[test]
     #[ignore = "requires local camera RAW files in SPEKTRAFILM_TEST_RAWS"]
     fn apple_raw_chooses_the_generation_trying_9_then_8_did() -> Result<()> {
@@ -610,7 +610,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
     #[test]
     fn apple_raw_filter_cache_is_bit_identical_across_settings() -> Result<()> {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

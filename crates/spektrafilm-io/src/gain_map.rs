@@ -100,7 +100,7 @@ pub(crate) fn read_from(src: &RawSource) -> Vec<GainMap> {
 ///
 /// Performs a tiny header-only TIFF check first so non-DNG files are rejected
 /// without reading the file body.
-#[cfg(all(target_os = "macos", feature = "apple-raw"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
 pub(crate) fn has_cfa_gain_maps(path: &std::path::Path) -> bool {
     if !crate::raw::is_dng_file(path) {
         return false;
@@ -1099,7 +1099,7 @@ mod tests {
 
         // On macOS, verify AppleRawDecoder declines the CFA GainMap DNG (routing Auto to rawler),
         // while NOT falsely flagging the LinearRaw DNG as a CFA GainMap DNG.
-        #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
         {
             let tmp = std::env::temp_dir().join("sf_test_gain_map_cfa.dng");
             let tmp_lin = std::env::temp_dir().join("sf_test_gain_map_lin.dng");
