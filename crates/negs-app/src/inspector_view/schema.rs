@@ -204,6 +204,9 @@ pub const FLAT_FIELD_BUTTONS: [(&str, &str); 2] = [
 ];
 /// The Film module's words for what a negative skips.
 pub const NEGATIVE_SKIPS: [&str; 3] = ["Grain", "Halation", "DIR Couplers"];
+/// The Film module a lab scanner skips: it reads density above the film
+/// base, so the base cancels out (`spektrafilm_core::lab_scan::lut`).
+pub const LAB_SCAN_SKIPS: [&str; 1] = ["Film Base"];
 /// The tone graph's channels: RGB, then the red, green and blue layers.
 pub const TONE_CHANNELS: [&str; 4] = ["rgb", "r", "g", "b"];
 /// The tone graph's buttons, and what each shows.
@@ -360,6 +363,7 @@ fn build_rows() -> Vec<Row> {
     add(&mut rows, Kind::Footer("Your negative is read through the film's curves and base. Its grain, halation and couplers are skipped: the negative has them already."), lab, None, When::Negative);
     // The stock's development time, from the times it was measured at.
     add(&mut rows, Kind::DevTime(false), lab, None, When::FilmTimes);
+    add(&mut rows, Kind::Footer("The lab scanner reads density above the film base, as a real one does, so Film Base doesn\u{2019}t change the scan."), lab, None, When::LabScan);
     groups(&mut rows, Section::Film);
     section_more(&mut rows, Section::Film);
     add(&mut rows, Kind::Section("Print"), lab, None, When::PrintSection);

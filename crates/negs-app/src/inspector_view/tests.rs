@@ -210,6 +210,14 @@ fn the_scan_tab_takes_the_scanner_and_strikes_the_print() {
     assert!(row_of(&view, group("Enlarger")).skipped, "the print's modules show, struck");
     assert!(!shows(&f, section("Lab Scanner")) && !shows(&f, |k| *k == Kind::LabKeypad));
     assert!(shows(&f, |k| matches!(k, Kind::Footer(t) if t.starts_with("Skipped while scanning"))));
+    // The scanner reads above the film base: Film Base struck, its controls off, the Film says why.
+    let base = row_of(&view, group("Film Base"));
+    assert!(base.skipped && base.status == "skipped by the lab scanner" && !base.switch_enabled);
+    let lab_base_note = |k: &Kind| matches!(k, Kind::Footer(t) if t.starts_with("The lab scanner reads density above the film base"));
+    assert!(shows(&f, lab_base_note));
+    f.all_open = true;
+    assert!(!row_of(&f.view(), slider("film_render.base.scale")).enabled);
+    f.all_open = false;
 
     // Its keys count on Scan, not the Lab; every tab lists what it counts.
     f.set("lab_scan.keys.c", json!(2.0));
@@ -225,6 +233,7 @@ fn the_scan_tab_takes_the_scanner_and_strikes_the_print() {
     f.set("io.scan_film", json!(true));
     let view = f.view();
     assert!(row_of(&view, section("Print")).skipped && !shows(&f, scan_toggle));
+    assert!(!row_of(&view, group("Film Base")).skipped && !shows(&f, lab_base_note), "scanning directly sees the base");
     assert_eq!(view.count(Tab::Scan), 1, "Scan film directly counts on Scan");
     f.tab = Tab::Scan;
     assert!(shows(&f, |k| matches!(k, Kind::Footer(t) if t.contains("scanned directly"))));
