@@ -66,6 +66,16 @@ use crate::{
 /// storage instead of developing into a full-frame `f32` `ImageBuf`.
 pub const COMPACT_RAW_MIN_PIXELS: usize = 8_000_000;
 
+/// Whether the app runs under a memory policy: Android's and iOS's
+/// `MemoryPolicy` cap the preview source (`SPEKTRAFILM_MAX_PREVIEW_SOURCE_PIXELS`,
+/// which `spektrafilm-native` reads for previews); desktop apps don't.
+fn memory_bounded() -> bool {
+    std::env::var("SPEKTRAFILM_MAX_PREVIEW_SOURCE_PIXELS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .is_some_and(|n| n > 0)
+}
+
 /// Default target padded tile pixel count for GPU tiled rendering (~2.4 MP →
 /// ~29 MiB/buffer, ~115 MiB 4-buffer GPU working set, reused across every tile).
 pub const DEFAULT_GPU_TILE_PIXELS: u64 = 2_400_000;
@@ -142,8 +152,10 @@ impl ExportSource {
             // falling back to rawler), whereas `CompactRawSensor` always uses
             // rawler. Skip the compact rawler fast-path there so tiled exports
             // match whole-frame renders for RAWs of every size; Android, Linux
-            // and Windows keep bounded `CompactRawSensor`.
-            if !spektrafilm_io::raw::prefers_apple_raw()
+            // and Windows keep bounded `CompactRawSensor`. So do apps under a
+            // memory policy (iOS, like Android): their previews come from
+            // bounded rawler, and a full `f32` frame doesn't fit their limit.
+            if (!spektrafilm_io::raw::prefers_apple_raw() || memory_bounded())
                 && let Some(sensor) = CompactRawSensor::try_open_path(path, wb, lens, compact_min_pixels)?
             {
                 let colour = InputColour::raw(sensor.decoder_name());
