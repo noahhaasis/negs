@@ -558,14 +558,8 @@ fn paint_caption_glyph(
 /// the compositor's window menu, as GTK's header bars do.
 pub fn drag_area(d: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
     let d = d.window_control_area(WindowControlArea::Drag);
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", windows)) {
         return d;
-    }
-    if cfg!(windows) {
-        // Keeps the press from the window's focus-tracking root behind: its
-        // focus grab counts as handling it, and GPUI then never starts the
-        // move (nor, on a caption button, the button's action).
-        return d.occlude();
     }
     d.on_mouse_down(MouseButton::Left, |event, window, _cx| {
         if event.click_count == 2 {
@@ -703,8 +697,6 @@ pub fn caption_buttons(
             .items_center()
             .justify_center()
             .window_control_area(area)
-            // As `drag_area`: without this Windows drops the press.
-            .when(cfg!(windows), |d| d.occlude())
             // Windows hit-tests the areas; Linux needs the clicks.
             .when(cfg!(not(any(target_os = "macos", windows))), |d| {
                 d.on_click(move |_, window, cx| match kind {

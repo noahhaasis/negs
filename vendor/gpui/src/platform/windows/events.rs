@@ -991,8 +991,10 @@ impl WindowsWindowInner {
                 click_count,
                 first_mouse: false,
             });
-            let result = func(input);
-            let handled = !result.propagate || result.default_prevented;
+            // Negs: only a listener that stops propagation takes the press. A
+            // focus grab prevents the default on any click, which left the
+            // title bar's buttons and drag area dead (GPUI 0.3.0 does the same).
+            let handled = !func(input).propagate;
             self.state.borrow_mut().callbacks.input = Some(func);
 
             if handled {
