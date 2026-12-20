@@ -434,6 +434,30 @@ download on demand, `downloadResources`), and `plannedPeakMemory` on
 `CIRenderInfo`, which could size tiles from Core Image's own estimate. These
 can be used behind `#available(iOS 27, *)` without raising the minimum again.
 
+## Phase 3 results (in progress)
+
+The editor at Android's scope is in `ios/Negs/Model` (a port of Android's
+Editor, Params, Catalog, Controls, Crop, Border, ExportOptions and
+SessionStore) and `ios/Negs/Views` (SwiftUI, iOS 26). The phase 2
+measurement spike still runs with the `-spike` launch argument.
+
+- `Engine.swift` runs the photograph's renders and exports before stock
+  previews, as Android's Engine does, and passes export progress on as it
+  arrives.
+- The preview is drawn as it exports: the crop, straightening, flip and
+  turn, then the border (the 120 frame from `data/borders`, 35mm strips from
+  `border_preview`, cached in Caches) and the vignette, a SwiftUI Metal
+  shader (`Views/Vignette.metal`, Android's AGSL).
+- The session keeps the photograph's path relative to Application Support,
+  since the app container's path changes between installs.
+
+Checked in the iPhone 18 Pro simulator (iOS 27.2): open the sample, stock
+tiles, change film, Exposure slider, undo, crop and straighten, vignette,
+solid and 35mm borders, export to Share (a 1346 × 2016 JPEG), and restore
+after relaunch. Not yet checked: Photos and Files pickers, Save to Photos
+and Files, the brightness match note, hold for original, and large RAWs on
+the iPhone 15 Pro.
+
 ## Open questions
 
 1. **Agree the engine split with Noah** before phase 1 lands upstream: it
