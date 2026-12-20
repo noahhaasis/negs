@@ -31,7 +31,7 @@ variables for both sides.
 
 All Windows work happens in `C:\Users\Noah\Projects\negs`, which stays on
 main. `C:\Users\Noah\.negs\build-main.cmd` pulls GitHub's main and builds it:
-the app is `C:\Users\Noah\Projects\negs\windows\target\release\Negs.exe`. A
+the app is `C:\Users\Noah\Projects\negs\app\target\release\Negs.exe`. A
 branch gets a worktree under `negs\worktrees\<name>` with
 `C:\Users\Noah\.negs\wt.cmd <name> <mac-branch> [build]`; remove it when done.
 Don't clone the repo into `.negs` or make other `Projects\negs-*` folders.

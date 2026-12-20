@@ -4,8 +4,8 @@
 
 [rawler](https://github.com/dnglab/dnglab) (LGPL-2.1, see `rawler/LICENSE`)
 from crates.io, patched in through `[patch.crates-io]` in the workspace
-`Cargo.toml` and in `windows/Cargo.toml` (the Windows app's own workspace
-builds `spektrafilm-io` too). Six changes:
+`Cargo.toml`, `app/Cargo.toml` and `crates/negs-app/Cargo.toml` (the app's
+own workspaces build `spektrafilm-io` too). Six changes:
 
 - `std::time::Instant` is `web_time::Instant` in
   `imgop/sensor/bayer/ppg.rs`, `imgop/sensor/xtrans/{bilinear,markesteijn}.rs`,

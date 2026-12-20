@@ -76,7 +76,7 @@ image = { version = "0.25", default-features = false, features = ["png", "ico"] 
 [profile.dev]
 debug = 1
 
-# Shipping profile (matches the root workspace and windows/). Local dev builds
+# Shipping profile (matches the root workspace). Local dev builds
 # override via CARGO_PROFILE_RELEASE_* env vars for fast incremental links.
 [profile.release]
 lto = "thin"

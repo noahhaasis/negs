@@ -4,8 +4,7 @@
 //! through them, search, the row's geometry and hit areas, the foot's
 //! words, what keeping or going back does to Undo, and Esc's order.
 //!
-//! No Win32 and no app types, so its tests run on any OS:
-//!   cargo test --manifest-path windows/tray-rules/Cargo.toml --target-dir target/tray-rules
+//! No platform code and no app types, so its tests run on any OS.
 
 /// A tile: 212 wide, the picture at 9:5 (118 tall) and the name under it.
 pub const TILE: f64 = 212.0;

@@ -154,7 +154,7 @@ Negs 更新：用 **Negs → 检查更新…**，或在设置中开关自动检�
 
 Windows 版本暂时没有自动更新：从 [releases 页面](https://github.com/noahhaasis/negs/releases)下载新版安装器，在旧版上运行即可。编辑面板和胶片条默认开启，使用中可用 F7/F6 切换。
 
-Windows 包可以用 [`windows/package.ps1`](windows/package.ps1) 从源码构建；见 [Windows 构建说明](docs/windows-app.md)与[验证状态](docs/windows-ui-validation.md)。
+Windows 包可以用 [`windows/package.ps1`](windows/package.ps1) 从源码构建；见 [Windows 构建说明](docs/windows-app.md)。
 
 ### Linux (暂无中文版本)
 

@@ -1,7 +1,7 @@
 //! Your negative (ticket 33, `Negative.swift`): a scan of a real colour
 //! negative, read back to the film's dyes with upstream's convert-film
 //! route, then printed. The words and rules the label, the tray and Prep
-//! share; no Win32 here, so `windows/library-map` tests them on any OS.
+//! share; no platform code here, so their tests run on any OS.
 
 use serde_json::Value;
 

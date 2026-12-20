@@ -2,8 +2,8 @@
 //! edge between `state::EditState` (serde values, Windows' own crop and
 //! border types, a brightness match that remembers its inputs) and
 //! `negs_library::EditState` (the sidecar's JSON shapes, a match that is
-//! solved or not). No Win32 here, so `windows/library-map` tests it on any
-//! OS against the Mac's fixtures.
+//! solved or not). Tested against the Mac's fixtures in
+//! `tests/library_map.rs`.
 //!
 //! The round trip library → Windows → library is exact: opening a
 //! photograph and doing nothing must never write its sidecar.

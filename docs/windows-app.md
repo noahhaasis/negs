@@ -1,10 +1,13 @@
 # Windows app
 
-The Win32 client lives in `windows/`, in its own Cargo workspace. Build with
-`cargo build --release --locked --manifest-path windows/Cargo.toml` and test
-with `cargo test --locked --manifest-path windows/Cargo.toml`.
-Run `windows/target/release/Negs.exe` from the checkout; the helper and exporters
-must already be built in `target/release` (see `windows-agent-handoff.md`).
+Windows ships the GPUI app in `app/`, the same app as the Mac and Linux.
+Build it with `cargo build --release --locked --manifest-path app/Cargo.toml`
+(`app/target/release/Negs.exe`) and the helpers with the root workspace into
+`target/release`; [Packaging](#packaging) below still applies.
+
+The Win32 client that used to live in `windows/` was removed on 2026-12-21
+(it is in git history before that). The rest of this file is its record:
+decisions, measurements and validation from when it shipped.
 
 ## Approved decisions (2026-10-23)
 

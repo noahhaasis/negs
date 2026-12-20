@@ -1,5 +1,5 @@
-//! The film strip's and the grid's rules, with no Win32 in them, so their
-//! tests run on any OS (`windows/sheet-rules/`): where every frame and
+//! The film strip's and the grid's rules, with no platform code in them, so
+//! their tests run on any OS: where every frame and
 //! thumbnail goes (`StripLayout`, `SheetLayout` in `ScrollWatch.swift` and
 //! `Selection.swift`), the order thumbnails are read and developed in
 //! (`EditorModel.thumbnailCentre`, `outward`, `prefetchTargets`,

@@ -1,13 +1,13 @@
-//! The Windows editor's state against the sidecar's edits: Mac-written
-//! fixtures map to the state Windows shows, and nothing is lost or changed
-//! on the way back, so opening a photograph and leaving it never writes.
+//! The editor's state against the sidecar's edits: Mac-written fixtures map
+//! to the state the app shows, and nothing is lost or changed on the way back,
+//! so opening a photograph and leaving it never writes.
 
 use negs_library::edits::{decode_edits, encode_edits};
 use negs_library::sidecar::{self, DefaultsTable, Sidecar, LATEST_DEFAULTS};
 use negs_library::{Config, EditDefaults, EditGroup, Filter, FolderBin, Json, Library, Roll};
-use negs_windows_library_map::crop::{CropAspect, CropSettings, Rect, Size};
-use negs_windows_library_map::library_map::*;
-use negs_windows_library_map::state::{self, BrightnessMatch, EditState, Stock};
+use negs_app::crop::{CropAspect, CropSettings, Rect, Size};
+use negs_app::model::library_map::*;
+use negs_app::state::{self, BrightnessMatch, EditState, Stock};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -27,7 +27,7 @@ fn table(version: i64) -> DefaultsTable {
 /// corrections on (`apply_catalog`), and a few stocks.
 fn catalog_defaults() -> Value {
     let mut defaults = to_value(&table(LATEST_DEFAULTS).params);
-    negs_windows_library_map::json::set(&mut defaults, state::LENS_CORRECTION, Value::Bool(true));
+    negs_app::json::set(&mut defaults, state::LENS_CORRECTION, Value::Bool(true));
     defaults
 }
 
@@ -72,7 +72,7 @@ fn restored_edits(name: &str) -> Vec<(negs_library::EditState, bool)> {
 }
 
 #[test]
-fn a_mac_edited_photograph_shows_its_edits_on_windows() {
+fn a_mac_edited_photograph_shows_its_edits() {
     let edits = restored_edits("edited.negs");
     assert_eq!(edits.len(), 1);
     let (lib, solved) = &edits[0];
@@ -85,7 +85,7 @@ fn a_mac_edited_photograph_shows_its_edits_on_windows() {
     assert_eq!(win.crop.custom, Size::new(5.0, 4.0));
     assert!(win.border.enabled);
     assert_eq!(win.border.color.hex(), "#f4efe6");
-    assert_eq!(negs_windows_library_map::border::raw_value(win.border.style), "keyline");
+    assert_eq!(negs_app::border::raw_value(win.border.style), "keyline");
     assert_eq!(win.value("io.rotate_cw"), &json!(1));
     assert_eq!(win.value("io.photo_long_side_px"), &json!(4000), "whole numbers stay integers for the engine");
     assert_eq!(win.value("prep.exposure_ev").as_f64(), Some(0.65));
@@ -95,7 +95,7 @@ fn a_mac_edited_photograph_shows_its_edits_on_windows() {
     let found = win.brightness_match.as_ref().unwrap();
     assert_eq!((found.ev, found.highlight_limited), (Some(0.45), false));
     assert!(
-        found.inputs.as_ref().is_some_and(|i| negs_windows_library_map::json::same(i, &state::match_inputs(&win))),
+        found.inputs.as_ref().is_some_and(|i| negs_app::json::same(i, &state::match_inputs(&win))),
         "a solved match is current for these edits, so opening doesn't solve it again"
     );
     // And back, as stored: the same edits the Mac wrote.
@@ -137,19 +137,19 @@ fn every_fixture_maps_there_and_back_unchanged() {
 }
 
 #[test]
-fn windows_state_maps_there_and_back_unchanged() {
+fn editor_state_maps_there_and_back_unchanged() {
     let mut win = from_library(&defaults().plain_state(), false).unwrap();
     win.film = "kodak_portra_400".into();
-    negs_windows_library_map::json::set(&mut win.params, "prep.highlights", json!(-37.5));
-    negs_windows_library_map::json::set(&mut win.params, "io.rotate_cw", json!(3));
-    negs_windows_library_map::json::set(&mut win.params, "film_render.grain.rms_granularity", json!([12.5, 13, 12]));
-    negs_windows_library_map::json::set(&mut win.params, "prep.shadows", json!(-0.0));
+    negs_app::json::set(&mut win.params, "prep.highlights", json!(-37.5));
+    negs_app::json::set(&mut win.params, "io.rotate_cw", json!(3));
+    negs_app::json::set(&mut win.params, "film_render.grain.rms_granularity", json!([12.5, 13, 12]));
+    negs_app::json::set(&mut win.params, "prep.shadows", json!(-0.0));
     win.crop.rect = Rect::new(0.125, 0.0, 0.75, 1.0);
     win.crop.aspect = CropAspect::ThreeTwo;
     win.crop.angle = -2.5;
     win.border.enabled = true;
     win.border.width = 0.045;
-    win.border.line_color = negs_windows_library_map::border::BorderColor([0x12, 0xab, 0xef]);
+    win.border.line_color = negs_app::border::BorderColor([0x12, 0xab, 0xef]);
     for inputs_current in [true, false] {
         let mut matched = win.clone();
         let inputs = state::match_inputs(&matched);
@@ -168,7 +168,7 @@ fn windows_state_maps_there_and_back_unchanged() {
     // Prep edits are the user's own: the match stays solved.
     let mut prep = win.clone();
     prep.brightness_match = Some(BrightnessMatch { ev: Some(0.4), inputs: Some(state::match_inputs(&prep)), highlight_limited: false });
-    negs_windows_library_map::json::set(&mut prep.params, "prep.highlights", json!(10));
+    negs_app::json::set(&mut prep.params, "prep.highlights", json!(10));
     assert!(to_library(&prep).brightness_match.unwrap().solved);
 }
 
@@ -235,7 +235,7 @@ fn editor_steps_go_and_library_steps_stay() {
     assert_eq!(steps.iter().map(|s| s.1).collect::<Vec<_>>(), [2, 4]);
 }
 
-/// Opening each fixture's photograph in a library, showing it on Windows
+/// Opening each fixture's photograph in a library, showing it in the app
 /// and handing the editor's state back writes nothing.
 /// The catalog arrives as the helper's JSON text. Read back exactly (serde_json's
 /// `float_roundtrip`), its defaults are the table's to the last bit, so a new
@@ -265,7 +265,7 @@ fn defaults_read_from_the_catalogs_text_are_the_tables() {
     let mut fresh = negs_library::EditState::from_table(&t);
     fresh.params = defaults.params.clone();
     let mut win = from_library(&fresh, false).unwrap();
-    negs_windows_library_map::json::set(&mut win.params, "io.rotate_cw", serde_json::json!(1));
+    negs_app::json::set(&mut win.params, "io.rotate_cw", serde_json::json!(1));
     let stored = encode_edits(&to_library(&win), false, &t);
     let params = stored.get("params");
     let Json::Object(groups) = params else { panic!("no params: {stored:?}") };
@@ -276,7 +276,7 @@ fn defaults_read_from_the_catalogs_text_are_the_tables() {
 
 #[test]
 fn opening_and_leaving_writes_nothing() {
-    let dir = std::env::temp_dir().join(format!("negs-windows-map-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("negs-app-map-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("photos")).unwrap();
     let names = ["edited.negs", "minimal.negs", "newer-defaults.negs", "newer-schema.negs", "rated-reject.negs", "two-variants.negs", "unknown-keys.negs"];
@@ -321,7 +321,7 @@ fn notes_read_as_the_macs_status_line() {
 /// on reopening; the unflipped default isn't stored as an edit.
 #[test]
 fn a_flip_goes_through_the_sidecar_and_back() {
-    let dir = std::env::temp_dir().join(format!("negs-windows-flip-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("negs-app-flip-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("photos")).unwrap();
     let photo = dir.join("photos").join("F.png");
@@ -335,8 +335,8 @@ fn a_flip_goes_through_the_sidecar_and_back() {
     assert!(!win.flip(), "a new photograph isn't flipped");
     // As Flip does from a quarter turn: mirrored as shown, the turns conjugated.
     let flipped = win.orientation().flipped_as_shown();
-    negs_windows_library_map::json::set(&mut win.params, state::FLIP, json!(flipped.flip));
-    negs_windows_library_map::json::set(&mut win.params, "io.rotate_cw", json!(flipped.turns));
+    negs_app::json::set(&mut win.params, state::FLIP, json!(flipped.flip));
+    negs_app::json::set(&mut win.params, "io.rotate_cw", json!(flipped.turns));
     library.edit(to_library(&win));
     library.save().unwrap();
     library.close().unwrap();
@@ -404,8 +404,8 @@ fn colour_filter_hints_read_as_the_macs() {
 /// and Prep's sentence about the base.
 #[test]
 fn a_negative_reads_and_leaves_as_the_macs() {
-    use negs_windows_library_map::crop::Orientation;
-    use negs_windows_library_map::negative::{self as neg, BaseStatus};
+    use negs_app::crop::Orientation;
+    use negs_app::negative::{self as neg, BaseStatus};
     let defaults = json!({"workflow": {"route": "input > film > print > scan"}, "film_render": {"base": {"scale": 1.0}, "convert": {"scan_illuminant": "D55"}},
         "enlarger": {"m_filter_shift": 0.0, "y_filter_shift": 0.0, "print_exposure": 1.0}});
     let mut negative = EditState::default();
@@ -423,7 +423,7 @@ fn a_negative_reads_and_leaves_as_the_macs() {
     let mut applied = scene.clone();
     applied.film = "fuji_velvia".into();
     applied.paper = "endura".into();
-    negs_windows_library_map::json::set(&mut applied.params, "film_render.grain.amount", json!(0.5));
+    negs_app::json::set(&mut applied.params, "film_render.grain.amount", json!(0.5));
     let kept = neg::keeping_negative(&applied, &negative);
     assert_eq!((kept.film.as_str(), kept.paper.as_str()), ("kodak_portra_400", "endura"));
     assert_eq!(kept.value("enlarger.m_filter_shift"), &json!(4.4));
@@ -435,7 +435,7 @@ fn a_negative_reads_and_leaves_as_the_macs() {
     let mut other = negative.clone();
     other.paper = "endura".into();
     assert_eq!(neg::key(&other), neg::key(&negative));
-    negs_windows_library_map::json::set(&mut other.params, neg::SCAN_ILLUMINANT, json!("D65"));
+    negs_app::json::set(&mut other.params, neg::SCAN_ILLUMINANT, json!("D65"));
     assert_ne!(neg::key(&other), neg::key(&negative));
     assert!(neg::is_found("enlarger.print_exposure") && neg::is_found("enlarger") && neg::is_found("film_render.base.scale"));
     assert!(!neg::is_found("film_render.grain.amount"));
@@ -461,7 +461,7 @@ fn a_negative_reads_and_leaves_as_the_macs() {
 /// or Off, and why the helper didn't use it, only for that light frame.
 #[test]
 fn the_flat_field_row_reads_as_the_macs() {
-    use negs_windows_library_map::negative::FlatField;
+    use negs_app::negative::FlatField;
     let off = FlatField::of("", &json!({"path": "", "used": false}));
     assert_eq!((off.is_on(), off.value(), off.hint()), (false, "Off".to_string(), None));
     let light = r"C:\Scans\light.tif";
@@ -483,8 +483,8 @@ fn the_flat_field_row_reads_as_the_macs() {
 /// film shifts the roll's exposure by the camera's settings.
 #[test]
 fn a_roll_joins_as_the_macs() {
-    use negs_windows_library_map::negative as neg;
-    use negs_windows_library_map::state::Roll as WinRoll;
+    use negs_app::negative as neg;
+    use negs_app::state::Roll as WinRoll;
     let mut reference = EditState::default();
     reference.film = "kodak_portra_400".into();
     reference.paper = "fuji_crystal_archive".into();
@@ -504,7 +504,7 @@ fn a_roll_joins_as_the_macs() {
     assert!(roll.filtered(&joined));
     // A frame of this roll that set its own filtration keeps it; of another roll, not.
     let mut own = joined.clone();
-    negs_windows_library_map::json::set(&mut own.params, "enlarger.m_filter_shift", json!(6.0));
+    negs_app::json::set(&mut own.params, "enlarger.m_filter_shift", json!(6.0));
     assert!(!roll.filtered(&own));
     assert_eq!(neg::joining(&roll, &reference, &own).value("enlarger.m_filter_shift"), &json!(6.0));
     own.roll = Some(WinRoll { id: "other".into(), ..roll.clone() });
@@ -531,8 +531,8 @@ fn a_roll_joins_as_the_macs() {
 /// and the flip to the whole photograph (`PhotographView.photographFraction`).
 #[test]
 fn a_pick_reads_where_the_straightened_crop_shows() {
-    use negs_windows_library_map::crop::{unshown_point, Orientation};
-    let close = |p: Option<negs_windows_library_map::crop::Point>, x: f64, y: f64| {
+    use negs_app::crop::{unshown_point, Orientation};
+    let close = |p: Option<negs_app::crop::Point>, x: f64, y: f64| {
         let p = p.expect("inside");
         assert!((p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9, "{p:?} != ({x}, {y})");
     };
