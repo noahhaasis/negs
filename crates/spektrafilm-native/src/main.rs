@@ -864,7 +864,7 @@ fn catalog(data: &Path) -> Result<Value> {
         data.display()
     );
     catalog["protocol"] = json!(1);
-    catalog["capabilities"] = json!({"save_options": true, "crop_after_post": true, "color_space": true, "presets": true, "input_interpretation": true, "preview_color_space": true, "tone_curve": true, "place_exposure": true, "brightness_reference": true, "export_tiled": true, "export_tiled_progress": true, "border_preview": true, "film_border_preview": true, "heal": true, "first_view": spektrafilm_io::raw::has_first_view()});
+    catalog["capabilities"] = json!({"save_options": true, "crop_after_post": true, "color_space": true, "presets": true, "input_interpretation": true, "preview_color_space": true, "tone_curve": true, "place_exposure": true, "brightness_reference": true, "export_tiled": true, "export_tiled_progress": true, "border_preview": true, "film_border_preview": true, "heal": true, "first_view": spektrafilm_io::raw::has_first_view(), "heic": true});
     Ok(catalog)
 }
 

@@ -19,7 +19,7 @@ scratch-profile = []
 
 [dependencies]
 # Crop, border and 35mm geometry, so the canvas cuts the same pixels as the exporter.
-spektrafilm-io = { path = "../spektrafilm-io", default-features = false }
+spektrafilm-io = { path = "../spektrafilm-io", default-features = false, features = ["heif"] }
 # The image buffers spektrafilm-io crops and borders, for edited thumbnails.
 spektrafilm-math = { path = "../spektrafilm-math" }
 # The library: .negs sidecars, ratings, flags, per-photograph edits, undo.

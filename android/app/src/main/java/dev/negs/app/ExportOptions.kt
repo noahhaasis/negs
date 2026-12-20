@@ -8,6 +8,7 @@ import kotlin.math.roundToInt
 
 enum class ExportFormat(val id: String, val label: String, val ext: String, val mime: String) {
     Jpeg("jpeg", "JPEG", "jpg", "image/jpeg"),
+    Heic("heic", "HEIC", "heic", "image/heic"),
     Png("png", "PNG", "png", "image/png"),
     Tiff("tiff", "TIFF", "tiff", "image/tiff");
 
@@ -30,12 +31,14 @@ data class ExportOptions(
     val format: ExportFormat = ExportFormat.Jpeg,
     val jpegQuality: Int = 92,
     val bitDepth: Int = 8,
+    val heicLossless: Boolean = false,
     val longEdgePx: Int? = null,
     val colorSpace: ExportColorSpace = ExportColorSpace.Srgb,
     val copyMetadata: Boolean = true,
 ) {
     fun effectiveBitDepth(): Int = when (format) {
         ExportFormat.Jpeg -> 8
+        ExportFormat.Heic -> if (bitDepth == 10) 10 else 8
         ExportFormat.Png, ExportFormat.Tiff -> if (bitDepth == 16) 16 else 8
     }
 
@@ -63,6 +66,7 @@ data class ExportOptions(
         put("copy_metadata", copyMetadata)
         put("color_space", colorSpace.id)
         if (format != ExportFormat.Jpeg) put("bit_depth", effectiveBitDepth())
+        if (format == ExportFormat.Heic && heicLossless) put("heic_lossless", true)
     }
 }
 
