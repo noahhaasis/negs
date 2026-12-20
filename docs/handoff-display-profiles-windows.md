@@ -5,7 +5,7 @@ Noah boots it). Goal: build and test the Display profile setting from branch
 main (where the display profiles were merged, with `gpui-linux-port`) on Windows, and settle the Windows 11 Auto Color
 Management (ACM) question. Read
 [gpui-linux-port.md](gpui-linux-port.md#display-profiles-as-built) ("Display
-profiles, as built") and [handoff-display-profiles.md](handoff-display-profiles.md)
+profiles, as built") and [handoff-display-profiles.md](https://github.com/noahhaasis/negs/blob/dbd81d07e6c5ec4a08b1767a853d56acd7fb6a54/docs/handoff-display-profiles.md)
 ("Effect on the other platforms") first.
 
 ## Ground rules

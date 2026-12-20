@@ -132,8 +132,8 @@ so every other machine must copy the Mac's new `target/golden/inputs`. The
 other macOS manifests (`macos-ui`, `-backend-report`, `-capacity-guard`,
 `-pipeline-cache`, `macos-x86_64-rosetta`) and the Windows and Linux ones
 predate this and can't be compared with it. See
-[handoff-merge-windows.md](../../docs/handoff-merge-windows.md) and
-[handoff-merge-linux.md](../../docs/handoff-merge-linux.md).
+[handoff-merge-windows.md](https://github.com/noahhaasis/negs/blob/01b5ba2ff7261fcb12492f4e68451889a1963b9c/docs/handoff-merge-windows.md) and
+[handoff-merge-linux.md](https://github.com/noahhaasis/negs/blob/d3f06c7e1a2780743cfee27777114918d7ee1984/docs/handoff-merge-linux.md).
 
 **GPU vs f64 (`quality`): 80/80 pass**, including the four new preflash
 cases (ΔE00 ≤ 0.0003). Worst ΔE00 0.0018 (`photo_DSC_4997` Velvia scan,
@@ -349,7 +349,7 @@ samplers are bit-identical.
 
 Running `compare` needs both dump folders on one machine. The dumps are float
 noise and the repo is public: transfer them directly, never through git or a
-release. See `docs/windows-agent-handoff.md`.
+release.
 
 ## Watch next
 
@@ -391,8 +391,8 @@ release. See `docs/windows-agent-handoff.md`.
   f27722c an admission check renders work that doesn't fit on the CPU, and
   the CLI's `Backend:` line (printed after the render) names the backend that
   actually rendered. Watchdog and device-loss recovery for work that fits is
-  still open. See `docs/cross-platform-port.md`. None of this is a reason to
-  loosen a correctness gate.
+  still open. None of this is a reason to loosen a
+  correctness gate.
 
 ## Full-resolution performance and startup
 

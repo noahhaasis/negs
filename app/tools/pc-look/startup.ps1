@@ -1,4 +1,4 @@
-# Startup medians, ABBA-interleaved, in Noah's console session (see ../pc_console.sh).
+# Startup medians, ABBA-interleaved, in Noah's console session (run it through pcjob.sh).
 # Usage: startup.ps1 -A <Negs.exe> [-B <Negs.exe>] [-Runs 6] [-Photo docs\card.jpg] [-Theme light|dark]
 # Each window closes itself once the photograph is on screen. Warm profile and
 # pipeline cache per build (one warm-up each). Prints medians in ms from process start.

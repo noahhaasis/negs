@@ -186,7 +186,7 @@ develops a RAW; only leaving it opens the current photograph.
 ## Large folders
 
 Measured on 2026-11-09 (ticket 30, phase 8) on an M1 Pro with a 120 Hz display,
-on mains power, with the benchmarks in [native-macos-ui.md](native-macos-ui.md#validation).
+on mains power, with the benchmarks in [native-macos-ui.md](https://github.com/noahhaasis/negs/blob/991afa096b2ca26114a4d500b773a15f52ef844a/docs/native-macos-ui.md#validation).
 The folders are APFS clones of one 24 MP NEF, 30% of them with a sidecar and
 half of those edited, read with a warm file cache.
 

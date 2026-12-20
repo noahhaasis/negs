@@ -1,6 +1,6 @@
 # Verification after the branch transfer — 19 October 2026
 
-The [resume handoff](../../../handoff-bw-expansion-resume.md) moved this task to `.claude/worktrees/bw-expansion`. Application code is commit `9579d36c052467cb417fe32ce2504f5c6f3e4ed0`; worktree HEAD at resume was `65410b5`, adding only that handoff. These checks use the existing, unmodified `dist/spektrafilm-bw-expansion-9579d36.zip`, freshly extracted into `/private/tmp/bw-expansion-resume-package-20261019`. They do not use a stale main-checkout exporter.
+The [resume handoff](https://github.com/noahhaasis/negs/blob/958f61f795bce4a2b4bd97d42f12e34f51acfc50/docs/handoff-bw-expansion-resume.md) moved this task to `.claude/worktrees/bw-expansion`. Application code is commit `9579d36c052467cb417fe32ce2504f5c6f3e4ed0`; worktree HEAD at resume was `65410b5`, adding only that handoff. These checks use the existing, unmodified `dist/spektrafilm-bw-expansion-9579d36.zip`, freshly extracted into `/private/tmp/bw-expansion-resume-package-20261019`. They do not use a stale main-checkout exporter.
 
 | Evidence | Result |
 |---|---|

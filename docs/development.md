@@ -181,7 +181,7 @@ The LUT path (`use_enlarger_lut` + `use_scanner_lut`, the typical export config)
 ## Performance
 
 The [Leica Q3 memory investigation](memory-study-q3.md) measures the current
-memory reductions and optional serial grain. The [memory optimization handoff](handoff-memory.md)
+memory reductions and optional serial grain. The [memory optimization handoff](https://github.com/noahhaasis/negs/blob/6a55c88e2d3d003fee35e02fded02e19c35cf82e/docs/handoff-memory.md)
 records the agreed next steps: GPU scratch reuse, then CPU buffer ownership/reuse,
 while retaining full-resolution previews.
 

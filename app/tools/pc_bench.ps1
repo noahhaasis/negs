@@ -1,5 +1,5 @@
 # Runs the GPUI app's NEGS_FRAME_BENCH in Noah's console session (start it
-# with schtasks /it; see docs/gpui-app-handoff-p5.md), capturing the window
+# with schtasks /it; see app/tools/pc-look/README.md), capturing the window
 # whenever the app writes <name>.ready.
 #   pc_bench.ps1 -Root <scratch dir with photos\> -Exe <worktree>\app\target\release\Negs.exe [-Tour print]
 # -Tour print walks the photograph view for pictures instead (NEGS_BENCH_TOUR);

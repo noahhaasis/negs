@@ -384,7 +384,7 @@ Items 1–3 and 5 are a day or two and the same for every desktop; 4 is its
 own project.
 
 Approved by Noah (2026-12-16), items 1–3 and 5, on all three desktop
-platforms: [handoff-display-profiles.md](handoff-display-profiles.md).
+platforms: [handoff-display-profiles.md](https://github.com/noahhaasis/negs/blob/dbd81d07e6c5ec4a08b1767a853d56acd7fb6a54/docs/handoff-display-profiles.md).
 
 ### Display profiles, as built
 

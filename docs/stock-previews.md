@@ -1,10 +1,10 @@
 # Film and paper previews
 
 Branch `stock-previews`. Film and paper previews: the Linux app is done and is the
-reference; macOS is done too ([handoff and results](handoff-stock-previews-macos.md#macos-results)).
+reference; macOS is done too ([handoff and results](https://github.com/noahhaasis/negs/blob/da776890220bd7575244b6069853e04bc0f75c4d/docs/handoff-stock-previews-macos.md#macos-results)).
 [Preset previews](#preset-previews-macos-linux-and-windows-done): macOS, Linux and Windows.
-Windows did both on 2026-11-02 ([results](handoff-stock-previews-windows.md#windows-results)).
-The experiment hooks are gone on all three platforms ([finishing the feature](handoff-stock-previews-windows.md#finishing-the-feature-last-agent)).
+Windows did both on 2026-11-02 ([results](https://github.com/noahhaasis/negs/blob/da776890220bd7575244b6069853e04bc0f75c4d/docs/handoff-stock-previews-windows.md#windows-results)).
+The experiment hooks are gone on all three platforms ([finishing the feature](https://github.com/noahhaasis/negs/blob/da776890220bd7575244b6069853e04bc0f75c4d/docs/handoff-stock-previews-windows.md#finishing-the-feature-last-agent)).
 
 ## Behaviour (all platforms)
 
