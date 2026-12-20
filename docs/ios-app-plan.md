@@ -511,9 +511,8 @@ keyboard, trackpad or Pencil (the simulator here runs without its window).
 
 1. **Agree the engine split with Noah** before phase 1 lands upstream: it
    moves `spektrafilm-native/src/main.rs` into `lib.rs`.
-2. **iPhone first or iPad first?** The plan follows Android (phone first,
-   iPad layout later).
-3. **Minimum iOS:** 18 assumed.
-4. **Bundle ID for release:** local device builds use
-   `com.boyangeorgiev.negs`; `project.yml` keeps the placeholder
-   `com.negs.ios` for the simulator. Pick the App Store ID before TestFlight.
+2. **Design:** the interface so far is utilitarian, built for function;
+   it has had no design pass.
+3. **Bundle ID for release:** device builds take the team and bundle ID
+   from the gitignored `ios/signing.local.xcconfig`; `project.yml` keeps
+   the placeholder `com.negs.ios`. Pick the App Store ID before TestFlight.
