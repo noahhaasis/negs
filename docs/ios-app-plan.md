@@ -53,10 +53,13 @@ NegsEngine *negs_engine_open(const char *data_dir);
    helper's protocol, so Swift can mirror Android's Engine.kt. */
 void negs_engine_call(NegsEngine *, const uint8_t *json, size_t len,
                       void (*on_line)(void *ctx, const uint8_t *, size_t), void *ctx);
-void negs_engine_cancel(NegsEngine *);          /* export_tiled's cancel */
 void negs_engine_release_caches(NegsEngine *);  /* memory warning, background */
 void negs_engine_close(NegsEngine *);           /* = helper EOF */
 ```
+
+No separate cancel call: `export_tiled` already cancels through a file the
+app creates (its `cancel_path`), which works in-process too. Done in phase 0;
+see "Phase 1 results" for the checks.
 
 Keep `main`'s `catch_unwind` + session reset. Swift calls it from one serial
 queue, as the helper is serial today. Check how pixels come back today
@@ -231,6 +234,43 @@ xcodebuild -project ios/Negs.xcodeproj -scheme Negs -sdk iphonesimulator -arch a
     -derivedDataPath target/ios/DerivedData CODE_SIGNING_ALLOWED=NO build
 xcrun simctl install booted target/ios/DerivedData/Build/Products/Debug-iphonesimulator/Negs.app
 xcrun simctl launch booted com.negs.ios
+```
+
+## Phase 1 results
+
+The engine split (`spektrafilm-native` as lib + thin bin) and the C ABI
+landed in phase 0. Phase 1 checked that they change nothing:
+
+- **Old helper, new helper, FFI: identical.** `scripts/check_native_macos.py`
+  (the helper's end-to-end check: 40 requests covering render, save, crop,
+  straighten, rotate, LUT export, exposure placement, Prep, reopen, errors)
+  ran against the helper built from `6fecaa11` (before the split), the split
+  helper, and `crates/spektrafilm-ffi/examples/ffi_helper` (the same protocol
+  through the C ABI). All three passed, and a recorder between the script and
+  each helper saw the same 40 replies and the same SHA-256 for all 28 files
+  the requests wrote; only the `*_ms` timings differ. The same held for the
+  sample DNG (four renders, `original`, TIFF saves, with and without
+  `max_source_pixels`). CPU backend: the session sandbox has no Metal.
+- **Rust test:** `spektrafilm-ffi`'s
+  `sample_raw_matches_the_helper_engine_line_for_line_and_byte_for_byte`
+  renders, saves and reads the original of the sample DNG through the C ABI
+  and through `Engine` directly, and requires the same replies and bytes.
+- **Goldens:** `scripts/golden/run.py` renders with the `spektrafilm` and
+  `spektrafilm-f64` CLIs, which don't use `spektrafilm-native`. On macOS the
+  other phase 0 changes only widen `cfg`s to iOS and add a stderr line, so the
+  CLIs compile from the same code. The golden inputs are made from Noah's
+  photos, which aren't on this machine, so the golden run itself wasn't
+  repeated here; run `run.py run --hashes-only` + `compare --exact` against
+  `manifests/macos-arm64.json` on a machine that has them.
+
+To repeat the three-way check:
+
+```sh
+cargo build --release -p spektrafilm-native -p spektrafilm-cli --bin spektrafilm
+cargo build --release -p spektrafilm-cli --bin spektrafilm-f64 --features precision-f64
+cargo build --release -p spektrafilm-ffi --example ffi_helper
+scripts/check_native_macos.py                                   # the helper
+scripts/check_native_macos.py --helper target/release/examples/ffi_helper
 ```
 
 ## Open questions
