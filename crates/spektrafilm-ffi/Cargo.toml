@@ -1,0 +1,13 @@
+[package]
+name = "spektrafilm-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The engine's JSON-lines protocol as a C ABI, for apps that can't start the helper process (iOS)."
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+spektrafilm-native = { path = "../spektrafilm-native" }
+serde_json.workspace = true

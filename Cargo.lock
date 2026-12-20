@@ -2243,6 +2243,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "spektrafilm-ffi"
+version = "0.22.0"
+dependencies = [
+ "serde_json",
+ "spektrafilm-native",
+]
+
+[[package]]
 name = "spektrafilm-gpu"
 version = "0.22.0"
 dependencies = [
