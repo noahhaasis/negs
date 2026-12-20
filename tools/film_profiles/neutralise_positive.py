@@ -311,7 +311,7 @@ def main():
             q["data"]["density_curves_model"] = {"model_type": "norm_cdfs", "centers": r6(c), "amplitudes": r6(aa),
                                                  "sigmas": r6(s), "alphas": None}
             q["data"]["density_curves"] = r6(dc)
-            q["data"]["density_curves_layers"] = r6(layers)
+            q["data"]["density_curves_layers"] = r6(np.transpose(layers, (0, 2, 1)))
             (out / Path(a.film).name).write_text(json.dumps(q, indent=4) + "\n")
     (out / "neutralise.json").write_text(json.dumps(rep, indent=1) + "\n")
     for k in ("before", "after"):
