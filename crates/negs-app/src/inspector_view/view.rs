@@ -12,7 +12,7 @@ use crate::state::{self, ADJUSTMENT_GROUPS, Adjustment, Section};
 
 use super::facts::InspectorFacts;
 use super::output::{COLOR_SPACES, OutputFormat, QUALITY_RANGE, effective_space, percent};
-use super::schema::{Kind, More, NEGATIVE_SKIPS, Note, Row, RowId, When, rows, tone_channel};
+use super::schema::{Kind, LAB_SCAN_SKIPS, More, NEGATIVE_SKIPS, Note, Row, RowId, When, rows, tone_channel};
 
 /// Which module headers are open.
 #[derive(Clone, Copy, Debug)]
@@ -171,7 +171,7 @@ pub fn build_row(facts: &InspectorFacts, ui: &InspectorUi, id: RowId) -> RowView
         .iter()
         .map(|row| {
             let off = matches!(row.kind, Kind::Group { enable: Some(path), .. } if path != state::ColorFilter::PATH && !switch_on(facts, path));
-            let skip = matches!(row.kind, Kind::Group { title, .. } if negative_skips(facts, title));
+            let skip = matches!(row.kind, Kind::Group { title, .. } if module_skipped(facts, title));
             off || skip
         })
         .collect();
@@ -203,7 +203,7 @@ pub fn build(facts: &InspectorFacts, ui: &InspectorUi) -> InspectorView {
             group_off[i] = path != state::ColorFilter::PATH && !switch_on(facts, path);
         }
         if let Kind::Group { title, .. } = row.kind {
-            group_off[i] |= negative_skips(facts, title);
+            group_off[i] |= module_skipped(facts, title);
         }
     }
     let rows: Vec<RowView> = schema
@@ -310,6 +310,16 @@ pub fn visible(row: &Row, facts: &InspectorFacts, group_shown: &dyn Fn(usize) ->
 /// A Film module a negative skips: it has its grain, halation and couplers already.
 fn negative_skips(facts: &InspectorFacts, title: &str) -> bool {
     NEGATIVE_SKIPS.contains(&title) && facts.is_negative()
+}
+
+/// A Film module a lab scanner skips: it reads density above the film base.
+fn lab_scan_skips(facts: &InspectorFacts, title: &str) -> bool {
+    LAB_SCAN_SKIPS.contains(&title) && state::lab_scan_active(&facts.state().params)
+}
+
+/// A Film module the photograph skips, on a negative or by the lab scanner.
+fn module_skipped(facts: &InspectorFacts, title: &str) -> bool {
+    negative_skips(facts, title) || lab_scan_skips(facts, title)
 }
 
 /// A module's switch: on for a bool path, and for Color Filter while a
@@ -606,14 +616,16 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
                 _ => false,
             };
             v.off = switch.is_some_and(|path| !switch_on(facts, path));
-            v.skipped = (row.print && scanning) || negative_skips(facts, title);
+            v.skipped = (row.print && scanning) || module_skipped(facts, title);
             v.summary = match title {
                 "Color Filter" => facts.chosen_color_filter().map_or_else(|| "Off".into(), |f| f.name.clone()),
                 _ => index.and_then(|index| group_summary(facts, index, decimal)).unwrap_or_default(),
             };
             v.open = open;
-            v.status = if v.skipped && facts.is_negative() {
+            v.status = if v.skipped && negative_skips(facts, title) {
                 "skipped on a negative"
+            } else if v.skipped && lab_scan_skips(facts, title) {
+                "skipped by the lab scanner"
             } else if v.skipped {
                 "skipped while scanning film"
             } else if open {
