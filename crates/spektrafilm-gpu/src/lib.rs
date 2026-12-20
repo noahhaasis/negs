@@ -653,6 +653,14 @@ pub struct GrainGpuParams {
     /// One shared noise field across all channels (B&W single emulsion)
     /// instead of independent per-channel RNG streams.
     pub monochrome: bool,
+    /// Opt-in anisotropic hexagonal crystal-cluster mosaic grain model.
+    pub crystal_grain: bool,
+    /// Physical film pixel pitch in micrometers (used by `grain_crystal.wgsl`).
+    pub pixel_size_um: f32,
+    /// Crystal-cluster lattice cell pitch in µm, `[sub-layer][channel]`.
+    pub crystal_cell_um: Vec<[f32; 3]>,
+    /// Post-filter variance-matching gain for the crystal mosaic, `[sub-layer][channel]`.
+    pub crystal_gain: Vec<[f32; 3]>,
     /// Overall grain strength multiplier (`1.0` = stock-accurate).
     pub amount: f32,
     /// Cross-channel grain coupling fraction in `[0, 1]`; `0` keeps the exact

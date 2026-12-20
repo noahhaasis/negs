@@ -61,6 +61,8 @@ pub struct GrainSettings {
     pub blur_dye_clouds_um: f64,
     /// (blur in µm, clump size in nm).
     pub micro_structure: [f64; 2],
+    /// Opt-in physical hexagonal/tabular silver halide crystal lattice model.
+    pub crystal_grain: bool,
     /// Overall grain strength multiplier (`0..=2`, default `1.0`).
     pub amount: f64,
     /// Cross-channel grain coupling fraction in `[0, 1]`; `0` is upstream's
@@ -575,6 +577,294 @@ pub fn multiplicative_unsharp_mask(
     *plane = blur;
 }
 
+const COS16: [f32; 16] = [
+    1.0,
+    0.980_785_28,
+    0.923_879_53,
+    0.831_469_61,
+    0.707_106_78,
+    0.555_570_23,
+    0.382_683_43,
+    0.195_090_32,
+    0.0,
+    -0.195_090_32,
+    -0.382_683_43,
+    -0.555_570_23,
+    -0.707_106_78,
+    -0.831_469_61,
+    -0.923_879_53,
+    -0.980_785_28,
+];
+
+const SIN16: [f32; 16] = [
+    0.0,
+    0.195_090_32,
+    0.382_683_43,
+    0.555_570_23,
+    0.707_106_78,
+    0.831_469_61,
+    0.923_879_53,
+    0.980_785_28,
+    1.0,
+    0.980_785_28,
+    0.923_879_53,
+    0.831_469_61,
+    0.707_106_78,
+    0.555_570_23,
+    0.382_683_43,
+    0.195_090_32,
+];
+
+/// Physical crystal-cluster lattice cell pitch in µm scaled to the stock's
+/// granularity (`coarsest_area_um2 * sublayer_scale`).
+#[inline]
+pub fn crystal_cluster_um(coarsest_area_um2: f64, scale: f64) -> f32 {
+    let area = (coarsest_area_um2 * scale).max(0.01);
+    (area.sqrt() * 38.0).clamp(9.5, 30.0) as f32
+}
+
+/// Evaluates the jittered 3×3 anisotropic hexagonal crystal-cluster mosaic at
+/// physical film coordinate `(x_um, y_um)` — transcendental-free CPU twin of
+/// `grain_crystal.wgsl` with exact `E[z] = 0` and `Var(z) = 1`.
+#[inline]
+pub fn crystal_field(
+    x_um: f32,
+    y_um: f32,
+    cell_um: f32,
+    gu: f32,
+    seed: u32,
+    mono: bool,
+) -> f32 {
+    let inv_cell = 1.0 / cell_um.max(1.0);
+    let u = x_um * inv_cell;
+    let v = y_um * inv_cell;
+    let ix = u.floor() as i32;
+    let iy = v.floor() as i32;
+    let spread = (1.0 - gu).clamp(0.03, 0.85);
+
+    let mut w_g_sum = 0.0f32;
+    let mut w2_sum = 0.0f32;
+    let mut best_dist = 1e9f32;
+    let mut best_g = 0.0f32;
+
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let cx = ix + dx;
+            let cy = iy + dy;
+            let h0 = splitmix32(
+                seed ^ (cx as u32).wrapping_mul(0x9e37_79b1) ^ (cy as u32).wrapping_mul(0x85eb_ca77),
+            );
+            let jx = 0.14 + 0.72 * (((h0 & 0xffff) as f32 + 0.5) * (1.0 / 65536.0));
+            let jy = 0.14 + 0.72 * (((h0 >> 16) as f32 + 0.5) * (1.0 / 65536.0));
+            let rx = u - (cx as f32 + jx);
+            let ry = v - (cy as f32 + jy);
+            if rx.abs() > 1.50 || ry.abs() > 1.50 {
+                continue;
+            }
+
+            let h1 = splitmix32(h0 ^ 0x27d4_eb2f);
+            let size_u = (((h1 & 0xffff) as f32 + 0.5) * (1.0 / 65536.0)) - 0.5;
+            let radius = (0.76 * (1.0 + size_u * spread * 1.35)).clamp(0.42, 1.15);
+
+            let rot_idx = ((h1 >> 16) & 15) as usize;
+            let ct = COS16[rot_idx];
+            let st = SIN16[rot_idx];
+            let lx = rx * ct + ry * st;
+            let ly = -rx * st + ry * ct;
+            let aspect = 1.0 + 0.42 * ((((h1 >> 20) & 0x0fff) as f32 + 0.5) * (1.0 / 4096.0));
+            let ax = lx.abs();
+            let ay = (ly * aspect).abs();
+            let hex_d = (ax * 0.866_025_4 + ay * 0.5).max(ay);
+            let dist = hex_d / radius;
+
+            let h2 = splitmix32(h1 ^ 0x1656_67b1);
+            let h3 = splitmix32(h2 ^ 0xd3a2_646c);
+            let u0 = ((h2 & 0xffff) as f32 + 0.5) * (1.0 / 65536.0);
+            let u1 = ((h2 >> 16) as f32 + 0.5) * (1.0 / 65536.0);
+            let u2 = ((h3 & 0xffff) as f32 + 0.5) * (1.0 / 65536.0);
+            let u3 = ((h3 >> 16) as f32 + 0.5) * (1.0 / 65536.0);
+            let g_k = (u0 + u1 + u2 + u3 - 2.0) * 1.732_050_8;
+
+            if dist < best_dist {
+                best_dist = dist;
+                best_g = g_k;
+            }
+            if dist < 1.0 {
+                let t = 1.0 - dist;
+                let w = if mono { t * t } else { t * t * (3.0 - 2.0 * t) };
+                w_g_sum += w * g_k;
+                w2_sum += w * w;
+            }
+        }
+    }
+    if w2_sum > 1e-12 {
+        w_g_sum / w2_sum.sqrt()
+    } else {
+        best_g
+    }
+}
+
+/// Computes the pre-filter variance-matching gain for one `(layer, ch)` of the
+/// crystal-cluster mosaic so its post-filter RMS matches the default model's
+/// white-noise RMS after dye-cloud blur, grain blur, unsharp mask, and clumps.
+///
+/// Exploits exact scale invariance of `crystal_field(x, y, cell)` by measuring
+/// the universal autocorrelation curve `R(r)` in normalized cell coordinates
+/// `r = lag / cluster_px` over 16 independent 1-D strips (zero small-grid bias
+/// even when `cluster_px` is large, e.g. at 1.5 µm pixels), then passing
+/// `acf_1d[lag] = R(lag / cluster_px)` through [`preview_scale::correlated_noise_gain`].
+pub fn crystal_layer_gain(
+    lp: &LayerGrainParams,
+    settings: &GrainSettings,
+    pixel_size_um: f64,
+    monochrome: bool,
+    layer_idx: usize,
+    ch: usize,
+) -> f32 {
+    let gu = settings.uniformity[ch].clamp(0.0, 1.0) as f32;
+    let cell_um = crystal_cluster_um(
+        lp.coarsest_area_um2[ch],
+        lp.particle_scale_sublayers[layer_idx],
+    ) as f64;
+    let cluster_px = (cell_um / pixel_size_um.max(0.01)).max(0.05);
+    let clump = clump_plan(settings, lp);
+    let usm_grain = (settings.mult_usm_amount > 0.0 && settings.mult_usm_sigma > 0.0)
+        .then_some([settings.mult_usm_px(), settings.mult_usm_amount]);
+    let filters = crate::preview_scale::NoiseFilters {
+        blurs: vec![
+            lp.dye_cloud_sigma(settings.blur_dye_clouds_um, layer_idx, ch),
+            settings.blur_px().max(0.0),
+        ],
+        unsharp: usm_grain.into_iter().collect(),
+        bands: clump.map_or(Vec::new(), |(ms, step_s, w)| {
+            let w = w[ch];
+            vec![(w[0], vec![]), (w[1], vec![ms]), (w[2], vec![ms, step_s])]
+        }),
+    };
+
+    // Universal ACF R(r) sampled at step `dr = 0.25` cells up to `r_max = 2.75` cells.
+    const DR: f64 = 0.25;
+    const N_BINS: usize = 12; // 0.00, 0.25, ..., 2.75 cells
+    const STRIP_LEN: usize = 256; // 64 cells per strip
+    const N_STRIPS: usize = 16; // 1024 total cells
+    let mut row = [0.0f64; STRIP_LEN];
+    let mut corr_sum = [0.0f64; N_BINS];
+    let mut var_sum = 0.0f64;
+    let mut var_cnt = 0usize;
+    for s in 0..N_STRIPS {
+        let seed = splitmix32(0x91e1_0da5u32 ^ (s as u32).wrapping_mul(0x9e37_79b9));
+        let y = 10.37 + (s as f32) * 7.13;
+        for (i, slot) in row.iter_mut().enumerate() {
+            let v = crystal_field((i as f32) * (DR as f32) + 0.13, y, 1.0, gu, seed, monochrome) as f64;
+            *slot = v;
+            var_sum += v * v;
+            var_cnt += 1;
+        }
+        for b in 1..N_BINS {
+            let mut cs = 0.0f64;
+            for i in 0..(STRIP_LEN - b) {
+                cs += row[i] * row[i + b];
+            }
+            corr_sum[b] += cs / (STRIP_LEN - b) as f64;
+        }
+    }
+    let var = var_sum / var_cnt as f64;
+    if var <= 1e-12 {
+        return 1.0;
+    }
+    let mut r_tab = [0.0f64; N_BINS];
+    r_tab[0] = 1.0;
+    for b in 1..N_BINS {
+        r_tab[b] = ((corr_sum[b] / N_STRIPS as f64) / var).clamp(0.0, 0.999);
+    }
+    // Enforce monotonic decay so tiny Monte Carlo ripples never bump the tail.
+    for b in 1..N_BINS {
+        r_tab[b] = r_tab[b].min(r_tab[b - 1]);
+    }
+    let max_lag = (((N_BINS - 1) as f64 * DR * cluster_px).ceil() as usize).clamp(1, 32);
+    let mut acf_1d = vec![0.0f64; max_lag + 1];
+    acf_1d[0] = 1.0;
+    for (lag, slot) in acf_1d.iter_mut().enumerate().skip(1) {
+        let r_pos = (lag as f64 / cluster_px) / DR;
+        if r_pos >= (N_BINS - 1) as f64 {
+            *slot = 0.0;
+        } else {
+            let i0 = r_pos.floor() as usize;
+            let frac = r_pos - i0 as f64;
+            *slot = r_tab[i0] + frac * (r_tab[i0 + 1] - r_tab[i0]);
+        }
+    }
+    crate::preview_scale::correlated_noise_gain(&filters, &acf_1d) as f32
+}
+
+/// Pure-Rust rayon-parallel crystal-cluster mosaic draw for one `(channel, sub-layer)`.
+/// Matches `grain_crystal.wgsl` and tiles seamlessly across `(tile_origin_x, tile_origin_y)`.
+#[allow(clippy::too_many_arguments)]
+pub fn crystal_layer_draw(
+    density_cmy: &ImageBuf,
+    curves: &GrainCurves,
+    interp: &LayerInterp,
+    lp: &LayerGrainParams,
+    settings: &GrainSettings,
+    pixel_size_um: f64,
+    monochrome: bool,
+    ch: usize,
+    layer_idx: usize,
+    tile_origin: (u32, u32, u32),
+) -> Vec<Scalar> {
+    let w = density_cmy.width;
+    let h = density_cmy.height;
+    let (ox, oy, full_w) = tile_origin;
+    let dmin_l = lp.density_min_layers[layer_idx][ch] as f32;
+    let dmax = lp.density_max_layers[layer_idx][ch] as f32;
+    let npp = lp.n_particles_per_pixel[layer_idx][ch] as f32;
+    let gu = settings.uniformity[ch] as f32;
+    let coupling = if monochrome || !settings.luma_grain.is_finite() {
+        0.0
+    } else {
+        settings.luma_grain.clamp(0.0, 1.0)
+    };
+    let mask_key = 500u32 + (layer_idx as u32) * 10;
+    let psize = pixel_size_um.max(0.01) as f32;
+    let cell_for = |c: usize| -> f32 {
+        crystal_cluster_um(
+            lp.coarsest_area_um2[c],
+            lp.particle_scale_sublayers[layer_idx],
+        )
+    };
+    let gain = crystal_layer_gain(lp, settings, pixel_size_um, monochrome, layer_idx, ch);
+    let mut plane: Vec<Scalar> = density_cmy
+        .data
+        .par_chunks_exact(3)
+        .enumerate()
+        .map(|(idx, px)| {
+            let pos = interp.locate(to_f64(px[ch]));
+            let d_in = layer_density(curves, pos, layer_idx, ch) as f32 + dmin_l;
+            let p = (d_in / dmax).clamp(1e-6, 1.0 - 1e-6);
+            if !(npp.is_finite() && npp > 0.0) {
+                return from_f64((p * dmax) as f64);
+            }
+            let lx = (idx as u32) % w;
+            let ly = (idx as u32) / w;
+            let gx = lx + ox;
+            let gy = ly + oy;
+            let gidx = gy.wrapping_mul(full_w).wrapping_add(gx);
+            let use_shared = coupling > 0.0 && !monochrome && hash_uniform(gidx, mask_key) < coupling;
+            let seed_ch = if monochrome || use_shared { 0 } else { ch };
+            let layer_seed = splitmix32((seed_ch + layer_idx * 10) as u32 + 0x41a7);
+            let cell = cell_for(seed_ch);
+            let x_um = (gx as f32 + 0.5) * psize;
+            let y_um = (gy as f32 + 0.5) * psize;
+            let z = crystal_field(x_um, y_um, cell, gu, layer_seed, monochrome);
+            let sat = 1.0 - p * gu * (1.0 - 1e-6);
+            let sigma = (p * sat / npp).max(0.0).sqrt() * dmax;
+            from_f64((p * dmax + z * gain * sigma).max(0.0) as f64)
+        })
+        .collect();
+    blur_plane(&mut plane, w, h, lp.dye_cloud_sigma(settings.blur_dye_clouds_um, layer_idx, ch));
+    plane
+}
+
 /// Apply experimental's grain to a normalized density image (upstream
 /// `apply_grain`).
 ///
@@ -610,9 +900,25 @@ pub fn apply_grain(
 
     let sub_layer = |ch: usize, l: usize| -> Vec<Scalar> {
         let t = Instant::now();
+        let interp = &interps[ch];
+        if settings.crystal_grain {
+            let g = crystal_layer_draw(
+                &density_cmy,
+                curves,
+                interp,
+                &lp,
+                settings,
+                pixel_size_um,
+                monochrome,
+                ch,
+                l,
+                (0, 0, w),
+            );
+            print_stage_timing(stage_timings, "grain.crystal_layer_draw", t);
+            return g;
+        }
         // Sub-layer density offset by its floor, built straight from the
         // shared image so no copy of the channel is held.
-        let interp = &interps[ch];
         let dmin_l = from_f64(lp.density_min_layers[l][ch]);
         let layer: Vec<Scalar> = density_cmy
             .data
@@ -1285,6 +1591,24 @@ pub fn apply_grain_tiled(
         let interp = &interps[ch];
         let mut grain = vec![ZERO; (w as usize) * (h as usize)];
         for l in 0..n_layers {
+            if settings.crystal_grain {
+                let layer = crystal_layer_draw(
+                    &density_cmy,
+                    curves,
+                    interp,
+                    &lp,
+                    settings,
+                    pixel_size_um,
+                    monochrome,
+                    ch,
+                    l,
+                    tile_origin,
+                );
+                for (s, v) in grain.iter_mut().zip(&layer) {
+                    *s += *v;
+                }
+                continue;
+            }
             let dmin_l = lp.density_min_layers[l][ch];
             let dmax = lp.density_max_layers[l][ch];
             let npp = lp.n_particles_per_pixel[l][ch];
@@ -1446,6 +1770,24 @@ pub fn grain_usm_sums_tiled(
         let interp = &interps[ch];
         let mut grain = vec![ZERO; (w as usize) * (h as usize)];
         for l in 0..n_layers {
+            if settings.crystal_grain {
+                let layer = crystal_layer_draw(
+                    &density_cmy,
+                    curves,
+                    interp,
+                    &lp,
+                    settings,
+                    pixel_size_um,
+                    monochrome,
+                    ch,
+                    l,
+                    tile_origin,
+                );
+                for (s, v) in grain.iter_mut().zip(&layer) {
+                    *s += *v;
+                }
+                continue;
+            }
             let dmin_l = lp.density_min_layers[l][ch];
             let dmax = lp.density_max_layers[l][ch];
             let npp = lp.n_particles_per_pixel[l][ch];
@@ -1633,6 +1975,33 @@ pub fn gpu_params(
         mult_usm_sums_override: None,
         base_seed: 0,
         monochrome,
+        crystal_grain: settings.crystal_grain,
+        pixel_size_um: pixel_size_um as f32,
+        crystal_cell_um: if settings.crystal_grain {
+            (0..n)
+                .map(|l| {
+                    std::array::from_fn(|ch| {
+                        crystal_cluster_um(
+                            lp.coarsest_area_um2[ch],
+                            lp.particle_scale_sublayers[l],
+                        )
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        crystal_gain: if settings.crystal_grain {
+            (0..n)
+                .map(|l| {
+                    std::array::from_fn(|ch| {
+                        crystal_layer_gain(&lp, settings, pixel_size_um, monochrome, l, ch)
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         amount,
         luma_grain,
         sparkle,
@@ -1678,6 +2047,7 @@ mod tests {
             mult_usm_amount: 1.5,
             blur_dye_clouds_um: 2.0,
             micro_structure: [0.2, 30.0],
+            crystal_grain: false,
             amount: 1.0,
             luma_grain: 0.0,
             clump_spread: 0.0,
@@ -1768,5 +2138,45 @@ mod tests {
         let after: f64 = plane.iter().map(|&v| to_f64(v)).sum();
         assert!((after - before).abs() < 1e-5 * before);
         assert!(plane.iter().all(|&v| v > ZERO));
+    }
+
+    #[test]
+    fn crystal_grain_conserves_mean_density_and_tiles_seamlessly() {
+        let curves = curves();
+        let s = GrainSettings { crystal_grain: true, blur: 0.0, mult_usm_amount: 0.0, ..settings() };
+        let (w, h) = (32u32, 24u32);
+        let mut full = ImageBuf::new(w, h);
+        for px in full.pixels_mut() {
+            px.copy_from_slice(&[from_f64(0.8), from_f64(1.0), from_f64(0.9)]);
+        }
+        let whole = apply_grain_tiled(full.clone(), 4.5, &s, &curves, false, false, (0, 0, w), None);
+        let mut s_noblur = s.clone();
+        s_noblur.blur_dye_clouds_um = 0.0;
+        let whole_nb = apply_grain_tiled(full.clone(), 4.5, &s_noblur, &curves, false, false, (0, 0, w), None);
+        let mut right_in = ImageBuf::new(16, h);
+        for y in 0..h {
+            for x in 0..16 {
+                let v = full.get(x + 16, y);
+                right_in.set(x, y, [v[0], v[1], v[2]]);
+            }
+        }
+        let right_out = apply_grain_tiled(right_in, 4.5, &s_noblur, &curves, false, false, (16, 0, w), None);
+        for y in 0..h {
+            for x in 0..16 {
+                let a = whole_nb.get(x + 16, y);
+                let b = right_out.get(x, y);
+                for ch in 0..3 {
+                    assert!((to_f64(a[ch]) - to_f64(b[ch])).abs() < 1e-6);
+                }
+            }
+        }
+        for ch in 0..3 {
+            let vals: Vec<f64> = whole.pixels().map(|p| to_f64(p[ch])).collect();
+            let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+            let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64;
+            assert!(var > 1e-6, "expected crystal variance in ch {ch}");
+            let expected = [0.8, 1.0, 0.9][ch];
+            assert!((mean - expected).abs() < 0.08, "ch {ch}: mean={mean} vs expected={expected}");
+        }
     }
 }

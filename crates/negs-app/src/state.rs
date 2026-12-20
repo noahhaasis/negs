@@ -1073,6 +1073,7 @@ pub const ADJUSTMENT_GROUPS: &[AdjustmentGroup] = &[
             // Texture (advanced)
             slider("Clump range", "film_render.grain.clump_range", 1.5, 16.0, 0.1),
             slider("Sparkle", "film_render.grain.sparkle", 0.0, 100.0, 1.0),
+            toggle("Crystal grain", "film_render.grain.crystal_grain"),
             // Blur & sharpening (output-size tuning)
             slider("Blur (px)", "film_render.grain.blur", 0.0, 3.0, 0.01),
             slider("Sharpen amount", "film_render.grain.mult_usm_amount", 0.0, 3.0, 0.01),

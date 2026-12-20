@@ -121,6 +121,7 @@ export const SECTIONS = [
       slider("Clump variation", "film_render.grain.clumping", 0, 100, 1),
       slider("Clump range", "film_render.grain.clump_range", 1.5, 16, 0.1),
       slider("Sparkle", "film_render.grain.sparkle", 0, 100, 1),
+      toggle("Crystal grain", "film_render.grain.crystal_grain"),
       slider("Blur (px)", "film_render.grain.blur", 0, 3, 0.01),
       slider("Sharpen amount", "film_render.grain.mult_usm_amount", 0, 3, 0.01),
       slider("Sharpen radius (px)", "film_render.grain.mult_usm_sigma", 0, 3, 0.01),

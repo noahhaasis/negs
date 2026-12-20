@@ -195,6 +195,7 @@ object Controls {
                 Slider("Clump variation", "film_render.grain.clumping", 0.0, 100.0, 1.0),
                 Slider("Clump range", "film_render.grain.clump_range", 1.5, 16.0, 0.1),
                 Slider("Sparkle", "film_render.grain.sparkle", 0.0, 100.0, 1.0),
+                Toggle("Crystal grain", "film_render.grain.crystal_grain"),
                 Slider("Blur (px)", "film_render.grain.blur", 0.0, 3.0, 0.01),
                 Slider("Sharpen amount", "film_render.grain.mult_usm_amount", 0.0, 3.0, 0.01),
                 Slider("Sharpen radius (px)", "film_render.grain.mult_usm_sigma", 0.0, 3.0, 0.01),
