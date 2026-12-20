@@ -12,6 +12,7 @@ struct NegsApp: App {
         WindowGroup {
             if ProcessInfo.processInfo.arguments.contains("-spike") { SpikeView() } else { EditorView() }
         }
+        .commands { EditorCommands() }
     }
 }
 

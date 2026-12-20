@@ -35,18 +35,39 @@ struct EditorView: View {
     @State private var panBase: CGSize = .zero
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.preferredPencilDoubleTapAction) private var pencilDoubleTap
+    @FocusState private var keyboard: Bool
 
     enum Panel { case compact, medium, large }
 
     var body: some View {
         GeometryReader { root in
             NavigationStack {
-                VStack(spacing: 0) {
-                    stage
-                    if let session = editor.cropSession {
-                        CropBar(editor: editor, session: session)
+                Group {
+                    if sizeClass == .regular {
+                        // iPad, and wide iPhones in landscape: the inspector
+                        // as a sidebar beside the photograph.
+                        HStack(spacing: 0) {
+                            VStack(spacing: 0) {
+                                stage
+                                if let session = editor.cropSession {
+                                    CropBar(editor: editor, session: session).frame(maxWidth: 720)
+                                        .frame(maxWidth: .infinity).background(.regularMaterial)
+                                }
+                            }
+                            Divider()
+                            sidebar.frame(width: min(400, max(320, root.size.width * 0.34)))
+                        }
                     } else {
-                        inspectorPanel(height: root.size.height)
+                        VStack(spacing: 0) {
+                            stage
+                            if let session = editor.cropSession {
+                                CropBar(editor: editor, session: session)
+                            } else {
+                                inspectorPanel(height: root.size.height)
+                            }
+                        }
                     }
                 }
                 .background(Color.black.opacity(0.92))
@@ -60,6 +81,13 @@ struct EditorView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .focusedSceneValue(\.editorActions, EditorActions(
+            editor: editor, tabs: InspectorTabs.tabs(editor), tab: tab,
+            openPhotos: { showPhotos = true }, openFiles: { showFiles = true },
+            export: { showExport = true },
+            exportLut: { editor.exportLut { url in exported = (url, .files) } },
+            crop: toggleCrop,
+            showTab: { t in tab = t; if panel == .compact { panel = .medium } }))
         .photosPicker(isPresented: $showPhotos, selection: $pickerItem, matching: .images, preferredItemEncoding: .current)
         .onChange(of: pickerItem) { _, item in
             guard let item else { return }
@@ -135,6 +163,29 @@ struct EditorView: View {
             .onLongPressGesture(minimumDuration: 0.2, maximumDistance: 20) {} onPressingChanged: { pressing in
                 if editor.cropSession == nil && editor.frame != nil { editor.holdOriginal(pressing) }
             }
+            // Apple Pencil: squeeze shows the original while held; double-tap
+            // switches to it and back, unless the user turned double-tap off.
+            .onPencilSqueeze { phase in
+                guard editor.cropSession == nil, editor.frame != nil else { return }
+                switch phase {
+                case .active: editor.holdOriginal(true)
+                case .ended, .failed: editor.holdOriginal(false)
+                }
+            }
+            .onPencilDoubleTap { _ in
+                guard pencilDoubleTap != .ignore, editor.cropSession == nil, editor.frame != nil else { return }
+                editor.holdOriginal(!editor.showingOriginal)
+            }
+            // A hardware keyboard's \ shows the original while held, as on the web.
+            .focusable()
+            .focused($keyboard)
+            .focusEffectDisabled()
+            .onKeyPress(keys: ["\\"], phases: [.down, .repeat, .up]) { press in
+                guard editor.cropSession == nil, editor.frame != nil else { return .ignored }
+                if press.phase == .down { editor.holdOriginal(true) } else if press.phase == .up { editor.holdOriginal(false) }
+                return .handled
+            }
+            .onAppear { keyboard = true }
             .overlay(alignment: .top) { banner }
             .overlay(alignment: .bottomLeading) {
                 if editor.busy && editor.frame != nil {
@@ -224,6 +275,15 @@ struct EditorView: View {
             .onEnded { _ in panBase = pan }
     }
 
+    private func toggleCrop() {
+        if editor.cropSession != nil {
+            editor.endCrop(apply: true)
+        } else if editor.frame != nil && !editor.exporting {
+            resetZoom()
+            editor.beginCrop()
+        }
+    }
+
     private func resetZoom() {
         zoom = 1; zoomBase = 1; pan = .zero; panBase = .zero
     }
@@ -246,21 +306,7 @@ struct EditorView: View {
                     })
                 .accessibilityLabel("Resize controls")
                 .accessibilityAction { panel = panel == .large ? .compact : panel == .compact ? .medium : .large }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(InspectorTabs.tabs(editor), id: \.self) { t in
-                        Button(tr(t)) {
-                            tab = t
-                            if panel == .compact { withAnimation(.snappy) { panel = .medium } }
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(t == tab ? .accentColor : .secondary)
-                        .controlSize(.small)
-                    }
-                }
-                .padding(.horizontal, 12)
-            }
-            .padding(.bottom, 6)
+            tabBar.padding(.bottom, 6)
             if current > 90 {
                 InspectorView(editor: editor, tab: tab)
                     .frame(maxHeight: .infinity)
@@ -269,6 +315,35 @@ struct EditorView: View {
         .frame(height: current)
         .background(.regularMaterial)
         .animation(.snappy, value: panel)
+    }
+
+    private var tabBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(InspectorTabs.tabs(editor), id: \.self) { t in
+                    Button(tr(t)) {
+                        tab = t
+                        if panel == .compact { withAnimation(.snappy) { panel = .medium } }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(t == tab ? .accentColor : .secondary)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+    }
+
+    /// The inspector at regular width: always open, beside the photograph.
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            tabBar.padding(.vertical, 10)
+            Divider()
+            InspectorView(editor: editor, tab: tab).frame(maxHeight: .infinity)
+        }
+        .background(.regularMaterial)
+        .disabled(editor.cropSession != nil)
+        .opacity(editor.cropSession != nil ? 0.4 : 1)
     }
 
     // MARK: The toolbar
@@ -289,7 +364,7 @@ struct EditorView: View {
             if editor.cropSession == nil {
                 Button("Undo", systemImage: "arrow.uturn.backward") { editor.undo() }.disabled(!editor.canUndo)
                 Button("Redo", systemImage: "arrow.uturn.forward") { editor.redo() }.disabled(!editor.canRedo)
-                Button("Crop", systemImage: "crop.rotate") { resetZoom(); editor.beginCrop() }.disabled(editor.frame == nil || editor.exporting)
+                Button("Crop", systemImage: "crop.rotate") { toggleCrop() }.disabled(editor.frame == nil || editor.exporting)
                 Button("Export", systemImage: "square.and.arrow.up") { showExport = true }.disabled(editor.frame == nil || editor.exporting)
                 more
             }
@@ -332,11 +407,11 @@ private struct CropBar: View {
     var body: some View {
         VStack(spacing: 14) {
             HStack {
-                Button("Cancel") { editor.endCrop(apply: false) }
+                Button("Cancel") { editor.endCrop(apply: false) }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Reset") { session.reset() }
                 Spacer()
-                Button("Done") { editor.endCrop(apply: true) }.buttonStyle(.borderedProminent)
+                Button("Done") { editor.endCrop(apply: true) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
             }
             HStack {
                 Text("Straighten").font(.callout)

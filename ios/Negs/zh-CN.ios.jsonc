@@ -53,5 +53,13 @@
   "Move Later": "后移",
   "Couldn’t save the preset.": "无法保存预设。",
   "The engine didn’t write the preset.": "引擎没有写出预设。",
-  "The engine isn’t running.": "引擎没有运行。"
+  "The engine isn’t running.": "引擎没有运行。",
+  "Open from Photos…": "从照片打开…",
+  "Open from Files…": "从文件打开…",
+  "Export…": "导出…",
+  "Photo": "照片",
+  "Finish Crop": "完成裁剪",
+  "Rotate Right": "向右旋转",
+  "Rotate Left": "向左旋转",
+  "Flip Horizontally": "水平翻转"
 }

@@ -164,6 +164,9 @@ struct CropStage: View {
     let image: CGImage
     @Bindable var session: CropSession
     @State private var grab: (handle: (Int, Int), start: CropRect, origin: Pt)?
+    /// The handle under a hovering trackpad pointer or Apple Pencil tip, so
+    /// it shows what a touch there would grab.
+    @State private var hover: (Int, Int)?
 
     var body: some View {
         GeometryReader { geo in
@@ -203,8 +206,39 @@ struct CropStage: View {
                     marks.addLine(to: CGPoint(x: x, y: y + dy * length))
                 }
                 ctx.stroke(marks, with: .color(.white), style: StrokeStyle(lineWidth: 3, lineCap: .square))
+                if grab == nil, let (hx, hy) = hover {
+                    let tint = Color.accentColor
+                    if hx == 0 && hy == 0 {
+                        ctx.stroke(Path(c), with: .color(tint), lineWidth: 2)
+                    } else if hx != 0 && hy != 0 {
+                        let x = hx < 0 ? c.minX : c.maxX, y = hy < 0 ? c.minY : c.maxY
+                        var corner = Path()
+                        corner.move(to: CGPoint(x: x - Double(hx) * length, y: y))
+                        corner.addLine(to: CGPoint(x: x, y: y))
+                        corner.addLine(to: CGPoint(x: x, y: y - Double(hy) * length))
+                        ctx.stroke(corner, with: .color(tint), style: StrokeStyle(lineWidth: 5, lineCap: .square))
+                    } else {
+                        var edge = Path()
+                        if hx != 0 {
+                            let x = hx < 0 ? c.minX : c.maxX
+                            edge.move(to: CGPoint(x: x, y: c.minY)); edge.addLine(to: CGPoint(x: x, y: c.maxY))
+                        } else {
+                            let y = hy < 0 ? c.minY : c.maxY
+                            edge.move(to: CGPoint(x: c.minX, y: y)); edge.addLine(to: CGPoint(x: c.maxX, y: y))
+                        }
+                        ctx.stroke(edge, with: .color(tint), lineWidth: 3)
+                    }
+                }
             }
             .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let at):
+                    hover = Crop.handleAt(frame.toPhoto(at), session.shown, edge: 22 / frame.scale, corner: 44 / frame.scale)
+                case .ended:
+                    hover = nil
+                }
+            }
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { drag in
                     let p = frame.toPhoto(drag.location)

@@ -110,6 +110,7 @@
 "Export cancelled" = "已取消导出";
 "Export failed: {message}" = "导出失败：{message}";
 "Exporting LUT…" = "正在导出 LUT…";
+"Export…" = "导出…";
 "Exposure (EV)" = "曝光 (EV)";
 "Exposure compensation" = "曝光补偿";
 "Extend to 3:4 for Instagram" = "扩展为 3:4（Instagram）";
@@ -123,7 +124,9 @@
 "Film format (mm)" = "胶片规格 (mm)";
 "Filter" = "滤镜";
 "Fine grain size" = "细颗粒大小";
+"Finish Crop" = "完成裁剪";
 "Flip" = "翻转";
+"Flip Horizontally" = "水平翻转";
 "Format" = "格式";
 "Fotufilm Films" = "Fotufilm 胶片";
 "Frames the photograph in a mat or a film frame. The preview always shows it; Include in export decides whether files get it." = "用卡纸或胶片框装裱照片。预览始终显示边框；“包含在导出中”决定文件是否带上它。";
@@ -192,12 +195,15 @@
 "Off" = "关闭";
 "Open" = "打开";
 "Open a photo to develop it on film." = "打开一张照片，将它显影在胶片上。";
+"Open from Files…" = "从文件打开…";
+"Open from Photos…" = "从照片打开…";
 "Original" = "原比例";
 "Output" = "输出";
 "Output gamut" = "输出色域";
 "Paper" = "相纸";
 "Partial" = "局部测光";
 "Paste Preset Link" = "粘贴预设链接";
+"Photo" = "照片";
 "Photos" = "照片";
 "Portrait" = "纵向";
 "Preflash exposure" = "预闪曝光";
@@ -227,6 +233,8 @@
 "Reset Adjustments" = "重置调整";
 "Resize controls" = "调整面板高度";
 "Rotate" = "旋转";
+"Rotate Left" = "向左旋转";
+"Rotate Right" = "向右旋转";
 "Roughness" = "粗糙度";
 "Roundness" = "圆度";
 "Sample" = "示例";
