@@ -1477,6 +1477,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "negs-libheif"
+version = "0.22.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "negs-library"
 version = "0.22.1"
 
@@ -2273,6 +2280,7 @@ dependencies = [
  "anyhow",
  "cc",
  "image",
+ "negs-libheif",
  "negs-libraw",
  "rawler",
  "rayon",

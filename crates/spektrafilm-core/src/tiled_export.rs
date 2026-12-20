@@ -295,6 +295,15 @@ fn decode_raster_bytes_compact(
     bytes: &[u8],
     interpretation: &InputInterpretation,
 ) -> Result<(ExportSource, InputColour)> {
+    if spektrafilm_io::heic::is_heif_bytes(bytes) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (img, info) = spektrafilm_io::heic::decode_bytes(bytes)?;
+            return finish_compact_raster(img, info, false, interpretation);
+        }
+        #[cfg(target_arch = "wasm32")]
+        anyhow::bail!("HEIC decoding must be pre-decoded by the browser codec");
+    }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     reader.no_limits();
     let format = reader.format().ok_or_else(|| anyhow::anyhow!("unknown image format"))?;
@@ -321,6 +330,15 @@ fn decode_raster_path_compact(
     path: &Path,
     interpretation: &InputInterpretation,
 ) -> Result<(ExportSource, InputColour)> {
+    if spektrafilm_io::heic::is_heic_path(path) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (img, info) = spektrafilm_io::heic::decode_path(path)?;
+            return finish_compact_raster(img, info, false, interpretation);
+        }
+        #[cfg(target_arch = "wasm32")]
+        anyhow::bail!("HEIC decoding must be pre-decoded by the browser codec");
+    }
     let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
     reader.no_limits();
     let format = reader.format().ok_or_else(|| anyhow::anyhow!("unknown image format"))?;
@@ -1408,8 +1426,8 @@ pub fn export_tiled_to_file_with_progress(
             return Err(anyhow::anyhow!("Export cancelled"));
         }
         (w, h, render_ms, t_fin.elapsed().as_secs_f64() * 1000.0)
-    } else if depth == 16 && !straightened && finish.fit.is_none() && finish.border.is_none() {
-        // Compact 16-bit RGB16 accumulator (6 B/px, half of f32) for 16-bit PNG/TIFF.
+    } else if depth > 8 && !straightened && finish.fit.is_none() && finish.border.is_none() {
+        // Compact 16-bit RGB16 accumulator (6 B/px, half of f32) for 16-bit PNG/TIFF and 10-bit HEIC.
         let (crop_x, crop_y, crop_w, crop_h) = match finish.crop {
             Some(c) => c.pixels(work_w, work_h),
             None => (0, 0, work_w, work_h),

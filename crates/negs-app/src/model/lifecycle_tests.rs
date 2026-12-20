@@ -768,7 +768,7 @@ lifecycle_test! {
         let dir = std::env::temp_dir().join(format!("negs-held-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let save = super::SaveSettings { bit_depth: 16, color_space: 0, jpeg_quality: 95 };
+        let save = super::SaveSettings { bit_depth: 16, color_space: 0, jpeg_quality: 95, heic_lossless: false };
 
         // Save Preview.
         h.clear_logs();
@@ -837,7 +837,7 @@ lifecycle_test! {
         // The render's own error is said on the canvas, not in an alert.
         assert!(h.errors.is_empty() && h.model().develop_error.is_some(), "{:?}", h.errors);
         let saved = std::env::temp_dir().join(format!("negs-held-failed-{}.tif", std::process::id()));
-        h.edit(|m| m.save_preview(saved.clone(), super::ExportSize::FULL, super::SaveSettings { bit_depth: 8, color_space: 0, jpeg_quality: 95 }));
+        h.edit(|m| m.save_preview(saved.clone(), super::ExportSize::FULL, super::SaveSettings { bit_depth: 8, color_space: 0, jpeg_quality: 95, heic_lossless: false }));
         assert!(h.model().waiting_output.is_none() && !saved.exists());
         assert_eq!(h.errors.last().map(String::as_str), Some("Couldn’t save: the preview didn’t develop, so the camera brightness couldn’t be matched."));
     }
@@ -915,7 +915,7 @@ fn a_stale_solve_waits_for(blocker: Blocker) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let saved = dir.join("saved.tif");
-    let save = super::SaveSettings { bit_depth: 16, color_space: 0, jpeg_quality: 95 };
+    let save = super::SaveSettings { bit_depth: 16, color_space: 0, jpeg_quality: 95, heic_lossless: false };
     h.edit(|m| m.save_preview(saved.clone(), super::ExportSize::FULL, save));
     match blocker {
         Blocker::Slider => h.edit(|m| m.begin_interaction()),
@@ -1428,7 +1428,7 @@ fn export_target(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
 }
 
 fn export_now(h: &mut Harness, file: &std::path::Path) {
-    let save = super::SaveSettings { bit_depth: 8, color_space: 0, jpeg_quality: 95 };
+    let save = super::SaveSettings { bit_depth: 8, color_space: 0, jpeg_quality: 95, heic_lossless: false };
     let file = file.to_path_buf();
     h.edit(|m| m.export(file, crate::engine::ExportEngine::Fast, super::ExportSize::FULL, save));
 }
@@ -1745,7 +1745,7 @@ lifecycle_test! {
         let dir = std::env::temp_dir().join(format!("negs-quick-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let save = super::SaveSettings { bit_depth: 16, color_space: 0, jpeg_quality: 95 };
+        let save = super::SaveSettings { bit_depth: 16, color_space: 0, jpeg_quality: 95, heic_lossless: false };
 
         let film = other(&h.model().state.film);
         h.edit(|m| m.choose_film(film));
@@ -1789,7 +1789,7 @@ lifecycle_test! {
         let dir = std::env::temp_dir().join(format!("negs-quick-held-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let save = super::SaveSettings { bit_depth: 16, color_space: 0, jpeg_quality: 95 };
+        let save = super::SaveSettings { bit_depth: 16, color_space: 0, jpeg_quality: 95, heic_lossless: false };
         h.edit(|m| m.choose_film(SUPERIA));
         let edited = h.model().revision;
         until_solving(&mut h);
@@ -2291,7 +2291,7 @@ lifecycle_test! {
         let dir = std::env::temp_dir().join(format!("negs-flip-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let save = super::SaveSettings { bit_depth: 8, color_space: 0, jpeg_quality: 95 };
+        let save = super::SaveSettings { bit_depth: 8, color_space: 0, jpeg_quality: 95, heic_lossless: false };
         let saved = dir.join("flipped.tif");
         h.edit(|m| m.save_preview(saved.clone(), super::ExportSize::FULL, save));
         h.idle();
@@ -3026,7 +3026,7 @@ lifecycle_test! {
         // Each exported alone, as today, gives the same bytes: a open as it
         // was, and c opened after it, with the default film and its match
         // solved; b, its stored match now solved.
-        let save = super::SaveSettings { bit_depth: 8, color_space: 0, jpeg_quality: 95 };
+        let save = super::SaveSettings { bit_depth: 8, color_space: 0, jpeg_quality: 95, heic_lossless: false };
         for (photo, file) in [(&a, &files[0]), (&c, &files[2]), (&b, &files[1])] {
             h.edit(|m| m.shelf.in_grid = false);
             h.open(photo);

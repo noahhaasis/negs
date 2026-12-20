@@ -70,7 +70,9 @@ def main():
             raise ValueError("Packaged license differs from source")
         for name, source in [("OFL-Newsreader.txt", "app/fonts/OFL-Newsreader.txt"), ("OFL-BarlowCondensed.txt", "crates/spektrafilm-io/fonts/OFL-BarlowCondensed.txt"),
                              ("rawler-LICENSE.txt", "vendor/rawler/LICENSE"), ("LibRaw-LICENSE.LGPL.txt", "vendor/libraw/LICENSE.LGPL"),
-                             ("LibRaw-LICENSE.CDDL.txt", "vendor/libraw/LICENSE.CDDL"), ("LibRaw-COPYRIGHT.txt", "vendor/libraw/COPYRIGHT")]:
+                             ("LibRaw-LICENSE.CDDL.txt", "vendor/libraw/LICENSE.CDDL"), ("LibRaw-COPYRIGHT.txt", "vendor/libraw/COPYRIGHT"),
+                             ("libheif-COPYING.txt", "vendor/libheif/COPYING"), ("libde265-COPYING.txt", "vendor/libde265/COPYING"),
+                             ("x265-COPYING.txt", "vendor/x265/COPYING")]:
             if package.read(name) != (root / source).read_bytes():
                 raise ValueError(f"Packaged licence differs from source: {name}")
         if not any(name.startswith("data/") for name in package.namelist()):

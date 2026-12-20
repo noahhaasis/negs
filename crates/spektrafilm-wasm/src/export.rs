@@ -101,6 +101,42 @@ impl ExportedJpeg {
     }
 }
 
+/// Raw finished pixels + colour/EXIF metadata returned by `finishRawPixels`
+/// so a browser-side HEIC encoder (web/heif.js) can write 8-bit or 10-bit HEIC.
+#[wasm_bindgen]
+pub struct ExportedRawPixels {
+    pub width: u32,
+    pub height: u32,
+    #[wasm_bindgen(js_name = bitDepth)]
+    pub bit_depth: u8,
+    #[wasm_bindgen(js_name = memoryMiB)]
+    pub memory_mib: u32,
+    pixels: Vec<u8>,
+    icc: Vec<u8>,
+    exif: Vec<u8>,
+    nclx: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl ExportedRawPixels {
+    #[wasm_bindgen(js_name = takePixels)]
+    pub fn take_pixels(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pixels)
+    }
+    #[wasm_bindgen(js_name = takeIcc)]
+    pub fn take_icc(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.icc)
+    }
+    #[wasm_bindgen(js_name = takeExif)]
+    pub fn take_exif(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.exif)
+    }
+    #[wasm_bindgen(js_name = takeNclx)]
+    pub fn take_nclx(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.nclx)
+    }
+}
+
 struct ExporterState {
     backend: Rc<dyn ComputeBackend>,
     gpu: Option<Rc<WgpuBackend>>,
@@ -247,6 +283,39 @@ impl TiledExporter {
             }
         })?;
         drop(bytes);
+        self.plan_from_source(source, colour, metadata, autoexposure_ev)
+    }
+
+    /// Start a tiled export from pre-decoded HEIF RGB pixels (8-bit or u16 LE
+    /// in `0..=((1 << bit_depth) - 1)`) plus optional ICC, `nclx`, and EXIF.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = startPredecoded)]
+    pub fn start_predecoded(
+        &self,
+        pixels: &[u8],
+        bit_depth: u8,
+        width: u32,
+        height: u32,
+        icc: Option<Vec<u8>>,
+        nclx: Option<Vec<u8>>,
+        exif: Option<Vec<u8>>,
+        autoexposure_ev: Option<f64>,
+    ) -> Result<ExportPlan, JsError> {
+        let (image, colour) = crate::convert_predecoded(pixels, bit_depth, width, height, icc, nclx)
+            .map_err(js_error)?;
+        let metadata = exif
+            .as_deref()
+            .and_then(spektrafilm_io::metadata::read_exif_blob);
+        self.plan_from_source(ExportSource::from_image(image), colour, metadata, autoexposure_ev)
+    }
+
+    fn plan_from_source(
+        &self,
+        source: ExportSource,
+        colour: InputColour,
+        metadata: Option<ImageMetadata>,
+        autoexposure_ev: Option<f64>,
+    ) -> Result<ExportPlan, JsError> {
         let (full_w, full_h) = source.full_size();
         let source_kind = source.kind().to_owned();
 
@@ -433,6 +502,104 @@ impl TiledExporter {
             height: h,
             memory_mib: (memory_bytes() / (1024.0 * 1024.0)).round() as u32,
             jpeg,
+        })
+    }
+
+    /// Free source & GPU buffers, apply crop/rotation/vignette/border on RGB8,
+    /// and return finished pixels (RGB8 or upscaled 10-bit LE RGB10) plus
+    /// EXIF, ICC, and `nclx` bytes for browser-side HEIC encoding.
+    #[wasm_bindgen(js_name = finishRawPixels)]
+    pub fn finish_raw_pixels(
+        &self,
+        bit_depth: u8,
+        crop_json: Option<String>,
+        rotation: i32,
+        border_json: Option<String>,
+    ) -> Result<ExportedRawPixels, JsError> {
+        let (rgb, full_w, full_h, film, metadata, output_color_space, encoded, vignette) = {
+            let mut state = self.state.borrow_mut();
+            state.source = None;
+            state.tiled_prep = None;
+            state.pipeline = None;
+            if let Some(gpu) = state.gpu.take() {
+                gpu.destroy_device();
+            }
+            state.backend = Rc::new(CpuBackend);
+            let grid = state.grid.take().ok_or_else(|| JsError::new("no export in progress"))?;
+            let rgb = std::mem::take(&mut state.output_rgb);
+            let metadata = state.metadata.take();
+            let (cs, enc, vig) = state
+                .params
+                .as_ref()
+                .map(|p| (p.io.output_color_space.clone(), p.io.output_cctf_encoding, p.vignette))
+                .unwrap_or_else(|| ("sRGB".to_owned(), true, Default::default()));
+            (rgb, grid.full_w, grid.full_h, state.film.clone(), metadata, cs, enc, vig)
+        };
+
+        let crop: Option<Crop> = match crop_json.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(s) => Some(serde_json::from_str(s).map_err(|e| JsError::new(&e.to_string()))?),
+        };
+        let (mut rgb, mut w, mut h) =
+            apply_crop_flip_rotate_rgb8(rgb, full_w, full_h, crop, false, rotation);
+        if !vignette.is_identity() {
+            let encoding = Encoding::new(&output_color_space, encoded);
+            spektrafilm_io::vignette::apply_rgb8(&mut rgb, w, h, &vignette, encoding);
+        }
+        if let Some(bj) = border_json.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let spec: BorderSpec = serde_json::from_str(bj).map_err(|e| JsError::new(&e.to_string()))?;
+            let style: BorderStyle = spec.style.parse().map_err(js_error)?;
+            let (bordered, bw, bh) = spektrafilm_io::border::add_border_rgb8_with(
+                &rgb, w, h, style, &spec.options, &film, &load_data_image,
+            )
+            .map_err(js_error)?;
+            drop(rgb);
+            if spec.instagram {
+                let (ig, iw, ih) = spektrafilm_io::border::extend_for_instagram_rgb8(
+                    &bordered, bw, bh, style, &spec.options,
+                );
+                drop(bordered);
+                rgb = ig;
+                w = iw;
+                h = ih;
+            } else {
+                rgb = bordered;
+                w = bw;
+                h = bh;
+            }
+        }
+
+        let space = spektrafilm_math::colorspace::RgbColourspace::output(&output_color_space);
+        let icc = spektrafilm_io::icc::profile(space, !encoded);
+        let exif = metadata
+            .unwrap_or_default()
+            .to_exif_blob(w, h)
+            .map_err(js_error)?;
+        let nclx = spektrafilm_io::heic::nclx_for_output(space.name, !encoded)
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        let (out_depth, pixels) = if bit_depth == 10 {
+            let u10_bytes: Vec<u8> = rgb
+                .into_iter()
+                .flat_map(|v| {
+                    let s = ((u32::from(v) * 1023 + 127) / 255) as u16;
+                    s.to_le_bytes()
+                })
+                .collect();
+            (10u8, u10_bytes)
+        } else {
+            (8u8, rgb)
+        };
+
+        Ok(ExportedRawPixels {
+            width: w,
+            height: h,
+            bit_depth: out_depth,
+            memory_mib: (memory_bytes() / (1024.0 * 1024.0)).round() as u32,
+            pixels,
+            icc,
+            exif,
+            nclx,
         })
     }
 }

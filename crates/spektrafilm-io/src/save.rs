@@ -38,9 +38,15 @@ const TIFF_ICC_PROFILE: u16 = 34675;
 pub struct SaveOptions {
     pub jpeg_quality: u8,
     pub copy_metadata: bool,
-    /// Bits per channel, 8 or 16; `None` is the format's default: 16 for
-    /// TIFF, 8 for PNG. JPEG is always 8-bit.
+    /// Bits per channel, 8, 10 (HEIC) or 16 (PNG/TIFF); `None` is the format's
+    /// default: 16 for TIFF, 8 for PNG/JPEG/HEIC.
     pub bit_depth: Option<u8>,
+    /// Encode HEIC losslessly (4:4:4 RGB) instead of lossy `jpeg_quality`.
+    #[serde(default)]
+    pub heic_lossless: bool,
+    /// Optional XMP packet embedded on save (currently HEIC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmp: Option<String>,
     /// The colour space the pixels are encoded in, as colour names it (see
     /// `io.output_color_space`). Only its profile is written: the caller
     /// renders or converts the image into it.
@@ -56,6 +62,8 @@ impl Default for SaveOptions {
             jpeg_quality: JPEG_QUALITY,
             copy_metadata: true,
             bit_depth: None,
+            heic_lossless: false,
+            xmp: None,
             color_space: "sRGB".into(),
             linear: false,
         }
@@ -85,6 +93,7 @@ pub fn save_image_with_options(
         Format::Tiff => save_tiff(img, path, metadata, depth, icc),
         Format::Png => save_png(img, path, metadata, depth, icc),
         Format::Jpeg(quality) => save_jpeg(img, path, metadata, quality, icc),
+        Format::Heic { quality, lossless } => save_heic(img, path, metadata, depth, quality, lossless, space.name, options.linear, &icc, options.xmp.as_deref()),
     }
 }
 
@@ -117,11 +126,23 @@ pub fn save_rgb8_with_options(
         }
         Format::Png => write_png_bytes(rgb, width, height, image::ExtendedColorType::Rgb8, path, metadata, icc),
         Format::Jpeg(quality) => write_jpeg_bytes(rgb, width, height, path, metadata, quality, icc),
+        Format::Heic { quality, lossless } => {
+            #[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
+            {
+                crate::heic::save_heic_rgb8(rgb, width, height, path, quality, lossless, space.name, options.linear, &icc, metadata, options.xmp.as_deref())
+            }
+            #[cfg(not(all(feature = "heif", not(target_arch = "wasm32"))))]
+            {
+                let _ = (quality, lossless, space, icc, metadata);
+                bail!("HEIC encoding is not enabled in this build")
+            }
+        }
     }
 }
 
-/// Save pre-quantized 16-bit RGB samples (`width × height × 3`) as 16-bit PNG
-/// or 16-bit TIFF with EXIF metadata and ICC profile embedding.
+/// Save pre-quantized 16-bit RGB samples (`width × height × 3`) as 16-bit PNG,
+/// 16-bit TIFF, or 10-bit HEIC (scaled cleanly from 16-bit to 10-bit) with EXIF
+/// metadata and ICC profile embedding.
 pub fn save_rgb16_with_options(
     rgb: &[u16],
     width: u32,
@@ -135,7 +156,10 @@ pub fn save_rgb16_with_options(
         "RGB16 buffer size mismatch for {width}x{height}"
     );
     let (format, depth, space) = options.plan(path)?;
-    ensure!(depth == 16, "save_rgb16_with_options requires 16-bit output, got {depth}-bit");
+    ensure!(
+        depth == 16 || (depth == 10 && matches!(format, Format::Heic { .. })),
+        "save_rgb16_with_options requires 16-bit (PNG/TIFF) or 10-bit (HEIC) output, got {depth}-bit"
+    );
     let icc = crate::icc::profile(space, options.linear);
     let metadata = if options.copy_metadata { metadata } else { None };
     match format {
@@ -151,6 +175,18 @@ pub fn save_rgb16_with_options(
             write_png_bytes(&bytes, width, height, image::ExtendedColorType::Rgb16, path, metadata, icc)
         }
         Format::Jpeg(_) => bail!("JPEG is 8-bit only; save 16 bits as PNG or TIFF"),
+        Format::Heic { quality, lossless } => {
+            #[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
+            {
+                let rgb10 = crate::heic::scale_u16_to_u10(rgb);
+                crate::heic::save_heic_rgb10(&rgb10, width, height, path, quality, lossless, space.name, options.linear, &icc, metadata, options.xmp.as_deref())
+            }
+            #[cfg(not(all(feature = "heif", not(target_arch = "wasm32"))))]
+            {
+                let _ = (quality, lossless, space, icc, metadata);
+                bail!("HEIC encoding is not enabled in this build")
+            }
+        }
     }
 }
 
@@ -214,14 +250,15 @@ impl SaveOptions {
             "tif" | "tiff" => (Format::Tiff, 16),
             "png" => (Format::Png, 8),
             "jpg" | "jpeg" => (Format::Jpeg(self.jpeg_quality), 8),
-            _ => bail!("unsupported output format: .{ext} (supported: tiff, png, jpg)"),
+            "heic" | "heif" => (Format::Heic { quality: self.jpeg_quality, lossless: self.heic_lossless }, 8),
+            _ => bail!("unsupported output format: .{ext} (supported: tiff, png, jpg, heic)"),
         };
         let depth = self.bit_depth.unwrap_or(default_depth);
-        ensure!(depth == 8 || depth == 16, "bit depth must be 8 or 16, not {depth}");
-        ensure!(
-            depth == 8 || !matches!(format, Format::Jpeg(_)),
-            "JPEG is 8-bit only; save 16 bits as PNG or TIFF"
-        );
+        match format {
+            Format::Heic { .. } => ensure!(depth == 8 || depth == 10, "HEIC bit depth must be 8 or 10, not {depth}"),
+            Format::Jpeg(_) => ensure!(depth == 8, "JPEG is 8-bit only; save 16 bits as PNG or TIFF"),
+            Format::Png | Format::Tiff => ensure!(depth == 8 || depth == 16, "bit depth must be 8 or 16, not {depth}"),
+        }
         Ok((format, depth, space))
     }
 }
@@ -230,12 +267,20 @@ enum Format {
     Tiff,
     Png,
     Jpeg(u8),
+    Heic { quality: u8, lossless: bool },
 }
 
 fn quantize_u8(img: &ImageBuf) -> Vec<u8> {
     img.data
         .par_iter()
         .map(|&v| (v.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8)
+        .collect()
+}
+
+fn quantize_u10(img: &ImageBuf) -> Vec<u16> {
+    img.data
+        .par_iter()
+        .map(|&v| (v.clamp(0.0, 1.0) * 1023.0).round_ties_even() as u16)
         .collect()
 }
 
@@ -501,6 +546,36 @@ fn save_jpeg(
 ) -> Result<()> {
     let data = quantize_u8(img);
     write_jpeg_bytes(&data, img.width, img.height, path, metadata, quality, icc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_heic(
+    img: &ImageBuf,
+    path: &Path,
+    metadata: Option<&ImageMetadata>,
+    depth: u8,
+    quality: u8,
+    lossless: bool,
+    color_space: &str,
+    linear: bool,
+    icc: &[u8],
+    xmp: Option<&str>,
+) -> Result<()> {
+    #[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
+    {
+        if depth == 10 {
+            let data = quantize_u10(img);
+            crate::heic::save_heic_rgb10(&data, img.width, img.height, path, quality, lossless, color_space, linear, icc, metadata, xmp)
+        } else {
+            let data = quantize_u8(img);
+            crate::heic::save_heic_rgb8(&data, img.width, img.height, path, quality, lossless, color_space, linear, icc, metadata, xmp)
+        }
+    }
+    #[cfg(not(all(feature = "heif", not(target_arch = "wasm32"))))]
+    {
+        let _ = (img, path, metadata, depth, quality, lossless, color_space, linear, icc, xmp);
+        bail!("HEIC encoding is not enabled in this build")
+    }
 }
 
 /// Baseline RGB TIFF, uncompressed, in strips. Written with rawler's TIFF
@@ -975,7 +1050,7 @@ mod tests {
         let err = save_image(&test_image(), Path::new("x.bmp"), None).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "unsupported output format: .bmp (supported: tiff, png, jpg)"
+            "unsupported output format: .bmp (supported: tiff, png, jpg, heic)"
         );
     }
 
@@ -1150,5 +1225,184 @@ mod tests {
         let mem_path = dir.path("mem.jpg");
         std::fs::write(&mem_path, &mem_jpg).unwrap();
         assert_ifd0_300_dpi(&exif_ifd0(&mem_path), "encode_jpeg_rgb8");
+    }
+
+    #[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
+    #[test]
+    fn heic_8bit_and_10bit_roundtrip_with_profiles_and_exif() {
+        let dir = Scratch::new("heic-roundtrip");
+        let (w, h) = (64u32, 48u32);
+        let mut data = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                data.push(x as f32 / (w - 1) as f32);
+                data.push(y as f32 / (h - 1) as f32);
+                data.push((x + y) as f32 / (w + h - 2) as f32);
+            }
+        }
+        let img = ImageBuf::from_data(w, h, data);
+        let mut meta = ImageMetadata::default();
+        meta.make = Some("NegsCam".into());
+        meta.model = Some("Model H".into());
+
+        // 8-bit Display P3 HEIC
+        let p8 = dir.path("out8.heic");
+        let opts8 = SaveOptions {
+            jpeg_quality: 92,
+            bit_depth: Some(8),
+            color_space: "Display P3".into(),
+            ..Default::default()
+        };
+        save_image_with_options(&img, &p8, Some(&meta), &opts8).unwrap();
+        let loaded8 = crate::load_image_colour(
+            &p8,
+            crate::Formats::Any,
+            Default::default(),
+            Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!((loaded8.image.width, loaded8.image.height), (w, h));
+        assert_eq!(loaded8.colour.encoding, "Display P3");
+        let read_meta = crate::metadata::read_metadata(&p8).expect("HEIC EXIF");
+        assert_eq!(read_meta.make.as_deref(), Some("NegsCam"));
+        assert_eq!(read_meta.model.as_deref(), Some("Model H"));
+
+        // 10-bit ProPhoto RGB HEIC (via save_image_with_options & save_rgb16_with_options)
+        let p10 = dir.path("out10.heic");
+        let opts10 = SaveOptions {
+            jpeg_quality: 95,
+            bit_depth: Some(10),
+            color_space: "ProPhoto RGB".into(),
+            ..Default::default()
+        };
+        save_image_with_options(&img, &p10, Some(&meta), &opts10).unwrap();
+        let raw10 = negs_libheif::decode(&std::fs::read(&p10).unwrap()).unwrap();
+        assert_eq!(raw10.bit_depth, 10);
+        assert!(raw10.icc.is_some());
+
+        let p10_rgb16 = dir.path("out10_rgb16.heic");
+        let rgb16 = quantize_u16(&img);
+        save_rgb16_with_options(&rgb16, w, h, &p10_rgb16, Some(&meta), &opts10).unwrap();
+        let raw10_b = negs_libheif::decode(&std::fs::read(&p10_rgb16).unwrap()).unwrap();
+        assert_eq!(raw10_b.bit_depth, 10);
+
+        // Lossless 10-bit sRGB HEIC
+        let pll = dir.path("lossless10.heic");
+        let opts_ll = SaveOptions {
+            bit_depth: Some(10),
+            heic_lossless: true,
+            color_space: "sRGB".into(),
+            ..Default::default()
+        };
+        save_image_with_options(&img, &pll, Some(&meta), &opts_ll).unwrap();
+        let loaded_ll = crate::load_image_colour(
+            &pll,
+            crate::Formats::Any,
+            Default::default(),
+            Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!((loaded_ll.image.width, loaded_ll.image.height), (w, h));
+
+        // Invalid bit depths rejected
+        assert!(SaveOptions { bit_depth: Some(16), ..Default::default() }.check(&dir.path("bad.heic")).is_err());
+        assert!(SaveOptions { bit_depth: Some(10), ..Default::default() }.check(&dir.path("bad.png")).is_err());
+        assert!(SaveOptions { bit_depth: Some(10), ..Default::default() }.check(&dir.path("bad.jpg")).is_err());
+    }
+
+    #[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
+    #[test]
+    fn heic_10bit_hdr_pq_and_hlg_roundtrip() {
+        let dir = Scratch::new("heic-hdr");
+        let (w, h) = (32u32, 32u32);
+        let pq_m1: f64 = 2610.0 / 16384.0;
+        let pq_m2: f64 = 2523.0 / 4096.0 * 128.0;
+        let pq_c1: f64 = 3424.0 / 4096.0;
+        let pq_c2: f64 = 2413.0 / 4096.0 * 32.0;
+        let pq_c3: f64 = 2392.0 / 4096.0 * 32.0;
+        let pq_code = |nits: f64| -> u16 {
+            let y = (nits / 10000.0).powf(pq_m1);
+            (((pq_c1 + pq_c2 * y) / (1.0 + pq_c3 * y)).powf(pq_m2) * 1023.0).round() as u16
+        };
+
+        // Top half: 203 cd/m² (diffuse white -> ~1.0 linear); bottom half: 1000 cd/m² (~4.926 linear).
+        let mut pq_px = Vec::with_capacity((w * h * 3) as usize);
+        let c_white = pq_code(203.0);
+        let c_peak = pq_code(1000.0);
+        for y in 0..h {
+            let v = if y < h / 2 { c_white } else { c_peak };
+            for _ in 0..w {
+                pq_px.extend_from_slice(&[v, v, v]);
+            }
+        }
+        let pq_bytes = negs_libheif::encode(negs_libheif::EncodeInput {
+            pixels: negs_libheif::EncodePixels::Rgb10(&pq_px),
+            width: w,
+            height: h,
+            quality: 100,
+            lossless: true,
+            nclx: Some([9, 16, 0, 1]), // BT.2020 PQ RGB full-range
+            icc: None,
+            exif: None,
+            xmp: None,
+        })
+        .unwrap();
+        let pq_path = dir.path("hdr_pq.heic");
+        std::fs::write(&pq_path, &pq_bytes).unwrap();
+        let pq_loaded = crate::load_image_colour(
+            &pq_path,
+            crate::Formats::Any,
+            Default::default(),
+            Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(pq_loaded.colour.source, crate::colour::InputSource::HeifNclx);
+        assert!(pq_loaded.colour.encoding.contains("PQ (HDR)"), "{}", pq_loaded.colour.encoding);
+        let top_idx = ((h / 4) * w + w / 2) as usize * 3;
+        let bot_idx = ((3 * h / 4) * w + w / 2) as usize * 3;
+        let top_l = pq_loaded.image.data[top_idx] as f64;
+        let bot_l = pq_loaded.image.data[bot_idx] as f64;
+        assert!((top_l - 1.0).abs() < 0.08, "PQ diffuse white got {top_l}");
+        assert!(bot_l > 4.0 && bot_l < 5.6, "PQ 1000-nit highlight got {bot_l}");
+
+        // HLG: signal 0.75 (code 767) -> ~1.0 linear; signal 1.0 (code 1023) -> >1.0 linear.
+        let mut hlg_px = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            let v = if y < h / 2 { 767u16 } else { 1023u16 };
+            for _ in 0..w {
+                hlg_px.extend_from_slice(&[v, v, v]);
+            }
+        }
+        let hlg_bytes = negs_libheif::encode(negs_libheif::EncodeInput {
+            pixels: negs_libheif::EncodePixels::Rgb10(&hlg_px),
+            width: w,
+            height: h,
+            quality: 100,
+            lossless: true,
+            nclx: Some([9, 18, 0, 1]), // BT.2020 HLG RGB full-range
+            icc: None,
+            exif: None,
+            xmp: None,
+        })
+        .unwrap();
+        let hlg_path = dir.path("hdr_hlg.heic");
+        std::fs::write(&hlg_path, &hlg_bytes).unwrap();
+        let hlg_loaded = crate::load_image_colour(
+            &hlg_path,
+            crate::Formats::Any,
+            Default::default(),
+            Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(hlg_loaded.colour.source, crate::colour::InputSource::HeifNclx);
+        assert!(hlg_loaded.colour.encoding.contains("HLG (HDR)"), "{}", hlg_loaded.colour.encoding);
+        let hlg_top = hlg_loaded.image.data[top_idx] as f64;
+        let hlg_bot = hlg_loaded.image.data[bot_idx] as f64;
+        assert!((hlg_top - 1.0).abs() < 0.08, "HLG diffuse white got {hlg_top}");
+        assert!(hlg_bot > 4.0, "HLG peak highlight got {hlg_bot}");
     }
 }

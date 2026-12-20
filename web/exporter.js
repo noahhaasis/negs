@@ -5,6 +5,7 @@
 
 import { fetchFailed } from "./engine.js";
 import { threadPool } from "./pool.js";
+import { isHeifBytes, decodeHeif, encodeHeif } from "./heif.js";
 
 const pool = threadPool();
 
@@ -16,7 +17,7 @@ async function fetchData(wasm, paths) {
   }));
 }
 
-onmessage = async ({ data: { threads, useGpu, bytes, film, paper, params, whiteBalance, autoexposureEv, crop, rotation, border, quality = 92 } }) => {
+onmessage = async ({ data: { threads, useGpu, bytes, film, paper, params, whiteBalance, autoexposureEv, crop, rotation, border, quality = 92, format = "jpeg", bitDepth = 8, lossless = false } }) => {
   let wasm, exporter;
   try {
     const started = performance.now();
@@ -39,7 +40,17 @@ onmessage = async ({ data: { threads, useGpu, bytes, film, paper, params, whiteB
     }
 
     postMessage({ progress: { stage: "decode" } });
-    const plan = exporter.start(bytes, whiteBalance, autoexposureEv);
+    let plan;
+    if (isHeifBytes(bytes)) {
+      const heif = await decodeHeif(bytes);
+      plan = exporter.startPredecoded(
+        heif.pixels, heif.bitDepth, heif.width, heif.height,
+        heif.icc ?? undefined, heif.nclx ?? undefined, heif.exif ?? undefined,
+        autoexposureEv,
+      );
+    } else {
+      plan = exporter.start(bytes, whiteBalance, autoexposureEv);
+    }
     let width, height, totalTiles, tileWidth, tileHeight, halo, sourceKind, memoryMiB;
     try {
       ({ width, height, totalTiles, tileWidth, tileHeight, halo, sourceKind, memoryMiB } = plan);
@@ -56,21 +67,44 @@ onmessage = async ({ data: { threads, useGpu, bytes, film, paper, params, whiteB
     }
 
     postMessage({ progress: { stage: "encode", width, height } });
-    const out = exporter.finishJpeg(cropJson, rotation ?? 0, borderJson, quality);
-    let jpeg, outWidth, outHeight, finalMemoryMiB;
-    try {
-      outWidth = out.width;
-      outHeight = out.height;
-      finalMemoryMiB = out.memoryMiB;
-      jpeg = out.takeJpeg();
-    } finally { out.free(); }
+    let encodedBytes, outWidth, outHeight, finalMemoryMiB;
+    if (format === "heic") {
+      const raw = exporter.finishRawPixels(bitDepth === 10 ? 10 : 8, cropJson, rotation ?? 0, borderJson);
+      let pixels, icc, exif, nclx, rawDepth;
+      try {
+        outWidth = raw.width;
+        outHeight = raw.height;
+        rawDepth = raw.bitDepth;
+        finalMemoryMiB = raw.memoryMiB;
+        pixels = raw.takePixels();
+        icc = raw.takeIcc();
+        exif = raw.takeExif();
+        nclx = raw.takeNclx();
+      } finally { raw.free(); }
+      encodedBytes = await encodeHeif({
+        pixels, width: outWidth, height: outHeight, bitDepth: rawDepth,
+        quality, lossless,
+        icc: icc.length ? icc : null,
+        exif: exif.length ? exif : null,
+        nclx: nclx.length === 4 ? nclx : null,
+      });
+    } else {
+      const out = exporter.finishJpeg(cropJson, rotation ?? 0, borderJson, quality);
+      try {
+        outWidth = out.width;
+        outHeight = out.height;
+        finalMemoryMiB = out.memoryMiB;
+        encodedBytes = out.takeJpeg();
+      } finally { out.free(); }
+    }
 
     exporter.free();
     exporter = null;
     pool.end(wasm);
     postMessage({
       result: {
-        jpeg,
+        jpeg: encodedBytes,
+        format,
         width: outWidth,
         height: outHeight,
         backend,
@@ -82,7 +116,7 @@ onmessage = async ({ data: { threads, useGpu, bytes, film, paper, params, whiteB
         memoryMiB: finalMemoryMiB,
         elapsedMs: performance.now() - started,
       },
-    }, [jpeg.buffer]);
+    }, [encodedBytes.buffer]);
   } catch (e) {
     try { exporter?.free(); } catch {}
     pool.end(wasm);

@@ -52,6 +52,10 @@ pub fn reference(source: &Path, raw: bool, read: Option<Result<CameraPreview>>, 
 /// engine drops alpha and reads untagged floats as linear.
 pub fn file_reference(path: &Path, expected: (u32, u32)) -> Result<Vec<u8>> {
     const UNREADABLE: &str = "The photograph couldn’t be read for matching.";
+    if spektrafilm_io::heic::is_heic_path(path) {
+        let rgb = spektrafilm_io::brightness::file_reference(path, expected)?;
+        return encoded(rgb, UNREADABLE);
+    }
     match pixel_kind(path) {
         Some(Kind { alpha: true, .. }) => return unusable("Transparent images can’t be matched."),
         Some(Kind { float: true, .. }) => return unusable("Floating-point images can’t be matched."),

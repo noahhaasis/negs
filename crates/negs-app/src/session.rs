@@ -221,7 +221,13 @@ pub struct Preferences {
     pub color_space: String,
     pub png_bit_depth: u32,
     pub tiff_bit_depth: u32,
+    #[serde(default = "default_heic_bit_depth")]
+    pub heic_bit_depth: u32,
     pub jpeg_quality: u32,
+    #[serde(default = "default_heic_quality")]
+    pub heic_quality: u32,
+    #[serde(default)]
+    pub heic_lossless: bool,
     pub last_save_folder: Option<PathBuf>,
     /// `WINDOWPLACEMENT` of the editor: show command and normal rectangle in
     /// workspace coordinates.
@@ -352,6 +358,14 @@ pub const DEFAULT_FAVORITE_FILMS: [&str; 4] = ["kodak_gold_200", "kodak_portra_4
 /// to the controls.
 pub const SCOPE_HEIGHTS: (f64, f64) = (88.0, 420.0);
 
+fn default_heic_bit_depth() -> u32 {
+    10
+}
+
+fn default_heic_quality() -> u32 {
+    90
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -372,7 +386,10 @@ impl Default for Preferences {
             color_space: "sRGB".into(),
             png_bit_depth: 8,
             tiff_bit_depth: 16,
+            heic_bit_depth: 10,
             jpeg_quality: 95,
+            heic_quality: 90,
+            heic_lossless: false,
             last_save_folder: None,
             window: None,
             window_pixels: None,

@@ -660,9 +660,20 @@ mod backend {
     }
 }
 
-pub use backend::{com_thread, decode_file, decode_jpeg};
+pub use backend::{com_thread, decode_jpeg};
 #[cfg(windows)]
 pub(crate) use backend::factory;
+
+/// Decode a non-RAW image file for previews, thumbnails, or Show Original.
+/// HEIC/HEIF/HIF always go through `spektrafilm-io`'s bundled `libheif` so
+/// Windows, macOS, and Linux behave identically (including 10-bit and HDR).
+pub fn decode_file(path: &Path, max_pixels: u32, color_managed: bool) -> Result<Decoded> {
+    if spektrafilm_io::heic::is_heic_path(path) {
+        let (rgba, width, height, full_w, full_h) = spektrafilm_io::heic::decode_thumbnail_rgba(path, max_pixels)?;
+        return Ok(Decoded { rgba, width, height, full: Size::new(full_w as f64, full_h as f64) });
+    }
+    backend::decode_file(path, max_pixels, color_managed)
+}
 
 /// Windows compatibility aliases.
 #[cfg(windows)]
@@ -776,6 +787,10 @@ pub fn header_ratio(path: &Path) -> Option<f64> {
         let previews = crate::embedded_preview::find(path)?;
         previews.orientation?;
         return previews.ratio();
+    }
+    if spektrafilm_io::heic::is_heic_path(path) {
+        let (w, h) = spektrafilm_io::heic::probe_dimensions(path).ok()?;
+        return (w > 0 && h > 0).then_some(w as f64 / h as f64);
     }
     backend::non_raw_header_ratio(path)
 }
@@ -901,5 +916,57 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn heic_thumbnail_header_brightness_and_xmp_rating_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("negs-heic-app-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.heic");
+
+        let (w, h) = (96u32, 64u32);
+        let mut data = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                data.push(x as f32 / (w - 1) as f32);
+                data.push(y as f32 / (h - 1) as f32);
+                data.push((x + y) as f32 / (w + h - 2) as f32);
+            }
+        }
+        let img = spektrafilm_math::image::ImageBuf::from_data(w, h, data);
+        let opts = spektrafilm_io::save::SaveOptions {
+            jpeg_quality: 92,
+            bit_depth: Some(10),
+            color_space: "Display P3".into(),
+            ..Default::default()
+        };
+        spektrafilm_io::save::save_image_with_options(&img, &path, None, &opts).unwrap();
+
+        // Thumbnail & header ratio via bundled libheif
+        let ratio = header_ratio(&path).expect("HEIC header ratio");
+        assert!((ratio - 1.5).abs() < 0.01, "ratio={ratio}");
+        let thumb = decode_file(&path, 64, true).expect("HEIC thumbnail decode");
+        assert_eq!((thumb.width, thumb.height), (64, 43));
+        assert_eq!(thumb.full, Size::new(96.0, 64.0));
+
+        // Brightness reference works on HEIC (kept at <= LONG_SIDE=512).
+        let ref_png = crate::brightness::file_reference(&path, (w, h)).expect("HEIC brightness ref");
+        let ref_img = image::load_from_memory(&ref_png).unwrap();
+        assert_eq!((ref_img.width(), ref_img.height()), (w, h));
+
+        // XMP rating insert (4) and replace (-1) both stay valid for libheif
+        let inserted = negs_library::xmp::embed_in_file(&path, 4).expect("embed rating 4");
+        assert!(inserted);
+        assert_eq!(negs_library::xmp::read_rating(&std::fs::read(&path).unwrap()), Some(4));
+        let dec1 = spektrafilm_io::load_image_colour(&path, spektrafilm_io::Formats::Any, Default::default(), Default::default(), &Default::default()).unwrap();
+        assert_eq!((dec1.image.width, dec1.image.height), (w, h));
+
+        let replaced = negs_library::xmp::embed_in_file(&path, -1).expect("replace rating -1");
+        assert!(replaced);
+        assert_eq!(negs_library::xmp::read_rating(&std::fs::read(&path).unwrap()), Some(-1));
+        let dec2 = spektrafilm_io::load_image_colour(&path, spektrafilm_io::Formats::Any, Default::default(), Default::default(), &Default::default()).unwrap();
+        assert_eq!((dec2.image.width, dec2.image.height), (w, h));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

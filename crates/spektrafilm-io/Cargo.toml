@@ -5,12 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["apple-raw", "libraw"]
+default = ["apple-raw", "libraw", "heif"]
 # Only compiled/linked on macOS. Disable for a portable rawler-only build.
 apple-raw = []
 # LibRaw (C++, vendor/libraw) for RAWs rawler can't decode. Never built for
 # the browser (wasm32): the dependency is native-only.
 libraw = ["dep:negs-libraw"]
+# libheif + libde265 + x265 (C++, vendor/) for native HEIC/HEIF/HIF import and
+# 8/10-bit export. Never built for the browser (wasm32): native-only.
+heif = ["dep:negs-libheif"]
 precision-f64 = ["spektrafilm-math/precision-f64"]
 
 [dependencies]
@@ -26,6 +29,7 @@ ab_glyph = "0.2.32"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 negs-libraw = { workspace = true, optional = true }
+negs-libheif = { workspace = true, optional = true }
 
 [build-dependencies]
 cc = "1"

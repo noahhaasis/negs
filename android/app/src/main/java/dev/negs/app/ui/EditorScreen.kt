@@ -369,7 +369,7 @@ private fun EmptyState(editor: Editor, open: () -> Unit, browse: () -> Unit, mod
             else -> {
                 Text(tr("Develop a photo on film"), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 Text(
-                    tr("Open a RAW, JPEG, PNG or TIFF. It stays on your phone."),
+                    tr("Open a RAW, JPEG, HEIC, PNG or TIFF. It stays on your phone."),
                     color = Palette.muted, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp, bottom = 16.dp),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

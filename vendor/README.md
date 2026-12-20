@@ -118,3 +118,47 @@ focus grab does on every click. GPUI 0.3.0 does the same.
 To update: take the new crate from `~/.cargo/registry/src/*/gpui-*`, drop
 `examples` and the `[[example]]` tables, and carry the `Negs:` changes over
 (or drop one once GPUI does the same).
+
+## libde265 1.1.3
+
+[libde265](https://github.com/strukturag/libde265) by struktur AG (LGPL-3.0, see
+`libde265/COPYING`), from GitHub at tag `v1.1.3` (`ba62bf4cfb3242f3bf0a45617ff09e35236e4d82`).
+`crates/negs-libheif` compiles the portable C++ fallback decoder (no x86/ARM
+assembly) with the `cc` crate so every platform decodes HEIC/HEIF identically
+without system libraries or OS codec packs.
+
+Kept: `libde265/` root sources and headers, `extra/win32cond.{c,h}`, `COPYING`,
+`AUTHORS`, `README.md`. Left out: SIMD subdirs, encoder, tools, tests, docs,
+and build files.
+
+## x265 4.1
+
+[x265](https://bitbucket.org/multicoreware/x265_git) by MulticoreWare (GPL-2.0+,
+see `x265/COPYING`), from Bitbucket at tag `4.1` (`1d117bed4747758b51bd2c124d738527e30392cb`).
+`crates/negs-libheif` compiles both 8-bit (`EXPORT_C_API=1`, `LINKED_10BIT=1`)
+and 10-bit (`EXPORT_C_API=0`, `X265_NS=x265_10bit`) C++ encoders with
+`ENABLE_ASSEMBLY=0` so 8-bit and 10-bit HEIC export work uniformly across
+Windows, macOS, Linux, and Android.
+
+Kept: `source/common/` root files, `source/encoder/` root files,
+`source/dynamicHDR10/hdr10plus.h` (included by `encoder.h`), `source/x265.h`,
+`source/x265_config.h.in`, `COPYING`. Left out: assembly subdirs (`x86`, `arm`,
+`aarch64`, `ppc`), tests, CLI, and docs.
+
+## libheif 1.23.7
+
+[libheif](https://github.com/strukturag/libheif) by struktur AG (LGPL-3.0, see
+`libheif/COPYING`), from GitHub at tag `v1.23.7` (`12a259a5882dd99d45ec5fc77e296a3b620d1e2e`).
+`crates/negs-libheif` compiles core libheif statically with built-in
+`decoder_libde265` and `encoder_x265` plugins (`ENABLE_PLUGIN_LOADING=0`, no
+uncompressed codec, no experimental API).
+
+Kept: `libheif/` core (including `plugins_{windows,unix}.h`), `api/`
+(including `heif_experimental.h`, excluded `.cc`), `codecs/` (plus
+`codecs/uncompressed/*.h` headers only), `color-conversion/`, `image/`,
+`image-items/` (excluding `unc_image.cc`), `sequences/`,
+`plugins/{decoder_libde265,encoder_x265}.{cc,h}`,
+`plugins/{nalu_utils,encoder_mask}.{h,cc}`, `plugins/encoder_input_check.h`,
+`COPYING`, `README.md`. Left out: dynamic plugin loaders (`.cc`),
+`codecs/uncompressed/*.cc`, other codec plugins, examples, tests, docs,
+fuzzers, and build files.

@@ -78,7 +78,9 @@ def main():
     report["build"] = plist["CFBundleVersion"]
     require((framework / "Versions/B/Sparkle").is_file(), "Sparkle library missing")
     for name, source in [("OFL-Newsreader.txt", "app/fonts/OFL-Newsreader.txt"), ("rawler-LICENSE.txt", "vendor/rawler/LICENSE"), ("LibRaw-LICENSE.LGPL.txt", "vendor/libraw/LICENSE.LGPL"),
-                         ("LibRaw-LICENSE.CDDL.txt", "vendor/libraw/LICENSE.CDDL"), ("LibRaw-COPYRIGHT.txt", "vendor/libraw/COPYRIGHT")]:
+                         ("LibRaw-LICENSE.CDDL.txt", "vendor/libraw/LICENSE.CDDL"), ("LibRaw-COPYRIGHT.txt", "vendor/libraw/COPYRIGHT"),
+                         ("libheif-COPYING.txt", "vendor/libheif/COPYING"), ("libde265-COPYING.txt", "vendor/libde265/COPYING"),
+                         ("x265-COPYING.txt", "vendor/x265/COPYING")]:
         bundled = app / "Contents/Resources" / name
         require(bundled.is_file() and sha(bundled) == sha(ROOT / source), f"missing or stale licence: {name}")
     require(plist.get("NSAccentColorName") == "AccentColor", "the accent colour isn't named in Info.plist")

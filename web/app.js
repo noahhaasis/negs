@@ -20,6 +20,7 @@ import { fetchFailed } from "./engine.js";
 import { DEFAULT_SAMPLE, createSamplePicker } from "./samples.js";
 import { createPresets } from "./preset-ui.js";
 import { RAW_WB_PATH, createSourceQueue, isRawColour, sameWb } from "./raw-wb.js";
+import { encodeHeif } from "./heif.js";
 import { createTutorial } from "./tutorial.js";
 import { tr, lang } from "./i18n.mjs";
 
@@ -2731,7 +2732,15 @@ let lastFullExport = null;
 
 // Full-resolution tiled export in a short-lived worker (`web/exporter.js`):
 // used on touch devices when exporting larger than the 4.4 MP working copy.
+function selectedExportFormat() {
+  const value = $("export-format")?.value || "jpeg";
+  if (value === "heic10") return { format: "heic", bitDepth: 10, ext: "heic", mime: "image/heic", quality: 92 };
+  if (value === "heic8") return { format: "heic", bitDepth: 8, ext: "heic", mime: "image/heic", quality: 92 };
+  return { format: "jpeg", bitDepth: 8, ext: "jpg", mime: "image/jpeg", quality: 92 };
+}
+
 async function exportFullTiled() {
+  const fmt = selectedExportFormat();
   if (cropSession) throw new Error(tr("Apply or cancel the crop before exporting"));
   do await sourceReady(); while (!sourceCurrent());
   const settings = structuredClone(crop), turn = rotation();
@@ -2758,7 +2767,7 @@ async function exportFullTiled() {
         } else if (progress.stage === "render") {
           showMessage(tr("Exporting {width}×{height} ({done}/{total})…", { width: progress.width, height: progress.height, done: progress.done, total: progress.total }));
         } else if (progress.stage === "encode") {
-          showMessage(tr("Encoding {width}×{height} JPEG…", { width: progress.width, height: progress.height }));
+          showMessage(tr(fmt.format === "heic" ? "Encoding {width}×{height} HEIC…" : "Encoding {width}×{height} JPEG…", { width: progress.width, height: progress.height }));
         }
         return;
       }
@@ -2784,7 +2793,9 @@ async function exportFullTiled() {
       crop: settings,
       rotation: turn,
       border: borderSpec,
-      quality: 92,
+      quality: fmt.quality,
+      format: fmt.format,
+      bitDepth: fmt.bitDepth,
     });
   }).finally(() => {
     panics.close();
@@ -2796,6 +2807,7 @@ async function exportJpeg() {
   if (!photo || exporting || cropSession) return;
   exporting = true;
   const edit = editKey();
+  const fmt = selectedExportFormat();
   const useTiledFull = fullExportActive() && (photo.keptWidth < photo.width || photo.keptHeight < photo.height);
   $("export").disabled = true;
   showMessage(tr("Rendering {width}×{height} for export…", { width: photo.exportWidth, height: photo.exportHeight }));
@@ -2813,22 +2825,45 @@ async function exportJpeg() {
         sourceKind: res.sourceKind, totalTiles: res.totalTiles, tileWidth: res.tileWidth,
         tileHeight: res.tileHeight, halo: res.halo, memoryMiB: res.memoryMiB, elapsedMs: res.elapsedMs,
       };
-      console.log(`exported full ${res.width}×${res.height} (${res.sourceKind}, ${res.totalTiles} tiles ${res.tileWidth}×${res.tileHeight} halo ${res.halo}, ${res.backend}) in ${res.elapsedMs.toFixed(0)} ms, ${res.memoryMiB} MiB, ${(res.jpeg.length / 2 ** 20).toFixed(2)} MiB JPEG`);
-      blob = new Blob([res.jpeg], { type: "image/jpeg" });
+      console.log(`exported full ${res.width}×${res.height} (${res.sourceKind}, ${res.totalTiles} tiles ${res.tileWidth}×${res.tileHeight} halo ${res.halo}, ${res.backend}) in ${res.elapsedMs.toFixed(0)} ms, ${res.memoryMiB} MiB, ${(res.jpeg.length / 2 ** 20).toFixed(2)} MiB ${fmt.format.toUpperCase()}`);
+      blob = new Blob([res.jpeg], { type: fmt.mime });
     } else {
       const r = await exportRender();
-      const canvas = new OffscreenCanvas(r.width, r.height);
-      try {
-        canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(r.rgba.buffer, r.rgba.byteOffset, r.rgba.length), r.width, r.height), 0, 0);
-        blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.92 });
-      } finally {
-        // The JPEG owns its encoded bytes now. Release the full export-sized
-        // backing store even if encoding failed, rather than wait for page GC.
-        canvas.width = canvas.height = 1;
+      if (fmt.format === "heic") {
+        const pxCount = r.width * r.height;
+        let pixels;
+        if (fmt.bitDepth === 10) {
+          const u16 = new Uint16Array(pxCount * 3);
+          for (let i = 0, j = 0; i < r.rgba.length; i += 4, j += 3) {
+            u16[j] = ((r.rgba[i] * 1023 + 127) / 255) | 0;
+            u16[j + 1] = ((r.rgba[i + 1] * 1023 + 127) / 255) | 0;
+            u16[j + 2] = ((r.rgba[i + 2] * 1023 + 127) / 255) | 0;
+          }
+          pixels = new Uint8Array(u16.buffer);
+        } else {
+          pixels = new Uint8Array(pxCount * 3);
+          for (let i = 0, j = 0; i < r.rgba.length; i += 4, j += 3) {
+            pixels[j] = r.rgba[i];
+            pixels[j + 1] = r.rgba[i + 1];
+            pixels[j + 2] = r.rgba[i + 2];
+          }
+        }
+        const heicBytes = await encodeHeif({ pixels, width: r.width, height: r.height, bitDepth: fmt.bitDepth, quality: fmt.quality });
+        blob = new Blob([heicBytes], { type: fmt.mime });
+      } else {
+        const canvas = new OffscreenCanvas(r.width, r.height);
+        try {
+          canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(r.rgba.buffer, r.rgba.byteOffset, r.rgba.length), r.width, r.height), 0, 0);
+          blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.92 });
+        } finally {
+          // The JPEG owns its encoded bytes now. Release the full export-sized
+          // backing store even if encoding failed, rather than wait for page GC.
+          canvas.width = canvas.height = 1;
+        }
       }
     }
-    const name = `${photo.name.replace(/\.[^.]+$/, "")}-${state.film}.jpg`;
-    const file = new File([blob], name, { type: "image/jpeg" });
+    const name = `${photo.name.replace(/\.[^.]+$/, "")}-${state.film}.${fmt.ext}`;
+    const file = new File([blob], name, { type: fmt.mime });
     // A home-screen app on iOS has no downloads; the share sheet saves to
     // Photos or Files. Sharing needs a fresh tap, which the render outlasted.
     if (IOS && standalone() && navigator.canShare?.({ files: [file] })) {

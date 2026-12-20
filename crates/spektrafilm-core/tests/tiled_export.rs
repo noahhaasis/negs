@@ -495,3 +495,74 @@ fn export_source_open_path_matches_load_image_colour_on_bundled_dng() {
         }
     }
 }
+
+#[test]
+fn tiled_export_heic_input_to_10bit_heic() {
+    let tmp = std::env::temp_dir().join(format!("negs-tiled-heic-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let input_path = tmp.join("in.heic");
+    let output_path = tmp.join("out10.heic");
+
+    let (w, h) = (96u32, 64u32);
+    let img = synthetic_scene(w, h);
+    save_image_with_options(
+        &img,
+        &input_path,
+        None,
+        &SaveOptions { jpeg_quality: 95, bit_depth: Some(8), color_space: "sRGB".into(), ..SaveOptions::default() },
+    )
+    .unwrap();
+
+    let data = data_dir();
+    let mut params = RuntimeParams::default();
+    params.io.output_color_space = "Display P3".into();
+    params.film_render.grain.active = false;
+    params.film_render.halation.active = false;
+
+    let backend = CpuBackend;
+    let save_options = SaveOptions {
+        jpeg_quality: 92,
+        bit_depth: Some(10),
+        color_space: "Display P3".into(),
+        ..SaveOptions::default()
+    };
+    let report = export_tiled_to_file(
+        &input_path,
+        &output_path,
+        "kodak_gold_200",
+        "kodak_portra_endura",
+        params.clone(),
+        ExportFinish {
+            post: params.post.clone(),
+            vignette: params.vignette,
+            crop: None,
+            crop_after_post: true,
+            flip: false,
+            rotate_cw: 0,
+            border: None,
+            border_options: BorderOptions::default(),
+            instagram: false,
+            fit: None,
+            save_options,
+        },
+        &data,
+        &backend,
+        4096,
+        DEFAULT_MAX_TILE_HALO,
+    )
+    .unwrap();
+    assert_eq!((report.output_width, report.output_height), (w, h));
+    assert!(output_path.exists());
+    let loaded = spektrafilm_io::load_image_colour(
+        &output_path,
+        spektrafilm_io::Formats::Any,
+        Default::default(),
+        Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!((loaded.image.width, loaded.image.height), (w, h));
+    assert_eq!(loaded.colour.encoding, "Display P3");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

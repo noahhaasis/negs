@@ -6,6 +6,7 @@
 // doesn't wait for the module to compile.
 
 import { threadPool } from "./pool.js";
+import { isHeifBytes, decodeHeif } from "./heif.js";
 
 // rayon's pool workers, ended with this one as web/worker.js ends them:
 // Safari keeps a terminated worker waiting in `memory.atomic.wait`, and so
@@ -40,12 +41,25 @@ onmessage = async ({ data: { dispose, threads, bytes, maxDim, maxPixels, rawDeve
     const module = await wasm;
     const t = performance.now();
     if (reference) {
-      const made = reference.raw
-        ? module.cameraReference(bytes, reference.width, reference.height)
-        : module.fileReference(bytes, reference.width, reference.height);
+      let made;
+      if (!reference.raw && isHeifBytes(bytes)) {
+        const heif = await decodeHeif(bytes);
+        made = module.fileReferencePredecoded(heif.pixels, heif.bitDepth, heif.width, heif.height, heif.icc ?? undefined, heif.nclx ?? undefined, reference.width, reference.height);
+      } else {
+        made = reference.raw
+          ? module.cameraReference(bytes, reference.width, reference.height)
+          : module.fileReference(bytes, reference.width, reference.height);
+      }
       const pixels = made.takePixels();
       message = [{ result: { pixels, width: made.width, height: made.height, ms: performance.now() - t } }, [pixels.buffer]];
       made.free();
+    } else if (isHeifBytes(bytes)) {
+      const heif = await decodeHeif(bytes);
+      const decoded = module.decodePredecoded(heif.pixels, heif.bitDepth, heif.width, heif.height, heif.icc ?? undefined, heif.nclx ?? undefined, maxDim, maxPixels);
+      const pixels = decoded.takePixels();
+      message = [{ result: { pixels, width: decoded.width, height: decoded.height, fullWidth: decoded.fullWidth, fullHeight: decoded.fullHeight,
+        colour: decoded.colour, bounded: false, decodeMs: performance.now() - t, readyMs, memoryMiB: Math.round(module.memoryBytes() / 2 ** 20) } }, [pixels.buffer]];
+      decoded.free();
     } else {
       // Use bounded banded Bayer develop automatically for >40 MP Bayer RAWs
       // unless ?rawDevelop=legacy is explicitly requested.

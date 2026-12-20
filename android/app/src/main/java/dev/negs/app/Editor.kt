@@ -851,7 +851,12 @@ class Editor(app: Application) : AndroidViewModel(app) {
         return ExportOptions(
             format = ExportFormat.of(prefs.getString("exportFormat", null)),
             jpegQuality = prefs.getInt("exportJpegQuality", 92).coerceIn(1, 100),
-            bitDepth = if (prefs.getInt("exportBitDepth", 8) == 16) 16 else 8,
+            bitDepth = when (prefs.getInt("exportBitDepth", 8)) {
+                16 -> 16
+                10 -> 10
+                else -> 8
+            },
+            heicLossless = prefs.getBoolean("exportHeicLossless", false),
             longEdgePx = longEdge,
             colorSpace = ExportColorSpace.of(prefs.getString("exportColorSpace", null)),
             copyMetadata = prefs.getBoolean("exportCopyMetadata", true),
@@ -863,6 +868,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
             .putString("exportFormat", options.format.id)
             .putInt("exportJpegQuality", options.jpegQuality.coerceIn(1, 100))
             .putInt("exportBitDepth", options.bitDepth)
+            .putBoolean("exportHeicLossless", options.heicLossless)
             .putInt("exportLongEdgePx", options.longEdgePx ?: 0)
             .putString("exportColorSpace", options.colorSpace.id)
             .putBoolean("exportCopyMetadata", options.copyMetadata)

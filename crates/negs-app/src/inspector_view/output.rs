@@ -14,15 +14,17 @@ pub fn percent(fraction: f64) -> String {
 pub enum OutputFormat {
     Png,
     Jpeg,
+    Heic,
     Tiff,
 }
 
 impl OutputFormat {
-    pub const ALL: [OutputFormat; 3] = [OutputFormat::Png, OutputFormat::Jpeg, OutputFormat::Tiff];
+    pub const ALL: [OutputFormat; 4] = [OutputFormat::Png, OutputFormat::Jpeg, OutputFormat::Heic, OutputFormat::Tiff];
     pub fn key(self) -> &'static str {
         match self {
             Self::Png => "png",
             Self::Jpeg => "jpeg",
+            Self::Heic => "heic",
             Self::Tiff => "tiff",
         }
     }
@@ -33,6 +35,7 @@ impl OutputFormat {
         match self {
             Self::Png => "png",
             Self::Jpeg => "jpg",
+            Self::Heic => "heic",
             Self::Tiff => "tif",
         }
     }
@@ -40,6 +43,7 @@ impl OutputFormat {
         match self {
             Self::Png => "PNG (lossless)",
             Self::Jpeg => "JPEG (smaller)",
+            Self::Heic => "HEIC (smaller, 10-bit)",
             Self::Tiff => "TIFF (lossless)",
         }
     }
@@ -47,6 +51,7 @@ impl OutputFormat {
         match self {
             Self::Png => "*.png",
             Self::Jpeg => "*.jpg;*.jpeg",
+            Self::Heic => "*.heic;*.heif",
             Self::Tiff => "*.tif;*.tiff",
         }
     }

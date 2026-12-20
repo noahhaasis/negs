@@ -405,7 +405,7 @@
       </div>
       <div id="empty-normal" hidden>
         <h1>Open a photograph</h1>
-        <p>A camera RAW, JPEG, PNG or TIFF. Drop it here, or choose one.</p>
+        <p>A camera RAW, JPEG, HEIC, PNG or TIFF. Drop it here, or choose one.</p>
         <p>Your photo stays in your browser.</p>
         <div class="choices">
           <button class="btn primary" id="open-empty">Choose photo…</button>
@@ -548,6 +548,10 @@
       <p class="hint" id="full-export-hint">Export every pixel of the photograph. Slower and uses more memory on phones; turns off if Negs runs out of memory.</p>
     </div>
     <div class="setting">
+      <label class="row" for="export-format">Export format <select id="export-format" aria-describedby="export-format-hint"><option value="jpeg">JPEG (8-bit)</option><option value="heic8">HEIC (8-bit)</option><option value="heic10">HEIC (10-bit)</option></select></label>
+      <p class="hint" id="export-format-hint">HEIC uses a lazy-loaded WebAssembly HEVC encoder with ICC profile and EXIF metadata.</p>
+    </div>
+    <div class="setting">
       <label class="row" for="fotufilm-films">Fotufilm films <select id="fotufilm-films" aria-describedby="fotufilm-films-hint"><option value="all">All</option><option value="datasheets">From datasheets</option><option value="off">None</option></select></label>
       <p class="hint" id="fotufilm-films-hint">Films ported from Fotufilm. From datasheets hides the eight it models from sample photographs rather than the manufacturer’s data. Photos already using a hidden film keep it.</p>
     </div>
@@ -600,7 +604,7 @@
     </div>
   </form>
 </dialog>
-<input type="file" id="file" hidden accept="image/png,image/jpeg,image/tiff,.dng,.nef,.arw,.cr2,.cr3,.raf,.orf,.rw2,.pef,.srw">
+<input type="file" id="file" hidden accept="image/png,image/jpeg,image/tiff,image/heic,image/heif,.heic,.heif,.hif,.dng,.nef,.arw,.cr2,.cr3,.raf,.orf,.rw2,.pef,.srw">
 <!-- This page's own text in the language (web/i18n.js), before the app runs. -->
 <script>window.NEGS_I18N.translate();</script>
 <script type="module" src="app.js"></script>
