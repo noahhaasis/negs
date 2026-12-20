@@ -1484,7 +1484,13 @@ mod tests {
         // Taken in early (another update drained them): the next result
         // wakes the UI thread again.
         deliver(Arrived::Headers { ratios: vec![], edited_ratios: vec![], cloud_placeholders: vec![] });
-        std::thread::sleep(DELIVERY_WAIT * 4);
+        // The wake thread can be starved on a loaded CI runner: wait for it
+        // (up to 5 s) rather than a fixed few delivery waits.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while WAKES.load(Ordering::Relaxed) - wakes < woken + 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(DELIVERY_WAIT * 2);
         assert_eq!(WAKES.load(Ordering::Relaxed) - wakes, woken + 1);
         thumbs.drain();
     }
