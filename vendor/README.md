@@ -88,7 +88,7 @@ on Linux. One change: `src/sys/mod.rs` uses `ENODATA` on Linux and Android.
 `resources`, `tests`, the licence and README. Left out: `examples` (4.7 MB of
 sample code and images) and their `[[example]]` entries in `Cargo.toml`.
 
-Three changes, each marked `Negs:`.
+Four changes, each marked `Negs:`.
 
 In `src/platform/linux/wayland/window.rs`: a
 Wayland window goes back to its floating size when the compositor un-tiles
@@ -103,6 +103,13 @@ In `src/window.rs`: `Window::paint_glyph_sideways`, a glyph turned a quarter
 clockwise, for the words on the inspector's side tabs. The shaders already
 take a transformation; only `paint_glyph` didn't. And `DispatchEventResult` is
 public, as `dispatch_event` already was, so `app/src/bench.rs` can call it.
+
+In `src/platform/windows/events.rs`: the top edge of a window with our own
+title bar resizes it, corners included. The title bar's drag and caption
+areas were hit-tested first, so dragging the edge moved the window. A press
+there also no longer reaches the app, where a view could take it. Upstream
+(`gpui_platform_windows` 0.3.0) has the hit-test order; it does not skip the
+press.
 
 To update: take the new crate from `~/.cargo/registry/src/*/gpui-*`, drop
 `examples` and the `[[example]]` tables, and carry the `Negs:` changes over

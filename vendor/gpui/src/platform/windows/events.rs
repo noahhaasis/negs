@@ -864,6 +864,34 @@ impl WindowsWindowInner {
             return None;
         }
 
+        // Negs: the top resize strip comes before the window-control areas, or
+        // a title bar of our own turns a drag of the top edge into a move. Not
+        // when maximized, nor without a resize frame (Settings).
+        if self.hide_title_bar
+            && !self.state.borrow().is_maximized()
+            && unsafe { GetWindowLongW(handle, GWL_STYLE) } as u32 & WS_THICKFRAME.0 != 0
+        {
+            let dpi = unsafe { GetDpiForWindow(handle) };
+            let frame_y = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) };
+            let mut cursor_point = POINT {
+                x: lparam.signed_loword().into(),
+                y: lparam.signed_hiword().into(),
+            };
+            unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+            if cursor_point.y >= 0 && cursor_point.y <= frame_y {
+                let mut client = RECT::default();
+                unsafe { GetClientRect(handle, &mut client).log_err() };
+                // The side frames are outside the client area: the corners.
+                return Some(if cursor_point.x < 0 {
+                    HTTOPLEFT
+                } else if cursor_point.x >= client.right {
+                    HTTOPRIGHT
+                } else {
+                    HTTOP
+                } as _);
+            }
+        }
+
         let mut lock = self.state.borrow_mut();
         if let Some(mut callback) = lock.callbacks.hit_test_window_control.take() {
             drop(lock);
@@ -903,22 +931,6 @@ impl WindowsWindowInner {
             return Some(hit.0);
         }
 
-        if self.state.borrow().is_fullscreen() {
-            return Some(HTCLIENT as _);
-        }
-
-        let dpi = unsafe { GetDpiForWindow(handle) };
-        let frame_y = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) };
-
-        let mut cursor_point = POINT {
-            x: lparam.signed_loword().into(),
-            y: lparam.signed_hiword().into(),
-        };
-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
-        if !self.state.borrow().is_maximized() && cursor_point.y >= 0 && cursor_point.y <= frame_y {
-            return Some(HTTOP as _);
-        }
-
         Some(HTCLIENT as _)
     }
 
@@ -953,6 +965,13 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        // Negs: a press on the top resize strip is the system's. Given to the
+        // app first, a view under it (menu, caption button) takes it and the
+        // window doesn't resize.
+        if matches!(wparam.0 as u32, HTTOP | HTTOPLEFT | HTTOPRIGHT) {
+            return None;
+        }
+
         let mut lock = self.state.borrow_mut();
         if let Some(mut func) = lock.callbacks.input.take() {
             let scale_factor = lock.scale_factor;
