@@ -218,15 +218,15 @@ fn decode_with_fallback(
 ) -> Result<DecodedRaw> {
     match primary.decode(path, options) {
         Ok(raw) => Ok(DecodedRaw::new(raw, primary)),
-        Err(error) if error.is::<UnsupportedRaw>() => fallback
-            .decode(path, options)
-            .map(|raw| DecodedRaw::new(raw, fallback))
-            .map_err(|other| {
-                anyhow::anyhow!(
-                    "{error}; {} fallback also failed: {other:#}",
-                    fallback.name()
-                )
-            }),
+        Err(error) if error.is::<UnsupportedRaw>() => {
+            // Diagnostics on stderr, as the helper's other WARN lines: which
+            // decoder declined the file and why, before the fallback reads it.
+            eprintln!("INFO {} declined {}: {error:#}; using {}", primary.name(), path.display(), fallback.name());
+            fallback
+                .decode(path, options)
+                .map(|raw| DecodedRaw::new(raw, fallback))
+                .map_err(|other| anyhow::anyhow!("{error}; {} fallback also failed: {other:#}", fallback.name()))
+        }
         Err(error) => Err(error),
     }
 }
