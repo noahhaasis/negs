@@ -248,7 +248,7 @@ def negs_profile(recipe, log_sensitivity, dye_density, model, window, metadata):
         "midscale_neutral_density": r6(dye_density[:, 4]),
         "log_exposure": r6(le),
         "density_curves": r6(dc),
-        "density_curves_layers": r6(np.transpose(layers, (0, 2, 1))),  # (n, channel, layer) as upstream
+        "density_curves_layers": r6(layers),  # (n, layer, channel) as upstream
         "density_curves_model": m,
         "development_time": None,
         "hanatos2025_adaptation_window_params": r6(window) if window is not None else None,
