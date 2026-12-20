@@ -2741,7 +2741,14 @@ fn main() {
             })
             .expect("failed to open Negs GPUI window");
 
-        let _ = window_handle;
+        // Closing the main window quits, on macOS too, where the app would
+        // otherwise stay in the Dock with no window to bring back.
+        cx.on_window_closed(move |cx| {
+            if !cx.windows().contains(&window_handle.into()) {
+                cx.quit();
+            }
+        })
+        .detach();
     });
 }
 
