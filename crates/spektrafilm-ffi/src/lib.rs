@@ -94,4 +94,84 @@ mod tests {
         unsafe { negs_engine_release_caches(engine) };
         unsafe { negs_engine_close(engine) };
     }
+
+    /// Replies without their timings, which vary run to run.
+    fn untimed(line: &str) -> serde_json::Value {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.retain(|key, _| !key.ends_with("_ms"));
+                    map.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let mut value = serde_json::from_str(line).unwrap();
+        strip(&mut value);
+        value
+    }
+
+    /// The sample RAW through the C ABI and through `Engine` directly, as the
+    /// helper serves it: the same replies and the same bytes
+    /// in every file the requests write. `scripts/check_native_macos.py
+    /// --helper target/release/examples/ffi_helper` covers the rest of the
+    /// helper's requests.
+    #[test]
+    fn sample_raw_matches_the_helper_engine_line_for_line_and_byte_for_byte() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let work = std::env::temp_dir().join(format!("spektrafilm-ffi-test-{}", std::process::id()));
+        let mut defaults = serde_json::Value::Null;
+        Engine::new(PathBuf::from(format!("{root}/data")))
+            .handle_line(r#"{"id":0,"command":"catalog"}"#, &mut |reply| defaults = reply["result"]["defaults"].clone());
+        assert!(defaults.is_object());
+        let requests = |dir: &std::path::Path| {
+            let file = |name: &str| dir.join(name).display().to_string();
+            let render = serde_json::json!({
+                "id": 1, "command": "render", "input": format!("{root}/web/sample/DSC_2498.dng"),
+                "film": "kodak_portra_400", "paper": "kodak_portra_endura", "params": defaults,
+                "limit_preview": true, "preview_path": file("preview.rgba"),
+            });
+            vec![
+                render.to_string(),
+                serde_json::json!({"id": 2, "command": "save", "render_id": 1, "output": file("saved.tiff")}).to_string(),
+                serde_json::json!({"id": 3, "command": "original", "input": render["input"], "params": defaults,
+                    "limit_preview": true, "preview_path": file("original.rgba")}).to_string(),
+                serde_json::json!({"id": 4, "command": "save", "render_id": 9, "output": file("stale.tiff")}).to_string(),
+            ]
+        };
+        let files = ["preview.rgba", "saved.tiff", "original.rgba"];
+
+        let through_ffi = work.join("ffi");
+        std::fs::create_dir_all(&through_ffi).unwrap();
+        let data = std::ffi::CString::new(format!("{root}/data")).unwrap();
+        let engine = unsafe { negs_engine_open(data.as_ptr()) };
+        let mut ffi_lines: Vec<String> = Vec::new();
+        for request in requests(&through_ffi) {
+            let context = &mut ffi_lines as *mut _ as *mut c_void;
+            unsafe { negs_engine_call(engine, request.as_ptr(), request.len(), collect, context) };
+        }
+        unsafe { negs_engine_close(engine) };
+
+        let direct = work.join("direct");
+        std::fs::create_dir_all(&direct).unwrap();
+        let mut engine = Engine::new(PathBuf::from(format!("{root}/data")));
+        let mut direct_lines: Vec<String> = Vec::new();
+        for request in requests(&direct) {
+            engine.handle_line(&request, &mut |message| direct_lines.push(message.to_string()));
+        }
+
+        let replace = |line: &String, dir: &std::path::Path| line.replace(&dir.display().to_string(), "<work>");
+        let ffi: Vec<_> = ffi_lines.iter().map(|line| untimed(&replace(line, &through_ffi))).collect();
+        let direct_replies: Vec<_> = direct_lines.iter().map(|line| untimed(&replace(line, &direct))).collect();
+        assert_eq!(ffi, direct_replies);
+        assert_eq!(ffi.len(), 4, "{ffi:?}");
+        assert!(ffi[..3].iter().all(|reply| reply["result"].is_object()), "{ffi:?}");
+        assert!(ffi[3]["error"].is_string(), "a stale render id is an error: {:?}", ffi[3]);
+        for name in files {
+            let (a, b) = (std::fs::read(through_ffi.join(name)).unwrap(), std::fs::read(direct.join(name)).unwrap());
+            assert!(!a.is_empty() && a == b, "{name} differs");
+        }
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }
