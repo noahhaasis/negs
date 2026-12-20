@@ -3,6 +3,11 @@
 
     <!-- Vulkan compute for the engine; without it the engine renders on the CPU. -->
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />
+    <!-- Native multi-lens Camera2 RAW capture and live GLES 3.0 LUT viewfinder. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.raw" android:required="false" />
+    <uses-feature android:glEsVersion="0x00030000" android:required="false" />
 
     <application
         android:label="Negs"
@@ -15,6 +20,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

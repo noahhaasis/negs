@@ -154,4 +154,23 @@
   "120 border from film-borders by romnn (MIT). 35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1).":
     "120 边框来自 romnn 的 film-borders（MIT）。35mm 底片条基于 Dmitry Makeev 的 Konica VX 10 扫描件（CC BY-SA 4.0）。边缘印字使用 Barlow Condensed，标识字使用 Instrument Serif（SIL OFL 1.1）。",
   "All photo processing happens locally on your device.": "所有照片处理均在你的设备本地完成。",
+
+  // ---- Camera ---------------------------------------------------------------------
+
+  "Take photo": "拍照",
+  "The camera isn’t ready yet.": "相机尚未就绪。",
+  "Couldn’t open this camera lens.": "无法打开此镜头。",
+  "Camera permission is needed to take photos.": "需要相机权限才能拍照。",
+  "Couldn’t start the camera preview.": "无法启动相机预览。",
+  "RAW saved": "已保存 RAW",
+  "Photo saved": "已保存照片",
+  "Flash": "闪光灯",
+  "Grid": "网格",
+  "Live film preview": "实时胶片预览",
+  "Save originals to DCIM/Negs": "将原片保存到 DCIM/Negs",
+  "Quick shoot (stay in camera)": "连续拍摄（留在相机）",
+  "Open last shot": "打开上一张照片",
+  "Pro controls": "专业控制",
+  "Film stock": "胶片型号",
+  "Switch camera": "切换摄像头",
 }
