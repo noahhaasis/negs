@@ -426,7 +426,7 @@ impl<'a> Decoder for RafDecoder<'a> {
       // Overwrite crop if available in metadata
       if let Some(crop) = self.get_crop()? {
         log::debug!("RAW file metadata contains crop info, overriding toml definitions: {:?}", crop);
-        image.crop_area = Some(crop);
+        apply_metadata_crop(&mut image, crop);
       }
 
       // Ideally, someone would expect that area is at bayer pattern
@@ -787,6 +787,33 @@ pub enum RafTags {
   RAFData = 0xc000,
 }
 
+/// Use the crop from the RAF metadata, checked against the image.
+///
+/// A crop outside the image is ignored. A crop inside the image but outside
+/// the toml's active area becomes the active area: the GFX bodies' 35mm format
+/// mode (makernote 0x104D CropMode = 1) reads out a narrower raw whose padding
+/// differs from the toml's full-frame margins, and only the crop tags say
+/// where the picture is.
+fn apply_metadata_crop(image: &mut RawImage, crop: Rect) {
+  let fits = |outer: &Rect| {
+    crop.x() >= outer.x()
+      && crop.y() >= outer.y()
+      && crop.x().checked_add(crop.width()).is_some_and(|right| right <= outer.x() + outer.width())
+      && crop.y().checked_add(crop.height()).is_some_and(|bottom| bottom <= outer.y() + outer.height())
+  };
+  if crop.is_empty() || !fits(&Rect::new(Point::zero(), Dim2::new(image.width, image.height))) {
+    log::warn!("RAF crop {:?} lies outside the {}x{} image, ignored", crop, image.width, image.height);
+    return;
+  }
+  if let Some(active) = image.active_area
+    && !fits(&active)
+  {
+    log::debug!("RAF crop {:?} lies outside the active area {:?}, using it as the active area", crop, active);
+    image.active_area = Some(crop);
+  }
+  image.crop_area = Some(crop);
+}
+
 pub fn fuji_raw_rotate(img: &PixU16, dummy: bool) -> PixU16 {
   let mut out = alloc_image!(img.height, img.width, dummy);
   for row in 0..img.height {
@@ -798,4 +825,68 @@ pub fn fuji_raw_rotate(img: &PixU16, dummy: bool) -> PixU16 {
     }
   }
   out
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::cfa::PlaneColor;
+  use crate::decoders::Camera;
+  use crate::imgop::develop::RawDevelop;
+
+  /// A GFX100 II in 35mm format mode, scaled down: the toml's full-frame
+  /// margins `[0, 2, 16, 4]` give an active area ending at x = 104, while
+  /// the crop tags (the real picture) reach x = 108.
+  fn crop_mode_image(dummy: bool) -> RawImage {
+    let (width, height) = (120, 80);
+    let mut camera = Camera::new();
+    camera.active_area = Some([0, 2, 16, 4]);
+    let pixels = if dummy {
+      PixU16::new_uninit(width, height)
+    } else {
+      PixU16::new_with((0..width * height).map(|i| 1000 + (i % 7) as u16 * 100).collect(), width, height)
+    };
+    let photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new(&CFA::new("RGGB"), &PlaneColor::new("RGB")));
+    RawImage::new(camera, pixels, 1, [2.0, 1.0, 1.5, f32::NAN], photometric, None, Some(WhiteLevel::new(vec![16383])), dummy)
+  }
+
+  const CROP: Rect = Rect {
+    p: Point { x: 4, y: 4 },
+    d: Dim2 { w: 104, h: 68 },
+  };
+
+  #[test]
+  fn crop_outside_the_toml_active_area_becomes_the_active_area() {
+    let mut image = crop_mode_image(true);
+    assert_eq!(image.active_area, Some(Rect::new(Point::new(0, 2), Dim2::new(104, 74))));
+    apply_metadata_crop(&mut image, CROP);
+    assert_eq!(image.active_area, Some(CROP));
+    assert_eq!(image.crop_area, Some(CROP));
+  }
+
+  #[test]
+  fn crop_inside_the_toml_active_area_keeps_it() {
+    let mut image = crop_mode_image(true);
+    let crop = Rect::new(Point::new(4, 4), Dim2::new(96, 68));
+    apply_metadata_crop(&mut image, crop);
+    assert_eq!(image.active_area, Some(Rect::new(Point::new(0, 2), Dim2::new(104, 74))));
+    assert_eq!(image.crop_area, Some(crop));
+  }
+
+  #[test]
+  fn crop_outside_the_image_is_ignored() {
+    let mut image = crop_mode_image(true);
+    let toml_crop = image.crop_area;
+    apply_metadata_crop(&mut image, Rect::new(Point::new(32, 4), Dim2::new(104, 68)));
+    assert_eq!(image.active_area, Some(Rect::new(Point::new(0, 2), Dim2::new(104, 74))));
+    assert_eq!(image.crop_area, toml_crop);
+  }
+
+  #[test]
+  fn crop_mode_image_develops_to_the_crop() {
+    let mut image = crop_mode_image(false);
+    apply_metadata_crop(&mut image, CROP);
+    let developed = RawDevelop::default().develop_intermediate(&image).unwrap();
+    assert_eq!((developed.dim().w, developed.dim().h), (104, 68));
+  }
 }
