@@ -181,9 +181,9 @@ pub fn close_on_quit(app: &mut NegsApp) {
 
 /// Any press: the focus box goes, and a control that had the keys gives
 /// them back to the card.
-pub fn mouse_down(app: &NegsApp, window: &mut Window) {
+pub fn mouse_down(app: &NegsApp, window: &mut Window, cx: &mut gpui::App) {
     if let Some(w) = &app.welcome {
-        w.ring.mouse_down(&w.focus, window);
+        w.ring.mouse_down(&w.focus, window, cx);
     }
 }
 
@@ -388,7 +388,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
     });
 
     // A focused control not drawn now gives the keys back to the card.
-    w.ring.settle(&w.focus, window);
+    w.ring.settle(&w.focus, window, cx);
     Some(
         div()
             .id("welcome-cover")

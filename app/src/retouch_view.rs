@@ -526,7 +526,7 @@ pub fn overlay(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
                     if let Some(band) = band {
                         window.with_content_mask(Some(gpui::ContentMask { bounds: band }), |window| {
                             for (line, at) in words {
-                                let _ = line.paint(at, px(13.0), window, cx);
+                                let _ = line.paint(at, px(13.0), gpui::TextAlign::Left, None, window, cx);
                             }
                         });
                     }
@@ -636,7 +636,7 @@ pub fn type_size(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsAp
     let text = format!("{}", size_value(app.model.brush_radius()));
     let mut state = InlineTextState::new(cx.focus_handle(), text.clone());
     state.begin(text, true);
-    window.focus(&state.focus_handle);
+    window.focus(&state.focus_handle, cx);
     app.retouch.typing = Some(state);
     cx.notify();
 }
@@ -646,7 +646,7 @@ fn size_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &m
     match state.handle_key_event(event, cx) {
         TextInputOutcome::Commit(text) => {
             app.retouch.typing = None;
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
             if let Some(value) = parse_number(&text) {
                 app.model.set_brush_radius(repair::size_at(value / STEPS));
                 app.after_model_update(cx);
@@ -654,7 +654,7 @@ fn size_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &m
         }
         TextInputOutcome::Cancel => {
             app.retouch.typing = None;
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
         }
         TextInputOutcome::Changed | TextInputOutcome::Handled => {}
         TextInputOutcome::Ignored => return,
@@ -837,7 +837,7 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
         SliderCallbacks {
             on_bounds: Box::new(|this: &mut NegsApp, _, b: Bounds<Pixels>| this.retouch.track = (f32::from(b.origin.x), f32::from(b.size.width))),
             on_track_down: Box::new(|this, _, _, event, window, cx| {
-                this.inspector.focus.focus(Stop::Retouch(SIZE), window);
+                this.inspector.focus.focus(Stop::Retouch(SIZE), window, cx);
                 this.retouch.typing = None;
                 if event.click_count >= 2 {
                     this.model.set_brush_radius(repair::DEFAULT_RADIUS);
@@ -860,9 +860,9 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
             }),
             on_begin_edit: Box::new(|this, _, _, window, cx| type_size(this, window, cx)),
             on_edit_key: Box::new(|this, _, event, window, cx| size_key(this, event, window, cx)),
-            on_edit_focus: Box::new(|this, window, _| {
+            on_edit_focus: Box::new(|this, window, cx| {
                 if let Some(state) = &this.retouch.typing {
-                    window.focus(&state.focus_handle);
+                    window.focus(&state.focus_handle, cx);
                 }
             }),
             on_hover: Box::new(|this, _, inside, cx| {

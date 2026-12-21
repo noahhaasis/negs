@@ -1160,15 +1160,15 @@ impl Render for SettingsView {
         );
 
         // A focused control not drawn now (another page) gives the keys back.
-        self.ring.settle(&self.focus, window);
+        self.ring.settle(&self.focus, window, cx);
         div()
             .id("settings-root")
             .track_focus(&self.focus)
             .key_context("Settings")
             .on_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| view.key(e, window, cx)))
             // Any press hides the focus box; a control that had the keys gives them back.
-            .capture_any_mouse_down(cx.listener(|view, _: &gpui::MouseDownEvent, window, _cx| {
-                view.ring.mouse_down(&view.focus, window);
+            .capture_any_mouse_down(cx.listener(|view, _: &gpui::MouseDownEvent, window, cx| {
+                view.ring.mouse_down(&view.focus, window, cx);
             }))
             .size_full()
             .flex()

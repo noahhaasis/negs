@@ -724,7 +724,7 @@ pub fn paint(app: &NegsApp, hovered: bool, window: &mut Window, hitbox: &gpui::H
                 *cached = Some((key, make()));
             }
             if let Some((_, image)) = cached.as_ref() {
-                let _ = window.paint_image(bounds, Corners::default(), image.clone(), 0, false);
+                let _ = window.paint_image(bounds, bounds, Corners::default(), image.clone(), 0, false);
             }
         }
         let show = pointer.is_some() || shared.keyed || state.sliding.is_some() || model.shows_mask();
@@ -856,7 +856,7 @@ fn type_value(app: &mut NegsApp, slide: Slide, window: &mut Window, cx: &mut Con
     let text = slide.text(&app.model);
     let mut state = InlineTextState::new(cx.focus_handle(), text.clone());
     state.begin(text, true);
-    window.focus(&state.focus_handle);
+    window.focus(&state.focus_handle, cx);
     app.dodge_burn.typing = Some((slide, state));
     cx.notify();
 }
@@ -867,7 +867,7 @@ fn value_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &
     match state.handle_key_event(event, cx) {
         TextInputOutcome::Commit(text) => {
             app.dodge_burn.typing = None;
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
             if let Some(value) = parse_number(&text) {
                 slide.typed(app, value);
                 app.after_model_update(cx);
@@ -875,7 +875,7 @@ fn value_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &
         }
         TextInputOutcome::Cancel => {
             app.dodge_burn.typing = None;
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
         }
         TextInputOutcome::Changed | TextInputOutcome::Handled => {}
         TextInputOutcome::Ignored => return,
@@ -1136,7 +1136,7 @@ fn slider(app: &NegsApp, slide: Slide, usable: bool, theme: &GpuiTheme, window: 
         SliderCallbacks {
             on_bounds: Box::new(move |this: &mut NegsApp, _, b: Bounds<Pixels>| this.dodge_burn.tracks[slide.index()] = (f32::from(b.origin.x), f32::from(b.size.width))),
             on_track_down: Box::new(move |this, _, _, event, window, cx| {
-                this.inspector.focus.focus(Stop::Retouch(slide.part()), window);
+                this.inspector.focus.focus(Stop::Retouch(slide.part()), window, cx);
                 this.dodge_burn.typing = None;
                 if event.click_count >= 2 {
                     slide.set(this, slide.default_place());
@@ -1159,9 +1159,9 @@ fn slider(app: &NegsApp, slide: Slide, usable: bool, theme: &GpuiTheme, window: 
             }),
             on_begin_edit: Box::new(move |this, _, _, window, cx| type_value(this, slide, window, cx)),
             on_edit_key: Box::new(|this, _, event, window, cx| value_key(this, event, window, cx)),
-            on_edit_focus: Box::new(|this, window, _| {
+            on_edit_focus: Box::new(|this, window, cx| {
                 if let Some((_, state)) = &this.dodge_burn.typing {
-                    window.focus(&state.focus_handle);
+                    window.focus(&state.focus_handle, cx);
                 }
             }),
             on_hover: Box::new(move |this, _, inside, cx| {

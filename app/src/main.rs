@@ -1654,7 +1654,7 @@ impl gpui::Render for NegsApp {
             .capture_any_mouse_down(cx.listener(|this, _event: &gpui::MouseDownEvent, window, cx| {
                 let root = this.focus_handle.clone();
                 this.inspector.focus.mouse_down(&root, window, cx);
-                welcome::mouse_down(this, window);
+                welcome::mouse_down(this, window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 // Tab into the inspector, and a focused control's own keys.

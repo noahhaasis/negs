@@ -553,7 +553,7 @@ fn handle_slider_track_down(
     drag.last_position = Some(pos);
     app.inspector.active_slider_drag = Some(drag);
     // As on the Mac: a clicked slider has the keys (← → nudge it), without the box.
-    app.inspector.focus.focus(Stop::Row(row_id), window);
+    app.inspector.focus.focus(Stop::Row(row_id), window, cx);
     dispatch_row(app, row_id, RowAction::Track(pos, Track::Drag), window, cx);
 }
 
