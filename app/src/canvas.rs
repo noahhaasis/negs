@@ -1379,7 +1379,6 @@ pub fn is_zoomed(fit: bool, zoom: f64, fit_zoom: f64) -> bool {
 /// A touchpad pinch over the photograph zooms it about the fingers, as the
 /// Swift app's canvas did. Not over the grid, Compare or crop. True if it
 /// changed anything.
-#[cfg(target_os = "macos")]
 pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
     if event.ended {
         if app.canvas.pinching {

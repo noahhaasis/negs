@@ -789,7 +789,6 @@ fn set_size_live(app: &mut NegsApp, size: f64) -> bool {
 /// A touchpad pinch over the open grid sizes its rows, as the foot's Size
 /// does, keeping the photograph under the fingers where it was. True if
 /// it changed anything.
-#[cfg(target_os = "macos")]
 pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
     if !app.grid.covers() || event.ended {
         if app.grid.pinch.take().is_some() {
