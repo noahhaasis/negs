@@ -446,43 +446,83 @@ fn develop_rawler_with(
     unpacker: Unpacker,
     defer_wb: bool,
 ) -> Result<RawlerImage> {
-    use rawler::decoders::RawDecodeParams;
-    let decode_params = RawDecodeParams::default();
+    let unpacked = unpack_raw(src, unpacker)?;
+    // Chosen from the first unpack's sensor, and kept for a LibRaw retry.
+    let mut xtrans = Some(xtrans);
+    let mut chosen = None;
+    develop_or_retry_with_libraw(src, unpacked, || Ok(src), |src, raw, libraw| {
+        let pixels = raw.width * raw.height;
+        let xtrans = *chosen.get_or_insert_with(|| xtrans.take().expect("chosen once")(pixels));
+        develop_unpacked(src, raw, libraw, orient, wb, lens_correction, xtrans, defer_wb)
+    })
+}
+
+/// What LibRaw read when it unpacked the sensor: its version, and the EXIF
+/// orientation when it used its own metadata rather than rawler's. `None`
+/// when rawler decoded the file.
+pub(crate) type LibRawUnpack = Option<(String, Option<u16>)>;
+
+/// The sensor of `src`, unpacked as `unpacker` says: rawler, and LibRaw
+/// where rawler can't (native only).
+pub(crate) fn unpack_raw(
+    src: &rawler::rawsource::RawSource,
+    unpacker: Unpacker,
+) -> Result<(rawler::RawImage, LibRawUnpack)> {
     let decoded = if unpacker == Unpacker::Rawler {
-        rawler::decode(src, &decode_params)
+        rawler::decode(src, &rawler::decoders::RawDecodeParams::default())
     } else {
         Err(rawler::RawlerError::DecoderFailed("LibRaw requested".into()))
     };
-    let (raw, libraw) = match decoded {
-        Ok(raw) => (after_rawler_decode(raw), None),
+    match decoded {
+        Ok(raw) => Ok((after_rawler_decode(raw), None)),
         #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
         Err(e) => {
             let metadata = if unpacker == Unpacker::LibRawOnly { libraw::Metadata::LibRaw } else { libraw::Metadata::Best };
             match libraw::unpack(src, metadata) {
-                Ok(unpacked) => (unpacked.raw, Some((unpacked.version, unpacked.orientation))),
+                Ok(unpacked) => Ok((unpacked.raw, Some((unpacked.version, unpacked.orientation)))),
                 Err(other) => bail!("RAW decode failed: {e:?}; {other}"),
             }
         }
         #[cfg(not(all(feature = "libraw", not(target_arch = "wasm32"))))]
         Err(e) => bail!("RAW decode failed: {e:?}"),
-    };
-    let xtrans = xtrans(raw.width * raw.height);
-    #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
-    let rawler_decoded = libraw.is_none();
-    let developed = develop_unpacked(src, raw, libraw, orient, wb, lens_correction, xtrans, defer_wb);
-    match developed {
-        // rawler decoded the file but couldn't develop it, as when it reads a
-        // crop past the sensor's edge (issue #50): its metadata is suspect, so
-        // LibRaw unpacks the file again with its own.
+    }
+}
+
+/// Runs `develop` on what [`unpack_raw`] returned, a panic becoming an
+/// error. When the metadata was rawler's (rawler decoded the file, or LibRaw
+/// unpacked only the pixels) and the develop fails, the metadata is suspect,
+/// as when rawler reads a crop past the sensor's edge (issue #50): LibRaw
+/// unpacks the file again, from `reopen`, with its own metadata, and
+/// `develop` runs once more. The web app has no LibRaw: there the first
+/// failure is the error.
+pub(crate) fn develop_or_retry_with_libraw<S: std::borrow::Borrow<rawler::rawsource::RawSource>, T>(
+    src: S,
+    (raw, libraw): (rawler::RawImage, LibRawUnpack),
+    reopen: impl FnOnce() -> Result<S>,
+    mut develop: impl FnMut(S, rawler::RawImage, LibRawUnpack) -> Result<T>,
+) -> Result<T> {
+    let rawler_metadata = matches!(libraw, None | Some((_, None)));
+    match catch_panic(|| develop(src, raw, libraw)) {
         #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
-        Err(rawler_error) if rawler_decoded => {
+        Err(rawler_error) if rawler_metadata => {
             eprintln!("rawler could not develop this RAW ({rawler_error:#}); developing it with LibRaw");
-            let unpacked = libraw::unpack(src, libraw::Metadata::LibRaw).map_err(|e| anyhow::anyhow!("{rawler_error:#}; {e}"))?;
-            develop_unpacked(src, unpacked.raw, Some((unpacked.version, unpacked.orientation)), orient, wb, lens_correction, xtrans, defer_wb)
+            let src = reopen().map_err(|e| anyhow::anyhow!("{rawler_error:#}; {e:#}"))?;
+            let unpacked = libraw::unpack(src.borrow(), libraw::Metadata::LibRaw).map_err(|e| anyhow::anyhow!("{rawler_error:#}; {e}"))?;
+            catch_panic(|| develop(src, unpacked.raw, Some((unpacked.version, unpacked.orientation))))
                 .map_err(|e| anyhow::anyhow!("{rawler_error:#}; LibRaw: {e:#}"))
         }
-        developed => developed,
+        developed => {
+            let _ = (rawler_metadata, reopen);
+            developed
+        }
     }
+}
+
+/// `f`, with a panic (rawler still has `panic!`/`assert!` paths for unusual
+/// files) turned into an error, so it can't take the app down.
+pub(crate) fn catch_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|p| anyhow::anyhow!("RAW develop failed: panicked: {}", panic_message(&p)))?
 }
 
 #[cfg(test)]
@@ -510,7 +550,7 @@ fn after_rawler_decode(raw: rawler::RawImage) -> rawler::RawImage {
 fn develop_unpacked(
     src: &rawler::rawsource::RawSource,
     raw: rawler::RawImage,
-    libraw: Option<(String, Option<u16>)>,
+    libraw: LibRawUnpack,
     orient: bool,
     wb: RawWhiteBalance,
     lens_correction: LensCorrection,

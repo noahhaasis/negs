@@ -80,30 +80,33 @@ pub(crate) fn load_raw_path_kept(
 ) -> Result<KeptRawPath> {
     wb.validate()?;
     ensure!(max_pixels.is_finite() && max_pixels > 0.0, "bounded RAW requires a positive pixel cap");
-    let src = rawler::rawsource::RawSource::new(path)
-        .with_context(|| format!("opening RAW file: {}", path.display()))?;
-    let params = rawler::decoders::RawDecodeParams::default();
-    let (raw, libraw): (_, Option<Option<u16>>) = match rawler::decode(&src, &params) {
-        Ok(raw) => (raw, None),
-        #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
-        Err(e) => match crate::libraw::unpack(&src, crate::libraw::Metadata::Best) {
-            Ok(unpacked) => (unpacked.raw, Some(unpacked.orientation)),
-            Err(other) => anyhow::bail!("RAW decode failed: {e:?}; {other}"),
-        },
-        #[cfg(not(all(feature = "libraw", not(target_arch = "wasm32"))))]
-        Err(e) => anyhow::bail!("RAW decode failed: {e:?}"),
+    let open = || {
+        rawler::rawsource::RawSource::new(path).with_context(|| format!("opening RAW file: {}", path.display()))
     };
+    let src = open()?;
+    let unpacked = crate::unpack_raw(&src, crate::Unpacker::Rawler)?;
+    // A LibRaw retry opens the file again: the develop releases it first.
+    crate::develop_or_retry_with_libraw(src, unpacked, open, |src, raw, libraw| {
+        develop_kept(src, raw, libraw, wb, lens, max_dim, max_pixels, mode)
+    })
+}
+
+/// [`load_raw_path_kept`]'s develop of what [`crate::unpack_raw`] returned.
+#[allow(clippy::too_many_arguments)]
+fn develop_kept(
+    src: rawler::rawsource::RawSource,
+    raw: RawImage,
+    libraw: crate::LibRawUnpack,
+    wb: RawWhiteBalance,
+    lens: crate::LensCorrection,
+    max_dim: u32,
+    max_pixels: f64,
+    mode: Mode,
+) -> Result<KeptRawPath> {
+    let params = rawler::decoders::RawDecodeParams::default();
     let profile = if libraw.is_none() { crate::lens::read_profile_from(&src) } else { None };
     let gain_maps = if libraw.is_none() { crate::gain_map::read_from(&src) } else { Vec::new() };
-    let (decoder, orientation) = match libraw {
-        #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
-        Some(Some(orientation)) => (crate::libraw::NAME, orientation),
-        #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
-        Some(None) => (crate::libraw::NAME, crate::raw_exif_orientation(&src, &params)),
-        #[cfg(not(all(feature = "libraw", not(target_arch = "wasm32"))))]
-        Some(_) => unreachable!(),
-        None => ("rawler", crate::raw_exif_orientation(&src, &params)),
-    };
+    let (decoder, orientation) = decoder_and_orientation(&src, &params, libraw);
     // Release the file source before allocating sensor/band buffers.
     drop(src);
     let area = crate::lens_area(&raw);
@@ -173,18 +176,54 @@ pub(crate) fn load_raw_path_kept(
     })
 }
 
+/// The decoder's name for what [`crate::unpack_raw`] returned, and the EXIF
+/// orientation.
+fn decoder_and_orientation(
+    src: &rawler::rawsource::RawSource,
+    params: &rawler::decoders::RawDecodeParams,
+    libraw: crate::LibRawUnpack,
+) -> (&'static str, u16) {
+    match libraw {
+        #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+        Some((_, Some(orientation))) => (crate::libraw::NAME, orientation),
+        #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+        Some((_, None)) => (crate::libraw::NAME, crate::raw_exif_orientation(src, params)),
+        #[cfg(not(all(feature = "libraw", not(target_arch = "wasm32"))))]
+        Some(_) => unreachable!(),
+        None => ("rawler", crate::raw_exif_orientation(src, params)),
+    }
+}
+
 /// Explicit opt-in API, decoding the sensor only once even on the small-file
 /// legacy route. Callers must orient the SMALL image after this returns.
 pub fn load_raw_bytes_kept(bytes: &[u8], wb: RawWhiteBalance, max_dim: u32, max_pixels: f64, mode: Mode) -> Result<KeptRaw> {
     wb.validate()?;
     ensure!(max_pixels.is_finite() && max_pixels > 0.0, "bounded RAW requires a positive pixel cap");
-    let src = rawler::rawsource::RawSource::new_from_slice(bytes);
-    let params = Default::default();
+    let open = || Ok(rawler::rawsource::RawSource::new_from_slice(bytes));
+    let src = open()?;
     let start = Instant::now();
-    let raw = rawler::decode(&src, &params).map_err(|e| anyhow::anyhow!("RAW decode failed: {e:?}"))?;
+    let unpacked = crate::unpack_raw(&src, crate::Unpacker::Rawler)?;
     let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let orientation = crate::raw_exif_orientation(&src, &params);
-    let gain_maps = crate::gain_map::read_from(&src);
+    crate::develop_or_retry_with_libraw(src, unpacked, open, |src, raw, libraw| {
+        develop_kept_bytes(src, raw, libraw, wb, max_dim, max_pixels, mode, decode_ms)
+    })
+}
+
+/// [`load_raw_bytes_kept`]'s develop of what [`crate::unpack_raw`] returned.
+#[allow(clippy::too_many_arguments)]
+fn develop_kept_bytes(
+    src: rawler::rawsource::RawSource,
+    raw: RawImage,
+    libraw: crate::LibRawUnpack,
+    wb: RawWhiteBalance,
+    max_dim: u32,
+    max_pixels: f64,
+    mode: Mode,
+    decode_ms: f64,
+) -> Result<KeptRaw> {
+    let params = rawler::decoders::RawDecodeParams::default();
+    let gain_maps = if libraw.is_none() { crate::gain_map::read_from(&src) } else { Vec::new() };
+    let (_, orientation) = decoder_and_orientation(&src, &params, libraw);
     // Metadata no longer needs the copied file. In particular do not keep it
     // alongside the sensor + output or the small legacy control's resample.
     drop(src);
@@ -247,6 +286,9 @@ fn contained(inner: Rect, outer: Rect) -> bool {
 
 /// Match RawDevelop's active ROI, then its default crop/adapt rules. Reject
 /// nonstandard metadata instead of guessing phase/crops or allocating full RGB.
+/// A crop outside the active area is an error in RawDevelop too; where the
+/// RAF crop tags reach past the toml's active area (GFX 35mm format mode),
+/// rawler's decoder has already made the crop the active area.
 fn geometry(raw: &RawImage) -> Result<(Rect, Rect)> {
     let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
         anyhow::bail!("bounded RAW supports only three-colour Bayer CFA (not linear RAW)");
@@ -515,6 +557,15 @@ fn develop_bands_cfa(
 #[cfg(test)]
 mod tests;
 
+/// `open`, a panic meaning `Ok(None)`: the caller then develops the whole
+/// frame, as for a RAW the compact paths don't support.
+fn compact_or_full_frame<T>(open: impl FnOnce() -> Result<Option<T>>) -> Result<Option<T>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(open)).unwrap_or_else(|p| {
+        eprintln!("compact RAW open panicked ({}); developing the whole frame", crate::panic_message(&p));
+        Ok(None)
+    })
+}
+
 /// Inverse of `ImageBuf::oriented(orientation)`: maps an upright coordinate
 /// `(dx, dy)` back to the unoriented `(w × h)` coordinate `(sx, sy)`.
 #[inline]
@@ -558,10 +609,20 @@ impl BayerSensor {
         wb.validate()?;
         let src = rawler::rawsource::RawSource::new_from_slice(bytes);
         let params = Default::default();
-        let mut raw = rawler::decode(&src, &params).map_err(|e| anyhow::anyhow!("RAW decode failed: {e:?}"))?;
+        let raw = rawler::decode(&src, &params).map_err(|e| anyhow::anyhow!("RAW decode failed: {e:?}"))?;
         let orientation = crate::raw_exif_orientation(&src, &params);
         let gain_maps = crate::gain_map::read_from(&src);
         drop(src);
+        compact_or_full_frame(|| Self::from_decoded(raw, wb, min_pixels, orientation, gain_maps))
+    }
+
+    fn from_decoded(
+        mut raw: RawImage,
+        wb: RawWhiteBalance,
+        min_pixels: usize,
+        orientation: u16,
+        gain_maps: Vec<crate::gain_map::GainMap>,
+    ) -> Result<Option<Self>> {
         let estimate = raw.crop_area.or(raw.active_area).map(|r| r.d).unwrap_or(raw.dim());
         let pixels = estimate.w.saturating_mul(estimate.h).max(raw.width.saturating_mul(raw.height));
         if pixels < min_pixels {
@@ -821,17 +882,21 @@ impl CompactRawSensor {
         lens: crate::LensCorrection,
         min_pixels: usize,
     ) -> Result<Option<Self>> {
+        let (raw, libraw) = crate::unpack_raw(src, crate::Unpacker::Rawler)?;
+        // On a panic the caller develops the whole frame, which retries
+        // with LibRaw where the metadata is suspect.
+        compact_or_full_frame(|| Self::from_unpacked(src, raw, libraw, wb, lens, min_pixels))
+    }
+
+    fn from_unpacked(
+        src: &rawler::rawsource::RawSource,
+        mut raw: RawImage,
+        libraw: crate::LibRawUnpack,
+        wb: RawWhiteBalance,
+        lens: crate::LensCorrection,
+        min_pixels: usize,
+    ) -> Result<Option<Self>> {
         let params = rawler::decoders::RawDecodeParams::default();
-        let (mut raw, libraw): (_, Option<Option<u16>>) = match rawler::decode(src, &params) {
-            Ok(raw) => (raw, None),
-            #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
-            Err(e) => match crate::libraw::unpack(src, crate::libraw::Metadata::Best) {
-                Ok(unpacked) => (unpacked.raw, Some(unpacked.orientation)),
-                Err(other) => anyhow::bail!("RAW decode failed: {e:?}; {other}"),
-            },
-            #[cfg(not(all(feature = "libraw", not(target_arch = "wasm32"))))]
-            Err(e) => anyhow::bail!("RAW decode failed: {e:?}"),
-        };
         let profile = if libraw.is_none() { crate::lens::read_profile_from(src) } else { None };
         let gain_maps = if libraw.is_none() { crate::gain_map::read_from(src) } else { Vec::new() };
         let lens_correction_supported = profile.is_some();
@@ -840,15 +905,7 @@ impl CompactRawSensor {
         if lens.enabled && profile.is_some() {
             return Ok(None);
         }
-        let (decoder, orientation) = match libraw {
-            #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
-            Some(Some(orientation)) => (crate::libraw::NAME, orientation),
-            #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
-            Some(None) => (crate::libraw::NAME, crate::raw_exif_orientation(src, &params)),
-            #[cfg(not(all(feature = "libraw", not(target_arch = "wasm32"))))]
-            Some(_) => unreachable!(),
-            None => ("rawler", crate::raw_exif_orientation(src, &params)),
-        };
+        let (decoder, orientation) = decoder_and_orientation(src, &params, libraw);
 
         let estimate = raw.crop_area.or(raw.active_area).map(|r| r.d).unwrap_or(raw.dim());
         let pixels = estimate.w.saturating_mul(estimate.h).max(raw.width.saturating_mul(raw.height));
@@ -930,6 +987,10 @@ impl CompactRawSensor {
     /// Extract an upright linear sRGB rectangle `(ux0, uy0, w, h)` on demand,
     /// matching full-frame `develop_decoded_with` + `oriented` bit for bit.
     pub fn extract_upright_rect(&self, ux0: u32, uy0: u32, w: u32, h: u32) -> Result<ImageBuf> {
+        crate::catch_panic(|| self.extract_upright_rect_unguarded(ux0, uy0, w, h))
+    }
+
+    fn extract_upright_rect_unguarded(&self, ux0: u32, uy0: u32, w: u32, h: u32) -> Result<ImageBuf> {
         match &self.inner {
             CompactRawKind::Cfa(s) => s.demosaic_upright_rect(ux0, uy0, w, h),
             CompactRawKind::LinearRgb { raw, active, crop, wb, black, white, orientation, gain_maps, highlights } => {
