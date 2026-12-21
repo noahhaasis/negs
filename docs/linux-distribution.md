@@ -45,7 +45,7 @@ PREFIX/share/licenses/negs/           GPL, Barlow OFL, Rust crate notices, bundl
   `NEGS_PACKAGE_ROOT`). A source checkout is only searched when the app runs
   from inside one.
 - `linux/build.sh` takes `NEGS_TOOLCHAIN` (empty: plain `cargo` from an SDK;
-  default `+1.93.1` through rustup), `NEGS_ENGINE_TARGET_DIR` and
+  default `+1.100.0` through rustup), `NEGS_ENGINE_TARGET_DIR` and
   `NEGS_UI_TARGET_DIR`. The helper/Fast and Reference builds stay separate.
 - Vulkan ICDs are also read from `XDG_DATA_DIRS`, which covers Flatpak GL
   extensions.
@@ -66,7 +66,7 @@ PREFIX/share/licenses/negs/           GPL, Barlow OFL, Rust crate notices, bundl
 Files: [`linux/flatpak/`](../linux/flatpak/).
 
 - Runtime `org.gnome.Platform//51` with `org.freedesktop.Sdk.Extension.rust-stable//26.08`
-  (Rust 1.98 at the time of writing; `rust-version = "1.93"` rejects older).
+  (Rust 1.100.1 at the time of writing; the other builds pin 1.100.0).
   OpenBLAS 0.3.34 is built from source with `DYNAMIC_ARCH=1 TARGET=GENERIC
   NUM_THREADS=128 USE_OPENMP=0 USE_THREAD=1 NO_AFFINITY=1 ONLY_CBLAS=1 NO_STATIC=1`
   (the AppImage uses the same settings).
