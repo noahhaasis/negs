@@ -158,9 +158,21 @@ private fun Stage(
     modifier: Modifier,
 ) {
     val context = LocalContext.current
+    var showLoupe by rememberSaveable { mutableStateOf(false) }
+    val session = editor.cropSession
+    LaunchedEffect(editor.photo, session) {
+        if (editor.photo == null || session != null) showLoupe = false
+    }
     BoxWithConstraints(modifier) {
-        PhotoView(editor, Modifier.fillMaxSize())
+        PhotoView(editor, Modifier.fillMaxSize(), gesturesEnabled = !showLoupe)
         if (editor.photo == null) EmptyState(editor, open, browse, Modifier.align(Alignment.Center))
+        if (showLoupe && session == null && editor.photo != null && editor.frame != null) {
+            GrainLoupeOverlay(
+                editor = editor,
+                onClose = { showLoupe = false },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         if (editor.exporting) {
             val fraction = editor.exportProgress?.fraction
             val barMod = Modifier.fillMaxWidth().height(2.dp).statusBarsPadding().align(Alignment.TopCenter)
@@ -184,12 +196,19 @@ private fun Stage(
                 color = Palette.accent, trackColor = Color.Transparent,
             )
         }
-        val session = editor.cropSession
         if (session != null) {
             StraightenDial(session, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
             CropBar(editor, Modifier.align(Alignment.TopCenter).statusBarsPadding())
         } else {
-            TopBar(editor, open, browse, exportLut, Modifier.align(Alignment.TopCenter).statusBarsPadding())
+            TopBar(
+                editor = editor,
+                open = open,
+                browse = browse,
+                exportLut = exportLut,
+                showLoupe = showLoupe,
+                onToggleLoupe = { showLoupe = !showLoupe },
+                modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding(),
+            )
         }
         if (editor.showHistogram && editor.histogram != null && session == null && editor.photo != null && editor.message == null) {
             HistogramOverlay(
@@ -224,6 +243,8 @@ private fun TopBar(
     open: () -> Unit,
     browse: () -> Unit,
     exportLut: () -> Unit,
+    showLoupe: Boolean,
+    onToggleLoupe: () -> Unit,
     modifier: Modifier,
 ) {
     var menu by remember { mutableStateOf(false) }
@@ -291,6 +312,11 @@ private fun TopBar(
                 DropdownMenuItem(
                     text = { Text(tr(if (editor.showHistogram) "Hide histogram" else "Show histogram")) },
                     onClick = { editor.chooseShowHistogram(!editor.showHistogram); menu = false },
+                )
+                DropdownMenuItem(
+                    text = { Text(tr(if (showLoupe) "Hide grain loupe" else "Show grain loupe")) },
+                    enabled = editor.photo != null && editor.frame != null,
+                    onClick = { onToggleLoupe(); menu = false },
                 )
                 DropdownMenuItem(
                     text = { Text(tr(if (editor.advanced) "Hide advanced controls" else "Show advanced controls")) },
@@ -433,7 +459,7 @@ private fun MessageCard(
  * export; while cropping, whole, under the crop's overlay.
  */
 @Composable
-private fun PhotoView(editor: Editor, modifier: Modifier) {
+private fun PhotoView(editor: Editor, modifier: Modifier, gesturesEnabled: Boolean = true) {
     val frame = editor.frame
     val shownBitmap: Bitmap? = if (editor.showingOriginal) editor.original ?: frame?.bitmap else frame?.bitmap
     val session = editor.cropSession
@@ -446,6 +472,12 @@ private fun PhotoView(editor: Editor, modifier: Modifier) {
     var offset by remember { mutableStateOf(Offset.Zero) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     LaunchedEffect(editor.photo) { scale = 1f; offset = Offset.Zero }
+    LaunchedEffect(gesturesEnabled) {
+        if (!gesturesEnabled) {
+            scale = 1f
+            offset = Offset.Zero
+        }
+    }
     LaunchedEffect(canvasSize, scale) {
         if (canvasSize.width > 0 && canvasSize.height > 0) {
             editor.updateViewport(canvasSize.width, canvasSize.height, scale)
@@ -459,13 +491,15 @@ private fun PhotoView(editor: Editor, modifier: Modifier) {
     val texture = editor.borderTexture?.takeIf { it.first == textureKey }?.second
     Box(
         modifier
-            .pointerInput(Unit) {
+            .pointerInput(gesturesEnabled) {
+                if (!gesturesEnabled) return@pointerInput
                 detectTransformGestures { _, pan, zoom, _ ->
                     scale = (scale * zoom).coerceIn(1f, 8f)
                     offset = if (scale == 1f) Offset.Zero else offset + pan
                 }
             }
-            .pointerInput(Unit) {
+            .pointerInput(gesturesEnabled) {
+                if (!gesturesEnabled) return@pointerInput
                 detectTapGestures(onDoubleTap = { at ->
                     if (scale > 1f) { scale = 1f; offset = Offset.Zero } else {
                         scale = 3f

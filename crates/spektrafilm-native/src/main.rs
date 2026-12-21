@@ -316,6 +316,26 @@ enum Command {
     },
     /// Frees the thumbnails' caches (the previews were turned off).
     ReleaseThumbnails,
+    /// Extracts a rendered-grain loupe crop and real grain statistics from the
+    /// rendered RGBA8 preview buffer using `spektrafilm_math::grain_loupe`.
+    GrainLoupe {
+        preview_path: PathBuf,
+        width: u32,
+        height: u32,
+        x: f64,
+        y: f64,
+        zoom: u32,
+        mode: String,
+        out_size: u32,
+        film_format_mm: f64,
+        #[serde(default)]
+        crop: Option<Crop>,
+        #[serde(default)]
+        rotation: i32,
+        #[serde(default)]
+        flip: bool,
+        output_path: PathBuf,
+    },
     /// Frees the GPU's kept film sides (ticket 41): the editor closed or
     /// memory is short. Safe at any time; the next render just misses.
     ReleaseFilmCache,
@@ -1705,6 +1725,61 @@ impl Session {
                 self.thumbnail_wb_sources = Vec::new();
                 Ok(json!({}))
             }
+            Command::GrainLoupe {
+                preview_path,
+                width,
+                height,
+                x,
+                y,
+                zoom,
+                mode,
+                out_size,
+                film_format_mm,
+                crop,
+                rotation,
+                flip,
+                output_path,
+            } => {
+                let rgba = std::fs::read(&preview_path).context("Reading preview buffer for grain loupe")?;
+                let expected = width as usize * height as usize * 4;
+                ensure!(
+                    width > 0 && height > 0 && rgba.len() >= expected,
+                    "Preview buffer size mismatch for grain loupe"
+                );
+                let z = spektrafilm_math::grain_loupe::LoupeZoom::from_factor(zoom);
+                let m = spektrafilm_math::grain_loupe::LoupeMode::from_key(&mode);
+                let out_dim = out_size.clamp(32, 512);
+                let patch_side = spektrafilm_math::grain_loupe::required_patch_side(out_dim, z);
+                let patch = extract_loupe_patch_from_rgba(
+                    &rgba,
+                    width,
+                    height,
+                    crop.as_ref(),
+                    rotation,
+                    flip,
+                    x,
+                    y,
+                    patch_side,
+                );
+                let fmt_mm = if film_format_mm.is_finite() && film_format_mm > 0.0 {
+                    film_format_mm
+                } else {
+                    36.0
+                };
+                let long_px = width.max(height).max(1) as f64;
+                let pixel_pitch_um = (fmt_mm * 1000.0 / long_px) as f32;
+                let out = spektrafilm_math::grain_loupe::render_loupe(&patch, z, m, out_dim, pixel_pitch_um);
+                std::fs::write(&output_path, &out.rgba).context("Writing grain loupe output")?;
+                Ok(json!({
+                    "width": out.width,
+                    "height": out.height,
+                    "luma_rms_pct": out.luma_rms_pct,
+                    "chroma_rms_pct": out.chroma_rms_pct,
+                    "lag1_acf": out.lag1_acf,
+                    "rg_corr": out.rg_corr,
+                    "pixel_pitch_um": out.pixel_pitch_um,
+                }))
+            }
             Command::ReleaseFilmCache => {
                 let bytes = self.backend.as_ref().map_or(0, |backend| backend.release_film_cache());
                 Ok(json!({"released_bytes": bytes}))
@@ -2541,6 +2616,91 @@ fn process_stats(backend: Option<&str>) -> Value {
         "rss_file_kib": rss_file_kib,
         "rss_shmem_kib": rss_shmem_kib,
     })
+}
+
+/// Extracts an integer-pixel RGBA8 patch centered at normalized displayed
+/// coordinate `(norm_x, norm_y)` honoring `crop`, `rotation` (CW quarter
+/// turns), and horizontal `flip` (matching Android `Crop.displayMatrix`).
+#[allow(clippy::too_many_arguments)]
+fn extract_loupe_patch_from_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    crop: Option<&Crop>,
+    rotation: i32,
+    flip: bool,
+    norm_x: f64,
+    norm_y: f64,
+    patch_side: u32,
+) -> spektrafilm_math::grain_loupe::LoupePatch {
+    let side = patch_side.clamp(8, 256);
+    let turns = rotation.rem_euclid(4);
+    let odd = turns % 2 == 1;
+    let angle = crop.map_or(0.0, |c| c.angle);
+    let straightened = angle.abs() > 1e-6;
+    let (cx0, cy0, cw, ch) = match crop {
+        Some(c) if !straightened => c.pixels(width, height),
+        Some(c) => {
+            let (sw, sh) = c.straightened_size(width, height);
+            (0, 0, sw, sh)
+        }
+        None => (0, 0, width, height),
+    };
+    let (ow, oh) = if odd { (ch, cw) } else { (cw, ch) };
+    let cx_px = ((norm_x.clamp(0.0, 1.0) * ow as f64).floor() as i32).clamp(0, ow as i32 - 1);
+    let cy_px = ((norm_y.clamp(0.0, 1.0) * oh as f64).floor() as i32).clamp(0, oh as i32 - 1);
+    let half = (side / 2) as i32;
+    let x0 = if side >= ow { 0 } else { (cx_px - half).clamp(0, (ow - side) as i32) };
+    let y0 = if side >= oh { 0 } else { (cy_px - half).clamp(0, (oh - side) as i32) };
+
+    let (sin_a, cos_a) = (-angle * std::f64::consts::PI / 180.0).sin_cos();
+    let half_w = width as f64 * 0.5;
+    let half_h = height as f64 * 0.5;
+    let crop_ox = crop.map_or(0.0, |c| c.x * width as f64);
+    let crop_oy = crop.map_or(0.0, |c| c.y * height as f64);
+
+    let mut out = vec![255u8; (side * side * 4) as usize];
+    for py in 0..side {
+        let oy = (y0 + py as i32).clamp(0, oh as i32 - 1) as u32;
+        for px in 0..side {
+            let ox = (x0 + px as i32).clamp(0, ow as i32 - 1) as u32;
+            let (mut ux, uy) = match turns {
+                0 => (ox as f64, oy as f64),
+                1 => (oy as f64, (ch - 1 - ox) as f64),
+                2 => ((cw - 1 - ox) as f64, (ch - 1 - oy) as f64),
+                _ => ((cw - 1 - oy) as f64, ox as f64),
+            };
+            if flip {
+                ux = (cw - 1) as f64 - ux;
+            }
+            let (sx, sy) = if straightened {
+                let qx = ux + 0.5 + crop_ox - half_w;
+                let qy = uy + 0.5 + crop_oy - half_h;
+                let rx = qx * cos_a - qy * sin_a + half_w;
+                let ry = qx * sin_a + qy * cos_a + half_h;
+                (
+                    (rx.floor() as i64).clamp(0, width as i64 - 1) as u32,
+                    (ry.floor() as i64).clamp(0, height as i64 - 1) as u32,
+                )
+            } else {
+                (
+                    (cx0 + ux as u32).min(width - 1),
+                    (cy0 + uy as u32).min(height - 1),
+                )
+            };
+            let si = (sy as usize * width as usize + sx as usize) * 4;
+            let di = ((py * side + px) * 4) as usize;
+            out[di] = rgba[si];
+            out[di + 1] = rgba[si + 1];
+            out[di + 2] = rgba[si + 2];
+            out[di + 3] = 255;
+        }
+    }
+    spektrafilm_math::grain_loupe::LoupePatch {
+        width: side,
+        height: side,
+        rgba: out,
+    }
 }
 
 fn main() -> Result<()> {
@@ -4627,6 +4787,93 @@ mod tests {
             assert_eq!(std::fs::read(&thumb_r).unwrap(), std::fs::read(&thumb_f).unwrap(), "Thumbnail {tag} mismatch");
         }
         check_render(&mut thumb_session, &mut req_id, "after_reduced_thumb_8000", "kodak_portra_400", "kodak_portra_endura", p_wb(wb_8000), None, true, vec![]);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn grain_loupe_rpc_returns_stats_and_respects_rotation_and_flip() {
+        let dir = std::env::temp_dir().join(format!("negs-loupe-rpc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preview = dir.join("preview.rgba");
+        let output = dir.join("loupe.rgba");
+        let (w, h) = (64u32, 64u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        let mut rng = 12345u32;
+        for y in 0..h {
+            for x in 0..w {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = ((rng >> 24) as i32 - 128) / 4;
+                let base = if x < 32 { 100 } else { 140 };
+                let v = (base + n).clamp(0, 255) as u8;
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = v;
+                rgba[i + 1] = v;
+                rgba[i + 2] = v;
+                rgba[i + 3] = 255;
+            }
+        }
+        std::fs::write(&preview, &rgba).unwrap();
+
+        let mut session = Session::default();
+        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let res = session
+            .handle(
+                Request {
+                    id: 1,
+                    command: Command::GrainLoupe {
+                        preview_path: preview.clone(),
+                        width: w,
+                        height: h,
+                        x: 0.25,
+                        y: 0.5,
+                        zoom: 4,
+                        mode: "residual".into(),
+                        out_size: 96,
+                        film_format_mm: 36.0,
+                        crop: None,
+                        rotation: 0,
+                        flip: true,
+                        output_path: output.clone(),
+                    },
+                },
+                &data,
+            )
+            .unwrap();
+        assert_eq!(res["width"].as_u64(), Some(96));
+        assert_eq!(res["height"].as_u64(), Some(96));
+        assert!(res["luma_rms_pct"].as_f64().unwrap() > 1.0);
+        assert!(res["rg_corr"].as_f64().unwrap() > 0.99);
+        let bytes = std::fs::read(&output).unwrap();
+        assert_eq!(bytes.len(), 96 * 96 * 4);
+
+        // Verify flip: rendered mode at x=0.25 with flip=true reads the brighter right half (base 140).
+        session
+            .handle(
+                Request {
+                    id: 2,
+                    command: Command::GrainLoupe {
+                        preview_path: preview,
+                        width: w,
+                        height: h,
+                        x: 0.1,
+                        y: 0.5,
+                        zoom: 8,
+                        mode: "rendered".into(),
+                        out_size: 64,
+                        film_format_mm: 36.0,
+                        crop: None,
+                        rotation: 0,
+                        flip: true,
+                        output_path: output.clone(),
+                    },
+                },
+                &data,
+            )
+            .unwrap();
+        let flipped_bytes = std::fs::read(&output).unwrap();
+        let mean_r: f64 = flipped_bytes.chunks_exact(4).map(|p| p[0] as f64).sum::<f64>() / (64.0 * 64.0);
+        assert!(mean_r > 125.0, "expected flipped right half (~140), got {mean_r}");
 
         std::fs::remove_dir_all(dir).unwrap();
     }

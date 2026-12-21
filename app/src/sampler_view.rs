@@ -104,6 +104,25 @@ pub fn set_skin_indicator(app: &mut NegsApp, show: bool) {
     app.model.prefs.save();
 }
 
+/// Public read-only access to the active rendered image & presentation geometry
+/// for the rendered-grain loupe.
+pub struct LoupeSource {
+    pub picture: Picture,
+    pub crop: CropSettings,
+    pub vignette: VignetteParams,
+    pub orientation: Orientation,
+}
+
+pub fn loupe_source(app: &NegsApp) -> Option<LoupeSource> {
+    let src = current_source(app)?;
+    Some(LoupeSource {
+        picture: src.picture,
+        crop: src.crop,
+        vignette: src.vignette,
+        orientation: src.orientation,
+    })
+}
+
 /// True when the single-photo canvas is visible and ready for sampling / pins.
 pub fn can_sample(app: &NegsApp) -> bool {
     app.model.source.is_some()
@@ -131,6 +150,7 @@ pub fn toggle(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     if app.sampler.active {
         app.sampler.deactivate();
     } else {
+        app.loupe.deactivate();
         app.canvas.image_only = false;
         app.sampler.active = true;
     }
