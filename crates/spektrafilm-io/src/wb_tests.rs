@@ -698,6 +698,15 @@ fn crop_past_the_width(raw: &mut RawImage) {
     raw.crop_area = Some(Rect::new(Point::new(16, 0), Dim2::new(raw.width - 8, raw.height - 2)));
 }
 
+/// Makes rawler's develop panic: an active area on a sensor whose rotation
+/// isn't normalised hits its `panic!`.
+#[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+fn panics_in_develop(raw: &mut RawImage) {
+    use rawler::imgop::{Point, Rect};
+    raw.fuji_rotation_width = Some(raw.width);
+    raw.active_area = Some(Rect::new(Point::new(0, 0), raw.dim()));
+}
+
 /// Applies `hook` to what rawler decodes on this thread until dropped.
 #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
 struct RawlerDecodedHook;
@@ -722,12 +731,12 @@ fn a_raw_rawler_decodes_but_cannot_develop_develops_with_libraw() {
     let options = raw::RawDecodeOptions::default();
     assert_eq!(raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Rawler).unwrap().decoder, "rawler");
 
-    // rawler alone: the crop assertion fires in the develop.
+    // rawler alone: the develop rejects the crop (it used to panic).
     let src = rawler::rawsource::RawSource::new(&file.0).unwrap();
     let mut decoded = rawler::decode(&src, &Default::default()).unwrap();
     crop_past_the_width(&mut decoded);
     let error = format!("{:#}", develop_decoded(decoded, RawWhiteBalance::default()).unwrap_err());
-    assert!(error.contains("panicked: assertion failed: area.x() + area.width() <= width"), "{error}");
+    assert!(error.contains("lies outside the active area"), "{error}");
 
     let _hook = RawlerDecodedHook::set(crop_past_the_width);
     let fallback = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Rawler).unwrap();
@@ -755,7 +764,52 @@ fn a_failed_libraw_fallback_names_rawlers_develop_error_then_libraws() {
     let _hook = RawlerDecodedHook::set(crop_past_the_width);
     let error = raw::decode_raw(&file.0, raw::RawDecodeOptions::default(), raw::RawDecoderPreference::Rawler).err().unwrap();
     let error = format!("{error:#}");
-    let rawler = error.find("RAW develop failed: panicked").unwrap_or_else(|| panic!("{error}"));
+    let rawler = error.find("RAW develop failed").unwrap_or_else(|| panic!("{error}"));
     let libraw = error.find("; LibRaw: ").unwrap_or_else(|| panic!("{error}"));
     assert!(rawler < libraw, "{error}");
+}
+
+#[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+#[test]
+fn a_raw_whose_develop_panics_develops_with_libraw() {
+    let file = write_bayer_dng_fixture(false);
+    let src = rawler::rawsource::RawSource::new(&file.0).unwrap();
+    let mut decoded = rawler::decode(&src, &Default::default()).unwrap();
+    panics_in_develop(&mut decoded);
+    let error = format!("{:#}", develop_decoded(decoded, RawWhiteBalance::default()).unwrap_err());
+    assert!(error.contains("panicked: ActiveArea is not possible"), "{error}");
+
+    let _hook = RawlerDecodedHook::set(panics_in_develop);
+    let options = raw::RawDecodeOptions::default();
+    let fallback = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Rawler).unwrap();
+    let libraw = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::LibRawOnly).unwrap();
+    assert_eq!(fallback.decoder, libraw::NAME);
+    assert!(fallback.image.data == libraw.image.data);
+}
+
+/// The bounded loaders (Android's previews, the web app's) retry with LibRaw
+/// as the main path does, whether rawler's develop errors or panics.
+#[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+#[test]
+fn bounded_loaders_develop_with_libraw_when_rawler_cannot() {
+    let file = write_bayer_dng_fixture(false);
+    let bytes = std::fs::read(&file.0).unwrap();
+    let wb = RawWhiteBalance::default();
+    let upright = raw::decode_raw(&file.0, raw::RawDecodeOptions::default(), raw::RawDecoderPreference::LibRawOnly).unwrap().image;
+    let unoriented = raw::RawDecodeOptions { apply_orientation: false, ..Default::default() };
+    let unoriented = raw::decode_raw(&file.0, unoriented, raw::RawDecoderPreference::LibRawOnly).unwrap().image;
+    for hook in [crop_past_the_width as fn(&mut RawImage), panics_in_develop] {
+        let _hook = RawlerDecodedHook::set(hook);
+        for mode in [bounded::Mode::AutoBayer, bounded::Mode::ForceBayer] {
+            let kept = bounded::load_raw_path_kept(&file.0, wb, LensCorrection::default(), 0, 1e9, mode).unwrap();
+            assert_eq!(kept.decoder, libraw::NAME, "{mode:?}");
+            assert_eq!((kept.image.width, kept.image.height), (upright.width, upright.height), "{mode:?}");
+            assert!(kept.image.data == upright.data, "{mode:?}");
+
+            let kept = bounded::load_raw_bytes_kept(&bytes, wb, 0, 1e9, mode).unwrap();
+            assert!(kept.image.data == unoriented.data, "{mode:?}");
+        }
+        // The compact sensor leaves such a RAW to the full-frame develop.
+        assert!(bounded::CompactRawSensor::try_open_path(&file.0, wb, LensCorrection::default(), 1).unwrap().is_none());
+    }
 }

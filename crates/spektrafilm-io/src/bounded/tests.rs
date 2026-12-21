@@ -499,3 +499,11 @@ fn gain_map_linear_rgb_bit_exact_parity_across_full_banded_and_compact_paths() {
         }
     }
 }
+
+#[test]
+fn a_panic_opening_a_compact_sensor_means_the_full_frame_develop() {
+    let opened: Result<Option<()>> = compact_or_full_frame(|| panic!("rawler"));
+    assert!(opened.unwrap().is_none());
+    let failed: Result<Option<()>> = compact_or_full_frame(|| anyhow::bail!("invalid white balance"));
+    assert!(failed.is_err());
+}

@@ -117,7 +117,13 @@ pub struct CameraPreview {
 
 impl CameraPreview {
     /// Most of [`camera_preview`]'s cost: the preview's decode and colour.
+    /// rawler's parsers still panic on some malformed files: that's an error.
     pub fn read(file: &[u8]) -> Result<CameraPreview> {
+        std::panic::catch_unwind(|| Self::read_unguarded(file))
+            .unwrap_or_else(|p| anyhow::bail!("reading the camera preview panicked: {}", crate::panic_message(&p)))
+    }
+
+    fn read_unguarded(file: &[u8]) -> Result<CameraPreview> {
         let source = rawler::rawsource::RawSource::new_from_slice(file);
         let Ok(decoder) = rawler::get_decoder(&source) else {
             return unusable("This RAW has no camera preview to match.");
@@ -203,6 +209,10 @@ pub fn linear(rgb: image::RgbImage) -> Result<ImageBuf> {
 /// same rule on every platform. None when nothing says (read as sRGB) or
 /// when `file` has no camera preview.
 pub fn preview_colour_space(file: &[u8]) -> Option<Declared> {
+    std::panic::catch_unwind(|| preview_colour_space_unguarded(file)).ok().flatten()
+}
+
+fn preview_colour_space_unguarded(file: &[u8]) -> Option<Declared> {
     let source = rawler::rawsource::RawSource::new_from_slice(file);
     let decoder = rawler::get_decoder(&source).ok()?;
     let params = rawler::decoders::RawDecodeParams::default();

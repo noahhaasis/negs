@@ -6,7 +6,7 @@ use std::{
 use image::{DynamicImage, ImageBuffer};
 
 use crate::{
-  RawImage,
+  RawImage, RawlerError,
   decoders::{RawDecodeParams, RawMetadata},
   dng::CropMode,
   formats::tiff::{DirectoryWriter, TiffWriter},
@@ -328,7 +328,9 @@ impl RawDevelop {
           // If active area crop was already applied during demosaic, we need to
           // adapt default crop to active area crop.
           if let Some(active_area) = &rawimage.active_area {
-            crop = crop.adapt(active_area);
+            crop = crop.try_adapt(active_area).ok_or_else(|| {
+              RawlerError::DecoderFailed(format!("default crop {:?} lies outside the active area {:?}", crop, active_area))
+            })?;
             log::debug!("Adapt crop to active_area: {:?}", crop);
           }
         }
@@ -340,6 +342,13 @@ impl RawDevelop {
         // Only apply crop if dimensions differ.
         if crop.d != intermediate.dim() {
           log::debug!("crop: {:?}, intermediate dim: {:?}, rawimage: {:?}", crop, intermediate.dim(), rawimage.dim());
+          if !crop.lies_within(&Rect::new(super::Point::zero(), intermediate.dim())) {
+            return Err(RawlerError::DecoderFailed(format!(
+              "default crop {:?} lies outside the developed image {:?}",
+              crop,
+              intermediate.dim()
+            )));
+          }
           match &mut intermediate {
             Intermediate::Monochrome(pixels) => pixels.crop_in_place(crop),
             Intermediate::ThreeColor(pixels) => pixels.crop_in_place(crop),
@@ -439,5 +448,39 @@ impl RawDevelop {
     tiff.build(root_ifd)?;
 
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::{
+    cfa::{CFA, PlaneColor},
+    decoders::Camera,
+    imgop::Point,
+    pixarray::PixU16,
+    rawimage::{CFAConfig, WhiteLevel},
+  };
+
+  fn bayer(width: usize, height: usize) -> RawImage {
+    let pixels = PixU16::new_with((0..width * height).map(|i| 1000 + (i % 7) as u16 * 100).collect(), width, height);
+    let photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new(&CFA::new("RGGB"), &PlaneColor::new("RGB")));
+    RawImage::new(Camera::new(), pixels, 1, [2.0, 1.0, 1.5, f32::NAN], photometric, None, Some(WhiteLevel::new(vec![16383])), false)
+  }
+
+  #[test]
+  fn crop_past_the_active_area_is_an_error() {
+    let mut image = bayer(120, 80);
+    image.active_area = Some(Rect::new(Point::new(0, 2), Dim2::new(104, 74)));
+    // Inside the image and no wider than the active area, but 4 px past its right edge.
+    image.crop_area = Some(Rect::new(Point::new(4, 4), Dim2::new(104, 68)));
+    assert!(RawDevelop::default().develop_intermediate(&image).is_err());
+  }
+
+  #[test]
+  fn crop_past_the_image_is_an_error() {
+    let mut image = bayer(120, 80);
+    image.crop_area = Some(Rect::new(Point::new(32, 4), Dim2::new(104, 68)));
+    assert!(RawDevelop::default().develop_intermediate(&image).is_err());
   }
 }
