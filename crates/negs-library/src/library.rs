@@ -237,9 +237,11 @@ impl Stamp {
 }
 
 /// Whether sidecars can be written in `folder` (a locked card, a
-/// read-only share can't).
+/// read-only share can't). Windows' read-only attribute on a folder doesn't
+/// stop writes inside it (Downloads often has it): there the write itself
+/// says so.
 pub fn can_write(folder: &Path) -> bool {
-    std::fs::metadata(folder).map(|m| !m.permissions().readonly()).unwrap_or(false)
+    std::fs::metadata(folder).map(|m| cfg!(windows) || !m.permissions().readonly()).unwrap_or(false)
 }
 
 pub struct Library {
