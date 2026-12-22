@@ -519,6 +519,47 @@ pub(crate) fn dynamic_image_from_ifd(ifd: &IFD, rawsource: &RawSource) -> Result
   let tiff_height = fetch_tiff_tag!(ifd, TiffCommonTag::ImageLength).force_usize(0);
   let cpp = fetch_tiff_tag!(ifd, TiffCommonTag::SamplesPerPixel).force_usize(0);
   let bits = fetch_tiff_tag!(ifd, TiffCommonTag::BitsPerSample).force_u32(0);
+  // Single-strip 8-bit lossy JPEG previews (e.g. 50 MP phone DNG SubIFDs) can
+  // decode directly to 8-bit RGB instead of widening to a full u16 Pix2D and
+  // narrowing back, avoiding 4x peak memory.
+  if bits == 8
+    && cpp == 3
+    && SampleFormat::extract(ifd)?.unwrap_or(SampleFormat::Uint) == SampleFormat::Uint
+    && ifd.get_entry(TiffCommonTag::Linearization).is_none()
+    && ifd.get_entry(DngTag::RowInterleaveFactor).map(|t| t.force_u16(0)).unwrap_or(1) == 1
+    && ifd.get_entry(DngTag::ColumnInterleaveFactor).map(|t| t.force_u16(0)).unwrap_or(1) == 1
+    && matches!(ifd.data_mode()?, DataMode::Strips)
+  {
+    let compression = CompressionMethod::extract(ifd)?.unwrap_or(CompressionMethod::None);
+    let pi = PhotometricInterpretation::extract(ifd)?.unwrap_or(PhotometricInterpretation::BlackIsZero);
+    let is_lossy_jpeg = matches!(compression, CompressionMethod::LossyJPEG)
+      || (compression == CompressionMethod::ModernJPEG
+        && matches!(pi, PhotometricInterpretation::YCbCr | PhotometricInterpretation::BlackIsZero));
+    if is_lossy_jpeg {
+      let (strips, _) = ifd.strip_data(rawsource)?;
+      if strips.len() == 1 {
+        let img = image::load_from_memory_with_format(strips[0], ImageFormat::Jpeg)
+          .map_err(|err| RawlerError::DecoderFailed(format!("Lossy JPEG decompression failed: {:?}", err)))?;
+        if let DynamicImage::ImageRgb8(buf) = img {
+          if buf.width() as usize == tiff_width && buf.height() as usize == tiff_height {
+            return Ok(DynamicImage::ImageRgb8(buf));
+          }
+          if (buf.width() as usize) >= tiff_width && (buf.height() as usize) >= tiff_height {
+            return Ok(DynamicImage::ImageRgb8(
+              image::imageops::crop_imm(&buf, 0, 0, tiff_width as u32, tiff_height as u32).to_image(),
+            ));
+          }
+          return Err(RawlerError::DecoderFailed(format!(
+            "Lossy JPEG preview {}x{} is smaller than IFD {}x{}",
+            buf.width(),
+            buf.height(),
+            tiff_width,
+            tiff_height
+          )));
+        }
+      }
+    }
+  }
   let image = plain_image_from_ifd(ifd, rawsource)?;
   match image {
     RawImageData::Integer(samples) => match bits {
@@ -526,11 +567,11 @@ pub(crate) fn dynamic_image_from_ifd(ifd: &IFD, rawsource: &RawSource) -> Result
         let buf: Vec<u8> = samples.into_iter().map(|p| p as u8).collect();
         match cpp {
           1 => Ok(DynamicImage::ImageLuma8(
-            ImageBuffer::<Luma<u8>, Vec<u8>>::from_raw(tiff_width as u32, tiff_height as u32, buf.to_vec())
+            ImageBuffer::<Luma<u8>, Vec<u8>>::from_raw(tiff_width as u32, tiff_height as u32, buf)
               .ok_or(RawlerError::DecoderFailed(format!("Create RGB thumbnail from strip failed")))?,
           )),
           3 => Ok(DynamicImage::ImageRgb8(
-            ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(tiff_width as u32, tiff_height as u32, buf.to_vec())
+            ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(tiff_width as u32, tiff_height as u32, buf)
               .ok_or(RawlerError::DecoderFailed(format!("Create RGB thumbnail from strip failed")))?,
           )),
           _ => unimplemented!(),
@@ -735,6 +776,9 @@ where
   let height = fetch_tiff_tag!(raw, TiffCommonTag::ImageLength).force_usize(0);
   let cpp = fetch_tiff_tag!(raw, TiffCommonTag::SamplesPerPixel).force_usize(0);
   let rows_per_strip = raw.get_entry(TiffCommonTag::RowsPerStrip).map(|tag| tag.force_usize(0)).unwrap_or(height);
+  if width == 0 || height == 0 || cpp == 0 {
+    return Err(format_args!("DNG: invalid strip geometry ({width}x{height}, cpp={cpp})").into());
+  }
   let line_width = width * cpp;
   // If we have a continous buffer, we can optimize decompression of multiple strips.
   if let Some(src) = cont
@@ -746,6 +790,17 @@ where
       dc.decompress(src, row, std::iter::once(line), line_width)
     })?)
   } else {
+    // A single strip always covers the entire image; some phone DNG encoders
+    // (e.g. Xiaomi 17T preview SubIFD) write RowsPerStrip = 1 alongside a
+    // single StripOffsets/StripByteCounts entry.
+    let rows_per_strip = if strips.len() == 1 { height } else { rows_per_strip };
+    if rows_per_strip == 0 {
+      return Err(format_args!("DNG: invalid RowsPerStrip = 0 for {width}x{height}").into());
+    }
+    let strip_count = height.div_ceil(rows_per_strip);
+    if strip_count > strips.len() {
+      return Err(format_args!("DNG: trying to decode {strip_count} strips from {} offsets", strips.len()).into());
+    }
     Ok(decompress_strips_fn(width * cpp, height, rows_per_strip, dummy, &|lines, strip, _row| {
       let src = strips[strip];
       dc.decompress(src, 0, lines.chunks_exact_mut(line_width), line_width)

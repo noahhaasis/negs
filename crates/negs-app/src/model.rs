@@ -31,6 +31,8 @@ use crate::host;
 pub use crate::inspector_view::output::{BorderWidth, COLOR_SPACES, OutputFormat, PROPHOTO, QUALITY_RANGE, percent};
 #[cfg(test)]
 use crate::inspector_view::output::PROPHOTO_FALLBACK;
+#[cfg(test)]
+static BRIGHTNESS_SOLVE_PANIC_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // The library: sidecars, ratings, flags and per-photograph edits.
 mod batch;
@@ -1128,7 +1130,7 @@ impl Model {
         }
         self.ready = true;
         self.check_presets();
-        if self.source.is_none() && self.status == "Starting…" {
+        if self.status == "Starting…" {
             self.status.clear();
         }
         self.mark(dirty::STATUS | dirty::CHROME | dirty::INSPECTOR);
@@ -3736,78 +3738,112 @@ impl Model {
         std::thread::spawn(move || {
             #[cfg(test)]
             let _background = background;
-            let superseded = || current.load(std::sync::atomic::Ordering::Relaxed) != id;
-            let answer = move |result: Result<Value>| host::post(move |model: &mut Model| model.brightness_solved(id, generation, inputs, result));
-            // Solved before on this file for this very request: the same value.
-            let key = stamp.and_then(|stamp| crate::match_cache::key(&source, &request, &stamp).map(|key| (key, stamp)));
-            if let Some((key, _)) = &key
-                && let Some((ev, limited)) = crate::match_cache::shared().solved(key)
+            let panic_inputs = inputs.clone();
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                #[cfg(test)]
+                if BRIGHTNESS_SOLVE_PANIC_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    panic!("injected brightness solve panic");
+                }
+                Self::run_brightness_solve(
+                    id, revision, generation, current, engine, source, request, inputs,
+                    decode, reference, made, stamp, named_raw,
+                );
+            }));
+            if run.is_err() {
+                host::post(move |model: &mut Model| {
+                    model.brightness_solved(id, generation, panic_inputs, Err(anyhow!("Brightness matching failed unexpectedly.")))
+                });
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_brightness_solve(
+        id: u64,
+        revision: u64,
+        generation: u64,
+        current: Arc<std::sync::atomic::AtomicU64>,
+        engine: Arc<EngineClient>,
+        source: PathBuf,
+        request: EditState,
+        inputs: Value,
+        decode: Value,
+        reference: PathBuf,
+        made: Option<(u64, (u32, u32), Arc<Vec<u8>>)>,
+        stamp: Option<String>,
+        named_raw: bool,
+    ) {
+        let superseded = || current.load(std::sync::atomic::Ordering::Relaxed) != id;
+        let answer = move |result: Result<Value>| host::post(move |model: &mut Model| model.brightness_solved(id, generation, inputs, result));
+        // Solved before on this file for this very request: the same value.
+        let key = stamp.and_then(|stamp| crate::match_cache::key(&source, &request, &stamp).map(|key| (key, stamp)));
+        if let Some((key, _)) = &key
+            && let Some((ev, limited)) = crate::match_cache::shared().solved(key)
+        {
+            return answer(Ok(json!({"exposure_ev": ev, "highlight_limited": limited, "kept": true})));
+        }
+        // The whole photograph, as a render decodes it, with the
+        // pipeline the solve and the render use; the camera preview is
+        // read meanwhile, once a photograph.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        engine.request(decode, engine::timeout_for("thumbnail"), move |result| {
+            let _ = sender.send(result);
+        });
+        let preview = (named_raw && made.is_none()).then(|| crate::brightness::read_camera_preview(&source));
+        let decoded = match receiver.recv() {
+            Ok(Ok((_, decoded))) => decoded,
+            // The render reports why, as it would without the match.
+            Ok(Err(error)) => {
+                return host::post(move |model: &mut Model| model.match_decode_failed(id, (revision, generation), error));
+            }
+            // Shut down.
+            Err(_) => return answer(Err(anyhow!("superseded"))),
+        };
+        let size = (json::number(&decoded["source_width"]) as u32, json::number(&decoded["source_height"]) as u32);
+        let raw = json::boolean(&decoded["raw"]);
+        crate::trace::event("match_decoded", || json!({"match": id, "generation": generation, "elapsed_ms": decoded["elapsed_ms"]}));
+        if superseded() {
+            return answer(Err(anyhow!("superseded")));
+        }
+        let png = match made.filter(|(_, at, _)| *at == size) {
+            Some((.., png)) => Ok(png),
+            None => crate::brightness::reference(&source, raw, preview, size).map(Arc::new),
+        };
+        host::post(move |model: &mut Model| model.match_decoded(generation, size, raw));
+        let png = match png {
+            Ok(png) => png,
+            Err(error) => return answer(Err(error)),
+        };
+        host::post({
+            let png = png.clone();
+            move |model: &mut Model| {
+                if model.source_generation == generation {
+                    model.match_reference = Some((generation, size, png));
+                }
+            }
+        });
+        if let Err(error) = std::fs::write(&reference, png.as_slice()) {
+            return answer(Err(error.into()));
+        }
+        if superseded() {
+            let _ = std::fs::remove_file(&reference);
+            return answer(Err(anyhow!("superseded")));
+        }
+        let command = json!({
+            "command": "place_exposure", "input": source, "source_generation": generation,
+            "film": request.film, "paper": request.paper, "params": request.params, "reference_path": reference,
+        });
+        engine.request(command, engine::timeout_for("place_exposure"), move |result| {
+            let _ = std::fs::remove_file(&reference);
+            let result = result.map(|(_, r)| r);
+            // Kept unless the file changed while it was solved.
+            if let (Ok(solved), Some((key, stamp))) = (&result, key)
+                && let Some(ev) = solved["exposure_ev"].as_f64().filter(|ev| ev.is_finite())
+                && crate::match_cache::key(&source, &request, &stamp).as_ref() == Some(&key)
             {
-                return answer(Ok(json!({"exposure_ev": ev, "highlight_limited": limited, "kept": true})));
+                crate::match_cache::shared().store(key, ev, json::boolean(&solved["highlight_limited"]));
             }
-            // The whole photograph, as a render decodes it, with the
-            // pipeline the solve and the render use; the camera preview is
-            // read meanwhile, once a photograph.
-            let (sender, receiver) = std::sync::mpsc::channel();
-            engine.request(decode, engine::timeout_for("thumbnail"), move |result| {
-                let _ = sender.send(result);
-            });
-            let preview = (named_raw && made.is_none()).then(|| crate::brightness::read_camera_preview(&source));
-            let decoded = match receiver.recv() {
-                Ok(Ok((_, decoded))) => decoded,
-                // The render reports why, as it would without the match.
-                Ok(Err(error)) => {
-                    return host::post(move |model: &mut Model| model.match_decode_failed(id, (revision, generation), error));
-                }
-                // Shut down.
-                Err(_) => return answer(Err(anyhow!("superseded"))),
-            };
-            let size = (json::number(&decoded["source_width"]) as u32, json::number(&decoded["source_height"]) as u32);
-            let raw = json::boolean(&decoded["raw"]);
-            crate::trace::event("match_decoded", || json!({"match": id, "generation": generation, "elapsed_ms": decoded["elapsed_ms"]}));
-            if superseded() {
-                return answer(Err(anyhow!("superseded")));
-            }
-            let png = match made.filter(|(_, at, _)| *at == size) {
-                Some((.., png)) => Ok(png),
-                None => crate::brightness::reference(&source, raw, preview, size).map(Arc::new),
-            };
-            host::post(move |model: &mut Model| model.match_decoded(generation, size, raw));
-            let png = match png {
-                Ok(png) => png,
-                Err(error) => return answer(Err(error)),
-            };
-            host::post({
-                let png = png.clone();
-                move |model: &mut Model| {
-                    if model.source_generation == generation {
-                        model.match_reference = Some((generation, size, png));
-                    }
-                }
-            });
-            if let Err(error) = std::fs::write(&reference, png.as_slice()) {
-                return answer(Err(error.into()));
-            }
-            if superseded() {
-                let _ = std::fs::remove_file(&reference);
-                return answer(Err(anyhow!("superseded")));
-            }
-            let command = json!({
-                "command": "place_exposure", "input": source, "source_generation": generation,
-                "film": request.film, "paper": request.paper, "params": request.params, "reference_path": reference,
-            });
-            engine.request(command, engine::timeout_for("place_exposure"), move |result| {
-                let _ = std::fs::remove_file(&reference);
-                let result = result.map(|(_, r)| r);
-                // Kept unless the file changed while it was solved.
-                if let (Ok(solved), Some((key, stamp))) = (&result, key)
-                    && let Some(ev) = solved["exposure_ev"].as_f64().filter(|ev| ev.is_finite())
-                    && crate::match_cache::key(&source, &request, &stamp).as_ref() == Some(&key)
-                {
-                    crate::match_cache::shared().store(key, ev, json::boolean(&solved["highlight_limited"]));
-                }
-                answer(result);
-            });
+            answer(result);
         });
     }
 

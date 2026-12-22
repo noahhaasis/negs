@@ -117,10 +117,11 @@ pub struct CameraPreview {
 
 impl CameraPreview {
     /// Most of [`camera_preview`]'s cost: the preview's decode and colour.
-    /// rawler's parsers still panic on some malformed files: that's an error.
+    /// rawler's parsers still panic on some malformed files: that's an
+    /// unusable preview for this photograph rather than a crash.
     pub fn read(file: &[u8]) -> Result<CameraPreview> {
         std::panic::catch_unwind(|| Self::read_unguarded(file))
-            .unwrap_or_else(|p| anyhow::bail!("reading the camera preview panicked: {}", crate::panic_message(&p)))
+            .unwrap_or_else(|_| unusable("The camera preview couldn’t be read."))
     }
 
     fn read_unguarded(file: &[u8]) -> Result<CameraPreview> {
@@ -180,19 +181,27 @@ impl CameraPreview {
             let Some((x, y, w, h)) = trimming_bars(&gray, width as usize, height as usize, wanted) else {
                 return unusable("The camera preview is framed differently from the photo.");
             };
-            return Ok(reduced(image::imageops::crop_imm(rgba, x as u32, y as u32, w as u32, h as u32).to_image()));
+            return Ok(reduced_ref(&image::imageops::crop_imm(rgba, x as u32, y as u32, w as u32, h as u32).to_image()));
         }
-        Ok(reduced(rgba.clone()))
+        Ok(reduced_ref(rgba))
     }
 }
 
 /// At most [`LONG_SIDE`], opaque 8-bit sRGB, as the helper's reference PNG
 /// holds it.
 pub fn reduced(rgba: image::RgbaImage) -> image::RgbImage {
+    reduced_ref(&rgba)
+}
+
+fn reduced_ref(rgba: &image::RgbaImage) -> image::RgbImage {
     let (w, h) = rgba.dimensions();
     let scale = (LONG_SIDE as f64 / w.max(h) as f64).min(1.0);
     let (sw, sh) = (((w as f64 * scale).round() as u32).max(1), ((h as f64 * scale).round() as u32).max(1));
-    let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
+    let mut rgb_raw = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for p in rgba.pixels() {
+        rgb_raw.extend_from_slice(&p.0[..3]);
+    }
+    let rgb = image::RgbImage::from_raw(w, h, rgb_raw).expect("exact RGB buffer size");
     if (sw, sh) == (w, h) { rgb } else { image::imageops::resize(&rgb, sw, sh, image::imageops::FilterType::Triangle) }
 }
 
@@ -818,6 +827,192 @@ mod tests {
         assert_eq!((linear.width, linear.height), (4, 2));
         assert!((v(1) - 0.2158605).abs() < 1e-5, "{}", v(1));
         assert!((v(2) - 1.0).abs() < 1e-6 && v(0) == 0.0);
+    }
+
+    /// A DNG whose embedded JPEG preview is stored as a single strip but writes
+    /// `RowsPerStrip = 1` (Xiaomi 17T, issue #62) must decode with exact pixels
+    /// instead of indexing past `strips[0]`; valid multi-strip and padded JPEGs
+    /// must also decode cleanly, while short-strip, empty-strip, and too-small
+    /// JPEGs must return errors rather than panicking or returning black rows.
+    #[test]
+    fn dng_preview_with_single_strip_rows_per_strip_one() {
+        fn build_dng_with_jpeg_strips(
+            width: u32,
+            height: u32,
+            rows_per_strip: u32,
+            strips: &[&[u8]],
+            gap_between_strips: usize,
+        ) -> Vec<u8> {
+            let entry = |d: &mut Vec<u8>, tag: u16, typ: u16, count: u32, value: u32| {
+                d.extend(tag.to_le_bytes());
+                d.extend(typ.to_le_bytes());
+                d.extend(count.to_le_bytes());
+                d.extend(value.to_le_bytes());
+            };
+            let mut d = b"II*\0\x08\0\0\0".to_vec();
+            let sub_ifd_off = 256u32;
+            let bps_off = 512u32;
+            let offsets_off = 528u32;
+            let counts_off = offsets_off + (strips.len().max(1) as u32) * 4 + 16;
+            let data_off = counts_off + (strips.len().max(1) as u32) * 4 + 16;
+
+            // IFD0: minimal DNG root pointing at SubIFD0.
+            let ifd0_entries: u16 = 6;
+            d.extend(ifd0_entries.to_le_bytes());
+            entry(&mut d, 0x00FE, 4, 1, 0); // NewSubfileType = full
+            entry(&mut d, 0x0100, 4, 1, width);
+            entry(&mut d, 0x0101, 4, 1, height);
+            entry(&mut d, 0x0103, 3, 1, 1); // Compression = None
+            entry(&mut d, 0x014A, 4, 1, sub_ifd_off); // SubIFDs
+            entry(&mut d, 0xC612, 1, 4, u32::from_le_bytes([1, 4, 0, 0])); // DNGVersion
+            d.extend(0u32.to_le_bytes());
+
+            // Compute each strip's file offset (with optional gaps for non-contiguous tests).
+            let mut strip_offsets = Vec::with_capacity(strips.len());
+            let mut cursor = data_off as usize;
+            for (i, s) in strips.iter().enumerate() {
+                if i > 0 {
+                    cursor += gap_between_strips;
+                }
+                strip_offsets.push(cursor as u32);
+                cursor += s.len();
+            }
+
+            // SubIFD0: reduced-resolution YCbCr JPEG preview.
+            d.resize(sub_ifd_off as usize, 0);
+            let sub_entries: u16 = 10;
+            d.extend(sub_entries.to_le_bytes());
+            entry(&mut d, 0x00FE, 4, 1, 1); // NewSubfileType = reduced
+            entry(&mut d, 0x0100, 4, 1, width);
+            entry(&mut d, 0x0101, 4, 1, height);
+            entry(&mut d, 0x0102, 3, 3, bps_off); // BitsPerSample = [8, 8, 8]
+            entry(&mut d, 0x0103, 3, 1, 7); // Compression = ModernJPEG
+            entry(&mut d, 0x0106, 3, 1, 6); // PhotometricInterpretation = YCbCr
+            if strips.len() == 1 {
+                entry(&mut d, 0x0111, 4, 1, strip_offsets[0]);
+            } else {
+                entry(&mut d, 0x0111, 4, strips.len() as u32, offsets_off);
+            }
+            entry(&mut d, 0x0115, 3, 1, 3); // SamplesPerPixel = 3
+            entry(&mut d, 0x0116, 4, 1, rows_per_strip);
+            if strips.len() == 1 {
+                entry(&mut d, 0x0117, 4, 1, strips[0].len() as u32);
+            } else {
+                entry(&mut d, 0x0117, 4, strips.len() as u32, counts_off);
+            }
+            d.extend(0u32.to_le_bytes());
+
+            d.resize(bps_off as usize, 0);
+            for _ in 0..3 {
+                d.extend(8u16.to_le_bytes());
+            }
+            if strips.len() != 1 {
+                d.resize(offsets_off as usize, 0);
+                for &off in &strip_offsets {
+                    d.extend(off.to_le_bytes());
+                }
+                d.resize(counts_off as usize, 0);
+                for s in strips {
+                    d.extend((s.len() as u32).to_le_bytes());
+                }
+            }
+            for (&off, s) in strip_offsets.iter().zip(strips.iter()) {
+                d.resize(off as usize, 0);
+                d.extend_from_slice(s);
+            }
+            d
+        }
+
+        fn encode_jpeg(img: &image::RgbImage) -> Vec<u8> {
+            let mut jpeg = Vec::new();
+            image::DynamicImage::ImageRgb8(img.clone())
+                .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+                .unwrap();
+            jpeg
+        }
+
+        let (w, h) = (96u32, 64u32);
+        let src_img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 2) as u8, (y * 3) as u8, 128]));
+        let jpeg = encode_jpeg(&src_img);
+        let expected_rgb = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+
+        // 1. Single strip with bogus RowsPerStrip = 1 (Xiaomi 17T layout):
+        //    both `camera_preview` (`dynamic_image_from_ifd`) and `plain_image_from_ifd`
+        //    must match the decoded JPEG pixel-for-pixel.
+        let xiaomi_like = build_dng_with_jpeg_strips(w, h, 1, &[&jpeg], 0);
+        let reference = camera_preview(&xiaomi_like, (w, h)).unwrap();
+        assert_eq!(reference.as_raw(), expected_rgb.as_raw());
+        let src = rawler::rawsource::RawSource::new_from_slice(&xiaomi_like);
+        let dec = rawler::get_decoder(&src).unwrap();
+        let root = dec.ifd(rawler::decoders::WellKnownIFD::Root).unwrap().unwrap();
+        let sub_ifd = &root.get_sub_ifd_all(rawler::tags::TiffCommonTag::SubIFDs).unwrap()[0];
+        let raw_preview = rawler::decoders::plain_image_from_ifd(sub_ifd, &src).unwrap();
+        match raw_preview {
+            rawler::rawimage::RawImageData::Integer(v) => {
+                let bytes: Vec<u8> = v.into_iter().map(|p| p as u8).collect();
+                assert_eq!(bytes.as_slice(), expected_rgb.as_raw().as_slice());
+            }
+            _ => panic!("expected integer pixels"),
+        }
+
+        // 2. Valid non-contiguous multi-strip preview (4 strips of 16 rows with padding gaps):
+        //    must decode cleanly with exact pixels.
+        let strip_jpegs: Vec<Vec<u8>> = (0..4)
+            .map(|i| {
+                let band = image::imageops::crop_imm(&src_img, 0, i * 16, w, 16).to_image();
+                encode_jpeg(&band)
+            })
+            .collect();
+        let expected_multi: Vec<u8> = strip_jpegs
+            .iter()
+            .flat_map(|b| image::load_from_memory(b).unwrap().to_rgb8().into_raw())
+            .collect();
+        let strip_refs: Vec<&[u8]> = strip_jpegs.iter().map(Vec::as_slice).collect();
+        let multi = build_dng_with_jpeg_strips(w, h, 16, &strip_refs, 37);
+        let multi_ref = camera_preview(&multi, (w, h)).unwrap();
+        assert_eq!(multi_ref.as_raw(), &expected_multi);
+
+        // 3. JPEG larger than IFD dimensions (padded 112x80 -> IFD 96x64):
+        //    cropped cleanly to 96x64 on both `dynamic_image_from_ifd` and `plain_image_from_ifd`.
+        let padded_img = image::RgbImage::from_fn(112, 80, |x, y| image::Rgb([(x * 2) as u8, (y * 3) as u8, 96]));
+        let padded_jpeg = encode_jpeg(&padded_img);
+        let padded_expected = image::imageops::crop_imm(&image::load_from_memory(&padded_jpeg).unwrap().to_rgb8(), 0, 0, w, h).to_image();
+        let padded_dng = build_dng_with_jpeg_strips(w, h, 1, &[&padded_jpeg], 0);
+        assert_eq!(camera_preview(&padded_dng, (w, h)).unwrap().as_raw(), padded_expected.as_raw());
+        let src_pad = rawler::rawsource::RawSource::new_from_slice(&padded_dng);
+        let dec_pad = rawler::get_decoder(&src_pad).unwrap();
+        let root_pad = dec_pad.ifd(rawler::decoders::WellKnownIFD::Root).unwrap().unwrap();
+        let sub_pad = &root_pad.get_sub_ifd_all(rawler::tags::TiffCommonTag::SubIFDs).unwrap()[0];
+        match rawler::decoders::plain_image_from_ifd(sub_pad, &src_pad).unwrap() {
+            rawler::rawimage::RawImageData::Integer(v) => {
+                let bytes: Vec<u8> = v.into_iter().map(|p| p as u8).collect();
+                assert_eq!(bytes.as_slice(), padded_expected.as_raw().as_slice());
+            }
+            _ => panic!("expected integer pixels"),
+        }
+
+        // 4. JPEG smaller than IFD dimensions (64x48 in a 96x64 IFD):
+        //    must return an Err rather than silently leaving black rows or shearing.
+        let small_jpeg = encode_jpeg(&image::RgbImage::from_pixel(64, 48, image::Rgb([100, 120, 140])));
+        let small_dng = build_dng_with_jpeg_strips(w, h, 1, &[&small_jpeg], 0);
+        let src_small = rawler::rawsource::RawSource::new_from_slice(&small_dng);
+        let dec_small = rawler::get_decoder(&src_small).unwrap();
+        assert!(dec_small.preview_image(&src_small, &Default::default()).is_err());
+        let root_small = dec_small.ifd(rawler::decoders::WellKnownIFD::Root).unwrap().unwrap();
+        let sub_small = &root_small.get_sub_ifd_all(rawler::tags::TiffCommonTag::SubIFDs).unwrap()[0];
+        assert!(rawler::decoders::plain_image_from_ifd(sub_small, &src_small).is_err());
+
+        // 5. Multi-strip with too few strip offsets (height=64, rows_per_strip=16 => 4 strips, only 2 given)
+        //    and empty StripOffsets: must return Err cleanly rather than panicking.
+        let short_strips = build_dng_with_jpeg_strips(w, h, 16, &[&strip_jpegs[0], &strip_jpegs[1]], 0);
+        let src_short = rawler::rawsource::RawSource::new_from_slice(&short_strips);
+        let dec_short = rawler::get_decoder(&src_short).unwrap();
+        assert!(dec_short.preview_image(&src_short, &Default::default()).is_err());
+
+        let empty_strips = build_dng_with_jpeg_strips(w, h, 16, &[], 0);
+        let src_empty = rawler::rawsource::RawSource::new_from_slice(&empty_strips);
+        let dec_empty = rawler::get_decoder(&src_empty).unwrap();
+        assert!(dec_empty.preview_image(&src_empty, &Default::default()).is_err());
     }
 
     /// Optional: a real RAW (`NEGS_TEST_RAW`) gives an sRGB preview of its

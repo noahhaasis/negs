@@ -24,7 +24,15 @@ impl<'a> Decompressor<'a, u16> for JpegDecompressor {
     let img = image::load_from_memory_with_format(src, image::ImageFormat::Jpeg).map_err(|err| format!("Lossy JPEG decompression failed: {:?}", err))?;
     match img {
       image::DynamicImage::ImageRgb8(image_buffer) => {
-        for (dst, src) in lines.zip(image_buffer.chunks_exact(line_width).skip(skip_rows)) {
+        let img_stride = image_buffer.width() as usize * 3;
+        if img_stride < line_width {
+          return Err(format!("JpegDecompressor: decoded row width {} is smaller than expected {}", img_stride, line_width));
+        }
+        let mut src_rows = image_buffer.chunks_exact(img_stride).skip(skip_rows);
+        for dst in lines {
+          let Some(src) = src_rows.next() else {
+            return Err("JpegDecompressor: decoded JPEG has fewer rows than expected".to_string());
+          };
           for (dst, src) in dst.iter_mut().zip(src.iter()) {
             *dst = *src as u16; // Only change storage format, you MUST NOT scale up!
           }

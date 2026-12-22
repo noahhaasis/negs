@@ -559,6 +559,31 @@ lifecycle_test! {
 }
 
 lifecycle_test! {
+    /// A panic inside the brightness-match worker thread must not leave
+    /// `matching_brightness` stuck true or block the photograph from
+    /// developing (issue #62).
+    fn panic_in_brightness_solve_still_develops_the_photo() {
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        let photo = h.photo.clone();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::BRIGHTNESS_SOLVE_PANIC_ONCE.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset;
+        super::BRIGHTNESS_SOLVE_PANIC_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
+        h.edit(|m| m.open(&photo));
+        h.idle();
+        let m = h.model();
+        assert!(!m.matching_brightness, "matching_brightness must clear after a worker panic");
+        assert!(m.preview_current && m.image.is_some(), "photo must still develop and settle");
+        assert!(m.brightness_match_note().is_some(), "a failure note should explain the failed match");
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
     /// Matching turned off while the solve runs: the exposure stays where it
     /// was, and the edit renders once, at once; the superseded solve's
     /// answer, if it is still asked for, isn't applied. Nothing is held.

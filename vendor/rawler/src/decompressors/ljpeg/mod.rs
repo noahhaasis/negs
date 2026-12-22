@@ -37,7 +37,11 @@ impl<'a> Decompressor<'a, u16> for LJpegDecompressor {
 
     decompressor.decode(pixbuf.pixels_mut(), 0, decompressor.width(), decompressor.width(), decompressor.height(), false)?;
 
-    for (dst, src) in lines.zip(pixbuf.pixels().chunks_exact(line_width).skip(skip_rows)) {
+    let mut src_rows = pixbuf.pixels().chunks_exact(line_width).skip(skip_rows);
+    for dst in lines {
+      let Some(src) = src_rows.next() else {
+        return Err("LJpegDecompressor: decoded stream has fewer rows than expected".to_string());
+      };
       dst.copy_from_slice(src);
     }
 
