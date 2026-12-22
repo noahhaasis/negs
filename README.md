@@ -157,7 +157,7 @@ Windows packages can be built from source with [`windows/package.ps1`](windows/p
 
 ### Linux
 
-![The Negs Linux app: a photo of Rome at dusk on Kodak Ektar 100, with the film strip below and film and paper controls on the right](docs/readme/linux-app.webp)
+![The Negs Linux app: a photo of a Chinese lion statue, in Birmingham, UK. Shot on Kodak Portra 400, with the film strip below and film and scanner controls on the right](docs/readme/linux-app.png)
 
 The same app as on the Mac and Windows, on the same film engine, for x86_64. There are three ways to install it; each needs a Vulkan driver (without a GPU, Mesa's lavapipe works, slowly).
 
@@ -279,3 +279,4 @@ The web app in [`web/`](web/) runs the same Rust film engine compiled to WebAsse
 ### Building the Linux app
 
 The Linux app is the cross-platform GPUI app in `app/`, on the same Rust film engine. To build and run it, or to build an Arch package, see the [Linux build and installation details](docs/linux-app.md) and the [AUR/Omarchy release checklist](docs/linux-release.md).
+
