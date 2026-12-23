@@ -205,9 +205,11 @@ fn build_x265_variant(
         if target.contains("x86_64") {
             build.define("X86_64", "1");
         }
-    } else if target.contains("aarch64") {
-        build.define("X265_ARCH_ARM64", "1");
     }
+    // Intentionally omit X265_ARCH_ARM64 when ENABLE_ASSEMBLY=0: x265 4.1's
+    // common/cpu.cpp unconditionally includes the omitted aarch64/cpu.h and
+    // checks `#ifdef ENABLE_ASSEMBLY` (true even when defined to 0), breaking
+    // Android ARM64, Apple Silicon, and Linux ARM64 pure-C++ builds.
 
     let lib_name = if is_10bit {
         "negs_x265_10bit"
