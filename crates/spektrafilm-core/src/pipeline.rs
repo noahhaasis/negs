@@ -2166,9 +2166,19 @@ impl Pipeline {
         };
 
         let full_spectrum = if film_effects {
-            stages::filming::full_spectrum_optics(&self.params.camera.full_spectrum).map(|optics| {
+            let fs = &self.params.camera.full_spectrum;
+            stages::filming::full_spectrum_optics(fs).map(|optics| {
+                let mode = match spektrafilm_math::full_spectrum::FullSpectrumSource::from_str_lossy(&fs.source) {
+                    spektrafilm_math::full_spectrum::FullSpectrumSource::FullSpectrumRaw => 0,
+                    spektrafilm_math::full_spectrum::FullSpectrumSource::EstimatedRgb => 1,
+                };
                 spektrafilm_gpu::FullSpectrumGpuParams {
+                    mode,
                     mat3x3: optics.mat3x3,
+                    mat3x5: optics.mat3x5,
+                    wood_effect: fs.wood_effect,
+                    sky_ir_darkening: fs.sky_ir_darkening,
+                    uv_melanin_contrast: fs.uv_melanin_contrast,
                 }
             })
         } else {

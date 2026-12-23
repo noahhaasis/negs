@@ -110,6 +110,8 @@ object HelpTexts {
             "The wide bloom’s radius. 1 is the filter’s own.",
 
         // Full Spectrum
+        "camera.full_spectrum.source" to
+            "Estimated from RGB infers approximate UV and NIR reflectance from visible chromaticity cues (foliage, sky, water, skin) and cannot separate metameric materials with identical RGB (for example, green paint vs chlorophyll leaves). Full-Spectrum RAW applies only the optical filter and receiver curves to real unfiltered camera captures.",
         "camera.full_spectrum.filter" to
             "Optical glass mounted in front of a full-spectrum sensor or IR film (320–950 nm). UV 360 nm is a narrow UV bandpass; 550–850 nm are Schott/Hoya long-pass filters; IR Chrome pairs visible blue-green with NIR.",
         "camera.full_spectrum.receiver" to
@@ -120,6 +122,12 @@ object HelpTexts {
             "Neutralizes the channel gains so a neutral broadband target stays grey through the chosen filter. Turn off to keep the filter’s raw colour cast.",
         "camera.full_spectrum.ir_focus_shift_um" to
             "Axial focus shift (µm) scaled by how far the transmitted mean wavelength sits from 550 nm. 0 is apochromatic focus.",
+        "camera.full_spectrum.wood_effect" to
+            "Strength of the estimated chlorophyll NIR red-edge lift on green foliage in Estimated from RGB mode. Has no effect on Full-Spectrum RAW.",
+        "camera.full_spectrum.sky_ir_darkening" to
+            "Strength of Rayleigh sky NIR darkening in Estimated from RGB mode. Higher values drop blue sky toward black in IR while keeping clouds neutral. Has no effect on Full-Spectrum RAW.",
+        "camera.full_spectrum.uv_melanin_contrast" to
+            "Strength of estimated UV skin melanin absorption in Estimated from RGB mode, darkening warm skin tones under UV 360 nm. Has no effect on Full-Spectrum RAW.",
 
         // Film Curves
         "film_render.density_curves_morph.gamma_factor" to
@@ -312,7 +320,7 @@ object HelpTexts {
         "Lens Diffusion" to
             "A diffusion filter on the camera lens: highlights bloom into a soft halo.",
         "Full Spectrum" to
-            "Full-spectrum optical filter and receiver simulation (320–950 nm) for unfiltered UV/IR camera captures.",
+            "Full-spectrum optical filter and receiver simulation (320–950 nm), for real unfiltered UV/IR captures or standard RGB photos with an estimated UV/NIR prior.",
         "Film Curves" to
             "Shapes how the film develops: its contrast, per layer and per colour.",
         "Grain" to

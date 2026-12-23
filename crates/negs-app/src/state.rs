@@ -930,6 +930,8 @@ pub fn option_title(option: &str) -> String {
         "aerochrome_1443" => "Kodak Aerochrome 1443",
         "kodak_hie" => "Kodak HIE (Monochrome)",
         "rollei_ir_400" => "Rollei IR 400 (Monochrome)",
+        "estimated_rgb" => "Estimated from RGB",
+        "full_spectrum_raw" => "Full-Spectrum RAW",
         "off" => "Off",
         "oklch" => "OKLCh",
         "oklrab" => "OKLrab",
@@ -1061,8 +1063,13 @@ pub const ADJUSTMENT_GROUPS: &[AdjustmentGroup] = &[
         title: "Full Spectrum",
         section: Section::Camera,
         enable: Some("camera.full_spectrum.active"),
-        basic: 2,
+        basic: 3,
         controls: &[
+            choice(
+                "Source",
+                "camera.full_spectrum.source",
+                &["estimated_rgb", "full_spectrum_raw"],
+            ),
             choice(
                 "Filter",
                 "camera.full_spectrum.filter",
@@ -1085,6 +1092,9 @@ pub const ADJUSTMENT_GROUPS: &[AdjustmentGroup] = &[
             toggle("Channel swap (R↔B)", "camera.full_spectrum.channel_swap"),
             toggle("IR white balance", "camera.full_spectrum.ir_white_balance"),
             slider("IR focus shift (µm)", "camera.full_spectrum.ir_focus_shift_um", 0.0, 50.0, 0.5),
+            slider("Wood effect", "camera.full_spectrum.wood_effect", 0.0, 2.0, 0.05),
+            slider("Sky IR darkening", "camera.full_spectrum.sky_ir_darkening", 0.0, 2.0, 0.05),
+            slider("UV melanin contrast", "camera.full_spectrum.uv_melanin_contrast", 0.0, 2.0, 0.05),
         ],
     },
     AdjustmentGroup {

@@ -795,8 +795,22 @@ window.NEGS_I18N.dict = {
 
   // ---- Full Spectrum ----
   "Full Spectrum": "全光谱",
-  "Full-spectrum optical filter and receiver simulation (320–950 nm) for unfiltered UV/IR camera captures.":
-    "面向无内置截止滤镜紫外/红外拍摄的全光谱光学滤镜与感光介质模拟（320–950 nm）。",
+  "Full-spectrum optical filter and receiver simulation (320–950 nm), for real unfiltered UV/IR captures or standard RGB photos with an estimated UV/NIR prior.":
+    "面向真实无截止滤镜紫外/红外拍摄或带估计 UV/NIR 先验的标准 RGB 照片的全光谱光学滤镜与感光介质模拟（320–950 nm）。",
+  "Source": "输入源",
+  "Estimated from RGB": "从 RGB 估计",
+  "Full-Spectrum RAW": "全光谱 RAW",
+  "Wood effect": "伍德效应",
+  "Sky IR darkening": "天空红外压暗",
+  "UV melanin contrast": "紫外黑色素反差",
+  "Estimated from RGB infers approximate UV and NIR reflectance from visible chromaticity cues (foliage, sky, water, skin) and cannot separate metameric materials with identical RGB (for example, green paint vs chlorophyll leaves). Full-Spectrum RAW applies only the optical filter and receiver curves to real unfiltered camera captures.":
+    "“从 RGB 估计”根据可见色度线索（植被、天空、水体、肤色）推断近似的紫外与近红外反射率，无法区分可见 RGB 相同的同色异谱材质（如绿漆与含叶绿素的树叶）。“全光谱 RAW”仅对真实的无截止滤镜拍摄应用光学滤镜与感光介质曲线。",
+  "Strength of the estimated chlorophyll NIR red-edge lift on green foliage in Estimated from RGB mode. Has no effect on Full-Spectrum RAW.":
+    "在“从 RGB 估计”模式下控制绿色植被的叶绿素近红外红边提亮强度。对“全光谱 RAW”无效。",
+  "Strength of Rayleigh sky NIR darkening in Estimated from RGB mode. Higher values drop blue sky toward black in IR while keeping clouds neutral. Has no effect on Full-Spectrum RAW.":
+    "在“从 RGB 估计”模式下控制瑞利散射蓝天的近红外压暗强度。值越高，红外下蓝天越暗，同时保持云层中性。对“全光谱 RAW”无效。",
+  "Strength of estimated UV skin melanin absorption in Estimated from RGB mode, darkening warm skin tones under UV 360 nm. Has no effect on Full-Spectrum RAW.":
+    "在“从 RGB 估计”模式下控制肤色黑色素的紫外吸收强度，在 UV 360 nm 下压暗暖肤色。对“全光谱 RAW”无效。",
   "Receiver": "感光介质",
   "Channel swap (R↔B)": "通道交换 (R↔B)",
   "IR white balance": "红外白平衡",

@@ -683,16 +683,38 @@ pub fn apply_full_spectrum_image(rgb: &mut ImageBuf, fs: &crate::params::FullSpe
     let Some(optics) = full_spectrum_optics(fs) else {
         return;
     };
-    let mat = optics.mat3x3;
-    rgb.data.par_chunks_exact_mut(3).for_each(|px| {
-        let out = spektrafilm_math::full_spectrum::apply_raw_pixel(
-            [to_f32(px[0]), to_f32(px[1]), to_f32(px[2])],
-            &mat,
-        );
-        px[0] = from_f32(out[0]);
-        px[1] = from_f32(out[1]);
-        px[2] = from_f32(out[2]);
-    });
+    match spektrafilm_math::full_spectrum::FullSpectrumSource::from_str_lossy(&fs.source) {
+        spektrafilm_math::full_spectrum::FullSpectrumSource::FullSpectrumRaw => {
+            let mat = optics.mat3x3;
+            rgb.data.par_chunks_exact_mut(3).for_each(|px| {
+                let out = spektrafilm_math::full_spectrum::apply_raw_pixel(
+                    [to_f32(px[0]), to_f32(px[1]), to_f32(px[2])],
+                    &mat,
+                );
+                px[0] = from_f32(out[0]);
+                px[1] = from_f32(out[1]);
+                px[2] = from_f32(out[2]);
+            });
+        }
+        spektrafilm_math::full_spectrum::FullSpectrumSource::EstimatedRgb => {
+            let mat = optics.mat3x5;
+            let wood = fs.wood_effect;
+            let sky = fs.sky_ir_darkening;
+            let mel = fs.uv_melanin_contrast;
+            rgb.data.par_chunks_exact_mut(3).for_each(|px| {
+                let out = spektrafilm_math::full_spectrum::apply_estimated_pixel(
+                    [to_f32(px[0]), to_f32(px[1]), to_f32(px[2])],
+                    &mat,
+                    wood,
+                    sky,
+                    mel,
+                );
+                px[0] = from_f32(out[0]);
+                px[1] = from_f32(out[1]);
+                px[2] = from_f32(out[2]);
+            });
+        }
+    }
 }
 
 /// [`rgb_to_film_raw`] for an image that still carries the input CCTF

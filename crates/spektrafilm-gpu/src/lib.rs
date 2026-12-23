@@ -577,7 +577,13 @@ pub struct DiffusionPsf {
 /// GPU inputs for the `full_spectrum.wgsl` linear-scene optical transfer pass.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FullSpectrumGpuParams {
+    /// `0` = pure 3×3 full-spectrum RAW transfer, `1` = estimated RGB UV/NIR prior (3×5).
+    pub mode: u32,
     pub mat3x3: [[f32; 3]; 3],
+    pub mat3x5: [[f32; 5]; 3],
+    pub wood_effect: f32,
+    pub sky_ir_darkening: f32,
+    pub uv_melanin_contrast: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
