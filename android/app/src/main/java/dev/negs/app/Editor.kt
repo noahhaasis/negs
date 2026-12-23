@@ -299,6 +299,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
         viewportZoom = 1f
         cropSession = null
         lastKey = null
+        lastPreviewFile = null
+        lastPreviewSize = null
         dragBase = null
         histogramJob?.cancel()
         histogram = null
@@ -585,6 +587,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 crop = CropSettings()
                 cropSession = null
                 lastKey = null
+                lastPreviewFile = null
+                lastPreviewSize = null
                 dragBase = null
                 thumbnails.clear()
                 presetThumbnails.clear()
@@ -1811,6 +1815,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
                     Log.i(Engine.TAG, "trim $level: stopping the engine")
                     engine.stop()
                     lastKey = null
+                    lastPreviewFile = null
+                    lastPreviewSize = null
                     return@launch
                 }
                 // Running low (before Android 14) or out of sight: the
