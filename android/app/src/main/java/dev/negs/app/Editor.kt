@@ -95,6 +95,52 @@ class Editor(app: Application) : AndroidViewModel(app) {
         advanced = on
         prefs.edit().putBoolean("advanced", on).apply()
     }
+
+    // ---- Native Camera preferences -----------------------------------------
+    var cameraPreferRaw by mutableStateOf(prefs.getBoolean("cam_prefer_raw", true)); private set
+    var cameraSaveToGallery by mutableStateOf(prefs.getBoolean("cam_save_gallery", true)); private set
+    var cameraLiveLut by mutableStateOf(prefs.getBoolean("cam_live_lut", true)); private set
+    var cameraFocusPeaking by mutableStateOf(prefs.getBoolean("cam_focus_peaking", true)); private set
+    var cameraQuickShoot by mutableStateOf(prefs.getBoolean("cam_quick_shoot", false)); private set
+    var cameraGrid by mutableStateOf(
+        runCatching { GridMode.valueOf(prefs.getString("cam_grid", GridMode.Off.name) ?: GridMode.Off.name) }
+            .getOrDefault(GridMode.Off),
+    ); private set
+
+    fun chooseCameraPreferRaw(on: Boolean) {
+        cameraPreferRaw = on
+        prefs.edit().putBoolean("cam_prefer_raw", on).apply()
+    }
+
+    fun chooseCameraSaveToGallery(on: Boolean) {
+        cameraSaveToGallery = on
+        prefs.edit().putBoolean("cam_save_gallery", on).apply()
+    }
+
+    fun chooseCameraLiveLut(on: Boolean) {
+        cameraLiveLut = on
+        prefs.edit().putBoolean("cam_live_lut", on).apply()
+    }
+
+    fun chooseCameraFocusPeaking(on: Boolean) {
+        cameraFocusPeaking = on
+        prefs.edit().putBoolean("cam_focus_peaking", on).apply()
+    }
+
+    fun chooseCameraQuickShoot(on: Boolean) {
+        cameraQuickShoot = on
+        prefs.edit().putBoolean("cam_quick_shoot", on).apply()
+    }
+
+    fun chooseCameraGrid(mode: GridMode) {
+        cameraGrid = mode
+        prefs.edit().putString("cam_grid", mode.name).apply()
+    }
+
+    private val cameraLutCache = object : LinkedHashMap<Pair<String, String>, Lut3D>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, String>, Lut3D>?): Boolean =
+            size > 8
+    }
     /** The Stock tab's search. */
     var stockQuery by mutableStateOf("")
     /** The photograph's size as decoded, once the engine has read it. */
@@ -567,44 +613,74 @@ class Editor(app: Application) : AndroidViewModel(app) {
                     }
                     target
                 }
-                generation += 1
-                photo = Photo(name, file, generation)
-                frame = null
-                original = null
-                showingOriginal = false
-                histogramJob?.cancel()
-                histogram = null
-                photoSize = null
-                dimensions = null
-                settledRenderedLongSide = 0
-                viewportZoom = 1f
-                rotation = 0
-                flip = false
-                crop = CropSettings()
-                cropSession = null
-                lastKey = null
-                dragBase = null
-                thumbnails.clear()
-                presetThumbnails.clear()
-                // The exposure above the last photograph's match carries
-                // over; the match is solved anew once the engine confirms RAW
-                // status on the first render (macOS EditorModel.open).
-                val offset = (get("prep.exposure_ev").number() ?: 0.0) - (match?.ev ?: 0.0)
-                raw = false
-                match = null
-                matchFailure = null
-                referenceFor = null
-                edit = edit.copy(params = edit.params.with("prep.exposure_ev", offset.coerceIn(-3.0, 3.0).json()))
-                undoStack.reset(currentSnapshot())
-                syncUndoState()
-                status = tr("Developing {name}…", "name" to name)
-                changed()
+                loadPreparedPhoto(name, file)
             } catch (e: Exception) {
                 message = Message(tr("Couldn’t open the photo: {message}", "message" to e.message), error = true)
             } finally {
                 busy = false
             }
         }
+    }
+
+    /** Opens a photo captured by the built-in Camera2 camera (already on disk). */
+    fun openCapturedFile(source: File, name: String) {
+        openedExplicitly = true
+        viewModelScope.launch {
+            busy = true
+            try {
+                started.await()
+                val file = withContext(Dispatchers.IO) {
+                    val dir = File(context.filesDir, "photo")
+                    dir.deleteRecursively()
+                    dir.mkdirs()
+                    val target = File(dir, name.replace('/', '_'))
+                    source.inputStream().use { input ->
+                        target.outputStream().use { input.copyTo(it, 1 shl 16) }
+                    }
+                    target
+                }
+                loadPreparedPhoto(name, file)
+            } catch (e: Exception) {
+                message = Message(tr("Couldn’t open the photo: {message}", "message" to e.message), error = true)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    private fun loadPreparedPhoto(name: String, file: File) {
+        generation += 1
+        photo = Photo(name, file, generation)
+        frame = null
+        original = null
+        showingOriginal = false
+        histogramJob?.cancel()
+        histogram = null
+        photoSize = null
+        dimensions = null
+        settledRenderedLongSide = 0
+        viewportZoom = 1f
+        rotation = 0
+        flip = false
+        crop = CropSettings()
+        cropSession = null
+        lastKey = null
+        dragBase = null
+        thumbnails.clear()
+        presetThumbnails.clear()
+        // The exposure above the last photograph's match carries
+        // over; the match is solved anew once the engine confirms RAW
+        // status on the first render (macOS EditorModel.open).
+        val offset = (get("prep.exposure_ev").number() ?: 0.0) - (match?.ev ?: 0.0)
+        raw = false
+        match = null
+        matchFailure = null
+        referenceFor = null
+        edit = edit.copy(params = edit.params.with("prep.exposure_ev", offset.coerceIn(-3.0, 3.0).json()))
+        undoStack.reset(currentSnapshot())
+        syncUndoState()
+        status = tr("Developing {name}…", "name" to name)
+        changed()
     }
 
     /** The web app's sample photograph (web/sample), shipped in the app. */
@@ -1298,6 +1374,44 @@ class Editor(app: Application) : AndroidViewModel(app) {
     }
 
     // ---- LUT ---------------------------------------------------------------------
+
+    /** A 17³ 3D LUT for live viewfinder film preview, cached per `(film, paper)`. */
+    suspend fun previewLutForCurrentFilm(): Lut3D? {
+        val loaded = try {
+            started.await()
+            catalog ?: return null
+        } catch (_: Exception) {
+            return null
+        }
+        val current = edit
+        val film = current.film.ifEmpty { loaded.films.firstOrNull()?.id ?: return null }
+        val paper = current.paper.ifEmpty { loaded.papers.firstOrNull()?.id ?: return null }
+        val key = film to paper
+        synchronized(cameraLutCache) { cameraLutCache[key] }?.let { return it }
+
+        val temp = File(context.cacheDir, "camera_preview_${film}_${paper}.cube")
+        return try {
+            engine.call(
+                "export_lut",
+                buildJsonObject {
+                    put("film", film)
+                    put("paper", paper)
+                    put("params", current.params)
+                    put("size", 17)
+                    put("output", temp.path)
+                },
+                urgent = false,
+            )
+            val parsed = withContext(Dispatchers.IO) { CubeLutParser.parse(temp.readText()) }
+            synchronized(cameraLutCache) { cameraLutCache[key] = parsed }
+            parsed
+        } catch (e: Exception) {
+            Log.w(Engine.TAG, "camera preview LUT failed for $film: ${e.message}")
+            null
+        } finally {
+            temp.delete()
+        }
+    }
 
     /** The `.cube` name desktop suggests (File › Export LUT…). */
     fun lutName() = "${edit.film}_${edit.paper}.cube"

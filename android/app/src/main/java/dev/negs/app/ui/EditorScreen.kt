@@ -1,7 +1,11 @@
 package dev.negs.app.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.core.content.ContextCompat
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -42,6 +46,7 @@ import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -93,11 +98,18 @@ import dev.negs.app.tr
  */
 @Composable
 fun EditorScreen(editor: Editor) {
+    var returnToCameraOnBack by rememberSaveable { mutableStateOf(false) }
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        uri?.let(editor::open)
+        uri?.let {
+            returnToCameraOnBack = false
+            editor.open(it)
+        }
     }
     val browseFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let(editor::open)
+        uri?.let {
+            returnToCameraOnBack = false
+            editor.open(it)
+        }
     }
     val openPhoto = {
         pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -109,6 +121,23 @@ fun EditorScreen(editor: Editor) {
         uri?.let(editor::exportLut)
     }
     val exportLut = { saveLut.launch(editor.lutName()) }
+
+    val context = LocalContext.current
+    var showCamera by rememberSaveable { mutableStateOf(false) }
+    val requestCameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            showCamera = true
+        } else {
+            editor.notify(tr("Camera permission is needed to take photos."))
+        }
+    }
+    val openCamera = {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            showCamera = true
+        } else {
+            requestCameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
 
     // Kept here, not in the sheet or column, so turning the phone keeps them.
     val snap = rememberSaveable { mutableStateOf(Snap.Mid) }
@@ -124,6 +153,29 @@ fun EditorScreen(editor: Editor) {
     }
 
     androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides Palette.fg) {
+        if (showCamera) {
+            CameraScreen(
+                editor = editor,
+                onClose = {
+                    showCamera = false
+                    returnToCameraOnBack = false
+                },
+                onCaptured = { shot ->
+                    showCamera = false
+                    returnToCameraOnBack = true
+                    editor.openCapturedFile(shot.file, shot.name)
+                },
+            )
+            return@CompositionLocalProvider
+        }
+        BackHandler(enabled = !showCamera && editor.cropSession == null && (snap.value == Snap.High || returnToCameraOnBack)) {
+            if (snap.value == Snap.High) {
+                snap.value = Snap.Mid
+            } else if (returnToCameraOnBack) {
+                returnToCameraOnBack = false
+                showCamera = true
+            }
+        }
         BoxWithConstraints(Modifier.fillMaxSize().background(Palette.bg)) {
             // The web app's query: the sheet only where a column beside the
             // photograph doesn't fit (web/app.js SHEET).
@@ -131,7 +183,7 @@ fun EditorScreen(editor: Editor) {
             if (!sheet) {
                 val column = 360.dp
                 Row(Modifier.fillMaxSize()) {
-                    Stage(editor, openPhoto, browse, exportLut, Modifier.weight(1f).fillMaxHeight())
+                    Stage(editor, openPhoto, openCamera, browse, exportLut, Modifier.weight(1f).fillMaxHeight())
                     Surface(color = Palette.panel, modifier = Modifier.width(column).fillMaxHeight()) {
                         Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
                             InspectorBody(editor, tab, onTab = { tab.value = it })
@@ -140,7 +192,7 @@ fun EditorScreen(editor: Editor) {
                 }
             } else {
                 Column(Modifier.fillMaxSize()) {
-                    Stage(editor, openPhoto, browse, exportLut, Modifier.weight(1f).fillMaxWidth())
+                    Stage(editor, openPhoto, openCamera, browse, exportLut, Modifier.weight(1f).fillMaxWidth())
                     Sheet(editor, snap, tab)
                 }
             }
@@ -153,6 +205,7 @@ fun EditorScreen(editor: Editor) {
 private fun Stage(
     editor: Editor,
     open: () -> Unit,
+    openCamera: () -> Unit,
     browse: () -> Unit,
     exportLut: () -> Unit,
     modifier: Modifier,
@@ -160,7 +213,7 @@ private fun Stage(
     val context = LocalContext.current
     BoxWithConstraints(modifier) {
         PhotoView(editor, Modifier.fillMaxSize())
-        if (editor.photo == null) EmptyState(editor, open, browse, Modifier.align(Alignment.Center))
+        if (editor.photo == null) EmptyState(editor, open, openCamera, browse, Modifier.align(Alignment.Center))
         if (editor.exporting) {
             val fraction = editor.exportProgress?.fraction
             val barMod = Modifier.fillMaxWidth().height(2.dp).statusBarsPadding().align(Alignment.TopCenter)
@@ -189,7 +242,7 @@ private fun Stage(
             StraightenDial(session, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
             CropBar(editor, Modifier.align(Alignment.TopCenter).statusBarsPadding())
         } else {
-            TopBar(editor, open, browse, exportLut, Modifier.align(Alignment.TopCenter).statusBarsPadding())
+            TopBar(editor, open, openCamera, browse, exportLut, Modifier.align(Alignment.TopCenter).statusBarsPadding())
         }
         if (editor.showHistogram && editor.histogram != null && session == null && editor.photo != null && editor.message == null) {
             HistogramOverlay(
@@ -222,6 +275,7 @@ private fun Stage(
 private fun TopBar(
     editor: Editor,
     open: () -> Unit,
+    openCamera: () -> Unit,
     browse: () -> Unit,
     exportLut: () -> Unit,
     modifier: Modifier,
@@ -233,6 +287,7 @@ private fun TopBar(
 
     Row(modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         ToolButton(onClick = open) { Icon(Icons.Default.FileOpen, tr("Open photo"), modifier = Modifier.size(20.dp)) }
+        ToolButton(onClick = openCamera) { Icon(Icons.Default.PhotoCamera, tr("Take photo"), modifier = Modifier.size(20.dp)) }
         if (editor.photo != null) {
             ToolButton(onClick = editor::undo, enabled = editor.canUndo) {
                 Icon(
@@ -354,7 +409,7 @@ private fun ToolButton(
 }
 
 @Composable
-private fun EmptyState(editor: Editor, open: () -> Unit, browse: () -> Unit, modifier: Modifier) {
+private fun EmptyState(editor: Editor, open: () -> Unit, openCamera: () -> Unit, browse: () -> Unit, modifier: Modifier) {
     Column(modifier.padding(24.dp).width(320.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         val error = editor.startupError
         when {
@@ -373,13 +428,18 @@ private fun EmptyState(editor: Editor, open: () -> Unit, browse: () -> Unit, mod
                     color = Palette.muted, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp, bottom = 16.dp),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = open, colors = ButtonDefaults.buttonColors(containerColor = Palette.accent, contentColor = Palette.bg)) {
-                        Text(tr("Open photo"))
+                    Button(onClick = openCamera, colors = ButtonDefaults.buttonColors(containerColor = Palette.accent, contentColor = Palette.bg)) {
+                        Text(tr("Take photo"))
                     }
-                    OutlinedButton(onClick = editor::openSample) { Text(tr("Try a sample photo")) }
+                    OutlinedButton(onClick = open) { Text(tr("Open photo")) }
                 }
-                TextButton(onClick = browse, modifier = Modifier.padding(top = 6.dp)) {
-                    Text(tr("Browse files / RAW…"), color = Palette.muted, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+                    TextButton(onClick = { editor.openSample() }) {
+                        Text(tr("Try a sample photo"), color = Palette.muted, fontSize = 13.sp)
+                    }
+                    TextButton(onClick = browse) {
+                        Text(tr("Browse files / RAW…"), color = Palette.muted, fontSize = 13.sp)
+                    }
                 }
             }
         }
