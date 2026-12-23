@@ -3,7 +3,7 @@
 
 use negs_library::edits::EditGroup;
 use negs_library::sidecar::{self, sidecar_path};
-use negs_library::{Config, EditState, Flag, FolderBin, Item, Json, Library};
+use negs_library::{Config, EditState, Facts, Filter, Flag, FolderBin, Item, Json, Library, Sort, SortBy};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -33,18 +33,18 @@ impl Folder {
     }
 
     fn library(&self) -> Library {
-        Library::new(
-            self.photos(),
-            Config {
-                data: root().join("data"),
-                app: "test".into(),
-                bin: Box::new(FolderBin::new(self.0.join("bin"))),
-                pairing: true,
-                sidecars: true,
-                id_seed: Some(7),
-            },
-        )
-        .unwrap()
+        Library::new(self.photos(), self.config()).unwrap()
+    }
+
+    fn config(&self) -> Config {
+        Config {
+            data: root().join("data"),
+            app: "test".into(),
+            bin: Box::new(FolderBin::new(self.0.join("bin"))),
+            pairing: true,
+            sidecars: true,
+            id_seed: Some(7),
+        }
     }
 
     fn sidecar(&self, name: &str) -> Option<String> {
@@ -60,6 +60,215 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn imports_keep_names_pairs_and_sidecars_local_to_each_folder() {
+    let f = Folder::new("imports", &["a.jpg", "a.raf", "other.jpg"]);
+    std::fs::create_dir_all(f.photo("roll/day")).unwrap();
+    for name in ["roll/day/a.jpg", "roll/day/a.raf", "roll/b.jpg"] {
+        std::fs::write(f.photo(name), b"x").unwrap();
+    }
+    let paths = ["a.jpg", "roll/day/a.jpg", "roll/day/a.raf", "roll/b.jpg"].map(|name| f.photo(name));
+    let mut lib = Library::from_photos(paths.into(), f.config()).unwrap();
+    let a = Item::photo(f.photo("a.jpg"));
+    let b = Item::photo(f.photo("roll/b.jpg"));
+    let raw = Item::photo(f.photo("roll/day/a.raf"));
+    assert_eq!(lib.items(), [a.clone(), b.clone(), raw.clone()]);
+    assert!(lib.folder().is_none());
+    assert_eq!(lib.imports().unwrap().len(), 4);
+    assert_eq!(lib.companion(&raw.photo), Some(f.photo("roll/day/a.jpg").as_path()));
+    lib.set_pairing(false);
+    let other = Item::photo(f.photo("roll/day/a.jpg"));
+    lib.set_rating(&[a.clone()], 5);
+    lib.set_rating(&[other.clone()], 3);
+    lib.set_folders([f.photo("roll")].into());
+    lib.refresh(false);
+    assert_eq!(lib.items(), [b, other.clone(), raw.clone()]);
+    assert!(!lib.is_shown(&a, None));
+    assert_eq!(lib.frame_number(&other), "2");
+    lib.set_folders([f.photo("roll/day")].into());
+    assert_eq!(lib.items(), [other.clone(), raw]);
+    assert_eq!(lib.summary(&other).rating, 3);
+    lib.set_folders(BTreeSet::new());
+    assert_eq!(lib.summary(&a).rating, 5);
+    assert_eq!(lib.item_count(), 4);
+    assert!(f.sidecar("other.jpg").is_none());
+}
+
+#[test]
+fn filters_stay_inside_selected_subtrees_without_counting_overlaps_twice() {
+    use negs_library::{Filter, RatingFilter};
+    let f = Folder::new("sources", &[]);
+    let photos = ["A/day", "B", "C"].map(|folder| {
+        std::fs::create_dir_all(f.photo(folder)).unwrap();
+        let photo = f.photo(folder).join("one.jpg");
+        std::fs::write(&photo, b"x").unwrap();
+        photo
+    });
+    let mut lib = Library::from_photos(photos.clone().into(), f.config()).unwrap();
+    let [a, b, c] = photos.map(Item::photo);
+    lib.set_rating(&[a.clone(), b.clone()], 4);
+    lib.set_filter(Filter { rating: RatingFilter::AtLeast(4), ..Default::default() });
+    lib.set_folders([f.photo("A"), f.photo("A/day"), f.photo("C")].into());
+    assert_eq!(lib.shown(None), [a.clone()]);
+    assert_eq!(lib.frame_number(&c), "2");
+    assert!(!lib.is_shown(&b, Some(&b)));
+    lib.set_filter(Filter::default());
+    assert_eq!(lib.shown(None), [a, c]);
+    assert_eq!(lib.item_count(), 2);
+    lib.set_folders(BTreeSet::new());
+    assert_eq!(lib.item_count(), 3);
+}
+
+#[test]
+fn a_chosen_order_holds_while_rating_and_across_folders_and_filters() {
+    let f = Folder::new("sort", &["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+    let mut lib = f.library();
+    let [a, b, c, d] = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"].map(|n| Item::photo(f.photo(n)));
+    let copy = lib.duplicate(&[b.clone()]).select.into_iter().next().unwrap();
+    let agrees = |lib: &Library| {
+        let keys: Vec<_> = lib.items().iter().map(|i| lib.item_order_key(i).unwrap()).collect();
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(lib.item_count(), keys.len());
+    };
+
+    // By rating, as it was when chosen. A duplicate stays with its photograph.
+    lib.set_rating(&[c.clone()], 5);
+    lib.set_rating(&[b.clone()], 3);
+    lib.set_sort(Sort::new(SortBy::Rating));
+    assert_eq!(lib.items(), [c.clone(), b.clone(), copy.clone(), a.clone(), d.clone()]);
+    agrees(&lib);
+    lib.set_rating(&[d.clone()], 5);
+    assert_eq!(lib.items()[4], d, "it doesn't move from under the pointer");
+    assert_eq!(lib.frame_number(&d), "4");
+    lib.set_sort(lib.sort());
+    assert_eq!(lib.items()[1], d);
+    lib.refresh(false);
+    agrees(&lib);
+
+    // By capture time, once the files have been read.
+    lib.set_sort(Sort::new(SortBy::Taken));
+    assert!(lib.wants_facts());
+    let (files, revision) = lib.facts_source();
+    let camera = |name: &str| if name < "c" { "Nikon Z 6" } else { "Canon EOS R5" }.to_string();
+    let facts = files.iter().rev().enumerate().map(|(i, p)| (p.path.clone(), Facts { taken: Some(i as i64), camera: camera(&p.name), ..Facts::default() }));
+    lib.set_facts(facts.collect(), revision);
+    assert!(!lib.wants_facts());
+    assert_eq!(lib.items(), [d.clone(), c.clone(), b.clone(), copy.clone(), a.clone()]);
+    agrees(&lib);
+
+    lib.set_filter(Filter { camera: Some("Nikon Z 6".into()), ..Filter::default() });
+    assert_eq!(lib.shown(None), [b.clone(), copy, a.clone()]);
+    assert!(!lib.is_shown(&c, None) && lib.is_shown(&a, None));
+    lib.set_filter(Filter { text: "canon d.jpg".into(), ..Filter::default() });
+    assert_eq!(lib.shown(None), [d.clone()]);
+
+    // A new file: found by name at once, and read next.
+    std::fs::write(f.photo("d2.jpg"), b"x").unwrap();
+    lib.set_filter(Filter { text: "d2".into(), ..Filter::default() });
+    lib.refresh(false);
+    assert_eq!(lib.shown(None), [Item::photo(f.photo("d2.jpg"))]);
+    assert!(lib.wants_facts());
+}
+
+#[test]
+fn photographs_turn_without_opening_and_undo_together() {
+    let f = Folder::new("turn", &["a.jpg", "b.jpg"]);
+    let mut lib = f.library();
+    let [a, b] = ["a.jpg", "b.jpg"].map(|n| Item::photo(f.photo(n)));
+    lib.set_rating(&[a.clone()], 4);
+    lib.rotate(&[a.clone()], true);
+    lib.rotate(&[a.clone(), b.clone()], true);
+    assert_eq!((lib.summary(&a).turns, lib.summary(&b).turns, lib.summary(&a).rating), (2, 1, 4));
+    assert!(lib.look(&a) != lib.look(&b), "a new thumbnail each");
+    assert_eq!(lib.open(&b).state.params.at("io.rotate_cw").as_f64(), Some(1.));
+    // The open one turns in place.
+    assert!(lib.rotate(&[a.clone(), b.clone()], false).open_changed);
+    assert_eq!(lib.state().unwrap().params.at("io.rotate_cw").as_f64(), Some(0.));
+    assert_eq!(lib.summary(&a).turns, 1);
+    lib.undo();
+    assert_eq!((lib.summary(&a).turns, lib.summary(&b).turns), (2, 1));
+    lib.undo();
+    lib.undo();
+    assert_eq!(lib.summary(&a), negs_library::Summary { rating: 4, ..Default::default() });
+    assert_eq!(f.sidecar("b.jpg"), None, "as if never touched");
+}
+
+#[test]
+fn a_watcher_notification_only_rebuilds_a_changed_folder() {
+    let f = Folder::new("watch", &["one.jpg"]);
+    let mut lib = f.library();
+    assert!(lib.scan_changes()().is_none());
+    std::fs::write(f.photo("two.jpg"), b"new").unwrap();
+    lib.apply_listing(lib.scan_changes()().unwrap(), false);
+    assert_eq!(lib.item_count(), 2);
+    assert!(lib.scan_changes()().is_none());
+
+    // Losing access must keep the old photographs. An identical listing
+    // on reconnection still needs to clear the error.
+    let offline = f.0.join("offline");
+    std::fs::rename(f.photos(), &offline).unwrap();
+    lib.apply_listing(lib.scan_changes()().unwrap(), false);
+    assert!(lib.failed().is_some());
+    assert_eq!(lib.item_count(), 2);
+    std::fs::rename(&offline, f.photos()).unwrap();
+    lib.apply_listing(lib.scan_changes()().unwrap(), false);
+    assert!(lib.failed().is_none());
+    assert!(lib.scan_changes()().is_none());
+}
+
+#[test]
+fn a_missing_imported_folder_can_return_without_adding_its_neighbours() {
+    let f = Folder::new("offline", &["one.jpg"]);
+    let dir = f.photo("card");
+    std::fs::create_dir_all(&dir).unwrap();
+    let photo = dir.join("two.jpg");
+    std::fs::write(&photo, b"x").unwrap();
+    let mut lib = Library::from_photos([f.photo("one.jpg"), photo.clone()].into(), f.config()).unwrap();
+    lib.set_folders([dir.clone()].into());
+    assert!(lib.scan_changes()().is_none());
+    let before = lib.listing_revision();
+    std::fs::rename(&dir, f.photo("offline")).unwrap();
+    let scan = lib.scan_changes();
+    lib.apply_listing(scan().unwrap(), false);
+    assert!(lib.listing_revision() > before);
+    assert!(lib.folders().is_empty());
+    assert_eq!(lib.items(), [Item::photo(f.photo("one.jpg"))]);
+    std::fs::rename(f.photo("offline"), &dir).unwrap();
+    std::fs::write(dir.join("three.jpg"), b"x").unwrap();
+    lib.refresh(false);
+    lib.set_folders([dir].into());
+    assert_eq!(lib.items(), [Item::photo(photo)]);
+    assert_eq!(lib.files().len(), 2);
+}
+
+#[test]
+fn an_import_cannot_mix_permanent_deletion_and_trash() {
+    struct MixedBin;
+    impl negs_library::Bin for MixedBin {
+        fn available(&self, folder: &Path) -> bool {
+            !folder.ends_with("card")
+        }
+        fn trash(&mut self, _: &Path) -> std::io::Result<PathBuf> {
+            panic!("nothing should move")
+        }
+        fn put_back(&mut self, _: &Path, _: &Path) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn remove(&mut self, _: &Path) -> std::io::Result<()> {
+            panic!("nothing should be deleted")
+        }
+    }
+    let f = Folder::new("mixed", &["a.jpg"]);
+    std::fs::create_dir_all(f.photo("card")).unwrap();
+    std::fs::write(f.photo("card/a.jpg"), b"x").unwrap();
+    let paths = [f.photo("a.jpg"), f.photo("card/a.jpg")].into();
+    let mut lib = Library::from_photos(paths, Config { bin: Box::new(MixedBin), ..f.config() }).unwrap();
+    let plan = lib.delete_plan(&lib.items());
+    assert!(lib.delete_is_permanent(&plan));
+    assert!(lib.delete(&plan).error.is_some());
+    assert_eq!(lib.undo_depth(), (0, 0));
 }
 
 fn with_contrast(state: &EditState, value: f64) -> EditState {
@@ -495,4 +704,20 @@ fn fast_lookups_match_full_item_lists_and_unedited_look_tracks_defaults() {
     library.set_defaults(defaults);
     assert_eq!(library.unedited_look(), negs_library::thumbnail::unedited_look(&library.unedited_state()));
     assert_ne!(library.unedited_look(), before_look);
+}
+
+#[test]
+fn trash_and_undo_update_imports_and_preserve_offline_paths() {
+    let f = Folder::new("trash-imports", &["a.jpg", "b.jpg"]);
+    let paths = [f.photo("a.jpg"), f.photo("b.jpg"), f.photo("offline.jpg")].into();
+    let mut lib = Library::from_photos(paths, f.config()).unwrap();
+    lib.set_collection(std::sync::Arc::new([f.photo("a.jpg")].into()));
+    assert_eq!(lib.items().len(), 1);
+    let plan = lib.delete_plan(&lib.items());
+    assert_eq!(lib.delete(&plan).removed, [f.photo("a.jpg")]);
+    assert!(lib.items().is_empty());
+    assert!(lib.imports().unwrap().contains(&f.photo("offline.jpg")));
+    assert_eq!(lib.undo().unwrap().restored, [f.photo("a.jpg")]);
+    assert_eq!(lib.items().len(), 1);
+    assert_eq!(lib.redo().unwrap().removed, [f.photo("a.jpg")]);
 }

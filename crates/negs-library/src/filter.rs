@@ -1,9 +1,11 @@
 //! Which photographs the strip and grid show, and the words for it
 //! (`LibraryFilter`, `SheetWords`, `FilterMenu`).
 
+use crate::folder::PhotoFile;
 use crate::item::Summary;
 use crate::json::Json;
 use crate::sidecar::Flag;
+use crate::sort::{Facts, day};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -50,6 +52,11 @@ pub struct Filter {
     /// The flags shown; empty shows every one.
     pub flags: BTreeSet<FlagFilter>,
     pub edits: EditsFilter,
+    /// Words that must all be in the file or folder name, the camera, the
+    /// lens or the date.
+    pub text: String,
+    pub camera: Option<String>,
+    pub lens: Option<String>,
 }
 
 /// A part of the sheet's sentence: words, then an underlined one that
@@ -63,6 +70,28 @@ pub struct FilterWord {
 impl Filter {
     pub fn active(&self) -> bool {
         *self != Filter::default()
+    }
+
+    /// Looks at the photograph's file, not only at its ratings and edits.
+    pub fn searches(&self) -> bool {
+        !self.text.trim().is_empty() || self.camera.is_some() || self.lens.is_some()
+    }
+
+    /// Whether the file is one it searches for. Until its `facts` are read
+    /// it's found by name only.
+    pub fn finds(&self, file: &PhotoFile, facts: Option<&Facts>) -> bool {
+        let is = |wanted: &Option<String>, has: Option<&String>| wanted.as_ref().is_none_or(|w| has == Some(w));
+        if !is(&self.camera, facts.map(|f| &f.camera)) || !is(&self.lens, facts.map(|f| &f.lens)) {
+            return false;
+        }
+        if self.text.trim().is_empty() {
+            return true;
+        }
+        let folder = file.path.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy();
+        let (camera, lens) = facts.map_or(("", ""), |f| (&f.camera, &f.lens));
+        let day = facts.and_then(|f| f.taken).map(day).unwrap_or_default();
+        let hay = format!("{}\n{folder}\n{camera}\n{lens}\n{day}", file.name).to_lowercase();
+        self.text.to_lowercase().split_whitespace().all(|word| hay.contains(word))
     }
 
     pub fn includes(&self, summary: &Summary) -> bool {
@@ -129,6 +158,15 @@ impl Filter {
             EditsFilter::Edited => parts.push(part("", "edited".into())),
             EditsFilter::Unedited => parts.push(part("", "unedited".into())),
         }
+        if let Some(camera) = &self.camera {
+            parts.push(part("taken with ", camera.clone()));
+        }
+        if let Some(lens) = &self.lens {
+            parts.push(part("through ", lens.clone()));
+        }
+        if !self.text.trim().is_empty() {
+            parts.push(part("", format!("“{}”", self.text.trim())));
+        }
         parts
     }
 
@@ -155,11 +193,16 @@ impl Filter {
             EditsFilter::Edited => "edited",
             EditsFilter::Unedited => "unedited",
         };
-        Json::from_pairs([
+        let mut pairs = vec![
             ("rating", rating),
             ("flags", Json::Array(self.flags.iter().map(|f| Json::string(f.key())).collect())),
             ("edits", Json::string(edits)),
-        ])
+        ];
+        let text = Some(&self.text).filter(|t| !t.trim().is_empty());
+        for (key, value) in [("text", text), ("camera", self.camera.as_ref()), ("lens", self.lens.as_ref())] {
+            pairs.extend(value.map(|v| (key, Json::string(v.as_str()))));
+        }
+        Json::from_pairs(pairs)
     }
 
     /// Reads `to_json`'s form, and filters saved before Unedited, which had
@@ -184,6 +227,10 @@ impl Filter {
             None if json.get("editedOnly") == &Json::Bool(true) => EditsFilter::Edited,
             None => EditsFilter::Any,
         };
+        let text = |key| json.get(key).as_str().map(str::to_string);
+        filter.text = text("text").unwrap_or_default();
+        filter.camera = text("camera");
+        filter.lens = text("lens");
         filter
     }
 }
@@ -232,8 +279,32 @@ mod tests {
     }
 
     #[test]
+    fn a_search_reads_names_dates_and_the_camera() {
+        assert_eq!([0, 951_782_400_000, 1_797_811_200_000, -1].map(day), ["1970-01-01", "2000-02-29", "2026-12-21", "1969-12-31"]);
+        let file = PhotoFile::new("/photos/Québec/IMG_0412.CR3".into(), None);
+        let facts = Facts { taken: Some(1_797_811_200_000), camera: "Canon EOS R5".into(), lens: "RF50mm F1.2 L USM".into() };
+        let finds = |text: &str| Filter { text: text.into(), ..Filter::default() }.finds(&file, Some(&facts));
+        for text in ["", "  ", "0412", "QUÉBEC", "r5 rf50", "2026-12", "img canon 1.2"] {
+            assert!(finds(text), "{text}");
+        }
+        assert!(!finds("photos"), "only the folder it's in");
+        assert!(!finds("0412 nikon"), "every word");
+        assert!(!Filter { text: "canon".into(), ..Filter::default() }.finds(&file, None));
+        assert!(Filter { text: "0412".into(), ..Filter::default() }.finds(&file, None), "the name needs no reading");
+
+        let mut filter = Filter { camera: Some("Canon EOS R5".into()), ..Filter::default() };
+        assert!(filter.active() && filter.searches() && filter.finds(&file, Some(&facts)) && !filter.finds(&file, None));
+        filter.lens = Some("EF50mm".into());
+        filter.text = "beach".into();
+        assert!(!filter.finds(&file, Some(&facts)));
+        assert_eq!(Filter::from_json(&filter.to_json()), filter);
+        let words: Vec<String> = filter.words().into_iter().map(|w| w.lead + &w.word).collect();
+        assert_eq!(words, ["taken with Canon EOS R5", "through EF50mm", "“beach”"]);
+    }
+
+    #[test]
     fn words_as_the_sheet_says_them() {
-        let filter = Filter { rating: RatingFilter::AtLeast(3), flags: BTreeSet::from([FlagFilter::Reject, FlagFilter::Pick]), edits: EditsFilter::Edited };
+        let filter = Filter { rating: RatingFilter::AtLeast(3), flags: BTreeSet::from([FlagFilter::Reject, FlagFilter::Pick]), edits: EditsFilter::Edited, ..Filter::default() };
         let words: Vec<(String, String)> = filter.words().into_iter().map(|w| (w.lead, w.word)).collect();
         assert_eq!(
             words,
@@ -249,7 +320,7 @@ mod tests {
 
     #[test]
     fn the_filter_is_remembered_in_the_macs_form() {
-        let filter = Filter { rating: RatingFilter::AtLeast(2), flags: BTreeSet::from([FlagFilter::Reject]), edits: EditsFilter::Unedited };
+        let filter = Filter { rating: RatingFilter::AtLeast(2), flags: BTreeSet::from([FlagFilter::Reject]), edits: EditsFilter::Unedited, ..Filter::default() };
         assert_eq!(filter.to_json().to_compact_sorted(), r#"{"edits":"unedited","flags":["reject"],"rating":{"atLeast":{"_0":2}}}"#);
         assert_eq!(Filter::from_json(&filter.to_json()), filter);
         let old = Json::parse(br#"{"rating":{"any":{}},"flags":["pick"],"editedOnly":true}"#).unwrap();

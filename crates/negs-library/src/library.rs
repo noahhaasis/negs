@@ -1,4 +1,4 @@
-//! The open folder as a library: its photographs, their ratings, flags and
+//! A folder or an imported selection: its photographs, ratings, flags and
 //! edits, the open photograph, and undo. What `PhotoLibrary` and the
 //! library half of `EditorModel` do on macOS, without a UI.
 //!
@@ -17,8 +17,10 @@ use crate::folder::{self, PhotoFile};
 use crate::item::{file_name, flag_text, items_of, rating_text, Item, Summary};
 use crate::json::Json;
 use crate::sidecar::{self, removing_variant, Flag, Patch, Sidecar, Tables, LATEST_DEFAULTS, SCHEMA};
+use crate::sort::{Facts, Sort, SortBy};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// How a library is set up.
 pub struct Config {
@@ -50,6 +52,9 @@ pub struct Note {
 /// What an action did, beyond the files and the library's summaries.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
+    /// Only successful moves change membership. Missing files stay offline.
+    pub removed: Vec<PathBuf>,
+    pub restored: Vec<PathBuf>,
     pub note: Option<Note>,
     /// An alert: a sidecar that couldn't be written, a file that couldn't
     /// be deleted or put back.
@@ -157,7 +162,7 @@ enum StepKind {
     /// Paste, Reset, Duplicate: the files as they were.
     Sidecars,
     /// Files moved to the bin, and duplicates removed from sidecars.
-    Delete { plan: DeletePlan, moves: Vec<(PathBuf, PathBuf)>, reopen: Option<Item> },
+    Delete { plan: DeletePlan, removed: Vec<PathBuf>, moves: Vec<(PathBuf, PathBuf)>, reopen: Option<Item> },
     /// Redo of a delete: the same plan again.
     Redelete { plan: DeletePlan },
 }
@@ -242,8 +247,39 @@ pub fn can_write(folder: &Path) -> bool {
     std::fs::metadata(folder).map(|m| !m.permissions().readonly()).unwrap_or(false)
 }
 
+/// A live directory follows additions on disk. An import remembers only
+/// the chosen originals, including temporarily disconnected drives.
+#[derive(Clone, Debug)]
+pub enum Source {
+    Folder(PathBuf),
+    Imports(Arc<BTreeSet<PathBuf>>),
+}
+
+impl Source {
+    fn listing(&self, pairing: bool) -> std::io::Result<folder::Listing> {
+        match self {
+            Self::Folder(dir) => folder::listing(dir, pairing),
+            Self::Imports(paths) => Ok(folder::imported(paths, pairing)),
+        }
+    }
+}
+
 pub struct Library {
-    folder: PathBuf,
+    source: Source,
+    listing_revision: u64,
+    folders: BTreeSet<PathBuf>,
+    collection: Option<Arc<BTreeSet<PathBuf>>>,
+    /// In the listing's order, for lookups.
+    visible: Vec<usize>,
+    sort: Sort,
+    /// `visible` in the chosen order, and each file's place in it. None
+    /// while that's the listing's own.
+    arranged: Option<(Vec<usize>, HashMap<usize, usize>)>,
+    facts: Arc<HashMap<PathBuf, Facts>>,
+    /// The listing `facts` were read for.
+    facts_revision: u64,
+    /// While the filter searches: which of `files` it finds.
+    found: Option<Vec<bool>>,
     tables: Tables,
     defaults: EditDefaults,
     unedited_look: String,
@@ -252,13 +288,13 @@ pub struct Library {
     pairing: bool,
     sidecars: bool,
     filter: Filter,
-    files: Vec<PhotoFile>,
+    files: Arc<[PhotoFile]>,
     /// Where each photograph is in `files`: the strip and grid look up
     /// every cell's file on each sync, which searching made quadratic.
     file_index: HashMap<PathBuf, usize>,
-    companions: HashMap<PathBuf, PathBuf>,
+    companions: Arc<HashMap<PathBuf, PathBuf>>,
     /// Each photograph's sidecar as last listed; `None`, it had none.
-    sidecar_files: HashMap<PathBuf, Option<Stamp>>,
+    sidecar_files: Arc<HashMap<PathBuf, Option<Stamp>>>,
     duplicates: HashMap<PathBuf, Vec<String>>,
     summaries: HashMap<Item, Summary>,
     looks: HashMap<Item, String>,
@@ -277,11 +313,29 @@ pub struct Library {
 impl Library {
     /// The library of `folder`, listed and its sidecars read.
     pub fn new(folder: impl Into<PathBuf>, config: Config) -> Result<Library, String> {
+        Self::load(Source::Folder(folder.into()), config)
+    }
+
+    /// Open only these paths, keeping the user's choice across refreshes.
+    pub fn from_photos(paths: BTreeSet<PathBuf>, config: Config) -> Result<Library, String> {
+        Self::load(Source::Imports(Arc::new(paths)), config)
+    }
+
+    fn load(source: Source, config: Config) -> Result<Library, String> {
         let tables = Tables::new(config.data);
         let defaults = EditDefaults::for_table(&*tables.latest()?);
         let unedited_look = crate::thumbnail::unedited_look(&defaults.new_photo_state(&EditState::empty()));
         let mut library = Library {
-            folder: folder.into(),
+            source,
+            listing_revision: 0,
+            folders: BTreeSet::new(),
+            collection: None,
+            visible: Vec::new(),
+            sort: Sort::default(),
+            arranged: None,
+            facts: Arc::default(),
+            facts_revision: 0,
+            found: None,
             tables,
             defaults,
             unedited_look,
@@ -290,10 +344,10 @@ impl Library {
             pairing: config.pairing,
             sidecars: config.sidecars,
             filter: Filter::default(),
-            files: Vec::new(),
+            files: Arc::default(),
             file_index: HashMap::new(),
-            companions: HashMap::new(),
-            sidecar_files: HashMap::new(),
+            companions: Arc::default(),
+            sidecar_files: Arc::default(),
             duplicates: HashMap::new(),
             summaries: HashMap::new(),
             looks: HashMap::new(),
@@ -313,11 +367,138 @@ impl Library {
 
     // MARK: What it shows
 
-    pub fn folder(&self) -> &Path {
-        &self.folder
+    pub fn folder(&self) -> Option<&Path> {
+        match &self.source {
+            Source::Folder(path) => Some(path),
+            Source::Imports(_) => None,
+        }
     }
 
-    /// The photographs, in Finder's order.
+    pub fn imports(&self) -> Option<&BTreeSet<PathBuf>> {
+        match &self.source {
+            Source::Imports(paths) => Some(paths),
+            Source::Folder(_) => None,
+        }
+    }
+
+    pub fn single_folder(&self) -> Option<&Path> {
+        self.folder().or_else(|| match self.folders.len() {
+            1 => self.folders.first().map(PathBuf::as_path),
+            _ => None,
+        })
+    }
+
+    pub fn open_in_scope(&self) -> bool {
+        self.open_item().is_some_and(|i| self.item_order_key(i).is_some())
+    }
+
+    /// An empty selection means All Photographs. Each subtree occupies a
+    /// contiguous range in the parent-sorted listing. Overlapping selections
+    /// contribute each original once, in the same order as All Photographs.
+    pub fn set_folders(&mut self, mut folders: BTreeSet<PathBuf>) {
+        self.collection = None;
+        self.visible.clear();
+        folders.retain(|dir| {
+            let start = self.files.partition_point(|f| f.path.parent() < Some(dir.as_path()));
+            let end = start + self.files[start..].partition_point(|f| f.path.starts_with(dir));
+            let first = self.visible.last().map_or(start, |last| start.max(last + 1));
+            self.visible.extend(first..end);
+            start < end
+        });
+        if folders.is_empty() {
+            self.visible.extend(0..self.files.len());
+        }
+        self.folders = folders;
+        self.arrange();
+    }
+
+    /// A temporary collection uses the same ordering and filters as folders.
+    pub fn set_collection(&mut self, paths: Arc<BTreeSet<PathBuf>>) {
+        self.folders.clear();
+        self.visible = self.files.iter().enumerate().filter_map(|(i, f)| {
+            (paths.contains(&f.path) || self.companion(&f.path).is_some_and(|p| paths.contains(p))).then_some(i)
+        }).collect();
+        self.collection = Some(paths);
+        self.arrange();
+    }
+
+    pub fn in_collection(&self) -> bool {
+        self.collection.is_some()
+    }
+
+    pub fn sort(&self) -> Sort {
+        self.sort
+    }
+
+    /// Choosing the same order again sorts by the ratings as they are now.
+    pub fn set_sort(&mut self, sort: Sort) {
+        self.sort = sort;
+        self.arrange();
+    }
+
+    /// Not after each rating: rating a run of photographs must not move
+    /// them from under the pointer.
+    fn arrange(&mut self) {
+        self.arranged = (self.sort != Sort::default()).then(|| {
+            let mut order = self.visible.clone();
+            let summaries = &self.summaries;
+            self.sort.arrange(&mut order, &self.files, &self.facts, |f| summaries.get(&Item::photo(&f.path)).map_or(0, |s| s.rating));
+            let places = order.iter().enumerate().map(|(place, &file)| (file, place)).collect();
+            (order, places)
+        });
+    }
+
+    /// Whether the order or the filter needs facts that weren't read yet.
+    pub fn wants_facts(&self) -> bool {
+        (self.sort.by == SortBy::Taken || self.filter.searches()) && !self.has_facts()
+    }
+
+    pub fn has_facts(&self) -> bool {
+        self.facts_revision == self.listing_revision
+    }
+
+    /// What to read them from, and the listing it is.
+    pub fn facts_source(&self) -> (Arc<[PhotoFile]>, u64) {
+        (self.files.clone(), self.listing_revision)
+    }
+
+    pub fn facts(&self) -> &HashMap<PathBuf, Facts> {
+        &self.facts
+    }
+
+    pub fn set_facts(&mut self, facts: HashMap<PathBuf, Facts>, revision: u64) {
+        self.facts = Arc::new(facts);
+        self.facts_revision = revision;
+        self.search();
+        if self.sort.by == SortBy::Taken {
+            self.arrange();
+        }
+    }
+
+    fn search(&mut self) {
+        self.found = self.filter.searches().then(|| self.files.iter().map(|f| self.filter.finds(f, self.facts.get(&f.path))).collect());
+    }
+
+    /// What the filter lets through.
+    pub fn passes(&self, item: &Item) -> bool {
+        let found = |found: &Vec<bool>| self.file_index.get(&item.photo).is_some_and(|&i| found[i]);
+        self.found.as_ref().is_none_or(found) && self.filter.includes(&self.summary(item))
+    }
+
+    pub fn folders(&self) -> &BTreeSet<PathBuf> {
+        &self.folders
+    }
+
+    fn visible_index(&self, path: &Path) -> Option<usize> {
+        let index = *self.file_index.get(path)?;
+        if self.folders.is_empty() && self.collection.is_none() { Some(index) } else { self.visible.binary_search(&index).ok() }
+    }
+
+    pub fn listing_revision(&self) -> u64 {
+        self.listing_revision
+    }
+
+    /// All available originals, including those outside the selected folders.
     pub fn files(&self) -> &[PhotoFile] {
         &self.files
     }
@@ -325,7 +506,8 @@ impl Library {
     /// The photographs, each followed by its duplicates.
     pub fn items(&self) -> Vec<Item> {
         let mut items = Vec::with_capacity(self.item_count());
-        for file in &self.files {
+        for &index in self.arranged.as_ref().map_or(&self.visible, |(order, _)| order) {
+            let file = &self.files[index];
             items.push(Item::photo(&file.path));
             for id in self.duplicates.get(&file.path).into_iter().flatten() {
                 items.push(Item::duplicate(&file.path, id));
@@ -337,20 +519,23 @@ impl Library {
     /// How many photographs and duplicates are in the library, without
     /// building `items()`.
     pub fn item_count(&self) -> usize {
-        self.files.len()
+        self.visible.len()
             + self
                 .duplicates
                 .iter()
-                .filter(|(p, _)| self.file_index.contains_key(*p))
+                .filter(|(p, _)| self.visible_index(p).is_some())
                 .map(|(_, ids)| ids.len())
                 .sum::<usize>()
     }
 
-    /// The position of `item` in `items()` as `(file_index, variant_index)`,
+    /// The position of `item` in `items()` as `(file, variant)`,
     /// where `0` is the primary photograph and `1..` are its duplicates in
     /// order. `None` if `item` is not in the library.
     pub fn item_order_key(&self, item: &Item) -> Option<(usize, usize)> {
-        let &file_index = self.file_index.get(&item.photo)?;
+        let mut file_index = self.visible_index(&item.photo)?;
+        if let Some((_, places)) = &self.arranged {
+            file_index = *places.get(&file_index)?;
+        }
         match &item.variant {
             None => Some((file_index, 0)),
             Some(id) => {
@@ -369,14 +554,14 @@ impl Library {
         if !self.filter.active() {
             return true;
         }
-        current == Some(item) || self.filter.includes(&self.summary(item))
+        current == Some(item) || self.passes(item)
     }
 
     /// The photograph's number on the roll (1-based, with a duplicate letter
-    /// suffix such as `7b`), matching `compare::frame_number(&self.items(), item)`
-    /// in O(1) without allocating `items()`.
+    /// suffix such as `7b`), as `compare::frame_number` counts `items()` in
+    /// the listing's order. Sorting doesn't renumber the roll.
     pub fn frame_number(&self, item: &Item) -> String {
-        let Some(&index) = self.file_index.get(&item.photo) else {
+        let Some(index) = self.visible_index(&item.photo) else {
             return String::new();
         };
         let Some(id) = item.variant.as_deref() else {
@@ -542,6 +727,7 @@ impl Library {
 
     pub fn set_filter(&mut self, filter: Filter) {
         self.filter = filter;
+        self.search();
     }
 
     /// What the strip and grid show: what the filter lets through, and
@@ -552,7 +738,7 @@ impl Library {
         if !self.filter.active() {
             return items;
         }
-        items.into_iter().filter(|i| Some(i) == current || self.filter.includes(&self.summary(i))).collect()
+        items.into_iter().filter(|i| Some(i) == current || self.passes(i)).collect()
     }
 
     /// The folder's rejected photographs and duplicates, filtered out or
@@ -644,12 +830,42 @@ impl Library {
             self.summaries.clear();
             self.looks.clear();
             self.duplicates.clear();
-            self.sidecar_files.clear();
+            self.sidecar_files = Arc::default();
             self.refresh(false);
         }
     }
 
     // MARK: The listing
+
+    /// Network drives may take a while to answer. Share the immutable
+    /// membership with a worker and merge its listing back on the UI thread.
+    /// Compare on the worker too. In the usual unchanged case no 50,000
+    /// path index, folder tree or grid selection is rebuilt on the UI thread.
+    pub fn scan_changes(&self) -> impl FnOnce() -> Option<std::io::Result<folder::Listing>> + use<> {
+        let source = self.source.clone();
+        let pairing = self.pairing;
+        let files = self.files.clone();
+        let companions = self.companions.clone();
+        let stamps = self.sidecar_files.clone();
+        let sidecars = self.sidecars;
+        let failed = self.failed.is_some();
+        let read_only = self.read_only;
+        move || {
+            let listing = match source.listing(pairing) {
+                Ok(listing) => listing,
+                Err(error) => return Some(Err(error)),
+            };
+            let changed = failed
+                || matches!(&source, Source::Folder(dir) if read_only == can_write(dir))
+                || listing.photos.as_slice() != files.as_ref()
+                || listing.companions != *companions
+                || sidecars && files.iter().any(|file| {
+                    let stamp = listing.sidecars.get(&file.path).map(Stamp::of);
+                    stamps.get(&file.path) != Some(&stamp)
+                });
+            changed.then_some(Ok(listing))
+        }
+    }
 
     /// Lists the folder again and reads the sidecars that are new, changed
     /// or gone since: when the folder watcher says something changed, and
@@ -659,21 +875,33 @@ impl Library {
     /// when nothing of the user's is unsaved and they're not `interacting`
     /// (dragging a slider, cropping): `open_changed` then.
     pub fn refresh(&mut self, interacting: bool) -> (Vec<PathBuf>, Outcome) {
-        let mut outcome = Outcome::default();
-        let listing = match folder::listing(&self.folder, self.pairing) {
+        self.apply_listing(self.source.listing(self.pairing), interacting)
+    }
+
+    pub fn apply_listing(&mut self, listing: std::io::Result<folder::Listing>, interacting: bool) -> (Vec<PathBuf>, Outcome) {
+        let listing = match listing {
             Ok(listing) => listing,
-            Err(e) => {
-                self.failed = Some(e.to_string());
-                return (Vec::new(), outcome);
+            Err(error) => {
+                self.failed = Some(error.to_string());
+                return (Vec::new(), Outcome::default());
             }
         };
+        let mut outcome = Outcome::default();
         self.failed = None;
-        self.files = listing.photos;
+        self.listing_revision += 1;
+        self.files = listing.photos.into();
+        self.companions = Arc::new(listing.companions);
+        if let Some(paths) = self.collection.take() {
+            self.set_collection(paths);
+        } else {
+            let folders = std::mem::take(&mut self.folders);
+            self.set_folders(folders);
+        }
         self.file_index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
-        self.companions = listing.companions;
-        self.read_only = !can_write(&self.folder);
+        self.search();
+        self.read_only = self.folder().is_some_and(|dir| !can_write(dir));
         let present: HashSet<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
-        self.sidecar_files.retain(|p, _| present.contains(p));
+        Arc::make_mut(&mut self.sidecar_files).retain(|p, _| present.contains(p));
         self.duplicates.retain(|p, _| present.contains(p));
         self.summaries.retain(|i, _| present.contains(&i.photo));
         self.looks.retain(|i, _| present.contains(&i.photo));
@@ -681,15 +909,22 @@ impl Library {
             return (Vec::new(), outcome);
         }
         let mut changed: Vec<PathBuf> = Vec::new();
-        for file in self.files.clone() {
-            let found = listing.sidecars.get(&file.name).map(Stamp::of);
+        for file in self.files.clone().iter() {
+            let found = listing.sidecars.get(&file.path).map(Stamp::of);
             let known = self.sidecar_files.get(&file.path);
-            if known != Some(&found) {
+            if known.is_none() && found.is_none() && self.imports().is_some() {
+                // The worker already checked the sidecar path. Don't ask
+                // the share twice more for an untouched original.
+                Arc::make_mut(&mut self.sidecar_files).insert(file.path.clone(), None);
+            } else if known != Some(&found) {
                 if known.is_some() {
                     changed.push(file.path.clone());
                 }
                 self.reload(&file.path);
             }
+        }
+        if self.sort.by == SortBy::Rating {
+            self.arrange();
         }
         if let Some(open) = &self.open {
             if changed.contains(&open.item.photo) {
@@ -708,7 +943,7 @@ impl Library {
         // What this read saw, so the next listing tells another app's
         // changes from the library's own.
         let stamp = std::fs::metadata(sidecar::sidecar_path(photo)).ok().map(|m| Stamp::of(&PhotoFile::new(sidecar::sidecar_path(photo), Some(&m))));
-        self.sidecar_files.insert(photo.to_path_buf(), stamp);
+        Arc::make_mut(&mut self.sidecar_files).insert(photo.to_path_buf(), stamp);
         let read: Vec<(Item, Summary, Option<String>)> = match sidecar::read(photo) {
             Ok(found) => items_of(photo, found.as_ref()),
             Err(problem) => vec![(Item::photo(photo), Summary { problem: Some(problem.message(&file_name(photo))), ..Summary::default() }, None)],
@@ -941,6 +1176,7 @@ impl Library {
             flag: restore.flag,
             edited: restore.edits.is_some(),
             problem: restore.problem.clone(),
+            ..Summary::default()
         });
         let mut open = Open {
             item: item.clone(),
@@ -1198,6 +1434,17 @@ impl Library {
     /// as if never edited. Ratings and flags stay.
     pub fn reset_edits(&mut self, items: &[Item]) -> Outcome {
         self.change_edits(items, "Reset Edits", "Edits Reset", true, None, |_, target| target.clone())
+    }
+
+    /// A quarter turn of each of `items`, without opening them.
+    pub fn rotate(&mut self, items: &[Item], clockwise: bool) -> Outcome {
+        let by = if clockwise { 1. } else { 3. };
+        self.change_edits(items, "Rotate", "Rotated", false, None, |_, target| {
+            let mut next = target.clone();
+            let turns = next.params.at("io.rotate_cw").as_f64().unwrap_or(0.);
+            next.params.set_at("io.rotate_cw", Json::Number((turns + by) % 4.));
+            next
+        })
     }
 
     /// Changes each of `items`' edits by `transform` as one undo step
@@ -1473,7 +1720,7 @@ impl Library {
     /// Whether a delete of `plan` would be for good: its folder's volume
     /// has no bin. Then always ask first.
     pub fn delete_is_permanent(&self, plan: &DeletePlan) -> bool {
-        !plan.files.is_empty() && !self.bin.available(&self.folder)
+        plan.files.iter().filter_map(|p| p.parent()).collect::<HashSet<_>>().into_iter().any(|dir| !self.bin.available(dir))
     }
 
     /// Moves `plan`'s photographs to the bin with their sidecars (and their
@@ -1484,11 +1731,17 @@ impl Library {
         if plan.is_empty() {
             return outcome;
         }
-        if self.read_only_photo(&self.folder.join("x")) {
-            outcome.error = Some(format!("Nothing was deleted: the folder “{}” is read-only.", file_name(&self.folder)));
+        let folders: BTreeSet<_> = plan.items.iter().filter_map(|i| i.photo.parent()).collect();
+        if let Some(folder) = folders.into_iter().find(|dir| !can_write(dir)) {
+            outcome.error = Some(format!("Nothing was deleted: the folder “{}” is read-only.", file_name(folder)));
             return outcome;
         }
         let permanent = self.delete_is_permanent(plan);
+        // Never extend permanent deletion on one volume to a trashable file on another.
+        if permanent && plan.files.iter().filter_map(|p| p.parent()).any(|dir| self.bin.available(dir)) {
+            outcome.error = Some(format!("Some originals cannot go to the {}. Delete those separately.", self.bin.name()));
+            return outcome;
+        }
         let (step, outcome) = self.delete_now(plan, permanent);
         if let Some(step) = step {
             self.push(step);
@@ -1555,6 +1808,9 @@ impl Library {
                     outcome.error.get_or_insert(format!("“{}” couldn’t be deleted. {e}", file_name(file)));
                     break;
                 }
+                if let Source::Imports(paths) = &mut self.source && Arc::make_mut(paths).remove(&path) {
+                    outcome.removed.push(path);
+                }
             }
         }
         let files = recorder.finish();
@@ -1562,7 +1818,7 @@ impl Library {
         let kept = if permanent { plan.without_files() } else { plan.clone() };
         let step = (!permanent || !files.is_empty()).then(|| Step {
             action: plan.action_name(self.bin.name()),
-            kind: StepKind::Delete { plan: kept, moves, reopen },
+            kind: StepKind::Delete { plan: kept, removed: outcome.removed.clone(), moves, reopen },
             files,
         });
         (step, outcome)
@@ -1604,10 +1860,10 @@ impl Library {
                         }
                     }
                 }
-                let items: HashSet<Item> = self.items().into_iter().collect();
+                // Undo also covers items outside the folder currently shown.
                 let mut befores: Vec<(Item, Summary, Summary)> = Vec::new();
                 for (item, was, became) in &targets {
-                    if !items.contains(item) {
+                    if !self.file_index.contains_key(&item.photo) || item.variant.as_ref().is_some_and(|id| !self.duplicates(&item.photo).contains(id)) {
                         continue;
                     }
                     let before = self.summary(item);
@@ -1637,10 +1893,14 @@ impl Library {
                 let files = self.put_back(&step.files, &mut outcome);
                 (Step { action: step.action, kind: StepKind::Sidecars, files }, outcome)
             }
-            StepKind::Delete { plan, moves, reopen } => {
+            StepKind::Delete { plan, removed, moves, reopen } => {
+                let removed: HashSet<_> = removed.into_iter().collect();
                 for (original, trashed) in moves.iter().rev() {
                     if let Err(e) = self.bin.put_back(trashed, original) {
                         outcome.error.get_or_insert(format!("“{}” couldn’t be put back. {e}", file_name(original)));
+                    } else if removed.contains(original) && let Source::Imports(paths) = &mut self.source {
+                        Arc::make_mut(paths).insert(original.clone());
+                        outcome.restored.push(original.clone());
                     }
                 }
                 self.put_back(&step.files, &mut outcome);
@@ -1653,8 +1913,9 @@ impl Library {
                 (Step { action: step.action, kind: StepKind::Redelete { plan }, files: Vec::new() }, outcome)
             }
             StepKind::Redelete { plan } => {
-                let permanent = self.delete_is_permanent(&plan);
-                let (again, delete_outcome) = self.delete_now(&plan, permanent);
+                // Permanent deletions can't be undone. Redo must never turn
+                // a move to the bin into a permanent deletion on another volume.
+                let (again, delete_outcome) = self.delete_now(&plan, false);
                 let again = again.unwrap_or(Step { action: step.action, kind: StepKind::Sidecars, files: Vec::new() });
                 (again, delete_outcome)
             }

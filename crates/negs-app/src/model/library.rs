@@ -313,7 +313,7 @@ impl Model {
     /// Makes `folder` the library's, closing the last one. False if it can't
     /// be (the defaults tables are missing): the photograph opens without.
     fn library_for(&mut self, folder: &Path) -> bool {
-        if self.shelf.library.as_ref().is_some_and(|l| l.folder() == folder) {
+        if self.shelf.library.as_ref().is_some_and(|l| l.folder() == Some(folder)) {
             return true;
         }
         self.library_close();

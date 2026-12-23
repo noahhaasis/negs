@@ -1,6 +1,7 @@
 //! What the film strip and grid show: photographs and their duplicates
 //! (`Library.swift`: the `#variant=` URLs, `LibrarySummary`).
 
+use crate::json::Json;
 use crate::sidecar::{Flag, Sidecar, Variant};
 use std::path::{Path, PathBuf};
 
@@ -42,6 +43,10 @@ pub struct Summary {
     pub rating: u8,
     pub flag: Option<Flag>,
     pub edited: bool,
+    /// Its edits mirror it, then turn it this many quarters clockwise: for
+    /// showing the camera's picture until it's developed.
+    pub flip: bool,
+    pub turns: u8,
     /// Why its sidecar isn't used (unreadable, from a newer Negs): the
     /// message to show.
     pub problem: Option<String>,
@@ -49,7 +54,15 @@ pub struct Summary {
 
 impl Summary {
     pub fn of(variant: &Variant) -> Summary {
-        Summary { rating: variant.rating, flag: variant.flag, edited: variant.edits.is_some(), problem: None }
+        let io = |key| variant.edits.as_ref().map_or(&Json::Null, |edits| edits.at(key));
+        Summary {
+            rating: variant.rating,
+            flag: variant.flag,
+            edited: variant.edits.is_some(),
+            flip: io("params.io.flip") == &Json::Bool(true),
+            turns: io("params.io.rotate_cw").as_integer().map_or(0, |n| n.rem_euclid(4) as u8),
+            problem: None,
+        }
     }
 }
 
