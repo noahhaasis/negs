@@ -2838,6 +2838,7 @@ impl ComputeBackend for CudaBackend {
         if params.chroma_denoise.is_some()
             || params.lab_scan.is_some()
             || params.light_mask.is_some()
+            || params.full_spectrum.is_some()
             || params.grain.as_ref().is_some_and(|g| {
                 g.amount != 1.0 || g.luma_grain > 0.0 || g.sparkle > 0.0 || g.clump.is_some()
             })
