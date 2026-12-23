@@ -12,11 +12,16 @@
 //!   Size slider drag reuses them);
 //! - **cross**, **pick box**, **selection box**: at the frame's size.
 //!
+//! - **icons** (`paint_icon`): the Library's small controls. However small,
+//!   vector paths cost the graphics card a pass over the whole window for
+//!   each group of them: nine a frame were half of what the Library cost it.
+//!
 //! A frame's new sprites are made within a small budget (`BUDGET`); past it
 //! the caller paints the marks as vector paths this frame. Sprites live in
 //! a bounded `Lru`; one let go is released from the atlas through the same
 //! queue as thumbnails (`thumbs::release`).
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -66,6 +71,7 @@ enum Key {
     Stars { name: String, rating: u8, scale: u32, color: u32 },
     PlainStars { rating: u8, scale: u32, color: u32 },
     Cross { name: String, w: u32, h: u32, scale: u32, color: u32 },
+    Icon { icon: Icon, scale: u32, color: u32 },
     Box { kind: u8, name: String, w: u32, h: u32, scale: u32, color: u32 },
 }
 
@@ -82,6 +88,88 @@ fn color_key(c: Hsla) -> u32 {
 fn rgba(c: Hsla) -> [f32; 4] {
     let r: Rgba = c.into();
     [r.r, r.g, r.b, r.a]
+}
+
+/// A control's mark, about its centre (DIPs).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Icon {
+    /// The `n`th hand-drawn star of a row.
+    Star(usize),
+    PlainStar { filled: bool },
+    Pick { plain: bool },
+    Reject { plain: bool },
+    Open,
+    Closed,
+    /// The ⌄ after a word of the grid's sentence.
+    Chevron,
+}
+
+impl Icon {
+    /// Half its square's side.
+    const REACH: f32 = 10.0;
+
+    /// Its strokes' points and their width; none for the hand-drawn stars.
+    fn strokes(self) -> (Vec<Vec<(f32, f32)>>, f32) {
+        let (lines, width): (&[&[(f32, f32)]], f32) = match self {
+            Icon::Star(_) => (&[], 0.0),
+            Icon::PlainStar { .. } => {
+                let mut points = crate::marks_gpui::plain_star_points(0.0, 0.0);
+                points.push(points[0]);
+                return (vec![points], 1.0);
+            }
+            // The marks over a photograph are drawn for its size and run past
+            // its edges. At the size of a star, a few strokes keep the same hand.
+            Icon::Pick { plain: true } => (&[&[(-5., -5.), (5., -5.), (5., 5.), (-5., 5.), (-5., -5.)]], 1.8),
+            Icon::Pick { plain: false } => (&[&[(-5.2, -4.4), (5.4, -5.2), (4.8, 5.1), (-4.9, 4.6), (-5.1, -6.2)]], 1.5),
+            Icon::Reject { plain: true } => (&[&[(-5., -5.), (5., 5.)], &[(5., -5.), (-5., 5.)]], 1.8),
+            Icon::Reject { plain: false } => (&[&[(-5., -4.6), (0.4, 0.3), (4.7, 5.4)], &[(5.3, -5.1), (-0.3, 0.6), (-4.7, 4.8)]], 1.5),
+            Icon::Open => (&[&[(-4., -2.), (0., 2.), (4., -2.)]], 1.4),
+            Icon::Closed => (&[&[(-2., -4.), (2., 0.), (-2., 4.)]], 1.4),
+            Icon::Chevron => (&[&[(-3., -1.5), (0., 1.5), (3., -1.5)]], 1.1),
+        };
+        (lines.iter().map(|l| l.to_vec()).collect(), width)
+    }
+
+    fn polygons(self) -> Vec<Vec<(f32, f32)>> {
+        match self {
+            Icon::Star(n) => negs_marks::star_strokes("Library", n).iter().map(|s| to_f32(s)).collect(),
+            Icon::PlainStar { filled: true } => vec![crate::marks_gpui::plain_star_points(0.0, 0.0)],
+            _ => {
+                let (lines, width) = self.strokes();
+                lines.iter().flat_map(|line| stroke(line, width)).collect()
+            }
+        }
+    }
+}
+
+/// `line` drawn `width` wide with round joins, as polygons that all wind the
+/// same way (`coverage` fills nonzero).
+fn stroke(line: &[(f32, f32)], width: f32) -> Vec<Vec<(f32, f32)>> {
+    let half = width / 2.0;
+    let mut polys = vec![];
+    for (i, pair) in line.windows(2).enumerate() {
+        let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
+        let length = (bx - ax).hypot(by - ay).max(1e-6);
+        let (nx, ny) = (-(by - ay) / length * half, (bx - ax) / length * half);
+        polys.push(vec![(ax - nx, ay - ny), (bx - nx, by - ny), (bx + nx, by + ny), (ax + nx, ay + ny)]);
+        if i > 0 || line.first() == line.last() {
+            polys.push((0..12).map(|k| (k as f32 * std::f32::consts::TAU / 12.0).sin_cos()).map(|(sin, cos)| (ax + cos * half, ay + sin * half)).collect());
+        }
+    }
+    polys
+}
+
+/// Paints `icon` centred on `centre`, from its sprite.
+pub fn paint_icon(window: &mut Window, icon: Icon, centre: Point<Pixels>, color: Hsla) {
+    thread_local!(static ICONS: RefCell<MarkSprites> = RefCell::default());
+    let sprite = ICONS.with_borrow_mut(|sprites| {
+        // Few, and each made once: no budget.
+        sprites.begin_frame();
+        sprites.icon(icon, window.scale_factor(), color)
+    });
+    if let Some(sprite) = sprite {
+        sprite.paint(window, centre);
+    }
 }
 
 pub struct MarkSprites {
@@ -154,6 +242,13 @@ impl MarkSprites {
             let half = PLAIN_STAR / 2.0 + 1.0;
             let width = (rating.min(5) as f32 - 1.0).max(0.0) * step + 2.0 * half;
             render(&[Layer { polys, color: rgba(color), halo: false }], (-half, -half), (width, 2.0 * half), scale)
+        })
+    }
+
+    fn icon(&mut self, icon: Icon, scale: f32, color: Hsla) -> Option<Arc<Sprite>> {
+        self.get_or_make(Key::Icon { icon, scale: q(scale), color: color_key(color) }, || {
+            let layer = Layer { polys: icon.polygons(), color: rgba(color), halo: false };
+            render(&[layer], (-Icon::REACH, -Icon::REACH), (2.0 * Icon::REACH, 2.0 * Icon::REACH), scale)
         })
     }
 
@@ -430,6 +525,34 @@ mod tests {
         assert_eq!(at(5, 3), 0.0);
         let total: f32 = cov.iter().sum();
         assert!((total - 6.0).abs() < 1e-4, "area 3 × 2: {total}");
+    }
+
+    #[test]
+    fn a_stroke_is_as_wide_as_asked_and_whole_at_its_corners() {
+        // Right, down, then back left: its pieces overlap at the corners.
+        let polys = stroke(&[(4.0, 4.0), (16.0, 4.0), (16.0, 16.0), (4.0, 16.0)], 2.0);
+        let cov = coverage(&polys, 20, 20);
+        for (x, y) in [(8, 3), (8, 4), (15, 9), (16, 9), (15, 4), (15, 15), (8, 15)] {
+            assert!(cov[y * 20 + x] > 0.99, "{x}, {y}: {}", cov[y * 20 + x]);
+        }
+        for (x, y) in [(8, 2), (8, 5), (14, 9), (17, 9), (8, 9)] {
+            assert_eq!(cov[y * 20 + x], 0.0, "{x}, {y}");
+        }
+    }
+
+    #[test]
+    fn every_icon_has_a_sprite_that_fits() {
+        let mut sprites = MarkSprites::default();
+        let mut icons = vec![Icon::Open, Icon::Closed, Icon::Chevron];
+        icons.extend((0..5).map(Icon::Star));
+        for plain in [true, false] {
+            icons.extend([Icon::Pick { plain }, Icon::Reject { plain }, Icon::PlainStar { filled: plain }]);
+        }
+        for icon in icons {
+            assert!(icon.polygons().iter().flatten().all(|p| p.0.abs() < Icon::REACH && p.1.abs() < Icon::REACH), "{icon:?}");
+            sprites.begin_frame();
+            assert!(sprites.icon(icon, 2.0, gpui::white()).is_some(), "{icon:?}");
+        }
     }
 
     #[test]
