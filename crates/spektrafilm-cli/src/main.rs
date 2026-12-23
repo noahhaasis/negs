@@ -23,18 +23,21 @@ struct Cli {
 enum Commands {
     /// Process an image through the film simulation pipeline.
     Process {
-        /// Input image (TIFF, PNG, or camera RAW).
+        /// Input image (TIFF, PNG, JPEG, HEIC/HEIF/HIF, or camera RAW).
         input: PathBuf,
-        /// Output image path.
+        /// Output image path (TIFF, PNG, JPEG, or HEIC/HEIF).
         #[arg(short, long)]
         output: PathBuf,
-        /// JPEG encoder quality; PNG/TIFF remain lossless.
-        #[arg(long, default_value_t = 95, value_parser = clap::value_parser!(u8).range(1..=100))]
+        /// Lossy encoder quality for JPEG/HEIC (1..=100); PNG/TIFF remain lossless.
+        #[arg(long, alias = "quality", default_value_t = 95, value_parser = clap::value_parser!(u8).range(1..=100))]
         jpeg_quality: u8,
-        /// Bits per channel: 8 or 16. Defaults to 16 for TIFF and 8 for PNG;
-        /// JPEG is always 8-bit.
+        /// Encode HEIC output losslessly (4:4:4 RGB).
+        #[arg(long)]
+        heic_lossless: bool,
+        /// Bits per channel: 8, 10 (HEIC), or 16 (PNG/TIFF). Defaults to 16 for
+        /// TIFF and 8 for PNG/JPEG/HEIC; JPEG is always 8-bit.
         #[arg(long, value_parser = clap::builder::TypedValueParser::map(
-            clap::builder::PossibleValuesParser::new(["8", "16"]),
+            clap::builder::PossibleValuesParser::new(["8", "10", "16"]),
             |s: String| s.parse::<u8>().unwrap(),
         ))]
         bit_depth: Option<u8>,
@@ -238,6 +241,7 @@ fn main() -> Result<()> {
             input,
             output,
             jpeg_quality,
+            heic_lossless,
             bit_depth,
             color_space,
             input_colour,
@@ -301,6 +305,7 @@ fn main() -> Result<()> {
                     jpeg_quality,
                     copy_metadata: !no_metadata,
                     bit_depth,
+                    heic_lossless,
                     ..Default::default()
                 },
                 color_space.as_deref(),

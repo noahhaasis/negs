@@ -225,6 +225,15 @@ pub fn read_exif_blob(blob: &[u8]) -> Option<ImageMetadata> {
 }
 
 fn read_metadata_bytes_impl(bytes: &[u8]) -> Option<ImageMetadata> {
+    if crate::heic::is_heif_bytes(bytes) {
+        #[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
+        {
+            let blob = crate::heic::read_exif_bytes(bytes)?;
+            return parse_tiff_metadata(&mut Cursor::new(blob));
+        }
+        #[cfg(not(all(feature = "heif", not(target_arch = "wasm32"))))]
+        return None;
+    }
     if !crate::raw::is_dng(bytes) {
         if let Ok(reader) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format() {
             if let Some(fmt) = reader.format() {
@@ -267,6 +276,15 @@ fn read_metadata_impl(path: &Path) -> Option<ImageMetadata> {
     let ext = extension(path);
     if is_raw_extension(&ext) {
         return read_raw_metadata(path);
+    }
+    if crate::heic::is_heic_extension(&ext) || crate::is_heif_file(path) {
+        #[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
+        {
+            let blob = crate::heic::read_exif_path(path)?;
+            return parse_tiff_metadata(&mut Cursor::new(blob));
+        }
+        #[cfg(not(all(feature = "heif", not(target_arch = "wasm32"))))]
+        return None;
     }
     if matches!(ext.as_str(), "tif" | "tiff") {
         // A TIFF file is its own EXIF container: parse its IFD0 directly.

@@ -2926,7 +2926,7 @@ fn render_empty_state(app: &NegsApp, ink: &SheetInk, window: &mut Window, cx: &m
                     .child(div().child(if mac { "\u{a0}a photograph or a folder" } else { "\u{a0}a folder or a photograph" })),
             )
             .child(div().pt(px(10.0)).font(tag_font).text_size(px(tag_size)).text_color(hex(ink.label)).child("Explore film stocks, shape the print, and make it your own."))
-            .child(div().pt(px(16.0)).font(drop_font.clone()).text_size(px(drop_size)).text_color(dim).child("or drop a RAW, TIFF, PNG or JPEG file, or a folder of them, here")),
+            .child(div().pt(px(16.0)).font(drop_font.clone()).text_size(px(drop_size)).text_color(dim).child("or drop a RAW, TIFF, PNG, JPEG or HEIC file, or a folder of them, here")),
     );
     // The recent photographs where the label goes: as many as fit whole.
     let recent: Vec<std::path::PathBuf> = app.model.prefs.recent_files.iter().take(5).cloned().collect();

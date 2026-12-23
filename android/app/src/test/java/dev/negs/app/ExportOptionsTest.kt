@@ -8,6 +8,7 @@ class ExportOptionsTest {
     @Test
     fun formatAndColorSpaceLookupAndIds() {
         assertEquals(ExportFormat.Jpeg, ExportFormat.of("jpeg"))
+        assertEquals(ExportFormat.Heic, ExportFormat.of("heic"))
         assertEquals(ExportFormat.Png, ExportFormat.of("png"))
         assertEquals(ExportFormat.Tiff, ExportFormat.of("tiff"))
         assertEquals(ExportFormat.Jpeg, ExportFormat.of("unknown"))
@@ -26,6 +27,8 @@ class ExportOptionsTest {
     @Test
     fun effectiveBitDepthRespectsFormatRules() {
         assertEquals(8, ExportOptions(format = ExportFormat.Jpeg, bitDepth = 16).effectiveBitDepth())
+        assertEquals(10, ExportOptions(format = ExportFormat.Heic, bitDepth = 10).effectiveBitDepth())
+        assertEquals(8, ExportOptions(format = ExportFormat.Heic, bitDepth = 16).effectiveBitDepth())
         assertEquals(8, ExportOptions(format = ExportFormat.Png, bitDepth = 8).effectiveBitDepth())
         assertEquals(16, ExportOptions(format = ExportFormat.Png, bitDepth = 16).effectiveBitDepth())
         assertEquals(16, ExportOptions(format = ExportFormat.Tiff, bitDepth = 16).effectiveBitDepth())
@@ -78,6 +81,18 @@ class ExportOptionsTest {
         assertEquals(16.0, tiffSave["bit_depth"].number())
         assertEquals("Adobe RGB (1998)", tiffSave["color_space"].text())
         assertEquals(true, tiffSave["copy_metadata"].bool())
+
+        val heic = ExportOptions(
+            format = ExportFormat.Heic,
+            jpegQuality = 90,
+            bitDepth = 10,
+            heicLossless = true,
+            colorSpace = ExportColorSpace.DisplayP3,
+        )
+        val heicSave = heic.saveOptionsJson()
+        assertEquals(10.0, heicSave["bit_depth"].number())
+        assertEquals(true, heicSave["heic_lossless"].bool())
+        assertEquals("Display P3", heicSave["color_space"].text())
     }
 
     @Test

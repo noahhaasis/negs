@@ -21,6 +21,7 @@ pub mod crop;
 pub mod encoding;
 pub mod film35;
 mod gain_map;
+pub mod heic;
 mod highlights;
 pub mod icc;
 pub mod image_size;
@@ -197,8 +198,19 @@ fn load_image_colour_limited_inner(
             wb_base: decoded.wb_base,
         });
     }
-    if formats == Formats::TiffPngRaw && !matches!(ext.as_str(), "tif" | "tiff" | "png") {
-        bail!("unsupported image format: .{ext} (supported: tiff, png, raw)");
+    if formats == Formats::TiffPngRaw && !matches!(ext.as_str(), "tif" | "tiff" | "png" | "heic" | "heif" | "hif") {
+        bail!("unsupported image format: .{ext} (supported: tiff, png, heic, raw)");
+    }
+    if heic::is_heic_extension(&ext) || is_heif_file(path) {
+        #[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
+        {
+            let (img, info) = heic::decode_path(path)?;
+            let (image, colour) = colour::convert(img, &info, interpretation, false)?;
+            let full_size = (image.width, image.height);
+            return Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size, wb_base: RawWbBase::Fixed });
+        }
+        #[cfg(not(all(feature = "heif", not(target_arch = "wasm32"))))]
+        bail!("HEIC decoding is not enabled in this build");
     }
     let (img, info, format) = decode_no_limits(path)?;
     let (image, colour) = colour::convert(img, &info, interpretation, format == image::ImageFormat::Png)?;
@@ -269,11 +281,22 @@ pub fn load_image_colour_bounded_deferred_wb(
             wb_base: RawWbBase::Fixed,
         });
     }
-    if formats == Formats::TiffPngRaw && !matches!(ext.as_str(), "tif" | "tiff" | "png") {
-        bail!("unsupported image format: .{ext} (supported: tiff, png, raw)");
+    if formats == Formats::TiffPngRaw && !matches!(ext.as_str(), "tif" | "tiff" | "png" | "heic" | "heif" | "hif") {
+        bail!("unsupported image format: .{ext} (supported: tiff, png, heic, raw)");
     }
-    let (img, info, format) = decode_no_limits(path)?;
-    let (image, colour) = colour::convert(img, &info, interpretation, format == image::ImageFormat::Png)?;
+    let (img, info, format) = if heic::is_heic_extension(&ext) || is_heif_file(path) {
+        #[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
+        {
+            let (img, info) = heic::decode_path(path)?;
+            (img, info, None)
+        }
+        #[cfg(not(all(feature = "heif", not(target_arch = "wasm32"))))]
+        bail!("HEIC decoding is not enabled in this build");
+    } else {
+        let (img, info, fmt) = decode_no_limits(path)?;
+        (img, info, Some(fmt))
+    };
+    let (image, colour) = colour::convert(img, &info, interpretation, format == Some(image::ImageFormat::Png))?;
     let full_size = (image.width, image.height);
     let target = bounded::kept_size(full_size.0, full_size.1, max_long_side, max_pixels as f64);
     let image = if target == full_size {
@@ -282,6 +305,19 @@ pub fn load_image_colour_bounded_deferred_wb(
         bounded::downsample_reference(&image, target)
     };
     Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size, wb_base: RawWbBase::Fixed })
+}
+
+/// True if the first 64 bytes of `path` begin with a HEIF/HEIC `ftyp` header.
+pub(crate) fn is_heif_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 64];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    heic::is_heif_bytes(&head[..n])
 }
 
 /// Decode with the `image` crate's memory limits disabled and apply the
@@ -965,7 +1001,7 @@ mod tests {
         let err = load_image(Path::new("does-not-matter.jpg"), Formats::TiffPngRaw).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "unsupported image format: .jpg (supported: tiff, png, raw)"
+            "unsupported image format: .jpg (supported: tiff, png, heic, raw)"
         );
     }
 }

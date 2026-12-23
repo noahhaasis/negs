@@ -71,7 +71,7 @@ pub const RAW_EXTENSIONS: &[&str] = &[
     "dng", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "ptx", "srw", "x3f", "iiq", "3fr", "ari",
     "bay", "crw", "dcr", "drf", "erf", "fff", "k25", "kdc", "mef", "mos", "mrw", "rwl",
 ];
-pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff"];
+pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff", "heic", "heif", "hif"];
 
 pub fn is_raw(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| RAW_EXTENSIONS.contains(&e.to_lowercase().as_str()))
@@ -96,6 +96,7 @@ pub struct SaveSettings {
     pub bit_depth: u32,
     pub color_space: usize,
     pub jpeg_quality: u32,
+    pub heic_lossless: bool,
 }
 
 impl SaveSettings {
@@ -111,14 +112,18 @@ impl SaveSettings {
     }
     /// The `save_options` of a save command.
     pub fn json(self) -> Value {
-        json!({"jpeg_quality": self.jpeg_quality, "bit_depth": self.bit_depth, "color_space": self.space_name()})
+        json!({"jpeg_quality": self.jpeg_quality, "bit_depth": self.bit_depth, "color_space": self.space_name(), "heic_lossless": self.heic_lossless})
     }
     pub fn arguments(self) -> Vec<String> {
-        vec![
+        let mut args = vec![
             "--jpeg-quality".into(), self.jpeg_quality.to_string(),
             "--bit-depth".into(), self.bit_depth.to_string(),
             "--color-space".into(), self.space_name().into(),
-        ]
+        ];
+        if self.heic_lossless {
+            args.push("--heic-lossless".into());
+        }
+        args
     }
     /// For the save dialog's message; None for sRGB in an sRGB preview. The
     /// preview develops in `preview_space`; afterwards it follows this save.
@@ -3636,8 +3641,11 @@ impl Model {
             color_space: &p.color_space,
             output_format: &p.output_format,
             jpeg_quality: p.jpeg_quality,
+            heic_quality: p.heic_quality,
+            heic_lossless: p.heic_lossless,
             png_bit_depth: p.png_bit_depth,
             tiff_bit_depth: p.tiff_bit_depth,
+            heic_bit_depth: p.heic_bit_depth,
             filter_shift_link: &p.filter_shift_link,
             tone_graph_channel: &p.tone_graph_channel,
         }
@@ -4326,9 +4334,11 @@ mod tests {
 
     #[test]
     fn save_settings_reach_the_engine() {
-        let save = SaveSettings { bit_depth: 16, color_space: 1, jpeg_quality: 80 };
-        assert_eq!(save.json(), json!({"jpeg_quality": 80, "bit_depth": 16, "color_space": "Display P3"}));
+        let save = SaveSettings { bit_depth: 16, color_space: 1, jpeg_quality: 80, heic_lossless: false };
+        assert_eq!(save.json(), json!({"jpeg_quality": 80, "bit_depth": 16, "color_space": "Display P3", "heic_lossless": false}));
         assert_eq!(save.arguments(), ["--jpeg-quality", "80", "--bit-depth", "16", "--color-space", "Display P3"]);
+        let ll = SaveSettings { heic_lossless: true, bit_depth: 10, ..save };
+        assert_eq!(ll.arguments(), ["--jpeg-quality", "80", "--bit-depth", "10", "--color-space", "Display P3", "--heic-lossless"]);
         assert!(!save.is_srgb());
         assert_eq!(SaveSettings { color_space: 0, ..save }.summary(true, "sRGB"), None);
         // A save in the preview's space keeps its values; another converts it.

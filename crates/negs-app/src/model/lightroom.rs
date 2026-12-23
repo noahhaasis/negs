@@ -81,6 +81,7 @@ impl Model {
             bit_depth: 16,
             color_space: SaveSettings::effective_space(chosen, 16),
             jpeg_quality: self.prefs.jpeg_quality,
+            heic_lossless: false,
             naming: Naming::Custom,
             custom: lightroom::NAMING.into(),
             existing: Existing::Number,

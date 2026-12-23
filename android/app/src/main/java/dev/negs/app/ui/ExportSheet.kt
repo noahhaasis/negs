@@ -122,8 +122,25 @@ fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
                 }
             }
 
-            // Quality (JPEG) or Bit depth (PNG / TIFF)
-            if (opts.format == ExportFormat.Jpeg) {
+            // Quality (JPEG / lossy HEIC), compression mode (HEIC), and Bit depth (HEIC / PNG / TIFF)
+            if (opts.format == ExportFormat.Heic) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel(tr("Compression"))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(false to tr("Lossy"), true to tr("Lossless")).forEach { (lossless, label) ->
+                            SegmentChip(
+                                label = label,
+                                selected = opts.heicLossless == lossless,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                editor.updateExportOptions { it.copy(heicLossless = lossless) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (opts.format == ExportFormat.Jpeg || (opts.format == ExportFormat.Heic && !opts.heicLossless)) {
                 Column {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         SectionLabel(tr("Quality"))
@@ -150,12 +167,19 @@ fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
                         modifier = Modifier.height(34.dp),
                     )
                 }
-            } else {
+            }
+
+            if (opts.format != ExportFormat.Jpeg) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SectionLabel(tr("Bit depth"))
                     val currentDepth = opts.effectiveBitDepth()
+                    val choices = if (opts.format == ExportFormat.Heic) {
+                        listOf(8 to tr("8-bit"), 10 to tr("10-bit"))
+                    } else {
+                        listOf(8 to tr("8-bit"), 16 to tr("16-bit"))
+                    }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(8 to tr("8-bit"), 16 to tr("16-bit")).forEach { (depth, label) ->
+                        choices.forEach { (depth, label) ->
                             SegmentChip(
                                 label = label,
                                 selected = currentDepth == depth,

@@ -51,7 +51,9 @@ Copy-Item -LiteralPath app/fonts/OFL-Newsreader.txt -Destination $stage
 Copy-Item -LiteralPath crates/spektrafilm-io/fonts/OFL-BarlowCondensed.txt -Destination $stage
 # The vendored RAW decoders compiled into the engine (vendor/README.md).
 foreach ($pair in @(@('vendor/rawler/LICENSE', 'rawler-LICENSE.txt'), @('vendor/libraw/LICENSE.LGPL', 'LibRaw-LICENSE.LGPL.txt'),
-                    @('vendor/libraw/LICENSE.CDDL', 'LibRaw-LICENSE.CDDL.txt'), @('vendor/libraw/COPYRIGHT', 'LibRaw-COPYRIGHT.txt'))) {
+                    @('vendor/libraw/LICENSE.CDDL', 'LibRaw-LICENSE.CDDL.txt'), @('vendor/libraw/COPYRIGHT', 'LibRaw-COPYRIGHT.txt'),
+                    @('vendor/libheif/COPYING', 'libheif-COPYING.txt'), @('vendor/libde265/COPYING', 'libde265-COPYING.txt'),
+                    @('vendor/x265/COPYING', 'x265-COPYING.txt'))) {
     Copy-Item -LiteralPath $pair[0] -Destination (Join-Path $stage $pair[1])
 }
 $gitRoot = $root.Replace('\', '/')

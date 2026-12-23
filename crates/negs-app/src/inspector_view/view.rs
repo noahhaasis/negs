@@ -351,8 +351,11 @@ pub fn export_summary(facts: &InspectorFacts) -> String {
     let prefs = &facts.prefs;
     let format = OutputFormat::from_key(prefs.output_format);
     let depth = |d: u32| if d == 16 { 16 } else { 8 };
+    let heic_depth = |d: u32| if d == 10 { 10 } else { 8 };
     let (kind, bits) = match format {
         OutputFormat::Jpeg => (format!("JPEG {}", prefs.jpeg_quality.clamp(QUALITY_RANGE.0, QUALITY_RANGE.1)), 8),
+        OutputFormat::Heic if prefs.heic_lossless => (format!("HEIC {}-bit lossless", heic_depth(prefs.heic_bit_depth)), heic_depth(prefs.heic_bit_depth)),
+        OutputFormat::Heic => (format!("HEIC {}-bit {}", heic_depth(prefs.heic_bit_depth), prefs.heic_quality.clamp(QUALITY_RANGE.0, QUALITY_RANGE.1)), heic_depth(prefs.heic_bit_depth)),
         OutputFormat::Png => (format!("PNG {}-bit", depth(prefs.png_bit_depth)), depth(prefs.png_bit_depth)),
         OutputFormat::Tiff => (format!("TIFF {}-bit", depth(prefs.tiff_bit_depth)), depth(prefs.tiff_bit_depth)),
     };

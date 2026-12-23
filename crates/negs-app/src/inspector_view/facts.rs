@@ -252,8 +252,11 @@ pub struct Prefs<'a> {
     pub color_space: &'a str,
     pub output_format: &'a str,
     pub jpeg_quality: u32,
+    pub heic_quality: u32,
+    pub heic_lossless: bool,
     pub png_bit_depth: u32,
     pub tiff_bit_depth: u32,
+    pub heic_bit_depth: u32,
     /// Enlarger › Shifts move.
     pub filter_shift_link: &'a str,
     /// The tone graph's channel.

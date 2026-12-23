@@ -84,7 +84,7 @@ def write_plist(path, meta):
                 # In Assets.car: menus and default buttons take it, not the system blue.
                 NSAccentColorName="AccentColor",
                 CFBundleDocumentTypes=[dict(CFBundleTypeName="Photograph", CFBundleTypeRole="Viewer",
-                    LSHandlerRank="Alternate", LSItemContentTypes=["public.png", "public.tiff", "public.jpeg", "public.camera-raw-image"])])
+                    LSHandlerRank="Alternate", LSItemContentTypes=["public.png", "public.tiff", "public.jpeg", "public.heic", "public.heif", "public.camera-raw-image"])])
     if meta["feed"]:
         info.update(SUFeedURL=meta["feed"], SUPublicEDKey=meta["public_key"],
                     SUEnableAutomaticChecks=True, SUScheduledCheckInterval=21600,

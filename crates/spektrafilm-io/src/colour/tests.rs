@@ -461,3 +461,53 @@ fn loader_reads_png_profiles_and_refuses_cmyk_jpeg() {
     assert!(err.to_string().contains("CMYK"), "{err}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn heif_nclx_pq_hlg_and_precedence() {
+    // PQ (transfer = 16): 203 cd/m² encodes to ~0.580688 -> linear 1.0;
+    // 1000 cd/m² encodes to ~0.751827 -> linear ~4.926.
+    let pq_info = FileColour {
+        icc: Some(crate::icc::profile(space("sRGB"), false)),
+        heif_nclx: Some([9, 16, 9, 1]),
+        ..Default::default()
+    };
+    let pq_encode = |nits: f64| -> f32 {
+        let y = (nits / 10000.0).powf(PQ_M1);
+        ((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y)).powf(PQ_M2) as f32
+    };
+    let (pq_out, pq_col) = auto(rgbf(&[[pq_encode(203.0); 3], [pq_encode(1000.0); 3]]), &pq_info);
+    assert_eq!(pq_col.source, InputSource::HeifNclx);
+    assert!(pq_col.encoding.contains("PQ (HDR)"), "{}", pq_col.encoding);
+    assert_close(&pq_out, &[[1.0; 3], [1000.0 / 203.0; 3]], 1e-3, "HEIF PQ HDR beats fallback ICC");
+
+    // HLG (transfer = 18): signal 0.75 maps to diffuse white 1.0 linear;
+    // chromaticity ratio stays preserved across coupled-luminance OOTF.
+    let hlg_info = FileColour {
+        heif_nclx: Some([9, 18, 9, 1]),
+        ..Default::default()
+    };
+    let (hlg_out, hlg_col) = auto(rgbf(&[[0.75, 0.75, 0.75]]), &hlg_info);
+    assert_eq!(hlg_col.source, InputSource::HeifNclx);
+    assert!(hlg_col.encoding.contains("HLG (HDR)"), "{}", hlg_col.encoding);
+    assert_close(&hlg_out, &[[1.0; 3]], 1e-3, "HEIF HLG diffuse white");
+
+    // SDR Display P3 nclx without ICC decodes as Display P3.
+    let sdr_nclx = FileColour {
+        heif_nclx: Some([12, 13, 1, 1]),
+        ..Default::default()
+    };
+    let codes = encoded(space("Display P3"), false);
+    let (p3_out, p3_col) = auto(rgb16(&codes), &sdr_nclx);
+    assert_eq!(p3_col.source, InputSource::HeifNclx);
+    assert_eq!(p3_col.encoding, "Display P3");
+    assert_xyz_close(&p3_out, &COLOURS, 1e-4, "HEIF SDR Display P3 nclx");
+
+    // For SDR files, embedded ICC takes precedence over nclx.
+    let both_sdr = FileColour {
+        icc: Some(crate::icc::profile(space("Display P3"), false)),
+        heif_nclx: Some([1, 13, 1, 1]),
+        ..Default::default()
+    };
+    let (_, both_col) = auto(rgb16(&[[0, 0, 0]]), &both_sdr);
+    assert_eq!(both_col.source, InputSource::EmbeddedProfile);
+}

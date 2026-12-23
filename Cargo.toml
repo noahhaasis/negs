@@ -12,6 +12,7 @@ members = [
     "crates/negs-borders-wasm",
     "crates/negs-library",
     "crates/negs-libraw",
+    "crates/negs-libheif",
 ]
 exclude = ["vendor"]
 
@@ -28,6 +29,7 @@ spektrafilm-math = { path = "crates/spektrafilm-math" }
 spektrafilm-model = { path = "crates/spektrafilm-model" }
 spektrafilm-io = { path = "crates/spektrafilm-io" }
 negs-libraw = { path = "crates/negs-libraw" }
+negs-libheif = { path = "crates/negs-libheif" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

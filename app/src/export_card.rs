@@ -67,7 +67,10 @@ pub struct Choices {
     pub space: usize,
     pub png_depth: u32,
     pub tiff_depth: u32,
+    pub heic_depth: u32,
     pub quality: u32,
+    pub heic_quality: u32,
+    pub heic_lossless: bool,
     pub naming: Naming,
     pub custom: String,
     pub existing: Existing,
@@ -78,6 +81,7 @@ pub struct Choices {
 impl Choices {
     pub fn from_prefs(p: &Preferences) -> Choices {
         let depth = |d: u32| if d == 16 { 16 } else { 8 };
+        let heic_depth = if p.heic_bit_depth == 10 { 10 } else { 8 };
         Choices {
             format: OutputFormat::from_key(&p.output_format),
             engine: ExportEngine::from_key(&p.export_engine),
@@ -86,7 +90,10 @@ impl Choices {
             space: COLOR_SPACES.iter().position(|s| *s == p.color_space).unwrap_or(0),
             png_depth: depth(p.png_bit_depth),
             tiff_depth: depth(p.tiff_bit_depth),
+            heic_depth,
             quality: p.jpeg_quality.clamp(QUALITY_RANGE.0, QUALITY_RANGE.1),
+            heic_quality: p.heic_quality.clamp(QUALITY_RANGE.0, QUALITY_RANGE.1),
+            heic_lossless: p.heic_lossless,
             naming: Naming::from_key(&p.batch_naming),
             custom: if p.batch_custom_name.is_empty() { "{name}_{film}".into() } else { p.batch_custom_name.clone() },
             existing: Existing::from_key(&p.batch_existing),
@@ -108,7 +115,10 @@ impl Choices {
         p.color_space = COLOR_SPACES[self.space.min(COLOR_SPACES.len() - 1)].into();
         p.png_bit_depth = self.png_depth;
         p.tiff_bit_depth = self.tiff_depth;
+        p.heic_bit_depth = self.heic_depth;
         p.jpeg_quality = self.quality;
+        p.heic_quality = self.heic_quality;
+        p.heic_lossless = self.heic_lossless;
         p.export_edge = self.edge.key().into();
         p.export_edge_pixels = self.pixels;
         if folder.is_some() {
@@ -124,32 +134,53 @@ impl Choices {
         }
     }
 
-    /// Bits per channel: JPEG's are 8, PNG and TIFF remember their own.
+    /// Bits per channel: JPEG's are 8; PNG, TIFF and HEIC remember their own.
     pub fn depth(&self) -> u32 {
         match self.format {
             OutputFormat::Jpeg => 8,
+            OutputFormat::Heic => self.heic_depth,
             OutputFormat::Png => self.png_depth,
             OutputFormat::Tiff => self.tiff_depth,
         }
     }
 
     pub fn set_depth(&mut self, depth: u32) {
-        let depth = if depth == 16 { 16 } else { 8 };
         match self.format {
-            OutputFormat::Png => self.png_depth = depth,
-            OutputFormat::Tiff => self.tiff_depth = depth,
+            OutputFormat::Png => self.png_depth = if depth == 16 { 16 } else { 8 },
+            OutputFormat::Tiff => self.tiff_depth = if depth == 16 { 16 } else { 8 },
+            OutputFormat::Heic => self.heic_depth = if depth == 10 { 10 } else { 8 },
             OutputFormat::Jpeg => {}
         }
     }
 
-    /// Whether `space` can be chosen now: ProPhoto RGB needs 16 bits.
+    /// Quality for the currently selected lossy format.
+    pub fn active_quality(&self) -> u32 {
+        if self.format == OutputFormat::Heic { self.heic_quality } else { self.quality }
+    }
+
+    pub fn set_active_quality(&mut self, q: u32) {
+        let q = q.clamp(QUALITY_RANGE.0, QUALITY_RANGE.1);
+        if self.format == OutputFormat::Heic {
+            self.heic_quality = q;
+        } else {
+            self.quality = q;
+        }
+    }
+
+    /// Whether `space` can be chosen now: ProPhoto RGB needs >8 bits (10-bit HEIC or 16-bit PNG/TIFF).
     pub fn space_enabled(&self, space: usize) -> bool {
-        space != PROPHOTO || self.depth() == 16
+        space != PROPHOTO || self.depth() > 8
     }
 
     pub fn settings(&self) -> SaveSettings {
         let bit_depth = self.depth();
-        SaveSettings { bit_depth, color_space: SaveSettings::effective_space(self.space, bit_depth), jpeg_quality: self.quality }
+        let heic_lossless = self.format == OutputFormat::Heic && self.heic_lossless;
+        SaveSettings {
+            bit_depth,
+            color_space: SaveSettings::effective_space(self.space, bit_depth),
+            jpeg_quality: self.active_quality(),
+            heic_lossless,
+        }
     }
 
     pub fn size(&self) -> ExportSize {
@@ -187,6 +218,7 @@ impl Choices {
             bit_depth: save.bit_depth,
             color_space: save.color_space,
             jpeg_quality: save.jpeg_quality,
+            heic_lossless: save.heic_lossless,
             naming: self.naming,
             custom: self.custom.clone(),
             existing: self.existing,
@@ -251,13 +283,16 @@ pub fn rows(job: &Job, c: &Choices) -> Vec<Row> {
     let edges = Edge::ALL.into_iter().enumerate().map(|(i, e)| (e.title().to_string(), e == c.edge, true, pick(|c, i| c.edge = Edge::ALL[i], i))).collect();
     rows.push(Row::choice("export-size", "Size", words("export-size", edges)));
     let jpeg = c.format == OutputFormat::Jpeg;
-    let depths = [8u32, 16]
+    let heic = c.format == OutputFormat::Heic;
+    let depth_choices: [u32; 2] = if heic { [8, 10] } else { [8, 16] };
+    let depths = depth_choices
         .into_iter()
         .enumerate()
         .map(|(i, d)| {
             let set = pick(
                 |c, i| {
-                    c.set_depth([8, 16][i]);
+                    let target_d = if c.format == OutputFormat::Heic { [8, 10][i] } else { [8, 16][i] };
+                    c.set_depth(target_d);
                     if !c.space_enabled(c.space) {
                         c.space = negs_app::inspector_view::output::PROPHOTO_FALLBACK;
                     }
@@ -271,12 +306,24 @@ pub fn rows(job: &Job, c: &Choices) -> Vec<Row> {
     let effective = c.settings().color_space;
     let spaces = (0..COLOR_SPACES.len())
         .map(|i| {
-            let title = if i == PROPHOTO { "ProPhoto RGB (16-bit)".to_string() } else { COLOR_SPACES[i].to_string() };
+            let title = if i == PROPHOTO { "ProPhoto RGB (10/16-bit)".to_string() } else { COLOR_SPACES[i].to_string() };
             (title, i == effective, c.space_enabled(i), pick(|c, i| c.space = i, i))
         })
         .collect();
     rows.push(Row::choice("export-space", "Colour space", words("export-space", spaces)));
-    if jpeg {
+    if heic {
+        let mode_words = words(
+            "export-heic-mode",
+            vec![
+                ("Lossy".to_string(), !c.heic_lossless, true, pick(|c, _| c.heic_lossless = false, 0)),
+                ("Lossless".to_string(), c.heic_lossless, true, pick(|c, _| c.heic_lossless = true, 1)),
+            ],
+        );
+        rows.push(Row::choice("export-heic-mode", "Compression", mode_words));
+        if !c.heic_lossless {
+            rows.push(Row::choice("export-quality-row", "HEIC quality", vec![]));
+        }
+    } else if jpeg {
         rows.push(Row::choice("export-quality-row", "JPEG quality", vec![]));
     }
     if matches!(job, Job::Batch { .. }) {
@@ -362,6 +409,7 @@ pub fn destination(chosen: PathBuf, format: OutputFormat) -> (PathBuf, OutputFor
     let known = match typed.as_deref() {
         Some("png") => Some(OutputFormat::Png),
         Some("jpg" | "jpeg") => Some(OutputFormat::Jpeg),
+        Some("heic" | "heif") => Some(OutputFormat::Heic),
         Some("tif" | "tiff") => Some(OutputFormat::Tiff),
         _ => None,
     };
@@ -420,7 +468,7 @@ pub fn open(app: &mut NegsApp, export: bool, cx: &mut Context<NegsApp>) {
     let extras = if matches!(job, Job::Batch { .. }) { String::new() } else { model.save_extras() };
     app.export_card = Some(ExportCard {
         pixels: InlineTextState::new(cx.focus_handle(), choices.pixels.to_string()),
-        quality: InlineTextState::new(cx.focus_handle(), choices.quality.to_string()),
+        quality: InlineTextState::new(cx.focus_handle(), choices.active_quality().to_string()),
         custom: InlineTextState::new(cx.focus_handle(), choices.custom.clone()),
         preview_space: model.preview_space().to_string(),
         extras,
@@ -443,7 +491,7 @@ pub fn open_sheet(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     let choices = Choices::from_prefs(&model.prefs);
     app.export_card = Some(ExportCard {
         pixels: InlineTextState::new(cx.focus_handle(), choices.pixels.to_string()),
-        quality: InlineTextState::new(cx.focus_handle(), choices.quality.to_string()),
+        quality: InlineTextState::new(cx.focus_handle(), choices.active_quality().to_string()),
         custom: InlineTextState::new(cx.focus_handle(), choices.custom.clone()),
         preview_space: model.preview_space().to_string(),
         extras: String::new(),
@@ -504,7 +552,7 @@ fn take_fields(card: &mut ExportCard) {
         card.choices.pixels = p.clamp(PIXEL_RANGE.0, PIXEL_RANGE.1);
     }
     if let Some(q) = digits(card.quality.text()) {
-        card.choices.quality = q.clamp(QUALITY_RANGE.0, QUALITY_RANGE.1);
+        card.choices.set_active_quality(q);
     }
     let custom = card.custom.text().trim();
     if !custom.is_empty() {
@@ -637,13 +685,13 @@ fn field_key(app: &mut NegsApp, event: &KeyDownEvent, which: u8, window: &mut Wi
         TextInputOutcome::Commit(_) => {
             take_fields(card);
             card.pixels.sync_external(card.choices.pixels.to_string());
-            card.quality.sync_external(card.choices.quality.to_string());
+            card.quality.sync_external(card.choices.active_quality().to_string());
             window.focus(&app.focus_handle.clone());
         }
         TextInputOutcome::Changed => take_fields(card),
         TextInputOutcome::Cancel => {
             card.pixels.sync_external(card.choices.pixels.to_string());
-            card.quality.sync_external(card.choices.quality.to_string());
+            card.quality.sync_external(card.choices.active_quality().to_string());
             card.custom.sync_external(card.choices.custom.clone());
             window.focus(&app.focus_handle.clone());
         }
@@ -814,6 +862,7 @@ fn render_row(row: Row, extra: Option<AnyElement>, focused: Option<usize>, theme
                 if let Some(card) = this.export_card.as_mut() {
                     take_fields(card);
                     pick(&mut card.choices);
+                    card.quality.sync_external(card.choices.active_quality().to_string());
                     card.focus = None;
                 }
                 cx.notify();
@@ -932,7 +981,16 @@ mod tests {
         assert!(!c.space_enabled(PROPHOTO));
         assert_eq!(c.settings().color_space, negs_app::inspector_view::output::PROPHOTO_FALLBACK);
         c.set_depth(16);
-        assert_eq!(c.settings(), SaveSettings { bit_depth: 16, color_space: PROPHOTO, jpeg_quality: c.quality });
+        assert_eq!(c.settings(), SaveSettings { bit_depth: 16, color_space: PROPHOTO, jpeg_quality: c.quality, heic_lossless: false });
+        c.format = OutputFormat::Heic;
+        c.set_depth(10);
+        assert!(c.space_enabled(PROPHOTO));
+        assert_eq!(c.settings(), SaveSettings { bit_depth: 10, color_space: PROPHOTO, jpeg_quality: c.heic_quality, heic_lossless: false });
+        c.heic_lossless = true;
+        assert!(c.settings().heic_lossless);
+        c.set_depth(8);
+        assert!(!c.space_enabled(PROPHOTO));
+        c.heic_lossless = false;
         c.format = OutputFormat::Jpeg;
         assert_eq!(c.depth(), 8);
         c.format = OutputFormat::Png;
@@ -942,6 +1000,8 @@ mod tests {
     #[test]
     fn the_typed_extension_picks_the_format() {
         assert_eq!(destination(PathBuf::from("/a/b.JPEG"), OutputFormat::Png), (PathBuf::from("/a/b.JPEG"), OutputFormat::Jpeg));
+        assert_eq!(destination(PathBuf::from("/a/b.HEIF"), OutputFormat::Png), (PathBuf::from("/a/b.HEIF"), OutputFormat::Heic));
+        assert_eq!(destination(PathBuf::from("/a/b"), OutputFormat::Heic), (PathBuf::from("/a/b.heic"), OutputFormat::Heic));
         assert_eq!(destination(PathBuf::from("/a/b.tif"), OutputFormat::Png).1, OutputFormat::Tiff);
         assert_eq!(destination(PathBuf::from("/a/b"), OutputFormat::Tiff), (PathBuf::from("/a/b.tif"), OutputFormat::Tiff));
         assert_eq!(destination(PathBuf::from("/a/b.v2"), OutputFormat::Png), (PathBuf::from("/a/b.v2.png"), OutputFormat::Png));

@@ -89,6 +89,8 @@ pub struct Options {
     pub bit_depth: u32,
     pub color_space: usize,
     pub jpeg_quality: u32,
+    #[serde(default)]
+    pub heic_lossless: bool,
     pub naming: Naming,
     pub custom: String,
     pub existing: Existing,
@@ -137,6 +139,7 @@ impl Sheet {
             bit_depth: 8,
             color_space: 0,
             jpeg_quality: 90,
+            heic_lossless: false,
             naming: Naming::Name,
             custom: String::new(),
             existing: Existing::Replace,
@@ -186,6 +189,7 @@ impl Default for Options {
             bit_depth: 8,
             color_space: 0,
             jpeg_quality: 95,
+            heic_lossless: false,
             naming: Naming::NameFilm,
             custom: "{name}_{film}".into(),
             existing: Existing::Number,
@@ -207,8 +211,14 @@ impl Options {
         ExportSize { edge: Edge::from_key(&self.edge), pixels: self.pixels }
     }
     pub fn save(&self) -> SaveSettings {
-        let bit_depth = if self.output_format() == OutputFormat::Jpeg { 8 } else { self.bit_depth };
-        SaveSettings { bit_depth, color_space: SaveSettings::effective_space(self.color_space, bit_depth), jpeg_quality: self.jpeg_quality }
+        let fmt = self.output_format();
+        let bit_depth = match fmt {
+            OutputFormat::Jpeg => 8,
+            OutputFormat::Heic => if self.bit_depth == 10 { 10 } else { 8 },
+            OutputFormat::Png | OutputFormat::Tiff => if self.bit_depth == 16 { 16 } else { 8 },
+        };
+        let heic_lossless = fmt == OutputFormat::Heic && self.heic_lossless;
+        SaveSettings { bit_depth, color_space: SaveSettings::effective_space(self.color_space, bit_depth), jpeg_quality: self.jpeg_quality, heic_lossless }
     }
 
     /// The file name for a photograph named `name` (without its extension,

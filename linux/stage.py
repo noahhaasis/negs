@@ -57,6 +57,9 @@ for source, target in [
     ('vendor/libraw/LICENSE.LGPL', 'share/licenses/negs/LibRaw-LICENSE.LGPL.txt'),
     ('vendor/libraw/LICENSE.CDDL', 'share/licenses/negs/LibRaw-LICENSE.CDDL.txt'),
     ('vendor/libraw/COPYRIGHT', 'share/licenses/negs/LibRaw-COPYRIGHT.txt'),
+    ('vendor/libheif/COPYING', 'share/licenses/negs/libheif-COPYING.txt'),
+    ('vendor/libde265/COPYING', 'share/licenses/negs/libde265-COPYING.txt'),
+    ('vendor/x265/COPYING', 'share/licenses/negs/x265-COPYING.txt'),
     ('docs/linux-app.md', 'share/doc/negs/linux-app.md'),
 ]:
     copy(root / source, target)

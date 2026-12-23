@@ -125,6 +125,9 @@ cp vendor/rawler/LICENSE "$APP_BUNDLE/Contents/Resources/rawler-LICENSE.txt"
 cp vendor/libraw/LICENSE.LGPL "$APP_BUNDLE/Contents/Resources/LibRaw-LICENSE.LGPL.txt"
 cp vendor/libraw/LICENSE.CDDL "$APP_BUNDLE/Contents/Resources/LibRaw-LICENSE.CDDL.txt"
 cp vendor/libraw/COPYRIGHT "$APP_BUNDLE/Contents/Resources/LibRaw-COPYRIGHT.txt"
+cp vendor/libheif/COPYING "$APP_BUNDLE/Contents/Resources/libheif-COPYING.txt"
+cp vendor/libde265/COPYING "$APP_BUNDLE/Contents/Resources/libde265-COPYING.txt"
+cp vendor/x265/COPYING "$APP_BUNDLE/Contents/Resources/x265-COPYING.txt"
 # The app's accent colour, the warm grey of its outlines: menus, default
 # buttons and focus take it instead of the system blue (Info.plist names it).
 xcrun actool app/macos/Assets.xcassets --compile "$APP_BUNDLE/Contents/Resources" \

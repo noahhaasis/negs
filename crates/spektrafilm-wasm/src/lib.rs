@@ -1068,6 +1068,79 @@ pub fn file_reference(bytes: &[u8], width: u32, height: u32) -> Result<Reference
     }
 }
 
+/// Convert pre-decoded HEIF RGB bytes (8-bit or little-endian u16 scaled from
+/// `bit_depth`) plus ICC and `nclx` metadata through `spektrafilm_io::colour`.
+pub(crate) fn convert_predecoded(
+    pixels: &[u8],
+    bit_depth: u8,
+    width: u32,
+    height: u32,
+    icc: Option<Vec<u8>>,
+    nclx: Option<Vec<u8>>,
+) -> anyhow::Result<(spektrafilm_math::image::ImageBuf, spektrafilm_io::InputColour)> {
+    use image::{DynamicImage, ImageBuffer, Rgb};
+    let nclx_arr: Option<[u8; 4]> = nclx.and_then(|v| v.as_slice().try_into().ok());
+    let info = spektrafilm_io::colour::FileColour {
+        icc,
+        heif_nclx: nclx_arr,
+        ..Default::default()
+    };
+    let img = if bit_depth > 8 {
+        let raw_u16: Vec<u16> = pixels
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let scaled = spektrafilm_io::heic::scale_bits_to_u16(&raw_u16, bit_depth);
+        let buf = ImageBuffer::<Rgb<u16>, _>::from_raw(width, height, scaled)
+            .ok_or_else(|| anyhow::anyhow!("invalid pre-decoded RGB16 dimensions"))?;
+        DynamicImage::ImageRgb16(buf)
+    } else {
+        let buf = ImageBuffer::<Rgb<u8>, _>::from_raw(width, height, pixels.to_vec())
+            .ok_or_else(|| anyhow::anyhow!("invalid pre-decoded RGB8 dimensions"))?;
+        DynamicImage::ImageRgb8(buf)
+    };
+    spektrafilm_io::colour::convert(img, &info, &Default::default(), false)
+}
+
+/// The reference for Match original brightness from pre-decoded HEIF pixels.
+#[wasm_bindgen(js_name = fileReferencePredecoded)]
+pub fn file_reference_predecoded(
+    pixels: &[u8],
+    bit_depth: u8,
+    width: u32,
+    height: u32,
+    icc: Option<Vec<u8>>,
+    nclx: Option<Vec<u8>>,
+    expected_width: u32,
+    expected_height: u32,
+) -> Result<Reference, JsError> {
+    use spektrafilm_io::brightness::{self, LONG_SIDE, same_shape};
+    use spektrafilm_math::precision::{srgb_encode, to_f64};
+    if width < 2 || height < 2 || expected_width == 0 || expected_height == 0 {
+        return Err(JsError::new("UNUSABLE: The photograph couldn’t be read for matching."));
+    }
+    if !same_shape(width as f64 / height as f64, expected_width as f64 / expected_height as f64) {
+        return Err(JsError::new("UNUSABLE: The photograph’s orientation couldn’t be matched."));
+    }
+    let (mut linear, _) = convert_predecoded(pixels, bit_depth, width, height, icc, nclx)
+        .map_err(|_| JsError::new("UNUSABLE: The photograph couldn’t be read for matching."))?;
+    if linear.width.max(linear.height) > LONG_SIDE {
+        let scale = LONG_SIDE as f64 / linear.width.max(linear.height) as f64;
+        let tw = ((linear.width as f64 * scale).round() as u32).max(1);
+        let th = ((linear.height as f64 * scale).round() as u32).max(1);
+        linear = spektrafilm_io::bounded::downsample_reference(&linear, (tw, th));
+    }
+    let srgb_bytes: Vec<u8> = linear
+        .data
+        .iter()
+        .map(|&v| (to_f64(srgb_encode(v)).clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect();
+    let rgb = image::RgbImage::from_raw(linear.width, linear.height, srgb_bytes)
+        .ok_or_else(|| JsError::new("invalid brightness reference dimensions"))?;
+    let lin_ref = brightness::linear(rgb).map_err(js_error)?;
+    Ok(Reference { pixels: lin_ref.data, width: lin_ref.width, height: lin_ref.height })
+}
+
 /// A JPEG, PNG or TIFF's own pixels from memory as an opaque, small
 /// encoded-sRGB reference, matching `spektrafilm_io::brightness::file_reference`.
 /// Rejects unsupported formats, alpha, floating-point samples and mismatched
@@ -1235,6 +1308,40 @@ pub fn decode_auto(bytes: &[u8], max_dim: u32, max_pixels: f64, white_balance: O
     let (image, colour, (full_width, full_height), bounded) = decode_photo_mode(bytes, max_dim, max_pixels, mode, wb)?;
     let colour = serde_json::to_string(&colour).map_err(|e| js_error(e.into()))?;
     Ok(Decoded { width: image.width, height: image.height, pixels: image.data, full_width, full_height, colour, bounded })
+}
+
+/// Colour-convert pre-decoded HEIF RGB pixels (8-bit or little-endian u16 in
+/// `0..=((1 << bit_depth) - 1)`) with ICC and `nclx` (including 10-bit HDR PQ/HLG)
+/// into the engine's linear sRGB working space, bounded to `max_dim`/`max_pixels`.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen(js_name = decodePredecoded)]
+pub fn decode_predecoded(
+    pixels: &[u8],
+    bit_depth: u8,
+    width: u32,
+    height: u32,
+    icc: Option<Vec<u8>>,
+    nclx: Option<Vec<u8>>,
+    max_dim: u32,
+    max_pixels: f64,
+) -> Result<Decoded, JsError> {
+    let (mut image, colour) = convert_predecoded(pixels, bit_depth, width, height, icc, nclx)
+        .map_err(js_error)?;
+    let (full_width, full_height) = (image.width, image.height);
+    let target = spektrafilm_io::bounded::kept_size(full_width, full_height, max_dim, max_pixels);
+    if target != (full_width, full_height) {
+        image = spektrafilm_io::bounded::downsample_reference(&image, target);
+    }
+    let colour = serde_json::to_string(&colour).map_err(|e| js_error(e.into()))?;
+    Ok(Decoded {
+        width: image.width,
+        height: image.height,
+        pixels: image.data,
+        full_width,
+        full_height,
+        colour,
+        bounded: false,
+    })
 }
 
 /// The kept image, how to read it and its size as decoded, upright.

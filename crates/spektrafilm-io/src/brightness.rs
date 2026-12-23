@@ -49,10 +49,22 @@ pub fn reference(path: &Path, expected: (u32, u32)) -> Result<image::RgbImage> {
 /// loader. Alpha and floating-point files have no unambiguous display-referred
 /// reference and are refused, as in the macOS and Windows clients.
 pub fn file_reference(path: &Path, expected: (u32, u32)) -> Result<image::RgbImage> {
-    let (mut decoded, info, format) = crate::decode_no_limits(path)?;
-    if !matches!(format, image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::Tiff) {
+    let (mut decoded, info, is_png) = if crate::heic::is_heic_path(path) || crate::is_heif_file(path) {
+        #[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
+        {
+            let (img, info) = crate::heic::decode_path(path)
+                .map_err(|_| Unusable("The photograph couldn’t be read for matching.".into()))?;
+            (img, info, false)
+        }
+        #[cfg(not(all(feature = "heif", not(target_arch = "wasm32"))))]
         return unusable("The photograph couldn’t be read for matching.");
-    }
+    } else {
+        let (img, info, format) = crate::decode_no_limits(path)?;
+        if !matches!(format, image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::Tiff) {
+            return unusable("The photograph couldn’t be read for matching.");
+        }
+        (img, info, format == image::ImageFormat::Png)
+    };
     if decoded.color().has_alpha() {
         return unusable("Transparent images can’t be matched.");
     }
@@ -72,7 +84,7 @@ pub fn file_reference(path: &Path, expected: (u32, u32)) -> Result<image::RgbIma
     if width.max(height) > LONG_SIDE {
         decoded = decoded.resize(LONG_SIDE, LONG_SIDE, image::imageops::FilterType::Triangle);
     }
-    let (linear, _) = crate::colour::convert(decoded, &info, &Default::default(), format == image::ImageFormat::Png)
+    let (linear, _) = crate::colour::convert(decoded, &info, &Default::default(), is_png)
         .map_err(|_| Unusable("The photograph couldn’t be read for matching.".into()))?;
     use spektrafilm_math::precision::{srgb_encode, to_f64};
     let pixels = linear.data.iter().map(|&value| {

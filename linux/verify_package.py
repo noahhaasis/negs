@@ -43,6 +43,8 @@ def verify_prefix(prefix, native=True, check_script=ROOT / 'scripts/check_native
                 'share/licenses/negs/OFL-BarlowCondensed.txt',
                 'share/licenses/negs/rawler-LICENSE.txt', 'share/licenses/negs/LibRaw-LICENSE.LGPL.txt',
                 'share/licenses/negs/LibRaw-LICENSE.CDDL.txt', 'share/licenses/negs/LibRaw-COPYRIGHT.txt',
+                'share/licenses/negs/libheif-COPYING.txt', 'share/licenses/negs/libde265-COPYING.txt',
+                'share/licenses/negs/x265-COPYING.txt',
                 f'share/metainfo/{APP_ID}.metainfo.xml',
                 f'share/icons/hicolor/256x256/apps/{APP_ID}.png']
     if native:
