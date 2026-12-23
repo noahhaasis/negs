@@ -62,6 +62,8 @@ pub fn move_no_replace(from: &Path, to: &Path) -> std::result::Result<(), MoveEr
             MoveError::Exists
         } else if error.code() == ERROR_SHARING_VIOLATION.to_hresult() || error.code() == ERROR_LOCK_VIOLATION.to_hresult() {
             MoveError::InUse
+        } else if error.code() == ERROR_NOT_SAME_DEVICE.to_hresult() {
+            MoveError::OtherVolume
         } else {
             MoveError::Other(error.message())
         }

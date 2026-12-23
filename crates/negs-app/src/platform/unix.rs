@@ -16,6 +16,31 @@ pub fn replace_file(from: &Path, to: &Path) -> Result<()> {
     std::fs::rename(from, to).map_err(|e| anyhow!("Could not move the file to {}: {}", to.display(), e))
 }
 
+/// A preflight existence check cannot prevent another writer taking the
+/// name before rename. Ask the filesystem to enforce exclusivity itself.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = |p: &Path| CString::new(p.as_os_str().as_bytes());
+    let (from, to) = (path(from)?, path(to)?);
+    // SAFETY: both paths remain NUL-terminated and live for the call.
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let result = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    if result == 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::last_os_error())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn rename_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 /// Moves `from` to `to` without replacing a distinct existing file.
 /// Case-only renames of the same file (same dev+ino on case-insensitive APFS)
 /// are allowed and performed via `rename`.

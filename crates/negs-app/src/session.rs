@@ -190,6 +190,18 @@ impl SessionStore {
     }
 }
 
+/// What to put back after launch. None of this requires a developed image.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LibraryResume {
+    pub grid: bool,
+    pub folder: Option<PathBuf>,
+    pub folders: std::collections::BTreeSet<PathBuf>,
+    pub current: Option<PathBuf>,
+    pub variant: Option<String>,
+    pub last_import: bool,
+}
+
 /// Preferences, like the macOS app's UserDefaults: one JSON object in
 /// `settings.json`, read once at launch and written when a value changes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -299,6 +311,8 @@ pub struct Preferences {
     /// launch picks Plain or Plain dark, as Windows is (`ui::theme`).
     #[serde(default = "darkroom")]
     pub app_theme: String,
+    pub import_options: crate::transfer::Options,
+    pub library_resume: Option<LibraryResume>,
     /// The library's: its filter, Copy Edits…'s groups, Advance After
     /// Rating, New photographs' film and paper, under the Mac's keys.
     #[serde(flatten)]
@@ -401,6 +415,8 @@ impl Default for Preferences {
             viewer_sheet: String::new(),
             display_profile: String::new(),
             app_theme: String::new(),
+            import_options: Default::default(),
+            library_resume: None,
             library: Default::default(),
             fotufilm_films: "all".into(),
             show_negs_built_films: false,
@@ -528,6 +544,12 @@ impl Preferences {
 /// Paths compare case-insensitively on Windows.
 pub fn same_path(a: &Path, b: &Path) -> bool {
     a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
+}
+
+/// Whether two spellings name one file or folder. Windows and most Mac volumes
+/// ignore case; on Linux `A.jpg` and `a.jpg` are two files.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || same_path(a, b) && matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The helper's last catalog, keyed by the helper binary and data folder, so a
@@ -772,6 +794,21 @@ mod tests {
             let again: Preferences = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
             assert_eq!((again.favorite_films, again.favorite_papers), (prefs.favorite_films, prefs.favorite_papers));
         }
+    }
+
+    #[test]
+    fn library_resume_and_copy_options_round_trip_beside_flat_library_keys() {
+        let mut prefs = Preferences::default();
+        prefs.library.separate_camera_jpegs = true;
+        prefs.import_options.copy = true;
+        prefs.import_options.template = "{date}-{seq}".to_owned();
+        prefs.library_resume = Some(LibraryResume { grid: true, folders: ["/one".into(), "/two".into()].into(), ..Default::default() });
+        let encoded = serde_json::to_value(prefs).unwrap();
+        assert_eq!(encoded["separateCameraJPEGs"], true);
+        let back: Preferences = serde_json::from_value(encoded).unwrap();
+        assert_eq!(back.import_options.template, "{date}-{seq}");
+        assert!(back.import_options.copy);
+        assert_eq!(back.library_resume.unwrap().folders.len(), 2);
     }
 
     #[test]

@@ -23,6 +23,12 @@ pub trait Host: Send + Sync + 'static {
     /// Schedules `task` to run on the UI thread after `delay`.
     fn after(&self, delay: Duration, task: TimedModelTask);
 
+    /// Run disk enumeration on the UI shell's worker queue. Headless
+    /// callers keep deterministic ordering and drain the posted result.
+    fn scan_library(&self, scan: Box<dyn FnOnce() + Send>) {
+        scan();
+    }
+
     /// Delivers a newly filed edited thumbnail (BGRA pixels) to the strip/grid cache.
     fn thumbnail_filed(&self, _item: negs_library::Item, _key: String, _bgra: Vec<u8>, _width: u32, _height: u32) {}
 
