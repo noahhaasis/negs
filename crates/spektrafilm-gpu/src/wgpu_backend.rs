@@ -88,22 +88,40 @@ struct FullSpectrumUniform {
     mode: u32,
     _pad0: u32,
     _pad1: u32,
+    weights: [f32; 4],
     row0: [f32; 4],
     row1: [f32; 4],
     row2: [f32; 4],
+    col4: [f32; 4],
 }
 
 #[cfg(feature = "wgpu-backend")]
 impl FullSpectrumUniform {
     fn new(n_pixels: u32, fs: &crate::FullSpectrumGpuParams) -> Self {
-        Self {
-            n_pixels,
-            mode: 0,
-            _pad0: 0,
-            _pad1: 0,
-            row0: [fs.mat3x3[0][0], fs.mat3x3[0][1], fs.mat3x3[0][2], 0.0],
-            row1: [fs.mat3x3[1][0], fs.mat3x3[1][1], fs.mat3x3[1][2], 0.0],
-            row2: [fs.mat3x3[2][0], fs.mat3x3[2][1], fs.mat3x3[2][2], 0.0],
+        if fs.mode == 0 {
+            Self {
+                n_pixels,
+                mode: 0,
+                _pad0: 0,
+                _pad1: 0,
+                weights: [0.0; 4],
+                row0: [fs.mat3x3[0][0], fs.mat3x3[0][1], fs.mat3x3[0][2], 0.0],
+                row1: [fs.mat3x3[1][0], fs.mat3x3[1][1], fs.mat3x3[1][2], 0.0],
+                row2: [fs.mat3x3[2][0], fs.mat3x3[2][1], fs.mat3x3[2][2], 0.0],
+                col4: [0.0; 4],
+            }
+        } else {
+            Self {
+                n_pixels,
+                mode: 1,
+                _pad0: 0,
+                _pad1: 0,
+                weights: [fs.wood_effect, fs.sky_ir_darkening, fs.uv_melanin_contrast, 0.0],
+                row0: [fs.mat3x5[0][0], fs.mat3x5[0][1], fs.mat3x5[0][2], fs.mat3x5[0][3]],
+                row1: [fs.mat3x5[1][0], fs.mat3x5[1][1], fs.mat3x5[1][2], fs.mat3x5[1][3]],
+                row2: [fs.mat3x5[2][0], fs.mat3x5[2][1], fs.mat3x5[2][2], fs.mat3x5[2][3]],
+                col4: [fs.mat3x5[0][4], fs.mat3x5[1][4], fs.mat3x5[2][4], 0.0],
+            }
         }
     }
 }
@@ -605,8 +623,19 @@ fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffus
     s.f64s(film_log_exposure);
     s.f64s(film_density_curves_normalized.as_flattened());
     s.bool(full_spectrum.is_some());
-    if let Some(crate::FullSpectrumGpuParams { mat3x3 }) = full_spectrum {
+    if let Some(crate::FullSpectrumGpuParams {
+        mode,
+        mat3x3,
+        mat3x5,
+        wood_effect,
+        sky_ir_darkening,
+        uv_melanin_contrast,
+    }) = full_spectrum
+    {
+        s.u64(*mode as u64);
         s.f32s(mat3x3.as_flattened());
+        s.f32s(mat3x5.as_flattened());
+        s.f32s(&[*wood_effect, *sky_ir_darkening, *uv_melanin_contrast]);
     }
     s.bool(highlight_boost.is_some());
     if let Some(crate::HighlightBoostGpuParams { boost_ev, boost_range, protect_ev }) = highlight_boost {
@@ -8900,7 +8929,12 @@ mod film_cache_tests {
             camera_lens_blur_px: Some(1.5),
             scanner_lens_blur_px: None,
             full_spectrum: Some(crate::FullSpectrumGpuParams {
+                mode: 1,
                 mat3x3: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                mat3x5: [[0.2; 5]; 3],
+                wood_effect: 1.0,
+                sky_ir_darkening: 1.0,
+                uv_melanin_contrast: 1.0,
             }),
             highlight_boost: Some(crate::HighlightBoostGpuParams { boost_ev: 0.5, boost_range: 0.3, protect_ev: 1.0 }),
             diffusion: Some(crate::DiffusionGpuPlan {
@@ -8949,7 +8983,12 @@ mod film_cache_tests {
             ("film log exposure", |p| p.film_log_exposure = leak(vec![-2.0, -1.0, 0.0, 1.0, 2.5]).as_slice()),
             ("film curves", |p| p.film_density_curves_normalized = leak(vec![[0.1, 0.2, 0.3]; 6]).as_slice()),
             ("full spectrum off", |p| p.full_spectrum = None),
+            ("full spectrum mode", |p| p.full_spectrum.as_mut().unwrap().mode = 0),
             ("full spectrum matrix", |p| p.full_spectrum.as_mut().unwrap().mat3x3[0][1] = 0.25),
+            ("full spectrum mat3x5", |p| p.full_spectrum.as_mut().unwrap().mat3x5[1][4] = 0.5),
+            ("full spectrum wood", |p| p.full_spectrum.as_mut().unwrap().wood_effect = 1.4),
+            ("full spectrum sky", |p| p.full_spectrum.as_mut().unwrap().sky_ir_darkening = 0.6),
+            ("full spectrum uv melanin", |p| p.full_spectrum.as_mut().unwrap().uv_melanin_contrast = 0.4),
             ("highlight boost off", |p| p.highlight_boost = None),
             ("highlight boost", |p| p.highlight_boost.as_mut().unwrap().protect_ev = 1.5),
             ("camera diffusion off", |p| p.diffusion = None),

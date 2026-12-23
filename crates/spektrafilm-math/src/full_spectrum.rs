@@ -387,6 +387,33 @@ pub fn build_optics(
     }
 }
 
+/// Input source interpretation for full-spectrum simulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FullSpectrumSource {
+    /// Estimate missing UV and NIR reflectance from visible linear RGB
+    /// chromaticity cues (cannot separate metameric materials).
+    EstimatedRgb,
+    /// Treat input linear RGB as an unfiltered full-spectrum camera capture
+    /// and apply only the optical filter and receiver transfer matrix.
+    FullSpectrumRaw,
+}
+
+impl FullSpectrumSource {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim() {
+            "full_spectrum_raw" => Self::FullSpectrumRaw,
+            _ => Self::EstimatedRgb,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::EstimatedRgb => "estimated_rgb",
+            Self::FullSpectrumRaw => "full_spectrum_raw",
+        }
+    }
+}
+
 /// Apply the 3×3 full-spectrum RAW optical matrix to a linear `[R, G, B]` pixel.
 #[inline]
 pub fn apply_raw_pixel(rgb: [f32; 3], mat3x3: &[[f32; 3]; 3]) -> [f32; 3] {
@@ -397,6 +424,118 @@ pub fn apply_raw_pixel(rgb: [f32; 3], mat3x3: &[[f32; 3]; 3]) -> [f32; 3] {
         (mat3x3[0][0] * r + mat3x3[0][1] * g + mat3x3[0][2] * b).max(0.0),
         (mat3x3[1][0] * r + mat3x3[1][1] * g + mat3x3[1][2] * b).max(0.0),
         (mat3x3[2][0] * r + mat3x3[2][1] * g + mat3x3[2][2] * b).max(0.0),
+    ]
+}
+
+#[inline]
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Deterministic, transcendental-free, strictly scale-invariant (homogeneous
+/// degree 1) prior estimating 5-band `[UV, B, G, R, NIR]` reflectance from a
+/// standard visible linear `[R, G, B]` pixel.
+///
+/// Exact arithmetic twin of `mode == 1u` in `full_spectrum.wgsl`. Neutral
+/// inputs (`R == G == B`) return `[v, v, v, v, v]` unchanged. This is a
+/// heuristic material prior and cannot distinguish metamers that share the
+/// same visible RGB (for example, green paint vs chlorophyll foliage).
+#[inline]
+pub fn estimate_uv_nir_from_linear_rgb(
+    rgb: [f32; 3],
+    wood_effect: f32,
+    sky_ir_darkening: f32,
+    uv_melanin_contrast: f32,
+) -> [f32; 5] {
+    let r = rgb[0].max(0.0);
+    let g = rgb[1].max(0.0);
+    let b = rgb[2].max(0.0);
+    let max_c = r.max(g).max(b);
+    if max_c <= 0.0 {
+        return [0.0; 5];
+    }
+    let min_c = r.min(g).min(b);
+    let sum = r + g + b;
+    let rn = r / sum;
+    let gn = g / sum;
+    let bn = b / sum;
+    let sat = (max_c - min_c) / max_c;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+    // Chromaticity material priors (all strictly 0.0 on neutral greys/clouds).
+    let g_ex = gn - 0.5 * (rn + bn);
+    let foliage_w = smoothstep(0.02, 0.14, g_ex)
+        * smoothstep(0.08, 0.35, sat)
+        * smoothstep(0.0, 0.10, gn - bn);
+
+    let b_ex = bn - 0.5 * (rn + gn);
+    let sky_w = smoothstep(0.04, 0.18, b_ex)
+        * smoothstep(0.15, 0.45, sat)
+        * smoothstep(-0.04, 0.08, gn - rn);
+
+    let water_w = smoothstep(0.05, 0.18, 0.5 * (bn + gn) - rn)
+        * smoothstep(0.20, 0.50, sat)
+        * (1.0 - foliage_w)
+        * (1.0 - sky_w);
+
+    let skin_w = smoothstep(0.03, 0.12, rn - gn)
+        * smoothstep(0.02, 0.10, gn - bn)
+        * smoothstep(0.12, 0.28, sat)
+        * (1.0 - smoothstep(0.55, 0.78, sat));
+
+    // Neutral-preserving base UV and NIR estimates.
+    let nir_base = 0.35 * r + 0.45 * g + 0.20 * b;
+    let uv_base = 0.10 * r + 0.25 * g + 0.65 * b;
+
+    let wood = wood_effect.clamp(0.0, 2.0);
+    let sky_k = sky_ir_darkening.clamp(0.0, 2.0);
+    let uv_mel = uv_melanin_contrast.clamp(0.0, 2.0);
+
+    let foliage_ref = luma.max(0.85 * g);
+    let mut nir = nir_base + 2.2 * wood * foliage_w * foliage_ref + 0.35 * skin_w * r;
+    let sky_atten = (1.0 - (0.85 * sky_k).min(0.98) * sky_w).max(0.02);
+    let water_atten = 1.0 - 0.72 * water_w;
+    nir = (nir * sky_atten * water_atten).max(0.0);
+
+    let mut uv = uv_base + 0.85 * sky_w * b;
+    let uv_skin_atten = 1.0 - (0.65 * uv_mel).min(0.92) * skin_w;
+    let uv_fol_atten = 1.0 - 0.45 * foliage_w;
+    uv = (uv * uv_skin_atten * uv_fol_atten).max(0.0);
+
+    [uv, b, g, r, nir]
+}
+
+/// Estimate `[UV, B, G, R, NIR]` from linear RGB and integrate through the
+/// exact 127-band `3×5` optical transfer matrix `mat3x5`.
+#[inline]
+pub fn apply_estimated_pixel(
+    rgb: [f32; 3],
+    mat3x5: &[[f32; 5]; 3],
+    wood_effect: f32,
+    sky_ir_darkening: f32,
+    uv_melanin_contrast: f32,
+) -> [f32; 3] {
+    let bands = estimate_uv_nir_from_linear_rgb(rgb, wood_effect, sky_ir_darkening, uv_melanin_contrast);
+    [
+        (mat3x5[0][0] * bands[0]
+            + mat3x5[0][1] * bands[1]
+            + mat3x5[0][2] * bands[2]
+            + mat3x5[0][3] * bands[3]
+            + mat3x5[0][4] * bands[4])
+            .max(0.0),
+        (mat3x5[1][0] * bands[0]
+            + mat3x5[1][1] * bands[1]
+            + mat3x5[1][2] * bands[2]
+            + mat3x5[1][3] * bands[3]
+            + mat3x5[1][4] * bands[4])
+            .max(0.0),
+        (mat3x5[2][0] * bands[0]
+            + mat3x5[2][1] * bands[1]
+            + mat3x5[2][2] * bands[2]
+            + mat3x5[2][3] * bands[3]
+            + mat3x5[2][4] * bands[4])
+            .max(0.0),
     ]
 }
 
@@ -499,5 +638,47 @@ mod tests {
         );
         assert!(ir850.lambda_mean_nm > 850.0);
         assert!(ir850.effective_ir_blur_um > vis.effective_ir_blur_um * 3.0);
+    }
+
+    #[test]
+    fn rgb_estimator_is_scale_and_neutral_invariant() {
+        for &v in &[0.05f32, 0.25, 0.5, 1.0, 3.0] {
+            let b = estimate_uv_nir_from_linear_rgb([v, v, v], 1.0, 1.0, 1.0);
+            for (k, val) in b.iter().enumerate() {
+                assert!((val - v).abs() < 1e-6, "neutral band {k}: {val} vs {v}");
+            }
+        }
+        let sample = [0.10f32, 0.36, 0.08];
+        let base = estimate_uv_nir_from_linear_rgb(sample, 1.0, 1.0, 1.0);
+        for &scale in &[0.01f32, 0.25, 4.0, 100.0] {
+            let scaled = estimate_uv_nir_from_linear_rgb(sample.map(|c| c * scale), 1.0, 1.0, 1.0);
+            for k in 0..5 {
+                let expected = base[k] * scale;
+                let rel = (scaled[k] - expected).abs() / expected.max(1e-6);
+                assert!(rel < 1e-5, "scale={scale} band={k}: {} vs {expected}", scaled[k]);
+            }
+        }
+    }
+
+    #[test]
+    fn rgb_estimator_models_foliage_sky_skin_and_water() {
+        let foliage = estimate_uv_nir_from_linear_rgb([0.10, 0.36, 0.08], 1.0, 1.0, 1.0);
+        let foliage_off = estimate_uv_nir_from_linear_rgb([0.10, 0.36, 0.08], 0.0, 1.0, 1.0);
+        assert!(foliage[4] > foliage_off[4] * 2.0, "Wood effect NIR lift: {foliage:?}");
+        assert!(foliage[0] < foliage_off[4], "chlorophyll UV absorption");
+
+        let sky = estimate_uv_nir_from_linear_rgb([0.12, 0.28, 0.65], 1.0, 1.0, 1.0);
+        let sky_off = estimate_uv_nir_from_linear_rgb([0.12, 0.28, 0.65], 1.0, 0.0, 1.0);
+        assert!(sky[4] < sky_off[4] * 0.25, "Rayleigh NIR darkening: {sky:?} vs {sky_off:?}");
+        assert!(sky[0] > sky[1], "Rayleigh UV lift on blue sky: {sky:?}");
+
+        let skin = estimate_uv_nir_from_linear_rgb([0.52, 0.32, 0.24], 1.0, 1.0, 1.0);
+        let skin_no_mel = estimate_uv_nir_from_linear_rgb([0.52, 0.32, 0.24], 1.0, 1.0, 0.0);
+        assert!(skin[4] > 0.35 * 0.52 + 0.45 * 0.32 + 0.20 * 0.24, "skin NIR subsurface lift");
+        assert!(skin[0] < skin_no_mel[0] * 0.6, "UV melanin darkening: {skin:?} vs {skin_no_mel:?}");
+
+        let water = estimate_uv_nir_from_linear_rgb([0.04, 0.16, 0.22], 1.0, 1.0, 1.0);
+        let water_base = 0.35 * 0.04 + 0.45 * 0.16 + 0.20 * 0.22;
+        assert!(water[4] < water_base * 0.5, "water NIR absorption: {water:?}");
     }
 }
