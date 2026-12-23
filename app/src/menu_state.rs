@@ -48,8 +48,10 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
         };
     }
     if is!(UndoAction) {
-        let title = model.undo_title().map_or_else(|| "&Undo".to_string(), |t| format!("&Undo {t}"));
-        return Some(State { enabled: model.undo_title().is_some() && !cropping, checked: false, title: Some(title) });
+        // A rename or move in the Library is undone once nothing else is left to.
+        let moved = crate::library_view::undo_title(app).filter(|_| model.undo_title().is_none());
+        let title = moved.map(|t| format!("&{t}")).unwrap_or_else(|| model.undo_title().map_or_else(|| "&Undo".to_string(), |t| format!("&Undo {t}")));
+        return Some(State { enabled: (model.undo_title().is_some() || moved.is_some()) && !cropping, checked: false, title: Some(title) });
     }
     if is!(RedoAction) {
         let title = model.redo_title().map_or_else(|| "&Redo".to_string(), |t| format!("&Redo {t}"));
@@ -189,8 +191,17 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     if is!(ZoomIn) || is!(ZoomOut) {
         return on(app.grid.covers() || (photo && !cropping));
     }
+    if is!(ToggleZoomFit) && app.grid.covers() {
+        return on(app.library_view.loupe.shown);
+    }
     if is!(ZoomFit) || is!(ZoomActual) || is!(ToggleZoomFit) {
         return on(photo && !cropping);
+    }
+    if is!(FindPhotos) {
+        return on(crate::library_view::can_find(app));
+    }
+    if (is!(RotatePhoto) || is!(RotateCounterclockwise)) && app.grid.covers() {
+        return on(has_rating);
     }
     if is!(RotatePhoto) || is!(RotateCounterclockwise) || is!(FlipPhoto) {
         return on(model.image.is_some());

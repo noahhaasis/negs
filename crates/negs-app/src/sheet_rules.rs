@@ -663,6 +663,8 @@ pub enum Part {
     Filter { word: String, on: bool },
     /// The × that clears the filter.
     Clear,
+    /// The underlined order, which opens the sort menu.
+    Sort(String),
 }
 
 /// "Showing *all* 12 photographs", or when filtered "Showing 4 of 12 ·
@@ -685,6 +687,11 @@ pub fn sentence(filter: &Filter, shown: usize, total: usize) -> Vec<Part> {
     }
     parts.push(Part::Clear);
     parts
+}
+
+/// The order after the sentence: ", *newest first*".
+pub fn sorted(sort: negs_library::Sort) -> [Part; 2] {
+    [Part::Words(", ".into()), Part::Sort(sort.words().into())]
 }
 
 /// The foot's count: "12 photographs · 1 selected", or "4 of 12 photographs".
@@ -1155,6 +1162,8 @@ mod tests {
         );
         assert_eq!(foot(12, 12, 1, false), "12 photographs · 1 selected");
         assert_eq!(foot(4, 12, 1, true), "4 of 12 photographs");
+        let sort = negs_library::Sort { by: negs_library::SortBy::Taken, descending: true };
+        assert_eq!(sorted(sort), [Part::Words(", ".into()), Part::Sort("newest first".into())]);
         assert_eq!(sentence(&Filter::default(), 1, 1)[2], Part::Words(" 1 photograph".into()));
     }
 
