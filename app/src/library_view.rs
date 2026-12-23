@@ -125,7 +125,7 @@ pub fn remember(app: &mut NegsApp) {
 /// Wait until the engine's defaults are available. CLI and Finder opens take
 /// precedence, and existing users without imports keep their last session.
 pub fn sync(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
-    if !app.model.ready || app.bench.is_some() {
+    if !app.model.ready || app.bench.is_some() && !crate::bench::library_tour() {
         return;
     }
     // The sentence's ×, Clear Filter and an import clear the search too.

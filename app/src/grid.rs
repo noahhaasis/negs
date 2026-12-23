@@ -544,6 +544,15 @@ fn relayout_with(app: &mut NegsApp, old_cells: Option<&[Cell]>) -> bool {
     app.grid.apply_layout(layout, old_cells, app.thumbs.ratio_revision)
 }
 
+/// How many photographs are on screen, and how many of them have no picture
+/// yet (the bench).
+pub fn blanks(app: &NegsApp) -> (usize, usize) {
+    let grid = &app.grid;
+    let size = ThumbSize::for_rows(app.model.prefs.grid_size, grid.scale.max(1.0));
+    let shown: Vec<&Cell> = grid.on_screen().filter_map(|i| grid.cells.get(i)).collect();
+    (shown.len(), shown.iter().filter(|c| app.thumbs.shown(&c.want, size).is_none()).count())
+}
+
 /// Asks for the thumbnails in view now (the bench's scrolling).
 pub fn request_now(app: &mut NegsApp) {
     request(app);
