@@ -77,6 +77,36 @@ const MAX_WORKGROUPS_PER_DIMENSION: u32 = 65535;
 
 #[cfg(feature = "wgpu-backend")]
 const SPECTRAL_GUARD_WGSL: &str = include_str!("../../spektrafilm-shaders/wgsl/spectral_guard.wgsl");
+#[cfg(feature = "wgpu-backend")]
+const FULL_SPECTRUM_WGSL: &str = include_str!("../../spektrafilm-shaders/wgsl/full_spectrum.wgsl");
+
+#[cfg(feature = "wgpu-backend")]
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct FullSpectrumUniform {
+    n_pixels: u32,
+    mode: u32,
+    _pad0: u32,
+    _pad1: u32,
+    row0: [f32; 4],
+    row1: [f32; 4],
+    row2: [f32; 4],
+}
+
+#[cfg(feature = "wgpu-backend")]
+impl FullSpectrumUniform {
+    fn new(n_pixels: u32, fs: &crate::FullSpectrumGpuParams) -> Self {
+        Self {
+            n_pixels,
+            mode: 0,
+            _pad0: 0,
+            _pad1: 0,
+            row0: [fs.mat3x3[0][0], fs.mat3x3[0][1], fs.mat3x3[0][2], 0.0],
+            row1: [fs.mat3x3[1][0], fs.mat3x3[1][1], fs.mat3x3[1][2], 0.0],
+            row2: [fs.mat3x3[2][0], fs.mat3x3[2][1], fs.mat3x3[2][2], 0.0],
+        }
+    }
+}
 
 /// `spectral_guard.wgsl`'s uniform: the front pass's RGB → adapted XYZ matrix
 /// and its inverse, as std140 columns.
@@ -478,6 +508,7 @@ fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffus
         dir_couplers,
         grain,
         camera_lens_blur_px,
+        full_spectrum,
         highlight_boost,
         diffusion,
         // Print, scan and after: read only after the film side.
@@ -573,6 +604,10 @@ fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffus
     }
     s.f64s(film_log_exposure);
     s.f64s(film_density_curves_normalized.as_flattened());
+    s.bool(full_spectrum.is_some());
+    if let Some(crate::FullSpectrumGpuParams { mat3x3 }) = full_spectrum {
+        s.f32s(mat3x3.as_flattened());
+    }
     s.bool(highlight_boost.is_some());
     if let Some(crate::HighlightBoostGpuParams { boost_ev, boost_range, protect_ev }) = highlight_boost {
         s.f32s(&[*boost_ev, *boost_range, *protect_ev]);
@@ -1634,6 +1669,9 @@ impl WgpuBackend {
         let guard_params_buf = guard.then(|| {
             mk_uniform("guard_params", bytemuck::bytes_of(&SpectralGuardParams::new(n_pixels, m)))
         });
+        let full_spectrum_params_buf = p.full_spectrum.as_ref().map(|fs| {
+            mk_uniform("full_spectrum_params", bytemuck::bytes_of(&FullSpectrumUniform::new(n_pixels, fs)))
+        });
 
         #[repr(C)]
         #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1857,6 +1895,21 @@ impl WgpuBackend {
             );
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bg_spectral_guard"),
+                layout: &pipe.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: buf_a.as_entire_binding() },
+                ],
+            });
+            (pipe, bg)
+        });
+        let full_spectrum_pass = full_spectrum_params_buf.as_ref().map(|params| {
+            let pipe = self.cached_pipeline(
+                FULL_SPECTRUM_WGSL,
+                &[wgpu::BufferBindingType::Uniform, wgpu::BufferBindingType::Storage { read_only: false }],
+            );
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_full_spectrum"),
                 layout: &pipe.layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
@@ -2334,7 +2387,11 @@ impl WgpuBackend {
             }
         } else if film_side {
             // 1. Front pass (tc LUT lookup): buf_a (rgb in) → buf_b (raw), after
-            // the spectral boundary guard in place on buf_a.
+            // full-spectrum optical transfer and the spectral boundary guard in place on buf_a.
+            if let Some((pipe, bg)) = full_spectrum_pass.as_ref() {
+                dispatch(&mut encoder, pipe, bg, n_pixels);
+                profiler.mark("full_spectrum", &mut encoder);
+            }
             if let Some((pipe, bg)) = guard_pass.as_ref() {
                 dispatch(&mut encoder, pipe, bg, n_pixels);
             }
@@ -8842,6 +8899,9 @@ mod film_cache_tests {
             chroma_denoise: None,
             camera_lens_blur_px: Some(1.5),
             scanner_lens_blur_px: None,
+            full_spectrum: Some(crate::FullSpectrumGpuParams {
+                mat3x3: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            }),
             highlight_boost: Some(crate::HighlightBoostGpuParams { boost_ev: 0.5, boost_range: 0.3, protect_ev: 1.0 }),
             diffusion: Some(crate::DiffusionGpuPlan {
                 d: 2,
@@ -8888,6 +8948,8 @@ mod film_cache_tests {
             }),
             ("film log exposure", |p| p.film_log_exposure = leak(vec![-2.0, -1.0, 0.0, 1.0, 2.5]).as_slice()),
             ("film curves", |p| p.film_density_curves_normalized = leak(vec![[0.1, 0.2, 0.3]; 6]).as_slice()),
+            ("full spectrum off", |p| p.full_spectrum = None),
+            ("full spectrum matrix", |p| p.full_spectrum.as_mut().unwrap().mat3x3[0][1] = 0.25),
             ("highlight boost off", |p| p.highlight_boost = None),
             ("highlight boost", |p| p.highlight_boost.as_mut().unwrap().protect_ev = 1.5),
             ("camera diffusion off", |p| p.diffusion = None),

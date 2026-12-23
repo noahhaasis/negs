@@ -113,6 +113,8 @@ object Controls {
     val METERING = listOf("average", "median", "center_weighted", "partial", "matrix", "multi_zone", "highlight_weighted")
     val RAW_WB_MODES = listOf("as_shot", "daylight", "tungsten", "custom")
     private val DIFFUSION_FILTERS = listOf("black_pro_mist", "glimmerglass", "pro_mist", "cinebloom")
+    private val FULL_SPECTRUM_FILTERS = listOf("full_spectrum", "uv_360", "ir_550", "ir_590", "ir_665", "ir_720", "ir_850", "ir_chrome")
+    private val FULL_SPECTRUM_RECEIVERS = listOf("silicon_cmos", "aerochrome_1443", "kodak_hie", "rollei_ir_400")
 
     /** macOS ColorFilter.effect, under the catalog's names. */
     val COLOR_FILTER_EFFECTS = mapOf(
@@ -185,6 +187,13 @@ object Controls {
                 Slider("Bloom intensity", "camera.diffusion_filter.bloom_intensity", 0.0, 2.0, 0.01),
                 Slider("Halo size", "camera.diffusion_filter.halo_size", 0.1, 3.0, 0.01),
                 Slider("Bloom size", "camera.diffusion_filter.bloom_size", 0.1, 3.0, 0.01),
+            )),
+            Group("Full Spectrum", enable = "camera.full_spectrum.active", basic = 2, controls = listOf(
+                Choice("Filter", "camera.full_spectrum.filter", FULL_SPECTRUM_FILTERS),
+                Choice("Receiver", "camera.full_spectrum.receiver", FULL_SPECTRUM_RECEIVERS),
+                Toggle("Channel swap (R↔B)", "camera.full_spectrum.channel_swap"),
+                Toggle("IR white balance", "camera.full_spectrum.ir_white_balance"),
+                Slider("IR focus shift (µm)", "camera.full_spectrum.ir_focus_shift_um", 0.0, 50.0, 0.5),
             )),
         )),
         Section("Film", "Film", groups = listOf(
@@ -318,6 +327,11 @@ object Controls {
         "matrix" to "Matrix", "multi_zone" to "Multi-Zone", "highlight_weighted" to "Highlight-Weighted",
         "as_shot" to "As Shot", "daylight" to "Daylight", "tungsten" to "Tungsten (2850 K)", "custom" to "Custom",
         "black_pro_mist" to "Black Pro-Mist", "glimmerglass" to "Glimmerglass", "pro_mist" to "Pro-Mist", "cinebloom" to "CineBloom",
+        "full_spectrum" to "Full Spectrum (Clear)", "uv_360" to "UV 360 nm (Bandpass)", "ir_550" to "550 nm (OG550)",
+        "ir_590" to "590 nm (Super Color IR)", "ir_665" to "665 nm (Enhanced IR)", "ir_720" to "720 nm (R72 Standard)",
+        "ir_850" to "850 nm (Deep B&W IR)", "ir_chrome" to "IR Chrome",
+        "silicon_cmos" to "Silicon CMOS (Bayer)", "aerochrome_1443" to "Kodak Aerochrome 1443",
+        "kodak_hie" to "Kodak HIE (Monochrome)", "rollei_ir_400" to "Rollei IR 400 (Monochrome)",
         "off" to "Off", "oklch" to "OKLCh", "oklrab" to "OKLrab", "cam16ucs" to "CAM16-UCS", "aces_rgc" to "ACES RGC", "xy" to "xy Chromaticity",
         "hanatos2025" to "Hanatos 2025", "arctic2026beta04" to "Arctic 2026 (Beta 04)", "mallett2019" to "Mallett 2019", "athanor2027" to "Athanor 2027",
     )
