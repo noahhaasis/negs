@@ -163,6 +163,7 @@ window.NEGS_I18N.dict = {
   "Sharpen radius (px)": "锐化半径 (px)",
   "Luma grain": "亮度颗粒",
   "Clump variation": "团簇变化",
+  "Crystal grain": "银盐晶体颗粒",
   "Clump range": "团簇范围",
   "Sparkle": "颗粒闪烁",
   "Micro-clump blur (µm)": "微团簇模糊 (µm)",

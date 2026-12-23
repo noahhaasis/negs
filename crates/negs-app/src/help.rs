@@ -78,6 +78,7 @@ const PATHS: &[(&str, &str)] = &[
     ("film_render.grain.clumping", "Mixes medium and coarse clusters of the same grain into the fine grain while holding overall grain strength steady. 0 is the stock’s own fine grain; higher gives a looser, clumpier texture."),
     ("film_render.grain.clump_range", "How wide the largest clumps of Clump variation reach, as a multiple of the grain blur. 4 is the default; higher looks looser and blotchier, lower stays tighter. Has no effect while Clump variation is 0."),
     ("film_render.grain.sparkle", "Shifts a share of the grain into sparse bright neutral specks while dimming the rest so overall grain strength stays steady. 0 is off."),
+    ("film_render.grain.crystal_grain", "Replaces per-pixel independent grain draws with an anisotropic hexagonal crystal-cluster mosaic scaled to each stock’s granularity, while holding overall grain strength steady across densities."),
     ("film_render.grain.rms_granularity", "How coarse the grain is, from the film’s datasheet (RMS granularity). Fine films measure about 4, coarse ones 40."),
     ("film_render.grain.uniformity", "How evenly the crystals are spread. Higher makes the grain peak in the mid-tones and ease off in the densest areas; lower lets it keep growing into them."),
     ("film_render.grain.particle_scale_sublayers", "The crystal size of one of the emulsion’s three sub-layers, relative to the film’s own. Larger crystals make coarser, stronger grain."),
