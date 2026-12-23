@@ -324,8 +324,8 @@ impl SettingsView {
 
     /// Thumbnails and kept develops together (`thumbnailCacheSize`).
     fn measure_thumbnails(&mut self, cx: &mut Context<Self>) {
-        use negs_app::edited_store::{renders, thumbnails};
-        let task = cx.background_executor().spawn(async { thumbnails().size() + renders().size() });
+        use negs_app::edited_store::{previews, renders, thumbnails};
+        let task = cx.background_executor().spawn(async { thumbnails().size() + renders().size() + previews().size() });
         cx.spawn(async move |this, cx| {
             let bytes = task.await;
             let _ = this.update(cx, |view, cx| {
@@ -339,7 +339,7 @@ impl SettingsView {
     /// Empty Thumbnail Cache (`emptyThumbnailCache`): the files go, and the
     /// open folder's are developed again; those on screen stay till then.
     fn empty_thumbnails(&mut self, cx: &mut Context<Self>) {
-        use negs_app::edited_store::{renders, thumbnails};
+        use negs_app::edited_store::{previews, renders, thumbnails};
         if self.emptying {
             return;
         }
@@ -348,6 +348,7 @@ impl SettingsView {
         let task = cx.background_executor().spawn(async {
             thumbnails().remove_all();
             renders().remove_all();
+            previews().remove_all();
         });
         cx.spawn(async move |this, cx| {
             task.await;

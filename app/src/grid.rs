@@ -40,7 +40,7 @@ use negs_library::{Filter, Flag, Item, Selection};
 use crate::NegsApp;
 use crate::marks_gpui::{BoxInk, paint_highlighter, paint_pencil};
 use crate::strip::{self, Cell, FramePaint, Inks};
-use crate::thumbs::{Thumb, Want};
+use crate::thumbs::{Thumb, Thumbs, Want};
 use crate::tile_cache::cover_bounds;
 use crate::titlebar::TITLEBAR_HEIGHT;
 
@@ -454,6 +454,10 @@ fn sync_cells_and_layout(app: &mut NegsApp) {
     };
     app.grid.list_dirty = false;
     app.thumbs.reset_pump();
+    // A folder's photographs are developed instead (`pump`).
+    if app.model.browsing_imports() {
+        app.thumbs.keep_previews(app.grid.cells.iter().map(|c| &c.want.item.photo));
+    }
     relayout_with(app, old_cells.as_deref());
 }
 
@@ -1015,6 +1019,8 @@ struct CellPaint {
 
 struct SheetPaint {
     cells: Vec<CellPaint>,
+    /// Pictures just out of view, handed over before they're scrolled to.
+    ahead: Vec<Arc<Thumb>>,
     parts: Vec<Part>,
     foot: String,
     size: f64,
@@ -1084,6 +1090,10 @@ impl SheetPaint {
                     let halo = Bounds { origin: point(r.origin.x - px(4.0), r.origin.y - px(4.0)), size: size(r.size.width + px(8.0), r.size.height + px(8.0)) };
                     window.paint_quad(fill(halo, self.ground.opacity(1.0 - c.alpha.0)));
                 }
+            }
+            for thumb in &self.ahead {
+                // Drawn where nothing shows: GPUI hands a picture over then.
+                let _ = window.paint_image(Bounds::default(), Default::default(), thumb.image().clone(), 0, false);
             }
             // The boxes reach past their pictures, over the gaps and the
             // thumbnails beside them: all the pick boxes, then the selection's.
@@ -1181,6 +1191,56 @@ impl SheetPaint {
     }
 }
 
+/// Hands the graphics card `UPLOAD_BYTES` of new pictures a frame, so that
+/// scrolling onto several rows of them never holds a frame up: those in view
+/// first, then the margin's, then (returned) those up to a view away. The rest
+/// of `cells` show what's there already until their turn, in the next frames.
+fn ration(grid: &GridState, thumbs: &Thumbs, size: ThumbSize, range: std::ops::Range<usize>, cells: &mut [CellPaint], window: &mut Window) -> Vec<Arc<Thumb>> {
+    let mut left = rules::UPLOAD_BYTES as isize;
+    let mut goes = |thumb: &Thumb| {
+        if !thumb.sent() && left > 0 {
+            left -= thumb.bytes() as isize;
+            thumb.mark_sent();
+        }
+        thumb.sent()
+    };
+    let mut waiting = false;
+    let shown = grid.on_screen();
+    for in_view in [true, false] {
+        for (i, cell) in range.clone().zip(cells.iter_mut()).filter(|(i, _)| shown.contains(i) == in_view) {
+            let Some(thumb) = &cell.frame.thumb else { continue };
+            // A stand-in is too small to count.
+            if thumb.width.max(thumb.height) <= rules::STAND_IN_LONG_SIDE || goes(thumb) {
+                continue;
+            }
+            waiting = true;
+            let meanwhile = thumbs.meanwhile(&grid.cells[i].want);
+            // Late rather than grey.
+            if meanwhile.is_some() || !in_view {
+                cell.frame.thumb = meanwhile;
+            }
+        }
+    }
+    let mut ahead = vec![];
+    if !waiting && !range.is_empty() {
+        let reach = grid.viewport();
+        let far = grid.layout.indices(grid.scroll - reach, grid.scroll + 2.0 * reach);
+        let (before, after) = ((far.start..range.start).rev(), range.end..far.end.max(range.end));
+        for i in after.chain(before) {
+            let Some(thumb) = thumbs.picture(&grid.cells[i].want, size).filter(|t| !t.sent()) else { continue };
+            if !goes(&thumb) {
+                waiting = true;
+                break;
+            }
+            ahead.push(thumb);
+        }
+    }
+    if waiting {
+        window.request_animation_frame();
+    }
+    ahead
+}
+
 pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
     if !app.grid.shown {
         return None;
@@ -1227,7 +1287,9 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
     } else {
         0..0
     };
-    let cells: Vec<CellPaint> = range
+    thumbs.age_stand_ins();
+    let mut cells: Vec<CellPaint> = range
+        .clone()
         .map(|i| {
             let f = grid.layout.frames[i];
             let cell = &grid.cells[i];
@@ -1246,8 +1308,10 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
             }
         })
         .collect();
+    let ahead = if grid.flight.is_none() { ration(grid, thumbs, thumb_size, range, &mut cells, window) } else { vec![] };
     let paint = SheetPaint {
         cells,
+        ahead,
         parts: rules::sentence(&filter, grid.cells.len(), total),
         foot: rules::foot(grid.cells.len(), total, selected, filter.active()),
         size: model.prefs.grid_size,

@@ -781,6 +781,7 @@ impl FramePaint {
 pub fn paint_picture(window: &mut Window, thumb: Option<&Arc<Thumb>>, r: Bounds<Pixels>, opacity: f32, under: Hsla, blank: Hsla) -> bool {
     match thumb {
         Some(t) => {
+            t.mark_sent();
             window.with_content_mask(Some(ContentMask { bounds: r }), |window| {
                 let _ = window.paint_image(cover_bounds(r, t.width, t.height), Default::default(), t.image().clone(), 0, false);
                 if opacity < 0.999 {
