@@ -116,6 +116,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
     private var dragging = false
     private val dirty = Channel<Unit>(Channel.CONFLATED)
     private var lastKey: String? = null
+    private var lastPreviewFile: File? = null
+    private var lastPreviewSize: Pair<Int, Int>? = null
     private var dimensions: Pair<Int, Int>? = null
     /** Adaptive interactive drag scale (0.15..1.0 of settled size), targeting [BUDGET_MS]. */
     private var interactiveScale = 0.5
@@ -297,6 +299,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
         viewportZoom = 1f
         cropSession = null
         lastKey = null
+        lastPreviewFile = null
+        lastPreviewSize = null
         dragBase = null
         histogramJob?.cancel()
         histogram = null
@@ -583,6 +587,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 crop = CropSettings()
                 cropSession = null
                 lastKey = null
+                lastPreviewFile = null
+                lastPreviewSize = null
                 dragBase = null
                 thumbnails.clear()
                 presetThumbnails.clear()
@@ -701,6 +707,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
             if (photo.generation == this.photo?.generation) {
                 frame = Frame(bitmap, edit, interactive)
                 lastKey = key
+                lastPreviewFile = preview
+                lastPreviewSize = width to height
                 scheduleHistogram()
                 val ms = result["elapsed_ms"].number()?.roundToInt()
                 status = "${width}×${height} · ${result["backend"].text() ?: ""} · $ms ms"
@@ -716,6 +724,70 @@ class Editor(app: Application) : AndroidViewModel(app) {
             busy = false
         }
         if (this.edit != edit || dragging != interactive) dirty.trySend(Unit)
+    }
+
+    /** Real rendered-grain loupe reading produced by the Rust `grain_loupe` RPC. */
+    data class GrainLoupeReading(
+        val bitmap: Bitmap,
+        val lumaRmsPct: Float,
+        val chromaRmsPct: Float,
+        val lag1Acf: Float,
+        val rgCorr: Float,
+        val pixelPitchUm: Float,
+    )
+
+    /**
+     * Calls the Rust engine's `grain_loupe` RPC on the latest rendered RGBA8
+     * preview buffer so Android shares the exact same logic as desktop (zero
+     * duplicated math in Kotlin).
+     */
+    suspend fun grainLoupe(
+        normX: Float,
+        normY: Float,
+        zoom: Int,
+        mode: String,
+        outSize: Int = 180,
+    ): GrainLoupeReading? {
+        val file = lastPreviewFile ?: return null
+        val (pw, ph) = lastPreviewSize ?: return null
+        if (!file.isFile || !::engine.isInitialized) return null
+        val outFile = File(context.cacheDir, "grain-loupe.rgba")
+        val filmFormatMm = get("camera.film_format_mm").number() ?: 36.0
+        val res = runCatching {
+            engine.call(
+                "grain_loupe",
+                buildJsonObject {
+                    put("preview_path", file.path)
+                    put("width", pw)
+                    put("height", ph)
+                    put("x", normX.toDouble().coerceIn(0.0, 1.0))
+                    put("y", normY.toDouble().coerceIn(0.0, 1.0))
+                    put("zoom", zoom)
+                    put("mode", mode)
+                    put("out_size", outSize)
+                    put("film_format_mm", filmFormatMm)
+                    if (!crop.isFull) put("crop", crop.json())
+                    put("rotation", rotation)
+                    put("flip", flip)
+                    put("output_path", outFile.path)
+                },
+                urgent = false,
+                timeoutMs = 5_000L,
+            )
+        }.getOrNull() ?: return null
+        val ow = res["width"].number()?.toInt() ?: return null
+        val oh = res["height"].number()?.toInt() ?: return null
+        val bmp = withContext(Dispatchers.IO) {
+            runCatching { readRgba(outFile, ow, oh) }.getOrNull()
+        } ?: return null
+        return GrainLoupeReading(
+            bitmap = bmp,
+            lumaRmsPct = (res["luma_rms_pct"].number() ?: 0.0).toFloat(),
+            chromaRmsPct = (res["chroma_rms_pct"].number() ?: 0.0).toFloat(),
+            lag1Acf = (res["lag1_acf"].number() ?: 0.0).toFloat(),
+            rgCorr = (res["rg_corr"].number() ?: 0.0).toFloat(),
+            pixelPitchUm = (res["pixel_pitch_um"].number() ?: 0.0).toFloat(),
+        )
     }
 
     private fun readRgba(file: File, width: Int, height: Int): Bitmap {
@@ -1743,6 +1815,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
                     Log.i(Engine.TAG, "trim $level: stopping the engine")
                     engine.stop()
                     lastKey = null
+                    lastPreviewFile = null
+                    lastPreviewSize = null
                     return@launch
                 }
                 // Running low (before Android 14) or out of sight: the

@@ -1519,6 +1519,8 @@ pub fn render_canvas(
         crop_view::cursor_for(app.canvas.crop_hover)
     } else if picking {
         CursorStyle::Crosshair
+    } else if let Some(c) = crate::loupe_view::cursor(app) {
+        c
     } else if let Some(c) = crate::sampler_view::cursor(app) {
         c
     } else if app.canvas.hot.is_some() {
@@ -1550,6 +1552,7 @@ pub fn render_canvas(
 
     let retouch_marks = crate::retouch_view::overlay(app, cx);
     let sampler_marks = crate::sampler_view::overlay(app, cx);
+    let loupe_marks = crate::loupe_view::overlay(app, cx);
     let photo_canvas = canvas(
         {
             let entity = entity.clone();
@@ -2334,6 +2337,7 @@ pub fn render_canvas(
             if !*hovered {
                 crate::retouch_view::hover(this, None, cx);
                 crate::sampler_view::hover_leave(this, cx);
+                crate::loupe_view::hover_leave(this, cx);
             }
             if !*hovered && (this.canvas.hot.is_some() || this.canvas.over_print) {
                 this.canvas.hot = None;
@@ -2344,6 +2348,7 @@ pub fn render_canvas(
         .child(photo_canvas)
         .children(retouch_marks)
         .children(sampler_marks)
+        .children(loupe_marks)
         // Couldn't develop: said where the photograph would be.
         .when_some(failure.filter(|_| !dropping), |el, reason| el.child(develop_failure(&photo_name, reason, &ink, &theme, cx)))
         // Files over the canvas: the photograph gives way to where it'd go.
@@ -2568,6 +2573,9 @@ fn mouse_down(this: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, c
         }
         return;
     }
+    if this.loupe.active && crate::loupe_view::mouse_down(this, event, cx) {
+        return;
+    }
     if this.sampler.active && crate::sampler_view::mouse_down(this, event, cx) {
         return;
     }
@@ -2615,6 +2623,9 @@ fn right_down(this: &mut NegsApp, event: &MouseDownEvent, _window: &mut Window, 
     {
         return;
     }
+    if crate::loupe_view::right_down(this, event, cx) {
+        return;
+    }
     if crate::sampler_view::right_down(this, event, cx) {
         return;
     }
@@ -2650,6 +2661,7 @@ fn hover(this: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<NegsApp>) 
     }
     crate::retouch_view::hover(this, Some((x, y)), cx);
     crate::sampler_view::hover_move(this, event, cx);
+    crate::loupe_view::hover_move(this, event, cx);
     let hot = print::hit(&this.canvas.targets, p);
     let over = this.canvas.print_rect.is_some_and(|r| r.contains(p));
     let crop_hover = match (&this.model.crop_session, this.canvas.crop_drag) {

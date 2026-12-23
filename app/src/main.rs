@@ -35,6 +35,7 @@ mod presets;
 mod print;
 mod rail;
 mod retouch_view;
+mod loupe_view;
 mod sampler_view;
 mod dodge_burn_view;
 mod menu_bar;
@@ -160,6 +161,7 @@ actions!(
         ToggleOriginal,
         ToggleSplit,
         ToggleSample,
+        ToggleGrainLoupe,
         ToggleZoomFit,
         ZoomIn,
         ZoomOut,
@@ -337,6 +339,8 @@ pub struct NegsApp {
     pub retouch: retouch_view::RetouchState,
     /// Colour sampler tool state (active toggle, menu, up to 4 pins, hover).
     pub sampler: sampler_view::SamplerState,
+    /// Rendered-grain loupe tool state (`View → Grain Loupe`, `Shift+G`).
+    pub loupe: loupe_view::LoupeState,
     /// Dodge & Burn's tool, on the photograph and in its pane.
     pub dodge_burn: dodge_burn_view::DodgeBurnState,
     /// `NEGS_FRAME_BENCH`: the app driving itself and timing its frames.
@@ -578,6 +582,7 @@ impl NegsApp {
             original_key: None,
             retouch: Default::default(),
             sampler: Default::default(),
+            loupe: Default::default(),
             dodge_burn: Default::default(),
             bench: bench::Bench::from_env(),
             startup,
@@ -713,15 +718,18 @@ impl NegsApp {
             self.inspector.close_popovers();
             self.inspector.editing_slider = None;
             self.sampler.clear_for_photo(self.model.source.is_some());
+            self.loupe.clear_for_photo(self.model.source.is_some());
         }
         // Cropping and closing the photograph end Image Only and upside down.
         if self.model.cropping() || self.model.source.is_none() {
             self.canvas.image_only = false;
             self.canvas.upside_down = false;
             self.sampler.deactivate();
+            self.loupe.deactivate();
         }
         if self.model.render_failed || self.model.comparison().is_some() {
             self.sampler.deactivate();
+            self.loupe.deactivate();
         }
         if !self.model.cropping() {
             self.canvas.crop_drag = None;
@@ -1396,6 +1404,8 @@ impl NegsApp {
             if self.model.cancel_negative_pick() {
             } else if self.sampler.active {
                 self.sampler.deactivate();
+            } else if self.loupe.active {
+                self.loupe.deactivate();
             } else if self.canvas.image_only {
                 self.canvas.image_only = false;
             } else if cfg!(target_os = "macos") && self.model.source.is_some() && self.model.shelf.library.is_some() && !self.model.cropping() {
@@ -1606,6 +1616,7 @@ impl gpui::Render for NegsApp {
         let strip_leader_el = strip::render_strip_leader(self, cx);
         let sample_card_el = if show_status { sampler_view::render_card(self, cx) } else { None };
         let sample_menu_el = if show_status { sampler_view::render_menu(self, cx) } else { None };
+        let loupe_card_el = if show_status { loupe_view::render_card(self, cx) } else { None };
         let original_menu_el = if show_status { status::render_original_menu(self, cx) } else { None };
         if let Some(bench) = self.bench.as_mut() {
             bench.frame_end();
@@ -1903,6 +1914,9 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &ToggleSample, _window, cx| {
                 sampler_view::toggle(this, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleGrainLoupe, _window, cx| {
+                loupe_view::toggle(this, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleZoomFit, _window, cx| {
                 this.toggle_zoom_fit(None, cx);
             }))
@@ -2163,6 +2177,7 @@ impl gpui::Render for NegsApp {
                             .when_some(status_el, |el, status| el.child(status))
                             .when_some(sample_card_el, |el, card| el.child(card))
                             .when_some(sample_menu_el, |el, menu| el.child(menu))
+                            .when_some(loupe_card_el, |el, card| el.child(card))
                             .when_some(original_menu_el, |el, menu| el.child(menu))
                             .when_some(list_el, |el, list| el.child(list)),
                     )
@@ -2309,6 +2324,7 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new(&format!("{modifier}-1"), ZoomActual, non_modal),
         KeyBinding::new("i", ToggleInspector, non_text),
         KeyBinding::new("shift-i", ToggleSample, non_text),
+        KeyBinding::new("shift-g", ToggleGrainLoupe, non_text),
         KeyBinding::new("g", ToggleGrid, non_text),
         KeyBinding::new("h", HealTool, non_text),
         KeyBinding::new("b", BurnTool, non_text),
@@ -2496,6 +2512,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::action("C&ompare", ToggleCompare),
             MenuItem::action("S&plit Before/After", ToggleSplit),
             MenuItem::action("Sample Co&lour", ToggleSample),
+            MenuItem::action("Grain L&oupe", ToggleGrainLoupe),
             MenuItem::action("Show A&ll Controls", ToggleAllControls),
             MenuItem::separator(),
             MenuItem::action("Fi&t Photograph", ZoomFit),

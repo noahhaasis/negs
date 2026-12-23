@@ -11,6 +11,7 @@
 //! straightening, rotation, and flip.
 
 use spektrafilm_io::vignette::{PreparedVignette, VignetteParams};
+pub use spektrafilm_math::grain_loupe;
 use spektrafilm_math::colorspace::{self, RgbColourspace, SRGB};
 
 use crate::crop::{self, CropSettings, Orientation, Point, Size};
@@ -524,6 +525,117 @@ pub fn sample_rgba(
     Some(color_from_proxy_linear(proxy_linear, wide, output_space))
 }
 
+/// Extracts an exact integer-pixel `patch_side × patch_side` RGBA8 crop of the
+/// displayed photograph around `photo_pos` (honoring crop, straighten,
+/// rotation, flip, and post-crop vignette) for the rendered-grain loupe.
+/// Uses nearest-neighbor integer indexing when unstraightened so no resampling
+/// blur softens the grain.
+pub fn sample_loupe_patch(
+    picture: &Picture,
+    orientation: Orientation,
+    crop: &CropSettings,
+    vignette: &VignetteParams,
+    photo_pos: [f64; 2],
+    patch_side: u32,
+) -> Option<spektrafilm_math::grain_loupe::LoupePatch> {
+    picture
+        .with_sampling_pixels(|rgba, w, h| {
+            sample_rgba_loupe_patch(rgba, w, h, orientation, crop, vignette, photo_pos, patch_side)
+        })
+        .flatten()
+}
+
+/// Pure RGBA helper backing [`sample_loupe_patch`].
+#[allow(clippy::too_many_arguments)]
+pub fn sample_rgba_loupe_patch(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    orientation: Orientation,
+    crop: &CropSettings,
+    vignette: &VignetteParams,
+    photo_pos: [f64; 2],
+    patch_side: u32,
+) -> Option<spektrafilm_math::grain_loupe::LoupePatch> {
+    let side = patch_side.clamp(8, 256);
+    if width == 0 || height == 0 || rgba.len() < width as usize * height as usize * 4 {
+        return None;
+    }
+    let odd = orientation.turns.rem_euclid(2) == 1;
+    let turned = if odd {
+        Size::new(height as f64, width as f64)
+    } else {
+        Size::new(width as f64, height as f64)
+    };
+    let [u, v] = crop::shown_point(orientation, crop, turned, Point { x: photo_pos[0], y: photo_pos[1] });
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return None;
+    }
+
+    let px_rect = crop.pixels(Size::new(width as f64, height as f64));
+    let cw = (px_rect.width.round() as u32).clamp(1, width);
+    let ch = (px_rect.height.round() as u32).clamp(1, height);
+    let (ow, oh) = if odd { (ch, cw) } else { (cw, ch) };
+    let vig = PreparedVignette::new(vignette, ow, oh);
+    let srgb_lut = srgb_decode_lut();
+
+    let cx_px = ((u * ow as f64).floor() as i32).clamp(0, ow as i32 - 1);
+    let cy_px = ((v * oh as f64).floor() as i32).clamp(0, oh as i32 - 1);
+    let half = (side / 2) as i32;
+    let x0 = if side >= ow { 0 } else { (cx_px - half).clamp(0, (ow - side) as i32) };
+    let y0 = if side >= oh { 0 } else { (cy_px - half).clamp(0, (oh - side) as i32) };
+
+    let straightened = crop.angle.abs() > 1e-6;
+    let (cx0, cy0, cw_box, ch_box) = axis_crop_box(width, height, crop);
+    let turns = orientation.turns.rem_euclid(4);
+
+    let mut out = vec![255u8; (side * side * 4) as usize];
+    for py in 0..side {
+        let oy = (y0 + py as i32).clamp(0, oh as i32 - 1) as u32;
+        let sv = (oy as f64 + 0.5) / oh as f64;
+        for px in 0..side {
+            let ox = (x0 + px as i32).clamp(0, ow as i32 - 1) as u32;
+            let su = (ox as f64 + 0.5) / ow as f64;
+            let (sx, sy) = if straightened {
+                match crop::unshown_point(orientation, crop, turned, [su, sv]) {
+                    Some(pt) => (
+                        ((pt.x * width as f64).floor() as i64).clamp(0, width as i64 - 1) as u32,
+                        ((pt.y * height as f64).floor() as i64).clamp(0, height as i64 - 1) as u32,
+                    ),
+                    None => continue,
+                }
+            } else {
+                oriented_to_source(ox, oy, cx0, cy0, cw_box, ch_box, turns, orientation.flip)
+            };
+
+            let si = (sy as usize * width as usize + sx as usize) * 4;
+            let di = ((py * side + px) * 4) as usize;
+            if let Some(ref vig) = vig {
+                let lin = [
+                    srgb_lut[rgba[si] as usize],
+                    srgb_lut[rgba[si + 1] as usize],
+                    srgb_lut[rgba[si + 2] as usize],
+                ];
+                let vlin = vig.apply_linear_rgb(lin, su as f32, sv as f32);
+                out[di] = (SRGB.cctf.encode(vlin[0].clamp(0.0, 1.0) as f64) * 255.0 + 0.5) as u8;
+                out[di + 1] = (SRGB.cctf.encode(vlin[1].clamp(0.0, 1.0) as f64) * 255.0 + 0.5) as u8;
+                out[di + 2] = (SRGB.cctf.encode(vlin[2].clamp(0.0, 1.0) as f64) * 255.0 + 0.5) as u8;
+            } else {
+                out[di] = rgba[si];
+                out[di + 1] = rgba[si + 1];
+                out[di + 2] = rgba[si + 2];
+            }
+            out[di + 3] = 255;
+        }
+    }
+
+    Some(spektrafilm_math::grain_loupe::LoupePatch {
+        width: side,
+        height: side,
+        rgba: out,
+    })
+}
+
 /// Converts a linear-light proxy triple (`sRGB` primaries if `!wide`,
 /// `ITU-R BT.2020` primaries if `wide`) into all readout colour spaces.
 pub fn color_from_proxy_linear(proxy_linear: [f64; 3], wide: bool, output_space: &str) -> SampledColor {
@@ -980,5 +1092,42 @@ mod tests {
             assert_eq!(cool.zone, SkinToneZone::OutOfRange);
             assert_eq!(cool.bar_pos, None);
         }
+    }
+
+    #[test]
+    fn sample_rgba_loupe_patch_extracts_exact_pixels_and_respects_rotation_flip() {
+        let (w, h) = (16u32, 16u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = (x * 16) as u8;
+                rgba[i + 1] = (y * 16) as u8;
+                rgba[i + 2] = 77;
+                rgba[i + 3] = 255;
+            }
+        }
+        let crop = CropSettings::default();
+        let vig = VignetteParams::default();
+
+        // Identity orientation: exact source pixel preserved.
+        let p = sample_rgba_loupe_patch(&rgba, w, h, Orientation { turns: 0, flip: false }, &crop, &vig, [0.5, 0.5], 8).unwrap();
+        assert_eq!(p.width, 8);
+        assert_eq!(p.height, 8);
+        // x0 = 8 - 4 = 4, y0 = 8 - 4 = 4 -> top-left is source (4, 4).
+        assert_eq!(p.rgba[0], 4 * 16);
+        assert_eq!(p.rgba[1], 4 * 16);
+        assert_eq!(p.rgba[2], 77);
+
+        // 90° CW rotation: top-right of unrotated image moves to bottom-right / bottom-left accordingly.
+        let p90 = sample_rgba_loupe_patch(&rgba, w, h, Orientation { turns: 1, flip: false }, &crop, &vig, [0.5, 0.5], 8).unwrap();
+        // For (ox=4, oy=4) under turns=1 -> oriented_to_source(4, 4, 0, 0, 16, 16, 1, false) = (4, 11).
+        assert_eq!(p90.rgba[0], 4 * 16);
+        assert_eq!(p90.rgba[1], 11 * 16);
+
+        // Horizontal flip reverses X.
+        let pflip = sample_rgba_loupe_patch(&rgba, w, h, Orientation { turns: 0, flip: true }, &crop, &vig, [0.5, 0.5], 8).unwrap();
+        assert_eq!(pflip.rgba[0], 11 * 16);
+        assert_eq!(pflip.rgba[1], 4 * 16);
     }
 }

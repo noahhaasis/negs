@@ -4,6 +4,7 @@ pub mod colorspace_data;
 pub mod edge_mask;
 pub mod fft_conv;
 pub mod gaussian;
+pub mod grain_loupe;
 pub mod image;
 pub mod interp;
 pub mod light_mask;
