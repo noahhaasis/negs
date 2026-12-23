@@ -643,6 +643,58 @@ pub fn decode_input_cctf(rgb: &mut ImageBuf, params: &RuntimeParams) {
     }
 }
 
+/// Build full-spectrum optical transfer matrices when `fs.active` is true.
+pub fn full_spectrum_optics(
+    fs: &crate::params::FullSpectrumParams,
+) -> Option<spektrafilm_math::full_spectrum::FullSpectrumOptics> {
+    if !fs.active {
+        return None;
+    }
+    Some(spektrafilm_math::full_spectrum::build_optics(
+        spektrafilm_math::full_spectrum::FullSpectrumFilter::from_str_lossy(&fs.filter),
+        spektrafilm_math::full_spectrum::FullSpectrumReceiver::from_str_lossy(&fs.receiver),
+        fs.channel_swap,
+        fs.ir_white_balance,
+        fs.ir_focus_shift_um,
+    ))
+}
+
+/// Camera lens blur radius (µm) combined in quadrature with any wavelength-scaled
+/// IR/UV axial focus shift when full-spectrum simulation is active.
+pub fn effective_camera_lens_blur_um(camera: &crate::params::CameraParams) -> f32 {
+    let base = camera.lens_blur_um.max(0.0);
+    if !camera.full_spectrum.active || camera.full_spectrum.ir_focus_shift_um <= 0.0 {
+        return base;
+    }
+    let Some(optics) = full_spectrum_optics(&camera.full_spectrum) else {
+        return base;
+    };
+    let ir = optics.effective_ir_blur_um;
+    if ir <= 0.0 {
+        base
+    } else {
+        (base * base + ir * ir).sqrt()
+    }
+}
+
+/// Apply the full-spectrum optical transfer pass in place on linear scene RGB.
+/// Strict no-op when `fs.active` is false.
+pub fn apply_full_spectrum_image(rgb: &mut ImageBuf, fs: &crate::params::FullSpectrumParams) {
+    let Some(optics) = full_spectrum_optics(fs) else {
+        return;
+    };
+    let mat = optics.mat3x3;
+    rgb.data.par_chunks_exact_mut(3).for_each(|px| {
+        let out = spektrafilm_math::full_spectrum::apply_raw_pixel(
+            [to_f32(px[0]), to_f32(px[1]), to_f32(px[2])],
+            &mat,
+        );
+        px[0] = from_f32(out[0]);
+        px[1] = from_f32(out[1]);
+        px[2] = from_f32(out[2]);
+    });
+}
+
 /// [`rgb_to_film_raw`] for an image that still carries the input CCTF
 /// (the auto-exposure metering frame).
 pub fn encoded_rgb_to_film_raw(
@@ -652,11 +704,12 @@ pub fn encoded_rgb_to_film_raw(
     tc_lut: Option<&TcLut>,
     front_illuminant: &[f32],
 ) -> Option<ImageBuf> {
-    if !params.io.input_cctf_decoding {
+    if !params.io.input_cctf_decoding && !params.camera.full_spectrum.active {
         return rgb_to_film_raw(rgb, params, backend, tc_lut, front_illuminant);
     }
     let mut decoded = rgb.clone();
     decode_input_cctf(&mut decoded, params);
+    apply_full_spectrum_image(&mut decoded, &params.camera.full_spectrum);
     rgb_to_film_raw(&decoded, params, backend, tc_lut, front_illuminant)
 }
 
@@ -776,12 +829,16 @@ pub(crate) fn expose_tiled(
 
     let mut raw = {
         // Consume the input so optical scratch does not overlap an RGB copy.
-        let rgb = if prep_applied {
+        let mut rgb = if prep_applied {
             image
         } else {
             prepare_input(image, params, autoexposure_ev)
                 .expect("Invalid Prep settings or pixels")
         };
+
+        // Full-spectrum optical transfer runs on linear scene RGB before
+        // `hanatos2025` so B&W stocks keep full spectral cues.
+        apply_full_spectrum_image(&mut rgb, &params.camera.full_spectrum);
 
         // RGB → film raw exposure; the simplified fallback treats RGB values
         // as proportional to raw exposure.
@@ -822,11 +879,12 @@ pub(crate) fn expose_tiled(
         };
     }
 
-    // Lens blur
-    if params.camera.lens_blur_um > 0.0 {
+    // Lens blur (combined in quadrature with wavelength-scaled IR focus shift).
+    let lens_blur_um = effective_camera_lens_blur_um(&params.camera);
+    if lens_blur_um > 0.0 {
         raw = spektrafilm_model::diffusion::apply_gaussian_blur_um(
             &raw,
-            params.camera.lens_blur_um,
+            lens_blur_um,
             pix_um,
             backend,
         );

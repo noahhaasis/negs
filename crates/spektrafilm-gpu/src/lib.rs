@@ -366,6 +366,9 @@ pub struct FilmChainParams<'a> {
     /// Optional scanner lens Gaussian blur on the final RGB buffer, after
     /// glare/gamut compression and before unsharp.
     pub scanner_lens_blur_px: Option<f32>,
+    /// Optional full-spectrum optical filter + receiver pass, applied in-place
+    /// on linear scene RGB (`buf_a`) before `spectral_guard` and `hanatos2025`.
+    pub full_spectrum: Option<FullSpectrumGpuParams>,
     /// Optional highlight reconstruction on the raw film exposure buffer,
     /// immediately after the front pass and before optical scatter.
     pub highlight_boost: Option<HighlightBoostGpuParams>,
@@ -569,6 +572,12 @@ pub struct DiffusionGpuPlan {
 pub struct DiffusionPsf {
     pub radius: u32,
     pub components: [Vec<(f64, f64)>; 3],
+}
+
+/// GPU inputs for the `full_spectrum.wgsl` linear-scene optical transfer pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FullSpectrumGpuParams {
+    pub mat3x3: [[f32; 3]; 3],
 }
 
 #[derive(Debug, Clone, Copy)]
