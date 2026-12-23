@@ -2181,6 +2181,9 @@ impl Session {
                     let ae = if params.camera.auto_exposure { pipeline.metering_film_raw(metering).1 } else { 0.0 };
                     let reshaped = !spektrafilm_core::prep::PrepParams { exposure_ev: 0.0, ..params.prep }.is_identity();
                     let mut stops_key = format!("{}|{source_generation}|{}", input.display(), key);
+                    if params.camera.full_spectrum.active {
+                        stops_key += &format!("|fs:{}", serde_json::to_string(&params.camera.full_spectrum)?);
+                    }
                     if reshaped {
                         stops_key += &format!("|{:?}|{ae}|{}", params.prep, params.camera.exposure_compensation_ev);
                     }
