@@ -248,7 +248,7 @@ impl Library {
         move_no_replace(&preset.path, &path).map_err(|error| match error {
             MoveError::Exists => anyhow!("A preset named “{name}” already exists."),
             MoveError::InUse => in_use_error(&preset.name()),
-            MoveError::Other(msg) => anyhow!("Couldn’t rename the preset: {}.", msg.trim_end_matches(['.', '\r', '\n'])),
+            error => anyhow!("Couldn’t rename the preset: {}.", error.to_string().trim_end_matches(['.', '\r', '\n'])),
         })?;
         let mut order = self.read_order();
         if let Some(index) = order.iter().position(|n| name::key(n) == name::key(&preset.name())) {

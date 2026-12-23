@@ -7,6 +7,8 @@ use std::time::SystemTime;
 mod windows;
 #[cfg(windows)]
 pub use self::windows::*;
+#[cfg(windows)]
+pub(crate) use self::windows::move_no_replace as rename_exclusive;
 
 #[cfg(not(windows))]
 mod unix;
@@ -22,6 +24,8 @@ pub mod x11_icc;
 pub enum MoveError {
     Exists,
     InUse,
+    /// It would have to be copied there.
+    OtherVolume,
     Other(String),
 }
 
@@ -30,6 +34,7 @@ impl std::fmt::Display for MoveError {
         match self {
             Self::Exists => f.write_str("file already exists"),
             Self::InUse => f.write_str("file is in use"),
+            Self::OtherVolume => f.write_str("it is on another drive"),
             Self::Other(msg) => f.write_str(msg),
         }
     }

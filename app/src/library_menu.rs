@@ -5,6 +5,7 @@
 //! menus (`widgets::menu`, L44) with submenus and type to select, and Delete's
 //! question (`Delete.swift`) as SwiftUI's alert card (`alert`, L40).
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -12,7 +13,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use negs_app::model::LibraryKey;
-use negs_library::{EditsFilter, Filter, Flag, FlagFilter, Item, RatingFilter};
+use negs_library::{EditsFilter, Facts, Filter, Flag, FlagFilter, Item, RatingFilter, Sort, SortBy};
 
 use crate::NegsApp;
 
@@ -33,6 +34,8 @@ pub enum Command {
     PastePrevious,
     Duplicate,
     ResetEdits,
+    RenamePhotos,
+    Remove,
     Trash,
     TrashRejected,
     Advance,
@@ -41,6 +44,14 @@ pub enum Command {
     FilterFlag(usize),
     FilterEdited,
     FilterUnedited,
+    FilterCamera(Option<String>),
+    FilterLens(Option<String>),
+    SortBy(SortBy),
+    /// From the end, or the start.
+    SortDown(bool),
+    Rotate { clockwise: bool },
+    /// Move to Folder…: the files themselves.
+    MoveToFolder,
     /// "Export 3 Photographs…": the export card (ticket 48).
     Export,
     /// Export Contact Sheet…: of these, if more than one, else of what the
@@ -56,6 +67,11 @@ pub enum Command {
     Edit,
     /// Show in Finder (Explorer): the targets' files.
     Reveal,
+    RevealFolders(Vec<PathBuf>),
+    FindNew(Vec<PathBuf>),
+    LocateFolder(PathBuf),
+    RemoveFolders(Vec<PathBuf>),
+    RemoveLastImport,
     /// The preset's menu (`PresetInspector`).
     Preset(PresetAct, negs_app::presets::PresetFile),
 }
@@ -126,6 +142,8 @@ pub struct MenuState {
     /// What its commands act on (`contextTargets`): the clicked photograph,
     /// or the selection it's in. None: what the menu bar's would.
     pub targets: Option<Vec<Item>>,
+    /// The grid's filter menu, opened before the cameras and lenses were read.
+    waiting: bool,
     /// The lit row of the menu, and of the open submenu.
     pub hot: Option<usize>,
     /// The row whose submenu shows.
@@ -139,7 +157,7 @@ pub struct MenuState {
 
 impl MenuState {
     pub fn new(at: Point<Pixels>, entries: Vec<Entry>) -> Self {
-        MenuState { at, entries, from: None, targets: None, hot: None, sub: None, sub_hot: None, typed: String::new(), typed_at: None, scroll: ScrollHandle::new() }
+        MenuState { at, entries, from: None, targets: None, waiting: false, hot: None, sub: None, sub_hot: None, typed: String::new(), typed_at: None, scroll: ScrollHandle::new() }
     }
 
     fn sub_entries(&self) -> Option<&[Entry]> {
@@ -241,7 +259,7 @@ pub fn context_entries(app: &NegsApp, targets: &[Item], in_grid: bool, offer: &n
     let all = |f: &dyn Fn(&negs_library::Summary) -> bool| !summaries.is_empty() && summaries.iter().all(f);
     let mut out = vec![];
     if in_grid {
-        out.push(entry("Edit Photograph", hint("E"), true, false, Command::Edit));
+        out.push(entry("Edit Photograph", hint("Enter"), true, false, Command::Edit));
     }
     out.push(entry(offer.title.clone(), hint("C"), offer.enabled, false, Command::CompareOffer));
     out.push(rule());
@@ -259,6 +277,11 @@ pub fn context_entries(app: &NegsApp, targets: &[Item], in_grid: bool, offer: &n
     ];
     out.push(sub("Flag", can, flag));
     out.push(rule());
+    if in_grid {
+        out.push(entry("Rotate Clockwise", hint(&format!("{m}R")), can && count > 0, false, Command::Rotate { clockwise: true }));
+        out.push(entry("Rotate Counterclockwise", None, can && count > 0, false, Command::Rotate { clockwise: false }));
+        out.push(rule());
+    }
     out.push(entry("Copy Edits", hint(&format!("{m}Shift+C")), can, false, Command::CopyEdits));
     out.push(entry(format!("Paste Edits{several}"), hint(&format!("{m}Shift+V")), model.can_paste_edits(), false, Command::PasteEdits));
     out.push(entry(format!("Paste from Previous{several}"), None, model.can_paste_from_previous(), false, Command::PastePrevious));
@@ -276,14 +299,20 @@ pub fn context_entries(app: &NegsApp, targets: &[Item], in_grid: bool, offer: &n
     out.push(entry(if count > 1 { format!("Duplicate {count} Photographs") } else { "Duplicate".into() }, hint(&format!("{m}D")), can, false, Command::Duplicate));
     out.push(entry(if count > 1 { format!("Reset Edits of {count} Photographs") } else { "Reset Edits".into() }, None, can, false, Command::ResetEdits));
     out.push(rule());
+    if model.browsing_imports() && model.shelf.in_grid {
+        out.push(entry("Move to Folder…", None, can && count > 0, false, Command::MoveToFolder));
+        out.push(entry("Rename Photographs…", hint("F2"), can && count > 0, false, Command::RenamePhotos));
+        out.push(entry("Remove from Library…", hint("Shift+Del"), can && count > 0, false, Command::Remove));
+    }
     let trash = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
     let title = if count > 1 { format!("Move {count} Photographs to {trash}…") } else { format!("Move to {trash}…") };
     out.push(entry(title, hint("Del"), can && count > 0, false, Command::Trash));
     out.push(rule());
-    let show = if cfg!(target_os = "macos") { "Show in Finder" } else if cfg!(windows) { "Show in Explorer" } else { "Show in Files" };
-    out.push(entry(show, None, count > 0, false, Command::Reveal));
+    out.push(entry(REVEAL, None, count > 0, false, Command::Reveal));
     out
 }
+
+const REVEAL: &str = if cfg!(target_os = "macos") { "Show in Finder" } else if cfg!(windows) { "Show in Explorer" } else { "Show in Files" };
 
 /// The film or paper menu's entries, with the tiles off (`windows/`'s
 /// `stock_entries`): the favourites, starred, then each group's heading
@@ -356,6 +385,44 @@ pub fn filter_entries(app: &NegsApp) -> Vec<Entry> {
     out
 }
 
+/// The filter menu in the grid: with what the files say and the order. The
+/// menu bar's own Filter is a submenu, and those have none.
+fn grid_filter_entries(app: &NegsApp) -> Vec<Entry> {
+    let filter = app.model.library_filter();
+    let mut out = filter_entries(app);
+    let clear = out.split_off(out.len() - 2);
+    out.push(rule());
+    out.push(sub("Camera", true, facts_entries(app, "Any Camera", &filter.camera, |f| &f.camera, Command::FilterCamera)));
+    out.push(sub("Lens", true, facts_entries(app, "Any Lens", &filter.lens, |f| &f.lens, Command::FilterLens)));
+    out.push(rule());
+    out.push(sub("Sort", true, sort_entries(app.model.library_sort())));
+    out.extend(clear);
+    out
+}
+
+/// The cameras or lenses of the open library, each once.
+fn facts_entries(app: &NegsApp, any: &str, chosen: &Option<String>, of: fn(&Facts) -> &String, command: fn(Option<String>) -> Command) -> Vec<Entry> {
+    let mut out = vec![entry(any.to_string(), None, true, chosen.is_none(), command(None)), rule()];
+    let Some(library) = &app.model.shelf.library else { return out };
+    let mut names: std::collections::BTreeSet<&String> = library.facts().values().map(of).filter(|n| !n.is_empty()).collect();
+    names.extend(chosen);
+    if !library.has_facts() {
+        out.push(entry("Reading photographs…", None, false, false, command(None)));
+    } else if names.is_empty() {
+        out.push(entry("None recorded", None, false, false, command(None)));
+    }
+    out.extend(names.into_iter().map(|n| entry(n.clone(), None, true, chosen.as_ref() == Some(n), command(Some(n.clone())))));
+    out
+}
+
+pub fn sort_entries(sort: Sort) -> Vec<Entry> {
+    let mut out: Vec<Entry> = SortBy::CHOICES.iter().map(|(by, title)| entry(*title, None, true, sort.by == *by, Command::SortBy(*by))).collect();
+    out.push(rule());
+    let directions = sort.by.directions().into_iter().zip([false, true]);
+    out.extend(directions.map(|(title, down)| entry(title, None, true, sort.descending == down, Command::SortDown(down))));
+    out
+}
+
 impl NegsApp {
     /// Right click on a frame: its menu, for it or the selection it's in
     /// (`contextTargets`); the selection stays as it is, as on the Mac.
@@ -404,6 +471,34 @@ impl NegsApp {
         cx.notify();
     }
 
+    /// Like photograph menus, a right click outside the selection acts
+    /// on the clicked row without changing the current browsing scope.
+    pub fn open_folder_menu(&mut self, folder: Option<&PathBuf>, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(lib) = &self.model.shelf.library else { return };
+        let enabled = !self.library_view.busy;
+        let mut entries = Vec::new();
+        if let Some(path) = folder {
+            let paths = if lib.folders().contains(path) {
+                lib.folders().iter().cloned().collect()
+            } else {
+                vec![path.clone()]
+            };
+            let row = self.library_view.folder(path);
+            let online = !row.is_some_and(|f| f.offline());
+            entries.push(entry(REVEAL, None, online, false, Command::RevealFolders(paths.clone())));
+            entries.push(entry("Find New Photographs", None, enabled && online, false, Command::FindNew(paths.clone())));
+            if row.is_some_and(|f| f.missing > 0) {
+                entries.push(entry("Locate Folder…", None, enabled, false, Command::LocateFolder(path.clone())));
+            }
+            entries.push(rule());
+            entries.push(entry("Remove from Library…", None, enabled, false, Command::RemoveFolders(paths)));
+        } else {
+            entries.push(entry("Remove Last Import…", None, enabled && !self.library_view.last.is_empty(), false, Command::RemoveLastImport));
+        }
+        self.menu = Some(MenuState::new(at, entries));
+        cx.notify();
+    }
+
     /// With the tiles off, the film's or paper's stock menu at `at`.
     pub fn open_stock_menu(&mut self, paper: bool, read_as: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.menu = Some(MenuState::new(at, stock_menu(&self.model, paper, read_as)));
@@ -411,7 +506,27 @@ impl NegsApp {
     }
 
     pub fn open_filter_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.menu = Some(MenuState::new(at, filter_entries(self)));
+        self.model.read_facts(true);
+        let mut menu = MenuState::new(at, grid_filter_entries(self));
+        menu.waiting = self.model.shelf.library.as_ref().is_some_and(|l| !l.has_facts());
+        self.menu = Some(menu);
+        cx.notify();
+    }
+
+    /// The cameras and lenses arrived with the menu still open: its rows
+    /// keep their places.
+    pub fn refresh_filter_menu(&mut self) {
+        let read = self.model.shelf.library.as_ref().is_some_and(|l| l.has_facts());
+        if read && self.menu.as_ref().is_some_and(|m| m.waiting) {
+            let entries = grid_filter_entries(self);
+            if let Some(menu) = &mut self.menu {
+                (menu.entries, menu.waiting) = (entries, false);
+            }
+        }
+    }
+
+    pub fn open_sort_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.menu = Some(MenuState::new(at, sort_entries(self.model.library_sort())));
         cx.notify();
     }
 
@@ -454,7 +569,7 @@ impl NegsApp {
                 return;
             }
             Command::Reveal => {
-                reveal(&self.model.rating_targets());
+                reveal(self.model.rating_targets().into_iter().map(|i| i.photo).collect());
                 return;
             }
             Command::Preset(act, file) => {
@@ -472,7 +587,7 @@ impl NegsApp {
             _ => {}
         }
         if command == Command::CompareOffer {
-            crate::compare_view::take_offer(self);
+            if !crate::loupe::compare(self) { crate::compare_view::take_offer(self); }
             self.after_model_update(cx);
             cx.notify();
             return;
@@ -480,6 +595,15 @@ impl NegsApp {
         let model = &mut self.model;
         match command {
             Command::CompareOffer | Command::Edit | Command::Reveal | Command::Preset(..) => {}
+            Command::RevealFolders(paths) => return reveal(paths),
+            Command::FindNew(paths) => return crate::library_view::import(self, paths, cx),
+            Command::LocateFolder(path) => return crate::library_view::locate_folder(path, cx),
+            Command::RemoveFolders(folders) => {
+                let Some(photos) = model.shelf.library.as_ref().and_then(|l| l.imports()) else { return };
+                let targets = photos.iter().filter(|p| folders.iter().any(|dir| p.starts_with(dir))).cloned().collect();
+                return crate::library_view::remove(self, targets, cx);
+            }
+            Command::RemoveLastImport => return crate::library_view::remove(self, (*self.library_view.last).clone(), cx),
             Command::Export => return crate::export_card::open(self, true, cx),
             Command::ContactSheet => return crate::export_card::open_sheet(self, cx),
             Command::Lightroom(kind) => model.open_in_lightroom(kind),
@@ -512,6 +636,26 @@ impl NegsApp {
             Command::PastePrevious => model.paste_from_previous(),
             Command::Duplicate => model.duplicate_photos(),
             Command::ResetEdits => model.reset_photo_edits(),
+            Command::Rotate { clockwise } => return crate::grid::rotate(self, clockwise, cx),
+            Command::MoveToFolder => return crate::library_view::choose_and_move(self, cx),
+            Command::SortBy(by) => {
+                let sort = model.library_sort();
+                model.set_library_sort(if sort.by == by { sort } else { Sort::new(by) });
+            }
+            Command::SortDown(descending) => {
+                let sort = model.library_sort();
+                model.set_library_sort(Sort { descending, ..sort });
+            }
+            Command::FilterCamera(camera) => {
+                let filter = model.library_filter();
+                model.set_library_filter(Filter { camera, ..filter });
+            }
+            Command::FilterLens(lens) => {
+                let filter = model.library_filter();
+                model.set_library_filter(Filter { lens, ..filter });
+            }
+            Command::RenamePhotos => crate::import_card::rename(self, cx),
+            Command::Remove => crate::library_view::remove(self, crate::library_view::selected_paths(self), cx),
             Command::Trash => self.request_delete(None, true, window, cx),
             Command::TrashRejected => {
                 let rejected = self.model.rejected();
@@ -623,8 +767,9 @@ impl NegsApp {
 
 /// Shows the photographs' files in Finder (Explorer): their folder with
 /// them selected.
-fn reveal(items: &[Item]) {
-    let files: Vec<std::path::PathBuf> = items.iter().map(|i| i.photo.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+fn reveal(mut files: Vec<PathBuf>) {
+    files.sort();
+    files.dedup();
     if files.is_empty() {
         return;
     }
@@ -634,6 +779,7 @@ fn reveal(items: &[Item]) {
     }
     #[cfg(target_os = "windows")]
     {
+        // One window: Explorer selects a single file each time.
         let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", files[0].display())).spawn();
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]

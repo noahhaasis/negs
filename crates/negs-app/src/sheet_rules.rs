@@ -220,6 +220,9 @@ pub const GRID_DEFAULT: f64 = 176.0;
 pub const GRID_SIZE_STEP: f64 = 40.0;
 /// Cells are drawn this far above and below the grid's view.
 pub const GRID_MARGIN: f64 = 300.0;
+/// How much of the pictures the grid hands to the graphics card a frame: a
+/// row of new ones at once held a frame up for 20 ms.
+pub const UPLOAD_BYTES: usize = 2 << 20;
 /// The sentence over the grid, and the foot under it.
 pub const SENTENCE: f64 = 46.0;
 pub const FOOT: f64 = STATUS;
@@ -381,29 +384,38 @@ pub fn keep_anchor(layout: &SheetLayout, index: usize, down: f64, from_top: f64,
 // MARK: Thumbnails
 
 /// The sizes thumbnails are read at (`PhotoThumbnails.Size`): the strip's
-/// (frames 140 DIP tall, up to about 210 wide) and the grid's two.
+/// (frames 140 DIP tall, up to about 210 wide) and the grid's three.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ThumbSize {
     Strip,
     Medium,
+    /// The grid's usual rows on a Retina display.
+    Usual,
     Large,
 }
 
 impl ThumbSize {
-    pub const ALL: [ThumbSize; 3] = [ThumbSize::Strip, ThumbSize::Medium, ThumbSize::Large];
+    pub const ALL: [ThumbSize; 4] = [ThumbSize::Strip, ThumbSize::Medium, ThumbSize::Usual, ThumbSize::Large];
 
     /// The long side in pixels.
     pub fn pixels(self) -> u32 {
         match self {
             ThumbSize::Strip => 432,
             ThumbSize::Medium => 384,
-            ThumbSize::Large => 768,
+            ThumbSize::Usual => 512,
+            ThumbSize::Large => PREVIEW_LONG_SIDE,
         }
     }
 
     /// The grid's, for pictures `points` on their long side at `scale`.
+    /// `Usual` is drawn up to a sixteenth magnified: it takes under half of
+    /// `Large`'s memory, and of the time to hand to the graphics card.
     pub fn grid(points: f64, scale: f64) -> Self {
-        if points * scale <= 384.0 { ThumbSize::Medium } else { ThumbSize::Large }
+        match points * scale {
+            ..=384.0 => ThumbSize::Medium,
+            ..=544.0 => ThumbSize::Usual,
+            _ => ThumbSize::Large,
+        }
     }
 
     /// The grid's for a row height: landscapes are about 1.5 × it across.
@@ -416,6 +428,7 @@ impl ThumbSize {
         match self {
             ThumbSize::Strip => (48 << 20, 120),
             ThumbSize::Medium => (48 << 20, 400),
+            ThumbSize::Usual => (96 << 20, 300),
             ThumbSize::Large => (96 << 20, 200),
         }
     }
@@ -433,6 +446,15 @@ pub const HEADER_BATCH: usize = 48;
 /// The developed thumbnail's long side, border included, and the cache's size.
 pub const EDITED_LONG_SIDE: u32 = 512;
 pub const EDITED_LIMIT: u64 = 1 << 30;
+/// The camera's pictures, as large as a view shows them (`ThumbSize::Large`),
+/// and roughly what one takes: how many of a Library's are made ahead.
+pub const PREVIEW_LONG_SIDE: u32 = 768;
+pub const PREVIEWS_LIMIT: u64 = 1 << 30;
+pub const PREVIEW_BYTES: u64 = 128 << 10;
+/// A blurred stand-in for a photograph scrolled to before its picture is
+/// read. These stay in memory: 64 MB is some 1500.
+pub const STAND_IN_LONG_SIDE: u32 = 128;
+pub const STAND_INS_BYTES: usize = 64 << 20;
 /// Each photograph's last develop, screen-sized, kept as it's left.
 pub const RENDER_LONG_SIDE: u32 = 2560;
 pub const RENDERS_LIMIT: u64 = 2 << 30;
@@ -513,11 +535,13 @@ pub struct Lru<K, V> {
     tick: u64,
     max_bytes: usize,
     max_count: usize,
+    /// This many of the most recent stay, past either limit (`keep`).
+    least: usize,
 }
 
 impl<K: Eq + Hash + Clone, V> Lru<K, V> {
     pub fn new(max_bytes: usize, max_count: usize) -> Self {
-        Self { map: HashMap::new(), order: VecDeque::new(), bytes: 0, tick: 0, max_bytes, max_count }
+        Self { map: HashMap::new(), order: VecDeque::new(), bytes: 0, tick: 0, max_bytes, max_count, least: 0 }
     }
 
     #[cfg(test)]
@@ -545,6 +569,20 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         self.map.get(key).map(|e| &e.0)
     }
 
+    /// Makes those of `keys` held the most recent, the first above all, and
+    /// keeps as many entries as there are `keys` whatever the limits. A view
+    /// says what it shows before asking for the rest: were that more than
+    /// the limits hold, each arrival would evict another it still shows.
+    pub fn keep<'a>(&mut self, keys: impl ExactSizeIterator<Item = &'a K> + DoubleEndedIterator)
+    where
+        K: 'a,
+    {
+        self.least = keys.len();
+        for key in keys.rev() {
+            self.get(key);
+        }
+    }
+
     /// The keys held, in no order.
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.map.keys()
@@ -568,7 +606,7 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         self.map.insert(key.clone(), (value, cost, self.tick));
         self.order.push_back((key, self.tick));
         let mut evicted = Vec::new();
-        while self.bytes > self.max_bytes || self.map.len() > self.max_count {
+        while self.map.len() > self.least && (self.bytes > self.max_bytes || self.map.len() > self.max_count) {
             let Some((old, tick)) = self.order.pop_front() else { break };
             if self.map.get(&old).is_some_and(|e| e.2 == tick) {
                 let (_, cost, _) = self.map.remove(&old).expect("present");
@@ -625,6 +663,8 @@ pub enum Part {
     Filter { word: String, on: bool },
     /// The × that clears the filter.
     Clear,
+    /// The underlined order, which opens the sort menu.
+    Sort(String),
 }
 
 /// "Showing *all* 12 photographs", or when filtered "Showing 4 of 12 ·
@@ -647,6 +687,11 @@ pub fn sentence(filter: &Filter, shown: usize, total: usize) -> Vec<Part> {
     }
     parts.push(Part::Clear);
     parts
+}
+
+/// The order after the sentence: ", *newest first*".
+pub fn sorted(sort: negs_library::Sort) -> [Part; 2] {
+    [Part::Words(", ".into()), Part::Sort(sort.words().into())]
 }
 
 /// The foot's count: "12 photographs · 1 selected", or "4 of 12 photographs".
@@ -984,7 +1029,9 @@ mod tests {
         assert_eq!(size_at(size_fraction(176.0)), 176.0);
         assert_eq!(size_at(0.0), 100.0);
         assert_eq!(ThumbSize::for_rows(176.0, 1.0), ThumbSize::Medium);
-        assert_eq!(ThumbSize::for_rows(176.0, 1.5), ThumbSize::Large);
+        assert_eq!(ThumbSize::for_rows(GRID_DEFAULT, 1.5), ThumbSize::Usual);
+        assert_eq!(ThumbSize::for_rows(GRID_DEFAULT, 2.0), ThumbSize::Usual);
+        assert_eq!(ThumbSize::for_rows(200.0, 2.0), ThumbSize::Large);
         assert_eq!(ThumbSize::for_rows(100.0, 2.5), ThumbSize::Medium);
     }
 
@@ -1074,6 +1121,24 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_keeps_what_is_asked_for_past_its_limits() {
+        let mut lru = Lru::new(30, 100);
+        for k in 0..3 {
+            lru.insert(k, (), 10);
+        }
+        // 0 and 1 are on screen, with 3 and 4 still to come.
+        lru.keep([0, 1, 3, 4].iter());
+        lru.insert(3, (), 10);
+        lru.insert(4, (), 10);
+        assert_eq!((0..5).filter(|k| lru.contains(k)).collect::<Vec<_>>(), [0, 1, 3, 4], "2 went, though it came after them");
+        // Fewer asked for: back within the limits as others arrive, the
+        // least wanted first.
+        lru.keep([4, 3].iter());
+        lru.insert(5, (), 10);
+        assert_eq!((0..6).filter(|k| lru.contains(k)).collect::<Vec<_>>(), [3, 4, 5]);
+    }
+
+    #[test]
     fn the_sentence_says_what_shows() {
         let all = sentence(&Filter::default(), 12, 12);
         assert_eq!(all, vec![Part::Words("Showing ".into()), Part::Filter { word: "all".into(), on: false }, Part::Words(" 12 photographs".into())]);
@@ -1097,6 +1162,8 @@ mod tests {
         );
         assert_eq!(foot(12, 12, 1, false), "12 photographs · 1 selected");
         assert_eq!(foot(4, 12, 1, true), "4 of 12 photographs");
+        let sort = negs_library::Sort { by: negs_library::SortBy::Taken, descending: true };
+        assert_eq!(sorted(sort), [Part::Words(", ".into()), Part::Sort("newest first".into())]);
         assert_eq!(sentence(&Filter::default(), 1, 1)[2], Part::Words(" 1 photograph".into()));
     }
 

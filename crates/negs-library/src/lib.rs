@@ -8,6 +8,7 @@ pub mod library;
 pub mod selection;
 pub mod sha256;
 pub mod sidecar;
+pub mod sort;
 pub mod thumbnail;
 pub mod xmp;
 
@@ -17,6 +18,7 @@ pub use filter::{EditsFilter, Filter, FlagFilter, RatingFilter};
 pub use folder::{Listing, PhotoFile};
 pub use item::{Item, Summary};
 pub use json::Json;
-pub use library::{Config, CopiedEdits, ExportEdits, Library, Note, Opened, Outcome};
+pub use library::{Config, CopiedEdits, ExportEdits, Library, Note, Opened, Outcome, Source};
 pub use selection::Selection;
+pub use sort::{Facts, Sort, SortBy};
 pub use sidecar::{DefaultsTable, Flag, Patch, Problem, Sidecar, Tables};

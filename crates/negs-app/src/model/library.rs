@@ -1,4 +1,4 @@
-//! The library glue: the open photograph's folder as a `negs_library::Library`
+//! The library glue: imports or the open folder as a `negs_library::Library`
 //! (its photographs, ratings, flags and per-photograph edits in `.negs`
 //! sidecars), driven from the editor as `EditorModel`'s library half does
 //! on the Mac. The library crate does the files; this decides when, and
@@ -7,11 +7,13 @@
 //! undo steps share the editor's undo stack; another app's changes show when
 //! the folder changes or the window is activated.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use negs_library::{selection, Config, EditGroup, Filter, Flag, Item, Library, Note, Outcome, Selection};
+use negs_library::{selection, Config, EditGroup, Filter, Flag, Item, Library, Note, Outcome, Selection, Sort};
 
 use super::library_map::{self as map, LibraryKey, Step};
 use super::{Model, dirty, file_name};
@@ -26,6 +28,12 @@ pub struct Shelf {
     watch: Option<crate::platform::FolderWatch>,
     /// Counts libraries, so a watcher's late news for an old folder is dropped.
     generation: u64,
+    refreshing: bool,
+    refresh_pending: bool,
+    /// Set to stop reading the files' facts, while they're being read.
+    reading_facts: Option<Arc<AtomicBool>>,
+    last_refresh: Option<Instant>,
+    trashed_last: BTreeSet<PathBuf>,
     /// The item `open_item` asked for, which `open_restoring` opens.
     opening: Option<Item>,
     /// A photograph opened before the catalog: the library opens it when the
@@ -46,6 +54,9 @@ pub struct Shelf {
     pub enabled: bool,
     /// The grid shows: ratings, flags and edits act on its selection.
     pub in_grid: bool,
+    /// Originals are being moved, renamed or removed: a rating or an edit
+    /// saved now could land beside a file that has just left.
+    pub moving_files: bool,
     /// While a context menu's command runs: the photographs it was opened
     /// on (`Model::acting_on`), which every command's targets become.
     acting_on: Option<Vec<Item>>,
@@ -58,6 +69,11 @@ impl Default for Shelf {
             selection: Selection::default(),
             watch: None,
             generation: 0,
+            refreshing: false,
+            refresh_pending: false,
+            reading_facts: None,
+            last_refresh: None,
+            trashed_last: BTreeSet::new(),
             opening: None,
             pending: false,
             legacy: None,
@@ -69,6 +85,7 @@ impl Default for Shelf {
             serial: 0,
             enabled: !cfg!(test),
             in_grid: false,
+            moving_files: false,
             acting_on: None,
         }
     }
@@ -199,9 +216,10 @@ impl Model {
         out
     }
 
-    /// Library commands wait for the library, and for a crop to be done.
+    /// Library commands wait for the library, for a crop to be done and for
+    /// files on the move.
     pub fn can_change_library(&self) -> bool {
-        self.shelf.library.is_some() && self.library_item().is_some() && !self.cropping() && self.ready
+        !self.shelf.moving_files && self.shelf.library.is_some() && (self.shelf.in_grid || self.library_item().is_some()) && !self.cropping() && self.ready
     }
 
     // MARK: Opening
@@ -228,8 +246,8 @@ impl Model {
         self.source.as_deref().is_some_and(|s| same_path(s, &first))
     }
 
-    /// `open_restoring`'s first step: the photograph's folder becomes the
-    /// library and the photograph opens in it, saving the one before. Gives
+    /// `open_restoring`'s first step: open in the current import or in the
+    /// photograph's folder, saving the photograph before it. Gives
     /// the file to open (a camera JPEG's RAW opens in its place) and the
     /// session to restore it with: the edits its sidecar keeps.
     pub(super) fn library_opening(&mut self, path: &Path, session: Option<EditorSession>) -> (PathBuf, Option<EditorSession>) {
@@ -247,16 +265,21 @@ impl Model {
         self.shelf.pending = false;
         self.shelf.legacy = None;
         let Some(folder) = path.parent().map(Path::to_path_buf) else { return (path.to_path_buf(), session) };
-        if !self.library_for(&folder) {
+        // Grid/strip navigation stays in the import, even across directories.
+        // File > Open retains the original live, single-folder behaviour.
+        let imported = wanted.is_some() && self.shelf.library.as_ref().is_some_and(|l| l.imports().is_some() && l.file(&Item::photo(path)).is_some());
+        if !imported && !self.library_for(&folder) {
             return (path.to_path_buf(), session);
         }
         // The photograph before is saved, saying if it can't be.
         self.library_save();
         let library = self.shelf.library.as_mut().expect("library");
         // The listing's spelling of it; a camera JPEG goes with its RAW.
-        let mut photo = library.files().iter().find(|f| same_path(&f.path, path)).map(|f| f.path.clone()).unwrap_or_else(|| path.to_path_buf());
-        if !library.files().iter().any(|f| f.path == photo) {
-            if let Some(raw) = library.files().iter().find(|f| library.companion(&f.path).is_some_and(|c| same_path(c, path))) {
+        let mut photo = path.to_path_buf();
+        if library.file(&Item::photo(path)).is_none() {
+            if let Some(file) = library.files().iter().find(|f| same_path(&f.path, path)) {
+                photo = file.path.clone();
+            } else if let Some(raw) = library.files().iter().find(|f| library.companion(&f.path).is_some_and(|c| same_path(c, path))) {
                 photo = raw.path.clone();
             }
         }
@@ -310,16 +333,10 @@ impl Model {
         (photo, Some(restored))
     }
 
-    /// Makes `folder` the library's, closing the last one. False if it can't
-    /// be (the defaults tables are missing): the photograph opens without.
-    fn library_for(&mut self, folder: &Path) -> bool {
-        if self.shelf.library.as_ref().is_some_and(|l| l.folder() == folder) {
-            return true;
-        }
-        self.library_close();
-        let Some(paths) = self.paths.clone() else { return false };
-        let config = Config {
-            data: paths.data.clone(),
+    /// The import worker uses the same defaults tables, trash and pairing rules.
+    pub fn library_config(&self) -> Option<Config> {
+        Some(Config {
+            data: self.paths.as_ref()?.data.clone(),
             app: env!("CARGO_PKG_VERSION").into(),
             bin: Box::new(super::recycle_bin::RecycleBin),
             // Settings › Show camera JPEGs separately and Save ratings and
@@ -327,8 +344,96 @@ impl Model {
             pairing: !self.prefs.library.separate_camera_jpegs,
             sidecars: self.prefs.library.sidecars(),
             id_seed: None,
-        };
-        let mut library = match Library::new(folder, config) {
+        })
+    }
+
+    fn install_library(&mut self, mut library: Library) {
+        self.library_close();
+        library.set_filter(self.prefs.library.filter());
+        library.set_sort(self.prefs.library.sort());
+        library.set_defaults(self.library_defaults(&library));
+        let folder = library.folder().map(Path::to_owned);
+        self.shelf.library = Some(library);
+        self.shelf.selection = Selection::default();
+        self.shelf.generation += 1;
+        self.shelf.last_refresh = None;
+        self.shelf.refresh_pending = false;
+        if let Some(reading) = self.shelf.reading_facts.take() {
+            reading.store(true, Ordering::Relaxed);
+        }
+        self.shelf.trashed_last.clear();
+        if let Some(folder) = folder.as_deref() {
+            let generation = self.shelf.generation;
+            self.shelf.watch = crate::platform::FolderWatch::start(folder, move || {
+                host::post(move |model: &mut Model| {
+                    if model.shelf.generation == generation && model.shelf.library.is_some() && !model.closing {
+                        model.folder_changed();
+                    }
+                });
+            })
+            .ok();
+        }
+        self.read_facts(false);
+        // The last library's undo steps went with it.
+        self.undo.undo.retain(|(s, _)| !s.is_library());
+        self.undo.redo.retain(|(s, _)| !s.is_library());
+        self.mark(dirty::STRIP);
+    }
+
+    pub fn browsing_imports(&self) -> bool {
+        self.shelf.library.as_ref().and_then(Library::imports).is_some()
+    }
+
+    /// A contact sheet has a selection, but no editor until Enter.
+    pub fn open_imports(&mut self, library: Library) {
+        self.install_library(library);
+        self.close_photograph();
+        self.shelf.in_grid = true;
+        self.browse_folders(Default::default());
+    }
+
+    pub fn resume_editor(&mut self, item: Item, session: Option<EditorSession>) {
+        self.shelf.in_grid = false;
+        if let Some(session) = session.filter(|s| s.source == item.photo) {
+            self.shelf.opening = Some(item.clone());
+            if self.restore(session).is_ok() {
+                return;
+            }
+        }
+        self.open_item(item);
+    }
+
+    pub fn browse_folders(&mut self, folders: BTreeSet<PathBuf>) {
+        let Some(library) = self.shelf.library.as_mut() else { return };
+        library.set_folders(folders);
+        self.select_in_scope();
+    }
+
+    pub fn browse_collection(&mut self, paths: std::sync::Arc<BTreeSet<PathBuf>>) {
+        let Some(library) = self.shelf.library.as_mut() else { return };
+        library.set_collection(paths);
+        self.select_in_scope();
+    }
+
+    fn select_in_scope(&mut self) {
+        let Some(library) = self.shelf.library.as_ref() else { return };
+        let current = self.shelf.selection.current().filter(|i| library.is_shown(i, None)).cloned();
+        self.shelf.selection = Selection::default();
+        if let Some(item) = current.or_else(|| library.shown(None).into_iter().next()) {
+            self.shelf.selection.select(&item);
+        }
+        self.mark(dirty::STRIP | dirty::CHROME);
+    }
+
+    /// Makes `folder` the library's, closing the last one.
+    fn library_for(&mut self, folder: &Path) -> bool {
+        if self.shelf.library.as_ref().is_some_and(|l| l.folder() == Some(folder)) {
+            return true;
+        }
+        let Some(config) = self.library_config() else { return false };
+        // A live folder can overlap an import. Flush edits before reading it.
+        self.library_save();
+        let library = match Library::new(folder, config) {
             Ok(library) => library,
             Err(error) => {
                 self.error = Some(error);
@@ -336,23 +441,7 @@ impl Model {
                 return false;
             }
         };
-        library.set_filter(self.prefs.library.filter());
-        library.set_defaults(self.library_defaults(&library));
-        self.shelf.library = Some(library);
-        self.shelf.selection = Selection::default();
-        self.shelf.generation += 1;
-        // The last folder's library steps went with it.
-        self.undo.undo.retain(|(s, _)| !s.is_library());
-        self.undo.redo.retain(|(s, _)| !s.is_library());
-        let generation = self.shelf.generation;
-        self.shelf.watch = crate::platform::FolderWatch::start(folder, move || {
-            host::post(move |model: &mut Model| {
-                if model.shelf.generation == generation {
-                    model.library_refresh();
-                }
-            });
-        })
-        .ok();
+        self.install_library(library);
         self.mark(dirty::STRIP);
         true
     }
@@ -538,19 +627,62 @@ impl Model {
 
     // MARK: Other apps' changes
 
-    /// The folder changed, or the window was activated: the library lists it
-    /// again and reads what other apps (another Mac over a share) wrote.
-    pub fn library_refresh(&mut self) {
-        if self.shelf.library.is_none() || self.closing {
-            return;
+    /// Focus changes are only a fallback for missed filesystem events.
+    pub fn library_refresh(&mut self) -> bool {
+        const MIN_INTERVAL: Duration = Duration::from_secs(30);
+        if self.shelf.refreshing || self.shelf.last_refresh.is_some_and(|t| t.elapsed() < MIN_INTERVAL) {
+            return false;
         }
-        self.library_sync();
-        let interacting = self.interacting() || self.cropping();
-        let library = self.shelf.library.as_mut().expect("library");
-        let (_, outcome) = library.refresh(interacting);
-        self.library_outcome(outcome, None);
-        self.prune_selection();
-        self.mark(dirty::STRIP);
+        self.start_refresh()
+    }
+
+    /// A real change bypasses the focus cooldown. Coalesce notifications
+    /// during a scan, as the changed file may already have been visited.
+    fn folder_changed(&mut self) {
+        if self.shelf.refreshing {
+            self.shelf.refresh_pending = true;
+        } else {
+            self.start_refresh();
+        }
+    }
+
+    fn start_refresh(&mut self) -> bool {
+        let Some(library) = self.shelf.library.as_ref() else { return false };
+        if self.closing {
+            return false;
+        }
+        self.shelf.refreshing = true;
+        let generation = self.shelf.generation;
+        let revision = library.listing_revision();
+        let scan = library.scan_changes();
+        host::current().scan_library(Box::new(move || {
+            let listing = scan();
+            host::post(move |model: &mut Model| {
+                model.shelf.refreshing = false;
+                if model.closing {
+                    return;
+                }
+                if model.shelf.generation == generation {
+                    model.shelf.last_refresh = Some(Instant::now());
+                    if let Some(listing) = listing
+                        && model.shelf.library.as_ref().is_some_and(|l| l.listing_revision() == revision)
+                    {
+                        model.library_sync();
+                        let interacting = model.interacting() || model.cropping();
+                        let library = model.shelf.library.as_mut().expect("library");
+                        let (_, outcome) = library.apply_listing(listing, interacting);
+                        model.library_outcome(outcome, None);
+                        model.read_facts(false);
+                        model.prune_selection();
+                        model.mark(dirty::STRIP);
+                    }
+                }
+                if std::mem::take(&mut model.shelf.refresh_pending) {
+                    model.start_refresh();
+                }
+            });
+        }));
+        true
     }
 
     /// Settings › RAW + JPEG › Show camera JPEGs separately: the folder is
@@ -588,12 +720,22 @@ impl Model {
     fn prune_selection(&mut self) {
         let shown: HashSet<Item> = self.shown_items().into_iter().collect();
         self.shelf.selection.prune(&shown);
+        if self.shelf.in_grid && self.shelf.selection.current().is_none()
+            && let Some(item) = self.shelf.library.as_ref().and_then(|l| l.shown(None).into_iter().next()) {
+            self.shelf.selection.select(&item);
+        }
     }
 
     /// Shows what a library action did: its note, an error, the open
     /// photograph's new edits, or another photograph where it went.
     /// `next` is where the edit view goes if the open one is gone.
     fn library_outcome(&mut self, outcome: Outcome, next: Option<Item>) {
+        if (!outcome.removed.is_empty() || !outcome.restored.is_empty())
+            && let Err(e) = crate::imports::Imports::trashed(&outcome.removed, &outcome.restored, &mut self.shelf.trashed_last)
+        {
+            self.error = Some(format!("Could not save Library membership. {e}"));
+            self.mark(dirty::ERROR);
+        }
         if let Some(note) = outcome.note {
             self.show_note(note);
         }
@@ -607,9 +749,16 @@ impl Model {
         if !outcome.select.is_empty() {
             self.shelf.selection.select_all_of(&outcome.select);
         }
-        if let Some(open) = outcome.open {
+        if self.shelf.in_grid && outcome.open_gone {
+            self.close_photograph();
+        } else if let Some(open) = outcome.open {
             self.open_item(open);
         } else if outcome.open_gone {
+            // The last photograph in a subtree can leave other folders to browse.
+            let next = next.or_else(|| {
+                let library = self.shelf.library.as_ref().filter(|l| l.imports().is_some())?;
+                library.items().into_iter().next()
+            });
             match next {
                 Some(next) => self.open_item(next),
                 None => self.close_photograph(),
@@ -722,8 +871,7 @@ impl Model {
     /// Rating opens the next one anyway (`moveOn`).
     fn move_on(&mut self, targets: &[Item], order: &[Item]) {
         let Some(library) = &self.shelf.library else { return };
-        let filter = library.filter().clone();
-        let dropped: HashSet<Item> = if filter.active() { targets.iter().filter(|i| !filter.includes(&library.summary(i))).cloned().collect() } else { HashSet::new() };
+        let dropped: HashSet<Item> = if library.filter().active() { targets.iter().filter(|i| !library.passes(i)).cloned().collect() } else { HashSet::new() };
         if self.shelf.in_grid {
             if let Some(current) = self.shelf.selection.current().cloned().filter(|c| dropped.contains(c)) {
                 // With none left the grid shows that nothing matches.
@@ -755,13 +903,18 @@ impl Model {
             return;
         }
         let order = self.shown_items();
-        let Some(current) = self.library_item() else { return };
+        let current = if self.shelf.in_grid { self.shelf.selection.current().cloned() } else { self.library_item() };
+        let Some(current) = current else { return };
         let Some(index) = order.iter().position(|i| *i == current) else { return };
         let next = index as isize + by;
         if next >= 0 && (next as usize) < order.len() {
             let item = order[next as usize].clone();
             self.shelf.selection.select(&item);
-            self.open_item(item);
+            if self.shelf.in_grid {
+                self.mark(dirty::CHROME);
+            } else {
+                self.open_item(item);
+            }
         }
     }
 
@@ -796,6 +949,12 @@ impl Model {
     pub fn paste_from_previous(&mut self) {
         let targets = self.edit_targets();
         self.library_action(|library| library.paste_from_previous(&targets), None);
+    }
+
+    /// A quarter turn of every photograph selected in the grid, unopened.
+    pub fn rotate_photos(&mut self, clockwise: bool) {
+        let targets = self.rating_targets();
+        self.library_action(|library| library.rotate(&targets, clockwise), None);
     }
 
     /// Photo › Reset Edits: as if never edited, crop and rotation included.
@@ -900,8 +1059,65 @@ impl Model {
         if let Some(library) = self.shelf.library.as_mut() {
             library.set_filter(filter);
         }
+        self.read_facts(false);
         self.filter_changed();
         self.prune_selection();
+        self.mark(dirty::STRIP | dirty::CHROME);
+    }
+
+    pub fn library_sort(&self) -> Sort {
+        self.prefs.library.sort()
+    }
+
+    pub fn set_library_sort(&mut self, sort: Sort) {
+        self.prefs.library.set_sort(sort);
+        self.prefs.save();
+        if let Some(library) = self.shelf.library.as_mut() {
+            library.set_sort(sort);
+        }
+        self.read_facts(false);
+        self.mark(dirty::STRIP | dirty::CHROME);
+    }
+
+    /// Reads the facts the order or the filter needs, or that a menu is
+    /// about to list (`asked`). They come all at once: a grid that sorted
+    /// itself file by file couldn't be used meanwhile.
+    pub fn read_facts(&mut self, asked: bool) {
+        let Some(library) = self.shelf.library.as_ref() else { return };
+        if self.closing || self.shelf.reading_facts.is_some() || library.has_facts() || !(asked || library.wants_facts()) {
+            return;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.shelf.reading_facts = Some(cancelled.clone());
+        let (files, revision) = library.facts_source();
+        // Not the scan worker: a share that takes minutes to read must not
+        // hold up the folder's changes.
+        std::thread::spawn(move || {
+            let facts = crate::facts::read(&files, &crate::facts::cache_file(), &cancelled);
+            host::post(move |model: &mut Model| {
+                // Another library's, or none's.
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
+                model.shelf.reading_facts = None;
+                model.facts_read(facts, revision);
+            });
+        });
+    }
+
+    pub fn reading_facts(&self) -> bool {
+        self.shelf.reading_facts.is_some()
+    }
+
+    fn facts_read(&mut self, facts: HashMap<PathBuf, negs_library::Facts>, revision: u64) {
+        let Some(library) = self.shelf.library.as_mut() else { return };
+        library.set_facts(facts, revision);
+        if library.filter().searches() {
+            self.filter_changed();
+            self.prune_selection();
+        }
+        // The folder changed meanwhile: only the new files are left to read.
+        self.read_facts(false);
         self.mark(dirty::STRIP | dirty::CHROME);
     }
 
@@ -915,19 +1131,21 @@ impl Model {
         if !self.shelf.in_grid {
             return;
         }
-        let filter = library.filter().clone();
-        if self.shelf.selection.current().is_none()
-            && let Some(open) = library.open_item().cloned()
-            && library.shown(None).contains(&open)
-        {
-            self.shelf.selection.select(&open);
-        }
-        let Some(current) = self.shelf.selection.current().cloned() else { return };
-        if filter.includes(&library.summary(&current)) {
+        let Some(current) = self.shelf.selection.current().cloned() else {
+            // The editor can still hold a photo from another folder. When
+            // results return, keep keyboard navigation in the chosen folders.
+            if let Some(open) = library.open_item().filter(|i| library.is_shown(i, None)) {
+                self.shelf.selection.select(open);
+            } else if let Some(first) = library.shown(None).first() {
+                self.shelf.selection.select(first);
+            }
+            return;
+        };
+        if library.passes(&current) {
             return;
         }
         let order = library.items();
-        let gone: HashSet<Item> = order.iter().filter(|i| !filter.includes(&library.summary(i))).cloned().collect();
+        let gone: HashSet<Item> = order.iter().filter(|i| !library.passes(i)).cloned().collect();
         if self.shelf.selection.selected().iter().any(|i| *i != current && !gone.contains(i)) {
             let kept: Vec<Item> = order.iter().filter(|i| !gone.contains(*i) || **i == current).cloned().collect();
             self.shelf.selection.toggle(&current, Some(&kept));

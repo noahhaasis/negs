@@ -783,13 +783,21 @@ pub fn header_ratio(path: &Path) -> Option<f64> {
 /// A strip or grid thumbnail, as BGRA: the embedded preview of a RAW, the
 /// file itself otherwise, `pixels` on its long side at most.
 pub fn read(path: &Path, pixels: u32) -> Option<(Vec<u8>, u32, u32)> {
-    let decoded = if is_raw(path) { raw_preview(path, pixels).ok()? } else { decode_file(path, pixels, false).ok()? };
+    Some(opaque_bgra(if is_raw(path) { raw_preview(path, pixels).ok()? } else { decode_file(path, pixels, false).ok()? }))
+}
+
+/// The same of an upright JPEG in memory (`edited_store::preview`).
+pub fn read_jpeg(jpeg: &[u8], pixels: u32) -> Option<(Vec<u8>, u32, u32)> {
+    decode_jpeg(jpeg, pixels, Some(1)).ok().map(opaque_bgra)
+}
+
+fn opaque_bgra(decoded: Decoded) -> (Vec<u8>, u32, u32) {
     let mut bgra = decoded.rgba;
     for p in bgra.chunks_exact_mut(4) {
         p.swap(0, 2);
         p[3] = 255;
     }
-    Some((bgra, decoded.width, decoded.height))
+    (bgra, decoded.width, decoded.height)
 }
 
 #[cfg(test)]

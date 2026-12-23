@@ -1702,7 +1702,7 @@ impl Model {
     }
 
     pub fn perform_undo(&mut self) {
-        if self.cropping() {
+        if self.cropping() || self.shelf.moving_files {
             return;
         }
         if self.undo_pending_stroke() {
@@ -1724,7 +1724,7 @@ impl Model {
     }
 
     pub fn perform_redo(&mut self) {
-        if self.cropping() {
+        if self.cropping() || self.shelf.moving_files {
             return;
         }
         let Some((step, action)) = self.undo.redo.pop() else { return };
@@ -2477,7 +2477,7 @@ impl Model {
     }
 
     /// The name `item`'s kept develop is filed under, with its edits as saved.
-    fn kept_key(&self, item: &negs_library::Item) -> Option<(String, Option<String>)> {
+    pub fn kept_key(&self, item: &negs_library::Item) -> Option<(String, Option<String>)> {
         self.filed_key(crate::edited_store::renders(), item)
     }
 

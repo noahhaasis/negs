@@ -4,7 +4,7 @@
 
 use crate::sidecar;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -62,12 +62,12 @@ impl PhotoFile {
 }
 
 /// One folder listing: its photographs in name order, the sidecars beside
-/// them (by the photograph's file name), and, when pairing, each RAW's camera
+/// them (by the photograph's full path), and, when pairing, each RAW's camera
 /// picture, which is then not a photograph of its own.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listing {
     pub photos: Vec<PhotoFile>,
-    pub sidecars: HashMap<String, PhotoFile>,
+    pub sidecars: HashMap<PathBuf, PhotoFile>,
     /// RAW → its camera JPEG (or HEIF).
     pub companions: HashMap<PathBuf, PathBuf>,
 }
@@ -84,6 +84,19 @@ fn hidden(name: &str, _metadata: &std::fs::Metadata) -> bool {
     name.starts_with('.')
 }
 
+/// What an import never looks into: hidden files and folders, and those a
+/// system keeps on a card or a drive, which can't be read anyway.
+pub fn is_system(entry: &std::fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    if ["System Volume Information", "$RECYCLE.BIN", "lost+found"].iter().any(|s| name.eq_ignore_ascii_case(s)) {
+        return true;
+    }
+    // Windows has the attributes from listing the folder. Elsewhere the name
+    // is enough, without asking the drive about each file.
+    if cfg!(windows) { entry.metadata().is_ok_and(|m| hidden(&name, &m)) } else { name.starts_with('.') }
+}
+
 /// Lists `directory` (`PhotoFolder.listing`). Hidden files, such as a
 /// sidecar's temporary file, are skipped, and so is anything that isn't a
 /// regular file.
@@ -93,7 +106,7 @@ pub fn listing(directory: &Path, pairing: bool) -> io::Result<Listing> {
     for entry in std::fs::read_dir(directory)? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
-        let path = directory.join(&name);
+        let path = entry.path();
         let ext = extension(&path);
         let is_sidecar = ext == sidecar::EXTENSION;
         let photo = IMAGE_EXTENSIONS.contains(&ext.as_str()) || RAW_EXTENSIONS.contains(&ext.as_str());
@@ -111,8 +124,7 @@ pub fn listing(directory: &Path, pairing: bool) -> io::Result<Listing> {
         }
         let file = PhotoFile::new(path, Some(&metadata));
         if is_sidecar {
-            let key = file.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            listing.sidecars.insert(key, file);
+            listing.sidecars.insert(file.path.with_extension(""), file);
         } else {
             listing.photos.push(file);
         }
@@ -122,6 +134,36 @@ pub fn listing(directory: &Path, pairing: bool) -> io::Result<Listing> {
         pair(&mut listing, heifs);
     }
     Ok(listing)
+}
+
+/// Only the files the user chose. Pair within each directory, after selection:
+/// a JPEG chosen without its RAW stays a photograph in its own right.
+pub(crate) fn imported(paths: &BTreeSet<PathBuf>, pairing: bool) -> Listing {
+    let mut folders = BTreeMap::<&Path, Listing>::new();
+    for path in paths {
+        let Some(parent) = path.parent() else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(path) else { continue };
+        if !meta.is_file() || !is_photo(path) {
+            continue;
+        }
+        let listing = folders.entry(parent).or_default();
+        listing.photos.push(PhotoFile::new(path.clone(), Some(&meta)));
+        let sidecar = sidecar::sidecar_path(path);
+        if let Ok(meta) = std::fs::metadata(&sidecar) {
+            listing.sidecars.insert(path.clone(), PhotoFile::new(sidecar, Some(&meta)));
+        }
+    }
+    let mut all = Listing::default();
+    for mut listing in folders.into_values() {
+        listing.photos.sort_by(|a, b| standard_compare(&a.name, &b.name));
+        if pairing {
+            pair(&mut listing, Vec::new());
+        }
+        all.photos.extend(listing.photos);
+        all.companions.extend(listing.companions);
+        all.sidecars.extend(listing.sidecars);
+    }
+    all
 }
 
 /// The name a RAW and its camera picture share: `img_0412` for both
@@ -145,15 +187,14 @@ fn pair(listing: &mut Listing, mut heifs: Vec<PathBuf>) {
     }
     heifs.sort_by(|a, b| standard_compare(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy()));
     let pictures: Vec<PathBuf> = listing.photos.iter().map(|p| p.path.clone()).filter(|p| is_camera_picture(p)).chain(heifs).collect();
-    let mut taken: Vec<PathBuf> = Vec::new();
+    let mut taken = std::collections::HashSet::new();
     for picture in pictures {
         let Some(raw) = raws.get(&stem(&picture)) else { continue };
-        let name = picture.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if listing.companions.contains_key(raw) || listing.sidecars.contains_key(&name) {
+        if listing.companions.contains_key(raw) || listing.sidecars.contains_key(&picture) {
             continue;
         }
         listing.companions.insert(raw.clone(), picture.clone());
-        taken.push(picture);
+        taken.insert(picture);
     }
     if !taken.is_empty() {
         listing.photos.retain(|p| !taken.contains(&p.path));
@@ -311,7 +352,7 @@ mod tests {
         let dir = folder("sidecars", &["b.jpg", "a10.png", "a2.png", "notes.txt", "a2.png.negs", "B.JPG.NEGS", ".a10.png.negs.tmp", "orphan.cr3.negs"]);
         let found = listing(&dir, true).unwrap();
         assert_eq!(found.photos.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["a2.png", "a10.png", "b.jpg"]);
-        let mut sidecars: Vec<&str> = found.sidecars.keys().map(String::as_str).collect();
+        let mut sidecars: Vec<&str> = found.sidecars.keys().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
         sidecars.sort();
         assert_eq!(sidecars, ["B.JPG", "a2.png", "orphan.cr3"]);
         std::fs::remove_dir_all(&dir).unwrap();

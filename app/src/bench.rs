@@ -24,6 +24,11 @@
 //! numbers: long syncs and a busy idle UI thread are what made the window
 //! sluggish and the CPU busy when nothing happened.
 //!
+//! `NEGS_BENCH_TOUR=library` starts without a photograph, on the saved Library
+//! (`imports.json` in the profile): it flings the grid, then scrolls it down
+//! and back up at a steady pace, twice, and adds how many of the photographs on
+//! screen were still grey (`blank_percent`).
+//!
 //! `NEGS_BENCH_TOUR=print` instead walks the photograph view for its
 //! pictures (no timings): the print on its sheet in three themes, a black
 //! border on a black sheet (the light table), cropping and straightening,
@@ -80,6 +85,13 @@ enum Step {
     Theme(ThemeName),
     /// Flings the open grid for `secs`, measured as `phase`.
     GridFling(f64, &'static str),
+    /// Touchpad swipes down the open grid and back for `secs`, as `phase`:
+    /// scroll events at the touchpad's pace, and only the frames they ask for.
+    Swipes(f64, &'static str),
+    /// The open grid down for half of `secs`, then back up, as `phase`.
+    GridPass(f64, &'static str),
+    /// Until the saved Library shows.
+    WaitLibrary,
     /// No frames asked for `secs`: the UI thread's own work, as `phase`.
     Idle(f64, &'static str),
     /// Frames measured as `phase` from here (None stops).
@@ -182,6 +194,13 @@ enum Pointer {
     Up,
 }
 
+/// DIP a second: a steady drag of two fingers.
+const PASS_SPEED: f64 = 1500.0;
+
+pub fn library_tour() -> bool {
+    std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "library")
+}
+
 pub struct Bench {
     out: PathBuf,
     shots: Option<PathBuf>,
@@ -197,6 +216,8 @@ pub struct Bench {
     frame_started: Option<Instant>,
     intervals: BTreeMap<&'static str, Vec<f64>>,
     builds: BTreeMap<&'static str, Vec<f64>>,
+    /// Per phase: photographs on screen over its frames, and those grey.
+    blanks: BTreeMap<&'static str, (usize, usize)>,
     quiet_since: Option<Instant>,
     started: Instant,
     notes: Vec<String>,
@@ -563,6 +584,10 @@ impl Bench {
             }
             return Some(Bench::with_steps(out, shots, steps));
         }
+        if library_tour() {
+            let steps = vec![WaitLibrary, GridFling(6.0, "library_fling"), GridPass(12.0, "library_first"), GridPass(12.0, "library_again"), Swipes(9.0, "library_swipes"), Idle(3.0, "library_idle"), Write];
+            return Some(Bench::with_steps(out, shots, steps));
+        }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "large") {
             // Nothing waits for thumbnails: the point is how the window does
             // while they're coming. Nothing is marked either.
@@ -610,6 +635,7 @@ impl Bench {
             frame_started: None,
             intervals: BTreeMap::new(),
             builds: BTreeMap::new(),
+            blanks: BTreeMap::new(),
             quiet_since: None,
             started: now,
             notes: vec![],
@@ -663,6 +689,12 @@ impl Bench {
         }
     }
 
+    fn count_blanks(&mut self, app: &NegsApp, phase: &'static str) {
+        let (shown, blank) = grid::blanks(app);
+        let entry = self.blanks.entry(phase).or_default();
+        (entry.0, entry.1) = (entry.0 + shown, entry.1 + blank);
+    }
+
     fn next(&mut self) {
         self.at += 1;
         self.step_started = Instant::now();
@@ -681,7 +713,7 @@ impl Bench {
         }
         let in_step = self.step_started.elapsed();
         let Some(step) = self.steps.get(self.at).cloned() else { return };
-        if !matches!(step, Step::Idle(..)) {
+        if !matches!(step, Step::Idle(..) | Step::Swipes(..)) {
             window.request_animation_frame();
         }
         if self.step_frames % 120 == 1 {
@@ -845,6 +877,58 @@ impl Bench {
                 app.theme = crate::theme_gpui::GpuiTheme::from_name(name);
                 self.next();
             }
+            Step::WaitLibrary => {
+                if app.model.browsing_imports() && app.grid.shown && !app.grid.cells.is_empty() {
+                    self.notes.push(format!("library in {:.1} s, {} photographs", self.started.elapsed().as_secs_f64(), app.grid.cells.len()));
+                    self.next();
+                }
+            }
+            Step::Swipes(secs, phase) => {
+                self.count_blanks(app, phase);
+                if self.step_frames == 1 {
+                    self.measure(Some(phase));
+                    let started = Instant::now();
+                    let position = gpui::point(window.viewport_size().width * 0.6, window.viewport_size().height * 0.5);
+                    cx.spawn_in(window, async move |this, cx| {
+                        let mut last = 0.0;
+                        loop {
+                            cx.background_executor().timer(Duration::from_millis(8)).await;
+                            let t = started.elapsed().as_secs_f64();
+                            let y = flung(t, f64::MAX);
+                            let delta = gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px((last - y) as f32)));
+                            last = y;
+                            let sent = cx.update(|window, cx| {
+                                window.dispatch_event(gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent { position, delta, ..Default::default() }), cx);
+                            });
+                            if t >= secs || sent.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = this.update_in(cx, |app, window, _| {
+                            if let Some(bench) = app.bench.as_mut() {
+                                bench.measure(None);
+                                bench.next();
+                            }
+                            window.refresh();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            Step::GridPass(secs, phase) => {
+                if self.step_frames == 1 {
+                    self.measure(Some(phase));
+                }
+                let t = in_step.as_secs_f64();
+                let max = (app.grid.layout.height - app.grid.viewport()).max(0.0);
+                app.grid.set_scroll((PASS_SPEED * t.min(secs - t)).clamp(0.0, max));
+                grid::request_now(app);
+                self.count_blanks(app, phase);
+                if t >= secs {
+                    self.measure(None);
+                    self.next();
+                }
+            }
             Step::GridFling(secs, phase) => {
                 if self.step_frames == 1 {
                     self.measure(Some(phase));
@@ -853,6 +937,7 @@ impl Bench {
                 let max = (app.grid.layout.height - app.grid.viewport()).max(0.0);
                 app.grid.set_scroll(flung(t, max));
                 grid::request_now(app);
+                self.count_blanks(app, phase);
                 if t >= secs {
                     self.measure(None);
                     self.next();
@@ -1267,6 +1352,7 @@ impl Bench {
                     "interval_ms": summary(&mut v),
                     "render_ms": summary(&mut b),
                     "over_25ms": over,
+                    "blank_percent": self.blanks.get(phase).map(|&(shown, blank)| 100.0 * blank as f64 / shown.max(1) as f64),
                     "fps": if values.is_empty() { 0.0 } else { 1000.0 * values.len() as f64 / values.iter().sum::<f64>() },
                 }),
             );

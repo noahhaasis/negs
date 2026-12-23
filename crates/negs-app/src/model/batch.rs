@@ -135,9 +135,10 @@ impl Model {
         self.can_start_batch() && !self.sheet_targets().is_empty()
     }
 
-    /// The sheet's heading: the folder's name.
+    /// Use the selected folder's name, or the whole Library.
     pub fn sheet_heading(&self) -> String {
-        let folder = self.shelf.library.as_ref().map(|l| l.folder().to_path_buf()).unwrap_or_default();
+        let Some(library) = &self.shelf.library else { return String::new() };
+        let Some(folder) = library.single_folder() else { return "Library".into() };
         folder.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
     }
 

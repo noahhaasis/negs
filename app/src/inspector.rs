@@ -19,13 +19,12 @@ use negs_app::model::{Model, Pane, dirty};
 use negs_app::negative::Pick;
 use negs_app::session::SCOPE_HEIGHTS;
 use negs_app::state;
-use negs_app::theme::DISABLED_OPACITY;
 
 use crate::NegsApp;
 use crate::focus::{Look, Stop, WrapPart};
 use crate::marks_gpui::{paint_highlighter, paint_pencil};
 use crate::theme_gpui::{GpuiTheme, scale, tab_tracking};
-use crate::widgets::baseline::{baseline_drop, caps_nudge, label_drop};
+use crate::widgets::baseline::{baseline_drop, label_drop};
 use crate::widgets::color_filter::render_color_filter;
 use crate::widgets::controls::{
     BORDER_COLOR_PRESETS, GUTTER, border_color_hsla, render_actions_row,
@@ -1425,8 +1424,6 @@ fn render_output_foot(
         "Export the selected photographs (Ctrl+Shift+E)"
     };
     let (sum_font, sum_size) = theme.serif_spec(scale::EXPORT_SUMMARY, 400.0, true);
-    let (btn_font, btn_size) = theme.serif_spec(scale::EXPORT_BUTTON, 700.0, false);
-    let btn_nudge = caps_nudge(cx.text_system(), &btn_font, btn_size);
     let lightroom_kinds = app.model.lightroom_kinds();
     let targets = app.model.export_targets().len();
     let ring = &app.inspector.focus;
@@ -1459,29 +1456,11 @@ fn render_output_foot(
             )
         })
         .child({
-            let button = div()
-                .id("inspector-export-btn")
+            let button = crate::widgets::controls::primary_button("inspector-export-btn", export_title, can_export, theme, cx)
                 .tooltip(crate::tooltip::tip(export_tip, theme))
-                .w_full()
-                .h(px(36.0))
-                .rounded(px(3.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.fill)
-                .font(btn_font)
-                .text_size(px(btn_size))
-                .text_color(theme.on_fill)
-                .when(!can_export, |el| el.opacity(DISABLED_OPACITY as f32))
                 .when(can_export, |el| {
-                    el.cursor_pointer()
-                        .hover(|s| s.opacity(0.94))
-                        .active(|s| s.opacity(0.84).mt(px(1.0)))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            crate::export_card::open(this, true, cx);
-                        }))
-                })
-                .child(div().relative().top(px(btn_nudge)).child(export_title));
+                    el.on_click(cx.listener(|this, _, _window, cx| crate::export_card::open(this, true, cx)))
+                });
             match &export_look {
                 Some(look) => look.wrap_wide(button),
                 None => button.into_any_element(),
