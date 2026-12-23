@@ -792,4 +792,35 @@ window.NEGS_I18N.dict = {
     "相对匹配亮度的增减，以挡为单位。随胶片、相纸或预设改变匹配时，它会保留。",
   "Brightens or darkens the scene before the film, in stops. Unlike Negative exposure, the print doesn’t make up for it.":
     "在胶片之前提亮或压暗场景，以挡为单位。与负片曝光不同，放印不会将其补偿回来。",
+
+  // ---- Full Spectrum ----
+  "Full Spectrum": "全光谱",
+  "Full-spectrum optical filter and receiver simulation (320–950 nm) for unfiltered UV/IR camera captures.":
+    "面向无内置截止滤镜紫外/红外拍摄的全光谱光学滤镜与感光介质模拟（320–950 nm）。",
+  "Receiver": "感光介质",
+  "Channel swap (R↔B)": "通道交换 (R↔B)",
+  "IR white balance": "红外白平衡",
+  "IR focus shift (µm)": "红外焦移 (µm)",
+  "Full Spectrum (Clear)": "全光谱（透明）",
+  "UV 360 nm (Bandpass)": "UV 360 nm（带通）",
+  "550 nm (OG550)": "550 nm (OG550)",
+  "590 nm (Super Color IR)": "590 nm（超彩红外）",
+  "665 nm (Enhanced IR)": "665 nm（增强红外）",
+  "720 nm (R72 Standard)": "720 nm（R72 标准）",
+  "850 nm (Deep B&W IR)": "850 nm（深黑白红外）",
+  "IR Chrome": "IR Chrome",
+  "Silicon CMOS (Bayer)": "硅 CMOS（拜耳）",
+  "Kodak Aerochrome 1443": "柯达 Aerochrome 1443",
+  "Kodak HIE (Monochrome)": "柯达 HIE（黑白）",
+  "Rollei IR 400 (Monochrome)": "禄莱 IR 400（黑白）",
+  "Optical glass mounted in front of a full-spectrum sensor or IR film (320–950 nm). UV 360 nm is a narrow UV bandpass; 550–850 nm are Schott/Hoya long-pass filters; IR Chrome pairs visible blue-green with NIR.":
+    "安装在全光谱传感器或红外胶片前的光学玻璃（320–950 nm）。UV 360 nm 为窄带紫外滤镜；550–850 nm 为 Schott/Hoya 长波通滤镜；IR Chrome 结合可见蓝绿光与近红外。",
+  "Spectral sensitivity of the capture medium from 320–950 nm. Silicon CMOS models real Bayer dye convergence in deep NIR; Aerochrome 1443, Kodak HIE and Rollei IR 400 model infrared film emulsions.":
+    "感光介质在 320–950 nm 的光谱灵敏度。硅 CMOS 模拟拜耳滤色片在深近红外处的趋同；Aerochrome 1443、柯达 HIE 和禄莱 IR 400 模拟经典红外胶片乳剂。",
+  "Swaps the red and blue channels after optical filtering — the classic digital IR swap for blue skies and warm foliage.":
+    "在光学滤波后交换红蓝通道——经典的数字红外换色，可获得蓝天与暖色树叶。",
+  "Neutralizes the channel gains so a neutral broadband target stays grey through the chosen filter. Turn off to keep the filter’s raw colour cast.":
+    "平衡各通道增益，使中性宽带目标在所选滤镜下保持灰色。关闭可保留滤镜原始偏色。",
+  "Axial focus shift (µm) scaled by how far the transmitted mean wavelength sits from 550 nm. 0 is apochromatic focus.":
+    "轴向焦移（µm），按透射平均波长偏离 550 nm 的距离缩放。0 表示复消色差对焦。",
 };

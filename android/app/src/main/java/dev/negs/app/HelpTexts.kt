@@ -109,6 +109,18 @@ object HelpTexts {
         "camera.diffusion_filter.bloom_size" to
             "The wide bloom’s radius. 1 is the filter’s own.",
 
+        // Full Spectrum
+        "camera.full_spectrum.filter" to
+            "Optical glass mounted in front of a full-spectrum sensor or IR film (320–950 nm). UV 360 nm is a narrow UV bandpass; 550–850 nm are Schott/Hoya long-pass filters; IR Chrome pairs visible blue-green with NIR.",
+        "camera.full_spectrum.receiver" to
+            "Spectral sensitivity of the capture medium from 320–950 nm. Silicon CMOS models real Bayer dye convergence in deep NIR; Aerochrome 1443, Kodak HIE and Rollei IR 400 model infrared film emulsions.",
+        "camera.full_spectrum.channel_swap" to
+            "Swaps the red and blue channels after optical filtering — the classic digital IR swap for blue skies and warm foliage.",
+        "camera.full_spectrum.ir_white_balance" to
+            "Neutralizes the channel gains so a neutral broadband target stays grey through the chosen filter. Turn off to keep the filter’s raw colour cast.",
+        "camera.full_spectrum.ir_focus_shift_um" to
+            "Axial focus shift (µm) scaled by how far the transmitted mean wavelength sits from 550 nm. 0 is apochromatic focus.",
+
         // Film Curves
         "film_render.density_curves_morph.gamma_factor" to
             "The film’s development contrast. 1 is normal development; higher is like pushing, lower like pulling.",
@@ -299,6 +311,8 @@ object HelpTexts {
             "A coloured glass in front of the lens for black-and-white film. It changes which colours turn light or dark grey, from the film’s own spectral sensitivity, not as a tint.",
         "Lens Diffusion" to
             "A diffusion filter on the camera lens: highlights bloom into a soft halo.",
+        "Full Spectrum" to
+            "Full-spectrum optical filter and receiver simulation (320–950 nm) for unfiltered UV/IR camera captures.",
         "Film Curves" to
             "Shapes how the film develops: its contrast, per layer and per colour.",
         "Grain" to

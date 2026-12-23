@@ -834,8 +834,15 @@ impl spektrafilm_core::exposure_placement::Renderer for Trials {
 fn metered_key(film: &str, params: &RuntimeParams) -> String {
     let io = &params.io;
     let calibration = preview::preview_pipeline_cache_key(film, "", params);
-    serde_json::json!([calibration, params.camera.auto_exposure_method, io.input_color_space, io.input_cctf_decoding, params.settings])
-        .to_string()
+    serde_json::json!([
+        calibration,
+        params.camera.auto_exposure_method,
+        params.camera.full_spectrum,
+        io.input_color_space,
+        io.input_cctf_decoding,
+        params.settings
+    ])
+    .to_string()
 }
 
 /// The calibrated spectral pipeline for these stocks, from the registered
