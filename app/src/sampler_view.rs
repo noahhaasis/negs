@@ -109,6 +109,15 @@ pub fn set_skin_indicator(app: &mut NegsApp, show: bool) {
     app.model.prefs.save();
 }
 
+pub fn zones(prefs: &Preferences) -> bool {
+    prefs.sample_zones
+}
+
+pub fn set_zones(app: &mut NegsApp, show: bool) {
+    app.model.prefs.sample_zones = show;
+    app.model.prefs.save();
+}
+
 /// True when the single-photo canvas is visible and ready for sampling / pins.
 pub fn can_sample(app: &NegsApp) -> bool {
     app.model.source.is_some()
@@ -951,6 +960,35 @@ fn render_skin_bar(
         .into_any_element()
 }
 
+/// The sampled colour's Ansel Adams zone: its numeral on the zone's own grey.
+fn render_zone_tile(id: SharedString, sampled: Option<SampledColor>, theme: &crate::theme_gpui::GpuiTheme) -> AnyElement {
+    let tile = div()
+        .id(id)
+        .w(px(27.0))
+        .h(px(15.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(2.5))
+        .border_1()
+        .border_color(theme.track)
+        .font(theme.ui_font(FontWeight::SEMIBOLD))
+        .text_size(px(10.0))
+        .line_height(px(13.0));
+    let Some(color) = sampled else {
+        return tile.text_color(theme.dim).child("—").into_any_element();
+    };
+    let zone = color.zone();
+    let v = zone.grey();
+    let tip = format!("Zone {}: {} (L {:.1})", zone.numeral(), zone.description(), color.lab[0]);
+    tile.bg(Rgba { r: v, g: v, b: v, a: 1.0 })
+        .text_color(if zone.dark_ink() { gpui::black() } else { gpui::white() })
+        .tooltip(crate::tooltip::tip(tip, theme))
+        .child(zone.numeral())
+        .into_any_element()
+}
+
 fn short_space_tag(space: &str) -> Option<&'static str> {
     match space {
         "sRGB" => None,
@@ -979,6 +1017,7 @@ pub fn render_card(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
     let fmt = format(&app.model.prefs);
     let patch_sz = patch(&app.model.prefs);
     let show_skin = skin_indicator(&app.model.prefs);
+    let show_zones = zones(&app.model.prefs);
     let ui_font = theme.ui_font(FontWeight::NORMAL);
     let ui_med = theme.ui_font(FontWeight::MEDIUM);
     let (hint_font, hint_size) = theme.serif_spec(13.0, 400.0, true);
@@ -1113,6 +1152,13 @@ pub fn render_card(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
                         .child(id.to_string()),
                 )
                 .child(render_channels(sampled))
+                .when(show_zones, |el| {
+                    el.child(render_zone_tile(
+                        SharedString::from(format!("sample-zone-pin-{id}")),
+                        sampled,
+                        theme,
+                    ))
+                })
                 .when(show_skin, |el| {
                     el.child(render_skin_bar(
                         SharedString::from(format!("sample-skin-pin-{id}")),
@@ -1162,6 +1208,9 @@ pub fn render_card(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
                             .child("+"),
                     )
                     .child(render_channels(Some(live)))
+                    .when(show_zones, |el| {
+                        el.child(render_zone_tile(SharedString::from("sample-zone-live"), Some(live), theme))
+                    })
                     .when(show_skin, |el| {
                         el.child(render_skin_bar(
                             SharedString::from("sample-skin-live"),
@@ -1307,6 +1356,7 @@ pub fn render_menu(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
     let active_fmt = format(&app.model.prefs);
     let active_patch = patch(&app.model.prefs);
     let show_skin = skin_indicator(&app.model.prefs);
+    let show_zones = zones(&app.model.prefs);
     let has_pins = !app.sampler.pins.is_empty();
     let (item_font, item_size) = theme.serif_spec(14.5, 400.0, true);
     let check_font = theme.ui_font(FontWeight::MEDIUM);
@@ -1450,6 +1500,38 @@ pub fn render_menu(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
                                     .text_size(px(item_size))
                                     .text_color(if show_skin { paper } else { label })
                                     .child("Skin-tone indicator"),
+                            ),
+                    )
+                    // Ansel Adams zone tile toggle
+                    .child(
+                        div()
+                            .id("sample-menu-zones")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.sampler.menu_open = false;
+                                set_zones(this, !show_zones);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(px(12.0))
+                                    .font(check_font.clone())
+                                    .text_size(px(11.0))
+                                    .text_color(paper)
+                                    .child(if show_zones { "✓" } else { "" }),
+                            )
+                            .child(
+                                div()
+                                    .font(item_font.clone())
+                                    .text_size(px(item_size))
+                                    .text_color(if show_zones { paper } else { label })
+                                    .child("Zones"),
                             ),
                     )
                     // Clear pins action (when any pins exist)

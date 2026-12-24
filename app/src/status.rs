@@ -349,7 +349,7 @@ fn status_tools(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
                 .child(
                     div()
                         .id("status-sample-menu-btn")
-                        .tooltip(crate::tooltip::tip("Sampler format, patch size, and skin-tone indicator", theme))
+                        .tooltip(crate::tooltip::tip("Sampler format, patch size, skin-tone indicator, and zones", theme))
                         .w(px(12.0))
                         .h(px(18.0))
                         .flex()
