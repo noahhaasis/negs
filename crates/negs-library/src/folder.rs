@@ -396,8 +396,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A RAW's camera JPEG (or HEIF) of the same name goes with it, unless
-    /// it has a sidecar of its own; pairing off lists both.
     #[test]
     fn contents_count_pairs_once_and_leave_out_hidden_folders_and_packages() {
         let dir = folder("contents", &["IMG_1.CR3", "IMG_1.jpg", "IMG_2.jpg", "notes.txt", "IMG_2.jpg.negs"]);
@@ -422,6 +420,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A RAW's camera JPEG (or HEIF) of the same name goes with it, unless
+    /// it has a sidecar of its own; pairing off lists both.
     #[test]
     fn camera_jpegs_go_with_their_raws() {
         let names = [
