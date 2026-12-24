@@ -5,8 +5,8 @@
 //! is a copy, which leaves the originals).
 //!
 //! A photograph's files are itself, its `.negs` sidecar (which holds its
-//! duplicates too, so they always travel with it), and its camera picture
-//! with that one's sidecar. All of this blocks: call it off the UI thread.
+//! duplicates too, so they always travel with it), its camera picture with
+//! that one's sidecar, and the `.xmp` other apps keep their edits in. All of this blocks: call it off the UI thread.
 
 use crate::folder::{CAMERA_PICTURE_EXTENSIONS, is_camera_picture, is_raw};
 use crate::sidecar;
@@ -106,6 +106,8 @@ fn volume(_: &Path) -> Option<u64> {
 /// `leaving` are the other photographs going with it.
 fn files_of(photo: &Photo, leaving: &HashSet<&Path>) -> Vec<PathBuf> {
     let mut pictures: Vec<PathBuf> = photo.companion.iter().cloned().collect();
+    // Lightroom's `IMG_1.xmp`, which is about the RAW.
+    let mut xmps: Vec<PathBuf> = Vec::new();
     // A RAW's HEIF that isn't listed (a second camera picture, or pairing is
     // off) goes too, unless another RAW of that name stays behind.
     if is_raw(&photo.photo)
@@ -123,23 +125,36 @@ fn files_of(photo: &Photo, leaving: &HashSet<&Path>) -> Vec<PathBuf> {
                 shared |= !leaving.contains(path.as_path());
             } else if is_camera_picture(&path) && !is_listed(&path) && CAMERA_PICTURE_EXTENSIONS.contains(&extension(&path).as_str()) {
                 heifs.push(path);
+            } else if extension(&path) == XMP {
+                xmps.push(path);
             }
         }
-        if !shared {
+        if shared {
+            xmps.clear();
+        } else {
             heifs.sort();
             pictures.extend(heifs.into_iter().filter(|h| Some(h) != photo.companion.as_ref()));
         }
     }
-    let mut out = Vec::new();
+    let mut out = xmps;
     for file in pictures.iter().chain([&photo.photo]) {
         let sidecar = sidecar::sidecar_path(file);
-        for path in [sidecar, file.clone()] {
+        for path in [sidecar, xmp_beside(file), file.clone()] {
             if fs::symlink_metadata(&path).is_ok() {
                 out.push(path);
             }
         }
     }
     out
+}
+
+const XMP: &str = "xmp";
+
+/// darktable's `IMG_1.CR3.xmp`.
+fn xmp_beside(file: &Path) -> PathBuf {
+    let mut name = file.file_name().unwrap_or_default().to_os_string();
+    name.push(".xmp");
+    file.with_file_name(name)
 }
 
 /// A photograph of its own in the listing, camera picture or not.
@@ -187,6 +202,9 @@ impl There {
             let stem = file.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
             self.names.contains(&name)
                 || (extension(file) != sidecar::EXTENSION && self.names.contains(&format!("{name}.{}", sidecar::EXTENSION)))
+                // A stranger's edits would become this one's.
+                || (extension(file) != XMP && self.names.contains(&format!("{name}.{XMP}")))
+                || (is_raw(file) && self.names.contains(&format!("{stem}.{XMP}")))
                 || (is_raw(file) && self.pictures.contains(&stem))
                 || (is_camera_picture(file) && self.raws.contains(&stem))
         })
@@ -198,6 +216,8 @@ pub fn transfer(photos: &[Photo], destination: &Path, kind: Kind, cancel: &Atomi
     let mut report = Report::default();
     let there = There::read(destination);
     let leaving: HashSet<&Path> = photos.iter().map(|p| p.photo.as_path()).collect();
+    // Two RAWs of one name share their HEIF and `.xmp`: copied once.
+    let mut taken: HashSet<PathBuf> = HashSet::new();
     for (done, photo) in photos.iter().enumerate() {
         progress(Progress { done, photos: photos.len() });
         if cancel.load(Ordering::SeqCst) {
@@ -216,14 +236,18 @@ pub fn transfer(photos: &[Photo], destination: &Path, kind: Kind, cancel: &Atomi
             report.skipped.push((path, Skip::Missing));
             continue;
         }
-        let files = files_of(photo, &leaving);
+        let mut files = files_of(photo, &leaving);
+        files.retain(|f| !taken.contains(f));
         if there.takes(&files) {
             report.skipped.push((path, Skip::AlreadyThere));
             continue;
         }
         let pairs: Vec<(PathBuf, PathBuf)> = files.into_iter().filter_map(|from| from.file_name().map(|n| destination.join(n)).map(|to| (from, to))).collect();
         match group(&pairs, kind, cancel, &mut report.stranded) {
-            Ok(()) => report.arrived.push(Arrived { files: pairs }),
+            Ok(()) => {
+                taken.extend(pairs.iter().map(|p| p.0.clone()));
+                report.arrived.push(Arrived { files: pairs });
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted && cancel.load(Ordering::SeqCst) => {
                 report.cancelled = true;
                 break;
@@ -563,6 +587,34 @@ mod tests {
         assert_eq!(undone.skipped, []);
         assert_eq!(s.names("b"), Vec::<String>::new());
         assert_eq!(s.names("a").len(), 7);
+    }
+
+    #[test]
+    fn other_apps_edits_go_along_and_collide() {
+        let files = ["IMG_1.CR3", "IMG_1.CR3.xmp", "IMG_1.xmp", "IMG_2.CR3", "IMG_2.xmp"];
+        let s = Scratch::new("xmp", &files);
+        let report = s.run(&[("IMG_1.CR3", None)], Kind::Move);
+        assert_eq!(report.skipped, []);
+        assert_eq!(s.names("b"), files[..3]);
+        assert_eq!(s.names("a"), files[3..]);
+        assert_eq!(move_back(&report.arrived, &AtomicBool::new(false), |_| {}).skipped, []);
+        assert_eq!(s.names("a"), files);
+
+        // A stranger's would be read as this photograph's.
+        for theirs in ["IMG_1.xmp", "img_1.cr3.xmp"] {
+            let s = Scratch::new("xmp-taken", &["IMG_1.CR3"]);
+            fs::write(s.path("b").join(theirs), "theirs").unwrap();
+            assert_eq!(s.run(&[("IMG_1.CR3", None)], Kind::Move).skipped.len(), 1, "{theirs}");
+        }
+
+        // Shared by two RAWs of one name: it stays with the one left behind,
+        // and is copied once for both.
+        let s = Scratch::new("xmp-shared", &["IMG_1.CR3", "IMG_1.DNG", "IMG_1.xmp"]);
+        assert_eq!(s.run(&[("IMG_1.CR3", None), ("IMG_1.DNG", None)], Kind::Copy).skipped, []);
+        assert_eq!(s.names("b"), ["IMG_1.CR3", "IMG_1.DNG", "IMG_1.xmp"]);
+        let s = Scratch::new("xmp-stays", &["IMG_1.CR3", "IMG_1.DNG", "IMG_1.xmp"]);
+        assert_eq!(s.run(&[("IMG_1.CR3", None)], Kind::Move).skipped, []);
+        assert_eq!(s.names("a"), ["IMG_1.DNG", "IMG_1.xmp"]);
     }
 
     #[test]
