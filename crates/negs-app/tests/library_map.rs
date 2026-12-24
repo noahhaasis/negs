@@ -137,6 +137,21 @@ fn every_fixture_maps_there_and_back_unchanged() {
 }
 
 #[test]
+fn a_saved_ratios_name_goes_with_a_custom_crop_only() {
+    let mut win = from_library(&defaults().plain_state(), false).unwrap();
+    win.crop.aspect = CropAspect::Custom;
+    win.crop.custom = Size::new(69.5, 56.0);
+    win.crop_name = Some("RB67".into());
+    let lib = to_library(&win);
+    assert_eq!(lib.crop.get("name").as_str(), Some("RB67"));
+    let back = from_library(&lib, false).unwrap();
+    assert_eq!(back, win);
+    assert_eq!(to_library(&back), lib);
+    win.crop.aspect = CropAspect::Square;
+    assert!(to_library(&win).crop.get("name").is_null());
+}
+
+#[test]
 fn editor_state_maps_there_and_back_unchanged() {
     let mut win = from_library(&defaults().plain_state(), false).unwrap();
     win.film = "kodak_portra_400".into();

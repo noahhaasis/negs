@@ -1806,7 +1806,7 @@ impl Model {
         let mut saved = self.state.clone();
         // Include a crop being drawn, without forcing the user to press Done.
         if let Some(session) = &self.crop_session {
-            saved.crop = session.settings();
+            session.put(&mut saved);
         }
         // With a library, the photograph's sidecar keeps its edits.
         let library = self.library_item().is_some_and(|i| i.photo == source);
@@ -2206,10 +2206,11 @@ impl Model {
         if apply {
             let mut previous = self.state.clone();
             previous.crop = session.start.crop;
+            previous.crop_name = session.start.crop_name.clone();
             json::set(&mut previous.params, "io.rotate_cw", rotation);
             json::set(&mut previous.params, state::FLIP, flip);
             let mut next = self.state.clone();
-            next.crop = session.settings();
+            session.put(&mut next);
             if next != previous {
                 self.register_undo(previous, "Crop");
             }
@@ -2359,6 +2360,7 @@ impl Model {
             // Lens corrections are per photograph: on for a new one.
             json::set(&mut self.state.params, state::LENS_CORRECTION, json::get(&self.defaults, state::LENS_CORRECTION).clone());
             self.state.crop = CropSettings::default();
+            self.state.crop_name = None;
             self.state.repairs.clear();
             self.state.dodge_burn.clear();
             self.state.brightness_match = self.new_match();
@@ -2788,7 +2790,7 @@ impl Model {
         self.previews.requests += 1;
         let buffer = engine.directory().join(format!("thumbnail-{}.rgba", self.previews.requests));
         command["preview_path"] = json!(buffer);
-        let (color, rotation, flip) = (self.previews.color.clone(), self.rotation(), self.state.flip());
+        let (color, color_epoch, rotation, flip) = (self.previews.color.clone(), self.previews.color_epoch, self.rotation(), self.state.flip());
         // A stock's tile can stand in for its develop when tried (`try_stock`).
         let stand_in = matches!(target, Target::Stock { .. });
         engine.request(command, engine::timeout_for("thumbnail"), move |result| {
@@ -2800,18 +2802,18 @@ impl Model {
                 Ok(if stand_in { bitmap.keeping(rgba, width, height, wide) } else { bitmap })
             });
             let _ = std::fs::remove_file(&buffer);
-            host::post(move |model: &mut Model| model.thumbnail_finished(target, key, bitmap));
+            host::post(move |model: &mut Model| model.thumbnail_finished(target, key, color_epoch, bitmap));
         });
         changed
     }
 
-    fn thumbnail_finished(&mut self, target: Target, key: previews::Key, bitmap: Result<previews::Bitmap>) {
+    fn thumbnail_finished(&mut self, target: Target, key: previews::Key, color_epoch: u64, bitmap: Result<previews::Bitmap>) {
         self.previews.busy = false;
         if self.closing || !self.prefs.previews {
             return;
         }
-        // The photograph changed meanwhile: drop it, the next pump asks again.
-        if key.generation == self.source_generation {
+        // The photograph or display profile changed meanwhile: drop it, the next pump asks again.
+        if key.generation == self.source_generation && color_epoch == self.previews.color_epoch {
             let bitmap = match bitmap {
                 Ok(bitmap) => Some(Arc::new(bitmap)),
                 // Leave the placeholder; a later edit retries. Don't spin on a failure.
@@ -2828,13 +2830,9 @@ impl Model {
     /// The canvas moved to a monitor with another profile: thumbnails are
     /// made again through it.
     pub fn set_preview_color(&mut self, color: Option<Arc<crate::icc::Transform>>) {
-        let same = match (&self.previews.color, &color) {
-            (Some(a), Some(b)) => a.profile == b.profile,
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
+        if !crate::icc::same_optional(self.previews.color.as_deref(), color.as_deref()) {
             self.previews.color = color;
+            self.previews.color_epoch += 1;
             self.previews.clear();
             self.mark(dirty::PREVIEWS);
         }
@@ -5569,5 +5567,46 @@ mod preset_tests {
         let other = model.papers().into_iter().map(|s| s.id.clone()).find(|id| *id != model.state.paper).unwrap();
         model.choose_paper(&other);
         assert!(!model.tone_curve_current());
+    }
+
+    #[test]
+    fn preview_color_recalibration_clears_tiles_and_drops_stale_inflight_arrivals() {
+        let mut model = Model::new(Preferences::default());
+        model.prefs.previews = true;
+        let p3_colorants = [[0.5151, 0.2920, 0.1571], [0.2412, 0.6922, 0.0666], [-0.0011, 0.0419, 0.7841]];
+        let make_transform = |gamma: f64| {
+            let profile = crate::icc::MatrixProfile {
+                colorants: p3_colorants,
+                curves: [0, 1, 2].map(|_| crate::icc::Curve::Gamma(gamma)),
+            };
+            Arc::new(profile.transform(Path::new("Monitor.icc")).unwrap())
+        };
+        let target = previews::Target::Stock { id: "kodak_portra_400".into(), paper: false };
+        let key = previews::Key { generation: model.source_generation, request: "req".into() };
+        let bmp = || Ok(previews::Bitmap { bgra: vec![0; 16], width: 2, height: 2, source: None });
+
+        model.set_preview_color(Some(make_transform(2.2)));
+        let epoch_v1 = model.previews.color_epoch;
+        model.thumbnail_finished(target.clone(), key.clone(), epoch_v1, bmp());
+        assert!(model.previews.thumb(&target).and_then(|t| t.image.as_ref()).is_some());
+
+        // Same mapping under same path: keeps cached tiles and epoch.
+        model.set_preview_color(Some(make_transform(2.2)));
+        assert_eq!(model.previews.color_epoch, epoch_v1);
+        assert!(model.previews.thumb(&target).and_then(|t| t.image.as_ref()).is_some());
+
+        // Recalibrated under the exact same path ("Monitor.icc"): clears tiles and bumps epoch.
+        model.set_preview_color(Some(make_transform(2.4)));
+        assert_ne!(model.previews.color_epoch, epoch_v1);
+        assert!(model.previews.thumb(&target).is_none());
+
+        // An in-flight tile rendered with the old epoch is dropped on arrival.
+        model.thumbnail_finished(target.clone(), key.clone(), epoch_v1, bmp());
+        assert!(model.previews.thumb(&target).is_none());
+
+        // A tile rendered with the current epoch is accepted.
+        let epoch_v2 = model.previews.color_epoch;
+        model.thumbnail_finished(target.clone(), key, epoch_v2, bmp());
+        assert!(model.previews.thumb(&target).and_then(|t| t.image.as_ref()).is_some());
     }
 }

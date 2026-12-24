@@ -38,6 +38,9 @@
 //! added to it, one rubbed out, dodge, the mask, a gradient, an oval,
 //! before, and the keys, noting the adjustments after each.
 //!
+//! `NEGS_BENCH_TOUR=ratios` works the crop panel's saved ratios by keys:
+//! saves two, edits and deletes one, noting the list and the crop after each.
+//!
 //! `NEGS_BENCH_SHOTS=<dir>`: at named moments (the strip, the grid with
 //! its marks and selection, filtered, halfway through an opening and a
 //! fold held still, other themes) it writes `<dir>/<name>.ready` and holds
@@ -93,6 +96,13 @@ enum Step {
     /// Begin cropping, or end it (applying or not).
     Crop(Option<bool>),
     Straighten(f64),
+    /// Notes the saved crop ratios and which the crop uses.
+    Ratios(&'static str),
+    /// Clicks one of the crop panel's controls.
+    ClickCrop(crate::focus::Stop),
+    /// Clicks the saved ratios' row (None), or right-clicks the `n`th in its
+    /// open list.
+    ClickRatio(Option<usize>),
     ImageOnly(bool),
     UpsideDown(bool),
     /// Compares the first two photographs (or the open one with its
@@ -399,6 +409,68 @@ impl Bench {
             }
             // Escape leaves Retouch when nothing is selected; F9 returns; Return leaves too.
             steps.extend([Press("escape"), Hold(200), Burn("escape"), Press("f9"), Hold(200), Burn("f9"), Press("enter"), Hold(200), Burn("return"), SaveLibrary, Hold(500), Write]);
+            return Some(Bench::with_steps(out, shots, steps));
+        }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "ratios") {
+            let mut steps = vec![WaitLoaded, WaitDeveloped];
+            // After a click, Return applies the crop ("done").
+            use crate::focus::Stop;
+            for (stop, when) in [(Stop::CropAspect(4), "3:2, Return"), (Stop::CropOrient(1), "Portrait, Return"), (Stop::CropFlip, "Flip, Return")] {
+                steps.extend([Crop(None), Hold(200), ClickCrop(stop), Hold(200), Press("enter"), Hold(200), Ratios(when), Crop(Some(false)), Hold(200)]);
+            }
+            // As it was.
+            steps.extend([Crop(None), Hold(200), ClickCrop(Stop::CropFlip), Hold(100), ClickCrop(Stop::CropAspect(0)), Hold(100), Crop(Some(true)), WaitDeveloped]);
+            steps.extend([Crop(None), Hold(500), Shot("ratios-none")]);
+            let press = |steps: &mut Vec<Step>, keys: &[&'static str]| {
+                for key in keys {
+                    steps.extend([Press(key), Hold(60)]);
+                }
+            };
+            // Back from the last control: Flip, Angle, Portrait, Landscape, Custom.
+            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "enter", "tab", "enter", "cmd-a", "6", "9", ".", "5", "tab", "5", "6", "tab"]);
+            steps.extend([Hold(300), Ratios("custom"), Shot("ratios-custom")]);
+            press(&mut steps, &["enter", "R", "B", "6", "7"]);
+            steps.extend([Hold(300), Shot("ratios-naming")]);
+            press(&mut steps, &["enter"]);
+            steps.extend([Hold(300), Ratios("saved"), Shot("ratios-saved")]);
+            // Custom again (its numbers stay), and a name that's taken.
+            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "enter", "tab", "tab", "tab", "enter", "r", "b", "6", "7", "enter"]);
+            steps.extend([Hold(300), Ratios("taken"), Shot("ratios-taken")]);
+            press(&mut steps, &["cmd-a", "R", "Z", "6", "7", "enter"]);
+            steps.extend([Hold(300), Ratios("two of a shape"), Crop(Some(true)), WaitDeveloped, SaveLibrary, Crop(None), Hold(300), Ratios("reopened"), Shot("ratios-reopened")]);
+            // F2 on the second, the one in use: its name kept, its width changed.
+            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "f2", "tab", "7", "0"]);
+            steps.extend([Hold(300), Shot("ratios-editing")]);
+            press(&mut steps, &["enter"]);
+            steps.extend([Hold(300), Ratios("edited"), Crop(Some(false)), Hold(300), Crop(None), Hold(300), Ratios("not applied"), Shot("ratios-not-applied")]);
+            // By mouse: the first moved down, then back up in the list that reopens.
+            steps.extend([ClickRatio(None), Hold(300), ClickRatio(Some(0)), Hold(300), Shot("ratios-menu")]);
+            press(&mut steps, &["down", "down", "enter"]);
+            steps.extend([Hold(300), Ratios("moved down"), Shot("ratios-moved"), ClickRatio(Some(1)), Hold(300)]);
+            press(&mut steps, &["down", "down", "enter", "escape"]);
+            steps.extend([Hold(300), Ratios("moved up")]);
+            // The list: the other one taken, then the first deleted from it.
+            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "enter"]);
+            steps.extend([Hold(300), Shot("ratios-list")]);
+            press(&mut steps, &["down", "enter"]);
+            steps.extend([Hold(300), Ratios("picked"), Theme(ThemeName::PlainDark), Hold(300)]);
+            press(&mut steps, &["enter"]);
+            steps.extend([Hold(300), Shot("ratios-list-plain-dark"), Theme(ThemeName::Darkroom)]);
+            press(&mut steps, &["up", "delete"]);
+            steps.extend([Hold(400), Shot("ratios-delete")]);
+            press(&mut steps, &["enter"]);
+            steps.extend([Hold(400), Ratios("deleted"), Shot("ratios-deleted")]);
+            // By mouse and Return: the first Return takes the lit row, the
+            // second applies the crop.
+            steps.extend([ClickRatio(None), Hold(300)]);
+            press(&mut steps, &["enter", "enter"]);
+            steps.extend([Hold(300), Ratios("applied"), Crop(None), Hold(300)]);
+            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab"]);
+            // The last, in use, deleted: the row goes and the crop is Custom's.
+            press(&mut steps, &["delete"]);
+            steps.push(Hold(400));
+            press(&mut steps, &["enter"]);
+            steps.extend([Hold(400), Ratios("none left"), Shot("ratios-none-left"), Crop(Some(false)), Write]);
             return Some(Bench::with_steps(out, shots, steps));
         }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "look") {
@@ -886,6 +958,39 @@ impl Bench {
                     Some(apply) => app.model.end_crop(apply),
                 }
                 app.after_model_update(cx);
+                self.next();
+            }
+            Step::ClickCrop(stop) => {
+                if let Some(b) = app.inspector.focus.bounds_of(stop) {
+                    let at = b.center();
+                    send(window, cx, vec![pointer(Pointer::Down, at), pointer(Pointer::Up, at)]);
+                }
+                self.next();
+            }
+            Step::ClickRatio(row) => {
+                if let Some(b) = app.inspector.focus.bounds_of(crate::focus::Stop::CropSaved) {
+                    use crate::widgets::menu as dress;
+                    let down = row.map_or(-f32::from(b.size.height) / 2.0, |n| 1.0 + dress::PAD + dress::ROW * (n as f32 + 0.5));
+                    let position = gpui::point(b.origin.x + gpui::px(60.0), b.origin.y + b.size.height + gpui::px(down));
+                    let button = if row.is_some() { gpui::MouseButton::Right } else { gpui::MouseButton::Left };
+                    let modifiers = gpui::Modifiers::default();
+                    let events = vec![
+                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }),
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button, position, modifiers, click_count: 1 }),
+                    ];
+                    send(window, cx, events);
+                }
+                self.next();
+            }
+            Step::Ratios(when) => {
+                let ratios = &app.model.prefs.crop_ratios;
+                let list: Vec<_> = ratios.iter().map(|r| format!("{} {}×{}", r.name, r.width, r.height)).collect();
+                let crop = app.model.crop_session.as_ref().map(|s| {
+                    let shown = s.shown();
+                    let used = s.saved(ratios).map_or(s.aspect.title(), |i| ratios[i].name.as_str());
+                    format!("{used} {}×{}, {:.4}", s.custom.width, s.custom.height, shown.width / shown.height)
+                });
+                self.notes.push(format!("ratios {when}: [{}] crop {}", list.join(", "), crop.unwrap_or("done".into())));
                 self.next();
             }
             Step::Straighten(angle) => {

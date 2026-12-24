@@ -644,6 +644,8 @@ fn mask_picture(model: &Model, lie: &Lie) -> Option<(String, Bounds<Pixels>, Box
             }
         };
         let most = map.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+        let burn_rgb = crate::color_display::srgb_to_surface_f32([MASK_BURN.r, MASK_BURN.g, MASK_BURN.b]);
+        let dodge_rgb = crate::color_display::srgb_to_surface_f32([MASK_DODGE.r, MASK_DODGE.g, MASK_DODGE.b]);
         let mut bgra = vec![0u8; (nx * ny * 4) as usize];
         for y in 0..ny {
             for x in 0..nx {
@@ -654,10 +656,10 @@ fn mask_picture(model: &Model, lie: &Lie) -> Option<(String, Bounds<Pixels>, Box
                     continue;
                 }
                 let s = map[(py_ as u32 * w + px_ as u32) as usize];
-                let ink = if s >= 0.0 { MASK_BURN } else { MASK_DODGE };
+                let ink = if s >= 0.0 { burn_rgb } else { dodge_rgb };
                 let alpha = 0.6 * (s.abs() / most).min(1.0);
                 let o = ((y * nx + x) * 4) as usize;
-                bgra[o..o + 4].copy_from_slice(&[(ink.b * 255.0) as u8, (ink.g * 255.0) as u8, (ink.r * 255.0) as u8, (alpha * 255.0) as u8]);
+                bgra[o..o + 4].copy_from_slice(&[(ink[2] * 255.0) as u8, (ink[1] * 255.0) as u8, (ink[0] * 255.0) as u8, (alpha * 255.0) as u8]);
             }
         }
         crate::color_display::bgra_to_render_image(bgra, nx, ny)

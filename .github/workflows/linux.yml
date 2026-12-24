@@ -15,6 +15,7 @@ on:
       - 'vendor/**'
       - 'scripts/check_native_macos.py'
       - 'docs/linux-*.md'
+      - 'docs/sidecar-fixtures/**'
       - 'assets/negs-icon.*'
 
 permissions:

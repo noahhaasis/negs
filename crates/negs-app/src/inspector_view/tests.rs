@@ -424,6 +424,15 @@ fn summaries_follow_the_first_control_and_the_locale() {
     assert_eq!(row_of(&view, slider("enlarger.print_exposure")).value, "2", "whole numbers drop their decimals");
     f.set("enlarger.print_exposure", json!(1.25));
     assert_eq!(row_of(&f.view(), slider("enlarger.print_exposure")).value, "1,25");
+    // Color Management summarizes the selected spectral upsampler, not the first choice.
+    f.scan_tab = true;
+    f.tab = Tab::Scan;
+    f.all_open = false;
+    assert_eq!(row_of(&f.view(), group("Color Management")).summary, "Hanatos 2025");
+    f.set("io.output_gamut_compress.algorithm", json!("oklch"));
+    assert_eq!(row_of(&f.view(), group("Color Management")).summary, "Hanatos 2025");
+    f.set(state::UPSAMPLING, json!("athanor2027"));
+    assert_eq!(row_of(&f.view(), group("Color Management")).summary, "Athanor 2027");
 }
 
 #[test]

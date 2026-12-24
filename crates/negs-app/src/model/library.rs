@@ -514,7 +514,7 @@ impl Model {
         // sidecar keeps the edit from before it until one is kept (`end_tray`).
         let mut state = self.previews.tray.as_ref().map_or_else(|| self.state.clone(), |t| t.before.clone());
         if let Some(session) = &self.crop_session {
-            state.crop = session.settings();
+            session.put(&mut state);
         }
         library.edit(map::to_library(&state));
     }

@@ -98,7 +98,15 @@ on Linux. One change: `src/sys/mod.rs` uses `ENODATA` on Linux and Android.
 `resources`, `tests`, the licence and README. Left out: `examples` (4.7 MB of
 sample code and images) and their `[[example]]` entries in `Cargo.toml`.
 
-Five changes, each marked `Negs:`.
+Six changes, each marked `Negs:`.
+
+In `src/platform/mac/{metal_renderer.rs,shaders.metal,text_system.rs}`: tag
+the `CAMetalLayer` with `kCGColorSpaceDisplayP3` after `set_pixel_format`
+(which otherwise implicitly sets `kCGColorSpaceSRGB` and caused macOS to
+convert Negs' colour-managed canvas a second time while clipping wide-gamut
+previews to sRGB), convert GPUI's sRGB UI colours (`hsla_to_rgba` and Oklab
+gradients) into Display P3 in the Metal shader so chrome stays accurate, and
+rasterise colour emoji into Display P3.
 
 In `src/platform/linux/wayland/window.rs`: a
 Wayland window goes back to its floating size when the compositor un-tiles

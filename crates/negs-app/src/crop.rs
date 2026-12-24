@@ -602,6 +602,50 @@ pub fn inscribe(rect: Rect, angle: f64, photo: Size) -> Rect {
     Rect::new(middle.x - size.width / 2.0, middle.y - size.height / 2.0, size.width, size.height)
 }
 
+/// A ratio the user saved under a name (`Preferences::crop_ratios`), a
+/// camera's film gate say. A photograph cropped with one keeps the numbers as
+/// a custom ratio, and the name only to say which it was: editing or deleting
+/// the saved ratio never changes the photograph.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedRatio {
+    pub name: String,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl SavedRatio {
+    pub const MAX_NAME: usize = 60;
+
+    /// The same shape as `size`, lying or standing.
+    pub fn fits(&self, size: Size) -> bool {
+        let long = |w: f64, h: f64| w.max(h) / w.min(h);
+        let (a, b) = (long(self.width, self.height), long(size.width, size.height));
+        a.is_finite() && b.is_finite() && (a / b - 1.0).abs() < 1e-6
+    }
+
+    /// Why `name` can't name a ratio of `ratios` (other than the one at
+    /// `except`, being edited), or None.
+    pub fn problem(name: &str, ratios: &[SavedRatio], except: Option<usize>) -> Option<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Some("Enter a name.".into());
+        }
+        if name.chars().count() > Self::MAX_NAME {
+            return Some(format!("Use at most {} characters.", Self::MAX_NAME));
+        }
+        let taken = |r: &SavedRatio| r.name.to_lowercase() == name.to_lowercase();
+        ratios.iter().enumerate().any(|(i, r)| Some(i) != except && taken(r)).then(|| format!("There’s already a ratio named “{name}”."))
+    }
+}
+
+/// The saved ratio a custom crop of `custom` called `name` shows as: the one
+/// of that name if it still has that shape, else the first with the shape.
+/// None once it was deleted or edited: the crop shows as Custom.
+pub fn saved_ratio(ratios: &[SavedRatio], custom: Size, name: Option<&str>) -> Option<usize> {
+    let named = ratios.iter().position(|r| Some(r.name.as_str()) == name && r.fits(custom));
+    named.or_else(|| ratios.iter().position(|r| r.fits(custom)))
+}
+
 /// A flip mirrors the straightening: clockwise as shown is anticlockwise
 /// on the unflipped photograph.
 fn mirrored(angle: f64, flip: bool) -> f64 {
@@ -617,6 +661,11 @@ pub struct CropSession {
     /// The locked ratio is taller than wide (for presets; custom uses its sides).
     pub portrait: bool,
     pub custom: Size,
+    /// The saved ratio `custom` came from, by name.
+    pub ratio_name: Option<String>,
+    /// Custom itself was chosen, or its numbers typed: it shows as Custom
+    /// even when a saved ratio has the same shape.
+    pub own_ratio: bool,
     /// Degrees clockwise as shown: `CropSettings::angle`, the other way
     /// round on a flipped photograph.
     pub angle: f64,
@@ -640,6 +689,7 @@ pub struct CropSession {
 impl CropSession {
     pub fn new(start: crate::state::EditState, photo: Size, rotation: i32, flip: bool) -> Self {
         let settings = start.crop;
+        let ratio_name = start.crop_name.clone();
         let shown = CropSettings::shown(settings.rect, rotation, flip);
         let portrait = shown.height * photo.height > shown.width * photo.width;
         let mut custom = settings.custom;
@@ -651,6 +701,8 @@ impl CropSession {
             aspect: settings.aspect,
             portrait,
             custom,
+            ratio_name,
+            own_ratio: false,
             angle: mirrored(settings.angle, flip),
             photo,
             rotation,
@@ -671,6 +723,34 @@ impl CropSession {
         // Within a thousandth of the whole photograph is no crop.
         let whole = unit.x.abs() < 1e-3 && unit.y.abs() < 1e-3 && (unit.max_x() - 1.0).abs() < 1e-3 && (unit.max_y() - 1.0).abs() < 1e-3;
         CropSettings { rect: if whole { Rect::UNIT } else { unit }, aspect: self.aspect, custom: self.custom, angle: 0.0 }
+    }
+
+    /// Puts the crop into `state`, with the name of the saved ratio it uses.
+    pub fn put(&self, state: &mut crate::state::EditState) {
+        state.crop = self.settings();
+        state.crop_name = self.ratio_name.clone().filter(|_| self.aspect == CropAspect::Custom);
+    }
+
+    /// The saved ratio being used, by its place in `ratios`; None for every
+    /// other ratio, Custom too.
+    pub fn saved(&self, ratios: &[SavedRatio]) -> Option<usize> {
+        if self.aspect != CropAspect::Custom || self.own_ratio {
+            return None;
+        }
+        saved_ratio(ratios, self.custom, self.ratio_name.as_deref())
+    }
+
+    /// Crops to a saved ratio, lying or standing as the crop is now.
+    pub fn choose_saved(&mut self, ratio: &SavedRatio) {
+        let portrait = self.orientation_portrait();
+        let side = |v: f64| v.clamp(0.1, 1000.0);
+        let size = Size::new(side(ratio.width), side(ratio.height));
+        self.custom = if (size.height > size.width) != portrait { size.swapped() } else { size };
+        self.portrait = portrait;
+        self.aspect = CropAspect::Custom;
+        self.ratio_name = Some(ratio.name.clone());
+        self.own_ratio = false;
+        self.refit();
     }
 
     pub fn modified(&self) -> bool {
@@ -727,7 +807,13 @@ impl CropSession {
     }
 
     pub fn choose(&mut self, aspect: CropAspect) {
+        // From a saved ratio or Custom, the next keeps its orientation.
+        if self.aspect == CropAspect::Custom && self.custom.width != self.custom.height {
+            self.portrait = self.custom.height > self.custom.width;
+        }
         self.aspect = aspect;
+        self.ratio_name = None;
+        self.own_ratio = aspect == CropAspect::Custom;
         if aspect == CropAspect::Original {
             self.portrait = self.photo.height > self.photo.width;
         }
@@ -752,12 +838,16 @@ impl CropSession {
         if let Some(height) = height {
             self.custom.height = height.clamp(0.1, 1000.0);
         }
+        self.ratio_name = None;
+        self.own_ratio = true;
         self.refit();
     }
 
     pub fn reset(&mut self) {
         self.rect = Rect::UNIT;
         self.aspect = CropAspect::Original;
+        self.ratio_name = None;
+        self.own_ratio = false;
         self.angle = 0.0;
         self.portrait = self.photo.height > self.photo.width;
     }
@@ -972,11 +1062,76 @@ mod tests {
         assert_eq!(crop.size_of(Size::new(1000.0, 800.0)), Size::new(500.0, 200.0));
     }
 
+    fn ratio(name: &str, width: f64, height: f64) -> SavedRatio {
+        SavedRatio { name: name.into(), width, height }
+    }
+
+    #[test]
+    fn a_saved_ratio_crops_as_a_custom_one_and_keeps_its_name() {
+        let ratios = [ratio("Hasselblad", 55.75, 55.5), ratio("RB67", 69.5, 56.0), ratio("RZ67", 56.0, 69.5)];
+        let mut session = CropSession::new(EditState::default(), Size::new(600.0, 400.0), 0, false);
+        session.choose_saved(&ratios[2]);
+        // Lying, as the photograph is.
+        assert_eq!((session.custom, session.saved(&ratios)), (Size::new(69.5, 56.0), Some(2)));
+        assert!((session.shown().width / session.shown().height - 69.5 / 56.0).abs() < 1e-9);
+        session.orient(true);
+        assert_eq!((session.custom, session.saved(&ratios)), (Size::new(56.0, 69.5), Some(2)));
+        let mut state = EditState::default();
+        session.put(&mut state);
+        assert_eq!((state.crop.aspect, state.crop_name.as_deref()), (CropAspect::Custom, Some("RZ67")));
+        // Cropped again: the name tells it from the RB67.
+        let again = CropSession::new(state.clone(), Size::new(600.0, 400.0), 0, false);
+        assert_eq!(again.saved(&ratios), Some(2));
+        // Another ratio leaves the name behind, and stays standing.
+        session.choose(CropAspect::ThreeTwo);
+        session.put(&mut state);
+        assert!(session.portrait);
+        assert_eq!((session.saved(&ratios), state.crop_name), (None, None));
+    }
+
+    #[test]
+    fn an_edited_or_deleted_saved_ratio_leaves_the_crop_custom() {
+        let gates = [ratio("RB67", 69.5, 56.0), ratio("RZ67", 69.5, 56.0)];
+        let custom = Size::new(56.0, 69.5);
+        assert_eq!(saved_ratio(&gates, custom, Some("RZ67")), Some(1));
+        // Without its name, or that name gone: the first of the shape.
+        assert_eq!(saved_ratio(&gates, custom, None), Some(0));
+        assert_eq!(saved_ratio(&gates[..1], custom, Some("RZ67")), Some(0));
+        // Edited: the photograph has the old numbers.
+        assert_eq!(saved_ratio(&[ratio("RZ67", 70.0, 56.0)], custom, Some("RZ67")), None);
+        assert_eq!(saved_ratio(&[], custom, Some("RZ67")), None);
+        assert_eq!(saved_ratio(&[ratio("broken", 0.0, 0.0)], custom, Some("broken")), None);
+    }
+
+    #[test]
+    fn custom_stays_custom_when_its_numbers_are_a_saved_ratios() {
+        let gates = [ratio("RB67", 69.5, 56.0)];
+        let mut session = CropSession::new(EditState::default(), Size::new(600.0, 400.0), 0, false);
+        session.choose_saved(&gates[0]);
+        session.choose(CropAspect::Custom);
+        assert_eq!((session.custom, session.saved(&gates)), (Size::new(69.5, 56.0), None));
+        session.choose_saved(&gates[0]);
+        session.set_custom(Some(70.0), None);
+        assert_eq!((session.saved(&gates), session.ratio_name), (None, None));
+    }
+
+    #[test]
+    fn saved_ratios_need_names_of_their_own() {
+        let gates = [ratio("RB67", 69.5, 56.0), ratio("XPan", 65.0, 24.0)];
+        assert_eq!(SavedRatio::problem("M6", &gates, None), None);
+        assert!(SavedRatio::problem("  ", &gates, None).is_some());
+        assert!(SavedRatio::problem(" rb67 ", &gates, None).is_some());
+        assert_eq!(SavedRatio::problem("RB67", &gates, Some(0)), None);
+        assert!(SavedRatio::problem("RB67", &gates, Some(1)).is_some());
+        assert!(SavedRatio::problem(&"x".repeat(61), &gates, None).is_some());
+    }
+
     #[test]
     fn crop_edits_do_not_change_the_rendered_state() {
         let mut state = EditState::default();
         let rendered = state.rendered();
         state.crop = CropSettings { rect: Rect::new(0.0, 0.0, 0.5, 0.5), ..Default::default() };
+        state.crop_name = Some("RB67".into());
         assert_eq!(state.rendered(), rendered);
     }
 

@@ -23,6 +23,9 @@ pub struct EditState {
     /// Trims the developed photograph; not part of the render.
     #[serde(default)]
     pub crop: CropSettings,
+    /// The saved ratio a custom crop was drawn with, by name (`SavedRatio`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_name: Option<String>,
     /// Prep › Match camera brightness: present while it's on. Sessions from
     /// before it read as off and keep their exposure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +84,7 @@ impl Default for EditState {
             limit_preview: false,
             border: BorderSettings::default(),
             crop: CropSettings::default(),
+            crop_name: None,
             brightness_match: None,
             roll: None,
             repairs: vec![],
@@ -97,6 +101,7 @@ impl PartialEq for EditState {
             && self.limit_preview == other.limit_preview
             && self.border == other.border
             && self.crop == other.crop
+            && self.crop_name == other.crop_name
             && self.brightness_match == other.brightness_match
             && self.roll == other.roll
             && self.repairs == other.repairs
@@ -173,6 +178,7 @@ impl EditState {
         let mut state = self.clone();
         state.border = BorderSettings::default();
         state.crop = CropSettings::default();
+        state.crop_name = None;
         state.brightness_match = None;
         if size_mode(&self.params) == SizeMode::LongestSide && self.crop.cropped() {
             state.crop.rect.width = self.crop.rect.width;

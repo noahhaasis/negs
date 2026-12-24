@@ -13,6 +13,7 @@ use cocoa::{
 };
 
 use core_foundation::base::TCFType;
+use core_graphics::color_space::{CGColorSpace, kCGColorSpaceDisplayP3};
 use core_video::{
     metal_texture::CVMetalTextureGetTexture, metal_texture_cache::CVMetalTextureCache,
     pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
@@ -142,6 +143,14 @@ impl MetalRenderer {
         let layer = metal::MetalLayer::new();
         layer.set_device(&device);
         layer.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+        // Negs: tag the Metal layer Display P3 after set_pixel_format (which
+        // otherwise implicitly sets kCGColorSpaceSRGB), so macOS converts once
+        // from Display P3 to the active monitor and wide-gamut previews work.
+        unsafe {
+            if let Some(p3) = CGColorSpace::create_with_name(kCGColorSpaceDisplayP3) {
+                let _: () = msg_send![&*layer, setColorspace: p3.as_ptr()];
+            }
+        }
         layer.set_opaque(false);
         layer.set_maximum_drawable_count(3);
         unsafe {

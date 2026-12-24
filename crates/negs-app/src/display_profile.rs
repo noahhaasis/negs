@@ -92,18 +92,23 @@ pub enum Automatic {
     Desktop(Desktop),
     /// The Wayland compositor's preferred image description for the window.
     Compositor(Preferred),
+    /// macOS: GPUI's `CAMetalLayer` is tagged Display P3, so the canvas always
+    /// converts to Display P3 and macOS converts once to the physical display
+    /// (named here for the status line, if known).
+    MacOs(Option<String>),
 }
 
 /// What happens to the canvas after Negs has converted it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Downstream {
-    /// Nothing: macOS, Windows, X11, and a Wayland compositor that says
+    /// Nothing: Windows, X11, and a Wayland compositor that says
     /// the display is sRGB.
     Nothing,
     /// The compositor may convert again: XWayland, or Wayland without
     /// `wp_color_management_v1`.
     MayConvert,
-    /// The compositor converts the window to a display it says isn't sRGB.
+    /// The OS/compositor converts the window to the display (macOS Core
+    /// Animation, or a Wayland compositor whose display isn't sRGB).
     Converts,
 }
 
@@ -154,6 +159,13 @@ fn resolve_automatic(automatic: Automatic) -> Resolved {
         Automatic::Desktop(Desktop::Wayland) => (None, "sRGB: on Wayland the monitor’s profile is the desktop’s to apply".into()),
         Automatic::Desktop(Desktop::XWayland) => (None, "sRGB: under XWayland the monitor’s profile is the desktop’s to apply".into()),
         Automatic::Compositor(preferred) => (None, describe_preferred(&preferred)),
+        Automatic::MacOs(display) => {
+            let line = match display.filter(|n| !n.is_empty()) {
+                Some(name) => format!("Display P3, which macOS converts to {name}"),
+                None => "Display P3, which macOS converts for this display".into(),
+            };
+            (Some(icc::display_p3_transform()), line)
+        }
     };
     Resolved { transform, line, note: None }
 }
@@ -534,5 +546,17 @@ mod tests {
         assert_eq!(rect_at(&rects, (3000, 100)), Some(1));
         assert_eq!(rect_at(&rects, (-50, 2000)), Some(0));
         assert_eq!(rect_at(&[], (0, 0)), None);
+    }
+
+    #[test]
+    fn macos_uses_display_p3_and_names_the_monitor() {
+        let r = resolve(&Choice::Automatic, Downstream::Converts, || Automatic::MacOs(Some("Color LCD".into())));
+        assert!(r.transform.as_ref().is_some_and(|t| t.same_mapping(&icc::display_p3_transform())));
+        assert_eq!(r.line, "Display P3, which macOS converts to Color LCD");
+        assert_eq!(r.note, None);
+
+        let r = resolve(&Choice::Automatic, Downstream::Converts, || Automatic::MacOs(None));
+        assert!(r.transform.is_some());
+        assert_eq!(r.line, "Display P3, which macOS converts for this display");
     }
 }

@@ -38,16 +38,38 @@ pub struct DisplayColorProfile {
 
 impl Default for DisplayColorProfile {
     fn default() -> Self {
-        Self {
-            transform: None,
-            label: "sRGB".to_string(),
-            note: None,
-            display_key: 0,
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                transform: Some(macos_display_p3()),
+                label: "Display P3".to_string(),
+                note: None,
+                display_key: 0,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                transform: None,
+                label: "sRGB".to_string(),
+                note: None,
+                display_key: 0,
+            }
         }
     }
 }
 
+/// Shared constant sRGB → Display P3 transform used on macOS (the Metal layer
+/// is tagged `kCGColorSpaceDisplayP3` and Core Animation converts once to the
+/// physical display).
+#[cfg(target_os = "macos")]
+pub fn macos_display_p3() -> Arc<icc::Transform> {
+    static P3: std::sync::OnceLock<Arc<icc::Transform>> = std::sync::OnceLock::new();
+    P3.get_or_init(|| Arc::new(icc::display_p3_transform())).clone()
+}
+
 /// The window's native handle, as far as colour goes.
+#[cfg(not(target_os = "macos"))]
 enum NativeWindow {
     #[cfg(windows)]
     Win32(windows::Win32::Foundation::HWND),
@@ -61,7 +83,7 @@ enum NativeWindow {
     Other,
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 fn native_window(_window: &Window, _cx: &App) -> NativeWindow {
     NativeWindow::Other
 }
@@ -147,70 +169,108 @@ pub fn display_key(window: &Window, cx: &App) -> u64 {
 
 /// The canvas' profile for `window`, as `choice` (the setting) says.
 pub fn active_display_profile(window: &Window, cx: &App, choice: &display_profile::Choice) -> DisplayColorProfile {
-    use display_profile::{Automatic, Downstream, Found, Source};
+    use display_profile::{Automatic, Downstream};
     let display_id = window.display(cx).map(|d| u32::from(d.id()));
     let display_key = display_key(window, cx);
-    let native = native_window(window, cx);
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut downstream = Downstream::Nothing;
-    let automatic: Box<dyn FnOnce() -> Automatic> = match native {
-        #[cfg(windows)]
-        NativeWindow::Win32(hwnd) => Box::new(move || {
-            let found = icc::monitor_profile(hwnd)
-                .and_then(|path| Some((std::fs::read(&path).ok()?, path)))
-                .or_else(negs_app::platform::monitor_icc_profile_bytes);
-            match found {
-                Some((bytes, path)) => Automatic::Found(Found { bytes, path, source: Source::Windows }),
-                None => Automatic::Nothing,
-            }
-        }),
-        #[cfg(target_os = "linux")]
-        NativeWindow::X11(xid) => match x11_output(window, xid) {
-            Some(output) => {
-                if output.xwayland {
-                    downstream = Downstream::MayConvert;
-                }
-                Box::new(move || negs_app::platform::x11_icc::automatic(&output))
-            }
-            None => Box::new(|| Automatic::Nothing),
-        },
-        #[cfg(target_os = "linux")]
-        // With wp_color_management_v1 the compositor says what the display
-        // is. The canvas stays sRGB: the Vulkan driver tags the surface
-        // sRGB and the compositor converts it (see wayland_cm).
-        NativeWindow::Wayland => match crate::wayland_cm::described(window).and_then(|d| d.preferred) {
-            Some(preferred) => {
-                downstream = display_profile::downstream_of(&preferred);
-                Box::new(move || Automatic::Compositor(preferred))
-            }
-            None => {
-                downstream = Downstream::MayConvert;
-                Box::new(|| Automatic::Desktop(display_profile::Desktop::Wayland))
-            }
-        },
-        #[cfg(target_os = "linux")]
-        NativeWindow::XWayland => {
-            downstream = Downstream::MayConvert;
-            Box::new(|| Automatic::Desktop(display_profile::Desktop::XWayland))
+
+    // macOS: GPUI's CAMetalLayer is tagged kCGColorSpaceDisplayP3, so the app
+    // always encodes its canvas in Display P3 and macOS converts once to the
+    // active monitor's profile (including built-in Color LCD, external sRGB or
+    // custom calibrated displays configured in System Settings › Displays).
+    // Any stored pre-fix `srgb` or file preference migrates automatically.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = choice;
+        let display_name = match display_id {
+            Some(id) => negs_app::platform::monitor_icc_profile_bytes_for_display(id),
+            None => negs_app::platform::monitor_icc_profile_bytes(),
         }
-        _ => Box::new(move || {
-            let loaded = match display_id {
-                Some(id) => negs_app::platform::monitor_icc_profile_bytes_for_display(id),
-                None => negs_app::platform::monitor_icc_profile_bytes(),
-            };
-            let source = if cfg!(windows) { Source::Windows } else { Source::MacOs };
-            match loaded {
-                Some((bytes, path)) => Automatic::Found(Found { bytes, path, source }),
-                None => Automatic::Nothing,
+        .and_then(|(bytes, path)| {
+            icc::profile_name(&bytes).or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        });
+        let resolved = display_profile::resolve(
+            &display_profile::Choice::Automatic,
+            Downstream::Converts,
+            || Automatic::MacOs(display_name),
+        );
+        return DisplayColorProfile {
+            transform: Some(macos_display_p3()),
+            label: resolved.line,
+            note: resolved.note,
+            display_key,
+        };
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        use display_profile::{Found, Source};
+        let native = native_window(window, cx);
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut downstream = Downstream::Nothing;
+        let automatic: Box<dyn FnOnce() -> Automatic> = match native {
+            #[cfg(windows)]
+            NativeWindow::Win32(hwnd) => Box::new(move || {
+                let found = icc::monitor_profile(hwnd)
+                    .and_then(|path| Some((std::fs::read(&path).ok()?, path)))
+                    .or_else(negs_app::platform::monitor_icc_profile_bytes);
+                match found {
+                    Some((bytes, path)) => Automatic::Found(Found { bytes, path, source: Source::Windows }),
+                    None => Automatic::Nothing,
+                }
+            }),
+            #[cfg(target_os = "linux")]
+            NativeWindow::X11(xid) => match x11_output(window, xid) {
+                Some(output) => {
+                    if output.xwayland {
+                        downstream = Downstream::MayConvert;
+                    }
+                    Box::new(move || negs_app::platform::x11_icc::automatic(&output))
+                }
+                None => Box::new(|| Automatic::Nothing),
+            },
+            #[cfg(target_os = "linux")]
+            // With wp_color_management_v1 the compositor says what the display
+            // is. The canvas stays sRGB: the Vulkan driver tags the surface
+            // sRGB and the compositor converts it (see wayland_cm).
+            NativeWindow::Wayland => match crate::wayland_cm::described(window).and_then(|d| d.preferred) {
+                Some(preferred) => {
+                    downstream = display_profile::downstream_of(&preferred);
+                    Box::new(move || Automatic::Compositor(preferred))
+                }
+                None => {
+                    downstream = Downstream::MayConvert;
+                    Box::new(|| Automatic::Desktop(display_profile::Desktop::Wayland))
+                }
+            },
+            #[cfg(target_os = "linux")]
+            NativeWindow::XWayland => {
+                downstream = Downstream::MayConvert;
+                Box::new(|| Automatic::Desktop(display_profile::Desktop::XWayland))
             }
-        }),
-    };
-    let resolved = display_profile::resolve(choice, downstream, automatic);
-    DisplayColorProfile {
-        transform: resolved.transform.map(Arc::new),
-        label: resolved.line,
-        note: resolved.note,
-        display_key,
+            _ => Box::new(move || {
+                let loaded = match display_id {
+                    Some(id) => negs_app::platform::monitor_icc_profile_bytes_for_display(id),
+                    None => negs_app::platform::monitor_icc_profile_bytes(),
+                };
+                let source = if cfg!(windows) { Source::Windows } else { Source::MacOs };
+                match loaded {
+                    Some((bytes, path)) => Automatic::Found(Found { bytes, path, source }),
+                    None => Automatic::Nothing,
+                }
+            }),
+        };
+        let resolved = display_profile::resolve(choice, downstream, automatic);
+        DisplayColorProfile {
+            transform: resolved.transform.map(Arc::new),
+            label: resolved.line,
+            note: resolved.note,
+            display_key,
+        }
     }
 }
 
@@ -314,10 +374,67 @@ pub fn color_manage_srgb_to_bgra(rgb8: [u8; 3], cm: Option<&icc::Transform>) -> 
 }
 
 /// Converts a color-managed sRGB border color to GPUI `Hsla` (for zoomed-in mat backgrounds).
+///
+/// On macOS, GPUI's Metal shader converts `Hsla` from sRGB to Display P3, so
+/// returning plain sRGB avoids converting twice.
 pub fn color_manage_border_hsla(color: BorderColor, cm: Option<&icc::Transform>) -> gpui::Hsla {
-    let bgra = color_manage_srgb_to_bgra(color.0, cm);
-    let hex = ((bgra[2] as u32) << 16) | ((bgra[1] as u32) << 8) | (bgra[0] as u32);
-    gpui::rgb(hex).into()
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cm;
+        let hex = ((color.0[0] as u32) << 16) | ((color.0[1] as u32) << 8) | (color.0[2] as u32);
+        gpui::rgb(hex).into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let bgra = color_manage_srgb_to_bgra(color.0, cm);
+        let hex = ((bgra[2] as u32) << 16) | ((bgra[1] as u32) << 8) | (bgra[0] as u32);
+        gpui::rgb(hex).into()
+    }
+}
+
+/// Converts a non-linear sRGB `[0..1]` UI colour to the GPUI surface's native
+/// RGB encoding for bitmaps (`RenderImage`) that bypass GPUI's `hsla_to_rgba`
+/// shader (e.g., mark sprites, dodge/burn masks).
+/// On macOS this converts sRGB → Display P3; elsewhere it is identity.
+#[inline]
+pub fn srgb_to_surface_f32(rgb: [f32; 3]) -> [f32; 3] {
+    #[cfg(target_os = "macos")]
+    {
+        let lin = [srgb_decode(rgb[0].clamp(0.0, 1.0)), srgb_decode(rgb[1].clamp(0.0, 1.0)), srgb_decode(rgb[2].clamp(0.0, 1.0))];
+        let m = icc::SRGB_TO_DISPLAY_P3;
+        [
+            srgb_encode(m[0][0] * lin[0] + m[0][1] * lin[1] + m[0][2] * lin[2]),
+            srgb_encode(m[1][0] * lin[0] + m[1][1] * lin[1] + m[1][2] * lin[2]),
+            srgb_encode(m[2][0] * lin[0] + m[2][1] * lin[1] + m[2][2] * lin[2]),
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        rgb
+    }
+}
+
+/// Converts an 8-bit sRGB UI pixel + alpha to BGRA8 in the GPUI surface's
+/// native encoding (Display P3 on macOS, sRGB elsewhere), preserving `alpha`.
+#[inline]
+pub fn srgb_to_surface_bgra8(rgb: [u8; 3], alpha: u8) -> [u8; 4] {
+    #[cfg(target_os = "macos")]
+    {
+        if alpha == 0 {
+            return [0, 0, 0, 0];
+        }
+        let p3 = srgb_to_surface_f32([rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0]);
+        [
+            (p3[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (p3[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (p3[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            alpha,
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        [rgb[2], rgb[1], rgb[0], alpha]
+    }
 }
 
 /// Computes the oriented, cropped dimensions `(width, height)` in source pixels.
@@ -1474,6 +1591,22 @@ mod tests {
         }
         let solid = BorderSettings { enabled: true, ..Default::default() };
         assert!(prepare_film_frame_overlay(solid, "", 600, 400, 300, 200, &data, None).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_surface_helpers_convert_srgb_to_p3_and_preserve_alpha_and_greys() {
+        let red = srgb_to_surface_bgra8([255, 0, 0], 180);
+        assert_eq!(red, [35, 51, 234, 180]);
+        let green = srgb_to_surface_bgra8([0, 255, 0], 255);
+        assert_eq!(green, [76, 251, 117, 255]);
+        let blue = srgb_to_surface_bgra8([0, 0, 255], 90);
+        assert_eq!(blue, [245, 0, 0, 90]);
+        for g in 0..=255u8 {
+            assert_eq!(srgb_to_surface_bgra8([g, g, g], 200), [g, g, g, 200], "grey {g} shifted");
+        }
+        // DisplayColorProfile::default() must never be None on macOS.
+        assert!(DisplayColorProfile::default().transform.is_some());
     }
 }
 

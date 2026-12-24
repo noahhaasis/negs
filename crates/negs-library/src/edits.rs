@@ -131,7 +131,8 @@ fn pair_json([a, b]: [f64; 2]) -> Json {
 }
 
 /// The crop as `CropSettings` decodes it and encodes it again: every field
-/// there and of its type, others dropped.
+/// there and of its type, others dropped. `name`, the saved ratio a custom
+/// crop was drawn with, may be missing.
 fn decode_crop(crop: &Json) -> Option<Json> {
     let rect = crop.get("rect").as_array()?;
     let (origin, size) = (pair(rect.first()?)?, pair(rect.get(1)?)?);
@@ -141,12 +142,16 @@ fn decode_crop(crop: &Json) -> Option<Json> {
     }
     let custom = pair(crop.get("custom"))?;
     let angle = crop.get("angle").as_f64()?;
-    Some(Json::from_pairs([
+    let mut out = Json::from_pairs([
         ("rect", Json::Array(vec![pair_json(origin), pair_json(size)])),
         ("aspect", Json::string(aspect)),
         ("custom", pair_json(custom)),
         ("angle", Json::Number(angle)),
-    ]))
+    ]);
+    if let (Some(name), "custom", Json::Object(fields)) = (crop.get("name").as_str(), aspect, &mut out) {
+        fields.insert("name".into(), Json::string(name));
+    }
+    Some(out)
 }
 
 /// A `#rrggbb` colour in lower case, as `BorderColor` writes it.
@@ -692,6 +697,22 @@ mod tests {
         // A new photograph's edits store only the film and paper.
         let plain = EditState::from_table(&table);
         assert_eq!(encode_edits(&plain, false, &table), Json::parse(br#"{"film": "kodak_gold_200", "paper": "kodak_portra_endura"}"#).unwrap());
+    }
+
+    #[test]
+    fn a_custom_crop_keeps_its_saved_ratios_name() {
+        let table = table();
+        let stored = Json::parse(br#"{"film": "kodak_gold_200", "paper": "kodak_portra_endura", "crop": {"aspect": "custom", "custom": [69.5, 56], "name": "RB67"}}"#).unwrap();
+        let read = decode_edits(&stored, &table).unwrap();
+        assert_eq!(read.state.crop.get("name").as_str(), Some("RB67"));
+        assert_eq!(encode_edits(&read.state, false, &table), stored);
+        // Dropped, it isn't kept as a newer version's.
+        let known = table.known(None);
+        let known: Vec<&Json> = known["crop"].iter().collect();
+        assert_eq!(stored.get("crop").unknown_to(&known), None);
+        // Not a name: the crop still reads.
+        let odd = decode_edits(&Json::parse(br#"{"crop": {"aspect": "custom", "name": 3}}"#).unwrap(), &table).unwrap();
+        assert!(odd.state.crop.get("name").is_null());
     }
 
     #[test]

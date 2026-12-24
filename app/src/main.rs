@@ -678,12 +678,18 @@ impl NegsApp {
     /// Re-queries the window's active display ICC profile and invalidates cached textures on change.
     pub fn recheck_display_profile(&mut self, window: &Window, cx: &App) {
         let next = active_display_profile(window, cx, &display_profile::Choice::from_pref(&self.model.prefs.display_profile));
-        let changed = next.display_key != self.canvas.display_profile.display_key
+        let transform_changed = !negs_app::icc::same_optional(
+            self.canvas.display_profile.transform.as_deref(),
+            next.transform.as_deref(),
+        );
+        let meta_changed = next.display_key != self.canvas.display_profile.display_key
             || next.label != self.canvas.display_profile.label
             || next.note != self.canvas.display_profile.note;
-        if changed {
+        if transform_changed || meta_changed {
             log_display_profile(&next);
             self.canvas.display_profile = next.clone();
+        }
+        if transform_changed {
             self.canvas.invalidate_images();
             self.compare.display_changed();
             self.presets.tile_cache.invalidate();
@@ -1517,12 +1523,8 @@ impl NegsApp {
             }
             return true;
         }
-        if self.crop_panel.width.is_focused(window) {
-            self.crop_panel.width.handle_edit_op(op, cx);
-            return true;
-        }
-        if self.crop_panel.height.is_focused(window) {
-            self.crop_panel.height.handle_edit_op(op, cx);
+        if let Some(field) = self.crop_panel.fields().into_iter().find(|f| f.is_focused(window)) {
+            field.handle_edit_op(op, cx);
             return true;
         }
         false

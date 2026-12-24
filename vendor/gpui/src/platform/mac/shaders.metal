@@ -3,7 +3,11 @@
 
 using namespace metal;
 
+float4 hsla_to_srgb_rgba(Hsla hsla);
 float4 hsla_to_rgba(Hsla hsla);
+float3 srgb_to_linear_exact(float3 color);
+float3 linear_to_srgb_exact(float3 color);
+float3 srgb_to_display_p3(float3 srgb);
 float3 srgb_to_linear(float3 color);
 float3 linear_to_srgb(float3 color);
 float4 srgb_to_oklab(float4 color);
@@ -886,7 +890,7 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
   return ycbcrToRGBTransform * ycbcr;
 }
 
-float4 hsla_to_rgba(Hsla hsla) {
+float4 hsla_to_srgb_rgba(Hsla hsla) {
   float h = hsla.h * 6.0; // Now, it's an angle but scaled in [0, 6) range
   float s = hsla.s;
   float l = hsla.l;
@@ -932,6 +936,37 @@ float4 hsla_to_rgba(Hsla hsla) {
   rgba.z = (b + m);
   rgba.w = a;
   return rgba;
+}
+
+// Negs: GPUI's UI colours are authored in sRGB while the macOS CAMetalLayer is
+// tagged Display P3. Convert sRGB -> Display P3 using the exact piecewise sRGB
+// curve and the D65 matrix (row sums == 1.0 so all greys stay exact).
+float3 srgb_to_linear_exact(float3 color) {
+  float3 c = clamp(color, 0.0f, 1.0f);
+  float3 lo = c / 12.92f;
+  float3 hi = pow((c + 0.055f) / 1.055f, float3(2.4f));
+  return select(hi, lo, c <= 0.04045f);
+}
+
+float3 linear_to_srgb_exact(float3 color) {
+  float3 c = clamp(color, 0.0f, 1.0f);
+  float3 lo = c * 12.92f;
+  float3 hi = 1.055f * pow(c, float3(1.0f / 2.4f)) - 0.055f;
+  return select(hi, lo, c <= 0.0031308f);
+}
+
+float3 srgb_to_display_p3(float3 srgb) {
+  float3 lin = srgb_to_linear_exact(srgb);
+  float3 p3_lin = float3(
+      0.822462f * lin.r + 0.177538f * lin.g,
+      0.033194f * lin.r + 0.966806f * lin.g,
+      0.017083f * lin.r + 0.072397f * lin.g + 0.910520f * lin.b);
+  return linear_to_srgb_exact(p3_lin);
+}
+
+float4 hsla_to_rgba(Hsla hsla) {
+  float4 rgba = hsla_to_srgb_rgba(hsla);
+  return float4(srgb_to_display_p3(rgba.rgb), rgba.a);
 }
 
 float3 srgb_to_linear(float3 color) {
@@ -1143,15 +1178,16 @@ GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid,
   if (tag == 0 || tag == 2) {
     out.solid = hsla_to_rgba(solid);
   } else if (tag == 1) {
-    out.color0 = hsla_to_rgba(color0);
-    out.color1 = hsla_to_rgba(color1);
-
     // Prepare color space in vertex for avoid conversion
     // in fragment shader for performance reasons
     if (color_space == 1) {
-      // Oklab
-      out.color0 = srgb_to_oklab(out.color0);
-      out.color1 = srgb_to_oklab(out.color1);
+      // Negs: Oklab interpolation runs in sRGB and converts to Display P3 after
+      // oklab_to_srgb in fill_color.
+      out.color0 = srgb_to_oklab(hsla_to_srgb_rgba(color0));
+      out.color1 = srgb_to_oklab(hsla_to_srgb_rgba(color1));
+    } else {
+      out.color0 = hsla_to_rgba(color0);
+      out.color1 = hsla_to_rgba(color1);
     }
   }
 
@@ -1211,7 +1247,8 @@ float4 fill_color(Background background,
           break;
         case 1: {
           float4 oklab_color = mix(color0, color1, t);
-          color = oklab_to_srgb(oklab_color);
+          float4 srgb_color = oklab_to_srgb(oklab_color);
+          color = float4(srgb_to_display_p3(srgb_color.rgb), srgb_color.a);
           break;
         }
       }

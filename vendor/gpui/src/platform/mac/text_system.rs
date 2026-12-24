@@ -15,7 +15,7 @@ use core_foundation::{
 };
 use core_graphics::{
     base::{CGGlyph, kCGImageAlphaPremultipliedLast},
-    color_space::CGColorSpace,
+    color_space::{CGColorSpace, kCGColorSpaceDisplayP3},
     context::{CGContext, CGTextDrawingMode},
     display::CGPoint,
 };
@@ -363,13 +363,16 @@ impl MacTextSystemState {
             let cx;
             if params.is_emoji {
                 bytes = vec![0; bitmap_size.width.0 as usize * 4 * bitmap_size.height.0 as usize];
+                // Negs: rasterise colour emoji into Display P3 to match the CAMetalLayer.
+                let color_space = unsafe { CGColorSpace::create_with_name(kCGColorSpaceDisplayP3) }
+                    .unwrap_or_else(CGColorSpace::create_device_rgb);
                 cx = CGContext::create_bitmap_context(
                     Some(bytes.as_mut_ptr() as *mut _),
                     bitmap_size.width.0 as usize,
                     bitmap_size.height.0 as usize,
                     8,
                     bitmap_size.width.0 as usize * 4,
-                    &CGColorSpace::create_device_rgb(),
+                    &color_space,
                     kCGImageAlphaPremultipliedLast,
                 );
             } else {

@@ -22,7 +22,7 @@ use gpui::{
     AnyElement, Bounds, ContentMask, Context, Corners, CursorStyle, IntoElement, KeyDownEvent, MouseButton, Pixels, RenderImage, Window, div,
     prelude::*, px,
 };
-use negs_app::crop::{self, CropAspect, CropSession, CropSettings, Handle, Orientation, Point, Rect, Size};
+use negs_app::crop::{self, CropAspect, CropSession, CropSettings, Handle, Orientation, Point, Rect, SavedRatio, Size};
 use negs_app::picture::Picture;
 
 use crate::NegsApp;
@@ -32,7 +32,7 @@ use crate::print;
 use crate::sheet::SheetInk;
 use crate::theme_gpui::{GpuiTheme, hex, hex_alpha};
 use crate::widgets::baseline::{caps_nudge, label_drop, row_nudge};
-use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_row_value, render_section_header, render_tick_box, render_word_button, word_button_nudge};
+use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_caret, render_row_value, render_section_header, render_tick_box, render_word_button, word_button_nudge};
 use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextInputStyle, render_text_input};
 
 /// `LabeledSlider`'s label and value columns (`Theme.Size.sliderLabel`,
@@ -384,9 +384,13 @@ fn phys_bounds(r: Rect, sf: f32) -> Bounds<Pixels> {
 
 /// The crop panel's own state: the custom ratio's two fields.
 pub struct CropPanel {
+    /// Custom's fields.
     pub width: InlineTextState,
     pub height: InlineTextState,
     synced: (String, String),
+    /// The saved ratio being written, and its fields: name, width, height.
+    editing: Option<Editing>,
+    edit: [InlineTextState; 3],
     /// The angle slider being dragged: its track's left and width.
     pub slider: Option<(f32, f32)>,
     /// The rows' scroll, to bring a control the keyboard focused into view.
@@ -395,8 +399,23 @@ pub struct CropPanel {
 
 impl CropPanel {
     pub fn new(cx: &mut Context<NegsApp>) -> Self {
-        Self { width: InlineTextState::new(cx.focus_handle(), ""), height: InlineTextState::new(cx.focus_handle(), ""), synced: Default::default(), slider: None, scroll: gpui::ScrollHandle::new() }
+        let field = || InlineTextState::new(cx.focus_handle(), "");
+        Self { width: field(), height: field(), synced: Default::default(), editing: None, edit: [field(), field(), field()], slider: None, scroll: gpui::ScrollHandle::new() }
     }
+
+    /// Every text field, for Edit › Cut, Copy and Paste.
+    pub fn fields(&mut self) -> impl IntoIterator<Item = &mut InlineTextState> {
+        [&mut self.width, &mut self.height].into_iter().chain(self.edit.iter_mut())
+    }
+}
+
+/// A saved ratio being written.
+#[derive(Clone, Debug, PartialEq)]
+struct Editing {
+    /// The one being edited; None for a new one, of Custom's numbers.
+    index: Option<usize>,
+    /// What's wrong with what was typed.
+    problem: Option<String>,
 }
 
 /// A number typed into a ratio field, in either decimal mark.
@@ -509,7 +528,10 @@ pub(crate) fn pencil_underline(theme: &GpuiTheme, height: f32, offset: f32) -> i
 
 /// Replaces the adjustments while cropping (`CropInspector`).
 pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
-    let session = app.model.crop_session.clone()?;
+    let Some(session) = app.model.crop_session.clone() else {
+        app.crop_panel.editing = None;
+        return None;
+    };
     let theme = app.theme.clone();
     let decimal = negs_app::host::decimal_separator();
     let synced = (ratio_text(session.custom.width, decimal), ratio_text(session.custom.height, decimal));
@@ -522,7 +544,9 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
         }
         app.crop_panel.synced = synced;
     }
-    let typing = app.crop_panel.width.is_focused(window) || app.crop_panel.height.is_focused(window);
+    let typing = app.crop_panel.fields().into_iter().any(|f| f.is_focused(window));
+    let ratios = app.model.prefs.crop_ratios.clone();
+    let saved = session.saved(&ratios);
     if let Some(s) = app.model.crop_session.as_mut() {
         s.typing = typing;
     }
@@ -544,9 +568,9 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
     let mut rows = div().flex().flex_col().w_full();
     rows = rows.child(section("Aspect Ratio", true, &theme, window));
     for (i, aspect) in CropAspect::ALL.into_iter().enumerate() {
-        let chosen = aspect == session.aspect;
+        let chosen = aspect == session.aspect && saved.is_none();
         let group: gpui::SharedString = format!("crop-aspect-{i}").into();
-        let (paper, dim) = (theme.paper, theme.dim);
+        let paper = theme.paper;
         let mut row = div()
             .id(("crop-aspect", i))
             .group(group.clone())
@@ -556,7 +580,8 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .px(px(GUTTER))
             .gap(px(10.0))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _w, cx| {
+            .on_click(cx.listener(move |this, _, w, cx| {
+                give_keys_back(this, w);
                 if let Some(s) = this.model.crop_session.as_mut() {
                     s.choose(aspect);
                 }
@@ -564,23 +589,14 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 this.after_model_update(cx);
                 cx.notify();
             }))
-            .child(
-                div()
-                    .size(px(9.0))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .border(px(1.2))
-                    .border_color(if chosen { theme.paper } else { theme.track })
-                    .when(chosen, |d| d.bg(theme.paper))
-                    .group_hover(group.clone(), move |s| s.border_color(if chosen { paper } else { dim })),
-            )
+            .child(radio(chosen, group.clone(), &theme))
             .child(row_label(aspect.title(), chosen, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)));
         if let Some(format) = aspect.format() {
             row = row.child(div().relative().top(px(format_nudge)).font(format_font.clone()).text_size(px(format_size)).text_color(theme.dim).child(format.to_string()));
         }
         rows = rows.child(ring.look(Stop::CropAspect(i as u8), None, ink, window, cx).wrap(row));
     }
-    if session.aspect == CropAspect::Custom {
+    if session.aspect == CropAspect::Custom && saved.is_none() {
         let style = TextInputStyle { width: 44.0, height: 20.0, font_size: 14.5, align_right: true, ruled: true, serif: true, ..Default::default() };
         rows = rows.child(
             div()
@@ -590,11 +606,66 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 .px(px(GUTTER))
                 .h(px(ROW_HEIGHT))
                 .child(row_label("Ratio", false, &theme).flex_1())
-                .child(ring.look(Stop::CropRatio(0), None, ink, window, cx).wrap(render_text_input("crop-ratio-w", &app.crop_panel.width, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, _w, cx| ratio_key(this, e, true, cx), |this, w, _cx| this.crop_panel.width.focus_handle.focus(w))))
+                .child(ring.look(Stop::CropRatio(0), None, ink, window, cx).wrap(render_text_input("crop-ratio-w", &app.crop_panel.width, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, w, cx| ratio_key(this, e, true, w, cx), |this, w, _cx| this.crop_panel.width.focus_handle.focus(w))))
                 .child(div().relative().top(px(word_nudge)).font(word_font.clone()).text_size(px(word_size)).text_color(theme.dim).child("×"))
-                .child(ring.look(Stop::CropRatio(1), None, ink, window, cx).wrap(render_text_input("crop-ratio-h", &app.crop_panel.height, style, &theme, window, cx, |this, e: &KeyDownEvent, _w, cx| ratio_key(this, e, false, cx), |this, w, _cx| this.crop_panel.height.focus_handle.focus(w)))),
+                .child(ring.look(Stop::CropRatio(1), None, ink, window, cx).wrap(render_text_input("crop-ratio-h", &app.crop_panel.height, style, &theme, window, cx, |this, e: &KeyDownEvent, w, cx| ratio_key(this, e, false, w, cx), |this, w, _cx| this.crop_panel.height.focus_handle.focus(w)))),
         );
+        if app.crop_panel.editing.as_ref().is_some_and(|e| e.index.is_none()) {
+            rows = rows.child(render_editor(app, window, cx));
+        } else {
+            let button = render_word_button("crop-save-ratio", "Save Ratio…", 14.0, true, Some("Keep this ratio under a name, for any photograph.".into()), &theme, cx, |this: &mut NegsApp, w, cx| edit_ratio(this, None, w, cx));
+            let look = app.inspector.focus.look(Stop::CropSaveRatio, None, ink, window, cx);
+            rows = rows.child(div().flex().items_center().justify_end().h(px(ROW_HEIGHT)).px(px(GUTTER)).child(look.wrap(button)));
+        }
     }
+    // The saved ratios: one row, naming the one in use, that opens the list.
+    if !ratios.is_empty() {
+        let chosen = saved.is_some();
+        let group: gpui::SharedString = "crop-saved".into();
+        let paper = theme.paper;
+        let value = saved.map_or_else(|| ratios.len().to_string(), |i| ratios[i].name.clone());
+        let row = div()
+            .id("crop-saved")
+            .group(group.clone())
+            .tooltip(crate::tooltip::tip("Your saved ratios. Right-click one in the list to edit, move or delete it.", &theme))
+            .flex()
+            .items_center()
+            .h(px(ROW_HEIGHT - 3.0))
+            .px(px(GUTTER))
+            .gap(px(10.0))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, w, cx| {
+                give_keys_back(this, w);
+                open_ratios(this, None, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &gpui::MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                    if let Some(i) = ratio_in_use(this) {
+                        this.open_ratio_menu(i, e.position, cx);
+                    }
+                }),
+            )
+            .child(radio(chosen, group.clone(), &theme))
+            .child(row_label("Saved", chosen, &theme).group_hover(group, move |s| s.text_color(paper)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(div().min_w_0().truncate().relative().top(px(format_nudge)).font(word_font.clone()).text_size(px(word_size)).text_color(if chosen { theme.paper } else { theme.dim }).child(value))
+                    .child(render_caret(theme.dim)),
+            );
+        rows = rows.child(app.inspector.focus.look(Stop::CropSaved, None, ink, window, cx).wrap(row));
+        if app.crop_panel.editing.as_ref().is_some_and(|e| e.index.is_some()) {
+            rows = rows.child(render_editor(app, window, cx));
+        }
+    }
+    let ring = &app.inspector.focus;
     // Orientation: two words, the chosen one in paper with the pencil under it.
     let orientation_word = |id: &'static str, title: &'static str, is_portrait: bool, cx: &mut Context<NegsApp>| {
         let chosen = portrait == is_portrait;
@@ -602,7 +673,8 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .id(id)
             .relative()
             .when(turns, |d| d.cursor_pointer())
-            .on_click(cx.listener(move |this, _, _w, cx| {
+            .on_click(cx.listener(move |this, _, w, cx| {
+                give_keys_back(this, w);
                 if let Some(s) = this.model.crop_session.as_mut()
                     && s.aspect.turns()
                 {
@@ -754,7 +826,8 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .px(px(GUTTER))
             .gap(px(8.0))
             .cursor_pointer()
-            .on_click(cx.listener(|this, _, _w, cx| {
+            .on_click(cx.listener(|this, _, w, cx| {
+                give_keys_back(this, w);
                 this.model.flip();
                 this.after_model_update(cx);
                 cx.notify();
@@ -909,6 +982,241 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
     )
 }
 
+/// A ratio's dot, filled when chosen.
+fn radio(chosen: bool, group: gpui::SharedString, theme: &GpuiTheme) -> gpui::Div {
+    let (paper, dim) = (theme.paper, theme.dim);
+    div()
+        .size(px(9.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .border(px(1.2))
+        .border_color(if chosen { theme.paper } else { theme.track })
+        .when(chosen, |d| d.bg(theme.paper))
+        .group_hover(group, move |s| s.border_color(if chosen { paper } else { dim }))
+}
+
+/// The saved ratio being written: its name, its numbers when it's an
+/// existing one (a new one takes Custom's, just above), Cancel and Save.
+fn render_editor(app: &NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) -> AnyElement {
+    let theme = app.theme.clone();
+    let ink = theme.paper;
+    let editing = app.crop_panel.editing.clone();
+    let problem = editing.as_ref().and_then(|e| e.problem.clone());
+    let ring = &app.inspector.focus;
+    let field = |n: usize, width: f32, cx: &mut Context<NegsApp>| {
+        let style = TextInputStyle { width, height: 20.0, font_size: 14.5, align_right: n > 0, ruled: true, serif: true, ..Default::default() };
+        let look = ring.look(Stop::CropEdit(n as u8), None, ink, window, cx);
+        let input = render_text_input(
+            format!("crop-edit-{n}"),
+            &app.crop_panel.edit[n],
+            style,
+            &theme,
+            window,
+            cx,
+            move |this: &mut NegsApp, e: &KeyDownEvent, w, cx| editor_key(this, e, n, w, cx),
+            move |this, w, _cx| this.crop_panel.edit[n].focus_handle.focus(w),
+        );
+        look.wrap(input)
+    };
+    let row = || div().flex().items_center().gap(px(8.0)).px(px(GUTTER)).h(px(ROW_HEIGHT));
+    let mut rows = div().flex().flex_col().w_full();
+    rows = rows.child(row().child(row_label("Name", false, &theme).flex_1()).child(field(0, (app.inspector_width - 2.0 * GUTTER - 60.0).max(80.0), cx)));
+    if editing.is_some_and(|e| e.index.is_some()) {
+        let (font, size) = theme.serif_spec(14.5, 400.0, false);
+        let nudge = row_nudge(window, &theme, ROW_HEIGHT, &font, size);
+        rows = rows.child(
+            row()
+                .child(row_label("Ratio", false, &theme).flex_1())
+                .child(field(1, 54.0, cx))
+                .child(div().relative().top(px(nudge)).font(font).text_size(px(size)).text_color(theme.dim).child("×"))
+                .child(field(2, 54.0, cx)),
+        );
+    }
+    let cancel = render_word_button("crop-edit-cancel", "Cancel", 14.0, true, None, &theme, cx, |this: &mut NegsApp, w, cx| close_editor(this, w, cx));
+    let save = render_word_button("crop-edit-save", "Save", 14.0, true, None, &theme, cx, |this: &mut NegsApp, w, cx| save_ratio(this, w, cx));
+    rows.child(
+        row()
+            .justify_end()
+            .gap(px(14.0))
+            .child(ring.look(Stop::CropEdit(3), None, ink, window, cx).wrap(cancel))
+            .child(ring.look(Stop::CropEdit(4), None, ink, window, cx).wrap(save)),
+    )
+    .when_some(problem, |d, p| d.child(hint(p, true, &theme)))
+    .into_any_element()
+}
+
+/// A click on a control takes the keys: back to the window, so Return
+/// applies the crop instead of choosing the control again.
+fn give_keys_back(app: &NegsApp, window: &mut Window) {
+    let root = app.focus_handle.clone();
+    window.focus(&root);
+}
+
+/// The saved ratio the crop uses.
+pub fn ratio_in_use(app: &NegsApp) -> Option<usize> {
+    app.model.crop_session.as_ref()?.saved(&app.model.prefs.crop_ratios)
+}
+
+/// Opens the saved ratios' list under its row, `lit` (or the one in use) lit.
+pub fn open_ratios(app: &mut NegsApp, lit: Option<usize>, cx: &mut Context<NegsApp>) {
+    let Some(row) = app.inspector.focus.bounds_of(Stop::CropSaved) else { return };
+    let decimal = negs_app::host::decimal_separator();
+    let used = ratio_in_use(app);
+    let ratios = app.model.prefs.crop_ratios.iter().enumerate();
+    let list = ratios.map(|(i, r)| (r.name.clone(), format!("{} × {}", ratio_text(r.width, decimal), ratio_text(r.height, decimal)), used == Some(i))).collect();
+    app.open_ratio_list(list, lit.or(used), row, cx);
+}
+
+/// Crops to the `index`th saved ratio.
+pub fn choose_ratio(app: &mut NegsApp, index: usize, cx: &mut Context<NegsApp>) {
+    if let (Some(ratio), Some(s)) = (app.model.prefs.crop_ratios.get(index), app.model.crop_session.as_mut()) {
+        s.choose_saved(ratio);
+    }
+    app.model.crop_changed();
+    app.after_model_update(cx);
+    cx.notify();
+}
+
+/// Starts writing a saved ratio: the `index`th, or a new one of Custom's
+/// numbers.
+pub fn edit_ratio(app: &mut NegsApp, index: Option<usize>, window: &mut Window, cx: &mut Context<NegsApp>) {
+    let decimal = negs_app::host::decimal_separator();
+    let ratio = index.and_then(|i| app.model.prefs.crop_ratios.get(i)).cloned();
+    if index.is_some() != ratio.is_some() {
+        return;
+    }
+    if index.is_none() {
+        // Numbers typed but not entered count.
+        commit_custom(app);
+    }
+    let (name, width, height) = ratio.map_or(Default::default(), |r| (r.name, ratio_text(r.width, decimal), ratio_text(r.height, decimal)));
+    for (field, text) in app.crop_panel.edit.iter_mut().zip([name, width, height]) {
+        field.begin(text, true);
+    }
+    app.crop_panel.editing = Some(Editing { index, problem: None });
+    app.crop_panel.edit[0].focus_handle.focus(window);
+    cx.notify();
+}
+
+fn close_editor(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
+    app.crop_panel.editing = None;
+    let root = app.focus_handle.clone();
+    window.focus(&root);
+    cx.notify();
+}
+
+/// Save: the ratio under its name, unless something's wrong with it. The
+/// photograph being cropped follows when it uses the ratio; others don't.
+fn save_ratio(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
+    let decimal = negs_app::host::decimal_separator();
+    let Some(Editing { index, .. }) = app.crop_panel.editing.clone() else { return };
+    let Some(session) = app.model.crop_session.as_mut() else { return };
+    let ratios = &mut app.model.prefs.crop_ratios;
+    let using = session.saved(ratios);
+    let name = app.crop_panel.edit[0].text().trim().to_string();
+    let old = match index {
+        Some(i) => ratios.get(i).map(|r| (r.width, r.height)),
+        None => Some((session.custom.width, session.custom.height)),
+    };
+    let Some((width, height)) = old else { return };
+    let sides = match index {
+        Some(_) => typed_side(app.crop_panel.edit[1].text(), width, decimal).zip(typed_side(app.crop_panel.edit[2].text(), height, decimal)),
+        None => Some((width, height)),
+    };
+    let problem = SavedRatio::problem(&name, ratios, index).or_else(|| sides.is_none().then(|| "Enter two numbers above 0.".to_string()));
+    let (Some((width, height)), None) = (sides, &problem) else {
+        app.crop_panel.editing = Some(Editing { index, problem });
+        cx.notify();
+        return;
+    };
+    let ratio = SavedRatio { name, width, height };
+    match index {
+        Some(i) => ratios[i] = ratio.clone(),
+        None => ratios.push(ratio.clone()),
+    }
+    if index.is_none() || using == index {
+        if ratio.fits(session.custom) {
+            // Its name only: the crop stays where it was put.
+            session.ratio_name = Some(ratio.name);
+            session.own_ratio = false;
+        } else {
+            session.choose_saved(&ratio);
+        }
+    }
+    app.model.prefs.save();
+    app.model.crop_changed();
+    app.after_model_update(cx);
+    close_editor(app, window, cx);
+}
+
+/// A side as typed; `old` where its text is as it was shown, which rounds.
+fn typed_side(text: &str, old: f64, decimal: char) -> Option<f64> {
+    if text.trim() == ratio_text(old, decimal) { Some(old) } else { parse_ratio(text).map(|v| v.clamp(0.1, 1000.0)) }
+}
+
+pub fn move_ratio(app: &mut NegsApp, index: usize, down: bool, cx: &mut Context<NegsApp>) {
+    let ratios = &mut app.model.prefs.crop_ratios;
+    let Some(to) = (if down { index.checked_add(1) } else { index.checked_sub(1) }).filter(|t| (*t).max(index) < ratios.len()) else { return };
+    ratios.swap(index, to);
+    app.crop_panel.editing = None;
+    app.model.prefs.save();
+    // Open again, to move it further.
+    open_ratios(app, Some(to), cx);
+    cx.notify();
+}
+
+pub fn delete_ratio(app: &mut NegsApp, ratio: &SavedRatio, cx: &mut Context<NegsApp>) {
+    app.model.prefs.crop_ratios.retain(|r| r != ratio);
+    app.crop_panel.editing = None;
+    app.model.prefs.save();
+    app.after_model_update(cx);
+    cx.notify();
+}
+
+/// Takes what Custom's fields say, entered or not.
+fn commit_custom(app: &mut NegsApp) {
+    let decimal = negs_app::host::decimal_separator();
+    let Some(s) = app.model.crop_session.as_mut() else { return };
+    let width = typed_side(app.crop_panel.width.text(), s.custom.width, decimal).filter(|w| *w != s.custom.width);
+    let height = typed_side(app.crop_panel.height.text(), s.custom.height, decimal).filter(|h| *h != s.custom.height);
+    if width.is_some() || height.is_some() {
+        s.set_custom(width, height);
+        app.model.crop_changed();
+    }
+    app.crop_panel.synced = Default::default();
+}
+
+/// A key in the saved ratio's `n`th field: Return saves, Esc gives up, Tab
+/// goes to the next.
+fn editor_key(app: &mut NegsApp, event: &KeyDownEvent, n: usize, window: &mut Window, cx: &mut Context<NegsApp>) {
+    cx.stop_propagation();
+    if event.keystroke.key == "tab" {
+        let fields = if app.crop_panel.editing.as_ref().is_some_and(|e| e.index.is_some()) { 3 } else { 1 };
+        let to = if event.keystroke.modifiers.shift { n.checked_sub(1) } else { Some(n + 1) };
+        match to {
+            Some(to) if to < fields => {
+                app.crop_panel.edit[to].buffer.select_all();
+                app.crop_panel.edit[to].focus_handle.focus(window);
+            }
+            // Past the last, Cancel; before the first, Save.
+            _ => app.inspector.focus.keyboard_to(Stop::CropEdit(if to.is_some() { 3 } else { 4 }), window, cx),
+        }
+        cx.notify();
+        return;
+    }
+    match app.crop_panel.edit[n].handle_key_event(event, cx) {
+        TextInputOutcome::Commit(_) => save_ratio(app, window, cx),
+        TextInputOutcome::Cancel => close_editor(app, window, cx),
+        TextInputOutcome::Changed => {
+            if let Some(e) = app.crop_panel.editing.as_mut() {
+                e.problem = None;
+            }
+        }
+        _ => {}
+    }
+    cx.notify();
+}
+
 /// ← → on the focused Angle: a tenth of a degree (⇧ a degree), as the
 /// Mac's slider nudges it.
 pub fn nudge_angle(app: &mut NegsApp, delta: f64) {
@@ -942,6 +1250,15 @@ pub fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Con
         // Type it, as a click on it does.
         Stop::CropRatio(0) => app.crop_panel.width.focus_handle.focus(window),
         Stop::CropRatio(_) => app.crop_panel.height.focus_handle.focus(window),
+        Stop::CropSaved => open_ratios(app, None, cx),
+        Stop::CropSaveRatio => edit_ratio(app, None, window, cx),
+        Stop::CropEdit(3) => close_editor(app, window, cx),
+        Stop::CropEdit(4) => save_ratio(app, window, cx),
+        Stop::CropEdit(n) => {
+            if let Some(field) = app.crop_panel.edit.get(usize::from(n)) {
+                field.focus_handle.focus(window);
+            }
+        }
         Stop::CropOrient(i) => {
             if let Some(s) = app.model.crop_session.as_mut()
                 && s.aspect.turns()
@@ -964,8 +1281,29 @@ fn angle_text(v: f64, decimal: char) -> String {
     if v == v.trunc() { format!("{}", v as i64) } else { format!("{v:.1}").replace('.', &decimal.to_string()) }
 }
 
-/// A key in a ratio field: Enter commits the number, Esc puts it back.
-fn ratio_key(app: &mut NegsApp, event: &KeyDownEvent, width: bool, cx: &mut Context<NegsApp>) {
+/// A key in a ratio field: Enter commits the number, Esc puts it back, Tab
+/// commits it and goes on: width, height, Save Ratio….
+fn ratio_key(app: &mut NegsApp, event: &KeyDownEvent, width: bool, window: &mut Window, cx: &mut Context<NegsApp>) {
+    if event.keystroke.key == "tab" {
+        commit_custom(app);
+        let back = event.keystroke.modifiers.shift;
+        if width != back {
+            let other = if width { &mut app.crop_panel.height } else { &mut app.crop_panel.width };
+            other.buffer.select_all();
+            other.focus_handle.focus(window);
+        } else {
+            let writing = app.crop_panel.editing.as_ref().is_some_and(|e| e.index.is_none());
+            let to = match (back, writing) {
+                (true, _) => Stop::CropAspect(CropAspect::ALL.len() as u8 - 1),
+                (false, true) => Stop::CropEdit(0),
+                (false, false) => Stop::CropSaveRatio,
+            };
+            app.inspector.focus.keyboard_to(to, window, cx);
+        }
+        cx.stop_propagation();
+        cx.notify();
+        return;
+    }
     let field = if width { &mut app.crop_panel.width } else { &mut app.crop_panel.height };
     match field.handle_key_event(event, cx) {
         TextInputOutcome::Commit(text) => {
@@ -1070,6 +1408,10 @@ mod tests {
         assert_eq!(key("a", false), None);
         assert_eq!(parse_ratio(" 4,5 "), Some(4.5));
         assert_eq!(parse_ratio("-1"), None);
+        // Text left as it was shown keeps the digits it rounds away.
+        assert_eq!(typed_side("1,33", 4.0 / 3.0, ','), Some(4.0 / 3.0));
+        assert_eq!(typed_side("55.75", 4.0 / 3.0, ','), Some(55.75));
+        assert_eq!(typed_side("", 5.0, '.'), None);
         assert_eq!(ratio_text(1.5, ','), "1,5");
         assert_eq!(ratio_text(3.0, '.'), "3");
         assert_eq!(slider_angle(0.0, 0.0, 100.0), -45.0);

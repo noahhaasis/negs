@@ -5,10 +5,13 @@
 //! uncropped, unrotated, unflipped photograph so pins stick across zoom, pan,
 //! crop, straightening, rotation, flip, and upside-down (`T`).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use gpui::{
     AnyElement, Bounds, ContentMask, Context, Corners, CursorStyle, Edges, FontWeight, Hsla,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Rgba,
-    SharedString, TextRun, Window, canvas, div, fill, point, prelude::*, px, size,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, RenderImage,
+    Rgba, SharedString, TextRun, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use negs_app::crop::{self, CropSettings, Orientation, Point, Size};
 use negs_app::picture::Picture;
@@ -20,7 +23,9 @@ use negs_app::session::Preferences;
 use spektrafilm_io::vignette::VignetteParams;
 
 use crate::NegsApp;
-use crate::color_display::{color_manage_linear_to_bgra, oriented_cropped_dimensions};
+use crate::color_display::{
+    bgra_to_render_image, color_manage_linear_to_bgra, oriented_cropped_dimensions,
+};
 use crate::print;
 use crate::status::STATUS_HEIGHT;
 
@@ -30,6 +35,11 @@ const PIN_HIT_RADIUS: f64 = 11.0;
 const PIN_RING_RADIUS: f32 = 5.5;
 /// Minimum hover patch ring radius in DIPs so the reticle stays visible when zoomed out.
 const MIN_HOVER_RING_RADIUS: f32 = 6.0;
+
+/// Side of a swatch's flat image. GPUI's atlas filters linearly, so an image
+/// drawn larger than it is blends into its atlas neighbours at the edges (a
+/// single pixel all over). Painted at 10 DIPs, this stays larger up to 3×.
+const SWATCH_PIXELS: u32 = 32;
 
 /// Transient per-photo colour sampler state (never persisted to sidecars or undo).
 #[derive(Default)]
@@ -101,6 +111,15 @@ pub fn set_patch(app: &mut NegsApp, p: PatchSize) {
 
 pub fn set_skin_indicator(app: &mut NegsApp, show: bool) {
     app.model.prefs.sample_skin_indicator = show;
+    app.model.prefs.save();
+}
+
+pub fn zones(prefs: &Preferences) -> bool {
+    prefs.sample_zones
+}
+
+pub fn set_zones(app: &mut NegsApp, show: bool) {
+    app.model.prefs.sample_zones = show;
     app.model.prefs.save();
 }
 
@@ -367,15 +386,29 @@ pub fn pin_at(app: &NegsApp, at: (f64, f64)) -> Option<u8> {
     best.map(|(id, _)| id)
 }
 
-/// Converts a sampled colour into a display-ICC-managed GPUI `Hsla` for UI swatches.
-fn swatch_hsla(color: SampledColor, app: &NegsApp) -> Hsla {
+/// Returns a cached 1×1 colour-managed `RenderImage` for a sampled colour swatch.
+///
+/// Painted as an image rather than `Hsla` so macOS Display P3 swatches bypass
+/// GPUI's sRGB→P3 shader and preserve out-of-sRGB colours.
+fn swatch_image(color: SampledColor, app: &NegsApp) -> Arc<RenderImage> {
     let bgra = color_manage_linear_to_bgra(
         color.proxy_linear,
         color.wide,
         app.canvas.display_profile.transform.as_deref(),
     );
-    let hex = ((bgra[2] as u32) << 16) | ((bgra[1] as u32) << 8) | (bgra[0] as u32);
-    gpui::rgb(hex).into()
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 4], Arc<RenderImage>>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(img) = cache.get(&bgra) {
+        return img.clone();
+    }
+    if cache.len() >= 64 {
+        for (_, old) in cache.drain() {
+            crate::thumbs::release(old);
+        }
+    }
+    let img = bgra_to_render_image(bgra.repeat((SWATCH_PIXELS * SWATCH_PIXELS) as usize), SWATCH_PIXELS, SWATCH_PIXELS);
+    cache.insert(bgra, img.clone());
+    img
 }
 
 // MARK: Pointer interactions
@@ -932,6 +965,35 @@ fn render_skin_bar(
         .into_any_element()
 }
 
+/// The sampled colour's Ansel Adams zone: its numeral on the zone's own grey.
+fn render_zone_tile(id: SharedString, sampled: Option<SampledColor>, theme: &crate::theme_gpui::GpuiTheme) -> AnyElement {
+    let tile = div()
+        .id(id)
+        .w(px(27.0))
+        .h(px(15.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(2.5))
+        .border_1()
+        .border_color(theme.track)
+        .font(theme.ui_font(FontWeight::SEMIBOLD))
+        .text_size(px(10.0))
+        .line_height(px(13.0));
+    let Some(color) = sampled else {
+        return tile.text_color(theme.dim).child("—").into_any_element();
+    };
+    let zone = color.zone();
+    let v = zone.grey();
+    let tip = format!("Zone {}: {} (L {:.1})", zone.numeral(), zone.description(), color.lab[0]);
+    tile.bg(Rgba { r: v, g: v, b: v, a: 1.0 })
+        .text_color(if zone.dark_ink() { gpui::black() } else { gpui::white() })
+        .tooltip(crate::tooltip::tip(tip, theme))
+        .child(zone.numeral())
+        .into_any_element()
+}
+
 fn short_space_tag(space: &str) -> Option<&'static str> {
     match space {
         "sRGB" => None,
@@ -960,6 +1022,7 @@ pub fn render_card(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
     let fmt = format(&app.model.prefs);
     let patch_sz = patch(&app.model.prefs);
     let show_skin = skin_indicator(&app.model.prefs);
+    let show_zones = zones(&app.model.prefs);
     let ui_font = theme.ui_font(FontWeight::NORMAL);
     let ui_med = theme.ui_font(FontWeight::MEDIUM);
     let (hint_font, hint_size) = theme.serif_spec(13.0, 400.0, true);
@@ -1040,9 +1103,19 @@ pub fn render_card(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
             .rounded(px(2.5))
             .border_1()
             .border_color(track)
+            .overflow_hidden()
             .flex_shrink_0();
         if let Some(c) = sampled {
-            box_el = box_el.bg(swatch_hsla(c, app));
+            let img = swatch_image(c, app);
+            box_el = box_el.child(
+                canvas(
+                    |_b, _w, _cx| {},
+                    move |bounds: Bounds<Pixels>, (), window, _cx| {
+                        let _ = window.paint_image(bounds, Corners::all(px(1.5)), img.clone(), 0, false);
+                    },
+                )
+                .size_full(),
+            );
         }
         box_el
     };
@@ -1084,6 +1157,13 @@ pub fn render_card(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
                         .child(id.to_string()),
                 )
                 .child(render_channels(sampled))
+                .when(show_zones, |el| {
+                    el.child(render_zone_tile(
+                        SharedString::from(format!("sample-zone-pin-{id}")),
+                        sampled,
+                        theme,
+                    ))
+                })
                 .when(show_skin, |el| {
                     el.child(render_skin_bar(
                         SharedString::from(format!("sample-skin-pin-{id}")),
@@ -1133,6 +1213,9 @@ pub fn render_card(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
                             .child("+"),
                     )
                     .child(render_channels(Some(live)))
+                    .when(show_zones, |el| {
+                        el.child(render_zone_tile(SharedString::from("sample-zone-live"), Some(live), theme))
+                    })
                     .when(show_skin, |el| {
                         el.child(render_skin_bar(
                             SharedString::from("sample-skin-live"),
@@ -1278,6 +1361,7 @@ pub fn render_menu(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
     let active_fmt = format(&app.model.prefs);
     let active_patch = patch(&app.model.prefs);
     let show_skin = skin_indicator(&app.model.prefs);
+    let show_zones = zones(&app.model.prefs);
     let has_pins = !app.sampler.pins.is_empty();
     let (item_font, item_size) = theme.serif_spec(14.5, 400.0, true);
     let check_font = theme.ui_font(FontWeight::MEDIUM);
@@ -1421,6 +1505,38 @@ pub fn render_menu(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
                                     .text_size(px(item_size))
                                     .text_color(if show_skin { paper } else { label })
                                     .child("Skin-tone indicator"),
+                            ),
+                    )
+                    // Ansel Adams zone tile toggle
+                    .child(
+                        div()
+                            .id("sample-menu-zones")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.sampler.menu_open = false;
+                                set_zones(this, !show_zones);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(px(12.0))
+                                    .font(check_font.clone())
+                                    .text_size(px(11.0))
+                                    .text_color(paper)
+                                    .child(if show_zones { "✓" } else { "" }),
+                            )
+                            .child(
+                                div()
+                                    .font(item_font.clone())
+                                    .text_size(px(item_size))
+                                    .text_color(if show_zones { paper } else { label })
+                                    .child("Zones"),
                             ),
                     )
                     // Clear pins action (when any pins exist)
