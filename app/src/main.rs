@@ -19,6 +19,7 @@ mod crop_view;
 mod facts;
 mod dust;
 mod focus;
+mod folders;
 mod grid;
 mod host_gpui;
 mod inspector;
@@ -181,6 +182,7 @@ actions!(
         HealTool,
         BurnTool,
         ToggleGrid,
+        ToggleFolders,
         ToggleFilmstrip,
         ToggleCrop,
         RotatePhoto,
@@ -295,6 +297,7 @@ pub struct NegsApp {
     pub thumbs: Thumbs,
     pub strip: StripState,
     pub grid: GridState,
+    pub folders: folders::FoldersState,
     pub sprites: MarkSprites,
     /// The camera's facts, for the caption.
     pub facts: facts::Facts,
@@ -526,6 +529,7 @@ impl NegsApp {
                 this.recheck_display_profile(window, cx);
             }
             if window.is_window_active() && this.model.first_render_shown {
+                folders::refresh(this);
                 this.model.library_refresh();
                 if this.model.lightroom_detected() {
                     this.model.refresh_lightroom(Duration::ZERO);
@@ -554,6 +558,7 @@ impl NegsApp {
             thumbs,
             strip: StripState::default(),
             grid: GridState::default(),
+            folders: folders::FoldersState::new(cx),
             sprites: MarkSprites::default(),
             facts: facts::Facts::default(),
             crop_panel: crop_view::CropPanel::new(cx),
@@ -1986,6 +1991,9 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &ToggleGrid, window, cx| {
                 this.toggle_grid(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleFolders, window, cx| {
+                folders::toggle(this, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleFilmstrip, _window, cx| {
                 this.toggle_filmstrip(cx);
             }))
@@ -2310,6 +2318,7 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("i", ToggleInspector, non_text),
         KeyBinding::new("shift-i", ToggleSample, non_text),
         KeyBinding::new("g", ToggleGrid, non_text),
+        KeyBinding::new("shift-f", ToggleFolders, non_text),
         KeyBinding::new("h", HealTool, non_text),
         KeyBinding::new("b", BurnTool, non_text),
         KeyBinding::new("f9", ShowRetouch, non_modal),
@@ -2486,6 +2495,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
         name: "&View".into(),
         items: vec![
             MenuItem::action("&Film Strip", ToggleFilmstrip),
+            MenuItem::action("F&olders", ToggleFolders),
             MenuItem::action("&Adjustments", ShowAdjustments),
             MenuItem::action("&Presets", ShowPresets),
             MenuItem::action("R&etouch", ShowRetouch),

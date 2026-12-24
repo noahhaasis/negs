@@ -378,6 +378,31 @@ pub fn keep_anchor(layout: &SheetLayout, index: usize, down: f64, from_top: f64,
     (f.y + down * f.h - from_top).max(0.0).min((layout.height - viewport).max(0.0))
 }
 
+// MARK: The folder panel beside the grid
+
+/// The panel's width: at first, and as far as its edge drags.
+pub const PANEL_DEFAULT: f64 = 230.0;
+pub const PANEL_WIDTHS: (f64, f64) = (180.0, 420.0);
+/// The grid keeps at least this much of the window beside it.
+pub const PANEL_SPARES: f64 = 320.0;
+/// The slide in and out.
+pub const PANEL_MS: f64 = 240.0;
+
+/// How wide the panel stands in a window `window` wide: the grid starts
+/// there. 0 hidden.
+pub fn panel_width(shown: bool, chosen: f64, window: f64) -> f64 {
+    if !shown {
+        return 0.0;
+    }
+    chosen.clamp(PANEL_WIDTHS.0, PANEL_WIDTHS.1).min((window - PANEL_SPARES).max(0.0)).round()
+}
+
+/// The panel's right edge `ms` into its slide from `from` to `to`, on
+/// `cubic-bezier(.22, .8, .24, 1)`.
+pub fn panel_edge(from: f64, to: f64, ms: f64) -> f64 {
+    from + (to - from) * cubic_bezier(0.22, 0.8, 0.24, 1.0, (ms / PANEL_MS).clamp(0.0, 1.0))
+}
+
 // MARK: Thumbnails
 
 /// The sizes thumbnails are read at (`PhotoThumbnails.Size`): the strip's
@@ -625,19 +650,38 @@ pub enum Part {
     Filter { word: String, on: bool },
     /// The × that clears the filter.
     Clear,
+    /// The folder's name, underlined: it shows and hides the folders.
+    Folder(String),
 }
 
-/// "Showing *all* 12 photographs", or when filtered "Showing 4 of 12 ·
-/// rated *★★★ or more*, *picks*, *edited* ×".
-pub fn sentence(filter: &Filter, shown: usize, total: usize) -> Vec<Part> {
-    if !filter.active() {
-        return vec![
-            Part::Words("Showing ".into()),
-            Part::Filter { word: "all".into(), on: false },
-            Part::Words(format!(" {}", negs_library::filter::photographs(total))),
-        ];
+/// The longest a folder's name shows in the sentence.
+const FOLDER_CHARS: usize = 36;
+
+fn cut(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= FOLDER_CHARS {
+        return name.into();
     }
-    let mut parts = vec![Part::Words(format!("Showing {shown} of {total} · "))];
+    let half = (FOLDER_CHARS - 1) / 2;
+    chars[..half].iter().chain(&['…']).chain(&chars[chars.len() - half..]).collect()
+}
+
+/// "Showing *all* 12 photographs in *Roll 14*", or when filtered "Showing 4
+/// of 12 in *Roll 14* · rated *★★★ or more*, *picks*, *edited* ×".
+pub fn sentence(filter: &Filter, shown: usize, total: usize, folder: Option<&str>) -> Vec<Part> {
+    let within = |parts: &mut Vec<Part>, lead: String| match folder {
+        Some(name) => parts.extend([Part::Words(format!("{lead} in ")), Part::Folder(cut(name))]),
+        None if !lead.is_empty() => parts.push(Part::Words(lead)),
+        None => {}
+    };
+    if !filter.active() {
+        let mut parts = vec![Part::Words("Showing ".into()), Part::Filter { word: "all".into(), on: false }];
+        within(&mut parts, format!(" {}", negs_library::filter::photographs(total)));
+        return parts;
+    }
+    let mut parts = Vec::new();
+    within(&mut parts, format!("Showing {shown} of {total}"));
+    parts.push(Part::Words(" · ".into()));
     for (index, word) in filter.words().into_iter().enumerate() {
         let lead = if index > 0 { format!(", {}", word.lead) } else { word.lead.clone() };
         if !lead.is_empty() {
@@ -1075,17 +1119,18 @@ mod tests {
 
     #[test]
     fn the_sentence_says_what_shows() {
-        let all = sentence(&Filter::default(), 12, 12);
+        let all = sentence(&Filter::default(), 12, 12, None);
         assert_eq!(all, vec![Part::Words("Showing ".into()), Part::Filter { word: "all".into(), on: false }, Part::Words(" 12 photographs".into())]);
         let mut filter = Filter::default();
         filter.rating = RatingFilter::AtLeast(3);
         filter.toggle_flag(FlagFilter::Pick);
         filter.toggle_edits(EditsFilter::Edited);
-        let words = sentence(&filter, 4, 12);
+        let words = sentence(&filter, 4, 12, None);
         assert_eq!(
             words,
             vec![
-                Part::Words("Showing 4 of 12 · ".into()),
+                Part::Words("Showing 4 of 12".into()),
+                Part::Words(" · ".into()),
                 Part::Words("rated ".into()),
                 Part::Filter { word: "★★★ or more".into(), on: true },
                 Part::Words(", ".into()),
@@ -1097,7 +1142,38 @@ mod tests {
         );
         assert_eq!(foot(12, 12, 1, false), "12 photographs · 1 selected");
         assert_eq!(foot(4, 12, 1, true), "4 of 12 photographs");
-        assert_eq!(sentence(&Filter::default(), 1, 1)[2], Part::Words(" 1 photograph".into()));
+        assert_eq!(sentence(&Filter::default(), 1, 1, None)[2], Part::Words(" 1 photograph".into()));
+    }
+
+    #[test]
+    fn the_sentence_names_the_folder_filtered_or_not() {
+        let all = sentence(&Filter::default(), 16, 16, Some("Roll 14"));
+        assert_eq!(all[2..], [Part::Words(" 16 photographs in ".into()), Part::Folder("Roll 14".into())]);
+        let mut filter = Filter::default();
+        filter.toggle_flag(FlagFilter::Pick);
+        let some = sentence(&filter, 4, 16, Some("Roll 14"));
+        assert_eq!(some[..3], [Part::Words("Showing 4 of 16 in ".into()), Part::Folder("Roll 14".into()), Part::Words(" · ".into())]);
+        assert_eq!(some.last(), Some(&Part::Clear));
+        let long = "a very long folder name that would run on past the grid";
+        let Some(Part::Folder(cut)) = sentence(&Filter::default(), 1, 1, Some(long)).pop() else { panic!() };
+        assert!(cut.chars().count() <= FOLDER_CHARS && cut.contains('…'), "{cut}");
+    }
+
+    #[test]
+    fn the_grid_starts_where_the_panel_ends() {
+        assert_eq!(panel_width(false, 230.0, 1440.0), 0.0);
+        assert_eq!(panel_width(true, PANEL_DEFAULT, 1440.0), 230.0);
+        assert_eq!(panel_width(true, 90.0, 1440.0), 180.0);
+        assert_eq!(panel_width(true, 900.0, 1440.0), 420.0);
+        assert_eq!(panel_width(true, 420.0, 640.0), 320.0, "the grid keeps its room");
+        assert_eq!(panel_edge(0.0, 230.0, 0.0), 0.0);
+        assert_eq!(panel_edge(0.0, 230.0, PANEL_MS), 230.0);
+        let mid = panel_edge(0.0, 230.0, PANEL_MS / 2.0);
+        assert!(mid > 115.0 && mid < 230.0, "{mid}");
+        assert_eq!(panel_edge(230.0, 0.0, PANEL_MS), 0.0);
+        // A row of the grid laid out beside it fills what's left.
+        let layout = SheetLayout::new(&[1.5; 20], 1440.0 - 230.0, GRID_DEFAULT);
+        assert_eq!(layout.frames[layout.rows[0].end - 1].max_x(), 1440.0 - 230.0 - GRID_SIDE);
     }
 
     #[test]
