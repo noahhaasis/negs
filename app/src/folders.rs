@@ -41,6 +41,8 @@ pub enum Reply {
     Volumes(Vec<Volume>),
     /// A folder read to be opened.
     Opening(u64, Section, PathBuf, Result<Contents, ()>),
+    /// The empty folder the grid shows, read again.
+    Browsed(PathBuf, Result<Contents, ()>),
 }
 
 pub struct FoldersState {
@@ -110,6 +112,11 @@ impl FoldersState {
         }
     }
 
+    /// The folders `path` holds, as last read.
+    pub fn held(&self, path: &std::path::Path) -> usize {
+        self.tree.held(path)
+    }
+
     /// Scrolls the least that shows `index`.
     fn show_row(&mut self, rows: &[Row], index: usize) {
         let (tops, _) = folder_tree::tops(rows);
@@ -143,6 +150,20 @@ fn read(send: Sender<Reply>, path: PathBuf, pairing: bool, reply: impl FnOnce(Pa
 fn apply(app: &mut NegsApp, reply: Reply, cx: &mut Context<NegsApp>) -> bool {
     match reply {
         Reply::Read(path, ticket, result) => app.folders.tree.apply(&path, ticket, result),
+        Reply::Browsed(path, result) => {
+            if app.model.browsed().is_none_or(|b| b.folder != path) {
+                return false;
+            }
+            // Photographs have come: they show. Else its folders are counted.
+            match folder_tree::opening(&path, &result) {
+                Opening::Open(first) => app.model.open(&first),
+                Opening::Empty(folders) => app.model.browse(path.clone(), folders),
+                Opening::Say(words) => say(app, words, cx),
+            }
+            app.folders.tree.keep(&path, result);
+            app.after_model_update(cx);
+            true
+        }
         Reply::Volumes(volumes) => {
             app.folders.listing_volumes = false;
             // Drawn if they changed, and while reads are under way (those
@@ -168,17 +189,26 @@ fn apply(app: &mut NegsApp, reply: Reply, cx: &mut Context<NegsApp>) -> bool {
                         say(app, format!("“{}” can’t be opened.", folder_tree::folder_name(&path)), cx);
                     }
                 }
-                // Every click shows something: the row unfolds, and one
-                // that already has says why the grid stays.
-                Opening::Expand => {
-                    if !app.folders.tree.expand(section, &path) {
-                        say(app, format!("No photographs in “{}” itself.", folder_tree::folder_name(&path)), cx);
+                // The folder is the chosen one all the same, and unfolds
+                // where it was clicked.
+                Opening::Empty(folders) => {
+                    if folders > 0 {
+                        app.folders.tree.expand(section, &path);
                     }
+                    app.model.browse(path, folders);
+                    app.after_model_update(cx);
                 }
                 Opening::Say(words) => say(app, words, cx),
             }
             true
         }
+    }
+}
+
+/// Reads the empty folder the grid shows again: photographs may have come.
+fn look_again(app: &mut NegsApp) {
+    if let Some(browsed) = app.model.browsed() {
+        read(app.folders.send.clone(), browsed.folder.clone(), pairing(app), Reply::Browsed);
     }
 }
 
@@ -201,11 +231,14 @@ fn say(app: &mut NegsApp, words: String, cx: &mut Context<NegsApp>) {
 
 /// Opens `path` in the grid, once it's been read.
 pub fn open(app: &mut NegsApp, section: Section, path: PathBuf, cx: &mut Context<NegsApp>) {
-    if app.model.shelf.library.as_ref().is_some_and(|l| same_path(l.folder(), &path)) {
+    // The folder behind the grid, with photographs: they come back as they are.
+    if app.model.shelf.library.as_ref().is_some_and(|l| same_path(l.folder(), &path) && l.item_count() > 0) {
         app.folders.opening = None;
+        app.folders.note = None;
+        app.model.stop_browsing();
         app.folders.tree.show_open();
         app.folders.reveal = true;
-        say(app, format!("“{}” is already open.", folder_tree::folder_name(&path)), cx);
+        app.after_model_update(cx);
         return;
     }
     app.folders.tree.enter(&path);
@@ -254,6 +287,7 @@ pub fn toggle(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
 /// Back from another app: what shows is read again.
 pub fn refresh(app: &mut NegsApp) {
     app.folders.tree.refresh();
+    look_again(app);
 }
 
 /// The pointer moves with the edge held.
@@ -313,14 +347,18 @@ fn poll_volumes(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
 fn follow(app: &mut NegsApp, height: f64, cx: &mut Context<NegsApp>) -> Vec<Row> {
     poll_volumes(app, cx);
     let pairing = pairing(app);
-    let open = app.model.shelf.library.as_ref().map(|l| (l.folder().to_path_buf(), l.item_count()));
-    let finished = app.model.transfers_finished();
-    let folders = &mut app.folders;
+    let open = match app.model.browsed() {
+        Some(browsed) => Some((browsed.folder.clone(), 0)),
+        None => app.model.shelf.library.as_ref().map(|l| (l.folder().to_path_buf(), l.item_count())),
+    };
     // Photographs went somewhere: every count may have changed.
-    if folders.transferred != finished {
-        folders.transferred = finished;
-        folders.tree.refresh();
+    let finished = app.model.transfers_finished();
+    if app.folders.transferred != finished {
+        app.folders.transferred = finished;
+        app.folders.tree.refresh();
+        look_again(app);
     }
+    let folders = &mut app.folders;
     folders.viewport = height;
     folders.tree.set_pins(&app.model.prefs.pinned_folders);
     if folders.tree.set_open(open.as_ref().map(|o| o.0.as_path())) {

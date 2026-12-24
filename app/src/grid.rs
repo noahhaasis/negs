@@ -630,6 +630,10 @@ pub fn close(app: &mut NegsApp, open_anchor: bool) {
         return;
     }
     app.close_menu();
+    // From an empty folder back to the photograph: nothing to fold, and its
+    // own folder is the grid's again.
+    let empty = app.model.browsing();
+    app.model.stop_browsing();
     if open_anchor {
         let current = app.model.shelf.selection.current().cloned();
         if let Some(item) = current.filter(|i| app.model.library_item().as_ref() != Some(i)) {
@@ -644,6 +648,9 @@ pub fn close(app: &mut NegsApp, open_anchor: bool) {
     app.grid.slide = None;
     app.folders.resizing = None;
     app.grid.flight = None;
+    if empty {
+        return finish(app, false);
+    }
     start_flight(app, false);
 }
 
@@ -1068,6 +1075,8 @@ struct SheetPaint {
     cells: Vec<CellPaint>,
     parts: Vec<Part>,
     foot: String,
+    /// What a folder without photographs says, in their place.
+    empty: Option<(String, Option<String>)>,
     size: f64,
     bar: (f32, bool),
     scroll: f64,
@@ -1218,6 +1227,17 @@ impl SheetPaint {
                 }
             }
         }
+        if let Some((first, second)) = &self.empty {
+            let middle = oy + rules::SENTENCE as f32 + self.viewport as f32 * 0.4;
+            let mut line = |text: &str, y: f32, color: Hsla| {
+                let shaped = shape(window, text, &self.ui, false, 13.0, color);
+                paint_text(window, cx, &shaped, ox + ((w - f32::from(shaped.width)) / 2.0).max(18.0).round(), y);
+            };
+            line(first, middle, self.label);
+            if let Some(second) = second {
+                line(second, middle + 20.0, self.dim);
+            }
+        }
         // The foot (`SheetFoot`, UI 11 dim, 18 in): the count at the left,
         // Size and its 96-wide InkSlider at the right.
         let foot_h = rules::FOOT as f32;
@@ -1287,9 +1307,11 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
     let theme = app.theme.clone();
     let model = &app.model;
     let filter = model.library_filter();
-    let total = model.shelf.library.as_ref().map_or(0, |l| l.item_count());
+    // An empty folder over the library shows none of it.
+    let total = if model.browsing() { 0 } else { model.shelf.library.as_ref().map_or(0, |l| l.item_count()) };
     let selected = model.shelf.selection.selected().len();
-    let folder_name = model.shelf.library.as_ref().map(|l| negs_app::folder_tree::folder_name(l.folder()));
+    let folder = model.browsed().map(|b| b.folder.clone()).or_else(|| model.shelf.library.as_ref().map(|l| l.folder().to_path_buf()));
+    let folder_name = folder.map(|f| negs_app::folder_tree::folder_name(&f));
     let NegsApp { grid, thumbs, sprites, folders, .. } = app;
     let note = model.transfer_line().or_else(|| folders.note.as_ref().map(|n| n.0.clone()));
     let e = grid.flight.as_ref().map(|f| f.elapsed());
@@ -1322,6 +1344,14 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
     let paint = SheetPaint {
         cells,
         width: beside,
+        // Not while it flies: the photographs may still be on their way.
+        empty: match (&grid.flight, model.browsed()) {
+            (None, Some(b)) => Some(rules::empty_folder(&negs_app::folder_tree::folder_name(&b.folder), b.folders)),
+            (None, None) if total == 0 => {
+                model.shelf.library.as_ref().map(|l| rules::empty_folder(&negs_app::folder_tree::folder_name(l.folder()), folders.held(l.folder())))
+            }
+            _ => None,
+        },
         parts: rules::sentence(&filter, grid.cells.len(), total, folder_name.as_deref()),
         foot: note.unwrap_or_else(|| rules::foot(grid.cells.len(), total, selected, filter.active())),
         size: model.prefs.grid_size,

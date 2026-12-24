@@ -1006,19 +1006,19 @@ impl Model {
         self.crop_session.is_some()
     }
     pub fn can_save(&self) -> bool {
-        self.preview_current && self.image.is_some() && !self.rendering && !self.saving && !self.cropping()
+        self.preview_current && self.image.is_some() && !self.rendering && !self.saving && !self.cropping() && !self.browsing()
     }
     pub fn can_export(&self) -> bool {
-        self.source.is_some() && self.ready && !self.exporting && !self.saving && !self.cropping() && !self.moving()
+        self.source.is_some() && self.ready && !self.exporting && !self.saving && !self.cropping() && !self.moving() && !self.browsing()
     }
     pub fn can_export_lut(&self) -> bool {
-        self.has_catalog() && self.engine.is_some() && !self.saving && !self.exporting && !self.cropping() && !self.moving()
+        self.has_catalog() && self.engine.is_some() && !self.saving && !self.exporting && !self.cropping() && !self.moving() && !self.browsing()
     }
     pub fn can_balance_print(&self) -> bool {
-        self.has_catalog() && self.engine.is_some() && !self.balancing_print && !self.cropping() && !(self.is_negative() && self.negative_busy()) && !json::boolean(self.value("io.scan_film"))
+        self.has_catalog() && self.engine.is_some() && !self.balancing_print && !self.cropping() && !self.browsing() && !(self.is_negative() && self.negative_busy()) && !json::boolean(self.value("io.scan_film"))
     }
     pub fn can_show_original(&self) -> bool {
-        self.image.is_some() && !self.cropping()
+        self.image.is_some() && !self.cropping() && !self.browsing()
     }
     pub fn interacting(&self) -> bool {
         self.interaction_start.is_some()
@@ -1632,7 +1632,8 @@ impl Model {
     }
 
     fn apply(&mut self, next: EditState, action: impl Into<Cow<'static, str>>) {
-        if next == self.state {
+        // Over an empty folder there's no photograph to change.
+        if next == self.state || self.browsing() {
             return;
         }
         // Any other edit keeps the stock being tried and closes the tray, so
@@ -1709,6 +1710,11 @@ impl Model {
         if self.undo_pending_stroke() {
             return;
         }
+        // Over an empty folder only a move is undone: the rest would change
+        // photographs out of sight.
+        if self.browsing() && !matches!(self.undo.undo.last(), Some((Step::Moved(_), _))) {
+            return;
+        }
         let Some((step, action)) = self.undo.undo.pop() else { return };
         let previous = match step {
             Step::Edit(previous) => previous,
@@ -1726,7 +1732,7 @@ impl Model {
     }
 
     pub fn perform_redo(&mut self) {
-        if self.cropping() {
+        if self.cropping() || (self.browsing() && !matches!(self.undo.redo.last(), Some((Step::Moved(_), _)))) {
             return;
         }
         let Some((step, action)) = self.undo.redo.pop() else { return };
@@ -2176,7 +2182,7 @@ impl Model {
 
     /// Shows the whole developed photograph, without the border, to crop it.
     pub fn begin_crop(&mut self) {
-        if self.cropping() || self.image.is_none() || self.image_size.is_zero() {
+        if self.cropping() || self.browsing() || self.image.is_none() || self.image_size.is_zero() {
             return;
         }
         self.hold_original(false);

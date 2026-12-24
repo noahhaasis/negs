@@ -799,6 +799,9 @@ impl Model {
     /// Auto, or the neutral picker: the magenta and yellow, then the print
     /// exposure metered for them, as one undo step.
     fn negative_print(&mut self, name: &'static str, point: Option<[f64; 2]>, working: &str, action: &'static str) {
+        if self.browsing() {
+            return;
+        }
         if !self.is_negative() || self.negative_busy() {
             return;
         }

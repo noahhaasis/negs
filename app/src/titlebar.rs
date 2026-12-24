@@ -45,6 +45,9 @@ pub fn title_text(app: &NegsApp) -> String {
     if let Some(compare) = app.model.compare_title() {
         return compare;
     }
+    if let Some(browsed) = app.model.browsed() {
+        return negs_app::folder_tree::folder_name(&browsed.folder);
+    }
     if app.model.shelf.in_grid {
         if let Some(item) = app.model.shelf.selection.current() {
             return app

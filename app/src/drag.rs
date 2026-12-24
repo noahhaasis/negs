@@ -135,7 +135,8 @@ fn aim(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     let at = drag.at;
     let row = crate::folders::row_at(app, at.0, at.1);
     let over = row.as_ref().map(|r| (r.section, r.path.clone()));
-    let open = app.model.shelf.library.as_ref().map(|l| l.folder().to_path_buf());
+    // The folder the grid shows takes nothing.
+    let open = app.model.browsed().map(|b| b.folder.clone()).or_else(|| app.model.shelf.library.as_ref().map(|l| l.folder().to_path_buf()));
     let takes = row.as_ref().is_some_and(|r| !r.failed && open.as_deref().is_some_and(|o| !same_path(o, &r.path)));
     let changed = app.drag.drag.as_ref().is_some_and(|d| d.over != over);
     if let Some(drag) = &mut app.drag.drag {

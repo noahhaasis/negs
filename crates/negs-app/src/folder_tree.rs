@@ -145,9 +145,10 @@ pub enum Key {
 pub enum Opening {
     /// Open it: its first photograph.
     Open(PathBuf),
-    /// No photographs of its own: its row expands, the grid stays.
-    Expand,
-    /// Nothing to show: say so.
+    /// No photographs of its own: the grid shows it empty, and it unfolds if
+    /// it holds folders (this many).
+    Empty(usize),
+    /// It can't be read: say so, and leave everything as it is.
     Say(String),
 }
 
@@ -157,8 +158,7 @@ pub fn opening(path: &Path, read: &Result<Contents, ()>) -> Opening {
         Err(()) => Opening::Say(format!("“{name}” can’t be read.")),
         Ok(c) => match &c.first {
             Some(first) => Opening::Open(first.clone()),
-            None if !c.folders.is_empty() => Opening::Expand,
-            None => Opening::Say(format!("No photographs in “{name}”.")),
+            None => Opening::Empty(c.folders.len()),
         },
     }
 }
@@ -209,6 +209,11 @@ impl Tree {
         // One plugged in again may hold something else.
         self.refresh();
         true
+    }
+
+    /// The folders `path` holds, as last read.
+    pub fn held(&self, path: &Path) -> usize {
+        self.read.get(path).and_then(|(r, _)| r.as_ref().ok()).map_or(0, |c| c.folders.len())
     }
 
     /// Reads are under way.
@@ -800,11 +805,11 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_without_photographs_expands_instead_of_opening() {
+    fn a_folder_without_photographs_comes_out_empty() {
         let p = Path::new("/u/Pictures/2026");
-        assert_eq!(opening(p, &contents("/u/Pictures/2026", 0, &["a"])), Opening::Expand);
+        assert_eq!(opening(p, &contents("/u/Pictures/2026", 0, &["a"])), Opening::Empty(1));
         assert_eq!(opening(p, &contents("/u/Pictures/2026", 2, &["a"])), Opening::Open(p.join("a.jpg")));
-        assert_eq!(opening(p, &contents("/u/Pictures/2026", 0, &[])), Opening::Say("No photographs in “2026”.".into()));
+        assert_eq!(opening(p, &contents("/u/Pictures/2026", 0, &[])), Opening::Empty(0));
         assert_eq!(opening(p, &Err(())), Opening::Say("“2026” can’t be read.".into()));
     }
 

@@ -674,6 +674,12 @@ pub fn sentence(filter: &Filter, shown: usize, total: usize, folder: Option<&str
         None if !lead.is_empty() => parts.push(Part::Words(lead)),
         None => {}
     };
+    // An empty folder: nothing to filter.
+    if total == 0
+        && let Some(name) = folder
+    {
+        return vec![Part::Words("No photographs in ".into()), Part::Folder(cut(name))];
+    }
     if !filter.active() {
         let mut parts = vec![Part::Words("Showing ".into()), Part::Filter { word: "all".into(), on: false }];
         within(&mut parts, format!(" {}", negs_library::filter::photographs(total)));
@@ -691,6 +697,14 @@ pub fn sentence(filter: &Filter, shown: usize, total: usize, folder: Option<&str
     }
     parts.push(Part::Clear);
     parts
+}
+
+/// What the empty grid says of a folder holding `folders` others.
+pub fn empty_folder(name: &str, folders: usize) -> (String, Option<String>) {
+    match folders {
+        0 => (format!("No photographs in “{name}”."), None),
+        n => (format!("No photographs in “{name}” itself."), Some(format!("It holds {n} folder{}.", if n == 1 { "" } else { "s" }))),
+    }
 }
 
 /// The foot's count: "12 photographs · 1 selected", or "4 of 12 photographs".
@@ -1157,6 +1171,15 @@ mod tests {
         let long = "a very long folder name that would run on past the grid";
         let Some(Part::Folder(cut)) = sentence(&Filter::default(), 1, 1, Some(long)).pop() else { panic!() };
         assert!(cut.chars().count() <= FOLDER_CHARS && cut.contains('…'), "{cut}");
+    }
+
+    #[test]
+    fn an_empty_folder_says_so() {
+        let filter = Filter::default();
+        assert_eq!(sentence(&filter, 0, 0, Some("2026")), [Part::Words("No photographs in ".into()), Part::Folder("2026".into())]);
+        assert_eq!(empty_folder("Buffer Overflow", 0), ("No photographs in “Buffer Overflow”.".into(), None));
+        assert_eq!(empty_folder("2026", 5), ("No photographs in “2026” itself.".into(), Some("It holds 5 folders.".into())));
+        assert_eq!(empty_folder("2026", 1).1.as_deref(), Some("It holds 1 folder."));
     }
 
     #[test]

@@ -275,12 +275,15 @@ impl Model {
     }
 
     pub fn can_toggle_compare(&self) -> bool {
-        self.comparison().is_some() || self.compare_word().0
+        self.comparison().is_some() || (!self.browsing() && self.compare_word().0)
     }
 
     /// C and View › Compare: in compare it leaves; else it compares the two
     /// selected. The UI closes the grid; `origin` is where it was entered.
     pub fn toggle_compare(&mut self, origin: Origin) {
+        if self.browsing() {
+            return;
+        }
         if self.comparison().is_some() {
             return self.leave_compare();
         }
