@@ -580,6 +580,18 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_has_gone_takes_nothing_and_isnt_made() {
+        let s = Scratch::new("gone", &["IMG_1.jpg", "IMG_1.jpg.negs"]);
+        fs::remove_dir(s.path("b")).unwrap();
+        for kind in [Kind::Move, Kind::Copy] {
+            let report = s.run(&[("IMG_1.jpg", None)], kind);
+            assert!(report.arrived.is_empty() && matches!(report.skipped[..], [(_, Skip::Failed(_))]), "{report:?}");
+            assert_eq!(s.names("a"), ["IMG_1.jpg", "IMG_1.jpg.negs"]);
+            assert!(!s.path("b").exists());
+        }
+    }
+
+    #[test]
     fn renaming_onto_a_file_fails() {
         let s = Scratch::new("exclusive", &["one", "two"]);
         assert_eq!(rename_new(&s.path("a/one"), &s.path("a/two")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);

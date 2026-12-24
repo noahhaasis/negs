@@ -8,6 +8,8 @@
 //! folder or a volume can bring up a permission prompt, so those are read
 //! only once the person has expanded or opened something in them.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -81,6 +83,8 @@ pub struct Folder {
     pub failed: bool,
     /// Its contents may be read now.
     pub readable: bool,
+    /// Renamed, deleted or unplugged since it was listed.
+    pub gone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,9 +172,30 @@ pub fn folder_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-fn under(path: &Path, root: &Path) -> bool {
-    path.ancestors().any(|a| same_path(a, root))
+/// `session::same_path`, without its two copies of each path: rows are built
+/// from many of these.
+fn alike(a: &Path, b: &Path) -> bool {
+    let (a, b) = (a.as_os_str(), b.as_os_str());
+    a == b || a.to_string_lossy().chars().flat_map(char::to_lowercase).eq(b.to_string_lossy().chars().flat_map(char::to_lowercase))
 }
+
+fn under(path: &Path, root: &Path) -> bool {
+    path.ancestors().any(|a| alike(a, root))
+}
+
+/// How far in a row at `depth` starts in a panel `width` wide: 14 a level,
+/// held back so a deep row keeps room for its name beside its count.
+pub fn indent(depth: usize, width: f64, digits: usize) -> f64 {
+    let count = if digits == 0 { 0.0 } else { 8.0 + 7.0 * digits as f64 };
+    let most = (width - ROW_PAD - count - NAME_LEAST).max(0.0);
+    (14.0 * depth as f64).min(most)
+}
+
+/// What a row spends beside its indent, count and name: 6 before the chevron,
+/// its 20, and 14 at the end.
+pub const ROW_PAD: f64 = 40.0;
+/// The least room a name is left: a few letters either side of its "…".
+const NAME_LEAST: f64 = 80.0;
 
 #[derive(Default)]
 pub struct Tree {
@@ -189,6 +214,12 @@ pub struct Tree {
     read: HashMap<PathBuf, (Result<Contents, ()>, bool)>,
     reading: HashMap<PathBuf, (u64, Instant)>,
     ticket: u64,
+    /// Folders that weren't there when last read.
+    gone: HashSet<PathBuf>,
+    /// The rows, kept until something they're made of changes.
+    rows: RefCell<Option<Rc<Vec<Row>>>>,
+    /// How often they have been built (counted by tests).
+    built: Cell<u64>,
 }
 
 impl Tree {
@@ -206,6 +237,7 @@ impl Tree {
             return false;
         }
         self.volumes = volumes;
+        self.changed();
         // One plugged in again may hold something else.
         self.refresh();
         true
@@ -224,6 +256,7 @@ impl Tree {
     pub fn set_pins(&mut self, pins: &[PathBuf]) {
         if self.pins != pins {
             self.pins = pins.to_vec();
+            self.changed();
         }
     }
 
@@ -234,6 +267,7 @@ impl Tree {
             return false;
         }
         self.open = path.map(Path::to_path_buf);
+        self.changed();
         let Some(path) = self.open.clone() else { return true };
         self.grant(&path);
         let root = match self.root_of(&path) {
@@ -266,6 +300,7 @@ impl Tree {
             && let Some(root) = self.root_of(&path)
         {
             self.unfold_to(&path, &root);
+            self.changed();
         }
     }
 
@@ -305,8 +340,10 @@ impl Tree {
     }
 
     fn grant(&mut self, path: &Path) {
-        if let Some(zone) = self.zone(path) {
-            self.granted.insert(zone);
+        if let Some(zone) = self.zone(path)
+            && self.granted.insert(zone)
+        {
+            self.changed();
         }
     }
 
@@ -322,19 +359,50 @@ impl Tree {
         if let Some(entry) = self.read.get_mut(path) {
             entry.1 = true;
         }
+        if newly {
+            self.changed();
+        }
         newly
     }
 
     pub fn fold(&mut self, section: Section, path: &Path) {
-        self.expanded.remove(&(section, path.to_path_buf()));
+        if self.expanded.remove(&(section, path.to_path_buf())) {
+            self.changed();
+        }
     }
 
     pub fn toggle(&mut self, section: Section, path: &Path) {
         if self.is_expanded(section, path) { self.fold(section, path) } else { self.expand(section, path); }
     }
 
+    fn changed(&self) {
+        self.rows.borrow_mut().take();
+    }
+
+    /// Notes whether `path` was there when last looked at.
+    pub fn set_gone(&mut self, path: &Path, gone: bool) {
+        let new = if gone { self.gone.insert(path.to_path_buf()) } else { self.gone.remove(path) };
+        if new {
+            self.changed();
+        }
+    }
+
+    pub fn is_gone(&self, path: &Path) -> bool {
+        self.gone.contains(path)
+    }
+
+    /// How often the rows have been built.
+    pub fn builds(&self) -> u64 {
+        self.built.get()
+    }
+
     /// The rows as they show.
-    pub fn rows(&self) -> Vec<Row> {
+    pub fn rows(&self) -> Rc<Vec<Row>> {
+        self.rows.borrow_mut().get_or_insert_with(|| Rc::new(self.build())).clone()
+    }
+
+    fn build(&self) -> Vec<Row> {
+        self.built.set(self.built.get() + 1);
         let mut rows = Vec::new();
         if !self.pins.is_empty() {
             rows.push(Row::Heading(Section::Pinned));
@@ -380,7 +448,7 @@ impl Tree {
         // Unread and left alone, it may well have folders.
         let unfolded = self.is_expanded(section, path);
         let expandable = holds_open || has_folders.unwrap_or_else(|| !readable || unfolded);
-        Folder { section, path: path.to_path_buf(), name, depth, expandable, expanded: expandable && unfolded, photos, open, failed, readable }
+        Folder { section, path: path.to_path_buf(), name, depth, expandable, expanded: expandable && unfolded, photos, open, failed, readable, gone: self.is_gone(path) }
     }
 
     fn push(&self, rows: &mut Vec<Row>, section: Section, path: &Path, name: String, depth: usize, link: bool) {
@@ -443,12 +511,14 @@ impl Tree {
             return false;
         }
         self.read.insert(path.to_path_buf(), (result, false));
+        self.changed();
         true
     }
 
     /// Takes in a read made to open a folder, shown or not.
     pub fn keep(&mut self, path: &Path, result: Result<Contents, ()>) {
         self.read.insert(path.to_path_buf(), (result, false));
+        self.changed();
     }
 
     /// Read again what shows (back from another app): the old answers stay
@@ -811,6 +881,54 @@ mod tests {
         assert_eq!(opening(p, &contents("/u/Pictures/2026", 2, &["a"])), Opening::Open(p.join("a.jpg")));
         assert_eq!(opening(p, &contents("/u/Pictures/2026", 0, &[])), Opening::Empty(0));
         assert_eq!(opening(p, &Err(())), Opening::Say("“2026” can’t be read.".into()));
+    }
+
+    /// Issue #24's kind: the rows are built when something in them changes,
+    /// never because the grid drew or scrolled.
+    #[test]
+    fn asking_for_the_rows_again_builds_nothing() {
+        let mut tree = Tree::new(Config { home: "/u".into(), places: vec!["/u/Pictures".into()], guarded: vec![], guarded_mounts: None });
+        let pictures: &[(&str, usize, &[&str])] = &[("/u/Pictures", 0, &["2026"])];
+        tree.expand(Section::Places, Path::new("/u/Pictures"));
+        settle(&mut tree, pictures);
+        tree.set_open(Some(Path::new("/u/Pictures/2026")));
+        tree.rows();
+        let built = tree.builds();
+        for _ in 0..500 {
+            // What a frame does.
+            tree.set_pins(&[]);
+            tree.set_open(Some(Path::new("/u/Pictures/2026")));
+            let rows = tree.rows();
+            tree.take_jobs(&rows, 0..rows.len(), Instant::now(), 0);
+            tree.enter(Path::new("/u/Pictures/2026"));
+        }
+        assert_eq!(tree.builds(), built);
+        tree.fold(Section::Places, Path::new("/u/Pictures"));
+        tree.rows();
+        assert_eq!(tree.builds(), built + 1);
+    }
+
+    #[test]
+    fn a_folder_that_has_gone_keeps_its_row_marked() {
+        let mut tree = Tree::new(Config { home: "/u".into(), places: vec!["/u/Pictures".into()], guarded: vec![], guarded_mounts: None });
+        settle(&mut tree, &[("/u/Pictures", 0, &[])]);
+        let gone = Path::new("/u/Pictures/old");
+        tree.set_open(Some(gone));
+        let row = |tree: &Tree| tree.rows().iter().filter_map(Row::folder).find(|f| f.path == gone).cloned().unwrap();
+        assert!(!row(&tree).gone);
+        tree.set_gone(gone, true);
+        assert!(row(&tree).gone && row(&tree).open);
+        tree.set_gone(gone, false);
+        assert!(!row(&tree).gone);
+    }
+
+    #[test]
+    fn deep_rows_keep_room_for_their_names() {
+        assert_eq!(indent(2, 230.0, 2), 28.0);
+        for (depth, width, digits) in [(11, 230.0, 0), (12, 230.0, 4), (40, 420.0, 3), (12, 180.0, 4)] {
+            let count = if digits == 0 { 0.0 } else { 8.0 + 7.0 * digits as f64 };
+            assert!(width - ROW_PAD - count - indent(depth, width, digits) >= NAME_LEAST.min(width - ROW_PAD - count), "{depth} {width}");
+        }
     }
 
     #[test]

@@ -251,6 +251,8 @@ pub struct GridState {
     /// scaled that, where the fingers are (window DIPs), and when it last
     /// moved.
     pinch: Option<Pinching>,
+    /// The pinch under way began over the folder panel: none of it sizes rows.
+    pinch_elsewhere: bool,
 }
 
 impl Default for GridState {
@@ -282,6 +284,7 @@ impl Default for GridState {
             headers_asked_gen: None,
             needs_centre: false,
             pinch: None,
+            pinch_elsewhere: false,
         }
     }
 }
@@ -847,7 +850,9 @@ fn set_size_live(app: &mut NegsApp, size: f64) -> bool {
 /// it changed anything.
 #[cfg(target_os = "macos")]
 pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
-    if !app.grid.covers() || event.ended || (event.began && event.at.0 < app.grid.left()) {
+    let over_panel = event.at.0 < app.grid.left();
+    let elsewhere = pinch_elsewhere(&mut app.grid.pinch_elsewhere, &event, over_panel);
+    if !app.grid.covers() || event.ended || elsewhere {
         if app.grid.pinch.take().is_some() {
             app.model.prefs.save();
         }
@@ -865,6 +870,19 @@ pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
     p.moved = now;
     app.grid.pinch = Some(p);
     set_size_live(app, p.start * p.scale)
+}
+
+/// Whether this event belongs to a pinch that began over the panel: the
+/// whole gesture does, wherever the pointer then goes.
+fn pinch_elsewhere(state: &mut bool, event: &crate::pinch::Pinch, over_panel: bool) -> bool {
+    if event.began {
+        *state = over_panel;
+    }
+    let ignored = *state;
+    if event.ended {
+        *state = false;
+    }
+    ignored
 }
 
 fn slide(app: &mut NegsApp, x: f64) {
@@ -1180,7 +1198,16 @@ impl SheetPaint {
         // filtered, each with its ⌄; the × to clear.
         let baseline = oy + 29.0;
         let mut x = ox + 22.0;
-        for part in &self.parts {
+        let room = self.width - 34.0;
+        let parts = rules::fit_sentence(self.parts, room, |part| {
+            f32::from(match part {
+                Part::Words(words) => shape_font(window, words, &self.italic, self.dim).width,
+                Part::Folder(name) => shape_font(window, name, &self.upright, self.paper).width,
+                Part::Filter { word, .. } => shape_font(window, word, &self.upright, self.paper).width + px(11.0),
+                Part::Clear => shape(window, "  ×", &self.ui, false, 16.0, self.dim).width + px(6.0),
+            }) as f64
+        });
+        for part in &parts {
             match part {
                 Part::Words(words) => {
                     let line = shape_font(window, words, &self.italic, self.dim);
@@ -1230,6 +1257,7 @@ impl SheetPaint {
         if let Some((first, second)) = &self.empty {
             let middle = oy + rules::SENTENCE as f32 + self.viewport as f32 * 0.4;
             let mut line = |text: &str, y: f32, color: Hsla| {
+                let text = &rules::fit_words(text, self.width - 36.0, |t| f32::from(shape(window, t, &self.ui, false, 13.0, color).width) as f64);
                 let shaped = shape(window, text, &self.ui, false, 13.0, color);
                 paint_text(window, cx, &shaped, ox + ((w - f32::from(shaped.width)) / 2.0).max(18.0).round(), y);
             };
@@ -1243,9 +1271,26 @@ impl SheetPaint {
         let foot_h = rules::FOOT as f32;
         let foot_y = oy + h - foot_h;
         let foot_base = foot_y + (foot_h / 2.0 + 11.0 * 0.36).round();
-        let count = shape(window, &self.foot, &self.ui, false, 11.0, self.dim);
-        paint_text(window, cx, &count, ox + 18.0, foot_base);
         let slider_x = (w - 18.0) as f64 - SLIDER;
+        // The words have the room left of "Size"; in a narrow sheet the
+        // label goes, then the slider (⌘+ and ⌘− size the grid too).
+        let width_of = |window: &mut Window, t: &str| f32::from(shape(window, t, &self.ui, false, 11.0, self.dim).width) as f64;
+        let wanted = width_of(window, &self.foot);
+        let size_label = width_of(window, "Size");
+        let labelled = wanted <= slider_x - 14.0 - size_label - 14.0 - 18.0;
+        let slider = labelled || slider_x - 12.0 - 18.0 >= 90.0;
+        let room = match (labelled, slider) {
+            (true, _) => wanted,
+            (false, true) => slider_x - 12.0 - 18.0,
+            (false, false) => self.width - 36.0,
+        };
+        let foot = rules::fit_words(&self.foot, room, |t| width_of(window, t));
+        let count = shape(window, &foot, &self.ui, false, 11.0, self.dim);
+        paint_text(window, cx, &count, ox + 18.0, foot_base);
+        if !slider {
+            *self.places.borrow_mut() = places;
+            return;
+        }
         // The track inside the slider's 5 each side, so the knob never clips.
         let track = Rect::new(slider_x + 5.0, (foot_y - oy + foot_h / 2.0).round() as f64 - 0.5, SLIDER - 10.0, 1.0);
         window.paint_quad(fill(at(&track), self.track));
@@ -1253,8 +1298,10 @@ impl SheetPaint {
         let ky = oy + track.y as f32 + 0.5;
         let kb = Bounds { origin: point(px(knob - 4.5), px(ky - 4.5)), size: size(px(9.0), px(9.0)) };
         window.paint_quad(gpui::quad(kb, px(4.5), self.ground, px(1.5), self.label, Default::default()));
-        let label = shape(window, "Size", &self.ui, false, 11.0, self.dim);
-        paint_text(window, cx, &label, ox + slider_x as f32 - 14.0 - f32::from(label.width), foot_base);
+        if labelled {
+            let label = shape(window, "Size", &self.ui, false, 11.0, self.dim);
+            paint_text(window, cx, &label, ox + slider_x as f32 - 14.0 - f32::from(label.width), foot_base);
+        }
         places.push((Rect::new(track.x - 6.0, (foot_y - oy) as f64, track.w + 12.0, rules::FOOT), Act::Size));
         *self.places.borrow_mut() = places;
     }

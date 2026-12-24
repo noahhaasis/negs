@@ -11,6 +11,7 @@ use gpui::{
     AnyElement, Bounds, ContentMask, Context, InteractiveElement, IntoElement, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
     ScrollDelta, ScrollWheelEvent, Styled, Window, canvas, div, point, prelude::FluentBuilder, px, size,
 };
+use gpui::FontWeight;
 use negs_app::folder_tree::{self, Section};
 use negs_app::session::same_path;
 use negs_library::Item;
@@ -251,7 +252,9 @@ pub fn release(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     }
     let Some(drag) = app.drag.drag.take() else { return };
     app.drag.serial += 1;
-    if let (true, Some((_, folder)), true) = (drag.takes, &drag.over, app.grid.covers()) {
+    if let (true, Some((_, folder)), true) = (drag.takes, &drag.over, app.grid.covers())
+        && !app.folders.tree.is_gone(folder)
+    {
         let kind = kind_for(&drag, folder);
         app.folders.tree.enter(folder);
         app.model.transfer_photos(&drag.photos, folder.clone(), kind);
@@ -276,7 +279,7 @@ fn kind_for(drag: &Drag, folder: &PathBuf) -> Kind {
 fn label(kind: Kind, photos: usize, folder: &str, with_duplicates: bool) -> String {
     let verb = if kind == Kind::Move { "Move" } else { "Copy" };
     let duplicates = if with_duplicates { ", duplicates too" } else { "" };
-    format!("{verb} {photos} to {folder}{duplicates}")
+    format!("{verb} {photos} to “{folder}”{duplicates}")
 }
 
 /// Over everything while dragging: it hears the pointer wherever it is, and
@@ -290,6 +293,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
     let window_size = window.viewport_size();
     let (w, h) = (f32::from(window_size.width) as f64, f32::from(window_size.height) as f64);
     let words = match &drag.over {
+        Some((_, folder)) if app.folders.tree.is_gone(folder) => Some(crate::folders::no_longer_there(folder)),
         Some((_, folder)) if drag.takes => {
             let kind = kind_for(drag, folder);
             let refused = app.model.transfer_refusal(kind);
@@ -297,6 +301,9 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         }
         _ => None,
     };
+    // To the window's room, the folder's name first.
+    let words = words.map(|words| negs_app::sheet_rules::fit_words(&words, w - 36.0, |t| crate::folders::text_width(window, t, theme.ui_font(FontWeight::NORMAL), 12.0)));
+    let tag_width = words.as_ref().map_or(0.0, |t| crate::folders::text_width(window, t, theme.ui_font(FontWeight::NORMAL), 12.0) + 18.0);
     let ratio = drag.thumb.as_ref().map_or(1.5, |t| t.ratio());
     let (pw, ph) = if ratio >= 1.0 { (PICTURE, PICTURE / ratio) } else { (PICTURE * ratio, PICTURE) };
     let (x, y) = ((drag.at.0 + 12.0).min(w - pw - 8.0), (drag.at.1 + 8.0).min(h - ph - 34.0));
@@ -340,7 +347,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
             .child(drag.photos.len().to_string())
     });
     let tag = words.map(|words| {
-        div().absolute().left(px(x as f32)).top(px((y + ph + 6.0) as f32)).child(
+        div().absolute().left(px(x.min(w - tag_width - 8.0).max(8.0) as f32)).top(px((y + ph + 6.0) as f32)).child(
             div().px(px(8.0)).py(px(3.0)).rounded(px(4.0)).bg(theme.panel).border_1().border_color(theme.line).whitespace_nowrap().text_size(px(12.0)).text_color(theme.paper).child(words),
         )
     });
@@ -397,8 +404,8 @@ mod tests {
         assert_eq!(kind_for(&drag, &folder), Kind::Copy);
         drag.same_volume.insert(folder.clone(), Some(true));
         assert_eq!(kind_for(&drag, &folder), Kind::Move);
-        assert_eq!(label(Kind::Move, 3, "Roll 12", false), "Move 3 to Roll 12");
-        assert_eq!(label(Kind::Copy, 1, "Card", true), "Copy 1 to Card, duplicates too");
+        assert_eq!(label(Kind::Move, 3, "Roll 12", false), "Move 3 to “Roll 12”");
+        assert_eq!(label(Kind::Copy, 1, "Card", true), "Copy 1 to “Card”, duplicates too");
     }
 
     #[test]

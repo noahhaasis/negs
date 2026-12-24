@@ -7,6 +7,7 @@
 //! opens and folds with the sheet.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
@@ -37,12 +38,13 @@ const NOTE: Duration = Duration::from_secs(4);
 const SLOW: Duration = Duration::from_millis(400);
 
 pub enum Reply {
-    Read(PathBuf, u64, Result<Contents, ()>),
+    /// The last says the folder isn't there.
+    Read(PathBuf, u64, Result<Contents, ()>, bool),
     Volumes(Vec<Volume>),
     /// A folder read to be opened.
-    Opening(u64, Section, PathBuf, Result<Contents, ()>),
+    Opening(u64, Section, PathBuf, Result<Contents, ()>, bool),
     /// The empty folder the grid shows, read again.
-    Browsed(PathBuf, Result<Contents, ()>),
+    Browsed(PathBuf, Result<Contents, ()>, bool),
 }
 
 pub struct FoldersState {
@@ -142,18 +144,23 @@ fn showing(app: &NegsApp) -> bool {
 }
 
 /// Reads `path` on a thread of its own: a drive that hangs holds only that.
-fn read(send: Sender<Reply>, path: PathBuf, pairing: bool, reply: impl FnOnce(PathBuf, Result<Contents, ()>) -> Reply + Send + 'static) {
+fn read(send: Sender<Reply>, path: PathBuf, pairing: bool, reply: impl FnOnce(PathBuf, Result<Contents, ()>, bool) -> Reply + Send + 'static) {
     let _ = std::thread::Builder::new().name("folder".into()).spawn(move || {
         let result = negs_library::folder::contents(&path, pairing).map_err(|_| ());
-        let _ = send.send_blocking(reply(path, result));
+        let gone = result.is_err() && matches!(path.try_exists(), Ok(false));
+        let _ = send.send_blocking(reply(path, result, gone));
     });
 }
 
 /// An answer from a reading thread; true if the window should draw again.
 fn apply(app: &mut NegsApp, reply: Reply, cx: &mut Context<NegsApp>) -> bool {
     match reply {
-        Reply::Read(path, ticket, result) => app.folders.tree.apply(&path, ticket, result),
-        Reply::Browsed(path, result) => {
+        Reply::Read(path, ticket, result, gone) => {
+            app.folders.tree.set_gone(&path, gone);
+            app.folders.tree.apply(&path, ticket, result)
+        }
+        Reply::Browsed(path, result, gone) => {
+            app.folders.tree.set_gone(&path, gone);
             if app.model.browsed().is_none_or(|b| b.folder != path) {
                 return false;
             }
@@ -173,7 +180,7 @@ fn apply(app: &mut NegsApp, reply: Reply, cx: &mut Context<NegsApp>) -> bool {
             // waiting their turn behind a stuck one start as it draws).
             app.folders.tree.set_volumes(volumes) | (app.folders.tree.busy() && showing(app))
         }
-        Reply::Opening(ticket, section, path, result) => {
+        Reply::Opening(ticket, section, path, result, gone) => {
             if app.folders.opening != Some(ticket) {
                 return false;
             }
@@ -182,7 +189,8 @@ fn apply(app: &mut NegsApp, reply: Reply, cx: &mut Context<NegsApp>) -> bool {
             if !showing(app) || !app.grid.covers() {
                 return true;
             }
-            let outcome = folder_tree::opening(&path, &result);
+            let outcome = if gone { Opening::Say(no_longer_there(&path)) } else { folder_tree::opening(&path, &result) };
+            app.folders.tree.set_gone(&path, gone);
             app.folders.tree.keep(&path, result);
             match outcome {
                 Opening::Open(first) => {
@@ -206,6 +214,10 @@ fn apply(app: &mut NegsApp, reply: Reply, cx: &mut Context<NegsApp>) -> bool {
             true
         }
     }
+}
+
+pub fn no_longer_there(path: &std::path::Path) -> String {
+    format!("“{}” is no longer there.", folder_tree::folder_name(path))
 }
 
 /// Reads the empty folder the grid shows again: photographs may have come.
@@ -234,8 +246,13 @@ fn say(app: &mut NegsApp, words: String, cx: &mut Context<NegsApp>) {
 
 /// Opens `path` in the grid, once it's been read.
 pub fn open(app: &mut NegsApp, section: Section, path: PathBuf, cx: &mut Context<NegsApp>) {
+    // Renamed or unplugged: its row stays to be found, and says so. It's
+    // read once more below, in case it is back.
+    if app.folders.tree.is_gone(&path) {
+        say(app, no_longer_there(&path), cx);
+    }
     // The folder behind the grid, with photographs: they come back as they are.
-    if app.model.shelf.library.as_ref().is_some_and(|l| same_path(l.folder(), &path) && l.item_count() > 0) {
+    if !app.folders.tree.is_gone(&path) && app.model.shelf.library.as_ref().is_some_and(|l| same_path(l.folder(), &path) && l.item_count() > 0) {
         app.folders.opening = None;
         app.folders.note = None;
         app.model.stop_browsing();
@@ -250,7 +267,7 @@ pub fn open(app: &mut NegsApp, section: Section, path: PathBuf, cx: &mut Context
     let ticket = app.folders.ticket;
     app.folders.opening = Some(ticket);
     let name = folder_tree::folder_name(&path);
-    read(app.folders.send.clone(), path, pairing(app), move |path, result| Reply::Opening(ticket, section, path, result));
+    read(app.folders.send.clone(), path, pairing(app), move |path, result, gone| Reply::Opening(ticket, section, path, result, gone));
     cx.spawn(async move |this, cx| {
         cx.background_executor().timer(SLOW).await;
         let _ = this.update(cx, |app, cx| {
@@ -348,7 +365,7 @@ fn poll_volumes(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
 
 /// Follows the model and the pins, keeps the scroll in range and starts the
 /// reads the rows in view ask for. The rows.
-fn follow(app: &mut NegsApp, height: f64, cx: &mut Context<NegsApp>) -> Vec<Row> {
+fn follow(app: &mut NegsApp, height: f64, cx: &mut Context<NegsApp>) -> Rc<Vec<Row>> {
     poll_volumes(app, cx);
     let pairing = pairing(app);
     let open = match app.model.browsed() {
@@ -393,9 +410,17 @@ fn follow(app: &mut NegsApp, height: f64, cx: &mut Context<NegsApp>) -> Vec<Row>
     folders.scroll = folders.scroll.min((content - height).max(0.0)).max(0.0);
     let view = folder_tree::visible(&rows, folders.scroll, height);
     for (path, ticket) in folders.tree.take_jobs(&rows, view, Instant::now(), READS) {
-        read(folders.send.clone(), path, pairing, move |path, result| Reply::Read(path, ticket, result));
+        read(folders.send.clone(), path, pairing, move |path, result, gone| Reply::Read(path, ticket, result, gone));
     }
     rows
+}
+
+/// How wide `text` draws on one line.
+pub fn text_width(window: &Window, text: &str, font: gpui::Font, size: f32) -> f64 {
+    // A file's name may hold a newline; a line can't.
+    let text = text.replace('\n', " ");
+    let run = gpui::TextRun { len: text.len(), font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+    f32::from(window.text_system().shape_line(text.into(), px(size), &[run], None).width) as f64
 }
 
 /// The panel's top: under the title bar.
@@ -421,8 +446,17 @@ fn chevron(open: bool, color: gpui::Hsla) -> impl IntoElement {
     .size_full()
 }
 
-fn folder_row(app: &NegsApp, index: usize, folder: &Folder, focused: bool, cx: &mut Context<NegsApp>) -> gpui::Stateful<gpui::Div> {
+fn folder_row(app: &NegsApp, window: &Window, index: usize, folder: &Folder, focused: bool, cx: &mut Context<NegsApp>) -> gpui::Stateful<gpui::Div> {
     let theme = &app.theme;
+    let width = app.model.prefs.folders_width;
+    let count = folder.photos.filter(|&n| n > 0).map(|n| n.to_string());
+    let digits = count.as_ref().map_or(0, String::len);
+    let indent = folder_tree::indent(folder.depth, width, digits);
+    // Cut by measuring: GPUI keeps the uncut layout of text it first sized
+    // freely, so its own "…" never shows.
+    let room = width - 4.0 - folder_tree::ROW_PAD - indent - if digits == 0 { 0.0 } else { 8.0 + 7.0 * digits as f64 };
+    let weight = if folder.open { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+    let shown_name = negs_app::sheet_rules::fit_end(&folder.name, room, |t| text_width(window, t, theme.ui_font(weight), 13.0));
     let cursor = focused && app.folders.cursor.as_ref().is_some_and(|c| c.0 == folder.section && c.1 == folder.path);
     let (plain, highlighter) = (theme.tokens.plain, theme.tokens.highlighter);
     let (accent, ink, hover, active) = (theme.accent, theme.highlighter_ink, theme.subtle_hover, theme.subtle_active);
@@ -438,11 +472,10 @@ fn folder_row(app: &NegsApp, index: usize, folder: &Folder, focused: bool, cx: &
                 .relative()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_ellipsis()
                 .text_size(px(13.0))
                 .line_height(px(18.0))
                 .when(folder.open, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .child(folder.name.clone()),
+                .child(shown_name.replace('\n', " ")),
         )
         .when(folder.open && !highlighter, |d| d.child(pencil(plain, accent)));
     let (path, section, expandable) = (folder.path.clone(), folder.section, folder.expandable);
@@ -467,17 +500,15 @@ fn folder_row(app: &NegsApp, index: usize, folder: &Folder, focused: bool, cx: &
         .items_center()
         .w_full()
         .h(px(folder_tree::ROW as f32))
-        .pl(px(6.0 + 14.0 * folder.depth as f32))
+        .pl(px(6.0 + indent as f32))
         .pr(px(14.0))
-        .text_color(if folder.open { theme.paper } else if folder.failed { theme.dim } else { theme.label })
+        .text_color(if folder.gone { theme.dim } else if folder.open { theme.paper } else if folder.failed { theme.dim } else { theme.label })
         .cursor_pointer()
         .when(cursor, |d| d.bg(active))
         .when(!cursor, |d| d.hover(move |s| s.bg(hover)))
         .child(box_)
         .child(div().flex_1().min_w_0().h_full().overflow_hidden().flex().items_center().child(name))
-        .children(folder.photos.filter(|&n| n > 0).map(|n| {
-            div().flex_none().ml(px(8.0)).text_size(px(11.0)).text_color(theme.dim).child(n.to_string())
-        }))
+        .children(count.map(|n| div().flex_none().ml(px(8.0)).text_size(px(11.0)).text_color(theme.dim).child(n)))
         .on_click(cx.listener(move |app, _, _, cx| {
             app.folders.cursor = Some((section, path.clone()));
             open(app, section, path.clone(), cx);
@@ -596,7 +627,7 @@ pub fn render(app: &mut NegsApp, width: f64, height: f64, window: &mut Window, c
             Row::Heading(section) => slot.flex().items_end().px(px(16.0)).pb(px(4.0)).child(
                 div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(app.theme.dim).child(section.title()),
             ),
-            Row::Folder(folder) => slot.child(folder_row(app, index, folder, focused, cx)),
+            Row::Folder(folder) => slot.child(folder_row(app, window, index, folder, focused, cx)),
         };
         panel = panel.child(slot);
     }
