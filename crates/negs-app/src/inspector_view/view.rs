@@ -619,6 +619,7 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
             v.skipped = (row.print && scanning) || module_skipped(facts, title);
             v.summary = match title {
                 "Color Filter" => facts.chosen_color_filter().map_or_else(|| "Off".into(), |f| f.name.clone()),
+                "Color Management" => state::option_title(&json::string(facts.value(state::UPSAMPLING))),
                 _ => index.and_then(|index| group_summary(facts, index, decimal)).unwrap_or_default(),
             };
             v.open = open;
