@@ -69,7 +69,7 @@ impl Model {
 
     /// The helper can heal.
     pub fn can_heal(&self) -> bool {
-        self.has_catalog() && json::boolean(&self.catalog["capabilities"]["heal"])
+        self.has_catalog() && !self.browsing() && json::boolean(&self.catalog["capabilities"]["heal"])
     }
 
     /// The tool is in hand: its panel shows, over a photograph to work on.

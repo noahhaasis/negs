@@ -18,6 +18,16 @@ use super::{Model, dirty, file_name};
 use crate::session::{EditorSession, same_path};
 use crate::host;
 
+/// A folder without photographs, chosen in the folder panel: the grid shows
+/// it, empty, while the photograph and library behind stay open. Nothing of
+/// theirs is shown or acted on meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Browsing {
+    pub folder: PathBuf,
+    /// The folders it holds.
+    pub folders: usize,
+}
+
 /// The open folder's library, and what the editor keeps about it.
 pub struct Shelf {
     pub library: Option<Library>,
@@ -49,6 +59,10 @@ pub struct Shelf {
     /// While a context menu's command runs: the photographs it was opened
     /// on (`Model::acting_on`), which every command's targets become.
     acting_on: Option<Vec<Item>>,
+    /// The empty folder the grid shows instead of the library's.
+    browsing: Option<Browsing>,
+    /// Moves and copies to other folders (`model/transfer.rs`).
+    pub transfers: super::transfer::Transfers,
 }
 
 impl Default for Shelf {
@@ -70,6 +84,8 @@ impl Default for Shelf {
             enabled: !cfg!(test),
             in_grid: false,
             acting_on: None,
+            browsing: None,
+            transfers: Default::default(),
         }
     }
 }
@@ -91,11 +107,45 @@ impl Model {
         self.shelf.blocked.is_some() && self.shelf.blocked == self.library_item()
     }
 
+    pub fn browsed(&self) -> Option<&Browsing> {
+        self.shelf.browsing.as_ref()
+    }
+
+    pub fn browsing(&self) -> bool {
+        self.shelf.browsing.is_some()
+    }
+
+    /// Shows `folder`, which has no photographs, in the grid.
+    pub fn browse(&mut self, folder: PathBuf, folders: usize) {
+        if self.cropping() {
+            return;
+        }
+        self.end_tray(true);
+        self.library_save();
+        self.shelf.browsing = Some(Browsing { folder, folders });
+        self.shelf.selection = Selection::default();
+        self.mark(dirty::STRIP | dirty::CHROME | dirty::STATUS);
+    }
+
+    /// Back to the library's photographs, the open one selected.
+    pub fn stop_browsing(&mut self) {
+        if self.shelf.browsing.take().is_none() {
+            return;
+        }
+        if let Some(open) = self.library_item() {
+            self.shelf.selection.select(&open);
+        }
+        self.mark(dirty::STRIP | dirty::CHROME | dirty::STATUS);
+    }
+
     /// What the strip and the grid list: the filter's photographs, and the
     /// current one always: the open one in the edit view, the grid's
     /// current one in the grid (`shownPhotos`).
     pub fn shown_items(&self) -> Vec<Item> {
         let Some(library) = &self.shelf.library else { return vec![] };
+        if self.browsing() {
+            return vec![];
+        }
         library.shown(if self.shelf.in_grid { self.shelf.selection.current() } else { library.open_item() })
     }
 
@@ -104,7 +154,7 @@ impl Model {
     pub fn ordered_selection(&self) -> Vec<Item> {
         let Some(library) = &self.shelf.library else { return vec![] };
         let selected = self.shelf.selection.selected();
-        if selected.is_empty() {
+        if selected.is_empty() || self.browsing() {
             return vec![];
         }
         let current = if self.shelf.in_grid { self.shelf.selection.current() } else { library.open_item() };
@@ -158,6 +208,9 @@ impl Model {
     /// What Copy Edits copies: the grid's current photograph, or the open one
     /// (`copySource`).
     pub fn copy_source(&self) -> Option<Item> {
+        if self.browsing() {
+            return None;
+        }
         if self.shelf.in_grid { self.shelf.selection.current().cloned() } else { self.library_item() }
     }
 
@@ -201,7 +254,7 @@ impl Model {
 
     /// Library commands wait for the library, and for a crop to be done.
     pub fn can_change_library(&self) -> bool {
-        self.shelf.library.is_some() && self.library_item().is_some() && !self.cropping() && self.ready
+        self.shelf.library.is_some() && self.library_item().is_some() && !self.cropping() && self.ready && !self.moving() && !self.browsing()
     }
 
     // MARK: Opening
@@ -209,6 +262,9 @@ impl Model {
     /// Opens a photograph or one of its duplicates.
     pub fn open_item(&mut self, item: Item) {
         let photo = item.photo.clone();
+        if self.leaving(&photo) {
+            return;
+        }
         self.shelf.opening = Some(item);
         self.open(&photo);
     }
@@ -234,6 +290,7 @@ impl Model {
     /// session to restore it with: the edits its sidecar keeps.
     pub(super) fn library_opening(&mut self, path: &Path, session: Option<EditorSession>) -> (PathBuf, Option<EditorSession>) {
         let wanted = self.shelf.opening.take().filter(|i| same_path(&i.photo, path));
+        self.shelf.browsing = None;
         if !self.shelf.enabled {
             return (path.to_path_buf(), session);
         }
@@ -634,7 +691,7 @@ impl Model {
 
     /// The open photograph went (deleted, or its duplicate) and nothing is
     /// left to show: the empty window, with the library kept for Undo.
-    fn close_photograph(&mut self) {
+    pub(super) fn close_photograph(&mut self) {
         self.cancel_brightness_match();
         self.drop_held("close");
         self.source = None;
@@ -823,7 +880,7 @@ impl Model {
     }
 
     pub fn rejected(&self) -> Vec<Item> {
-        self.shelf.library.as_ref().map(Library::rejected).unwrap_or_default()
+        self.shelf.library.as_ref().filter(|_| !self.browsing()).map(Library::rejected).unwrap_or_default()
     }
 
     /// The question before deleting `items`, and whether it must be asked
@@ -912,7 +969,7 @@ impl Model {
     /// one before at the end).
     fn filter_changed(&mut self) {
         let Some(library) = &self.shelf.library else { return };
-        if !self.shelf.in_grid {
+        if !self.shelf.in_grid || self.browsing() {
             return;
         }
         let filter = library.filter().clone();

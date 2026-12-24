@@ -143,11 +143,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.93.1
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: app -> app/target
+          workspaces: |
+            app -> app/target
+            . -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test GPUI Windows app and shared core
         shell: bash
         run: cargo test --locked --manifest-path app/Cargo.toml -p negs-gpui -p negs-app -p negs-marks
+      # The root workspace's: the listing, sidecars, and moving and copying
+      # originals.
+      - name: Test the library
+        shell: bash
+        run: cargo test --locked -p negs-library
 
   windows-engine:
     name: Windows engine ${{ matrix.arch }}

@@ -378,6 +378,31 @@ pub fn keep_anchor(layout: &SheetLayout, index: usize, down: f64, from_top: f64,
     (f.y + down * f.h - from_top).max(0.0).min((layout.height - viewport).max(0.0))
 }
 
+// MARK: The folder panel beside the grid
+
+/// The panel's width: at first, and as far as its edge drags.
+pub const PANEL_DEFAULT: f64 = 230.0;
+pub const PANEL_WIDTHS: (f64, f64) = (180.0, 420.0);
+/// The grid keeps at least this much of the window beside it.
+pub const PANEL_SPARES: f64 = 320.0;
+/// The slide in and out.
+pub const PANEL_MS: f64 = 240.0;
+
+/// How wide the panel stands in a window `window` wide: the grid starts
+/// there. 0 hidden.
+pub fn panel_width(shown: bool, chosen: f64, window: f64) -> f64 {
+    if !shown {
+        return 0.0;
+    }
+    chosen.clamp(PANEL_WIDTHS.0, PANEL_WIDTHS.1).min((window - PANEL_SPARES).max(0.0)).round()
+}
+
+/// The panel's right edge `ms` into its slide from `from` to `to`, on
+/// `cubic-bezier(.22, .8, .24, 1)`.
+pub fn panel_edge(from: f64, to: f64, ms: f64) -> f64 {
+    from + (to - from) * cubic_bezier(0.22, 0.8, 0.24, 1.0, (ms / PANEL_MS).clamp(0.0, 1.0))
+}
+
 // MARK: Thumbnails
 
 /// The sizes thumbnails are read at (`PhotoThumbnails.Size`): the strip's
@@ -625,19 +650,126 @@ pub enum Part {
     Filter { word: String, on: bool },
     /// The × that clears the filter.
     Clear,
+    /// The folder's name, underlined: it shows and hides the folders.
+    Folder(String),
 }
 
-/// "Showing *all* 12 photographs", or when filtered "Showing 4 of 12 ·
-/// rated *★★★ or more*, *picks*, *edited* ×".
-pub fn sentence(filter: &Filter, shown: usize, total: usize) -> Vec<Part> {
-    if !filter.active() {
-        return vec![
-            Part::Words("Showing ".into()),
-            Part::Filter { word: "all".into(), on: false },
-            Part::Words(format!(" {}", negs_library::filter::photographs(total))),
-        ];
+/// `text` with `keep` of its characters: the middle gives way to "…".
+fn middle(text: &str, keep: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if keep >= chars.len() {
+        return text.into();
     }
-    let mut parts = vec![Part::Words(format!("Showing {shown} of {total} · "))];
+    chars[..keep.div_ceil(2)].iter().chain(&['…']).chain(&chars[chars.len() - keep / 2..]).collect()
+}
+
+/// The most of `text` that `cut` can keep and still fit `room`, at least
+/// `least` characters.
+fn most(text: &str, least: usize, room: f64, cut: impl Fn(usize) -> String, mut measure: impl FnMut(&str) -> f64) -> String {
+    if measure(text) <= room {
+        return text.into();
+    }
+    let (mut low, mut high) = (least, text.chars().count().max(least));
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if measure(&cut(mid)) <= room { low = mid } else { high = mid - 1 }
+    }
+    cut(low)
+}
+
+/// A name cut at its end, "…" after it, to `room`.
+pub fn fit_end(name: &str, room: f64, measure: impl FnMut(&str) -> f64) -> String {
+    most(name, 1, room, |keep| if keep >= name.chars().count() { name.into() } else { name.chars().take(keep).chain(['…']).collect() }, measure)
+}
+
+/// The fewest characters of a folder's name worth showing.
+const NAME_CHARS: usize = 6;
+
+/// Words shortened in the middle to `room`: what they quote (“a folder's
+/// name”) gives way first, then the whole.
+pub fn fit_words(words: &str, room: f64, mut measure: impl FnMut(&str) -> f64) -> String {
+    let mut words = words.to_string();
+    if let Some((head, rest)) = words.split_once('“')
+        && let Some((name, tail)) = rest.rsplit_once('”')
+    {
+        let with = |name: &str| format!("{head}“{name}”{tail}");
+        let cut = |keep| with(&middle(name, keep));
+        let whole = words.clone();
+        // `most` counts in characters of the name, not of the sentence.
+        if measure(&whole) > room {
+            let (mut low, mut high) = (NAME_CHARS, name.chars().count().max(NAME_CHARS));
+            while low < high {
+                let mid = (low + high).div_ceil(2);
+                if measure(&cut(mid)) <= room { low = mid } else { high = mid - 1 }
+            }
+            words = cut(low);
+        }
+    }
+    let whole = words.clone();
+    most(&whole, 1, room, |keep| middle(&whole, keep), measure)
+}
+
+/// The sentence shortened to `room`, each part as wide as `measure` says. The
+/// folder's name gives way first, then the folder, then the words around the
+/// filter's; a word of it, and the × while filtered, always stay.
+pub fn fit_sentence(mut parts: Vec<Part>, room: f64, mut measure: impl FnMut(&Part) -> f64) -> Vec<Part> {
+    let mut width = |parts: &[Part]| parts.iter().map(&mut measure).sum::<f64>();
+    if let Some(at) = parts.iter().position(|p| matches!(p, Part::Folder(_))) {
+        let Part::Folder(name) = parts[at].clone() else { return parts };
+        let mut keep = name.chars().count();
+        while keep > NAME_CHARS && width(&parts) > room {
+            keep -= 1;
+            parts[at] = Part::Folder(middle(&name, keep));
+        }
+        if width(&parts) > room {
+            // Without it, and its " in ".
+            parts.remove(at);
+            if at > 0
+                && let Part::Words(words) = &mut parts[at - 1]
+            {
+                *words = words.strip_suffix(" in ").unwrap_or(words).into();
+            }
+        }
+    }
+    let filtered = parts.iter().any(|p| *p == Part::Clear);
+    if filtered && width(&parts) > room {
+        if let Some(Part::Words(words)) = parts.first_mut() {
+            *words = words.strip_prefix("Showing ").unwrap_or(words).into();
+        }
+    }
+    if filtered && width(&parts) > room {
+        // One word for all of them: any opens the same menu.
+        let lead: Vec<Part> = parts.iter().take(2).filter(|p| matches!(p, Part::Words(_))).cloned().collect();
+        parts = lead.into_iter().chain([Part::Filter { word: "filtered".into(), on: true }, Part::Clear]).collect();
+    }
+    if width(&parts) > room {
+        parts.retain(|p| !matches!(p, Part::Words(_)));
+    }
+    parts
+}
+
+/// "Showing *all* 12 photographs in *Roll 14*", or when filtered "Showing 4
+/// of 12 in *Roll 14* · rated *★★★ or more*, *picks*, *edited* ×".
+pub fn sentence(filter: &Filter, shown: usize, total: usize, folder: Option<&str>) -> Vec<Part> {
+    let within = |parts: &mut Vec<Part>, lead: String| match folder {
+        Some(name) => parts.extend([Part::Words(format!("{lead} in ")), Part::Folder(name.into())]),
+        None if !lead.is_empty() => parts.push(Part::Words(lead)),
+        None => {}
+    };
+    // An empty folder: nothing to filter.
+    if total == 0
+        && let Some(name) = folder
+    {
+        return vec![Part::Words("No photographs in ".into()), Part::Folder(name.into())];
+    }
+    if !filter.active() {
+        let mut parts = vec![Part::Words("Showing ".into()), Part::Filter { word: "all".into(), on: false }];
+        within(&mut parts, format!(" {}", negs_library::filter::photographs(total)));
+        return parts;
+    }
+    let mut parts = Vec::new();
+    within(&mut parts, format!("Showing {shown} of {total}"));
+    parts.push(Part::Words(" · ".into()));
     for (index, word) in filter.words().into_iter().enumerate() {
         let lead = if index > 0 { format!(", {}", word.lead) } else { word.lead.clone() };
         if !lead.is_empty() {
@@ -647,6 +779,14 @@ pub fn sentence(filter: &Filter, shown: usize, total: usize) -> Vec<Part> {
     }
     parts.push(Part::Clear);
     parts
+}
+
+/// What the empty grid says of a folder holding `folders` others.
+pub fn empty_folder(name: &str, folders: usize) -> (String, Option<String>) {
+    match folders {
+        0 => (format!("No photographs in “{name}”."), None),
+        n => (format!("No photographs in “{name}” itself."), Some(format!("It holds {n} folder{}.", if n == 1 { "" } else { "s" }))),
+    }
 }
 
 /// The foot's count: "12 photographs · 1 selected", or "4 of 12 photographs".
@@ -1075,17 +1215,18 @@ mod tests {
 
     #[test]
     fn the_sentence_says_what_shows() {
-        let all = sentence(&Filter::default(), 12, 12);
+        let all = sentence(&Filter::default(), 12, 12, None);
         assert_eq!(all, vec![Part::Words("Showing ".into()), Part::Filter { word: "all".into(), on: false }, Part::Words(" 12 photographs".into())]);
         let mut filter = Filter::default();
         filter.rating = RatingFilter::AtLeast(3);
         filter.toggle_flag(FlagFilter::Pick);
         filter.toggle_edits(EditsFilter::Edited);
-        let words = sentence(&filter, 4, 12);
+        let words = sentence(&filter, 4, 12, None);
         assert_eq!(
             words,
             vec![
-                Part::Words("Showing 4 of 12 · ".into()),
+                Part::Words("Showing 4 of 12".into()),
+                Part::Words(" · ".into()),
                 Part::Words("rated ".into()),
                 Part::Filter { word: "★★★ or more".into(), on: true },
                 Part::Words(", ".into()),
@@ -1097,7 +1238,89 @@ mod tests {
         );
         assert_eq!(foot(12, 12, 1, false), "12 photographs · 1 selected");
         assert_eq!(foot(4, 12, 1, true), "4 of 12 photographs");
-        assert_eq!(sentence(&Filter::default(), 1, 1)[2], Part::Words(" 1 photograph".into()));
+        assert_eq!(sentence(&Filter::default(), 1, 1, None)[2], Part::Words(" 1 photograph".into()));
+    }
+
+    #[test]
+    fn the_sentence_names_the_folder_filtered_or_not() {
+        let all = sentence(&Filter::default(), 16, 16, Some("Roll 14"));
+        assert_eq!(all[2..], [Part::Words(" 16 photographs in ".into()), Part::Folder("Roll 14".into())]);
+        let mut filter = Filter::default();
+        filter.toggle_flag(FlagFilter::Pick);
+        let some = sentence(&filter, 4, 16, Some("Roll 14"));
+        assert_eq!(some[..3], [Part::Words("Showing 4 of 16 in ".into()), Part::Folder("Roll 14".into()), Part::Words(" · ".into())]);
+        assert_eq!(some.last(), Some(&Part::Clear));
+    }
+
+    /// Ten a character, as a measure.
+    fn ten(text: &str) -> f64 {
+        10.0 * text.chars().count() as f64
+    }
+
+    fn part(part: &Part) -> f64 {
+        match part {
+            Part::Words(w) | Part::Folder(w) | Part::Filter { word: w, .. } => ten(w),
+            Part::Clear => 30.0,
+        }
+    }
+
+    #[test]
+    fn the_sentence_gives_up_the_name_first_and_keeps_the_filter_and_its_cross() {
+        let filter = Filter { flags: [negs_library::filter::FlagFilter::Pick].into(), ..Filter::default() };
+        let long = "A very long folder name indeed, from a long holiday";
+        let all = sentence(&filter, 4, 12, Some(long));
+        let width = |parts: &[Part]| parts.iter().map(part).sum::<f64>();
+        for room in [900.0, 500.0, 300.0, 200.0, 150.0, 120.0] {
+            let fitted = fit_sentence(all.clone(), room, part);
+            assert!(width(&fitted) <= room, "{room}: {fitted:?}");
+            assert_eq!(fitted.last(), Some(&Part::Clear));
+            assert!(fitted.iter().any(|p| matches!(p, Part::Filter { .. })), "{room}: {fitted:?}");
+        }
+        // Only the name is shorter while that's enough.
+        let fitted = fit_sentence(all.clone(), width(&all) - 100.0, part);
+        assert_eq!(fitted.len(), all.len());
+        assert!(fitted.iter().any(|p| matches!(p, Part::Folder(n) if n.contains('…'))));
+        // Unfiltered, the word "all" stays.
+        let plain = fit_sentence(sentence(&Filter::default(), 12, 12, Some(long)), 100.0, part);
+        assert!(plain.iter().any(|p| matches!(p, Part::Filter { .. })) && width(&plain) <= 100.0, "{plain:?}");
+    }
+
+    #[test]
+    fn words_give_up_the_quoted_name_first() {
+        let words = "Moved 3 photographs to “Holiday in the mountains, 2026”.";
+        assert_eq!(fit_words(words, 1000.0, ten), words);
+        let fitted = fit_words(words, 420.0, ten);
+        assert!(fitted.starts_with("Moved 3 photographs to “") && fitted.ends_with("”.") && ten(&fitted) <= 420.0, "{fitted}");
+        let tiny = fit_words(words, 100.0, ten);
+        assert!(ten(&tiny) <= 100.0 && tiny.contains('…'), "{tiny}");
+        assert_eq!(fit_end("abcdefgh", 50.0, ten), "abcd…");
+        assert_eq!(fit_end("abc", 50.0, ten), "abc");
+    }
+
+    #[test]
+    fn an_empty_folder_says_so() {
+        let filter = Filter::default();
+        assert_eq!(sentence(&filter, 0, 0, Some("2026")), [Part::Words("No photographs in ".into()), Part::Folder("2026".into())]);
+        assert_eq!(empty_folder("Buffer Overflow", 0), ("No photographs in “Buffer Overflow”.".into(), None));
+        assert_eq!(empty_folder("2026", 5), ("No photographs in “2026” itself.".into(), Some("It holds 5 folders.".into())));
+        assert_eq!(empty_folder("2026", 1).1.as_deref(), Some("It holds 1 folder."));
+    }
+
+    #[test]
+    fn the_grid_starts_where_the_panel_ends() {
+        assert_eq!(panel_width(false, 230.0, 1440.0), 0.0);
+        assert_eq!(panel_width(true, PANEL_DEFAULT, 1440.0), 230.0);
+        assert_eq!(panel_width(true, 90.0, 1440.0), 180.0);
+        assert_eq!(panel_width(true, 900.0, 1440.0), 420.0);
+        assert_eq!(panel_width(true, 420.0, 640.0), 320.0, "the grid keeps its room");
+        assert_eq!(panel_edge(0.0, 230.0, 0.0), 0.0);
+        assert_eq!(panel_edge(0.0, 230.0, PANEL_MS), 230.0);
+        let mid = panel_edge(0.0, 230.0, PANEL_MS / 2.0);
+        assert!(mid > 115.0 && mid < 230.0, "{mid}");
+        assert_eq!(panel_edge(230.0, 0.0, PANEL_MS), 0.0);
+        // A row of the grid laid out beside it fills what's left.
+        let layout = SheetLayout::new(&[1.5; 20], 1440.0 - 230.0, GRID_DEFAULT);
+        assert_eq!(layout.frames[layout.rows[0].end - 1].max_x(), 1440.0 - 230.0 - GRID_SIDE);
     }
 
     #[test]

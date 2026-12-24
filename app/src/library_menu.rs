@@ -56,6 +56,9 @@ pub enum Command {
     Edit,
     /// Show in Finder (Explorer): the targets' files.
     Reveal,
+    /// A folder's row in the folder panel.
+    PinFolder(std::path::PathBuf, bool),
+    RevealFolder(std::path::PathBuf),
     /// The preset's menu (`PresetInspector`).
     Preset(PresetAct, negs_app::presets::PresetFile),
     /// A saved crop ratio's menu, by its place in the list.
@@ -294,9 +297,20 @@ pub fn context_entries(app: &NegsApp, targets: &[Item], in_grid: bool, offer: &n
     let title = if count > 1 { format!("Move {count} Photographs to {trash}…") } else { format!("Move to {trash}…") };
     out.push(entry(title, hint("Del"), can && count > 0, false, Command::Trash));
     out.push(rule());
-    let show = if cfg!(target_os = "macos") { "Show in Finder" } else if cfg!(windows) { "Show in Explorer" } else { "Show in Files" };
-    out.push(entry(show, None, count > 0, false, Command::Reveal));
+    out.push(entry(reveal_words(), None, count > 0, false, Command::Reveal));
     out
+}
+
+fn reveal_words() -> &'static str {
+    if cfg!(target_os = "macos") { "Show in Finder" } else if cfg!(windows) { "Show in Explorer" } else { "Show in Files" }
+}
+
+/// A folder's menu in the folder panel.
+pub fn folder_entries(path: &std::path::Path, pinned: bool) -> Vec<Entry> {
+    vec![
+        entry(if pinned { "Unpin" } else { "Pin" }, None, true, false, Command::PinFolder(path.to_path_buf(), !pinned)),
+        entry(reveal_words(), None, true, false, Command::RevealFolder(path.to_path_buf())),
+    ]
 }
 
 /// The film or paper menu's entries, with the tiles off (`windows/`'s
@@ -500,6 +514,15 @@ impl NegsApp {
                 reveal(&self.model.rating_targets());
                 return;
             }
+            Command::PinFolder(path, pin) => {
+                crate::folders::set_pinned(self, path, *pin);
+                cx.notify();
+                return;
+            }
+            Command::RevealFolder(path) => {
+                negs_app::platform::reveal_in_file_manager(std::slice::from_ref(path));
+                return;
+            }
             Command::Preset(act, file) => {
                 let file = file.clone();
                 match act {
@@ -533,7 +556,7 @@ impl NegsApp {
         }
         let model = &mut self.model;
         match command {
-            Command::CompareOffer | Command::Edit | Command::Reveal | Command::Preset(..) | Command::Ratio(..) => {}
+            Command::CompareOffer | Command::Edit | Command::Reveal | Command::Preset(..) | Command::PinFolder(..) | Command::RevealFolder(..) | Command::Ratio(..) => {}
             Command::Export => return crate::export_card::open(self, true, cx),
             Command::ContactSheet => return crate::export_card::open_sheet(self, cx),
             Command::Lightroom(kind) => model.open_in_lightroom(kind),

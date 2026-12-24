@@ -152,6 +152,9 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     if is!(ClearFilter) {
         return on(model.library_filter().active());
     }
+    if is!(ToggleFolders) {
+        return tick(app.grid.covers(), model.prefs.folders_shown);
+    }
     if is!(ToggleFilmstrip) {
         return tick(true, model.prefs.filmstrip_visible);
     }
@@ -193,7 +196,7 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
         return on(photo && !cropping);
     }
     if is!(RotatePhoto) || is!(RotateCounterclockwise) || is!(FlipPhoto) {
-        return on(model.image.is_some());
+        return on(model.image.is_some() && !model.browsing());
     }
     if is!(ToggleCrop) {
         let title = if cropping { "Done &Cropping" } else { "&Crop" };

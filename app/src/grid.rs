@@ -3,7 +3,9 @@
 //! packed edge to edge in rows at their own proportions
 //! (`sheet_rules::SheetLayout`), the sentence over it ("Showing all ⌄ 12
 //! photographs", the filter's words to change it, × to clear it) and the
-//! foot under it (the count, the Size slider). G shows and hides it; E,
+//! foot under it (the count, the Size slider). The folder panel
+//! (`folders`) stands at its left, the sheet starting at its edge (`left`).
+//! G shows and hides it; E,
 //! Enter, Esc and a double click go back to the photograph; click,
 //! ⌘/Ctrl, Shift, a band and the arrows select; ⌘/Ctrl plus and minus and
 //! ⌘/Ctrl with the wheel change the size, keeping the photograph a third
@@ -24,6 +26,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -195,6 +198,8 @@ enum Act {
     Filter,
     Clear,
     Size,
+    /// The folder's name: the folder panel.
+    Folders,
 }
 
 pub struct GridState {
@@ -203,6 +208,12 @@ pub struct GridState {
     pub cells: Vec<Cell>,
     pub layout: SheetLayout,
     pub scroll: f64,
+    /// How wide the folder panel stands: the sheet is laid out beside it.
+    panel: f64,
+    /// The sheet's left edge sliding there: from where, since when.
+    slide: Option<(f64, Instant)>,
+    /// The folder whose photographs these are.
+    folder: Option<PathBuf>,
     /// The window's size (DIPs) and scale, as last rendered.
     window: (f64, f64),
     scale: f64,
@@ -240,6 +251,8 @@ pub struct GridState {
     /// scaled that, where the fingers are (window DIPs), and when it last
     /// moved.
     pinch: Option<Pinching>,
+    /// The pinch under way began over the folder panel: none of it sizes rows.
+    pinch_elsewhere: bool,
 }
 
 impl Default for GridState {
@@ -249,6 +262,9 @@ impl Default for GridState {
             cells: Vec::new(),
             layout: SheetLayout::default(),
             scroll: 0.0,
+            panel: 0.0,
+            slide: None,
+            folder: None,
             window: (0.0, 0.0),
             scale: 0.0,
             dragging: None,
@@ -268,6 +284,7 @@ impl Default for GridState {
             headers_asked_gen: None,
             needs_centre: false,
             pinch: None,
+            pinch_elsewhere: false,
         }
     }
 }
@@ -282,8 +299,17 @@ struct Pinching {
 }
 
 impl GridState {
+    /// The sheet's width: the window's beside the folder panel.
     fn width(&self) -> f64 {
-        self.window.0
+        (self.window.0 - self.panel).max(0.0)
+    }
+
+    /// The sheet's left edge in the window now.
+    pub fn left(&self) -> f64 {
+        match self.slide {
+            Some((from, since)) => rules::panel_edge(from, self.panel, since.elapsed().as_secs_f64() * 1000.0 / slow()),
+            None => self.panel,
+        }
     }
 
     pub fn viewport(&self) -> f64 {
@@ -293,11 +319,11 @@ impl GridState {
     /// A cell's rect in the window (DIPs).
     pub fn cell_in_window(&self, index: usize) -> Rect {
         let f = self.layout.frames[index];
-        Rect::new(f.x, TOP + rules::SENTENCE + f.y - self.scroll, f.w, f.h)
+        Rect::new(self.left() + f.x, TOP + rules::SENTENCE + f.y - self.scroll, f.w, f.h)
     }
 
     fn viewport_rect(&self) -> Rect {
-        Rect::new(0.0, TOP + rules::SENTENCE, self.width(), self.viewport())
+        Rect::new(self.left(), TOP + rules::SENTENCE, self.width(), self.viewport())
     }
 
     fn clamp(&mut self) {
@@ -325,12 +351,12 @@ impl GridState {
     }
 
     fn cell_at(&self, x: f64, y: f64) -> Option<usize> {
-        let y = y - TOP;
+        let (x, y) = (x - self.left(), y - TOP);
         (y >= rules::SENTENCE && y < rules::SENTENCE + self.viewport()).then(|| self.layout.hit(x, y - rules::SENTENCE + self.scroll)).flatten()
     }
 
     fn act_at(&self, x: f64, y: f64) -> Option<Act> {
-        let y = y - TOP;
+        let (x, y) = (x - self.left(), y - TOP);
         self.places.borrow().iter().find(|(r, _)| r.contains(x, y)).map(|(_, a)| *a)
     }
 
@@ -340,7 +366,7 @@ impl GridState {
 
     fn on_bar(&self, x: f64, y: f64) -> bool {
         let top = TOP + rules::SENTENCE;
-        self.knob().is_some() && self.flight.is_none() && x >= self.width() - rules::BAR_REACH && y >= top && y < top + self.viewport()
+        self.knob().is_some() && self.flight.is_none() && x >= self.left() + self.width() - rules::BAR_REACH && x < self.left() + self.width() && y >= top && y < top + self.viewport()
     }
 
     fn bar_look(&self) -> (f32, bool) {
@@ -384,7 +410,7 @@ impl GridState {
         // A pinch keeps the photograph under the fingers; otherwise the one a
         // third of the way down stays.
         let (ax, ay) = match self.pinch.filter(|p| p.moved.elapsed() < Duration::from_millis(500)) {
-            Some(p) => (p.at.0.clamp(0.0, width), self.scroll + (p.at.1 - TOP - rules::SENTENCE).clamp(0.0, viewport)),
+            Some(p) => ((p.at.0 - self.left()).clamp(0.0, width), self.scroll + (p.at.1 - TOP - rules::SENTENCE).clamp(0.0, viewport)),
             None => (width / 2.0, self.scroll + viewport / 3.0),
         };
         let anchor_old = self.layout.hit(ax, ay).or_else(|| self.layout.nearest(ax, ay));
@@ -441,6 +467,18 @@ impl GridState {
 /// yet (so `open` can centre the open photograph's row first).
 fn sync_cells_and_layout(app: &mut NegsApp) {
     let cells = strip::cells(&app.model, &[]);
+    // Another folder: from its top, not the last one's place.
+    let folder = app.model.shelf.library.as_ref().map(|l| l.folder().to_path_buf());
+    if app.grid.folder != folder {
+        if app.grid.folder.is_some() && !app.grid.cells.is_empty() {
+            app.grid.cells.clear();
+            app.grid.layout = SheetLayout::default();
+            app.grid.scroll = 0.0;
+            app.grid.dragging = None;
+            app.grid.clear_glide();
+        }
+        app.grid.folder = folder;
+    }
     let same_items = app.grid.cells.len() == cells.len() && app.grid.cells.iter().zip(&cells).all(|(a, b)| a.want.item == b.want.item);
     let same_keys = same_items && app.grid.cells.iter().zip(&cells).all(|(a, b)| a.want.key == b.want.key);
     if !same_keys {
@@ -479,6 +517,16 @@ pub fn relayout_and_request(app: &mut NegsApp) {
     request(app);
 }
 
+/// The folder panel showed or hid: the sheet lays out at its new width,
+/// keeping its place, and its edge slides there from `from`.
+pub fn slide_panel(app: &mut NegsApp, from: f64) {
+    app.grid.slide = None;
+    relayout_and_request(app);
+    if !crate::motion::reduced() {
+        app.grid.slide = Some((from, Instant::now()));
+    }
+}
+
 /// Kicks the background thumbnail pump for the grid without rebuilding cells or layout.
 pub fn pump_now(app: &mut NegsApp) {
     if !app.grid.shown || app.grid.layout.frames.len() != app.grid.cells.len() {
@@ -497,6 +545,7 @@ fn relayout(app: &mut NegsApp) -> bool {
 
 fn relayout_with(app: &mut NegsApp, old_cells: Option<&[Cell]>) -> bool {
     let size = app.model.prefs.grid_size;
+    app.grid.panel = rules::panel_width(app.model.prefs.folders_shown, app.model.prefs.folders_width, app.grid.window.0);
     let ratios: Vec<f64> = app.grid.cells.iter().map(|c| app.thumbs.ratio(&c.want).unwrap_or(rules::FALLBACK_RATIO)).collect();
     let width = app.grid.width();
     if width <= 0.0 {
@@ -561,6 +610,7 @@ pub fn open(app: &mut NegsApp) {
     let grid = &mut app.grid;
     grid.flight = None;
     grid.clear_glide();
+    grid.slide = None;
     grid.shown = true;
     grid.opened_from = opened_from;
     if !returning {
@@ -583,6 +633,10 @@ pub fn close(app: &mut NegsApp, open_anchor: bool) {
         return;
     }
     app.close_menu();
+    // From an empty folder back to the photograph: nothing to fold, and its
+    // own folder is the grid's again.
+    let empty = app.model.browsing();
+    app.model.stop_browsing();
     if open_anchor {
         let current = app.model.shelf.selection.current().cloned();
         if let Some(item) = current.filter(|i| app.model.library_item().as_ref() != Some(i)) {
@@ -594,7 +648,12 @@ pub fn close(app: &mut NegsApp, open_anchor: bool) {
     // The strip on the photograph opened, laid out under the folding sheet.
     strip::settle(app);
     app.grid.clear_glide();
+    app.grid.slide = None;
+    app.folders.resizing = None;
     app.grid.flight = None;
+    if empty {
+        return finish(app, false);
+    }
     start_flight(app, false);
 }
 
@@ -791,7 +850,9 @@ fn set_size_live(app: &mut NegsApp, size: f64) -> bool {
 /// it changed anything.
 #[cfg(target_os = "macos")]
 pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
-    if !app.grid.covers() || event.ended {
+    let over_panel = event.at.0 < app.grid.left();
+    let elsewhere = pinch_elsewhere(&mut app.grid.pinch_elsewhere, &event, over_panel);
+    if !app.grid.covers() || event.ended || elsewhere {
         if app.grid.pinch.take().is_some() {
             app.model.prefs.save();
         }
@@ -811,9 +872,22 @@ pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
     set_size_live(app, p.start * p.scale)
 }
 
+/// Whether this event belongs to a pinch that began over the panel: the
+/// whole gesture does, wherever the pointer then goes.
+fn pinch_elsewhere(state: &mut bool, event: &crate::pinch::Pinch, over_panel: bool) -> bool {
+    if event.began {
+        *state = over_panel;
+    }
+    let ignored = *state;
+    if event.ended {
+        *state = false;
+    }
+    ignored
+}
+
 fn slide(app: &mut NegsApp, x: f64) {
     // The track, 5 inside the slider at each end.
-    let left = app.grid.width() - 18.0 - SLIDER + 5.0;
+    let left = app.grid.left() + app.grid.width() - 18.0 - SLIDER + 5.0;
     set_size(app, rules::size_at((x - left) / (SLIDER - 10.0)));
 }
 
@@ -1014,9 +1088,13 @@ struct CellPaint {
 }
 
 struct SheetPaint {
+    /// The sheet's width: less than its bounds while the panel slides.
+    width: f64,
     cells: Vec<CellPaint>,
     parts: Vec<Part>,
     foot: String,
+    /// What a folder without photographs says, in their place.
+    empty: Option<(String, Option<String>)>,
     size: f64,
     bar: (f32, bool),
     scroll: f64,
@@ -1067,7 +1145,7 @@ fn stroke_line(window: &mut Window, a: (f32, f32), b: (f32, f32), width: f32, co
 impl SheetPaint {
     fn paint(self, b: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let (ox, oy) = (f32::from(b.origin.x), f32::from(b.origin.y));
-        let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+        let (w, h) = (self.width as f32, f32::from(b.size.height));
         window.paint_quad(fill(b, self.ground));
         let at = |r: &Rect| bounds(&Rect::new(r.x + ox as f64, r.y + oy as f64, r.w, r.h));
         let sheet = Bounds { origin: point(px(ox), px(oy + rules::SENTENCE as f32)), size: size(px(w), px(self.viewport as f32)) };
@@ -1120,7 +1198,16 @@ impl SheetPaint {
         // filtered, each with its ⌄; the × to clear.
         let baseline = oy + 29.0;
         let mut x = ox + 22.0;
-        for part in &self.parts {
+        let room = self.width - 34.0;
+        let parts = rules::fit_sentence(self.parts, room, |part| {
+            f32::from(match part {
+                Part::Words(words) => shape_font(window, words, &self.italic, self.dim).width,
+                Part::Folder(name) => shape_font(window, name, &self.upright, self.paper).width,
+                Part::Filter { word, .. } => shape_font(window, word, &self.upright, self.paper).width + px(11.0),
+                Part::Clear => shape(window, "  ×", &self.ui, false, 16.0, self.dim).width + px(6.0),
+            }) as f64
+        });
+        for part in &parts {
             match part {
                 Part::Words(words) => {
                     let line = shape_font(window, words, &self.italic, self.dim);
@@ -1150,6 +1237,14 @@ impl SheetPaint {
                     places.push((Rect::new((x - ox) as f64 - 4.0, 0.0, tw as f64 + 20.0, rules::SENTENCE), Act::Filter));
                     x += tw + 11.0;
                 }
+                Part::Folder(name) => {
+                    let line = shape_font(window, name, &self.upright, self.paper);
+                    let (tw, descent) = (f32::from(line.width), f32::from(line.descent));
+                    window.paint_quad(fill(Bounds { origin: point(px(x), px(baseline + descent + 2.0)), size: size(px(tw), px(1.0)) }, self.track));
+                    paint_text(window, cx, &line, x, baseline);
+                    places.push((Rect::new((x - ox) as f64 - 2.0, 0.0, tw as f64 + 4.0, rules::SENTENCE), Act::Folders));
+                    x += tw;
+                }
                 Part::Clear => {
                     // In the UI face: the subsetted serif has no ×.
                     let line = shape(window, "  ×", &self.ui, false, 16.0, self.dim);
@@ -1159,14 +1254,43 @@ impl SheetPaint {
                 }
             }
         }
+        if let Some((first, second)) = &self.empty {
+            let middle = oy + rules::SENTENCE as f32 + self.viewport as f32 * 0.4;
+            let mut line = |text: &str, y: f32, color: Hsla| {
+                let text = &rules::fit_words(text, self.width - 36.0, |t| f32::from(shape(window, t, &self.ui, false, 13.0, color).width) as f64);
+                let shaped = shape(window, text, &self.ui, false, 13.0, color);
+                paint_text(window, cx, &shaped, ox + ((w - f32::from(shaped.width)) / 2.0).max(18.0).round(), y);
+            };
+            line(first, middle, self.label);
+            if let Some(second) = second {
+                line(second, middle + 20.0, self.dim);
+            }
+        }
         // The foot (`SheetFoot`, UI 11 dim, 18 in): the count at the left,
         // Size and its 96-wide InkSlider at the right.
         let foot_h = rules::FOOT as f32;
         let foot_y = oy + h - foot_h;
         let foot_base = foot_y + (foot_h / 2.0 + 11.0 * 0.36).round();
-        let count = shape(window, &self.foot, &self.ui, false, 11.0, self.dim);
-        paint_text(window, cx, &count, ox + 18.0, foot_base);
         let slider_x = (w - 18.0) as f64 - SLIDER;
+        // The words have the room left of "Size"; in a narrow sheet the
+        // label goes, then the slider (⌘+ and ⌘− size the grid too).
+        let width_of = |window: &mut Window, t: &str| f32::from(shape(window, t, &self.ui, false, 11.0, self.dim).width) as f64;
+        let wanted = width_of(window, &self.foot);
+        let size_label = width_of(window, "Size");
+        let labelled = wanted <= slider_x - 14.0 - size_label - 14.0 - 18.0;
+        let slider = labelled || slider_x - 12.0 - 18.0 >= 90.0;
+        let room = match (labelled, slider) {
+            (true, _) => wanted,
+            (false, true) => slider_x - 12.0 - 18.0,
+            (false, false) => self.width - 36.0,
+        };
+        let foot = rules::fit_words(&self.foot, room, |t| width_of(window, t));
+        let count = shape(window, &foot, &self.ui, false, 11.0, self.dim);
+        paint_text(window, cx, &count, ox + 18.0, foot_base);
+        if !slider {
+            *self.places.borrow_mut() = places;
+            return;
+        }
         // The track inside the slider's 5 each side, so the knob never clips.
         let track = Rect::new(slider_x + 5.0, (foot_y - oy + foot_h / 2.0).round() as f64 - 0.5, SLIDER - 10.0, 1.0);
         window.paint_quad(fill(at(&track), self.track));
@@ -1174,8 +1298,10 @@ impl SheetPaint {
         let ky = oy + track.y as f32 + 0.5;
         let kb = Bounds { origin: point(px(knob - 4.5), px(ky - 4.5)), size: size(px(9.0), px(9.0)) };
         window.paint_quad(gpui::quad(kb, px(4.5), self.ground, px(1.5), self.label, Default::default()));
-        let label = shape(window, "Size", &self.ui, false, 11.0, self.dim);
-        paint_text(window, cx, &label, ox + slider_x as f32 - 14.0 - f32::from(label.width), foot_base);
+        if labelled {
+            let label = shape(window, "Size", &self.ui, false, 11.0, self.dim);
+            paint_text(window, cx, &label, ox + slider_x as f32 - 14.0 - f32::from(label.width), foot_base);
+        }
         places.push((Rect::new(track.x - 6.0, (foot_y - oy) as f64, track.w + 12.0, rules::FOOT), Act::Size));
         *self.places.borrow_mut() = places;
     }
@@ -1212,13 +1338,29 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
         request(app);
     }
     step_scroll(app, window, cx);
+    if let Some((_, since)) = app.grid.slide {
+        if since.elapsed().as_secs_f64() * 1000.0 / slow() < rules::PANEL_MS {
+            window.request_animation_frame();
+        } else {
+            app.grid.slide = None;
+        }
+    }
+    let left = app.grid.left();
+    let beside = app.grid.width();
+    // The panel, at the sheet's left edge, its right edge against it.
+    let panel_width = if left > 0.0 { rules::panel_width(true, app.model.prefs.folders_width, win.0) } else { 0.0 };
+    let panel = (panel_width > 0.0).then(|| crate::folders::render(app, panel_width, (win.1 - TOP).max(0.0), window, cx));
     let inks = Inks::of(&app.theme);
     let theme = app.theme.clone();
     let model = &app.model;
     let filter = model.library_filter();
-    let total = model.shelf.library.as_ref().map_or(0, |l| l.item_count());
+    // An empty folder over the library shows none of it.
+    let total = if model.browsing() { 0 } else { model.shelf.library.as_ref().map_or(0, |l| l.item_count()) };
     let selected = model.shelf.selection.selected().len();
-    let NegsApp { grid, thumbs, sprites, .. } = app;
+    let folder = model.browsed().map(|b| b.folder.clone()).or_else(|| model.shelf.library.as_ref().map(|l| l.folder().to_path_buf()));
+    let folder_name = folder.map(|f| negs_app::folder_tree::folder_name(&f));
+    let NegsApp { grid, thumbs, sprites, folders, .. } = app;
+    let note = model.transfer_line().or_else(|| folders.note.as_ref().map(|n| n.0.clone()));
     let e = grid.flight.as_ref().map(|f| f.elapsed());
     let viewport = grid.viewport();
     let thumb_size = ThumbSize::for_rows(model.prefs.grid_size, scale.max(1.0));
@@ -1248,8 +1390,17 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
         .collect();
     let paint = SheetPaint {
         cells,
-        parts: rules::sentence(&filter, grid.cells.len(), total),
-        foot: rules::foot(grid.cells.len(), total, selected, filter.active()),
+        width: beside,
+        // Not while it flies: the photographs may still be on their way.
+        empty: match (&grid.flight, model.browsed()) {
+            (None, Some(b)) => Some(rules::empty_folder(&negs_app::folder_tree::folder_name(&b.folder), b.folders)),
+            (None, None) if total == 0 => {
+                model.shelf.library.as_ref().map(|l| rules::empty_folder(&negs_app::folder_tree::folder_name(l.folder()), folders.held(l.folder())))
+            }
+            _ => None,
+        },
+        parts: rules::sentence(&filter, grid.cells.len(), total, folder_name.as_deref()),
+        foot: note.unwrap_or_else(|| rules::foot(grid.cells.len(), total, selected, filter.active())),
         size: model.prefs.grid_size,
         bar: grid.bar_look(),
         scroll: grid.scroll,
@@ -1279,13 +1430,40 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
     let (mx, my) = (mask.x, mask.y - TOP);
     let sheet = div()
         .absolute()
-        .left(px(-mx as f32))
+        .left(px((left - mx) as f32))
         .top(px(-my as f32))
-        .w(px(w as f32))
+        // Its ground reaches the window's right edge while the panel slides.
+        .w(px(beside.max(w - left) as f32))
         .h(px(oh as f32))
         .opacity(sheet_alpha)
         .child(canvas(|_, _, _| {}, move |b, _, window, cx| paint.paint(b, window, cx)).size_full());
     let mut masked = div().absolute().left(px(mx as f32)).top(px(my as f32)).w(px(mask.w as f32)).h(px(mask.h.max(0.0) as f32)).overflow_hidden().child(sheet);
+    // Part of the sheet: it opens and folds under the same mask, the flying
+    // thumbnails over it.
+    if let Some(panel) = panel {
+        masked = masked.child(div().absolute().left(px((left - panel_width - mx) as f32)).top(px(-my as f32)).opacity(sheet_alpha).child(panel));
+        // Its edge drags.
+        masked = masked.child(
+            div()
+                .id("folders-grip")
+                .absolute()
+                .left(px((left - 4.0 - mx) as f32))
+                .top(px(-my as f32))
+                .w(px(8.0))
+                .h(px(oh as f32))
+                .cursor_col_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if app.grid.covers() {
+                            app.close_menu();
+                            app.folders.resizing = Some((xy(event.position).0, panel_width));
+                        }
+                    }),
+                ),
+        );
+    }
     if let (Some(flight), Some(e)) = (&grid.flight, e) {
         for flyer in &flight.flyers {
             let Some((r, opacity)) = flight.flyer_at(flyer, e) else { continue };
@@ -1386,6 +1564,10 @@ fn mouse_down(app: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx
         }
         return cx.notify();
     }
+    // The folder panel takes its own; this is what it lets through.
+    if x < grid.left() {
+        return;
+    }
     match grid.act_at(x, y) {
         Some(Act::Filter) => return app.open_filter_menu(event.position, cx),
         Some(Act::Clear) => {
@@ -1398,6 +1580,7 @@ fn mouse_down(app: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx
             slide(app, x);
             return cx.notify();
         }
+        Some(Act::Folders) => return crate::folders::toggle(app, window, cx),
         None => {}
     }
     match grid.cell_at(x, y) {
@@ -1407,12 +1590,17 @@ fn mouse_down(app: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx
                 app.model.shelf.selection.select(&item);
                 close(app, true);
             } else {
-                strip::click(&mut app.model, &item, &event.modifiers, false);
+                let want = &grid.cells[index].want;
+                let thumb = app.thumbs.shown(want, ThumbSize::Strip).or_else(|| app.thumbs.shown(want, ThumbSize::for_rows(app.model.prefs.grid_size, 1.0)));
+                // A press on the selection clicks on release: it may drag.
+                if crate::drag::press(app, &item, (x, y), event.modifiers, thumb) {
+                    strip::click(&mut app.model, &item, &event.modifiers, false);
+                }
             }
         }
         None if y - TOP >= rules::SENTENCE && y - TOP < rules::SENTENCE + grid.viewport() => {
             // A band from the gaps: ⌘/Ctrl adds to what's selected.
-            let sheet = (x, y - TOP - rules::SENTENCE + grid.scroll);
+            let sheet = (x - grid.left(), y - TOP - rules::SENTENCE + grid.scroll);
             let adding = if cfg!(target_os = "macos") { event.modifiers.platform } else { event.modifiers.control };
             let base = if adding { app.model.shelf.selection.selected().clone() } else { HashSet::new() };
             grid.dragging = Some((sheet, sheet, base));
@@ -1443,6 +1631,14 @@ fn mouse_move(app: &mut NegsApp, event: &MouseMoveEvent, _window: &mut Window, c
     if grid.flight.is_some() {
         return;
     }
+    if app.folders.resizing.is_some() {
+        if event.pressed_button == Some(MouseButton::Left) {
+            crate::folders::resize(app, x);
+        } else {
+            crate::folders::end_resize(app);
+        }
+        return cx.notify();
+    }
     if grid.sliding {
         slide(app, x);
         return cx.notify();
@@ -1462,8 +1658,8 @@ fn mouse_move(app: &mut NegsApp, event: &MouseMoveEvent, _window: &mut Window, c
         grid.scrolled_at = Some(Instant::now());
         cx.notify();
     }
-    let Some((start, _, base)) = grid.dragging.take() else { return };
-    let now = (x, y - TOP - rules::SENTENCE + grid.scroll);
+    let Some((start, _, base)) = grid.dragging.take() else { return crate::drag::moved(app, event, cx) };
+    let now = (x - grid.left(), y - TOP - rules::SENTENCE + grid.scroll);
     band_select(&mut app.model.shelf.selection, &grid.layout, &grid.cells, start, now, &base);
     app.model.dirty |= dirty::CHROME;
     app.grid.dragging = Some((start, now, base));
@@ -1471,6 +1667,10 @@ fn mouse_move(app: &mut NegsApp, event: &MouseMoveEvent, _window: &mut Window, c
 }
 
 fn mouse_up(app: &mut NegsApp, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<NegsApp>) {
+    if crate::folders::end_resize(app) {
+        return cx.notify();
+    }
+    crate::drag::release(app, cx);
     let grid = &mut app.grid;
     let was = grid.dragging.take().is_some() | std::mem::take(&mut grid.sliding);
     if grid.bar_drag.take().is_some() {

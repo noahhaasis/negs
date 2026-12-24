@@ -19,6 +19,8 @@ mod crop_view;
 mod facts;
 mod dust;
 mod focus;
+mod drag;
+mod folders;
 mod grid;
 mod host_gpui;
 mod inspector;
@@ -181,6 +183,7 @@ actions!(
         HealTool,
         BurnTool,
         ToggleGrid,
+        ToggleFolders,
         ToggleFilmstrip,
         ToggleCrop,
         RotatePhoto,
@@ -295,6 +298,8 @@ pub struct NegsApp {
     pub thumbs: Thumbs,
     pub strip: StripState,
     pub grid: GridState,
+    pub folders: folders::FoldersState,
+    pub drag: drag::DragState,
     pub sprites: MarkSprites,
     /// The camera's facts, for the caption.
     pub facts: facts::Facts,
@@ -526,6 +531,7 @@ impl NegsApp {
                 this.recheck_display_profile(window, cx);
             }
             if window.is_window_active() && this.model.first_render_shown {
+                folders::refresh(this);
                 this.model.library_refresh();
                 if this.model.lightroom_detected() {
                     this.model.refresh_lightroom(Duration::ZERO);
@@ -554,6 +560,8 @@ impl NegsApp {
             thumbs,
             strip: StripState::default(),
             grid: GridState::default(),
+            folders: folders::FoldersState::new(cx),
+            drag: Default::default(),
             sprites: MarkSprites::default(),
             facts: facts::Facts::default(),
             crop_panel: crop_view::CropPanel::new(cx),
@@ -1098,7 +1106,7 @@ impl NegsApp {
     /// (`applicationShouldTerminate`); a Save Preview being written holds
     /// the quit until it's done.
     pub fn quit_needs_asking(&self) -> bool {
-        self.model.exporting || self.model.batch_running() || self.model.saving
+        self.model.exporting || self.model.batch_running() || self.model.saving || self.model.copying()
     }
 
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1112,7 +1120,9 @@ impl NegsApp {
             cx.quit();
             return;
         }
-        let (message, detail) = if self.model.batch_running() {
+        let (message, detail) = if self.model.copying() {
+            ("Photographs are still being copied.", "Quitting stops the copy. The originals are not touched.")
+        } else if self.model.batch_running() {
             ("A batch export is still in progress.", "Quitting stops it. Negs offers to finish it when you open it again.")
         } else {
             ("An export is still in progress.", "Quitting cancels it. Any existing file at the destination is left unchanged.")
@@ -1121,7 +1131,7 @@ impl NegsApp {
         if self.alerts.showing() {
             return;
         }
-        let answer = self.ask(alert::Alert::new(message, Some(detail), vec![alert::Button::cancel("Continue Exporting"), alert::Button::new("Quit")]), cx);
+        let answer = self.ask(alert::Alert::new(message, Some(detail), vec![alert::Button::cancel(if self.model.copying() { "Continue Copying" } else { "Continue Exporting" }), alert::Button::new("Quit")]), cx);
         cx.spawn(async move |this, cx| {
             if answer.recv().await.is_ok_and(|a| a.button == 1) {
                 let _ = this.update(cx, |app, cx| {
@@ -1589,6 +1599,7 @@ impl gpui::Render for NegsApp {
         };
         let strip_el = if image_only { None } else { strip_el };
         let menu_el = library_menu::render_menu(self, window, cx);
+        let drag_el = drag::render(self, window, cx);
         let card_el = export_card::render(self, window, cx);
         let alert_el = alert::render(self, window, cx);
         let welcome_el = welcome::render(self, window, cx);
@@ -1632,6 +1643,15 @@ impl gpui::Render for NegsApp {
             })
             // The menu bar's keys come first (off the Mac): Alt, F10, Alt+letter, and all keys while it has focus.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Photographs are being dragged: Esc drops none, and no other key acts.
+                if this.drag.active() {
+                    if event.keystroke.key == "escape" {
+                        drag::cancel(this);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 // The welcome card takes every plain key, then an alert, then an open menu.
                 if welcome::key(this, event, window, cx) {
                     cx.stop_propagation();
@@ -1996,6 +2016,9 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &ToggleGrid, window, cx| {
                 this.toggle_grid(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleFolders, window, cx| {
+                folders::toggle(this, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleFilmstrip, _window, cx| {
                 this.toggle_filmstrip(cx);
             }))
@@ -2214,6 +2237,7 @@ impl gpui::Render for NegsApp {
             )
             .when_some(grid_el, |el, grid| el.child(grid))
             .when_some(menu_el, |el, menu| el.child(menu))
+            .when_some(drag_el, |el, drag| el.child(drag))
             .when_some(menu_scrim, |el, scrim| el.child(scrim))
             .when_some(batch_el, |el, popover| el.child(popover))
             .when_some(card_el, |el, card| el.child(card))
@@ -2320,6 +2344,7 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("i", ToggleInspector, non_text),
         KeyBinding::new("shift-i", ToggleSample, non_text),
         KeyBinding::new("g", ToggleGrid, non_text),
+        KeyBinding::new("shift-f", ToggleFolders, non_text),
         KeyBinding::new("h", HealTool, non_text),
         KeyBinding::new("b", BurnTool, non_text),
         KeyBinding::new("f9", ShowRetouch, non_modal),
@@ -2496,6 +2521,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
         name: "&View".into(),
         items: vec![
             MenuItem::action("&Film Strip", ToggleFilmstrip),
+            MenuItem::action("F&olders", ToggleFolders),
             MenuItem::action("&Adjustments", ShowAdjustments),
             MenuItem::action("&Presets", ShowPresets),
             MenuItem::action("R&etouch", ShowRetouch),

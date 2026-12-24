@@ -24,7 +24,7 @@ use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::ColorSystem::GetICMProfileW;
-use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::{PCWSTR, PWSTR};
 
 use super::MoveError;
@@ -160,9 +160,9 @@ pub fn cache_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Negs")
 }
 
-pub fn pictures_dir() -> PathBuf {
+fn known_folder(id: &windows::core::GUID, name: &str) -> PathBuf {
     unsafe {
-        if let Ok(path) = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None) {
+        if let Ok(path) = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) {
             let found = path.to_string().ok().map(PathBuf::from);
             CoTaskMemFree(Some(path.0 as *const _));
             if let Some(found) = found {
@@ -170,7 +170,52 @@ pub fn pictures_dir() -> PathBuf {
             }
         }
     }
-    PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Pictures")
+    PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(name)
+}
+
+pub fn pictures_dir() -> PathBuf {
+    known_folder(&FOLDERID_Pictures, "Pictures")
+}
+
+pub fn downloads_dir() -> PathBuf {
+    known_folder(&FOLDERID_Downloads, "Downloads")
+}
+
+/// The drives but the system's, with their names: cards, sticks, other
+/// disks and mapped network drives. An empty card reader is left out. Reads
+/// the disks: off the UI thread.
+pub fn drives() -> Vec<(PathBuf, String)> {
+    // `GetDriveTypeW`'s answers.
+    const REMOVABLE: u32 = 2;
+    const FIXED: u32 = 3;
+    const REMOTE: u32 = 4;
+    const CDROM: u32 = 5;
+    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+    let letters = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| letters & (1 << i) != 0)
+        .filter_map(|i| {
+            let drive = format!("{}:", (b'A' + i) as char);
+            if drive == system {
+                return None;
+            }
+            let root = format!("{drive}\\");
+            let w = wide(&root);
+            let kind = unsafe { GetDriveTypeW(pcwstr(&w)) };
+            let named = match kind {
+                // A network drive isn't asked its label: that can hang.
+                REMOTE => None,
+                REMOVABLE | FIXED | CDROM => {
+                    let mut label = [0u16; 261];
+                    unsafe { GetVolumeInformationW(pcwstr(&w), Some(&mut label), None, None, None, None) }.ok()?;
+                    let end = label.iter().position(|&c| c == 0).unwrap_or(0);
+                    (end > 0).then(|| String::from_utf16_lossy(&label[..end]))
+                }
+                _ => return None,
+            };
+            Some((PathBuf::from(root), named.map_or(drive.clone(), |n| format!("{n} ({drive})"))))
+        })
+        .collect()
 }
 
 pub fn monotonic_ticks() -> i64 {

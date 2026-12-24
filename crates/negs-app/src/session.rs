@@ -199,6 +199,11 @@ pub struct Preferences {
     pub filmstrip_visible: bool,
     /// The grid's row height (its Size).
     pub grid_size: f64,
+    /// The folder panel beside the grid: whether it shows, its width, and
+    /// the folders pinned at its top.
+    pub folders_shown: bool,
+    pub folders_width: f64,
+    pub pinned_folders: Vec<PathBuf>,
     /// Comma-separated titles of the expanded groups.
     pub expanded_adjustments: String,
     pub inspector_tab: String,
@@ -362,6 +367,9 @@ impl Default for Preferences {
             recent_files: vec![],
             filmstrip_visible: true,
             grid_size: crate::sheet_rules::GRID_DEFAULT,
+            folders_shown: false,
+            folders_width: crate::sheet_rules::PANEL_DEFAULT,
+            pinned_folders: vec![],
             expanded_adjustments: "Enlarger".into(),
             inspector_tab: "Prep".into(),
             inspector_tab_chosen: false,

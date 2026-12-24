@@ -231,6 +231,8 @@ pub enum Step {
     /// The open photograph before the action and after it (after advancing,
     /// say): undone at once, the view goes back too.
     Library { before: Option<negs_library::Item>, after: Option<negs_library::Item> },
+    /// Photographs moved to another folder. It outlives the folder's library.
+    Moved(std::sync::Arc<Vec<negs_library::transfer::Arrived>>),
 }
 
 impl Step {
@@ -269,5 +271,5 @@ pub fn note_duration(note: &negs_library::Note) -> std::time::Duration {
 /// replaced or another opens; the library's steps stay (`removeAllActions(
 /// withTarget: self)`).
 pub fn drop_editor_steps<T>(steps: &mut Vec<(Step, T)>) {
-    steps.retain(|(step, _)| step.is_library());
+    steps.retain(|(step, _)| !matches!(step, Step::Edit(_)));
 }

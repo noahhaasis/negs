@@ -88,6 +88,12 @@ fn hidden(name: &str, _metadata: &std::fs::Metadata) -> bool {
 /// sidecar's temporary file, are skipped, and so is anything that isn't a
 /// regular file.
 pub fn listing(directory: &Path, pairing: bool) -> io::Result<Listing> {
+    read(directory, pairing, |_, _| {})
+}
+
+/// `listing`, giving `other` every entry that isn't a photograph, a sidecar
+/// or a camera picture, by its name.
+fn read(directory: &Path, pairing: bool, mut other: impl FnMut(&str, &std::fs::DirEntry)) -> io::Result<Listing> {
     let mut listing = Listing::default();
     let mut heifs: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(directory)? {
@@ -99,10 +105,13 @@ pub fn listing(directory: &Path, pairing: bool) -> io::Result<Listing> {
         let photo = IMAGE_EXTENSIONS.contains(&ext.as_str()) || RAW_EXTENSIONS.contains(&ext.as_str());
         let heif = pairing && !photo && CAMERA_PICTURE_EXTENSIONS.contains(&ext.as_str());
         if !(is_sidecar || heif || photo) {
+            other(&name, &entry);
             continue;
         }
         let Ok(metadata) = entry.metadata() else { continue };
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) || hidden(&name, &metadata) {
+            // A folder that happens to be named like a photograph.
+            other(&name, &entry);
             continue;
         }
         if heif {
@@ -122,6 +131,76 @@ pub fn listing(directory: &Path, pairing: bool) -> io::Result<Listing> {
         pair(&mut listing, heifs);
     }
     Ok(listing)
+}
+
+// MARK: What a folder holds, for the folder tree
+
+/// A folder inside another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Subfolder {
+    pub name: String,
+    pub path: PathBuf,
+    /// A link to a folder elsewhere.
+    pub link: bool,
+}
+
+/// A folder as the folder tree shows it: how many photographs are directly
+/// in it (counted as `listing` lists them, a RAW and its camera picture
+/// once), the first of them, and the folders inside.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Contents {
+    pub photos: usize,
+    pub first: Option<PathBuf>,
+    pub folders: Vec<Subfolder>,
+}
+
+/// Folders that look like one file to the person, on any system (a Mac's
+/// package on a shared drive too).
+const PACKAGES: [&str; 12] =
+    ["app", "bundle", "framework", "plugin", "pkg", "photoslibrary", "photolibrary", "aplibrary", "lrlibrary", "lrdata", "fcpbundle", "cocatalog"];
+
+#[cfg(target_os = "macos")]
+fn flagged_hidden(entry: &std::fs::DirEntry) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    const UF_HIDDEN: u32 = 0x8000;
+    entry.metadata().is_ok_and(|m| m.st_flags() & UF_HIDDEN != 0)
+}
+
+#[cfg(windows)]
+fn flagged_hidden(entry: &std::fs::DirEntry) -> bool {
+    entry.metadata().is_ok_and(|m| hidden("", &m))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn flagged_hidden(_entry: &std::fs::DirEntry) -> bool {
+    false
+}
+
+/// A link's target, if it's a folder and not one holding the link (which
+/// would go round for ever).
+fn linked_folder(directory: &Path, path: &Path) -> bool {
+    let (Ok(target), Ok(own)) = (std::fs::canonicalize(path), std::fs::canonicalize(directory)) else { return false };
+    target.is_dir() && !own.starts_with(&target)
+}
+
+/// Reads `directory` once for the folder tree. Hidden folders and packages
+/// are left out.
+pub fn contents(directory: &Path, pairing: bool) -> io::Result<Contents> {
+    let mut folders = Vec::new();
+    let listing = read(directory, pairing, |name, entry| {
+        let Ok(kind) = entry.file_type() else { return };
+        let link = kind.is_symlink();
+        if !(kind.is_dir() || link) || name.starts_with('.') || flagged_hidden(entry) {
+            return;
+        }
+        let path = directory.join(name);
+        if PACKAGES.contains(&extension(&path).as_str()) || (link && !linked_folder(directory, &path)) {
+            return;
+        }
+        folders.push(Subfolder { name: name.to_string(), path, link });
+    })?;
+    folders.sort_by(|a, b| standard_compare(&a.name, &b.name));
+    Ok(Contents { photos: listing.photos.len(), first: listing.photos.first().map(|p| p.path.clone()), folders })
 }
 
 /// The name a RAW and its camera picture share: `img_0412` for both
@@ -315,6 +394,30 @@ mod tests {
         sidecars.sort();
         assert_eq!(sidecars, ["B.JPG", "a2.png", "orphan.cr3"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn contents_count_pairs_once_and_leave_out_hidden_folders_and_packages() {
+        let dir = folder("contents", &["IMG_1.CR3", "IMG_1.jpg", "IMG_2.jpg", "notes.txt", "IMG_2.jpg.negs"]);
+        for name in ["Roll 10", "Roll 9", ".hidden", "Photos Library.photoslibrary", "Negs.app", "odd.jpg"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+            std::os::unix::fs::symlink(dir.join("Roll 9"), dir.join("to nine")).unwrap();
+        }
+        let got = contents(&dir, true).unwrap();
+        assert_eq!(got.photos, 2);
+        assert_eq!(got.first, Some(dir.join("IMG_1.CR3")));
+        let names: Vec<&str> = got.folders.iter().map(|f| f.name.as_str()).collect();
+        #[cfg(unix)]
+        assert_eq!(names, ["odd.jpg", "Roll 9", "Roll 10", "to nine"]);
+        #[cfg(not(unix))]
+        assert_eq!(names, ["odd.jpg", "Roll 9", "Roll 10"]);
+        assert_eq!(contents(&dir, false).unwrap().photos, 3);
+        assert!(contents(&dir.join("gone"), true).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A RAW's camera JPEG (or HEIF) of the same name goes with it, unless
