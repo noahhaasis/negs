@@ -69,6 +69,8 @@ pub struct FoldersState {
     reveal: bool,
     /// Moves and copies finished when last read.
     transferred: u64,
+    /// Chosen in the panel: it shows already, so the panel stays put.
+    clicked: Option<PathBuf>,
 }
 
 impl FoldersState {
@@ -109,6 +111,7 @@ impl FoldersState {
             listing_volumes: false,
             reveal: false,
             transferred: 0,
+            clicked: None,
         }
     }
 
@@ -237,11 +240,12 @@ pub fn open(app: &mut NegsApp, section: Section, path: PathBuf, cx: &mut Context
         app.folders.note = None;
         app.model.stop_browsing();
         app.folders.tree.show_open();
-        app.folders.reveal = true;
+        app.folders.clicked = Some(path);
         app.after_model_update(cx);
         return;
     }
     app.folders.tree.enter(&path);
+    app.folders.clicked = Some(path.clone());
     app.folders.ticket += 1;
     let ticket = app.folders.ticket;
     app.folders.opening = Some(ticket);
@@ -362,7 +366,7 @@ fn follow(app: &mut NegsApp, height: f64, cx: &mut Context<NegsApp>) -> Vec<Row>
     folders.viewport = height;
     folders.tree.set_pins(&app.model.prefs.pinned_folders);
     if folders.tree.set_open(open.as_ref().map(|o| o.0.as_path())) {
-        folders.reveal = true;
+        folders.reveal = open.as_ref().map(|o| &o.0) != folders.clicked.take().as_ref();
         folders.cursor = None;
     }
     if folders.pairing.replace(pairing).is_some_and(|p| p != pairing) {
