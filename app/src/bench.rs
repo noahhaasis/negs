@@ -98,6 +98,8 @@ enum Step {
     Straighten(f64),
     /// Notes the saved crop ratios and which the crop uses.
     Ratios(&'static str),
+    /// Clicks one of the crop panel's controls.
+    ClickCrop(crate::focus::Stop),
     /// Clicks the saved ratios' row (None), or right-clicks the `n`th in its
     /// open list.
     ClickRatio(Option<usize>),
@@ -410,7 +412,15 @@ impl Bench {
             return Some(Bench::with_steps(out, shots, steps));
         }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "ratios") {
-            let mut steps = vec![WaitLoaded, WaitDeveloped, Crop(None), Hold(500), Shot("ratios-none")];
+            let mut steps = vec![WaitLoaded, WaitDeveloped];
+            // After a click, Return applies the crop ("done").
+            use crate::focus::Stop;
+            for (stop, when) in [(Stop::CropAspect(4), "3:2, Return"), (Stop::CropOrient(1), "Portrait, Return"), (Stop::CropFlip, "Flip, Return")] {
+                steps.extend([Crop(None), Hold(200), ClickCrop(stop), Hold(200), Press("enter"), Hold(200), Ratios(when), Crop(Some(false)), Hold(200)]);
+            }
+            // As it was.
+            steps.extend([Crop(None), Hold(200), ClickCrop(Stop::CropFlip), Hold(100), ClickCrop(Stop::CropAspect(0)), Hold(100), Crop(Some(true)), WaitDeveloped]);
+            steps.extend([Crop(None), Hold(500), Shot("ratios-none")]);
             let press = |steps: &mut Vec<Step>, keys: &[&'static str]| {
                 for key in keys {
                     steps.extend([Press(key), Hold(60)]);
@@ -948,6 +958,13 @@ impl Bench {
                     Some(apply) => app.model.end_crop(apply),
                 }
                 app.after_model_update(cx);
+                self.next();
+            }
+            Step::ClickCrop(stop) => {
+                if let Some(b) = app.inspector.focus.bounds_of(stop) {
+                    let at = b.center();
+                    send(window, cx, vec![pointer(Pointer::Down, at), pointer(Pointer::Up, at)]);
+                }
                 self.next();
             }
             Step::ClickRatio(row) => {

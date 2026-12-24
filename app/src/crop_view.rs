@@ -580,7 +580,8 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .px(px(GUTTER))
             .gap(px(10.0))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _w, cx| {
+            .on_click(cx.listener(move |this, _, w, cx| {
+                give_keys_back(this, w);
                 if let Some(s) = this.model.crop_session.as_mut() {
                     s.choose(aspect);
                 }
@@ -634,9 +635,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .gap(px(10.0))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, w, cx| {
-                // The click took the keys: back, so Return applies the crop.
-                let root = this.focus_handle.clone();
-                w.focus(&root);
+                give_keys_back(this, w);
                 open_ratios(this, None, cx);
             }))
             .on_mouse_down(
@@ -674,7 +673,8 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .id(id)
             .relative()
             .when(turns, |d| d.cursor_pointer())
-            .on_click(cx.listener(move |this, _, _w, cx| {
+            .on_click(cx.listener(move |this, _, w, cx| {
+                give_keys_back(this, w);
                 if let Some(s) = this.model.crop_session.as_mut()
                     && s.aspect.turns()
                 {
@@ -826,7 +826,8 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .px(px(GUTTER))
             .gap(px(8.0))
             .cursor_pointer()
-            .on_click(cx.listener(|this, _, _w, cx| {
+            .on_click(cx.listener(|this, _, w, cx| {
+                give_keys_back(this, w);
                 this.model.flip();
                 this.after_model_update(cx);
                 cx.notify();
@@ -1042,6 +1043,13 @@ fn render_editor(app: &NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) 
     )
     .when_some(problem, |d, p| d.child(hint(p, true, &theme)))
     .into_any_element()
+}
+
+/// A click on a control takes the keys: back to the window, so Return
+/// applies the crop instead of choosing the control again.
+fn give_keys_back(app: &NegsApp, window: &mut Window) {
+    let root = app.focus_handle.clone();
+    window.focus(&root);
 }
 
 /// The saved ratio the crop uses.
