@@ -1797,7 +1797,7 @@ impl Model {
         let mut saved = self.state.clone();
         // Include a crop being drawn, without forcing the user to press Done.
         if let Some(session) = &self.crop_session {
-            saved.crop = session.settings();
+            session.put(&mut saved);
         }
         // With a library, the photograph's sidecar keeps its edits.
         let library = self.library_item().is_some_and(|i| i.photo == source);
@@ -2197,10 +2197,11 @@ impl Model {
         if apply {
             let mut previous = self.state.clone();
             previous.crop = session.start.crop;
+            previous.crop_name = session.start.crop_name.clone();
             json::set(&mut previous.params, "io.rotate_cw", rotation);
             json::set(&mut previous.params, state::FLIP, flip);
             let mut next = self.state.clone();
-            next.crop = session.settings();
+            session.put(&mut next);
             if next != previous {
                 self.register_undo(previous, "Crop");
             }
@@ -2350,6 +2351,7 @@ impl Model {
             // Lens corrections are per photograph: on for a new one.
             json::set(&mut self.state.params, state::LENS_CORRECTION, json::get(&self.defaults, state::LENS_CORRECTION).clone());
             self.state.crop = CropSettings::default();
+            self.state.crop_name = None;
             self.state.repairs.clear();
             self.state.dodge_burn.clear();
             self.state.brightness_match = self.new_match();

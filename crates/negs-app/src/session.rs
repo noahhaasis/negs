@@ -323,6 +323,8 @@ pub struct Preferences {
     pub sample_patch: u32,
     pub sample_skin_indicator: bool,
     pub sample_zones: bool,
+    /// The crop panel's saved ratios, in its order.
+    pub crop_ratios: Vec<crate::crop::SavedRatio>,
     /// The Settings tab last shown (the Mac's `settingsTab`).
     pub settings_tab: String,
     /// The batch dialog's File Name, its Custom text and If a File Exists,
@@ -413,6 +415,7 @@ impl Default for Preferences {
             sample_patch: crate::sampler::PatchSize::default().key(),
             sample_skin_indicator: true,
             sample_zones: false,
+            crop_ratios: vec![],
             batch_naming: "nameFilm".into(),
             batch_custom_name: "{name}_{film}".into(),
             batch_existing: "number".into(),
@@ -775,6 +778,15 @@ mod tests {
             let again: Preferences = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
             assert_eq!((again.favorite_films, again.favorite_papers), (prefs.favorite_films, prefs.favorite_papers));
         }
+    }
+
+    #[test]
+    fn saved_crop_ratios_round_trip() {
+        assert!(serde_json::from_str::<Preferences>("{}").unwrap().crop_ratios.is_empty());
+        let gate = crate::crop::SavedRatio { name: "Hasselblad 500C/M".into(), width: 55.75, height: 55.5 };
+        let text = serde_json::to_string(&Preferences { crop_ratios: vec![gate.clone()], ..Preferences::default() }).unwrap();
+        assert!(text.contains(r#""cropRatios":[{"name":"Hasselblad 500C/M","width":55.75,"height":55.5}]"#), "{text}");
+        assert_eq!(serde_json::from_str::<Preferences>(&text).unwrap().crop_ratios, [gate]);
     }
 
     #[test]

@@ -1513,12 +1513,8 @@ impl NegsApp {
             }
             return true;
         }
-        if self.crop_panel.width.is_focused(window) {
-            self.crop_panel.width.handle_edit_op(op, cx);
-            return true;
-        }
-        if self.crop_panel.height.is_focused(window) {
-            self.crop_panel.height.handle_edit_op(op, cx);
+        if let Some(field) = self.crop_panel.fields().into_iter().find(|f| f.is_focused(window)) {
+            field.handle_edit_op(op, cx);
             return true;
         }
         false

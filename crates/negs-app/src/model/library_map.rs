@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use negs_library::{EditDefaults, EditGroup, Filter, Json};
 use serde_json::{Map, Value};
 
+use crate::crop::{CropAspect, CropSettings};
 use crate::json;
 use crate::state::{self, EditState, Stock};
 
@@ -52,11 +53,15 @@ pub fn to_library(win: &EditState) -> negs_library::EditState {
         // Solved for these very edits: the inputs it was solved for are current.
         solved: m.ev.is_some() && m.inputs.as_ref().is_some_and(|inputs| json::same(inputs, &state::match_inputs(win))),
     });
+    let mut crop = serde_json::to_value(win.crop).unwrap_or(Value::Null);
+    if let (Some(name), CropAspect::Custom, Some(fields)) = (&win.crop_name, win.crop.aspect, crop.as_object_mut()) {
+        fields.insert("name".into(), Value::String(name.clone()));
+    }
     negs_library::EditState {
         film: win.film.clone(),
         paper: win.paper.clone(),
         params: to_json(&win.params),
-        crop: to_json(&serde_json::to_value(win.crop).unwrap_or(Value::Null)),
+        crop: to_json(&crop),
         border: to_json(&serde_json::to_value(win.border).unwrap_or(Value::Null)),
         brightness_match,
         roll,
@@ -68,7 +73,7 @@ pub fn to_library(win: &EditState) -> negs_library::EditState {
 /// The library's state as the editor shows it. `limit_preview` is the
 /// preference, not an edit.
 pub fn from_library(edits: &negs_library::EditState, limit_preview: bool) -> Result<EditState, String> {
-    let crop = serde_json::from_value(to_value(&edits.crop)).map_err(|e| format!("crop: {e}"))?;
+    let crop: CropSettings = serde_json::from_value(to_value(&edits.crop)).map_err(|e| format!("crop: {e}"))?;
     let border = serde_json::from_value(to_value(&edits.border)).map_err(|e| format!("border: {e}"))?;
     let repairs = edits.repairs.iter().map(|r| serde_json::from_value(to_value(r))).collect::<Result<_, _>>().map_err(|e| format!("repairs: {e}"))?;
     let dodge_burn = edits.dodge_burn.iter().map(|a| serde_json::from_value(to_value(a))).collect::<Result<_, _>>().map_err(|e| format!("dodging and burning: {e}"))?;
@@ -79,6 +84,7 @@ pub fn from_library(edits: &negs_library::EditState, limit_preview: bool) -> Res
         limit_preview,
         border,
         crop,
+        crop_name: edits.crop.get("name").as_str().filter(|_| crop.aspect == CropAspect::Custom).map(String::from),
         brightness_match: None,
         roll: edits.roll.as_ref().map(|r| state::Roll { id: r.id.clone(), magenta: r.magenta, yellow: r.yellow, paper: r.paper.clone() }),
         repairs,

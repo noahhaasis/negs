@@ -58,6 +58,16 @@ pub enum Command {
     Reveal,
     /// The preset's menu (`PresetInspector`).
     Preset(PresetAct, negs_app::presets::PresetFile),
+    /// A saved crop ratio's menu, by its place in the list.
+    Ratio(RatioAct, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RatioAct {
+    Edit,
+    Up,
+    Down,
+    Delete,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -430,6 +440,21 @@ impl NegsApp {
         cx.notify();
     }
 
+    /// A saved crop ratio's menu: Edit…, Move Up, Move Down, Delete….
+    pub fn open_ratio_menu(&mut self, index: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let last = self.model.prefs.crop_ratios.len().saturating_sub(1);
+        let item = |label: &str, key: Option<&str>, act: RatioAct, enabled: bool| entry(label.to_string(), key, enabled, false, Command::Ratio(act, index));
+        let entries = vec![
+            item("Edit…", hint("F2"), RatioAct::Edit, true),
+            item("Move Up", None, RatioAct::Up, index > 0),
+            item("Move Down", None, RatioAct::Down, index < last),
+            rule(),
+            item("Delete…", hint("Del"), RatioAct::Delete, true),
+        ];
+        self.menu = Some(MenuState::new(at, entries));
+        cx.notify();
+    }
+
     pub fn close_menu(&mut self) -> bool {
         self.menu.take().is_some()
     }
@@ -469,6 +494,16 @@ impl NegsApp {
                 cx.notify();
                 return;
             }
+            Command::Ratio(act, index) => {
+                let index = *index;
+                match act {
+                    RatioAct::Edit => crate::crop_view::edit_ratio(self, Some(index), window, cx),
+                    RatioAct::Up => crate::crop_view::move_ratio(self, index, false, cx),
+                    RatioAct::Down => crate::crop_view::move_ratio(self, index, true, cx),
+                    RatioAct::Delete => self.ask_delete_ratio(index, cx),
+                }
+                return;
+            }
             _ => {}
         }
         if command == Command::CompareOffer {
@@ -479,7 +514,7 @@ impl NegsApp {
         }
         let model = &mut self.model;
         match command {
-            Command::CompareOffer | Command::Edit | Command::Reveal | Command::Preset(..) => {}
+            Command::CompareOffer | Command::Edit | Command::Reveal | Command::Preset(..) | Command::Ratio(..) => {}
             Command::Export => return crate::export_card::open(self, true, cx),
             Command::ContactSheet => return crate::export_card::open_sheet(self, cx),
             Command::Lightroom(kind) => model.open_in_lightroom(kind),
@@ -585,6 +620,23 @@ impl NegsApp {
                     app.after_model_update(cx);
                     cx.notify();
                 });
+            }
+        })
+        .detach();
+    }
+
+    /// A saved crop ratio's Delete…: asks first, as for a preset.
+    pub(crate) fn ask_delete_ratio(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(ratio) = self.model.prefs.crop_ratios.get(index).cloned() else { return };
+        let alert = crate::alert::Alert::new(
+            format!("Delete the ratio “{}”?", ratio.name),
+            Some("This can’t be undone. Photographs cropped with it keep their crop."),
+            vec![crate::alert::Button::destructive("Delete"), crate::alert::Button::cancel("Cancel")],
+        );
+        let answer = self.ask(alert, cx);
+        cx.spawn(async move |this, cx| {
+            if answer.recv().await.is_ok_and(|a| a.button == 0) {
+                let _ = this.update(cx, |app, cx| crate::crop_view::delete_ratio(app, &ratio, cx));
             }
         })
         .detach();

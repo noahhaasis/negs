@@ -441,7 +441,8 @@ impl DefaultsTable {
         }
         BTreeMap::from([
             ("params".to_string(), params),
-            ("crop".to_string(), vec![self.crop.clone()]),
+            // The saved ratio's name is in no table, but known: one dropped goes.
+            ("crop".to_string(), vec![self.crop.clone(), Json::from_pairs([("name", Json::string(""))])]),
             ("border".to_string(), vec![self.border.clone()]),
         ])
     }

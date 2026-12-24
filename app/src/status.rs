@@ -86,7 +86,7 @@ pub fn render_status_bar(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<Any
         };
         let text = format!(
             "Cropping · {} · {} × {} px",
-            session.aspect.title(),
+            session.saved(&app.model.prefs.crop_ratios).map_or(session.aspect.title(), |i| app.model.prefs.crop_ratios[i].name.as_str()),
             sz.0.round() as i64,
             sz.1.round() as i64
         );
