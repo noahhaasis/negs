@@ -80,10 +80,69 @@ pub fn iso_utc(time: SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z", rem / 3600, rem / 60 % 60, rem % 60)
 }
 
+/// Normalizes UTF-16 code units of a Windows path for Shell APIs
+/// (`ILCreateFromPathW`, `ShellExecuteW`): converts `/` to `\` and strips
+/// verbatim `\\?\` drive and `\\?\UNC\` prefixes that Explorer / Shell32 reject.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn clean_windows_shell_wide(units: &[u16]) -> Vec<u16> {
+    const SLASH: u16 = b'/' as u16;
+    const BACK: u16 = b'\\' as u16;
+    const Q: u16 = b'?' as u16;
+    const COLON: u16 = b':' as u16;
+    let eq_ascii = |u: u16, ch: u8| u8::try_from(u).is_ok_and(|b| b.eq_ignore_ascii_case(&ch));
+
+    let mut out: Vec<u16> = units
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| if c == SLASH { BACK } else { c })
+        .collect();
+
+    if out.starts_with(&[BACK, BACK, Q, BACK]) {
+        let rest = &out[4..];
+        let is_unc = rest.len() >= 4
+            && eq_ascii(rest[0], b'U')
+            && eq_ascii(rest[1], b'N')
+            && eq_ascii(rest[2], b'C')
+            && rest[3] == BACK;
+        let is_drive = rest.len() >= 3
+            && u8::try_from(rest[0]).is_ok_and(|b| b.is_ascii_alphabetic())
+            && rest[1] == COLON
+            && rest[2] == BACK;
+        if is_unc {
+            let mut unc = Vec::with_capacity(rest.len() - 2);
+            unc.extend_from_slice(&[BACK, BACK]);
+            unc.extend_from_slice(&rest[4..]);
+            out = unc;
+        } else if is_drive {
+            out = rest.to_vec();
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn clean(s: &str) -> String {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        String::from_utf16_lossy(&clean_windows_shell_wide(&units))
+    }
+
+    #[test]
+    fn windows_shell_path_cleaning() {
+        assert_eq!(clean(r"C:\Users\John Doe\Pictures\IMG_0001.JPG"), r"C:\Users\John Doe\Pictures\IMG_0001.JPG");
+        assert_eq!(clean(r"C:\Photos\Rome, 2024\IMG (1) & 2.JPG"), r"C:\Photos\Rome, 2024\IMG (1) & 2.JPG");
+        assert_eq!(clean("C:/Users/John Doe/Pictures/IMG_0001.JPG"), r"C:\Users\John Doe\Pictures\IMG_0001.JPG");
+        assert_eq!(clean(r"\\?\C:\Users\John Doe\Pictures\IMG_0001.JPG"), r"C:\Users\John Doe\Pictures\IMG_0001.JPG");
+        assert_eq!(clean(r"\\?\c:/Users/John Doe/IMG_0001.JPG"), r"c:\Users\John Doe\IMG_0001.JPG");
+        assert_eq!(clean(r"\\?\UNC\nas\Film Scans\roll 1\01.dng"), r"\\nas\Film Scans\roll 1\01.dng");
+        assert_eq!(clean(r"\\?\unc\nas\photos\01.dng"), r"\\nas\photos\01.dng");
+        assert_eq!(clean(r"\\nas\Film Scans\01.dng"), r"\\nas\Film Scans\01.dng");
+        assert_eq!(clean(r"\\?\Volume{1234}\foo.jpg"), r"\\?\Volume{1234}\foo.jpg");
+        assert_eq!(clean(""), "");
+    }
 
     #[test]
     fn iso_dates() {

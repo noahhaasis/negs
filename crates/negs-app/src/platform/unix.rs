@@ -409,10 +409,24 @@ impl Drop for FolderWatch {
     }
 }
 
+/// Shows `files` selected in Finder.
+#[cfg(target_os = "macos")]
+pub fn reveal_in_file_manager(files: &[PathBuf]) {
+    if files.is_empty() {
+        return;
+    }
+    let _ = Command::new("open").arg("-R").args(files).spawn();
+}
+
+/// Opens `folder` in Finder.
+#[cfg(target_os = "macos")]
+pub fn open_folder_in_file_manager(folder: &Path) {
+    let _ = Command::new("open").arg(folder).spawn();
+}
+
 /// Shows `files` selected in the desktop's file manager
 /// (`org.freedesktop.FileManager1.ShowItems`: Nautilus, Dolphin, Nemo,
-/// Thunar…), else opens the first one's folder. Linux only: the Mac and
-/// Windows apps call `open -R` and `explorer /select`.
+/// Thunar…), else opens the first one's folder.
 #[cfg(not(target_os = "macos"))]
 pub fn reveal_in_file_manager(files: &[PathBuf]) {
     let Some(first) = files.first() else { return };
@@ -432,6 +446,12 @@ pub fn reveal_in_file_manager(files: &[PathBuf]) {
             let _ = Command::new("xdg-open").arg(folder).spawn();
         }
     });
+}
+
+/// Opens `folder` in the desktop's file manager.
+#[cfg(not(target_os = "macos"))]
+pub fn open_folder_in_file_manager(folder: &Path) {
+    let _ = Command::new("xdg-open").arg(folder).spawn();
 }
 
 /// `file://` URI with the bytes RFC 3986 doesn't allow in a path escaped

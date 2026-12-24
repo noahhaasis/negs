@@ -213,9 +213,10 @@ fn press(app: &mut NegsApp, button: Button, cx: &mut Context<NegsApp>) {
         Button::Retry => app.model.retry_batch(),
         Button::Show => {
             let (folder, written) = app.model.batch_written();
-            match written.first() {
-                Some(file) => cx.reveal_path(file),
-                None => cx.open_with_system(&folder),
+            if written.is_empty() {
+                negs_app::platform::open_folder_in_file_manager(&folder);
+            } else {
+                negs_app::platform::reveal_in_file_manager(&written);
             }
         }
     }

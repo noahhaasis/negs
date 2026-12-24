@@ -625,19 +625,7 @@ impl NegsApp {
 /// them selected.
 fn reveal(items: &[Item]) {
     let files: Vec<std::path::PathBuf> = items.iter().map(|i| i.photo.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-    if files.is_empty() {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg("-R").args(&files).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", files[0].display())).spawn();
-    }
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
+    if !files.is_empty() {
         negs_app::platform::reveal_in_file_manager(&files);
     }
 }

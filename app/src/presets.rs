@@ -7,7 +7,6 @@
 //! right-click context menu, and empty state.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use gpui::{
     Bounds, ClipboardItem, ContentMask, Context, Corners, DragMoveEvent, ExternalPaths, FocusHandle,
@@ -458,30 +457,9 @@ impl PresetsState {
     pub fn show_presets_folder(target: Option<&Path>) {
         let folder = Library::default().folder;
         let _ = std::fs::create_dir_all(&folder);
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(file) = target.filter(|p| p.exists()) {
-                let _ = Command::new("open").arg("-R").arg(file).spawn();
-            } else {
-                let _ = Command::new("open").arg(&folder).spawn();
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if let Some(file) = target.filter(|p| p.exists()) {
-                let _ = Command::new("explorer.exe")
-                    .arg(format!("/select,{}", file.display()))
-                    .spawn();
-            } else {
-                let _ = Command::new("explorer.exe").arg(&folder).spawn();
-            }
-        }
-        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-        {
-            match target.filter(|p| p.exists()) {
-                Some(file) => negs_app::platform::reveal_in_file_manager(&[file.to_path_buf()]),
-                None => drop(Command::new("xdg-open").arg(&folder).spawn()),
-            }
+        match target.filter(|p| p.exists()) {
+            Some(file) => negs_app::platform::reveal_in_file_manager(&[file.to_path_buf()]),
+            None => negs_app::platform::open_folder_in_file_manager(&folder),
         }
     }
 
