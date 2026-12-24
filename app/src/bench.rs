@@ -98,6 +98,9 @@ enum Step {
     Straighten(f64),
     /// Notes the saved crop ratios and which the crop uses.
     Ratios(&'static str),
+    /// Clicks the saved ratios' row (None), or right-clicks the `n`th in its
+    /// open list.
+    ClickRatio(Option<usize>),
     ImageOnly(bool),
     UpsideDown(bool),
     /// Compares the first two photographs (or the open one with its
@@ -430,10 +433,34 @@ impl Bench {
             steps.extend([Hold(300), Shot("ratios-editing")]);
             press(&mut steps, &["enter"]);
             steps.extend([Hold(300), Ratios("edited"), Crop(Some(false)), Hold(300), Crop(None), Hold(300), Ratios("not applied"), Shot("ratios-not-applied")]);
-            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "delete"]);
+            // By mouse: the first moved down, then back up in the list that reopens.
+            steps.extend([ClickRatio(None), Hold(300), ClickRatio(Some(0)), Hold(300), Shot("ratios-menu")]);
+            press(&mut steps, &["down", "down", "enter"]);
+            steps.extend([Hold(300), Ratios("moved down"), Shot("ratios-moved"), ClickRatio(Some(1)), Hold(300)]);
+            press(&mut steps, &["down", "down", "enter", "escape"]);
+            steps.extend([Hold(300), Ratios("moved up")]);
+            // The list: the other one taken, then the first deleted from it.
+            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "enter"]);
+            steps.extend([Hold(300), Shot("ratios-list")]);
+            press(&mut steps, &["down", "enter"]);
+            steps.extend([Hold(300), Ratios("picked"), Theme(ThemeName::PlainDark), Hold(300)]);
+            press(&mut steps, &["enter"]);
+            steps.extend([Hold(300), Shot("ratios-list-plain-dark"), Theme(ThemeName::Darkroom)]);
+            press(&mut steps, &["up", "delete"]);
             steps.extend([Hold(400), Shot("ratios-delete")]);
             press(&mut steps, &["enter"]);
-            steps.extend([Hold(400), Ratios("deleted"), Shot("ratios-deleted"), Theme(ThemeName::PlainDark), Hold(400), Shot("ratios-plain-dark"), Theme(ThemeName::Darkroom), Crop(Some(false)), Write]);
+            steps.extend([Hold(400), Ratios("deleted"), Shot("ratios-deleted")]);
+            // By mouse and Return: the first Return takes the lit row, the
+            // second applies the crop.
+            steps.extend([ClickRatio(None), Hold(300)]);
+            press(&mut steps, &["enter", "enter"]);
+            steps.extend([Hold(300), Ratios("applied"), Crop(None), Hold(300)]);
+            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab"]);
+            // The last, in use, deleted: the row goes and the crop is Custom's.
+            press(&mut steps, &["delete"]);
+            steps.push(Hold(400));
+            press(&mut steps, &["enter"]);
+            steps.extend([Hold(400), Ratios("none left"), Shot("ratios-none-left"), Crop(Some(false)), Write]);
             return Some(Bench::with_steps(out, shots, steps));
         }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "look") {
@@ -923,6 +950,21 @@ impl Bench {
                 app.after_model_update(cx);
                 self.next();
             }
+            Step::ClickRatio(row) => {
+                if let Some(b) = app.inspector.focus.bounds_of(crate::focus::Stop::CropSaved) {
+                    use crate::widgets::menu as dress;
+                    let down = row.map_or(-f32::from(b.size.height) / 2.0, |n| 1.0 + dress::PAD + dress::ROW * (n as f32 + 0.5));
+                    let position = gpui::point(b.origin.x + gpui::px(60.0), b.origin.y + b.size.height + gpui::px(down));
+                    let button = if row.is_some() { gpui::MouseButton::Right } else { gpui::MouseButton::Left };
+                    let modifiers = gpui::Modifiers::default();
+                    let events = vec![
+                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }),
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button, position, modifiers, click_count: 1 }),
+                    ];
+                    send(window, cx, events);
+                }
+                self.next();
+            }
             Step::Ratios(when) => {
                 let ratios = &app.model.prefs.crop_ratios;
                 let list: Vec<_> = ratios.iter().map(|r| format!("{} {}×{}", r.name, r.width, r.height)).collect();
@@ -931,7 +973,7 @@ impl Bench {
                     let used = s.saved(ratios).map_or(s.aspect.title(), |i| ratios[i].name.as_str());
                     format!("{used} {}×{}, {:.4}", s.custom.width, s.custom.height, shown.width / shown.height)
                 });
-                self.notes.push(format!("ratios {when}: [{}] crop {}", list.join(", "), crop.unwrap_or_default()));
+                self.notes.push(format!("ratios {when}: [{}] crop {}", list.join(", "), crop.unwrap_or("done".into())));
                 self.next();
             }
             Step::Straighten(angle) => {

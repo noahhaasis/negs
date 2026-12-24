@@ -32,7 +32,7 @@ use crate::print;
 use crate::sheet::SheetInk;
 use crate::theme_gpui::{GpuiTheme, hex, hex_alpha};
 use crate::widgets::baseline::{caps_nudge, label_drop, row_nudge};
-use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_row_value, render_section_header, render_tick_box, render_word_button, word_button_nudge};
+use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_caret, render_row_value, render_section_header, render_tick_box, render_word_button, word_button_nudge};
 use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextInputStyle, render_text_input};
 
 /// `LabeledSlider`'s label and value columns (`Theme.Size.sliderLabel`,
@@ -617,60 +617,54 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             rows = rows.child(div().flex().items_center().justify_end().h(px(ROW_HEIGHT)).px(px(GUTTER)).child(look.wrap(button)));
         }
     }
+    // The saved ratios: one row, naming the one in use, that opens the list.
     if !ratios.is_empty() {
-        rows = rows.child(section("Saved Ratios", false, &theme, window));
-        for (i, ratio) in ratios.iter().enumerate() {
-            if app.crop_panel.editing.as_ref().is_some_and(|e| e.index == Some(i)) {
-                rows = rows.child(render_editor(app, window, cx));
-                continue;
-            }
-            let chosen = saved == Some(i);
-            let group: gpui::SharedString = format!("crop-saved-{i}").into();
-            let paper = theme.paper;
-            let row = div()
-                .id(("crop-saved", i))
-                .group(group.clone())
-                .tooltip(crate::tooltip::tip("Right-click to edit, move or delete it", &theme))
-                .flex()
-                .items_center()
-                .h(px(ROW_HEIGHT - 3.0))
-                .px(px(GUTTER))
-                .gap(px(10.0))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _w, cx| choose_ratio(this, i, cx)))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, e: &gpui::MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
+        let chosen = saved.is_some();
+        let group: gpui::SharedString = "crop-saved".into();
+        let paper = theme.paper;
+        let value = saved.map_or_else(|| ratios.len().to_string(), |i| ratios[i].name.clone());
+        let row = div()
+            .id("crop-saved")
+            .group(group.clone())
+            .tooltip(crate::tooltip::tip("Your saved ratios. Right-click one in the list to edit, move or delete it.", &theme))
+            .flex()
+            .items_center()
+            .h(px(ROW_HEIGHT - 3.0))
+            .px(px(GUTTER))
+            .gap(px(10.0))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, w, cx| {
+                // The click took the keys: back, so Return applies the crop.
+                let root = this.focus_handle.clone();
+                w.focus(&root);
+                open_ratios(this, None, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &gpui::MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                    if let Some(i) = ratio_in_use(this) {
                         this.open_ratio_menu(i, e.position, cx);
-                    }),
-                )
-                .child(radio(chosen, group.clone(), &theme))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font(theme.ui_font(gpui::FontWeight::NORMAL))
-                        .text_size(px(12.0))
-                        .text_color(if chosen { theme.paper } else { theme.label })
-                        .group_hover(group, move |s| s.text_color(paper))
-                        .child(ratio.name.clone()),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .relative()
-                        .top(px(format_nudge))
-                        .font(format_font.clone())
-                        .text_size(px(format_size))
-                        .text_color(theme.dim)
-                        .child(format!("{} × {}", ratio_text(ratio.width, decimal), ratio_text(ratio.height, decimal))),
-                );
-            rows = rows.child(app.inspector.focus.look(Stop::CropSaved(i), None, ink, window, cx).wrap(row));
+                    }
+                }),
+            )
+            .child(radio(chosen, group.clone(), &theme))
+            .child(row_label("Saved", chosen, &theme).group_hover(group, move |s| s.text_color(paper)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(div().min_w_0().truncate().relative().top(px(format_nudge)).font(word_font.clone()).text_size(px(word_size)).text_color(if chosen { theme.paper } else { theme.dim }).child(value))
+                    .child(render_caret(theme.dim)),
+            );
+        rows = rows.child(app.inspector.focus.look(Stop::CropSaved, None, ink, window, cx).wrap(row));
+        if app.crop_panel.editing.as_ref().is_some_and(|e| e.index.is_some()) {
+            rows = rows.child(render_editor(app, window, cx));
         }
-        // Orientation is both lists'.
-        rows = rows.child(section("", false, &theme, window));
     }
     let ring = &app.inspector.focus;
     // Orientation: two words, the chosen one in paper with the pencil under it.
@@ -1050,8 +1044,23 @@ fn render_editor(app: &NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) 
     .into_any_element()
 }
 
+/// The saved ratio the crop uses.
+pub fn ratio_in_use(app: &NegsApp) -> Option<usize> {
+    app.model.crop_session.as_ref()?.saved(&app.model.prefs.crop_ratios)
+}
+
+/// Opens the saved ratios' list under its row, `lit` (or the one in use) lit.
+pub fn open_ratios(app: &mut NegsApp, lit: Option<usize>, cx: &mut Context<NegsApp>) {
+    let Some(row) = app.inspector.focus.bounds_of(Stop::CropSaved) else { return };
+    let decimal = negs_app::host::decimal_separator();
+    let used = ratio_in_use(app);
+    let ratios = app.model.prefs.crop_ratios.iter().enumerate();
+    let list = ratios.map(|(i, r)| (r.name.clone(), format!("{} × {}", ratio_text(r.width, decimal), ratio_text(r.height, decimal)), used == Some(i))).collect();
+    app.open_ratio_list(list, lit.or(used), row, cx);
+}
+
 /// Crops to the `index`th saved ratio.
-fn choose_ratio(app: &mut NegsApp, index: usize, cx: &mut Context<NegsApp>) {
+pub fn choose_ratio(app: &mut NegsApp, index: usize, cx: &mut Context<NegsApp>) {
     if let (Some(ratio), Some(s)) = (app.model.prefs.crop_ratios.get(index), app.model.crop_session.as_mut()) {
         s.choose_saved(ratio);
     }
@@ -1143,6 +1152,8 @@ pub fn move_ratio(app: &mut NegsApp, index: usize, down: bool, cx: &mut Context<
     ratios.swap(index, to);
     app.crop_panel.editing = None;
     app.model.prefs.save();
+    // Open again, to move it further.
+    open_ratios(app, Some(to), cx);
     cx.notify();
 }
 
@@ -1231,7 +1242,7 @@ pub fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Con
         // Type it, as a click on it does.
         Stop::CropRatio(0) => app.crop_panel.width.focus_handle.focus(window),
         Stop::CropRatio(_) => app.crop_panel.height.focus_handle.focus(window),
-        Stop::CropSaved(i) => choose_ratio(app, i, cx),
+        Stop::CropSaved => open_ratios(app, None, cx),
         Stop::CropSaveRatio => edit_ratio(app, None, window, cx),
         Stop::CropEdit(3) => close_editor(app, window, cx),
         Stop::CropEdit(4) => save_ratio(app, window, cx),

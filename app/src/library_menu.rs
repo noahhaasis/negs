@@ -64,6 +64,8 @@ pub enum Command {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RatioAct {
+    /// The list's own rows: crop with it.
+    Use,
     Edit,
     Up,
     Down,
@@ -145,11 +147,13 @@ pub struct MenuState {
     typed: String,
     typed_at: Option<Instant>,
     scroll: ScrollHandle,
+    /// At least this wide (a list under its row).
+    min_width: f32,
 }
 
 impl MenuState {
     pub fn new(at: Point<Pixels>, entries: Vec<Entry>) -> Self {
-        MenuState { at, entries, from: None, targets: None, hot: None, sub: None, sub_hot: None, typed: String::new(), typed_at: None, scroll: ScrollHandle::new() }
+        MenuState { at, entries, from: None, targets: None, hot: None, sub: None, sub_hot: None, typed: String::new(), typed_at: None, scroll: ScrollHandle::new(), min_width: 0.0 }
     }
 
     fn sub_entries(&self) -> Option<&[Entry]> {
@@ -440,6 +444,20 @@ impl NegsApp {
         cx.notify();
     }
 
+    /// The saved crop ratios as a list under `row`: name, numbers, in use.
+    pub fn open_ratio_list(&mut self, ratios: Vec<(String, String, bool)>, lit: Option<usize>, row: gpui::Bounds<Pixels>, cx: &mut Context<Self>) {
+        let entries = ratios.into_iter().enumerate().map(|(i, (name, numbers, used))| entry(name, Some(&numbers), true, used, Command::Ratio(RatioAct::Use, i))).collect();
+        let inset = px(12.0);
+        let mut menu = MenuState::new(gpui::point(row.origin.x + inset, row.origin.y + row.size.height), entries);
+        menu.min_width = f32::from(row.size.width - inset * 2.0);
+        menu.hot = lit;
+        if let Some(i) = lit {
+            menu.scroll.scroll_to_item(i);
+        }
+        self.menu = Some(menu);
+        cx.notify();
+    }
+
     /// A saved crop ratio's menu: Edit…, Move Up, Move Down, Delete….
     pub fn open_ratio_menu(&mut self, index: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
         let last = self.model.prefs.crop_ratios.len().saturating_sub(1);
@@ -497,6 +515,7 @@ impl NegsApp {
             Command::Ratio(act, index) => {
                 let index = *index;
                 match act {
+                    RatioAct::Use => crate::crop_view::choose_ratio(self, index, cx),
                     RatioAct::Edit => crate::crop_view::edit_ratio(self, Some(index), window, cx),
                     RatioAct::Up => crate::crop_view::move_ratio(self, index, false, cx),
                     RatioAct::Down => crate::crop_view::move_ratio(self, index, true, cx),
@@ -698,6 +717,7 @@ pub fn render_menu(app: &NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
         (w, h)
     };
     let (w, h) = measure(window, &menu.entries);
+    let w = w.max(menu.min_width);
     let (x, y) = dress::place((dress::f(menu.at.x), dress::f(menu.at.y)), (w, h), view);
     let main_ticked = ticked(&menu.entries);
     let mut list = dress::panel(theme).id("library-menu").absolute().left(px(x)).top(px(y)).w(px(w)).max_h(px(h)).overflow_y_scroll().track_scroll(&menu.scroll);
@@ -736,6 +756,17 @@ pub fn render_menu(app: &NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
             (Kind::Do(command), true) => {
                 let command = command.clone();
                 row.on_click(cx.listener(move |this, _, window, cx| this.choose(command.clone(), window, cx)))
+            }
+            _ => row,
+        };
+        let row = match &e.kind {
+            // A saved ratio in the list has a menu of its own.
+            Kind::Do(Command::Ratio(RatioAct::Use, index)) => {
+                let index = *index;
+                row.on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                    this.open_ratio_menu(index, event.position, cx);
+                }))
             }
             _ => row,
         };
@@ -808,7 +839,14 @@ pub fn menu_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx
         return false;
     }
     let mut chosen = None;
+    let ratio = match menu.hot.and_then(|i| menu.entries[i].command()) {
+        Some(Command::Ratio(RatioAct::Use, index)) => Some(*index),
+        _ => None,
+    };
     match k.key.as_str() {
+        // On a saved ratio in the list, as its own menu's.
+        "f2" if ratio.is_some() => chosen = ratio.map(|i| Command::Ratio(RatioAct::Edit, i)),
+        "delete" | "backspace" if ratio.is_some() => chosen = ratio.map(|i| Command::Ratio(RatioAct::Delete, i)),
         "escape" => {
             if menu.in_sub() {
                 menu.sub_hot = None;

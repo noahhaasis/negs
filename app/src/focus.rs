@@ -62,8 +62,8 @@ pub enum Stop {
     CropAspect(u8),
     /// Crop: Custom's width (0) or height (1).
     CropRatio(u8),
-    /// Crop: a saved ratio, by its place in the list.
-    CropSaved(usize),
+    /// Crop: the saved ratios' row, which opens their list.
+    CropSaved,
     /// Crop: Save Ratio….
     CropSaveRatio,
     /// Crop: the saved ratio being written: its name (0), width (1), height
@@ -204,7 +204,7 @@ fn stop_id(stop: Stop) -> usize {
         Stop::Setting(r, i) => (17, r, usize::from(i)),
         Stop::Welcome(i) => (18, 0, usize::from(i)),
         Stop::Retouch(i) => (19, 0, usize::from(i)),
-        Stop::CropSaved(i) => (20, i, 0),
+        Stop::CropSaved => (20, 0, 0),
         Stop::CropSaveRatio => (21, 0, 0),
         Stop::CropEdit(i) => (22, 0, usize::from(i)),
     };
@@ -341,7 +341,7 @@ fn reveal_in_app(app: &NegsApp, stop: Stop) {
     match stop {
         Stop::Row(_) | Stop::Part(..) | Stop::Retouch(_) => reveal(&app.inspector.scroll_handle, b),
         Stop::Preset(_) => reveal(&app.presets.scroll, b),
-        Stop::CropAspect(_) | Stop::CropRatio(_) | Stop::CropSaved(_) | Stop::CropSaveRatio | Stop::CropEdit(_) | Stop::CropOrient(_) | Stop::CropAngle | Stop::CropFlip => {
+        Stop::CropAspect(_) | Stop::CropRatio(_) | Stop::CropSaved | Stop::CropSaveRatio | Stop::CropEdit(_) | Stop::CropOrient(_) | Stop::CropAngle | Stop::CropFlip => {
             reveal(&app.crop_panel.scroll, b)
         }
         _ => {}
@@ -424,11 +424,12 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
             }
         }
         "f2" => {
-            let Stop::CropSaved(index) = stop else { return false };
+            let Some(index) = crate::crop_view::ratio_in_use(app).filter(|_| stop == Stop::CropSaved) else { return false };
             crate::crop_view::edit_ratio(app, Some(index), window, cx);
         }
         "backspace" | "delete" => {
-            if let Stop::CropSaved(index) = stop {
+            if stop == Stop::CropSaved {
+                let Some(index) = crate::crop_view::ratio_in_use(app) else { return false };
                 app.ask_delete_ratio(index, cx);
                 return true;
             }
@@ -582,7 +583,7 @@ fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Context
         Stop::CropReset
         | Stop::CropAspect(_)
         | Stop::CropRatio(_)
-        | Stop::CropSaved(_)
+        | Stop::CropSaved
         | Stop::CropSaveRatio
         | Stop::CropEdit(_)
         | Stop::CropOrient(_)
@@ -672,7 +673,7 @@ mod tests {
             Stop::Setting(1, 0),
             Stop::Setting(0, 1),
             Stop::CropAspect(1),
-            Stop::CropSaved(1),
+            Stop::CropSaved,
             Stop::CropEdit(1),
             Stop::Swatch(1),
         ];
