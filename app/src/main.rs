@@ -1315,11 +1315,15 @@ impl NegsApp {
             self.after_model_update(cx);
             cx.notify();
         }
-        if self.crop_panel.slider.take().is_some() {
-            if let Some(s) = self.model.crop_session.as_mut() {
-                s.end_straightening();
+        if let Some(drag) = self.crop_panel.slider.take() {
+            if drag.moved {
+                if let Some(s) = self.model.crop_session.as_mut() {
+                    s.end_straightening();
+                }
+                self.model.crop_changed();
+            } else {
+                self.inspector.focus.mark_keyboard();
             }
-            self.model.crop_changed();
             cx.notify();
         }
         if self.canvas.pressed.take().is_some() {
@@ -1746,11 +1750,15 @@ impl gpui::Render for NegsApp {
                         return;
                     }
                 }
-                if let Some((l, w)) = this.crop_panel.slider
+                if let Some(drag) = this.crop_panel.slider.as_mut()
                     && event.pressed_button == Some(MouseButton::Left)
+                    && let Some((started, frac)) = drag.move_to(f32::from(event.position.x))
                 {
                     if let Some(s) = this.model.crop_session.as_mut() {
-                        s.straighten(crop_view::slider_angle(f32::from(event.position.x), l, w));
+                        if started {
+                            s.begin_straightening();
+                        }
+                        s.straighten(crop_view::fraction_angle(frac));
                     }
                     this.model.crop_changed();
                     cx.notify();

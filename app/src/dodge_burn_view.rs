@@ -23,7 +23,7 @@ use crate::retouch_view::{DRAG, LEAST_RING, Lie, REACH, in_hand, outline, stroke
 use crate::theme_gpui::GpuiTheme;
 use crate::widgets::baseline::row_nudge;
 use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_tick_box, render_word_button};
-use crate::widgets::slider::{SliderCallbacks, render_ink_slider};
+use crate::widgets::slider::{SliderCallbacks, TrackDrag, render_ink_slider, value_to_fraction};
 use crate::widgets::text_input::{InlineTextState, TextInputOutcome, parse_number};
 
 /// The pane's stops (`Stop::Retouch`), after Heal's.
@@ -177,8 +177,8 @@ impl Slide {
 #[derive(Default)]
 pub struct DodgeBurnState {
     drag: Option<Drag>,
-    /// A slider being dragged, and its track.
-    sliding: Option<(Slide, f32, f32)>,
+    /// A slider being pressed or dragged, and its track.
+    sliding: Option<(Slide, TrackDrag)>,
     tracks: [(f32, f32); 3],
     hovered: Option<Slide>,
     typing: Option<(Slide, InlineTextState)>,
@@ -375,12 +375,17 @@ pub fn press(app: &mut NegsApp, event: &MouseDownEvent, cx: &mut Context<NegsApp
 /// A slider's drag, or the photograph's. True while either drags.
 pub fn drag_move(app: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<NegsApp>) -> bool {
     app.dodge_burn.erasing = event.modifiers.alt;
-    if let Some((slide, left, width)) = app.dodge_burn.sliding {
+    if let Some((slide, drag)) = app.dodge_burn.sliding.as_mut() {
+        let slide = *slide;
         if event.dragging() {
-            let fraction = f64::from(((f32::from(event.position.x) - left) / width.max(1.0)).clamp(0.0, 1.0));
-            slide.set(app, (fraction * slide.steps()).round());
-            app.after_model_update(cx);
-            cx.notify();
+            if let Some((started, frac)) = drag.move_to(f32::from(event.position.x)) {
+                if started {
+                    app.model.begin_interaction();
+                }
+                slide.set(app, (f64::from(frac) * slide.steps()).round());
+                app.after_model_update(cx);
+                cx.notify();
+            }
         } else {
             end(app, cx);
         }
@@ -493,13 +498,20 @@ fn gripped(lie: &Lie, from: &Shape, grip: Grip, pressed: Point, p: Point) -> Sha
 
 /// The button came up: a stroke goes into its adjustment, a drag stays.
 pub fn end(app: &mut NegsApp, cx: &mut Context<NegsApp>) -> bool {
-    if let Some((slide, ..)) = app.dodge_burn.sliding.take() {
-        app.model.end_interaction(match slide {
-            Slide::Strength => "Change Strength",
-            Slide::Size => "",
-            Slide::Softness => "Change Softness",
-        });
-        app.model.prefs.save();
+    if let Some((slide, drag)) = app.dodge_burn.sliding.take() {
+        if drag.moved {
+            app.model.end_interaction(match slide {
+                Slide::Strength => "Change Strength",
+                Slide::Size => "",
+                Slide::Softness => "Change Softness",
+            });
+            app.model.prefs.save();
+            app.after_model_update(cx);
+        } else {
+            app.inspector.focus.mark_keyboard();
+        }
+        cx.notify();
+        return true;
     } else {
         match app.dodge_burn.drag.take() {
             Some(Drag::Paint { mut points, tail, erase }) => {
@@ -1136,20 +1148,39 @@ fn slider(app: &NegsApp, slide: Slide, usable: bool, theme: &GpuiTheme, window: 
         window,
         cx,
         SliderCallbacks {
-            on_bounds: Box::new(move |this: &mut NegsApp, _, b: Bounds<Pixels>| this.dodge_burn.tracks[slide.index()] = (f32::from(b.origin.x), f32::from(b.size.width))),
-            on_track_down: Box::new(move |this, _, _, event, window, cx| {
-                this.inspector.focus.focus(Stop::Retouch(slide.part()), window);
+            on_bounds: Box::new(move |this: &mut NegsApp, _, b: Bounds<Pixels>| {
+                let (left, width) = (f32::from(b.origin.x), f32::from(b.size.width));
+                this.dodge_burn.tracks[slide.index()] = (left, width);
+                if let Some((active, drag)) = this.dodge_burn.sliding.as_mut()
+                    && *active == slide
+                {
+                    drag.set_track(left, width);
+                }
+            }),
+            on_select: Box::new(move |this, _, window, cx| {
+                this.dodge_burn.typing = None;
+                this.inspector.focus.keyboard_to(Stop::Retouch(slide.part()), window, cx);
+                cx.notify();
+            }),
+            on_track_down: Box::new(move |this, _, sv, event, window, cx| {
                 this.dodge_burn.typing = None;
                 if event.click_count >= 2 {
                     slide.set(this, slide.default_place());
+                    this.after_model_update(cx);
                 } else {
+                    this.inspector.focus.focus(Stop::Retouch(slide.part()), window);
                     let (left, width) = this.dodge_burn.tracks[slide.index()];
-                    this.dodge_burn.sliding = Some((slide, left, width));
-                    this.model.begin_interaction();
-                    let fraction = f64::from(((f32::from(event.position.x) - left) / width.max(1.0)).clamp(0.0, 1.0));
-                    slide.set(this, (fraction * slide.steps()).round());
+                    let press_x = f32::from(event.position.x);
+                    let frac = value_to_fraction(sv.value, sv.low, sv.high);
+                    let drag = TrackDrag::press(left, width, frac, press_x);
+                    if drag.moved {
+                        this.model.begin_interaction();
+                        let fraction = f64::from(drag.fraction_for_x(press_x));
+                        slide.set(this, (fraction * slide.steps()).round());
+                        this.after_model_update(cx);
+                    }
+                    this.dodge_burn.sliding = Some((slide, drag));
                 }
-                this.after_model_update(cx);
                 cx.notify();
             }),
             on_action: Box::new(move |this, _, action, _, cx| {

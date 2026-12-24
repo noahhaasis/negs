@@ -20,7 +20,7 @@ use crate::inspector;
 use crate::theme_gpui::GpuiTheme;
 use crate::widgets::baseline::label_drop;
 use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_tick_box, render_word_button, word_button_nudge};
-use crate::widgets::slider::{SliderCallbacks, render_ink_slider};
+use crate::widgets::slider::{SliderCallbacks, TrackDrag, render_ink_slider, value_to_fraction};
 use crate::widgets::text_input::{InlineTextState, TextInputOutcome, parse_number};
 
 /// The pane's stops, in Tab order (`Stop::Retouch`).
@@ -51,8 +51,8 @@ pub struct RetouchState {
     /// The pointer over the canvas, in the window.
     pub(crate) pointer: Option<(f64, f64)>,
     drag: Option<Drag>,
-    /// The Size slider's track while it's dragged.
-    sizing: Option<(f32, f32)>,
+    /// The Size slider's track while it's pressed or dragged.
+    sizing: Option<TrackDrag>,
     track: (f32, f32),
     size_hovered: bool,
     typing: Option<InlineTextState>,
@@ -229,12 +229,16 @@ pub fn drag_move(app: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<Neg
     if crate::dodge_burn_view::drag_move(app, event, cx) {
         return true;
     }
-    if let Some((left, width)) = app.retouch.sizing {
+    if let Some(drag) = app.retouch.sizing.as_mut() {
         if event.dragging() {
-            let fraction = f64::from(((f32::from(event.position.x) - left) / width.max(1.0)).clamp(0.0, 1.0));
-            app.model.set_brush_radius(repair::size_at((fraction * STEPS).round() / STEPS));
-            app.after_model_update(cx);
-            cx.notify();
+            if let Some((started, frac)) = drag.move_to(f32::from(event.position.x)) {
+                if started {
+                    app.model.begin_interaction();
+                }
+                app.model.set_brush_radius(repair::size_at((f64::from(frac) * STEPS).round() / STEPS));
+                app.after_model_update(cx);
+                cx.notify();
+            }
         } else {
             end(app, cx);
         }
@@ -281,9 +285,16 @@ pub fn end(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     if crate::dodge_burn_view::end(app, cx) {
         return;
     }
-    if app.retouch.sizing.take().is_some() {
-        app.model.end_interaction("Change Repair Size");
-        app.model.prefs.save();
+    if let Some(drag) = app.retouch.sizing.take() {
+        if drag.moved {
+            app.model.end_interaction("Change Repair Size");
+            app.model.prefs.save();
+            app.after_model_update(cx);
+        } else {
+            app.inspector.focus.mark_keyboard();
+        }
+        cx.notify();
+        return;
     } else {
         match app.retouch.drag.take() {
             Some(Drag::Stroke(points)) => app.model.heal(&points),
@@ -920,20 +931,37 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
         window,
         cx,
         SliderCallbacks {
-            on_bounds: Box::new(|this: &mut NegsApp, _, b: Bounds<Pixels>| this.retouch.track = (f32::from(b.origin.x), f32::from(b.size.width))),
-            on_track_down: Box::new(|this, _, _, event, window, cx| {
-                this.inspector.focus.focus(Stop::Retouch(SIZE), window);
+            on_bounds: Box::new(|this: &mut NegsApp, _, b: Bounds<Pixels>| {
+                let (left, width) = (f32::from(b.origin.x), f32::from(b.size.width));
+                this.retouch.track = (left, width);
+                if let Some(drag) = this.retouch.sizing.as_mut() {
+                    drag.set_track(left, width);
+                }
+            }),
+            on_select: Box::new(|this, _, window, cx| {
+                this.retouch.typing = None;
+                this.inspector.focus.keyboard_to(Stop::Retouch(SIZE), window, cx);
+                cx.notify();
+            }),
+            on_track_down: Box::new(|this, _, sv, event, window, cx| {
                 this.retouch.typing = None;
                 if event.click_count >= 2 {
                     this.model.set_brush_radius(repair::DEFAULT_RADIUS);
+                    this.after_model_update(cx);
                 } else {
+                    this.inspector.focus.focus(Stop::Retouch(SIZE), window);
                     let (left, width) = this.retouch.track;
-                    this.retouch.sizing = Some((left, width));
-                    this.model.begin_interaction();
-                    let fraction = f64::from(((f32::from(event.position.x) - left) / width.max(1.0)).clamp(0.0, 1.0));
-                    this.model.set_brush_radius(repair::size_at((fraction * STEPS).round() / STEPS));
+                    let press_x = f32::from(event.position.x);
+                    let frac = value_to_fraction(sv.value, sv.low, sv.high);
+                    let drag = TrackDrag::press(left, width, frac, press_x);
+                    if drag.moved {
+                        this.model.begin_interaction();
+                        let fraction = f64::from(drag.fraction_for_x(press_x));
+                        this.model.set_brush_radius(repair::size_at((fraction * STEPS).round() / STEPS));
+                        this.after_model_update(cx);
+                    }
+                    this.retouch.sizing = Some(drag);
                 }
-                this.after_model_update(cx);
                 cx.notify();
             }),
             on_action: Box::new(|this, _, action, _, cx| {

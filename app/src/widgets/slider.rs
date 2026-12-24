@@ -43,6 +43,81 @@ const PLAIN_TRACK_INSET: f32 = 7.5;
 const PLAIN_KNOB_R: f32 = 7.0;
 const PLAIN_TRACK: f32 = 3.0;
 
+/// Horizontal hit radius around the knob centre (in DIPs) within which a press
+/// grabs the knob in place without jumping the slider value.
+pub const KNOB_HIT_RADIUS: f32 = 9.0;
+/// Pointer travel (in DIPs) before a press on the knob starts moving the slider.
+pub const KNOB_DRAG_THRESHOLD: f32 = 3.0;
+
+/// Pointer press / drag state over a horizontal slider track.
+///
+/// Pressing on the empty track engages immediately (`moved == true`) so the
+/// slider jumps to the pointer. Pressing on the knob leaves the value untouched
+/// until the pointer moves at least [`KNOB_DRAG_THRESHOLD`] DIPs, then drags
+/// smoothly from the grab point without jumping; releasing without dragging
+/// acts as a tap to focus the slider for keyboard nudging.
+#[derive(Clone, Copy, Debug)]
+pub struct TrackDrag {
+    pub track_left: f32,
+    pub track_width: f32,
+    press_x: f32,
+    grab_offset: f32,
+    pub moved: bool,
+}
+
+impl TrackDrag {
+    /// Starts a press at window X `press_x` over `[track_left, track_left + track_width]`
+    /// whose knob currently sits at `current_fraction` (`0.0..=1.0`).
+    pub fn press(track_left: f32, track_width: f32, current_fraction: f32, press_x: f32) -> Self {
+        let w = track_width.max(1.0);
+        let knob_x = track_left + current_fraction.clamp(0.0, 1.0) * w;
+        let offset = press_x - knob_x;
+        if offset.abs() <= KNOB_HIT_RADIUS {
+            Self {
+                track_left,
+                track_width: w,
+                press_x,
+                grab_offset: offset,
+                moved: false,
+            }
+        } else {
+            Self {
+                track_left,
+                track_width: w,
+                press_x,
+                grab_offset: 0.0,
+                moved: true,
+            }
+        }
+    }
+
+    /// Updates track geometry if layout shifts mid-drag.
+    pub fn set_track(&mut self, track_left: f32, track_width: f32) {
+        self.track_left = track_left;
+        self.track_width = track_width.max(1.0);
+    }
+
+    /// Maps window X to `[0.0, 1.0]`, accounting for any knob grab offset.
+    pub fn fraction_for_x(&self, x: f32) -> f32 {
+        let effective_x = x - self.grab_offset;
+        ((effective_x - self.track_left) / self.track_width.max(1.0)).clamp(0.0, 1.0)
+    }
+
+    /// Advances the drag to window X `x`. Returns `Some((just_started, fraction))`
+    /// once engaged, or `None` while still inside a stationary knob tap.
+    pub fn move_to(&mut self, x: f32) -> Option<(bool, f32)> {
+        let mut just_started = false;
+        if !self.moved {
+            if (x - self.press_x).abs() < KNOB_DRAG_THRESHOLD {
+                return None;
+            }
+            self.moved = true;
+            just_started = true;
+        }
+        Some((just_started, self.fraction_for_x(x)))
+    }
+}
+
 /// Active slider pointer drag tracked at window level so fast drags never stall
 /// when the pointer moves outside the hairline track.
 #[derive(Clone, Debug)]
@@ -51,15 +126,20 @@ pub struct SliderDrag {
     pub low: f64,
     pub high: f64,
     pub step: f64,
-    pub track_left: f32,
-    pub track_width: f32,
+    pub track: TrackDrag,
     pub last_position: Option<i32>,
 }
 
 impl SliderDrag {
     /// Computes the snapped trackbar integer step position for a window X coordinate.
     pub fn position_for_x(&self, x: f32) -> i32 {
-        x_to_position(x, self.track_left, self.track_width, self.low, self.high, self.step)
+        fraction_to_position(self.track.fraction_for_x(x), self.low, self.high, self.step)
+    }
+
+    /// Advances the drag to `x`, returning the snapped step position once engaged.
+    pub fn move_to(&mut self, x: f32) -> Option<(bool, i32)> {
+        let (just_started, frac) = self.track.move_to(x)?;
+        Some((just_started, fraction_to_position(frac, self.low, self.high, self.step)))
     }
 }
 
@@ -145,6 +225,7 @@ pub fn x_to_position(x: f32, track_left: f32, track_width: f32, low: f64, high: 
 /// Callbacks connecting an `InkSlider` row to its owning GPUI view.
 pub struct SliderCallbacks<V: 'static> {
     pub on_bounds: Box<dyn Fn(&mut V, RowId, Bounds<Pixels>)>,
+    pub on_select: Box<dyn Fn(&mut V, RowId, &mut Window, &mut Context<V>)>,
     pub on_track_down: Box<dyn Fn(&mut V, RowId, SliderValue, &MouseDownEvent, &mut Window, &mut Context<V>)>,
     pub on_action: Box<dyn Fn(&mut V, RowId, RowAction, &mut Window, &mut Context<V>)>,
     pub on_begin_edit: Box<dyn Fn(&mut V, RowId, String, &mut Window, &mut Context<V>)>,
@@ -205,6 +286,7 @@ pub fn render_ink_slider<V: 'static>(
     let on_action = std::rc::Rc::new(cb.on_action);
     let on_action_label = on_action.clone();
     let on_action_reset = on_action.clone();
+    let on_select = cb.on_select;
     let on_track_down = cb.on_track_down;
     let on_begin_edit = cb.on_begin_edit;
     let on_edit_key = cb.on_edit_key;
@@ -376,17 +458,23 @@ pub fn render_ink_slider<V: 'static>(
             div()
                 .id(SharedString::from(format!("slider-label-{row_id}")))
                 .w(px(SLIDER_LABEL_WIDTH))
+                .h(px(ROW_HEIGHT))
+                .flex()
+                .items_center()
                 .flex_shrink_0()
                 .pr(px(4.0))
                 .font(theme.ui_font(FontWeight::NORMAL))
                 .text_size(px(scale::ROW_LABEL))
                 .text_color(label_color)
-                .truncate()
                 .when(enabled, |el| el.cursor_pointer())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        if enabled && event.click_count >= 2 {
+                        if !enabled {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        if event.click_count >= 2 {
                             on_action_label(
                                 this,
                                 row_id,
@@ -394,10 +482,12 @@ pub fn render_ink_slider<V: 'static>(
                                 window,
                                 cx,
                             );
+                        } else {
+                            on_select(this, row_id, window, cx);
                         }
                     }),
                 )
-                .child(label_text),
+                .child(div().min_w_0().truncate().child(label_text)),
         )
         // Hairline track
         .child(
@@ -473,5 +563,43 @@ mod tests {
         // Degenerate range stays safe
         assert_eq!(value_to_fraction(1.0, 1.0, 1.0), 0.0);
         assert_eq!(fraction_to_position(0.5, 1.0, 1.0, 0.1), 0);
+    }
+
+    #[test]
+    fn track_drag_knob_press_holds_until_threshold_and_drags_without_jump() {
+        // Track [100, 300], knob at 0.5 (x = 200). Press 5 px right of knob centre.
+        let mut drag = TrackDrag::press(100.0, 200.0, 0.5, 205.0);
+        assert!(!drag.moved, "press on knob must not jump");
+
+        // Sub-threshold jitter stays stationary.
+        assert_eq!(drag.move_to(206.5), None);
+        assert_eq!(drag.move_to(203.0), None);
+        assert!(!drag.moved);
+
+        // Moving past threshold engages relative to the grab offset (no +5 px jump).
+        let (started, frac) = drag.move_to(209.0).expect("past threshold");
+        assert!(started);
+        assert!(drag.moved);
+        // Effective X = 209 - 5 = 204 => (204 - 100) / 200 = 0.52.
+        assert!((frac - 0.52).abs() < 1e-6, "got {frac}");
+
+        // Subsequent moves report started = false and clamp at ends.
+        let (started2, frac2) = drag.move_to(320.0).expect("continuing drag");
+        assert!(!started2);
+        assert_eq!(frac2, 1.0);
+        let (_, frac_min) = drag.move_to(90.0).expect("clamped low");
+        assert_eq!(frac_min, 0.0);
+    }
+
+    #[test]
+    fn track_drag_empty_track_press_jumps_immediately() {
+        // Track [100, 300], knob at 0.5 (x = 200). Press away from knob at x = 250.
+        let mut drag = TrackDrag::press(100.0, 200.0, 0.5, 250.0);
+        assert!(drag.moved, "click on empty track jumps immediately");
+        assert!((drag.fraction_for_x(250.0) - 0.75).abs() < 1e-6);
+
+        let (started, frac) = drag.move_to(260.0).expect("already engaged");
+        assert!(!started);
+        assert!((frac - 0.80).abs() < 1e-6);
     }
 }

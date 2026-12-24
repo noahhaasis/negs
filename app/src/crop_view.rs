@@ -391,8 +391,8 @@ pub struct CropPanel {
     /// The saved ratio being written, and its fields: name, width, height.
     editing: Option<Editing>,
     edit: [InlineTextState; 3],
-    /// The angle slider being dragged: its track's left and width.
-    pub slider: Option<(f32, f32)>,
+    /// The angle slider being pressed or dragged.
+    pub slider: Option<crate::widgets::slider::TrackDrag>,
     /// The rows' scroll, to bring a control the keyboard focused into view.
     pub scroll: gpui::ScrollHandle,
 }
@@ -431,10 +431,15 @@ pub fn ratio_text(v: f64, decimal: char) -> String {
     s.replace('.', &decimal.to_string())
 }
 
+/// Maps a `[0.0, 1.0]` track fraction to the straighten angle (−45…45° in tenths).
+pub fn fraction_angle(fraction: f32) -> f64 {
+    let f = f64::from(fraction.clamp(0.0, 1.0));
+    ((-crop::MAX_ANGLE + f * 2.0 * crop::MAX_ANGLE) * 10.0).round() / 10.0
+}
+
 /// The angle slider: −45…45° in tenths.
 pub fn slider_angle(x: f32, left: f32, width: f32) -> f64 {
-    let f = ((x - left) / width.max(1.0)).clamp(0.0, 1.0) as f64;
-    ((-crop::MAX_ANGLE + f * 2.0 * crop::MAX_ANGLE) * 10.0).round() / 10.0
+    fraction_angle(((x - left) / width.max(1.0)).clamp(0.0, 1.0))
 }
 
 /// The size row's words: the draft's pixels, and a note (a warning when the
@@ -738,7 +743,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 window.paint_quad(gpui::quad(knob, px(4.5), fill, px(1.5), stroke, Default::default()));
                 entity.update(cx, |this, _| {
                     if let Some(s) = this.crop_panel.slider.as_mut() {
-                        *s = (l, w);
+                        s.set_track(l, w);
                     }
                     this.crop_panel_track = (l, w);
                 });
@@ -758,26 +763,70 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .pl(px(GUTTER))
             // The 18 px reset sits in the gutter, so the value ends at it.
             .pr(px(GUTTER - 18.0))
-            .child(div().id("crop-angle-label").w(px(SLIDER_LABEL)).tooltip(crate::tooltip::tip(angle_help, &theme)).child(row_label("Angle", modified, &theme)))
+            .child(
+                div()
+                    .id("crop-angle-label")
+                    .w(px(SLIDER_LABEL))
+                    .h(px(ROW_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .tooltip(crate::tooltip::tip(angle_help, &theme))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if e.click_count >= 2 {
+                                if let Some(s) = this.model.crop_session.as_mut() {
+                                    s.begin_straightening();
+                                    s.straighten(0.0);
+                                    s.end_straightening();
+                                }
+                                this.model.crop_changed();
+                            } else {
+                                this.inspector.focus.keyboard_to(Stop::CropAngle, window, cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(row_label("Angle", modified, &theme)),
+            )
             .child(
                 div()
                     .id("crop-angle")
+                    .cursor_pointer()
                     .tooltip(crate::tooltip::tip(angle_help, &theme))
                     .flex_1()
                     .h(px(ROW_HEIGHT))
                     .relative()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
-                            // As a slider: a click gives it the keys, without the box.
+                        cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if e.click_count >= 2 {
+                                if let Some(s) = this.model.crop_session.as_mut() {
+                                    s.begin_straightening();
+                                    s.straighten(0.0);
+                                    s.end_straightening();
+                                }
+                                this.model.crop_changed();
+                                cx.notify();
+                                return;
+                            }
+                            // As a slider: a click gives it the keys, without the box
+                            // while dragging; a stationary tap on the knob shows the box on release.
                             this.inspector.focus.focus(Stop::CropAngle, window);
                             let (l, w) = this.crop_panel_track;
-                            this.crop_panel.slider = Some((l, w));
-                            if let Some(s) = this.model.crop_session.as_mut() {
-                                s.begin_straightening();
-                                s.straighten(slider_angle(f32::from(e.position.x), l, w));
+                            let press_x = f32::from(e.position.x);
+                            let drag = crate::widgets::slider::TrackDrag::press(l, w, fraction, press_x);
+                            if drag.moved {
+                                if let Some(s) = this.model.crop_session.as_mut() {
+                                    s.begin_straightening();
+                                    s.straighten(fraction_angle(drag.fraction_for_x(press_x)));
+                                }
+                                this.model.crop_changed();
                             }
-                            this.model.crop_changed();
+                            this.crop_panel.slider = Some(drag);
                             cx.notify();
                         }),
                     )
