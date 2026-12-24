@@ -36,6 +36,11 @@ const PIN_RING_RADIUS: f32 = 5.5;
 /// Minimum hover patch ring radius in DIPs so the reticle stays visible when zoomed out.
 const MIN_HOVER_RING_RADIUS: f32 = 6.0;
 
+/// Side of a swatch's flat image. GPUI's atlas filters linearly, so an image
+/// drawn larger than it is blends into its atlas neighbours at the edges (a
+/// single pixel all over). Painted at 10 DIPs, this stays larger up to 3×.
+const SWATCH_PIXELS: u32 = 32;
+
 /// Transient per-photo colour sampler state (never persisted to sidecars or undo).
 #[derive(Default)]
 pub struct SamplerState {
@@ -401,7 +406,7 @@ fn swatch_image(color: SampledColor, app: &NegsApp) -> Arc<RenderImage> {
             crate::thumbs::release(old);
         }
     }
-    let img = bgra_to_render_image(bgra.to_vec(), 1, 1);
+    let img = bgra_to_render_image(bgra.repeat((SWATCH_PIXELS * SWATCH_PIXELS) as usize), SWATCH_PIXELS, SWATCH_PIXELS);
     cache.insert(bgra, img.clone());
     img
 }
