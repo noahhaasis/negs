@@ -15,7 +15,8 @@ use gpui::{
     ParentElement, PathBuilder, Pixels, ScrollDelta, ScrollWheelEvent, StatefulInteractiveElement, Styled, Window,
     canvas, div, fill, point, prelude::FluentBuilder, px, size,
 };
-use negs_app::folder_tree::{self, Cursor, Folder, Key, Opening, Row, Tree, Volume};
+use negs_app::folder_tree::{self, Cursor, Folder, Key, Opening, Row, Section, Tree, Volume};
+use negs_app::session::same_path;
 use negs_app::sheet_rules as rules;
 use negs_library::folder::Contents;
 
@@ -39,7 +40,7 @@ pub enum Reply {
     Read(PathBuf, u64, Result<Contents, ()>),
     Volumes(Vec<Volume>),
     /// A folder read to be opened.
-    Opening(u64, PathBuf, Result<Contents, ()>),
+    Opening(u64, Section, PathBuf, Result<Contents, ()>),
 }
 
 pub struct FoldersState {
@@ -145,7 +146,7 @@ fn apply(app: &mut NegsApp, reply: Reply, cx: &mut Context<NegsApp>) -> bool {
             // waiting their turn behind a stuck one start as it draws).
             app.folders.tree.set_volumes(volumes) | (app.folders.tree.busy() && showing(app))
         }
-        Reply::Opening(ticket, path, result) => {
+        Reply::Opening(ticket, section, path, result) => {
             if app.folders.opening != Some(ticket) {
                 return false;
             }
@@ -164,7 +165,13 @@ fn apply(app: &mut NegsApp, reply: Reply, cx: &mut Context<NegsApp>) -> bool {
                         say(app, format!("“{}” can’t be opened.", folder_tree::folder_name(&path)), cx);
                     }
                 }
-                Opening::Expand => app.folders.tree.expand(&path),
+                // Every click shows something: the row unfolds, and one
+                // that already has says why the grid stays.
+                Opening::Expand => {
+                    if !app.folders.tree.expand(section, &path) {
+                        say(app, format!("No photographs in “{}” itself.", folder_tree::folder_name(&path)), cx);
+                    }
+                }
                 Opening::Say(words) => say(app, words, cx),
             }
             true
@@ -190,9 +197,12 @@ fn say(app: &mut NegsApp, words: String, cx: &mut Context<NegsApp>) {
 }
 
 /// Opens `path` in the grid, once it's been read.
-pub fn open(app: &mut NegsApp, path: PathBuf, cx: &mut Context<NegsApp>) {
-    if app.model.shelf.library.as_ref().is_some_and(|l| l.folder() == path) {
+pub fn open(app: &mut NegsApp, section: Section, path: PathBuf, cx: &mut Context<NegsApp>) {
+    if app.model.shelf.library.as_ref().is_some_and(|l| same_path(l.folder(), &path)) {
         app.folders.opening = None;
+        app.folders.tree.show_open();
+        app.folders.reveal = true;
+        say(app, format!("“{}” is already open.", folder_tree::folder_name(&path)), cx);
         return;
     }
     app.folders.tree.enter(&path);
@@ -200,7 +210,7 @@ pub fn open(app: &mut NegsApp, path: PathBuf, cx: &mut Context<NegsApp>) {
     let ticket = app.folders.ticket;
     app.folders.opening = Some(ticket);
     let name = folder_tree::folder_name(&path);
-    read(app.folders.send.clone(), path, pairing(app), move |path, result| Reply::Opening(ticket, path, result));
+    read(app.folders.send.clone(), path, pairing(app), move |path, result| Reply::Opening(ticket, section, path, result));
     cx.spawn(async move |this, cx| {
         cx.background_executor().timer(SLOW).await;
         let _ = this.update(cx, |app, cx| {
@@ -389,7 +399,7 @@ fn folder_row(app: &NegsApp, index: usize, folder: &Folder, focused: bool, cx: &
         box_ = box_.child(chevron(folder.expanded, theme.dim)).on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
             app.folders.cursor = Some((section, toggle_path.clone()));
-            app.folders.tree.toggle(&toggle_path);
+            app.folders.tree.toggle(section, &toggle_path);
             cx.notify();
         }));
     }
@@ -412,7 +422,7 @@ fn folder_row(app: &NegsApp, index: usize, folder: &Folder, focused: bool, cx: &
         }))
         .on_click(cx.listener(move |app, _, _, cx| {
             app.folders.cursor = Some((section, path.clone()));
-            open(app, path.clone(), cx);
+            open(app, section, path.clone(), cx);
             cx.notify();
         }))
         .on_mouse_down(
@@ -551,7 +561,8 @@ fn key_down(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &m
         folders.show_row(&rows, at);
     }
     if let Some(path) = chosen {
-        open(app, path, cx);
+        let section = app.folders.cursor.as_ref().map_or(Section::Places, |c| c.0);
+        open(app, section, path, cx);
     }
     cx.notify();
 }

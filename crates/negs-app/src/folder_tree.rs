@@ -180,7 +180,8 @@ pub struct Tree {
     open: Option<PathBuf>,
     /// Roots added for folders opened outside the others.
     extra: Vec<PathBuf>,
-    expanded: HashSet<PathBuf>,
+    /// Per section: a folder unfolded in one is left as it is in another.
+    expanded: HashSet<(Section, PathBuf)>,
     /// The guarded folders the person has been into.
     granted: HashSet<PathBuf>,
     /// Folders read: `None` if reading failed. `stale` ones show as they
@@ -243,10 +244,24 @@ impl Tree {
                 root
             }
         };
-        for parent in path.ancestors().skip(1).take_while(|p| under(p, &root)) {
-            self.expanded.insert(parent.to_path_buf());
-        }
+        self.unfold_to(&path, &root);
         true
+    }
+
+    fn unfold_to(&mut self, path: &Path, root: &Path) {
+        let section = if self.volume_of(root).is_some() { Section::Drives } else { Section::Places };
+        for parent in path.ancestors().skip(1).take_while(|p| under(p, root)) {
+            self.expanded.insert((section, parent.to_path_buf()));
+        }
+    }
+
+    /// Unfolds the tree down to the open folder again.
+    pub fn show_open(&mut self) {
+        if let Some(path) = self.open.clone()
+            && let Some(root) = self.root_of(&path)
+        {
+            self.unfold_to(&path, &root);
+        }
     }
 
     /// The mounted volume a path is on, listed or not.
@@ -290,25 +305,27 @@ impl Tree {
         }
     }
 
-    pub fn is_expanded(&self, path: &Path) -> bool {
-        self.expanded.contains(path)
+    pub fn is_expanded(&self, section: Section, path: &Path) -> bool {
+        self.expanded.contains(&(section, path.to_path_buf()))
     }
 
-    pub fn expand(&mut self, path: &Path) {
+    /// False if it already was.
+    pub fn expand(&mut self, section: Section, path: &Path) -> bool {
         self.grant(path);
-        self.expanded.insert(path.to_path_buf());
+        let newly = self.expanded.insert((section, path.to_path_buf()));
         // Looked into again: read afresh, a failed one too.
         if let Some(entry) = self.read.get_mut(path) {
             entry.1 = true;
         }
+        newly
     }
 
-    pub fn fold(&mut self, path: &Path) {
-        self.expanded.remove(path);
+    pub fn fold(&mut self, section: Section, path: &Path) {
+        self.expanded.remove(&(section, path.to_path_buf()));
     }
 
-    pub fn toggle(&mut self, path: &Path) {
-        if self.is_expanded(path) { self.fold(path) } else { self.expand(path) }
+    pub fn toggle(&mut self, section: Section, path: &Path) {
+        if self.is_expanded(section, path) { self.fold(section, path) } else { self.expand(section, path); }
     }
 
     /// The rows as they show.
@@ -317,9 +334,7 @@ impl Tree {
         if !self.pins.is_empty() {
             rows.push(Row::Heading(Section::Pinned));
             for pin in &self.pins {
-                let mut folder = self.folder(Section::Pinned, pin, folder_name(pin), 0, false);
-                (folder.expandable, folder.expanded) = (false, false);
-                rows.push(Row::Folder(folder));
+                self.push(&mut rows, Section::Pinned, pin, folder_name(pin), 0, false);
             }
         }
         let inside_another = |root: &Path| self.config.places.iter().any(|p| under(root, p)) || self.volumes.iter().any(|v| under(root, &v.path));
@@ -344,12 +359,12 @@ impl Tree {
         rows
     }
 
-    fn readable(&self, path: &Path, link: bool) -> bool {
-        self.expanded.contains(path) || (!link && self.zone(path).is_none_or(|z| self.granted.contains(&z)))
+    fn readable(&self, section: Section, path: &Path, link: bool) -> bool {
+        self.is_expanded(section, path) || (!link && self.zone(path).is_none_or(|z| self.granted.contains(&z)))
     }
 
     fn folder(&self, section: Section, path: &Path, name: String, depth: usize, link: bool) -> Folder {
-        let readable = self.readable(path, link);
+        let readable = self.readable(section, path, link);
         let open = self.open.as_deref().is_some_and(|o| same_path(o, path));
         let holds_open = !open && self.open.as_deref().is_some_and(|o| under(o, path));
         let (photos, has_folders, failed) = match self.read.get(path) {
@@ -358,8 +373,9 @@ impl Tree {
             None => (None, None, false),
         };
         // Unread and left alone, it may well have folders.
-        let expandable = holds_open || has_folders.unwrap_or_else(|| !readable || self.expanded.contains(path));
-        Folder { section, path: path.to_path_buf(), name, depth, expandable, expanded: expandable && self.expanded.contains(path), photos, open, failed, readable }
+        let unfolded = self.is_expanded(section, path);
+        let expandable = holds_open || has_folders.unwrap_or_else(|| !readable || unfolded);
+        Folder { section, path: path.to_path_buf(), name, depth, expandable, expanded: expandable && unfolded, photos, open, failed, readable }
     }
 
     fn push(&self, rows: &mut Vec<Row>, section: Section, path: &Path, name: String, depth: usize, link: bool) {
@@ -475,10 +491,12 @@ impl Tree {
             Key::Enter => return Some(here.path.clone()),
             Key::Up => to = at.saturating_sub(1),
             Key::Down => to = (at + 1).min(folders.len() - 1),
-            Key::Right if here.expandable && !here.expanded => self.expand(&here.path),
+            Key::Right if here.expandable && !here.expanded => {
+                self.expand(here.section, &here.path);
+            }
             Key::Right if here.expanded && folders.get(at + 1).is_some_and(|f| f.depth > here.depth) => to = at + 1,
             Key::Right => {}
-            Key::Left if here.expanded => self.fold(&here.path),
+            Key::Left if here.expanded => self.fold(here.section, &here.path),
             Key::Left if here.depth > 0 => to = folders[..at].iter().rposition(|f| f.depth < here.depth).unwrap_or(at),
             Key::Left => {}
         }
@@ -650,12 +668,12 @@ mod tests {
         let read = settle(&mut tree, DISK);
         assert_eq!(read, [PathBuf::from("/u/Pictures")]);
         assert_eq!(shown(&tree), ["> Pictures 0", "> Downloads", "> SD card"]);
-        tree.expand(Path::new("/u/Pictures"));
-        tree.expand(Path::new("/u/Downloads"));
+        tree.expand(Section::Places, Path::new("/u/Pictures"));
+        tree.expand(Section::Places, Path::new("/u/Downloads"));
         let read = settle(&mut tree, DISK);
         assert!(!read.iter().any(|p| p.starts_with("/Volumes")), "{read:?}");
         assert_eq!(shown(&tree), ["v Pictures 0", "  2025 4", "  > 2026 0", "Downloads 3", "> SD card"]);
-        tree.expand(Path::new("/Volumes/SD"));
+        tree.expand(Section::Drives, Path::new("/Volumes/SD"));
         settle(&mut tree, DISK);
         assert_eq!(shown(&tree)[4..], ["v SD card 0", "  DCIM 8"]);
     }
@@ -669,7 +687,7 @@ mod tests {
         settle(&mut tree, DISK);
         assert_eq!(shown(&tree), ["v Pictures 0", "  2025 4", "  v 2026 0", "    Roll 13 12", "    > Roll 14 16 *", "> Downloads"]);
         assert!(!tree.set_open(Some(Path::new("/u/Pictures/2026/Roll 14"))));
-        tree.fold(Path::new("/u/Pictures"));
+        tree.fold(Section::Places, Path::new("/u/Pictures"));
         assert_eq!(shown(&tree), ["> Pictures 0", "> Downloads"], "folding the way to it is the person's choice");
     }
 
@@ -701,20 +719,20 @@ mod tests {
     }
 
     #[test]
-    fn pins_lead_and_have_no_chevron() {
+    fn pins_lead_the_list() {
         let mut tree = Tree::new(config());
         assert!(!tree.rows().contains(&Row::Heading(Section::Pinned)), "hidden if empty");
         tree.set_pins(&["/u/Pictures/2026".into(), "/u/Documents/x".into()]);
         let read = settle(&mut tree, DISK);
         assert_eq!(tree.rows()[0], Row::Heading(Section::Pinned));
-        assert_eq!(shown(&tree)[..2], ["2026 0", "x"]);
+        assert_eq!(shown(&tree)[..2], ["> 2026 0", "> x"]);
         assert!(!read.contains(&PathBuf::from("/u/Documents/x")), "guarded");
     }
 
     #[test]
     fn late_answers_are_dropped() {
         let mut tree = Tree::new(config());
-        tree.expand(Path::new("/u/Pictures"));
+        tree.expand(Section::Places, Path::new("/u/Pictures"));
         let rows = tree.rows();
         let jobs = tree.take_jobs(&rows, 0..rows.len(), Instant::now(), 100);
         let (path, ticket) = jobs.iter().find(|j| j.0 == Path::new("/u/Pictures")).unwrap().clone();
@@ -724,20 +742,20 @@ mod tests {
         assert_eq!(shown(&tree)[0], "v Pictures", "no count from it");
         // A row folded away before its answer came.
         settle(&mut tree, DISK);
-        tree.expand(Path::new("/u/Pictures/2026"));
+        tree.expand(Section::Places, Path::new("/u/Pictures/2026"));
         settle(&mut tree, DISK);
         tree.stale(Path::new("/u/Pictures/2026"));
         let rows = tree.rows();
         let jobs = tree.take_jobs(&rows, 0..rows.len(), Instant::now(), 100);
         assert_eq!(jobs.len(), 1);
-        tree.fold(Path::new("/u/Pictures"));
+        tree.fold(Section::Places, Path::new("/u/Pictures"));
         assert!(!tree.apply(&jobs[0].0, jobs[0].1, contents("/u/Pictures/2026", 1, &[])));
     }
 
     #[test]
     fn only_rows_in_view_or_expanded_are_read_and_stuck_reads_dont_block() {
         let mut tree = Tree::new(config());
-        tree.expand(Path::new("/u/Pictures"));
+        tree.expand(Section::Places, Path::new("/u/Pictures"));
         let names: Vec<String> = (0..100).map(|i| format!("r{i:03}")).collect();
         let rows = tree.rows();
         let (path, ticket) = tree.take_jobs(&rows, 0..2, Instant::now(), 1)[0].clone();
@@ -768,7 +786,7 @@ mod tests {
         tree.key(Key::Down, &mut cursor);
         assert_eq!(at(&cursor), "Roll 14");
         tree.key(Key::Right, &mut cursor);
-        assert!(tree.is_expanded(Path::new("/u/Pictures/2026/Roll 14")));
+        assert!(tree.is_expanded(Section::Places, Path::new("/u/Pictures/2026/Roll 14")));
         settle(&mut tree, DISK);
         tree.key(Key::Right, &mut cursor);
         assert_eq!(at(&cursor), "Selects");
@@ -776,7 +794,7 @@ mod tests {
         tree.key(Key::Left, &mut cursor);
         assert_eq!(at(&cursor), "Roll 14");
         tree.key(Key::Left, &mut cursor);
-        assert!(!tree.is_expanded(Path::new("/u/Pictures/2026/Roll 14")));
+        assert!(!tree.is_expanded(Section::Places, Path::new("/u/Pictures/2026/Roll 14")));
         tree.key(Key::Up, &mut cursor);
         assert_eq!(at(&cursor), "Roll 13");
     }
@@ -795,5 +813,35 @@ mod tests {
         let table = "/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /run/media/n/SD\\040CARD vfat rw 0 0\nsrv:/x /mnt/nas nfs rw 0 0\nproc /proc proc rw 0 0\n";
         let names: Vec<String> = mounted(table).into_iter().map(|v| v.name).collect();
         assert_eq!(names, ["nas", "SD CARD"]);
+    }
+
+    #[test]
+    fn a_pinned_folder_unfolds_in_place_and_opening_one_leaves_the_tree_below_alone() {
+        let mut tree = Tree::new(config());
+        let year = Path::new("/u/Pictures/2026");
+        tree.set_pins(&[year.to_path_buf()]);
+        tree.keep(year, contents("/u/Pictures/2026", 0, &["Roll 14"]));
+        let pinned = |tree: &Tree| {
+            tree.rows().iter().filter_map(Row::folder).filter(|f| f.section == Section::Pinned).map(|f| (f.name.clone(), f.depth, f.expanded)).collect::<Vec<_>>()
+        };
+        let places = |tree: &Tree| tree.rows().iter().filter_map(Row::folder).filter(|f| f.section == Section::Places).count();
+        assert_eq!(pinned(&tree), [("2026".to_string(), 0, false)]);
+        let before = places(&tree);
+
+        // A click on a pin without photographs of its own.
+        assert!(tree.expand(Section::Pinned, year));
+        assert_eq!(pinned(&tree), [("2026".to_string(), 0, true), ("Roll 14".to_string(), 1, false)]);
+        assert_eq!(places(&tree), before);
+        // Again: nothing to unfold, which the app says.
+        assert!(!tree.expand(Section::Pinned, year));
+
+        // Opening a folder from under the pin unfolds its place in the tree,
+        // not another pin.
+        tree.set_open(Some(Path::new("/u/Pictures/2026/Roll 14")));
+        assert!(tree.is_expanded(Section::Places, year));
+        tree.fold(Section::Places, year);
+        assert!(tree.is_expanded(Section::Pinned, year));
+        tree.show_open();
+        assert!(tree.is_expanded(Section::Places, year));
     }
 }
