@@ -281,6 +281,10 @@ fn photo_of(pairs: &[(PathBuf, PathBuf)]) -> (PathBuf, PathBuf) {
 }
 
 fn skip(error: io::Error) -> Skip {
+    // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+    if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) {
+        return Skip::Failed("another program has it open".into());
+    }
     match error.kind() {
         io::ErrorKind::AlreadyExists => Skip::AlreadyThere,
         io::ErrorKind::CrossesDevices => Skip::Failed("it is on another disk".into()),
@@ -427,9 +431,17 @@ fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(not(windows))]
 fn claim_then_rename(from: &Path, to: &Path) -> io::Result<()> {
     fs::OpenOptions::new().write(true).create_new(true).open(to)?;
-    fs::rename(from, to).inspect_err(|_| {
+    fs::rename(from, to).inspect_err(|_| release(from, to))
+}
+
+/// Takes back a claimed name after a rename that said it failed. A network
+/// disk can say so having done it: then `to` is the photograph itself, and
+/// only our own empty file, with the source still there, is removed.
+#[cfg(not(windows))]
+fn release(from: &Path, to: &Path) {
+    if fs::symlink_metadata(from).is_ok() && fs::symlink_metadata(to).is_ok_and(|m| m.is_file() && m.len() == 0) {
         let _ = fs::remove_file(to);
-    })
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -508,12 +520,15 @@ mod tests {
             Scratch(root)
         }
 
+        /// `path` with "/" between its parts, whatever the system's is.
         fn path(&self, path: &str) -> PathBuf {
-            self.0.join(path)
+            path.split('/').fold(self.0.clone(), |folder, part| folder.join(part))
         }
 
         fn names(&self, folder: &str) -> Vec<String> {
-            let mut names: Vec<String> = fs::read_dir(self.path(folder)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            // Without the "._" files macOS keeps on a disk that can't hold a
+            // file's attributes itself.
+            let mut names: Vec<String> = fs::read_dir(self.path(folder)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with("._")).collect();
             names.sort();
             names
         }
@@ -663,20 +678,141 @@ mod tests {
         assert_eq!(s.names("b"), ["IMG_1.jpg", "IMG_2.jpg", "IMG_2.jpg.negs"]);
     }
 
+    /// Forbids (or allows again) putting files into `folder`, or taking them
+    /// out. False where the system lets this user do it all the same (root).
     #[cfg(unix)]
-    #[test]
-    fn a_read_only_destination_or_source_changes_nothing() {
+    fn read_only(folder: &Path, on: bool) -> bool {
         use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(folder, fs::Permissions::from_mode(if on { 0o555 } else { 0o755 })).unwrap();
+        let probe = folder.join(".probe");
+        let refused = fs::File::create(&probe).is_err();
+        let _ = fs::remove_file(probe);
+        refused == on
+    }
+
+    /// Windows ignores a folder's read-only attribute, so an access rule says
+    /// it: Everyone (S-1-1-0, whatever the language) may not add files.
+    #[cfg(windows)]
+    fn read_only(folder: &Path, on: bool) -> bool {
+        let mut icacls = std::process::Command::new("icacls");
+        icacls.arg(folder);
+        if on { icacls.args(["/deny", "*S-1-1-0:(WD,AD)"]) } else { icacls.args(["/remove:d", "*S-1-1-0"]) };
+        assert!(icacls.output().unwrap().status.success());
+        let probe = folder.join(".probe");
+        let refused = fs::File::create(&probe).is_err();
+        let _ = fs::remove_file(probe);
+        refused == on
+    }
+
+    #[test]
+    fn a_read_only_destination_takes_nothing() {
         let s = Scratch::new("readonly", &["IMG_1.jpg", "IMG_1.jpg.negs"]);
-        let lock = |folder: &str, mode| fs::set_permissions(s.path(folder), fs::Permissions::from_mode(mode)).unwrap();
-        for (folder, kind) in [("b", Kind::Move), ("b", Kind::Copy), ("a", Kind::Move)] {
-            lock(folder, 0o555);
+        // A file system without permissions (exFAT) can't be locked.
+        for kind in [Kind::Move, Kind::Copy] {
+            if !read_only(&s.path("b"), true) {
+                read_only(&s.path("b"), false);
+                return;
+            }
             let report = s.run(&[("IMG_1.jpg", None)], kind);
-            lock(folder, 0o755);
-            assert!(matches!(report.skipped[..], [(_, Skip::Failed(_))]), "{folder} {report:?}");
+            read_only(&s.path("b"), false);
+            assert!(report.arrived.is_empty() && matches!(report.skipped[..], [(_, Skip::Failed(_))]), "{report:?}");
             assert_eq!(s.names("a").len(), 2);
             assert_eq!(s.names("b").len(), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_source_keeps_its_photograph() {
+        let s = Scratch::new("readonly-source", &["IMG_1.jpg", "IMG_1.jpg.negs"]);
+        if read_only(&s.path("a"), true) {
+            let report = s.run(&[("IMG_1.jpg", None)], Kind::Move);
+            read_only(&s.path("a"), false);
+            assert!(matches!(report.skipped[..], [(_, Skip::Failed(_))]), "{report:?}");
+            assert_eq!(s.names("a").len(), 2);
+            assert_eq!(s.names("b").len(), 0);
+        } else {
+            read_only(&s.path("a"), false);
+        }
+    }
+
+    /// Another program has the photograph open without sharing it, as an
+    /// editor or a scanner's software may: its files that had moved come back.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_open_leaves_the_photograph_where_it_was() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = |path: PathBuf, share: u32| fs::OpenOptions::new().read(true).share_mode(share).open(path).unwrap();
+        // FILE_SHARE_READ: read by others, not renamed. 0: not even read.
+        for (kind, share) in [(Kind::Move, 1), (Kind::Copy, 0)] {
+            for open in PAIR {
+                let s = Scratch::new("held", &PAIR);
+                let file = held(s.path("a").join(open), share);
+                let report = s.run(&[("IMG_1.CR3", Some("IMG_1.jpg"))], kind);
+                drop(file);
+                assert_eq!(report.skipped.len(), 1, "{kind:?} {open} {report:?}");
+                assert_eq!(report.skipped[0].1, Skip::Failed("another program has it open".into()), "{kind:?} {open}");
+                assert_eq!(report.stranded, Vec::<PathBuf>::new());
+                assert_eq!(s.names("b"), Vec::<String>::new(), "{kind:?} {open}");
+                for file in PAIR {
+                    assert_eq!(fs::read(s.path("a").join(file)).unwrap(), file.as_bytes());
+                }
+            }
+        }
+        // Undoing a move likewise.
+        let s = Scratch::new("held-undo", &PAIR);
+        let report = s.run(&[("IMG_1.CR3", Some("IMG_1.jpg"))], Kind::Move);
+        let file = held(s.path("b/IMG_1.CR3"), 1);
+        let undone = move_back(&report.arrived, &AtomicBool::new(false), |_| {});
+        drop(file);
+        assert_eq!((undone.arrived.len(), undone.skipped.len()), (0, 1));
+        assert_eq!(s.names("b").len(), 4);
+        assert_eq!(s.names("a"), Vec::<String>::new());
+    }
+
+    /// Linux can hold names that differ only in case; the Mac and Windows,
+    /// as they're set up, can't. Either way neither file replaces the other.
+    #[test]
+    fn names_differing_only_in_case() {
+        let s = Scratch::new("case", &["IMG_1.jpg"]);
+        let other = s.path("a/img_1.jpg");
+        if other.exists() {
+            // One name here: taken, however it's written.
+            fs::write(s.path("b/img_1.JPG"), "theirs").unwrap();
+            let report = s.run(&[("IMG_1.jpg", None)], Kind::Move);
+            assert_eq!(report.skipped.len(), 1);
+            assert_eq!(fs::read(s.path("b/img_1.JPG")).unwrap(), b"theirs");
+        } else {
+            fs::write(&other, "other").unwrap();
+            let report = s.run(&[("IMG_1.jpg", None), ("img_1.jpg", None)], Kind::Move);
+            assert_eq!(report.skipped, []);
+            assert_eq!(fs::read(s.path("b/IMG_1.jpg")).unwrap(), b"IMG_1.jpg");
+            assert_eq!(fs::read(&s.path("b/img_1.jpg")).unwrap(), b"other");
+            // And with one of them there, the other stays put.
+            fs::write(s.path("a/Img_1.jpg"), "third").unwrap();
+            let report = s.run(&[("Img_1.jpg", None)], Kind::Copy);
+            assert_eq!(report.skipped, [(s.path("a/Img_1.jpg"), Skip::AlreadyThere)]);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_rename_that_only_said_it_failed_keeps_the_photograph() {
+        let s = Scratch::new("release", &["one"]);
+        // Done all the same: the source is gone and `to` is the photograph.
+        fs::rename(s.path("a/one"), s.path("b/one")).unwrap();
+        release(&s.path("a/one"), &s.path("b/one"));
+        assert_eq!(fs::read(s.path("b/one")).unwrap(), b"one");
+        // Not done: our empty claim goes.
+        fs::write(s.path("a/two"), "two").unwrap();
+        fs::write(s.path("b/two"), "").unwrap();
+        release(&s.path("a/two"), &s.path("b/two"));
+        assert!(!s.path("b/two").exists() && s.path("a/two").exists());
+    }
+
+    #[test]
+    fn volumes_are_told_apart_or_not_at_all() {
+        let s = Scratch::new("volumes", &[]);
         assert_eq!(same_volume(&s.path("a"), &s.path("b")), Some(true));
         assert_eq!(same_volume(&s.path("a"), &s.path("nowhere")), None);
     }

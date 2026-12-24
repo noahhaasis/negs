@@ -27,6 +27,8 @@ build() {
 check() {
     cd "$srcdir/negs-$pkgver"
     cargo +1.93.1 test --release --locked --offline -p spektrafilm-native
+    # The listing, sidecars, and moving and copying originals.
+    cargo +1.93.1 test --release --locked --offline -p negs-library
     # The app and its shared model; NEGS_TRASH_DIR and friends stay test-only.
     # Run one smoke lifecycle test against the live helper instead of all ~65
     # serial 6.3 MP renders (which take ~45 min on CPU-only builders).
