@@ -18,6 +18,14 @@ pub const REC2020_TO_SRGB: [[f32; 3]; 3] = [
     [-0.0181114, -0.1005965, 1.1187665],
 ];
 
+/// Linear sRGB to linear Display P3 (both D65), row-major.
+/// Row sums equal 1.0 so neutral greys stay exact.
+pub const SRGB_TO_DISPLAY_P3: [[f32; 3]; 3] = [
+    [0.822462, 0.177538, 0.0],
+    [0.033194, 0.966806, 0.0],
+    [0.017083, 0.072397, 0.910520],
+];
+
 /// Linear sRGB to PCS XYZ (D50), Bradford-adapted, as ICC profiles use it.
 const SRGB_TO_D50: [[f64; 3]; 3] = [
     [0.4360747, 0.3850649, 0.1430804],
@@ -212,6 +220,42 @@ pub struct Transform {
     pub matrix: [[f32; 3]; 3],
     pub lut: Vec<[f32; 3]>,
     pub profile: PathBuf,
+}
+
+impl Transform {
+    /// True when two transforms perform the exact same colour mapping
+    /// (independent of file path or profile name, so recalibrating under the
+    /// same filename is detected).
+    pub fn same_mapping(&self, other: &Self) -> bool {
+        self.matrix == other.matrix && self.lut == other.lut
+    }
+}
+
+/// True when two optional transforms perform the exact same colour mapping.
+pub fn same_optional(a: Option<&Transform>, b: Option<&Transform>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.same_mapping(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Fixed sRGB → Display P3 transform (exact D65 matrix + sRGB transfer curve),
+/// used on macOS where GPUI's `CAMetalLayer` is tagged `kCGColorSpaceDisplayP3`
+/// and Core Animation performs the final conversion to the physical display.
+pub fn display_p3_transform() -> Transform {
+    let last = (LUT_SIZE - 1) as f32;
+    let lut = (0..LUT_SIZE)
+        .map(|i| {
+            let v = i as f32 / last;
+            [v, v, v]
+        })
+        .collect();
+    Transform {
+        matrix: SRGB_TO_DISPLAY_P3,
+        lut,
+        profile: PathBuf::from("Display P3"),
+    }
 }
 
 impl MatrixProfile {
@@ -469,5 +513,46 @@ mod tests {
         v4.extend((body.len() as u32).to_be_bytes());
         v4.extend(body);
         assert_eq!(profile_name(&v4).as_deref(), Some("Color LCD"));
+    }
+
+    #[test]
+    fn display_p3_transform_maps_red_and_preserves_all_greys() {
+        let t = display_p3_transform();
+        let srgb_encode = |x: f32| {
+            let x = x.clamp(0.0, 1.0);
+            if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+        };
+        let apply = |rgb: [f32; 3]| -> [u8; 3] {
+            let last = (t.lut.len() - 1) as f32;
+            std::array::from_fn(|c| {
+                let m = t.matrix[c][0] * rgb[0] + t.matrix[c][1] * rgb[1] + t.matrix[c][2] * rgb[2];
+                let p = srgb_encode(m) * last;
+                let i = (p.floor() as usize).min(t.lut.len() - 1);
+                let j = (i + 1).min(t.lut.len() - 1);
+                let v = t.lut[i][c] + (t.lut[j][c] - t.lut[i][c]) * (p - i as f32);
+                (v.clamp(0.0, 1.0) * 255.0).round() as u8
+            })
+        };
+        assert_eq!(apply([1.0, 0.0, 0.0]), [234, 51, 35]);
+        assert_eq!(apply([0.0, 1.0, 0.0]), [117, 251, 76]);
+        assert_eq!(apply([0.0, 0.0, 1.0]), [0, 0, 245]);
+        for g in 0..=255u8 {
+            let lin = srgb_decode(g as f64 / 255.0) as f32;
+            assert_eq!(apply([lin, lin, lin]), [g, g, g], "grey {g} shifted");
+        }
+    }
+
+    #[test]
+    fn same_mapping_detects_recalibration_under_same_profile_path() {
+        let path = Path::new("Monitor.icc");
+        let a = parse(&profile(P3, 2.2)).unwrap().transform(path).unwrap();
+        let b = parse(&profile(P3, 2.2)).unwrap().transform(path).unwrap();
+        let recalibrated = parse(&profile(P3, 2.4)).unwrap().transform(path).unwrap();
+        assert!(a.same_mapping(&b));
+        assert!(!a.same_mapping(&recalibrated));
+        assert!(same_optional(Some(&a), Some(&b)));
+        assert!(!same_optional(Some(&a), Some(&recalibrated)));
+        assert!(!same_optional(Some(&a), None));
+        assert!(same_optional(None, None));
     }
 }

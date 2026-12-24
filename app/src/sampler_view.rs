@@ -5,10 +5,13 @@
 //! uncropped, unrotated, unflipped photograph so pins stick across zoom, pan,
 //! crop, straightening, rotation, flip, and upside-down (`T`).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use gpui::{
     AnyElement, Bounds, ContentMask, Context, Corners, CursorStyle, Edges, FontWeight, Hsla,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Rgba,
-    SharedString, TextRun, Window, canvas, div, fill, point, prelude::*, px, size,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, RenderImage,
+    Rgba, SharedString, TextRun, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use negs_app::crop::{self, CropSettings, Orientation, Point, Size};
 use negs_app::picture::Picture;
@@ -20,7 +23,9 @@ use negs_app::session::Preferences;
 use spektrafilm_io::vignette::VignetteParams;
 
 use crate::NegsApp;
-use crate::color_display::{color_manage_linear_to_bgra, oriented_cropped_dimensions};
+use crate::color_display::{
+    bgra_to_render_image, color_manage_linear_to_bgra, oriented_cropped_dimensions,
+};
 use crate::print;
 use crate::status::STATUS_HEIGHT;
 
@@ -367,15 +372,29 @@ pub fn pin_at(app: &NegsApp, at: (f64, f64)) -> Option<u8> {
     best.map(|(id, _)| id)
 }
 
-/// Converts a sampled colour into a display-ICC-managed GPUI `Hsla` for UI swatches.
-fn swatch_hsla(color: SampledColor, app: &NegsApp) -> Hsla {
+/// Returns a cached 1×1 colour-managed `RenderImage` for a sampled colour swatch.
+///
+/// Painted as an image rather than `Hsla` so macOS Display P3 swatches bypass
+/// GPUI's sRGB→P3 shader and preserve out-of-sRGB colours.
+fn swatch_image(color: SampledColor, app: &NegsApp) -> Arc<RenderImage> {
     let bgra = color_manage_linear_to_bgra(
         color.proxy_linear,
         color.wide,
         app.canvas.display_profile.transform.as_deref(),
     );
-    let hex = ((bgra[2] as u32) << 16) | ((bgra[1] as u32) << 8) | (bgra[0] as u32);
-    gpui::rgb(hex).into()
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 4], Arc<RenderImage>>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(img) = cache.get(&bgra) {
+        return img.clone();
+    }
+    if cache.len() >= 64 {
+        for (_, old) in cache.drain() {
+            crate::thumbs::release(old);
+        }
+    }
+    let img = bgra_to_render_image(bgra.to_vec(), 1, 1);
+    cache.insert(bgra, img.clone());
+    img
 }
 
 // MARK: Pointer interactions
@@ -1040,9 +1059,19 @@ pub fn render_card(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
             .rounded(px(2.5))
             .border_1()
             .border_color(track)
+            .overflow_hidden()
             .flex_shrink_0();
         if let Some(c) = sampled {
-            box_el = box_el.bg(swatch_hsla(c, app));
+            let img = swatch_image(c, app);
+            box_el = box_el.child(
+                canvas(
+                    |_b, _w, _cx| {},
+                    move |bounds: Bounds<Pixels>, (), window, _cx| {
+                        let _ = window.paint_image(bounds, Corners::all(px(1.5)), img.clone(), 0, false);
+                    },
+                )
+                .size_full(),
+            );
         }
         box_el
     };

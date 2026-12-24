@@ -134,7 +134,13 @@ struct Display {
 
 fn display_lock() -> &'static RwLock<Display> {
     static DISPLAY: OnceLock<RwLock<Display>> = OnceLock::new();
-    DISPLAY.get_or_init(|| RwLock::new(Display { epoch: 1, transform: None }))
+    DISPLAY.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let transform = Some(crate::color_display::macos_display_p3());
+        #[cfg(not(target_os = "macos"))]
+        let transform = None;
+        RwLock::new(Display { epoch: 1, transform })
+    })
 }
 
 /// The display the workers convert to, and its epoch.

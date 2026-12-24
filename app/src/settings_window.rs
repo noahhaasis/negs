@@ -745,6 +745,20 @@ impl SettingsView {
                         .child(hint("not printed — scanning the film", false, &theme))
                         .into_any_element()
                 }
+                Row::List(title, List::DisplayProfile) if cfg!(target_os = "macos") => {
+                    // On macOS GPUI renders into a Display P3 CAMetalLayer and
+                    // macOS converts once to the active monitor configured in
+                    // System Settings › Displays, so there is no override picker.
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .h(px(ROW_HEIGHT))
+                        .px(px(GUTTER))
+                        .child(row_label(title, false, &theme).flex_1())
+                        .child(div().font(value_font.clone()).text_size(px(value_size)).text_color(dim).child("Display P3"))
+                        .into_any_element()
+                }
                 Row::List(title, list) => {
                     let (choices, chosen, enabled) = list_choices(model, list);
                     let shown_name = choices.iter().find(|(id, _)| *id == chosen).map(|(_, n)| n.clone()).unwrap_or_else(|| "—".into());

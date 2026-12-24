@@ -81,7 +81,8 @@ fn color_key(c: Hsla) -> u32 {
 
 fn rgba(c: Hsla) -> [f32; 4] {
     let r: Rgba = c.into();
-    [r.r, r.g, r.b, r.a]
+    let [rr, gg, bb] = crate::color_display::srgb_to_surface_f32([r.r, r.g, r.b]);
+    [rr, gg, bb, r.a]
 }
 
 pub struct MarkSprites {

@@ -97,15 +97,14 @@ fn waveform_fingerprint(wf: &Waveform) -> u64 {
     h
 }
 
-/// Converts `Waveform::raster()` (premultiplied RGBA) into a GPUI BGRA8 `RenderImage`.
+/// Converts `Waveform::raster()` into a GPUI BGRA8 `RenderImage` in the
+/// surface's native colour space (Display P3 on macOS, sRGB elsewhere).
 pub fn waveform_to_render_image(wf: &Waveform) -> Arc<RenderImage> {
     let raster = wf.raster();
     let mut bgra = Vec::with_capacity(raster.len() * 4);
     for [r, g, b, a] in raster {
-        bgra.push(b);
-        bgra.push(g);
-        bgra.push(r);
-        bgra.push(a);
+        let p = crate::color_display::srgb_to_surface_bgra8([r, g, b], a);
+        bgra.extend_from_slice(&p);
     }
     bgra_to_render_image(bgra, wf.width as u32, 256)
 }

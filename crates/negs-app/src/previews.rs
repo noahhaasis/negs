@@ -369,6 +369,9 @@ pub struct Previews {
     pub busy: bool,
     /// The canvas monitor's profile, which the thumbnails are drawn through.
     pub color: Option<Arc<Transform>>,
+    /// Incremented whenever `color` changes so in-flight tiles rendered for an
+    /// older display profile are dropped on arrival.
+    pub color_epoch: u64,
     /// For the scratch files' names.
     pub requests: u64,
 }
