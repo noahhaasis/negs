@@ -9,6 +9,7 @@ pub mod selection;
 pub mod sha256;
 pub mod sidecar;
 pub mod thumbnail;
+pub mod transfer;
 pub mod xmp;
 
 pub use delete::{Bin, DeletePlan, FolderBin, Question};
