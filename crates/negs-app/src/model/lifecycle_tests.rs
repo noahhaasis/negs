@@ -3655,3 +3655,78 @@ lifecycle_test! {
         assert!(h.errors.is_empty(), "{:?}", h.errors);
     }
 }
+
+lifecycle_test! {
+    /// Photographs dragged to another folder: the open one is left for the
+    /// next, edits arrive with them, ⌘Z and redo move them, the last one
+    /// leaving closes it, and a copy leaves the originals.
+    fn moving_and_copying_photographs_to_another_folder() {
+        use negs_library::transfer::Kind;
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let root = std::env::temp_dir().join(format!("negs-harness-transfer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to, copies) = (root.join("from"), root.join("to"), root.join("copies"));
+        for folder in [&from, &to, &copies] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let (a, b) = (from.join("a.png"), from.join("b.png"));
+        std::fs::copy(&h.photo, &a).unwrap();
+        std::fs::copy(&h.photo, &b).unwrap();
+        h.model().shelf.enabled = true;
+        h.open(&a);
+        h.edit(|m| m.library_key(super::library_map::LibraryKey::Rate(3)));
+        // An edit still waiting for its save goes along.
+        let shown = h.model().state.film.clone();
+        let film = h.model().films().iter().map(|s| s.id.clone()).find(|id| *id != shown).unwrap();
+        h.edit(|m| m.choose_film(&film));
+
+        h.edit(|m| m.transfer_photos(std::slice::from_ref(&a), to.clone(), Kind::Move));
+        assert!(h.model().source.as_deref() == Some(b.as_path()), "the next one opened");
+        h.drain_until("the move", |m| !m.moving());
+        h.idle();
+        let moved = to.join("a.png");
+        assert!(moved.exists() && !a.exists() && !negs_library::sidecar::sidecar_path(&a).exists());
+        let sidecar = std::fs::read(negs_library::sidecar::sidecar_path(&moved)).expect("rated and edited");
+        assert!(String::from_utf8_lossy(&sidecar).contains(&film));
+        assert_eq!(h.model().shown_items().len(), 1);
+        assert_eq!(h.model().undo_title(), Some("Move"));
+
+        h.edit(|m| m.perform_undo());
+        h.drain_until("the undo", |m| !m.moving());
+        h.idle();
+        assert!(a.exists() && !moved.exists());
+        assert_eq!(std::fs::read(negs_library::sidecar::sidecar_path(&a)).unwrap(), sidecar);
+        assert_eq!(h.model().shown_items().len(), 2);
+        h.edit(|m| m.perform_redo());
+        h.drain_until("the redo", |m| !m.moving());
+        h.idle();
+        assert!(moved.exists() && !a.exists());
+
+        // The last one: nothing is open, and Undo still brings them back.
+        h.edit(|m| m.transfer_photos(std::slice::from_ref(&b), to.clone(), Kind::Move));
+        h.drain_until("the last move", |m| !m.moving());
+        h.idle();
+        assert!(h.model().source.is_none() && h.model().shown_items().is_empty());
+        h.edit(|m| m.perform_undo());
+        h.drain_until("its undo", |m| !m.moving());
+        h.idle();
+        assert_eq!(h.model().source.as_deref(), Some(b.as_path()));
+
+        // Back after another folder was the library.
+        h.open(&moved);
+        h.edit(|m| m.perform_undo());
+        h.drain_until("the first undo again", |m| !m.moving());
+        h.idle();
+        assert!(a.exists() && !moved.exists());
+
+        h.open(&a);
+        h.edit(|m| m.transfer_photos(&[a.clone(), b.clone()], copies.clone(), Kind::Copy));
+        h.drain_until("the copy", |m| !m.copying());
+        h.idle();
+        assert_eq!(h.model().source.as_deref(), Some(a.as_path()), "a copy changes nothing here");
+        assert!(a.exists() && b.exists() && copies.join("a.png").exists() && copies.join("b.png").exists());
+        assert_eq!(std::fs::read(negs_library::sidecar::sidecar_path(&copies.join("a.png"))).unwrap(), sidecar);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

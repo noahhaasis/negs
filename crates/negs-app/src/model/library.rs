@@ -49,6 +49,8 @@ pub struct Shelf {
     /// While a context menu's command runs: the photographs it was opened
     /// on (`Model::acting_on`), which every command's targets become.
     acting_on: Option<Vec<Item>>,
+    /// Moves and copies to other folders (`model/transfer.rs`).
+    pub transfers: super::transfer::Transfers,
 }
 
 impl Default for Shelf {
@@ -70,6 +72,7 @@ impl Default for Shelf {
             enabled: !cfg!(test),
             in_grid: false,
             acting_on: None,
+            transfers: Default::default(),
         }
     }
 }
@@ -201,7 +204,7 @@ impl Model {
 
     /// Library commands wait for the library, and for a crop to be done.
     pub fn can_change_library(&self) -> bool {
-        self.shelf.library.is_some() && self.library_item().is_some() && !self.cropping() && self.ready
+        self.shelf.library.is_some() && self.library_item().is_some() && !self.cropping() && self.ready && !self.moving()
     }
 
     // MARK: Opening
@@ -209,6 +212,9 @@ impl Model {
     /// Opens a photograph or one of its duplicates.
     pub fn open_item(&mut self, item: Item) {
         let photo = item.photo.clone();
+        if self.leaving(&photo) {
+            return;
+        }
         self.shelf.opening = Some(item);
         self.open(&photo);
     }
@@ -634,7 +640,7 @@ impl Model {
 
     /// The open photograph went (deleted, or its duplicate) and nothing is
     /// left to show: the empty window, with the library kept for Undo.
-    fn close_photograph(&mut self) {
+    pub(super) fn close_photograph(&mut self) {
         self.cancel_brightness_match();
         self.drop_held("close");
         self.source = None;

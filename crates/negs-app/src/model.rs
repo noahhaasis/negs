@@ -40,6 +40,7 @@ mod library;
 pub mod lightroom;
 pub mod library_map;
 mod recycle_bin;
+mod transfer;
 pub use library::Shelf;
 pub use library_map::{LibraryKey, LibraryPreferences, Step};
 
@@ -1008,10 +1009,10 @@ impl Model {
         self.preview_current && self.image.is_some() && !self.rendering && !self.saving && !self.cropping()
     }
     pub fn can_export(&self) -> bool {
-        self.source.is_some() && self.ready && !self.exporting && !self.saving && !self.cropping()
+        self.source.is_some() && self.ready && !self.exporting && !self.saving && !self.cropping() && !self.moving()
     }
     pub fn can_export_lut(&self) -> bool {
-        self.has_catalog() && self.engine.is_some() && !self.saving && !self.exporting && !self.cropping()
+        self.has_catalog() && self.engine.is_some() && !self.saving && !self.exporting && !self.cropping() && !self.moving()
     }
     pub fn can_balance_print(&self) -> bool {
         self.has_catalog() && self.engine.is_some() && !self.balancing_print && !self.cropping() && !(self.is_negative() && self.negative_busy()) && !json::boolean(self.value("io.scan_film"))
@@ -1712,6 +1713,7 @@ impl Model {
         let previous = match step {
             Step::Edit(previous) => previous,
             Step::Library { before, after } => return self.library_undo(before, after, action, true),
+            Step::Moved(arrived) => return self.transfer_undo(arrived, action, true),
         };
         let previous = self.with_preferences(previous);
         if previous != self.state {
@@ -1731,6 +1733,7 @@ impl Model {
         let next = match step {
             Step::Edit(next) => next,
             Step::Library { before, after } => return self.library_undo(before, after, action, false),
+            Step::Moved(arrived) => return self.transfer_undo(arrived, action, false),
         };
         let next = self.with_preferences(next);
         if next != self.state {
@@ -4268,6 +4271,7 @@ impl Model {
     }
 
     pub fn shutdown(&mut self) {
+        self.stop_transfer();
         self.library_close_quietly();
         self.closing = true;
         self.cancel_brightness_match();
