@@ -188,6 +188,14 @@ pub fn pictures_dir() -> PathBuf {
     home_dir().join("Pictures")
 }
 
+pub fn downloads_dir() -> PathBuf {
+    #[cfg(not(target_os = "macos"))]
+    if let Some(dir) = std::env::var_os("XDG_DOWNLOAD_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    home_dir().join("Downloads")
+}
+
 fn clock_epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     *EPOCH.get_or_init(Instant::now)
