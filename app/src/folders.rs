@@ -65,6 +65,8 @@ pub struct FoldersState {
     listing_volumes: bool,
     /// Scroll to the open folder once it's there.
     reveal: bool,
+    /// Moves and copies finished when last read.
+    transferred: u64,
 }
 
 impl FoldersState {
@@ -104,6 +106,7 @@ impl FoldersState {
             polling: false,
             listing_volumes: false,
             reveal: false,
+            transferred: 0,
         }
     }
 
@@ -311,7 +314,13 @@ fn follow(app: &mut NegsApp, height: f64, cx: &mut Context<NegsApp>) -> Vec<Row>
     poll_volumes(app, cx);
     let pairing = pairing(app);
     let open = app.model.shelf.library.as_ref().map(|l| (l.folder().to_path_buf(), l.item_count()));
+    let finished = app.model.transfers_finished();
     let folders = &mut app.folders;
+    // Photographs went somewhere: every count may have changed.
+    if folders.transferred != finished {
+        folders.transferred = finished;
+        folders.tree.refresh();
+    }
     folders.viewport = height;
     folders.tree.set_pins(&app.model.prefs.pinned_folders);
     if folders.tree.set_open(open.as_ref().map(|o| o.0.as_path())) {
@@ -346,6 +355,9 @@ fn follow(app: &mut NegsApp, height: f64, cx: &mut Context<NegsApp>) -> Vec<Row>
     }
     rows
 }
+
+/// The panel's top: under the title bar.
+const TOP: f64 = crate::titlebar::TITLEBAR_HEIGHT as f64;
 
 /// The chevron: pointing right, or down when open.
 fn chevron(open: bool, color: gpui::Hsla) -> impl IntoElement {
@@ -403,8 +415,12 @@ fn folder_row(app: &NegsApp, index: usize, folder: &Folder, focused: bool, cx: &
             cx.notify();
         }));
     }
+    // A drop would go here.
+    let target = app.drag.target().is_some_and(|(s, p)| s == folder.section && p == folder.path);
     div()
         .id(("folder", index))
+        .relative()
+        .when(target, |d| d.bg(active).child(div().absolute().inset_0().border_1().border_color(accent).rounded(px(3.0))))
         .flex()
         .items_center()
         .w_full()
@@ -460,6 +476,37 @@ fn pencil(plain: bool, accent: gpui::Hsla) -> impl IntoElement {
     .right_0()
     .bottom(px(-4.0))
     .h(px(5.0))
+}
+
+/// The panel's top and bottom in the window, if it shows and `x` is over it
+/// (short of the grip at its edge).
+pub fn bounds_at(app: &NegsApp, x: f64) -> Option<(f64, f64)> {
+    let left = app.grid.left();
+    let height = app.folders.viewport;
+    (showing(app) && app.grid.covers() && x >= 0.0 && x < left - 4.0).then(|| (TOP, TOP + height))
+}
+
+/// The folder row at a point in the window.
+pub fn row_at(app: &NegsApp, x: f64, y: f64) -> Option<Folder> {
+    let (top, bottom) = bounds_at(app, x)?;
+    if y < top || y >= bottom {
+        return None;
+    }
+    let rows = app.folders.tree.rows();
+    let (tops, _) = folder_tree::tops(&rows);
+    let at = y - top + app.folders.scroll;
+    let index = (0..rows.len()).find(|&i| at >= tops[i] && at < tops[i] + rows[i].height())?;
+    rows[index].folder().cloned()
+}
+
+/// Scrolls the panel; false at an end.
+pub fn scroll_by(app: &mut NegsApp, by: f64) -> bool {
+    let content = folder_tree::tops(&app.folders.tree.rows()).1;
+    let to = (app.folders.scroll + by).clamp(0.0, (content - app.folders.viewport).max(0.0));
+    let moved = to != app.folders.scroll;
+    app.folders.scroll = to;
+    app.folders.reveal = false;
+    moved
 }
 
 /// The panel, `width` × `height`, for the grid to place.

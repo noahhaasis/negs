@@ -1291,7 +1291,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
     let selected = model.shelf.selection.selected().len();
     let folder_name = model.shelf.library.as_ref().map(|l| negs_app::folder_tree::folder_name(l.folder()));
     let NegsApp { grid, thumbs, sprites, folders, .. } = app;
-    let note = folders.note.as_ref().map(|n| n.0.clone());
+    let note = model.transfer_line().or_else(|| folders.note.as_ref().map(|n| n.0.clone()));
     let e = grid.flight.as_ref().map(|f| f.elapsed());
     let viewport = grid.viewport();
     let thumb_size = ThumbSize::for_rows(model.prefs.grid_size, scale.max(1.0));
@@ -1513,7 +1513,12 @@ fn mouse_down(app: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx
                 app.model.shelf.selection.select(&item);
                 close(app, true);
             } else {
-                strip::click(&mut app.model, &item, &event.modifiers, false);
+                let want = &grid.cells[index].want;
+                let thumb = app.thumbs.shown(want, ThumbSize::Strip).or_else(|| app.thumbs.shown(want, ThumbSize::for_rows(app.model.prefs.grid_size, 1.0)));
+                // A press on the selection clicks on release: it may drag.
+                if crate::drag::press(app, &item, (x, y), event.modifiers, thumb) {
+                    strip::click(&mut app.model, &item, &event.modifiers, false);
+                }
             }
         }
         None if y - TOP >= rules::SENTENCE && y - TOP < rules::SENTENCE + grid.viewport() => {
@@ -1576,7 +1581,7 @@ fn mouse_move(app: &mut NegsApp, event: &MouseMoveEvent, _window: &mut Window, c
         grid.scrolled_at = Some(Instant::now());
         cx.notify();
     }
-    let Some((start, _, base)) = grid.dragging.take() else { return };
+    let Some((start, _, base)) = grid.dragging.take() else { return crate::drag::moved(app, event, cx) };
     let now = (x - grid.left(), y - TOP - rules::SENTENCE + grid.scroll);
     band_select(&mut app.model.shelf.selection, &grid.layout, &grid.cells, start, now, &base);
     app.model.dirty |= dirty::CHROME;
@@ -1588,6 +1593,7 @@ fn mouse_up(app: &mut NegsApp, event: &MouseUpEvent, _window: &mut Window, cx: &
     if crate::folders::end_resize(app) {
         return cx.notify();
     }
+    crate::drag::release(app, cx);
     let grid = &mut app.grid;
     let was = grid.dragging.take().is_some() | std::mem::take(&mut grid.sliding);
     if grid.bar_drag.take().is_some() {
