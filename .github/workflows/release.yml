@@ -20,6 +20,7 @@ on:
       - "**"
       - "!**.md"
       - "!docs/**"
+      - "docs/sidecar-fixtures/**"
       - "!LICENSE"
       - "release/**"
 
@@ -92,6 +93,7 @@ jobs:
               - "assets/**"
               - "release/**"
               - "vendor/**"
+              - "docs/sidecar-fixtures/**"
             linux:
               - *shared
               - ".github/workflows/linux.yml"

@@ -26,6 +26,8 @@ SOURCE_PATHS = [
     'app', 'linux', 'scripts', 'assets/negs-icon.png', 'assets/negs-icon.svg',
     'docs/linux-app.md', 'docs/linux-core-validation.md',
     'docs/linux-distribution.md', 'docs/linux-release.md',
+    # Shared .negs sidecar fixtures exercised by negs-app and negs-library tests.
+    'docs/sidecar-fixtures',
 ]
 
 

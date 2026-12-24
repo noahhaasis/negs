@@ -55,6 +55,7 @@ class ReleaseTests(unittest.TestCase):
         with tarfile.open(source) as archive:
             names = archive.getnames()
         self.assertIn('negs-0.8.0/Cargo.toml', names)
+        self.assertIn('negs-0.8.0/docs/sidecar-fixtures/fixture.txt', names)
         self.assertFalse(any('handoff' in name or 'private' in name for name in names))
         recipe = (self.out / 'build/PKGBUILD').read_text()
         self.assertIn('pkgver=0.8.0', recipe)
