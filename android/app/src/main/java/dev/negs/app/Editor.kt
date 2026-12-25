@@ -394,14 +394,6 @@ class Editor(app: Application) : AndroidViewModel(app) {
         return fittedLong.roundToInt().coerceIn(min(MIN_INTERACTIVE_SIDE, cap.toInt().coerceAtLeast(1)), cap.toInt().coerceAtLeast(1))
     }
 
-    /** Every value a film's presets fill (macOS Stock.presetPaths): a film change resets them. */
-    private val presetPaths = listOf("rms_granularity", "density_min", "uniformity", "particle_scale_sublayers")
-        .map { "film_render.grain.$it" } + listOf(
-        "film_render.dir_couplers.gamma_samelayer_rgb", "film_render.dir_couplers.gamma_interlayer_r_to_gb",
-        "film_render.dir_couplers.gamma_interlayer_g_to_rb", "film_render.dir_couplers.gamma_interlayer_b_to_rg",
-        "film_render.halation.halation_strength", "film_render.halation.halation_first_sigma_um",
-    )
-
     /**
      * A new film brings its own grain, DIR and halation presets; a slide
      * scans directly, and a film with a target paper prints on it (macOS
@@ -415,7 +407,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
     private fun filmEdit(from: Edit, id: String): Edit {
         val catalog = catalog ?: return from
         var params = from.params.with("film_render.development_time", JsonNull)
-        for (path in presetPaths) params = params.with(path, JsonNull)
+        for (path in STOCK_PRESET_PATHS) params = params.with(path, JsonNull)
         val film = catalog.stock(id) ?: return from.copy(film = id, params = params)
         params = params.with("io.scan_film", film.positive.json())
         var paper = from.paper
@@ -1438,12 +1430,15 @@ class Editor(app: Application) : AndroidViewModel(app) {
     /** What the engine reads in preset [text]; throws if it can't be used here. */
     private suspend fun validate(text: String): PresetStatus.Valid {
         val r = engine.call("preset_import", buildJsonObject { put("text", text) }, urgent = false)
-        val film = r["film"].text() ?: throw PresetError(tr("The engine didn’t read a film."))
-        val paper = r["paper"].text() ?: throw PresetError(tr("The engine didn’t read a paper."))
-        if (catalog?.stock(film) == null || catalog?.stock(paper) == null) {
+        val status = PresetStatus.Valid.of(r, text)
+        requireStocks(status.film, status.paper)
+        return status
+    }
+
+    private fun requireStocks(vararg ids: String?) {
+        if (ids.filterNotNull().any { catalog?.stock(it) == null }) {
             throw PresetError(tr("This version of Negs doesn’t have the preset’s film or paper."))
         }
-        return PresetStatus.Valid(film, paper, r["params"].at("io.scan_film").bool() == true, text, r["includes"] is JsonObject)
     }
 
     /**
@@ -1467,17 +1462,16 @@ class Editor(app: Application) : AndroidViewModel(app) {
                         put("paper", snapshot.paper)
                     })
                     if (edit != snapshot) return@repeat
-                    val film = r["film"].text()!!
-                    val paper = r["paper"].text()!!
-                    if (catalog?.stock(film) == null || catalog?.stock(paper) == null) {
-                        throw PresetError(tr("This version of Negs doesn’t have the preset’s film or paper."))
-                    }
-                    val presetBorder = (r["border"] as? JsonObject)?.let(BorderSettings::fromPreset)
+                    // A crop or an export may have begun while it answered.
+                    if (!canChangePresets) return@launch
+                    val next = status.applied(currentSnapshot(), r)
+                    requireStocks(next.edit.film, next.edit.paper)
                     withUndo {
-                        edit = Edit(film, paper, r["params"] as JsonObject)
-                        presetBorder?.let { border = it }
+                        edit = next.edit
+                        border = next.border
                     }
-                    changed()
+                    // A border alone is only saved: nothing develops again.
+                    if (next.edit != snapshot) changed() else scheduleSaveSession()
                     appliedPreset = PresetName.key(preset.name)
                     message = Message(tr("Applied “{name}”.", "name" to preset.name))
                     return@launch
@@ -1691,13 +1685,13 @@ class Editor(app: Application) : AndroidViewModel(app) {
     val presetThumbnails = mutableStateMapOf<String, Pair<String, Bitmap>>()
     private val presetThumbnailJobs = mutableMapOf<String, Job>()
 
-    /** What a preset's tile shows: the photograph, its crop, what the preset keeps, and the preset. */
+    /** What a preset's tile shows: the photograph, its crop, what of the edit shows through the preset, and the preset. */
     fun presetTileKey(preset: PresetFile): String? {
         val photo = photo ?: return null
         val status = presetStatus[preset] as? PresetStatus.Valid ?: return null
-        // A preset saved from a choice of settings lets the photograph's others through.
-        val kept = if (status.chosen) listOf(edit.film, edit.paper, edit.params) else catalog?.presetKept.orEmpty().map { edit.params.at(it) }
-        return listOf(photo.generation, crop.rect, crop.angle, kept, status.text.length, status.text.hashCode()).toString()
+        // The border isn't in it: the engine's thumbnail doesn't draw one.
+        val shown = status.shownThrough(edit) { catalog?.stock(it)?.positive == true }
+        return listOf(photo.generation, crop.rect, crop.angle, shown, status.text.length, status.text.hashCode()).toString()
     }
 
     /** Asks for [preset]'s preview: the photograph developed through it, behind the photograph's own renders. */

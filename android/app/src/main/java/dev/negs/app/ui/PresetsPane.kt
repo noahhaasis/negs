@@ -226,18 +226,20 @@ private fun PresetTile(
                     preset.name, fontFamily = FontFamily.Serif, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     color = if (status is PresetStatus.Invalid) Palette.faint else Palette.fg,
                 )
-                if (valid != null) {
+                valid?.film?.let { film ->
                     Text(
-                        catalog?.stock(valid.film)?.name ?: valid.film, color = Palette.muted, fontSize = 11.sp,
+                        catalog?.stock(film)?.name ?: film, color = Palette.muted, fontSize = 11.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
+                }
+                valid?.paper?.let { paperId ->
                     Text(
                         buildAnnotatedString {
                             if (valid.scan) {
                                 withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(tr("scanned directly")) }
                             } else {
                                 // The paper's name upright, the words around it in italics.
-                                val paper = catalog?.stock(valid.paper)?.name ?: valid.paper
+                                val paper = catalog?.stock(paperId)?.name ?: paperId
                                 val line = tr("printed on {paper}", "paper" to paper)
                                 val at = line.indexOf(paper).takeIf { it >= 0 } ?: line.length
                                 withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(line.substring(0, at)) }
