@@ -12,7 +12,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use negs_app::model::LibraryKey;
-use negs_library::{EditsFilter, Filter, Flag, FlagFilter, Item, RatingFilter};
+use negs_library::{EditsFilter, Filter, Flag, FlagFilter, Item, Order, RatingFilter};
 
 use crate::NegsApp;
 
@@ -41,6 +41,8 @@ pub enum Command {
     FilterFlag(usize),
     FilterEdited,
     FilterUnedited,
+    /// The strip's and grid's order.
+    Order(Order),
     /// "Export 3 Photographs…": the export card (ticket 48).
     Export,
     /// Export Contact Sheet…: of these, if more than one, else of what the
@@ -384,6 +386,12 @@ pub fn filter_entries(app: &NegsApp) -> Vec<Entry> {
     out
 }
 
+/// The grid sentence's order menu.
+pub fn order_entries(model: &negs_app::model::Model) -> Vec<Entry> {
+    let (on, chosen) = (model.shelf.library.is_some(), model.library_order());
+    Order::CHOICES.iter().map(|&(order, title)| entry(title, None, on, order == chosen, Command::Order(order))).collect()
+}
+
 impl NegsApp {
     /// Right click on a frame: its menu, for it or the selection it's in
     /// (`contextTargets`); the selection stays as it is, as on the Mac.
@@ -440,6 +448,11 @@ impl NegsApp {
 
     pub fn open_filter_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.menu = Some(MenuState::new(at, filter_entries(self)));
+        cx.notify();
+    }
+
+    pub fn open_order_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.menu = Some(MenuState::new(at, order_entries(&self.model)));
         cx.notify();
     }
 
@@ -595,6 +608,10 @@ impl NegsApp {
                 self.request_delete(Some(rejected), true, window, cx);
             }
             Command::Advance => model.toggle_advance_after_rating(),
+            Command::Order(order) => {
+                model.set_library_order(order);
+                self.grid.reordered();
+            }
             Command::ClearFilter => model.set_library_filter(Filter::default()),
             Command::FilterRating(i) => {
                 let mut filter = model.library_filter();
@@ -958,6 +975,16 @@ mod stock_menu_tests {
         assert_eq!(menu.last().map(|e| e.label.to_string()), Some(negs_app::negative::NAME.to_string()));
         // Headings can't be chosen.
         assert!(menu.iter().any(|e| !e.enabled && e.command().is_some()));
+    }
+
+    #[test]
+    fn the_order_menu_ticks_the_order_kept() {
+        let mut model = model();
+        let ticked = |model: &negs_app::model::Model| order_entries(model).iter().filter(|e| e.checked).map(|e| e.label.to_string()).collect::<Vec<_>>();
+        assert_eq!(ticked(&model), ["Name"]);
+        model.prefs.library.set_order(Order::NewestFirst);
+        assert_eq!(ticked(&model), ["Date Taken, Newest First"]);
+        assert!(order_entries(&model).iter().all(|e| !e.enabled), "no folder is open");
     }
 
     #[test]

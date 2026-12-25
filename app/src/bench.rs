@@ -41,6 +41,9 @@
 //! `NEGS_BENCH_TOUR=ratios` works the crop panel's saved ratios by keys:
 //! saves two, edits and deletes one, noting the list and the crop after each.
 //!
+//! `NEGS_BENCH_TOUR=order` puts the grid by date and back with its
+//! sentence's order menu, noting the photographs' order after each.
+//!
 //! `NEGS_BENCH_SHOTS=<dir>`: at named moments (the strip, the grid with
 //! its marks and selection, filtered, halfway through an opening and a
 //! fold held still, other themes) it writes `<dir>/<name>.ready` and holds
@@ -103,6 +106,10 @@ enum Step {
     /// Clicks the saved ratios' row (None), or right-clicks the `n`th in its
     /// open list.
     ClickRatio(Option<usize>),
+    /// Clicks the grid sentence's order word.
+    ClickOrder,
+    /// Notes the photographs in the order shown.
+    Order(&'static str),
     ImageOnly(bool),
     UpsideDown(bool),
     /// Compares the first two photographs (or the open one with its
@@ -409,6 +416,14 @@ impl Bench {
             }
             // Escape leaves Retouch when nothing is selected; F9 returns; Return leaves too.
             steps.extend([Press("escape"), Hold(200), Burn("escape"), Press("f9"), Hold(200), Burn("f9"), Press("enter"), Hold(200), Burn("return"), SaveLibrary, Hold(500), Write]);
+            return Some(Bench::with_steps(out, shots, steps));
+        }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "order") {
+            let mut steps = vec![WaitLoaded, WaitDeveloped, WaitThumbs(20.0), OpenGrid(None), WaitFlight, Hold(300), Order("at first"), Shot("order-first")];
+            steps.extend([ClickOrder, Hold(200), Shot("order-menu"), Press("down"), Press("down"), Press("enter"), Hold(800), Order("oldest first"), Shot("order-oldest")]);
+            steps.extend([ClickOrder, Hold(200), Press("down"), Press("down"), Press("down"), Press("enter"), Hold(800), Order("newest first"), Shot("order-newest")]);
+            steps.extend([Filtered(true), Hold(300), Shot("order-filtered"), Filtered(false), CloseGrid(None), WaitFlight, Hold(800), Shot("order-strip")]);
+            steps.extend([OpenGrid(None), WaitFlight, ClickOrder, Hold(200), Press("down"), Press("enter"), Hold(800), Order("name"), Write]);
             return Some(Bench::with_steps(out, shots, steps));
         }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "ratios") {
@@ -980,6 +995,22 @@ impl Bench {
                     ];
                     send(window, cx, events);
                 }
+                self.next();
+            }
+            Step::ClickOrder => {
+                if let Some((x, y)) = app.grid.order_word() {
+                    let (position, button, modifiers) = (gpui::point(gpui::px(x as f32), gpui::px(y as f32)), gpui::MouseButton::Left, gpui::Modifiers::default());
+                    let events = vec![
+                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }),
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button, position, modifiers, click_count: 1 }),
+                    ];
+                    send(window, cx, events);
+                }
+                self.next();
+            }
+            Step::Order(when) => {
+                let names: Vec<&str> = app.grid.cells.iter().map(|c| c.name.as_str()).collect();
+                self.notes.push(format!("order {when}: {} (scrolled {:.0})", names.join(" "), app.grid.scroll));
                 self.next();
             }
             Step::Ratios(when) => {

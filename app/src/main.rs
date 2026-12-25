@@ -131,6 +131,9 @@ actions!(
         TrashRejected,
         ToggleAdvance,
         ClearFilter,
+        OrderByName,
+        OrderOldestFirst,
+        OrderNewestFirst,
         RaiseRating,
         LowerRating,
         OpenInLightroom,
@@ -2079,6 +2082,15 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &ClearFilter, window, cx| {
                 this.run_command(library_menu::Command::ClearFilter, None, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OrderByName, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::Name), None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderOldestFirst, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::OldestFirst), None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderNewestFirst, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::NewestFirst), None, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &RaiseRating, window, cx| {
                 this.run_command(library_menu::Command::Raise, None, window, cx);
             }))
@@ -2529,6 +2541,14 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::action("&Image Only", ToggleImageOnly),
             MenuItem::action("F&ull Screen", ToggleFullScreen),
             MenuItem::action("&Grid", ToggleGrid),
+            MenuItem::submenu(Menu {
+                name: "Sort &By".into(),
+                items: vec![
+                    MenuItem::action("&Name", OrderByName),
+                    MenuItem::action("Date Taken, &Oldest First", OrderOldestFirst),
+                    MenuItem::action("Date Taken, Ne&west First", OrderNewestFirst),
+                ],
+            }),
             MenuItem::action("C&ompare", ToggleCompare),
             MenuItem::action("S&plit Before/After", ToggleSplit),
             MenuItem::action("Sample Co&lour", ToggleSample),
