@@ -1305,7 +1305,7 @@ pub fn render_longest_side_row<V: 'static>(
     window: &Window,
     cx: &mut Context<V>,
     on_key: impl Fn(&mut V, &KeyDownEvent, &mut Window, &mut Context<V>) + 'static,
-    on_focus: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    field: impl Fn(&mut V) -> Option<&mut InlineTextState> + 'static,
 ) -> impl IntoElement {
     let row_id = row.id;
     let (unit_font, unit_size) = theme.serif_spec(scale::HINT, 400.0, true);
@@ -1352,7 +1352,7 @@ pub fn render_longest_side_row<V: 'static>(
                     window,
                     cx,
                     on_key,
-                    on_focus,
+                    field,
                 ))
                 .child(
                     div()

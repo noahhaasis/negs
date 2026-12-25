@@ -15,7 +15,7 @@ use crate::NegsApp;
 use crate::focus::focus_box;
 use crate::theme_gpui::GpuiTheme;
 use crate::widgets::controls::{render_mixed_box, render_outlined_button, render_tick_box, render_word_button};
-use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextInputStyle, render_text_input, text_pointer};
+use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextInputStyle, render_text_input};
 
 /// The list's height, less in a short window.
 const LIST_HEIGHT: f32 = 318.0;
@@ -48,6 +48,13 @@ pub struct PresetSheetUi {
     serial: usize,
 }
 
+impl PresetSheetUi {
+    /// The name, for Edit › Cut, Copy and Paste.
+    pub fn name_field(&mut self) -> Option<&mut InlineTextState> {
+        self.view.as_mut().map(|v| &mut v.name)
+    }
+}
+
 /// Follows the model: a sheet it opened gets its field, a closed one gives
 /// the keys back.
 pub fn sync(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
@@ -65,11 +72,6 @@ pub fn sync(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
         }
         _ => {}
     }
-}
-
-/// The name field, for the Edit menu's Cut, Copy and Paste.
-pub fn name_field<'a>(app: &'a mut NegsApp, window: &Window) -> Option<&'a mut InlineTextState> {
-    app.preset_sheet.view.as_mut().map(|v| &mut v.name).filter(|n| n.is_focused(window))
 }
 
 fn focus(app: &mut NegsApp, part: Part, boxed: bool, window: &mut Window) {
@@ -212,15 +214,9 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         window,
         cx,
         |_, _, _, _| {},
-        |this: &mut NegsApp, window, cx| {
-            focus(this, Part::Name, false, window);
-            cx.notify();
-        },
+        |this: &mut NegsApp| this.preset_sheet.name_field(),
     )
     .into_any_element();
-    // Inside the field's border and padding.
-    let (name_font, name_size) = theme.serif_spec(17.0, 400.0, false);
-    let pointer = text_pointer(&view.name, 7.0, name_font, name_size, cx, |this: &mut NegsApp| this.preset_sheet.view.as_mut().map(|v| &mut v.name));
     let message = sheet.error.clone().or_else(|| (!sheet.can_save()).then(|| "Tick at least one.".to_string()));
 
     let word = |id: &'static str, label: &'static str, part: Part, cx: &mut Context<NegsApp>| {
@@ -306,7 +302,12 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
                 .text_color(theme.paper)
                 .child("New Preset"),
         )
-        .child(div().relative().flex_shrink_0().child(name).child(pointer))
+        .child(
+            div()
+                .flex_shrink_0()
+                .capture_any_mouse_down(cx.listener(|this, _, window, _| focus(this, Part::Name, false, window)))
+                .child(name),
+        )
         .child(
             div()
                 .flex_shrink_0()

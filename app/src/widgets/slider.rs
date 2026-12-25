@@ -230,7 +230,8 @@ pub struct SliderCallbacks<V: 'static> {
     pub on_action: Box<dyn Fn(&mut V, RowId, RowAction, &mut Window, &mut Context<V>)>,
     pub on_begin_edit: Box<dyn Fn(&mut V, RowId, String, &mut Window, &mut Context<V>)>,
     pub on_edit_key: Box<dyn Fn(&mut V, RowId, &KeyDownEvent, &mut Window, &mut Context<V>)>,
-    pub on_edit_focus: Box<dyn Fn(&mut V, &mut Window, &mut Context<V>)>,
+    /// The value being typed, for the pointer.
+    pub edit_field: Box<dyn Fn(&mut V) -> Option<&mut InlineTextState>>,
     pub on_hover: Box<dyn Fn(&mut V, RowId, bool, &mut Context<V>)>,
 }
 
@@ -290,7 +291,7 @@ pub fn render_ink_slider<V: 'static>(
     let on_track_down = cb.on_track_down;
     let on_begin_edit = cb.on_begin_edit;
     let on_edit_key = cb.on_edit_key;
-    let on_edit_focus = cb.on_edit_focus;
+    let edit_field = cb.edit_field;
     let on_hover = cb.on_hover;
 
     let track_canvas = canvas(
@@ -413,7 +414,7 @@ pub fn render_ink_slider<V: 'static>(
             window,
             cx,
             move |this, event, window, cx| on_edit_key(this, row_id, event, window, cx),
-            move |this, window, cx| on_edit_focus(this, window, cx),
+            edit_field,
         )
         .into_any_element()
     } else {

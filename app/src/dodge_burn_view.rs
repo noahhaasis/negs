@@ -192,6 +192,11 @@ pub struct DodgeBurnState {
 }
 
 impl DodgeBurnState {
+    /// The value being typed.
+    pub fn value_field(&mut self) -> Option<&mut InlineTextState> {
+        self.typing.as_mut().map(|(_, value)| value)
+    }
+
     pub fn sliding(&self) -> bool {
         self.sliding.is_some()
     }
@@ -1196,11 +1201,7 @@ fn slider(app: &NegsApp, slide: Slide, usable: bool, theme: &GpuiTheme, window: 
             }),
             on_begin_edit: Box::new(move |this, _, _, window, cx| type_value(this, slide, window, cx)),
             on_edit_key: Box::new(|this, _, event, window, cx| value_key(this, event, window, cx)),
-            on_edit_focus: Box::new(|this, window, _| {
-                if let Some((_, state)) = &this.dodge_burn.typing {
-                    window.focus(&state.focus_handle);
-                }
-            }),
+            edit_field: Box::new(|this| this.dodge_burn.value_field()),
             on_hover: Box::new(move |this, _, inside, cx| {
                 if inside {
                     this.dodge_burn.hovered = Some(slide);

@@ -403,6 +403,13 @@ impl CropPanel {
         Self { width: field(), height: field(), synced: Default::default(), editing: None, edit: [field(), field(), field()], slider: None, scroll: gpui::ScrollHandle::new() }
     }
 
+    /// The saved ratio being written was changed: its problem may be gone.
+    pub fn edit_changed(&mut self) {
+        if let Some(e) = self.editing.as_mut() {
+            e.problem = None;
+        }
+    }
+
     /// Every text field, for Edit › Cut, Copy and Paste.
     pub fn fields(&mut self) -> impl IntoIterator<Item = &mut InlineTextState> {
         [&mut self.width, &mut self.height].into_iter().chain(self.edit.iter_mut())
@@ -611,9 +618,9 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 .px(px(GUTTER))
                 .h(px(ROW_HEIGHT))
                 .child(row_label("Ratio", false, &theme).flex_1())
-                .child(ring.look(Stop::CropRatio(0), None, ink, window, cx).wrap(render_text_input("crop-ratio-w", &app.crop_panel.width, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, w, cx| ratio_key(this, e, true, w, cx), |this, w, _cx| this.crop_panel.width.focus_handle.focus(w))))
+                .child(ring.look(Stop::CropRatio(0), None, ink, window, cx).wrap(render_text_input("crop-ratio-w", &app.crop_panel.width, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, w, cx| ratio_key(this, e, true, w, cx), |this: &mut NegsApp| Some(&mut this.crop_panel.width))))
                 .child(div().relative().top(px(word_nudge)).font(word_font.clone()).text_size(px(word_size)).text_color(theme.dim).child("×"))
-                .child(ring.look(Stop::CropRatio(1), None, ink, window, cx).wrap(render_text_input("crop-ratio-h", &app.crop_panel.height, style, &theme, window, cx, |this, e: &KeyDownEvent, w, cx| ratio_key(this, e, false, w, cx), |this, w, _cx| this.crop_panel.height.focus_handle.focus(w)))),
+                .child(ring.look(Stop::CropRatio(1), None, ink, window, cx).wrap(render_text_input("crop-ratio-h", &app.crop_panel.height, style, &theme, window, cx, |this, e: &KeyDownEvent, w, cx| ratio_key(this, e, false, w, cx), |this: &mut NegsApp| Some(&mut this.crop_panel.height)))),
         );
         if app.crop_panel.editing.as_ref().is_some_and(|e| e.index.is_none()) {
             rows = rows.child(render_editor(app, window, cx));
@@ -1063,7 +1070,7 @@ fn render_editor(app: &NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) 
             window,
             cx,
             move |this: &mut NegsApp, e: &KeyDownEvent, w, cx| editor_key(this, e, n, w, cx),
-            move |this, w, _cx| this.crop_panel.edit[n].focus_handle.focus(w),
+            move |this: &mut NegsApp| Some(&mut this.crop_panel.edit[n]),
         );
         look.wrap(input)
     };
@@ -1256,11 +1263,7 @@ fn editor_key(app: &mut NegsApp, event: &KeyDownEvent, n: usize, window: &mut Wi
     match app.crop_panel.edit[n].handle_key_event(event, cx) {
         TextInputOutcome::Commit(_) => save_ratio(app, window, cx),
         TextInputOutcome::Cancel => close_editor(app, window, cx),
-        TextInputOutcome::Changed => {
-            if let Some(e) = app.crop_panel.editing.as_mut() {
-                e.problem = None;
-            }
-        }
+        TextInputOutcome::Changed => app.crop_panel.edit_changed(),
         _ => {}
     }
     cx.notify();
@@ -1365,8 +1368,12 @@ fn ratio_key(app: &mut NegsApp, event: &KeyDownEvent, width: bool, window: &mut 
             }
             app.crop_panel.synced = Default::default();
             app.model.crop_changed();
+            give_keys_back(app, window);
         }
-        TextInputOutcome::Cancel => app.crop_panel.synced = Default::default(),
+        TextInputOutcome::Cancel => {
+            app.crop_panel.synced = Default::default();
+            give_keys_back(app, window);
+        }
         _ => {}
     }
     cx.stop_propagation();

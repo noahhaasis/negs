@@ -494,7 +494,9 @@ impl Default for TextInputStyle {
 }
 
 /// Renders a single-line GPUI text input with `.key_context("TextInput")`,
-/// selection highlight, crisp caret, and Enter/Esc/clipboard handling.
+/// selection highlight, crisp caret, and Enter/Esc/clipboard handling. A press
+/// focuses it and places the cursor ([`text_pointer`]), `field` finding the
+/// state again.
 pub fn render_text_input<V: 'static>(
     id: impl Into<SharedString>,
     state: &InlineTextState,
@@ -503,7 +505,7 @@ pub fn render_text_input<V: 'static>(
     window: &Window,
     cx: &mut Context<V>,
     on_key: impl Fn(&mut V, &KeyDownEvent, &mut Window, &mut Context<V>) + 'static,
-    on_focus_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    field: impl Fn(&mut V) -> Option<&mut InlineTextState> + 'static,
 ) -> impl IntoElement {
     let focused = state.is_focused(window);
     let border_color = if style.error {
@@ -565,8 +567,12 @@ pub fn render_text_input<V: 'static>(
             .text_color(text_color)
     };
 
+    let place = TextPlace { pad: if style.ruled { 0.0 } else { FIELD_PAD }, right: style.align_right };
+    let pointer = (!style.disabled).then(|| text_pointer(state, place, font.clone(), eff_size, cx, field));
+
     div()
         .id(id.into())
+        .relative()
         .track_focus(&state.focus_handle)
         .key_context("TextInput")
         .flex()
@@ -578,7 +584,7 @@ pub fn render_text_input<V: 'static>(
             el.border_b_1().border_color(border_color)
         })
         .when(!style.ruled, |el| {
-            el.px(px(6.0))
+            el.px(px(FIELD_PAD))
                 .rounded(px(4.0))
                 .bg(bg)
                 .border_1()
@@ -588,17 +594,17 @@ pub fn render_text_input<V: 'static>(
         .font(font)
         .text_size(px(eff_size))
         .cursor_text()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _event, window, cx| {
-                cx.stop_propagation();
-                on_focus_click(this, window, cx);
-            }),
-        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             on_key(this, event, window, cx);
+            // They end the typing and nothing else: the window has the keys
+            // again by now, and would act on them too.
+            if matches!(event.keystroke.key.as_str(), "enter" | "escape") {
+                cx.stop_propagation();
+            }
         }))
         .child(content.relative().top(px(nudge)))
+        .children(pointer)
 }
 
 /// The text of a focused field: its selection on `ground`, or a caret.
@@ -615,13 +621,22 @@ pub fn edited_text(buffer: &TextBuffer, ground: Hsla, radius: gpui::Pixels, care
     div().flex().items_center().children(part(0..start)).child(middle).children(part(end..text.len()))
 }
 
-/// Lets the pointer place the cursor and select in a field's text, as a
-/// child over the field: `left` is where its left-aligned text starts, in
-/// `font` at `size`, and `field` finds the state again. Focusing the field
-/// stays its own.
+/// The space beside a boxed field's text.
+const FIELD_PAD: f32 = 6.0;
+
+/// Where a field's text is: `pad` from its left edge, or its right.
+#[derive(Clone, Copy, Default)]
+pub struct TextPlace {
+    pub pad: f32,
+    pub right: bool,
+}
+
+/// Lets the pointer focus a field, place its cursor and select in its text,
+/// as a child over the field: the text is at `place`, in `font` at `size`,
+/// and `field` finds the state again.
 pub fn text_pointer<V: 'static>(
     state: &InlineTextState,
-    left: f32,
+    place: TextPlace,
     font: Font,
     size: f32,
     cx: &Context<V>,
@@ -636,7 +651,8 @@ pub fn text_pointer<V: 'static>(
         move |bounds, hitbox, window, _cx| {
             let run = TextRun { len: text.len(), font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
             let line = window.text_system().shape_line(text.clone(), px(size), &[run], None);
-            let at = Rc::new(move |x: gpui::Pixels| nearest_boundary(&text, f32::from(x - bounds.left()) - left, |i| f32::from(line.x_for_index(i))));
+            let left = if place.right { bounds.right() - px(place.pad) - line.width } else { bounds.left() + px(place.pad) };
+            let at = Rc::new(move |x: gpui::Pixels| nearest_boundary(&text, f32::from(x - left), |i| f32::from(line.x_for_index(i))));
             window.on_mouse_event({
                 let (at, view, field, selecting) = (at.clone(), view.clone(), field.clone(), selecting.clone());
                 move |event: &MouseDownEvent, phase, window, cx| {
@@ -646,6 +662,7 @@ pub fn text_pointer<V: 'static>(
                     selecting.set(event.click_count == 1);
                     let _ = view.update(cx, |view, cx| {
                         if let Some(state) = field(view) {
+                            window.focus(&state.focus_handle);
                             state.buffer.press(at(event.position.x), event.click_count, event.modifiers.shift);
                             cx.notify();
                         }
@@ -710,8 +727,12 @@ fn nearest_boundary(text: &str, x: f32, x_at: impl Fn(usize) -> f32) -> usize {
     ends.min_by(|&a, &b| (x_at(a) - x).abs().total_cmp(&(x_at(b) - x).abs())).unwrap_or(0)
 }
 
-/// The word round byte `at`, or the run of spaces or signs there.
+/// The word round byte `at` (a number whole, with its sign and decimals), or
+/// the run of spaces or signs there.
 fn word_at(text: &str, at: usize) -> Range<usize> {
+    if parse_number(text).is_some() {
+        return 0..text.len();
+    }
     let kind = |c: char| if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 };
     let Some(here) = text[at..].chars().next().or_else(|| text[..at].chars().next_back()).map(kind) else { return at..at };
     let start = text[..at].char_indices().rev().take_while(|(_, c)| kind(*c) == here).last().map_or(at, |(i, _)| i);
@@ -843,6 +864,9 @@ mod tests {
         buf.press(6, 1, false);
         buf.insert_str("!");
         assert_eq!(buf.text, "Portra! 400 été");
+        let mut number = TextBuffer::new("-1.25");
+        number.press(4, 2, false);
+        assert_eq!(number.selected_text(), Some("-1.25"));
         let mut empty = TextBuffer::default();
         empty.press(4, 2, false);
         assert_eq!((empty.selection(), empty.cursor), (None, 0));

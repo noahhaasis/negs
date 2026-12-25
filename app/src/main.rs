@@ -100,6 +100,7 @@ use crate::inspector::{
     InspectorState, build_inspector_view, handle_root_mouse_move, handle_root_mouse_up,
     render_inspector_column,
 };
+use crate::export_card::ExportCard;
 use crate::grid::GridState;
 use crate::library_menu::MenuState;
 use crate::marks_raster::MarkSprites;
@@ -110,6 +111,7 @@ use crate::status::render_status_bar;
 use crate::theme_gpui::{GpuiTheme, initial_theme, next_theme, register_fonts, sync_window_appearance};
 use crate::titlebar::render_titlebar;
 use crate::tray::{TrayState, render_stock_list};
+use crate::widgets::text_input::{InlineTextState, TextEditOp};
 
 actions!(
     negs,
@@ -1512,39 +1514,48 @@ impl NegsApp {
         true
     }
 
-    /// Routes Edit › Cut/Copy/Paste/Delete/Select All to the currently focused
-    /// inline text field (if any). Returns true if a text field handled it.
-    fn dispatch_text_edit(&mut self, op: crate::widgets::text_input::TextEditOp, window: &Window, cx: &mut Context<Self>) -> bool {
-        if let Some((_, input)) = self.inspector.editing_slider.as_mut()
-            && input.is_focused(window)
-        {
-            input.handle_edit_op(op, cx);
-            return true;
-        }
-        if self.inspector.longest_side_input.is_focused(window) {
-            self.inspector.longest_side_input.handle_edit_op(op, cx);
-            return true;
-        }
-        if let Some(name) = preset_sheet_view::name_field(self, window) {
-            name.handle_edit_op(op, cx);
-            return true;
-        }
-        if self.presets.edit_rename(op, window, cx) {
-            return true;
-        }
-        if let Some(picker) = self.inspector.open_color_picker.as_mut()
-            && picker.hex_input.is_focused(window)
-        {
-            if picker.hex_input.handle_edit_op(op, cx) {
+    /// The text field with the keys.
+    fn text_field(&mut self, window: &Window) -> Option<&mut InlineTextState> {
+        let inspector = &mut self.inspector;
+        [
+            inspector.editing_slider.as_mut().map(|(_, value)| value),
+            Some(&mut inspector.longest_side_input),
+            inspector.open_color_picker.as_mut().map(|p| &mut p.hex_input),
+            self.preset_sheet.name_field(),
+            self.presets.rename_field(),
+            self.retouch.typing.as_mut(),
+            self.dodge_burn.value_field(),
+            Some(&mut self.tray.search),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.crop_panel.fields())
+        .chain(self.export_card.iter_mut().flat_map(ExportCard::fields))
+        .find(|f| f.is_focused(window))
+    }
+
+    /// Edit › Cut, Copy, Paste, Delete and Select All in the text field with
+    /// the keys; false without one.
+    fn dispatch_text_edit(&mut self, op: TextEditOp, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(field) = self.text_field(window) else { return false };
+        if field.handle_edit_op(op, cx) {
+            // What typing there does too.
+            if let Some(picker) = self.inspector.open_color_picker.as_mut() {
                 picker.hex_error = false;
             }
-            return true;
+            if let Some(sheet) = self.model.preset_sheet.as_mut() {
+                sheet.error = None;
+            }
+            self.presets.rename_changed();
+            self.crop_panel.edit_changed();
+            if let Some(card) = self.export_card.as_mut() {
+                card.take_fields();
+            }
+            if self.tray.is_search_focused(window) {
+                self.tray.search_changed(&mut self.model, window);
+            }
         }
-        if let Some(field) = self.crop_panel.fields().into_iter().find(|f| f.is_focused(window)) {
-            field.handle_edit_op(op, cx);
-            return true;
-        }
-        false
+        true
     }
 }
 
@@ -1568,7 +1579,10 @@ impl gpui::Render for NegsApp {
         }
         thumbs::flush_drops(window);
         // None over an open menu or alert either.
-        tooltip::set_quiet(self.inspector.active_slider_drag.is_some() || self.menu.is_some() || self.alerts.showing() || welcome::showing(self));
+        tooltip::set_state(
+            self.inspector.active_slider_drag.is_some() || self.menu.is_some() || self.alerts.showing() || welcome::showing(self),
+            self.export_card.is_some() || self.model.preset_sheet.is_some(),
+        );
         self.windows_chrome(window, cx);
         if std::mem::take(&mut self.resume_offer) && self.bench.is_none() {
             batch_view::offer_resume(self, window, cx);
@@ -2050,26 +2064,26 @@ impl gpui::Render for NegsApp {
             // input has focus, operate on it (so the Windows menu bar's Edit
             // items work while typing); otherwise Copy/Paste act on edits.
             .on_action(cx.listener(|this, _: &EditCut, window, cx| {
-                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::Cut, window, cx) {
+                if this.dispatch_text_edit(TextEditOp::Cut, window, cx) {
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &EditCopy, window, cx| {
-                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::Copy, window, cx) {
+                if this.dispatch_text_edit(TextEditOp::Copy, window, cx) {
                     cx.notify();
                 } else if !window.context_stack().iter().any(|c| c.contains("TextInput")) {
                     this.run_command(library_menu::Command::CopyEdits, None, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &EditPaste, window, cx| {
-                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::Paste, window, cx) {
+                if this.dispatch_text_edit(TextEditOp::Paste, window, cx) {
                     cx.notify();
                 } else if !window.context_stack().iter().any(|c| c.contains("TextInput")) && this.model.can_paste_edits() {
                     this.run_command(library_menu::Command::PasteEdits, None, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &EditDelete, window, cx| {
-                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::Delete, window, cx) {
+                if this.dispatch_text_edit(TextEditOp::Delete, window, cx) {
                     cx.notify();
                 }
             }))
@@ -2159,7 +2173,7 @@ impl gpui::Render for NegsApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &EditSelectAll, window, cx| {
-                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::SelectAll, window, cx) {
+                if this.dispatch_text_edit(TextEditOp::SelectAll, window, cx) {
                     cx.notify();
                 } else if this.selecting() {
                     let items = this.model.shown_items();

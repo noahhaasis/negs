@@ -1,7 +1,9 @@
 //! Tooltips, as the Windows app's (`dialogs::tooltip`) and the Mac app's
 //! `.help`: a control's help after half a second's hover, in the theme's
 //! panel and ink. None while a slider or the canvas is being dragged: GPUI
-//! shows a tooltip wherever the pointer rests, button held or not.
+//! shows a tooltip wherever the pointer rests, button held or not. Nor one
+//! left from under a card or menu that has opened since: GPUI keeps it until
+//! the pointer moves.
 
 use std::cell::Cell;
 
@@ -11,15 +13,20 @@ use crate::theme_gpui::GpuiTheme;
 
 thread_local! {
     static QUIET: Cell<bool> = const { Cell::new(false) };
+    static CARD: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Set each render: whether a drag is under way.
-pub fn set_quiet(quiet: bool) {
-    QUIET.with(|q| q.set(quiet));
+/// Set each render: whether none may show (a drag, a menu), and whether a
+/// card with tooltips of its own covers the window.
+pub fn set_state(quiet: bool, card: bool) {
+    QUIET.set(quiet);
+    CARD.set(card);
 }
 
 pub struct Tip {
     text: SharedString,
+    /// It belongs to a card.
+    on_card: bool,
     ground: Hsla,
     line: Hsla,
     ink: Hsla,
@@ -28,7 +35,8 @@ pub struct Tip {
 
 impl Render for Tip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().when(!self.text.is_empty(), |d| {
+        let shown = !self.text.is_empty() && !QUIET.get() && self.on_card == CARD.get();
+        div().when(shown, |d| {
             d.max_w(px(320.0))
                 .px(px(8.0))
                 .py(px(5.0))
@@ -51,7 +59,7 @@ pub fn tip(text: impl Into<SharedString>, theme: &GpuiTheme) -> impl Fn(&mut Win
     let text: SharedString = text.into();
     let (ground, line, ink, family) = (theme.panel, theme.line, theme.label, theme.ui_family.clone());
     move |_window, cx| {
-        let text = if QUIET.with(|q| q.get()) { SharedString::default() } else { text.clone() };
-        cx.new(|_| Tip { text, ground, line, ink, family: family.clone() }).into()
+        let text = if QUIET.get() { SharedString::default() } else { text.clone() };
+        cx.new(|_| Tip { text, on_card: CARD.get(), ground, line, ink, family: family.clone() }).into()
     }
 }

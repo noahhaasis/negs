@@ -390,6 +390,28 @@ pub struct ExportCard {
     focus: Option<(usize, usize)>,
 }
 
+impl ExportCard {
+    /// Every text field, for Edit › Cut, Copy and Paste.
+    pub fn fields(&mut self) -> [&mut InlineTextState; 3] {
+        [&mut self.pixels, &mut self.quality, &mut self.custom]
+    }
+
+    /// Reads what's typed in the fields into the choices.
+    pub fn take_fields(&mut self) {
+        let digits = |t: &str| t.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok();
+        if let Some(p) = digits(self.pixels.text()) {
+            self.choices.pixels = p.clamp(PIXEL_RANGE.0, PIXEL_RANGE.1);
+        }
+        if let Some(q) = digits(self.quality.text()) {
+            self.choices.quality = q.clamp(QUALITY_RANGE.0, QUALITY_RANGE.1);
+        }
+        let custom = self.custom.text().trim();
+        if !custom.is_empty() {
+            self.choices.custom = custom.to_string();
+        }
+    }
+}
+
 /// Opens the card for Save Preview (`export` false) or File › Export: the
 /// grid's selection exports as a batch.
 pub fn open(app: &mut NegsApp, export: bool, cx: &mut Context<NegsApp>) {
@@ -470,7 +492,7 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
             cx.notify();
         }
         "left" | "right" | "space" => {
-            take_fields(card);
+            card.take_fields();
             let rows = rows(&card.job, &card.choices);
             let Some((r, w)) = card.focus.filter(|&(r, _)| r < rows.len()) else { return true };
             let row = &rows[r];
@@ -497,26 +519,11 @@ pub fn close(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     cx.notify();
 }
 
-/// Reads what's typed in the fields into the choices.
-fn take_fields(card: &mut ExportCard) {
-    let digits = |t: &str| t.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok();
-    if let Some(p) = digits(card.pixels.text()) {
-        card.choices.pixels = p.clamp(PIXEL_RANGE.0, PIXEL_RANGE.1);
-    }
-    if let Some(q) = digits(card.quality.text()) {
-        card.choices.quality = q.clamp(QUALITY_RANGE.0, QUALITY_RANGE.1);
-    }
-    let custom = card.custom.text().trim();
-    if !custom.is_empty() {
-        card.choices.custom = custom.to_string();
-    }
-}
-
 /// The card's button: the save dialog with the name and extension chosen,
 /// or the folder chooser for a batch; then the model saves or exports.
 pub fn confirm(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
     let Some(mut card) = app.export_card.take() else { return };
-    take_fields(&mut card);
+    card.take_fields();
     window.focus(&app.focus_handle.clone());
     let folder = app.model.prefs.save_folder().map(Path::to_path_buf).or_else(|| app.model.source.as_deref().and_then(Path::parent).map(Path::to_path_buf)).unwrap_or_else(negs_app::platform::pictures_dir);
     let ExportCard { job, choices, .. } = card;
@@ -635,12 +642,12 @@ fn field_key(app: &mut NegsApp, event: &KeyDownEvent, which: u8, window: &mut Wi
     let outcome = field.handle_key_event(event, cx);
     match outcome {
         TextInputOutcome::Commit(_) => {
-            take_fields(card);
+            card.take_fields();
             card.pixels.sync_external(card.choices.pixels.to_string());
             card.quality.sync_external(card.choices.quality.to_string());
             window.focus(&app.focus_handle.clone());
         }
-        TextInputOutcome::Changed => take_fields(card),
+        TextInputOutcome::Changed => card.take_fields(),
         TextInputOutcome::Cancel => {
             card.pixels.sync_external(card.choices.pixels.to_string());
             card.quality.sync_external(card.choices.quality.to_string());
@@ -677,11 +684,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(render_text_input("export-pixels", &card.pixels, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, w, cx| field_key(this, e, 0, w, cx), |this, w, _cx| {
-                        if let Some(c) = &this.export_card {
-                            c.pixels.focus_handle.focus(w)
-                        }
-                    }))
+                    .child(render_text_input("export-pixels", &card.pixels, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, w, cx| field_key(this, e, 0, w, cx), |this: &mut NegsApp| this.export_card.as_mut().map(|c| &mut c.pixels)))
                     .child(div().text_size(px(12.0)).text_color(theme.dim).child("px"))
                     .into_any_element(),
             ),
@@ -690,20 +693,12 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(render_text_input("export-quality", &card.quality, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, w, cx| field_key(this, e, 1, w, cx), |this, w, _cx| {
-                        if let Some(c) = &this.export_card {
-                            c.quality.focus_handle.focus(w)
-                        }
-                    }))
+                    .child(render_text_input("export-quality", &card.quality, style.clone(), &theme, window, cx, |this, e: &KeyDownEvent, w, cx| field_key(this, e, 1, w, cx), |this: &mut NegsApp| this.export_card.as_mut().map(|c| &mut c.quality)))
                     .child(div().text_size(px(12.0)).text_color(theme.dim).child(format!("({}–{})", QUALITY_RANGE.0, QUALITY_RANGE.1)))
                     .into_any_element(),
             ),
             "export-naming" if choices.naming == Naming::Custom => Some(
-                render_text_input("export-custom", &card.custom, TextInputStyle { width: 150.0, height: 22.0, font_size: 12.5, ..Default::default() }, &theme, window, cx, |this, e: &KeyDownEvent, w, cx| field_key(this, e, 2, w, cx), |this, w, _cx| {
-                    if let Some(c) = &this.export_card {
-                        c.custom.focus_handle.focus(w)
-                    }
-                })
+                render_text_input("export-custom", &card.custom, TextInputStyle { width: 150.0, height: 22.0, font_size: 12.5, ..Default::default() }, &theme, window, cx, |this, e: &KeyDownEvent, w, cx| field_key(this, e, 2, w, cx), |this: &mut NegsApp| this.export_card.as_mut().map(|c| &mut c.custom))
                 .into_any_element(),
             ),
             _ => None,
@@ -812,7 +807,7 @@ fn render_row(row: Row, extra: Option<AnyElement>, focused: Option<usize>, theme
             let pick = pick.clone();
             move |this: &mut NegsApp, cx: &mut Context<NegsApp>| {
                 if let Some(card) = this.export_card.as_mut() {
-                    take_fields(card);
+                    card.take_fields();
                     pick(&mut card.choices);
                     card.focus = None;
                 }

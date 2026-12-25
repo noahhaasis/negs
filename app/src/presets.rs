@@ -27,7 +27,7 @@ use crate::NegsApp;
 use crate::color_display::color_manage_srgb_to_bgra;
 use crate::theme_gpui::{GpuiTheme, one_line};
 use crate::tile_cache::{TileImageCache, cover_bounds};
-use crate::widgets::text_input::{InlineTextState, TextEditOp, TextInputOutcome, edited_text, text_pointer};
+use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextPlace, edited_text, text_pointer};
 
 /// Recommended width for the right-hand Presets sidebar in DIPs.
 pub const PRESETS_SIDEBAR_WIDTH: f32 = 332.0;
@@ -505,14 +505,16 @@ impl PresetsState {
         cx.notify();
     }
 
-    /// The Edit menu's Cut, Copy and Paste in a name being typed; false if none is.
-    pub fn edit_rename(&mut self, op: TextEditOp, window: &Window, cx: &mut Context<NegsApp>) -> bool {
-        let Some(rename) = self.renaming.as_mut().filter(|r| r.field.is_focused(window)) else { return false };
-        if rename.field.handle_edit_op(op, cx) {
+    /// The name being typed.
+    pub fn rename_field(&mut self) -> Option<&mut InlineTextState> {
+        self.renaming.as_mut().map(|r| &mut r.field)
+    }
+
+    /// It was changed: checks it again.
+    pub fn rename_changed(&mut self) {
+        if let Some(rename) = self.renaming.as_mut() {
             rename.revalidate();
         }
-        cx.notify();
-        true
     }
 }
 
@@ -898,7 +900,7 @@ fn render_preset_tile(
         let (field_font, field_size) = theme.serif_spec(15.0, 400.0, false);
         let (warn_font, warn_size) = theme.serif_spec(12.5, 400.0, true);
         let typed = edited_text(&rename.field.buffer, paper.opacity(0.22), px(0.0), paper, 1.0, field_size + 1.0);
-        let pointer = text_pointer(&rename.field, 0.0, field_font.clone(), field_size, cx, |this: &mut NegsApp| {
+        let pointer = text_pointer(&rename.field, TextPlace::default(), field_font.clone(), field_size, cx, |this: &mut NegsApp| {
             this.presets.renaming.as_mut().map(|r| &mut r.field)
         });
         let pencil = {
@@ -1052,7 +1054,8 @@ fn render_preset_tile(
         .flex_col()
         .when(is_drag_source, |el| el.opacity(0.45))
         .when(!enabled, |el| el.opacity(negs_app::theme::DISABLED_OPACITY as f32))
-        .tooltip(crate::tooltip::tip(tip, theme))
+        // Not over a name being typed.
+        .when(!is_renaming, |el| el.tooltip(crate::tooltip::tip(tip, theme)))
         .on_hover(cx.listener(move |this, inside: &bool, _w, cx| {
             let now = if *inside { Some(index) } else if this.presets.hovered == Some(index) { None } else { this.presets.hovered };
             if now != this.presets.hovered {

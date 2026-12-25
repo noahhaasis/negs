@@ -55,7 +55,7 @@ pub struct RetouchState {
     sizing: Option<TrackDrag>,
     track: (f32, f32),
     size_hovered: bool,
-    typing: Option<InlineTextState>,
+    pub typing: Option<InlineTextState>,
     /// A key moved or chose something: the marks show without the pointer.
     pub(crate) keyed: bool,
     /// Space held: the pointer moves the photograph.
@@ -975,11 +975,7 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
             }),
             on_begin_edit: Box::new(|this, _, _, window, cx| type_size(this, window, cx)),
             on_edit_key: Box::new(|this, _, event, window, cx| size_key(this, event, window, cx)),
-            on_edit_focus: Box::new(|this, window, _| {
-                if let Some(state) = &this.retouch.typing {
-                    window.focus(&state.focus_handle);
-                }
-            }),
+            edit_field: Box::new(|this| this.retouch.typing.as_mut()),
             on_hover: Box::new(|this, _, inside, cx| {
                 this.retouch.size_hovered = inside;
                 cx.notify();

@@ -15,7 +15,7 @@
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, ContentMask, Context, Corners, FocusHandle, FontWeight, Hsla,
+    AnyElement, Bounds, ContentMask, Context, Corners, FontWeight, Hsla,
     KeyDownEvent, MouseButton, MouseDownEvent, PathBuilder, Pixels, ScrollDelta, ScrollWheelEvent,
     SharedString, Window, canvas, div, fill, point, prelude::*, px,
 };
@@ -29,6 +29,7 @@ use crate::print;
 use crate::stock_cards::Place;
 use crate::theme_gpui::{GpuiTheme, hex};
 use crate::tile_cache::{TileImageCache, cover_bounds};
+use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextPlace, edited_text, text_pointer};
 
 /// Maps a GPUI keystroke key name to `negs_app::tray_rules::Key`.
 pub fn map_key_name(key: &str) -> Key {
@@ -90,9 +91,8 @@ pub struct TrayState {
     last_in_favourites: bool,
     last_query: String,
     shown_scan: bool,
-    search_focus: FocusHandle,
-    search_cursor: usize,
-    search_select_all: bool,
+    /// What is typed in the search; the model has the query.
+    pub search: InlineTextState,
     hovered_tile: Option<(usize, usize)>,
     /// The rail's group under the pointer, and whether the lock's is.
     hovered_index: Option<usize>,
@@ -117,9 +117,7 @@ impl TrayState {
             last_in_favourites: true,
             last_query: String::new(),
             shown_scan: false,
-            search_focus: cx.focus_handle(),
-            search_cursor: 0,
-            search_select_all: false,
+            search: InlineTextState::new(cx.focus_handle(), ""),
             hovered_tile: None,
             hovered_index: None,
             hovered_keep: false,
@@ -133,7 +131,7 @@ impl TrayState {
     }
 
     pub fn is_search_focused(&self, window: &Window) -> bool {
-        self.search_focus.is_focused(window)
+        self.search.is_focused(window)
     }
 
     pub fn clear_cache(&mut self, window: &mut Window) {
@@ -195,9 +193,7 @@ impl TrayState {
                 self.jumped = None;
                 self.hovered_tile = None;
                 self.last_query.clear();
-                self.search_cursor = 0;
-                self.search_select_all = false;
-                if self.search_focus.is_focused(window) {
+                if self.search.is_focused(window) {
                     window.blur();
                 }
             }
@@ -223,8 +219,7 @@ impl TrayState {
         if opened {
             self.glide = None;
             self.hovered_tile = None;
-            self.search_cursor = visit.query.chars().count();
-            self.search_select_all = false;
+            self.search.begin(visit.query.clone(), false);
             self.shown_scan = visit.opens_on_scan;
             self.scroll = if visit.opens_on_scan {
                 0.0
@@ -252,7 +247,9 @@ impl TrayState {
         self.last_current = current;
         self.last_in_favourites = visit.in_favourites;
         self.last_query = visit.query.clone();
-        self.search_cursor = self.search_cursor.min(self.last_query.chars().count());
+        if self.search.text() != self.last_query {
+            self.search.sync_external(self.last_query.clone());
+        }
     }
 
     /// How many DIPs from the canvas column's right edge the open list covers
@@ -325,173 +322,27 @@ impl TrayState {
         window: &mut Window,
         cx: &mut Context<NegsApp>,
     ) {
-        let key = event.keystroke.key.as_str();
-        let cmd = if cfg!(target_os = "macos") {
-            event.keystroke.modifiers.platform
-        } else {
-            event.keystroke.modifiers.control
-        };
-
-        if key == "enter" {
-            model.tray_submit();
-            self.sync_from_model(model, window);
-            let _ = model.pump_previews();
-            cx.notify();
-            return;
-        }
-        if key == "escape" {
-            let was_empty = model.tray().is_none_or(|t| t.query.is_empty());
-            model.tray_cancel_search();
-            self.search_cursor = 0;
-            self.search_select_all = false;
-            if was_empty {
-                window.blur();
-            }
-            self.sync_from_model(model, window);
-            let _ = model.pump_previews();
-            cx.notify();
-            return;
-        }
-
-        let mut query = model.tray().map(|t| t.query.clone()).unwrap_or_default();
-        let char_len = query.chars().count();
-        self.search_cursor = self.search_cursor.min(char_len);
-
-        let byte_idx = |s: &str, ci: usize| -> usize {
-            s.char_indices().nth(ci).map_or(s.len(), |(b, _)| b)
-        };
-
-        if cmd {
-            match key {
-                "a" => {
-                    self.search_select_all = true;
-                    self.search_cursor = char_len;
-                    cx.notify();
-                }
-                "c" => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(query));
-                }
-                "x" => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(query));
-                    self.search_cursor = 0;
-                    self.search_select_all = false;
-                    model.set_tray_query("");
-                    self.sync_from_model(model, window);
-                    let _ = model.pump_previews();
-                    cx.notify();
-                }
-                "v" => {
-                    if let Some(item) = cx.read_from_clipboard() {
-                        if let Some(text) = item.text() {
-                            let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-                            if self.search_select_all {
-                                query.clear();
-                                self.search_cursor = 0;
-                                self.search_select_all = false;
-                            }
-                            let b = byte_idx(&query, self.search_cursor);
-                            query.insert_str(b, &clean);
-                            self.search_cursor += clean.chars().count();
-                            model.set_tray_query(&query);
-                            self.sync_from_model(model, window);
-                            let _ = model.pump_previews();
-                            cx.notify();
-                        }
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-
-        let mut text_changed = false;
-        match key {
-            "backspace" => {
-                if self.search_select_all {
-                    query.clear();
-                    self.search_cursor = 0;
-                    self.search_select_all = false;
-                    text_changed = true;
-                } else if self.search_cursor > 0 {
-                    let s = byte_idx(&query, self.search_cursor - 1);
-                    let e = byte_idx(&query, self.search_cursor);
-                    query.replace_range(s..e, "");
-                    self.search_cursor -= 1;
-                    text_changed = true;
-                }
-            }
-            "delete" => {
-                if self.search_select_all {
-                    query.clear();
-                    self.search_cursor = 0;
-                    self.search_select_all = false;
-                    text_changed = true;
-                } else if self.search_cursor < char_len {
-                    let s = byte_idx(&query, self.search_cursor);
-                    let e = byte_idx(&query, self.search_cursor + 1);
-                    query.replace_range(s..e, "");
-                    text_changed = true;
-                }
-            }
-            "left" => {
-                if self.search_select_all {
-                    self.search_cursor = 0;
-                    self.search_select_all = false;
-                } else {
-                    self.search_cursor = self.search_cursor.saturating_sub(1);
-                }
-            }
-            "right" => {
-                if self.search_select_all {
-                    self.search_cursor = char_len;
-                    self.search_select_all = false;
-                } else {
-                    self.search_cursor = (self.search_cursor + 1).min(char_len);
-                }
-            }
-            "home" => {
-                self.search_cursor = 0;
-                self.search_select_all = false;
-            }
-            "end" => {
-                self.search_cursor = char_len;
-                self.search_select_all = false;
-            }
-            _ => {
-                if !event.keystroke.modifiers.control
-                    && !event.keystroke.modifiers.platform
-                    && !event.keystroke.modifiers.alt
-                {
-                    let inserted = event
-                        .keystroke
-                        .key_char
-                        .as_deref()
-                        .or_else(|| (key.len() == 1).then_some(key))
-                        .or_else(|| (key == "space").then_some(" "));
-                    if let Some(text) = inserted {
-                        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-                        if !clean.is_empty() {
-                            if self.search_select_all {
-                                query.clear();
-                                self.search_cursor = 0;
-                                self.search_select_all = false;
-                            }
-                            let b = byte_idx(&query, self.search_cursor);
-                            query.insert_str(b, &clean);
-                            self.search_cursor += clean.chars().count();
-                            text_changed = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        if text_changed {
-            model.set_tray_query(&query);
-            self.sync_from_model(model, window);
-            let _ = model.pump_previews();
-        }
         cx.notify();
+        match self.search.handle_key_event(event, cx) {
+            TextInputOutcome::Commit(_) => model.tray_submit(),
+            TextInputOutcome::Cancel => {
+                if model.tray().is_none_or(|t| t.query.is_empty()) {
+                    window.blur();
+                }
+                model.tray_cancel_search();
+            }
+            TextInputOutcome::Changed => return self.search_changed(model, window),
+            TextInputOutcome::Handled | TextInputOutcome::Ignored => return,
+        }
+        self.sync_from_model(model, window);
+        let _ = model.pump_previews();
+    }
+
+    /// The list follows what is typed.
+    pub fn search_changed(&mut self, model: &mut Model, window: &mut Window) {
+        model.set_tray_query(self.search.text());
+        self.sync_from_model(model, window);
+        let _ = model.pump_previews();
     }
 }
 
@@ -1236,23 +1087,16 @@ fn render_search_box(
     cx: &mut Context<NegsApp>,
 ) -> impl IntoElement {
     let focused = app.tray.is_search_focused(window);
-    let focus_handle = app.tray.search_focus.clone();
-    let cursor = app.tray.search_cursor.min(query.chars().count());
-    let split = query
-        .char_indices()
-        .nth(cursor)
-        .map_or(query.len(), |(b, _)| b);
-    let before = query[..split].to_string();
-    let after = query[split..].to_string();
-    let select_all = app.tray.search_select_all && !query.is_empty();
     let f = theme.tokens.film;
     let (film_paper, film_dim, film_line) = (hex(f.paper), hex(f.dim), hex(f.line));
     let (font, size) = theme.serif_spec(15.0, 400.0, true);
+    let typed = edited_text(&app.tray.search.buffer, film_paper.opacity(0.22), px(0.0), film_paper, 1.0, size + 1.0);
+    let pointer = text_pointer(&app.tray.search, TextPlace::default(), font.clone(), size, cx, |this: &mut NegsApp| Some(&mut this.tray.search));
     let placeholder = if paper { "Search papers" } else if read_as { "Search negatives" } else { "Search films" };
 
     div()
         .id("tray-search-box")
-        .track_focus(&focus_handle)
+        .track_focus(&app.tray.search.focus_handle)
         .key_context("TextInput")
         .relative()
         .flex()
@@ -1263,14 +1107,7 @@ fn render_search_box(
         .font(font)
         .text_size(px(size))
         .cursor_text()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _event: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                window.focus(&this.tray.search_focus);
-                cx.notify();
-            }),
-        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             cx.stop_propagation();
             this.tray
@@ -1290,20 +1127,11 @@ fn render_search_box(
                 .min_w_0()
                 .overflow_hidden()
                 .text_color(film_paper)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .when(select_all, |el| el.bg(film_paper.opacity(0.22)))
-                        .child(before)
-                        .when(focused && !select_all, |el| {
-                            el.child(div().w(px(1.0)).h(px(size + 1.0)).bg(film_paper))
-                        })
-                        .child(after),
-                )
+                .child(if focused { typed } else { div().child(query.to_string()) })
                 .when(query.is_empty(), |el| el.child(div().text_color(film_dim).child(placeholder)))
                 .into_any_element()
         })
+        .child(pointer)
         .when(!query.is_empty(), |el| {
             el.child(
                 div()
@@ -1318,8 +1146,6 @@ fn render_search_box(
                         MouseButton::Left,
                         cx.listener(|this, _event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            this.tray.search_cursor = 0;
-                            this.tray.search_select_all = false;
                             this.model.set_tray_query("");
                             this.tray.sync_from_model(&this.model, window);
                             let _ = this.model.pump_previews();

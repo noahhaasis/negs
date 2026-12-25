@@ -771,11 +771,7 @@ fn render_row_body(
                     on_edit_key: Box::new(|this, id, ev, win, cx| {
                         handle_slider_edit_key(this, id, ev, win, cx);
                     }),
-                    on_edit_focus: Box::new(|this, win, _cx| {
-                        if let Some((_, st)) = &this.inspector.editing_slider {
-                            win.focus(&st.focus_handle);
-                        }
-                    }),
+                    edit_field: Box::new(|this| this.inspector.editing_slider.as_mut().map(|(_, state)| state)),
                     on_hover: Box::new(|this, id, inside, cx| {
                         let next = if inside {
                             Some(id)
@@ -1045,11 +1041,7 @@ fn render_row_body(
                     TextInputOutcome::Ignored => {}
                 }
             },
-            |this, window, cx| {
-                this.inspector.close_popovers();
-                window.focus(&this.inspector.longest_side_input.focus_handle);
-                cx.notify();
-            },
+            |this: &mut NegsApp| Some(&mut this.inspector.longest_side_input),
         )
         .into_any_element(),
 
@@ -2028,11 +2020,7 @@ fn render_color_picker_popover(
                             TextInputOutcome::Ignored => {}
                         }
                     },
-                    |this, window, _cx| {
-                        if let Some(p) = &this.inspector.open_color_picker {
-                            window.focus(&p.hex_input.focus_handle);
-                        }
-                    },
+                    |this: &mut NegsApp| this.inspector.open_color_picker.as_mut().map(|p| &mut p.hex_input),
                 ))
                 .child(
                     div()
