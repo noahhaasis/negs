@@ -19,8 +19,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1172,12 +1174,16 @@ class Editor(app: Application) : AndroidViewModel(app) {
     var borderTexture by mutableStateOf<Pair<String, Bitmap>?>(null); private set
     private var textureLoading: String? = null
 
-    /** The texture border `b` needs around a `w` × `h` photograph, or null. */
-    fun textureKey(w: Int, h: Int): String? {
+    /** The preset tiles' border textures, smaller than the view's, by key. */
+    val tileTextures = mutableStateMapOf<String, Bitmap>()
+    private val tileTexturesLoading = mutableSetOf<String>()
+
+    /** The texture [border] on [film] needs around a `w` × `h` photograph, or null. */
+    fun textureKey(w: Int, h: Int, border: BorderSettings = this.border, film: String = edit.film): String? {
         if (!border.shown(w, h)) return null
         return when (border.style) {
             BorderStyle.Film -> BorderLayout.FILM_TEXTURE
-            BorderStyle.Strip35 -> BorderLayout.filmFormat(w, h)?.let { BorderLayout.stripPath(it, edit.film) }
+            BorderStyle.Strip35 -> BorderLayout.filmFormat(w, h)?.let { BorderLayout.stripPath(it, film) }
             else -> null
         }
     }
@@ -1194,11 +1200,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
         textureLoading = key
         viewModelScope.launch {
             try {
-                val bitmap = if (key.startsWith("borders/35mm/")) {
-                    load35mmTexture(data, key)
-                } else {
-                    withContext(Dispatchers.IO) { decodeDownsampled(File(data, key)) }
-                }
+                val bitmap = loadTexture(data, key)
                 if (bitmap != null) borderTexture = key to bitmap
             } catch (e: Exception) {
                 Log.w(Engine.TAG, "border texture $key: ${e.message}")
@@ -1207,6 +1209,30 @@ class Editor(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /** [wantTexture] for a preset's tile, which keeps one of each it shows. */
+    fun wantTileTexture(key: String) {
+        if (key in tileTextures || key in tileTexturesLoading) return
+        val data = dataDir ?: return
+        tileTexturesLoading += key
+        viewModelScope.launch {
+            try {
+                val full = borderTexture?.takeIf { it.first == key }?.second ?: loadTexture(data, key)
+                val long = full?.let { max(it.width, it.height) } ?: return@launch
+                tileTextures[key] = if (long <= TILE_TEXTURE_SIDE) full else withContext(Dispatchers.Default) {
+                    Bitmap.createScaledBitmap(full, full.width * TILE_TEXTURE_SIDE / long, full.height * TILE_TEXTURE_SIDE / long, true)
+                }
+            } catch (e: Exception) {
+                Log.w(Engine.TAG, "border texture $key: ${e.message}")
+            } finally {
+                tileTexturesLoading -= key
+            }
+        }
+    }
+
+    private suspend fun loadTexture(data: File, key: String): Bitmap? =
+        if (key.startsWith("borders/35mm/")) load35mmTexture(data, key)
+        else withContext(Dispatchers.IO) { decodeDownsampled(File(data, key)) }
 
     private suspend fun load35mmTexture(data: File, key: String): Bitmap? {
         val parts = key.removePrefix("borders/35mm/").split('/')
@@ -1493,27 +1519,74 @@ class Editor(app: Application) : AndroidViewModel(app) {
             presets.any { it != renaming && PresetName.key(it.name) == PresetName.key(n) }
         }?.let { tr("A preset named “{name}” already exists.", "name" to it) }
 
-    /** Saves the film, paper and Lab settings as a new preset named [name]. */
-    fun newPreset(name: String) {
-        if (!canChangePresets) return
-        val snapshot = edit
-        viewModelScope.launch {
+    /** A save of the New Preset sheet: under way, done, or refused. */
+    sealed interface PresetSave {
+        data object Running : PresetSave
+        data object Done : PresetSave
+        data class Failed(val reason: String) : PresetSave
+    }
+
+    var presetSave by mutableStateOf<PresetSave?>(null); private set
+    private var presetSaveJob: Job? = null
+
+    /** The sheet as New preset opens it, on a copy of the edit and border as they are now. */
+    fun openPresetSheet(): PresetSheet? {
+        val catalog = catalog ?: return null
+        if (!canChangePresets) return null
+        endPresetSave()
+        val remembered = PresetSheet.decodeGroups(prefs.getString(PresetSheet.GROUPS_PREF, null))
+        return PresetSheet.open(suggestedPresetName(), edit, border, catalog, remembered)
+    }
+
+    /**
+     * Saves what [sheet] has ticked, of the settings it was opened on, under
+     * its name. The answer is in [presetSave]. Ignored while one is under way.
+     */
+    fun savePreset(sheet: PresetSheet) {
+        val name = sheet.name.trim()
+        if (presetSave == PresetSave.Running || !sheet.canSave || PresetName.problem(name) != null) return
+        presetSave = PresetSave.Running
+        presetSaveJob = viewModelScope.launch {
             try {
-                val r = engine.call("preset_export", buildJsonObject {
-                    put("film", snapshot.film)
-                    put("paper", snapshot.paper)
-                    put("params", snapshot.params)
-                })
+                // The sheet can be back before the engine, after Android ended the app.
+                started.await()
+                val request = sheet.exportRequest()
+                suspend fun export() = engine.call("preset_export", request, timeoutMs = 45_000L)
+                // The engine may have been ending as it was asked: once more.
+                val r = try { export() } catch (e: EngineDied) { export() }
                 val text = r["text"].text()!!
-                val file = presetLock.withLock { withContext(Dispatchers.IO) { presetLibrary.add(text.toByteArray(), name) } }
-                // The edit's settings are this preset's: it's the one ringed.
-                appliedPreset = PresetName.key(file.name)
-                reloadPresets()
-                message = Message(tr("Saved “{name}”", "name" to file.name))
+                // From here the file is written: Cancel is too late.
+                withContext(NonCancellable) {
+                    val file = presetLock.withLock {
+                        withContext(Dispatchers.IO) {
+                            if (presetLibrary.list().any { PresetName.key(it.name) == PresetName.key(name) }) {
+                                throw PresetError(tr("A preset named “{name}” already exists.", "name" to name))
+                            }
+                            presetLibrary.add(text.toByteArray(), name)
+                        }
+                    }
+                    prefs.edit().putString(PresetSheet.GROUPS_PREF, PresetSheet.encodeGroups(sheet.remembered())).apply()
+                    // The edit's settings are this preset's: it's the one ringed.
+                    appliedPreset = PresetName.key(file.name)
+                    message = Message(tr("Saved “{name}”", "name" to file.name))
+                    presetSave = PresetSave.Done
+                    reloadPresets()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: PresetError) {
+                presetSave = PresetSave.Failed(e.message.orEmpty())
             } catch (e: Exception) {
-                message = Message(tr("Couldn’t save the preset: {message}", "message" to e.message), error = true)
+                presetSave = PresetSave.Failed(tr("Couldn’t save the preset: {message}", "message" to e.message))
             }
         }
+    }
+
+    /** The sheet is closed, or has read the answer. */
+    fun endPresetSave() {
+        presetSaveJob?.cancel()
+        presetSaveJob = null
+        presetSave = null
     }
 
     fun renamePreset(preset: PresetFile, name: String) {
@@ -1756,6 +1829,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 }
                 // The border's texture loads again when it shows.
                 borderTexture = null
+                tileTextures.clear()
                 engine.call("release_thumbnails", urgent = false)
                 engine.call("release_film_cache", urgent = false)
             } catch (e: Exception) {
@@ -1777,6 +1851,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
         const val BUDGET_MS = 90.0
         const val MIN_INTERACTIVE_SCALE = 0.15
         const val MIN_INTERACTIVE_SIDE = 256
+        /** A preset tile is at most this wide, its border's texture too. */
+        const val TILE_TEXTURE_SIDE = 640
 
         /** Adaptive interactive slider scale step (web/app.js). */
         fun nextInteractiveScale(current: Double, elapsedMs: Double): Double =

@@ -237,5 +237,5 @@ fun BorderSettings.summary(): String {
         BorderStyle.Strip35 -> 0.0
     }
     if (fraction > 0) parts += "${Controls.format(fraction * 100, 0.01)}%"
-    return parts.joinToString(", ")
+    return parts.joinToString(tr(", "))
 }

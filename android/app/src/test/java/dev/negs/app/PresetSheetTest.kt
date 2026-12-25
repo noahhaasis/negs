@@ -3,7 +3,9 @@ package dev.negs.app
 import dev.negs.app.PresetFixture.catalog
 import dev.negs.app.PresetFixture.edit
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -149,10 +151,31 @@ class PresetSheetTest {
     fun survivesBeingSaved() {
         val sheet = sheet(border = BorderSettings(enabled = true)).rename("Darkroom").setOpen(PresetSection.Lab, true)
             .toggleRow(PresetSection.Lab, 1).copy(error = "taken")
-        val bytes = ByteArrayOutputStream().also { out -> ObjectOutputStream(out).use { it.writeObject(sheet) } }.toByteArray()
+        val bytes = serialized(sheet)
         val restored = ObjectInputStream(ByteArrayInputStream(bytes)).use { it.readObject() } as PresetSheet
         assertEquals(sheet, restored)
         assertEquals(sheet.exportRequest(), restored.exportRequest())
         assertNull(restored.rename("Other").error)
     }
+
+    @Test
+    fun isSmallEnoughForSavedState() {
+        // Every number and switch off its default. Android gives all an
+        // activity saves about 1 MB.
+        fun changed(value: JsonElement): JsonElement = when {
+            value is JsonObject -> JsonObject(value.mapValues { changed(it.value) })
+            value is JsonArray -> JsonArray(value.map { changed(it) })
+            value.bool() != null -> (!value.bool()!!).json()
+            value.number() != null -> (value.number()!! + 1).json()
+            else -> value
+        }
+        val heavy = edited.copy(params = changed(catalog.defaults) as JsonObject)
+        val sheet = sheet(heavy, BorderSettings(enabled = true))
+        val size = serialized(sheet).size
+        println("heavy sheet: $size bytes, ${sheet.groups.sumOf { it.rows.size }} rows")
+        assertTrue("$size bytes", size < 64 * 1024)
+    }
+
+    private fun serialized(sheet: PresetSheet) =
+        ByteArrayOutputStream().also { out -> ObjectOutputStream(out).use { it.writeObject(sheet) } }.toByteArray()
 }

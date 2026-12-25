@@ -55,6 +55,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -76,6 +77,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -83,6 +85,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.negs.app.Editor
+import dev.negs.app.PresetSheet
 import dev.negs.app.number
 import dev.negs.app.tr
 
@@ -113,6 +116,9 @@ fun EditorScreen(editor: Editor) {
     // Kept here, not in the sheet or column, so turning the phone keeps them.
     val snap = rememberSaveable { mutableStateOf(Snap.Mid) }
     val tab = rememberSaveable { mutableStateOf("Stock") }
+    // New preset's choices, kept through a turn and through Android ending the app.
+    val presetSheet = rememberSaveable { mutableStateOf<PresetSheet?>(null) }
+    val newPreset = { presetSheet.value = editor.openPresetSheet() }
     // A preset arrived from another app: show it among the presets.
     var presetsSeen by rememberSaveable { mutableStateOf(0) }
     LaunchedEffect(editor.presetsShown) {
@@ -124,7 +130,9 @@ fun EditorScreen(editor: Editor) {
     }
 
     androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides Palette.fg) {
-        BoxWithConstraints(Modifier.fillMaxSize().background(Palette.bg)) {
+        // Behind the sheet, the editor isn't there for TalkBack.
+        val hidden = if (presetSheet.value != null) Modifier.clearAndSetSemantics { } else Modifier
+        BoxWithConstraints(Modifier.fillMaxSize().background(Palette.bg).then(hidden)) {
             // The web app's query: the sheet only where a column beside the
             // photograph doesn't fit (web/app.js SHEET).
             val sheet = (maxWidth < 900.dp && maxHeight > maxWidth) || maxWidth < 640.dp
@@ -134,17 +142,18 @@ fun EditorScreen(editor: Editor) {
                     Stage(editor, openPhoto, browse, exportLut, Modifier.weight(1f).fillMaxHeight())
                     Surface(color = Palette.panel, modifier = Modifier.width(column).fillMaxHeight()) {
                         Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
-                            InspectorBody(editor, tab, onTab = { tab.value = it })
+                            InspectorBody(editor, tab, onTab = { tab.value = it }, newPreset)
                         }
                     }
                 }
             } else {
                 Column(Modifier.fillMaxSize()) {
                     Stage(editor, openPhoto, browse, exportLut, Modifier.weight(1f).fillMaxWidth())
-                    Sheet(editor, snap, tab)
+                    Sheet(editor, snap, tab, newPreset)
                 }
             }
         }
+        NewPresetSheet(editor, presetSheet)
     }
 }
 
@@ -505,7 +514,7 @@ private enum class Snap { Low, Mid, High }
  * heights. Drag the grabber between them, or tap it to step.
  */
 @Composable
-private fun Sheet(editor: Editor, snapState: MutableState<Snap>, tab: MutableState<String>) {
+private fun Sheet(editor: Editor, snapState: MutableState<Snap>, tab: MutableState<String>, newPreset: () -> Unit) {
     var snap by snapState
     var dragged by remember { mutableFloatStateOf(0f) }
     BoxWithConstraints {
@@ -546,7 +555,7 @@ private fun Sheet(editor: Editor, snapState: MutableState<Snap>, tab: MutableSta
                     Box(Modifier.size(36.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(Palette.line))
                 }
                 if (editor.cropSession != null) LaunchedEffect(Unit) { if (snap == Snap.Low) snap = Snap.Mid }
-                InspectorBody(editor, tab, onTab = { tab.value = it; if (snap == Snap.Low) snap = Snap.Mid })
+                InspectorBody(editor, tab, onTab = { tab.value = it; if (snap == Snap.Low) snap = Snap.Mid }, newPreset)
             }
         }
     }
@@ -554,7 +563,7 @@ private fun Sheet(editor: Editor, snapState: MutableState<Snap>, tab: MutableSta
 
 /** The inspector's tabs and the chosen one's controls, or the crop's while cropping. */
 @Composable
-private fun ColumnScope.InspectorBody(editor: Editor, tab: MutableState<String>, onTab: (String) -> Unit) {
+private fun ColumnScope.InspectorBody(editor: Editor, tab: MutableState<String>, onTab: (String) -> Unit, newPreset: () -> Unit) {
     val cropping = editor.cropSession
     if (cropping != null) {
         CropInspector(editor, cropping, Modifier.weight(1f))
@@ -562,10 +571,18 @@ private fun ColumnScope.InspectorBody(editor: Editor, tab: MutableState<String>,
     }
     val tabs = Inspector.tabs(editor)
     if (tab.value !in tabs) tab.value = "Stock"
+    val selected = tabs.indexOf(tab.value).coerceAtLeast(0)
     ScrollableTabRow(
-        selectedTabIndex = tabs.indexOf(tab.value).coerceAtLeast(0),
+        selectedTabIndex = selected,
         containerColor = Palette.panel, contentColor = Palette.fg, edgePadding = 8.dp,
         divider = { HorizontalDivider(color = Palette.line) },
+        // The Scan tab can arrive (a preset sets one of its settings) before
+        // the row has measured it: Material's own indicator throws then.
+        indicator = { positions ->
+            positions.getOrNull(selected)?.let {
+                TabRowDefaults.SecondaryIndicator(with(TabRowDefaults) { Modifier.tabIndicatorOffset(it) })
+            }
+        },
     ) {
         tabs.forEach { t ->
             Tab(
@@ -575,5 +592,5 @@ private fun ColumnScope.InspectorBody(editor: Editor, tab: MutableState<String>,
             )
         }
     }
-    Inspector.Content(editor, tab.value, Modifier.weight(1f))
+    Inspector.Content(editor, tab.value, Modifier.weight(1f), newPreset)
 }

@@ -2,6 +2,7 @@ package dev.negs.app.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,13 +46,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
@@ -64,10 +71,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.negs.app.CropSettings
 import dev.negs.app.Editor
 import dev.negs.app.PresetFile
+import dev.negs.app.PresetHolds
 import dev.negs.app.PresetName
 import dev.negs.app.PresetStatus
+import dev.negs.app.presetTag
 import dev.negs.app.tr
 
 /**
@@ -77,7 +87,7 @@ import dev.negs.app.tr
  * Holding a tile, or its ⋮, offers rename, share, save, move and delete.
  */
 @Composable
-fun PresetsPane(editor: Editor, modifier: Modifier) {
+fun PresetsPane(editor: Editor, modifier: Modifier, onNewPreset: () -> Unit) {
     val context = LocalContext.current
     val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         editor.importPresets(uris)
@@ -88,7 +98,7 @@ fun PresetsPane(editor: Editor, modifier: Modifier) {
         saving = null
         if (uri != null && preset != null) editor.savePresetFile(preset, uri)
     }
-    var naming by remember { mutableStateOf<Naming?>(null) }
+    var renaming by remember { mutableStateOf<PresetFile?>(null) }
     var deleting by remember { mutableStateOf<PresetFile?>(null) }
     val enabled = editor.canChangePresets
     val importFiles = { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
@@ -97,7 +107,7 @@ fun PresetsPane(editor: Editor, modifier: Modifier) {
         item(key = "header") {
             Row(Modifier.padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(
-                    onClick = { naming = Naming(null, editor.suggestedPresetName()) }, enabled = enabled,
+                    onClick = onNewPreset, enabled = enabled,
                     contentPadding = PaddingValues(horizontal = 12.dp),
                 ) {
                     Icon(Icons.Default.Add, null, Modifier.size(18.dp))
@@ -115,7 +125,7 @@ fun PresetsPane(editor: Editor, modifier: Modifier) {
         if (editor.presets.isEmpty()) {
             item(key = "empty") {
                 Text(
-                    tr("A preset keeps a film, a paper and the Lab settings, to use again on other photos. Save this look with New preset, or import presets made in Negs or spektrafilm."),
+                    tr("Save this photograph’s look with New preset and choose what goes in it, or import presets made in Negs or spektrafilm."),
                     color = Palette.muted, fontSize = 13.sp, lineHeight = 19.sp, textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 28.dp),
                 )
@@ -126,7 +136,7 @@ fun PresetsPane(editor: Editor, modifier: Modifier) {
                 row.forEach { preset ->
                     PresetTile(
                         editor, preset, Modifier.weight(1f),
-                        onRename = { naming = Naming(preset, preset.name) },
+                        onRename = { renaming = preset },
                         onShare = { editor.sharePreset(preset) { context.startActivity(it) } },
                         onSave = { saving = preset; save.launch("${preset.name}.json") },
                         onDelete = { deleting = preset },
@@ -145,18 +155,17 @@ fun PresetsPane(editor: Editor, modifier: Modifier) {
         }
     }
 
-    naming?.let { n ->
+    renaming?.let { preset ->
         NameDialog(
-            title = tr(if (n.preset == null) "New preset" else "Rename preset"),
-            initial = n.name,
-            confirm = tr(if (n.preset == null) "Save" else "Rename"),
-            problem = { editor.presetNameProblem(it, n.preset) },
+            title = tr("Rename preset"),
+            initial = preset.name,
+            confirm = tr("Rename"),
+            problem = { editor.presetNameProblem(it, preset) },
             onDone = { name ->
-                if (n.preset == null) editor.newPreset(name)
-                else if (name != n.preset.name) editor.renamePreset(n.preset, name)
-                naming = null
+                if (name != preset.name) editor.renamePreset(preset, name)
+                renaming = null
             },
-            onCancel = { naming = null },
+            onCancel = { renaming = null },
         )
     }
     deleting?.let { preset ->
@@ -170,9 +179,6 @@ fun PresetsPane(editor: Editor, modifier: Modifier) {
         )
     }
 }
-
-/** A name being chosen: for a new preset ([preset] null) or to rename one. */
-private data class Naming(val preset: PresetFile?, val name: String)
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -191,6 +197,17 @@ private fun PresetTile(
     var menu by remember { mutableStateOf(false) }
     val index = editor.presets.indexOf(preset)
     val catalog = editor.catalog
+    // What one saved from a choice holds; null for a preset of everything.
+    val holds = valid?.includes?.let { includes -> catalog?.let { PresetHolds.of(includes, it.presets) } }
+    val tag = valid?.let { presetTag(holds, it.prep) }
+    // The preset's border, else the photograph's, drawn over the engine's
+    // picture: a change of border renders nothing.
+    val border = valid?.border ?: editor.border
+    val out = editor.outputSize()
+    val framed = valid != null && out != null && border.shown(out.first, out.second)
+    val textureKey = out?.takeIf { framed }?.let { (w, h) -> editor.textureKey(w, h, border, valid?.film ?: editor.edit.film) }
+    val texture = textureKey?.let { editor.tileTextures[it] }
+    LaunchedEffect(textureKey, texture == null) { if (texture == null) textureKey?.let(editor::wantTileTexture) }
 
     Column(
         modifier.combinedClickable(
@@ -201,7 +218,8 @@ private fun PresetTile(
     ) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(1.5f).clip(RoundedCornerShape(5.dp)).background(Palette.field)
-                .then(if (ringed) Modifier.border(2.dp, Palette.accent, RoundedCornerShape(5.dp)) else Modifier),
+                .then(if (ringed) Modifier.border(2.dp, Palette.accent, RoundedCornerShape(5.dp)) else Modifier)
+                .then(if (holds != null) Modifier.semantics { contentDescription = holds.description() } else Modifier),
             contentAlignment = Alignment.Center,
         ) {
             when {
@@ -212,12 +230,25 @@ private fun PresetTile(
                 thumbnail != null -> {
                     val rotation = editor.rotation
                     val image = remember(thumbnail.second, rotation) { editor.turned(thumbnail.second).asImageBitmap() }
-                    Image(
-                        image, preset.name, contentScale = ContentScale.Crop,
-                        alpha = if (thumbnail.first == wanted) 1f else .55f,
-                        modifier = Modifier.fillMaxWidth().aspectRatio(1.5f),
-                    )
+                    val stale = if (thumbnail.first == wanted) 1f else .55f
+                    // A plain picture fills the tile; one in a border shows whole.
+                    if (framed && out != null) {
+                        val bitmap = image.asAndroidBitmap()
+                        Canvas(Modifier.fillMaxSize().alpha(stale)) {
+                            drawPresented(bitmap, CropSettings.Full, 0, out, border, texture)
+                        }
+                    } else {
+                        Image(image, null, contentScale = ContentScale.Crop, alpha = stale, modifier = Modifier.fillMaxSize())
+                    }
                 }
+            }
+            if (tag != null) {
+                Text(
+                    tag, color = Color(0xFFF2EBDD), fontSize = 11.sp, lineHeight = 15.sp, fontStyle = FontStyle.Italic,
+                    fontFamily = FontFamily.Serif, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp)
+                        .background(Color(0xB3000000), RoundedCornerShape(3.dp)).padding(horizontal = 5.dp),
+                )
             }
         }
         Row(verticalAlignment = Alignment.Top) {
@@ -226,13 +257,18 @@ private fun PresetTile(
                     preset.name, fontFamily = FontFamily.Serif, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     color = if (status is PresetStatus.Invalid) Palette.faint else Palette.fg,
                 )
-                valid?.film?.let { film ->
+                // Without its film, what it holds says more than its paper.
+                val first = if (holds != null && !holds.film) holds.summary() else valid?.film?.let { catalog?.stock(it)?.name ?: it }
+                first?.let {
+                    Text(it, color = Palette.muted, fontSize = 11.sp, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                holds?.keeps()?.let {
                     Text(
-                        catalog?.stock(film)?.name ?: film, color = Palette.muted, fontSize = 11.sp,
+                        it, color = Palette.faint, fontSize = 11.sp, lineHeight = 15.sp, fontStyle = FontStyle.Italic,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
-                valid?.paper?.let { paperId ->
+                valid?.paper?.takeIf { holds?.keeps() == null }?.let { paperId ->
                     Text(
                         buildAnnotatedString {
                             if (valid.scan) {

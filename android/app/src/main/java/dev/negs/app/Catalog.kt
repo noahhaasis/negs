@@ -45,8 +45,6 @@ class Catalog(
     val stocks: List<Stock>,
     val defaults: JsonObject,
     val colorFilters: List<ColorFilterGlass>,
-    /** What a preset leaves as it is (presets::KEPT): a preset's tile changes only with these. */
-    val presetKept: List<String> = emptyList(),
     val presets: PresetTable = PresetTable(),
 ) {
     fun stock(id: String) = stocks.firstOrNull { it.id == id }
@@ -132,7 +130,7 @@ class Catalog(
                 joined = strings(result["preset_joined"]),
                 notFromNegative = strings(result["preset_not_from_negative"]),
             )
-            return Catalog(stocks, result["defaults"]!!.jsonObject, filters, strings(result["preset_kept"]), presets)
+            return Catalog(stocks, result["defaults"]!!.jsonObject, filters, presets)
         }
     }
 }

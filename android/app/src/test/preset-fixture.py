@@ -15,7 +15,7 @@ STOCKS = [
     "kodak_portra_400", "kodak_ektachrome_100", "ilford_hp5_plus",
     "kodak_portra_endura", "kodak_supra_endura", "ilford_mgrc_deluxe_grade2",
 ]
-KEYS = ["defaults", "color_filters", "preset_kept", "preset_groups", "preset_joined", "preset_not_from_negative"]
+KEYS = ["defaults", "color_filters", "preset_groups", "preset_joined", "preset_not_from_negative"]
 
 
 def ask(command):

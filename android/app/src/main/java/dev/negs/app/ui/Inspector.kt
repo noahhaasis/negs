@@ -107,14 +107,14 @@ object Inspector {
     }
 
     @Composable
-    fun Content(editor: Editor, tab: String, modifier: Modifier) {
+    fun Content(editor: Editor, tab: String, modifier: Modifier, newPreset: () -> Unit) {
         val catalog = editor.catalog
         if (catalog == null) {
             Box(modifier)
             return
         }
         if (tab == "Presets") {
-            PresetsPane(editor, modifier)
+            PresetsPane(editor, modifier, newPreset)
             return
         }
         val open = remember { mutableStateMapOf<String, Boolean>() }
