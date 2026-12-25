@@ -19,6 +19,7 @@ use crate::histogram::{Histogram, Waveform};
 use crate::inspector_view;
 use crate::json;
 use crate::picture::Picture;
+use crate::preset_sheet::{PresetSheet, SheetInfo};
 use crate::presets::{self, PresetFile, Status as PresetStatus};
 use crate::previews::{self, Previews, Target};
 use crate::session::{CatalogCache, EditorSession, Preferences};
@@ -611,9 +612,9 @@ pub struct Model {
     /// What the engine made of each listed file, by its identity.
     pub preset_status: HashMap<PresetFile, PresetStatus>,
     /// The preset whose name is being edited.
-    pub renaming_preset: Option<PathBuf>,
-    /// New Preset's file while it is first named: Escape removes it.
-    unnamed_preset: Option<PathBuf>,
+    pub preset_sheet: Option<PresetSheet>,
+    /// A preset the sheet has just added, for the list to scroll to.
+    pub preset_added: Option<PathBuf>,
     /// The preset applied last to each photograph, by its file: its tile
     /// has the pencil ring (`appliedPresets`).
     applied_presets: HashMap<PathBuf, PathBuf>,
@@ -814,8 +815,8 @@ impl Model {
             preset_library: presets::Library::default(),
             presets: vec![],
             preset_status: HashMap::new(),
-            renaming_preset: None,
-            unnamed_preset: None,
+            preset_sheet: None,
+            preset_added: None,
             applied_presets: HashMap::new(),
             visible_presets: None,
             previews: Previews::default(),
@@ -1130,7 +1131,12 @@ impl Model {
             }
         }
         self.ready = true;
-        self.check_presets();
+        // A remembered Presets panel was never opened, which lists the folder.
+        if self.inspector_visible && self.pane() == Pane::Presets {
+            self.refresh_presets();
+        } else {
+            self.check_presets();
+        }
         if self.status == "Starting…" {
             self.status.clear();
         }
@@ -1927,8 +1933,15 @@ impl Model {
                 film: json::string(&result["film"]).into(),
                 paper: json::string(&result["paper"]).into(),
                 scan: json::boolean(&result["params"]["io"]["scan_film"]),
+                prep: json::boolean(&result["prep"]),
+                includes: Some(result["includes"].clone()).filter(|v| v.is_object()),
+                border: Some(result["border"].clone()).filter(Value::is_object).and_then(|v| serde_json::from_value(v).ok()),
+                white_balance: {
+                    let takes_it = result["takes"].as_array().is_some_and(|a| a.iter().any(|p| json::string(p).starts_with("io.raw_white_balance.")));
+                    if takes_it { result["params"]["io"]["raw_white_balance"].clone() } else { Value::Null }
+                },
+                takes: result["takes"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_owned)).collect(),
                 text,
-                white_balance: result["params"]["io"]["raw_white_balance"].clone(),
             },
             Err(error) => PresetStatus::Invalid(format!("{error:#}")),
         };
@@ -1936,9 +1949,11 @@ impl Model {
         self.mark(dirty::PRESETS);
     }
 
-    /// The film, paper and Lab settings of a preset, as one undo step. The
-    /// photograph's own settings stay: Image Size, rotation, crop, border,
-    /// output encoding, the preview limit and the Post tab.
+    /// The film, paper and Lab settings of a preset, its Prep sliders and
+    /// CAT16 when the file has them, as one undo step; of a preset saved from
+    /// a choice of settings, only those, with its border. The photograph's own
+    /// settings stay: Image Size, rotation, crop, output encoding, the preview
+    /// limit, the Prep exposure and the Post tab.
     pub fn apply_preset(&mut self, preset: &PresetFile) {
         if !self.can_change_presets() {
             return;
@@ -1957,7 +1972,8 @@ impl Model {
     fn request_preset(&mut self, preset: PathBuf, text: String, attempt: u32) {
         let Some(engine) = self.engine.clone() else { return };
         let snapshot = self.state.clone();
-        let command = json!({"command": "preset_import", "text": text, "params": snapshot.params});
+        let command = json!({"command": "preset_import", "text": text, "params": snapshot.params,
+            "film": snapshot.film, "paper": snapshot.paper});
         engine.request(command, engine::timeout_for("preset_import"), move |result| {
             host::post(move |model: &mut Model| model.preset_imported(preset, text, snapshot, attempt, result));
         });
@@ -1991,6 +2007,9 @@ impl Model {
         next.film = film;
         next.paper = paper;
         next.params = result["params"].clone();
+        if let Ok(border) = serde_json::from_value(result["border"].clone()) {
+            next.border = border;
+        }
         // On a negative a preset brings the look and the paper, never how it's read.
         let next = crate::negative::keeping_negative(&next, &self.state);
         self.apply(next, format!("Apply Preset “{name}”"));
@@ -2001,19 +2020,62 @@ impl Model {
         self.mark(dirty::STATUS | dirty::PRESETS);
     }
 
-    /// Saves the film, paper and Lab settings as a new preset, named after
-    /// the film, at the end of the list, and starts renaming it.
+    /// Opens the sheet that saves the settings as they are now as a preset,
+    /// with a name suggested after the film.
     pub fn new_preset(&mut self) {
-        if !self.can_change_presets() {
+        if !self.can_change_presets() || self.preset_sheet.is_some() {
             return;
         }
         self.show_pane(Pane::Presets);
+        let taken = self.presets.iter().map(|p| presets::name::key(&p.name())).collect();
+        let suggested = presets::name::unique(&presets::name::from_file_name(&self.film_name()), &taken);
+        let params = &self.state.params;
+        let shown_on = if state::lab_scan_active(params) {
+            Some(state::lab_scanner_name(state::lab_scanner_id(params)).to_string())
+        } else {
+            (!json::boolean(self.value("io.scan_film"))).then(|| self.paper_name())
+        };
+        let info = SheetInfo {
+            catalog: &self.catalog,
+            film_name: self.film_name(),
+            shown_on,
+            remembered: self.prefs.preset_groups.as_deref(),
+        };
+        self.preset_sheet = Some(PresetSheet::new(suggested, &self.inspector_facts(), info));
+        self.mark(dirty::PRESETS | dirty::LAYOUT);
+    }
+
+    pub fn cancel_preset_sheet(&mut self) {
+        self.preset_sheet = None;
+        self.mark(dirty::PRESETS | dirty::LAYOUT);
+    }
+
+    /// The sheet's Save: what it ticks, under `name`, at the end of the list.
+    /// The sheet stays for a name it can't take.
+    pub fn save_preset(&mut self, name: &str) {
+        let Some(sheet) = &self.preset_sheet else { return };
+        if !sheet.can_save() {
+            return;
+        }
+        let name = name.trim().to_string();
+        let problem = presets::name::problem(&name).or_else(|| {
+            let taken = self.presets.iter().any(|p| presets::name::key(&p.name()) == presets::name::key(&name));
+            taken.then(|| format!("A preset named “{name}” already exists."))
+        });
+        if let Some(problem) = problem {
+            if let Some(sheet) = &mut self.preset_sheet {
+                sheet.error = Some(problem);
+            }
+            return self.mark(dirty::PRESETS);
+        }
         let Some(engine) = self.engine.clone() else { return };
-        let name = presets::name::from_file_name(&self.film_name());
-        let command = json!({"command": "preset_export", "film": self.state.film, "paper": self.state.paper, "params": self.state.params});
-        engine.request(command, engine::timeout_for("preset_export"), move |result| {
+        let Some(sheet) = self.preset_sheet.take() else { return };
+        self.prefs.preset_groups = Some(sheet.remembered());
+        self.prefs.save();
+        engine.request(sheet.command(), engine::timeout_for("preset_export"), move |result| {
             host::post(move |model: &mut Model| model.preset_exported(name, result));
         });
+        self.mark(dirty::PRESETS | dirty::LAYOUT);
     }
 
     fn preset_exported(&mut self, name: String, result: Result<(u64, Value)>) {
@@ -2023,9 +2085,10 @@ impl Model {
         });
         match added {
             Ok(file) => {
+                self.status = format!("Saved “{}”", file.name());
                 self.refresh_presets();
-                self.unnamed_preset = Some(file.path.clone());
-                self.renaming_preset = Some(file.path);
+                self.preset_added = Some(file.path);
+                self.mark(dirty::STATUS | dirty::PRESETS);
             }
             Err(error) => self.report(&error),
         }
@@ -2106,22 +2169,6 @@ impl Model {
         self.refresh_presets();
     }
 
-    /// Escape while naming: keeps the old name, or removes the preset New
-    /// Preset just made.
-    pub fn cancel_rename(&mut self, preset: &PresetFile) {
-        self.renaming_preset = None;
-        self.mark(dirty::PRESETS);
-        if self.unnamed_preset.as_ref() != Some(&preset.path) {
-            return;
-        }
-        self.unnamed_preset = None;
-        self.forget_applied(&preset.path);
-        if let Err(error) = self.preset_library.delete(preset) {
-            self.report(&error);
-        }
-        self.refresh_presets();
-    }
-
     /// The preset applied last to the photograph on screen, if it's listed.
     pub fn applied_preset(&self) -> Option<&PathBuf> {
         self.source.as_ref().and_then(|s| self.applied_presets.get(s))
@@ -2141,11 +2188,7 @@ impl Model {
     }
 
     pub fn rename_preset(&mut self, preset: &PresetFile, name: &str) {
-        self.renaming_preset = None;
         self.mark(dirty::PRESETS);
-        if self.unnamed_preset.as_ref() == Some(&preset.path) {
-            self.unnamed_preset = None;
-        }
         if name == preset.name() {
             return;
         }
@@ -2744,26 +2787,69 @@ impl Model {
         }
         let checking = self.presets.iter().any(|p| matches!(self.preset_status.get(p), None | Some(PresetStatus::Checking)));
         if self.preset_thumbnails_shown() && !checking {
-            let kept: Option<Vec<String>> = self.catalog["preset_kept"].as_array().map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_owned)).collect());
             let visible = self.visible_presets.clone().unwrap_or(0..0);
-            let valid: Vec<(&PresetFile, &str, &Value)> = self
+            let valid: Vec<(&PresetFile, &str, &Value, &PresetStatus)> = self
                 .presets
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| visible.contains(i))
                 .map(|(_, p)| p)
                 .filter_map(|p| match self.preset_status.get(p) {
-                    Some(PresetStatus::Valid { text, white_balance, .. }) => Some((p, text.as_str(), white_balance)),
+                    Some(status @ PresetStatus::Valid { text, white_balance, .. }) => Some((p, text.as_str(), white_balance, status)),
                     _ => None,
                 })
                 .collect();
             let photo = state.value("io.raw_white_balance");
-            for (preset, text, _) in previews::render_order(valid, self.is_raw, |p| Some(p.2.clone()), photo) {
+            let kept_white_balance = |p: &(&PresetFile, &str, &Value, &PresetStatus)| (!p.2.is_null()).then(|| p.2.clone());
+            for (preset, text, _, status) in previews::render_order(valid, self.is_raw, kept_white_balance, photo) {
                 let command = previews::preset_command(text, &state, source, generation);
-                wanted.push((Target::Preset(preset.path.clone()), previews::preset_key(&command, kept.as_deref(), generation), command));
+                let replaced = self.preset_replaces(status, &state);
+                wanted.push((Target::Preset(preset.path.clone()), previews::preset_key(&command, &replaced, generation), command));
             }
         }
         wanted
+    }
+
+    /// What of `state` a preset's thumbnail can't depend on: the params
+    /// applying it overwrites, and the film and paper it brings.
+    fn preset_replaces(&self, status: &PresetStatus, state: &EditState) -> previews::Replaced {
+        let PresetStatus::Valid { film, paper, includes, takes, .. } = status else { return Default::default() };
+        let includes = includes.as_ref();
+        let brings = |key: &str| includes.is_none_or(|i| i[key] == Value::Bool(true));
+        let under = |path: &str, prefix: &str| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+        let mut params = takes.clone();
+        if crate::negative::is_negative(state) {
+            // It keeps its film and how it's read, and its Prep. The paper
+            // decides whether it's balanced anew, and the lab scanner how.
+            let kept = self.catalog["preset_kept_negative"].as_array();
+            let kept: Vec<&str> = kept.into_iter().flatten().filter_map(Value::as_str).chain(["prep", "lab_scan.active", crate::negative::LAB_AUTO]).collect();
+            params.retain(|path| !kept.iter().any(|kept| under(path, kept)));
+            return previews::Replaced { params, film: false, paper: false };
+        }
+        let (film_brought, paper_brought) = (brings("film"), brings("paper"));
+        // Another film or paper brings its own presets where the choice
+        // doesn't say (`presets::apply_on`); a whole preset takes them all.
+        if let Some(includes) = includes {
+            let unticked: Vec<&str> = includes
+                .as_object()
+                .into_iter()
+                .flat_map(|groups| groups.values())
+                .filter_map(|group| group["except"].as_array())
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let mut reset: Vec<String> = vec![];
+            if film_brought && *film != state.film {
+                reset.push(crate::edits::FILM_DEVELOPMENT.into());
+                reset.extend(state::DIR_HALATION_STOCK_PATHS.iter().map(|p| p.to_string()));
+                reset.extend(state::GRAIN_STOCK_FIELDS.iter().map(|f| format!("film_render.grain.{f}")));
+            }
+            if paper_brought && *paper != state.paper {
+                reset.push(crate::edits::PRINT_DEVELOPMENT.into());
+            }
+            params.extend(reset.into_iter().filter(|path| !unticked.iter().any(|u| under(path, u) || under(u, path))));
+        }
+        previews::Replaced { params, film: film_brought, paper: paper_brought }
     }
 
     /// Dims or blanks out-of-date thumbnails, and asks the engine for the
@@ -5207,6 +5293,7 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod preset_tests {
     use super::*;
+    use crate::preset_sheet::{Section, Tick};
     use std::sync::mpsc;
 
     struct Live {
@@ -5255,7 +5342,8 @@ mod preset_tests {
         /// What the panel does on a click, with the helper's answer.
         fn apply(&mut self, name: &str, text: &str) -> Result<()> {
             let snapshot = self.model.state.clone();
-            let result = ask(&self.engine, json!({"command": "preset_import", "text": text, "params": snapshot.params}))?;
+            let result = ask(&self.engine, json!({"command": "preset_import", "text": text, "params": snapshot.params,
+                "film": snapshot.film, "paper": snapshot.paper}))?;
             self.model.preset_imported(name.into(), text.into(), snapshot, 0, Ok((0, result)));
             match self.model.error.take() {
                 Some(error) => Err(anyhow!(error)),
@@ -5263,10 +5351,28 @@ mod preset_tests {
             }
         }
 
-        fn export(&self) -> String {
-            let state = &self.model.state;
-            let result = ask(&self.engine, json!({"command": "preset_export", "film": state.film, "paper": state.paper, "params": state.params})).unwrap();
+        /// The New Preset sheet as it opens, `ticked`, and saved.
+        fn export_with(&mut self, ticked: impl FnOnce(&mut PresetSheet)) -> String {
+            self.model.cancel_preset_sheet();
+            self.model.new_preset();
+            let mut sheet = self.model.preset_sheet.take().expect("the sheet opens");
+            ticked(&mut sheet);
+            let result = ask(&self.engine, sheet.command()).unwrap();
             result["text"].as_str().unwrap().to_owned()
+        }
+
+        /// With everything ticked.
+        fn export(&mut self) -> String {
+            self.export_with(|sheet| sheet.set_all(true))
+        }
+
+        /// What the panel does with a file it lists.
+        fn check(&mut self, name: &str, text: &str) -> PresetFile {
+            let file = self.model.preset_library.add(text.as_bytes(), name).unwrap();
+            self.model.refresh_presets();
+            let result = ask(&self.engine, json!({"command": "preset_import", "text": text}));
+            self.model.preset_checked(file.clone(), text.to_owned(), result.map(|v| (0, v)));
+            file
         }
     }
 
@@ -5313,6 +5419,157 @@ mod preset_tests {
     }
 
     #[test]
+    fn prep_and_cat16_travel_with_a_preset_and_apply_as_one_undo_step() {
+        let Some(mut live) = live("prep") else { return };
+        let model = &mut live.model;
+        model.set("prep.highlights", json!(-40));
+        model.set("prep.shadows", json!(25));
+        model.set("settings.use_cat16", json!(false));
+        // Prep starts unticked: the sheet as it opens leaves it out.
+        let without = live.export_with(|_| {});
+        assert!(serde_json::from_str::<Value>(&without).unwrap().get("prep").is_none());
+        let with = live.export_with(|sheet| sheet.toggle(Section::Prep));
+
+        // Another photograph, with its own Prep and matched exposure.
+        let model = &mut live.model;
+        for (path, value) in [("prep.highlights", json!(10)), ("prep.shadows", json!(0)), ("prep.contrast", json!(30)),
+            (state::PREP_EXPOSURE, json!(0.7)), ("settings.use_cat16", json!(true))] {
+            model.set(path, value);
+        }
+        model.state.brightness_match = Some(state::BrightnessMatch { ev: Some(0.4), ..Default::default() });
+        model.replace_state(model.state.clone());
+        let before = model.state.clone();
+        let steps = model.undo.undo.len();
+        let prep = |m: &Model, path: &str| json::number(m.value(path));
+
+        live.apply("Tone", &with).unwrap();
+        let model = &mut live.model;
+        assert_eq!(prep(model, "prep.highlights"), -40.0);
+        assert_eq!(prep(model, "prep.shadows"), 25.0);
+        assert_eq!(prep(model, "prep.contrast"), 0.0, "everything else at its default");
+        assert!((prep(model, state::PREP_EXPOSURE) - 0.7).abs() < 1e-6, "the photograph's exposure stays");
+        assert_eq!(model.state.brightness_match.as_ref().and_then(|m| m.ev), Some(0.4));
+        assert!((model.exposure_offset() - 0.3).abs() < 1e-6);
+        assert_eq!(model.value("settings.use_cat16"), &json!(false));
+        assert_eq!(model.undo.undo.len(), steps + 1);
+        model.perform_undo();
+        assert_eq!(model.state, before);
+
+        // Without Prep the photograph's stays; CAT16 still comes, with Scan.
+        live.apply("Look", &without).unwrap();
+        let model = &mut live.model;
+        assert_eq!(prep(model, "prep.highlights"), 10.0);
+        assert_eq!(prep(model, "prep.contrast"), 30.0);
+        assert_eq!(model.value("settings.use_cat16"), &json!(false));
+
+        // The list knows which file carries Prep.
+        for (text, name, carries) in [(&with, "Tone", true), (&without, "Look", false)] {
+            let file = live.check(name, text);
+            assert!(matches!(live.model.preset_status.get(&file), Some(PresetStatus::Valid { prep, .. }) if *prep == carries), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_preset_applies_only_what_it_holds_with_its_border() {
+        let Some(mut live) = live("chosen") else { return };
+        let model = &mut live.model;
+        model.choose_film("kodak_portra_400");
+        model.set("camera.lens_blur_um", json!(6.0));
+        model.set("camera.exposure_compensation_ev", json!(1.0));
+        model.set_border(|b| (b.enabled, b.color) = (true, BorderColor::BLACK), "Change Border");
+        // Lens blur and the border, nothing else.
+        let text = live.export_with(|sheet| {
+            sheet.set_all(false);
+            sheet.toggle(Section::Lab);
+            sheet.toggle_rest(Section::Lab);
+            let exposure = sheet.groups.iter().find(|g| g.section == Section::Lab).unwrap().rows.iter().position(|r| r.title == "Exposure compensation");
+            sheet.toggle_row(Section::Lab, exposure.unwrap());
+            sheet.toggle(Section::Border);
+        });
+        let model = &mut live.model;
+        model.choose_film("kodak_ektar_100");
+        model.set("camera.lens_blur_um", json!(0.0));
+        model.set("camera.exposure_compensation_ev", json!(-0.5));
+        model.set_border(|b| b.enabled = false, "Change Border");
+        let before = model.state.clone();
+        let steps = model.undo.undo.len();
+
+        live.apply("Soft", &text).unwrap();
+        let model = &mut live.model;
+        assert_eq!((model.state.film.as_str(), model.state.paper.as_str()), ("kodak_ektar_100", before.paper.as_str()));
+        assert_eq!(json::number(model.value("camera.lens_blur_um")), 6.0);
+        assert_eq!(model.value("camera.exposure_compensation_ev"), &json!(-0.5));
+        assert!(model.state.border.enabled);
+        assert_eq!(model.state.border.color, BorderColor::BLACK);
+        assert_eq!(model.undo.undo.len(), steps + 1);
+        model.perform_undo();
+        assert_eq!(model.state, before);
+
+        // Its tile depends on the film and everything but the lens blur.
+        let file = live.check("Soft", &text);
+        let model = &mut live.model;
+        let status = model.preset_status.get(&file).unwrap();
+        assert!(matches!(status, PresetStatus::Valid { includes: Some(_), border: Some(_), prep: false, .. }));
+        let replaced = model.preset_replaces(status, &model.state);
+        assert_eq!(replaced, previews::Replaced { params: vec!["camera.lens_blur_um".into()], film: false, paper: false });
+    }
+
+    #[test]
+    fn a_preset_on_a_negative_keeps_how_its_read_and_its_tile_follows_that() {
+        let Some(mut live) = live("chosen-negative") else { return };
+        let text = live.export();
+        let file = live.check("All", &text);
+        let model = &mut live.model;
+        let status = model.preset_status.get(&file).unwrap().clone();
+        let scene = model.preset_replaces(&status, &model.state);
+        assert!(scene.film && scene.paper);
+        for path in ["enlarger.print_exposure", "io.raw_white_balance.mode", "lab_scan.keys.d", "io.scan_film"] {
+            assert!(scene.params.iter().any(|p| p == path), "{path}");
+        }
+        let mut negative = model.state.clone();
+        json::set(&mut negative.params, crate::negative::ROUTE_PATH, json!(crate::negative::ROUTE));
+        let replaced = model.preset_replaces(&status, &negative);
+        assert!(!replaced.film && !replaced.paper);
+        for path in ["enlarger.print_exposure", "enlarger.m_filter_shift", "io.raw_white_balance.mode", "film_render.base.cyan", "lab_scan.keys.d",
+            "io.scan_film", "lab_scan.active"]
+        {
+            assert!(!replaced.params.iter().any(|p| p == path), "{path}");
+        }
+        assert!(replaced.params.iter().any(|p| p == "camera.lens_blur_um"));
+    }
+
+    #[test]
+    fn the_sheet_saves_under_a_free_name_and_remembers_its_groups() {
+        let Some(mut live) = live("sheet") else { return };
+        live.model.preset_library.add(DOUBLE_X.as_bytes(), "Mine").unwrap();
+        live.model.refresh_presets();
+        live.model.new_preset();
+        let film = live.model.film_name();
+        assert_eq!(live.model.preset_sheet.as_ref().unwrap().suggested, film);
+        // Cancel remembers nothing.
+        live.model.preset_sheet.as_mut().unwrap().set_all(false);
+        live.model.cancel_preset_sheet();
+        assert_eq!((live.model.preset_sheet.is_none(), &live.model.prefs.preset_groups), (true, &None));
+        // Nothing ticked: Save does nothing.
+        live.model.new_preset();
+        live.model.preset_sheet.as_mut().unwrap().set_all(false);
+        live.model.save_preset("New");
+        assert!(live.model.preset_sheet.is_some() && live.model.prefs.preset_groups.is_none());
+        live.model.preset_sheet.as_mut().unwrap().toggle(Section::Scan);
+        for (name, problem) in [("  ", "Enter a name."), ("mine", "A preset named “mine” already exists."), ("a/b", "can’t contain")] {
+            live.model.save_preset(name);
+            let error = live.model.preset_sheet.as_ref().unwrap().error.clone().unwrap();
+            assert!(error.contains(problem), "{error}");
+        }
+        live.model.save_preset(" Scan look ");
+        assert!(live.model.preset_sheet.is_none());
+        assert_eq!(live.model.prefs.preset_groups, Some(vec!["scan".to_string()]));
+        live.model.new_preset();
+        let sheet = live.model.preset_sheet.as_ref().unwrap();
+        assert_eq!(sheet.groups.iter().filter(|g| g.tick() == Tick::On).map(|g| g.section).collect::<Vec<_>>(), [Section::Scan]);
+    }
+
+    #[test]
     fn a_film_change_after_a_preset_brings_back_the_films_own_presets() {
         let Some(mut live) = live("films") else { return };
         let stock_paths: Vec<String> = state::DIR_HALATION_STOCK_PATHS
@@ -5355,33 +5612,23 @@ mod preset_tests {
     }
 
     #[test]
-    fn new_preset_saves_the_settings_and_escape_removes_it() {
+    fn a_saved_preset_joins_the_list_and_reads_back() {
         let Some(mut live) = live("new") else { return };
         live.apply("Double-X", DOUBLE_X).unwrap();
         live.model.preset_library.add(DOUBLE_X.as_bytes(), "Double-X").unwrap();
+        live.model.refresh_presets();
         let text = live.export();
         let name = presets::name::from_file_name(&live.model.film_name());
         live.model.preset_exported(name.clone(), Ok((0, json!({"text": text}))));
         let saved = live.model.presets.last().cloned().unwrap();
         assert_eq!(saved.name(), name);
-        assert_eq!(live.model.renaming_preset.as_ref(), Some(&saved.path));
+        assert_eq!(live.model.preset_added.as_ref(), Some(&saved.path));
+        assert_eq!(live.model.status, format!("Saved “{name}”"));
         // It reads back as the same stocks.
         let check = ask(&live.engine, json!({"command": "preset_import", "text": presets::text(&std::fs::read(&saved.path).unwrap()).unwrap()})).unwrap();
         assert_eq!((check["film"].as_str(), check["paper"].as_str()), (Some("kodak_doublex"), Some("kodak_2302")));
-        // Escape while naming it removes it again.
         let model = &mut live.model;
-        model.cancel_rename(&saved);
-        assert_eq!(model.presets.iter().map(PresetFile::name).collect::<Vec<_>>(), ["Double-X"]);
-        assert!(!saved.path.exists());
-
-        // Enter keeps it, under the typed name; Escape on it later only stops renaming.
-        model.preset_exported(name, Ok((0, json!({"text": text}))));
-        let kept = model.presets.last().cloned().unwrap();
-        model.rename_preset(&kept, "Mine");
-        let mine = model.presets.iter().find(|p| p.name() == "Mine").cloned().unwrap();
-        model.renaming_preset = Some(mine.path.clone());
-        model.cancel_rename(&mine);
-        assert!(model.renaming_preset.is_none() && mine.path.exists());
+        model.rename_preset(&saved, "Mine");
         // Dragging the last row to the top is remembered.
         let order = vec![model.presets[1].clone(), model.presets[0].clone()];
         model.move_presets(order);

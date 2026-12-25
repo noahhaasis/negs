@@ -74,8 +74,10 @@ reads, bit for bit: the Prep settings, both exposures before it, the input
 decoding and the frame size. Lab edits that change none of those (print
 exposure, filters, grain, …) skip Prep entirely.
 
-Prep values are saved with the photograph's session and undo history. Film/Lab
-presets preserve the photograph's existing Prep, just as they preserve Post.
+Prep values are saved with the photograph's session and undo history. A preset
+keeps the photograph's Prep unless it was saved with the tone and colour sliders;
+then it replaces those eight, never the exposure
+([presets](presets-design.md#what-a-preset-carries)).
 Film-look LUT export excludes Prep because it is image-specific and spatial.
 
 ## Highlights

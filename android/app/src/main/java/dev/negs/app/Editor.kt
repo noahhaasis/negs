@@ -1395,8 +1395,9 @@ class Editor(app: Application) : AndroidViewModel(app) {
     /*
      * The presets in the app's folder (macOS Presets pane, docs/presets-design.md):
      * Python spektrafilm GUI-state files, in desktop's format and the web's
-     * links. Applying one sets the film, paper and Lab settings; Prep, the
-     * crop, rotation, border and Post stay (presets::KEPT).
+     * links. Applying one sets the film, paper and Lab settings (or just what
+     * it says it includes, with its border); the crop, rotation and Post stay
+     * (presets::KEPT).
      */
     private val presetLibrary by lazy { PresetLibrary(File(context.filesDir, "presets")) }
     /** One change to the folder at a time. */
@@ -1442,13 +1443,15 @@ class Editor(app: Application) : AndroidViewModel(app) {
         if (catalog?.stock(film) == null || catalog?.stock(paper) == null) {
             throw PresetError(tr("This version of Negs doesn’t have the preset’s film or paper."))
         }
-        return PresetStatus.Valid(film, paper, r["params"].at("io.scan_film").bool() == true, text)
+        return PresetStatus.Valid(film, paper, r["params"].at("io.scan_film").bool() == true, text, r["includes"] is JsonObject)
     }
 
     /**
-     * The film, paper and Lab settings of [preset] (macOS EditorModel.applyPreset).
-     * The engine keeps what a preset doesn't carry from the params it's
-     * given; asked again if they changed while it answered.
+     * The film, paper and Lab settings of [preset] (macOS EditorModel.applyPreset),
+     * and its Prep sliders and CAT16 when the file has them; of one saved from
+     * a choice of settings, only those, and its border. The engine keeps the
+     * rest from the film, paper and params it's given; asked again if they
+     * changed while it answered.
      */
     fun applyPreset(preset: PresetFile) {
         if (!canChangePresets) return
@@ -1460,6 +1463,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
                     val r = engine.call("preset_import", buildJsonObject {
                         put("text", status.text)
                         put("params", snapshot.params)
+                        put("film", snapshot.film)
+                        put("paper", snapshot.paper)
                     })
                     if (edit != snapshot) return@repeat
                     val film = r["film"].text()!!
@@ -1467,8 +1472,10 @@ class Editor(app: Application) : AndroidViewModel(app) {
                     if (catalog?.stock(film) == null || catalog?.stock(paper) == null) {
                         throw PresetError(tr("This version of Negs doesn’t have the preset’s film or paper."))
                     }
+                    val presetBorder = (r["border"] as? JsonObject)?.let(BorderSettings::fromPreset)
                     withUndo {
                         edit = Edit(film, paper, r["params"] as JsonObject)
+                        presetBorder?.let { border = it }
                     }
                     changed()
                     appliedPreset = PresetName.key(preset.name)
@@ -1688,7 +1695,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
     fun presetTileKey(preset: PresetFile): String? {
         val photo = photo ?: return null
         val status = presetStatus[preset] as? PresetStatus.Valid ?: return null
-        val kept = catalog?.presetKept.orEmpty().map { edit.params.at(it) }
+        // A preset saved from a choice of settings lets the photograph's others through.
+        val kept = if (status.chosen) listOf(edit.film, edit.paper, edit.params) else catalog?.presetKept.orEmpty().map { edit.params.at(it) }
         return listOf(photo.generation, crop.rect, crop.angle, kept, status.text.length, status.text.hashCode()).toString()
     }
 

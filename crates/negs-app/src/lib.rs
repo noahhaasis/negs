@@ -35,6 +35,7 @@ pub mod photo_date;
 pub mod photo_facts;
 pub mod picture;
 pub mod platform;
+pub mod preset_sheet;
 pub mod presets;
 pub mod previews;
 pub mod rendered_preview;

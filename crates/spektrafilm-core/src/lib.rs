@@ -25,6 +25,7 @@ pub mod params;
 pub mod pipeline;
 pub mod post;
 pub mod prep;
+pub mod preset_selection;
 pub mod presets;
 pub mod print_balance;
 pub mod print_morph;

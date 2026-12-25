@@ -12,11 +12,12 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, ease_out_quint, prelude::FluentBuilder, px,
+    Animation, AnimationExt, AnyElement, Context, Div, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, div, ease_out_quint, prelude::FluentBuilder, px,
 };
 
 use crate::NegsApp;
+use crate::theme_gpui::GpuiTheme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -209,24 +210,7 @@ pub fn render(app: &NegsApp, _window: &mut Window, cx: &mut Context<NegsApp>) ->
     let alert = &request.alert;
     let (title_font, title_size) = theme.serif_spec(20.0, 600.0, false);
     let (detail_font, detail_size) = theme.serif_spec(16.0, 400.0, true);
-    let mut card = div()
-        .id(("alert-card", request.serial as usize))
-        .w(px(WIDTH))
-        .max_w_full()
-        .flex()
-        .flex_col()
-        .bg(theme.panel)
-        .border_1()
-        .border_color(theme.line)
-        .rounded(px(10.0))
-        .shadow(vec![
-            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.7 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(18.0)), blur_radius: px(50.0), spread_radius: px(0.0) },
-            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.5 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(3.0)), blur_radius: px(10.0), spread_radius: px(0.0) },
-        ])
-        .pt(px(22.0))
-        .pb(px(20.0))
-        .px(px(26.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    let mut card = sheet_card(theme, ("alert-card", request.serial as usize))
         .child(div().font(title_font).text_size(px(title_size)).line_height(px(title_size + 5.0)).text_color(theme.paper).child(SharedString::from(alert.title.clone())))
         .when_some(alert.detail.clone(), |d, detail| {
             d.child(div().pt(px(8.0)).font(detail_font).text_size(px(detail_size)).line_height(px(detail_size + 6.0)).text_color(theme.label).child(detail))
@@ -277,47 +261,78 @@ pub fn render(app: &NegsApp, _window: &mut Window, cx: &mut Context<NegsApp>) ->
         });
     }
     card = card.child(buttons);
-    let card: AnyElement = if crate::motion::reduced() {
-        card.into_any_element()
-    } else {
-        card.with_animation(("alert-in", request.serial as usize), Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()), |card, k| {
-            card.mt(px(-40.0 * (1.0 - k))).opacity(k)
-        })
-        .into_any_element()
-    };
-    let (dim_hex, dim_alpha) = theme.tokens.dimming();
-    Some(
-        div()
-            .id("alert-cover")
-            .absolute()
-            .top(px(crate::titlebar::TITLEBAR_HEIGHT))
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .items_center()
-            .pt(px(GAP))
-            .px(px(16.0))
-            .bg(crate::theme_gpui::hex_alpha(dim_hex, dim_alpha))
-            .occlude()
-            // It takes the clicks meant for what's under it.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(card)
-            .into_any_element(),
-    )
+    let card = slide_in(card, ("alert-in", request.serial as usize));
+    Some(sheet_cover(theme, "alert-cover").child(card).into_any_element())
 }
 
-/// The default button: outlined in `dim`, its words in 650, and ↩.
+/// A sheet's card, 440 wide in the inspector's colours.
+pub(crate) fn sheet_card(theme: &GpuiTheme, id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(WIDTH))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.line)
+        .rounded(px(10.0))
+        .shadow(vec![
+            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.7 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(18.0)), blur_radius: px(50.0), spread_radius: px(0.0) },
+            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.5 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(3.0)), blur_radius: px(10.0), spread_radius: px(0.0) },
+        ])
+        .pt(px(22.0))
+        .pb(px(20.0))
+        .px(px(26.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+/// The card dropping from under the title bar as it appears.
+pub(crate) fn slide_in(card: Stateful<Div>, id: impl Into<ElementId>) -> AnyElement {
+    if crate::motion::reduced() {
+        card.into_any_element()
+    } else {
+        card.with_animation(id, Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()), |card, k| card.mt(px(-40.0 * (1.0 - k))).opacity(k))
+            .into_any_element()
+    }
+}
+
+/// What a sheet lies on: the window below the title band, dimmed.
+pub(crate) fn sheet_cover(theme: &GpuiTheme, id: &'static str) -> Stateful<Div> {
+    let (dim_hex, dim_alpha) = theme.tokens.dimming();
+    div()
+        .id(id)
+        .absolute()
+        .top(px(crate::titlebar::TITLEBAR_HEIGHT))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt(px(GAP))
+        .px(px(16.0))
+        .bg(crate::theme_gpui::hex_alpha(dim_hex, dim_alpha))
+        .occlude()
+        // It takes the clicks meant for what's under it.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+}
+
 fn default_button(app: &NegsApp, i: usize, title: &str, cx: &mut Context<NegsApp>) -> AnyElement {
-    let theme = &app.theme;
+    default_look(&app.theme, ("alert-button", i), title)
+        .on_click(cx.listener(move |this, _, _w, cx| this.answer_alert(i, cx)))
+        .into_any_element()
+}
+
+/// The default button's look: outlined in `dim`, its words in 650, and ↩.
+pub(crate) fn default_look(theme: &GpuiTheme, id: impl Into<ElementId>, title: &str) -> Stateful<Div> {
     let (font, size) = theme.serif_spec(13.5, 650.0, false);
     let (hover_bg, press_bg) = (theme.paper.opacity(0.04), theme.paper.opacity(0.09));
     div()
-        .id(("alert-button", i))
+        .id(id)
         .h(px(23.0))
         .min_w(px(52.0))
         .px(px(12.0))
@@ -335,8 +350,6 @@ fn default_button(app: &NegsApp, i: usize, title: &str, cx: &mut Context<NegsApp
         .whitespace_nowrap()
         .child(div().font(font).text_size(px(size)).text_color(theme.paper).child(SharedString::from(title.to_string())))
         .child(div().font(theme.ui_font(gpui::FontWeight::NORMAL)).text_size(px(10.5)).text_color(theme.dim).child("↩"))
-        .on_click(cx.listener(move |this, _, _w, cx| this.answer_alert(i, cx)))
-        .into_any_element()
 }
 
 #[cfg(test)]

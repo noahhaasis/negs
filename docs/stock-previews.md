@@ -105,10 +105,11 @@ calibration from ~140 ms to ~45 ms, which also makes ordinary film changes faste
 - Request: the same `thumbnail` command plus `"preset": "<the preset file's text>"`, with the
   current `film`, `paper` and `params`. The helper applies the preset over them exactly as
   `preset_import` does (the preset's film and paper replace `film` and `paper`).
-- **Tile key:** a preset replaces every setting except `presets::KEPT`, so key the tile on
-  the request with `params` cut down to those paths and without `film`/`paper`. Lab edits
-  then leave preset tiles alone. The catalog lists the paths as `preset_kept`; with an older
-  helper that lacks it, key on everything.
+- **Tile key:** key the tile on the request without what the preset overwrites
+  (`preset_import`'s `takes`, and `film`/`paper` unless a chosen preset leaves them out), so
+  Lab edits to settings it sets leave the tile alone. On a negative nothing of `preset_kept_negative`
+  or Prep is left out, and film and paper stay in the key. The GPUI app draws the border over the
+  tile, so it isn't in the key.
 - On a RAW, a preset whose **white balance** differs from the photograph's needs its own
   decode (~1.5 s for 60 MP). Only the effective white balance counts (temperature and tint
   only in Custom mode, `RawWhiteBalance::effective`). The helper keeps one copy per white

@@ -91,7 +91,10 @@ The emulator must be 35.x or newer for the API 35 image (31.2 boot-looped).
 - Favourites: web's defaults, star or long-press a tile, kept in prefs.
 - Presets: Import… (several files; one refused with the engine's reason),
   tiles with the photo developed through each, tap to apply (film, paper,
-  Lab; Prep kept, so the brightness match re-solves), New preset named
+  Lab, and the Prep sliders if the file carries them; the Prep exposure stays,
+  and the brightness match re-solves; one saved from a
+  [choice of settings](presets-design.md#choosing-what-a-preset-saves) changes only those and
+  brings its border; the app has no chooser), New preset named
   after the film (clashes refused case-insensitively, keyboard Done saves),
   Rename, Move earlier/later, Delete, Share… (the file plus a web link; the
   link decodes with web/presets.js), a web link shared to Negs, a preset

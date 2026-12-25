@@ -407,6 +407,7 @@ pub fn render_ink_slider<V: 'static>(
                 disabled: !enabled,
                 ruled: true,
                 serif: true,
+                quiet: false,
             },
             theme,
             window,

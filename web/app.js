@@ -2650,9 +2650,12 @@ const presets = createPresets({
   state: () => structuredClone(state),
   hasPhoto: () => !!photo,
   stockName: (id) => stock(id)?.name,
-  install({ film, paper, params }) {
+  install({ film, paper, params, border: preset }) {
     Object.assign(state, { film, paper, params });
+    // A preset's border; the engine calls the plain mat "white".
+    if (preset) Object.assign(border, preset, { style: preset.style === "white" ? "solid" : preset.style });
     settingsChanged();
+    if (preset) borderChanged();
   },
   // Sample 1, whichever photograph or sample is open; nothing if it is.
   openSample: () => samplePicker.open(DEFAULT_SAMPLE.id),

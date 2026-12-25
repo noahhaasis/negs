@@ -6,19 +6,25 @@
 //! validation, pointer drag-to-reorder, external `.json` file drag-and-drop,
 //! right-click context menu, and empty state.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{
     Bounds, ClipboardItem, ContentMask, Context, Corners, DragMoveEvent, ExternalPaths, FocusHandle,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathPromptOptions, Pixels, Point, SharedString, Window, canvas, div, fill, prelude::*, px,
 };
+use negs_app::border::{BorderSettings, BorderStyle};
 use negs_app::model::Model;
+use negs_app::preset_sheet::{self, Holds};
 use negs_app::presets::{Library, PresetFile, Status as PresetStatus, name as preset_name};
-use negs_app::previews::Target;
+use negs_app::previews::{Bitmap, Target};
 use negs_app::state::Stock;
+use negs_app::thumb_compose;
 
 use crate::NegsApp;
+use crate::color_display::color_manage_srgb_to_bgra;
 use crate::theme_gpui::{GpuiTheme, one_line};
 use crate::tile_cache::{TileImageCache, cover_bounds};
 
@@ -30,13 +36,18 @@ const ROW_GAP: f32 = 20.0;
 const SIDE_GUTTER: f32 = 22.0;
 /// The loose ring round the pane while files are over it (`presets.css`).
 const DROP_RING: negs_marks::Radii = negs_marks::Radii { horizontal: [18.0, 26.0, 16.0, 24.0], vertical: [22.0, 14.0, 26.0, 16.0], relative: false };
-const PRESETS_EMPTY_TEXT: &str = "Save this photograph’s film, paper and Lab settings with New, or import presets made in Negs or spektrafilm. You can also drop them here.";
+const PRESETS_EMPTY_TEXT: &str = "Save this photograph’s look with New and choose what goes in it, or import presets made in Negs or spektrafilm. You can also drop them here.";
 /// Where "New" is in it, upright in `label`.
-const PRESETS_EMPTY_NEW: std::ops::Range<usize> = 59..62;
+const PRESETS_EMPTY_NEW: std::ops::Range<usize> = 35..38;
 const FOOT_HEIGHT: f32 = 34.0;
+/// The height of a tile's name, also while it's typed.
+const NAME_LINE: f32 = 17.0;
 const DRAG_THRESHOLD_PX: f32 = 6.0;
 
 /// Formatted detail lines shown beneath a preset's name.
+const KEEPS_FILM: &str = "keeps the photo’s film";
+const KEEPS_PAPER: &str = "keeps the photo’s paper";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresetDetail {
     Valid {
@@ -46,6 +57,23 @@ pub enum PresetDetail {
     },
     Invalid(String),
     Checking,
+}
+
+/// What a preset saved from a choice of settings says it holds; `None` for
+/// one that holds everything.
+pub fn holds(status: Option<&PresetStatus>) -> Option<Holds> {
+    match status {
+        Some(PresetStatus::Valid { includes: Some(includes), .. }) => Some(Holds::new(includes)),
+        _ => None,
+    }
+}
+
+/// The tag in a tile's corner: Prep and Border come with it.
+pub fn tile_tag(status: Option<&PresetStatus>) -> Option<String> {
+    match holds(status) {
+        Some(holds) => preset_sheet::tag(&holds),
+        None => matches!(status, Some(PresetStatus::Valid { prep: true, .. })).then(|| "Prep".into()),
+    }
 }
 
 /// Formats a preset's film/paper or invalid status into its display lines.
@@ -61,7 +89,12 @@ pub fn format_preset_detail(status: Option<&PresetStatus>, stocks: &[Stock]) -> 
             film, paper, scan, ..
         }) => {
             let film_display = stock_name(film, false);
-            if *scan {
+            let holds = holds(status);
+            if let Some(holds) = holds.as_ref().filter(|h| !h.film) {
+                PresetDetail::Valid { film: holds.summary(), paper_lead: KEEPS_FILM, paper_name: String::new() }
+            } else if holds.is_some_and(|h| !h.paper) {
+                PresetDetail::Valid { film: film_display, paper_lead: KEEPS_PAPER, paper_name: String::new() }
+            } else if *scan {
                 PresetDetail::Valid {
                     film: film_display,
                     paper_lead: "not printed · film scan",
@@ -78,6 +111,104 @@ pub fn format_preset_detail(status: Option<&PresetStatus>, stocks: &[Stock]) -> 
         Some(PresetStatus::Invalid(reason)) => PresetDetail::Invalid(reason.clone()),
         Some(PresetStatus::Checking) | None => PresetDetail::Checking,
     }
+}
+
+/// A tile's picture: cut to fill it, or `whole` (a frame needs all of it).
+#[derive(Clone)]
+struct TilePicture {
+    image: Arc<gpui::RenderImage>,
+    width: u32,
+    height: u32,
+    dimmed: bool,
+    whole: bool,
+}
+
+/// A thumbnail inside a border, and what it was made from.
+struct Framed {
+    bitmap: Arc<Bitmap>,
+    border: BorderSettings,
+    film: String,
+    image: Option<(Arc<gpui::RenderImage>, u32, u32, bool)>,
+    busy: bool,
+}
+
+/// `bitmap` inside `border`, as the exporter draws it; with a plain mat it's
+/// first cut to the tile's 3:2, so the mat frames the whole tile. Says
+/// whether the tile has to show all of it.
+pub fn bordered_thumbnail(bgra: &[u8], width: u32, height: u32, finish: &thumb_compose::Finish) -> Option<(image::RgbaImage, bool)> {
+    let mut photo = image::RgbaImage::from_raw(width, height, bgra.to_vec())?;
+    photo.pixels_mut().for_each(|p| p.0.swap(0, 2));
+    let border = finish.border?;
+    let film_frame = matches!(border.style, BorderStyle::Film | BorderStyle::Film35);
+    if !film_frame && !border.instagram {
+        let (w, h) = if width * 2 > height * 3 { (height * 3 / 2, height) } else { (width, width * 2 / 3) };
+        photo = image::imageops::crop_imm(&photo, (width - w) / 2, (height - h) / 2, w.max(1), h.max(1)).to_image();
+    }
+    let size = photo.dimensions();
+    let bordered = thumb_compose::finish(photo, finish);
+    let whole = bordered.dimensions() != size && (film_frame || border.instagram);
+    Some((bordered, whole))
+}
+
+/// The thumbnail inside its border, composed off the UI thread; until it is,
+/// the one composed before, if any.
+fn framed_picture(
+    app: &mut NegsApp,
+    path: &Path,
+    bitmap: &Arc<Bitmap>,
+    mut border: BorderSettings,
+    film: String,
+    cx: &mut Context<NegsApp>,
+) -> Option<(Arc<gpui::RenderImage>, u32, u32, bool)> {
+    let data = app.model.engine_paths()?.data.clone();
+    // The thumbnail is in the display's colours already; so must the mat be.
+    let transform = app.canvas.display_profile.transform.clone();
+    for color in [&mut border.color, &mut border.line_color] {
+        let [b, g, r, _] = color_manage_srgb_to_bgra(color.0, transform.as_deref());
+        color.0 = [r, g, b];
+    }
+    let entry = app.presets.framed.entry(path.to_path_buf()).or_insert_with(|| Framed {
+        bitmap: bitmap.clone(),
+        border,
+        film: String::new(),
+        image: None,
+        busy: false,
+    });
+    let current = Arc::ptr_eq(&entry.bitmap, bitmap) && entry.border == border && entry.film == film;
+    // A new entry's film is empty, so it isn't current yet.
+    if !entry.busy && !current {
+        (entry.bitmap, entry.border, entry.film, entry.busy) = (bitmap.clone(), border, film.clone(), true);
+        let finish = thumb_compose::Finish { rotation: 0, flip: false, vignette: Default::default(), border: Some(border), film, data: Some(data) };
+        let source = bitmap.clone();
+        let job = cx.background_executor().spawn(async move {
+            let (mut picture, whole) = bordered_thumbnail(&source.bgra, source.width, source.height, &finish)?;
+            picture.pixels_mut().for_each(|p| p.0.swap(0, 2));
+            let (w, h) = picture.dimensions();
+            Some((crate::color_display::bgra_to_render_image(picture.into_raw(), w, h), w, h, whole))
+        });
+        let path = path.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let built = job.await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(entry) = app.presets.framed.get_mut(&path) else { return };
+                entry.busy = false;
+                let old = std::mem::replace(&mut entry.image, built);
+                app.presets.framed_drops.extend(old.map(|(image, ..)| image));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    entry.image.clone()
+}
+
+/// The picture of `width` × `height` as large as fits in `bounds`, centred.
+fn contain_bounds(bounds: Bounds<Pixels>, width: u32, height: u32) -> Bounds<Pixels> {
+    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let scale = (w / width.max(1) as f32).min(h / height.max(1) as f32);
+    let size = gpui::size(px(width as f32 * scale), px(height as f32 * scale));
+    let origin = gpui::point(bounds.origin.x + px((w - f32::from(size.width)) / 2.0), bounds.origin.y + px((h - f32::from(size.height)) / 2.0));
+    Bounds { origin, size }
 }
 
 /// Reorders a slice by moving the item at `from` to index `to` (clamped to bounds).
@@ -265,6 +396,9 @@ pub struct PresetsState {
     hovered: Option<usize>,
     /// The tiles' scroll, to bring a tile the keyboard focused into view.
     pub scroll: gpui::ScrollHandle,
+    /// Thumbnails inside their border, and the pictures they replaced.
+    framed: HashMap<PathBuf, Framed>,
+    framed_drops: Vec<Arc<gpui::RenderImage>>,
 }
 
 impl PresetsState {
@@ -280,6 +414,8 @@ impl PresetsState {
             last_pane_bounds: Bounds::default(),
             hovered: None,
             scroll: gpui::ScrollHandle::new(),
+            framed: HashMap::new(),
+            framed_drops: Vec::new(),
         }
     }
 
@@ -291,6 +427,10 @@ impl PresetsState {
     /// Releases all cached preset thumbnail `RenderImage`s from GPUI's atlas.
     pub fn clear_cache(&mut self, window: &mut Window) {
         self.tile_cache.clear(window);
+        self.framed_drops.extend(self.framed.drain().filter_map(|(_, f)| f.image.map(|(image, ..)| image)));
+        for image in self.framed_drops.drain(..) {
+            let _ = window.drop_image(image);
+        }
     }
 
     /// Begins inline renaming of `file` on its tile name line.
@@ -330,40 +470,23 @@ impl PresetsState {
         cx.notify();
     }
 
-    /// Cancels the current inline rename, calling `model.cancel_rename(&file)`.
-    pub fn cancel_rename(
-        &mut self,
-        model: &mut Model,
-        window: &mut Window,
-        cx: &mut Context<NegsApp>,
-    ) {
-        let Some(draft) = self.renaming.take() else {
+    /// Cancels the current inline rename: the old name stays.
+    pub fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<NegsApp>) {
+        if self.renaming.take().is_none() {
             return;
-        };
-        model.cancel_rename(&draft.file);
+        }
         window.blur();
         cx.notify();
     }
 
-    /// Synchronizes local UI state with `Model` (e.g. auto-starting inline rename
-    /// when `model.new_preset()` sets `model.renaming_preset`).
+    /// Gives a rename just begun the keys, and forgets a selection the list
+    /// no longer has.
     pub fn sync_from_model(
         &mut self,
         model: &Model,
         window: &mut Window,
         cx: &mut Context<NegsApp>,
     ) {
-        if let Some(target_path) = model.renaming_preset.as_ref() {
-            let already_renaming = self
-                .renaming
-                .as_ref()
-                .is_some_and(|r| &r.file.path == target_path);
-            if !already_renaming {
-                if let Some(file) = model.presets.iter().find(|p| &p.path == target_path) {
-                    self.renaming = Some(InlineRename::new(file.clone()));
-                }
-            }
-        }
         if let Some(rename) = self.renaming.as_mut() {
             if rename.needs_focus {
                 rename.needs_focus = false;
@@ -482,7 +605,7 @@ impl PresetsState {
             return;
         }
         if key == "escape" {
-            self.cancel_rename(model, window, cx);
+            self.cancel_rename(window, cx);
             return;
         }
 
@@ -558,6 +681,10 @@ pub fn render_presets(
 ) -> impl IntoElement {
     // Sync rename requests from Model and report visible range so `pump_previews` develops tiles.
     app.presets.sync_from_model(&app.model, window, cx);
+    // A preset just saved is at the end of the list.
+    if app.model.preset_added.take().is_some() {
+        app.presets.scroll.scroll_to_item(app.model.presets.len().saturating_sub(1) / 2);
+    }
     let count = app.model.presets.len();
     app.model.set_visible_presets(0..count);
     let _ = app.model.pump_previews();
@@ -573,8 +700,7 @@ pub fn render_presets(
 
     // Resolve thumbnails through the shared VRAM-safe TileImageCache.
     app.presets.tile_cache.begin_frame();
-    let mut tile_images: Vec<Option<(std::sync::Arc<gpui::RenderImage>, u32, u32, bool)>> =
-        Vec::with_capacity(files.len());
+    let mut tile_images: Vec<Option<TilePicture>> = Vec::with_capacity(files.len());
     for file in &files {
         let is_invalid = matches!(
             app.model.preset_status.get(file),
@@ -585,17 +711,40 @@ pub fn render_presets(
                 .previews
                 .thumb(&Target::Preset(file.path.clone()))
                 .and_then(|thumb| {
-                    thumb.image.as_ref().map(|bmp| {
-                        let img = app.presets.tile_cache.get_or_insert(bmp);
-                        (img, bmp.width, bmp.height, thumb.dimmed)
-                    })
+                    thumb.image.as_ref().map(|bmp| (bmp.clone(), thumb.dimmed))
                 })
         } else {
             None
         };
-        tile_images.push(entry);
+        let picture = entry.map(|(bitmap, dimmed)| {
+            // The border the preset brings, or the photograph's, which stays.
+            let status = app.model.preset_status.get(file);
+            let border = match status {
+                Some(PresetStatus::Valid { border: Some(border), .. }) => *border,
+                _ => app.model.state.border,
+            };
+            let film = match status {
+                Some(PresetStatus::Valid { film, .. }) if holds(status).is_none_or(|h| h.film) => film.clone(),
+                _ => app.model.state.film.clone(),
+            };
+            match border.enabled.then(|| framed_picture(app, &file.path, &bitmap, border, film, cx)).flatten() {
+                Some((image, width, height, whole)) => TilePicture { image, width, height, dimmed, whole },
+                None => TilePicture { image: app.presets.tile_cache.get_or_insert(&bitmap), width: bitmap.width, height: bitmap.height, dimmed, whole: false },
+            }
+        });
+        tile_images.push(picture);
     }
     app.presets.tile_cache.retain_used(window);
+    app.presets.framed.retain(|path, framed| {
+        let listed = files.iter().any(|f| &f.path == path);
+        if !listed {
+            app.presets.framed_drops.extend(framed.image.take().map(|(image, ..)| image));
+        }
+        listed
+    });
+    for image in app.presets.framed_drops.drain(..) {
+        let _ = window.drop_image(image);
+    }
 
     let details: Vec<PresetDetail> = files
         .iter()
@@ -786,7 +935,7 @@ fn render_preset_tile(
     position: usize,
     file: &PresetFile,
     detail: &PresetDetail,
-    thumb: Option<(std::sync::Arc<gpui::RenderImage>, u32, u32, bool)>,
+    thumb: Option<TilePicture>,
     applied: bool,
     show_previews: bool,
     enabled: bool,
@@ -815,12 +964,12 @@ fn render_preset_tile(
     let file_ctx = file.clone();
 
     let thumb_well = show_previews.then(|| {
-        let thumb_canvas = thumb.map(|(render_img, img_w, img_h, dimmed)| {
+        let thumb_canvas = thumb.map(|TilePicture { image: render_img, width: img_w, height: img_h, dimmed, whole }| {
             canvas(
                 |_bounds, _window, _cx| {},
                 move |bounds: Bounds<Pixels>, (), window, _cx| {
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        let draw_bounds = cover_bounds(bounds, img_w, img_h);
+                        let draw_bounds = if whole { contain_bounds(bounds, img_w, img_h) } else { cover_bounds(bounds, img_w, img_h) };
                         let _ = window.paint_image(
                             draw_bounds,
                             Corners::default(),
@@ -871,6 +1020,32 @@ fn render_preset_tile(
         .h(px(picture_h))
     });
 
+    // Prep and Border come with it: a tag in the picture's corner, or
+    // without previews after the film.
+    let status = app.model.preset_status.get(file);
+    let tag = tile_tag(status);
+    let thumb_well = thumb_well.map(|well| {
+        well.when_some(tag.clone(), |el, tag| {
+            let (font, size) = theme.serif_spec(11.5, 400.0, true);
+            el.child(
+                div()
+                    .absolute()
+                    .right(px(4.0))
+                    .bottom(px(4.0))
+                    .max_w(px(tile_w - 8.0))
+                    .px(px(5.0))
+                    .rounded(px(3.0))
+                    .bg(gpui::black().opacity(0.66))
+                    .font(font)
+                    .text_size(px(size))
+                    .line_height(px(15.0))
+                    .text_color(crate::theme_gpui::hex(0xf2ebdd))
+                    .map(one_line)
+                    .child(tag),
+            )
+        })
+    });
+
     let (name_font, name_size) = theme.serif_spec(15.0, if applied { 600.0 } else { 400.0 }, false);
     let name_block = if is_renaming {
         let rename = app.presets.renaming.as_ref().unwrap();
@@ -886,7 +1061,7 @@ fn render_preset_tile(
             let theme = theme.clone();
             canvas(|_b, _w, _cx| {}, move |bounds: Bounds<Pixels>, (), window, _cx| {
                 if theme.tokens.highlighter {
-                    crate::marks_gpui::paint_highlighter(window, bounds, theme.tokens.plain, 5.0, theme.highlighter_ink);
+                    crate::marks_gpui::paint_highlighter(window, bounds, theme.tokens.plain, 2.0, theme.highlighter_ink);
                 } else {
                     crate::marks_gpui::paint_pencil(window, bounds, theme.tokens.plain, negs_marks::PENCIL_WIDTH as f32, theme.accent);
                 }
@@ -894,7 +1069,7 @@ fn render_preset_tile(
             .absolute()
             .left_0()
             .right_0()
-            .bottom(px(-2.0))
+            .bottom(px(-1.5))
             .h(px(5.0))
         };
 
@@ -918,30 +1093,36 @@ fn render_preset_tile(
                 this.presets
                     .handle_rename_key(event, &mut this.model, window, cx);
             }))
+            // As tall as the name it replaces, so nothing moves: the
+            // underline hangs below.
             .child(
                 div()
                     .relative()
-                    .flex()
-                    .items_center()
-                    .max_w_full()
-                    .pb(px(3.0))
-                    .pr(px(8.0))
-                    .font(field_font)
-                    .text_size(px(field_size))
-                    .line_height(px((field_size * 1.25).round()))
-                    .text_color(paper)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
+                    .w_full()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .when(select_all, |el| el.bg(paper.opacity(0.22)))
-                            .child(before)
-                            .when(!select_all, |el| {
-                                el.child(div().w(px(1.0)).h(px(field_size + 1.0)).bg(paper))
-                            })
-                            .child(after),
+                            .max_w_full()
+                            .h(px(NAME_LINE))
+                            .pr(px(8.0))
+                            .font(field_font)
+                            .text_size(px(field_size))
+                            .line_height(px(NAME_LINE))
+                            .text_color(paper)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .when(select_all, |el| el.bg(paper.opacity(0.22)))
+                                    .child(before)
+                                    .when(!select_all, |el| {
+                                        el.child(div().w(px(1.0)).h(px(field_size + 1.0)).bg(paper))
+                                    })
+                                    .child(after),
+                            ),
                     )
                     .child(pencil),
             )
@@ -969,7 +1150,7 @@ fn render_preset_tile(
             .font(name_font)
             .text_size(px(name_size))
             // SwiftUI's caption is tight: baselines 14.7 then 13.4 apart.
-            .line_height(px(17.0))
+            .line_height(px(NAME_LINE))
             .text_color(name_color)
             .map(one_line)
             .child(file.name())
@@ -992,7 +1173,14 @@ fn render_preset_tile(
             .text_size(px(line_size))
             .line_height(px(line_h))
             .text_color(dim)
-            .child(div().map(one_line).child(film.clone()))
+            .child(match tag.filter(|_| !show_previews) {
+                Some(tag) => div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(div().min_w_0().map(one_line).child(film.clone()))
+                    .child(div().flex_shrink_0().font(lead_font.clone()).text_color(label).child(tag)),
+                None => div().map(one_line).child(film.clone()),
+            })
             .child({
                 // The lead in italic, the paper upright, cut as one line.
                 let text = if paper_name.is_empty() { paper_lead.to_string() } else { format!("{paper_lead} {paper_name}") };
@@ -1018,7 +1206,7 @@ fn render_preset_tile(
 
     let tip = match detail {
         PresetDetail::Invalid(reason) => reason.clone(),
-        _ => file.name().to_string(),
+        _ => holds(status).map_or_else(|| file.name().to_string(), |h| h.tooltip()),
     };
 
     div()
@@ -1084,7 +1272,9 @@ fn render_preset_tile(
             MouseButton::Left,
             cx.listener(move |this, _event: &MouseUpEvent, _window, cx| {
                 cx.stop_propagation();
-                this.presets.press = None;
+                // A click is a press and a release on the tile: the name
+                // field takes its presses, so clicking in it doesn't apply.
+                let pressed = this.presets.press.take().is_some_and(|(from, _)| from == index);
                 if let Some(drag) = this.presets.drag.take() {
                     if drag.from != drag.over {
                         let reordered = reorder_presets(&this.model.presets, drag.from, drag.over);
@@ -1093,7 +1283,7 @@ fn render_preset_tile(
                     cx.notify();
                     return;
                 }
-                if is_valid && this.model.can_change_presets() {
+                if pressed && is_valid && this.model.can_change_presets() {
                     this.model.apply_preset(&file_click);
                     cx.notify();
                 }
@@ -1254,6 +1444,10 @@ mod tests {
             film: "portra400".into(),
             paper: "endura".into(),
             scan: false,
+            prep: false,
+            includes: None,
+            border: None,
+            takes: vec![],
             text: "{}".into(),
             white_balance: Value::Null,
         };
@@ -1270,6 +1464,10 @@ mod tests {
             film: "velvia50".into(),
             paper: "endura".into(),
             scan: true,
+            prep: false,
+            includes: None,
+            border: None,
+            takes: vec![],
             text: "{}".into(),
             white_balance: Value::Null,
         };
@@ -1293,6 +1491,49 @@ mod tests {
             PresetDetail::Checking
         );
         assert_eq!(format_preset_detail(None, &stocks), PresetDetail::Checking);
+    }
+
+    #[test]
+    fn a_partial_preset_s_tile_says_what_it_holds_and_keeps() {
+        let stocks = vec![stock("portra400", "Kodak Portra 400", false)];
+        let status = |includes: Value| PresetStatus::Valid {
+            film: "portra400".into(),
+            paper: "endura".into(),
+            scan: false,
+            prep: includes["prep"].is_object(),
+            includes: Some(includes),
+            border: None,
+            takes: vec![],
+            text: "{}".into(),
+            white_balance: Value::Null,
+        };
+        let lines = |status: &PresetStatus| match format_preset_detail(Some(status), &stocks) {
+            PresetDetail::Valid { film, paper_lead, .. } => (film, paper_lead),
+            _ => unreachable!(),
+        };
+        let grain = status(serde_json::json!({"film": false, "paper": false, "lab": {"only": ["film_render.grain.amount"]}}));
+        assert_eq!(lines(&grain), ("Grain only".into(), "keeps the photo’s film"));
+        assert_eq!(tile_tag(Some(&grain)), None);
+        let film = status(serde_json::json!({"film": true, "paper": false, "prep": {"except": []}, "border": {"enabled": true}}));
+        assert_eq!(lines(&film), ("Kodak Portra 400".into(), "keeps the photo’s paper"));
+        assert_eq!(tile_tag(Some(&film)).as_deref(), Some("Prep · Border"));
+    }
+
+    #[test]
+    fn a_tile_picture_wears_its_border() {
+        let photo = vec![128; 300 * 200 * 4];
+        let finish = |border: BorderSettings| thumb_compose::Finish { rotation: 0, flip: false, vignette: Default::default(), border: Some(border), film: String::new(), data: Some(".".into()) };
+        let mat = BorderSettings { enabled: true, color: negs_app::border::BorderColor([255, 0, 0]), ..Default::default() };
+        let (picture, whole) = bordered_thumbnail(&photo, 300, 200, &finish(mat)).unwrap();
+        // 3 % of the long edge round the 3:2 photograph, which fills the tile.
+        assert_eq!((picture.dimensions(), whole), ((318, 218), false));
+        assert_eq!(picture.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        // A portrait is cut to the tile's shape first, so the mat frames the tile.
+        let (picture, _) = bordered_thumbnail(&vec![128; 200 * 300 * 4], 200, 300, &finish(mat)).unwrap();
+        assert!(picture.width() > picture.height());
+        // Extended for Instagram, all of it shows.
+        let instagram = BorderSettings { instagram: true, ..mat };
+        assert!(bordered_thumbnail(&photo, 300, 200, &finish(instagram)).unwrap().1);
     }
 
     #[test]

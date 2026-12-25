@@ -15,6 +15,11 @@ Desktop contract: [presets-design.md](presets-design.md), with the current
 `crates/spektrafilm-core/src/presets.rs` as the implementation authority. The
 desktop document's preset-library UI/storage plan does not apply to the web.
 
+Since 2026-12-24 the web applies presets saved from a
+[choice of settings](presets-design.md#choosing-what-a-preset-saves), border included
+(`importPreset`'s `border`, "white" mapped to the web's "solid"). It has no chooser yet;
+`exportPreset`'s `selection_json` and `border_json` are there for it.
+
 ## Confirmed decisions
 
 - A three-dot menu immediately after the photograph's Export button contains
@@ -199,9 +204,9 @@ field having UI.
   installs film/paper/params atomically; stock-change handlers must not erase the
   imported development times or other overrides.
 
-The desktop CAT16 toggle is also absent in the web inspector, but it is NOT a
-preset-carried setting (`presets::KEPT`), so it is not a preset compatibility gap
-and is not required by this task. Do not expand this into unrelated output/input
+The desktop CAT16 toggle is also absent in the web inspector. It was not a
+preset-carried setting when this was written; since 2026-12-24 a preset file may
+set it (`input_image.use_cat16`). It was not required by this task. Do not expand this into unrelated output/input
 colour-space UI or advanced controls hidden on desktop as well.
 
 ### Preset-carried values hidden in both the current web and macOS inspector

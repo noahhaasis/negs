@@ -244,6 +244,9 @@ pub struct Preferences {
     /// Settings › Film, paper and preset previews (the Mac's `previews`).
     /// Old settings files lack it: on.
     pub previews: bool,
+    /// The New Preset sheet's groups ticked when a preset was last saved;
+    /// `None` before the first.
+    pub preset_groups: Option<Vec<String>>,
     /// The paper lock on "printed on", once Settings › Keep paper when changing film (the Mac's `keep_paper`).
     /// Old settings files lack it: off, the paper follows the film.
     #[serde(rename = "keep_paper")]
@@ -393,6 +396,7 @@ impl Default for Preferences {
             check_for_updates: true,
             image_size_long_side: None,
             previews: true,
+            preset_groups: None,
             keep_paper: false,
             tone_graph_channel: "rgb".into(),
             fresh_edits: true,

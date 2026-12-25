@@ -238,6 +238,24 @@ pub fn render_outlined_button<V: 'static>(
         .into_any_element()
 }
 
+/// The tick box with a dash, for a group only partly ticked. Drawn only;
+/// whatever holds it takes the click.
+pub fn render_mixed_box(theme: &GpuiTheme) -> impl IntoElement {
+    let plain = theme.tokens.plain;
+    div()
+        .w(px(13.0))
+        .h(px(13.0))
+        .flex_shrink_0()
+        .rounded(px(if plain { 3.0 } else { 2.0 }))
+        .border(px(1.2))
+        .border_color(if plain { theme.accent } else { theme.dim })
+        .when(plain, |el| el.bg(theme.accent))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().w(px(7.0)).h(px(1.6)).bg(if plain { gpui::white() } else { theme.paper }))
+}
+
 /// `13 × 13` square `TickBox` (`r = 2`, `1.2 px` `track`/`dim`/`label` border,
 /// diagonal `×` in `1.4 px` `paper`, `paper @ 0.12` press fill, `L19`, `L20`).
 /// Plain draws the system's checkbox instead: ticked, a filled `accent` box
@@ -1328,6 +1346,7 @@ pub fn render_longest_side_row<V: 'static>(
                         disabled: !row.enabled,
                         ruled: true,
                         serif: true,
+                        quiet: false,
                     },
                     theme,
                     window,

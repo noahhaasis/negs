@@ -206,7 +206,7 @@ export const SECTIONS = [
       toggle("Black correction", "scanner.black_correction"),
       slider("Black level", "scanner.black_level", 0, 0.5, 0.01),
     ] },
-    // macOS Inspector's Color Management, less CAT16 (not a preset setting).
+    // Desktop's Color Management, less CAT16 (a preset can still set it).
     // Only the algorithms: their other settings stay as they are.
     { title: "Color Management", controls: [
       choice("Output gamut", "io.output_gamut_compress.algorithm", ["off", "oklch", "oklrab", "cam16ucs", "aces_rgc"]),
