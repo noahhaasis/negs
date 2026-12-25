@@ -2797,6 +2797,53 @@ lifecycle_test! {
     }
 }
 
+// MARK: Order
+
+lifecycle_test! {
+    /// By date the photographs' dates are read on a thread; the open and the
+    /// selected photograph stay. The order holds for the next folder.
+    fn an_order_by_date_reads_the_dates_and_holds_for_the_next_folder() {
+        use negs_library::Order;
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let small = image::open(&h.photo).unwrap().resize_exact(120, 80, image::imageops::FilterType::Triangle);
+        // Their files' dates, days apart, against their names.
+        let mut folder = |name: &str| -> Vec<std::path::PathBuf> {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            (0..3)
+                .map(|i| {
+                    let photo = dir.join(name).join(format!("{i}.png"));
+                    small.save(&photo).unwrap();
+                    let taken = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400 * (i + 1));
+                    std::fs::File::options().write(true).open(&photo).unwrap().set_modified(taken).unwrap();
+                    photo
+                })
+                .collect()
+        };
+        let (first, second) = (folder("first"), folder("second"));
+        let order = |photos: &[std::path::PathBuf], of: [usize; 3]| of.map(|i| negs_library::Item::photo(&photos[i])).to_vec();
+        h.model().shelf.enabled = true;
+        h.open(&first[1]);
+        h.idle();
+        assert_eq!(h.model().shown_items(), order(&first, [0, 1, 2]));
+
+        h.edit(|m| m.set_library_order(Order::OldestFirst));
+        h.run_until("the dates", |m| m.shelf.library.as_ref().is_some_and(|l| l.undated().is_empty()));
+        assert_eq!(h.model().shown_items(), order(&first, [2, 1, 0]));
+        assert_eq!(h.model().library_item(), Some(negs_library::Item::photo(&first[1])));
+
+        h.open(&second[0]);
+        h.idle();
+        assert_eq!(h.model().shown_items(), order(&second, [2, 1, 0]));
+        h.edit(|m| m.set_library_order(Order::Name));
+        assert_eq!(h.model().shown_items(), order(&second, [0, 1, 2]));
+        assert_eq!(h.model().prefs.library.library_order, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
 // MARK: Filter
 
 lifecycle_test! {

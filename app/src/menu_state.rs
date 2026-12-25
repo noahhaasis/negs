@@ -6,7 +6,7 @@
 
 use gpui::{Action, App, Window};
 use negs_app::model::Pane;
-use negs_library::Flag;
+use negs_library::{Flag, Order};
 
 use crate::*;
 
@@ -151,6 +151,11 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     }
     if is!(ClearFilter) {
         return on(model.library_filter().active());
+    }
+    for (order, hit) in [(Order::Name, is!(OrderByName)), (Order::OldestFirst, is!(OrderOldestFirst)), (Order::NewestFirst, is!(OrderNewestFirst))] {
+        if hit {
+            return tick(library.is_some(), model.library_order() == order);
+        }
     }
     if is!(ToggleFolders) {
         return tick(app.grid.covers(), model.prefs.folders_shown);

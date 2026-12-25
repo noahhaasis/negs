@@ -196,6 +196,7 @@ impl Flight {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Act {
     Filter,
+    Order,
     Clear,
     Size,
     /// The folder's name: the folder panel.
@@ -247,6 +248,8 @@ pub struct GridState {
     /// True when opening the grid before the window's size was measured, so
     /// the open photograph is centred once the first layout succeeds.
     needs_centre: bool,
+    /// Another order was chosen: the sheet shows from its top.
+    from_top: bool,
     /// A touchpad pinch under way: the size it began at, how far it has
     /// scaled that, where the fingers are (window DIPs), and when it last
     /// moved.
@@ -283,6 +286,7 @@ impl Default for GridState {
             request_synced: u64::MAX,
             headers_asked_gen: None,
             needs_centre: false,
+            from_top: false,
             pinch: None,
             pinch_elsewhere: false,
         }
@@ -360,6 +364,13 @@ impl GridState {
         self.places.borrow().iter().find(|(r, _)| r.contains(x, y)).map(|(_, a)| *a)
     }
 
+    /// The middle of the sentence's order word in the window (the bench's click).
+    pub fn order_word(&self) -> Option<(f64, f64)> {
+        let places = self.places.borrow();
+        let (r, _) = places.iter().find(|(_, act)| *act == Act::Order)?;
+        Some((self.left() + r.x + r.w / 2.0, TOP + r.y + r.h / 2.0))
+    }
+
     fn knob(&self) -> Option<(f64, f64)> {
         rules::bar_knob(self.scroll, self.layout.height, self.viewport()).map(|(top, length)| (TOP + rules::SENTENCE + top, length))
     }
@@ -378,6 +389,11 @@ impl GridState {
         }
         let since = self.scrolled_at.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64() * 1000.0);
         (rules::bar_opacity(since) as f32, false)
+    }
+
+    /// Another order was chosen: the photographs that come first now show.
+    pub fn reordered(&mut self) {
+        self.from_top = true;
     }
 
     fn clear_glide(&mut self) {
@@ -492,7 +508,18 @@ fn sync_cells_and_layout(app: &mut NegsApp) {
     };
     app.grid.list_dirty = false;
     app.thumbs.reset_pump();
+    // The same photographs in another order, as when their dates were read:
+    // a sheet at its top stays there, and the open photograph in view.
+    let turned = old_cells.as_ref().is_some_and(|old| old.len() == app.grid.cells.len()) && app.model.library_order().by_date();
+    let top = std::mem::take(&mut app.grid.from_top) || (turned && app.grid.scroll < 1.0);
+    let open = turned && old_cells.iter().flatten().position(|c| c.open).is_some_and(|i| app.grid.on_screen().contains(&i));
     relayout_with(app, old_cells.as_deref());
+    if top {
+        app.grid.clear_glide();
+        app.grid.scroll = 0.0;
+    } else if open {
+        app.grid.centre_open();
+    }
 }
 
 /// Follows the model: the photographs, their marks and shapes; packs the rows
@@ -1203,7 +1230,7 @@ impl SheetPaint {
             f32::from(match part {
                 Part::Words(words) => shape_font(window, words, &self.italic, self.dim).width,
                 Part::Folder(name) => shape_font(window, name, &self.upright, self.paper).width,
-                Part::Filter { word, .. } => shape_font(window, word, &self.upright, self.paper).width + px(11.0),
+                Part::Filter { word, .. } | Part::Order(word) => shape_font(window, word, &self.upright, self.paper).width + px(11.0),
                 Part::Clear => shape(window, "  ×", &self.ui, false, 16.0, self.dim).width + px(6.0),
             }) as f64
         });
@@ -1214,11 +1241,13 @@ impl SheetPaint {
                     paint_text(window, cx, &line, x, baseline);
                     x += f32::from(line.width);
                 }
-                Part::Filter { word, on } => {
+                Part::Filter { word, .. } | Part::Order(word) => {
+                    let on = matches!(part, Part::Filter { on: true, .. });
+                    let act = if matches!(part, Part::Order(_)) { Act::Order } else { Act::Filter };
                     let line = shape_font(window, word, &self.upright, self.paper);
                     let tw = f32::from(line.width);
                     let descent = f32::from(line.descent);
-                    if *on {
+                    if on {
                         // 5 tall, its foot 5 under the word's box.
                         let r = Bounds { origin: point(px(x), px(baseline + descent)), size: size(px(tw), px(5.0)) };
                         match self.highlighter {
@@ -1234,7 +1263,7 @@ impl SheetPaint {
                     let (cx_, cy) = (x + tw + 4.0 + 3.5, baseline - 3.5);
                     stroke_line(window, (cx_ - 3.0, cy - 1.5), (cx_, cy + 1.5), 1.1, self.dim);
                     stroke_line(window, (cx_, cy + 1.5), (cx_ + 3.0, cy - 1.5), 1.1, self.dim);
-                    places.push((Rect::new((x - ox) as f64 - 4.0, 0.0, tw as f64 + 20.0, rules::SENTENCE), Act::Filter));
+                    places.push((Rect::new((x - ox) as f64 - 4.0, 0.0, tw as f64 + 20.0, rules::SENTENCE), act));
                     x += tw + 11.0;
                 }
                 Part::Folder(name) => {
@@ -1399,7 +1428,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
             }
             _ => None,
         },
-        parts: rules::sentence(&filter, grid.cells.len(), total, folder_name.as_deref()),
+        parts: rules::sentence(&filter, model.library_order(), grid.cells.len(), total, folder_name.as_deref()),
         foot: note.unwrap_or_else(|| rules::foot(grid.cells.len(), total, selected, filter.active())),
         size: model.prefs.grid_size,
         bar: grid.bar_look(),
@@ -1570,6 +1599,7 @@ fn mouse_down(app: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx
     }
     match grid.act_at(x, y) {
         Some(Act::Filter) => return app.open_filter_menu(event.position, cx),
+        Some(Act::Order) => return app.open_order_menu(event.position, cx),
         Some(Act::Clear) => {
             app.model.set_library_filter(Filter::default());
             app.after_model_update(cx);

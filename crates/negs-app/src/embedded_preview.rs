@@ -165,14 +165,14 @@ fn read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> Option<()> {
     file.read_exact(buf).ok()
 }
 
-struct FileReader {
+pub(crate) struct FileReader {
     file: File,
     size: u64,
     blocks: Vec<(u64, Vec<u8>)>,
 }
 
 impl FileReader {
-    fn open(path: &Path) -> Option<Self> {
+    pub(crate) fn open(path: &Path) -> Option<Self> {
         let file = File::open(path).ok()?;
         let size = file.metadata().ok()?.len();
         Some(Self { file, size, blocks: Vec::with_capacity(8) })
@@ -296,10 +296,10 @@ fn tiff_orientation(at: &mut impl At, head: &[u8]) -> Option<u16> {
 }
 
 /// Sub-slice view over `At` for embedded TIFF blocks (e.g. CR3 `CMT1`).
-struct SliceAt<'a, A: At> {
-    inner: &'a mut A,
-    base: u64,
-    len: u64,
+pub(crate) struct SliceAt<'a, A: At> {
+    pub(crate) inner: &'a mut A,
+    pub(crate) base: u64,
+    pub(crate) len: u64,
 }
 
 impl<A: At> At for SliceAt<'_, A> {
@@ -314,54 +314,60 @@ impl<A: At> At for SliceAt<'_, A> {
     }
 }
 
+/// The `uuid` box in a CR3's `moov` that holds its EXIF (`CMT1`…) and `THMB`.
+pub(crate) const CANON_UUID: [u8; 16] = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+
+/// Sanity cap on the boxes looked through at one level.
+const MAX_BOXES: usize = 64;
+
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+fn be64(b: &[u8]) -> u64 {
+    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+/// An ISO BMFF box at `pos`: its type, and where its payload starts and ends.
+pub(crate) fn box_header(at: &mut impl At, pos: u64, limit: u64) -> Option<([u8; 4], u64, u64)> {
+    if pos.checked_add(8)? > limit {
+        return None;
+    }
+    let h = at.read(pos, 8)?;
+    let size32 = u64::from(be32(&h[0..4]));
+    let typ = [h[4], h[5], h[6], h[7]];
+    let (payload, end) = match size32 {
+        0 => (pos + 8, limit),
+        1 => {
+            let ext = at.read(pos + 8, 8)?;
+            let size64 = be64(&ext);
+            if size64 < 16 {
+                return None;
+            }
+            (pos + 16, pos.checked_add(size64)?)
+        }
+        s if s >= 8 => (pos + 8, pos.checked_add(s)?),
+        _ => return None,
+    };
+    (payload <= end && end <= limit).then_some((typ, payload, end))
+}
+
+/// The first `target` box from `cur`: where its payload starts and ends.
+pub(crate) fn find_child(at: &mut impl At, mut cur: u64, end: u64, target: &[u8; 4]) -> Option<(u64, u64)> {
+    for _ in 0..MAX_BOXES {
+        let (typ, p, e) = box_header(at, cur, end)?;
+        if &typ == target {
+            return Some((p, e));
+        }
+        cur = e;
+    }
+    None
+}
+
 /// Canon CR3 (ISO BMFF): walks top-level boxes (`moov`, preview `uuid`),
 /// skipping `mdat`, to find `THMB`, `PRVW`, any JPEG `trak` sample, and
 /// EXIF orientation from `CMT1`.
 fn cr3(at: &mut impl At) -> Option<Previews> {
-    const CANON_UUID: [u8; 16] = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
     const CANON_PREVIEW_UUID: [u8; 16] = [0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16];
-    const MAX_BOXES: usize = 64;
-
-    fn be32(b: &[u8]) -> u32 {
-        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-    }
-    fn be64(b: &[u8]) -> u64 {
-        u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-    }
-
-    fn box_header(at: &mut impl At, pos: u64, limit: u64) -> Option<([u8; 4], u64, u64)> {
-        if pos.checked_add(8)? > limit {
-            return None;
-        }
-        let h = at.read(pos, 8)?;
-        let size32 = u64::from(be32(&h[0..4]));
-        let typ = [h[4], h[5], h[6], h[7]];
-        let (payload, end) = match size32 {
-            0 => (pos + 8, limit),
-            1 => {
-                let ext = at.read(pos + 8, 8)?;
-                let size64 = be64(&ext);
-                if size64 < 16 {
-                    return None;
-                }
-                (pos + 16, pos.checked_add(size64)?)
-            }
-            s if s >= 8 => (pos + 8, pos.checked_add(s)?),
-            _ => return None,
-        };
-        (payload <= end && end <= limit).then_some((typ, payload, end))
-    }
-
-    fn find_child(at: &mut impl At, mut cur: u64, end: u64, target: &[u8; 4]) -> Option<(u64, u64)> {
-        for _ in 0..MAX_BOXES {
-            let (typ, p, e) = box_header(at, cur, end)?;
-            if &typ == target {
-                return Some((p, e));
-            }
-            cur = e;
-        }
-        None
-    }
 
     fn trak_sample0(at: &mut impl At, pos: u64, end: u64) -> Option<(u64, u64)> {
         let (p, e) = find_child(at, pos, end, b"mdia")?;
@@ -498,6 +504,15 @@ fn raf(at: &mut impl At) -> Option<Previews> {
 
 /// Reads EXIF orientation (1..=8) from a JPEG's APP1 (`Exif\0\0`) segment.
 fn jpeg_exif_orientation(at: &mut impl At, offset: u64, length: u64) -> Option<u16> {
+    jpeg_exif(at, offset, length, |tiff| {
+        let head = tiff.read(0, 8)?;
+        tiff_orientation(tiff, &head)
+    })
+}
+
+/// What `read` finds in the first EXIF block (a TIFF of its own) it finds
+/// something in, of the JPEG at `offset`.
+pub(crate) fn jpeg_exif<A: At, T>(at: &mut A, offset: u64, length: u64, mut read: impl FnMut(&mut SliceAt<'_, A>) -> Option<T>) -> Option<T> {
     let mut p = offset.checked_add(2)?;
     let end = offset.checked_add(length)?;
     for _ in 0..64 {
@@ -529,10 +544,8 @@ fn jpeg_exif_orientation(at: &mut impl At, offset: u64, length: u64) -> Option<u
             if at.read(payload_start, 6).as_deref() == Some(b"Exif\0\0") {
                 let tiff_base = payload_start + 6;
                 let mut slice = SliceAt { inner: at, base: tiff_base, len: seg_end - tiff_base };
-                if let Some(head) = slice.read(0, 8) {
-                    if let Some(orientation) = tiff_orientation(&mut slice, &head) {
-                        return Some(orientation);
-                    }
+                if let Some(found) = read(&mut slice) {
+                    return Some(found);
                 }
             }
         }
@@ -542,14 +555,14 @@ fn jpeg_exif_orientation(at: &mut impl At, offset: u64, length: u64) -> Option<u
 }
 
 #[derive(Clone, Copy)]
-struct Endian(bool);
+pub(crate) struct Endian(pub(crate) bool);
 
 impl Endian {
-    fn u16(self, b: &[u8]) -> u16 {
+    pub(crate) fn u16(self, b: &[u8]) -> u16 {
         let b = [b[0], b[1]];
         if self.0 { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) }
     }
-    fn u32(self, b: &[u8]) -> u32 {
+    pub(crate) fn u32(self, b: &[u8]) -> u32 {
         let b = [b[0], b[1], b[2], b[3]];
         if self.0 { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }
     }

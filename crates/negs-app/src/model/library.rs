@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use negs_library::{selection, Config, EditGroup, Filter, Flag, Item, Library, Note, Outcome, Selection};
+use negs_library::{selection, Config, EditGroup, Filter, Flag, Item, Library, Note, Order, Outcome, Selection};
 
 use super::library_map::{self as map, LibraryKey, Step};
 use super::{Model, dirty, file_name};
@@ -36,6 +36,8 @@ pub struct Shelf {
     watch: Option<crate::platform::FolderWatch>,
     /// Counts libraries, so a watcher's late news for an old folder is dropped.
     generation: u64,
+    /// The library (its generation) whose photographs' dates are being read.
+    dating: Option<u64>,
     /// The item `open_item` asked for, which `open_restoring` opens.
     opening: Option<Item>,
     /// A photograph opened before the catalog: the library opens it when the
@@ -72,6 +74,7 @@ impl Default for Shelf {
             selection: Selection::default(),
             watch: None,
             generation: 0,
+            dating: None,
             opening: None,
             pending: false,
             legacy: None,
@@ -394,6 +397,7 @@ impl Model {
             }
         };
         library.set_filter(self.prefs.library.filter());
+        library.set_order(self.prefs.library.order());
         library.set_defaults(self.library_defaults(&library));
         self.shelf.library = Some(library);
         self.shelf.selection = Selection::default();
@@ -410,6 +414,7 @@ impl Model {
             });
         })
         .ok();
+        self.read_dates();
         self.mark(dirty::STRIP);
         true
     }
@@ -605,6 +610,7 @@ impl Model {
         let interacting = self.interacting() || self.cropping();
         let library = self.shelf.library.as_mut().expect("library");
         let (_, outcome) = library.refresh(interacting);
+        self.read_dates();
         self.library_outcome(outcome, None);
         self.prune_selection();
         self.mark(dirty::STRIP);
@@ -620,6 +626,7 @@ impl Model {
         self.prefs.save();
         if let Some(library) = self.shelf.library.as_mut() {
             library.set_pairing(!on);
+            self.read_dates();
             self.prune_selection();
             self.mark(dirty::STRIP | dirty::CHROME);
         }
@@ -949,7 +956,52 @@ impl Model {
         self.mark(dirty::CHROME | dirty::STRIP);
     }
 
-    // MARK: Filter and settings
+    // MARK: Filter, order and settings
+
+    pub fn library_order(&self) -> Order {
+        self.shelf.library.as_ref().map_or_else(|| self.prefs.library.order(), Library::order)
+    }
+
+    /// The strip's and grid's order, kept for every folder.
+    pub fn set_library_order(&mut self, order: Order) {
+        self.prefs.library.set_order(order);
+        self.prefs.save();
+        if let Some(library) = self.shelf.library.as_mut() {
+            library.set_order(order);
+        }
+        self.read_dates();
+        self.mark(dirty::STRIP | dirty::CHROME);
+    }
+
+    /// In an order by date: reads the dates the library lacks on a thread,
+    /// then puts the photographs in place at once. Until then they go by
+    /// their files' dates.
+    fn read_dates(&mut self) {
+        let generation = self.shelf.generation;
+        let Some(library) = &self.shelf.library else { return };
+        if self.shelf.dating == Some(generation) {
+            // What came since is asked for when these are in.
+            return;
+        }
+        let files = library.undated();
+        if files.is_empty() {
+            return;
+        }
+        let read = std::thread::Builder::new().name("photo-dates".into()).spawn(move || {
+            let dates = crate::photo_date::read_all(files);
+            host::post(move |model: &mut Model| {
+                if model.shelf.generation != generation {
+                    return;
+                }
+                model.shelf.dating = None;
+                let Some(library) = model.shelf.library.as_mut() else { return };
+                library.set_taken(dates);
+                model.read_dates();
+                model.mark(dirty::STRIP | dirty::CHROME);
+            });
+        });
+        self.shelf.dating = read.is_ok().then_some(generation);
+    }
 
     pub fn set_library_filter(&mut self, filter: Filter) {
         self.prefs.library.set_filter(&filter);
