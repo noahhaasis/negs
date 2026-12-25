@@ -163,7 +163,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
 
     // ---- Undo / Redo & Session Persistence --------------------------------
 
-    private fun currentSnapshot() = EditSnapshot(edit, crop, rotation, flip, border)
+    private fun currentSnapshot() = EditSnapshot(edit, crop, rotation, flip, border, match)
 
     private fun syncUndoState() {
         canUndo = undoStack.canUndo
@@ -173,7 +173,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
     private fun commitDrag() {
         val base = dragBase ?: return
         dragBase = null
-        if (base != currentSnapshot()) {
+        // A solve's answer during the drag is no step of the user's.
+        if (base.copy(match = match) != currentSnapshot()) {
             undoStack.record(base)
             syncUndoState()
         }
@@ -206,13 +207,16 @@ class Editor(app: Application) : AndroidViewModel(app) {
     private fun applySnapshot(snapshot: EditSnapshot) {
         val editChanged = edit != snapshot.edit
         val cropChanged = crop != snapshot.crop
+        val matchChanged = match != snapshot.match
+        match = snapshot.match
         edit = snapshot.edit
         crop = snapshot.crop
         rotation = snapshot.rotation
         flip = snapshot.flip
         border = snapshot.border
         syncUndoState()
-        if (editChanged) {
+        // A restored match may be stale: the render loop solves it again.
+        if (editChanged || matchChanged) {
             changed()
         } else {
             scheduleSaveSession()
@@ -677,6 +681,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
                     raw = isRaw
                     if (isRaw && match == null && matchNewRaws) {
                         match = Match()
+                        undoStack.startMatch(Match())
                     } else if (!isRaw) {
                         match = null
                         matchFailure = null
@@ -1147,17 +1152,13 @@ class Editor(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Moves the total with the match, keeping the user's exposure above it; under 0.05 EV it only marks it current. */
+    /** A solve's answer ([EditSnapshot.matched]); not an undo step of its own. */
     private fun applyMatch(ev: Double, limited: Boolean, inputs: String) {
-        val m = match ?: return
-        val offset = (get("prep.exposure_ev").number() ?: 0.0) - (m.ev ?: 0.0)
-        var next = m
-        if (m.ev == null || kotlin.math.abs(ev - m.ev) >= 0.05) {
-            next = next.copy(ev = ev)
-            edit = edit.copy(params = edit.params.with("prep.exposure_ev", (if (kotlin.math.abs(offset) < 1e-9) ev else ev + offset).coerceIn(-3.0, 3.0).json()))
-            changed()
-        }
-        match = next.copy(inputs = inputs, limited = limited)
+        val next = currentSnapshot().matched(ev, limited, inputs)
+        val moved = next.edit != edit
+        match = next.match
+        edit = next.edit
+        if (moved) changed()
     }
 
     /** Until a pending match is solved, for an export. */

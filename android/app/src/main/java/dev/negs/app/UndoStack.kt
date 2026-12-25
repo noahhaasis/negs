@@ -1,13 +1,34 @@
 package dev.negs.app
 
-/** Immutable snapshot of all user-editable state for undo/redo. */
+import kotlin.math.abs
+
+/**
+ * Immutable snapshot of all user-editable state for undo/redo. The brightness
+ * match goes with the edit (desktop's `EditState.brightness_match`):
+ * `prep.exposure_ev` is its EV plus the Exposure slider's offset.
+ */
 data class EditSnapshot(
     val edit: Edit,
     val crop: CropSettings,
     val rotation: Int,
     val flip: Boolean,
     val border: BorderSettings,
+    val match: Editor.Match? = null,
 )
+
+/**
+ * This with the match solved as [ev]: the total moves with the match, keeping
+ * the user's Exposure above it; under 0.05 EV the values stay and are only
+ * marked current. The match must be on.
+ */
+fun EditSnapshot.matched(ev: Double, limited: Boolean, inputs: String): EditSnapshot {
+    val m = match ?: return this
+    val solved = m.copy(inputs = inputs, limited = limited)
+    if (m.ev != null && abs(ev - m.ev) < 0.05) return copy(match = solved)
+    val offset = (edit.params.at("prep.exposure_ev").number() ?: 0.0) - (m.ev ?: 0.0)
+    val total = (if (abs(offset) < 1e-9) ev else ev + offset).coerceIn(-3.0, 3.0)
+    return copy(edit = edit.copy(params = edit.params.with("prep.exposure_ev", total.json())), match = solved.copy(ev = ev))
+}
 
 /**
  * Bounded undo/redo stack for [EditSnapshot]s.
@@ -28,6 +49,14 @@ class UndoStack(private val maxSize: Int = 50) {
     fun reset(@Suppress("UNUSED_PARAMETER") initial: EditSnapshot) {
         past.clear()
         future.clear()
+    }
+
+    /**
+     * The photograph turned out to be a RAW with a match to solve: the steps
+     * taken before that was known have it too, so undoing them keeps it on.
+     */
+    fun startMatch(match: Editor.Match) {
+        for (steps in listOf(past, future)) for (i in steps.indices) steps[i] = steps[i].copy(match = match)
     }
 
     /** Pushes [snapshot] if it differs from the current top, clearing redo. */
