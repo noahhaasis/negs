@@ -176,7 +176,7 @@ fn parse(text: &str) -> Option<Taken> {
 }
 
 /// `time` as a clock here shows it, as EXIF's dates are.
-fn local_ms(time: SystemTime) -> Taken {
+pub fn local_ms(time: SystemTime) -> Taken {
     let ms = match time.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(after) => after.as_millis() as i64,
         Err(before) => -(before.duration().as_millis() as i64),

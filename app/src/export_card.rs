@@ -376,12 +376,89 @@ pub fn destination(chosen: PathBuf, format: OutputFormat) -> (PathBuf, OutputFor
     }
 }
 
+/// The folder the save dialog opens in: the last one saved to, else the
+/// photograph's own, else Pictures.
+fn save_folder(model: &Model) -> PathBuf {
+    model.prefs.save_folder().map(Path::to_path_buf).or_else(|| model.source.as_deref().and_then(Path::parent).map(Path::to_path_buf)).unwrap_or_else(negs_app::platform::pictures_dir)
+}
+
+/// `default` made free in `folder`: `name.ext`, `name 2.ext`, `name 3.ext`…
+pub fn free_name(folder: &Path, default: &str) -> String {
+    batch::numbered(default, |name| folder.join(name).exists())
+}
+
+/// `destination`, numbering the file when an extension had to be added and
+/// that path already exists (the save dialog never asked to replace it).
+pub fn destination_free(chosen: PathBuf, format: OutputFormat, taken: impl Fn(&Path) -> bool) -> (PathBuf, OutputFormat) {
+    let (path, format) = destination(chosen.clone(), format);
+    if path == chosen || !taken(&path) {
+        return (path, format);
+    }
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return (path, format);
+    };
+    let folder = path.parent();
+    let join = |candidate: &str| match folder {
+        Some(dir) => dir.join(candidate),
+        None => PathBuf::from(candidate),
+    };
+    let next = batch::numbered(&name, |candidate| taken(&join(candidate)));
+    (join(&next), format)
+}
+
+/// When an existing file was modified, in local seconds since 1970:
+/// `"today, HH:MM"`, `"yesterday, HH:MM"`, or a date (`"17 December 2026"`).
+pub fn when_words(modified_local_secs: i64, now_local_secs: i64) -> Option<String> {
+    let (day, rem) = (modified_local_secs.div_euclid(86_400), modified_local_secs.rem_euclid(86_400));
+    let today = now_local_secs.div_euclid(86_400);
+    let (hour, minute) = (rem / 3600, rem / 60 % 60);
+    if day == today {
+        Some(format!("today, {hour:02}:{minute:02}"))
+    } else if day == today - 1 {
+        Some(format!("yesterday, {hour:02}:{minute:02}"))
+    } else {
+        u64::try_from(modified_local_secs).ok().map(negs_sheet::date_words)
+    }
+}
+
+/// The card's quiet notice when `default` is already in `folder_name` and
+/// will be numbered to `next`. `modified` and `now` are local seconds since 1970.
+pub fn existing_notice_words(default: &str, folder_name: &str, next: &str, modified: Option<i64>, now: i64) -> String {
+    let when = modified.and_then(|t| when_words(t, now)).map(|w| format!(" ({w})")).unwrap_or_default();
+    format!("{default} is already in “{folder_name}”{when}. This one will be named {next}.")
+}
+
+/// The notice for `job` when saving `default` into `folder`, or `None` for
+/// batch and contact-sheet jobs or when `default` is free.
+pub fn existing_notice(job: &Job, folder: &Path, default: &str, now_local_secs: i64) -> Option<String> {
+    if !matches!(job, Job::Preview | Job::Export) {
+        return None;
+    }
+    let next = free_name(folder, default);
+    if next == default {
+        return None;
+    }
+    let modified = std::fs::metadata(folder.join(default)).and_then(|m| m.modified()).ok().map(|t| negs_app::photo_date::local_ms(t).div_euclid(1000));
+    let folder_name = folder.file_name().map(|f| f.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| folder.to_string_lossy().into_owned());
+    Some(existing_notice_words(default, &folder_name, &next, modified, now_local_secs))
+}
+
+fn single_notice(job: &Job, model: &Model, format: OutputFormat) -> Option<String> {
+    if !matches!(job, Job::Preview | Job::Export) {
+        return None;
+    }
+    let now = negs_app::photo_date::local_ms(std::time::SystemTime::now()).div_euclid(1000);
+    existing_notice(job, &save_folder(model), &model.default_name(format), now)
+}
+
 /// The open card.
 pub struct ExportCard {
     pub job: Job,
     pub choices: Choices,
     extras: String,
     preview_space: String,
+    /// When the default name is already in the save folder (single jobs).
+    notice: Option<String>,
     pixels: InlineTextState,
     quality: InlineTextState,
     custom: InlineTextState,
@@ -440,12 +517,14 @@ pub fn open(app: &mut NegsApp, export: bool, cx: &mut Context<NegsApp>) {
     };
     let choices = Choices::from_prefs(&model.prefs);
     let extras = if matches!(job, Job::Batch { .. }) { String::new() } else { model.save_extras() };
+    let notice = single_notice(&job, model, choices.format);
     app.export_card = Some(ExportCard {
         pixels: InlineTextState::new(cx.focus_handle(), choices.pixels.to_string()),
         quality: InlineTextState::new(cx.focus_handle(), choices.quality.to_string()),
         custom: InlineTextState::new(cx.focus_handle(), choices.custom.clone()),
         preview_space: model.preview_space().to_string(),
         extras,
+        notice,
         job,
         choices,
         focus: None,
@@ -469,6 +548,7 @@ pub fn open_sheet(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
         custom: InlineTextState::new(cx.focus_handle(), choices.custom.clone()),
         preview_space: model.preview_space().to_string(),
         extras: String::new(),
+        notice: None,
         job: Job::Sheet { targets, rejects },
         choices,
         focus: None,
@@ -502,7 +582,11 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
                 _ => None,
             };
             if let Some(word) = target.and_then(|i| row.words.get(i)).filter(|w| w.enabled) {
+                let format = card.choices.format;
                 (word.pick)(&mut card.choices);
+                if card.choices.format != format {
+                    card.notice = single_notice(&card.job, &app.model, card.choices.format);
+                }
                 if !row.ticks {
                     card.focus = Some((r, target.unwrap_or(w)));
                 }
@@ -525,7 +609,7 @@ pub fn confirm(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
     let Some(mut card) = app.export_card.take() else { return };
     card.take_fields();
     window.focus(&app.focus_handle.clone());
-    let folder = app.model.prefs.save_folder().map(Path::to_path_buf).or_else(|| app.model.source.as_deref().and_then(Path::parent).map(Path::to_path_buf)).unwrap_or_else(negs_app::platform::pictures_dir);
+    let folder = save_folder(&app.model);
     let ExportCard { job, choices, .. } = card;
     cx.notify();
     if let Job::Batch { targets, .. } = job {
@@ -566,12 +650,12 @@ pub fn confirm(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
         .detach();
         return;
     }
-    let name = app.model.default_name(choices.format);
+    let name = free_name(&folder, &app.model.default_name(choices.format));
     let receiver = cx.prompt_for_new_path(&folder, Some(&name));
     cx.spawn(async move |this, cx| {
         let Ok(Ok(Some(chosen))) = receiver.await else { return };
         let _ = this.update(cx, |app, cx| {
-            let (path, format) = destination(chosen, choices.format);
+            let (path, format) = destination_free(chosen, choices.format, Path::exists);
             let mut choices = choices.clone();
             choices.format = format;
             choices.store(&mut app.model.prefs, &job, path.parent().map(Path::to_path_buf));
@@ -666,6 +750,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
     let card = app.export_card.as_ref()?;
     let choices = card.choices.clone();
     let job = card.job.clone();
+    let notice = card.notice.clone();
     let message = choices.message(&job, &card.extras, &card.preview_space);
     let (word_font, word_size) = theme.serif_spec(14.5, 400.0, false);
     let (italic_font, italic_size) = theme.serif_spec(13.5, 400.0, true);
@@ -756,7 +841,8 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(div().font(title_font).text_size(px(title_size)).text_color(theme.paper).pb(px(12.0)).child(job.title()))
         .child(body)
-        .child(div().w_full().min_w_0().pt(px(12.0)).font(italic_font).text_size(px(italic_size)).text_color(theme.label).child(message))
+        .child(div().w_full().min_w_0().pt(px(12.0)).font(italic_font.clone()).text_size(px(italic_size)).text_color(theme.label).child(message))
+        .when_some(notice, |d, notice| d.child(div().w_full().min_w_0().pt(px(6.0)).font(italic_font).text_size(px(italic_size)).text_color(theme.label).child(notice)))
         .child(
             div()
                 .flex()
@@ -808,7 +894,11 @@ fn render_row(row: Row, extra: Option<AnyElement>, focused: Option<usize>, theme
             move |this: &mut NegsApp, cx: &mut Context<NegsApp>| {
                 if let Some(card) = this.export_card.as_mut() {
                     card.take_fields();
+                    let format = card.choices.format;
                     pick(&mut card.choices);
+                    if card.choices.format != format {
+                        card.notice = single_notice(&card.job, &this.model, card.choices.format);
+                    }
                     card.focus = None;
                 }
                 cx.notify();
@@ -1037,5 +1127,93 @@ mod tests {
         assert_eq!(sheet_destination(PathBuf::from("/t/Roll"), Format::Pdf), PathBuf::from("/t/Roll.pdf"));
         assert_eq!(sheet_destination(PathBuf::from("/t/Roll.v2"), Format::Jpeg), PathBuf::from("/t/Roll.v2.jpg"));
         assert_eq!(sheet_destination(PathBuf::from("/t/Roll.JPEG"), Format::Jpeg), PathBuf::from("/t/Roll.JPEG"));
+    }
+
+    #[test]
+    fn free_name_keeps_a_free_one_and_numbers_a_taken_one() {
+        let dir = std::env::temp_dir().join(format!("negs-export-free-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(free_name(&dir, "DSC_1_x.jpg"), "DSC_1_x.jpg");
+        std::fs::write(dir.join("DSC_1_x.jpg"), b"").unwrap();
+        assert_eq!(free_name(&dir, "DSC_1_x.jpg"), "DSC_1_x 2.jpg");
+        std::fs::write(dir.join("DSC_1_x 2.jpg"), b"").unwrap();
+        assert_eq!(free_name(&dir, "DSC_1_x.jpg"), "DSC_1_x 3.jpg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_notice_words_cover_today_yesterday_older_and_unknown() {
+        const DEC_17: i64 = 1_797_465_600;
+        const DEC_25: i64 = DEC_17 + 8 * 86_400;
+        let now = DEC_25 + 10 * 3600 + 15 * 60;
+        let today = DEC_25 + 9 * 3600 + 5 * 60;
+        let yesterday = DEC_25 - 86_400 + 18 * 3600 + 42 * 60;
+        let older = DEC_17 + 14 * 3600 + 30 * 60;
+
+        assert_eq!(
+            existing_notice_words("DSC_1_x.jpg", "Trip", "DSC_1_x 2.jpg", Some(today), now),
+            "DSC_1_x.jpg is already in “Trip” (today, 09:05). This one will be named DSC_1_x 2.jpg."
+        );
+        assert_eq!(
+            existing_notice_words("DSC_1_x.jpg", "Trip", "DSC_1_x 2.jpg", Some(yesterday), now),
+            "DSC_1_x.jpg is already in “Trip” (yesterday, 18:42). This one will be named DSC_1_x 2.jpg."
+        );
+        assert_eq!(
+            existing_notice_words("DSC_1_x.jpg", "Trip", "DSC_1_x 2.jpg", Some(older), now),
+            "DSC_1_x.jpg is already in “Trip” (17 December 2026). This one will be named DSC_1_x 2.jpg."
+        );
+        assert_eq!(
+            existing_notice_words("DSC_1_x.jpg", "Trip", "DSC_1_x 2.jpg", None, now),
+            "DSC_1_x.jpg is already in “Trip”. This one will be named DSC_1_x 2.jpg."
+        );
+        // Across midnight: ten minutes apart, still yesterday by local calendar day.
+        assert_eq!(when_words(DEC_25 - 5 * 60, DEC_25 + 5 * 60).as_deref(), Some("yesterday, 23:55"));
+    }
+
+    #[test]
+    fn existing_notice_follows_format_and_stays_quiet_when_free() {
+        let root = std::env::temp_dir().join(format!("negs-export-notice-{}", std::process::id()));
+        let dir = root.join("Trip");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = negs_app::photo_date::local_ms(std::time::SystemTime::now()).div_euclid(1000);
+        let default = |format: OutputFormat| format!("DSC_1_x.{}", format.extension());
+
+        assert_eq!(existing_notice(&Job::Export, &dir, &default(OutputFormat::Jpeg), now), None);
+        assert_eq!(existing_notice(&Job::Preview, &dir, &default(OutputFormat::Jpeg), now), None);
+
+        std::fs::write(dir.join("DSC_1_x.jpg"), b"").unwrap();
+        let notice = existing_notice(&Job::Export, &dir, &default(OutputFormat::Jpeg), now).unwrap();
+        assert!(notice.starts_with("DSC_1_x.jpg is already in “Trip” (today, "), "{notice}");
+        assert!(notice.ends_with("). This one will be named DSC_1_x 2.jpg."), "{notice}");
+        assert!(existing_notice(&Job::Preview, &dir, &default(OutputFormat::Jpeg), now).is_some());
+
+        // Switching to a format whose name is free clears the notice; one with two taken gives 3.
+        assert_eq!(existing_notice(&Job::Export, &dir, &default(OutputFormat::Png), now), None);
+        std::fs::write(dir.join("DSC_1_x.tif"), b"").unwrap();
+        std::fs::write(dir.join("DSC_1_x 2.tif"), b"").unwrap();
+        let tiff = existing_notice(&Job::Export, &dir, &default(OutputFormat::Tiff), now).unwrap();
+        assert!(tiff.starts_with("DSC_1_x.tif is already in “Trip” (today, "), "{tiff}");
+        assert!(tiff.ends_with("). This one will be named DSC_1_x 3.tif."), "{tiff}");
+
+        // Batch and contact-sheet jobs don't show the single-file notice.
+        let batch = Job::Batch { targets: vec![], first: Default::default() };
+        let sheet = Job::Sheet { targets: vec![], rejects: 0 };
+        assert_eq!(existing_notice(&batch, &dir, &default(OutputFormat::Jpeg), now), None);
+        assert_eq!(existing_notice(&sheet, &dir, &default(OutputFormat::Jpeg), now), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn appended_extension_numbers_existing_files_without_touching_confirmed_ones() {
+        let taken = |p: &Path| matches!(p.to_str(), Some("/a/b.jpg" | "/a/b 2.jpg" | "/a/b.JPEG" | "/a/b.v2.png"));
+        // Confirmed in the dialog as-is: keep the exact path so Replace still works.
+        assert_eq!(destination_free(PathBuf::from("/a/b.jpg"), OutputFormat::Jpeg, taken), (PathBuf::from("/a/b.jpg"), OutputFormat::Jpeg));
+        assert_eq!(destination_free(PathBuf::from("/a/b.JPEG"), OutputFormat::Png, taken), (PathBuf::from("/a/b.JPEG"), OutputFormat::Jpeg));
+        // Extension appended after the dialog: free stays as appended, taken is numbered.
+        assert_eq!(destination_free(PathBuf::from("/a/free"), OutputFormat::Jpeg, taken), (PathBuf::from("/a/free.jpg"), OutputFormat::Jpeg));
+        assert_eq!(destination_free(PathBuf::from("/a/b"), OutputFormat::Jpeg, taken), (PathBuf::from("/a/b 3.jpg"), OutputFormat::Jpeg));
+        assert_eq!(destination_free(PathBuf::from("/a/b.v2"), OutputFormat::Png, taken), (PathBuf::from("/a/b.v2 2.png"), OutputFormat::Png));
     }
 }
