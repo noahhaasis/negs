@@ -115,6 +115,26 @@ export default async ({ evaluate, openTab }) => {
   check("refused files leave the edit unchanged", refused.same && refused.samples === 1, refused);
   check("refusals say why", /valid JSON/.test(refused.results[0]) && /jzazbz/.test(refused.results[1]) && /doesn't have the film “kodak_nonexistent”/.test(refused.results[2]), refused.results);
 
+  // A refusal shown while a render or a development is still to come stays up
+  // over its frame, and goes by itself.
+  const during = await ev(`
+    const trial = async (path, value, text) => {
+      await settle(); messages.length = 0;
+      const n = negs.renders.length;
+      negs.edit(path, value); importFile("Refused.json", text);
+      await until(() => messages.some((m) => m.startsWith("Couldn’t apply")), 20000);
+      await settle(); await wait(100);
+      return { frames: negs.renders.length - n, shown: msg() };
+    };
+    const ev0 = negs.state().params.camera.exposure_compensation_ev;
+    const results = [await trial("camera.exposure_compensation_ev", ev0 + 0.5, "x".repeat(3e6)),
+      await trial("io.raw_white_balance.mode", "daylight", "{")];
+    const gone = await until(() => !msg(), 15000);
+    negs.edit("camera.exposure_compensation_ev", ev0); negs.edit("io.raw_white_balance.mode", "as_shot"); await settle();
+    return { results, gone };`);
+  check("a refusal stays up over the frames that follow it", during.results.every((r) => r.frames > 0 && /^Couldn’t apply “Refused”/.test(r.shown)), during.results);
+  check("…and goes by itself", during.gone);
+
   // Reset after an import: the stocks' defaults, Post reset, stocks kept, RAW developed at As Shot.
   const reset = await ev(`
     negs.rotate(1); await settle();
@@ -196,6 +216,59 @@ export default async ({ evaluate, openTab }) => {
     $("incoming-problem").querySelector(".btn").click(); await wait(50);
     return { reason, closed: !$("incoming-dialog").open };`);
   check("broken link gives a reason and continues", /damaged|incomplete/.test(broken.reason) && broken.closed, broken);
+
+  // A preset's lab scanner gives way to a chosen paper or Scan film directly,
+  // as on desktop; a film change keeps it, and the paper.
+  const lab = await ev(`
+    const PORTRA = "kodak_portra_400", ENDURA = "kodak_portra_endura", SUPRA = "kodak_supra_endura";
+    const scanned = (film, paper) => JSON.stringify({ simulation: { film_stock: film, print_paper: paper }, lab_scan: { active: true, scanner: "frontier" } });
+    const pixels = async () => { await settle(); return (await negs.read(256)).rgba.join(); };
+    const scan = async (film = PORTRA, paper = ENDURA) => { messages.length = 0; await negs.applyPreset(scanned(film, paper), "Lab"); await settle(); };
+    const now = () => { const s = negs.state(); return { film: s.film, paper: s.paper, lab: s.params.lab_scan.active, scan: s.params.io.scan_film }; };
+    const menu = () => $("paper").selectedOptions[0]?.textContent;
+    const fold = document.querySelectorAll(".stock-fold")[1];
+    const tile = (id) => fold.querySelector('.stock-tile[data-id="' + id + '"]');
+    const marked = () => fold.querySelectorAll(".stock-tile.selected").length;
+    const heading = () => fold.querySelector(".stock-current").textContent;
+    negs.setMatch(false); await settle();
+    const r = {};
+    // What each paper prints of this preset.
+    const printed = async (paper) => { await scan(); negs.replaceSettings({ paper, params: { ...negs.state().params, lab_scan: { ...negs.state().params.lab_scan, active: false } } }); return pixels(); };
+    const endura = await printed(ENDURA), supra = await printed(SUPRA);
+    await scan();
+    r.on = { ...now(), menu: menu(), marked: marked(), heading: heading(), paperHidden: fold.hidden && $("paper-row").hidden };
+    const scannerPixels = await pixels();
+    // The menu, as it shows with the previews off; then the grid again.
+    $("previews").click();
+    r.on.menuShown = !$("paper-row").hidden;
+    choose($("paper"), ENDURA);
+    r.same = { ...now(), menu: menu(), marked: marked(), prints: (await pixels()) === endura, differs: endura !== scannerPixels && endura !== supra };
+    $("previews").click();
+    await scan();
+    tile(SUPRA).click();
+    r.tile = { ...now(), heading: heading(), prints: (await pixels()) === supra };
+    // A paper that isn't Ektar's own.
+    await scan(PORTRA, SUPRA);
+    choose($("film"), "kodak_ektar_100");
+    r.film = now();
+    const ektarScanned = await pixels();
+    $("scan-film").click();
+    r.raw = { ...now(), switch: $("scan-film").checked, changed: (await pixels()) !== ektarScanned, paperHidden: fold.hidden && $("paper-row").hidden };
+    await scan("fujifilm_provia_100f");
+    r.slide = { ...now(), switch: $("scan-film").checked, menu: menu(), paperHidden: fold.hidden && $("paper-row").hidden };
+    choose($("paper"), SUPRA); await settle();
+    r.slidePaper = { ...now(), menu: menu() };
+    return r;`);
+  const printedOn = (r, paper) => r.lab === false && r.scan === false && r.paper === paper;
+  check("a preset's lab scanner is named by the Paper menu and grid, no paper marked",
+    lab.on.lab && lab.on.menu === "Frontier" && lab.on.heading === "Frontier" && lab.on.marked === 0 && !lab.on.paperHidden && lab.on.menuShown, lab.on);
+  check("choosing the paper from before the lab scanner prints on it", printedOn(lab.same, "kodak_portra_endura") && lab.same.prints && lab.same.differs
+    && /Portra Endura/.test(lab.same.menu) && lab.same.marked > 0, lab.same);
+  check("a paper's tile prints on it too", printedOn(lab.tile, "kodak_supra_endura") && lab.tile.prints && /Supra/.test(lab.tile.heading), lab.tile);
+  check("a film change keeps the lab scanner and the paper", lab.film.film === "kodak_ektar_100" && lab.film.lab && lab.film.paper === "kodak_supra_endura", lab.film);
+  check("Scan film directly takes over from the lab scanner", !lab.raw.lab && lab.raw.scan && lab.raw.switch && lab.raw.changed && lab.raw.paperHidden, lab.raw);
+  check("a slide under a lab scanner: switch off, paper choosable", lab.slide.lab && !lab.slide.switch && lab.slide.menu === "Frontier" && !lab.slide.paperHidden
+    && printedOn(lab.slidePaper, "kodak_supra_endura") && /Supra/.test(lab.slidePaper.menu), [lab.slide, lab.slidePaper]);
 
   // Fresh tab arriving with a link: the modal, no sample request until Try, which opens Sample 1.
   await openTab(exp.renamed.replace(/#/, "?fresh=1#"));

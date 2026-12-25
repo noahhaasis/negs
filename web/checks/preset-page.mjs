@@ -6,7 +6,7 @@ export const helpers = `
   globalThis.until = async (f, ms = 60000) => { for (const end = Date.now() + ms; Date.now() < end; await wait(25)) { const v = await f(); if (v) return v; } return false; };
   // Developed, rendered, and Match camera brightness solved: the match of a
   // newly developed or reset photograph ends after the first render, and
-  // writes the Prep exposure into the edit (its render hides an error message).
+  // writes the Prep exposure into the edit.
   globalThis.settled = () => { const s = negs.source(), m = negs.match(); return !!(s && s.current && !s.busy && negs.idle() && !m.pending && !m.solving && !negs.presetBusy() && !document.querySelector("#busy.on")); };
   globalThis.settle = async () => until(async () => { if (!settled()) return false; await wait(80); return settled(); }, 120000);
   globalThis.engineReady = () => until(() => $("engine-info").textContent.includes("·"));

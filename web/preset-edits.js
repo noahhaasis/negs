@@ -135,6 +135,7 @@ function labScanTitles() {
 }
 
 const SCANNERS = { frontier: () => "Frontier", noritsu: () => "Noritsu", neutral: () => tr("Neutral") };
+export const scannerName = (id) => (SCANNERS[id] ?? SCANNERS.frontier)();
 
 // Desktop's last resort, the path's last part as words ("Boost ev"), after the
 // name of the module it belongs to, as two modules can share it.
@@ -333,7 +334,7 @@ export function presetChoice({ catalog, film, paper, params, border, remembered 
   const changed = rowsOf(catalog, stock, copy);
   const negative = copy.workflow?.route === NEGATIVE_ROUTE;
   const name = (id) => catalog.profiles.find((p) => p.id === id)?.name ?? id;
-  const scanner = get(copy, "lab_scan.active") ? (SCANNERS[get(copy, "lab_scan.scanner")] ?? SCANNERS.frontier)() : null;
+  const scanner = get(copy, "lab_scan.active") ? scannerName(get(copy, "lab_scan.scanner")) : null;
   const shownOn = scanner ?? (get(copy, "io.scan_film") ? null : name(paper));
   const groups = GROUP_IDS.map((id) => {
     const group = {
