@@ -269,6 +269,17 @@ pub fn count(tab: Tab, facts: &InspectorFacts) -> usize {
     }
 }
 
+/// White balance's changed settings. The Prep tab lists them for a RAW alone;
+/// a preset carries them from any photograph.
+pub fn white_balance_edits(facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
+    let f = Format { decimal };
+    WHITE_BALANCE_PATHS
+        .into_iter()
+        .filter(|path| facts.is_modified(path))
+        .map(|path| Edit { title: loose(path).into(), value: f.display(facts.value(path)), target: Target::Param(path) })
+        .collect()
+}
+
 /// The controls on `tab` that are off their defaults, in the tab's order.
 /// Always as many as `count(tab, facts)`.
 pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
@@ -282,9 +293,7 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
     match tab {
         Tab::Prep => {
             if facts.is_raw {
-                path(&mut out, loose(WHITE_BALANCE_PATHS[0]), WHITE_BALANCE_PATHS[0], "");
-                path(&mut out, loose(WHITE_BALANCE_PATHS[1]), WHITE_BALANCE_PATHS[1], "");
-                path(&mut out, loose(WHITE_BALANCE_PATHS[2]), WHITE_BALANCE_PATHS[2], "");
+                out.extend(white_balance_edits(facts, decimal));
             }
             if facts.is_negative() {
                 path(&mut out, "Cast removal", crate::negative::CAST_REMOVAL.path(), "");

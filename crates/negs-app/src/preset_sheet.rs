@@ -395,7 +395,8 @@ fn strings(value: &Value) -> Vec<&str> {
 }
 
 /// The changed settings a preset can carry, with their group, as the edits
-/// list has them; settings chosen together (`preset_joined`) as one row.
+/// list has them, and white balance also where the photograph isn't a RAW;
+/// settings chosen together (`preset_joined`) as one row.
 fn changed_rows(facts: &InspectorFacts, catalog: &Value) -> Vec<(Section, Row)> {
     let groups: Vec<(Section, Vec<&str>)> = catalog["preset_groups"]
         .as_array()
@@ -412,7 +413,8 @@ fn changed_rows(facts: &InspectorFacts, catalog: &Value) -> Vec<(Section, Row)> 
     let frame = strings(&catalog["preset_not_from_negative"]);
     let negative = facts.is_negative();
     let mut rows: Vec<(Section, Row)> = vec![];
-    for edit in Tab::WITH_SCAN.into_iter().flat_map(|tab| edits::edits(tab, facts, '.')) {
+    let not_raw = if facts.is_raw { vec![] } else { edits::white_balance_edits(facts, '.') };
+    for edit in not_raw.into_iter().chain(Tab::WITH_SCAN.into_iter().flat_map(|tab| edits::edits(tab, facts, '.'))) {
         let path = match edit.target {
             Target::Param(path) => path,
             Target::ScanFilm => "io.scan_film",
@@ -610,6 +612,19 @@ mod tests {
                 "vignette": {"except": []}})
         );
         assert!(sheet.command().get("border").is_none());
+    }
+
+    #[test]
+    fn white_balance_is_listed_whether_or_not_the_photograph_is_a_raw() {
+        let mut fixture = edited();
+        fixture.is_raw = false;
+        fixture.set("camera.auto_exposure_method", json!("median"));
+        let mut sheet = sheet(&fixture, None);
+        let wb = group(&sheet, Section::WhiteBalance);
+        assert_eq!(titles(wb), ["White balance", "Metering"]);
+        assert_eq!(wb.rows[0].value, "Custom, 5200 K, 1.02");
+        sheet.toggle_row(Section::WhiteBalance, 0);
+        assert_eq!(sheet.command()["selection"]["white_balance"], json!({"except": ["io.raw_white_balance"]}));
     }
 
     #[test]
