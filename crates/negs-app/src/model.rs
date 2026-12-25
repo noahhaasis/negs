@@ -611,7 +611,7 @@ pub struct Model {
     pub presets: Vec<PresetFile>,
     /// What the engine made of each listed file, by its identity.
     pub preset_status: HashMap<PresetFile, PresetStatus>,
-    /// The preset whose name is being edited.
+    /// The New Preset sheet, while it is open.
     pub preset_sheet: Option<PresetSheet>,
     /// A preset the sheet has just added, for the list to scroll to.
     pub preset_added: Option<PathBuf>,

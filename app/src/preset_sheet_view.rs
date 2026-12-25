@@ -15,7 +15,7 @@ use crate::NegsApp;
 use crate::focus::focus_box;
 use crate::theme_gpui::GpuiTheme;
 use crate::widgets::controls::{render_mixed_box, render_outlined_button, render_tick_box, render_word_button};
-use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextInputStyle, render_text_input};
+use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextInputStyle, render_text_input, text_pointer};
 
 /// The list's height, less in a short window.
 const LIST_HEIGHT: f32 = 318.0;
@@ -218,6 +218,9 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         },
     )
     .into_any_element();
+    // Inside the field's border and padding.
+    let (name_font, name_size) = theme.serif_spec(17.0, 400.0, false);
+    let pointer = text_pointer(&view.name, 7.0, name_font, name_size, cx, |this: &mut NegsApp| this.preset_sheet.view.as_mut().map(|v| &mut v.name));
     let message = sheet.error.clone().or_else(|| (!sheet.can_save()).then(|| "Tick at least one.".to_string()));
 
     let word = |id: &'static str, label: &'static str, part: Part, cx: &mut Context<NegsApp>| {
@@ -303,7 +306,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
                 .text_color(theme.paper)
                 .child("New Preset"),
         )
-        .child(div().flex_shrink_0().child(name))
+        .child(div().relative().flex_shrink_0().child(name).child(pointer))
         .child(
             div()
                 .flex_shrink_0()
@@ -360,9 +363,24 @@ fn tick(part: Part, tick: Tick, label: SharedString, theme: &GpuiTheme, boxed: b
         .when(boxed, |d| d.child(focus_box(theme.paper, 3.0, -3.0)))
 }
 
-/// The line at a row's right, cut with an ellipsis.
-fn value(text: impl Into<SharedString>) -> gpui::Div {
-    div().flex_1().min_w_0().pl(px(10.0)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_right().child(text.into())
+/// The line at the right of a row `height` high, cut with an ellipsis. GPUI
+/// measures a flex item's text without a limit first and keeps that, so the
+/// line gets a box whose width is known from the start.
+fn value(text: impl Into<SharedString>, height: f32) -> gpui::Div {
+    div().relative().flex_1().min_w_0().h(px(height)).child(
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(10.0))
+            .right_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_right()
+            .line_height(px(height))
+            .child(text.into()),
+    )
 }
 
 fn group_row(g: usize, group: &Group, theme: &GpuiTheme, boxed: &dyn Fn(Part) -> bool, cx: &mut Context<NegsApp>) -> AnyElement {
@@ -383,7 +401,7 @@ fn group_row(g: usize, group: &Group, theme: &GpuiTheme, boxed: &dyn Fn(Part) ->
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.0))
+        .text_size(px(17.0))
         .text_color(theme.dim)
         .when(can_open, |d| {
             d.cursor_pointer()
@@ -392,7 +410,7 @@ fn group_row(g: usize, group: &Group, theme: &GpuiTheme, boxed: &dyn Fn(Part) ->
                 .child(if group.open { "▾" } else { "▸" })
         })
         .when(boxed(disclosure), |d| d.child(focus_box(theme.paper, -1.0, -3.0)));
-    let line = value(group.value());
+    let line = value(group.value(), GROUP_ROW);
     div()
         .flex_shrink_0()
         .h(px(GROUP_ROW))
@@ -439,6 +457,6 @@ fn sub_row(part: Part, title: &str, text: &str, ticked: bool, rest: bool, theme:
         .text_color(theme.label)
         .when(rest, |d| d.font(italic).text_size(px(italic_size)).text_color(theme.dim))
         .child(words)
-        .child(value(SharedString::from(text.to_string())).text_size(px(12.0)).text_color(theme.dim))
+        .child(value(SharedString::from(text.to_string()), SUB_ROW).text_size(px(12.0)).text_color(theme.dim))
         .into_any_element()
 }

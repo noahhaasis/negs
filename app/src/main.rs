@@ -1529,6 +1529,9 @@ impl NegsApp {
             name.handle_edit_op(op, cx);
             return true;
         }
+        if self.presets.edit_rename(op, window, cx) {
+            return true;
+        }
         if let Some(picker) = self.inspector.open_color_picker.as_mut()
             && picker.hex_input.is_focused(window)
         {

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    Bounds, ClipboardItem, ContentMask, Context, Corners, DragMoveEvent, ExternalPaths, FocusHandle,
+    Bounds, ContentMask, Context, Corners, DragMoveEvent, ExternalPaths, FocusHandle,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathPromptOptions, Pixels, Point, SharedString, Window, canvas, div, fill, prelude::*, px,
 };
@@ -27,6 +27,7 @@ use crate::NegsApp;
 use crate::color_display::color_manage_srgb_to_bgra;
 use crate::theme_gpui::{GpuiTheme, one_line};
 use crate::tile_cache::{TileImageCache, cover_bounds};
+use crate::widgets::text_input::{InlineTextState, TextEditOp, TextInputOutcome, edited_text, text_pointer};
 
 /// Recommended width for the right-hand Presets sidebar in DIPs.
 pub const PRESETS_SIDEBAR_WIDTH: f32 = 332.0;
@@ -253,125 +254,23 @@ pub fn footer_hint(drop_active: bool) -> &'static str {
     }
 }
 
-/// Self-contained UTF-8-safe single-line text editor state used for inline rename.
-#[derive(Clone, Debug)]
+/// A preset's name while it's typed on its tile.
 struct InlineRename {
     file: PresetFile,
-    draft: String,
-    /// Cursor position in Unicode scalar (`char`) indices.
-    cursor: usize,
-    select_all: bool,
+    field: InlineTextState,
     error: Option<String>,
     needs_focus: bool,
 }
 
 impl InlineRename {
-    fn new(file: PresetFile) -> Self {
-        let draft = file.name();
-        let cursor = draft.chars().count();
-        Self {
-            file,
-            draft,
-            cursor,
-            select_all: true,
-            error: None,
-            needs_focus: true,
-        }
-    }
-
-    fn char_len(&self) -> usize {
-        self.draft.chars().count()
-    }
-
-    fn byte_index(&self, char_idx: usize) -> usize {
-        self.draft
-            .char_indices()
-            .nth(char_idx)
-            .map_or(self.draft.len(), |(b, _)| b)
-    }
-
-    fn clear_if_selected_all(&mut self) {
-        if self.select_all {
-            self.draft.clear();
-            self.cursor = 0;
-            self.select_all = false;
-        }
-    }
-
-    fn insert_str(&mut self, text: &str) {
-        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-        if clean.is_empty() {
-            return;
-        }
-        self.clear_if_selected_all();
-        let byte_pos = self.byte_index(self.cursor);
-        self.draft.insert_str(byte_pos, &clean);
-        self.cursor += clean.chars().count();
-        self.revalidate();
-    }
-
-    fn backspace(&mut self) {
-        if self.select_all {
-            self.draft.clear();
-            self.cursor = 0;
-            self.select_all = false;
-        } else if self.cursor > 0 {
-            let start = self.byte_index(self.cursor - 1);
-            let end = self.byte_index(self.cursor);
-            self.draft.replace_range(start..end, "");
-            self.cursor -= 1;
-        }
-        self.revalidate();
-    }
-
-    fn delete(&mut self) {
-        if self.select_all {
-            self.draft.clear();
-            self.cursor = 0;
-            self.select_all = false;
-        } else if self.cursor < self.char_len() {
-            let start = self.byte_index(self.cursor);
-            let end = self.byte_index(self.cursor + 1);
-            self.draft.replace_range(start..end, "");
-        }
-        self.revalidate();
-    }
-
-    fn move_left(&mut self) {
-        if self.select_all {
-            self.cursor = 0;
-            self.select_all = false;
-        } else {
-            self.cursor = self.cursor.saturating_sub(1);
-        }
-    }
-
-    fn move_right(&mut self) {
-        if self.select_all {
-            self.cursor = self.char_len();
-            self.select_all = false;
-        } else {
-            self.cursor = (self.cursor + 1).min(self.char_len());
-        }
-    }
-
-    fn move_home(&mut self) {
-        self.cursor = 0;
-        self.select_all = false;
-    }
-
-    fn move_end(&mut self) {
-        self.cursor = self.char_len();
-        self.select_all = false;
+    fn new(file: PresetFile, focus: FocusHandle) -> Self {
+        let mut field = InlineTextState::new(focus, "");
+        field.begin(file.name(), true);
+        Self { file, field, error: None, needs_focus: true }
     }
 
     fn revalidate(&mut self) {
-        self.error = validate_preset_name(&self.draft);
-    }
-
-    fn before_and_after_cursor(&self) -> (&str, &str) {
-        let split = self.byte_index(self.cursor);
-        (&self.draft[..split], &self.draft[split..])
+        self.error = validate_preset_name(self.field.text());
     }
 }
 
@@ -442,7 +341,7 @@ impl PresetsState {
     ) {
         self.drag = None;
         self.press = None;
-        self.renaming = Some(InlineRename::new(file.clone()));
+        self.renaming = Some(InlineRename::new(file.clone(), self.rename_focus.clone()));
         window.focus(&self.rename_focus);
         cx.notify();
     }
@@ -464,7 +363,7 @@ impl PresetsState {
             cx.notify();
             return;
         }
-        let trimmed = draft.draft.trim().to_owned();
+        let trimmed = draft.field.text().trim().to_owned();
         model.rename_preset(&draft.file, &trimmed);
         window.blur();
         cx.notify();
@@ -593,82 +492,27 @@ impl PresetsState {
         window: &mut Window,
         cx: &mut Context<NegsApp>,
     ) {
-        let key = event.keystroke.key.as_str();
-        let cmd = if cfg!(target_os = "macos") {
-            event.keystroke.modifiers.platform
-        } else {
-            event.keystroke.modifiers.control
-        };
-
-        if key == "enter" {
-            self.commit_rename(model, window, cx);
-            return;
-        }
-        if key == "escape" {
-            self.cancel_rename(window, cx);
-            return;
-        }
-
         let Some(rename) = self.renaming.as_mut() else {
             return;
         };
-
-        if cmd {
-            match key {
-                "a" => {
-                    rename.select_all = true;
-                    rename.cursor = rename.char_len();
-                }
-                "c" => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(rename.draft.clone()));
-                }
-                "x" => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(rename.draft.clone()));
-                    rename.draft.clear();
-                    rename.cursor = 0;
-                    rename.select_all = false;
-                    rename.revalidate();
-                }
-                "v" => {
-                    if let Some(item) = cx.read_from_clipboard() {
-                        if let Some(text) = item.text() {
-                            rename.insert_str(&text);
-                        }
-                    }
-                }
-                _ => return,
-            }
-            cx.notify();
-            return;
-        }
-
-        match key {
-            "backspace" => rename.backspace(),
-            "delete" => rename.delete(),
-            "left" => rename.move_left(),
-            "right" => rename.move_right(),
-            "home" => rename.move_home(),
-            "end" => rename.move_end(),
-            _ => {
-                if !event.keystroke.modifiers.control
-                    && !event.keystroke.modifiers.platform
-                    && !event.keystroke.modifiers.alt
-                {
-                    if let Some(ch) = event.keystroke.key_char.as_deref() {
-                        rename.insert_str(ch);
-                    } else if key.len() == 1 {
-                        rename.insert_str(key);
-                    } else if key == "space" {
-                        rename.insert_str(" ");
-                    } else {
-                        return;
-                    }
-                } else {
-                    return;
-                }
-            }
+        match rename.field.handle_key_event(event, cx) {
+            TextInputOutcome::Commit(_) => return self.commit_rename(model, window, cx),
+            TextInputOutcome::Cancel => return self.cancel_rename(window, cx),
+            TextInputOutcome::Changed => rename.revalidate(),
+            TextInputOutcome::Handled => {}
+            TextInputOutcome::Ignored => return,
         }
         cx.notify();
+    }
+
+    /// The Edit menu's Cut, Copy and Paste in a name being typed; false if none is.
+    pub fn edit_rename(&mut self, op: TextEditOp, window: &Window, cx: &mut Context<NegsApp>) -> bool {
+        let Some(rename) = self.renaming.as_mut().filter(|r| r.field.is_focused(window)) else { return false };
+        if rename.field.handle_edit_op(op, cx) {
+            rename.revalidate();
+        }
+        cx.notify();
+        true
     }
 }
 
@@ -1049,14 +893,14 @@ fn render_preset_tile(
     let (name_font, name_size) = theme.serif_spec(15.0, if applied { 600.0 } else { 400.0 }, false);
     let name_block = if is_renaming {
         let rename = app.presets.renaming.as_ref().unwrap();
-        let (before, after) = rename.before_and_after_cursor();
-        let before = before.to_string();
-        let after = after.to_string();
-        let select_all = rename.select_all;
         let error = rename.error.clone();
         let focus = app.presets.rename_focus.clone();
         let (field_font, field_size) = theme.serif_spec(15.0, 400.0, false);
         let (warn_font, warn_size) = theme.serif_spec(12.5, 400.0, true);
+        let typed = edited_text(&rename.field.buffer, paper.opacity(0.22), px(0.0), paper, 1.0, field_size + 1.0);
+        let pointer = text_pointer(&rename.field, 0.0, field_font.clone(), field_size, cx, |this: &mut NegsApp| {
+            this.presets.renaming.as_mut().map(|r| &mut r.field)
+        });
         let pencil = {
             let theme = theme.clone();
             canvas(|_b, _w, _cx| {}, move |bounds: Bounds<Pixels>, (), window, _cx| {
@@ -1112,18 +956,9 @@ fn render_preset_tile(
                             .text_color(paper)
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .when(select_all, |el| el.bg(paper.opacity(0.22)))
-                                    .child(before)
-                                    .when(!select_all, |el| {
-                                        el.child(div().w(px(1.0)).h(px(field_size + 1.0)).bg(paper))
-                                    })
-                                    .child(after),
-                            ),
+                            .child(typed),
                     )
+                    .child(pointer)
                     .child(pencil),
             )
             .when_some(error, |el, msg| {
@@ -1534,36 +1369,6 @@ mod tests {
         // Extended for Instagram, all of it shows.
         let instagram = BorderSettings { instagram: true, ..mat };
         assert!(bordered_thumbnail(&photo, 300, 200, &finish(instagram)).unwrap().1);
-    }
-
-    #[test]
-    fn inline_rename_editing_is_utf8_safe() {
-        let file = PresetFile {
-            path: PathBuf::from("/tmp/Café.json"),
-            size: 10,
-            modified: std::time::SystemTime::UNIX_EPOCH,
-        };
-        let mut edit = InlineRename::new(file);
-        assert!(edit.select_all);
-        assert_eq!(edit.draft, "Café");
-
-        // Typing while select_all replaces entire draft.
-        edit.insert_str("Gold");
-        assert!(!edit.select_all);
-        assert_eq!(edit.draft, "Gold");
-        assert_eq!(edit.cursor, 4);
-
-        edit.move_left();
-        edit.insert_str(" 200 ");
-        assert_eq!(edit.draft, "Gol 200 d");
-
-        edit.move_end();
-        edit.backspace();
-        assert_eq!(edit.draft, "Gol 200 ");
-        assert!(edit.error.is_none()); // trimmed "Gol 200" is valid!
-
-        edit.insert_str("/bad");
-        assert!(edit.error.is_some());
     }
 
     #[test]

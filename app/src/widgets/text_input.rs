@@ -3,11 +3,13 @@
 //! Designed for inline slider numeric editing, Image Size `LongestSide`, border
 //! hex color editing, and Phase 3b's Presets rename & Stock Tray search.
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
-    App, ClipboardItem, Context, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
-    SharedString, Window, div, prelude::*, px,
+    App, ClipboardItem, Context, DispatchPhase, Font, FocusHandle, HitboxBehavior, Hsla, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, TextRun, Window, canvas, div, prelude::*, px,
 };
 
 use crate::theme_gpui::GpuiTheme;
@@ -209,6 +211,31 @@ impl TextBuffer {
         self.cursor = self.text.len();
     }
 
+    /// A press at `at`: the cursor goes there, and a selection ends. With
+    /// `extend` (⇧) it runs to there instead. A second click selects the
+    /// word, a third everything.
+    pub fn press(&mut self, at: usize, clicks: usize, extend: bool) {
+        let at = floor_char_boundary(&self.text, at);
+        match clicks {
+            0 | 1 => {
+                self.anchor = Some(if extend { self.anchor.unwrap_or(self.cursor) } else { at });
+                self.cursor = at;
+            }
+            2 => {
+                let word = word_at(&self.text, at);
+                self.anchor = Some(word.start);
+                self.cursor = word.end;
+            }
+            _ => self.select_all(),
+        }
+    }
+
+    /// The pointer, still down, is at `at`: selects from the press to there.
+    pub fn drag_to(&mut self, at: usize) {
+        self.anchor.get_or_insert(self.cursor);
+        self.cursor = floor_char_boundary(&self.text, at);
+    }
+
     /// Cancels editing and restores the original baseline text.
     pub fn cancel(&mut self) -> String {
         self.text = self.original.clone();
@@ -318,6 +345,9 @@ impl TextBuffer {
 pub struct InlineTextState {
     pub buffer: TextBuffer,
     pub focus_handle: FocusHandle,
+    /// The pointer went down in the text and selects as it moves
+    /// ([`text_pointer`]).
+    selecting: Rc<Cell<bool>>,
 }
 
 /// Menu-driven text edit operations (Edit › Cut / Copy / Paste / Delete / Select All).
@@ -335,6 +365,7 @@ impl InlineTextState {
         Self {
             buffer: TextBuffer::new(initial),
             focus_handle,
+            selecting: Rc::default(),
         }
     }
 
@@ -516,8 +547,6 @@ pub fn render_text_input<V: 'static>(
         0.0
     };
     let text = &state.buffer.text;
-    let cursor = floor_char_boundary(text, state.buffer.cursor.min(text.len()));
-    let sel = state.buffer.selection();
 
     let content = if text.is_empty() && !focused {
         div()
@@ -531,39 +560,9 @@ pub fn render_text_input<V: 'static>(
             .items_center()
             .text_color(text_color)
             .child(text.clone())
-    } else if let Some(range) = sel {
-        let before = text[..range.start].to_string();
-        let selected = text[range.clone()].to_string();
-        let after = text[range.end..].to_string();
-        div()
-            .flex()
-            .items_center()
-            .when(!before.is_empty(), |el| {
-                el.child(div().text_color(text_color).child(before))
-            })
-            .child(
-                div()
-                    .bg(theme.accent.opacity(0.32))
-                    .rounded(px(2.0))
-                    .text_color(theme.paper)
-                    .child(selected),
-            )
-            .when(!after.is_empty(), |el| {
-                el.child(div().text_color(text_color).child(after))
-            })
     } else {
-        let before = text[..cursor].to_string();
-        let after = text[cursor..].to_string();
-        div()
-            .flex()
-            .items_center()
-            .when(!before.is_empty(), |el| {
-                el.child(div().text_color(text_color).child(before))
-            })
-            .child(div().w(px(1.5)).h(px(eff_size + 1.0)).bg(caret_color))
-            .when(!after.is_empty(), |el| {
-                el.child(div().text_color(text_color).child(after))
-            })
+        edited_text(&state.buffer, theme.accent.opacity(0.32), px(2.0), caret_color, 1.5, eff_size + 1.0)
+            .text_color(text_color)
     };
 
     div()
@@ -602,6 +601,85 @@ pub fn render_text_input<V: 'static>(
         .child(content.relative().top(px(nudge)))
 }
 
+/// The text of a focused field: its selection on `ground`, or a caret.
+pub fn edited_text(buffer: &TextBuffer, ground: Hsla, radius: gpui::Pixels, caret: Hsla, caret_width: f32, caret_height: f32) -> gpui::Div {
+    let text = &buffer.text;
+    let cursor = floor_char_boundary(text, buffer.cursor);
+    let selection = buffer.selection();
+    let (start, end) = selection.as_ref().map_or((cursor, cursor), |r| (r.start, r.end));
+    let part = |range: Range<usize>| (!range.is_empty()).then(|| div().child(text[range].to_string()));
+    let middle = match selection {
+        Some(range) => div().bg(ground).rounded(radius).child(text[range].to_string()),
+        None => div().w(px(caret_width)).h(px(caret_height)).bg(caret),
+    };
+    div().flex().items_center().children(part(0..start)).child(middle).children(part(end..text.len()))
+}
+
+/// Lets the pointer place the cursor and select in a field's text, as a
+/// child over the field: `left` is where its left-aligned text starts, in
+/// `font` at `size`, and `field` finds the state again. Focusing the field
+/// stays its own.
+pub fn text_pointer<V: 'static>(
+    state: &InlineTextState,
+    left: f32,
+    font: Font,
+    size: f32,
+    cx: &Context<V>,
+    field: impl Fn(&mut V) -> Option<&mut InlineTextState> + 'static,
+) -> gpui::Canvas<gpui::Hitbox> {
+    let text = SharedString::from(state.buffer.text.clone());
+    let selecting = state.selecting.clone();
+    let view = cx.entity().downgrade();
+    let field = Rc::new(field);
+    canvas(
+        |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _cx| {
+            let run = TextRun { len: text.len(), font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+            let line = window.text_system().shape_line(text.clone(), px(size), &[run], None);
+            let at = Rc::new(move |x: gpui::Pixels| nearest_boundary(&text, f32::from(x - bounds.left()) - left, |i| f32::from(line.x_for_index(i))));
+            window.on_mouse_event({
+                let (at, view, field, selecting) = (at.clone(), view.clone(), field.clone(), selecting.clone());
+                move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || !hitbox.is_hovered(window) {
+                        return;
+                    }
+                    selecting.set(event.click_count == 1);
+                    let _ = view.update(cx, |view, cx| {
+                        if let Some(state) = field(view) {
+                            state.buffer.press(at(event.position.x), event.click_count, event.modifiers.shift);
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+            window.on_mouse_event({
+                let selecting = selecting.clone();
+                move |event: &MouseMoveEvent, phase, _window, cx| {
+                    if phase != DispatchPhase::Capture || !selecting.get() {
+                        return;
+                    }
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        return selecting.set(false);
+                    }
+                    let _ = view.update(cx, |view, cx| {
+                        if let Some(state) = field(view) {
+                            state.buffer.drag_to(at(event.position.x));
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _window, _cx| {
+                if phase == DispatchPhase::Capture {
+                    selecting.set(false);
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// Parses a typed decimal number, accepting both `.` and `,` decimal separators
 /// and an optional trailing `%` (matching `windows/src/ui/inspector.rs::parse_number`).
 pub fn parse_number(text: &str) -> Option<f64> {
@@ -624,6 +702,21 @@ fn floor_char_boundary(s: &str, idx: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+/// The char boundary of `text` nearest to `x`, `x_at` giving each one's.
+fn nearest_boundary(text: &str, x: f32, x_at: impl Fn(usize) -> f32) -> usize {
+    let ends = text.char_indices().map(|(i, _)| i).chain([text.len()]);
+    ends.min_by(|&a, &b| (x_at(a) - x).abs().total_cmp(&(x_at(b) - x).abs())).unwrap_or(0)
+}
+
+/// The word round byte `at`, or the run of spaces or signs there.
+fn word_at(text: &str, at: usize) -> Range<usize> {
+    let kind = |c: char| if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 };
+    let Some(here) = text[at..].chars().next().or_else(|| text[..at].chars().next_back()).map(kind) else { return at..at };
+    let start = text[..at].char_indices().rev().take_while(|(_, c)| kind(*c) == here).last().map_or(at, |(i, _)| i);
+    let end = text[at..].char_indices().find(|(_, c)| kind(*c) != here).map_or(text.len(), |(i, _)| at + i);
+    start..end
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {
@@ -725,6 +818,44 @@ mod tests {
             TextInputAction::Cancel
         );
         assert_eq!(buf.text, "Portra 400");
+    }
+
+    #[test]
+    fn a_press_places_the_cursor_and_a_drag_or_more_clicks_select() {
+        let mut buf = TextBuffer::default();
+        buf.begin("Portra 400 été", true);
+        buf.press(3, 1, false);
+        assert_eq!((buf.selection(), buf.cursor), (None, 3));
+        buf.drag_to(8);
+        assert_eq!(buf.selected_text(), Some("tra 4"));
+        // Back past the press.
+        buf.drag_to(1);
+        assert_eq!(buf.selected_text(), Some("or"));
+        buf.press(7, 1, true);
+        assert_eq!(buf.selected_text(), Some("tra "));
+        buf.press(8, 2, false);
+        assert_eq!(buf.selected_text(), Some("400"));
+        buf.press(buf.text.len(), 2, false);
+        assert_eq!(buf.selected_text(), Some("été"));
+        buf.press(3, 3, false);
+        assert_eq!(buf.selected_text(), Some("Portra 400 été"));
+        // Typing goes where the press was.
+        buf.press(6, 1, false);
+        buf.insert_str("!");
+        assert_eq!(buf.text, "Portra! 400 été");
+        let mut empty = TextBuffer::default();
+        empty.press(4, 2, false);
+        assert_eq!((empty.selection(), empty.cursor), (None, 0));
+    }
+
+    #[test]
+    fn the_cursor_goes_to_the_nearest_gap_between_letters() {
+        // Ten wide each; é is two bytes.
+        let x_at = |i: usize| [0.0, 10.0, 0.0, 20.0, 30.0][i];
+        for (x, at) in [(-5.0, 0), (4.0, 0), (6.0, 1), (14.0, 1), (16.0, 3), (26.0, 4), (900.0, 4)] {
+            assert_eq!(nearest_boundary("aéb", x, x_at), at, "{x}");
+        }
+        assert_eq!(nearest_boundary("", 5.0, |_| 0.0), 0);
     }
 
     #[test]
