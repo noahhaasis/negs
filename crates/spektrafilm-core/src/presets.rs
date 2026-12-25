@@ -447,6 +447,14 @@ pub fn export(
             if negative {
                 selection.prep = None;
             }
+            // What the photograph's own stocks give: a setting that says the
+            // same (a whole preset writes them out) stays with its stock.
+            let mut unset = serde_json::to_value(&params).expect("RuntimeParams serializes");
+            for path in FILM_STOCK_VALUES.into_iter().chain([PRINT_DEVELOPMENT]) {
+                set(&mut unset, path, Value::Null)?;
+            }
+            let unset: RuntimeParams = serde_json::from_value(unset).expect("stock values can be unset");
+            let own = serde_json::to_value(resolved(&film, &paper, &unset)).expect("RuntimeParams serializes");
             if !selection.film {
                 film_id = PLACEHOLDER_FILM.into();
                 film = load_stock(data_dir, &film_id, false)?;
@@ -462,10 +470,13 @@ pub fn export(
             for group in Group::ALL {
                 for path in selection.pick(group).map(|pick| pick.taken(group)).unwrap_or_default() {
                     let Some(value) = get(&photograph, &path) else { continue };
-                    if value.is_null() && (FILM_STOCK_VALUES.contains(&path.as_str()) || path == PRINT_DEVELOPMENT) {
+                    let stock_value = FILM_STOCK_VALUES.contains(&path.as_str()) || path == PRINT_DEVELOPMENT;
+                    if stock_value && (value.is_null() || get(&own, &path) == Some(value)) {
                         stock_defaults.push(path.clone());
+                        set(&mut chosen, &path, Value::Null)?;
+                    } else {
+                        set(&mut chosen, &path, value.clone())?;
                     }
-                    set(&mut chosen, &path, value.clone())?;
                 }
             }
             if !selection.paper {
@@ -1621,6 +1632,44 @@ mod tests {
         // A film without a family takes none.
         let got = applied(&preset, "kodak_portra_400", "kodak_portra_endura", &current);
         assert_eq!(got.params.film_render.development_time, None);
+    }
+
+    /// Lab saved without the film from `saved` on Portra 400, applied to a
+    /// fresh photograph on Ektachrome: each stock value it got.
+    fn lab_on_ektachrome(saved: &RuntimeParams) -> Vec<(&'static str, Value)> {
+        let (_, preset) = chosen("kodak_portra_400", "kodak_portra_endura", saved, Selection { lab: except(&[]), ..Default::default() });
+        let got = applied(&preset, "kodak_ektachrome_100", "kodak_portra_endura", &RuntimeParams::default());
+        let params = serde_json::to_value(&got.params).unwrap();
+        FILM_STOCK_VALUES.iter().map(|path| (*path, get(&params, path).unwrap().clone())).collect()
+    }
+
+    /// Portra 400 with a whole preset of its own applied, which writes the
+    /// film's values into the params as numbers.
+    fn after_a_whole_preset() -> RuntimeParams {
+        let text = export("kodak_portra_400", "kodak_portra_endura", &RuntimeParams::default(), None, None, &data_dir()).unwrap();
+        let params = apply(&import(&text, &data_dir()).unwrap(), &RuntimeParams::default());
+        assert!(params.film_render.grain.rms_granularity.is_some() && params.film_render.dir_couplers.gamma_samelayer_rgb.is_some());
+        params
+    }
+
+    #[test]
+    fn a_film_s_own_values_written_out_stay_with_the_film() {
+        for (path, value) in lab_on_ektachrome(&after_a_whole_preset()) {
+            assert!(value.is_null(), "{path}: {value}");
+        }
+    }
+
+    #[test]
+    fn a_changed_film_value_travels_and_the_film_s_own_do_not() {
+        let mut saved = after_a_whole_preset();
+        saved.film_render.dir_couplers.gamma_samelayer_rgb = Some([0.125; 3]);
+        for (path, value) in lab_on_ektachrome(&saved) {
+            if path == "film_render.dir_couplers.gamma_samelayer_rgb" {
+                assert_eq!(value, json!([0.125, 0.125, 0.125]));
+            } else {
+                assert!(value.is_null(), "{path}: {value}");
+            }
+        }
     }
 
     #[test]

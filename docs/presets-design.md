@@ -208,8 +208,9 @@ as the film's usual one.
   - `{"only": [entries]}`: just the entries.
   An entry is a params path, a `JOINED` prefix or an array element (`scanner.unsharp_mask.0`).
 - `border`: absent if the preset holds none.
-- `stock_defaults` (optional): included values the photograph left to its film or paper. The
-  file has them written out for Python; applying takes the target's.
+- `stock_defaults` (optional): included values the photograph left to its film or paper, unset
+  or equal to the stock's own. The file has them written out for Python; applying takes the
+  target's.
 - `from_negative` (optional): saved from a scanned negative.
 
 Reading never takes more than the key says: unknown keys and entries are skipped, a group of

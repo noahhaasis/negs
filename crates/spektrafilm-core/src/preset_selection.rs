@@ -282,8 +282,9 @@ pub struct Includes {
     pub selection: Selection,
     /// As [`border`] returns it.
     pub border: Option<Value>,
-    /// Included values the photograph left to its stocks (null). The file
-    /// has them written out for Python; applying takes the target's stocks'.
+    /// Included values the photograph left to its stocks (null, or equal to
+    /// what its stocks give). The file has them written out for Python;
+    /// applying takes the target's stocks'.
     pub stock_defaults: Vec<String>,
     /// Saved from a scanned negative: what was measured on the frame isn't
     /// in it.
