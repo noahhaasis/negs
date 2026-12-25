@@ -56,6 +56,19 @@ data class BorderSettings(
         }
     }
 
+    /** As a preset holds it (`preset_export`'s "border"): colours as "#rrggbb", not the session's numbers. */
+    fun toPreset(): JsonObject = buildJsonObject {
+        put("enabled", enabled)
+        put("style", style.id)
+        put("export", export)
+        put("instagram", instagram)
+        put("width", width)
+        put("filmWidth", filmWidth)
+        put("line", line)
+        put("color", hex(color))
+        put("lineColor", hex(lineColor))
+    }
+
     companion object {
         fun hex(rgb: Int) = "#%06x".format(rgb and 0xFFFFFF)
 
@@ -65,7 +78,8 @@ data class BorderSettings(
             fun colour(key: String, fallback: Int) = border[key].text()?.removePrefix("#")?.toIntOrNull(16) ?: fallback
             return BorderSettings(
                 enabled = true,
-                style = BorderStyle.entries.firstOrNull { it.id == border["style"].text() } ?: default.style,
+                // "solid" is the web's name for the plain mat.
+                style = border["style"].text().let { id -> if (id == "solid") BorderStyle.Solid else BorderStyle.entries.firstOrNull { it.id == id } } ?: default.style,
                 export = border["export"].bool() ?: default.export,
                 instagram = border["instagram"].bool() ?: default.instagram,
                 width = border["width"].number() ?: default.width,

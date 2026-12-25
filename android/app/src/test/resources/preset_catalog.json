@@ -1,0 +1,1799 @@
+{
+ "applied": {
+  "ilford_hp5_plus": {
+   "camera": {
+    "auto_exposure": true,
+    "auto_exposure_method": "center_weighted",
+    "color_filter": "none",
+    "diffusion_filter": {
+     "active": false,
+     "bloom_intensity": 1.0,
+     "bloom_size": 1.0,
+     "core_intensity": 1.0,
+     "core_size": 1.0,
+     "filter_family": "black_pro_mist",
+     "halo_intensity": 1.0,
+     "halo_size": 1.0,
+     "halo_warmth": 0.0,
+     "spatial_scale": 1.0,
+     "strength": 0.5
+    },
+    "exposure_compensation_ev": 0.0,
+    "film_format_mm": 35.0,
+    "lens_blur_um": 0.0
+   },
+   "enlarger": {
+    "c_filter_neutral": 0.0,
+    "diffusion_filter": {
+     "active": false,
+     "bloom_intensity": 1.0,
+     "bloom_size": 1.0,
+     "core_intensity": 1.0,
+     "core_size": 1.0,
+     "filter_family": "black_pro_mist",
+     "halo_intensity": 1.0,
+     "halo_size": 1.0,
+     "halo_warmth": 0.0,
+     "spatial_scale": 1.0,
+     "strength": 0.5
+    },
+    "illuminant": "TH-KG3",
+    "lens_blur": 0.0,
+    "m_filter_neutral": 65.0,
+    "m_filter_shift": 0.0,
+    "normalize_print_exposure": true,
+    "preflash_exposure": 0.0,
+    "preflash_m_filter_shift": 0.0,
+    "preflash_y_filter_shift": 0.0,
+    "print_exposure": 1.0,
+    "print_exposure_compensation": true,
+    "y_filter_neutral": 55.0,
+    "y_filter_shift": 0.0
+   },
+   "film_render": {
+    "base": {
+     "active": true,
+     "cyan": 1.0,
+     "magenta": 1.0,
+     "scale": 1.0,
+     "tilt": 0.0,
+     "yellow": 1.0
+    },
+    "convert": {
+     "base_percentile": 99.0,
+     "calibration": "1 0 0  0 1 0  0 0 1",
+     "cast_fit": null,
+     "cast_removal": 0.5,
+     "exposure_compensation_ev": 0.0,
+     "flat_field": "",
+     "scan_illuminant": "D55"
+    },
+    "density_curves_morph": {
+     "active": false,
+     "developer_exhaustion": 0.0,
+     "gamma_factor": 1.0,
+     "gamma_factor_blue": 1.0,
+     "gamma_factor_fast": 1.0,
+     "gamma_factor_green": 1.0,
+     "gamma_factor_red": 1.0,
+     "gamma_factor_slow": 1.0
+    },
+    "development_time": 6.5,
+    "dir_couplers": {
+     "active": true,
+     "amount": 1.0,
+     "diffusion_size_um": 20.0,
+     "diffusion_tail_um": 200.0,
+     "diffusion_tail_weight": 0.03,
+     "gamma_interlayer_b_to_rg": [
+      0.0,
+      0.0
+     ],
+     "gamma_interlayer_g_to_rb": [
+      0.0,
+      0.0
+     ],
+     "gamma_interlayer_r_to_gb": [
+      0.0,
+      0.0
+     ],
+     "gamma_samelayer_rgb": [
+      0.5159,
+      0.5159,
+      0.5159
+     ],
+     "inhibition_interlayer": 1.0,
+     "inhibition_samelayer": 1.0,
+     "langmuir_donor_k_rgb": [
+      1.0,
+      1.0,
+      1.0
+     ],
+     "langmuir_receiver_k_rgb": [
+      1.0,
+      1.0,
+      1.0
+     ]
+    },
+    "glare": {
+     "active": true,
+     "blur": 0.5,
+     "percent": 0.029999999329447746,
+     "roughness": 0.699999988079071
+    },
+    "grain": {
+     "active": true,
+     "amount": 1.0,
+     "blur": 0.89,
+     "blur_dye_clouds_um": 2.0,
+     "clump_range": 4.0,
+     "clumping": 0.0,
+     "density_min": [
+      0.01,
+      0.01,
+      0.01
+     ],
+     "luma_grain": 0.0,
+     "micro_structure": [
+      0.2,
+      30.0
+     ],
+     "monochrome": false,
+     "mult_usm_amount": 1.5,
+     "mult_usm_sigma": 0.7,
+     "particle_scale_sublayers": [
+      1.0,
+      0.4,
+      0.25
+     ],
+     "rms_granularity": [
+      16.0,
+      16.0,
+      16.0
+     ],
+     "sparkle": 0.0,
+     "uniformity": [
+      0.6,
+      0.6,
+      0.6
+     ]
+    },
+    "halation": {
+     "active": true,
+     "boost_ev": 0.0,
+     "boost_range": 0.30000001192092896,
+     "halation_amount": 1.0,
+     "halation_bounce_decay": 0.5,
+     "halation_first_sigma_um": [
+      65.0,
+      65.0,
+      65.0
+     ],
+     "halation_n_bounces": 3,
+     "halation_renormalize": true,
+     "halation_spatial_scale": 1.0,
+     "halation_strength": [
+      0.015,
+      0.015,
+      0.015
+     ],
+     "protect_ev": 4.0,
+     "scatter_amount": 1.0,
+     "scatter_core_um": [
+      2.2,
+      2.0,
+      1.6
+     ],
+     "scatter_spatial_scale": 1.0,
+     "scatter_tail_um": [
+      9.3,
+      9.7,
+      9.1
+     ],
+     "scatter_tail_weight": [
+      0.78,
+      0.65,
+      0.67
+     ]
+    }
+   },
+   "io": {
+    "crop": false,
+    "crop_center": [
+     0.5,
+     0.5
+    ],
+    "crop_size": [
+     0.10000000149011612,
+     0.10000000149011612
+    ],
+    "flip": false,
+    "input_cctf_decoding": false,
+    "input_color_space": "ProPhoto RGB",
+    "input_gamut_compress": {
+     "algorithm": "xy",
+     "boundary": "inscribed_hull",
+     "center": "D65",
+     "hull_detail": 5.0,
+     "knee": [
+      0.8149999976158142,
+      1.0,
+      1.2000000476837158
+     ]
+    },
+    "input_interpretation": {
+     "color_space": "sRGB",
+     "linear": false,
+     "mode": "auto"
+    },
+    "lens_correction": {
+     "enabled": false
+    },
+    "output_cctf_encoding": true,
+    "output_color_space": "sRGB",
+    "output_gamut_compress": {
+     "algorithm": "oklch",
+     "knee": [
+      0.949999988079071,
+      1.0,
+      1.600000023841858
+     ],
+     "lightness_compression": [
+      0.949999988079071,
+      1.0,
+      1.600000023841858
+     ]
+    },
+    "photo_long_side_px": null,
+    "raw_white_balance": {
+     "mode": "as_shot",
+     "temperature": 5500.0,
+     "tint": 1.0
+    },
+    "rotate_cw": 0,
+    "scan_film": false,
+    "upscale_factor": 1.0
+   },
+   "lab_scan": {
+    "active": false,
+    "auto": "off",
+    "contrast": 0.0,
+    "highlights": 0.0,
+    "hypertone": null,
+    "keys": {
+     "c": 0.0,
+     "d": 0.0,
+     "m": 0.0,
+     "y": 0.0
+    },
+    "midtone_contrast": 0.0,
+    "scanner": "frontier",
+    "shadows": 0.0,
+    "tuning": {
+     "black": null,
+     "blue_protect": null,
+     "gamma": null,
+     "highlight_desat": null,
+     "highlight_tint": null,
+     "midtone_tint": null,
+     "sat_damping": null,
+     "sat_in_film": null,
+     "saturation": null,
+     "shadow_desat": null,
+     "shadow_tint": null,
+     "shoulder": null,
+     "skin_protect": null,
+     "toe": null,
+     "white": null
+    }
+   },
+   "post": {
+    "blacks": 0.0,
+    "brightness": 0.0,
+    "contrast": 0.0,
+    "saturation": 0.0,
+    "whites": 0.0
+   },
+   "prep": {
+    "color_boost": 0.0,
+    "contrast": 0.0,
+    "exposure_ev": 0.0,
+    "gain": 0.0,
+    "highlights": 0.0,
+    "lift": 0.0,
+    "midtone_detail": 0.0,
+    "saturation": 0.0,
+    "shadows": 0.0
+   },
+   "print_render": {
+    "base": {
+     "active": true,
+     "cyan": 1.0,
+     "magenta": 1.0,
+     "scale": 1.0,
+     "yellow": 1.0
+    },
+    "density_curves_morph": {
+     "active": false,
+     "developer_exhaustion": 0.0,
+     "gamma_factor": 1.0,
+     "gamma_factor_blue": 1.0,
+     "gamma_factor_fast": 1.0,
+     "gamma_factor_green": 1.0,
+     "gamma_factor_red": 1.0,
+     "gamma_factor_slow": 1.0
+    },
+    "development_time": null,
+    "glare": {
+     "active": true,
+     "blur": 0.5,
+     "percent": 0.029999999329447746,
+     "roughness": 0.699999988079071
+    }
+   },
+   "scanner": {
+    "black_correction": false,
+    "black_level": 0.009999999776482582,
+    "chroma_noise_radius_um": 40.0,
+    "chroma_noise_reduction": 0.0,
+    "lens_blur": 0.0,
+    "unsharp_mask": [
+     0.699999988079071,
+     0.699999988079071
+    ],
+    "white_correction": false,
+    "white_level": 0.9800000190734863
+   },
+   "settings": {
+    "apply_hanatos2025_adaptation_surface": false,
+    "apply_hanatos2025_adaptation_window": true,
+    "lut_resolution": 17,
+    "neutral_print_filters_from_database": true,
+    "output_adaptation": "via_d65",
+    "preview_max_size": 640,
+    "preview_mode": false,
+    "rgb_to_raw_method": "hanatos2025",
+    "serial_grain": false,
+    "spectral_boundary": "guard",
+    "spectral_gaussian_blur": 0.0,
+    "use_cat16": true,
+    "use_enlarger_lut": false,
+    "use_fast_stats": false,
+    "use_scanner_lut": false
+   },
+   "vignette": {
+    "amount": 0.0,
+    "feather": 50.0,
+    "midpoint": 50.0,
+    "roundness": 0.0
+   },
+   "workflow": {
+    "route": "input > film > print > scan"
+   }
+  },
+  "kodak_portra_400": {
+   "camera": {
+    "auto_exposure": true,
+    "auto_exposure_method": "center_weighted",
+    "color_filter": "none",
+    "diffusion_filter": {
+     "active": false,
+     "bloom_intensity": 1.0,
+     "bloom_size": 1.0,
+     "core_intensity": 1.0,
+     "core_size": 1.0,
+     "filter_family": "black_pro_mist",
+     "halo_intensity": 1.0,
+     "halo_size": 1.0,
+     "halo_warmth": 0.0,
+     "spatial_scale": 1.0,
+     "strength": 0.5
+    },
+    "exposure_compensation_ev": 0.0,
+    "film_format_mm": 35.0,
+    "lens_blur_um": 0.0
+   },
+   "enlarger": {
+    "c_filter_neutral": 0.0,
+    "diffusion_filter": {
+     "active": false,
+     "bloom_intensity": 1.0,
+     "bloom_size": 1.0,
+     "core_intensity": 1.0,
+     "core_size": 1.0,
+     "filter_family": "black_pro_mist",
+     "halo_intensity": 1.0,
+     "halo_size": 1.0,
+     "halo_warmth": 0.0,
+     "spatial_scale": 1.0,
+     "strength": 0.5
+    },
+    "illuminant": "TH-KG3",
+    "lens_blur": 0.0,
+    "m_filter_neutral": 65.0,
+    "m_filter_shift": 0.0,
+    "normalize_print_exposure": true,
+    "preflash_exposure": 0.0,
+    "preflash_m_filter_shift": 0.0,
+    "preflash_y_filter_shift": 0.0,
+    "print_exposure": 1.0,
+    "print_exposure_compensation": true,
+    "y_filter_neutral": 55.0,
+    "y_filter_shift": 0.0
+   },
+   "film_render": {
+    "base": {
+     "active": true,
+     "cyan": 1.0,
+     "magenta": 1.0,
+     "scale": 1.0,
+     "tilt": 0.0,
+     "yellow": 1.0
+    },
+    "convert": {
+     "base_percentile": 99.0,
+     "calibration": "1 0 0  0 1 0  0 0 1",
+     "cast_fit": null,
+     "cast_removal": 0.5,
+     "exposure_compensation_ev": 0.0,
+     "flat_field": "",
+     "scan_illuminant": "D55"
+    },
+    "density_curves_morph": {
+     "active": false,
+     "developer_exhaustion": 0.0,
+     "gamma_factor": 1.0,
+     "gamma_factor_blue": 1.0,
+     "gamma_factor_fast": 1.0,
+     "gamma_factor_green": 1.0,
+     "gamma_factor_red": 1.0,
+     "gamma_factor_slow": 1.0
+    },
+    "development_time": null,
+    "dir_couplers": {
+     "active": true,
+     "amount": 1.0,
+     "diffusion_size_um": 20.0,
+     "diffusion_tail_um": 200.0,
+     "diffusion_tail_weight": 0.03,
+     "gamma_interlayer_b_to_rg": [
+      0.1829,
+      0.1799
+     ],
+     "gamma_interlayer_g_to_rb": [
+      0.2227,
+      0.434
+     ],
+     "gamma_interlayer_r_to_gb": [
+      0.4032,
+      0.2488
+     ],
+     "gamma_samelayer_rgb": [
+      0.5159,
+      0.5934,
+      0.2829
+     ],
+     "inhibition_interlayer": 1.0,
+     "inhibition_samelayer": 1.0,
+     "langmuir_donor_k_rgb": [
+      1.0,
+      1.0,
+      1.0
+     ],
+     "langmuir_receiver_k_rgb": [
+      1.0,
+      1.0,
+      1.0
+     ]
+    },
+    "glare": {
+     "active": true,
+     "blur": 0.5,
+     "percent": 0.029999999329447746,
+     "roughness": 0.699999988079071
+    },
+    "grain": {
+     "active": true,
+     "amount": 1.0,
+     "blur": 0.89,
+     "blur_dye_clouds_um": 2.0,
+     "clump_range": 4.0,
+     "clumping": 0.0,
+     "density_min": [
+      0.03,
+      0.03,
+      0.03
+     ],
+     "luma_grain": 0.0,
+     "micro_structure": [
+      0.2,
+      30.0
+     ],
+     "monochrome": false,
+     "mult_usm_amount": 1.5,
+     "mult_usm_sigma": 0.7,
+     "particle_scale_sublayers": [
+      1.0,
+      0.4,
+      0.25
+     ],
+     "rms_granularity": [
+      4.5,
+      4.5,
+      4.5
+     ],
+     "sparkle": 0.0,
+     "uniformity": [
+      0.97,
+      0.97,
+      0.97
+     ]
+    },
+    "halation": {
+     "active": true,
+     "boost_ev": 0.0,
+     "boost_range": 0.30000001192092896,
+     "halation_amount": 1.0,
+     "halation_bounce_decay": 0.5,
+     "halation_first_sigma_um": [
+      65.0,
+      65.0,
+      65.0
+     ],
+     "halation_n_bounces": 3,
+     "halation_renormalize": true,
+     "halation_spatial_scale": 1.0,
+     "halation_strength": [
+      0.015,
+      0.005,
+      0.0
+     ],
+     "protect_ev": 4.0,
+     "scatter_amount": 1.0,
+     "scatter_core_um": [
+      2.2,
+      2.0,
+      1.6
+     ],
+     "scatter_spatial_scale": 1.0,
+     "scatter_tail_um": [
+      9.3,
+      9.7,
+      9.1
+     ],
+     "scatter_tail_weight": [
+      0.78,
+      0.65,
+      0.67
+     ]
+    }
+   },
+   "io": {
+    "crop": false,
+    "crop_center": [
+     0.5,
+     0.5
+    ],
+    "crop_size": [
+     0.10000000149011612,
+     0.10000000149011612
+    ],
+    "flip": false,
+    "input_cctf_decoding": false,
+    "input_color_space": "ProPhoto RGB",
+    "input_gamut_compress": {
+     "algorithm": "xy",
+     "boundary": "inscribed_hull",
+     "center": "D65",
+     "hull_detail": 5.0,
+     "knee": [
+      0.8149999976158142,
+      1.0,
+      1.2000000476837158
+     ]
+    },
+    "input_interpretation": {
+     "color_space": "sRGB",
+     "linear": false,
+     "mode": "auto"
+    },
+    "lens_correction": {
+     "enabled": false
+    },
+    "output_cctf_encoding": true,
+    "output_color_space": "sRGB",
+    "output_gamut_compress": {
+     "algorithm": "oklch",
+     "knee": [
+      0.949999988079071,
+      1.0,
+      1.600000023841858
+     ],
+     "lightness_compression": [
+      0.949999988079071,
+      1.0,
+      1.600000023841858
+     ]
+    },
+    "photo_long_side_px": null,
+    "raw_white_balance": {
+     "mode": "as_shot",
+     "temperature": 5500.0,
+     "tint": 1.0
+    },
+    "rotate_cw": 0,
+    "scan_film": false,
+    "upscale_factor": 1.0
+   },
+   "lab_scan": {
+    "active": false,
+    "auto": "off",
+    "contrast": 0.0,
+    "highlights": 0.0,
+    "hypertone": null,
+    "keys": {
+     "c": 0.0,
+     "d": 0.0,
+     "m": 0.0,
+     "y": 0.0
+    },
+    "midtone_contrast": 0.0,
+    "scanner": "frontier",
+    "shadows": 0.0,
+    "tuning": {
+     "black": null,
+     "blue_protect": null,
+     "gamma": null,
+     "highlight_desat": null,
+     "highlight_tint": null,
+     "midtone_tint": null,
+     "sat_damping": null,
+     "sat_in_film": null,
+     "saturation": null,
+     "shadow_desat": null,
+     "shadow_tint": null,
+     "shoulder": null,
+     "skin_protect": null,
+     "toe": null,
+     "white": null
+    }
+   },
+   "post": {
+    "blacks": 0.0,
+    "brightness": 0.0,
+    "contrast": 0.0,
+    "saturation": 0.0,
+    "whites": 0.0
+   },
+   "prep": {
+    "color_boost": 0.0,
+    "contrast": 0.0,
+    "exposure_ev": 0.0,
+    "gain": 0.0,
+    "highlights": 0.0,
+    "lift": 0.0,
+    "midtone_detail": 0.0,
+    "saturation": 0.0,
+    "shadows": 0.0
+   },
+   "print_render": {
+    "base": {
+     "active": true,
+     "cyan": 1.0,
+     "magenta": 1.0,
+     "scale": 1.0,
+     "yellow": 1.0
+    },
+    "density_curves_morph": {
+     "active": false,
+     "developer_exhaustion": 0.0,
+     "gamma_factor": 1.0,
+     "gamma_factor_blue": 1.0,
+     "gamma_factor_fast": 1.0,
+     "gamma_factor_green": 1.0,
+     "gamma_factor_red": 1.0,
+     "gamma_factor_slow": 1.0
+    },
+    "development_time": null,
+    "glare": {
+     "active": true,
+     "blur": 0.5,
+     "percent": 0.029999999329447746,
+     "roughness": 0.699999988079071
+    }
+   },
+   "scanner": {
+    "black_correction": false,
+    "black_level": 0.009999999776482582,
+    "chroma_noise_radius_um": 40.0,
+    "chroma_noise_reduction": 0.0,
+    "lens_blur": 0.0,
+    "unsharp_mask": [
+     0.699999988079071,
+     0.699999988079071
+    ],
+    "white_correction": false,
+    "white_level": 0.9800000190734863
+   },
+   "settings": {
+    "apply_hanatos2025_adaptation_surface": false,
+    "apply_hanatos2025_adaptation_window": true,
+    "lut_resolution": 17,
+    "neutral_print_filters_from_database": true,
+    "output_adaptation": "via_d65",
+    "preview_max_size": 640,
+    "preview_mode": false,
+    "rgb_to_raw_method": "hanatos2025",
+    "serial_grain": false,
+    "spectral_boundary": "guard",
+    "spectral_gaussian_blur": 0.0,
+    "use_cat16": true,
+    "use_enlarger_lut": false,
+    "use_fast_stats": false,
+    "use_scanner_lut": false
+   },
+   "vignette": {
+    "amount": 0.0,
+    "feather": 50.0,
+    "midpoint": 50.0,
+    "roundness": 0.0
+   },
+   "workflow": {
+    "route": "input > film > print > scan"
+   }
+  }
+ },
+ "color_filters": [
+  {
+   "colour": "#4dc53f",
+   "glass": "Hoya X1",
+   "key": "hoya_x1",
+   "name": "Green"
+  },
+  {
+   "colour": "#cfec71",
+   "glass": "Hoya X0",
+   "key": "hoya_x0",
+   "name": "Yellow-green"
+  },
+  {
+   "colour": "#ffff00",
+   "glass": "Hoya Y2",
+   "key": "hoya_y2",
+   "name": "Yellow"
+  },
+  {
+   "colour": "#ff7700",
+   "glass": "Hoya YA3",
+   "key": "hoya_ya3",
+   "name": "Orange"
+  },
+  {
+   "colour": "#cf0024",
+   "glass": "Hoya R1",
+   "key": "hoya_r1",
+   "name": "Red"
+  }
+ ],
+ "defaults": {
+  "camera": {
+   "auto_exposure": true,
+   "auto_exposure_method": "center_weighted",
+   "color_filter": "none",
+   "diffusion_filter": {
+    "active": false,
+    "bloom_intensity": 1.0,
+    "bloom_size": 1.0,
+    "core_intensity": 1.0,
+    "core_size": 1.0,
+    "filter_family": "black_pro_mist",
+    "halo_intensity": 1.0,
+    "halo_size": 1.0,
+    "halo_warmth": 0.0,
+    "spatial_scale": 1.0,
+    "strength": 0.5
+   },
+   "exposure_compensation_ev": 0.0,
+   "film_format_mm": 35.0,
+   "lens_blur_um": 0.0
+  },
+  "enlarger": {
+   "c_filter_neutral": 0.0,
+   "diffusion_filter": {
+    "active": false,
+    "bloom_intensity": 1.0,
+    "bloom_size": 1.0,
+    "core_intensity": 1.0,
+    "core_size": 1.0,
+    "filter_family": "black_pro_mist",
+    "halo_intensity": 1.0,
+    "halo_size": 1.0,
+    "halo_warmth": 0.0,
+    "spatial_scale": 1.0,
+    "strength": 0.5
+   },
+   "illuminant": "TH-KG3",
+   "lens_blur": 0.0,
+   "m_filter_neutral": 65.0,
+   "m_filter_shift": 0.0,
+   "normalize_print_exposure": true,
+   "preflash_exposure": 0.0,
+   "preflash_m_filter_shift": 0.0,
+   "preflash_y_filter_shift": 0.0,
+   "print_exposure": 1.0,
+   "print_exposure_compensation": true,
+   "y_filter_neutral": 55.0,
+   "y_filter_shift": 0.0
+  },
+  "film_render": {
+   "base": {
+    "active": true,
+    "cyan": 1.0,
+    "magenta": 1.0,
+    "scale": 1.0,
+    "tilt": 0.0,
+    "yellow": 1.0
+   },
+   "convert": {
+    "base_percentile": 99.0,
+    "calibration": "1 0 0  0 1 0  0 0 1",
+    "cast_fit": null,
+    "cast_removal": 0.5,
+    "exposure_compensation_ev": 0.0,
+    "flat_field": "",
+    "scan_illuminant": "D55"
+   },
+   "density_curves_morph": {
+    "active": false,
+    "developer_exhaustion": 0.0,
+    "gamma_factor": 1.0,
+    "gamma_factor_blue": 1.0,
+    "gamma_factor_fast": 1.0,
+    "gamma_factor_green": 1.0,
+    "gamma_factor_red": 1.0,
+    "gamma_factor_slow": 1.0
+   },
+   "development_time": null,
+   "dir_couplers": {
+    "active": true,
+    "amount": 1.0,
+    "diffusion_size_um": 20.0,
+    "diffusion_tail_um": 200.0,
+    "diffusion_tail_weight": 0.03,
+    "gamma_interlayer_b_to_rg": null,
+    "gamma_interlayer_g_to_rb": null,
+    "gamma_interlayer_r_to_gb": null,
+    "gamma_samelayer_rgb": null,
+    "inhibition_interlayer": 1.0,
+    "inhibition_samelayer": 1.0,
+    "langmuir_donor_k_rgb": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "langmuir_receiver_k_rgb": [
+     1.0,
+     1.0,
+     1.0
+    ]
+   },
+   "glare": {
+    "active": true,
+    "blur": 0.5,
+    "percent": 0.029999999329447746,
+    "roughness": 0.699999988079071
+   },
+   "grain": {
+    "active": true,
+    "amount": 1.0,
+    "blur": 0.89,
+    "blur_dye_clouds_um": 2.0,
+    "clump_range": 4.0,
+    "clumping": 0.0,
+    "density_min": null,
+    "luma_grain": 0.0,
+    "micro_structure": [
+     0.2,
+     30.0
+    ],
+    "monochrome": false,
+    "mult_usm_amount": 1.5,
+    "mult_usm_sigma": 0.7,
+    "particle_scale_sublayers": null,
+    "rms_granularity": null,
+    "sparkle": 0.0,
+    "uniformity": null
+   },
+   "halation": {
+    "active": true,
+    "boost_ev": 0.0,
+    "boost_range": 0.30000001192092896,
+    "halation_amount": 1.0,
+    "halation_bounce_decay": 0.5,
+    "halation_first_sigma_um": null,
+    "halation_n_bounces": 3,
+    "halation_renormalize": true,
+    "halation_spatial_scale": 1.0,
+    "halation_strength": null,
+    "protect_ev": 4.0,
+    "scatter_amount": 1.0,
+    "scatter_core_um": [
+     2.2,
+     2.0,
+     1.6
+    ],
+    "scatter_spatial_scale": 1.0,
+    "scatter_tail_um": [
+     9.3,
+     9.7,
+     9.1
+    ],
+    "scatter_tail_weight": [
+     0.78,
+     0.65,
+     0.67
+    ]
+   }
+  },
+  "io": {
+   "crop": false,
+   "crop_center": [
+    0.5,
+    0.5
+   ],
+   "crop_size": [
+    0.10000000149011612,
+    0.10000000149011612
+   ],
+   "flip": false,
+   "input_cctf_decoding": false,
+   "input_color_space": "ProPhoto RGB",
+   "input_gamut_compress": {
+    "algorithm": "xy",
+    "boundary": "inscribed_hull",
+    "center": "D65",
+    "hull_detail": 5.0,
+    "knee": [
+     0.8149999976158142,
+     1.0,
+     1.2000000476837158
+    ]
+   },
+   "input_interpretation": {
+    "color_space": "sRGB",
+    "linear": false,
+    "mode": "auto"
+   },
+   "lens_correction": {
+    "enabled": false
+   },
+   "output_cctf_encoding": true,
+   "output_color_space": "sRGB",
+   "output_gamut_compress": {
+    "algorithm": "oklch",
+    "knee": [
+     0.949999988079071,
+     1.0,
+     1.600000023841858
+    ],
+    "lightness_compression": [
+     0.949999988079071,
+     1.0,
+     1.600000023841858
+    ]
+   },
+   "photo_long_side_px": null,
+   "raw_white_balance": {
+    "mode": "as_shot",
+    "temperature": 5500.0,
+    "tint": 1.0
+   },
+   "rotate_cw": 0,
+   "scan_film": false,
+   "upscale_factor": 1.0
+  },
+  "lab_scan": {
+   "active": false,
+   "auto": "off",
+   "contrast": 0.0,
+   "highlights": 0.0,
+   "hypertone": null,
+   "keys": {
+    "c": 0.0,
+    "d": 0.0,
+    "m": 0.0,
+    "y": 0.0
+   },
+   "midtone_contrast": 0.0,
+   "scanner": "frontier",
+   "shadows": 0.0,
+   "tuning": {
+    "black": null,
+    "blue_protect": null,
+    "gamma": null,
+    "highlight_desat": null,
+    "highlight_tint": null,
+    "midtone_tint": null,
+    "sat_damping": null,
+    "sat_in_film": null,
+    "saturation": null,
+    "shadow_desat": null,
+    "shadow_tint": null,
+    "shoulder": null,
+    "skin_protect": null,
+    "toe": null,
+    "white": null
+   }
+  },
+  "post": {
+   "blacks": 0.0,
+   "brightness": 0.0,
+   "contrast": 0.0,
+   "saturation": 0.0,
+   "whites": 0.0
+  },
+  "prep": {
+   "color_boost": 0.0,
+   "contrast": 0.0,
+   "exposure_ev": 0.0,
+   "gain": 0.0,
+   "highlights": 0.0,
+   "lift": 0.0,
+   "midtone_detail": 0.0,
+   "saturation": 0.0,
+   "shadows": 0.0
+  },
+  "print_render": {
+   "base": {
+    "active": true,
+    "cyan": 1.0,
+    "magenta": 1.0,
+    "scale": 1.0,
+    "yellow": 1.0
+   },
+   "density_curves_morph": {
+    "active": false,
+    "developer_exhaustion": 0.0,
+    "gamma_factor": 1.0,
+    "gamma_factor_blue": 1.0,
+    "gamma_factor_fast": 1.0,
+    "gamma_factor_green": 1.0,
+    "gamma_factor_red": 1.0,
+    "gamma_factor_slow": 1.0
+   },
+   "development_time": null,
+   "glare": {
+    "active": true,
+    "blur": 0.5,
+    "percent": 0.029999999329447746,
+    "roughness": 0.699999988079071
+   }
+  },
+  "scanner": {
+   "black_correction": false,
+   "black_level": 0.009999999776482582,
+   "chroma_noise_radius_um": 40.0,
+   "chroma_noise_reduction": 0.0,
+   "lens_blur": 0.0,
+   "unsharp_mask": [
+    0.699999988079071,
+    0.699999988079071
+   ],
+   "white_correction": false,
+   "white_level": 0.9800000190734863
+  },
+  "settings": {
+   "apply_hanatos2025_adaptation_surface": false,
+   "apply_hanatos2025_adaptation_window": true,
+   "lut_resolution": 17,
+   "neutral_print_filters_from_database": true,
+   "output_adaptation": "via_d65",
+   "preview_max_size": 640,
+   "preview_mode": false,
+   "rgb_to_raw_method": "hanatos2025",
+   "serial_grain": false,
+   "spectral_boundary": "guard",
+   "spectral_gaussian_blur": 0.0,
+   "use_cat16": true,
+   "use_enlarger_lut": false,
+   "use_fast_stats": false,
+   "use_scanner_lut": false
+  },
+  "vignette": {
+   "amount": 0.0,
+   "feather": 50.0,
+   "midpoint": 50.0,
+   "roundness": 0.0
+  },
+  "workflow": {
+   "route": "input > film > print > scan"
+  }
+ },
+ "preset_groups": [
+  {
+   "id": "paper",
+   "paths": [
+    "io.scan_film",
+    "lab_scan.active",
+    "lab_scan.scanner"
+   ],
+   "title": "Film and paper"
+  },
+  {
+   "id": "lab",
+   "paths": [
+    "camera.color_filter",
+    "camera.diffusion_filter.active",
+    "camera.diffusion_filter.bloom_intensity",
+    "camera.diffusion_filter.bloom_size",
+    "camera.diffusion_filter.core_intensity",
+    "camera.diffusion_filter.core_size",
+    "camera.diffusion_filter.filter_family",
+    "camera.diffusion_filter.halo_intensity",
+    "camera.diffusion_filter.halo_size",
+    "camera.diffusion_filter.halo_warmth",
+    "camera.diffusion_filter.spatial_scale",
+    "camera.diffusion_filter.strength",
+    "camera.exposure_compensation_ev",
+    "camera.film_format_mm",
+    "camera.lens_blur_um",
+    "enlarger.c_filter_neutral",
+    "enlarger.diffusion_filter.active",
+    "enlarger.diffusion_filter.bloom_intensity",
+    "enlarger.diffusion_filter.bloom_size",
+    "enlarger.diffusion_filter.core_intensity",
+    "enlarger.diffusion_filter.core_size",
+    "enlarger.diffusion_filter.filter_family",
+    "enlarger.diffusion_filter.halo_intensity",
+    "enlarger.diffusion_filter.halo_size",
+    "enlarger.diffusion_filter.halo_warmth",
+    "enlarger.diffusion_filter.spatial_scale",
+    "enlarger.diffusion_filter.strength",
+    "enlarger.illuminant",
+    "enlarger.lens_blur",
+    "enlarger.m_filter_neutral",
+    "enlarger.m_filter_shift",
+    "enlarger.normalize_print_exposure",
+    "enlarger.preflash_exposure",
+    "enlarger.preflash_m_filter_shift",
+    "enlarger.preflash_y_filter_shift",
+    "enlarger.print_exposure",
+    "enlarger.print_exposure_compensation",
+    "enlarger.y_filter_neutral",
+    "enlarger.y_filter_shift",
+    "film_render.base.active",
+    "film_render.base.cyan",
+    "film_render.base.magenta",
+    "film_render.base.scale",
+    "film_render.base.tilt",
+    "film_render.base.yellow",
+    "film_render.density_curves_morph.active",
+    "film_render.density_curves_morph.developer_exhaustion",
+    "film_render.density_curves_morph.gamma_factor",
+    "film_render.density_curves_morph.gamma_factor_blue",
+    "film_render.density_curves_morph.gamma_factor_fast",
+    "film_render.density_curves_morph.gamma_factor_green",
+    "film_render.density_curves_morph.gamma_factor_red",
+    "film_render.density_curves_morph.gamma_factor_slow",
+    "film_render.development_time",
+    "film_render.dir_couplers.active",
+    "film_render.dir_couplers.amount",
+    "film_render.dir_couplers.diffusion_size_um",
+    "film_render.dir_couplers.diffusion_tail_um",
+    "film_render.dir_couplers.diffusion_tail_weight",
+    "film_render.dir_couplers.gamma_interlayer_b_to_rg",
+    "film_render.dir_couplers.gamma_interlayer_g_to_rb",
+    "film_render.dir_couplers.gamma_interlayer_r_to_gb",
+    "film_render.dir_couplers.gamma_samelayer_rgb",
+    "film_render.dir_couplers.inhibition_interlayer",
+    "film_render.dir_couplers.inhibition_samelayer",
+    "film_render.dir_couplers.langmuir_donor_k_rgb",
+    "film_render.dir_couplers.langmuir_receiver_k_rgb",
+    "film_render.glare.active",
+    "film_render.glare.blur",
+    "film_render.glare.percent",
+    "film_render.glare.roughness",
+    "film_render.grain.active",
+    "film_render.grain.amount",
+    "film_render.grain.blur",
+    "film_render.grain.blur_dye_clouds_um",
+    "film_render.grain.clump_range",
+    "film_render.grain.clumping",
+    "film_render.grain.density_min",
+    "film_render.grain.luma_grain",
+    "film_render.grain.micro_structure",
+    "film_render.grain.monochrome",
+    "film_render.grain.mult_usm_amount",
+    "film_render.grain.mult_usm_sigma",
+    "film_render.grain.particle_scale_sublayers",
+    "film_render.grain.rms_granularity",
+    "film_render.grain.sparkle",
+    "film_render.grain.uniformity",
+    "film_render.halation.active",
+    "film_render.halation.boost_ev",
+    "film_render.halation.boost_range",
+    "film_render.halation.halation_amount",
+    "film_render.halation.halation_bounce_decay",
+    "film_render.halation.halation_first_sigma_um",
+    "film_render.halation.halation_n_bounces",
+    "film_render.halation.halation_renormalize",
+    "film_render.halation.halation_spatial_scale",
+    "film_render.halation.halation_strength",
+    "film_render.halation.protect_ev",
+    "film_render.halation.scatter_amount",
+    "film_render.halation.scatter_core_um",
+    "film_render.halation.scatter_spatial_scale",
+    "film_render.halation.scatter_tail_um",
+    "film_render.halation.scatter_tail_weight",
+    "print_render.base.active",
+    "print_render.base.cyan",
+    "print_render.base.magenta",
+    "print_render.base.scale",
+    "print_render.base.yellow",
+    "print_render.density_curves_morph.active",
+    "print_render.density_curves_morph.developer_exhaustion",
+    "print_render.density_curves_morph.gamma_factor",
+    "print_render.density_curves_morph.gamma_factor_blue",
+    "print_render.density_curves_morph.gamma_factor_fast",
+    "print_render.density_curves_morph.gamma_factor_green",
+    "print_render.density_curves_morph.gamma_factor_red",
+    "print_render.density_curves_morph.gamma_factor_slow",
+    "print_render.development_time",
+    "print_render.glare.active",
+    "print_render.glare.blur",
+    "print_render.glare.percent",
+    "print_render.glare.roughness"
+   ],
+   "title": "Lab"
+  },
+  {
+   "id": "scan",
+   "paths": [
+    "io.input_gamut_compress.algorithm",
+    "io.input_gamut_compress.boundary",
+    "io.input_gamut_compress.center",
+    "io.input_gamut_compress.hull_detail",
+    "io.input_gamut_compress.knee",
+    "io.output_gamut_compress.algorithm",
+    "io.output_gamut_compress.knee",
+    "io.output_gamut_compress.lightness_compression",
+    "lab_scan.auto",
+    "lab_scan.contrast",
+    "lab_scan.highlights",
+    "lab_scan.hypertone",
+    "lab_scan.keys.c",
+    "lab_scan.keys.d",
+    "lab_scan.keys.m",
+    "lab_scan.keys.y",
+    "lab_scan.midtone_contrast",
+    "lab_scan.shadows",
+    "lab_scan.tuning.black",
+    "lab_scan.tuning.blue_protect",
+    "lab_scan.tuning.gamma",
+    "lab_scan.tuning.highlight_desat",
+    "lab_scan.tuning.highlight_tint",
+    "lab_scan.tuning.midtone_tint",
+    "lab_scan.tuning.sat_damping",
+    "lab_scan.tuning.sat_in_film",
+    "lab_scan.tuning.saturation",
+    "lab_scan.tuning.shadow_desat",
+    "lab_scan.tuning.shadow_tint",
+    "lab_scan.tuning.shoulder",
+    "lab_scan.tuning.skin_protect",
+    "lab_scan.tuning.toe",
+    "lab_scan.tuning.white",
+    "scanner.black_correction",
+    "scanner.black_level",
+    "scanner.chroma_noise_radius_um",
+    "scanner.chroma_noise_reduction",
+    "scanner.lens_blur",
+    "scanner.unsharp_mask",
+    "scanner.white_correction",
+    "scanner.white_level",
+    "settings.apply_hanatos2025_adaptation_surface",
+    "settings.apply_hanatos2025_adaptation_window",
+    "settings.rgb_to_raw_method",
+    "settings.spectral_gaussian_blur",
+    "settings.use_cat16"
+   ],
+   "title": "Scan"
+  },
+  {
+   "id": "white_balance",
+   "paths": [
+    "camera.auto_exposure",
+    "camera.auto_exposure_method",
+    "io.raw_white_balance.mode",
+    "io.raw_white_balance.temperature",
+    "io.raw_white_balance.tint"
+   ],
+   "title": "White balance and metering"
+  },
+  {
+   "id": "prep",
+   "paths": [
+    "prep.color_boost",
+    "prep.contrast",
+    "prep.gain",
+    "prep.highlights",
+    "prep.lift",
+    "prep.midtone_detail",
+    "prep.saturation",
+    "prep.shadows"
+   ],
+   "title": "Prep tone, color and detail"
+  },
+  {
+   "id": "vignette",
+   "paths": [
+    "vignette.amount",
+    "vignette.feather",
+    "vignette.midpoint",
+    "vignette.roundness"
+   ],
+   "title": "Vignette"
+  }
+ ],
+ "preset_joined": [
+  "io.raw_white_balance",
+  "film_render.grain.rms_granularity",
+  "film_render.grain.density_min",
+  "film_render.grain.uniformity",
+  "film_render.grain.particle_scale_sublayers"
+ ],
+ "preset_kept": [
+  "prep",
+  "workflow",
+  "film_render.convert",
+  "io.lens_correction",
+  "io.input_interpretation",
+  "io.input_color_space",
+  "io.input_cctf_decoding",
+  "io.output_color_space",
+  "io.output_cctf_encoding",
+  "io.crop",
+  "io.crop_center",
+  "io.crop_size",
+  "io.upscale_factor",
+  "io.photo_long_side_px",
+  "io.rotate_cw",
+  "io.flip",
+  "settings.use_enlarger_lut",
+  "settings.use_scanner_lut",
+  "settings.serial_grain",
+  "settings.lut_resolution",
+  "settings.use_fast_stats",
+  "settings.preview_max_size",
+  "settings.preview_mode",
+  "settings.neutral_print_filters_from_database",
+  "settings.use_cat16",
+  "settings.output_adaptation",
+  "settings.spectral_boundary",
+  "post"
+ ],
+ "preset_not_from_negative": [
+  "film_render.base",
+  "enlarger.m_filter_shift",
+  "enlarger.y_filter_shift",
+  "enlarger.print_exposure",
+  "io.raw_white_balance",
+  "lab_scan.keys",
+  "lab_scan.auto"
+ ],
+ "profiles": [
+  {
+   "bw": false,
+   "cine_print": false,
+   "color_filter_stops": {},
+   "development_times": [],
+   "dir_couplers": {
+    "gamma_interlayer_b_to_rg": [
+     0.1829,
+     0.1799
+    ],
+    "gamma_interlayer_g_to_rb": [
+     0.2227,
+     0.434
+    ],
+    "gamma_interlayer_r_to_gb": [
+     0.4032,
+     0.2488
+    ],
+    "gamma_samelayer_rgb": [
+     0.5159,
+     0.5934,
+     0.2829
+    ]
+   },
+   "fotufilm": false,
+   "grain": {
+    "density_min": [
+     0.03,
+     0.03,
+     0.03
+    ],
+    "particle_scale_sublayers": [
+     1.0,
+     0.4,
+     0.25
+    ],
+    "rms_granularity": [
+     4.5,
+     4.5,
+     4.5
+    ],
+    "uniformity": [
+     0.97,
+     0.97,
+     0.97
+    ]
+   },
+   "halation": {
+    "halation_first_sigma_um": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "halation_strength": [
+     0.015,
+     0.005,
+     0.0
+    ]
+   },
+   "id": "kodak_portra_400",
+   "manufacturer_data": true,
+   "name": "Kodak Portra 400",
+   "negs_built": false,
+   "paper": false,
+   "positive": false,
+   "target_print": "kodak_portra_endura"
+  },
+  {
+   "bw": false,
+   "cine_print": false,
+   "color_filter_stops": {},
+   "development_times": [],
+   "dir_couplers": {
+    "gamma_interlayer_b_to_rg": [
+     0.0571,
+     0.2462
+    ],
+    "gamma_interlayer_g_to_rb": [
+     0.0496,
+     0.0874
+    ],
+    "gamma_interlayer_r_to_gb": [
+     0.1449,
+     0.156
+    ],
+    "gamma_samelayer_rgb": [
+     0.2291,
+     0.1029,
+     0.2651
+    ]
+   },
+   "fotufilm": false,
+   "grain": {
+    "density_min": [
+     0.03,
+     0.03,
+     0.03
+    ],
+    "particle_scale_sublayers": [
+     1.0,
+     0.4,
+     0.25
+    ],
+    "rms_granularity": [
+     8.0,
+     8.0,
+     8.0
+    ],
+    "uniformity": [
+     0.97,
+     0.97,
+     0.97
+    ]
+   },
+   "halation": {
+    "halation_first_sigma_um": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "halation_strength": [
+     0.015,
+     0.005,
+     0.0
+    ]
+   },
+   "id": "kodak_ektachrome_100",
+   "manufacturer_data": true,
+   "name": "Kodak Ektachrome 100",
+   "negs_built": false,
+   "paper": false,
+   "positive": true,
+   "target_print": null
+  },
+  {
+   "bw": true,
+   "cine_print": false,
+   "color_filter_stops": {
+    "hoya_r1": 4.0,
+    "hoya_x0": 1.4,
+    "hoya_x1": 2.3,
+    "hoya_y2": 1.3,
+    "hoya_ya3": 2.6
+   },
+   "development_times": [
+    6.5,
+    9.5,
+    14.0
+   ],
+   "dir_couplers": {
+    "gamma_interlayer_b_to_rg": [
+     0.0,
+     0.0
+    ],
+    "gamma_interlayer_g_to_rb": [
+     0.0,
+     0.0
+    ],
+    "gamma_interlayer_r_to_gb": [
+     0.0,
+     0.0
+    ],
+    "gamma_samelayer_rgb": [
+     0.5159,
+     0.5159,
+     0.5159
+    ]
+   },
+   "fotufilm": true,
+   "grain": {
+    "density_min": [
+     0.01,
+     0.01,
+     0.01
+    ],
+    "particle_scale_sublayers": [
+     1.0,
+     0.4,
+     0.25
+    ],
+    "rms_granularity": [
+     16.0,
+     16.0,
+     16.0
+    ],
+    "uniformity": [
+     0.6,
+     0.6,
+     0.6
+    ]
+   },
+   "halation": {
+    "halation_first_sigma_um": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "halation_strength": [
+     0.015,
+     0.015,
+     0.015
+    ]
+   },
+   "id": "ilford_hp5_plus",
+   "manufacturer_data": true,
+   "name": "Ilford HP5 Plus",
+   "negs_built": false,
+   "paper": false,
+   "positive": false,
+   "target_print": "ilford_mgrc_deluxe_grade2"
+  },
+  {
+   "bw": false,
+   "cine_print": false,
+   "color_filter_stops": {},
+   "development_times": [],
+   "dir_couplers": {
+    "gamma_interlayer_b_to_rg": [
+     0.1829,
+     0.1799
+    ],
+    "gamma_interlayer_g_to_rb": [
+     0.2227,
+     0.434
+    ],
+    "gamma_interlayer_r_to_gb": [
+     0.4032,
+     0.2488
+    ],
+    "gamma_samelayer_rgb": [
+     0.5159,
+     0.5934,
+     0.2829
+    ]
+   },
+   "fotufilm": false,
+   "grain": {
+    "density_min": [
+     0.03,
+     0.03,
+     0.03
+    ],
+    "particle_scale_sublayers": [
+     1.0,
+     0.5,
+     0.25
+    ],
+    "rms_granularity": [
+     6.0,
+     8.0,
+     10.0
+    ],
+    "uniformity": [
+     0.97,
+     0.97,
+     0.97
+    ]
+   },
+   "halation": {
+    "halation_first_sigma_um": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "halation_strength": [
+     0.05,
+     0.015,
+     0.0
+    ]
+   },
+   "id": "kodak_portra_endura",
+   "manufacturer_data": true,
+   "name": "Kodak Professional Portra Endura",
+   "negs_built": false,
+   "paper": true,
+   "positive": false,
+   "target_print": null
+  },
+  {
+   "bw": false,
+   "cine_print": false,
+   "color_filter_stops": {},
+   "development_times": [],
+   "dir_couplers": {
+    "gamma_interlayer_b_to_rg": [
+     0.1829,
+     0.1799
+    ],
+    "gamma_interlayer_g_to_rb": [
+     0.2227,
+     0.434
+    ],
+    "gamma_interlayer_r_to_gb": [
+     0.4032,
+     0.2488
+    ],
+    "gamma_samelayer_rgb": [
+     0.5159,
+     0.5934,
+     0.2829
+    ]
+   },
+   "fotufilm": false,
+   "grain": {
+    "density_min": [
+     0.03,
+     0.03,
+     0.03
+    ],
+    "particle_scale_sublayers": [
+     1.0,
+     0.5,
+     0.25
+    ],
+    "rms_granularity": [
+     6.0,
+     8.0,
+     10.0
+    ],
+    "uniformity": [
+     0.97,
+     0.97,
+     0.97
+    ]
+   },
+   "halation": {
+    "halation_first_sigma_um": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "halation_strength": [
+     0.05,
+     0.015,
+     0.0
+    ]
+   },
+   "id": "kodak_supra_endura",
+   "manufacturer_data": true,
+   "name": "Kodak Professional Supra Endura",
+   "negs_built": false,
+   "paper": true,
+   "positive": false,
+   "target_print": null
+  },
+  {
+   "bw": true,
+   "cine_print": false,
+   "color_filter_stops": {},
+   "development_times": [
+    1.0
+   ],
+   "dir_couplers": {
+    "gamma_interlayer_b_to_rg": [
+     0.0,
+     0.0
+    ],
+    "gamma_interlayer_g_to_rb": [
+     0.0,
+     0.0
+    ],
+    "gamma_interlayer_r_to_gb": [
+     0.0,
+     0.0
+    ],
+    "gamma_samelayer_rgb": [
+     0.5159,
+     0.5159,
+     0.5159
+    ]
+   },
+   "fotufilm": false,
+   "grain": {
+    "density_min": [
+     0.03,
+     0.03,
+     0.03
+    ],
+    "particle_scale_sublayers": [
+     1.0,
+     0.5,
+     0.25
+    ],
+    "rms_granularity": [
+     6.0,
+     6.0,
+     6.0
+    ],
+    "uniformity": [
+     0.97,
+     0.97,
+     0.97
+    ]
+   },
+   "halation": {
+    "halation_first_sigma_um": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "halation_strength": [
+     0.05,
+     0.05,
+     0.05
+    ]
+   },
+   "id": "ilford_mgrc_deluxe_grade2",
+   "manufacturer_data": true,
+   "name": "Ilford Multigrade RC Deluxe Grade 2 (experimental)",
+   "negs_built": false,
+   "paper": true,
+   "positive": false,
+   "target_print": null
+  }
+ ]
+}
