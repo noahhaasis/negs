@@ -8,6 +8,7 @@ members = [
     "crates/spektrafilm-io",
     "crates/spektrafilm-cli",
     "crates/spektrafilm-native",
+    "crates/spektrafilm-ffi",
     "crates/spektrafilm-wasm",
     "crates/negs-borders-wasm",
     "crates/negs-library",

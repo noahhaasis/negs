@@ -1,4 +1,4 @@
-// macOS-only bridge. No Swift runtime, external helper or image file roundtrip.
+// macOS and iOS bridge. No Swift runtime, external helper or image file roundtrip.
 #import <Foundation/Foundation.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -86,7 +86,8 @@ static NSArray<CIRAWDecoderVersion> *decoder_versions(int major) {
 // if this file's filter offers it, else 8, from the one filter (no second open
 // of the file just to find 9 missing).
 // `max_long_side`, when not 0, has Apple develop no larger than that on the long
-// side, through the same processing, which is far quicker for a small copy. A file
+// side, through the same processing, which is far quicker for a small copy;
+// `max_pixels`, when not 0, likewise caps its area (a preview cap). A file
 // Apple can't lens-correct while Negs has a profile for it (`own_lens_profile`) is
 // read whole, since Negs corrects it in sensor pixels.
 // Single-entry cache of the most recently decoded CIRAWFilter, keyed by
@@ -125,8 +126,104 @@ void sf_apple_raw_clear_cache(void) {
     pthread_mutex_unlock(&g_filter_lock);
 }
 
+// Selects the decoder generation and sets the scene-linear development
+// `sf_apple_raw_decode` and `sf_apple_raw_open` share. Returns 0, or 1 for a
+// file Apple RAW declines and 2 for a failure, with `out->error` set.
+static int configure_filter(CIRAWFilter *raw, int decoder_major, int orient, int as_shot,
+                            int lens_correction, int defer_orientation, uint32_t orig_orientation,
+                            SFAppleRaw *out, int *major_out, BOOL *wb_mutated,
+                            BOOL *is_dng_out, int *photometric_out) {
+    // Query this file, not an extension/camera allowlist. DNG uses its
+    // own version identifiers, selected from the filter's actual list.
+    int major = decoder_major ? decoder_major : 9;
+    *major_out = 0;
+    CIRAWDecoderVersion selected = nil;
+    for (CIRAWDecoderVersion candidate in decoder_versions(major)) {
+        if ([raw.supportedDecoderVersions containsObject:candidate]) {
+            selected = candidate;
+            break;
+        }
+    }
+    if (!selected && decoder_major == 0) {
+        snprintf(out->declined, sizeof(out->declined), "%s", [NSString stringWithFormat:
+            @"Apple RAW %d is not supported for this file (available: %@)",
+            major, [raw.supportedDecoderVersions componentsJoinedByString:@", "]].UTF8String ?: "Unknown Apple RAW error");
+        major = 8;
+        for (CIRAWDecoderVersion candidate in decoder_versions(major)) {
+            if ([raw.supportedDecoderVersions containsObject:candidate]) {
+                selected = candidate;
+                break;
+            }
+        }
+    }
+    out->major = major;
+    if (!selected) {
+        return fail(out, 1, [NSString stringWithFormat:
+            @"Apple RAW %d is not supported for this file (available: %@)",
+            major, [raw.supportedDecoderVersions componentsJoinedByString:@", "]]);
+    }
+    if (apple_misdevelops(raw)) {
+        return fail(out, 1, [NSString stringWithFormat:
+            @"Apple RAW %d develops this camera's shadows wrongly", major]);
+    }
+    raw.decoderVersion = selected;
+    if (![raw.decoderVersion isEqualToString:selected]) {
+        return fail(out, 1, @"Apple RAW did not accept the requested decoder version");
+    }
+    raw.draftModeEnabled = NO;
+    raw.scaleFactor = 1;
+    out->orientation = orig_orientation;
+    if (defer_orientation && !raw.isLensCorrectionSupported) orient = 0;
+    out->oriented = orient && out->orientation != 1;
+    raw.orientation = orient ? (CGImagePropertyOrientation)orig_orientation : kCGImagePropertyOrientationUp;
+    // Explicit scene-linear development: no automatic photographic look.
+    raw.exposure = 0;
+    raw.baselineExposure = 0;
+    raw.shadowBias = 0;
+    raw.boostAmount = 0;
+    raw.boostShadowAmount = 0;
+    raw.gamutMappingEnabled = NO;
+    raw.extendedDynamicRangeAmount = 0;
+    if (raw.isLocalToneMapSupported) raw.localToneMapAmount = 0;
+    // The vendor's distortion and vignetting corrections, applied
+    // together and scaled to fill the same extent. Off also leaves a
+    // DNG's own warp/vignette opcodes unapplied.
+    out->lens_correction_supported = raw.isLensCorrectionSupported;
+    if (raw.isLensCorrectionSupported) raw.lensCorrectionEnabled = lens_correction ? YES : NO;
+    if (raw.isLuminanceNoiseReductionSupported) raw.luminanceNoiseReductionAmount = 0;
+    if (raw.isColorNoiseReductionSupported) raw.colorNoiseReductionAmount = 0;
+    if (raw.isSharpnessSupported) raw.sharpnessAmount = 0;
+    if (raw.isContrastSupported) raw.contrastAmount = 0;
+    if (raw.isDetailSupported) raw.detailAmount = 0;
+    if (raw.isMoireReductionSupported) raw.moireReductionAmount = 0;
+    // Selector checks avoid a dependency on a new OS availability
+    // runtime when the Rust caller was built with an older toolchain.
+    if ([raw respondsToSelector:NSSelectorFromString(@"isHighlightRecoverySupported")]
+        && [[raw valueForKey:@"highlightRecoverySupported"] boolValue])
+        [raw setValue:@YES forKey:@"highlightRecoveryEnabled"];
+    NSDictionary *properties = raw.properties;
+    NSDictionary *tiff = properties[(__bridge NSString *)kCGImagePropertyTIFFDictionary];
+    int photometric = *photometric_out = [tiff[(__bridge NSString *)kCGImagePropertyTIFFPhotometricInterpretation] intValue];
+    BOOL is_dng = *is_dng_out = properties[(__bridge NSString *)kCGImagePropertyDNGDictionary] != nil;
+    // BlackIsZero marks a monochrome DNG. Olympus/OM ORFs tag their
+    // colour CFA image the same way, so trust it only in a DNG.
+    out->monochrome = [properties[(__bridge NSString *)kCGImagePropertyColorModel]
+                        isEqual:(__bridge NSString *)kCGImagePropertyColorModelGray]
+        || (is_dng && photometric == 1);
+    // Other modes develop at D65, then use the same CAT02/ACES tint
+    // operation as rawler. Apple's unrelated -150..150 tint is unused.
+    if (!as_shot && !out->monochrome) {
+        raw.neutralChromaticity = CGPointMake(0.3127, 0.3290);
+        *wb_mutated = YES;
+    }
+    snprintf(out->version, sizeof(out->version), "%s", raw.decoderVersion.UTF8String);
+    *major_out = major;
+    return 0;
+}
+
 int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_shot,
                         int lens_correction, int defer_orientation, uint32_t max_long_side,
+                        uint64_t max_pixels,
                         int own_lens_profile, SFAppleRaw *out) {
     pthread_mutex_lock(&g_filter_lock);
     int rc = 2;
@@ -168,99 +265,22 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
                 if (orig_orientation < 1 || orig_orientation > 8) orig_orientation = 1;
             }
 
-            // Query this file, not an extension/camera allowlist. DNG uses its
-            // own version identifiers, selected from the filter's actual list.
-            int major = decoder_major ? decoder_major : 9;
-            CIRAWDecoderVersion selected = nil;
-            for (CIRAWDecoderVersion candidate in decoder_versions(major)) {
-                if ([raw.supportedDecoderVersions containsObject:candidate]) {
-                    selected = candidate;
-                    break;
-                }
-            }
-            if (!selected && decoder_major == 0) {
-                snprintf(out->declined, sizeof(out->declined), "%s", [NSString stringWithFormat:
-                    @"Apple RAW %d is not supported for this file (available: %@)",
-                    major, [raw.supportedDecoderVersions componentsJoinedByString:@", "]].UTF8String ?: "Unknown Apple RAW error");
-                major = 8;
-                for (CIRAWDecoderVersion candidate in decoder_versions(major)) {
-                    if ([raw.supportedDecoderVersions containsObject:candidate]) {
-                        selected = candidate;
-                        break;
-                    }
-                }
-            }
-            out->major = major;
-            if (!selected) {
-                rc = fail(out, 1, [NSString stringWithFormat:
-                    @"Apple RAW %d is not supported for this file (available: %@)",
-                    major, [raw.supportedDecoderVersions componentsJoinedByString:@", "]]);
+            int major = 0, photometric = 0;
+            BOOL is_dng = NO;
+            int status = configure_filter(raw, decoder_major, orient, as_shot, lens_correction,
+                                          defer_orientation, orig_orientation, out, &major,
+                                          &wb_mutated, &is_dng, &photometric);
+            if (status) {
+                rc = status;
                 goto done;
             }
-            if (apple_misdevelops(raw)) {
-                rc = fail(out, 1, [NSString stringWithFormat:
-                    @"Apple RAW %d develops this camera's shadows wrongly", major]);
-                goto done;
-            }
-            raw.decoderVersion = selected;
-            if (![raw.decoderVersion isEqualToString:selected]) {
-                rc = fail(out, 1, @"Apple RAW did not accept the requested decoder version");
-                goto done;
-            }
-            raw.draftModeEnabled = NO;
-            raw.scaleFactor = 1;
-            out->orientation = orig_orientation;
-            if (defer_orientation && !raw.isLensCorrectionSupported) orient = 0;
-            out->oriented = orient && out->orientation != 1;
-            raw.orientation = orient ? (CGImagePropertyOrientation)orig_orientation : kCGImagePropertyOrientationUp;
-            // Explicit scene-linear development: no automatic photographic look.
-            raw.exposure = 0;
-            raw.baselineExposure = 0;
-            raw.shadowBias = 0;
-            raw.boostAmount = 0;
-            raw.boostShadowAmount = 0;
-            raw.gamutMappingEnabled = NO;
-            raw.extendedDynamicRangeAmount = 0;
-            if (raw.isLocalToneMapSupported) raw.localToneMapAmount = 0;
-            // The vendor's distortion and vignetting corrections, applied
-            // together and scaled to fill the same extent. Off also leaves a
-            // DNG's own warp/vignette opcodes unapplied.
-            out->lens_correction_supported = raw.isLensCorrectionSupported;
-            if (raw.isLensCorrectionSupported) raw.lensCorrectionEnabled = lens_correction ? YES : NO;
-            if (raw.isLuminanceNoiseReductionSupported) raw.luminanceNoiseReductionAmount = 0;
-            if (raw.isColorNoiseReductionSupported) raw.colorNoiseReductionAmount = 0;
-            if (raw.isSharpnessSupported) raw.sharpnessAmount = 0;
-            if (raw.isContrastSupported) raw.contrastAmount = 0;
-            if (raw.isDetailSupported) raw.detailAmount = 0;
-            if (raw.isMoireReductionSupported) raw.moireReductionAmount = 0;
-            // Selector checks avoid a dependency on a new OS availability
-            // runtime when the Rust caller was built with an older toolchain.
-            if ([raw respondsToSelector:NSSelectorFromString(@"isHighlightRecoverySupported")]
-                && [[raw valueForKey:@"highlightRecoverySupported"] boolValue])
-                [raw setValue:@YES forKey:@"highlightRecoveryEnabled"];
-            NSDictionary *properties = raw.properties;
-            NSDictionary *tiff = properties[(__bridge NSString *)kCGImagePropertyTIFFDictionary];
-            int photometric = [tiff[(__bridge NSString *)kCGImagePropertyTIFFPhotometricInterpretation] intValue];
-            BOOL is_dng = properties[(__bridge NSString *)kCGImagePropertyDNGDictionary] != nil;
-            // BlackIsZero marks a monochrome DNG. Olympus/OM ORFs tag their
-            // colour CFA image the same way, so trust it only in a DNG.
-            out->monochrome = [properties[(__bridge NSString *)kCGImagePropertyColorModel]
-                                isEqual:(__bridge NSString *)kCGImagePropertyColorModelGray]
-                || (is_dng && photometric == 1);
-            // Other modes develop at D65, then use the same CAT02/ACES tint
-            // operation as rawler. Apple's unrelated -150..150 tint is unused.
-            if (!as_shot && !out->monochrome) {
-                raw.neutralChromaticity = CGPointMake(0.3127, 0.3290);
-                wb_mutated = YES;
-            }
-            snprintf(out->version, sizeof(out->version), "%s", raw.decoderVersion.UTF8String);
             CIImage *image = raw.outputImage;
             if (!image) {
                 rc = fail(out, 1, @"Apple RAW produced no image for this file");
                 goto done;
             }
             CGRect bounds = image.extent;
-            int status = check_bounds(bounds, out);
+            status = check_bounds(bounds, out);
             if (status) {
                 rc = status;
                 goto done;
@@ -268,9 +288,14 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
             out->full_width = (uint32_t)bounds.size.width;
             out->full_height = (uint32_t)bounds.size.height;
             uint32_t long_side = MAX(out->full_width, out->full_height);
-            if (max_long_side > 0 && long_side > max_long_side
-                && !(own_lens_profile && !raw.isLensCorrectionSupported)) {
-                double scale = (double)max_long_side / long_side;
+            double scale = 1;
+            if (max_long_side > 0 && long_side > max_long_side) scale = (double)max_long_side / long_side;
+            double area = (double)out->full_width * out->full_height;
+            if (max_pixels > 0 && area * scale * scale > (double)max_pixels) scale = sqrt((double)max_pixels / area);
+            // Whole pixels on the long side, within both caps.
+            double target_long = floor(long_side * scale);
+            scale = target_long / long_side;
+            if (scale < 1 && !(own_lens_profile && !raw.isLensCorrectionSupported)) {
                 // Apple RAW 9's DNG path (9.dng, macOS 27.2.1) assumes
                 // RAWDemosaicProcessorV9 halved the image whenever
                 // scaleFactor <= 0.5. Non-CFA DNGs (LinearRaw 34892,
@@ -284,9 +309,9 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
                             CGAffineTransformMakeTranslation(-bounds.origin.x, -bounds.origin.y)];
                     }
                     double tw = (out->full_width == long_side)
-                        ? (double)max_long_side : ceil(bounds.size.width * scale);
+                        ? target_long : floor(bounds.size.width * scale);
                     double th = (out->full_height == long_side)
-                        ? (double)max_long_side : ceil(bounds.size.height * scale);
+                        ? target_long : floor(bounds.size.height * scale);
                     CGRect target = CGRectMake(0, 0, tw, th);
                     image = [[image imageByClampingToExtent]
                         imageByApplyingFilter:@"CILanczosScaleTransform"
@@ -345,7 +370,7 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
             // Keep filter only after a successful read. Don't let a reduced
             // thumbnail of another file evict a cached full-size photograph.
             if (have_stat) {
-                BOOL is_full = (max_long_side == 0);
+                BOOL is_full = (max_long_side == 0 && max_pixels == 0);
                 BOOL same_file = g_cached_path != nil && [g_cached_path isEqualToString:key_path];
                 if (is_full || same_file || g_cached_filter == nil || !g_cached_is_full) {
                     g_cached_filter = raw;
@@ -371,3 +396,110 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
 }
 
 void sf_apple_raw_free(float *pixels) { free(pixels); }
+
+// Region reads for tiled export: one held CIRAWFilter, developed as
+// `sf_apple_raw_decode` develops it (full size, upright), rendered a tile at
+// a time so the whole frame is never in memory. Tiles past the edges repeat
+// the edge pixels, as the other export sources do.
+@interface SFAppleRawRegion : NSObject
+@property(nonatomic, strong) CIRAWFilter *filter;
+@property(nonatomic, strong) CIImage *image; // clamped, upright, origin (0, 0)
+@property(nonatomic) uint32_t width, height;
+@end
+@implementation SFAppleRawRegion
+@end
+
+static CIContext *region_context(CGColorSpaceRef *linear_out) {
+    static CIContext *context;
+    static CGColorSpaceRef linear;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        linear = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+        context = [CIContext contextWithOptions:@{
+            kCIContextWorkingColorSpace: (__bridge id)linear,
+            kCIContextWorkingFormat: @(kCIFormatRGBAf),
+            kCIContextCacheIntermediates: @NO
+        }];
+    });
+    *linear_out = linear;
+    return context;
+}
+
+// 0 with `*handle` set, 1 if Apple RAW declines the file (also when Negs, not
+// Apple, would lens-correct it: that runs in sensor pixels on a whole frame),
+// 2 on failure; `out` as `sf_apple_raw_decode` fills it, without pixels.
+int sf_apple_raw_open(const char *path, int decoder_major, int as_shot, int lens_correction,
+                      int own_lens_profile, SFAppleRaw *out, void **handle) {
+    *handle = NULL;
+    int rc = 2;
+    @autoreleasepool {
+        @try {
+            NSURL *url = CFBridgingRelease(CFURLCreateFromFileSystemRepresentation(
+                kCFAllocatorDefault, (const UInt8 *)path, strlen(path), false));
+            if (!url || ![[NSFileManager defaultManager] isReadableFileAtPath:url.path])
+                return fail(out, 2, @"Cannot read RAW file");
+            CIRAWFilter *raw = [CIRAWFilter filterWithImageURL:url];
+            if (!raw) return fail(out, 1, @"Apple RAW does not support this file on this OS version");
+            uint32_t orig_orientation = (uint32_t)raw.orientation;
+            if (orig_orientation < 1 || orig_orientation > 8) orig_orientation = 1;
+            int major = 0, photometric = 0;
+            BOOL is_dng = NO, wb_mutated = NO;
+            int status = configure_filter(raw, decoder_major, 1, as_shot, lens_correction, 0,
+                                          orig_orientation, out, &major, &wb_mutated, &is_dng,
+                                          &photometric);
+            if (status) return status;
+            if (lens_correction && own_lens_profile && !raw.isLensCorrectionSupported)
+                return fail(out, 1, @"Negs lens-corrects this file itself, on the whole frame");
+            CIImage *image = raw.outputImage;
+            if (!image) return fail(out, 1, @"Apple RAW produced no image for this file");
+            CGRect bounds = image.extent;
+            if ((status = check_bounds(bounds, out))) return status;
+            if (bounds.origin.x != 0 || bounds.origin.y != 0)
+                image = [image imageByApplyingTransform:
+                    CGAffineTransformMakeTranslation(-bounds.origin.x, -bounds.origin.y)];
+            SFAppleRawRegion *region = [SFAppleRawRegion new];
+            region.filter = raw;
+            region.image = [image imageByClampingToExtent];
+            region.width = out->width = out->full_width = (uint32_t)bounds.size.width;
+            region.height = out->height = out->full_height = (uint32_t)bounds.size.height;
+            *handle = (void *)CFBridgingRetain(region);
+            rc = 0;
+        } @catch (NSException *exception) {
+            rc = fail(out, 1, exception.reason ?: @"Apple RAW raised an exception");
+        }
+    }
+    return rc;
+}
+
+// Renders the upright rect (x, y, w, h), top row first, into `rgba`
+// (w*h*4 floats). 0 on success, else 2 with `error` (768 bytes) set.
+int sf_apple_raw_render(void *handle, int32_t x, int32_t y, uint32_t w, uint32_t h,
+                        float *rgba, char *error) {
+    @autoreleasepool {
+        SFAppleRawRegion *region = (__bridge SFAppleRawRegion *)handle;
+        CGColorSpaceRef linear;
+        CIContext *context = region_context(&linear);
+        size_t row_bytes = (size_t)w * 4 * sizeof(float);
+        CIRenderDestination *destination = [[CIRenderDestination alloc]
+            initWithBitmapData:rgba width:w height:h bytesPerRow:row_bytes format:kCIFormatRGBAf];
+        destination.colorSpace = linear;
+        destination.alphaMode = CIRenderDestinationAlphaNone;
+        destination.flipped = YES;
+        destination.clamped = NO;
+        destination.dithered = NO;
+        // Core Image's origin is bottom-left.
+        CGRect rect = CGRectMake(x, (double)region.height - y - h, w, h);
+        NSError *err = nil;
+        CIRenderTask *task = [context startTaskToRender:region.image fromRect:rect
+            toDestination:destination atPoint:CGPointZero error:&err];
+        if (!task || ![task waitUntilCompletedAndReturnError:&err]) {
+            snprintf(error, 768, "%s", (err.localizedDescription ?: @"Apple RAW rendering failed").UTF8String);
+            return 2;
+        }
+        return 0;
+    }
+}
+
+void sf_apple_raw_close(void *handle) {
+    if (handle) CFBridgingRelease(handle);
+}

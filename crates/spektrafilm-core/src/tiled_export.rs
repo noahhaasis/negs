@@ -66,6 +66,16 @@ use crate::{
 /// storage instead of developing into a full-frame `f32` `ImageBuf`.
 pub const COMPACT_RAW_MIN_PIXELS: usize = 8_000_000;
 
+/// Whether the app runs under a memory policy: Android's and iOS's
+/// `MemoryPolicy` cap the preview source (`SPEKTRAFILM_MAX_PREVIEW_SOURCE_PIXELS`,
+/// which `spektrafilm-native` reads for previews); desktop apps don't.
+fn memory_bounded() -> bool {
+    std::env::var("SPEKTRAFILM_MAX_PREVIEW_SOURCE_PIXELS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .is_some_and(|n| n > 0)
+}
+
 /// Default target padded tile pixel count for GPU tiled rendering (~2.4 MP →
 /// ~29 MiB/buffer, ~115 MiB 4-buffer GPU working set, reused across every tile).
 pub const DEFAULT_GPU_TILE_PIXELS: u64 = 2_400_000;
@@ -83,6 +93,8 @@ pub const DEFAULT_MAX_TILE_HALO: u32 = 384;
 /// Compact source abstraction for tiled full-resolution export.
 pub enum ExportSource {
     CompactRaw(CompactRawSensor),
+    /// Apple's RAW development, a region at a time (apps under a memory policy).
+    AppleRaw(spektrafilm_io::raw::AppleRawRegion),
     RasterRgb8 {
         img: image::RgbImage,
         info: FileColour,
@@ -142,8 +154,25 @@ impl ExportSource {
             // falling back to rawler), whereas `CompactRawSensor` always uses
             // rawler. Skip the compact rawler fast-path there so tiled exports
             // match whole-frame renders for RAWs of every size; Android, Linux
-            // and Windows keep bounded `CompactRawSensor`.
-            if !spektrafilm_io::raw::prefers_apple_raw()
+            // and Windows keep bounded `CompactRawSensor`. So do apps under a
+            // memory policy (iOS, like Android): their previews come from
+            // bounded rawler, and a full `f32` frame doesn't fit their limit.
+            // Under a memory policy Apple develops region by region, so a
+            // tiled export never holds the frame; if Apple declines the file,
+            // the compact sensor reads it, as previews do.
+            if memory_bounded() {
+                match spektrafilm_io::raw::AppleRawRegion::open(path, wb, lens) {
+                    Ok(region) => {
+                        let lens_supported = region.lens_correction_supported();
+                        return Ok((Self::AppleRaw(region), InputColour::raw("apple"), lens_supported));
+                    }
+                    Err(error) if error.is::<spektrafilm_io::raw::UnsupportedRaw>() => {
+                        eprintln!("INFO apple declined {} for tiled export: {error:#}; using the compact sensor", path.display());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if (!spektrafilm_io::raw::prefers_apple_raw() || memory_bounded())
                 && let Some(sensor) = CompactRawSensor::try_open_path(path, wb, lens, compact_min_pixels)?
             {
                 let colour = InputColour::raw(sensor.decoder_name());
@@ -193,6 +222,7 @@ impl ExportSource {
     pub fn full_size(&self) -> (u32, u32) {
         match self {
             Self::CompactRaw(s) => s.full_size(),
+            Self::AppleRaw(r) => r.full_size(),
             Self::RasterRgb8 { img, .. } => img.dimensions(),
             Self::Full(buf) => (buf.width, buf.height),
             Self::Healed { source, .. } => source.full_size(),
@@ -202,6 +232,7 @@ impl ExportSource {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::CompactRaw(s) => s.kind(),
+            Self::AppleRaw(_) => "apple-region",
             Self::RasterRgb8 { .. } => "raster-rgb8",
             Self::Full(_) => "full-f32",
             Self::Healed { source, .. } => source.kind(),
@@ -212,6 +243,7 @@ impl ExportSource {
     pub fn extract_rect(&self, ox: u32, oy: u32, w: u32, h: u32) -> Result<ImageBuf> {
         match self {
             Self::CompactRaw(sensor) => sensor.extract_upright_rect(ox, oy, w, h),
+            Self::AppleRaw(region) => region.extract_rect(ox, oy, w, h),
             Self::RasterRgb8 { img, info, png, interpretation } => {
                 let (fw, fh) = img.dimensions();
                 let (fw, fh) = (fw as usize, fh as usize);

@@ -253,6 +253,34 @@ pub fn load_image_colour_bounded_deferred_wb(
     }
     let ext = extension(path);
     if is_raw_extension(&ext) {
+        // Where Apple RAW is built in, it develops the preview reduced to the
+        // cap itself (Core Image's scaleFactor), so it matches what Apple
+        // develops for export; rawler's bounded read is the fallback.
+        if raw::prefers_apple_raw() {
+            let options = raw::RawDecodeOptions {
+                white_balance: wb,
+                apply_orientation: true,
+                lens_correction: lens,
+                max_long_side,
+                defer_wb_adjustment,
+            };
+            match raw::decode_apple_capped(path, options, max_pixels) {
+                Ok(decoded) => {
+                    let full_size = decoded.reduced_from.unwrap_or((decoded.image.width, decoded.image.height));
+                    return Ok(LoadedImage {
+                        image: decoded.image,
+                        colour: InputColour::raw(decoded.decoder),
+                        lens_correction_supported: decoded.lens_correction_supported,
+                        full_size,
+                        wb_base: decoded.wb_base,
+                    });
+                }
+                Err(error) if error.is::<raw::UnsupportedRaw>() => {
+                    eprintln!("INFO apple declined {} for a bounded preview: {error:#}; using rawler", path.display());
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let kept = bounded::load_raw_path_kept(
             path,
             wb,
@@ -696,7 +724,7 @@ fn without_data(raw: &mut rawler::RawImage) -> rawler::RawImage {
 /// profiles), `Some(Some(area))` for a DNG frame. `None` when rawler would
 /// develop a different frame, so the profile cannot be placed with confidence.
 /// Reads metadata only.
-#[cfg(all(target_os = "macos", feature = "apple-raw"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "apple-raw"))]
 pub(crate) fn lens_placement(path: &Path, profile: &lens::Profile, size: (usize, usize)) -> Option<Option<lens::Area>> {
     let src = rawler::rawsource::RawSource::new(path).ok()?;
     let params = rawler::decoders::RawDecodeParams::default();

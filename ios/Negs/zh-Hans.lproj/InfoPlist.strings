@@ -1,0 +1,2 @@
+/* The privacy prompt for saving exports to Photos. */
+"NSPhotoLibraryAddUsageDescription" = "Negs 会将你导出的照片存储到照片图库。";
