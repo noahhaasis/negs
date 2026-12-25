@@ -441,6 +441,8 @@ pub struct TextInputStyle {
     pub ruled: bool,
     /// Render text in the editorial serif (`theme.serif_spec`) instead of UI sans.
     pub serif: bool,
+    /// Focused, the field is ringed in `dim` rather than the accent.
+    pub quiet: bool,
 }
 
 impl Default for TextInputStyle {
@@ -455,6 +457,7 @@ impl Default for TextInputStyle {
             disabled: false,
             ruled: false,
             serif: false,
+            quiet: false,
         }
     }
 }
@@ -477,6 +480,8 @@ pub fn render_text_input<V: 'static>(
     } else if focused {
         if style.ruled {
             theme.paper
+        } else if style.quiet {
+            theme.dim
         } else {
             theme.accent
         }

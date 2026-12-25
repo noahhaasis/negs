@@ -33,6 +33,7 @@ mod motion;
 #[cfg(target_os = "macos")]
 mod pinch;
 mod place;
+mod preset_sheet_view;
 mod presets;
 mod print;
 mod rail;
@@ -296,6 +297,7 @@ pub struct NegsApp {
     pub canvas: CanvasState,
     pub inspector: InspectorState,
     pub presets: PresetsState,
+    pub preset_sheet: preset_sheet_view::PresetSheetUi,
     pub tray: TrayState,
     /// The strip's and grid's thumbnails, their frames, and the marks' sprites.
     pub thumbs: Thumbs,
@@ -559,6 +561,7 @@ impl NegsApp {
             canvas: CanvasState::with_display_profile(display_profile),
             inspector,
             presets,
+            preset_sheet: Default::default(),
             tray,
             thumbs,
             strip: StripState::default(),
@@ -1522,6 +1525,10 @@ impl NegsApp {
             self.inspector.longest_side_input.handle_edit_op(op, cx);
             return true;
         }
+        if let Some(name) = preset_sheet_view::name_field(self, window) {
+            name.handle_edit_op(op, cx);
+            return true;
+        }
         if let Some(picker) = self.inspector.open_color_picker.as_mut()
             && picker.hex_input.is_focused(window)
         {
@@ -1601,6 +1608,8 @@ impl gpui::Render for NegsApp {
             render_inspector_column(self, window, cx)
         };
         let strip_el = if image_only { None } else { strip_el };
+        preset_sheet_view::sync(self, window, cx);
+        let preset_sheet_el = preset_sheet_view::render(self, window, cx);
         let menu_el = library_menu::render_menu(self, window, cx);
         let drag_el = drag::render(self, window, cx);
         let card_el = export_card::render(self, window, cx);
@@ -1637,7 +1646,7 @@ impl gpui::Render for NegsApp {
         div()
             .id("negs-app-root")
             .track_focus(&self.focus_handle)
-            .key_context(if self.export_card.is_some() || self.alerts.showing() || self.menu.is_some() || welcome::showing(self) {
+            .key_context(if self.export_card.is_some() || self.alerts.showing() || self.menu.is_some() || welcome::showing(self) || self.model.preset_sheet.is_some() {
                 "NegsApp Modal"
             } else if self.menu_bar.is_some() {
                 "NegsApp MenuBar"
@@ -1660,7 +1669,10 @@ impl gpui::Render for NegsApp {
                     cx.stop_propagation();
                     return;
                 }
-                if alert::key(this, event.keystroke.key.as_str(), cx) || library_menu::menu_key(this, event, window, cx) {
+                if alert::key(this, event.keystroke.key.as_str(), cx)
+                    || preset_sheet_view::key(this, event, window, cx)
+                    || library_menu::menu_key(this, event, window, cx)
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -2253,6 +2265,7 @@ impl gpui::Render for NegsApp {
             .when_some(menu_scrim, |el, scrim| el.child(scrim))
             .when_some(batch_el, |el, popover| el.child(popover))
             .when_some(card_el, |el, card| el.child(card))
+            .when_some(preset_sheet_el, |el, sheet| el.child(sheet))
             .when_some(alert_el, |el, alert| el.child(alert))
             .when_some(welcome_el, |el, welcome| el.child(welcome))
             .children(edges_el)

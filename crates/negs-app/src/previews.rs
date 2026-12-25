@@ -90,22 +90,32 @@ impl Key {
     }
 }
 
-/// What identifies a preset's thumbnail: its command with only the settings
-/// a preset keeps (`kept`, the catalog's `preset_kept`), since the preset
-/// replaces the rest. A Lab edit then leaves the tiles alone. Without the
-/// list (an older helper), every setting counts.
-pub fn preset_key(command: &Value, kept: Option<&[String]>, generation: u64) -> Key {
-    let Some(kept) = kept else { return Key::new(generation, command) };
+/// What of the edit a preset's thumbnail can't depend on, since applying the
+/// preset overwrites it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Replaced {
+    pub params: Vec<String>,
+    pub film: bool,
+    pub paper: bool,
+}
+
+/// What identifies a preset's thumbnail: its command without what the preset
+/// replaces. An edit to something it sets then leaves the tile alone.
+pub fn preset_key(command: &Value, replaced: &Replaced, generation: u64) -> Key {
     let mut request = command.clone();
-    let mut subset = json!({});
-    for path in kept {
-        json::set(&mut subset, path, json::get(&command["params"], path).clone());
+    for path in &replaced.params {
+        // `json::set` would add a missing object on the way.
+        if !json::get(&request["params"], path).is_null() {
+            json::set(&mut request["params"], path, Value::Null);
+        }
     }
-    request["params"] = subset;
-    // The preset brings its own film and paper.
     if let Some(object) = request.as_object_mut() {
-        object.remove("film");
-        object.remove("paper");
+        if replaced.film {
+            object.remove("film");
+        }
+        if replaced.paper {
+            object.remove("paper");
+        }
     }
     Key::new(generation, &request)
 }
@@ -527,9 +537,9 @@ mod tests {
 
     #[test]
     fn preset_tiles_ignore_lab_edits() {
-        let kept = vec!["io.rotate_cw".to_string(), "post".to_string()];
+        let replaced = Replaced { params: vec!["camera.exposure_compensation_ev".into(), "made.up".into()], film: true, paper: true };
         let photo = Path::new("a.nef");
-        let key = |state: &EditState| preset_key(&preset_command("{}", state, photo, 1), Some(&kept), 1);
+        let key = |state: &EditState| preset_key(&preset_command("{}", state, photo, 1), &replaced, 1);
         let mut edited = edit();
         edited.film = "velvia".into();
         json::set(&mut edited.params, "camera.exposure_compensation_ev", json!(2.0));
@@ -540,8 +550,15 @@ mod tests {
         let mut cropped = edit();
         cropped.crop.angle = 2.0;
         assert_ne!(key(&cropped), key(&edit()));
-        // An older helper without the list: every setting counts.
-        assert_ne!(preset_key(&preset_command("{}", &edited, photo, 1), None, 1), preset_key(&preset_command("{}", &edit(), photo, 1), None, 1));
+        // A preset without a film develops the photograph's.
+        let filmless = Replaced { film: false, ..replaced.clone() };
+        let key = |state: &EditState| preset_key(&preset_command("{}", state, photo, 1), &filmless, 1);
+        let mut other = edit();
+        other.film = "velvia".into();
+        assert_ne!(key(&other), key(&edit()));
+        // Nothing known of the preset: every setting counts.
+        let key = |state: &EditState| preset_key(&preset_command("{}", state, photo, 1), &Replaced::default(), 1);
+        assert_ne!(key(&edited), key(&edit()));
     }
 
     #[test]

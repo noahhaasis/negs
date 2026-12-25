@@ -58,6 +58,23 @@ data class BorderSettings(
 
     companion object {
         fun hex(rgb: Int) = "#%06x".format(rgb and 0xFFFFFF)
+
+        /** A preset's border (`preset_import`'s "border"): colours as "#rrggbb". */
+        fun fromPreset(border: JsonObject): BorderSettings {
+            val default = BorderSettings()
+            fun colour(key: String, fallback: Int) = border[key].text()?.removePrefix("#")?.toIntOrNull(16) ?: fallback
+            return BorderSettings(
+                enabled = true,
+                style = BorderStyle.entries.firstOrNull { it.id == border["style"].text() } ?: default.style,
+                export = border["export"].bool() ?: default.export,
+                instagram = border["instagram"].bool() ?: default.instagram,
+                width = border["width"].number() ?: default.width,
+                filmWidth = border["filmWidth"].number() ?: default.filmWidth,
+                line = border["line"].number() ?: default.line,
+                color = colour("color", default.color),
+                lineColor = colour("lineColor", default.lineColor),
+            )
+        }
         /** macOS's mat colours: white, paper, grey, black. */
         val SWATCHES = listOf(0xFFFFFF, 0xF2EEE6, 0x808080, 0x000000)
     }

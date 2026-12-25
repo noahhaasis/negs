@@ -3991,3 +3991,41 @@ lifecycle_test! {
 fn shown_film(state: &crate::state::EditState) -> String {
     if state.film == "kodak_portra_400" { "kodak_gold_200".into() } else { "kodak_portra_400".into() }
 }
+
+lifecycle_test! {
+    /// The sheet saves the settings as they were at New, whatever changes
+    /// while it's open or before the helper answers, and the list knows that
+    /// the file carries Prep (the tile's tag).
+    fn a_new_preset_holds_the_settings_as_they_were_at_new() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        h.edit(|m| m.set("prep.highlights", serde_json::json!(-40)));
+        h.idle();
+        h.edit(|m| m.new_preset());
+        h.edit(|m| m.set("prep.highlights", serde_json::json!(80)));
+        h.idle();
+        h.edit(|m| m.preset_sheet.as_mut().unwrap().toggle(crate::preset_sheet::Section::Prep));
+        h.edit(|m| m.save_preset("Tone"));
+        h.edit(|m| m.set("prep.highlights", serde_json::json!(55)));
+        h.idle();
+        let tone = h.model().presets[0].clone();
+        let state: serde_json::Value = serde_json::from_slice(&std::fs::read(&tone.path).unwrap()).unwrap();
+        assert_eq!((tone.name().as_str(), state["prep"]["highlights"].as_f64()), ("Tone", Some(-40.0)));
+        assert!(matches!(h.model().preset_status.get(&tone), Some(crate::presets::Status::Valid { prep: true, .. })));
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
+    /// A Presets panel remembered from the last launch lists the folder,
+    /// which opening it would.
+    fn a_remembered_presets_panel_lists_the_folder_at_launch() {
+        let folder = crate::presets::Library::default().folder;
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Kept.json"), "{}").unwrap();
+        let mut prefs = harness::prefs(false);
+        prefs.inspector_pane = "Presets".into();
+        let Some(mut h) = Harness::start(prefs) else { return };
+        h.idle();
+        assert_eq!(h.model().presets.iter().map(|p| p.name()).collect::<Vec<_>>(), ["Kept"]);
+    }
+}

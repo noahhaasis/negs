@@ -3,7 +3,7 @@
 //! shows while it leaves them unset (null), the engine's defaults and the
 //! paths where null is a value. The native helper answers `catalog` with it,
 //! and the browser build generates `web/catalog.json` from it.
-use crate::{params::RuntimeParams, profile};
+use crate::{params::RuntimeParams, preset_selection, presets, profile};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -81,5 +81,13 @@ pub fn catalog(data: &Path, stocks: impl IntoIterator<Item = String>) -> Result<
         })
         .collect();
     Ok(json!({"profiles": profiles, "color_filters": color_filters, "defaults": RuntimeParams::default(),
-              "nullable_paths": RuntimeParams::nullable_paths()}))
+              "nullable_paths": RuntimeParams::nullable_paths(),
+              // What a preset leaves as it is, on a scene and on a scanned
+              // negative: its thumbnail changes with these.
+              "preset_kept": presets::KEPT, "preset_kept_negative": presets::KEPT_NEGATIVE,
+              // The groups a preset's settings are chosen by, and the
+              // settings chosen together (`preset_selection`).
+              "preset_groups": preset_selection::group_table(), "preset_joined": preset_selection::JOINED,
+              // What a preset saved from a negative doesn't hold.
+              "preset_not_from_negative": presets::FRAME}))
 }

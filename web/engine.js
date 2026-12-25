@@ -91,9 +91,11 @@ export function client(wasm, kind) {
         return { width: r.width, height: r.height, rgba: r.rgba, presented: r.presented, elapsedMs: r.elapsedMs, stages: r.stages };
       } finally { r.free(); }
     },
-    // A preset file applied to `current` params (crates/spektrafilm-wasm
-    // importPreset): { film, paper, params } as JSON, or the reason it can't.
-    importPreset: (text, current) => preset(wasm, () => wasm.importPreset(text, current), (r) => ({ film: r.film, paper: r.paper, params: r.text })),
+    // A preset file applied to `current` params on the edit's `film` and
+    // `paper` (crates/spektrafilm-wasm importPreset): { film, paper, params,
+    // border } with params and border as JSON, or the reason it can't.
+    importPreset: (text, current, film, paper) => preset(wasm, () => wasm.importPreset(text, current, film, paper),
+      (r) => ({ film: r.film, paper: r.paper, params: r.text, border: r.border })),
     // The edit as a desktop-compatible preset file's text.
     exportPreset: (film, paper, params) => preset(wasm, () => wasm.exportPreset(film, paper, params), (r) => r.text),
     // The edit's film/paper look as a `size`³ CUBE file's text (desktop's

@@ -1132,9 +1132,11 @@ fn render_pane_header(
                     "New",
                     scale::WORD_BUTTON,
                     can_presets,
-                    Some(SharedString::from(
-                        "Save the film, paper and Lab settings as a preset (Ctrl+Shift+S)",
-                    )),
+                    Some(SharedString::from(if cfg!(target_os = "macos") {
+                        "Save a preset and choose what goes in it (⇧⌘S)"
+                    } else {
+                        "Save a preset and choose what goes in it (Ctrl+Shift+S)"
+                    })),
                     theme,
                     cx,
                     |this, _window, cx| {
@@ -1151,7 +1153,7 @@ fn render_pane_header(
                     "Import…",
                     scale::WORD_BUTTON,
                     can_presets,
-                    Some(SharedString::from("Import presets (Ctrl+Shift+O)")),
+                    Some(SharedString::from(if cfg!(target_os = "macos") { "Import presets (⇧⌘O)" } else { "Import presets (Ctrl+Shift+O)" })),
                     theme,
                     cx,
                     |_this, window, cx| {
@@ -1990,6 +1992,7 @@ fn render_color_picker_popover(
                         disabled: false,
                         ruled: false,
                         serif: false,
+                        quiet: false,
                     },
                     theme,
                     window,

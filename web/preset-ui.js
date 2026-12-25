@@ -84,9 +84,10 @@ export function createPresets(app) {
   // ---- Applying ---------------------------------------------------------------------
 
   // Applies preset `text` named `name`: validated and mapped by the shared
-  // importer before anything changes, then the film, paper and params at
-  // once (no film pairing or stock resets), keeping what a preset doesn't
-  // carry. With `sample`, or no photograph open, Sample 1 opens with it.
+  // importer before anything changes, then the film, paper, params and the
+  // preset's border (if it has one) at once, keeping what a preset doesn't
+  // carry or include. With `sample`, or no photograph open, Sample 1 opens
+  // with it.
   // Resolves to whether it applied.
   async function apply(text, name, { sample = false } = {}) {
     if (applying) return false;
@@ -98,14 +99,15 @@ export function createPresets(app) {
       await app.beforeApply?.();
       // Over the edit as it is when the result arrives: an edit meanwhile
       // (a Post slider) is what the preset keeps.
+      const edit = () => [JSON.stringify(app.state().params), app.state().film, app.state().paper];
       let r, current;
       do {
-        current = JSON.stringify(app.state().params);
-        r = await app.call("importPreset", text, current);
+        current = edit();
+        r = await app.call("importPreset", text, ...current);
         if (apply !== applies) return false;
-      } while (JSON.stringify(app.state().params) !== current);
+      } while (edit().join("\n") !== current.join("\n"));
       const opening = sample || !app.hasPhoto() ? app.openSample() : null;
-      app.install({ film: r.film, paper: r.paper, params: JSON.parse(r.params) });
+      app.install({ film: r.film, paper: r.paper, params: JSON.parse(r.params), border: r.border && JSON.parse(r.border) });
       importedName = name;
       await opening;
       if (app.hasPhoto()) {
@@ -308,7 +310,8 @@ export function createPresets(app) {
       // The shared importer validates it (against the edit as it is; the
       // edit doesn't change).
       await app.engineReady();
-      const r = await app.call("importPreset", text, JSON.stringify(app.state().params));
+      const { params, film: current, paper: on } = app.state();
+      const r = await app.call("importPreset", text, JSON.stringify(params), current, on);
       if (arrival !== arrivals) return;
       incoming = { name, text, arrival };
       const film = app.stockName(r.film) ?? r.film, paper = app.stockName(r.paper) ?? r.paper;

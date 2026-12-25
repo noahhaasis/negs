@@ -30,7 +30,7 @@ data class PresetFile(val file: File, val size: Long, val modified: Long) {
 
 /** What the engine made of a preset file. */
 sealed interface PresetStatus {
-    data class Valid(val film: String, val paper: String, val scan: Boolean, val text: String) : PresetStatus
+    data class Valid(val film: String, val paper: String, val scan: Boolean, val text: String, val chosen: Boolean) : PresetStatus
     data class Invalid(val reason: String) : PresetStatus
 }
 

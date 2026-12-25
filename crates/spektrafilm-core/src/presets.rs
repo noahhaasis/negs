@@ -10,6 +10,10 @@
 //! state is then translated as `spektrafilm_gui/params_mapper.py` does.
 //! Anything Negs can't render as Python would is refused with the reason.
 //!
+//! A preset saved from a choice of settings says in its own key what it
+//! includes ([`crate::preset_selection`]); [`apply_on`] then leaves the rest
+//! as the photograph has it. A file without the key holds everything.
+//!
 //! Python's `json.dump` writes `Infinity` and `NaN`, which JSON lacks. Only
 //! `+Infinity` in a Langmuir knee means something (the linear law, `null` in
 //! Negs params); any other non-finite number is refused.
@@ -19,6 +23,8 @@ use std::sync::OnceLock;
 use serde_json::{Map, Value};
 
 use crate::params::RuntimeParams;
+use crate::prep::PrepParams;
+use crate::preset_selection::{self, Group, INCLUDES_KEY, Includes, Pick, Selection, under};
 use crate::profile::{self, Profile};
 
 const DEFAULT_GUI_STATE: &str = include_str!("../../../data/presets/spektrafilm-gui-default-28bf883.json");
@@ -78,12 +84,14 @@ const FIELDS: [(&str, &str); 17] = [
 /// separately (`active: false` is Negs's algorithm `"off"`).
 const SKIPPED: [&str; 3] = ["grain.micro_sublayers", "camera.diffusion_filter", "input_gamut_compress.active"];
 
-/// What a preset doesn't carry: applying one keeps the photograph's values.
-/// How the source is read, its colour space and size, the output encoding,
-/// crop and rotation, the speed and memory settings, CAT16 and the colour
-/// management settings (Negs-only switches), the Prep/Post tabs and how a
-/// scanned negative is read (its route and scan light). Every other params value comes from the preset or, where
-/// Python's GUI has no such setting, Negs's default.
+/// What applying a preset keeps from the photograph: how the source is read,
+/// its colour space and size, the output encoding, crop and rotation, the
+/// speed and memory settings, the colour management switches (Negs-only),
+/// the Prep and Post tabs and how a scanned negative is read (its route and
+/// scan light). Two of these a file may carry itself, and then [`apply`]
+/// takes its values: the Prep tone and colour sliders ([`PREP_LOOK`], only
+/// on a scene) and CAT16. Every other params value comes from the preset or,
+/// where Python's GUI has no such setting, Negs's default.
 pub const KEPT: [&str; 28] = [
     "prep",
     "workflow",
@@ -115,18 +123,76 @@ pub const KEPT: [&str; 28] = [
     "post",
 ];
 
-/// A preset as Negs settings: the stocks and the params, with Negs's
-/// defaults for [`KEPT`] (see [`apply`]).
+/// The Prep tone and colour sliders a preset may carry, in a top-level
+/// `prep` object Python's loader ignores. Never `exposure_ev`: it holds the
+/// photograph's own brightness match.
+pub(crate) const PREP_LOOK: [&str; 8] =
+    ["highlights", "shadows", "contrast", "lift", "gain", "color_boost", "saturation", "midtone_detail"];
+
+/// A preset as Negs settings: the stocks, the params (with Negs's defaults
+/// for [`KEPT`]) and what a file may carry of [`KEPT`] (see [`apply`]).
 #[derive(Debug, Clone)]
 pub struct Preset {
     pub film: String,
     pub paper: String,
     pub params: RuntimeParams,
+    /// The file's Prep sliders, `exposure_ev` zero; `None` keeps the
+    /// photograph's.
+    pub prep: Option<PrepParams>,
+    /// The file's CAT16 setting; `None` keeps the photograph's.
+    pub use_cat16: Option<bool>,
+    /// What the file says it includes; `None` for a file that holds
+    /// everything. `film` and `paper` are stand-ins where it leaves one out.
+    pub includes: Option<Includes>,
 }
+
+/// A preset applied to a photograph: the stocks to render it with and its
+/// params.
+#[derive(Debug, Clone)]
+pub struct Applied {
+    pub film: String,
+    pub paper: String,
+    pub params: RuntimeParams,
+}
+
+/// What stands in a file for a film or paper the preset leaves out.
+const PLACEHOLDER_FILM: &str = "kodak_gold_200";
+const PLACEHOLDER_PAPER: &str = "kodak_supra_endura";
+
+/// The values the engine takes from the film when unset (null): choosing
+/// another film resets them.
+const FILM_STOCK_VALUES: [&str; 11] = [
+    "film_render.development_time",
+    "film_render.grain.rms_granularity",
+    "film_render.grain.density_min",
+    "film_render.grain.uniformity",
+    "film_render.grain.particle_scale_sublayers",
+    "film_render.dir_couplers.gamma_samelayer_rgb",
+    "film_render.dir_couplers.gamma_interlayer_r_to_gb",
+    "film_render.dir_couplers.gamma_interlayer_g_to_rb",
+    "film_render.dir_couplers.gamma_interlayer_b_to_rg",
+    "film_render.halation.halation_strength",
+    "film_render.halation.halation_first_sigma_um",
+];
+const PRINT_DEVELOPMENT: &str = "print_render.development_time";
+
+/// What was measured on a scanned negative's frame, or says how it was read
+/// (`lab_scan.auto` because reading a negative sets it to colour). A preset
+/// saved from a negative holds none of it.
+pub(crate) const FRAME: [&str; 7] = [
+    "film_render.base",
+    "enlarger.m_filter_shift",
+    "enlarger.y_filter_shift",
+    "enlarger.print_exposure",
+    "io.raw_white_balance",
+    "lab_scan.keys",
+    "lab_scan.auto",
+];
 
 /// Read a preset file. Errors name the reason, for the user.
 pub fn import(text: &str, data_dir: &Path) -> Result<Preset, String> {
-    let state = gui_state(&parse(text)?)?;
+    let file = parse(text)?;
+    let state = gui_state(&file)?;
     let (film, paper) = (stock(&state, "simulation.film_stock")?, stock(&state, "simulation.print_paper")?);
     let film_stock = load_stock(data_dir, &film, false)?;
     let paper_stock = load_stock(data_dir, &paper, true)?;
@@ -135,9 +201,47 @@ pub fn import(text: &str, data_dir: &Path) -> Result<Preset, String> {
     params.settings.rgb_to_raw_method =
         crate::spectral_service::canonical_upsampling_identifier(&params.settings.rgb_to_raw_method)
             .to_string();
-    params.film_render.development_time = listed_time(&film_stock, params.film_render.development_time);
-    params.print_render.development_time = listed_time(&paper_stock, params.print_render.development_time);
-    Ok(Preset { film, paper, params })
+    let includes = file.get(INCLUDES_KEY).map(Includes::from_json).transpose()?;
+    // A stock the preset leaves out is a stand-in: its development time is
+    // checked against the photograph's when applying.
+    if includes.as_ref().is_none_or(|i| i.selection.film) {
+        params.film_render.development_time = listed_time(&film_stock, params.film_render.development_time);
+    }
+    if includes.as_ref().is_none_or(|i| i.selection.paper) {
+        params.print_render.development_time = listed_time(&paper_stock, params.print_render.development_time);
+    }
+    Ok(Preset { film, paper, params, prep: saved_prep(&file)?, use_cat16: saved_cat16(&file)?, includes })
+}
+
+/// The file's `prep` object, `None` without one. A slider it lacks is 0.
+fn saved_prep(file: &Value) -> Result<Option<PrepParams>, String> {
+    let Some(section) = file.get("prep") else { return Ok(None) };
+    let Value::Object(section) = section else {
+        return Err("“prep” has a value of the wrong kind (not a set of settings).".into());
+    };
+    let mut look = Map::new();
+    for key in PREP_LOOK {
+        let Some(value) = section.get(key) else { continue };
+        let name = format!("prep.{key}");
+        let value = finite(&name, &name, value)?;
+        if !value.is_number() {
+            return Err(format!("“{name}” has a value of the wrong kind (not a number)."));
+        }
+        // Alone, so a refusal names the value. Deserializing checks the range.
+        serde_json::from_value::<PrepParams>(Value::Object(Map::from_iter([(key.to_string(), value.clone())])))
+            .map_err(|e| format!("“{name}”: {e}."))?;
+        look.insert(key.into(), value);
+    }
+    serde_json::from_value(Value::Object(look)).map(Some).map_err(|e| format!("“prep”: {e}."))
+}
+
+/// `input_image.use_cat16`, `None` without it.
+fn saved_cat16(file: &Value) -> Result<Option<bool>, String> {
+    match file.get("input_image").map(saved_input_image).as_ref().and_then(|section| section.get("use_cat16")) {
+        None => Ok(None),
+        Some(Value::Bool(on)) => Ok(Some(*on)),
+        Some(_) => Err("“input_image.use_cat16” must be true or false.".into()),
+    }
 }
 
 /// A development time as the stock's family lists it: the entry the engine
@@ -169,26 +273,209 @@ pub const KEPT_NEGATIVE: [&str; 7] = [
 ];
 
 /// The params after applying a preset: its own, with [`KEPT`] from
-/// `current`, and on a negative [`KEPT_NEGATIVE`] too.
-pub fn apply(preset: &RuntimeParams, current: &RuntimeParams) -> RuntimeParams {
+/// `current`, and on a negative [`KEPT_NEGATIVE`] too. A file's CAT16 and
+/// Prep sliders then replace the kept ones; scene Prep doesn't act on a
+/// negative, which keeps its own.
+pub fn apply(preset: &Preset, current: &RuntimeParams) -> RuntimeParams {
     let negative = current.workflow.converts_film();
-    let mut params = serde_json::to_value(preset).expect("RuntimeParams serializes");
-    let current = serde_json::to_value(current).expect("RuntimeParams serializes");
+    let mut params = serde_json::to_value(&preset.params).expect("RuntimeParams serializes");
+    let photograph = serde_json::to_value(current).expect("RuntimeParams serializes");
     let kept = if negative { &KEPT_NEGATIVE[..] } else { &[] };
     for path in KEPT.iter().chain(kept) {
-        let value = get(&current, path).expect("kept paths exist").clone();
+        let value = get(&photograph, path).expect("kept paths exist").clone();
         set(&mut params, path, value).expect("kept paths exist");
     }
-    serde_json::from_value(params).expect("kept values come from RuntimeParams")
+    let mut params: RuntimeParams = serde_json::from_value(params).expect("kept values come from RuntimeParams");
+    if let Some(on) = preset.use_cat16 {
+        params.settings.use_cat16 = on;
+    }
+    if let Some(prep) = preset.prep
+        && !negative
+    {
+        params.prep = PrepParams { exposure_ev: current.prep.exposure_ev, ..prep };
+    }
+    params
+}
+
+/// The preset applied to a photograph on `film` and `paper` with `current`
+/// params. A file that holds everything applies as [`apply`] does, with its
+/// own stocks. One that says what it includes changes only that: an unticked
+/// setting stays as the photograph has it, and the photograph keeps a film
+/// or paper the preset leaves out. Another film brings its own grain, DIR,
+/// halation and development presets where the preset doesn't say, as
+/// choosing it does. On a negative the film stays too.
+pub fn apply_on(
+    preset: &Preset,
+    film: &str,
+    paper: &str,
+    current: &RuntimeParams,
+    data_dir: &Path,
+) -> Result<Applied, String> {
+    let Some(includes) = &preset.includes else {
+        return Ok(Applied { film: preset.film.clone(), paper: preset.paper.clone(), params: apply(preset, current) });
+    };
+    let selection = &includes.selection;
+    let negative = current.workflow.converts_film();
+    let new_film = if selection.film && !negative { preset.film.as_str() } else { film };
+    let new_paper = if selection.paper { preset.paper.as_str() } else { paper };
+    let film_stock = load_stock(data_dir, new_film, false)?;
+    let paper_stock = load_stock(data_dir, new_paper, true)?;
+
+    let mut theirs = serde_json::to_value(&preset.params).expect("RuntimeParams serializes");
+    if let Some(prep) = preset.prep {
+        theirs["prep"] = serde_json::to_value(prep).expect("PrepParams serializes");
+    }
+    if let Some(on) = preset.use_cat16 {
+        theirs["settings"]["use_cat16"] = on.into();
+    }
+    let mut result = serde_json::to_value(current).expect("RuntimeParams serializes");
+    let decided: Vec<String> = taken(preset, negative).into_iter().filter(|path| get(&theirs, path).is_some()).collect();
+    for path in &decided {
+        let value = get(&theirs, path).expect("filtered to values the preset has").clone();
+        // An element of an array the photograph leaves to its stock stays so.
+        let _ = set(&mut result, path, value);
+    }
+    let unticked: Vec<String> = Group::ALL
+        .into_iter()
+        .filter_map(|group| match selection.pick(group) {
+            Some(Pick::Except(entries)) => Some(entries),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    // Whether the preset decides `path`, or leaves it as the photograph has it.
+    let settled = |path: &str| decided.iter().any(|d| under(d, path)) || unticked.iter().any(|u| under(path, u) || under(u, path));
+    let reset = |result: &mut Value, path: &str| {
+        if !settled(path) {
+            set(result, path, Value::Null).expect("stock values exist");
+        }
+    };
+    if new_film != film {
+        for path in FILM_STOCK_VALUES {
+            reset(&mut result, path);
+        }
+        // Slides and negatives are shown differently; a paper says how.
+        let positive = film_stock.is_positive();
+        if !selection.paper && positive != load_stock(data_dir, film, false)?.is_positive() {
+            set(&mut result, "io.scan_film", positive.into())?;
+        }
+    }
+    if new_paper != paper {
+        reset(&mut result, PRINT_DEVELOPMENT);
+    }
+    for path in &includes.stock_defaults {
+        if (FILM_STOCK_VALUES.contains(&path.as_str()) || path == PRINT_DEVELOPMENT) && decided.contains(path) {
+            set(&mut result, path, Value::Null)?;
+        }
+    }
+    let mut params: RuntimeParams =
+        serde_json::from_value(result).map_err(|e| format!("The preset's settings don't fit this photograph ({e})."))?;
+    if new_film != film || decided.iter().any(|d| d == FILM_STOCK_VALUES[0]) {
+        params.film_render.development_time = listed_time(&film_stock, params.film_render.development_time);
+    }
+    if new_paper != paper || decided.iter().any(|d| d == PRINT_DEVELOPMENT) {
+        params.print_render.development_time = listed_time(&paper_stock, params.print_render.development_time);
+    }
+    Ok(Applied { film: new_film.into(), paper: new_paper.into(), params })
+}
+
+/// The params paths applying the preset overwrites with its own values, on a
+/// scene or a `negative`; the film and paper aside. Everything else of the
+/// photograph's shows through (but see [`apply_on`] on another film).
+pub fn taken(preset: &Preset, negative: bool) -> Vec<String> {
+    let selection = match &preset.includes {
+        Some(includes) => includes.selection.clone(),
+        None => Selection::everything(preset.prep.is_some()),
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    if negative {
+        kept.extend(KEPT_NEGATIVE);
+        kept.push("prep");
+    }
+    if preset.includes.as_ref().is_some_and(|i| i.from_negative) {
+        kept.extend(FRAME);
+    }
+    if preset.prep.is_none() {
+        kept.push("prep");
+    }
+    if preset.use_cat16.is_none() {
+        kept.push("settings.use_cat16");
+    }
+    Group::ALL
+        .into_iter()
+        .filter_map(|group| Some(selection.pick(group)?.taken(group)))
+        .flatten()
+        .filter(|path| !kept.iter().any(|kept| under(path, kept)))
+        .collect()
 }
 
 /// Write the settings as a preset file Python spektrafilm loads. A file can't
 /// leave a value to the stock, so the stock presets the engine would use
 /// (grain, DIR gammas, halation baseline, development time) are written out.
-pub fn export(film_id: &str, paper_id: &str, params: &RuntimeParams, data_dir: &Path) -> Result<String, String> {
-    let film = load_stock(data_dir, film_id, false)?;
-    let paper = load_stock(data_dir, paper_id, true)?;
-    let params = resolved(&film, &paper, params);
+/// From a scanned negative, what was measured on the frame stays out
+/// ([`forget_frame`]).
+///
+/// With neither `selection` nor `border` the file holds everything (and no
+/// Prep sliders). Otherwise it says what it includes: the settings of
+/// `selection` (all of them, for a border alone), with defaults written for
+/// the rest, and `border` if it is one ([`preset_selection::border`]). Prep
+/// isn't saved from a negative.
+pub fn export(
+    film_id: &str,
+    paper_id: &str,
+    params: &RuntimeParams,
+    selection: Option<&Selection>,
+    border: Option<&Value>,
+    data_dir: &Path,
+) -> Result<String, String> {
+    let mut film = load_stock(data_dir, film_id, false)?;
+    let mut paper = load_stock(data_dir, paper_id, true)?;
+    let negative = params.workflow.converts_film();
+    let mut params = params.clone();
+    if negative {
+        forget_frame(&mut params);
+    }
+    let (mut film_id, mut paper_id) = (film_id.to_string(), paper_id.to_string());
+    let border = border.and_then(preset_selection::border);
+    let selection = match selection {
+        Some(selection) => Some(selection.clone()),
+        None => border.as_ref().map(|_| Selection::everything(!(PrepParams { exposure_ev: 0.0, ..params.prep }).is_identity())),
+    };
+    let includes = match selection {
+        None => None,
+        Some(mut selection) => {
+            if negative {
+                selection.prep = None;
+            }
+            if !selection.film {
+                film_id = PLACEHOLDER_FILM.into();
+                film = load_stock(data_dir, &film_id, false)?;
+            }
+            if !selection.paper {
+                let pair = film.info.target_print.clone().filter(|id| load_stock(data_dir, id, true).is_ok());
+                paper_id = pair.unwrap_or_else(|| PLACEHOLDER_PAPER.into());
+                paper = load_stock(data_dir, &paper_id, true)?;
+            }
+            let photograph = serde_json::to_value(&params).expect("RuntimeParams serializes");
+            let mut chosen = serde_json::to_value(RuntimeParams::default()).expect("RuntimeParams serializes");
+            let mut stock_defaults = Vec::new();
+            for group in Group::ALL {
+                for path in selection.pick(group).map(|pick| pick.taken(group)).unwrap_or_default() {
+                    let Some(value) = get(&photograph, &path) else { continue };
+                    if value.is_null() && (FILM_STOCK_VALUES.contains(&path.as_str()) || path == PRINT_DEVELOPMENT) {
+                        stock_defaults.push(path.clone());
+                    }
+                    set(&mut chosen, &path, value.clone())?;
+                }
+            }
+            if !selection.paper {
+                set(&mut chosen, "io.scan_film", film.is_positive().into())?;
+            }
+            params = serde_json::from_value(chosen).expect("chosen values come from RuntimeParams");
+            Some(Includes { selection, border, stock_defaults, from_negative: negative })
+        }
+    };
+    let params = resolved(&film, &paper, &params);
     // Through text, so f32 values are their shortest decimals (0.815, not
     // 0.8149999976158142) and read back to the same f32.
     let negs: Value = serde_json::from_str(&serde_json::to_string(&params).expect("RuntimeParams serializes"))
@@ -223,9 +510,30 @@ pub fn export(film_id: &str, paper_id: &str, params: &RuntimeParams, data_dir: &
     ] {
         set(&mut state, path, value)?;
     }
+    // Not in the default state: a file without these keeps the photograph's.
+    state["input_image"]["use_cat16"] = params.settings.use_cat16.into();
+    if let Some(includes) = includes {
+        if includes.selection.prep.is_some() {
+            state["prep"] = Value::Object(PREP_LOOK.iter().map(|key| (key.to_string(), negs["prep"][*key].clone())).collect());
+        }
+        state[INCLUDES_KEY] = includes.to_json();
+    }
     let text = serde_json::to_string_pretty(&state).expect("JSON values serialize");
     let marker = serde_json::to_string(INFINITY).expect("strings serialize");
     Ok(text.replace(&marker, "Infinity") + "\n")
+}
+
+/// A scanned negative's measured values and how it was read ([`FRAME`]),
+/// back to the defaults: they belong to the frame, and would tint another
+/// photograph. Applying to a negative keeps the target's ([`KEPT_NEGATIVE`],
+/// the app's auto balance).
+fn forget_frame(params: &mut RuntimeParams) {
+    let defaults = serde_json::to_value(RuntimeParams::default()).expect("RuntimeParams serializes");
+    let mut value = serde_json::to_value(&*params).expect("RuntimeParams serializes");
+    for path in FRAME {
+        set(&mut value, path, get(&defaults, path).expect("frame paths exist").clone()).expect("frame paths exist");
+    }
+    *params = serde_json::from_value(value).expect("frame values come from RuntimeParams");
 }
 
 /// `params` with every value the engine takes from the stocks when unset.
@@ -310,6 +618,8 @@ fn parse(text: &str) -> Result<Value, String> {
 /// state, beside Python's keys in the section that holds their group.
 /// Python's loader ignores keys it doesn't know, so files Negs writes still
 /// open there (without these); files that lack them get Negs's defaults.
+/// (`input_image.use_cat16` and `prep` aren't listed: a file that lacks them
+/// keeps the photograph's.)
 const NEGS_EXTENSIONS: [(&str, &str); 7] = [
     ("grain", "amount"),
     ("grain", "luma_grain"),
@@ -606,7 +916,7 @@ fn load_stock(data_dir: &Path, id: &str, paper: bool) -> Result<Profile, String>
 }
 
 /// Every non-object value with its dotted path.
-fn leaves<'a>(value: &'a Value, path: String, out: &mut Vec<(String, &'a Value)>) {
+pub(crate) fn leaves<'a>(value: &'a Value, path: String, out: &mut Vec<(String, &'a Value)>) {
     match value {
         Value::Object(fields) => {
             for (key, field) in fields {
@@ -618,15 +928,22 @@ fn leaves<'a>(value: &'a Value, path: String, out: &mut Vec<(String, &'a Value)>
     }
 }
 
-fn get<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
-    path.split('.').try_fold(value, |value, key| value.get(key))
+/// The value at a dotted path; a number indexes an array.
+pub(crate) fn get<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.').try_fold(value, |value, key| match value {
+        Value::Array(items) => items.get(key.parse::<usize>().ok()?),
+        _ => value.get(key),
+    })
 }
 
 /// Replace the value at an existing path.
 fn set(value: &mut Value, path: &str, new: Value) -> Result<(), String> {
     let slot = path
         .split('.')
-        .try_fold(value, |value, key| value.get_mut(key))
+        .try_fold(value, |value, key| match value {
+            Value::Array(items) => items.get_mut(key.parse::<usize>().ok()?),
+            _ => value.get_mut(key),
+        })
         .ok_or_else(|| format!("no value at {path}"))?;
     *slot = new;
     Ok(())
@@ -635,6 +952,7 @@ fn set(value: &mut Value, path: &str, new: Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn data_dir() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
@@ -671,6 +989,14 @@ mod tests {
                 NEGS_DEFAULTS.iter().any(|d| under(&path, d))];
             assert_eq!(homes.iter().filter(|h| **h).count(), 1, "{path}: mapped, kept, defaulted = {homes:?}");
         }
+        // Kept unless the file carries them: CAT16, and every Prep setting
+        // but the exposure.
+        assert!(KEPT.contains(&"prep") && KEPT.contains(&"settings.use_cat16"));
+        let mut prep: Vec<&str> = defaults["prep"].as_object().unwrap().keys().map(String::as_str).collect();
+        let mut carried = [&PREP_LOOK[..], &["exposure_ev"]].concat();
+        prep.sort_unstable();
+        carried.sort_unstable();
+        assert_eq!(prep, carried, "a new Prep setting: carried by presets or the photograph's?");
     }
 
     #[test]
@@ -792,7 +1118,7 @@ mod tests {
         current.post.contrast = 0.3;
         current.prep.highlights = -65.0;
         current.camera.exposure_compensation_ev = 2.0;
-        let applied = apply(&preset.params, &current);
+        let applied = apply(&preset, &current);
         assert_eq!(applied.io.photo_long_side_px, Some(3000));
         assert_eq!(applied.io.rotate_cw, 1);
         assert!(applied.io.flip);
@@ -820,7 +1146,7 @@ mod tests {
         // A NEF read at As shot: the preset's Daylight would read it anew.
         current.io.raw_white_balance.mode = spektrafilm_io::RawWhiteBalanceMode::AsShot;
         assert_ne!(preset.params.io.raw_white_balance.mode, current.io.raw_white_balance.mode);
-        let applied = apply(&preset.params, &current);
+        let applied = apply(&preset, &current);
         assert_eq!(applied.io.raw_white_balance, current.io.raw_white_balance);
         assert_eq!(applied.io.lens_correction, current.io.lens_correction);
         assert_eq!(applied.io.input_interpretation, current.io.input_interpretation);
@@ -835,6 +1161,182 @@ mod tests {
         assert_eq!(applied.film_render.grain.active, preset.params.film_render.grain.active);
     }
 
+    fn prep_slider<'a>(prep: &'a mut PrepParams, key: &str) -> &'a mut f32 {
+        match key {
+            "highlights" => &mut prep.highlights,
+            "shadows" => &mut prep.shadows,
+            "contrast" => &mut prep.contrast,
+            "lift" => &mut prep.lift,
+            "gain" => &mut prep.gain,
+            "color_boost" => &mut prep.color_boost,
+            "saturation" => &mut prep.saturation,
+            "midtone_detail" => &mut prep.midtone_detail,
+            other => panic!("no slider {other}"),
+        }
+    }
+
+    /// `params` saved as a preset and read back, with `include_prep` as a
+    /// choice of everything.
+    fn saved(params: &RuntimeParams, include_prep: bool) -> (String, Preset) {
+        let selection = include_prep.then(|| Selection::everything(true));
+        let text = export("kodak_portra_400", "kodak_portra_endura", params, selection.as_ref(), None, &data_dir()).unwrap();
+        let preset = import(&text, &data_dir()).unwrap_or_else(|e| panic!("{e}"));
+        (text, preset)
+    }
+
+    fn on(preset: &Preset, current: &RuntimeParams) -> RuntimeParams {
+        apply_on(preset, "kodak_portra_400", "kodak_portra_endura", current, &data_dir()).unwrap().params
+    }
+
+    #[test]
+    fn each_prep_slider_travels_and_the_exposure_stays() {
+        let mut current = RuntimeParams::default();
+        current.prep.exposure_ev = 0.65;
+        for key in PREP_LOOK {
+            *prep_slider(&mut current.prep, key) = -5.0;
+        }
+        for key in PREP_LOOK {
+            let mut params = RuntimeParams::default();
+            params.prep.exposure_ev = -1.5;
+            *prep_slider(&mut params.prep, key) = 37.5;
+            let (text, preset) = saved(&params, true);
+            let file: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(file["prep"].as_object().unwrap().len(), PREP_LOOK.len(), "{key}");
+            assert_eq!(file["prep"][key], 37.5, "{key}");
+            // All eight replace the photograph's, zeros included.
+            let expected = PrepParams { exposure_ev: 0.65, ..params.prep };
+            assert_eq!(on(&preset, &current).prep, expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_preset_s_prep_is_its_own_or_the_photograph_s() {
+        let mut params = RuntimeParams::default();
+        params.prep.contrast = 20.0;
+        let mut current = RuntimeParams::default();
+        current.prep = PrepParams { exposure_ev: -0.3, highlights: -40.0, contrast: 8.0, ..Default::default() };
+        // Saved without the option, and an older or Python file: no `prep`.
+        let (text, preset) = saved(&params, false);
+        assert!(serde_json::from_str::<Value>(&text).unwrap().get("prep").is_none());
+        assert_eq!(preset.prep, None);
+        assert_eq!(on(&preset, &current).prep, current.prep);
+        let legacy = import(DEFAULT_GUI_STATE, &data_dir()).unwrap();
+        assert_eq!(on(&legacy, &current).prep, current.prep);
+        // A missing slider reads as 0; the file's exposure is ignored.
+        let sparse = import(r#"{"prep": {"gain": 12, "exposure_ev": "far too bright", "made_up": 1}}"#, &data_dir())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let expected = PrepParams { exposure_ev: -0.3, gain: 12.0, ..Default::default() };
+        assert_eq!(on(&sparse, &current).prep, expected);
+        // A preset saved with every slider at 0 clears them.
+        let (_, neutral) = saved(&RuntimeParams::default(), true);
+        assert_eq!(on(&neutral, &current).prep, PrepParams { exposure_ev: -0.3, ..Default::default() });
+    }
+
+    #[test]
+    fn a_negative_keeps_its_prep() {
+        let mut params = RuntimeParams::default();
+        params.prep.shadows = 30.0;
+        params.settings.use_cat16 = false;
+        let (_, preset) = saved(&params, true);
+        let mut current = RuntimeParams::default();
+        current.workflow.route = crate::params::ROUTE_CONVERT_PRINT.into();
+        current.prep = PrepParams { exposure_ev: 0.2, contrast: 9.0, ..Default::default() };
+        let applied = on(&preset, &current);
+        assert_eq!(applied.prep, current.prep);
+        assert!(!applied.settings.use_cat16);
+    }
+
+    #[test]
+    fn cat16_travels_and_a_file_without_it_keeps_the_photograph_s() {
+        for on in [true, false] {
+            let mut params = RuntimeParams::default();
+            params.settings.use_cat16 = on;
+            let (text, preset) = saved(&params, false);
+            let file: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(file["input_image"]["use_cat16"], on);
+            let mut current = RuntimeParams::default();
+            current.settings.use_cat16 = !on;
+            assert_eq!(apply(&preset, &current).settings.use_cat16, on);
+            // An older or Python file.
+            let legacy = import(DEFAULT_GUI_STATE, &data_dir()).unwrap();
+            assert_eq!(legacy.use_cat16, None);
+            assert_eq!(apply(&legacy, &current).settings.use_cat16, !on);
+        }
+        // Python's dataclass form of the section.
+        let nested = import(r#"{"input_image": {"settings": {"use_cat16": false}}}"#, &data_dir()).unwrap();
+        assert_eq!(nested.use_cat16, Some(false));
+    }
+
+    #[test]
+    fn a_negative_s_preset_leaves_its_measurements_behind() {
+        let defaults = RuntimeParams::default();
+        let mut negative = RuntimeParams::default();
+        negative.workflow.route = crate::params::ROUTE_CONVERT_PRINT.into();
+        negative.film_render.base.cyan = 1.1;
+        negative.film_render.base.yellow = 0.9;
+        negative.enlarger.m_filter_shift = 4.4;
+        negative.enlarger.y_filter_shift = -1.8;
+        negative.enlarger.print_exposure = 0.87;
+        negative.io.raw_white_balance.mode = spektrafilm_io::RawWhiteBalanceMode::Daylight;
+        assert_ne!(negative.io.raw_white_balance, defaults.io.raw_white_balance);
+        negative.lab_scan.active = true;
+        negative.lab_scan.scanner = crate::params::LabScannerModel::Frontier;
+        negative.lab_scan.keys.d = 2.0;
+        negative.lab_scan.contrast = 3.0;
+        negative.lab_scan.auto = crate::params::LabAutoBalance::Color;
+        negative.prep.shadows = 30.0;
+        let (text, preset) = saved(&negative, true);
+        assert!(serde_json::from_str::<Value>(&text).unwrap().get("prep").is_none());
+
+        // An ordinary photograph gets the default balance.
+        let applied = apply(&preset, &defaults);
+        assert_eq!(applied.film_render.base, defaults.film_render.base);
+        assert_eq!(applied.enlarger.m_filter_shift, defaults.enlarger.m_filter_shift);
+        assert_eq!(applied.enlarger.y_filter_shift, defaults.enlarger.y_filter_shift);
+        assert_eq!(applied.enlarger.print_exposure, defaults.enlarger.print_exposure);
+        assert_eq!(applied.io.raw_white_balance, defaults.io.raw_white_balance);
+        assert_eq!(applied.lab_scan.keys, defaults.lab_scan.keys);
+        assert_eq!(applied.lab_scan.auto, defaults.lab_scan.auto);
+        // The scanner and its look travel.
+        assert!(applied.lab_scan.active);
+        assert_eq!(applied.lab_scan.scanner, crate::params::LabScannerModel::Frontier);
+        assert_eq!(applied.lab_scan.contrast, 3.0);
+
+        // Another negative keeps its own, as before.
+        let mut target = negative.clone();
+        target.film_render.base.cyan = 1.2;
+        target.enlarger.print_exposure = 1.3;
+        let applied = apply(&preset, &target);
+        assert_eq!(applied.film_render.base, target.film_render.base);
+        assert_eq!(applied.enlarger.print_exposure, 1.3);
+        assert_eq!(applied.enlarger.m_filter_shift, 4.4);
+        assert_eq!(applied.io.raw_white_balance, target.io.raw_white_balance);
+        assert_eq!(applied.lab_scan.keys.d, 2.0);
+    }
+
+    #[test]
+    fn refused_prep_and_cat16_name_the_value() {
+        for (text, reason) in [
+            (r#"{"prep": 5}"#, "“prep”"),
+            (r#"{"prep": null}"#, "“prep”"),
+            (r#"{"prep": {"contrast": "hard"}}"#, "“prep.contrast” has a value of the wrong kind"),
+            (r#"{"prep": {"lift": null}}"#, "“prep.lift” has a value of the wrong kind"),
+            (r#"{"prep": {"gain": [1]}}"#, "“prep.gain”"),
+            (r#"{"prep": {"shadows": NaN}}"#, "“prep.shadows” is NaN"),
+            (r#"{"prep": {"saturation": Infinity}}"#, "“prep.saturation” is Infinity"),
+            (r#"{"prep": {"contrast": 101}}"#, "“prep.contrast”: Invalid Prep contrast"),
+            (r#"{"prep": {"highlights": -181}}"#, "“prep.highlights”"),
+            (r#"{"prep": {"color_boost": 1e39}}"#, "“prep.color_boost”"),
+            (r#"{"input_image": {"use_cat16": 1}}"#, "“input_image.use_cat16” must be true or false"),
+            (r#"{"input_image": {"use_cat16": "false"}}"#, "input_image.use_cat16"),
+            (r#"{"input_image": {"use_cat16": null}}"#, "input_image.use_cat16"),
+        ] {
+            let error = import(text, &data_dir()).map(|_| ()).unwrap_err();
+            assert!(error.contains(reason), "{text}: {error}");
+        }
+        assert!(import(r#"{"prep": {"highlights": -180}}"#, &data_dir()).is_ok());
+    }
+
     #[test]
     fn export_resolves_stock_values_and_reads_back() {
         let data = data_dir();
@@ -844,7 +1346,7 @@ mod tests {
         params.io.scan_film = true;
         params.film_render.dir_couplers.langmuir_receiver_k_rgb = [f64::INFINITY, 2.0, f64::INFINITY];
         params.film_render.halation.halation_strength = Some([0.1, 0.02, 0.0]);
-        let text = export("kodak_portra_400", "kodak_portra_endura", &params, &data).unwrap();
+        let text = export("kodak_portra_400", "kodak_portra_endura", &params, None, None, &data).unwrap();
         assert!(text.contains("Infinity,"), "{text}");
         assert!(text.contains("0.7,") || text.contains("0.7\n"), "{text}");
         let preset = import(&text, &data).unwrap();
@@ -867,7 +1369,7 @@ mod tests {
         let mut params = RuntimeParams::default();
         params.scanner.chroma_noise_reduction = 60.0;
         params.scanner.chroma_noise_radius_um = 45.0;
-        let text = export("kodak_portra_400", "kodak_portra_endura", &params, &data).unwrap();
+        let text = export("kodak_portra_400", "kodak_portra_endura", &params, None, None, &data).unwrap();
         let file: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(file["scanner"]["chroma_noise_reduction"], 60.0);
         let p = import(&text, &data).unwrap().params;
@@ -888,7 +1390,7 @@ mod tests {
         params.lab_scan.scanner = crate::params::LabScannerModel::Frontier;
         params.lab_scan.keys.d = 2.0;
         params.lab_scan.hypertone = Some(40.0);
-        let text = export("kodak_gold_200", "kodak_portra_endura", &params, &data).unwrap();
+        let text = export("kodak_gold_200", "kodak_portra_endura", &params, None, None, &data).unwrap();
         let p = import(&text, &data).unwrap().params;
         assert!(p.lab_scan.active);
         assert_eq!(p.lab_scan.scanner, crate::params::LabScannerModel::Frontier);
@@ -909,7 +1411,7 @@ mod tests {
             roundness: -20.0,
             feather: 65.0,
         };
-        let text = export("kodak_gold_200", "kodak_portra_endura", &params, &data).unwrap();
+        let text = export("kodak_gold_200", "kodak_portra_endura", &params, None, None, &data).unwrap();
         let file: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(file["vignette"]["amount"], -35.0);
         assert_eq!(file["vignette"]["midpoint"], 40.0);
@@ -918,13 +1420,13 @@ mod tests {
 
         // Applying a preset updates the photograph's vignette.
         let current = RuntimeParams::default();
-        let applied = apply(&imported.params, &current);
+        let applied = apply(&imported, &current);
         assert_eq!(applied.vignette, params.vignette);
 
         // Legacy presets without vignette default to off (0) and clear any existing vignette.
         let legacy = import(r#"{"scanner": {"lens_blur": 0.5}}"#, &data).unwrap();
         assert!(legacy.params.vignette.is_identity());
-        assert!(apply(&legacy.params, &applied).vignette.is_identity());
+        assert!(apply(&legacy, &applied).vignette.is_identity());
 
         // Out-of-range vignette values are refused.
         let error = import(r#"{"vignette": {"amount": 200}}"#, &data).unwrap_err();
@@ -948,13 +1450,262 @@ mod tests {
         let data = data_dir();
         let mut params = RuntimeParams::default();
         params.print_render.development_time = Some(7.0);
-        let text = export("kodak_doublex", "kodak_2302", &params, &data).unwrap();
+        let text = export("kodak_doublex", "kodak_2302", &params, None, None, &data).unwrap();
         let state: Value = serde_json::from_str(&text).unwrap();
         // Double-X develops for 4, 5, 6.5, 9 or 12 minutes; 2302 keeps its set time.
         assert_eq!(state["film_chemistry"]["development_time"], 6.5);
         assert_eq!(state["chemistry"]["development_time"], 7.0);
-        let text = export("kodak_gold_200", "kodak_portra_endura", &params, &data).unwrap();
+        let text = export("kodak_gold_200", "kodak_portra_endura", &params, None, None, &data).unwrap();
         let state: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(state["film_chemistry"]["development_time"], Value::Null);
+    }
+
+    fn except(entries: &[&str]) -> Option<Pick> {
+        Some(Pick::Except(entries.iter().map(|e| e.to_string()).collect()))
+    }
+
+    fn only(entries: &[&str]) -> Option<Pick> {
+        Some(Pick::Only(entries.iter().map(|e| e.to_string()).collect()))
+    }
+
+    /// `params` on `film` and `paper` saved with `selection`, and read back.
+    fn chosen(film: &str, paper: &str, params: &RuntimeParams, selection: Selection) -> (Value, Preset) {
+        let text = export(film, paper, params, Some(&selection), None, &data_dir()).unwrap_or_else(|e| panic!("{e}"));
+        let preset = import(&text, &data_dir()).unwrap_or_else(|e| panic!("{e}"));
+        (serde_json::from_str(&text).unwrap_or(Value::Null), preset)
+    }
+
+    fn applied(preset: &Preset, film: &str, paper: &str, current: &RuntimeParams) -> Applied {
+        apply_on(preset, film, paper, current, &data_dir()).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn negative_photograph() -> RuntimeParams {
+        let mut params = RuntimeParams::default();
+        params.workflow.route = crate::params::ROUTE_CONVERT_PRINT.into();
+        params.film_render.base.cyan = 1.1;
+        params.enlarger.m_filter_shift = 4.4;
+        params.enlarger.print_exposure = 0.87;
+        params.io.raw_white_balance.mode = spektrafilm_io::RawWhiteBalanceMode::AsShot;
+        params
+    }
+
+    #[test]
+    fn an_unticked_setting_is_kept_and_everything_else_is_set() {
+        let mut saved = RuntimeParams::default();
+        saved.camera.exposure_compensation_ev = 1.0;
+        saved.film_render.grain.amount = 1.5;
+        saved.scanner.unsharp_mask = [0.9, 0.4];
+        let selection = Selection {
+            lab: except(&["film_render.grain.amount"]),
+            scan: except(&["scanner.unsharp_mask.0"]),
+            ..Default::default()
+        };
+        let (file, preset) = chosen("kodak_portra_400", "kodak_portra_endura", &saved, selection);
+        // Left out: the default is written, not the photograph's.
+        assert_eq!(file["grain"]["amount"], 1.0);
+        assert_eq!(file["scanner"]["unsharp_mask"][0], 0.7);
+        assert_eq!(file["simulation"]["film_stock"], "kodak_gold_200");
+        assert_eq!(file["negs_includes"]["lab"], json!({"except": ["film_render.grain.amount"]}));
+        assert!(file.get("prep").is_none());
+
+        let mut current = RuntimeParams::default();
+        current.film_render.grain.amount = 0.3;
+        current.scanner.unsharp_mask = [1.7, 0.1];
+        current.camera.lens_blur_um = 5.0;
+        current.vignette.amount = -30.0;
+        let got = applied(&preset, "kodak_ektar_100", "kodak_supra_endura", &current);
+        assert_eq!((got.film.as_str(), got.paper.as_str()), ("kodak_ektar_100", "kodak_supra_endura"));
+        assert_eq!(got.params.film_render.grain.amount, 0.3);
+        assert_eq!(got.params.camera.exposure_compensation_ev, 1.0);
+        assert_eq!(got.params.scanner.unsharp_mask, [1.7, 0.4]);
+        // Everything else of a ticked group goes to the saved default.
+        assert_eq!(got.params.camera.lens_blur_um, 0.0);
+        // A group left out stays the photograph's.
+        assert_eq!(got.params.vignette.amount, -30.0);
+        assert_eq!(got.params.film_render.development_time, None);
+    }
+
+    #[test]
+    fn a_single_setting_changes_only_that() {
+        let mut saved = RuntimeParams::default();
+        saved.camera.lens_blur_um = 7.0;
+        saved.camera.exposure_compensation_ev = 2.0;
+        let (_, preset) =
+            chosen("kodak_portra_400", "kodak_portra_endura", &saved, Selection { lab: only(&["camera.lens_blur_um"]), ..Default::default() });
+        let mut current = RuntimeParams::default();
+        current.camera.exposure_compensation_ev = -0.5;
+        current.enlarger.print_exposure = 1.2;
+        current.io.scan_film = true;
+        let got = applied(&preset, "kodak_ektar_100", "kodak_supra_endura", &current);
+        let mut expected = current.clone();
+        expected.camera.lens_blur_um = 7.0;
+        assert_eq!(serde_json::to_value(&got.params).unwrap(), serde_json::to_value(&expected).unwrap());
+        assert_eq!(taken(&preset, false), ["camera.lens_blur_um"]);
+    }
+
+    #[test]
+    fn a_border_alone_changes_nothing_else() {
+        let border = json!({"enabled": true, "style": "keyline", "width": 0.05});
+        let text = export("kodak_portra_400", "kodak_portra_endura", &RuntimeParams::default(), Some(&Selection::default()), Some(&border), &data_dir())
+            .unwrap();
+        let preset = import(&text, &data_dir()).unwrap();
+        let includes = preset.includes.as_ref().unwrap();
+        assert_eq!(includes.selection, Selection::default());
+        assert_eq!(includes.border.as_ref().unwrap()["style"], "keyline");
+        assert_eq!(includes.border.as_ref().unwrap()["width"], 0.05);
+        let mut current = RuntimeParams::default();
+        current.camera.exposure_compensation_ev = -0.5;
+        let got = applied(&preset, "kodak_doublex", "kodak_2302", &current);
+        assert_eq!((got.film.as_str(), got.paper.as_str()), ("kodak_doublex", "kodak_2302"));
+        assert_eq!(serde_json::to_value(&got.params).unwrap(), serde_json::to_value(&current).unwrap());
+        assert!(taken(&preset, false).is_empty());
+        // A border with no selection goes with everything.
+        let text = export("kodak_portra_400", "kodak_portra_endura", &current, None, Some(&border), &data_dir()).unwrap();
+        let includes = import(&text, &data_dir()).unwrap().includes.unwrap();
+        assert_eq!(includes.selection, Selection::everything(false));
+    }
+
+    #[test]
+    fn a_film_without_paper_keeps_the_paper_and_brings_its_presets() {
+        let (file, preset) =
+            chosen("fujifilm_velvia_100", "kodak_supra_endura", &RuntimeParams::default(), Selection { film: true, ..Default::default() });
+        assert_eq!(file["simulation"]["film_stock"], "fujifilm_velvia_100");
+        let mut current = RuntimeParams::default();
+        current.film_render.grain.rms_granularity = Some([9.0; 3]);
+        current.film_render.dir_couplers.gamma_samelayer_rgb = Some([0.1; 3]);
+        current.print_render.development_time = None;
+        current.camera.exposure_compensation_ev = 0.5;
+        let got = applied(&preset, "kodak_portra_400", "kodak_portra_endura", &current);
+        assert_eq!((got.film.as_str(), got.paper.as_str()), ("fujifilm_velvia_100", "kodak_portra_endura"));
+        assert_eq!(got.params.film_render.grain.rms_granularity, None);
+        assert_eq!(got.params.film_render.dir_couplers.gamma_samelayer_rgb, None);
+        assert_eq!(got.params.camera.exposure_compensation_ev, 0.5);
+        // A slide is shown as it is.
+        assert!(got.params.io.scan_film);
+        // The same film leaves the photograph's own values alone.
+        let got = applied(&preset, "fujifilm_velvia_100", "kodak_portra_endura", &current);
+        assert_eq!(got.params.film_render.grain.rms_granularity, Some([9.0; 3]));
+        assert!(!got.params.io.scan_film);
+    }
+
+    #[test]
+    fn lab_without_film_takes_the_target_film_s_defaults() {
+        // Saved on Portra: the grain was left to the stock.
+        let (file, preset) = chosen(
+            "kodak_portra_400",
+            "kodak_portra_endura",
+            &RuntimeParams::default(),
+            Selection { lab: except(&[]), ..Default::default() },
+        );
+        // Written out for Python, and noted.
+        assert!(file["grain"]["rms_granularity"].is_array());
+        let defaults = &file["negs_includes"]["stock_defaults"];
+        assert!(defaults.as_array().unwrap().iter().any(|p| p == "film_render.grain.rms_granularity"), "{defaults}");
+        let mut current = RuntimeParams::default();
+        current.film_render.grain.rms_granularity = Some([9.0; 3]);
+        current.film_render.development_time = Some(9.0);
+        let got = applied(&preset, "kodak_doublex", "kodak_2302", &current);
+        assert_eq!(got.film, "kodak_doublex");
+        assert_eq!(got.params.film_render.grain.rms_granularity, None);
+        assert_eq!(got.params.film_render.dir_couplers.gamma_samelayer_rgb, None);
+        assert_eq!(got.params.film_render.development_time, None);
+
+        // A development time set on one B&W film is the nearest the other has.
+        let mut saved = RuntimeParams::default();
+        saved.film_render.development_time = Some(14.0);
+        saved.film_render.grain.rms_granularity = Some([8.0; 3]);
+        let (_, preset) = chosen("ilford_hp5_plus", "kodak_2302", &saved, Selection { lab: except(&[]), ..Default::default() });
+        let got = applied(&preset, "kodak_doublex", "kodak_2302", &current);
+        assert_eq!(got.params.film_render.development_time, Some(12.0));
+        assert_eq!(got.params.film_render.grain.rms_granularity, Some([8.0; 3]));
+        // A film without a family takes none.
+        let got = applied(&preset, "kodak_portra_400", "kodak_portra_endura", &current);
+        assert_eq!(got.params.film_render.development_time, None);
+    }
+
+    #[test]
+    fn a_preset_from_a_negative_holds_nothing_of_its_frame() {
+        let mut saved = negative_photograph();
+        saved.prep.contrast = 20.0;
+        saved.enlarger.preflash_exposure = 0.2;
+        let (file, preset) = chosen("kodak_portra_400", "kodak_portra_endura", &saved, Selection::everything(true));
+        assert!(file.get("prep").is_none());
+        assert_eq!(file["negs_includes"]["from_negative"], true);
+        assert!(file["negs_includes"].get("prep").is_none());
+
+        let mut current = RuntimeParams::default();
+        current.film_render.base.cyan = 1.3;
+        current.enlarger.print_exposure = 1.4;
+        current.io.raw_white_balance.mode = spektrafilm_io::RawWhiteBalanceMode::Tungsten;
+        current.prep.contrast = 5.0;
+        let got = applied(&preset, "kodak_portra_400", "kodak_portra_endura", &current);
+        assert_eq!(got.params.film_render.base.cyan, 1.3);
+        assert_eq!(got.params.enlarger.print_exposure, 1.4);
+        assert_eq!(got.params.io.raw_white_balance, current.io.raw_white_balance);
+        assert_eq!(got.params.prep.contrast, 5.0);
+        assert_eq!(got.params.enlarger.preflash_exposure, 0.2);
+    }
+
+    #[test]
+    fn a_partial_preset_leaves_a_negative_as_it_is_read() {
+        let mut saved = RuntimeParams::default();
+        saved.prep.contrast = 20.0;
+        saved.enlarger.print_exposure = 1.6;
+        saved.camera.lens_blur_um = 3.0;
+        let (_, preset) = chosen("kodak_ektar_100", "kodak_supra_endura", &saved, Selection::everything(true));
+        let current = negative_photograph();
+        let got = applied(&preset, "kodak_portra_400", "kodak_portra_endura", &current);
+        assert_eq!((got.film.as_str(), got.paper.as_str()), ("kodak_portra_400", "kodak_supra_endura"));
+        assert!(got.params.workflow.converts_film());
+        assert_eq!(got.params.film_render.base.cyan, 1.1);
+        assert_eq!(got.params.enlarger.print_exposure, 0.87);
+        assert_eq!(got.params.io.raw_white_balance, current.io.raw_white_balance);
+        assert_eq!(got.params.prep, current.prep);
+        assert_eq!(got.params.camera.lens_blur_um, 3.0);
+        let taken = taken(&preset, true);
+        assert!(!taken.iter().any(|p| p.starts_with("prep.") || p.starts_with("film_render.base") || p == "enlarger.print_exposure"));
+    }
+
+    #[test]
+    fn an_old_file_applies_as_before() {
+        let preset = import(DEFAULT_GUI_STATE, &data_dir()).unwrap();
+        assert_eq!(preset.includes, None);
+        let mut current = RuntimeParams::default();
+        current.camera.exposure_compensation_ev = 2.0;
+        current.film_render.grain.rms_granularity = Some([9.0; 3]);
+        current.prep.contrast = 8.0;
+        for current in [current, negative_photograph()] {
+            let got = applied(&preset, "kodak_ektar_100", "kodak_portra_endura", &current);
+            assert_eq!((got.film.as_str(), got.paper.as_str()), ("kodak_gold_200", "kodak_supra_endura"));
+            assert_eq!(serde_json::to_value(&got.params).unwrap(), serde_json::to_value(apply(&preset, &current)).unwrap());
+        }
+        // It takes every carried value but the two it lacks.
+        let carried = preset_selection::carried_paths().len();
+        assert_eq!(taken(&preset, false).len(), carried - 9);
+        // Saved without a choice, no key: older files and these are alike.
+        let text = export("kodak_portra_400", "kodak_portra_endura", &RuntimeParams::default(), None, None, &data_dir()).unwrap();
+        assert!(!text.contains("negs_includes"));
+    }
+
+    #[test]
+    fn a_malformed_marker_never_applies_more_than_it_says() {
+        let mut current = RuntimeParams::default();
+        current.camera.exposure_compensation_ev = 2.0;
+        let with = |marker: &str| {
+            format!(r#"{{"camera": {{"exposure_compensation_ev": 1.0}}, "negs_includes": {marker}}}"#)
+        };
+        for marker in ["{}", r#"{"lab": true, "film": "yes"}"#, r#"{"lab": {"except": [1]}}"#, r#"{"later": {"except": []}}"#,
+            r#"{"lab": {"only": ["no.such.path", "prep.contrast"]}}"#, r#"{"border": {"enabled": true, "style": "gilt"}}"#]
+        {
+            let preset = import(&with(marker), &data_dir()).unwrap_or_else(|e| panic!("{marker}: {e}"));
+            let got = applied(&preset, "kodak_ektar_100", "kodak_portra_endura", &current);
+            assert_eq!((got.film.as_str(), got.paper.as_str()), ("kodak_ektar_100", "kodak_portra_endura"), "{marker}");
+            assert_eq!(serde_json::to_value(&got.params).unwrap(), serde_json::to_value(&current).unwrap(), "{marker}");
+            assert_eq!(preset.includes.unwrap().border, None, "{marker}");
+        }
+        for marker in ["true", "[]", "null", r#""all""#] {
+            let error = import(&with(marker), &data_dir()).unwrap_err();
+            assert!(error.contains("negs_includes"), "{marker}: {error}");
+        }
     }
 }

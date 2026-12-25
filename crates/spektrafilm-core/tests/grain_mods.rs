@@ -563,7 +563,7 @@ fn presets_round_trip_luma_grain_and_clumping() {
     params.film_render.grain.clump_range = 6.5;
     params.film_render.grain.sparkle = 30.0;
 
-    let exported = presets::export("kodak_portra_400", "kodak_portra_endura", &params, &data).unwrap();
+    let exported = presets::export("kodak_portra_400", "kodak_portra_endura", &params, None, None, &data).unwrap();
     let file: serde_json::Value = serde_json::from_str(&exported).unwrap();
     assert_eq!(file["grain"]["amount"], 1.35);
     assert_eq!(file["grain"]["luma_grain"], 55.0);

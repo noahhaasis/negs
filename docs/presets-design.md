@@ -12,7 +12,8 @@ The two panels are exclusive: clicking the other button swaps panels, clicking t
 hides the column. The panel lists presets, and the user can:
 
 - **apply** one (one undo step, "Apply Preset “Name”"; the Post tab is untouched);
-- **create** one from the current Lab settings (New Preset; it asks for a name inline);
+- **create** one from the current settings (New Preset opens a sheet: a name, and
+  [which settings it saves](#choosing-what-a-preset-saves));
 - **rename** and **delete** one (delete asks for confirmation);
 - **import** files (Import…, several at once, or drag and drop onto the panel);
 - **export** one (Export… writes a copy wherever the user picks);
@@ -33,6 +34,16 @@ Negs-only settings (2026-11-12): the scanner's colour noise reduction,
 file's `scanner` section next to Python's keys (`NEGS_EXTENSIONS` in `presets.rs`). Python's
 loader ignores keys it doesn't know, so the file still opens there, without the noise
 reduction; a file without them reads as off, at the default radius.
+
+Two more Negs-only values (2026-12-24) are different: a file without them keeps the
+photograph's own, so old presets and Python files apply as before.
+
+- `input_image.use_cat16`, `true` or `false`, beside `rgb_to_raw_method`. Negs always writes it.
+- A top-level `prep` object with the Prep tone and colour sliders, written only when the preset
+  is saved with them.
+
+Negs also writes `negs_includes`, which says which settings a preset holds
+([below](#choosing-what-a-preset-saves)).
 
 Why it works:
 
@@ -84,6 +95,8 @@ Why it works:
 | `input_gamut_compress` | `io.input_gamut_compress`; `active: false` → algorithm `"off"` |
 | `output_gamut_compress` | `io.output_gamut_compress` |
 | `input_image.rgb_to_raw_method`, `apply_hanatos2025_adaptation_window`, `_surface`, `spectral_gaussian_blur` | `settings.*` |
+| `input_image.use_cat16` (Negs-only) | `settings.use_cat16`; absent keeps the photograph's |
+| `prep.highlights`, `shadows`, `contrast`, `lift`, `gain`, `color_boost`, `saturation`, `midtone_detail` (Negs-only) | `prep.*`; no `prep` object keeps the photograph's, a key missing inside it is 0, `exposure_ev` is never read or written |
 | `load_raw.white_balance` (+ `temperature`, `tint` when `custom`) | `io.raw_white_balance` |
 | `input_image` io fields, `convert`, `display`, saving and workflow fields | ignored: they describe the source image, film-convert, display or saving, not the look |
 | `grain.micro_sublayers` | ignored (unused upstream) |
@@ -92,7 +105,8 @@ Why it works:
 ### Writing a file
 
 Every mapped section, plus `simulation.film_stock`, `print_paper`, `route`,
-`output_color_space` (sRGB) and `load_raw`. Values are written at full precision, so a preset
+`output_color_space` (sRGB), `load_raw`, `input_image.use_cat16` and, when included, `prep`
+and `negs_includes`. Values are written at full precision, so a preset
 exported by Negs and imported again renders identically in Negs. Values Negs leaves to the stock
 (grain presets, DIR gammas, halation baseline, development time "stock default") are written
 resolved, since nothing in the file format means "the stock's value". A Langmuir knee of
@@ -115,16 +129,132 @@ Limits, documented rather than hidden:
 
 ### What a preset carries
 
-Film, paper and every Lab setting, including camera exposure and auto exposure, and the RAW
-white-balance mode (plus temperature and tint when custom): the forum presets were made for
-daylight-balanced RAWs.
+Film, paper and every Lab setting, including camera exposure and auto exposure, the RAW
+white-balance mode (plus temperature and tint when custom: the forum presets were made for
+daylight-balanced RAWs), the lab scanner, the vignette and CAT16. Optionally, the eight Prep
+tone and colour sliders. One saved from a choice holds only
+[what it says](#choosing-what-a-preset-saves). In the GPUI app a tile whose file carries Prep
+sliders or a border is tagged "Prep", "Border" or "Prep · Border" in its picture's corner, or,
+with previews off, after the film.
 
 Left out, and kept as they were when applying: Image Size, the 12 MP preview limit, output
-encoding, low-memory export, rotation, crop, border, Post, and the CAT16 toggle (a Negs-only
-switch back to 0.3.2 behaviour; upstream always uses CAT16, Negs's default).
+encoding, low-memory export, rotation, crop, border (unless the preset holds one), Post, the Prep exposure (it holds the
+photograph's brightness match) and, from a file without them, the Prep sliders and CAT16.
+Retouching (heal, dodge and burn) isn't a setting and is never touched.
 
 Applying is deterministic: the Lab settings come from the (normalized) file, and nothing else
 from the previous state survives except the excluded settings above.
+
+**Scanned negatives.** Applying a preset to one keeps how the frame is read
+(`presets::KEPT_NEGATIVE`) and its Prep (scene Prep doesn't act there). A preset saved from one
+leaves out what was measured on that frame: film base, print filter shifts and exposure, RAW
+white balance, the lab scanner's keys and its auto balance are written as defaults, and `prep`
+is never written. The lab scanner and its look settings travel.
+
+## Choosing what a preset saves
+
+Since 2026-12-24 (design: `design/proposals/r39-preset-chooser.html`). The GPUI app's New
+Preset sheet has seven groups, each with a tick; an open group lists the settings changed on
+the photograph, each with its own. The groups and their params paths are in
+`spektrafilm_core::preset_selection` (the helper's and wasm catalog's `preset_groups`); a test
+there fails until a new param is given a group.
+
+| Sheet | Key | Params |
+|---|---|---|
+| Film and paper | `film`, `paper` | the film stock; the paper, `lab_scan.active`, `lab_scan.scanner`, `io.scan_film` (all with `paper`) |
+| Lab | `lab` | `camera`, `enlarger`, `film_render`, `print_render` |
+| Scan | `scan` | `scanner`, the rest of `lab_scan` (keys, tuning, auto), the gamut compressions, the spectral upsampling and CAT16 |
+| White balance and metering | `white_balance` | `io.raw_white_balance`, `camera.auto_exposure`, `camera.auto_exposure_method` |
+| Prep tone, color and detail | `prep` | the eight Prep sliders |
+| Vignette | `vignette` | `vignette` |
+| Border | `border` | not params: the app's border |
+
+Settings that only make sense together are one row and one entry (`JOINED`, the catalog's
+`preset_joined`): white balance mode with temperature and tint, and grain's per-channel
+granularity, minimum density, uniformity and sublayer particle scales.
+
+**Never saved:** crop, rotation, flip, Image Size, retouching, the Prep exposure, the
+brightness match, lens corrections, input interpretation, output and preview colour space,
+output encoding.
+
+### The key
+
+`negs_includes`, a top-level object in the file. The file stays complete for Python and older
+Negs versions, which ignore the key: every setting that isn't included is written at its
+default, not the photograph's. A left-out film is written as Kodak Gold 200, a left-out paper
+as the film's usual one.
+
+```json
+"negs_includes": {
+  "film": true,
+  "paper": false,
+  "lab": {"except": ["film_render.grain.amount"]},
+  "scan": {"except": []},
+  "white_balance": {"only": ["camera.auto_exposure_method"]},
+  "prep": {"only": ["prep.highlights"]},
+  "vignette": {"except": []},
+  "border": {"enabled": true, "style": "white", "export": true, "instagram": false,
+             "width": 0.03, "filmWidth": 0.0, "line": 0.004,
+             "color": "#ffffff", "lineColor": "#000000"},
+  "stock_defaults": ["film_render.grain.rms_granularity"],
+  "from_negative": true
+}
+```
+
+- `film`, `paper`: `true` or `false`.
+- `lab`, `scan`, `white_balance`, `prep`, `vignette`: absent for a group left out, else one of
+  - `{"except": [entries]}`, "everything else, at its default" ticked: all the group's
+    settings, those at their defaults too, but the entries;
+  - `{"only": [entries]}`: just the entries.
+  An entry is a params path, a `JOINED` prefix or an array element (`scanner.unsharp_mask.0`).
+- `border`: absent if the preset holds none.
+- `stock_defaults` (optional): included values the photograph left to its film or paper. The
+  file has them written out for Python; applying takes the target's.
+- `from_negative` (optional): saved from a scanned negative.
+
+Reading never takes more than the key says: unknown keys and entries are skipped, a group of
+another shape is left out (also an `except` list with an entry that isn't a string), and a
+`negs_includes` that isn't an object refuses the file. A file without the key holds
+everything, as before.
+
+### The border
+
+As `negs-app`'s `BorderSettings` serializes it, always with all nine keys:
+
+| Key | Value |
+|---|---|
+| `enabled` | `true` (a preset holds no switched-off border) |
+| `style` | `"white"` (the plain mat; `"solid"`, the web's name, is read as it), `"film"`, `"keyline"`, `"35mm"` |
+| `export` | whether exports have it (default `true`) |
+| `instagram` | extended to 3:4 (default `false`) |
+| `width` | mat width as a fraction of the long edge, 0 to 0.15 (default 0.03) |
+| `filmWidth` | the film frame's, 0 to 0.15 (default 0) |
+| `line` | keyline width, 0.0005 to 0.02 (default 0.004) |
+| `color`, `lineColor` | `"#rrggbb"` (defaults `#ffffff`, `#000000`) |
+
+`preset_selection::border` normalizes to this; a border of an unknown style is dropped.
+
+### Applying
+
+`presets::apply_on(preset, film, paper, current, data_dir)`. Without the key, as before. With it:
+
+- Only what the key includes changes. An unticked setting keeps the target photograph's value,
+  also with "everything else" ticked.
+- A left-out film or paper stays the photograph's. "Everything else" then means the defaults
+  for that film or paper.
+- Another film resets the values that come with a stock (development time, grain, DIR gammas,
+  halation baseline), as choosing it does, except those the preset sets or has unticked. If
+  the paper isn't included and the new film is positive where the old one was negative (or
+  the reverse), the scan route follows the film.
+- A development time the film or paper doesn't list snaps to the nearest listed one.
+- A scanned negative keeps its film, how it is read (`KEPT_NEGATIVE`) and its Prep.
+- The GPUI app sets the preset's border in the same undo step.
+
+The GPUI app remembers which groups were saved (`Preferences::preset_groups`; a partly ticked
+group counts as on). Single settings and "everything else" start ticked. Before the first
+preset all groups but Prep and Border are on. A tile's picture shows the preset applied to the
+current photograph, with its border (the preset's, else the photograph's); its lines say what a
+preset without a film or paper keeps, and its tooltip what it saves.
 
 ## Engine prerequisite: saved values beat stock presets
 
@@ -216,11 +346,32 @@ override.
 - **Translation, normalization and validation** are Rust, once, in
   `crates/spektrafilm-core/src/presets.rs`. The native helper exposes them, since all three apps
   already talk to `spektrafilm-native` (the catalog reports `capabilities.presets`):
-  - `preset_import { text, params? }` → `{ film, paper, params }`, or an error naming the
-    reason. `params` is complete: the preset's values, Negs's defaults where Python's GUI has no
-    such setting, and the excluded settings (`presets::KEPT`) copied from the request's `params`
-    (the photograph's current ones; defaults without). Without `params` it only checks a file.
-  - `preset_export { film, paper, params }` → `{ text }`.
+  - `preset_import { text, params?, film?, paper? }` →
+    `{ film, paper, params, prep, includes, border, takes }`, or an error naming the reason.
+    `params` is complete: for a file that holds everything, the preset's values, Negs's
+    defaults where Python's GUI has no such setting, and the excluded settings
+    (`presets::KEPT`) copied from the request's `params` (the photograph's current ones;
+    defaults without), except the Prep sliders and CAT16 the file carries. For a
+    [chosen](#choosing-what-a-preset-saves) preset, only what it includes over `params`;
+    `film` and `paper` are the photograph's, needed when the preset leaves its own out.
+    `prep`: the file carries Prep sliders. `includes`: its `negs_includes`, `null` without.
+    `border`: its border or `null`. `takes`: the params paths it overwrites (on a negative,
+    fewer). Without `params` it only checks a file.
+  - `preset_export { film, paper, params, selection?, border? }` → `{ text }`. `selection` is a
+    `negs_includes` object (`film`, `paper` and the groups; a non-object is refused),
+    `border` as above. With neither, the file holds everything and no Prep sliders; a `border`
+    alone saves everything with it.
+  - `thumbnail` with `preset` applies it to the request's `film`, `paper` and `params` the same
+    way.
+  - The catalog has `preset_groups` (`[{id, title, paths}]`), `preset_joined`, `preset_kept`,
+    `preset_kept_negative` and `preset_not_from_negative`.
+- **wasm** (`spektrafilm-wasm`), the same:
+  - `importPreset(text, current_json, film?, paper?)` → `PresetResult` with `film`, `paper`,
+    `text` (the params), `includes?` and `border?` (JSON strings), `takes`, `missing`, `error`.
+  - `exportPreset(film, paper, params_json, selection_json?, border_json?)` → `PresetResult`
+    with `text`.
+  - Web and Android have no chooser yet; they apply chosen presets and their borders, and save
+    presets as before.
 - **Apps** do files, the panel and applying, as one undo step:
   - macOS and Windows replace `EditState.params` with the result and set film and paper without
     `chooseFilm`'s side effects.
@@ -251,7 +402,8 @@ Delete. The open panel is remembered across launches, like the Lab/Post tab. Cli
 applies it, as in Lightroom and Photos, so double-click and Return apply rather than rename (a
 change from the first design, where they renamed). New Preset names the file after the film and
 starts renaming it at the bottom of the list; Escape removes it again, Return or clicking
-elsewhere keeps it. Files the engine refuses are listed greyed, with the reason.
+elsewhere keeps it. (The GPUI app, which replaced these, asks for the name in
+[the sheet](#choosing-what-a-preset-saves).) Files the engine refuses are listed greyed, with the reason.
 
 Out of scope: per-film defaults (later, possibly "Use as Default for <film>" on a preset),
 thumbnails, the matching-preset checkmark, darktable `.dtpreset` / `.dtstyle`

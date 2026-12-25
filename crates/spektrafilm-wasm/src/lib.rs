@@ -139,36 +139,78 @@ pub struct Balanced {
 
 /// A preset file's settings applied to the edit's params (`current`, as
 /// JSON), as desktop applies one: [`spektrafilm_core::presets::import`] and
-/// [`spektrafilm_core::presets::apply`], so the [`presets::KEPT`] values stay
-/// the edit's. The stocks' profiles must be registered; until they are,
-/// `missing` names them (and `error` says the stock is unknown, which is
-/// the reason should they not exist).
+/// [`spektrafilm_core::presets::apply_on`]. A file that holds everything
+/// keeps the [`presets::KEPT`] values the edit's, except the Prep sliders and
+/// CAT16 when it carries them; one that says what it includes changes only
+/// that. `film` and `paper` are the edit's, which a preset that leaves one
+/// out keeps: pass them. The result also has the file's `includes`, its
+/// `border` and the params paths it overwrites (`takes`). The stocks'
+/// profiles must be registered; until they are, `missing` names them (and
+/// `error` says the stock is unknown, which is the reason should they not
+/// exist).
 ///
 /// [`presets::KEPT`]: spektrafilm_core::presets::KEPT
 #[wasm_bindgen(js_name = importPreset)]
-pub fn import_preset(text: &str, current_json: &str) -> Result<PresetResult, JsError> {
+pub fn import_preset(
+    text: &str,
+    current_json: &str,
+    film: Option<String>,
+    paper: Option<String>,
+) -> Result<PresetResult, JsError> {
     let current = parse_params(current_json).map_err(js_error)?;
+    let data = Path::new(DATA_DIR);
     data_fs::take_missing();
-    let imported = spektrafilm_core::presets::import(text, Path::new(DATA_DIR));
+    let imported = spektrafilm_core::presets::import(text, data).and_then(|preset| {
+        let film = film.as_deref().unwrap_or(&preset.film);
+        let paper = paper.as_deref().unwrap_or(&preset.paper);
+        let applied = spektrafilm_core::presets::apply_on(&preset, film, paper, &current, data)?;
+        Ok((preset, applied))
+    });
     let missing = missing();
     Ok(match imported {
-        Ok(preset) => {
-            let params = spektrafilm_core::presets::apply(&preset.params, &current);
-            let params = serde_json::to_string(&params).map_err(|e| JsError::new(&e.to_string()))?;
-            PresetResult { film: preset.film, paper: preset.paper, text: params, error: String::new(), missing }
+        Ok((preset, applied)) => {
+            let takes = spektrafilm_core::presets::taken(&preset, current.workflow.converts_film());
+            let params = serde_json::to_string(&applied.params).map_err(|e| JsError::new(&e.to_string()))?;
+            PresetResult {
+                film: applied.film,
+                paper: applied.paper,
+                text: params,
+                includes: preset.includes.as_ref().map(|includes| includes.to_json().to_string()),
+                border: preset.includes.and_then(|includes| includes.border).map(|border| border.to_string()),
+                takes,
+                missing,
+                ..Default::default()
+            }
         }
         Err(error) => PresetResult { error, missing, ..Default::default() },
     })
 }
 
 /// The edit as a preset file Python spektrafilm and desktop Negs load
-/// ([`spektrafilm_core::presets::export`]), in `text`; `missing` and `error`
-/// as for [`import_preset`].
+/// ([`spektrafilm_core::presets::export`]), in `text`: all its settings, or
+/// those `selection_json` names (`spektrafilm_core::preset_selection`), with
+/// the border of `border_json` when there is one. `missing` and `error` as
+/// for [`import_preset`].
 #[wasm_bindgen(js_name = exportPreset)]
-pub fn export_preset(film: &str, paper: &str, params_json: &str) -> Result<PresetResult, JsError> {
+pub fn export_preset(
+    film: &str,
+    paper: &str,
+    params_json: &str,
+    selection_json: Option<String>,
+    border_json: Option<String>,
+) -> Result<PresetResult, JsError> {
     let params = parse_params(params_json).map_err(js_error)?;
+    let json = |text: Option<String>| -> Result<Option<serde_json::Value>, JsError> {
+        text.map(|text| serde_json::from_str(&text).map_err(|e| JsError::new(&e.to_string()))).transpose()
+    };
+    let selection = json(selection_json)?;
+    if selection.as_ref().is_some_and(|s| !s.is_object()) {
+        return Err(JsError::new("A preset's selection must be an object"));
+    }
+    let selection = selection.as_ref().map(spektrafilm_core::preset_selection::Selection::from_json);
+    let border = json(border_json)?;
     data_fs::take_missing();
-    let exported = spektrafilm_core::presets::export(film, paper, &params, Path::new(DATA_DIR));
+    let exported = spektrafilm_core::presets::export(film, paper, &params, selection.as_ref(), border.as_ref(), Path::new(DATA_DIR));
     let missing = missing();
     Ok(match exported {
         Ok(text) => PresetResult { text, missing, ..Default::default() },
@@ -204,6 +246,13 @@ pub struct PresetResult {
     /// Why it failed, for the user; empty if it didn't.
     pub error: String,
     pub missing: Vec<String>,
+    /// An imported preset's `negs_includes` as JSON; unset for a file that
+    /// holds everything.
+    pub includes: Option<String>,
+    /// Its border as JSON, if it has one.
+    pub border: Option<String>,
+    /// The params paths it overwrites.
+    pub takes: Vec<String>,
 }
 
 /// Applies post-crop vignette to an 8-bit sRGB RGBA buffer (used by web exports and thumbnails).
