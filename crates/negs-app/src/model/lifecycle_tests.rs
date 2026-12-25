@@ -2905,6 +2905,126 @@ lifecycle_test! {
     }
 }
 
+lifecycle_test! {
+    /// Opening a different folder resets any active library filter to
+    /// Showing All (and clears it from preferences), while moving between
+    /// photographs in the same folder keeps the filter (issue #70).
+    fn opening_a_new_folder_resets_the_library_filter() {
+        use negs_library::{Filter, FlagFilter, Item};
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let root = std::env::temp_dir().join(format!("negs-harness-filter-folder-{}", std::process::id()));
+        let roll_a = root.join("roll-a");
+        let roll_b = root.join("roll-b");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&roll_a).unwrap();
+        std::fs::create_dir_all(&roll_b).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(120, 80, image::imageops::FilterType::Triangle);
+        let a: Vec<std::path::PathBuf> = ["a1", "a2", "a3"].iter().map(|n| roll_a.join(format!("{n}.png"))).collect();
+        let b: Vec<std::path::PathBuf> = ["b1", "b2", "b3"].iter().map(|n| roll_b.join(format!("{n}.png"))).collect();
+        for photo in a.iter().chain(&b) {
+            small.save(photo).unwrap();
+        }
+        // Only a2 is a pick; roll B has no picks.
+        let pick_sidecar = r#"{"negs": 1, "defaultsVersion": 1, "variants": [{"id": "v1", "flag": "pick", "edits": {"film": "kodak_portra_400", "paper": "kodak_portra_endura", "params": {}}}]}"#;
+        std::fs::write(negs_library::sidecar::sidecar_path(&a[1]), pick_sidecar).unwrap();
+
+        h.model().shelf.enabled = true;
+        assert!(h.edit(|m| m.open_folder(&roll_a)));
+        h.idle();
+
+        let mut picks = Filter::default();
+        picks.toggle_flag(FlagFilter::Pick);
+        h.edit(|m| m.set_library_filter(picks.clone()));
+        assert_eq!(h.model().library_filter(), picks);
+        assert_eq!(h.model().shown_items(), vec![Item::photo(&a[0]), Item::photo(&a[1])]);
+
+        // Opening another photograph in the same folder keeps the filter.
+        h.open(&a[1]);
+        assert_eq!(h.model().library_filter(), picks);
+        assert_eq!(h.model().shown_items(), vec![Item::photo(&a[1])]);
+
+        // Opening a new folder resets the filter to Showing All so every
+        // photograph in the new roll appears, not only its first image.
+        assert!(h.edit(|m| m.open_folder(&roll_b)));
+        h.idle();
+        assert_eq!(h.model().library_filter(), Filter::default());
+        assert_eq!(h.model().shown_items(), vec![Item::photo(&b[0]), Item::photo(&b[1]), Item::photo(&b[2])]);
+        assert_eq!(crate::session::Preferences::load().library.filter(), Filter::default());
+
+        // Switching folders from the grid (e.g. via the folder panel, which
+        // opens the new folder's first photograph directly) also resets it.
+        h.edit(|m| {
+            m.shelf.in_grid = true;
+            m.set_library_filter(picks.clone());
+        });
+        assert_eq!(h.model().library_filter(), picks);
+        h.open(&a[0]);
+        assert_eq!(h.model().library_filter(), Filter::default());
+        assert_eq!(h.model().shown_items(), vec![Item::photo(&a[0]), Item::photo(&a[1]), Item::photo(&a[2])]);
+        assert!(h.model().prefs.library.library_filter.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
+    /// Restoring the previous session at launch keeps its persisted filter,
+    /// while opening a folder explicitly at launch (CLI / Finder / welcome
+    /// screen) clears any filter left over from a previous roll.
+    fn session_restore_keeps_filter_but_explicit_open_resets_it() {
+        use negs_library::{Filter, FlagFilter, Item};
+        let mut picks = Filter::default();
+        picks.toggle_flag(FlagFilter::Pick);
+
+        let mut prefs = harness::prefs(false);
+        prefs.library.set_filter(&picks);
+        let Some(mut h) = Harness::start(prefs) else { return };
+        let root = std::env::temp_dir().join(format!("negs-harness-filter-restore-{}", std::process::id()));
+        let roll_a = root.join("roll-a");
+        let roll_b = root.join("roll-b");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&roll_a).unwrap();
+        std::fs::create_dir_all(&roll_b).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(120, 80, image::imageops::FilterType::Triangle);
+        let a: Vec<std::path::PathBuf> = ["a1", "a2"].iter().map(|n| roll_a.join(format!("{n}.png"))).collect();
+        let b: Vec<std::path::PathBuf> = ["b1", "b2"].iter().map(|n| roll_b.join(format!("{n}.png"))).collect();
+        for photo in a.iter().chain(&b) {
+            small.save(photo).unwrap();
+        }
+        let pick_sidecar = r#"{"negs": 1, "defaultsVersion": 1, "variants": [{"id": "v1", "flag": "pick", "edits": {"film": "kodak_portra_400", "paper": "kodak_portra_endura", "params": {}}}]}"#;
+        std::fs::write(negs_library::sidecar::sidecar_path(&a[0]), pick_sidecar).unwrap();
+
+        h.model().shelf.enabled = true;
+        let session = crate::session::EditorSession {
+            schema: crate::session::EditorSession::SCHEMA,
+            source: a[0].clone(),
+            state: h.model().state.clone(),
+            inspector_visible: true,
+            fit_image: true,
+            library: true,
+        };
+        h.edit(|m| m.restore(session).unwrap());
+        h.idle();
+        assert_eq!(h.model().library_filter(), picks, "session restore keeps the previous roll's filter");
+        assert_eq!(h.model().shown_items(), vec![Item::photo(&a[0])]);
+
+        // Simulate launching straight into a new folder with a stale filter in prefs.
+        h.edit(|m| {
+            m.library_close();
+            m.prefs.library.set_filter(&picks);
+        });
+        assert!(h.edit(|m| m.open_folder(&roll_b)));
+        h.idle();
+        assert_eq!(h.model().library_filter(), Filter::default(), "explicitly opening a folder clears the saved filter");
+        assert_eq!(h.model().shown_items(), vec![Item::photo(&b[0]), Item::photo(&b[1])]);
+        assert_eq!(crate::session::Preferences::load().library.filter(), Filter::default());
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
 // MARK: Context menu
 
 lifecycle_test! {

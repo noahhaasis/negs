@@ -43,6 +43,8 @@ pub struct Shelf {
     /// A photograph opened before the catalog: the library opens it when the
     /// catalog arrives, as the Mac's `readoptSidecarEdits` does.
     pending: bool,
+    /// Whether `pending` came from restoring the previous session at launch.
+    pending_restore: bool,
     /// The edits a session from before the library kept, for `pending`.
     legacy: Option<crate::state::EditState>,
     /// The open item whose edits the editor couldn't show: never synced.
@@ -77,6 +79,7 @@ impl Default for Shelf {
             dating: None,
             opening: None,
             pending: false,
+            pending_restore: false,
             legacy: None,
             blocked: None,
             table_stocks: std::cell::OnceCell::new(),
@@ -301,13 +304,15 @@ impl Model {
             // Opened with the defaults; its edits come with the catalog. A
             // session from before the library is kept to hand on then.
             self.shelf.pending = true;
+            self.shelf.pending_restore = session.is_some();
             self.shelf.legacy = session.as_ref().filter(|s| !s.library && same_path(&s.source, path)).map(|s| s.state.clone());
             return (path.to_path_buf(), session);
         }
         self.shelf.pending = false;
+        self.shelf.pending_restore = false;
         self.shelf.legacy = None;
         let Some(folder) = path.parent().map(Path::to_path_buf) else { return (path.to_path_buf(), session) };
-        if !self.library_for(&folder) {
+        if !self.library_for(&folder, session.is_some()) {
             return (path.to_path_buf(), session);
         }
         // The photograph before is saved, saying if it can't be.
@@ -372,7 +377,9 @@ impl Model {
 
     /// Makes `folder` the library's, closing the last one. False if it can't
     /// be (the defaults tables are missing): the photograph opens without.
-    fn library_for(&mut self, folder: &Path) -> bool {
+    /// Only restoring the previous session keeps its filter; opening a new
+    /// folder starts showing all photographs (issue #70).
+    fn library_for(&mut self, folder: &Path, keep_filter: bool) -> bool {
         if self.shelf.library.as_ref().is_some_and(|l| l.folder() == folder) {
             return true;
         }
@@ -396,7 +403,11 @@ impl Model {
                 return false;
             }
         };
-        library.set_filter(self.prefs.library.filter());
+        if keep_filter {
+            library.set_filter(self.prefs.library.filter());
+        } else if self.prefs.library.library_filter.take().is_some() {
+            self.prefs.save();
+        }
         library.set_order(self.prefs.library.order());
         library.set_defaults(self.library_defaults(&library));
         self.shelf.library = Some(library);
@@ -415,7 +426,7 @@ impl Model {
         })
         .ok();
         self.read_dates();
-        self.mark(dirty::STRIP);
+        self.mark(dirty::STRIP | dirty::CHROME);
         true
     }
 
@@ -447,9 +458,10 @@ impl Model {
         }
         if self.shelf.pending {
             self.shelf.pending = false;
+            let restoring = std::mem::take(&mut self.shelf.pending_restore);
             let Some(source) = self.source.clone() else { return };
             let Some(folder) = source.parent().map(Path::to_path_buf) else { return };
-            if !self.library_for(&folder) {
+            if !self.library_for(&folder, restoring) {
                 return;
             }
         }
