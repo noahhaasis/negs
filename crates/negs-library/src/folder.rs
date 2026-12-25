@@ -61,6 +61,16 @@ impl PhotoFile {
     }
 }
 
+/// When the file was last changed, in milliseconds since 1970; 0 if the disk
+/// doesn't say.
+pub(crate) fn modified_ms(file: &PhotoFile) -> i64 {
+    match file.modified.map(|m| m.duration_since(SystemTime::UNIX_EPOCH)) {
+        Some(Ok(after)) => after.as_millis() as i64,
+        Some(Err(before)) => -(before.duration().as_millis() as i64),
+        None => 0,
+    }
+}
+
 /// One folder listing: its photographs in name order, the sidecars beside
 /// them (by the photograph's file name), and, when pairing, each RAW's camera
 /// picture, which is then not a photograph of its own.

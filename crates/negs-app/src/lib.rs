@@ -31,6 +31,7 @@ pub mod gtk_import;
 pub mod match_cache;
 pub mod model;
 pub mod negative;
+pub mod photo_date;
 pub mod photo_facts;
 pub mod picture;
 pub mod platform;

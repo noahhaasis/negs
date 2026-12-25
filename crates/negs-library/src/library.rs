@@ -16,6 +16,7 @@ use crate::filter::Filter;
 use crate::folder::{self, PhotoFile};
 use crate::item::{file_name, flag_text, items_of, rating_text, Item, Summary};
 use crate::json::Json;
+use crate::order::{Order, Taken};
 use crate::sidecar::{self, removing_variant, Flag, Patch, Sidecar, Tables, LATEST_DEFAULTS, SCHEMA};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -254,6 +255,11 @@ pub struct Library {
     pairing: bool,
     sidecars: bool,
     filter: Filter,
+    order: Order,
+    /// When each photograph was taken, with the listing it was read for
+    /// (`set_taken`). Kept over a listing, read again for a changed file.
+    taken: HashMap<PathBuf, (Stamp, Taken)>,
+    /// In `order`.
     files: Vec<PhotoFile>,
     /// Where each photograph is in `files`: the strip and grid look up
     /// every cell's file on each sync, which searching made quadratic.
@@ -292,6 +298,8 @@ impl Library {
             pairing: config.pairing,
             sidecars: config.sidecars,
             filter: Filter::default(),
+            order: Order::default(),
+            taken: HashMap::new(),
             files: Vec::new(),
             file_index: HashMap::new(),
             companions: HashMap::new(),
@@ -319,7 +327,7 @@ impl Library {
         &self.folder
     }
 
-    /// The photographs, in Finder's order.
+    /// The photographs, in `order`.
     pub fn files(&self) -> &[PhotoFile] {
         &self.files
     }
@@ -546,6 +554,47 @@ impl Library {
         self.filter = filter;
     }
 
+    pub fn order(&self) -> Order {
+        self.order
+    }
+
+    pub fn set_order(&mut self, order: Order) {
+        if order != self.order {
+            self.order = order;
+            self.arrange();
+        }
+    }
+
+    /// The photographs whose date is still to be read, for an order by date:
+    /// none by name.
+    pub fn undated(&self) -> Vec<PhotoFile> {
+        if !self.order.by_date() {
+            return Vec::new();
+        }
+        self.files.iter().filter(|f| self.taken.get(&f.path).is_none_or(|(stamp, _)| *stamp != Stamp::of(f))).cloned().collect()
+    }
+
+    /// The dates read for `undated`'s photographs.
+    pub fn set_taken(&mut self, dates: Vec<(PhotoFile, Taken)>) {
+        self.taken.extend(dates.into_iter().map(|(file, taken)| (file.path.clone(), (Stamp::of(&file), taken))));
+        self.arrange();
+    }
+
+    /// Puts `files` in `order`. A photograph whose date isn't read yet goes by
+    /// its file's, which a camera's files share; ones taken at the same time go
+    /// by name. Newest first is oldest first backwards.
+    fn arrange(&mut self) {
+        self.files.sort_by(|a, b| folder::standard_compare(&a.name, &b.name));
+        if self.order.by_date() {
+            let taken = &self.taken;
+            self.files.sort_by_cached_key(|f| taken.get(&f.path).map_or_else(|| folder::modified_ms(f), |(_, taken)| *taken));
+        }
+        if self.order == Order::NewestFirst {
+            self.files.reverse();
+        }
+        self.file_index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+    }
+
     /// What the strip and grid show: what the filter lets through, and
     /// always `current`, so the open photograph never vanishes under the
     /// edit view.
@@ -671,10 +720,11 @@ impl Library {
         };
         self.failed = None;
         self.files = listing.photos;
-        self.file_index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+        self.arrange();
         self.companions = listing.companions;
         self.read_only = !can_write(&self.folder);
         let present: HashSet<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
+        self.taken.retain(|p, _| present.contains(p));
         self.sidecar_files.retain(|p, _| present.contains(p));
         self.duplicates.retain(|p, _| present.contains(p));
         self.summaries.retain(|i, _| present.contains(&i.photo));

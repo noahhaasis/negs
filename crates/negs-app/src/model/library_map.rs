@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use negs_library::{EditDefaults, EditGroup, Filter, Json};
+use negs_library::{EditDefaults, EditGroup, Filter, Json, Order};
 use serde_json::{Map, Value};
 
 use crate::crop::{CropAspect, CropSettings};
@@ -155,6 +155,9 @@ pub fn new_photo_stocks(chosen: (Option<&str>, Option<&str>), table: (&str, &str
 #[serde(default, rename_all = "camelCase")]
 pub struct LibraryPreferences {
     pub library_filter: Option<Value>,
+    /// The strip's and grid's order (`Order::key`); by name until chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_order: Option<String>,
     pub copy_edit_groups: Option<Vec<String>>,
     pub advance_after_rating: bool,
     /// Settings › New photographs › Film and Paper; the table's until chosen.
@@ -181,6 +184,14 @@ impl LibraryPreferences {
 
     pub fn set_filter(&mut self, filter: &Filter) {
         self.library_filter = filter.active().then(|| to_value(&filter.to_json()));
+    }
+
+    pub fn order(&self) -> Order {
+        self.library_order.as_deref().map(Order::from_key).unwrap_or_default()
+    }
+
+    pub fn set_order(&mut self, order: Order) {
+        self.library_order = order.by_date().then(|| order.key().to_string());
     }
 
     /// Copy Edits…'s last choice; a plain Copy Edits' groups until one is made.

@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 
-use negs_library::Filter;
+use negs_library::{Filter, Order};
 
 // MARK: Sizes (Theme.Size)
 
@@ -652,6 +652,8 @@ pub enum Part {
     Clear,
     /// The folder's name, underlined: it shows and hides the folders.
     Folder(String),
+    /// An underlined word that opens the order's menu.
+    Order(String),
 }
 
 /// `text` with `keep` of its characters: the middle gives way to "…".
@@ -710,7 +712,7 @@ pub fn fit_words(words: &str, room: f64, mut measure: impl FnMut(&str) -> f64) -
 }
 
 /// The sentence shortened to `room`, each part as wide as `measure` says. The
-/// folder's name gives way first, then the folder, then the words around the
+/// folder's name gives way first, then the order, the folder, and the words around the
 /// filter's; a word of it, and the × while filtered, always stay.
 pub fn fit_sentence(mut parts: Vec<Part>, room: f64, mut measure: impl FnMut(&Part) -> f64) -> Vec<Part> {
     let mut width = |parts: &[Part]| parts.iter().map(&mut measure).sum::<f64>();
@@ -722,6 +724,9 @@ pub fn fit_sentence(mut parts: Vec<Part>, room: f64, mut measure: impl FnMut(&Pa
             parts[at] = Part::Folder(middle(&name, keep));
         }
         if width(&parts) > room {
+            drop_order(&mut parts);
+        }
+        if width(&parts) > room {
             // Without it, and its " in ".
             parts.remove(at);
             if at > 0
@@ -730,6 +735,9 @@ pub fn fit_sentence(mut parts: Vec<Part>, room: f64, mut measure: impl FnMut(&Pa
                 *words = words.strip_suffix(" in ").unwrap_or(words).into();
             }
         }
+    }
+    if width(&parts) > room {
+        drop_order(&mut parts);
     }
     let filtered = parts.iter().any(|p| *p == Part::Clear);
     if filtered && width(&parts) > room {
@@ -748,9 +756,24 @@ pub fn fit_sentence(mut parts: Vec<Part>, room: f64, mut measure: impl FnMut(&Pa
     parts
 }
 
-/// "Showing *all* 12 photographs in *Roll 14*", or when filtered "Showing 4
-/// of 12 in *Roll 14* · rated *★★★ or more*, *picks*, *edited* ×".
-pub fn sentence(filter: &Filter, shown: usize, total: usize, folder: Option<&str>) -> Vec<Part> {
+/// Takes the order's word out, with the words that lead to it. The View menu
+/// has it too.
+fn drop_order(parts: &mut Vec<Part>) {
+    if let Some(at) = parts.iter().position(|p| matches!(p, Part::Order(_))) {
+        parts.drain(at.saturating_sub(1)..=at);
+    }
+}
+
+/// "Showing *all* 12 photographs in *Roll 14*, by *name*" (or "*oldest first*",
+/// "*newest first*"), or when filtered "Showing 4 of 12 in *Roll 14*, by *name*
+/// · rated *★★★ or more*, *picks*, *edited* ×".
+pub fn sentence(filter: &Filter, order: Order, shown: usize, total: usize, folder: Option<&str>) -> Vec<Part> {
+    let (lead, word) = match order {
+        Order::Name => (", by ", "name"),
+        Order::OldestFirst => (", ", "oldest first"),
+        Order::NewestFirst => (", ", "newest first"),
+    };
+    let ordered = [Part::Words(lead.into()), Part::Order(word.into())];
     let within = |parts: &mut Vec<Part>, lead: String| match folder {
         Some(name) => parts.extend([Part::Words(format!("{lead} in ")), Part::Folder(name.into())]),
         None if !lead.is_empty() => parts.push(Part::Words(lead)),
@@ -765,10 +788,12 @@ pub fn sentence(filter: &Filter, shown: usize, total: usize, folder: Option<&str
     if !filter.active() {
         let mut parts = vec![Part::Words("Showing ".into()), Part::Filter { word: "all".into(), on: false }];
         within(&mut parts, format!(" {}", negs_library::filter::photographs(total)));
+        parts.extend(ordered);
         return parts;
     }
     let mut parts = Vec::new();
     within(&mut parts, format!("Showing {shown} of {total}"));
+    parts.extend(ordered);
     parts.push(Part::Words(" · ".into()));
     for (index, word) in filter.words().into_iter().enumerate() {
         let lead = if index > 0 { format!(", {}", word.lead) } else { word.lead.clone() };
@@ -1215,17 +1240,19 @@ mod tests {
 
     #[test]
     fn the_sentence_says_what_shows() {
-        let all = sentence(&Filter::default(), 12, 12, None);
-        assert_eq!(all, vec![Part::Words("Showing ".into()), Part::Filter { word: "all".into(), on: false }, Part::Words(" 12 photographs".into())]);
+        let all = sentence(&Filter::default(), Order::Name, 12, 12, None);
+        assert_eq!(all, vec![Part::Words("Showing ".into()), Part::Filter { word: "all".into(), on: false }, Part::Words(" 12 photographs".into()), Part::Words(", by ".into()), Part::Order("name".into())]);
         let mut filter = Filter::default();
         filter.rating = RatingFilter::AtLeast(3);
         filter.toggle_flag(FlagFilter::Pick);
         filter.toggle_edits(EditsFilter::Edited);
-        let words = sentence(&filter, 4, 12, None);
+        let words = sentence(&filter, Order::Name, 4, 12, None);
         assert_eq!(
             words,
             vec![
                 Part::Words("Showing 4 of 12".into()),
+                Part::Words(", by ".into()),
+                Part::Order("name".into()),
                 Part::Words(" · ".into()),
                 Part::Words("rated ".into()),
                 Part::Filter { word: "★★★ or more".into(), on: true },
@@ -1238,17 +1265,20 @@ mod tests {
         );
         assert_eq!(foot(12, 12, 1, false), "12 photographs · 1 selected");
         assert_eq!(foot(4, 12, 1, true), "4 of 12 photographs");
-        assert_eq!(sentence(&Filter::default(), 1, 1, None)[2], Part::Words(" 1 photograph".into()));
+        assert_eq!(sentence(&Filter::default(), Order::Name, 1, 1, None)[2], Part::Words(" 1 photograph".into()));
     }
 
     #[test]
     fn the_sentence_names_the_folder_filtered_or_not() {
-        let all = sentence(&Filter::default(), 16, 16, Some("Roll 14"));
-        assert_eq!(all[2..], [Part::Words(" 16 photographs in ".into()), Part::Folder("Roll 14".into())]);
+        let all = sentence(&Filter::default(), Order::Name, 16, 16, Some("Roll 14"));
+        assert_eq!(all[2..4], [Part::Words(" 16 photographs in ".into()), Part::Folder("Roll 14".into())]);
+        let newest = sentence(&Filter::default(), Order::NewestFirst, 16, 16, Some("Roll 14"));
+        assert_eq!(newest[4..], [Part::Words(", ".into()), Part::Order("newest first".into())]);
         let mut filter = Filter::default();
         filter.toggle_flag(FlagFilter::Pick);
-        let some = sentence(&filter, 4, 16, Some("Roll 14"));
-        assert_eq!(some[..3], [Part::Words("Showing 4 of 16 in ".into()), Part::Folder("Roll 14".into()), Part::Words(" · ".into())]);
+        let some = sentence(&filter, Order::Name, 4, 16, Some("Roll 14"));
+        assert_eq!(some[..2], [Part::Words("Showing 4 of 16 in ".into()), Part::Folder("Roll 14".into())]);
+        assert_eq!(some[4], Part::Words(" · ".into()));
         assert_eq!(some.last(), Some(&Part::Clear));
     }
 
@@ -1259,7 +1289,7 @@ mod tests {
 
     fn part(part: &Part) -> f64 {
         match part {
-            Part::Words(w) | Part::Folder(w) | Part::Filter { word: w, .. } => ten(w),
+            Part::Words(w) | Part::Folder(w) | Part::Order(w) | Part::Filter { word: w, .. } => ten(w),
             Part::Clear => 30.0,
         }
     }
@@ -1268,7 +1298,7 @@ mod tests {
     fn the_sentence_gives_up_the_name_first_and_keeps_the_filter_and_its_cross() {
         let filter = Filter { flags: [negs_library::filter::FlagFilter::Pick].into(), ..Filter::default() };
         let long = "A very long folder name indeed, from a long holiday";
-        let all = sentence(&filter, 4, 12, Some(long));
+        let all = sentence(&filter, Order::Name, 4, 12, Some(long));
         let width = |parts: &[Part]| parts.iter().map(part).sum::<f64>();
         for room in [900.0, 500.0, 300.0, 200.0, 150.0, 120.0] {
             let fitted = fit_sentence(all.clone(), room, part);
@@ -1280,8 +1310,11 @@ mod tests {
         let fitted = fit_sentence(all.clone(), width(&all) - 100.0, part);
         assert_eq!(fitted.len(), all.len());
         assert!(fitted.iter().any(|p| matches!(p, Part::Folder(n) if n.contains('…'))));
+        // Then the order goes, before the folder.
+        let short = fit_sentence(sentence(&Filter::default(), Order::Name, 12, 12, Some("Roll 14")), 380.0, part);
+        assert!(short.iter().any(|p| matches!(p, Part::Folder(_))) && !short.iter().any(|p| matches!(p, Part::Order(_))), "{short:?}");
         // Unfiltered, the word "all" stays.
-        let plain = fit_sentence(sentence(&Filter::default(), 12, 12, Some(long)), 100.0, part);
+        let plain = fit_sentence(sentence(&Filter::default(), Order::Name, 12, 12, Some(long)), 100.0, part);
         assert!(plain.iter().any(|p| matches!(p, Part::Filter { .. })) && width(&plain) <= 100.0, "{plain:?}");
     }
 
@@ -1300,7 +1333,7 @@ mod tests {
     #[test]
     fn an_empty_folder_says_so() {
         let filter = Filter::default();
-        assert_eq!(sentence(&filter, 0, 0, Some("2026")), [Part::Words("No photographs in ".into()), Part::Folder("2026".into())]);
+        assert_eq!(sentence(&filter, Order::Name, 0, 0, Some("2026")), [Part::Words("No photographs in ".into()), Part::Folder("2026".into())]);
         assert_eq!(empty_folder("Buffer Overflow", 0), ("No photographs in “Buffer Overflow”.".into(), None));
         assert_eq!(empty_folder("2026", 5), ("No photographs in “2026” itself.".into(), Some("It holds 5 folders.".into())));
         assert_eq!(empty_folder("2026", 1).1.as_deref(), Some("It holds 1 folder."));
