@@ -14,7 +14,7 @@ import { STYLES } from "../border.js";
 import { ASPECTS } from "../crop.js";
 
 const read = (name) => readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
-const sources = ["app.js", "i18n.js", "stocks.js", "tutorial.js", "samples.js", "preset-ui.js", "presets.js", "crop-editor.js"].map(read).join("\n");
+const sources = ["app.js", "i18n.js", "stocks.js", "tutorial.js", "samples.js", "preset-ui.js", "preset-edits.js", "presets.js", "crop-editor.js"].map(read).join("\n");
 
 // The strings a page can show, in English: what tr() is called with.
 function english() {

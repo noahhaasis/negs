@@ -6,6 +6,10 @@
 // files; app.js owns the edit and passes what this needs.
 import { MAX_FILE_BYTES, LinkError, decodeLink, encodeLink, linkUrl, linkValue, nameFrom, nameProblem, stem } from "./presets.js";
 import { tr } from "./i18n.mjs";
+import {
+  canOpen, canSave, exportArguments, groupTick, groupValue, hasRest, holdsSummary, presetChoice, rememberedGroups, setAll,
+  toggleGroup, toggleRest, toggleRow,
+} from "./preset-edits.js";
 
 export function createPresets(app) {
   const $ = (id) => document.getElementById(id);
@@ -106,8 +110,10 @@ export function createPresets(app) {
         r = await app.call("importPreset", text, ...current);
         if (apply !== applies) return false;
       } while (edit().join("\n") !== current.join("\n"));
+      // Read all of it before anything changes.
+      const next = { film: r.film, paper: r.paper, params: JSON.parse(r.params), border: r.border && JSON.parse(r.border) };
       const opening = sample || !app.hasPhoto() ? app.openSample() : null;
-      app.install({ film: r.film, paper: r.paper, params: JSON.parse(r.params), border: r.border && JSON.parse(r.border) });
+      app.install(next);
       importedName = name;
       await opening;
       if (app.hasPhoto()) {
@@ -191,100 +197,254 @@ export function createPresets(app) {
 
   // ---- Export dialog --------------------------------------------------------------------
 
-  // One snapshot of the edit per dialog: its file and link describe the
-  // same look while the name changes.
-  let exportText = null, exports = 0, links = 0, linkTimer = 0;
-  const nameField = $("preset-name"), linkField = $("preset-link"), linkStatus = $("preset-link-status");
+  // One copy of the edit and the border per dialog (web/preset-edits.js): the
+  // ticks change what of it is saved, the file and the link are made again
+  // after each, and the name changes the link only.
+  let choice = null, exportText = null, exportError = "", exports = 0, links = 0, exportTimer = 0, linkTimer = 0;
+  // A tick since the last link: neither button is for what the ticks say.
+  let stale = false;
+  // The groups' blocks in the list, by id.
+  let blocks = {};
+  const nameField = $("preset-name"), linkField = $("preset-link"), linkStatus = $("preset-link-status"), list = $("preset-groups");
+  const finger = () => matchMedia("(pointer: coarse)").matches;
 
-  async function showExport() {
+  function showExport() {
     if (!ready() || exportDialog.open) return;
     const { film, paper, params } = app.state();
-    const opened = ++exports;
-    exportText = null;
+    choice = presetChoice({ catalog: app.catalog(), film, paper, params, border: app.border(),
+      remembered: app.remembered("presetGroups", null) });
     nameField.value = importedName ?? nameFrom(app.stockName(film) ?? film);
-    linkField.value = "";
-    $("copy-link").disabled = true;
-    $("download-preset").disabled = true;
-    linkStatus.textContent = tr("Preparing link…");
-    showName();
+    buildList();
+    renew(0);
     exportDialog.showModal();
-    nameField.select();
-    try {
-      const text = await app.call("exportPreset", film, paper, JSON.stringify(params));
-      if (opened !== exports) return;
-      exportText = text;
-      showName();
-      makeLink();
-    } catch (e) {
-      if (opened !== exports) return;
-      linkStatus.textContent = "";
-      showProblem(tr("Couldn’t export the preset: {message}", { message: e.message }));
+    list.scrollTop = 0;
+    // Not under a finger, where the keyboard would cover the list.
+    if (!finger()) nameField.select();
+  }
+
+  function element(tag, properties = {}, ...children) {
+    const out = Object.assign(document.createElement(tag), properties);
+    out.append(...children);
+    return out;
+  }
+  function tickRow(kind, data, title) {
+    const box = element("input", { type: "checkbox" });
+    Object.assign(box.dataset, data);
+    const value = element("span", { className: "pg-val" });
+    const words = element("span", { className: "pg-words" }, element("span", { className: "pg-title", textContent: title, title }), value);
+    return element("div", { className: `pg-row ${kind}` }, element("label", { className: "pg-ck" }, box, words));
+  }
+  const setValue = (row, text) => Object.assign(row.querySelector(".pg-val"), { textContent: text, title: text });
+
+  function buildList() {
+    blocks = {};
+    list.replaceChildren(...choice.groups.map((group) => {
+      const row = tickRow("pg-group", { groupTick: group.id }, group.title);
+      let disclosure;
+      if (canOpen(group)) {
+        disclosure = element("button", { type: "button", className: "pg-tw" },
+          element("span", { textContent: "▶\uFE0E", ariaHidden: "true" }));
+        disclosure.dataset.groupOpen = group.id;
+        disclosure.setAttribute("aria-expanded", "false");
+        disclosure.setAttribute("aria-label", tr("Show {group}", { group: group.title }));
+      } else {
+        disclosure = element("span", { className: "pg-tw", ariaHidden: "true" });
+      }
+      row.prepend(disclosure);
+      row.classList.toggle("pg-off", group.dimmed !== null);
+      return (blocks[group.id] = element("div", {}, row));
+    }));
+  }
+
+  // An open group's settings, then "Everything else, at its default".
+  function subRows(group) {
+    const rows = group.rows.map((r, i) => {
+      // The film group's two go by name; the others by what the file does.
+      const entry = group.id === "film" ? ["film", "paper"][i] : r.entry;
+      const row = tickRow("pg-sub", { entry, index: i }, r.title);
+      setValue(row, r.value);
+      return row;
+    });
+    if (hasRest(group.id)) rows.push(tickRow("pg-sub", { rest: group.id }, tr("Everything else, at its default")));
+    return rows;
+  }
+
+  function setOpen(id, open) {
+    const block = blocks[id], disclosure = block.querySelector("button[data-group-open]");
+    if (!disclosure || (disclosure.getAttribute("aria-expanded") === "true") === open) return;
+    disclosure.setAttribute("aria-expanded", String(open));
+    if (!open) {
+      // Focus on a setting that is going stays with its group.
+      if (document.activeElement !== disclosure && [...block.children].slice(1).some((row) => row.contains(document.activeElement))) disclosure.focus();
+      while (block.children.length > 1) block.lastChild.remove();
+      return;
+    }
+    block.append(...subRows(choice.groups.find((g) => g.id === id)));
+    paintList();
+    // Bring its rows into the list, keeping its own row in sight.
+    const box = list.getBoundingClientRect(), under = block.getBoundingClientRect().bottom - box.bottom + 4;
+    if (under > 0) list.scrollTop += Math.min(under, block.getBoundingClientRect().top - box.top - 4);
+  }
+
+  // The ticks as the choice has them, in place: focus and scroll stay.
+  function paintList() {
+    for (const group of choice.groups) {
+      const block = blocks[group.id], [head, ...rows] = block.children;
+      const box = head.querySelector("input"), tick = groupTick(group);
+      box.checked = tick === "on";
+      box.indeterminate = tick === "mixed";
+      box.disabled = group.dimmed !== null;
+      setValue(head, groupValue(group));
+      rows.forEach((row) => {
+        const input = row.querySelector("input");
+        input.checked = input.dataset.rest ? group.rest : group.rows[input.dataset.index].ticked;
+      });
     }
   }
-  function showProblem(text) {
-    $("preset-name-problem").textContent = text ?? "";
-    $("preset-name-problem").hidden = !text;
-  }
-  function showName() {
-    const problem = nameProblem(nameField.value);
-    showProblem(problem);
+
+  // The name's problem, the messages and the buttons.
+  function render() {
+    const problem = nameProblem(nameField.value), some = canSave(choice);
+    const message = problem ?? exportError;
+    $("preset-name-problem").textContent = $("preset-name-problem").title = message;
+    $("preset-name-problem").hidden = !message;
+    $("preset-empty").hidden = !!message || some;
     nameField.setAttribute("aria-invalid", String(!!problem));
-    $("download-preset").disabled = !exportText || !!problem;
+    const preparing = !exportError && (!exportText || !linkField.value) && !linkStatus.textContent;
+    linkField.placeholder = !some ? "" : problem ? tr("Enter a valid name for a link.") : preparing ? tr("Preparing link…") : "";
+    $("download-preset").disabled = !exportText || !!problem || stale;
+    $("copy-link").disabled = !linkField.value;
   }
+
+  // The file, again after `wait`: the ticks changed (or the dialog opened).
+  function renew(wait) {
+    clearTimeout(exportTimer);
+    clearTimeout(linkTimer);
+    const made = ++exports;
+    links++;
+    exportText = null;
+    exportError = "";
+    stale = true;
+    linkField.value = "";
+    linkStatus.textContent = "";
+    paintList();
+    render();
+    if (!canSave(choice)) return;
+    const args = exportArguments(choice);
+    exportTimer = setTimeout(async () => {
+      try {
+        const text = await app.call("exportPreset", ...args);
+        if (made !== exports) return;
+        exportText = text;
+        makeLink();
+      } catch (e) {
+        if (made !== exports) return;
+        exportError = tr("Couldn’t export the preset: {message}", { message: e.message });
+        render();
+      }
+    }, wait);
+  }
+
   function makeLink() {
     clearTimeout(linkTimer);
     const made = ++links;
     linkField.value = "";
-    $("copy-link").disabled = true;
-    if (!exportText) return;
-    if (nameProblem(nameField.value)) {
-      linkStatus.textContent = tr("Enter a valid name for a link.");
-      return;
-    }
-    linkStatus.textContent = tr("Preparing link…");
+    linkStatus.textContent = "";
+    render();
+    if (!exportText || nameProblem(nameField.value)) return;
     const name = nameField.value, text = exportText;
     linkTimer = setTimeout(async () => {
       try {
         const value = await encodeLink(name, text);
         if (made !== links || !exportDialog.open) return;
         linkField.value = linkUrl(location, value);
-        linkStatus.textContent = "";
-        $("copy-link").disabled = false;
       } catch (e) {
         if (made !== links) return;
+        // The file can still be downloaded.
         linkStatus.textContent = e instanceof LinkError ? e.message : tr("Couldn’t make a link: {message}", { message: e.message });
       }
+      stale = false;
+      render();
     }, 120);
   }
-  nameField.addEventListener("input", () => { showName(); makeLink(); });
-  nameField.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Enter") return;
-    ev.preventDefault();
-    $("download-preset").click();
+
+  const groupIn = (target) => Object.keys(blocks).find((id) => blocks[id].contains(target));
+  list.addEventListener("change", (ev) => {
+    const box = ev.target, id = groupIn(box);
+    if (!choice || !id) return;
+    if (box.dataset.groupTick) toggleGroup(choice, id);
+    else if (box.dataset.rest) toggleRest(choice, id);
+    else toggleRow(choice, id, Number(box.dataset.index));
+    renew(150);
   });
+  list.addEventListener("click", (ev) => {
+    const disclosure = ev.target.closest("button[data-group-open]");
+    if (disclosure) {
+      setOpen(disclosure.dataset.groupOpen, disclosure.getAttribute("aria-expanded") !== "true");
+      return;
+    }
+    // With a pointer, a value isn't part of the tick: a group's opens it.
+    const value = ev.target.closest(".pg-val");
+    if (!value || finger()) return;
+    ev.preventDefault();
+    if (value.closest(".pg-group")) {
+      const id = groupIn(value), open = blocks[id].querySelector("button[data-group-open]");
+      if (open) setOpen(id, open.getAttribute("aria-expanded") !== "true");
+    }
+  });
+  $("preset-all").addEventListener("click", () => { setAll(choice, true); renew(150); });
+  $("preset-none").addEventListener("click", () => { setAll(choice, false); renew(150); });
+  // The dialog's keys are its own, not the editor's.
+  exportDialog.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    // Return downloads from the name field only; from a tick or the link it
+    // would submit the form, which closes the dialog.
+    if (ev.key === "Enter" && ev.target.matches("input")) {
+      ev.preventDefault();
+      if (ev.target === nameField) $("download-preset").click();
+      return;
+    }
+    const row = ev.target.closest(".pg-group");
+    if (row && (ev.key === "ArrowRight" || ev.key === "ArrowLeft")) {
+      ev.preventDefault();
+      setOpen(groupIn(row), ev.key === "ArrowRight");
+    }
+  });
+  nameField.addEventListener("input", makeLink);
+  // The groups ticked now are where the next preset starts.
+  const keepGroups = (groups) => app.remember("presetGroups", groups);
   $("download-preset").addEventListener("click", () => {
-    if (!exportText || nameProblem(nameField.value)) return;
+    if (!exportText || stale || nameProblem(nameField.value)) return;
+    keepGroups(rememberedGroups(choice));
     save(nameField.value, exportText);
   });
   $("copy-link").addEventListener("click", async () => {
-    const url = linkField.value;
+    const url = linkField.value, made = links, groups = rememberedGroups(choice);
     if (!url) return;
+    let copied = true;
     try {
       await navigator.clipboard.writeText(url);
-      linkStatus.textContent = tr("Link copied.");
     } catch {
       // Without clipboard access, select it to copy by hand.
       linkField.focus();
       linkField.select();
-      linkStatus.textContent = document.execCommand?.("copy") ? tr("Link copied.") : tr("Select the link and copy it.");
+      copied = !!document.execCommand?.("copy");
     }
+    if (copied) keepGroups(groups);
+    // A tick or a new name since: the message would be about another link.
+    if (made === links) linkStatus.textContent = copied ? tr("Link copied.") : tr("Select the link and copy it.");
   });
   linkField.addEventListener("focus", () => linkField.select());
   exportDialog.addEventListener("close", () => {
+    // The event comes late: not after the dialog has been opened again.
+    if (exportDialog.open) return;
     exports++;
     links++;
+    clearTimeout(exportTimer);
     clearTimeout(linkTimer);
-    exportText = null;
+    choice = exportText = null;
+    list.replaceChildren();
+    blocks = {};
     more.focus();
   });
 
@@ -314,12 +474,23 @@ export function createPresets(app) {
       const r = await app.call("importPreset", text, JSON.stringify(params), current, on);
       if (arrival !== arrivals) return;
       incoming = { name, text, arrival };
-      const film = app.stockName(r.film) ?? r.film, paper = app.stockName(r.paper) ?? r.paper;
-      showIncoming({ name, stocks: JSON.parse(r.params).io.scan_film ? tr("{film} · scanned directly", { film }) : `${film} · ${paper}` });
+      showIncoming({ name, stocks: whatItBrings(r) });
     } catch (e) {
       if (arrival !== arrivals) return;
       showIncoming({ problem: e instanceof LinkError ? e.message : tr("This preset can’t be used: {message}", { message: e.message }) });
     }
+  }
+  // The stocks, or for a preset without one of them what it holds and what
+  // the photograph keeps, as desktop's tiles say it.
+  function whatItBrings(r) {
+    const film = app.stockName(r.film) ?? r.film, paper = app.stockName(r.paper) ?? r.paper;
+    const includes = r.includes ? JSON.parse(r.includes) : null;
+    if (includes && !includes.film) {
+      const holds = holdsSummary({ catalog: app.catalog(), includes, takes: r.takes });
+      return [holds, tr("keeps the photo’s film")].filter(Boolean).join("\n");
+    }
+    if (includes && !includes.paper) return `${film}\n${tr("keeps the photo’s paper")}`;
+    return JSON.parse(r.params).io.scan_film ? tr("{film} · scanned directly", { film }) : `${film} · ${paper}`;
   }
   function showIncoming({ loading = false, name = "", stocks = "", problem = null }) {
     $("incoming-preset").hidden = !!problem;

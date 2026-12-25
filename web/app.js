@@ -19,6 +19,7 @@ import { createCropEditor } from "./crop-editor.js";
 import { fetchFailed } from "./engine.js";
 import { DEFAULT_SAMPLE, createSamplePicker } from "./samples.js";
 import { createPresets } from "./preset-ui.js";
+import { borderFromFile, scannerName } from "./preset-edits.js";
 import { RAW_WB_PATH, createSourceQueue, isRawColour, sameWb } from "./raw-wb.js";
 import { createTutorial } from "./tutorial.js";
 import { tr, lang } from "./i18n.mjs";
@@ -230,9 +231,18 @@ function chooseFilm(id, into = state) {
 function choosePaper(id, into = state) {
   into.paper = id;
   set("print_render.development_time", null, into.params);
+  // A paper takes over from a lab scanner (desktop's `choosing`).
+  if (get("lab_scan.active", into.params)) {
+    set("lab_scan.active", false, into.params);
+    set("io.scan_film", false, into.params);
+  }
 }
-// A slide scans directly; a film with a target paper prints on it. Others
-// keep the paper, as on desktop.
+// The lab scanner the edit renders with (only a preset turns one on here).
+const labScanner = () => (get("lab_scan.active") ? scannerName(get("lab_scan.scanner")) : null);
+// Scan film directly is what's shown: a lab scanner's scan overrides it.
+const scanningFilm = () => !!get("io.scan_film") && !get("lab_scan.active");
+// A slide scans directly; a film with a target paper prints on it. Others,
+// and any film under a lab scanner, keep the paper, as on desktop.
 function pairFilm(into = state) {
   const f = stock(into.film);
   if (!f) return;
@@ -240,7 +250,7 @@ function pairFilm(into = state) {
   // The film set Scan film directly, not you: its row shows while on and
   // hides again with a negative film.
   if (into === state) revealed.delete("io.scan_film");
-  if (papers().some((p) => p.id === f.target_print) && into.paper !== f.target_print) {
+  if (!get("lab_scan.active", into.params) && papers().some((p) => p.id === f.target_print) && into.paper !== f.target_print) {
     into.paper = f.target_print;
     set("print_render.development_time", null, into.params);
   }
@@ -959,7 +969,16 @@ function fillFavorites(which) {
   const og = Object.assign(document.createElement("optgroup"), { label: tr("Favorites"), className: "favorites" });
   for (const id of ids) og.append(new Option(`★ ${stock(id).name}`, FAVORITE + id));
   select.prepend(og);
-  select.value = which === "film" ? state.film : state.paper;
+  if (which === "film") select.value = state.film;
+  else showPaper();
+}
+// Under a lab scanner the Paper menu names it, not a paper, as desktop's
+// does, so that any paper can be chosen, the one before it too.
+function showPaper() {
+  const select = $("paper"), scanner = labScanner();
+  select.querySelector("option.scanner")?.remove();
+  if (scanner !== null) select.prepend(Object.assign(new Option(scanner, ""), { className: "scanner", disabled: true }));
+  select.value = scanner === null ? state.paper : "";
 }
 
 // The Film menu again, after Settings › Fotufilm films or a film change
@@ -1011,8 +1030,8 @@ function fillStocks() {
   if (stock(query.get("paper"))?.paper) choosePaper(query.get("paper"));
   syncs.push(() => {
     $("film").value = state.film;
-    $("paper").value = state.paper;
-    $("scan-film").checked = get("io.scan_film");
+    showPaper();
+    $("scan-film").checked = scanningFilm();
   });
   sync();
 }
@@ -1031,7 +1050,7 @@ function developmentTime(which, path, id) {
   });
   syncs.push(() => {
     const times = stock(id())?.development_times ?? [];
-    row.hidden = times.length <= 1 || (which === "paper" && get("io.scan_film"));
+    row.hidden = times.length <= 1 || (which === "paper" && (get("io.scan_film") || get("lab_scan.active")));
     const key = times.join();
     if (key !== listed) {
       listed = key;
@@ -2119,11 +2138,12 @@ function buildPreviews() {
     // tiles would be blank, so the menus show.
     const tiles = previewsOn && !!photo;
     $("film").closest("label").hidden = tiles;
-    $("paper-row").hidden = tiles || get("io.scan_film");
+    $("paper-row").hidden = tiles || scanningFilm();
     folds.film.root.hidden = !tiles;
-    folds.paper.root.hidden = !tiles || get("io.scan_film");
+    folds.paper.root.hidden = !tiles || scanningFilm();
     folds.film.select(state.film);
-    folds.paper.select(state.paper);
+    const scanner = labScanner();
+    folds.paper.select(scanner === null ? state.paper : null, scanner);
     $("previews").checked = previewsOn;
     refreshPreviews();
   });
@@ -2648,12 +2668,16 @@ const presets = createPresets({
   },
   call: (method, ...args) => host.call(method, ...args),
   state: () => structuredClone(state),
+  catalog: () => catalog,
+  border: () => ({ ...border }),
+  remembered,
+  remember,
   hasPhoto: () => !!photo,
   stockName: (id) => stock(id)?.name,
   install({ film, paper, params, border: preset }) {
     Object.assign(state, { film, paper, params });
-    // A preset's border; the engine calls the plain mat "white".
-    if (preset) Object.assign(border, preset, { style: preset.style === "white" ? "solid" : preset.style });
+    // A preset's border, in the file's form.
+    if (preset) Object.assign(border, borderFromFile(preset));
     settingsChanged();
     if (preset) borderChanged();
   },
@@ -2706,7 +2730,7 @@ async function failed(e, what) {
     dropEarly();
     paint();
   }
-  showMessage(tr("{what}: {message}", { what, message: e.message }), true);
+  showMessage(tr("{what}: {message}", { what, message: e.message }), true, 0);
   if (e.crashed) {
     // A WebGPU engine that crashed usually lost its device (out of GPU
     // memory, the GPU process restarting), and a new one the same way tends
@@ -2725,7 +2749,7 @@ async function failed(e, what) {
     }
     const message = note ? tr("{what}: {message}.{note}", { what, message: e.message, note: tr(note) }) : $("message").textContent;
     await startEngine(next).catch(() => {});
-    showMessage(message, true);
+    showMessage(message, true, 0);
     if (note) schedule("settled");
   }
 }
@@ -2893,11 +2917,13 @@ function reloadSource({ unlessOpening = false } = {}) {
   });
 }
 
-// A message stays until hidden; one shown for `ms` hides itself then, and
-// the renders that follow it leave it up. An `action` ({ label, run }) is a
-// button after the text, which hides the message.
+// A message stays until hidden, as by the next render; one shown for `ms`
+// hides itself then, and the renders that follow it leave it up. So an error
+// is shown for a while, unless the next successful render ends it too (0).
+// An `action` ({ label, run }) is a button after the text, which hides the
+// message.
 let messageTimer;
-function showMessage(text, error = false, ms = 0, action = null) {
+function showMessage(text, error = false, ms = error ? 10_000 : 0, action = null) {
   const m = $("message");
   m.textContent = text;
   if (action) {
@@ -3122,7 +3148,7 @@ addEventListener("pagehide", () => {
   host?.kill();
 });
 addEventListener("pageshow", (e) => {
-  if (e.persisted) starting = startEngine(kind).catch((e) => showMessage(tr("The engine didn't start: {message}", { message: e.message }), true));
+  if (e.persisted) starting = startEngine(kind).catch((e) => showMessage(tr("The engine didn't start: {message}", { message: e.message }), true, 0));
 });
 $("brand").addEventListener("click", (e) => {
   if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0 || !unexported()) return;
@@ -3255,11 +3281,17 @@ syncs.push(fetchBorderTexture);
 $("film").addEventListener("change", () => { chooseFilm(stockValue($("film").value)); sync(); schedule("settled"); });
 $("paper").addEventListener("change", () => { choosePaper(stockValue($("paper").value)); sync(); schedule("settled"); });
 $("reset").addEventListener("click", () => { resetAdjustments(); forgetRevealed(); schedule("settled"); });
-$("scan-film").addEventListener("change", () => { set("io.scan_film", $("scan-film").checked); sync(); schedule("settled"); });
+$("scan-film").addEventListener("change", () => {
+  set("io.scan_film", $("scan-film").checked);
+  // The film itself, not a lab scanner's scan (desktop's Raw negative).
+  if ($("scan-film").checked) set("lab_scan.active", false);
+  sync();
+  schedule("settled");
+});
 $("engine").addEventListener("change", async () => {
   if ($("engine").value === kind) return;
   // A superseded start leaves rendering to the selection that replaced it.
-  if (await startEngine($("engine").value).catch((e) => showMessage(e.message, true)) === false) return;
+  if (await startEngine($("engine").value).catch((e) => showMessage(e.message, true, 0)) === false) return;
   schedule("settled");
 });
 for (const b of [$("open"), $("open-empty")]) b.addEventListener("click", () => $("file").click());
@@ -3347,7 +3379,7 @@ if (adapter) {
   console.info(`WebGPU adapter: ${[vendor, architecture, device, description].filter(Boolean).join(" · ") || "unknown"}${adapter.info?.isFallbackAdapter ? " (fallback)" : ""}`);
 }
 const gpu = query.get("backend") ?? (adapter ? "gpu" : "cpu");
-starting = startEngine(gpu).catch((e) => showMessage(tr("The engine didn't start: {message}", { message: e.message }), true));
+starting = startEngine(gpu).catch((e) => showMessage(tr("The engine didn't start: {message}", { message: e.message }), true, 0));
 starting.then(() => presets.sync());
 tutorial = createTutorial(tutorialAdapter());
 presets.sync();
