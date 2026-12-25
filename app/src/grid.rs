@@ -255,6 +255,7 @@ pub struct GridState {
     /// moved.
     pinch: Option<Pinching>,
     /// The pinch under way began over the folder panel: none of it sizes rows.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pinch_elsewhere: bool,
 }
 
@@ -901,6 +902,7 @@ pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
 
 /// Whether this event belongs to a pinch that began over the panel: the
 /// whole gesture does, wherever the pointer then goes.
+#[cfg(target_os = "macos")]
 fn pinch_elsewhere(state: &mut bool, event: &crate::pinch::Pinch, over_panel: bool) -> bool {
     if event.began {
         *state = over_panel;
