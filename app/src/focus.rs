@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Div, FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Pixels, ScrollHandle, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
+    MouseButton, ParentElement, Pixels, ScrollHandle, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 use negs_app::edits::Tab;
 use negs_app::inspector_view::{Kind, RowAction, RowId};
@@ -97,6 +97,10 @@ pub struct Ring {
     /// The last input was the keyboard's: the box shows. Any mouse press
     /// clears it, Tab or an arrow sets it (§4.13).
     keyboard: Cell<bool>,
+    /// The window's root focus handle (recorded by `settle` / `mouse_down`) so
+    /// mouse clicks on buttons, tabs and tick boxes don't let GPUI's
+    /// `track_focus` leave keyboard focus stranded on them.
+    root: Rc<RefCell<Option<FocusHandle>>>,
 }
 
 /// How a stop is drawn this frame.
@@ -108,6 +112,7 @@ pub struct Look {
     pub boxed: bool,
     ink: Hsla,
     bounds: Rc<RefCell<HashMap<Stop, Bounds<Pixels>>>>,
+    root: Rc<RefCell<Option<FocusHandle>>>,
 }
 
 /// The box: 1.5 px `paper`, radius 3, just outside the control (the Mac's
@@ -161,11 +166,24 @@ impl Look {
     pub fn wrapper(&self, el: impl IntoElement, own_box: bool) -> gpui::Stateful<Div> {
         let bounds = self.bounds.clone();
         let stop = self.stop;
+        let handle = self.handle.clone();
+        let root = self.root.clone();
         div()
             .id(("focus-stop", stop_id(stop)))
             .relative()
             .track_focus(&self.handle)
             .key_context(CONTEXT)
+            // GPUI's `track_focus` focuses `self.handle` on any mouse-down that
+            // bubbles to it. Sliders and text fields stop propagation and focus
+            // themselves; clicks on buttons, tabs and tick boxes hand the keys
+            // back to the window so Space (pan) and Esc/Return stay theirs.
+            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                if handle.is_focused(window)
+                    && let Some(root) = root.borrow().as_ref()
+                {
+                    window.focus(root);
+                }
+            })
             .child(el)
             .child(
                 canvas(
@@ -221,7 +239,14 @@ impl Ring {
     pub fn look(&self, stop: Stop, row: Option<usize>, ink: Hsla, window: &Window, cx: &App) -> Look {
         let handle = self.handles.borrow_mut().entry(stop).or_insert_with(|| cx.focus_handle()).clone();
         self.order.borrow_mut().push((stop, row));
-        Look { stop, boxed: self.keyboard.get() && handle.is_focused(window), handle, ink, bounds: self.bounds.clone() }
+        Look {
+            stop,
+            boxed: self.keyboard.get() && handle.is_focused(window),
+            handle,
+            ink,
+            bounds: self.bounds.clone(),
+            root: self.root.clone(),
+        }
     }
 
     /// The stop holding the keys, if one does.
@@ -233,6 +258,7 @@ impl Ring {
     /// its module folded, the pane changed) hands the keys back to the
     /// window, and handles of stops gone are dropped.
     pub fn settle(&self, root: &FocusHandle, window: &mut Window) {
+        *self.root.borrow_mut() = Some(root.clone());
         let order = self.order.borrow();
         let mut handles = self.handles.borrow_mut();
         let lost = handles.iter().any(|(s, h)| h.is_focused(window) && !order.iter().any(|(o, _)| o == s));
@@ -267,6 +293,7 @@ impl Ring {
     /// keys gives them back to the window (a click on a slider takes them
     /// again after this).
     pub fn mouse_down(&self, root: &FocusHandle, window: &mut Window) {
+        *self.root.borrow_mut() = Some(root.clone());
         self.keyboard.set(false);
         if self.handles.borrow().values().any(|h| h.is_focused(window)) {
             window.focus(root);
@@ -418,8 +445,13 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
             if let Some((row_id, ..)) = slider {
                 if k == "enter" {
                     inspector::type_slider(app, row_id, window, cx);
+                } else {
+                    // Space on a slider has no action; let it reach the canvas (Space + drag pan).
+                    return false;
                 }
-            } else if stop != Stop::CropAngle && (k == "enter" || !is_retouch_slider(stop)) {
+            } else if stop == Stop::CropAngle || (k == "space" && is_retouch_slider(stop)) {
+                return false;
+            } else {
                 activate(app, stop, window, cx);
             }
         }

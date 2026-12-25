@@ -216,7 +216,7 @@ Native Android app (arm64-v8a, Android 10 / Vulkan 1.1 or later) on the same fil
 | Show or hide adjustments | ⌥⌘I | F7 |
 | Show the original while held | \ | O or \ |
 
-Pinch to zoom, scroll or drag to pan, double-click to fit.
+Pinch or scroll to zoom, drag to pan (hold Space while retouching or sampling), double-click to fit.
 
 ## Questions
 

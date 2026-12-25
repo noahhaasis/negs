@@ -579,7 +579,9 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, cx: &mut Context<NegsApp>) -
         "space" => {
             if !app.retouch.space {
                 app.retouch.space = true;
+                cx.notify();
             }
+            return true;
         }
         _ => match typed {
             "," => app.model.step_burn_brush(false),
@@ -700,13 +702,15 @@ pub fn paint(app: &NegsApp, hovered: bool, window: &mut Window, hitbox: &gpui::H
     let ring = on_photo && brush && !dragging && !shared.space && over_label.is_none() && grip.is_none() && !moving;
     let cursor = if moving || dragging {
         Some(CursorStyle::ClosedHand)
+    } else if painting {
+        Some(CursorStyle::None)
     } else if shared.space {
         Some(CursorStyle::OpenHand)
     } else if over_label.is_some() {
         Some(CursorStyle::PointingHand)
     } else if grip.is_some() {
         Some(CursorStyle::OpenHand)
-    } else if ring || painting {
+    } else if ring {
         Some(CursorStyle::None)
     } else if on_photo {
         Some(CursorStyle::Crosshair)
@@ -936,11 +940,11 @@ pub fn activate(app: &mut NegsApp, part: u8, window: &mut Window, cx: &mut Conte
 fn how(model: &Model) -> &'static str {
     let tool = model.burn_tool();
     match (model.selected_adjustment().is_some(), tool) {
-        (true, Tool::Brush) if cfg!(target_os = "macos") => "Paint to add to it. Hold ⌥ to rub out. N starts a new one.",
-        (true, Tool::Brush) => "Paint to add to it. Hold Alt to rub out. N starts a new one.",
+        (true, Tool::Brush) if cfg!(target_os = "macos") => "Paint to add to it. Hold ⌥ to rub out, Space to pan. N starts a new one.",
+        (true, Tool::Brush) => "Paint to add to it. Hold Alt to rub out, Space to pan. N starts a new one.",
         (true, Tool::Gradient) => "The solid line is full strength, the dashed one nothing. Drag either.",
         (true, Tool::Ellipse) => "Drag the oval, its edge, or the knob above to turn it.",
-        (false, Tool::Brush) => "Paint on the photograph.",
+        (false, Tool::Brush) => "Paint on the photograph. Hold Space to pan.",
         (false, Tool::Gradient) => "Drag across the photograph, from full strength to nothing.",
         (false, Tool::Ellipse) => "Drag out an oval on the photograph, from its middle.",
     }

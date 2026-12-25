@@ -377,7 +377,9 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, cx: &mut Context<NegsApp>) -
         "space" => {
             if !app.retouch.space {
                 app.retouch.space = true;
+                cx.notify();
             }
+            return true;
         }
         _ => match typed {
             "," => app.model.step_brush(false),
@@ -640,17 +642,17 @@ pub fn overlay(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
                 let drawing = matches!(state.drag, Some(Drag::Stroke(_)));
                 let dragging = matches!(state.drag, Some(Drag::Repair { .. }));
                 let ring = on_photo && !dragging && !state.space && !over_source && over.is_none() && !moving;
-                let cursor = if moving {
+                let cursor = if moving || dragging {
                     Some(CursorStyle::ClosedHand)
+                } else if drawing {
+                    Some(CursorStyle::None)
                 } else if state.space {
                     Some(CursorStyle::OpenHand)
-                } else if dragging {
-                    Some(CursorStyle::ClosedHand)
                 } else if over_source || over.is_some_and(|i| model.selected_repair() == Some(i)) {
                     Some(CursorStyle::OpenHand)
                 } else if over.is_some() {
                     Some(CursorStyle::PointingHand)
-                } else if ring || drawing {
+                } else if ring {
                     Some(CursorStyle::None)
                 } else {
                     Some(CursorStyle::Arrow).filter(|_| app.canvas.hot.is_none())
@@ -996,7 +998,7 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
     } else if selected {
         "Drag the dashed outline if the copied patch is wrong."
     } else {
-        "Click a speck, or drag along a hair or a wire. Negs copies a clean patch from nearby and matches its light."
+        "Click a speck, or drag along a hair or a wire. Negs copies a clean patch from nearby and matches its light. Hold Space to pan."
     };
     let label_font = theme.ui_font(FontWeight::NORMAL);
     let nudge = word_button_nudge(14.0, label_drop(window, &label_font, 12.0, ROW_HEIGHT), theme, cx);
