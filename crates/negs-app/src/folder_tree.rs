@@ -172,15 +172,8 @@ pub fn folder_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-/// `session::same_path`, without its two copies of each path: rows are built
-/// from many of these.
-fn alike(a: &Path, b: &Path) -> bool {
-    let (a, b) = (a.as_os_str(), b.as_os_str());
-    a == b || a.to_string_lossy().chars().flat_map(char::to_lowercase).eq(b.to_string_lossy().chars().flat_map(char::to_lowercase))
-}
-
 fn under(path: &Path, root: &Path) -> bool {
-    path.ancestors().any(|a| alike(a, root))
+    path.ancestors().any(|a| same_path(a, root))
 }
 
 /// How far in a row at `depth` starts in a panel `width` wide: 14 a level,

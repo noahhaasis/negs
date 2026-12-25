@@ -543,9 +543,27 @@ impl Preferences {
     }
 }
 
-/// Paths compare case-insensitively on Windows.
+/// Paths compare case-insensitively and by component (so `/` and `\` match on
+/// Windows).
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
+    let mut ac = a.components();
+    let mut bc = b.components();
+    loop {
+        match (ac.next(), bc.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                if x == y {
+                    continue;
+                }
+                let (xs, ys) = (x.as_os_str().to_string_lossy(), y.as_os_str().to_string_lossy());
+                let norm = |c: char| if cfg!(windows) && c == '/' { '\\' } else { c };
+                if !xs.chars().flat_map(char::to_lowercase).map(norm).eq(ys.chars().flat_map(char::to_lowercase).map(norm)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// The helper's last catalog, keyed by the helper binary and data folder, so a
@@ -833,5 +851,13 @@ mod tests {
             (back.sample_format, back.sample_patch, back.sample_skin_indicator, back.sample_zones),
             ("lab".to_string(), 25, false, true)
         );
+    }
+
+    #[test]
+    fn same_path_compares_by_component_and_case_insensitively() {
+        assert!(same_path(Path::new("/u/Pictures/2026"), Path::new("/u/pictures/2026/")));
+        assert!(same_path(&Path::new("/u/Pictures").join("2026"), Path::new("/u/Pictures/2026")));
+        assert!(same_path(&Path::new("/u/Pictures").join("2026"), Path::new("/u/pictures/2026")));
+        assert!(!same_path(Path::new("/u/Pictures/2025"), Path::new("/u/Pictures/2026")));
     }
 }
