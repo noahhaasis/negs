@@ -5570,6 +5570,24 @@ mod preset_tests {
     }
 
     #[test]
+    fn a_saved_white_balance_has_a_row_on_a_photograph_that_isnt_a_raw() {
+        let Some(mut live) = live("white-balance") else { return };
+        live.apply("Double-X", DOUBLE_X).unwrap();
+        assert!(!live.model.is_raw);
+        // Python's JSON writes an open Langmuir knee as Infinity.
+        let saved = |text: String| serde_json::from_str::<Value>(&text.replace("Infinity", "null")).unwrap()["load_raw"]["white_balance"].clone();
+        assert_eq!(saved(live.export_with(|_| {})), "daylight");
+        live.model.cancel_preset_sheet();
+        live.model.new_preset();
+        let sheet = live.model.preset_sheet.as_ref().unwrap();
+        let group = sheet.groups.iter().find(|g| g.section == Section::WhiteBalance).unwrap();
+        let rows: Vec<_> = group.rows.iter().map(|r| (r.title.as_str(), r.value.as_str(), r.ticked)).collect();
+        assert_eq!(rows, [("White balance", "Daylight", true)]);
+        // Unticked, "Everything else" doesn't bring it back.
+        assert_eq!(saved(live.export_with(|sheet| sheet.toggle_row(Section::WhiteBalance, 0))), "as_shot");
+    }
+
+    #[test]
     fn a_film_change_after_a_preset_brings_back_the_films_own_presets() {
         let Some(mut live) = live("films") else { return };
         let stock_paths: Vec<String> = state::DIR_HALATION_STOCK_PATHS
