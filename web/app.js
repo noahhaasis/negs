@@ -19,6 +19,7 @@ import { createCropEditor } from "./crop-editor.js";
 import { fetchFailed } from "./engine.js";
 import { DEFAULT_SAMPLE, createSamplePicker } from "./samples.js";
 import { createPresets } from "./preset-ui.js";
+import { borderFromFile } from "./preset-edits.js";
 import { RAW_WB_PATH, createSourceQueue, isRawColour, sameWb } from "./raw-wb.js";
 import { createTutorial } from "./tutorial.js";
 import { tr, lang } from "./i18n.mjs";
@@ -2648,12 +2649,16 @@ const presets = createPresets({
   },
   call: (method, ...args) => host.call(method, ...args),
   state: () => structuredClone(state),
+  catalog: () => catalog,
+  border: () => ({ ...border }),
+  remembered,
+  remember,
   hasPhoto: () => !!photo,
   stockName: (id) => stock(id)?.name,
   install({ film, paper, params, border: preset }) {
     Object.assign(state, { film, paper, params });
-    // A preset's border; the engine calls the plain mat "white".
-    if (preset) Object.assign(border, preset, { style: preset.style === "white" ? "solid" : preset.style });
+    // A preset's border, in the file's form.
+    if (preset) Object.assign(border, borderFromFile(preset));
     settingsChanged();
     if (preset) borderChanged();
   },

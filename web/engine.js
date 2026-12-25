@@ -93,11 +93,16 @@ export function client(wasm, kind) {
     },
     // A preset file applied to `current` params on the edit's `film` and
     // `paper` (crates/spektrafilm-wasm importPreset): { film, paper, params,
-    // border } with params and border as JSON, or the reason it can't.
+    // border, includes, takes } with params, border and includes as JSON
+    // (border and includes unset where the file has none) and the params
+    // paths it overwrites, or the reason it can't.
     importPreset: (text, current, film, paper) => preset(wasm, () => wasm.importPreset(text, current, film, paper),
-      (r) => ({ film: r.film, paper: r.paper, params: r.text, border: r.border })),
-    // The edit as a desktop-compatible preset file's text.
-    exportPreset: (film, paper, params) => preset(wasm, () => wasm.exportPreset(film, paper, params), (r) => r.text),
+      (r) => ({ film: r.film, paper: r.paper, params: r.text, border: r.border, includes: r.includes, takes: r.takes })),
+    // The edit as a desktop-compatible preset file's text: all its settings,
+    // or those of `selection` (web/preset-edits.js selectionOf, as JSON),
+    // with `border` (the file's form, as JSON) if given.
+    exportPreset: (film, paper, params, selection, border) => preset(wasm,
+      () => wasm.exportPreset(film, paper, params, selection, border), (r) => r.text),
     // The edit's film/paper look as a `size`³ CUBE file's text (desktop's
     // Export LUT).
     exportLut: (film, paper, params, size) => preset(wasm, () => wasm.exportLut(film, paper, params, size), (r) => r.text),

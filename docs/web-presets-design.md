@@ -15,10 +15,35 @@ Desktop contract: [presets-design.md](presets-design.md), with the current
 `crates/spektrafilm-core/src/presets.rs` as the implementation authority. The
 desktop document's preset-library UI/storage plan does not apply to the web.
 
-Since 2026-12-24 the web applies presets saved from a
-[choice of settings](presets-design.md#choosing-what-a-preset-saves), border included
-(`importPreset`'s `border`, "white" mapped to the web's "solid"). It has no chooser yet;
-`exportPreset`'s `selection_json` and `border_json` are there for it.
+Since 2026-12-25 the web also chooses what a preset saves, as desktop does. What a preset
+holds is described under [What a preset saves](#what-a-preset-saves). Where the scope below
+says "Lab only", that section replaces it.
+
+## What a preset saves
+
+The format and its rules are desktop's:
+[Choosing what a preset saves](presets-design.md#choosing-what-a-preset-saves). The dialog's
+choice is in `web/preset-edits.js`.
+
+- **Seven groups, each with a tick:** Film and paper; Lab; Scan; White balance and metering;
+  Prep tone, color and detail; Vignette; Border. Before the first preset, all but Prep and
+  Border are ticked.
+- **Groups start closed.** An open group lists the settings changed on this photograph, each
+  with a tick. All groups but Film and paper and Border end in "Everything else, at its
+  default".
+- **Settings without a web control** (the lab scanner's, CAT16 and others a preset file can
+  set) are listed too when changed. So none is saved unseen.
+- **Never saved:** crop, rotation, flip, image size, retouching, Prep's Exposure, the
+  brightness match, lens corrections, how the file is read, and output colour space and
+  encoding.
+- **Remembered:** the ticked groups, after Download or Copy link (`negs.presetGroups`).
+  Single settings start ticked again. Close remembers nothing.
+- **Applying** changes only what the preset holds. An unticked setting stays the
+  photograph's own. So do a film or paper left out, and the border unless the preset has
+  one. A file without `negs_includes` applies as it did before.
+- **Borders:** files call the web's "solid" style "white".
+- **Link length:** about 3,100 characters with many edits, Prep and a border; about 5,100
+  with every setting changed. The limit is 16,384.
 
 ## Confirmed decisions
 
@@ -28,7 +53,7 @@ Since 2026-12-24 the web applies presets saved from a
   batch import, or browser-persisted preset library. Another import replaces the
   current Lab look; this is not a lifetime limit of one import.
 - Reuse desktop-compatible spektrafilm GUI-state `.json` files and the shared
-  Rust importer/exporter. Lab only, with the same exclusions as desktop.
+  Rust importer/exporter, with the same exclusions as desktop.
 - The Export preset dialog also displays a generated preset link and a Copy link
   button. No separate share dialog, Create link action, or native link-share UI.
 - Opening a shared link shows a modal over the editor. The recipient can download
@@ -49,8 +74,8 @@ paper live outside params and remain selected. `io.scan_film` returns to the
 chosen film's default. Nullable stock-dependent values reset to null, so the
 selected film supplies its grain, DIR and halation defaults again.
 
-This clears every preset-carried Lab value, including fields without a control.
-Crop and border are separate state and stay as they were. Existing behavior also
+This clears every preset-carried Lab and Prep value, including fields without a
+control. Crop and border are separate state and stay as they were. Existing behavior also
 resets Post adjustments; importing a preset, in contrast, leaves Post untouched.
 Keep that distinction and the existing desktop-style Reset behavior.
 
@@ -82,8 +107,8 @@ settings/engine prerequisites are ready; they do not require a loaded photo.
 1. Open a single-file `.json` chooser, not the photograph chooser.
 2. Read and validate the file before mutating the edit. A failed import leaves
    the photograph and settings unchanged, with a useful error.
-3. Apply the normalized film, paper and params directly through the shared
-   desktop apply policy. Do not run film-selection auto-pairing or stock-reset
+3. Apply the normalized film, paper and params, and the border if the preset has
+   one, directly through the shared desktop apply policy. Do not run film-selection auto-pairing or stock-reset
    handlers over imported values.
 4. Synchronize the inspector and re-render. Re-develop a RAW if its WB changed,
    preserving geometry and viewing state.
@@ -92,7 +117,7 @@ settings/engine prerequisites are ready; they do not require a loaded photo.
 
 With a photograph already open, use that photograph. With an empty editor,
 apply the preset and open Sample 1, reusing the existing sample flow.
-Opening another photo or switching samples keeps the applied Lab look, just as
+Opening another photo or switching samples keeps the applied look, just as
 normal sample changes keep adjustments today.
 
 ### Export preset + link
@@ -103,24 +128,27 @@ Export preset                               ×
 Name
 [Warm afternoon                         ]
 
-Preset link
-[https://…/#preset=…                     ]
-                              [Copy link]
+Save                               All  None
+[▸ ☑ Film and paper         … on …       ]
+[▸ ☑ Lab                    3 changed    ]
+[  …                                     ]
+Crop, image size and retouching always stay with each photo.
 
-Includes Lab settings only. Your photo,
-Post adjustments, crop and border are not included.
+[https://…/#preset=…          ] [Copy link]
 
                        [Close] [Download preset]
 ```
 
 - Prefill the imported name when available, otherwise a useful film-based name.
   Sanitize the download file name using desktop naming policy where applicable.
-- Export the current Lab settings, including edits made after import; do not
-  simply re-download the imported bytes.
+- Export the ticked settings as they are now, including edits made after import;
+  do not simply re-download the imported bytes.
 - Prepare the link automatically when the modal opens. Show a loading state
   while preparing; no separate Create link action.
 - Name changes update the link's display name and download file name. The modal
-  captures one settings snapshot, so its link and file describe the same look.
+  captures one copy of the settings and the border, so its link and file describe
+  the same look. Ticks change what of the copy is saved. Download and Copy link
+  stay disabled until the file and link match the ticks.
 - Use a readonly, selectable URL field and Copy link. Provide visible copied/error
   feedback and manual selection if clipboard access is unavailable.
 - Download `<name>.json` in the desktop format, without a web-only wrapper or
@@ -141,6 +169,9 @@ Kodak Gold 200 · Fuji Crystal Archive
 
 No photograph is included in this link.
 ```
+
+For a preset without a film or paper, the line under the name says what it holds and
+what the photograph keeps.
 
 - Validate/decode the link and show the modal over the existing editor route.
 - No sample download, photo decode or film render until Try is clicked.
@@ -316,7 +347,7 @@ fits the existing plain-JS architecture; do not add a framework or backend.
 ### Presets and fidelity
 
 - A single desktop-compatible file can be imported on a local photo or Sample 1;
-  importing a second replaces the Lab look without creating a list.
+  importing a second applies over it without creating a list.
 - Shared-Rust normalization/application covers all mapped fields, including
   hidden fields, stock overrides, B&W values, nulls and infinite Langmuir knees.
   Compare normalized render inputs or deterministic renders as appropriate;
@@ -325,9 +356,9 @@ fits the existing plain-JS architecture; do not add a framework or backend.
   apply through the browser bridge. Do not bundle unlicensed community presets
   as fixtures; use generated test presets unless licensing permits otherwise.
 - Applying preserves Post and every shared `KEPT` field plus separate crop,
-  rotation, border and viewing state. Verify no auto-pair/reset handlers corrupt
+  rotation and viewing state, and the border unless the preset holds one. Verify no auto-pair/reset handlers corrupt
   the imported film, paper, direct-scan route or overrides.
-- Reset after import clears all Lab overrides (even hidden ones), resets Post as
+- Reset after import clears all Lab and Prep overrides (even hidden ones), resets Post as
   it already does, preserves film/paper and presentation settings, and actually
   re-develops a RAW when needed.
 - Syntax/type/shape errors, unsupported settings and unknown stock IDs produce
