@@ -4059,15 +4059,26 @@ lifecycle_test! {
         assert!((0.01..=4.0).contains(&tint) && ((tint * 100.0).round() - tint * 100.0).abs() < 1e-9, "a hundredth on the slider: {tint}");
         assert_eq!(h.command_names(), ["white_balance_pick", "render"]);
         assert_eq!(h.model().undo_title(), Some("Pick White Balance"));
+        // The same grey picked again changes nothing, so nothing renders:
+        // the status bar gets back what it said.
+        let (status, revision) = (h.model().status.clone(), h.model().revision);
+        h.edit(|m| m.toggle_white_balance_pick());
+        h.edit(|m| m.picked_negative_point([0.5, 0.5]));
+        assert_ne!(h.model().status, status, "it says it's reading");
+        h.idle();
+        assert_eq!((h.model().status.clone(), h.model().revision, balance(h.model())), (status, revision, picked));
         h.edit(|m| m.perform_undo());
         assert_eq!(balance(h.model()), as_shot, "one undo step");
         h.idle();
         assert!(h.errors.is_empty(), "{:?}", h.errors);
 
-        // Not on a negative, whose colour Pick neutral balances in the print.
-        h.edit(|m| m.set(crate::negative::ROUTE_PATH, serde_json::json!(crate::negative::ROUTE)));
-        h.idle();
+        // Not on a negative, whose colour Pick neutral balances in the
+        // print: a picker in hand is put down, and the button takes none.
         h.edit(|m| m.toggle_white_balance_pick());
+        h.edit(|m| m.set(crate::negative::ROUTE_PATH, serde_json::json!(crate::negative::ROUTE)));
         assert!(h.model().is_negative() && h.model().negative_pick().is_none());
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert!(h.model().negative_pick().is_none());
+        h.idle();
     }
 }

@@ -31,10 +31,18 @@ impl Model {
         let generation = self.source_generation;
         let asked = self.state.value("io.raw_white_balance").clone();
         let command = json!({"command": "white_balance_pick", "input": source, "source_generation": generation, "params": self.state.params, "point": point});
-        self.status = "Reading the white balance…".into();
+        // The wait's words, until the render of the picked balance says its
+        // own. A pick that changes nothing renders nothing: the words from
+        // before come back.
+        const READING: &str = "Reading the white balance…";
+        let before = std::mem::replace(&mut self.status, READING.into());
         self.mark(dirty::STATUS);
         engine.request(command, engine::timeout_for("white_balance_pick"), move |result| {
             host::post(move |model: &mut Model| {
+                if model.status == READING {
+                    model.status = before;
+                    model.mark(dirty::STATUS);
+                }
                 // An answer for another photograph, or for a balance changed
                 // since, is dropped.
                 if generation != model.source_generation || model.closing || *model.state.value("io.raw_white_balance") != asked {

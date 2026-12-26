@@ -1662,8 +1662,7 @@ impl Session {
                 let source = self.source.as_ref().unwrap();
                 ensure!(source.wb_base != RawWbBase::Monochrome, "A monochrome RAW has no white balance");
                 let balanced = if source.wb_base == RawWbBase::D65Unadjusted { daylight } else { wb };
-                let picked = spektrafilm_io::neutral_white_balance_at(&source.image, point, balanced)
-                    .ok_or_else(|| anyhow::anyhow!("That spot is too dark or too strongly coloured to balance on. Pick something grey."))?;
+                let picked = spektrafilm_io::neutral_white_balance_at(&source.image, point, balanced)?;
                 Ok(json!({
                     "temperature": picked.temperature, "tint": picked.tint,
                     "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,

@@ -715,6 +715,10 @@ impl Model {
             }
             return;
         };
+        // A negative has no white balance picker (`toggle_white_balance_pick`).
+        if self.negative.pick == Some(Pick::WhiteBalance) {
+            self.negative.pick = None;
+        }
         if undoing {
             return self.restore_negative_answer();
         }
