@@ -1,5 +1,8 @@
 package dev.negs.app.ui
 
+import android.os.Build
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -46,6 +49,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,6 +63,20 @@ import kotlin.math.roundToInt
 
 private const val LOUPE_OUT_PX = 180
 
+private fun loupeHapticTick(view: View) {
+    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+}
+
+private fun loupeHapticGesture(view: View, start: Boolean) {
+    view.performHapticFeedback(
+        if (Build.VERSION.SDK_INT >= 30) {
+            if (start) HapticFeedbackConstants.GESTURE_START else HapticFeedbackConstants.GESTURE_END
+        } else {
+            HapticFeedbackConstants.CLOCK_TICK
+        },
+    )
+}
+
 /**
  * Thin Compose overlay for the rendered-grain loupe: all pixel magnification,
  * 5×5 high-pass residual isolation, and grain statistics come directly from
@@ -71,6 +89,7 @@ fun GrainLoupeOverlay(
     modifier: Modifier = Modifier,
 ) {
     val frame = editor.frame ?: return
+    val hapticView = LocalView.current
     val out = editor.outputSize() ?: return
     val border = editor.border
     val textureKey = editor.textureKey(out.first, out.second)
@@ -113,7 +132,10 @@ fun GrainLoupeOverlay(
                             normY = ((pos.y - rect.top) / rect.height()).coerceIn(0f, 1f)
                         }
                     }
-                    detectTapGestures { offset -> updateFromOffset(offset) }
+                    detectTapGestures { offset ->
+                        loupeHapticTick(hapticView)
+                        updateFromOffset(offset)
+                    }
                 }
                 .pointerInput(out, border, textureSize) {
                     fun updateFromOffset(pos: Offset) {
@@ -130,7 +152,12 @@ fun GrainLoupeOverlay(
                         }
                     }
                     detectDragGestures(
-                        onDragStart = { start -> updateFromOffset(start) },
+                        onDragStart = { start ->
+                            loupeHapticGesture(hapticView, start = true)
+                            updateFromOffset(start)
+                        },
+                        onDragEnd = { loupeHapticGesture(hapticView, start = false) },
+                        onDragCancel = { loupeHapticGesture(hapticView, start = false) },
                         onDrag = { change, _ ->
                             change.consume()
                             updateFromOffset(change.position)
@@ -240,13 +267,22 @@ fun GrainLoupeOverlay(
 
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         for (z in listOf(2, 4, 8)) {
-                            LoupePill("${z}×", zoom == z, { zoom = z }, Modifier.weight(1f))
+                            LoupePill("${z}×", zoom == z, {
+                                if (zoom != z) loupeHapticTick(hapticView)
+                                zoom = z
+                            }, Modifier.weight(1f))
                         }
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        LoupePill(tr("Rendered"), mode == "rendered", { mode = "rendered" }, Modifier.weight(1f))
-                        LoupePill(tr("Residual"), mode == "residual", { mode = "residual" }, Modifier.weight(1f))
+                        LoupePill(tr("Rendered"), mode == "rendered", {
+                            if (mode != "rendered") loupeHapticTick(hapticView)
+                            mode = "rendered"
+                        }, Modifier.weight(1f))
+                        LoupePill(tr("Residual"), mode == "residual", {
+                            if (mode != "residual") loupeHapticTick(hapticView)
+                            mode = "residual"
+                        }, Modifier.weight(1f))
                     }
 
                     val stats = reading?.let { r ->
