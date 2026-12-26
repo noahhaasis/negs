@@ -53,6 +53,8 @@ pub fn catalog(data: &Path, stocks: impl IntoIterator<Item = String>) -> Result<
             "cine_print": p.info.support == "film" && p.info.stage == "printing",
             "positive": p.is_positive(), "bw": p.is_bw(),
             "target_print": p.info.target_print, "development_times": p.data.development_time,
+            // The one of them it renders at while the edit leaves the time unset.
+            "default_development_time": presets::default_development_time(&p),
             // Where the profile comes from, for Settings' Fotufilm films choice.
             "fotufilm": p.metadata.version.starts_with("fotufilm-port"),
             "manufacturer_data": p.metadata.manufacturer_data,

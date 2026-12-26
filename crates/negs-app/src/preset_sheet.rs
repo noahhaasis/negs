@@ -2,7 +2,8 @@
 //! photograph's changed settings, a preset saves; and what a saved preset
 //! says it holds. The groups and their params paths are the engine's (the
 //! catalog's `preset_groups`, `spektrafilm_core::preset_selection`); the rows
-//! are the edits list's ([`edits::edits`]).
+//! are the edits list's ([`edits::edits`]), and one for every other changed
+//! setting of a group.
 
 use serde_json::{Map, Value, json};
 
@@ -394,9 +395,77 @@ fn strings(value: &Value) -> Vec<&str> {
     value.as_array().into_iter().flatten().filter_map(Value::as_str).collect()
 }
 
-/// The changed settings a preset can carry, with their group, as the edits
+/// Equal but for how an f32 is written: the catalog's widened values against a
+/// file's decimals, as `Params::is_modified` allows.
+fn close(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => {
+            let (a, b) = (a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
+            (a - b).abs() <= 1e-6 * b.abs().max(1.0)
+        }
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| close(a, b)),
+        _ => json::same(a, b),
+    }
+}
+
+/// Whether the value at `path` is a change: neither the default nor the
+/// film's own or paper's own, which a whole preset writes out as a number.
+fn changed(facts: &InspectorFacts, catalog: &Value, path: &str) -> bool {
+    // Whatever weight it has, a vignette that renders is a change.
+    if path == "vignette.amount" {
+        return !facts.state().vignette().is_identity();
+    }
+    let now = facts.value(path);
+    if close(now, facts.default_value(path)) {
+        return false;
+    }
+    let stock = |paper: bool, id: &str| catalog["profiles"].as_array()?.iter().find(|p| p["paper"] == paper && p["id"] == id);
+    let film = || stock(false, &facts.state().film);
+    let own = match path {
+        edits::FILM_DEVELOPMENT => film().and_then(|film| film.get("default_development_time")),
+        edits::PRINT_DEVELOPMENT => stock(true, &facts.state().paper).and_then(|paper| paper.get("default_development_time")),
+        _ => path
+            .strip_prefix("film_render.")
+            .and_then(|rest| rest.split_once('.'))
+            .and_then(|(module, field)| film()?.get(module)?.get(field)),
+    };
+    !own.is_some_and(|own| close(now, own))
+}
+
+/// Whether the setting does nothing to this photograph, so that the engine
+/// saves its default (`preset_selection::without_effect`).
+fn without_effect(facts: &InspectorFacts, path: &str) -> bool {
+    if under(path, "lab_scan") {
+        !state::lab_scan_active(&facts.state().params) || facts.film_is_bw() && state::lab_tuning_color_only(path)
+    } else {
+        facts.state().vignette().is_identity() && ["vignette.midpoint", "vignette.roundness", "vignette.feather"].contains(&path)
+    }
+}
+
+/// A value of a setting without a control, as the web writes it.
+fn plain(value: &Value) -> String {
+    match value {
+        Value::Null => "Off".into(),
+        Value::Bool(on) => if *on { "On" } else { "Off" }.into(),
+        Value::Number(n) => {
+            let text = format!("{:.4}", n.as_f64().unwrap_or(0.0));
+            let text = text.trim_end_matches('0').trim_end_matches('.');
+            if text == "-0" { "0".into() } else { text.into() }
+        }
+        // An illuminant's name, not the negative's backlight choice.
+        Value::String(s) if matches!(s.as_str(), "D50" | "D55" | "D65") => s.clone(),
+        Value::String(s) => state::option_title(s),
+        // A null element is an infinite Langmuir knee.
+        Value::Array(items) => items.iter().map(|v| if v.is_null() { "∞".into() } else { plain(v) }).collect::<Vec<_>>().join(" / "),
+        Value::Object(_) => value.to_string(),
+    }
+}
+
+/// The changed settings a preset can carry, with their group: as the edits
 /// list has them, and white balance also where the photograph isn't a RAW;
-/// settings chosen together (`preset_joined`) as one row.
+/// then, from the catalog's groups, every one the list has no row for, so that
+/// none is saved unseen. Settings chosen together (`preset_joined`) are one
+/// row.
 fn changed_rows(facts: &InspectorFacts, catalog: &Value) -> Vec<(Section, Row)> {
     let groups: Vec<(Section, Vec<&str>)> = catalog["preset_groups"]
         .as_array()
@@ -422,6 +491,10 @@ fn changed_rows(facts: &InspectorFacts, catalog: &Value) -> Vec<(Section, Row)> 
             // Never saved: the photograph's brightness match and the preview.
             Target::MatchBrightness | Target::Exposure | Target::PreviewSpace | Target::Border => continue,
         };
+        // The list has the stock's own development time once it's written out.
+        if [edits::FILM_DEVELOPMENT, edits::PRINT_DEVELOPMENT].contains(&path) && !changed(facts, catalog, path) {
+            continue;
+        }
         let joined = joined.iter().find(|j| under(path, j)).copied();
         let entry = joined.unwrap_or(path);
         let section = groups.iter().find(|(_, paths)| paths.iter().any(|leaf| under(entry, leaf) || under(leaf, entry)));
@@ -435,6 +508,36 @@ fn changed_rows(facts: &InspectorFacts, catalog: &Value) -> Vec<(Section, Row)> 
             None => (edit.title, edit.value),
         };
         rows.push((section, Row { title, value, entry: entry.into(), ticked: false }));
+    }
+    for &(section, ref paths) in &groups {
+        // The film and paper rows are the sheet's own.
+        if section == Section::Film {
+            continue;
+        }
+        for &path in paths {
+            let joined = joined.iter().find(|j| under(path, j)).copied();
+            let entry = joined.unwrap_or(path);
+            let listed = |rows: &[(Section, Row)], entry: &str| rows.iter().any(|(_, r)| under(entry, &r.entry));
+            if listed(&rows, entry) || (negative && frame.iter().any(|f| under(entry, f))) || without_effect(facts, path) {
+                continue;
+            }
+            let add = |rows: &mut Vec<(Section, Row)>, title, value, entry| rows.push((section, Row { title, value, entry, ticked: false }));
+            if let Some(joined) = joined {
+                if paths.iter().any(|p| under(p, joined) && changed(facts, catalog, p)) {
+                    add(&mut rows, edits::title(joined), joined_value(facts, joined), entry.into());
+                }
+            } else if rows.iter().any(|(_, r)| under(&r.entry, path)) {
+                // An array with rows for some of its elements: the others by element.
+                for i in 0..facts.value(path).as_array().map_or(0, Vec::len) {
+                    let element = format!("{path}.{i}");
+                    if changed(facts, catalog, &element) && !listed(&rows, &element) {
+                        add(&mut rows, format!("{} {}", edits::title(path), i + 1), plain(facts.value(&element)), element);
+                    }
+                }
+            } else if changed(facts, catalog, path) {
+                add(&mut rows, edits::title(path), plain(facts.value(path)), path.into());
+            }
+        }
     }
     rows
 }
@@ -690,6 +793,52 @@ mod tests {
         assert!(group(&sheet, Section::WhiteBalance).rows.is_empty());
         assert_eq!(group(&sheet, Section::Border).tick(), Tick::Off);
         assert!(group(&sheet, Section::Border).dimmed.is_none());
+    }
+
+    #[test]
+    fn settings_without_a_row_of_their_own_are_listed_after_the_others() {
+        let mut fixture = edited();
+        for (path, default, value) in [
+            ("film_render.halation.boost_ev", json!(0.0), json!(0.7)),
+            ("enlarger.diffusion_filter.filter_family", json!("black_pro_mist"), json!("cinebloom")),
+            ("camera.diffusion_filter.core_size", json!(1.0), json!(1.5)),
+            ("io.output_gamut_compress.knee", json!([0.95, 1.0, 1.6]), json!([0.5, 1.0, 1.6])),
+            ("film_render.dir_couplers.gamma_samelayer_rgb", json!(null), json!([0.125, 0.25, 0.5])),
+            ("film_render.halation.halation_strength", json!(null), json!([0.08, 0.02, 0.0])),
+            ("lab_scan.contrast", json!(0.0), json!(1.0)),
+            ("vignette.midpoint", json!(50.0), json!(10.0)),
+        ] {
+            json::set(&mut fixture.defaults, path, default);
+            json::set(&mut fixture.state.params, path, value);
+        }
+        let catalog = json!({
+            "preset_groups": [
+                {"id": "lab", "paths": ["camera.diffusion_filter.core_size", "camera.lens_blur_um",
+                    "enlarger.diffusion_filter.filter_family", "film_render.dir_couplers.gamma_samelayer_rgb",
+                    "film_render.halation.boost_ev", "film_render.halation.halation_strength"]},
+                {"id": "scan", "paths": ["io.output_gamut_compress.knee", "lab_scan.contrast"]},
+                {"id": "vignette", "paths": ["vignette.amount", "vignette.midpoint"]},
+            ],
+            "preset_joined": [], "preset_not_from_negative": [],
+            // The film's own, written out as a whole preset does: no change.
+            "profiles": [{"id": "portra", "paper": false, "halation": {"halation_strength": [0.08, 0.02, 0.0]}}],
+        });
+        let info = SheetInfo { catalog: &catalog, film_name: "Portra 400".into(), shown_on: None, remembered: None };
+        let sheet = PresetSheet::new("Portra 400".into(), &fixture.facts(), info);
+        let rows = |section| group(&sheet, section).rows.iter().map(|r| (r.title.as_str(), r.value.as_str())).collect::<Vec<_>>();
+        assert_eq!(
+            rows(Section::Lab),
+            [
+                ("Lens blur (µm)", "4"),
+                ("Lens Diffusion · Core size", "1.5"),
+                ("Print Diffusion · Filter", "CineBloom"),
+                ("DIR Couplers · Gamma samelayer rgb", "0.125 / 0.25 / 0.5"),
+                ("Halation · Boost ev", "0.7"),
+            ]
+        );
+        assert_eq!(rows(Section::Scan), [("Output gamut · Knee", "0.5 / 1 / 1.6")]);
+        // The lab scanner is off and the vignette's amount 0.
+        assert!(rows(Section::Vignette).is_empty());
     }
 
     #[test]

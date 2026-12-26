@@ -5569,6 +5569,204 @@ mod preset_tests {
         assert_eq!(sheet.groups.iter().filter(|g| g.tick() == Tick::On).map(|g| g.section).collect::<Vec<_>>(), [Section::Scan]);
     }
 
+    /// The entries of the New Preset sheet's rows for the settings as they
+    /// are, and the file saved with everything ticked.
+    fn rows_and_file(live: &mut Live) -> (Vec<String>, String) {
+        let mut entries = vec![];
+        let text = live.export_with(|sheet| {
+            // A choice with everything else and no ticks leaves out each row.
+            sheet.set_all(false);
+            for section in [Section::Lab, Section::Scan, Section::WhiteBalance, Section::Prep, Section::Vignette] {
+                sheet.toggle_rest(section);
+            }
+            let selection = sheet.command()["selection"].clone();
+            for group in selection.as_object().unwrap().values() {
+                entries.extend(group["except"].as_array().into_iter().flatten().map(|e| e.as_str().unwrap().to_owned()));
+            }
+            sheet.set_all(true);
+        });
+        (entries, text)
+    }
+
+    /// A value other than `value`, that the setting at `path` can hold.
+    fn another(path: &str, value: &Value) -> Value {
+        match value {
+            Value::Bool(on) => json!(!on),
+            Value::Number(n) => n.as_i64().map_or_else(|| json!(n.as_f64().unwrap() + 0.25), |n| json!(n + 1)),
+            Value::String(_) => json!(match path {
+                "io.raw_white_balance.mode" => "custom",
+                "camera.auto_exposure_method" => "matrix",
+                "camera.color_filter" => "hoya_y2",
+                "camera.diffusion_filter.filter_family" | "enlarger.diffusion_filter.filter_family" => "cinebloom",
+                "enlarger.illuminant" => "D65",
+                "lab_scan.scanner" => "noritsu",
+                "lab_scan.auto" => "color",
+                "io.input_gamut_compress.algorithm" => "off",
+                "io.input_gamut_compress.boundary" => "locus",
+                "io.input_gamut_compress.center" => "reference",
+                "io.output_gamut_compress.algorithm" => "aces_rgc",
+                "settings.rgb_to_raw_method" => "mallett2019",
+                _ => panic!("{path}: name another value"),
+            }),
+            // Unset, and the film has no value of its own.
+            Value::Null => match path {
+                "lab_scan.tuning.sat_in_film" => json!(false),
+                _ if path.ends_with("_tint") => json!([0.1, 0.0, -0.1]),
+                _ if path.starts_with("lab_scan.") => json!(0.5),
+                _ if path.ends_with("development_time") => json!(9.25),
+                _ => panic!("{path}: name a value"),
+            },
+            _ => panic!("{path}: {value}"),
+        }
+    }
+
+    /// Every setting applying a preset can change, changed on its own:
+    /// whenever the file saved with everything ticked changes, the sheet has a
+    /// row for it, and it has none that saves nothing. Those no file holds
+    /// aren't in the engine's groups, and get no row.
+    #[test]
+    fn every_setting_a_preset_saves_has_a_row() {
+        let Some(mut live) = live("rows") else { return };
+        let catalog = live.model.catalog.clone();
+        let fresh = live.model.state.clone();
+        let under = |path: &str, prefix: &str| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+        let photographs = [
+            // No lab scanner and no vignette, then both.
+            ("kodak_portra_400", vec![]),
+            ("kodak_portra_400", vec![("lab_scan.active", json!(true)), ("vignette.amount", json!(-30.0))]),
+            ("ilford_hp5_plus", vec![("lab_scan.active", json!(true))]),
+            ("kodak_portra_400", vec![(crate::negative::ROUTE_PATH, json!(crate::negative::ROUTE))]),
+        ];
+        // The groups' settings, and whatever else a preset doesn't keep.
+        let mut settings: Vec<(String, bool)> = catalog["preset_groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| group["paths"].as_array().unwrap().iter().map(|p| (p.as_str().unwrap().to_owned(), group["id"] == "paper")))
+            .collect();
+        let grouped = settings.len();
+        let kept = catalog["preset_kept"].as_array().unwrap();
+        let mut objects = vec![(String::new(), &catalog["defaults"])];
+        while let Some((path, value)) = objects.pop() {
+            if let Some(fields) = value.as_object() {
+                let join = |key: &str| if path.is_empty() { key.to_owned() } else { format!("{path}.{key}") };
+                objects.extend(fields.iter().map(|(key, value)| (join(key), value)));
+            } else if !kept.iter().any(|kept| under(&path, kept.as_str().unwrap())) && !settings.iter().any(|(p, _)| *p == path) {
+                settings.push((path, false));
+            }
+        }
+        assert!(settings.len() > grouped, "no setting outside the groups is checked");
+        let (mut checked, mut unseen, mut nothing) = (0, vec![], vec![]);
+        for (film, base) in photographs {
+            live.model.state = fresh.clone();
+            live.model.choose_film(film);
+            for (path, value) in &base {
+                json::set(&mut live.model.state.params, path, value.clone());
+            }
+            let start = live.model.state.clone();
+            let (_, plain) = rows_and_file(&mut live);
+            let own = catalog["profiles"].as_array().unwrap().iter().find(|p| p["paper"] == false && p["id"] == film).unwrap();
+            for (path, paper) in &settings {
+                let (path, paper) = (path.as_str(), *paper);
+                let mut current = start.value(path).clone();
+                if let Some((module, field)) = path.strip_prefix("film_render.").and_then(|p| p.split_once('.'))
+                    && current.is_null()
+                {
+                    current = own[module][field].clone();
+                }
+                // Each element of an array on its own.
+                let changes: Vec<(String, Value)> = match current.as_array() {
+                    Some(items) => (0..items.len())
+                        .map(|i| {
+                            let mut items = items.clone();
+                            items[i] = another(path, &items[i]);
+                            (format!("{path}.{i}"), Value::Array(items))
+                        })
+                        .collect(),
+                    None => vec![(path.to_owned(), another(path, &current))],
+                };
+                for (changed, value) in changes {
+                    live.model.state = start.clone();
+                    json::set(&mut live.model.state.params, path, value);
+                    let (entries, text) = rows_and_file(&mut live);
+                    // The film and paper group has its two rows always.
+                    let listed = paper || entries.iter().any(|e| under(&changed, e) || under(e, &changed));
+                    let case = format!("{changed} on {film} with {base:?}");
+                    if text != plain && !listed {
+                        unseen.push(case);
+                    } else if text == plain && listed && !paper {
+                        nothing.push(case);
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(unseen.is_empty(), "saved without a row: {unseen:#?}");
+        assert!(nothing.is_empty(), "a row that saves nothing: {nothing:#?}");
+        assert!(checked > 700, "{checked} changes");
+    }
+
+    /// A whole preset writes the stocks' grain, DIR, halation and development
+    /// values out as numbers: they aren't changes. Another time than the
+    /// stock's own is one.
+    #[test]
+    fn a_stock_s_own_values_written_out_have_no_row() {
+        let Some(mut live) = live("own-values") else { return };
+        let fresh = live.model.state.clone();
+        let development = [crate::edits::FILM_DEVELOPMENT, crate::edits::PRINT_DEVELOPMENT];
+        // The film, its paper, and another time of each family they have.
+        for (film, paper, others) in [
+            ("kodak_portra_400", "kodak_portra_endura", [None, None]),
+            ("ilford_hp5_plus", "ilford_mgrc_deluxe_grade2", [Some(9.5), None]),
+            ("kodak_doublex", "kodak_2302", [Some(5.0), Some(7.0)]),
+        ] {
+            live.model.state = fresh.clone();
+            live.model.choose_film(film);
+            live.model.state.paper = paper.into();
+            let state = &live.model.state;
+            let command = json!({"command": "preset_export", "film": state.film, "paper": state.paper, "params": state.params});
+            let whole = ask(&live.engine, command).unwrap();
+            live.apply("Whole", whole["text"].as_str().unwrap()).unwrap();
+            assert!(!live.model.value("film_render.dir_couplers.gamma_samelayer_rgb").is_null());
+            let written = development.map(|path| live.model.value(path).as_f64());
+            assert_eq!(written.map(|time| time.is_some()), others.map(|time| time.is_some()), "{film}: {written:?}");
+            let (entries, _) = rows_and_file(&mut live);
+            assert_eq!(entries, Vec::<String>::new(), "{film}");
+
+            let start = live.model.state.clone();
+            for (path, time) in development.into_iter().zip(others) {
+                let Some(time) = time else { continue };
+                live.model.state = start.clone();
+                json::set(&mut live.model.state.params, path, json!(time));
+                let (entries, text) = rows_and_file(&mut live);
+                assert_eq!(entries, [path], "{film}");
+                let file: Value = serde_json::from_str(&text.replace("Infinity", "null")).unwrap();
+                let section = if path == crate::edits::FILM_DEVELOPMENT { "film_chemistry" } else { "chemistry" };
+                assert_eq!(file[section]["development_time"], time, "{film}");
+            }
+        }
+    }
+
+    /// The vignette's rows show from the weight the engine renders it at, its
+    /// amount's too, however little it is.
+    #[test]
+    fn a_vignette_has_rows_from_the_weight_that_renders() {
+        let Some(mut live) = live("weak-vignette") else { return };
+        let start = live.model.state.clone();
+        for (amount, rows) in [
+            (5e-7, vec![]),
+            (f64::from(1e-6_f32), vec!["vignette.amount", "vignette.midpoint"]),
+            (1e-6, vec!["vignette.amount", "vignette.midpoint"]),
+        ] {
+            live.model.state = start.clone();
+            json::set(&mut live.model.state.params, "vignette.amount", json!(amount));
+            json::set(&mut live.model.state.params, "vignette.midpoint", json!(10.0));
+            let (mut entries, _) = rows_and_file(&mut live);
+            entries.sort();
+            assert_eq!(entries, rows, "{amount}");
+        }
+    }
+
     #[test]
     fn a_saved_white_balance_has_a_row_on_a_photograph_that_isnt_a_raw() {
         let Some(mut live) = live("white-balance") else { return };

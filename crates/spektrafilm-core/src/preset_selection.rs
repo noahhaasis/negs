@@ -100,13 +100,77 @@ pub const JOINED: [&str; 5] = [
     "film_render.grain.particle_scale_sublayers",
 ];
 
+/// The lab scanner's tunings that act on colour film alone
+/// (`lab_scan::look::ScannerLook::resolve`).
+pub(crate) const LAB_TUNING_COLOR_ONLY: [&str; 10] = [
+    "lab_scan.tuning.saturation",
+    "lab_scan.tuning.sat_damping",
+    "lab_scan.tuning.skin_protect",
+    "lab_scan.tuning.blue_protect",
+    "lab_scan.tuning.shadow_desat",
+    "lab_scan.tuning.highlight_desat",
+    "lab_scan.tuning.sat_in_film",
+    "lab_scan.tuning.shadow_tint",
+    "lab_scan.tuning.midtone_tint",
+    "lab_scan.tuning.highlight_tint",
+];
+
+/// Whether the setting at `path` does nothing to a photograph with `params`,
+/// on a black-and-white film if `film_bw`: the lab scanner's settings while it
+/// is off, its colour tunings on black and white, and the vignette's shape at
+/// amount 0. A preset saved from a choice writes such a setting at its
+/// default, and the apps give it no row.
+pub(crate) fn without_effect(path: &str, params: &RuntimeParams, film_bw: bool) -> bool {
+    let is = |prefix: &&str| under(path, prefix);
+    if under(path, "lab_scan") {
+        let chosen_with_the_paper = ["lab_scan.active", "lab_scan.scanner"].iter().any(is);
+        (!params.lab_scan.active && !chosen_with_the_paper) || (film_bw && LAB_TUNING_COLOR_ONLY.iter().any(is))
+    } else {
+        params.vignette.is_identity() && ["vignette.midpoint", "vignette.roundness", "vignette.feather"].iter().any(is)
+    }
+}
+
+impl Selection {
+    /// Takes out of each [`Pick::Only`] what does nothing to a photograph with
+    /// `params` ([`without_effect`]), and a group with nothing left: kept,
+    /// applying the preset would set the other photograph's to the default. An
+    /// entry that stands for several settings becomes those that do something.
+    pub(crate) fn drop_without_effect(&mut self, params: &RuntimeParams, film_bw: bool) {
+        for (group, pick) in [
+            (Group::Lab, &mut self.lab),
+            (Group::Scan, &mut self.scan),
+            (Group::WhiteBalance, &mut self.white_balance),
+            (Group::Prep, &mut self.prep),
+            (Group::Vignette, &mut self.vignette),
+        ] {
+            let Some(Pick::Only(entries)) = pick else { continue };
+            *entries = entries
+                .iter()
+                .flat_map(|entry| {
+                    let paths = Pick::Only(vec![entry.clone()]).taken(group);
+                    let all = paths.len();
+                    let acting: Vec<String> = paths.into_iter().filter(|path| !without_effect(path, params, film_bw)).collect();
+                    if all > 0 && acting.len() == all { vec![entry.clone()] } else { acting }
+                })
+                .collect();
+            // Two entries can come down to the same setting.
+            let mut seen = std::collections::HashSet::new();
+            entries.retain(|entry| seen.insert(entry.clone()));
+            if entries.is_empty() {
+                *pick = None;
+            }
+        }
+    }
+}
+
 /// `path` is `prefix` or lies under it.
 pub(crate) fn under(path: &str, prefix: &str) -> bool {
     path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 /// The group `path` (a params path, or an element of one) belongs to; `None`
-/// for what presets don't carry.
+/// for what applying keeps. A group's settings a file can't hold aren't in
+/// [`carried_paths`].
 pub fn group_of(path: &str) -> Option<Group> {
     let kept = KEPT.iter().any(|kept| under(path, kept));
     Group::ALL
@@ -120,8 +184,15 @@ pub fn group_of(path: &str) -> Option<Group> {
 }
 
 /// Every params value presets carry with its group, as [`RuntimeParams`]
-/// lists them (an array is one value).
+/// lists them (an array is one value): those a file holds.
 pub fn carried_paths() -> &'static [(String, Group)] {
+    static PATHS: OnceLock<Vec<(String, Group)>> = OnceLock::new();
+    PATHS.get_or_init(|| grouped_paths().iter().filter(|(path, _)| crate::presets::in_file(path)).cloned().collect())
+}
+
+/// Every params value a group takes in, held by a file or not: what a preset
+/// without [`INCLUDES_KEY`] overwrites.
+pub(crate) fn grouped_paths() -> &'static [(String, Group)] {
     static PATHS: OnceLock<Vec<(String, Group)>> = OnceLock::new();
     PATHS.get_or_init(|| {
         let defaults = serde_json::to_value(RuntimeParams::default()).expect("RuntimeParams serializes");
@@ -378,6 +449,13 @@ mod tests {
         let base = "active cyan magenta scale yellow";
         let morph = "active developer_exhaustion gamma_factor gamma_factor_blue gamma_factor_fast gamma_factor_green gamma_factor_red gamma_factor_slow";
         let glare = "active blur percent roughness";
+        // Grouped, but no file holds them.
+        let unsaved = [
+            list("enlarger", "c_filter_neutral lens_blur m_filter_neutral normalize_print_exposure y_filter_neutral"),
+            list("film_render.glare", glare),
+            list("film_render.grain", "monochrome"),
+            list("io.input_gamut_compress", "center"),
+        ];
         let expected = [
             (Group::Paper, vec![list("lab_scan", "active scanner"), list("io", "scan_film")]),
             (
@@ -387,8 +465,8 @@ mod tests {
                     list("camera.diffusion_filter", diffusion),
                     list(
                         "enlarger",
-                        "c_filter_neutral illuminant lens_blur m_filter_neutral m_filter_shift normalize_print_exposure preflash_exposure \
-                         preflash_m_filter_shift preflash_y_filter_shift print_exposure print_exposure_compensation y_filter_neutral y_filter_shift",
+                        "illuminant m_filter_shift preflash_exposure preflash_m_filter_shift preflash_y_filter_shift print_exposure \
+                         print_exposure_compensation y_filter_shift",
                     ),
                     list("enlarger.diffusion_filter", diffusion),
                     list("film_render", "development_time"),
@@ -399,10 +477,9 @@ mod tests {
                         "active amount diffusion_size_um diffusion_tail_um diffusion_tail_weight gamma_interlayer_b_to_rg gamma_interlayer_g_to_rb \
                          gamma_interlayer_r_to_gb gamma_samelayer_rgb inhibition_interlayer inhibition_samelayer langmuir_donor_k_rgb langmuir_receiver_k_rgb",
                     ),
-                    list("film_render.glare", glare),
                     list(
                         "film_render.grain",
-                        "active amount blur blur_dye_clouds_um clump_range clumping density_min luma_grain micro_structure monochrome \
+                        "active amount blur blur_dye_clouds_um clump_range clumping density_min luma_grain micro_structure \
                          mult_usm_amount mult_usm_sigma particle_scale_sublayers rms_granularity sparkle uniformity",
                     ),
                     list(
@@ -431,7 +508,7 @@ mod tests {
                         "scanner",
                         "black_correction black_level chroma_noise_radius_um chroma_noise_reduction lens_blur unsharp_mask white_correction white_level",
                     ),
-                    list("io.input_gamut_compress", "algorithm boundary center hull_detail knee"),
+                    list("io.input_gamut_compress", "algorithm boundary hull_detail knee"),
                     list("io.output_gamut_compress", "algorithm knee lightness_compression"),
                     list("settings", "apply_hanatos2025_adaptation_surface apply_hanatos2025_adaptation_window rgb_to_raw_method spectral_gaussian_blur use_cat16"),
                 ],
@@ -451,7 +528,13 @@ mod tests {
             actual.sort();
             assert_eq!(actual, expected, "{group:?}");
         }
-        // And what no group holds is exactly what applying keeps.
+        let mut unsaved: Vec<String> = unsaved.into_iter().flatten().collect();
+        let mut not_in_a_file: Vec<String> =
+            grouped_paths().iter().filter(|p| !carried_paths().contains(p)).map(|(path, _)| path.clone()).collect();
+        unsaved.sort();
+        not_in_a_file.sort();
+        assert_eq!(not_in_a_file, unsaved);
+        // And what no group takes in is exactly what applying keeps.
         let defaults = serde_json::to_value(RuntimeParams::default()).unwrap();
         let mut leaves = Vec::new();
         crate::presets::leaves(&defaults, String::new(), &mut leaves);
@@ -501,5 +584,13 @@ mod tests {
         {
             assert_eq!(border(&value), None, "{value}");
         }
+    }
+
+    #[test]
+    fn entries_that_come_down_to_one_setting_are_named_once() {
+        let only = Pick::Only(vec!["vignette".into(), "vignette.amount".into()]);
+        let mut selection = Selection { vignette: Some(only), ..Default::default() };
+        selection.drop_without_effect(&RuntimeParams::default(), false);
+        assert_eq!(selection.vignette, Some(Pick::Only(vec!["vignette.amount".into()])));
     }
 }
