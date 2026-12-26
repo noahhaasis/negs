@@ -75,10 +75,14 @@ import dev.negs.app.Choice
 import dev.negs.app.ColorFilters
 import dev.negs.app.Control
 import dev.negs.app.Controls
+import android.os.SystemClock
 import dev.negs.app.Editor
 import dev.negs.app.ExposureOffset
 import dev.negs.app.Group
+import dev.negs.app.HapticKind
 import dev.negs.app.HelpTexts
+import dev.negs.app.SliderHapticTracker
+import dev.negs.app.rememberHaptics
 import dev.negs.app.MatchNote
 import dev.negs.app.MatchSwitch
 import dev.negs.app.Section
@@ -250,8 +254,9 @@ object Inspector {
         showHelp: (String, String) -> Unit, toggle: () -> Unit,
     ) {
         val title = tr(group.title)
+        val haptic = rememberHaptics()
         Row(
-            Modifier.fillMaxWidth().clickable(onClick = toggle).padding(horizontal = 14.dp, vertical = 2.dp),
+            Modifier.fillMaxWidth().clickable { haptic(HapticKind.Tick); toggle() }.padding(horizontal = 14.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = Palette.faint, modifier = Modifier.size(18.dp))
@@ -262,7 +267,10 @@ object Inspector {
             if (enable != null) {
                 Switch(
                     checked = editor.get(enable).bool() == true, enabled = enabled,
-                    onCheckedChange = { editor.set(enable, it.json()) },
+                    onCheckedChange = { on ->
+                        haptic(if (on) HapticKind.ToggleOn else HapticKind.ToggleOff)
+                        editor.set(enable, on.json())
+                    },
                     colors = switchColors(),
                 )
             } else Spacer(Modifier.height(48.dp))
@@ -278,12 +286,15 @@ object Inspector {
     @Composable
     private fun ControlRow(editor: Editor, c: Control, enabled: Boolean, showHelp: (String, String) -> Unit) {
         val help = c.helpText(matched = editor.matchActive())
+        val haptic = rememberHaptics()
         when (c) {
             is Slider -> {
                 val vignetteActive = c.path !in VIGNETTE_SHAPE_PATHS || abs(editor.get("vignette.amount").number() ?: 0.0) > 1e-6
+                val defaultNum = editor.defaultValue(c.path).number()
                 SliderRow(
-                    tr(c.label), editor.get(c.path).number() ?: editor.defaultValue(c.path).number() ?: c.min,
+                    tr(c.label), editor.get(c.path).number() ?: defaultNum ?: c.min,
                     c.min, c.max, c.step, enabled && vignetteActive, editor.isModified(c.path),
+                    defaultValue = defaultNum,
                     help = help, showHelp = showHelp,
                     onReset = { editor.defaultValue(c.path)?.let { editor.set(c.path, it) } },
                     onChange = { v, moving -> editor.set(c.path, v.json(), moving) },
@@ -292,12 +303,14 @@ object Inspector {
             }
             is StockLane -> {
                 val defaults = editor.stockDefaults(c.path)
+                val defaultNum = defaults.getOrNull(c.index)
                 SliderRow(
                     tr(if (editor.filmIsBW()) c.bw ?: c.label else c.label),
                     editor.stockValues(c.path).getOrNull(c.index) ?: 0.0, c.min, c.max, c.step, enabled,
                     editor.get(c.path) != null,
+                    defaultValue = defaultNum,
                     help = help, showHelp = showHelp,
-                    onReset = { defaults.getOrNull(c.index)?.let { editor.setStock(c.path, c.index, it, false) } },
+                    onReset = { defaultNum?.let { editor.setStock(c.path, c.index, it, false) } },
                     onChange = { v, moving -> editor.setStock(c.path, c.index, v, moving) },
                     onDone = editor::settle,
                 )
@@ -305,7 +318,7 @@ object Inspector {
             is Toggle -> SwitchRow(tr(c.label), editor.get(c.path).bool() == true, enabled, help, showHelp) { editor.set(c.path, it.json()) }
             is Choice -> ChoiceRow(tr(c.label), editor.get(c.path).text() ?: "", c.options, enabled, help, showHelp) { editor.set(c.path, it.json()) }
             is Action -> Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = editor::balancePrint, enabled = enabled && !editor.balancing) {
+                OutlinedButton(onClick = { haptic(HapticKind.Tick); editor.balancePrint() }, enabled = enabled && !editor.balancing) {
                     Text(if (editor.balancing) tr("Balancing…") else tr(c.label), color = Palette.fg)
                 }
                 Spacer(Modifier.width(4.dp))
@@ -316,6 +329,7 @@ object Inspector {
             is MatchSwitch -> SwitchRow(tr(c.label), editor.match != null, enabled, help, showHelp) { editor.setMatch(it) }
             is ExposureOffset -> SliderRow(
                 tr(c.label), editor.exposureOffset(), -3.0, 3.0, 0.05, enabled, modified(editor, c),
+                defaultValue = 0.0,
                 help = help, showHelp = showHelp,
                 onReset = { editor.setExposureOffset(0.0, false) },
                 onChange = { v, moving -> editor.setExposureOffset(v, moving) },
@@ -329,9 +343,17 @@ object Inspector {
     @Composable
     private fun SliderRow(
         label: String, value: Double, min: Double, max: Double, step: Double, enabled: Boolean, modified: Boolean,
+        defaultValue: Double? = null,
         help: String? = null, showHelp: ((String, String) -> Unit)? = null,
         onReset: () -> Unit, onChange: (Double, Boolean) -> Unit, onDone: () -> Unit, resettable: Boolean = true,
     ) {
+        val haptic = rememberHaptics()
+        val tracker = remember(min, max, step, defaultValue) { SliderHapticTracker(min, max, step, defaultValue) }
+        val resetWithHaptic = {
+            haptic(HapticKind.Detent)
+            defaultValue?.let(tracker::sync)
+            onReset()
+        }
         Column(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f)) {
             // A fixed height, and Reset's slot kept while hidden, so the first
             // change doesn't grow the row or slide the value along.
@@ -341,7 +363,7 @@ object Inspector {
                     Text(
                         label, color = if (modified) Palette.fg else Palette.muted, fontSize = 13.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false).combinedClickable(onClick = {}, onDoubleClick = onReset),
+                        modifier = Modifier.weight(1f, fill = false).combinedClickable(onClick = {}, onDoubleClick = resetWithHaptic),
                     )
                     if (help != null && showHelp != null) HelpIcon(label, help, showHelp)
                 }
@@ -353,15 +375,22 @@ object Inspector {
                     Text(
                         tr("Reset"), color = Palette.faint, fontSize = 11.sp, lineHeight = 14.sp,
                         modifier = Modifier.alpha(if (modified && enabled) 1f else 0f)
-                            .clickable(enabled = modified && enabled, onClick = onReset)
+                            .clickable(enabled = modified && enabled, onClick = resetWithHaptic)
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                     )
                 }
             }
             Slider(
                 value = value.toFloat().coerceIn(min.toFloat(), max.toFloat()),
-                onValueChange = { onChange(Controls.snap(it.toDouble(), min, max, step), true) },
-                onValueChangeFinished = onDone,
+                onValueChange = { raw ->
+                    val snapped = Controls.snap(raw.toDouble(), min, max, step)
+                    tracker.onValue(snapped, SystemClock.uptimeMillis())?.let(haptic)
+                    onChange(snapped, true)
+                },
+                onValueChangeFinished = {
+                    tracker.sync(value)
+                    onDone()
+                },
                 valueRange = min.toFloat()..max.toFloat(),
                 enabled = enabled,
                 colors = SliderDefaults.colors(thumbColor = Palette.fg, activeTrackColor = Palette.accent, inactiveTrackColor = Palette.field),
@@ -376,12 +405,21 @@ object Inspector {
         help: String? = null, showHelp: ((String, String) -> Unit)? = null,
         onChange: (Boolean) -> Unit,
     ) {
+        val haptic = rememberHaptics()
         Row(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 Text(label, color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
                 if (help != null && showHelp != null) HelpIcon(label, help, showHelp)
             }
-            Switch(checked, onChange, enabled = enabled, colors = switchColors())
+            Switch(
+                checked,
+                onCheckedChange = { on ->
+                    haptic(if (on) HapticKind.ToggleOn else HapticKind.ToggleOff)
+                    onChange(on)
+                },
+                enabled = enabled,
+                colors = switchColors(),
+            )
         }
     }
 
@@ -392,6 +430,7 @@ object Inspector {
         onChange: (String) -> Unit,
     ) {
         var open by remember { mutableStateOf(false) }
+        val haptic = rememberHaptics()
         Row(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 Text(label, color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
@@ -401,7 +440,7 @@ object Inspector {
                 OutlinedButton(onClick = { open = true }, enabled = enabled) { Text(tr(Controls.optionTitle(value)), color = Palette.fg) }
                 DropdownMenu(open, onDismissRequest = { open = false }) {
                     options.forEach { option ->
-                        DropdownMenuItem(text = { Text(tr(Controls.optionTitle(option))) }, onClick = { onChange(option); open = false })
+                        DropdownMenuItem(text = { Text(tr(Controls.optionTitle(option))) }, onClick = { haptic(HapticKind.Tick); onChange(option); open = false })
                     }
                 }
             }
@@ -452,11 +491,12 @@ object Inspector {
 
     @Composable
     private fun Chip(label: String, selected: Boolean, enabled: Boolean, swatch: Color?, onClick: () -> Unit) {
+        val haptic = rememberHaptics()
         Row(
             Modifier.clip(RoundedCornerShape(14.dp))
                 .border(1.dp, if (selected) Palette.accent else Palette.line, RoundedCornerShape(14.dp))
                 .background(if (selected) Palette.accent.copy(alpha = .15f) else Palette.field)
-                .clickable(enabled = enabled, onClick = onClick)
+                .clickable(enabled = enabled) { haptic(HapticKind.Tick); onClick() }
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -736,9 +776,13 @@ object Inspector {
     private fun StockRow(editor: Editor, stock: Stock, choose: (Stock) -> Unit) {
         val selected = stock.id == (if (stock.paper) editor.edit.paper else editor.edit.film)
         val favorite = editor.isFavorite(stock)
+        val haptic = rememberHaptics()
         Row(
             Modifier.fillMaxWidth().height(40.dp)
-                .combinedClickable(onClick = { choose(stock) }, onLongClick = { editor.toggleFavorite(stock) })
+                .combinedClickable(
+                    onClick = { haptic(HapticKind.Tick); choose(stock) },
+                    onLongClick = { haptic(HapticKind.Detent); editor.toggleFavorite(stock) },
+                )
                 .background(if (selected) Palette.accent.copy(alpha = .15f) else Color.Transparent)
                 .padding(start = 14.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -751,7 +795,7 @@ object Inspector {
                 if (favorite) Icons.Default.Star else Icons.Default.StarBorder,
                 tr(if (favorite) "Remove {name} from favorites" else "Add {name} to favorites", "name" to stock.name),
                 tint = if (favorite) Palette.accent else Palette.faint,
-                modifier = Modifier.clip(CircleShape).clickable { editor.toggleFavorite(stock) }.padding(8.dp).size(18.dp),
+                modifier = Modifier.clip(CircleShape).clickable { haptic(HapticKind.Detent); editor.toggleFavorite(stock) }.padding(8.dp).size(18.dp),
             )
         }
     }
@@ -766,8 +810,12 @@ object Inspector {
         val wanted = editor.tileKey(stock)
         LaunchedEffect(wanted) { if (wanted != null) editor.wantThumbnail(stock, longSide) }
         val favorite = editor.isFavorite(stock)
+        val haptic = rememberHaptics()
         // Tap to choose; long press, or the star, to add to or remove from the favourites.
-        Column(modifier.combinedClickable(onClick = { choose(stock) }, onLongClick = { editor.toggleFavorite(stock) })) {
+        Column(modifier.combinedClickable(
+            onClick = { haptic(HapticKind.Tick); choose(stock) },
+            onLongClick = { haptic(HapticKind.Detent); editor.toggleFavorite(stock) },
+        )) {
             Box(
                 Modifier.fillMaxWidth().aspectRatio(1.3f).clip(RoundedCornerShape(5.dp)).background(Palette.field)
                     .then(if (selected) Modifier.border(2.dp, Palette.accent, RoundedCornerShape(5.dp)) else Modifier),
@@ -786,7 +834,7 @@ object Inspector {
                     if (favorite) Icons.Default.Star else Icons.Default.StarBorder,
                     tr(if (favorite) "Remove {name} from favorites" else "Add {name} to favorites", "name" to stock.name),
                     tint = if (favorite) Palette.accent else Color.White.copy(alpha = .7f),
-                    modifier = Modifier.align(Alignment.TopEnd).clickable { editor.toggleFavorite(stock) }
+                    modifier = Modifier.align(Alignment.TopEnd).clickable { haptic(HapticKind.Detent); editor.toggleFavorite(stock) }
                         .padding(3.dp).size(18.dp),
                 )
             }

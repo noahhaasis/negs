@@ -19,10 +19,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.negs.app.Editor
+import dev.negs.app.HapticKind
+import dev.negs.app.Haptics
 import dev.negs.app.I18n
+import dev.negs.app.rememberHaptics
 import dev.negs.app.tr
 
 /**
@@ -45,6 +49,14 @@ fun SettingsDialog(editor: Editor, onDismiss: () -> Unit) {
                 Column {
                     SwitchSetting(tr("Histogram"), editor.showHistogram, editor::chooseShowHistogram)
                     Hint(tr("Show a live RGB histogram over the photograph."))
+                }
+                Column {
+                    val view = LocalView.current
+                    SwitchSetting(tr("Haptic feedback"), editor.hapticsEnabled) { on ->
+                        editor.chooseHapticsEnabled(on)
+                        if (on) Haptics.perform(view, HapticKind.ToggleOn, enabled = true)
+                    }
+                    Hint(tr("Subtle tactile clicks on dials, slider detents, switches and completed exports."))
                 }
                 Column {
                     Text(tr("Fotufilm films"), color = Palette.fg, fontSize = 15.sp)
@@ -74,10 +86,15 @@ fun SettingsDialog(editor: Editor, onDismiss: () -> Unit) {
 
 @Composable
 private fun SwitchSetting(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    val haptic = rememberHaptics()
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(title, color = Palette.fg, fontSize = 15.sp, modifier = Modifier.weight(1f))
         Switch(
-            checked, onChange,
+            checked,
+            onCheckedChange = { on ->
+                haptic(if (on) HapticKind.ToggleOn else HapticKind.ToggleOff)
+                onChange(on)
+            },
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Palette.bg, checkedTrackColor = Palette.accent,
                 uncheckedThumbColor = Palette.muted, uncheckedTrackColor = Palette.field, uncheckedBorderColor = Palette.line,
@@ -88,9 +105,14 @@ private fun SwitchSetting(title: String, checked: Boolean, onChange: (Boolean) -
 
 @Composable
 private fun Radio(title: String, selected: Boolean, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick), verticalAlignment = Alignment.CenterVertically) {
+    val haptic = rememberHaptics()
+    val select = {
+        haptic(HapticKind.Tick)
+        onClick()
+    }
+    Row(Modifier.fillMaxWidth().clickable(onClick = select), verticalAlignment = Alignment.CenterVertically) {
         RadioButton(
-            selected = selected, onClick = onClick,
+            selected = selected, onClick = select,
             colors = RadioButtonDefaults.colors(selectedColor = Palette.accent, unselectedColor = Palette.muted),
         )
         Text(title, color = Palette.fg, fontSize = 14.sp)

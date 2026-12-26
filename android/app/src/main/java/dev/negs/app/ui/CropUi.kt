@@ -52,7 +52,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.negs.app.Crop
 import dev.negs.app.CropSession
+import android.os.SystemClock
+import dev.negs.app.DialHapticTracker
 import dev.negs.app.Editor
+import dev.negs.app.HapticKind
+import dev.negs.app.SliderHapticTracker
+import dev.negs.app.rememberHaptics
 import dev.negs.app.tr
 import dev.negs.app.Pt
 import kotlin.math.abs
@@ -71,6 +76,7 @@ fun CropOverlay(editor: Editor, session: CropSession, bitmap: Bitmap, topInset: 
     val density = LocalDensity.current.density
     val bitmapState = rememberUpdatedState(bitmap)
     val insetState = rememberUpdatedState(topInset)
+    val haptic = rememberHaptics()
     // Back while cropping cancels it, as Escape does on the web.
     androidx.activity.compose.BackHandler { editor.endCrop(false) }
     Canvas(
@@ -95,6 +101,7 @@ fun CropOverlay(editor: Editor, session: CropSession, bitmap: Bitmap, topInset: 
                 val start = session.shown
                 val at = down.position
                 session.dragging = true
+                haptic(HapticKind.GestureStart)
                 try {
                     while (true) {
                         val event = awaitPointerEvent()
@@ -120,6 +127,7 @@ fun CropOverlay(editor: Editor, session: CropSession, bitmap: Bitmap, topInset: 
                     }
                 } finally {
                     session.dragging = false
+                    haptic(HapticKind.GestureEnd)
                 }
             }
         },
@@ -147,11 +155,17 @@ fun StraightenDial(session: CropSession, modifier: Modifier) {
         var from by remember { mutableStateOf(0.0) }
         var moved by remember { mutableStateOf(0f) }
         val density = LocalDensity.current.density
+        val haptic = rememberHaptics()
+        val dialTracker = remember { DialHapticTracker(stepDeg = 1.0, majorEveryDeg = 15.0) }
         Canvas(
             Modifier.fillMaxWidth().height(24.dp)
                 .pointerInput(session) {
                     detectHorizontalDragGestures(
-                        onDragStart = { from = session.settings.angle; moved = 0f },
+                        onDragStart = {
+                            from = session.settings.angle
+                            moved = 0f
+                            dialTracker.sync(from)
+                        },
                         onDragEnd = { session.endStraighten() },
                         onDragCancel = { session.endStraighten() },
                     ) { change, dx ->
@@ -159,11 +173,18 @@ fun StraightenDial(session: CropSession, modifier: Modifier) {
                         moved += dx
                         var next = from - moved / density / 7
                         if (abs(next) < 0.4) next = 0.0
+                        next = next.coerceIn(-45.0, 45.0)
+                        dialTracker.onAngle(next, SystemClock.uptimeMillis())?.let(haptic)
                         session.straighten(next)
                     }
                 }
                 .pointerInput(session) {
-                    detectTapGestures(onDoubleTap = { session.straighten(0.0); session.endStraighten() })
+                    detectTapGestures(onDoubleTap = {
+                        haptic(HapticKind.Detent)
+                        dialTracker.sync(0.0)
+                        session.straighten(0.0)
+                        session.endStraighten()
+                    })
                 },
         ) {
             val dw = size.width
@@ -184,6 +205,8 @@ fun StraightenDial(session: CropSession, modifier: Modifier) {
 @Composable
 fun CropInspector(editor: Editor, session: CropSession, modifier: Modifier) {
     val s = session.settings
+    val haptic = rememberHaptics()
+    val angleTracker = remember { SliderHapticTracker(min = -45.0, max = 45.0, step = 0.1, detent = 0.0) }
     LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -193,7 +216,7 @@ fun CropInspector(editor: Editor, session: CropSession, modifier: Modifier) {
                     OutlinedButton(onClick = { open = true }) { Text(tr(Crop.ASPECTS.first { it.first == s.aspect }.second), color = Palette.fg) }
                     DropdownMenu(open, onDismissRequest = { open = false }) {
                         Crop.ASPECTS.forEach { (id, title) ->
-                            DropdownMenuItem(text = { Text(tr(title)) }, onClick = { session.choose(id); open = false })
+                            DropdownMenuItem(text = { Text(tr(title)) }, onClick = { haptic(HapticKind.Tick); session.choose(id); open = false })
                         }
                     }
                 }
@@ -213,7 +236,7 @@ fun CropInspector(editor: Editor, session: CropSession, modifier: Modifier) {
                 listOf(tr("Landscape") to false, tr("Portrait") to true).forEach { (label, value) ->
                     val on = portrait == value && !fixed
                     OutlinedButton(
-                        onClick = { session.orient(value) }, enabled = !fixed, modifier = Modifier.weight(1f),
+                        onClick = { haptic(HapticKind.Tick); session.orient(value) }, enabled = !fixed, modifier = Modifier.weight(1f),
                         border = androidx.compose.foundation.BorderStroke(1.dp, if (on) Palette.accent else Palette.line),
                     ) { Text(label, color = if (on) Palette.accent else Palette.fg) }
                 }
@@ -232,14 +255,26 @@ fun CropInspector(editor: Editor, session: CropSession, modifier: Modifier) {
                     Text(
                         tr("Reset"), color = Palette.faint, fontSize = 11.sp, lineHeight = 14.sp,
                         modifier = Modifier.alpha(if (modified) 1f else 0f)
-                            .clickable(enabled = modified) { session.straighten(0.0); session.endStraighten() }
+                            .clickable(enabled = modified) {
+                                haptic(HapticKind.Detent)
+                                angleTracker.sync(0.0)
+                                session.straighten(0.0)
+                                session.endStraighten()
+                            }
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                     )
                 }
                 Slider(
                     value = s.angle.toFloat(), valueRange = -45f..45f,
-                    onValueChange = { session.straighten(it.toDouble()) },
-                    onValueChangeFinished = { session.endStraighten() },
+                    onValueChange = {
+                        val next = it.toDouble()
+                        angleTracker.onValue(next, SystemClock.uptimeMillis())?.let(haptic)
+                        session.straighten(next)
+                    },
+                    onValueChangeFinished = {
+                        angleTracker.sync(s.angle)
+                        session.endStraighten()
+                    },
                     colors = SliderDefaults.colors(thumbColor = Palette.fg, activeTrackColor = Palette.accent, inactiveTrackColor = Palette.field),
                     modifier = Modifier.height(32.dp),
                 )
@@ -252,7 +287,7 @@ fun CropInspector(editor: Editor, session: CropSession, modifier: Modifier) {
                 Text(size?.let { "${it.first} × ${it.second} px" } ?: "", color = Palette.fg, fontSize = 13.sp)
             }
         }
-        item { OutlinedButton(onClick = session::reset, modifier = Modifier.fillMaxWidth()) { Text(tr("Reset Crop"), color = Palette.fg) } }
+        item { OutlinedButton(onClick = { haptic(HapticKind.Detent); angleTracker.sync(0.0); session.reset() }, modifier = Modifier.fillMaxWidth()) { Text(tr("Reset Crop"), color = Palette.fg) } }
         item {
             Text(
                 tr("Drag corners or edges to resize, or drag inside to move. Drag the dial below the photograph to level it. Borders are added after cropping."),

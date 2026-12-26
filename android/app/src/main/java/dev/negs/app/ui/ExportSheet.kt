@@ -44,7 +44,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.negs.app.BorderLayout
+import android.os.SystemClock
 import dev.negs.app.Editor
+import dev.negs.app.HapticKind
+import dev.negs.app.SliderHapticTracker
+import dev.negs.app.rememberHaptics
 import dev.negs.app.ExportColorSpace
 import dev.negs.app.ExportFormat
 import dev.negs.app.tr
@@ -135,12 +139,16 @@ fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
                             style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                         )
                     }
+                    val qualityTracker = remember { SliderHapticTracker(min = 60.0, max = 100.0, step = 1.0, detent = 92.0) }
+                    val haptic = rememberHaptics()
                     Slider(
                         value = opts.jpegQuality.toFloat().coerceIn(60f, 100f),
                         onValueChange = { v ->
                             val q = v.roundToInt().coerceIn(60, 100)
+                            qualityTracker.onValue(q.toDouble(), SystemClock.uptimeMillis())?.let(haptic)
                             editor.updateExportOptions { it.copy(jpegQuality = q) }
                         },
+                        onValueChangeFinished = { qualityTracker.sync(opts.jpegQuality.toDouble()) },
                         valueRange = 60f..100f,
                         colors = SliderDefaults.colors(
                             thumbColor = Palette.fg,
@@ -236,11 +244,15 @@ fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
             }
 
             // EXIF metadata
+            val haptic = rememberHaptics()
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("Keep EXIF metadata"), color = Palette.fg, fontSize = 14.sp, modifier = Modifier.weight(1f))
                 Switch(
                     checked = opts.copyMetadata,
-                    onCheckedChange = { keep -> editor.updateExportOptions { it.copy(copyMetadata = keep) } },
+                    onCheckedChange = { keep ->
+                        haptic(if (keep) HapticKind.ToggleOn else HapticKind.ToggleOff)
+                        editor.updateExportOptions { it.copy(copyMetadata = keep) }
+                    },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Palette.bg,
                         checkedTrackColor = Palette.accent,
@@ -254,6 +266,7 @@ fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
             // Primary Export button
             Button(
                 onClick = {
+                    haptic(HapticKind.Tick)
                     onDismiss()
                     editor.export()
                 },
@@ -276,12 +289,13 @@ private fun SectionLabel(text: String) {
 @Composable
 private fun SegmentChip(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val shape = RoundedCornerShape(10.dp)
+    val haptic = rememberHaptics()
     Box(
         modifier
             .clip(shape)
             .border(1.dp, if (selected) Palette.accent else Palette.line, shape)
             .background(if (selected) Palette.accent.copy(alpha = 0.18f) else Palette.field)
-            .clickable(onClick = onClick)
+            .clickable { haptic(HapticKind.Tick); onClick() }
             .padding(horizontal = 8.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -298,12 +312,13 @@ private fun SegmentChip(label: String, selected: Boolean, modifier: Modifier = M
 @Composable
 private fun ChoiceChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val shape = RoundedCornerShape(14.dp)
+    val haptic = rememberHaptics()
     Box(
         Modifier
             .clip(shape)
             .border(1.dp, if (selected) Palette.accent else Palette.line, shape)
             .background(if (selected) Palette.accent.copy(alpha = 0.18f) else Palette.field)
-            .clickable(onClick = onClick)
+            .clickable { haptic(HapticKind.Tick); onClick() }
             .padding(horizontal = 12.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center,
     ) {

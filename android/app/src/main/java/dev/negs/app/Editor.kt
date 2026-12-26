@@ -87,6 +87,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
     var canUndo by mutableStateOf(false); private set
     var canRedo by mutableStateOf(false); private set
     var showHistogram by mutableStateOf(prefs.getBoolean("histogram", false)); private set
+    var hapticsEnabled by mutableStateOf(prefs.getBoolean("haptics", true)); private set
     var histogram by mutableStateOf<RgbHistogram?>(null); private set
     /** ⋮ › Show advanced controls, remembered across launches (web `advanced`). */
     var advanced by mutableStateOf(prefs.getBoolean("advanced", false)); private set
@@ -1264,6 +1265,11 @@ class Editor(app: Application) : AndroidViewModel(app) {
     }
 
     // ---- Histogram -------------------------------------------------------------
+
+    fun chooseHapticsEnabled(on: Boolean) {
+        hapticsEnabled = on
+        prefs.edit().putBoolean("haptics", on).apply()
+    }
 
     fun chooseShowHistogram(on: Boolean) {
         showHistogram = on

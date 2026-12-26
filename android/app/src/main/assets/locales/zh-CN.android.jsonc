@@ -141,6 +141,8 @@
     "在你的照片上预览每种胶片和相纸。关闭时，胶片与相纸页只按名称列出，Negs 占用的内存更少。",
   "Histogram": "直方图",
   "Show a live RGB histogram over the photograph.": "在照片上方显示实时 RGB 直方图。",
+  "Haptic feedback": "触感反馈",
+  "Subtle tactile clicks on dials, slider detents, switches and completed exports.": "在拨盘、滑块默认刻度、开关和导出完成时提供细腻的触感反馈。",
   "The interface language.": "界面语言。",
   "Free software by Noah Haasis, distributed under GPL-3.0. Based on spektrafilm by Andrea Volpato and spektrafilm-rs by turbasvin.":
     "由 Noah Haasis 开发的自由软件，基于 GPL-3.0 协议发布。基于 Andrea Volpato 的 spektrafilm 与 turbasvin 的 spektrafilm-rs。",

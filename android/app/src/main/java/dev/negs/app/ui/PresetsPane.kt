@@ -65,6 +65,8 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.negs.app.Editor
+import dev.negs.app.HapticKind
+import dev.negs.app.rememberHaptics
 import dev.negs.app.PresetFile
 import dev.negs.app.PresetName
 import dev.negs.app.PresetStatus
@@ -79,6 +81,7 @@ import dev.negs.app.tr
 @Composable
 fun PresetsPane(editor: Editor, modifier: Modifier) {
     val context = LocalContext.current
+    val haptic = rememberHaptics()
     val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         editor.importPresets(uris)
     }
@@ -152,6 +155,7 @@ fun PresetsPane(editor: Editor, modifier: Modifier) {
             confirm = tr(if (n.preset == null) "Save" else "Rename"),
             problem = { editor.presetNameProblem(it, n.preset) },
             onDone = { name ->
+                haptic(HapticKind.Confirm)
                 if (n.preset == null) editor.newPreset(name)
                 else if (name != n.preset.name) editor.renamePreset(n.preset, name)
                 naming = null
@@ -164,7 +168,7 @@ fun PresetsPane(editor: Editor, modifier: Modifier) {
             onDismissRequest = { deleting = null },
             title = { Text(tr("Delete “{name}”?", "name" to preset.name)) },
             text = { Text(tr("The preset is removed from Negs. The photo you’re editing keeps its settings.")) },
-            confirmButton = { TextButton(onClick = { editor.deletePreset(preset); deleting = null }) { Text(tr("Delete"), color = Palette.danger) } },
+            confirmButton = { TextButton(onClick = { haptic(HapticKind.Detent); editor.deletePreset(preset); deleting = null }) { Text(tr("Delete"), color = Palette.danger) } },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text(tr("Cancel"), color = Palette.fg) } },
             containerColor = Palette.panel,
         )
@@ -191,12 +195,16 @@ private fun PresetTile(
     var menu by remember { mutableStateOf(false) }
     val index = editor.presets.indexOf(preset)
     val catalog = editor.catalog
+    val haptic = rememberHaptics()
 
     Column(
         modifier.combinedClickable(
             enabled = editor.canChangePresets,
-            onClick = { if (valid != null) editor.applyPreset(preset) else menu = true },
-            onLongClick = { menu = true },
+            onClick = {
+                haptic(HapticKind.Tick)
+                if (valid != null) editor.applyPreset(preset) else menu = true
+            },
+            onLongClick = { haptic(HapticKind.LongPress); menu = true },
         ),
     ) {
         Box(

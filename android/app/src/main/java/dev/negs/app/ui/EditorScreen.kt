@@ -83,7 +83,10 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.negs.app.Editor
+import dev.negs.app.HapticKind
+import dev.negs.app.LocalHapticsEnabled
 import dev.negs.app.number
+import dev.negs.app.rememberHaptics
 import dev.negs.app.tr
 
 /**
@@ -123,7 +126,17 @@ fun EditorScreen(editor: Editor) {
         }
     }
 
-    androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides Palette.fg) {
+    androidx.compose.runtime.CompositionLocalProvider(
+        androidx.compose.material3.LocalContentColor provides Palette.fg,
+        LocalHapticsEnabled provides editor.hapticsEnabled,
+    ) {
+        val haptic = rememberHaptics()
+        LaunchedEffect(editor.message) {
+            val msg = editor.message ?: return@LaunchedEffect
+            if (!editor.exporting && !msg.text.endsWith("…")) {
+                haptic(if (msg.error) HapticKind.Reject else HapticKind.Confirm)
+            }
+        }
         BoxWithConstraints(Modifier.fillMaxSize().background(Palette.bg)) {
             // The web app's query: the sheet only where a column beside the
             // photograph doesn't fit (web/app.js SHEET).
@@ -230,28 +243,36 @@ private fun TopBar(
     var settings by remember { mutableStateOf(false) }
     var about by remember { mutableStateOf(false) }
     var exportSheet by remember { mutableStateOf(false) }
+    val haptic = rememberHaptics()
 
     Row(modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         ToolButton(onClick = open) { Icon(Icons.Default.FileOpen, tr("Open photo"), modifier = Modifier.size(20.dp)) }
         if (editor.photo != null) {
-            ToolButton(onClick = editor::undo, enabled = editor.canUndo) {
+            ToolButton(onClick = { haptic(HapticKind.Tick); editor.undo() }, enabled = editor.canUndo) {
                 Icon(
                     Icons.AutoMirrored.Filled.Undo, tr("Undo"),
                     tint = if (editor.canUndo) Palette.fg else Palette.faint.copy(alpha = 0.4f),
                     modifier = Modifier.size(20.dp),
                 )
             }
-            ToolButton(onClick = editor::redo, enabled = editor.canRedo) {
+            ToolButton(onClick = { haptic(HapticKind.Tick); editor.redo() }, enabled = editor.canRedo) {
                 Icon(
                     Icons.AutoMirrored.Filled.Redo, tr("Redo"),
                     tint = if (editor.canRedo) Palette.fg else Palette.faint.copy(alpha = 0.4f),
                     modifier = Modifier.size(20.dp),
                 )
             }
-            ToolButton(onClick = editor::beginCrop) {
+            ToolButton(onClick = { haptic(HapticKind.Tick); editor.beginCrop() }) {
                 Icon(Icons.Default.Crop, tr("Crop and straighten"), modifier = Modifier.size(20.dp))
             }
-            ToolButton(onClick = editor::toggleOriginal, active = editor.showingOriginal) {
+            ToolButton(
+                onClick = {
+                    val next = !editor.showingOriginal
+                    haptic(if (next) HapticKind.ToggleOn else HapticKind.ToggleOff)
+                    editor.toggleOriginal()
+                },
+                active = editor.showingOriginal,
+            ) {
                 Icon(
                     Icons.Default.Compare, tr("Show Original"),
                     tint = if (editor.showingOriginal) Palette.accent else Palette.muted,
@@ -296,7 +317,7 @@ private fun TopBar(
                     text = { Text(tr(if (editor.advanced) "Hide advanced controls" else "Show advanced controls")) },
                     onClick = { editor.chooseAdvanced(!editor.advanced); menu = false },
                 )
-                DropdownMenuItem(text = { Text(tr("Reset adjustments")) }, onClick = { editor.resetAdjustments(); menu = false })
+                DropdownMenuItem(text = { Text(tr("Reset adjustments")) }, onClick = { haptic(HapticKind.Detent); editor.resetAdjustments(); menu = false })
                 DropdownMenuItem(
                     text = { Text(tr("Export LUT…")) }, enabled = editor.catalog != null,
                     onClick = { menu = false; exportLut() },
@@ -315,12 +336,13 @@ private fun TopBar(
 @Composable
 private fun CropBar(editor: Editor, modifier: Modifier) {
     val flipped = editor.cropSession?.flip == true
+    val haptic = rememberHaptics()
     Row(modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedButton(onClick = { editor.endCrop(false) }) { Text(tr("Cancel"), color = Palette.fg) }
+        OutlinedButton(onClick = { haptic(HapticKind.Tick); editor.endCrop(false) }) { Text(tr("Cancel"), color = Palette.fg) }
         Spacer(Modifier.weight(1f))
-        ToolButton(onClick = { editor.rotate(-1) }) { Icon(Icons.AutoMirrored.Filled.RotateLeft, tr("Rotate counterclockwise"), modifier = Modifier.size(20.dp)) }
-        ToolButton(onClick = { editor.rotate(1) }) { Icon(Icons.AutoMirrored.Filled.RotateRight, tr("Rotate clockwise"), modifier = Modifier.size(20.dp)) }
-        ToolButton(onClick = editor::toggleFlip, active = flipped) {
+        ToolButton(onClick = { haptic(HapticKind.Tick); editor.rotate(-1) }) { Icon(Icons.AutoMirrored.Filled.RotateLeft, tr("Rotate counterclockwise"), modifier = Modifier.size(20.dp)) }
+        ToolButton(onClick = { haptic(HapticKind.Tick); editor.rotate(1) }) { Icon(Icons.AutoMirrored.Filled.RotateRight, tr("Rotate clockwise"), modifier = Modifier.size(20.dp)) }
+        ToolButton(onClick = { haptic(HapticKind.Tick); editor.toggleFlip() }, active = flipped) {
             Icon(
                 Icons.Default.Flip, tr("Flip horizontal"),
                 tint = if (flipped) Palette.accent else Palette.fg,
@@ -329,7 +351,7 @@ private fun CropBar(editor: Editor, modifier: Modifier) {
         }
         Spacer(Modifier.weight(1f))
         Button(
-            onClick = { editor.endCrop(true) },
+            onClick = { haptic(HapticKind.Confirm); editor.endCrop(true) },
             colors = ButtonDefaults.buttonColors(containerColor = Palette.accent, contentColor = Palette.bg),
         ) { Text(tr("Done")) }
     }
@@ -445,6 +467,7 @@ private fun PhotoView(editor: Editor, modifier: Modifier) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    val haptic = rememberHaptics()
     LaunchedEffect(editor.photo) { scale = 1f; offset = Offset.Zero }
     LaunchedEffect(canvasSize, scale) {
         if (canvasSize.width > 0 && canvasSize.height > 0) {
@@ -461,13 +484,20 @@ private fun PhotoView(editor: Editor, modifier: Modifier) {
         modifier
             .pointerInput(Unit) {
                 detectTransformGestures { _, pan, zoom, _ ->
+                    val prev = scale
                     scale = (scale * zoom).coerceIn(1f, 8f)
+                    if (prev > 1.02f && scale == 1f) haptic(HapticKind.GestureEnd)
                     offset = if (scale == 1f) Offset.Zero else offset + pan
                 }
             }
             .pointerInput(Unit) {
                 detectTapGestures(onDoubleTap = { at ->
-                    if (scale > 1f) { scale = 1f; offset = Offset.Zero } else {
+                    if (scale > 1f) {
+                        haptic(HapticKind.GestureEnd)
+                        scale = 1f
+                        offset = Offset.Zero
+                    } else {
+                        haptic(HapticKind.GestureStart)
                         scale = 3f
                         offset = (Offset(size.width / 2f, size.height / 2f) - at) * 2f
                     }
@@ -508,6 +538,7 @@ private enum class Snap { Low, Mid, High }
 private fun Sheet(editor: Editor, snapState: MutableState<Snap>, tab: MutableState<String>) {
     var snap by snapState
     var dragged by remember { mutableFloatStateOf(0f) }
+    val haptic = rememberHaptics()
     BoxWithConstraints {
         val screen = maxHeight
         val density = LocalDensity.current
@@ -525,7 +556,10 @@ private fun Sheet(editor: Editor, snapState: MutableState<Snap>, tab: MutableSta
                 Box(
                     Modifier.fillMaxWidth().height(22.dp)
                         .pointerInput(Unit) {
-                            detectTapGestures { snap = Snap.entries[(snap.ordinal + 1) % Snap.entries.size] }
+                            detectTapGestures {
+                                haptic(HapticKind.Tick)
+                                snap = Snap.entries[(snap.ordinal + 1) % Snap.entries.size]
+                            }
                         }
                         .pointerInput(Unit) {
                             detectVerticalDragGestures(
@@ -536,7 +570,9 @@ private fun Sheet(editor: Editor, snapState: MutableState<Snap>, tab: MutableSta
                                             when (s) { Snap.Low -> tabsOnly; Snap.Mid -> screen * 0.45f; Snap.High -> screen * 0.8f }.toPx()
                                         }
                                     }
-                                    snap = heights.minBy { kotlin.math.abs(it.value - now) }.key
+                                    val next = heights.minBy { kotlin.math.abs(it.value - now) }.key
+                                    if (next != snap) haptic(HapticKind.Tick)
+                                    snap = next
                                     dragged = 0f
                                 },
                             ) { _, dy -> dragged += dy }
@@ -561,6 +597,7 @@ private fun ColumnScope.InspectorBody(editor: Editor, tab: MutableState<String>,
         return
     }
     val tabs = Inspector.tabs(editor)
+    val haptic = rememberHaptics()
     if (tab.value !in tabs) tab.value = "Stock"
     ScrollableTabRow(
         selectedTabIndex = tabs.indexOf(tab.value).coerceAtLeast(0),
@@ -570,7 +607,10 @@ private fun ColumnScope.InspectorBody(editor: Editor, tab: MutableState<String>,
         tabs.forEach { t ->
             Tab(
                 selected = t == tab.value,
-                onClick = { onTab(t) },
+                onClick = {
+                    if (t != tab.value) haptic(HapticKind.Tick)
+                    onTab(t)
+                },
                 text = { Text(tr(t), color = if (t == tab.value) Palette.fg else Palette.muted) },
             )
         }
