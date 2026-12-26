@@ -16,7 +16,6 @@ use negs_app::inspector_view::{
     RowAction, RowId, RowView, SliderValue, Track, When, schema,
 };
 use negs_app::model::{Model, Pane, dirty};
-use negs_app::negative::Pick;
 use negs_app::session::SCOPE_HEIGHTS;
 use negs_app::state;
 use negs_app::theme::DISABLED_OPACITY;
@@ -31,8 +30,8 @@ use crate::widgets::controls::{
     BORDER_COLOR_PRESETS, GUTTER, border_color_hsla, render_actions_row,
     render_balance_print_row, render_border_styles_row, render_choice_row, render_color_row,
     render_edit_dot, render_flat_field_row, render_group_header, render_longest_side_row,
-    render_more_row, render_note_row, render_photograph_row, render_section_header,
-    render_toggle_row, render_word_button, word_button_nudge,
+    render_more_row, render_note_row, render_photograph_row, render_picker_button,
+    render_section_header, render_toggle_row, render_word_button, word_button_nudge,
 };
 use crate::widgets::scopes::{
     ScopeHeightDrag, ScopesCache, render_scopes, scopes_total_height,
@@ -230,13 +229,13 @@ pub fn apply_model_effect(model: &mut Model, effect: Effect) -> Option<Effect> {
         Effect::ClearFlatField => model.clear_flat_field(),
         Effect::Negative(action) => match action {
             NegativeAction::FindAgain => model.redetect_negative_base(),
-            NegativeAction::Pick(Pick::Base) => model.begin_negative_pick(Pick::Base),
+            NegativeAction::Pick(pick) => model.begin_negative_pick(pick),
             NegativeAction::CropToPicture => model.crop_to_picture(),
             NegativeAction::AutoPrint => model.auto_print_negative(),
-            NegativeAction::Pick(Pick::Neutral) => model.begin_negative_pick(Pick::Neutral),
             NegativeAction::UseForRoll => model.use_negative_for_roll(),
             NegativeAction::RollFiltration => model.use_roll_filtration(),
         },
+        Effect::PickWhiteBalance => model.toggle_white_balance_pick(),
         Effect::ToneGraphChannel(channel) => {
             model.prefs.tone_graph_channel = channel.into();
             model.prefs.save();
@@ -616,7 +615,6 @@ fn focus_shape(row: &RowView) -> (bool, usize) {
             | Kind::Toggle(..)
             | Kind::MatchBrightness
             | Kind::BorderToggle(..)
-            | Kind::Choice(..)
             | Kind::FilmFormat
             | Kind::PreviewSpace
             | Kind::SizeMode
@@ -626,6 +624,8 @@ fn focus_shape(row: &RowView) -> (bool, usize) {
             | Kind::Color(_)
             | Kind::BalancePrint(..),
         ) => (row.enabled, 0),
+        // A choice, and its picker where it has one (white balance).
+        Some(Kind::Choice(..)) => (row.enabled, row.buttons.len()),
         Some(Kind::Actions(buttons)) => (false, buttons.len()),
         Some(Kind::FlatField) => (false, 2),
         Some(Kind::BorderStyles) => (false, options_for_row(row).len()),
@@ -824,6 +824,15 @@ fn render_row_body(
                 .open_choice
                 .as_ref()
                 .is_some_and(|c| c.row_id == row_id);
+            let picker = row.buttons.first().map(|&enabled| {
+                wrap(
+                    0,
+                    render_picker_button(format!("choice-picker-{row_id}"), row.checked, enabled, theme, cx, move |this, window, cx| {
+                        this.inspector.close_popovers();
+                        dispatch_row(this, row_id, RowAction::Press(0), window, cx);
+                    }),
+                )
+            });
             render_choice_row(
                 row,
                 &options,
@@ -854,6 +863,7 @@ fn render_row_body(
                         );
                     }
                 },
+                picker,
             )
             .into_any_element()
         }

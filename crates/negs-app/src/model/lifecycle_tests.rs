@@ -4029,3 +4029,45 @@ lifecycle_test! {
         assert_eq!(h.model().presets.iter().map(|p| p.name()).collect::<Vec<_>>(), ["Kept"]);
     }
 }
+
+lifecycle_test! {
+    /// Prep's white balance picker on a RAW: the button takes the picker in
+    /// hand and puts it down; a click reads the spot and sets Custom with
+    /// its temperature and tint, as one undo step that renders once.
+    fn a_picked_white_balance_is_one_undo_step() {
+        use crate::negative::Pick;
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let photo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/sample/DSC_6028.dng");
+        h.open(&photo);
+        let balance = |m: &super::Model| m.value("io.raw_white_balance").clone();
+        let as_shot = balance(h.model());
+        assert!(h.model().is_raw && as_shot["mode"] == "as_shot", "{as_shot}");
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), Some(Pick::WhiteBalance));
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), None, "pressed again, it's put down");
+
+        h.edit(|m| m.toggle_white_balance_pick());
+        h.clear_logs();
+        h.edit(|m| m.picked_negative_point([0.5, 0.5]));
+        assert_eq!(h.model().negative_pick(), None, "one click, and the picker is down");
+        h.idle();
+        let picked = balance(h.model());
+        let (temperature, tint) = (picked["temperature"].as_f64().unwrap(), picked["tint"].as_f64().unwrap());
+        assert_eq!(picked["mode"], "custom");
+        assert!((1667.0..=25000.0).contains(&temperature) && temperature.fract() == 0.0, "a whole kelvin on the slider: {temperature}");
+        assert!((0.01..=4.0).contains(&tint) && ((tint * 100.0).round() - tint * 100.0).abs() < 1e-9, "a hundredth on the slider: {tint}");
+        assert_eq!(h.command_names(), ["white_balance_pick", "render"]);
+        assert_eq!(h.model().undo_title(), Some("Pick White Balance"));
+        h.edit(|m| m.perform_undo());
+        assert_eq!(balance(h.model()), as_shot, "one undo step");
+        h.idle();
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+
+        // Not on a negative, whose colour Pick neutral balances in the print.
+        h.edit(|m| m.set(crate::negative::ROUTE_PATH, serde_json::json!(crate::negative::ROUTE)));
+        h.idle();
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert!(h.model().is_negative() && h.model().negative_pick().is_none());
+    }
+}

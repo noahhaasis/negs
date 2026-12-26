@@ -44,7 +44,7 @@ In your browser, or as a native app on Mac, Windows and Linux. Pick a film, pick
 - Pick from over 70 film stocks and papers, with a preview of each on your own photo
 - **Prep:** highlights, shadows, contrast, lift and gain, colour boost and saturation, midtone detail, and *Match camera brightness*, which starts a RAW at the exposure your camera showed
 - **Lens corrections** in the Mac, Windows and Linux apps: distortion, vignetting and chromatic aberration are fixed from the data in the file, using Apple's decoder on Mac and the camera's own correction data for Sony, Fujifilm, OM/Olympus, Panasonic and DNG on Windows and Linux
-- RAW white balance: as shot, daylight, tungsten or a custom temperature and tint
+- RAW white balance: as shot, daylight, tungsten, a custom temperature and tint, or picked from something grey in the photo
 - Image Size enlarges a photo *before* the film, so grain and halation form at print size instead of being stretched afterwards
 - Crop, straighten, and add borders with each stock's real edge print
 - Save, apply and share film and Lab presets, including Python spektrafilm community presets

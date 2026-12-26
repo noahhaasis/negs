@@ -477,6 +477,7 @@ impl Model {
         match pick {
             Pick::Base => self.detect_negative_base(Some(point), true, false, self.kept_roll()),
             Pick::Neutral => self.negative_print("negative_neutral", Some(point), "Balancing on the grey…", "Pick Neutral"),
+            Pick::WhiteBalance => self.pick_white_balance(point),
         }
     }
 

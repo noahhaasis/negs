@@ -3766,6 +3766,7 @@ impl Model {
             can_export: self.can_export(),
             cropping: self.cropping(),
             negative,
+            picking_white_balance: self.negative_pick() == Some(crate::negative::Pick::WhiteBalance),
             scan_tab: self.scan_tab,
         }
     }
@@ -5274,6 +5275,9 @@ mod tray;
 
 // Your negative: the base, the balance, the pickers.
 pub mod negative;
+
+// Prep's white balance picker.
+mod white_balance;
 
 // Compare and Original ⌄.
 pub mod compare;

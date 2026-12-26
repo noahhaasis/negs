@@ -303,9 +303,7 @@ fn adjustment_matrix(temperature: f64, tint: f64) -> Matrix {
     // Upstream operates in ACES2065-1 (D60). Move our linear sRGB (D65)
     // into the same space, apply its XYZ adaptation and ACES green tint,
     // then return to sRGB. colour.RGB_to_RGB defaults to CAT02 adaptation.
-    let d65 = [0.3127 / 0.3290, 1.0, (1.0 - 0.3127 - 0.3290) / 0.3290];
-    let d60 = [0.32168 / 0.33767, 1.0, (1.0 - 0.32168 - 0.33767) / 0.33767];
-    let to_aces_xyz = adaptation(d65, d60);
+    let to_aces_xyz = d65_to_d60();
     let mut tint_scale = IDENTITY;
     tint_scale[1][1] = tint;
     let tint_xyz = mm(ACES_TO_XYZ, mm(tint_scale, inverse(ACES_TO_XYZ)));
@@ -319,6 +317,13 @@ fn adjustment_matrix(temperature: f64, tint: f64) -> Matrix {
             ),
         ),
     )
+}
+
+/// CAT02 from linear sRGB's white (D65) to ACES2065-1's (D60), in XYZ.
+fn d65_to_d60() -> Matrix {
+    let d65 = [0.3127 / 0.3290, 1.0, (1.0 - 0.3127 - 0.3290) / 0.3290];
+    let d60 = [0.32168 / 0.33767, 1.0, (1.0 - 0.32168 - 0.33767) / 0.33767];
+    adaptation(d65, d60)
 }
 
 /// The 3×3 linear sRGB adjustment matrix for `settings` relative to the D65
@@ -377,6 +382,73 @@ pub(crate) fn adjustment_inverse(settings: RawWhiteBalance) -> Option<Matrix> {
     let (temperature, tint) = settings.adjustment()?;
     let matrix = adjustment_matrix(temperature, tint);
     (matrix != IDENTITY).then(|| inverse(matrix))
+}
+
+/// The Custom white balance that develops the spot at `point` grey, as a
+/// white balance picker sets it. `point` is fractions of `image` from its top
+/// left. `image` is linear sRGB balanced for `balanced`, which is not As
+/// Shot: no matrix turns the camera's own balance into the daylight
+/// development Custom starts from. None where a channel is zero or less:
+/// no balance makes that grey.
+pub fn neutral_at(
+    image: &spektrafilm_math::image::ImageBuf,
+    point: [f64; 2],
+    balanced: RawWhiteBalance,
+) -> Option<RawWhiteBalance> {
+    let spot = patch_mean(image, point);
+    let developed = adjustment_inverse(balanced).map_or(spot, |inverse| mv(inverse, spot));
+    if !developed.iter().all(|v| v.is_finite() && *v > 0.0) {
+        return None;
+    }
+    // The adjustment adapts for the temperature, then scales ACES green by
+    // the tint. Red, green and blue as shares of white's, after the
+    // temperature alone:
+    let to_aces = mm(inverse(ACES_TO_XYZ), mm(d65_to_d60(), SRGB_TO_XYZ));
+    let white = mv(to_aces, [1.0; 3]);
+    let shares = |temperature: f64| {
+        let aces = mv(to_aces, mv(adjustment_matrix(temperature, 1.0), developed));
+        [aces[0] / white[0], aces[1] / white[1], aces[2] / white[2]]
+    };
+    // The tint leaves red and blue alone, and a higher temperature raises
+    // red over blue. The temperature is the one that levels the two (the
+    // nearest end of the range if none does), and the tint then levels green.
+    let (mut low, mut high) = (1667.0, 25000.0);
+    for _ in 0..40 {
+        let middle = 0.5 * (low + high);
+        let [red, _, blue] = shares(middle);
+        if red < blue {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let temperature = 0.5 * (low + high);
+    let [red, green, blue] = shares(temperature);
+    let tint = (0.5 * (red + blue) / green).clamp(0.01, 4.0);
+    Some(RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature, tint })
+}
+
+/// The mean of the square round `point`, a 200th of the long side across:
+/// one pixel alone is mostly noise.
+fn patch_mean(image: &spektrafilm_math::image::ImageBuf, point: [f64; 2]) -> [f64; 3] {
+    let (width, height) = (image.width as usize, image.height as usize);
+    let reach = width.max(height) / 400;
+    let span = |at: f64, side: usize| {
+        let centre = ((at * side as f64) as usize).min(side - 1);
+        centre.saturating_sub(reach)..(centre + reach).min(side - 1) + 1
+    };
+    let (columns, rows) = (span(point[0], width), span(point[1], height));
+    let mut sum = [0.0; 3];
+    for row in rows.clone() {
+        let line = &image.data[(row * width + columns.start) * 3..(row * width + columns.end) * 3];
+        for pixel in line.chunks_exact(3) {
+            for (total, value) in sum.iter_mut().zip(pixel) {
+                *total += f64::from(spektrafilm_math::precision::to_f32(*value));
+            }
+        }
+    }
+    let count = (columns.len() * rows.len()) as f64;
+    sum.map(|total| total / count)
 }
 
 /// Apply the corrected upstream post-development WB before the loader's
@@ -462,6 +534,47 @@ mod tests {
             wb.temperature = temperature;
             assert!(wb.validate().is_err());
         }
+    }
+
+    #[test]
+    fn a_picked_spot_gets_the_balance_that_develops_it_grey() {
+        use spektrafilm_math::{image::ImageBuf, precision::from_f32};
+        let custom = |temperature, tint| RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature, tint };
+        let daylight = RawWhiteBalance { mode: RawWhiteBalanceMode::Daylight, ..Default::default() };
+        let filled = |pixel: [f64; 3]| ImageBuf::from_data(8, 6, pixel.map(|v| from_f32(v as f32)).repeat(48));
+        for (temperature, tint) in [(2000.0, 1.0), (2850.0, 0.8), (3600.0, 1.3), (5000.0, 1.0), (6504.0, 1.0), (8000.0, 0.7), (12000.0, 1.6), (20000.0, 1.1)] {
+            // A grey card under that light, in the daylight development.
+            let card = mv(inverse(adjustment_matrix(temperature, tint)), [0.3; 3]);
+            for balanced in [daylight, custom(3200.0, 1.2), RawWhiteBalance { mode: RawWhiteBalanceMode::Tungsten, ..Default::default() }] {
+                let shown = adjustment_matrix_for(balanced).map_or(card, |matrix| mv(matrix, card));
+                let picked = neutral_at(&filled(shown), [0.5, 0.5], balanced).unwrap();
+                assert_eq!(picked.mode, RawWhiteBalanceMode::Custom);
+                assert!((picked.temperature - temperature).abs() < 1.0 && (picked.tint - tint).abs() < 1e-3, "{temperature} K, {tint}: picked {picked:?}");
+                picked.validate().unwrap();
+            }
+        }
+        // Bluer than the range reaches: the highest temperature it has.
+        let shade = mv(inverse(adjustment_matrix(25000.0, 1.0)), [0.25, 0.3, 0.3]);
+        assert!((neutral_at(&filled(shade), [0.5, 0.5], daylight).unwrap().temperature - 25000.0).abs() < 1.0);
+        // Black has no balance.
+        assert_eq!(neutral_at(&filled([0.2, 0.1, 0.0]), [0.5, 0.5], daylight), None);
+    }
+
+    #[test]
+    fn a_pick_reads_the_patch_round_the_point() {
+        use spektrafilm_math::{image::ImageBuf, precision::from_f32};
+        // 800 wide: the patch reaches 2 pixels each way. Red is only in the
+        // 5 × 5 pixels round (10, 3).
+        let mut image = ImageBuf::new(800, 600);
+        for (i, pixel) in image.data.chunks_exact_mut(3).enumerate() {
+            let (x, y) = (i % 800, i / 800);
+            let inside = (8..=12).contains(&x) && (1..=5).contains(&y);
+            pixel.copy_from_slice(&[if inside { 1.0 } else { 0.0 }, 1.0, 1.0].map(from_f32));
+        }
+        assert_eq!(patch_mean(&image, [10.5 / 800.0, 3.5 / 600.0]), [1.0; 3]);
+        assert_eq!(patch_mean(&image, [11.5 / 800.0, 3.5 / 600.0]), [0.8, 1.0, 1.0]);
+        // At a corner the patch stops at the edges.
+        assert_eq!(patch_mean(&image, [1.0, 1.0]), [0.0, 1.0, 1.0]);
     }
 
     #[test]

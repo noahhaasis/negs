@@ -75,7 +75,7 @@ pub struct RowView {
     pub open: bool,
     /// A module whose switch is off.
     pub off: bool,
-    /// A toggle's tick, a module's switch.
+    /// A toggle's tick, a module's switch, the white balance picker in hand.
     pub checked: bool,
     /// A module's switch takes input.
     pub switch_enabled: bool,
@@ -102,7 +102,7 @@ pub struct RowView {
     /// A development time's choices ("Profile default", then the times).
     pub options: Vec<String>,
     /// Each of the row's buttons takes input (border styles; flat field's
-    /// Choose… and Off).
+    /// Choose… and Off; the white balance picker).
     pub buttons: Vec<bool>,
     /// A colour well's colour.
     pub color: Option<BorderColor>,
@@ -783,9 +783,15 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
         Kind::FilterLink(_) => {
             v.selected = Some(state::FilterLink::ALL.iter().position(|&l| l == facts.filter_link()).unwrap_or(0));
         }
-        Kind::Choice(_, path, options) => {
+        Kind::Choice(title, path, options) => {
             v.changed = facts.is_modified(path);
             v.selected = options.iter().position(|o| *o == json::string(facts.value(path)));
+            // A RAW's white balance has its picker beside it. Not on a
+            // negative, whose colour is balanced in the print (Pick neutral).
+            if title == "White balance" && !facts.is_negative() {
+                v.buttons = vec![v.enabled];
+                v.checked = facts.picking_white_balance;
+            }
         }
         Kind::DevTime(paper) => {
             let times = facts.stock_times(paper);

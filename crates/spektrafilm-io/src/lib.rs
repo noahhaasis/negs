@@ -42,7 +42,7 @@ pub use rawler::imgop::develop::XTransDemosaic;
 pub use white_balance::{
     RawWbBase, RawWhiteBalance, RawWhiteBalanceMode, adjustment_matrix_for as wb_adjustment_matrix,
     applied_image as applied_wb_image, apply_image as apply_wb_image,
-    apply_pixel as apply_wb_pixel,
+    apply_pixel as apply_wb_pixel, neutral_at as neutral_white_balance_at,
 };
 
 use std::path::Path;

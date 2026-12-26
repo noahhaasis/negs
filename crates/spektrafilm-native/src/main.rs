@@ -299,6 +299,16 @@ enum Command {
         params: Box<RuntimeParams>,
         point: [f64; 2],
     },
+    /// The Custom white balance that develops `point` (fractions of the
+    /// whole, uncropped photograph) of a RAW grey: its temperature and tint
+    /// (`spektrafilm_io::neutral_white_balance_at`).
+    WhiteBalancePick {
+        input: PathBuf,
+        #[serde(default)]
+        source_generation: u64,
+        params: Box<RuntimeParams>,
+        point: [f64; 2],
+    },
     /// Where a new repair could copy from, best first
     /// (`spektrafilm_core::heal::find_sources`): the app keeps one with the
     /// repair, and steps through the others for "Another source".
@@ -1633,6 +1643,29 @@ impl Session {
                 Ok(json!({
                     "m_filter_shift": neutral.m_filter_shift, "y_filter_shift": neutral.y_filter_shift,
                     "flat_field": self.flat_answer(),
+                    "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            Command::WhiteBalancePick { input, source_generation, params, point } => {
+                use spektrafilm_io::{RawWbBase, RawWhiteBalance, RawWhiteBalanceMode};
+                let started = Instant::now();
+                ensure!(point.iter().all(|v| (0.0..=1.0).contains(v)), "The point is outside the photograph");
+                ensure!(spektrafilm_io::is_raw(&input), "Only a RAW has a white balance to pick");
+                params.io.raw_white_balance.validate()?;
+                // As Shot is the camera's own balance. Custom starts from the
+                // daylight development, so that one is read, and the render
+                // of the picked balance reuses it.
+                let daylight = RawWhiteBalance { mode: RawWhiteBalanceMode::Daylight, ..params.io.raw_white_balance };
+                let wb = if params.io.raw_white_balance.mode == RawWhiteBalanceMode::AsShot { daylight } else { params.io.raw_white_balance };
+                let max_pixels = default_preview_max_source_pixels().unwrap_or(0);
+                self.load_source(&input, source_generation, wb, params.io.lens_correction, params.io.input_interpretation.clone(), 0, max_pixels, &params)?;
+                let source = self.source.as_ref().unwrap();
+                ensure!(source.wb_base != RawWbBase::Monochrome, "A monochrome RAW has no white balance");
+                let balanced = if source.wb_base == RawWbBase::D65Unadjusted { daylight } else { wb };
+                let picked = spektrafilm_io::neutral_white_balance_at(&source.image, point, balanced)
+                    .ok_or_else(|| anyhow::anyhow!("That spot is too dark or too strongly coloured to balance on. Pick something grey."))?;
+                Ok(json!({
+                    "temperature": picked.temperature, "tint": picked.tint,
                     "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                 }))
             }
@@ -4733,5 +4766,69 @@ mod tests {
         check_render(&mut thumb_session, &mut req_id, "after_reduced_thumb_8000", "kodak_portra_400", "kodak_portra_endura", p_wb(wb_8000), None, true, vec![]);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The white balance picker (`white_balance_pick`): a spot gets one
+    /// balance whatever the photograph is balanced with when it's picked (As
+    /// Shot, Daylight or a Custom, held as the daylight development or baked
+    /// for a repair), and developed with that balance the spot is grey.
+    #[test]
+    fn a_picked_white_balance_develops_its_spot_grey() {
+        use spektrafilm_io::{RawWbBase, RawWhiteBalance, RawWhiteBalanceMode};
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (data, photo) = (repo.join("data"), repo.join("web/sample/DSC_6028.dng"));
+        if !photo.is_file() {
+            return;
+        }
+        let point = [0.5, 0.5];
+        let with = |wb| {
+            let mut params = RuntimeParams::default();
+            params.io.raw_white_balance = wb;
+            params
+        };
+        let load = |session: &mut Session, wb| {
+            let params = with(wb);
+            session.load_source(&photo, 0, wb, params.io.lens_correction, params.io.input_interpretation.clone(), 0, 0, &params).unwrap();
+        };
+        let pick = |session: &mut Session, wb| {
+            let command = Command::WhiteBalancePick { input: photo.clone(), source_generation: 0, params: Box::new(with(wb)), point };
+            let reply = session.handle(Request { id: 1, command }, &data).unwrap();
+            RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: reply["temperature"].as_f64().unwrap(), tint: reply["tint"].as_f64().unwrap() }
+        };
+        let close = |a: RawWhiteBalance, b: RawWhiteBalance| (a.temperature - b.temperature).abs() < 1.0 && (a.tint - b.tint).abs() < 1e-3;
+        let daylight = RawWhiteBalance { mode: RawWhiteBalanceMode::Daylight, ..Default::default() };
+        let warm = RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: 3000.0, tint: 0.85 };
+
+        let mut session = Session::default();
+        let picked = pick(&mut session, RawWhiteBalance::default());
+        assert!((1700.0..24000.0).contains(&picked.temperature) && (0.02..3.9).contains(&picked.tint), "inside the sliders' ranges: {picked:?}");
+        for wb in [daylight, warm] {
+            let again = pick(&mut session, wb);
+            assert!(close(again, picked), "balanced with {wb:?}: {again:?}");
+        }
+        // Baked with a Custom balance for a repair somewhere else.
+        let mut healed = Session::default();
+        load(&mut healed, warm);
+        healed.heal(&[Repair { points: vec![[0.2, 0.2]], radius: 0.01, source: [0.1, 0.0] }]);
+        assert_eq!(healed.source.as_ref().unwrap().wb_base, RawWbBase::Fixed);
+        let baked = pick(&mut healed, warm);
+        assert!(close(baked, picked), "{baked:?}");
+
+        // Developed with the picked balance: the patch round the point.
+        let mut developed = Session::default();
+        load(&mut developed, picked);
+        let source = developed.source.as_mut().unwrap();
+        source.bake_wb();
+        let (width, height) = (source.image.width as usize, source.image.height as usize);
+        let reach = width.max(height) / 400;
+        let mut sum = [0.0f64; 3];
+        for y in height / 2 - reach..=height / 2 + reach {
+            for x in width / 2 - reach..=width / 2 + reach {
+                for (total, value) in sum.iter_mut().zip(&source.image.data[(y * width + x) * 3..]) {
+                    *total += f64::from(spektrafilm_math::precision::to_f32(*value));
+                }
+            }
+        }
+        assert!((sum[0] / sum[1] - 1.0).abs() < 1e-3 && (sum[2] / sum[1] - 1.0).abs() < 1e-3, "red, green, blue: {sum:?}");
     }
 }
