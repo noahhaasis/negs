@@ -110,10 +110,11 @@ pub(crate) fn in_file(path: &str) -> bool {
 /// takes its values: the Prep tone and colour sliders ([`PREP_LOOK`], only
 /// on a scene) and CAT16. Every other params value comes from the preset or,
 /// where Python's GUI has no such setting, Negs's default.
-pub const KEPT: [&str; 28] = [
+pub const KEPT: [&str; 29] = [
     "prep",
     "workflow",
     "film_render.convert",
+    "io.raw_color_profile",
     "io.lens_correction",
     "io.input_interpretation",
     "io.input_color_space",

@@ -128,6 +128,7 @@ fn bayer_sensor_tiled_demosaic_matches_full_develop_across_orientations() {
                 active,
                 crop,
                 wb,
+                color_profile: crate::RawColorProfile::default(),
                 black,
                 white,
                 orientation,
@@ -216,6 +217,7 @@ fn reconstructed_highlights_match_across_full_banded_and_tiled_paths() {
                 active,
                 crop,
                 wb,
+                color_profile: crate::RawColorProfile::default(),
                 black: prepared.blacklevel.as_bayer_array(),
                 white: prepared.whitelevel.as_bayer_array(),
                 orientation: 1,
@@ -252,7 +254,7 @@ fn xtrans_sensor_banded_and_tiled_demosaic_matches_full_develop() {
     let full = crate::develop_decoded(raw.clone(), wb).unwrap();
 
     // Banded develop for mobile open.
-    let banded = develop_bands_cfa(raw.clone(), wb, (62, 56), 16, true, &[]).unwrap();
+    let banded = develop_bands_cfa(raw.clone(), wb, (62, 56), 16, true, &[], &crate::RawColorProfile::default()).unwrap();
     let expected_small = downsample_reference(&full, (62, 56));
     assert_eq!(banded.data.len(), expected_small.data.len());
     let max_diff = banded.data.iter().zip(&expected_small.data)
@@ -272,6 +274,7 @@ fn xtrans_sensor_banded_and_tiled_demosaic_matches_full_develop() {
             active,
             crop,
             wb,
+            color_profile: crate::RawColorProfile::default(),
             black,
             white,
             orientation,
@@ -370,7 +373,7 @@ fn gain_map_cfa_bit_exact_parity_across_full_banded_and_compact_paths() {
 
         // 1. Banded CFA preview matches full-frame + downsample bit for bit.
         let target = (27, 22);
-        let banded = develop_bands_cfa(raw.clone(), wb, target, 7, false, &gain_maps).unwrap();
+        let banded = develop_bands_cfa(raw.clone(), wb, target, 7, false, &gain_maps, &crate::RawColorProfile::default()).unwrap();
         assert_eq!(banded.data, downsample_reference(&full, target).data, "{pattern} banded mismatch");
 
         // 2. Compact BayerSensor tiled demosaic + small_preview match bit for bit across orientations 1..=8.
@@ -385,6 +388,7 @@ fn gain_map_cfa_bit_exact_parity_across_full_banded_and_compact_paths() {
                 active,
                 crop,
                 wb,
+                color_profile: crate::RawColorProfile::default(),
                 black,
                 white,
                 orientation,
@@ -449,7 +453,7 @@ fn gain_map_linear_rgb_bit_exact_parity_across_full_banded_and_compact_paths() {
 
     // 1. Banded LinearRaw preview matches full-frame + downsample bit for bit.
     let target = (17, 13);
-    let banded = develop_bands_linear_rgb(raw.clone(), wb, target, 5, &gain_maps).unwrap();
+    let banded = develop_bands_linear_rgb(raw.clone(), wb, target, 5, &gain_maps, &crate::RawColorProfile::default()).unwrap();
     assert_eq!(banded.data, downsample_reference(&full, target).data, "LinearRaw banded mismatch");
 
     // 2. CompactRawSensor::LinearRgb tiled extract matches full-frame bit for bit across orientations 1..=8.
@@ -465,6 +469,7 @@ fn gain_map_linear_rgb_bit_exact_parity_across_full_banded_and_compact_paths() {
                 active,
                 crop,
                 wb,
+                color_profile: crate::RawColorProfile::default(),
                 black: black.clone(),
                 white: white.clone(),
                 orientation,
@@ -538,6 +543,7 @@ fn lens_corrections_by_the_piece_match_the_whole_picture() {
                     active,
                     crop,
                     wb: developed_at,
+                    color_profile: crate::RawColorProfile::default(),
                     black: prepared.blacklevel.as_bayer_array(),
                     white: prepared.whitelevel.as_bayer_array(),
                     orientation: 1,
@@ -561,6 +567,7 @@ fn lens_corrections_by_the_piece_match_the_whole_picture() {
                         active,
                         crop,
                         wb: developed_at,
+                        color_profile: crate::RawColorProfile::default(),
                         black: prepared.blacklevel.as_bayer_array(),
                         white: prepared.whitelevel.as_bayer_array(),
                         orientation: 1,

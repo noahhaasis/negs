@@ -582,6 +582,9 @@ struct AutoNegative {
 struct WbSource {
     /// Effective (`RawWhiteBalance::effective`).
     wb: spektrafilm_io::RawWhiteBalance,
+    /// Effective (`RawColorProfile::effective`) + DCP file stamp when set.
+    color_profile: spektrafilm_io::RawColorProfile,
+    dcp_stamp: Option<(std::time::SystemTime, u64)>,
     /// The light frame it was divided by ([`LightFrame::requested`]).
     flat: Option<LightFrame>,
     colour: spektrafilm_io::InputColour,
@@ -670,6 +673,8 @@ struct Source {
     /// Whether `image` is a reusable WB base (`D65Unadjusted` / `Monochrome`)
     /// or `Fixed` (already balanced for `wb`, or non-reusable).
     wb_base: spektrafilm_io::RawWbBase,
+    color_profile: spektrafilm_io::RawColorProfile,
+    dcp_stamp: Option<(std::time::SystemTime, u64)>,
     lens: spektrafilm_io::LensCorrection,
     lens_support: spektrafilm_io::lens::Support,
     interpretation: spektrafilm_io::InputInterpretation,
@@ -715,6 +720,14 @@ impl LightFrame {
     }
 }
 
+fn dcp_file_stamp(profile: &spektrafilm_io::RawColorProfile) -> Option<(std::time::SystemTime, u64)> {
+    if profile.mode != spektrafilm_io::RawColorProfileMode::Dcp || profile.dcp_path.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(&profile.dcp_path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 impl Source {
     /// Runs `read` on the photograph without its repairs, as metering, a
     /// negative's base, the camera brightness match and the original view
@@ -741,11 +754,14 @@ impl Source {
         path: &Path,
         wb: spektrafilm_io::RawWhiteBalance,
         lens: spektrafilm_io::LensCorrection,
+        color_profile: &spektrafilm_io::RawColorProfile,
         flat: Option<&LightFrame>,
     ) -> bool {
         self.path == path
             && spektrafilm_io::is_raw(path)
             && self.lens == lens
+            && self.color_profile.is_default()
+            && color_profile.is_default()
             && self.flat.is_none()
             && flat.is_none()
             && self.healed.is_empty()
@@ -782,13 +798,18 @@ impl Source {
         path: &Path,
         wb: spektrafilm_io::RawWhiteBalance,
         lens: spektrafilm_io::LensCorrection,
+        color_profile: &spektrafilm_io::RawColorProfile,
         interpretation: &spektrafilm_io::InputInterpretation,
         flat: Option<&LightFrame>,
     ) -> bool {
+        let eff = color_profile.effective();
         self.path == path
             && self.flat.as_ref().map(|(light, _)| light) == flat
             && if spektrafilm_io::is_raw(path) {
-                self.wb.effective() == wb.effective() && self.lens == lens
+                self.wb.effective() == wb.effective()
+                    && self.lens == lens
+                    && self.color_profile == eff
+                    && self.dcp_stamp == dcp_file_stamp(&eff)
             } else {
                 &self.interpretation == interpretation
             }
@@ -933,13 +954,14 @@ impl Session {
         params: &RuntimeParams,
     ) -> Result<()> {
         let flat = LightFrame::requested(params);
+        let color_profile = params.io.raw_color_profile.effective();
         // One nobody will ask for any more: its photograph was left, or is held.
         let held = self.source.as_ref().is_some_and(|s| !s.first_view && s.path == input);
         self.beside.take_if(|b| b.decode.is_finished() && (held || b.path != input || b.source_generation != source_generation));
         let current = self.source_generation == source_generation
             && self.source.as_ref().is_some_and(|source| {
                 source.serves(self.first_view)
-                    && source.current(input, wb, lens, &interpretation, flat.as_ref())
+                    && source.current(input, wb, lens, &color_profile, &interpretation, flat.as_ref())
                     && source.covers(max_long_side, max_pixels)
             });
         if current {
@@ -950,7 +972,7 @@ impl Session {
         let rebalance = self.source_generation == source_generation
             && self.source.as_ref().is_some_and(|source| {
                 source.serves(self.first_view)
-                    && source.can_rebalance_to(input, wb, lens, flat.as_ref())
+                    && source.can_rebalance_to(input, wb, lens, &color_profile, flat.as_ref())
                     && source.covers(max_long_side, max_pixels)
             });
         if rebalance {
@@ -970,20 +992,21 @@ impl Session {
         }
         self.thumbnail_wb_sources = Vec::new();
         self.invalidate_source_derived();
-        let defer_wb = flat.is_none();
+        let defer_wb = flat.is_none() && color_profile.is_default();
         // Decoded beside its first view already, or still being. One that
         // failed is decoded here, which says why.
         let beside = self
             .beside
             .take_if(|b| {
                 !self.first_view
+                    && color_profile.is_default()
                     && (max_long_side, max_pixels) == (0, 0)
                     && (b.path.as_path(), b.source_generation, b.wb, b.lens, b.defer_wb) == (input, source_generation, wb, lens, defer_wb)
             })
             .and_then(|b| b.decode.join().ok()?.ok());
         let loaded = if let Some(loaded) = beside {
             loaded
-        } else if self.first_view {
+        } else if self.first_view && color_profile.is_default() {
             if self.whole_beside && self.beside.as_ref().is_none_or(|b| b.decode.is_finished()) {
                 let (path, interpretation) = (input.to_path_buf(), interpretation.clone());
                 let decode = std::thread::spawn({
@@ -994,7 +1017,7 @@ impl Session {
             }
             spektrafilm_io::load_first_view(input, wb, lens, defer_wb)?
         } else {
-            spektrafilm_io::load_image_colour_bounded_deferred_wb(
+            spektrafilm_io::load_image_colour_bounded_with_profile(
                 input,
                 spektrafilm_io::Formats::Any,
                 wb,
@@ -1003,6 +1026,7 @@ impl Session {
                 max_long_side,
                 max_pixels,
                 defer_wb,
+                &color_profile,
             )?
         };
         let reduced = loaded.full_size != (loaded.image.width, loaded.image.height);
@@ -1042,6 +1066,8 @@ impl Session {
             first_view: self.first_view,
             wb,
             wb_base,
+            dcp_stamp: dcp_file_stamp(&color_profile),
+            color_profile,
             lens,
             lens_support: loaded.lens_support,
             interpretation,
@@ -1244,17 +1270,19 @@ impl Session {
         image_size::clear(&mut params);
         let dimensions = thumbnail_dimensions(full, long_side, crop.as_ref());
         let (working, metering) = if own_decode {
+            let eff_profile = params.io.raw_color_profile.effective();
+            let eff_stamp = dcp_file_stamp(&eff_profile);
             let found = self
                 .thumbnail_wb_sources
                 .iter()
-                .position(|s| s.wb == wb.effective() && s.flat == flat && s.reduced == reduced_decode && s.repairs == repairs);
+                .position(|s| s.wb == wb.effective() && s.color_profile == eff_profile && s.dcp_stamp == eff_stamp && s.flat == flat && s.reduced == reduced_decode && s.repairs == repairs);
             let index = match found {
                 Some(index) => index,
                 None => {
                     let limit = if reduced_decode { THUMBNAIL_FRAME_MAX } else { 0 };
                     let max_pixels = if reduced_decode { 0 } else { default_preview_max_source_pixels().unwrap_or(0) };
-                    let mut loaded = spektrafilm_io::load_image_colour_bounded(
-                        &input, spektrafilm_io::Formats::Any, wb, lens, &interpretation, limit, max_pixels,
+                    let mut loaded = spektrafilm_io::load_image_colour_bounded_with_profile(
+                        &input, spektrafilm_io::Formats::Any, wb, lens, &interpretation, limit, max_pixels, false, &eff_profile,
                     )?;
                     if let Some(light) = &flat {
                         let mut flat_params = (*params).clone();
@@ -1275,7 +1303,7 @@ impl Session {
                         self.thumbnail_wb_sources.remove(0);
                     }
                     self.thumbnail_wb_sources.push(WbSource {
-                        wb: wb.effective(), flat: flat.clone(), colour: loaded.colour, image, metering, reduced: reduced_decode,
+                        wb: wb.effective(), color_profile: eff_profile, dcp_stamp: eff_stamp, flat: flat.clone(), colour: loaded.colour, image, metering, reduced: reduced_decode,
                         repairs: repairs.to_vec(),
                     });
                     self.thumbnail_wb_sources.len() - 1
@@ -1572,6 +1600,7 @@ impl Session {
                             &input,
                             params.io.raw_white_balance,
                             params.io.lens_correction,
+                            &params.io.raw_color_profile,
                             &params.io.input_interpretation,
                             None,
                         ) && s.serves(false) && s.covers(0, max_pixels)
@@ -1579,9 +1608,9 @@ impl Session {
                 let owned_loaded = if reusable {
                     None
                 } else {
-                    Some(spektrafilm_io::load_image_colour_bounded(
+                    Some(spektrafilm_io::load_image_colour_bounded_with_profile(
                         &input, spektrafilm_io::Formats::Any, params.io.raw_white_balance,
-                        params.io.lens_correction, &params.io.input_interpretation, 0, max_pixels,
+                        params.io.lens_correction, &params.io.input_interpretation, 0, max_pixels, false, &params.io.raw_color_profile,
                     )?)
                 };
                 let show = |source: &ImageBuf, colour: &spektrafilm_io::InputColour, wb_matrix: Option<[[f64; 3]; 3]>| -> Result<Value> {
@@ -1876,6 +1905,7 @@ impl Session {
                 ensure!(self.source_generation == source_generation
                     && source.serves(self.first_view)
                     && source.current(&input, params.io.raw_white_balance, params.io.lens_correction,
+                                      &params.io.raw_color_profile,
                                       &params.io.input_interpretation, LightFrame::requested(&params).as_ref()),
                     "The photograph or RAW settings changed; wait for its current preview and try again");
                 let wb_matrix = source.wb_matrix();

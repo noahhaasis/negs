@@ -18,6 +18,7 @@ pub mod brightness;
 pub mod bounded;
 pub mod colour;
 pub mod crop;
+pub mod dcp;
 pub mod encoding;
 pub mod film120;
 pub mod film35;
@@ -29,7 +30,9 @@ pub mod lens;
 #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
 mod libraw;
 pub mod metadata;
+pub mod natural_colour;
 pub mod raw;
+pub mod raw_profile;
 pub mod resize;
 pub mod save;
 pub mod vignette;
@@ -37,6 +40,7 @@ mod white_balance;
 
 pub use colour::{InputColour, InputInterpretation, InputMode};
 pub use metadata::{ImageMetadata, read_metadata};
+pub use raw_profile::{RawColorProfile, RawColorProfileMode, clear_dcp_bytes, register_dcp_bytes};
 pub use save::save_image;
 pub use raw::LensCorrection;
 pub use rawler::imgop::develop::XTransDemosaic;
@@ -164,7 +168,7 @@ pub fn load_image_colour_limited(
     interpretation: &InputInterpretation,
     max_long_side: u32,
 ) -> Result<LoadedImage> {
-    load_image_colour_limited_inner(path, formats, wb, lens, interpretation, max_long_side, false)
+    load_image_colour_limited_inner(path, formats, wb, lens, interpretation, max_long_side, false, &RawColorProfile::default())
 }
 
 /// A RAW's quick first view, whole ([`raw::decode_first_view`]), as
@@ -193,6 +197,19 @@ fn loaded_raw(decoded: raw::DecodedRaw) -> LoadedImage {
     }
 }
 
+/// As [`load_image_colour`], with an explicit [`RawColorProfile`] for RAW files.
+pub fn load_image_colour_with_profile(
+    path: &Path,
+    formats: Formats,
+    wb: RawWhiteBalance,
+    lens: LensCorrection,
+    interpretation: &InputInterpretation,
+    color_profile: &RawColorProfile,
+) -> Result<LoadedImage> {
+    load_image_colour_limited_inner(path, formats, wb, lens, interpretation, 0, false, color_profile)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_image_colour_limited_inner(
     path: &Path,
     formats: Formats,
@@ -201,6 +218,7 @@ fn load_image_colour_limited_inner(
     interpretation: &InputInterpretation,
     max_long_side: u32,
     defer_wb_adjustment: bool,
+    color_profile: &RawColorProfile,
 ) -> Result<LoadedImage> {
     let ext = extension(path);
     if is_raw_extension(&ext) {
@@ -212,6 +230,7 @@ fn load_image_colour_limited_inner(
                 lens_correction: lens,
                 max_long_side,
                 defer_wb_adjustment,
+                color_profile: color_profile.clone(),
             },
             raw::RawDecoderPreference::Auto,
         )?;
@@ -260,6 +279,32 @@ pub fn load_image_colour_bounded_deferred_wb(
     max_pixels: usize,
     defer_wb_adjustment: bool,
 ) -> Result<LoadedImage> {
+    load_image_colour_bounded_with_profile(
+        path,
+        formats,
+        wb,
+        lens,
+        interpretation,
+        max_long_side,
+        max_pixels,
+        defer_wb_adjustment,
+        &RawColorProfile::default(),
+    )
+}
+
+/// Like [`load_image_colour_bounded_deferred_wb`], with an explicit [`RawColorProfile`].
+#[allow(clippy::too_many_arguments)]
+pub fn load_image_colour_bounded_with_profile(
+    path: &Path,
+    formats: Formats,
+    wb: RawWhiteBalance,
+    lens: LensCorrection,
+    interpretation: &InputInterpretation,
+    max_long_side: u32,
+    max_pixels: usize,
+    defer_wb_adjustment: bool,
+    color_profile: &RawColorProfile,
+) -> Result<LoadedImage> {
     if max_pixels == 0 {
         return load_image_colour_limited_inner(
             path,
@@ -269,17 +314,19 @@ pub fn load_image_colour_bounded_deferred_wb(
             interpretation,
             max_long_side,
             defer_wb_adjustment,
+            color_profile,
         );
     }
     let ext = extension(path);
     if is_raw_extension(&ext) {
-        let kept = bounded::load_raw_path_kept(
+        let kept = bounded::load_raw_path_kept_with_profile(
             path,
             wb,
             lens,
             max_long_side,
             max_pixels as f64,
             bounded::Mode::AutoBayer,
+            color_profile,
         )?;
         return Ok(LoadedImage {
             image: kept.image,
@@ -404,6 +451,7 @@ pub(crate) enum Unpacker {
 }
 
 /// [`load_raw_rawler_with_deferred`] with the sensor unpacked as `unpacker` says.
+#[allow(dead_code)]
 pub(crate) fn load_raw_rawler_with_deferred(
     path: &Path,
     orient: bool,
@@ -412,11 +460,24 @@ pub(crate) fn load_raw_rawler_with_deferred(
     unpacker: Unpacker,
     defer_wb: bool,
 ) -> Result<RawlerImage> {
+    load_raw_rawler_with_profile(path, orient, wb, lens, unpacker, defer_wb, &RawColorProfile::default())
+}
+
+pub(crate) fn load_raw_rawler_with_profile(
+    path: &Path,
+    orient: bool,
+    wb: RawWhiteBalance,
+    lens: LensCorrection,
+    unpacker: Unpacker,
+    defer_wb: bool,
+    color_profile: &RawColorProfile,
+) -> Result<RawlerImage> {
     use rawler::rawsource::RawSource;
     wb.validate()?;
+    color_profile.validate()?;
     let src =
         RawSource::new(path).with_context(|| format!("opening RAW file: {}", path.display()))?;
-    develop_rawler_with(&src, orient, wb, lens, |_| XTransDemosaic::default(), unpacker, defer_wb)
+    develop_rawler_with(&src, orient, wb, lens, |_| XTransDemosaic::default(), unpacker, defer_wb, color_profile)
 }
 
 /// [`load_raw_with_wb`] from the file's bytes, with rawler: for browsers,
@@ -444,9 +505,21 @@ pub fn load_raw_bytes_unoriented_with(
     lens: LensCorrection,
     xtrans: impl FnOnce(usize) -> XTransDemosaic,
 ) -> Result<(ImageBuf, u16, lens::Support)> {
+    load_raw_bytes_unoriented_with_profile(bytes, wb, lens, &RawColorProfile::default(), xtrans)
+}
+
+/// [`load_raw_bytes_unoriented_with`] with an explicit [`RawColorProfile`].
+pub fn load_raw_bytes_unoriented_with_profile(
+    bytes: &[u8],
+    wb: RawWhiteBalance,
+    lens: LensCorrection,
+    color_profile: &RawColorProfile,
+    xtrans: impl FnOnce(usize) -> XTransDemosaic,
+) -> Result<(ImageBuf, u16, lens::Support)> {
     wb.validate()?;
+    color_profile.validate()?;
     let src = rawler::rawsource::RawSource::new_from_slice(bytes);
-    let developed = develop_rawler(&src, false, wb, lens, xtrans)?;
+    let developed = develop_rawler_with(&src, false, wb, lens, xtrans, Unpacker::Rawler, false, color_profile)?;
     Ok((developed.image, developed.orientation, developed.lens))
 }
 
@@ -457,9 +530,10 @@ fn develop_rawler(
     lens_correction: LensCorrection,
     xtrans: impl FnOnce(usize) -> XTransDemosaic,
 ) -> Result<RawlerImage> {
-    develop_rawler_with(src, orient, wb, lens_correction, xtrans, Unpacker::Rawler, false)
+    develop_rawler_with(src, orient, wb, lens_correction, xtrans, Unpacker::Rawler, false, &RawColorProfile::default())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn develop_rawler_with(
     src: &rawler::rawsource::RawSource,
     orient: bool,
@@ -468,6 +542,7 @@ fn develop_rawler_with(
     xtrans: impl FnOnce(usize) -> XTransDemosaic,
     unpacker: Unpacker,
     defer_wb: bool,
+    color_profile: &RawColorProfile,
 ) -> Result<RawlerImage> {
     let unpacked = unpack_raw(src, unpacker)?;
     // Chosen from the first unpack's sensor, and kept for a LibRaw retry.
@@ -476,7 +551,7 @@ fn develop_rawler_with(
     develop_or_retry_with_libraw(src, unpacked, || Ok(src), |src, raw, libraw| {
         let pixels = raw.width * raw.height;
         let xtrans = *chosen.get_or_insert_with(|| xtrans.take().expect("chosen once")(pixels));
-        develop_unpacked(src, raw, libraw, orient, wb, lens_correction, xtrans, defer_wb)
+        develop_unpacked(src, raw, libraw, orient, wb, lens_correction, xtrans, defer_wb, color_profile)
     })
 }
 
@@ -579,6 +654,7 @@ fn develop_unpacked(
     lens_correction: LensCorrection,
     xtrans: XTransDemosaic,
     defer_wb: bool,
+    color_profile: &RawColorProfile,
 ) -> Result<RawlerImage> {
     let decode_params = rawler::decoders::RawDecodeParams::default();
     let gain_maps = if libraw.is_none() { gain_map::read_from(src) } else { Vec::new() };
@@ -591,7 +667,7 @@ fn develop_unpacked(
     let profile = profile.filter(|p| lens_correction.applies(p));
     let early = profile.as_ref().is_some_and(|p| p.precedes_white_balance());
     let late = profile.is_some() && !early;
-    let (mut img, mut wb_base) = develop_decoded_with_deferred(raw, wb, xtrans, &gain_maps, early || (defer_wb && !late))?;
+    let (mut img, mut wb_base) = develop_decoded_with_deferred_profile(raw, wb, xtrans, &gain_maps, early || (defer_wb && !late && color_profile.is_default()), color_profile)?;
     if let Some(profile) = profile {
         let profile = if wb_base == RawWbBase::Monochrome { profile.monochrome() } else { profile };
         let area = area.filter(|a| a.developed == (img.width as usize, img.height as usize)).map(|a| a.area);
@@ -649,15 +725,26 @@ fn develop_decoded_with(
     xtrans: XTransDemosaic,
     gain_maps: &[gain_map::GainMap],
 ) -> Result<ImageBuf> {
-    Ok(develop_decoded_with_deferred(raw, wb, xtrans, gain_maps, false)?.0)
+    Ok(develop_decoded_with_deferred_profile(raw, wb, xtrans, gain_maps, false, &RawColorProfile::default())?.0)
 }
 
-fn develop_decoded_with_deferred(
+fn develop_decoded_with_profile(
+    raw: rawler::RawImage,
+    wb: RawWhiteBalance,
+    xtrans: XTransDemosaic,
+    gain_maps: &[gain_map::GainMap],
+    color_profile: &RawColorProfile,
+) -> Result<ImageBuf> {
+    Ok(develop_decoded_with_deferred_profile(raw, wb, xtrans, gain_maps, false, color_profile)?.0)
+}
+
+fn develop_decoded_with_deferred_profile(
     mut raw: rawler::RawImage,
     wb: RawWhiteBalance,
     xtrans: XTransDemosaic,
     gain_maps: &[gain_map::GainMap],
     defer_wb: bool,
+    color_profile: &RawColorProfile,
 ) -> Result<(ImageBuf, RawWbBase)> {
     use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
     let mut dev = RawDevelop { xtrans, ..RawDevelop::default() };
@@ -694,20 +781,20 @@ fn develop_decoded_with_deferred(
                 gain_map::apply_cfa_post_demosaic(gain_maps, pixels, crop.p.x, crop.p.y, active);
             }
         }
-        let mut intermediate = calibrate(&meta, intermediate);
         let mono = white_balance::is_monochrome(&meta);
         // Defer `white_balance::finish` only when no step before it read
-        // temperature/tint: monochrome sensors ignore WB altogether; D65 color
-        // sensors only read temperature/tint when highlight reconstruction ran.
+        // temperature/tint and no non-default colour profile is active.
         let wb_base = if mono {
             RawWbBase::Monochrome
-        } else if defer_wb && wb.mode != RawWhiteBalanceMode::AsShot && !has_hl_recon {
+        } else if defer_wb && color_profile.is_default() && wb.mode != RawWhiteBalanceMode::AsShot && !has_hl_recon {
             RawWbBase::D65Unadjusted
         } else {
             RawWbBase::Fixed
         };
-        if wb_base != RawWbBase::D65Unadjusted {
-            white_balance::finish(&mut intermediate, wb, mono)?;
+        if wb_base == RawWbBase::D65Unadjusted {
+            intermediate = calibrate(&meta, intermediate);
+        } else {
+            intermediate = raw_profile::develop_color(&meta, intermediate, wb, mono, color_profile)?;
         }
         Ok((intermediate, wb_base))
     }))

@@ -309,12 +309,30 @@ object Inspector {
             }
             is Toggle -> SwitchRow(tr(c.label), editor.get(c.path).bool() == true, enabled, help, showHelp) { editor.set(c.path, it.json()) }
             is Choice -> ChoiceRow(tr(c.label), editor.get(c.path).text() ?: "", c.options, enabled, help, showHelp) { editor.set(c.path, it.json()) }
-            is Action -> Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = editor::balancePrint, enabled = enabled && !editor.balancing) {
-                    Text(if (editor.balancing) tr("Balancing…") else tr(c.label), color = Palette.fg)
+            is Action -> {
+                val pickDcp = androidx.activity.compose.rememberLauncherForActivityResult(
+                    androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+                ) { uri -> uri?.let(editor::chooseDcpProfile) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val isDcp = c.action == "chooseDcp"
+                    val dcpName = if (isDcp) editor.get("io.raw_color_profile.dcp_name").text()?.takeIf { it.isNotEmpty() } else null
+                    OutlinedButton(
+                        onClick = {
+                            if (isDcp) pickDcp.launch(arrayOf("*/*"))
+                            else editor.balancePrint()
+                        },
+                        enabled = enabled && (isDcp || !editor.balancing),
+                    ) {
+                        val text = when {
+                            isDcp && dcpName != null -> dcpName
+                            !isDcp && editor.balancing -> tr("Balancing…")
+                            else -> tr(c.label)
+                        }
+                        Text(text, color = Palette.fg)
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    HelpIcon(tr(c.label), help, showHelp)
                 }
-                Spacer(Modifier.width(4.dp))
-                HelpIcon(tr(c.label), help, showHelp)
             }
             is ColorFilters -> ColorFilterRow(editor, c.path, enabled)
             is BorderControl -> BorderRow(editor, c, showHelp)

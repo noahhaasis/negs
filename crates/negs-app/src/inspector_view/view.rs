@@ -284,6 +284,8 @@ pub fn visible(row: &Row, facts: &InspectorFacts, group_shown: &dyn Fn(usize) ->
         When::AssumeInput => !facts.is_raw && json::string(facts.value("io.input_interpretation.mode")) == "assume",
         When::ManualInput => !facts.is_raw && json::string(facts.value("io.input_interpretation.mode")) == "manual",
         When::CustomWhiteBalance => facts.is_raw && json::string(facts.value("io.raw_white_balance.mode")) == "custom",
+        When::NaturalColour => facts.is_raw && json::string(facts.value(state::RAW_COLOR_PROFILE_MODE)) == "natural",
+        When::DcpProfile => facts.is_raw && json::string(facts.value(state::RAW_COLOR_PROFILE_MODE)) == "dcp",
         When::Scanning => scanning && !facts.scan_tab,
         When::ColorFilm => !facts.film_is_bw(),
         When::ColorFilter => facts.shows_color_filter(),
@@ -807,6 +809,21 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
             v.changed = flat.is_on();
             v.enabled = catalog && !facts.negative_busy();
             v.buttons = vec![v.enabled, v.enabled && flat.is_on()];
+        }
+        Kind::DcpProfile => {
+            let name = json::string(facts.value(state::DCP_NAME));
+            let path = json::string(facts.value(state::DCP_PATH));
+            let has_dcp = !path.is_empty();
+            v.value = if !name.is_empty() {
+                name.to_string()
+            } else if has_dcp {
+                std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path).to_string()
+            } else {
+                "None".to_string()
+            };
+            v.changed = has_dcp;
+            v.enabled = catalog && facts.is_raw;
+            v.buttons = vec![v.enabled, v.enabled && has_dcp];
         }
         Kind::LabKeypad => {
             let keys = ["lab_scan.keys.c", "lab_scan.keys.m", "lab_scan.keys.y", "lab_scan.keys.d"];

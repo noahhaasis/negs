@@ -156,6 +156,10 @@ fn every_row_kind_shows() {
     f.negative = Some(NegativeFacts { sentence: "Reading the negative as Portra 400.".into(), ..Default::default() });
     f.tab = Tab::Prep;
     look(&f);
+    f.set(state::RAW_COLOR_PROFILE_MODE, json!("dcp"));
+    look(&f);
+    f.set(state::RAW_COLOR_PROFILE_MODE, json!("natural"));
+    look(&f);
     for row in rows() {
         assert!(seen.contains(&discriminant(&row.kind)), "{:?} never shows", row.kind);
     }

@@ -2839,7 +2839,7 @@ impl Model {
     fn original_key(&self) -> Value {
         let params = self.render_state().params;
         let io = &params["io"];
-        json!([io["raw_white_balance"], io["lens_correction"], io["input_interpretation"], io["input_color_space"],
+        json!([io["raw_white_balance"], io["raw_color_profile"], io["lens_correction"], io["input_interpretation"], io["input_color_space"],
             io["input_cctf_decoding"], io["output_color_space"], io["output_cctf_encoding"], self.state.limit_preview, self.shows_camera_jpeg()])
     }
 

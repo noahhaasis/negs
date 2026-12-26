@@ -136,6 +136,24 @@ enum Commands {
         /// Custom RAW WB green multiplier (>0..4; default 1).
         #[arg(long, requires = "raw_wb")]
         raw_tint: Option<f64>,
+        /// RAW input colour profile (overrides io.raw_color_profile.mode).
+        #[arg(long, value_parser = ["default", "natural", "dcp"])]
+        raw_profile: Option<String>,
+        /// Path to an Adobe DNG Camera Profile (.dcp) file.
+        #[arg(long)]
+        dcp_profile: Option<PathBuf>,
+        /// Natural Colour refinement strength (0..1).
+        #[arg(long)]
+        natural_strength: Option<f32>,
+        /// Natural Colour highlight shoulder roll-off (0..1).
+        #[arg(long)]
+        natural_rolloff: Option<f32>,
+        /// Skip the DCP profile's creative LookTable.
+        #[arg(long)]
+        dcp_no_look_table: bool,
+        /// Apply the DCP profile's ProfileToneCurve (off by default for film simulation).
+        #[arg(long)]
+        dcp_tone_curve: bool,
         /// Dump the raw f64 output buffer (HxWx3, row-major, channel-interleaved)
         /// before sRGB encoding/clipping. Used for bit-exact parity comparison.
         #[arg(long)]
@@ -268,6 +286,12 @@ fn main() -> Result<()> {
             raw_wb,
             raw_temperature,
             raw_tint,
+            raw_profile,
+            dcp_profile,
+            natural_strength,
+            natural_rolloff,
+            dcp_no_look_table,
+            dcp_tone_curve,
             raw_out,
             crop,
             repairs,
@@ -328,6 +352,12 @@ fn main() -> Result<()> {
                 raw_wb.as_deref(),
                 raw_temperature,
                 raw_tint,
+                raw_profile.as_deref(),
+                dcp_profile.as_deref(),
+                natural_strength,
+                natural_rolloff,
+                dcp_no_look_table,
+                dcp_tone_curve,
                 raw_out.as_deref(),
                 crop,
                 &repairs.as_deref().map(read_repairs).transpose()?.unwrap_or_default(),
@@ -427,6 +457,12 @@ fn cmd_process(
     raw_wb: Option<&str>,
     raw_temperature: Option<f64>,
     raw_tint: Option<f64>,
+    raw_profile: Option<&str>,
+    dcp_profile: Option<&Path>,
+    natural_strength: Option<f32>,
+    natural_rolloff: Option<f32>,
+    dcp_no_look_table: bool,
+    dcp_tone_curve: bool,
     raw_out: Option<&Path>,
     mut crop: Option<spektrafilm_io::crop::Crop>,
     repairs: &[spektrafilm_core::heal::Repair],
@@ -522,6 +558,15 @@ fn cmd_process(
         raw_temperature,
         raw_tint,
     )?;
+    apply_raw_profile_overrides(
+        &mut params.io.raw_color_profile,
+        raw_profile,
+        dcp_profile,
+        natural_strength,
+        natural_rolloff,
+        dcp_no_look_table,
+        dcp_tone_curve,
+    )?;
     if let Some(name) = color_space {
         let space = RgbColourspace::find(name)
             .with_context(|| format!("unknown colour space: {name}"))?;
@@ -538,12 +583,13 @@ fn cmd_process(
 
     // Load image
     let t = Instant::now();
-    let loaded = spektrafilm_io::load_image_colour(
+    let loaded = spektrafilm_io::load_image_colour_with_profile(
         input,
         spektrafilm_io::Formats::Any,
         params.io.raw_white_balance,
         params.io.lens_correction,
         &params.io.input_interpretation,
+        &params.io.raw_color_profile,
     )?;
     eprintln!("Input colour: {}", loaded.colour.summary);
     if let Some(warning) = &loaded.colour.warning {
@@ -730,6 +776,48 @@ fn cmd_process(
 
 fn bytemuck_cast_f64_to_bytes(v: &[f64]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+fn apply_raw_profile_overrides(
+    profile: &mut spektrafilm_io::RawColorProfile,
+    mode: Option<&str>,
+    dcp_path: Option<&Path>,
+    natural_strength: Option<f32>,
+    natural_rolloff: Option<f32>,
+    no_look_table: bool,
+    tone_curve: bool,
+) -> Result<()> {
+    use spektrafilm_io::RawColorProfileMode;
+    if let Some(m) = mode {
+        profile.mode = match m {
+            "default" => RawColorProfileMode::Default,
+            "natural" => RawColorProfileMode::Natural,
+            "dcp" => RawColorProfileMode::Dcp,
+            other => bail!("unknown --raw-profile value: {other}"),
+        };
+    }
+    if let Some(path) = dcp_path {
+        profile.dcp_path = path.to_string_lossy().into_owned();
+        profile.dcp_name = spektrafilm_io::dcp::read_profile_name(path)
+            .or_else(|| path.file_stem().and_then(|s| s.to_str()).map(String::from))
+            .unwrap_or_default();
+        if mode.is_none() {
+            profile.mode = RawColorProfileMode::Dcp;
+        }
+    }
+    if let Some(s) = natural_strength {
+        profile.natural_strength = s;
+    }
+    if let Some(r) = natural_rolloff {
+        profile.highlight_rolloff = r;
+    }
+    if no_look_table {
+        profile.apply_look_table = false;
+    }
+    if tone_curve {
+        profile.apply_tone_curve = true;
+    }
+    profile.validate()
 }
 
 fn apply_raw_wb_overrides(

@@ -983,6 +983,29 @@ impl Model {
         self.apply(next, "Flat Field Off");
     }
 
+    /// Prep › DCP profile › Choose…: load an Adobe DNG Camera Profile (`.dcp`).
+    pub fn choose_dcp_profile(&mut self, path: &Path) {
+        if !self.is_raw {
+            return;
+        }
+        let name = spektrafilm_io::dcp::read_profile_name(path)
+            .or_else(|| path.file_stem().and_then(|s| s.to_str()).map(String::from))
+            .unwrap_or_default();
+        let mut next = self.state.clone();
+        json::set(&mut next.params, state::RAW_COLOR_PROFILE_MODE, json!("dcp"));
+        json::set(&mut next.params, state::DCP_PATH, json!(path.to_string_lossy()));
+        json::set(&mut next.params, state::DCP_NAME, json!(name));
+        self.apply(next, "Choose DCP Profile");
+    }
+
+    /// Prep › DCP profile › Off.
+    pub fn clear_dcp_profile(&mut self) {
+        let mut next = self.state.clone();
+        json::set(&mut next.params, state::DCP_PATH, json!(""));
+        json::set(&mut next.params, state::DCP_NAME, json!(""));
+        self.apply(next, "Clear DCP Profile");
+    }
+
     // MARK: Darkroom roll (§9.2, §9.3)
 
     /// Prep › Roll's filtration: a frame that set its own goes back to the
