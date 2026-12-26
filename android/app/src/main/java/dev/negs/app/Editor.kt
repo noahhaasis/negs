@@ -35,6 +35,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.floor
@@ -914,6 +915,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
             val out = File(dir, name)
             val cancelFile = File(dir, "cancel.flag")
             exportCancelFile = cancelFile
+            var rendered = false
             try {
                 val (w, h) = photoSize?.let { (pw, ph) -> Crop.outputSize(cut, turns, pw, ph) } ?: (0 to 0)
                 engine.exclusive {
@@ -968,6 +970,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
                         },
                     )
                 }
+                rendered = true
                 val uri = withContext(Dispatchers.IO) { publish(out, options.format.mime) }
                 message = Message(tr("Saved to Pictures/Negs"), share = uri, shareMime = options.format.mime)
             } catch (e: Exception) {
@@ -977,13 +980,21 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 ) {
                     message = Message(tr("Export cancelled"))
                 } else {
-                    message = Message(tr("Export failed: {message}", "message" to e.message), error = true)
+                    Log.w(Engine.TAG, "export ${options.format.mime}", e)
+                    val text = if (rendered) {
+                        tr("Rendered, but couldn’t save to Pictures/Negs: {message}", "message" to e.message)
+                    } else {
+                        tr("Export failed: {message}", "message" to e.message)
+                    }
+                    message = Message(text, error = true)
                 }
             } finally {
                 exporting = false
                 exportProgress = null
                 exportCancelFile = null
                 cancelFile.delete()
+                // The gallery has its copy by now, or the save failed.
+                out.delete()
                 // The preview's frame comes back at its own size.
                 lastKey = null
                 dirty.trySend(Unit)
@@ -991,7 +1002,10 @@ class Editor(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Copies the exported file into the photo library (Pictures/Negs). */
+    /**
+     * Copies the exported file into the photo library (Pictures/Negs). A copy
+     * that fails takes its unfinished entry with it.
+     */
     private fun publish(file: File, mime: String = "image/jpeg"): Uri {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
@@ -1000,11 +1014,18 @@ class Editor(app: Application) : AndroidViewModel(app) {
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val resolver = context.contentResolver
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
-        resolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
-        values.clear()
-        values.put(MediaStore.Images.Media.IS_PENDING, 0)
-        resolver.update(uri, values, null, null)
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("MediaStore gave no new entry")
+        var published = false
+        try {
+            resolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            published = true
+        } finally {
+            if (!published) runCatching { resolver.delete(uri, null, null) }
+        }
         return uri
     }
 

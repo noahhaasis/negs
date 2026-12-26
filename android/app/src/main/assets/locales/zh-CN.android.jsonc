@@ -48,6 +48,7 @@
   "Export cancelled": "已取消导出",
   "Saved to Pictures/Negs": "已保存到 Pictures/Negs",
   "Export failed: {message}": "导出失败：{message}",
+  "Rendered, but couldn’t save to Pictures/Negs: {message}": "已渲染完成，但无法保存到 Pictures/Negs：{message}",
   "LUT exported": "LUT 已导出",
   "Balance Print failed: {message}": "放印平衡失败：{message}",
   "Format": "格式",
