@@ -4,6 +4,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +38,8 @@ import androidx.compose.foundation.selection.triStateToggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandMore
@@ -46,6 +50,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TriStateCheckbox
@@ -58,7 +63,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +70,10 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -234,31 +242,62 @@ private fun Handle(height: Dp, pill: Boolean) {
     }
 }
 
-/** The name; its first focus selects all of it, and Done only closes the keyboard. */
+/** The keys that move a text cursor. */
+private val CURSOR_KEYS = setOf(Key.DirectionLeft, Key.DirectionRight, Key.DirectionUp, Key.DirectionDown, Key.MoveHome, Key.MoveEnd)
+
+/**
+ * The name. The tap that focuses it selects all of it, and Done only closes the
+ * keyboard. All of it is selected from the start and again whenever focus
+ * leaves, not only on focus: a key typed before the next frame goes to the
+ * selection the field last drew.
+ */
 @Composable
 private fun NameField(sheet: PresetSheet, bad: Boolean, inset: Dp, rename: (String) -> Unit) {
     val focus = LocalFocusManager.current
-    var field by remember { mutableStateOf(TextFieldValue(sheet.name)) }
+    fun allOf(text: String) = TextFieldValue(text, TextRange(0, text.length))
+    var field by remember { mutableStateOf(allOf(sheet.name)) }
     var focused by remember { mutableStateOf(false) }
-    // After the tap has placed its cursor, or the selection doesn't stay.
-    LaunchedEffect(focused) {
-        if (focused) {
-            withFrameNanos { }
-            field = field.copy(selection = TextRange(0, field.text.length))
-        }
-    }
+    // Set on gaining focus, until the name is typed into or touched again. The
+    // focusing tap places its cursor after the focus, and the keyboard may
+    // answer with one of its own: either would undo the selection.
+    var keepSelected by remember { mutableStateOf(false) }
+    val selection = LocalTextSelectionColors.current
     OutlinedTextField(
         field,
         onValueChange = {
             val typed = it.text != field.text
-            field = it
+            if (typed) keepSelected = false
+            val whole = it.selection.collapsed || it.selection.max - it.selection.min == it.text.length
+            field = if (keepSelected && whole) allOf(field.text) else it
             if (typed) rename(it.text)
         },
         singleLine = true,
         isError = bad,
+        // The selection shows only once the field has focus.
+        colors = OutlinedTextFieldDefaults.colors(
+            selectionColors = if (focused) selection else TextSelectionColors(selection.handleColor, Color.Transparent),
+        ),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = inset).onFocusChanged { focused = it.isFocused },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = inset)
+            .onFocusChanged {
+                if (it.isFocused != focused) {
+                    focused = it.isFocused
+                    keepSelected = focused
+                    field = allOf(field.text)
+                }
+            }
+            // The next touch places the cursor, and so do the arrow keys.
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    keepSelected = false
+                }
+            }
+            .onPreviewKeyEvent {
+                if (it.key in CURSOR_KEYS) keepSelected = false
+                false
+            },
     )
 }
 
