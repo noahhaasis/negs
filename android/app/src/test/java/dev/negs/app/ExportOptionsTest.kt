@@ -16,10 +16,12 @@ class ExportOptionsTest {
         assertEquals("sRGB", ExportColorSpace.Srgb.id)
         assertEquals("Display P3", ExportColorSpace.DisplayP3.id)
         assertEquals("Adobe RGB (1998)", ExportColorSpace.AdobeRgb.id)
+        assertEquals("ProPhoto RGB", ExportColorSpace.ProPhotoRgb.id)
 
         assertEquals(ExportColorSpace.Srgb, ExportColorSpace.of("sRGB"))
         assertEquals(ExportColorSpace.DisplayP3, ExportColorSpace.of("Display P3"))
         assertEquals(ExportColorSpace.AdobeRgb, ExportColorSpace.of("Adobe RGB (1998)"))
+        assertEquals(ExportColorSpace.ProPhotoRgb, ExportColorSpace.of("ProPhoto RGB"))
         assertEquals(ExportColorSpace.Srgb, ExportColorSpace.of("invalid"))
     }
 
@@ -30,6 +32,8 @@ class ExportOptionsTest {
         assertEquals(16, ExportOptions(format = ExportFormat.Png, bitDepth = 16).effectiveBitDepth())
         assertEquals(16, ExportOptions(format = ExportFormat.Tiff, bitDepth = 16).effectiveBitDepth())
         assertEquals(8, ExportOptions(format = ExportFormat.Tiff, bitDepth = 12).effectiveBitDepth())
+        assertEquals(16, ExportOptions(format = ExportFormat.Png, bitDepth = 8, colorSpace = ExportColorSpace.ProPhotoRgb).effectiveBitDepth())
+        assertEquals(ExportColorSpace.DisplayP3, ExportOptions(format = ExportFormat.Jpeg, colorSpace = ExportColorSpace.ProPhotoRgb).effectiveColorSpace())
     }
 
     @Test

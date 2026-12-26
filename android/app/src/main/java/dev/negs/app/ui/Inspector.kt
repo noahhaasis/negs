@@ -24,10 +24,13 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.outlined.Info
@@ -38,11 +41,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,9 +57,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -79,6 +82,7 @@ import dev.negs.app.Editor
 import dev.negs.app.ExposureOffset
 import dev.negs.app.Group
 import dev.negs.app.HelpTexts
+import dev.negs.app.ImageSizeControl
 import dev.negs.app.MatchNote
 import dev.negs.app.MatchSwitch
 import dev.negs.app.Section
@@ -99,7 +103,7 @@ object Inspector {
     private val VIGNETTE_SHAPE_PATHS = setOf("vignette.midpoint", "vignette.roundness", "vignette.feather")
 
     fun tabs(editor: Editor): List<String> {
-        val order = listOf("Prep", "Stock") + (Controls.LAB + Controls.OUTPUT).map { it.tab } + "Presets"
+        val order = listOf("Prep", "Stock", "Retouch") + (Controls.LAB + Controls.OUTPUT).map { it.tab } + "Presets"
         return order.distinct().filter { tab ->
             // Scan's sections are all advanced: it shows with them, or once changed.
             tab != "Scan" || editor.advanced || sections.filter { it.tab == "Scan" }.any { s -> s.groups.any { g -> g.controls.any { modified(editor, it) } } }
@@ -117,13 +121,31 @@ object Inspector {
             PresetsPane(editor, modifier, newPreset)
             return
         }
+        if (tab == "Retouch") {
+            RetouchPane(editor, modifier)
+            return
+        }
+        if (tab == "Film") {
+            LaunchedEffect(editor.edit) { editor.refreshToneCurve() }
+        }
         val open = remember { mutableStateMapOf<String, Boolean>() }
         var helpDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
         val showHelp: (String, String) -> Unit = { title, body -> helpDialog = title to body }
 
         LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 24.dp)) {
             if (tab == "Stock") stockItems(editor, showHelp)
-            else sections.filter { it.tab == tab && (!it.raw || editor.raw) }.forEach { section -> sectionItems(editor, section, open, showHelp) }
+            else {
+                if (tab == "Film") {
+                    item(key = "tone-curve") { ToneCurveCard(editor.toneCurve) }
+                }
+                if (tab == "Prep" && editor.photo != null) {
+                    item(key = "negative-scan") {
+                        NegativeScanSection(editor, showHelp)
+                        HorizontalDivider(color = Palette.line)
+                    }
+                }
+                sections.filter { it.tab == tab && (!it.raw || editor.raw) }.forEach { section -> sectionItems(editor, tab, section, open, showHelp) }
+            }
         }
 
         helpDialog?.let { (title, body) ->
@@ -138,23 +160,25 @@ object Inspector {
     }
 
     private fun LazyListScope.sectionItems(
-        editor: Editor, section: Section, open: MutableMap<String, Boolean>, showHelp: (String, String) -> Unit,
+        editor: Editor, tab: String, section: Section, open: MutableMap<String, Boolean>, showHelp: (String, String) -> Unit,
     ) {
         val skipped = section.print && editor.get("io.scan_film").bool() == true
-        item(key = "h:${section.title}") {
-            Text(
-                tr(section.title).uppercase(), color = Palette.faint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.7.sp, modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 6.dp),
-            )
+        if (section.title != tab) {
+            item(key = "h:${section.title}") {
+                Text(
+                    tr(section.title), style = NegsType.sectionTitle, color = Palette.fg,
+                    modifier = Modifier.padding(start = Space.lg, end = Space.lg, top = 18.dp, bottom = 10.dp),
+                )
+            }
         }
         if (skipped && section.footer != null) {
             item(key = "f:${section.title}") {
-                Text(tr(section.footer), color = Palette.muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+                Text(tr(section.footer), color = Palette.muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = Space.lg, vertical = 4.dp))
             }
         }
         val loose = section.controls.filter { shows(editor, it, basic = !it.advanced) }
         items(loose, key = { "c:${section.title}:${it.label}:${(it as? Slider)?.path ?: ""}" }) { control ->
-            Box(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) { ControlRow(editor, control, enabled = !skipped, showHelp = showHelp) }
+            Box(Modifier.padding(horizontal = Space.lg, vertical = 6.dp)) { ControlRow(editor, control, enabled = !skipped, showHelp = showHelp) }
         }
         for (group in section.groups) {
             if (!groupShows(editor, group)) continue
@@ -166,13 +190,13 @@ object Inspector {
                 val shown = group.controls.withIndex().filter { (i, c) -> shows(editor, c, basic = i < group.basic) }.map { it.value }
                 val active = group.enable == null || editor.get(group.enable).bool() == true
                 items(shown, key = { "c:$id:${it.label}:${pathOf(it)}" }) { control ->
-                    Box(Modifier.padding(start = 32.dp, end = 14.dp, top = 4.dp, bottom = 4.dp)) {
+                    Box(Modifier.padding(start = 34.dp, end = Space.lg, top = 6.dp, bottom = 6.dp)) {
                         ControlRow(editor, control, enabled = active && !skipped, showHelp = showHelp)
                     }
                 }
             }
         }
-        item(key = "d:${section.title}") { HorizontalDivider(color = Palette.line, modifier = Modifier.padding(top = 8.dp)) }
+        item(key = "d:${section.title}") { HorizontalDivider(color = Palette.line.copy(alpha = 0.7f), modifier = Modifier.padding(top = 12.dp)) }
     }
 
     private fun pathOf(c: Control) = when (c) {
@@ -182,6 +206,7 @@ object Inspector {
         is StockLane -> "${c.path}.${c.index}"
         is ColorFilters -> c.path
         is BorderControl -> c.field.name
+        is ImageSizeControl -> c.path
         is Action -> c.action
         is MatchSwitch -> "match"
         is ExposureOffset -> "prep.exposure_ev"
@@ -192,6 +217,7 @@ object Inspector {
         is Slider -> editor.isModified(c.path)
         is Toggle -> editor.isModified(c.path)
         is Choice -> editor.isModified(c.path)
+        is ImageSizeControl -> editor.isModified(c.path)
         is ColorFilters -> editor.isModified(c.path)
         is StockLane -> editor.get(c.path) != null
         is ExposureOffset -> abs(editor.exposureOffset()) > 1e-6
@@ -232,14 +258,14 @@ object Inspector {
         Box(
             Modifier.clip(CircleShape)
                 .clickable { showHelp(title, help) }
-                .padding(4.dp),
+                .padding(start = 5.dp, end = 3.dp, top = 2.dp, bottom = 2.dp),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 Icons.Outlined.Info,
                 contentDescription = tr("About {label}", "label" to title),
-                tint = Palette.faint,
-                modifier = Modifier.size(15.dp),
+                tint = Palette.faint.copy(alpha = 0.82f),
+                modifier = Modifier.size(14.dp),
             )
         }
     }
@@ -251,29 +277,23 @@ object Inspector {
     ) {
         val title = tr(group.title)
         Row(
-            Modifier.fillMaxWidth().clickable(onClick = toggle).padding(horizontal = 14.dp, vertical = 2.dp),
+            Modifier.fillMaxWidth().clickable(onClick = toggle).padding(horizontal = Space.lg, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = Palette.faint, modifier = Modifier.size(18.dp))
-            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, modifier = Modifier.padding(start = 6.dp))
+            Text(title, fontWeight = FontWeight.Medium, fontSize = 13.5.sp, color = Palette.fg, modifier = Modifier.padding(start = 6.dp))
             HelpIcon(title, group.helpText(), showHelp)
             Spacer(Modifier.weight(1f))
             val enable = group.enable
             if (enable != null) {
-                Switch(
-                    checked = editor.get(enable).bool() == true, enabled = enabled,
+                NegsSwitch(
+                    checked = editor.get(enable).bool() == true,
+                    enabled = enabled,
                     onCheckedChange = { editor.set(enable, it.json()) },
-                    colors = switchColors(),
                 )
-            } else Spacer(Modifier.height(48.dp))
+            } else Spacer(Modifier.height(34.dp))
         }
     }
-
-    @Composable
-    private fun switchColors() = SwitchDefaults.colors(
-        checkedThumbColor = Palette.bg, checkedTrackColor = Palette.accent,
-        uncheckedThumbColor = Palette.muted, uncheckedTrackColor = Palette.field, uncheckedBorderColor = Palette.line,
-    )
 
     @Composable
     private fun ControlRow(editor: Editor, c: Control, enabled: Boolean, showHelp: (String, String) -> Unit) {
@@ -313,6 +333,7 @@ object Inspector {
             }
             is ColorFilters -> ColorFilterRow(editor, c.path, enabled)
             is BorderControl -> BorderRow(editor, c, showHelp)
+            is ImageSizeControl -> ImageSizeRow(editor, c, enabled, showHelp)
             is MatchSwitch -> SwitchRow(tr(c.label), editor.match != null, enabled, help, showHelp) { editor.setMatch(it) }
             is ExposureOffset -> SliderRow(
                 tr(c.label), editor.exposureOffset(), -3.0, 3.0, 0.05, enabled, modified(editor, c),
@@ -325,6 +346,48 @@ object Inspector {
         }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    private fun ImageSizeRow(
+        editor: Editor,
+        control: ImageSizeControl,
+        enabled: Boolean,
+        showHelp: (String, String) -> Unit,
+    ) {
+        val currentPx = editor.get(control.path).number()?.toInt()?.takeIf { it > 0 }
+        val presets = listOf<Pair<Int?, String>>(
+            null to tr("Original"),
+            2048 to "2048 px",
+            3072 to "3072 px",
+            4096 to "4096 px",
+            6000 to "6000 px",
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(tr(control.label), color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
+                HelpIcon(tr(control.label), control.help, showHelp)
+                Spacer(Modifier.weight(1f))
+                Text(
+                    currentPx?.let { "$it px" } ?: tr("Original"),
+                    style = if (currentPx != null) NegsType.numeric else LocalTextStyle.current.copy(fontSize = 12.sp),
+                    color = Palette.muted,
+                )
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                presets.forEach { (px, label) ->
+                    OutlinedChoiceChip(
+                        label = label,
+                        selected = currentPx == px,
+                        enabled = enabled,
+                    ) {
+                        val value = if (px == null) kotlinx.serialization.json.JsonNull else px.toDouble().json()
+                        editor.set(control.path, value)
+                    }
+                }
+            }
+        }
+    }
+
     @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     @Composable
     private fun SliderRow(
@@ -332,6 +395,7 @@ object Inspector {
         help: String? = null, showHelp: ((String, String) -> Unit)? = null,
         onReset: () -> Unit, onChange: (Double, Boolean) -> Unit, onDone: () -> Unit, resettable: Boolean = true,
     ) {
+        val haptics = LocalHapticFeedback.current
         Column(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f)) {
             // A fixed height, and Reset's slot kept while hidden, so the first
             // change doesn't grow the row or slide the value along.
@@ -341,13 +405,20 @@ object Inspector {
                     Text(
                         label, color = if (modified) Palette.fg else Palette.muted, fontSize = 13.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false).combinedClickable(onClick = {}, onDoubleClick = onReset),
+                        modifier = Modifier.weight(1f, fill = false).combinedClickable(
+                            onClick = {},
+                            onDoubleClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onReset()
+                            },
+                        ),
                     )
                     if (help != null && showHelp != null) HelpIcon(label, help, showHelp)
                 }
                 Text(
-                    Controls.format(value, step), color = Palette.muted, fontSize = 12.sp,
-                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                    Controls.format(value, step),
+                    style = NegsType.numeric,
+                    color = if (modified) Palette.fg else Palette.muted,
                 )
                 if (resettable) {
                     Text(
@@ -358,14 +429,13 @@ object Inspector {
                     )
                 }
             }
-            Slider(
+            NegsSlider(
                 value = value.toFloat().coerceIn(min.toFloat(), max.toFloat()),
                 onValueChange = { onChange(Controls.snap(it.toDouble(), min, max, step), true) },
                 onValueChangeFinished = onDone,
                 valueRange = min.toFloat()..max.toFloat(),
                 enabled = enabled,
-                colors = SliderDefaults.colors(thumbColor = Palette.fg, activeTrackColor = Palette.accent, inactiveTrackColor = Palette.field),
-                modifier = Modifier.height(32.dp),
+                valueLabel = Controls.format(value, step),
             )
         }
     }
@@ -381,7 +451,7 @@ object Inspector {
                 Text(label, color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
                 if (help != null && showHelp != null) HelpIcon(label, help, showHelp)
             }
-            Switch(checked, onChange, enabled = enabled, colors = switchColors())
+            NegsSwitch(checked = checked, onCheckedChange = onChange, enabled = enabled)
         }
     }
 
@@ -398,8 +468,20 @@ object Inspector {
                 if (help != null && showHelp != null) HelpIcon(label, help, showHelp)
             }
             Box {
-                OutlinedButton(onClick = { open = true }, enabled = enabled) { Text(tr(Controls.optionTitle(value)), color = Palette.fg) }
-                DropdownMenu(open, onDismissRequest = { open = false }) {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Palette.field)
+                        .border(0.8.dp, Palette.hairline, RoundedCornerShape(10.dp))
+                        .clickable(enabled = enabled) { open = true }
+                        .padding(start = 12.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(tr(Controls.optionTitle(value)), color = Palette.fg, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.width(4.dp))
+                    Icon(Icons.Default.ExpandMore, contentDescription = null, tint = Palette.muted, modifier = Modifier.size(16.dp))
+                }
+                DropdownMenu(open, onDismissRequest = { open = false }, containerColor = Palette.panel) {
                     options.forEach { option ->
                         DropdownMenuItem(text = { Text(tr(Controls.optionTitle(option))) }, onClick = { onChange(option); open = false })
                     }
@@ -657,10 +739,20 @@ object Inspector {
                 HelpIcon(label, help, showHelp)
             }
             Box {
-                OutlinedButton(onClick = { open = true }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
-                    Text(display, color = Palette.fg, fontSize = 13.sp)
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Palette.field)
+                        .border(0.8.dp, Palette.hairline, RoundedCornerShape(10.dp))
+                        .clickable { open = true }
+                        .padding(start = 12.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(display, color = Palette.fg, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.width(4.dp))
+                    Icon(Icons.Default.ExpandMore, contentDescription = null, tint = Palette.muted, modifier = Modifier.size(16.dp))
                 }
-                DropdownMenu(open, onDismissRequest = { open = false }) {
+                DropdownMenu(open, onDismissRequest = { open = false }, containerColor = Palette.panel) {
                     DropdownMenuItem(
                         text = { Text(tr("Profile default")) },
                         onClick = { onSelect(null); open = false },
@@ -678,18 +770,47 @@ object Inspector {
 
     @Composable
     private fun StockSearch(editor: Editor) {
-        OutlinedTextField(
-            value = editor.stockQuery, onValueChange = { editor.stockQuery = it },
-            placeholder = { Text(tr("Search films and papers"), color = Palette.faint, fontSize = 13.sp) },
-            singleLine = true, keyboardOptions = KeyboardOptions.Default,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
-            textStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, color = Palette.fg),
-        )
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Space.lg, vertical = 10.dp)
+                .height(40.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Palette.well)
+                .border(0.8.dp, Palette.line, RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Default.Search, contentDescription = null, tint = Palette.faint, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                if (editor.stockQuery.isEmpty()) {
+                    Text(tr("Search films and papers"), color = Palette.faint, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                BasicTextField(
+                    value = editor.stockQuery,
+                    onValueChange = { editor.stockQuery = it },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions.Default,
+                    cursorBrush = SolidColor(Palette.accent),
+                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, color = Palette.fg),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (editor.stockQuery.isNotEmpty()) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = tr("Clear"),
+                    tint = Palette.faint,
+                    modifier = Modifier.clip(CircleShape).clickable { editor.stockQuery = "" }.padding(4.dp).size(16.dp),
+                )
+            }
+        }
     }
 
     private const val COLUMNS = 3
     /** The favourites' group, ahead of the others. */
-    private const val FAVORITES = "★ Favorites"
+    private const val FAVORITES = "Favorites"
 
     private fun LazyListScope.stockGrid(
         title: String, groups: List<Pair<String, List<Stock>>>, editor: Editor,
@@ -701,26 +822,41 @@ object Inspector {
         item(key = "t:$title") {
             val current = if (title == "Film") editor.edit.film else editor.edit.paper
             val translated = tr(title)
-            Row(Modifier.padding(start = 14.dp, end = 14.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(translated, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Row(Modifier.padding(start = Space.lg, end = Space.lg, top = 14.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(translated, style = NegsType.sectionTitle, color = Palette.fg)
                 HelpIcon(translated, help, showHelp)
                 Spacer(Modifier.weight(1f))
-                Text(editor.catalog?.stock(current)?.name ?: current, color = Palette.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(editor.catalog?.stock(current)?.name ?: current, color = Palette.accent.copy(alpha = 0.9f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         headerExtras()
         for ((group, stocks) in groups) {
             if (stocks.isEmpty()) continue
             item(key = "gt:$title:$group") {
-                Text(
-                    (if (group == FAVORITES) "★ " + tr("Favorites") else tr(group)).uppercase(), color = Palette.faint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(start = 14.dp, top = 12.dp, bottom = 6.dp),
-                )
+                Row(
+                    Modifier.padding(start = Space.lg, top = 14.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (group == FAVORITES) {
+                        Icon(
+                            Icons.Default.Star,
+                            contentDescription = null,
+                            tint = Palette.accent,
+                            modifier = Modifier.padding(end = 5.dp).size(11.dp),
+                        )
+                    }
+                    Text(
+                        tr(group).uppercase(),
+                        style = NegsType.edgePrint,
+                        fontSize = 10.sp,
+                        color = Palette.muted,
+                    )
+                }
             }
             if (editor.stockPreviews) {
                 items(stocks.chunked(COLUMNS), key = { row -> "r:$title:$group:" + row.joinToString { it.id } }) { row ->
-                    Row(Modifier.padding(horizontal = 14.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        row.forEach { stock -> StockTile(editor, stock, Modifier.weight(1f), choose) }
+                    Row(Modifier.padding(start = Space.lg, end = Space.lg, top = 2.dp, bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        row.forEach { stock -> StockTile(editor, stock, group == FAVORITES, Modifier.weight(1f), choose) }
                         repeat(COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
                     }
                 }
@@ -758,7 +894,7 @@ object Inspector {
 
     @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     @Composable
-    private fun StockTile(editor: Editor, stock: Stock, modifier: Modifier, choose: (Stock) -> Unit) {
+    private fun StockTile(editor: Editor, stock: Stock, inFavorites: Boolean, modifier: Modifier, choose: (Stock) -> Unit) {
         val selected = stock.id == (if (stock.paper) editor.edit.paper else editor.edit.film)
         val thumbnail = editor.thumbnails[stock.id]
         val longSide = with(LocalDensity.current) { 140.dp.roundToPx() }
@@ -766,11 +902,27 @@ object Inspector {
         val wanted = editor.tileKey(stock)
         LaunchedEffect(wanted) { if (wanted != null) editor.wantThumbnail(stock, longSide) }
         val favorite = editor.isFavorite(stock)
+        val haptics = LocalHapticFeedback.current
         // Tap to choose; long press, or the star, to add to or remove from the favourites.
-        Column(modifier.combinedClickable(onClick = { choose(stock) }, onLongClick = { editor.toggleFavorite(stock) })) {
+        Column(
+            modifier.combinedClickable(
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    choose(stock)
+                },
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    editor.toggleFavorite(stock)
+                },
+            ),
+        ) {
             Box(
-                Modifier.fillMaxWidth().aspectRatio(1.3f).clip(RoundedCornerShape(5.dp)).background(Palette.field)
-                    .then(if (selected) Modifier.border(2.dp, Palette.accent, RoundedCornerShape(5.dp)) else Modifier),
+                Modifier.fillMaxWidth().aspectRatio(1.28f).clip(RoundedCornerShape(8.dp)).background(Palette.field)
+                    .border(
+                        width = if (selected) 1.5.dp else 0.6.dp,
+                        color = if (selected) Palette.accent else Palette.hairline,
+                        shape = RoundedCornerShape(8.dp),
+                    ),
             ) {
                 if (thumbnail != null) {
                     val rotation = editor.rotation
@@ -779,20 +931,33 @@ object Inspector {
                     Image(
                         image, stock.name, contentScale = ContentScale.Crop,
                         alpha = if (thumbnail.first == wanted) 1f else .55f,
-                        modifier = Modifier.fillMaxWidth().aspectRatio(1.3f),
+                        modifier = Modifier.fillMaxWidth().aspectRatio(1.28f),
                     )
                 }
-                Icon(
-                    if (favorite) Icons.Default.Star else Icons.Default.StarBorder,
-                    tr(if (favorite) "Remove {name} from favorites" else "Add {name} to favorites", "name" to stock.name),
-                    tint = if (favorite) Palette.accent else Color.White.copy(alpha = .7f),
-                    modifier = Modifier.align(Alignment.TopEnd).clickable { editor.toggleFavorite(stock) }
-                        .padding(3.dp).size(18.dp),
-                )
+                if (selected || !inFavorites) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(5.dp)
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(Palette.bg.copy(alpha = 0.45f))
+                            .clickable { editor.toggleFavorite(stock) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            if (favorite) Icons.Default.Star else Icons.Default.StarBorder,
+                            tr(if (favorite) "Remove {name} from favorites" else "Add {name} to favorites", "name" to stock.name),
+                            tint = if (favorite) Palette.accent else Color.White.copy(alpha = 0.72f),
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
             }
             Text(
-                stock.name, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                color = if (selected) Palette.fg else Palette.muted, modifier = Modifier.padding(top = 3.dp),
+                stock.name, fontSize = 11.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = if (selected) Palette.fg else Palette.muted, modifier = Modifier.padding(top = 6.dp),
             )
         }
     }

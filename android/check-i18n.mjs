@@ -51,7 +51,7 @@ function english() {
   // Controls.kt: labels, B&W lanes, section and group titles, tabs, footers,
   // option titles and the glasses' effects.
   const controls = source["Controls.kt"];
-  for (const m of controls.matchAll(/\b(?:Slider|Toggle|Choice|MatchSwitch|ExposureOffset|MatchNote|Action|StockLane|ColorFilters|BorderControl|Group|Section)\(\s*"([^"]+)"/g)) add(m[1]);
+  for (const m of controls.matchAll(/\b(?:Slider|Toggle|Choice|MatchSwitch|ExposureOffset|MatchNote|Action|StockLane|ColorFilters|BorderControl|ImageSizeControl|Group|Section)\(\s*"([^"]+)"/g)) add(m[1]);
   for (const m of controls.matchAll(/\bSection\("[^"]+", "([^"]+)"/g)) add(m[1]);
   for (const m of controls.matchAll(/\bStockLane\(.*, "([^"]+)"\),?$/gm)) add(m[1]);
   for (const m of controls.matchAll(/footer = "([^"]+)"/g)) add(m[1]);

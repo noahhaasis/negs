@@ -14,6 +14,9 @@ data class EditSnapshot(
     val flip: Boolean,
     val border: BorderSettings,
     val match: Editor.Match? = null,
+    val repairs: List<Repair> = emptyList(),
+    val dodgeBurn: List<DodgeBurnAdjustment> = emptyList(),
+    val label: String? = null,
 )
 
 /**
@@ -43,6 +46,8 @@ class UndoStack(private val maxSize: Int = 50) {
 
     val canUndo: Boolean get() = past.isNotEmpty()
     val canRedo: Boolean get() = future.isNotEmpty()
+    val undoLabel: String? get() = past.lastOrNull()?.label
+    val redoLabel: String? get() = future.lastOrNull()?.label
     val undoSize: Int get() = past.size
     val redoSize: Int get() = future.size
 
@@ -72,7 +77,7 @@ class UndoStack(private val maxSize: Int = 50) {
     fun undo(current: EditSnapshot): EditSnapshot? {
         if (past.isEmpty()) return null
         val previous = past.removeLast()
-        future.addLast(current)
+        future.addLast(current.copy(label = previous.label))
         while (future.size > maxSize) future.removeFirst()
         return previous
     }
@@ -81,7 +86,7 @@ class UndoStack(private val maxSize: Int = 50) {
     fun redo(current: EditSnapshot): EditSnapshot? {
         if (future.isEmpty()) return null
         val next = future.removeLast()
-        past.addLast(current)
+        past.addLast(current.copy(label = next.label))
         while (past.size > maxSize) past.removeFirst()
         return next
     }

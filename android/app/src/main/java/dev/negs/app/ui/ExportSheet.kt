@@ -21,13 +21,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -94,14 +89,13 @@ fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                Text(tr("Export"), fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Palette.fg)
+                Text(tr("Export"), style = NegsType.sectionTitle.copy(fontSize = 20.sp, lineHeight = 24.sp), color = Palette.fg)
                 Spacer(Modifier.weight(1f))
                 outputDims?.let { (w, h) ->
                     Text(
                         "$w × $h px",
+                        style = NegsType.numeric,
                         color = Palette.muted,
-                        fontSize = 13.sp,
-                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                     )
                 }
             }
@@ -130,24 +124,17 @@ fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
                         Spacer(Modifier.weight(1f))
                         Text(
                             "${opts.jpegQuality}",
+                            style = NegsType.numeric,
                             color = Palette.fg,
-                            fontSize = 13.sp,
-                            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                         )
                     }
-                    Slider(
+                    NegsSlider(
                         value = opts.jpegQuality.toFloat().coerceIn(60f, 100f),
                         onValueChange = { v ->
                             val q = v.roundToInt().coerceIn(60, 100)
                             editor.updateExportOptions { it.copy(jpegQuality = q) }
                         },
                         valueRange = 60f..100f,
-                        colors = SliderDefaults.colors(
-                            thumbColor = Palette.fg,
-                            activeTrackColor = Palette.accent,
-                            inactiveTrackColor = Palette.field,
-                        ),
-                        modifier = Modifier.height(34.dp),
                     )
                 }
             } else {
@@ -156,14 +143,18 @@ fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
                     val currentDepth = opts.effectiveBitDepth()
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(8 to tr("8-bit"), 16 to tr("16-bit")).forEach { (depth, label) ->
+                            val locked16 = opts.colorSpace.requires16Bit && depth == 8
                             SegmentChip(
                                 label = label,
                                 selected = currentDepth == depth,
                                 modifier = Modifier.weight(1f),
                             ) {
-                                editor.updateExportOptions { it.copy(bitDepth = depth) }
+                                if (!locked16) editor.updateExportOptions { it.copy(bitDepth = depth) }
                             }
                         }
+                    }
+                    if (opts.colorSpace.requires16Bit) {
+                        Text(tr("ProPhoto RGB requires 16-bit output."), color = Palette.faint, fontSize = 11.sp)
                     }
                 }
             }
@@ -224,12 +215,20 @@ fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
                 SectionLabel(tr("Color space"))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ExportColorSpace.entries.forEach { cs ->
+                        val allowed = !(opts.format == ExportFormat.Jpeg && cs.requires16Bit)
                         SegmentChip(
                             label = cs.label,
-                            selected = opts.colorSpace == cs,
+                            selected = opts.effectiveColorSpace() == cs,
                             modifier = Modifier.weight(1f),
                         ) {
-                            editor.updateExportOptions { it.copy(colorSpace = cs) }
+                            if (allowed) {
+                                editor.updateExportOptions {
+                                    it.copy(
+                                        colorSpace = cs,
+                                        bitDepth = if (cs.requires16Bit) 16 else it.bitDepth,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -238,16 +237,9 @@ fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
             // EXIF metadata
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("Keep EXIF metadata"), color = Palette.fg, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                Switch(
+                NegsSwitch(
                     checked = opts.copyMetadata,
                     onCheckedChange = { keep -> editor.updateExportOptions { it.copy(copyMetadata = keep) } },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Palette.bg,
-                        checkedTrackColor = Palette.accent,
-                        uncheckedThumbColor = Palette.muted,
-                        uncheckedTrackColor = Palette.field,
-                        uncheckedBorderColor = Palette.line,
-                    ),
                 )
             }
 
@@ -279,8 +271,8 @@ private fun SegmentChip(label: String, selected: Boolean, modifier: Modifier = M
     Box(
         modifier
             .clip(shape)
-            .border(1.dp, if (selected) Palette.accent else Palette.line, shape)
-            .background(if (selected) Palette.accent.copy(alpha = 0.18f) else Palette.field)
+            .background(if (selected) Palette.accent.copy(alpha = 0.16f) else Palette.field)
+            .border(0.8.dp, if (selected) Palette.accent.copy(alpha = 0.62f) else Palette.hairline, shape)
             .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center,
@@ -288,7 +280,7 @@ private fun SegmentChip(label: String, selected: Boolean, modifier: Modifier = M
         Text(
             label,
             color = if (selected) Palette.fg else Palette.muted,
-            fontSize = 13.sp,
+            fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
         )
@@ -297,21 +289,5 @@ private fun SegmentChip(label: String, selected: Boolean, modifier: Modifier = M
 
 @Composable
 private fun ChoiceChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(14.dp)
-    Box(
-        Modifier
-            .clip(shape)
-            .border(1.dp, if (selected) Palette.accent else Palette.line, shape)
-            .background(if (selected) Palette.accent.copy(alpha = 0.18f) else Palette.field)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            label,
-            color = if (selected) Palette.fg else Palette.muted,
-            fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-        )
-    }
+    OutlinedChoiceChip(label = label, selected = selected, onClick = onClick)
 }

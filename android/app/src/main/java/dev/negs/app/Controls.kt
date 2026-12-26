@@ -34,6 +34,7 @@ data class Toggle(
     override val label: String,
     val path: String,
     override val whenPath: String? = null,
+    override val whenValue: String? = null,
     override val help: String? = null,
 ) : Control
 
@@ -84,6 +85,13 @@ data class BorderControl(
     override val help: String? = null,
 ) : Control
 
+/** Image Size before film (`io.photo_long_side_px`): preset chips so grain/halation match print size. */
+data class ImageSizeControl(
+    override val label: String,
+    val path: String = "io.photo_long_side_px",
+    override val help: String? = null,
+) : Control
+
 data class Group(
     val title: String,
     val controls: List<Control>,
@@ -112,6 +120,8 @@ data class Section(
 object Controls {
     val METERING = listOf("average", "median", "center_weighted", "partial", "matrix", "multi_zone", "highlight_weighted")
     val RAW_WB_MODES = listOf("as_shot", "daylight", "tungsten", "custom")
+    val INPUT_MODES = listOf("auto", "assume")
+    val INPUT_COLOR_SPACES = listOf("sRGB", "Display P3", "Adobe RGB (1998)", "ProPhoto RGB", "ITU-R BT.2020")
     private val DIFFUSION_FILTERS = listOf("black_pro_mist", "glimmerglass", "pro_mist", "cinebloom")
 
     /** macOS ColorFilter.effect, under the catalog's names. */
@@ -141,6 +151,8 @@ object Controls {
                 whenPath = "io.raw_white_balance.mode", whenValue = "custom"),
             Slider("Tint", "io.raw_white_balance.tint", 0.01, 4.0, 0.01,
                 whenPath = "io.raw_white_balance.mode", whenValue = "custom"),
+            Toggle("Lens corrections", "io.lens_correction.enabled",
+                help = "Applies embedded distortion, vignetting and chromatic aberration data when the RAW carries it."),
         )),
         Section("Brightness", "Prep", controls = listOf(
             MatchSwitch("Match camera brightness",
@@ -282,6 +294,11 @@ object Controls {
                 Slider("Black level", "scanner.black_level", 0.0, 0.5, 0.01),
             )),
             Group("Color Management", basic = 0, controls = listOf(
+                Choice("Input interpretation", "io.input_interpretation.mode", INPUT_MODES),
+                Choice("Input color space", "io.input_interpretation.color_space", INPUT_COLOR_SPACES,
+                    whenPath = "io.input_interpretation.mode", whenValue = "assume"),
+                Toggle("Linear input", "io.input_interpretation.linear",
+                    whenPath = "io.input_interpretation.mode", whenValue = "assume"),
                 Choice("Output gamut", "io.output_gamut_compress.algorithm", listOf("off", "oklch", "oklrab", "cam16ucs", "aces_rgc")),
                 Choice("Input gamut", "io.input_gamut_compress.algorithm", listOf("off", "xy")),
                 Choice("Spectral upsampling", "settings.rgb_to_raw_method", listOf("hanatos2025", "arctic2026beta04", "mallett2019", "athanor2027")),
@@ -290,6 +307,12 @@ object Controls {
     )
 
     val OUTPUT = listOf(
+        Section("Image Size", "Output", controls = listOf(
+            ImageSizeControl(
+                "Pre-film size",
+                help = "Resizes the cropped photograph before film develops, so grain and halation match print resolution. Original uses the full photo.",
+            ),
+        )),
         Section("Vignette", "Output", controls = listOf(
             Slider("Amount", "vignette.amount", -100.0, 100.0, 1.0),
             Slider("Midpoint", "vignette.midpoint", 0.0, 100.0, 1.0),
@@ -319,6 +342,7 @@ object Controls {
         "as_shot" to "As Shot", "daylight" to "Daylight", "tungsten" to "Tungsten (2850 K)", "custom" to "Custom",
         "black_pro_mist" to "Black Pro-Mist", "glimmerglass" to "Glimmerglass", "pro_mist" to "Pro-Mist", "cinebloom" to "CineBloom",
         "off" to "Off", "oklch" to "OKLCh", "oklrab" to "OKLrab", "cam16ucs" to "CAM16-UCS", "aces_rgc" to "ACES RGC", "xy" to "xy Chromaticity",
+        "auto" to "Auto", "assume" to "Manual",
         "hanatos2025" to "Hanatos 2025", "arctic2026beta04" to "Arctic 2026 (Beta 04)", "mallett2019" to "Mallett 2019", "athanor2027" to "Athanor 2027",
     )
 

@@ -11,8 +11,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -25,45 +23,50 @@ import dev.negs.app.Editor
 import dev.negs.app.I18n
 import dev.negs.app.tr
 
-/**
- * The ⋮ menu's Settings (web #settings-dialog): the Stock tab's previews,
- * which films it lists, and the interface language. The film lists change
- * only the lists; a photo or preset keeps its film.
- */
+/** Settings dialog: stock previews, catalog filters, film strip, engine cache, and language. */
 @Composable
 fun SettingsDialog(editor: Editor, onDismiss: () -> Unit) {
     val context = LocalContext.current
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(tr("Settings")) },
+        title = { Text(tr("Settings"), style = NegsType.sectionTitle.copy(fontSize = 20.sp, lineHeight = 24.sp), color = Palette.fg) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(18.dp)) {
                 Column {
                     SwitchSetting(tr("Film and paper previews"), editor.stockPreviews, editor::chooseStockPreviews)
-                    Hint(tr("Show each film and paper on your photograph. Off, the Stock tab lists them by name, and Negs uses less memory."))
+                    Hint(tr("Live preview tiles in Stock"))
                 }
+                SwitchSetting(tr("Histogram"), editor.showHistogram, editor::chooseShowHistogram)
                 Column {
-                    SwitchSetting(tr("Histogram"), editor.showHistogram, editor::chooseShowHistogram)
-                    Hint(tr("Show a live RGB histogram over the photograph."))
-                }
-                Column {
-                    Text(tr("Fotufilm films"), color = Palette.fg, fontSize = 15.sp)
+                    Text(tr("Fotufilm films"), color = Palette.fg, fontSize = 14.sp)
                     listOf("all" to tr("All"), "datasheets" to tr("From datasheets"), "off" to tr("None")).forEach { (value, title) ->
                         Radio(title, editor.fotufilmFilms == value) { editor.chooseFotufilmFilms(value) }
                     }
-                    Hint(tr("Films ported from Fotufilm. From datasheets hides the eight it models from sample photographs rather than the manufacturer’s data. Photos already using a hidden film keep it."))
+                    Hint(tr("Datasheets hides sample-modeled films"))
                 }
                 Column {
                     SwitchSetting(tr("Show Negs-built films"), editor.showNegsBuilt, editor::chooseShowNegsBuilt)
-                    Hint(tr("Films Negs prepared itself from manufacturers’ datasheets, still being checked: the Eterna cine films; Pro 160S, 160C and 800Z, Superia 1600, True Definition 400 and Reala Ace; Kodak Portra 400NC, 400VC and EXR 100T; Agfa Portrait XPS 160 and Konica Minolta Professional 160; the Velvia 100F, Provia 400F and 400X, Sensia and 64T slides; and the Eterna-CP and Agfa Print CP30 print films. Photos already using one keep it."))
+                    Hint(tr("Includes beta datasheet profiles"))
                 }
                 Column {
-                    Text(tr("Language"), color = Palette.fg, fontSize = 15.sp)
-                    // Each language by its own name.
+                    SwitchSetting(tr("Film strip"), editor.showFilmStrip, editor::toggleFilmStrip)
+                    Hint(tr("Thumbnail strip beneath the photo"))
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(tr("Engine memory & cache"), color = Palette.fg, fontSize = 14.sp)
+                    editor.engineStatsText?.let { stats ->
+                        Hint(stats)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedChoiceChip(tr("Check memory"), selected = false, onClick = editor::refreshEngineStats)
+                        OutlinedChoiceChip(tr("Clear caches"), selected = false, onClick = editor::clearEngineCaches)
+                    }
+                }
+                Column {
+                    Text(tr("Language"), color = Palette.fg, fontSize = 14.sp)
                     I18n.LANGUAGES.forEach { (value, title) ->
                         Radio(title, I18n.lang == value) { I18n.choose(context, value) }
                     }
-                    Hint(tr("The interface language."))
                 }
             }
         },
@@ -74,15 +77,9 @@ fun SettingsDialog(editor: Editor, onDismiss: () -> Unit) {
 
 @Composable
 private fun SwitchSetting(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(title, color = Palette.fg, fontSize = 15.sp, modifier = Modifier.weight(1f))
-        Switch(
-            checked, onChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Palette.bg, checkedTrackColor = Palette.accent,
-                uncheckedThumbColor = Palette.muted, uncheckedTrackColor = Palette.field, uncheckedBorderColor = Palette.line,
-            ),
-        )
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, color = Palette.fg, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        NegsSwitch(checked = checked, onCheckedChange = onChange)
     }
 }
 
@@ -93,11 +90,11 @@ private fun Radio(title: String, selected: Boolean, onClick: () -> Unit) {
             selected = selected, onClick = onClick,
             colors = RadioButtonDefaults.colors(selectedColor = Palette.accent, unselectedColor = Palette.muted),
         )
-        Text(title, color = Palette.fg, fontSize = 14.sp)
+        Text(title, color = Palette.fg, fontSize = 13.sp)
     }
 }
 
 @Composable
 private fun Hint(text: String) {
-    Text(text, color = Palette.faint, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.padding(top = 4.dp))
+    Text(text, color = Palette.faint, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(top = 2.dp))
 }

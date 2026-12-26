@@ -28,11 +28,15 @@ class PresetEditsTest {
         for (control in controls) {
             val path = control.paramsPath
             if (path == null) {
-                // Never offered, or the sheet's Border group: a new kind of
-                // control without a path needs a decision here.
+                val kept = control is ImageSizeControl ||
+                    (control as? Slider)?.path in KEPT_WITH_PHOTO ||
+                    (control as? Toggle)?.path in KEPT_WITH_PHOTO ||
+                    (control as? Choice)?.path in KEPT_WITH_PHOTO
+                // Never offered, kept with the photograph, or the sheet's Border group:
+                // a new kind of control without a path needs a decision here.
                 assertTrue(
                     control.label,
-                    control is BorderControl || control is MatchSwitch || control is ExposureOffset ||
+                    kept || control is BorderControl || control is MatchSwitch || control is ExposureOffset ||
                         control is MatchNote || control is Action,
                 )
             } else {

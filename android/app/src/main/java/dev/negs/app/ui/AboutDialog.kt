@@ -1,12 +1,15 @@
 package dev.negs.app.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -16,13 +19,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.negs.app.R
 import dev.negs.app.tr
 
 /** About & credits dialog, condensed from web/credits.html. */
@@ -38,17 +42,27 @@ fun AboutDialog(onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Row(verticalAlignment = Alignment.Bottom) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Image(
+                    painter = painterResource(R.mipmap.ic_launcher),
+                    contentDescription = null,
+                    modifier = Modifier.size(34.dp).clip(RoundedCornerShape(9.dp)),
+                )
+                Spacer(Modifier.width(10.dp))
                 Text(
                     "Negs",
-                    color = Color(0xFFFFF6EA),
-                    fontSize = 24.sp,
-                    fontStyle = FontStyle.Italic,
-                    fontFamily = FontFamily.Serif,
+                    style = NegsType.wordmark.copy(
+                        color = Color(0xFFFFF6EA),
+                        shadow = androidx.compose.ui.graphics.Shadow(
+                            color = Palette.halation.copy(alpha = 0.55f),
+                            offset = androidx.compose.ui.geometry.Offset.Zero,
+                            blurRadius = 14f,
+                        ),
+                    ),
                 )
                 if (version.isNotEmpty()) {
                     Spacer(Modifier.width(8.dp))
-                    Text("v$version", color = Palette.faint, fontSize = 13.sp, modifier = Modifier.padding(bottom = 3.dp))
+                    Text("v$version", color = Palette.faint, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
                 }
             }
         },
@@ -71,7 +85,7 @@ fun AboutDialog(onDismiss: () -> Unit) {
                 )
                 CreditHeading(tr("Borders & fonts"))
                 CreditBody(
-                    tr("120 border from film-borders by romnn (MIT). 35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1)."),
+                    tr("120 border from film-borders by romnn (MIT). 35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed, editorial headings in Newsreader, and wordmark in Instrument Serif (SIL OFL 1.1)."),
                 )
                 HorizontalDivider(color = Palette.line)
                 CreditBody(

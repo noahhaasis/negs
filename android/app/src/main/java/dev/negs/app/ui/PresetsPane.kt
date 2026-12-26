@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -34,7 +35,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -58,9 +58,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -68,7 +66,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.negs.app.CropSettings
@@ -105,34 +102,40 @@ fun PresetsPane(editor: Editor, modifier: Modifier, onNewPreset: () -> Unit) {
 
     LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item(key = "header") {
-            Row(Modifier.padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(
-                    onClick = onNewPreset, enabled = enabled,
-                    contentPadding = PaddingValues(horizontal = 12.dp),
+            Row(Modifier.padding(start = Space.lg, end = Space.sm, top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Palette.field)
+                        .border(0.8.dp, Palette.hairline, RoundedCornerShape(10.dp))
+                        .clickable(enabled = enabled, onClick = onNewPreset)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Default.Add, null, Modifier.size(18.dp))
+                    Icon(Icons.Default.Add, null, Modifier.size(16.dp), tint = if (enabled) Palette.accent else Palette.faint)
                     Spacer(Modifier.width(6.dp))
-                    Text(tr("New preset"), color = if (enabled) Palette.fg else Palette.faint)
+                    Text(tr("New preset"), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = if (enabled) Palette.fg else Palette.faint)
                 }
                 Spacer(Modifier.weight(1f))
                 TextButton(onClick = importFiles, enabled = enabled) {
-                    Icon(Icons.Default.FileOpen, null, Modifier.size(18.dp), tint = Palette.muted)
+                    Icon(Icons.Default.FileOpen, null, Modifier.size(16.dp), tint = Palette.muted)
                     Spacer(Modifier.width(6.dp))
-                    Text(tr("Import…"), color = if (enabled) Palette.muted else Palette.faint)
+                    Text(tr("Import…"), fontSize = 12.sp, color = if (enabled) Palette.muted else Palette.faint)
                 }
             }
         }
         if (editor.presets.isEmpty()) {
             item(key = "empty") {
                 Text(
-                    tr("Save this photograph’s look with New preset and choose what goes in it, or import presets made in Negs or spektrafilm."),
-                    color = Palette.muted, fontSize = 13.sp, lineHeight = 19.sp, textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 28.dp),
+                    tr("No presets yet."),
+                    color = Palette.faint, fontSize = 13.sp, textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 32.dp),
                 )
             }
         }
         items(editor.presets.chunked(2), key = { row -> "p:" + row.joinToString { it.file.path } }) { row ->
-            Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.padding(horizontal = Space.lg, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 row.forEach { preset ->
                     PresetTile(
                         editor, preset, Modifier.weight(1f),
@@ -143,14 +146,6 @@ fun PresetsPane(editor: Editor, modifier: Modifier, onNewPreset: () -> Unit) {
                     )
                 }
                 if (row.size == 1) Spacer(Modifier.weight(1f))
-            }
-        }
-        if (editor.presets.isNotEmpty()) {
-            item(key = "foot") {
-                Text(
-                    tr("tap to apply · hold for more"), color = Palette.faint, fontSize = 11.sp, textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
-                )
             }
         }
     }
@@ -217,8 +212,12 @@ private fun PresetTile(
         ),
     ) {
         Box(
-            Modifier.fillMaxWidth().aspectRatio(1.5f).clip(RoundedCornerShape(5.dp)).background(Palette.field)
-                .then(if (ringed) Modifier.border(2.dp, Palette.accent, RoundedCornerShape(5.dp)) else Modifier)
+            Modifier.fillMaxWidth().aspectRatio(1.48f).clip(RoundedCornerShape(8.dp)).background(Palette.field)
+                .border(
+                    width = if (ringed) 1.5.dp else 0.6.dp,
+                    color = if (ringed) Palette.accent else Palette.hairline,
+                    shape = RoundedCornerShape(8.dp),
+                )
                 .then(if (holds != null) Modifier.semantics { contentDescription = holds.description() } else Modifier),
             contentAlignment = Alignment.Center,
         ) {
@@ -232,7 +231,7 @@ private fun PresetTile(
                     val image = remember(thumbnail.second, rotation) { editor.turned(thumbnail.second).asImageBitmap() }
                     val stale = if (thumbnail.first == wanted) 1f else .55f
                     // A plain picture fills the tile; one in a border shows whole.
-                    if (framed && out != null) {
+                    if (framed) {
                         val bitmap = image.asAndroidBitmap()
                         Canvas(Modifier.fillMaxSize().alpha(stale)) {
                             drawPresented(bitmap, CropSettings.Full, 0, out, border, texture)
@@ -251,10 +250,16 @@ private fun PresetTile(
                 )
             }
         }
-        Row(verticalAlignment = Alignment.Top) {
-            Column(Modifier.weight(1f).padding(top = 5.dp)) {
+        Row(verticalAlignment = Alignment.Top, modifier = Modifier.padding(top = 7.dp)) {
+            Column(Modifier.weight(1f)) {
                 Text(
-                    preset.name, fontFamily = FontFamily.Serif, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    preset.name,
+                    fontFamily = NegsFonts.newsreaderHeadingItalic,
+                    fontStyle = FontStyle.Italic,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     color = if (status is PresetStatus.Invalid) Palette.faint else Palette.fg,
                 )
                 // Without its film, what it holds says more than its paper.
@@ -264,26 +269,14 @@ private fun PresetTile(
                 }
                 holds?.keeps()?.let {
                     Text(
-                        it, color = Palette.faint, fontSize = 11.sp, lineHeight = 15.sp, fontStyle = FontStyle.Italic,
+                        it, color = Palette.faint, fontSize = 11.sp, lineHeight = 15.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
                 valid?.paper?.takeIf { holds?.keeps() == null }?.let { paperId ->
                     Text(
-                        buildAnnotatedString {
-                            if (valid.scan) {
-                                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(tr("scanned directly")) }
-                            } else {
-                                // The paper's name upright, the words around it in italics.
-                                val paper = catalog?.stock(paperId)?.name ?: paperId
-                                val line = tr("printed on {paper}", "paper" to paper)
-                                val at = line.indexOf(paper).takeIf { it >= 0 } ?: line.length
-                                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(line.substring(0, at)) }
-                                if (at < line.length) append(paper)
-                                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(line.substring(minOf(line.length, at + paper.length))) }
-                            }
-                        },
-                        color = Palette.faint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        if (valid.scan) tr("scanned directly") else (catalog?.stock(paperId)?.name ?: paperId),
+                        color = Palette.faint, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
