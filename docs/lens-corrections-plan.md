@@ -9,7 +9,8 @@ implemented for Linux on 2026-11-01 (see "Phase 1b/2 results"), then
 OM/Olympus and Panasonic the same day. On macOS the Rust stage also covers
 files Apple decodes but cannot correct (see "macOS: Rust stage for files
 Apple cannot correct"). The Windows UI followed on 2026-11-02 (see
-"Windows UI"). Phase 3 is not started.
+"Windows UI"). Phase 3, the Lensfun database, followed on 2026-12-27 on
+every platform (see "Lensfun database").
 
 **Decided 2026-11-01 (Noah):** ship this stage; Phase 3 (lensfun, for Nikon,
 Canon and others) waits.
@@ -444,7 +445,7 @@ For Nikon, Canon and anything without embedded data:
   pick the lens when matching fails.
 - Decide on update policy (ship a snapshot per release).
 
-Only do this if users ask for Nikon/Canon coverage after Phase 2.
+Built on 2026-12-27: see "Lensfun database".
 
 ## Testing
 
@@ -568,3 +569,49 @@ uncorrected image, compared as above:
 
 The shapes agree. Negs keeps 1–2% more of the frame than Apple for OM and
 Panasonic, and does not correct Panasonic vignetting (Apple does).
+
+## Lensfun database (2026-12-27)
+
+Lenses with no recorded corrections (Nikon, Canon, Pentax, adapted and older
+ones) are corrected from the Lensfun project's measurements, on every
+platform. Android and the web got lens corrections with it.
+
+**Data.** `data/lensfun/lensfun.json` is Lensfun's database as one JSON file
+(1.9 MB, 1,580 lenses), written by `scripts/lensfun_data.py <checkout>`; run it
+again to update. CC BY-SA 3.0, so it stays a separate file with its licence
+(`data/lensfun/README.md`). Lensfun's library isn't used:
+`spektrafilm-io/src/lens/database.rs` has the models Lensfun's data uses, and
+`database/tests.rs` holds numbers from the library (within 0.05 px and
+0.2 % gain).
+
+**Which correction a file gets.** Apple's where Apple supports the file (macOS,
+as before), else what the camera recorded, else the database's.
+
+**Finding the lens.** By name: the file's own lens name, then rawler's from the
+maker's lens number. A name must agree in every number and letter code that
+tells lenses apart (AF against AF-S, II, VR, DX), in maker, mount and range.
+When unsure there is no correction, since a wrong one is worse. A crop-sensor
+calibration isn't stretched over a larger sensor. Not corrected: finished
+linear DNGs (Lightroom's, DxO's), which may be corrected already, and lenses
+without contacts, which leave no name. There is no manual choice of lens yet.
+
+**Order.** Vignetting, then one bicubic resample for distortion and
+chromatic aberration together. The database's runs before the white balance's
+matrix, so dragging the temperature needs no new decode. The recorded
+corrections keep their place after it, so their exports don't change.
+
+**Exports in tiles** (Windows, Linux, Android, web) correct each tile from a
+slightly larger piece of the sensor (`lens::Piecewise`), bit for bit as the
+whole picture would be. Before, any lens correction made these exports develop
+the whole frame at once.
+
+**Settings.** `io.lens_correction.enabled` and `.database`. The second is false
+for edits from before the database: their switch may stand on, but they were
+developed without a correction, so they show "off" and keep their look until
+it is switched on. New photographs and Reset have both on. The switch's help
+names the lens.
+
+**Splitting CA from distortion later.** A `Calibration` keeps `distortion`,
+`tca` and `vignetting` apart, so each can be left out on its own. On macOS,
+Apple's correction is one switch for distortion only: separate switches there
+need Negs's corrections in place of Apple's for the files Apple supports.

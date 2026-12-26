@@ -38,7 +38,7 @@ sharpening, contrast, detail and moire adjustments are explicitly disabled
 where supported. Lens correction follows `RawDecodeOptions::lens_correction`
 (`io.lens_correction` in params; off unless set) where Apple supports the file.
 Where it does not, the decoder applies the corrections Negs reads itself
-(`crate::lens`, as on the rawler path) to Apple's unoriented image and then
+(`crate::lens`, as on the rawler path; the file's own or the Lensfun database's) to Apple's unoriented image and then
 orients it, provided rawler develops the same frame. It reports support
 either way; see
 [the lens corrections plan](lens-corrections-plan.md). Apple's highlight colour recovery remains enabled:

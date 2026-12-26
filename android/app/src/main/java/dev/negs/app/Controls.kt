@@ -45,6 +45,9 @@ data class Choice(
     override val whenValue: String? = null,
 ) : Control
 
+/** Prep › Lens corrections, for a RAW that has any; its help names the lens the database's are for. */
+data class LensSwitch(override val label: String, override val help: String? = null, val databaseHelp: String) : Control
+
 /** Prep › Match camera brightness, for camera RAWs (web/app.js `match`). */
 data class MatchSwitch(override val label: String, override val help: String? = null) : Control
 
@@ -141,6 +144,9 @@ object Controls {
                 whenPath = "io.raw_white_balance.mode", whenValue = "custom"),
             Slider("Tint", "io.raw_white_balance.tint", 0.01, 4.0, 0.01,
                 whenPath = "io.raw_white_balance.mode", whenValue = "custom"),
+            LensSwitch("Lens corrections",
+                help = "Corrects distortion, vignetting and colour fringing with the data the camera recorded for its lens.",
+                databaseHelp = "Corrects distortion, vignetting and colour fringing with the Lensfun database’s measurements of the {lens}."),
         )),
         Section("Brightness", "Prep", controls = listOf(
             MatchSwitch("Match camera brightness",

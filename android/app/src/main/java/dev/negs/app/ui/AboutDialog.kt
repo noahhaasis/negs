@@ -69,6 +69,9 @@ fun AboutDialog(onDismiss: () -> Unit) {
                 CreditBody(
                     tr("Default spectral upsampling by Johannes Hanatos (vkdt); Mallett 2019 by Ian Mallett and Cem Yuksel. RAW decoding via rawler (LGPL-2.1)."),
                 )
+                CreditBody(
+                    tr("Lens corrections for cameras that record none come from the Lensfun database by its contributors (CC BY-SA 3.0)."),
+                )
                 CreditHeading(tr("Borders & fonts"))
                 CreditBody(
                     tr("35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1)."),

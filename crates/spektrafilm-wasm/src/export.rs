@@ -230,12 +230,14 @@ impl TiledExporter {
         bytes: Vec<u8>,
         white_balance: Option<String>,
         autoexposure_ev: Option<f64>,
+        lens_correction: Option<bool>,
     ) -> Result<ExportPlan, JsError> {
         let wb = parse_white_balance(white_balance.as_deref())?;
         let metadata = read_metadata_bytes(&bytes);
         let (source, colour) = ExportSource::open_bytes(
             &bytes,
             wb,
+            crate::lens_correction(lens_correction),
             REDUCED_XTRANS_BILINEAR_ABOVE,
             COMPACT_RAW_MIN_PIXELS,
         )

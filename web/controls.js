@@ -61,6 +61,11 @@ export const PREP_SECTIONS = [
     choice("White balance", "io.raw_white_balance.mode", RAW_WB_MODES),
     { ...slider("Temperature (K)", "io.raw_white_balance.temperature", 1667, 25000, 1), when: ["io.raw_white_balance.mode", "custom"] },
     { ...slider("Tint", "io.raw_white_balance.tint", 0.01, 4, 0.01), when: ["io.raw_white_balance.mode", "custom"] },
+    // Shown when there are any for the photograph's lens, whose data
+    // `databaseHelp` then names (app.js).
+    { ...toggle("Lens corrections", "io.lens_correction.enabled"), lens: true,
+      help: "Corrects distortion, vignetting and colour fringing with the data the camera recorded for its lens.",
+      databaseHelp: "Corrects distortion, vignetting and colour fringing with the Lensfun database’s measurements of the {lens}." },
   ] },
   { title: "Brightness", tab: "Prep", controls: [
     { kind: "match", label: "Match camera brightness", fileLabel: "Match original brightness", tutorial: "match",

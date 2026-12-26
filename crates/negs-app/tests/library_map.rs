@@ -28,6 +28,7 @@ fn table(version: i64) -> DefaultsTable {
 fn catalog_defaults() -> Value {
     let mut defaults = to_value(&table(LATEST_DEFAULTS).params);
     negs_app::json::set(&mut defaults, state::LENS_CORRECTION, Value::Bool(true));
+    negs_app::json::set(&mut defaults, state::LENS_DATABASE, Value::Bool(true));
     defaults
 }
 
@@ -92,6 +93,7 @@ fn a_mac_edited_photograph_shows_its_edits() {
     assert_eq!(win.value("prep.highlights"), &json!(-40));
     assert_eq!(win.value("enlarger.print_exposure").as_f64(), Some(1.2));
     assert_eq!(win.value(state::LENS_CORRECTION), &json!(true));
+    assert_eq!(win.value(state::LENS_DATABASE), &json!(false), "from before the lens database");
     let found = win.brightness_match.as_ref().unwrap();
     assert_eq!((found.ev, found.highlight_limited), (Some(0.45), false));
     assert!(

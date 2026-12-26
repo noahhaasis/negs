@@ -155,6 +155,8 @@
   "Free software by Noah Haasis, distributed under GPL-3.0. Based on spektrafilm by Andrea Volpato and spektrafilm-rs by turbasvin.":
     "由 Noah Haasis 开发的自由软件，基于 GPL-3.0 协议发布。基于 Andrea Volpato 的 spektrafilm 与 turbasvin 的 spektrafilm-rs。",
   "Film & paper profiles": "胶片与相纸配置",
+  "Lens corrections for cameras that record none come from the Lensfun database by its contributors (CC BY-SA 3.0).":
+    "对于未记录镜头校正数据的相机，镜头校正来自 Lensfun 贡献者制作的数据库（CC BY-SA 3.0）。",
   "spektrafilm profiles and spectral tables by Andrea Volpato (CC BY-SA 4.0). Additional profiles adapted from Fotufilm by MUAStudio Inc. (CC BY-SA 4.0) and prepared for Negs from manufacturers’ datasheets (CC BY-SA 4.0).":
     "spektrafilm 配置与光谱表由 Andrea Volpato 制作（CC BY-SA 4.0）。部分配置改编自 MUAStudio Inc. 的 Fotufilm（CC BY-SA 4.0），另有部分由 Negs 根据厂商数据表制作（CC BY-SA 4.0）。",
   "Spectral tables & RAW": "光谱表与 RAW",

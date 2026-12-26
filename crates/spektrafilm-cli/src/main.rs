@@ -284,6 +284,7 @@ fn main() -> Result<()> {
             iters,
             data_dir,
         } => {
+            spektrafilm_io::lens::database::use_data_folder(&data_dir);
             let border = border.as_deref().map(str::parse).transpose()?;
             let input_interpretation = input_colour
                 .as_deref()

@@ -1103,7 +1103,7 @@ impl NegsApp {
     /// Help › About Negs: the version, the credits and the licence.
     pub fn about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let detail = format!(
-            "Version {}\n\nNegs is built on Andrea Volpato's spektrafilm, the spectral film simulation behind every stock, and turbasvin's spektrafilm-rs, the Rust port that runs it on the GPU.\n\nLicensed under the GNU General Public License, version 3.",
+            "Version {}\n\nNegs is built on Andrea Volpato's spektrafilm, the spectral film simulation behind every stock, and turbasvin's spektrafilm-rs, the Rust port that runs it on the GPU. Lens corrections for cameras that record none come from the Lensfun database by its contributors (CC BY-SA 3.0).\n\nLicensed under the GNU General Public License, version 3.",
             env!("CARGO_PKG_VERSION")
         );
         let _ = window;

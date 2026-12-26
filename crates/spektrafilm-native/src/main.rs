@@ -636,7 +636,7 @@ struct Source {
     /// or `Fixed` (already balanced for `wb`, or non-reusable).
     wb_base: spektrafilm_io::RawWbBase,
     lens: spektrafilm_io::LensCorrection,
-    lens_correction_supported: bool,
+    lens_support: spektrafilm_io::lens::Support,
     interpretation: spektrafilm_io::InputInterpretation,
     colour: spektrafilm_io::InputColour,
     /// The decoded photograph, with the repairs `healed` holds. When `wb_base`
@@ -962,7 +962,7 @@ impl Session {
             wb,
             wb_base,
             lens,
-            lens_correction_supported: loaded.lens_correction_supported,
+            lens_support: loaded.lens_support,
             interpretation,
             colour: loaded.colour,
             image,
@@ -2304,7 +2304,7 @@ impl Session {
                 let wb_matrix = source_entry.wb_matrix();
                 let source = &source_entry.image;
                 let input_colour = source_entry.colour.clone();
-                let lens_correction_supported = source_entry.lens_correction_supported;
+                let lens_support = source_entry.lens_support.clone();
                 // The grain, the glare and the scanner's blurs keep the size
                 // they have in the export, however small this frame is.
                 pipeline = pipeline.with_pixel_scale(export_scale(dimensions, size.working));
@@ -2394,7 +2394,8 @@ impl Session {
                         "export_resolution": false,
                         "raw": spektrafilm_io::is_raw(&input), "backend": used_backend,
                         "input_colour": input_colour,
-                        "lens_correction_supported": lens_correction_supported,
+                        "lens_correction_supported": lens_support.any(),
+                        "lens_correction_lens": database_lens(&lens_support),
                         "flat_field": flat_answer,
                         "output_color_space": encoding.space.name,
                         "display_color_space": DisplaySpace::of(encoding).name(),
@@ -2431,7 +2432,8 @@ impl Session {
                     "export_resolution": export_resolution,
                     "raw": spektrafilm_io::is_raw(&input), "backend": used_backend,
                     "input_colour": input_colour,
-                    "lens_correction_supported": lens_correction_supported,
+                    "lens_correction_supported": lens_support.any(),
+                    "lens_correction_lens": database_lens(&lens_support),
                     "flat_field": flat_answer,
                     "output_color_space": encoding.space.name,
                     "display_color_space": DisplaySpace::of(encoding).name(),
@@ -2619,6 +2621,15 @@ fn process_stats(backend: Option<&str>) -> Value {
     })
 }
 
+/// The lens whose corrections come from the lensfun database, which the app
+/// names; null when the camera's or none are used.
+fn database_lens(support: &spektrafilm_io::lens::Support) -> Option<&str> {
+    match support {
+        spektrafilm_io::lens::Support::Database(lens) => Some(lens),
+        _ => None,
+    }
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -2629,6 +2640,7 @@ fn main() -> Result<()> {
         bail!("Usage: spektrafilm-native --data-dir PATH");
     }
     let data = PathBuf::from(&args[2]);
+    spektrafilm_io::lens::database::use_data_folder(&data);
     let mut session = Session::default();
     let mut stdout = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
@@ -4562,7 +4574,7 @@ mod tests {
         let make_params = |wb: RawWhiteBalance, lens: bool, prep_highlights: f32| {
             let mut p = RuntimeParams::default();
             p.io.raw_white_balance = wb;
-            p.io.lens_correction = LensCorrection { enabled: lens };
+            p.io.lens_correction = if lens { LensCorrection::ON } else { LensCorrection::default() };
             p.camera.auto_exposure = true;
             p.prep.highlights = prep_highlights;
             p

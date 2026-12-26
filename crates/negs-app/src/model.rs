@@ -575,6 +575,9 @@ pub struct Model {
     /// The last render's RAW carries lens corrections the decoder can apply
     /// (`lens_correction_supported`), which shows the Lens corrections switch.
     pub lens_supported: bool,
+    /// The lens those corrections are for, when they come from the lens
+    /// database rather than the camera or its decoder.
+    pub database_lens: Option<String>,
     /// The shown frame was rendered at canvas size while a slider moved;
     /// letting go renders the photograph at export size.
     showing_interactive_frame: bool,
@@ -792,6 +795,7 @@ impl Model {
             rendered_space: String::new(),
             input_colour: Value::Null,
             lens_supported: false,
+            database_lens: None,
             showing_interactive_frame: false,
             showing_cached_preview: false,
             preview_cache: RenderedPreviewCache::default(),
@@ -1155,6 +1159,7 @@ impl Model {
         // The engine leaves lens corrections off for params from before them,
         // so their crops keep their place; the app corrects every new edit.
         json::set(&mut self.defaults, state::LENS_CORRECTION, Value::Bool(true));
+        json::set(&mut self.defaults, state::LENS_DATABASE, Value::Bool(true));
         self.nullable_paths = catalog["nullable_paths"]
             .as_array()
             .map(|paths| paths.iter().filter_map(|p| p.as_str().map(str::to_owned)).collect())
@@ -1236,6 +1241,8 @@ impl Model {
                 && lanes.iter().zip(&preset).all(|(a, b)| (a - b).abs() <= 1e-6 * b.abs().max(1.0));
             let new = if at_preset { Value::Null } else { Value::Array(lanes.into_iter().map(json::num).collect()) };
             json::set(&mut next.params, &array, new);
+        } else if path == state::LENS_CORRECTION {
+            state::set_lens_correction(next, json::boolean(&value), self.database_lens.is_some());
         } else {
             json::set(&mut next.params, path, value);
         }
@@ -2401,7 +2408,9 @@ impl Model {
                 json::set(&mut self.state.params, "io.input_interpretation", interpretation);
             }
             // Lens corrections are per photograph: on for a new one.
-            json::set(&mut self.state.params, state::LENS_CORRECTION, json::get(&self.defaults, state::LENS_CORRECTION).clone());
+            for path in [state::LENS_CORRECTION, state::LENS_DATABASE] {
+                json::set(&mut self.state.params, path, json::get(&self.defaults, path).clone());
+            }
             self.state.crop = CropSettings::default();
             self.state.crop_name = None;
             self.state.repairs.clear();
@@ -2428,6 +2437,7 @@ impl Model {
         let state = self.render_state();
         self.input_colour = Value::Null;
         self.lens_supported = false;
+        self.database_lens = None;
         #[cfg(test)]
         let background = host::testing::background();
         let fallback = move || {
@@ -2448,12 +2458,12 @@ impl Model {
                     let source_size = (frame.source_width as u32, frame.source_height as u32);
                     let working = Size::new(frame.working_width, frame.working_height);
                     let scale = (frame.width as f64 / frame.working_width).min(1.0);
-                    let (raw, lens_supported) = (frame.raw, frame.lens_correction_supported);
+                    let (raw, lens_supported, database_lens) = (frame.raw, frame.lens_correction_supported, frame.lens_correction_lens);
                     let picture = Picture::new(frame.pixels, frame.width, frame.height).in_display_space(&frame.display_space);
                     host::post(move |model: &mut Model| {
                         if generation != model.source_generation || model.image.is_some() || model.closing { return; }
                         if model.render_state().rendered() != expected { std::thread::spawn(fallback); return; }
-                        model.image = Some(picture); model.image_size = size; model.is_raw = raw; model.lens_supported = lens_supported;
+                        model.image = Some(picture); model.image_size = size; model.is_raw = raw; model.lens_supported = lens_supported; model.database_lens = database_lens;
                         model.source_size = source_size; model.working_size = working; model.preview_scale = scale;
                         model.showing_cached_preview = true; model.placeholder = None; model.stand_in = None; model.hide_activity();
                         model.shown_frame = Some(FrameTag { request: 0, revision: model.revision, generation, kind: FrameKind::Cached });
@@ -3114,6 +3124,7 @@ impl Model {
                         working_width: json::number(&result["working_width"]), working_height: json::number(&result["working_height"]),
                         raw: json::boolean(&result["raw"]), display_space: json::string(&result["display_color_space"]).to_string(),
                         lens_correction_supported: json::boolean(&result["lens_correction_supported"]),
+                        lens_correction_lens: result["lens_correction_lens"].as_str().map(str::to_string),
                         pixels: pixels.clone(),
                     }));
                     let live = (comparing && cached.is_none()).then(|| pixels.clone());
@@ -3297,6 +3308,7 @@ impl Model {
             session.update(shown, rotation, flip);
         }
         self.lens_supported = json::boolean(&result["lens_correction_supported"]);
+        self.database_lens = result["lens_correction_lens"].as_str().map(str::to_string);
         self.note_flat_field(&result["flat_field"]);
         self.rendered_space = json::string(&result["output_color_space"]).to_string();
         if self.input_colour != result["input_colour"] {
@@ -3759,6 +3771,7 @@ impl Model {
             prefs: self.inspector_prefs(),
             is_raw: self.is_raw,
             lens_supported: self.lens_supported,
+            database_lens: self.database_lens.as_deref(),
             has_source: self.source.is_some(),
             photo_size: self.photo_size(),
             source_size: self.source_size,

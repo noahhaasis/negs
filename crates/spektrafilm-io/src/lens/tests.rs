@@ -29,6 +29,22 @@ fn dng_profile(bytes: &[u8]) -> Profile {
     Profile { source: Source::Dng, model: Model::Dng(dng::parse(bytes).unwrap()) }
 }
 
+/// A DNG's: each plane its own warp, off centre, and vignetting.
+pub(crate) fn warp_and_vignette() -> Profile {
+    let planes = [
+        [0.99, -0.05, 0.01, 0.0, 0.001, 0.0],
+        [0.99, -0.04, 0.01, 0.0, 0.0, 0.002],
+        [0.99, -0.03, 0.01, 0.0, 0.0, 0.0],
+    ];
+    let vignette = doubles(&[0.3, 0.1, 0.0, 0.0, 0.0, 0.5, 0.5]);
+    dng_profile(&opcode_list(&[(3, vignette), (1, warp_body(&planes, (0.48, 0.53)))]))
+}
+
+/// The database's, for a zoom at its wide end.
+pub(crate) fn calibrated() -> Profile {
+    Profile { source: Source::Lensfun, model: Model::Calibrated(database::tests::wide_zoom()) }
+}
+
 #[test]
 fn spline_is_linear_between_knots_and_constant_outside() {
     let (x, y) = ([0.0, 0.5, 1.0], [1.0, 2.0, 4.0]);

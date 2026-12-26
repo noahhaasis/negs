@@ -104,6 +104,10 @@ class Editor(app: Application) : AndroidViewModel(app) {
     var photoSize by mutableStateOf<Pair<Int, Int>?>(null); private set
     /** A camera RAW: Prep's white balance and brightness match apply. */
     var raw by mutableStateOf(false); private set
+    /** The photograph has lens corrections, which shows their switch. */
+    var lensSupported by mutableStateOf(false); private set
+    /** The lens they are for, when they come from the lens database. */
+    var databaseLens by mutableStateOf<String?>(null); private set
 
     data class Message(val text: String, val error: Boolean = false, val share: Uri? = null, val shareMime: String = "image/jpeg")
 
@@ -272,7 +276,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
         if (!withContext(Dispatchers.IO) { file.isFile }) return
         val film = if (loaded.stock(saved.film) != null) saved.film else edit.film
         val paper = if (loaded.stock(saved.paper) != null) saved.paper else edit.paper
-        var params = mergeJsonObjects(loaded.defaults, saved.params)
+        var params = restoredParams(loaded.defaults, saved.params)
         val upsampler = when (params.at("settings.rgb_to_raw_method").text()) {
             "arctic2026alpha02" -> "arctic2026beta04"
             "athanor2026beta1", "athanor2026beta2", "athanor2026beta2_1" -> "athanor2027"
@@ -287,6 +291,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
         generation += 1
         photo = Photo(saved.photoName, file, generation)
         raw = saved.raw
+        lensSupported = false
+        databaseLens = null
         edit = Edit(film, paper, params)
         crop = saved.crop
         rotation = Crop.turns(saved.rotation)
@@ -320,6 +326,11 @@ class Editor(app: Application) : AndroidViewModel(app) {
     fun isModified(path: String) = !sameValue(get(path), defaultValue(path))
     fun currentFilm(): Stock? = catalog?.stock(edit.film)
     fun currentPaper(): Stock? = catalog?.stock(edit.paper)
+
+    fun setLensCorrection(on: Boolean) {
+        withUndo { edit = edit.copy(params = edit.params.withLensCorrection(on)) }
+        changed()
+    }
 
     fun set(path: String, value: JsonElement, interactive: Boolean = false) {
         if (interactive) {
@@ -593,7 +604,9 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 match = null
                 matchFailure = null
                 referenceFor = null
-                edit = edit.copy(params = edit.params.with("prep.exposure_ev", offset.coerceIn(-3.0, 3.0).json()))
+                lensSupported = false
+                databaseLens = null
+                edit = edit.copy(params = edit.params.with("prep.exposure_ev", offset.coerceIn(-3.0, 3.0).json()).withLensCorrection(true))
                 undoStack.reset(currentSnapshot())
                 syncUndoState()
                 status = tr("Developing {name}…", "name" to name)
@@ -689,6 +702,10 @@ class Editor(app: Application) : AndroidViewModel(app) {
                     }
                     scheduleSaveSession()
                 }
+            }
+            if (photo.generation == this.photo?.generation) {
+                lensSupported = result["lens_correction_supported"].bool() == true
+                databaseLens = result["lens_correction_lens"].text()
             }
             val bitmap = withContext(Dispatchers.IO) { readRgba(preview, width, height) }
             val frameWallMs = (SystemClock.elapsedRealtime() - t0).toDouble()
@@ -1931,15 +1948,6 @@ class Editor(app: Application) : AndroidViewModel(app) {
             "midtone quantiles" in reason -> tr("The camera preview is too dark or too bright to match.") to true
             "±3 EV" in reason -> tr("Matching would take more than ±3 EV.") to false
             else -> tr("No reliable brightness match with these settings.") to false
-        }
-
-        private fun mergeJsonObjects(defaults: JsonObject, saved: JsonObject): JsonObject {
-            val merged = defaults.toMutableMap()
-            for ((k, v) in saved) {
-                val def = defaults[k]
-                merged[k] = if (def is JsonObject && v is JsonObject) mergeJsonObjects(def, v) else v
-            }
-            return JsonObject(merged)
         }
     }
 }
