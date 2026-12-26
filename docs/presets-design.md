@@ -173,6 +173,14 @@ Settings that only make sense together are one row and one entry (`JOINED`, the 
 `preset_joined`): white balance mode with temperature and tint, and grain's per-channel
 granularity, minimum density, uniformity and sublayer particle scales.
 
+A group's params paths are those a preset file holds (`presets::in_file`). The rest of what
+it takes in, the film's glare among them, has no row, and a chosen preset leaves it as the
+photograph has it. Every changed setting in the groups has a row of its own to tick; the film's
+or paper's own value written out, its development time too, is no change. The lab scanner's
+settings while it is off, its colour tunings on black and white and the vignette's shape at
+amount 0 do nothing on the photograph: they have no row, are saved at their defaults
+(`preset_selection::without_effect`), and ticked alone aren't part of the preset.
+
 **Never saved:** crop, rotation, flip, Image Size, retouching, the Prep exposure, the
 brightness match, lens corrections, input interpretation, output and preview colour space,
 output encoding.

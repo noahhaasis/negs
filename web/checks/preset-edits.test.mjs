@@ -38,7 +38,7 @@ function edited(edits = {}) {
   for (const [path, value] of Object.entries(edits)) set(params, path, value);
   return params;
 }
-const rows = (params, film = PORTRA) => changedSettings({ catalog, film, params });
+const rows = (params, film = PORTRA, paper = ENDURA) => changedSettings({ catalog, film, paper, params });
 const table = (params, film) => rows(params, film).map((r) => [r.group, r.title, r.value]);
 const choose = (params, { film = PORTRA, paper = ENDURA, border = DEFAULT_BORDER, remembered } = {}) =>
   presetChoice({ catalog, film, paper, params, border, remembered });
@@ -163,11 +163,66 @@ test("white balance's mode, temperature and tint are one row", () => {
   assert.equal(rows(edited({ "io.raw_white_balance.temperature": 3000 })).length, 1);
 });
 
+test("lab scanner settings don't count while the scanner is off", () => {
+  const settings = { "lab_scan.keys.c": 2, "lab_scan.contrast": 1, "lab_scan.auto": "color", "lab_scan.tuning.gamma": 1.3 };
+  assert.deepEqual(rows(edited(settings)), []);
+  assert.equal(groupValue(group(choose(edited(settings)), "scan")), "at default");
+  assert.equal(rows(edited({ ...settings, "lab_scan.active": true })).length, 4);
+});
+
+test("the colour tunings don't count on a black-and-white film", () => {
+  const params = edited({ "lab_scan.active": true, "lab_scan.tuning.saturation": 1.5, "lab_scan.tuning.shadow_tint": [0.1, 0, -0.1],
+    "lab_scan.tuning.gamma": 1.3 });
+  assert.deepEqual(rows(params, HP5).map((r) => r.entry), ["lab_scan.tuning.gamma"]);
+  assert.equal(rows(params, PORTRA).length, 3);
+});
+
 test("a vignette's shape doesn't count while its amount is 0", () => {
   const shape = { "vignette.midpoint": 10, "vignette.roundness": 20, "vignette.feather": 30 };
   assert.deepEqual(rows(edited(shape)), []);
   assert.equal(groupValue(group(choose(edited(shape)), "vignette")), "at default");
   assert.equal(rows(edited({ ...shape, "vignette.amount": 25 })).length, 4);
+});
+
+test("the vignette is judged as the engine judges it, in f32", () => {
+  // An f32 1e-6 written out in f64 is under 1e-6 there, and still renders.
+  for (const [amount, listed] of [
+    [5e-7, []],
+    [Math.fround(1e-6), ["vignette.amount", "vignette.midpoint"]],
+    [1e-6, ["vignette.amount", "vignette.midpoint"]],
+  ]) {
+    const found = rows(edited({ "vignette.amount": amount, "vignette.midpoint": 10 }));
+    assert.deepEqual(found.map((r) => r.entry).sort(), listed, `${amount}`);
+  }
+});
+
+test("a stock's own development time isn't a change", async () => {
+  const mgrc = "ilford_mgrc_deluxe_grade2";
+  // The film, its paper, and another time of each family they have.
+  for (const [film, paper, others] of [
+    [PORTRA, ENDURA, {}],
+    [HP5, mgrc, { "film_render.development_time": 9.5 }],
+    ["kodak_doublex", "kodak_2302", { "film_render.development_time": 5, "print_render.development_time": 7 }],
+  ]) {
+    // A whole preset writes them out as numbers.
+    const whole = await engine.exportPreset(film, paper, JSON.stringify(edited()));
+    const params = JSON.parse((await engine.importPreset(whole, JSON.stringify(edited()), film, paper)).params);
+    for (const path of ["film_render.development_time", "print_render.development_time"]) {
+      assert.equal(get(params, path) !== null, path in others, `${film}: ${path}`);
+    }
+    assert.deepEqual(rows(params, film, paper), [], film);
+    assert.deepEqual(group(choose(params, { film, paper }), "lab").rows, [], film);
+    for (const [path, time] of Object.entries(others)) {
+      const changed = structuredClone(params);
+      set(changed, path, time);
+      assert.deepEqual(rows(changed, film, paper).map((r) => [r.entry, r.value]), [[path, `${time} min`]], film);
+      const choice = choose(changed, { film, paper });
+      setAll(choice, true);
+      const file = JSON.parse((await engine.exportPreset(...exportArguments(choice))).replaceAll("Infinity", "null"));
+      const section = path.startsWith("film_render") ? "film_chemistry" : "chemistry";
+      assert.equal(file[section].development_time, time, `${film}: ${path}`);
+    }
+  }
 });
 
 test("settings without a control are marked rows, never left out", () => {
@@ -195,7 +250,6 @@ test("settings without a control are marked rows, never left out", () => {
     ["scan", "Scanner gamma", "1.3"],
     ["lab", "DIR Couplers · Gamma interlayer g to rb", "0.11 / 0.22"],
     ["lab", "DIR Couplers · Langmuir donor k rgb", "∞ / 0.37 / ∞"],
-    ["lab", "Film glare · Percent", "0.05"],
     ["lab", "Grain · Minimum density", "0.05 / 0.06 / 0.07"],
     ["lab", "Halation · Boost ev", "0.7"],
     ["scan", "Input gamut · Knee", "0.7 / 1.1 / 1.3"],
@@ -203,7 +257,7 @@ test("settings without a control are marked rows, never left out", () => {
     ["scan", "Color Management · Spectral gaussian blur", "0.3"],
     ["scan", "Color Management · CAT16 adaptation", "Off"],
   ]);
-  // The print's glare has a control.
+  // The print's glare has a control. The film's glare isn't in a file: no row.
   assert.deepEqual(found.filter((r) => !r.hidden).map((r) => r.title), ["Glare · Amount"]);
   // The lab scanner goes with the paper, and is named there.
   const film = group(choose(params), "film");
@@ -228,8 +282,10 @@ test("every setting a preset carries shows when changed", () => {
   for (const { id, paths } of catalog.preset_groups) {
     for (const path of paths) {
       if (id === "paper") continue;
-      // The vignette's shape shows with an amount only.
-      const base = path.startsWith("vignette.") ? { "vignette.amount": 10 } : {};
+      // The vignette's shape shows with an amount only, the lab scanner's
+      // settings with the scanner on.
+      const base = path.startsWith("vignette.") ? { "vignette.amount": 10 }
+        : path.startsWith("lab_scan.") && path !== "lab_scan.active" ? { "lab_scan.active": true } : {};
       const params = edited({ ...base, [path]: other(path, get(catalog.defaults, path)) });
       assert.ok(rows(params).some((r) => r.paths.includes(path) || r.entry.startsWith(`${path}.`)), path);
       checked++;
@@ -486,4 +542,86 @@ test("a file without the key is written and applies as before", async () => {
   // Without the edit's stocks, as the engine was called before.
   const bare = await engine.importPreset(text, JSON.stringify(other));
   assert.deepEqual([bare.film, bare.paper, bare.params], [r.film, r.paper, r.params]);
+});
+
+const OTHER_STRINGS = {
+  "io.raw_white_balance.mode": "custom", "camera.auto_exposure_method": "matrix", "camera.color_filter": "hoya_y2",
+  "camera.diffusion_filter.filter_family": "cinebloom", "enlarger.diffusion_filter.filter_family": "cinebloom",
+  "enlarger.illuminant": "D65", "lab_scan.scanner": "noritsu", "lab_scan.auto": "color",
+  "io.input_gamut_compress.algorithm": "off", "io.input_gamut_compress.boundary": "locus", "io.input_gamut_compress.center": "reference",
+  "io.output_gamut_compress.algorithm": "aces_rgc", "settings.rgb_to_raw_method": "mallett2019",
+};
+
+// A value other than `value`, that the setting at `path` can hold.
+function another(path, value) {
+  if (typeof value === "boolean") return !value;
+  if (typeof value === "number") return value + (path.endsWith("halation_n_bounces") ? 1 : 0.25);
+  if (typeof value === "string") {
+    assert.ok(path in OTHER_STRINGS, `${path}: name another value`);
+    return OTHER_STRINGS[path];
+  }
+  // Unset, and the film has no value of its own.
+  if (path === "lab_scan.tuning.sat_in_film") return false;
+  if (path.endsWith("_tint")) return [0.1, 0, -0.1];
+  if (path.startsWith("lab_scan.")) return 0.5;
+  assert.ok(path.endsWith("development_time"), `${path}: name a value`);
+  return 9.25;
+}
+
+// Whenever the file saved with everything ticked changes, the sheet has a row
+// for it, and it has none that saves nothing. Settings no file holds aren't in
+// the engine's groups, and get no row.
+test("every setting a preset saves has a row", async () => {
+  const under = (path, prefix) => path === prefix || path.startsWith(`${prefix}.`);
+  const save = async (params, film) => {
+    const choice = choose(params, { film });
+    setAll(choice, true);
+    return { choice, text: await engine.exportPreset(...exportArguments(choice)) };
+  };
+  const photographs = [
+    // No lab scanner and no vignette, then both.
+    [PORTRA, {}],
+    [PORTRA, { "lab_scan.active": true, "vignette.amount": -30 }],
+    [HP5, { "lab_scan.active": true }],
+    [PORTRA, { "workflow.route": "input > convert-film > print > scan" }],
+  ];
+  // The groups' settings, and whatever else a preset doesn't keep.
+  const settings = catalog.preset_groups.flatMap(({ id, paths }) => paths.map((path) => ({ id, path })));
+  const grouped = new Set(settings.map((s) => s.path));
+  const leaves = (value, path) => (value !== null && typeof value === "object" && !Array.isArray(value)
+    ? Object.entries(value).flatMap(([key, v]) => leaves(v, path ? `${path}.${key}` : key))
+    : [path]);
+  for (const path of leaves(catalog.defaults, "")) {
+    if (!grouped.has(path) && !catalog.preset_kept.some((kept) => under(path, kept))) settings.push({ id: null, path });
+  }
+  assert.ok(settings.length > grouped.size, "no setting outside the groups is checked");
+  const unseen = [], nothing = [];
+  let checked = 0;
+  for (const [film, base] of photographs) {
+    const start = edited(base);
+    const plain = (await save(start, film)).text;
+    for (const { id, path } of settings) {
+      const [root, module, field] = path.split(".");
+      const current = get(start, path) ?? (root === "film_render" ? stockOf(film)[module]?.[field] ?? null : null);
+      // Each element of an array on its own.
+      const changes = Array.isArray(current)
+        ? current.map((v, i) => [`${path}.${i}`, current.with(i, another(path, v))])
+        : [[path, another(path, current)]];
+      for (const [changed, value] of changes) {
+        const params = structuredClone(start);
+        set(params, path, value);
+        const { choice, text } = await save(params, film);
+        // The film and paper group has its two rows always.
+        const paper = id === "paper";
+        const listed = paper || choice.groups.some((g) => g.rows.some((r) => r.entry && (under(changed, r.entry) || under(r.entry, changed))));
+        const what = `${changed} on ${film} with ${JSON.stringify(base)}`;
+        if (text !== plain && !listed) unseen.push(what);
+        else if (text === plain && listed && !paper) nothing.push(what);
+        checked++;
+      }
+    }
+  }
+  assert.deepEqual(unseen, [], "saved without a row");
+  assert.deepEqual(nothing, [], "a row that saves nothing");
+  assert.ok(checked > 700, `${checked} changes`);
 });

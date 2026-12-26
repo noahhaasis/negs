@@ -130,9 +130,29 @@ fn loose(path: &str) -> &'static str {
     LOOSE.iter().find(|(p, _)| *p == path).map_or("", |(_, title)| title)
 }
 
+/// The module of the settings under `parent`, for one that has no control.
+fn module(parent: &str) -> Option<&'static str> {
+    if parent == "film_render.glare" {
+        return Some("Film glare");
+    }
+    let controls = || ADJUSTMENT_GROUPS.iter().flat_map(|group| group.controls.iter().map(move |control| (group.title, control)));
+    // A gamut's other settings go by their algorithm's name.
+    let algorithm = format!("{parent}.algorithm");
+    if let Some((_, &Adjustment::Choice { title, .. })) = controls().find(|(_, c)| c.path() == algorithm) {
+        return Some(title);
+    }
+    controls().find(|(_, c)| c.path().rsplit_once('.').is_some_and(|(p, _)| p == parent)).map(|(group, _)| group)
+}
+
 /// A setting's name as the edits list has it, "Group · Title" for a module's
-/// control; its path's last part for one the list never shows.
+/// control; for one the list never shows, its module and its path's last
+/// part, as the web names it.
 pub fn title(path: &str) -> String {
+    // No Print Diffusion module here yet: its settings are named as Lens
+    // Diffusion's, as the web's controls name them.
+    if let Some(rest) = path.strip_prefix("enlarger.diffusion_filter.") {
+        return title(&format!("camera.diffusion_filter.{rest}")).replacen("Lens Diffusion", "Print Diffusion", 1);
+    }
     let named = |control: &Adjustment| match *control {
         Adjustment::Slider { title, path: p, .. } | Adjustment::Toggle { title, path: p } | Adjustment::Choice { title, path: p, .. } => {
             (p == path).then_some(title)
@@ -159,7 +179,11 @@ pub fn title(path: &str) -> String {
     if let Some(title) = state::VIGNETTE.iter().find_map(named) {
         return format!("Vignette · {title}");
     }
-    words(path)
+    let words = words(path);
+    match path.rsplit_once('.').and_then(|(parent, _)| module(parent)) {
+        Some(module) => format!("{module} · {words}"),
+        None => words,
+    }
 }
 
 /// A value as the list writes it.

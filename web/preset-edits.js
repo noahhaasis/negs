@@ -7,7 +7,8 @@
 //
 // A setting with no control here (the lab scanner and its settings, CAT16,
 // anything else a preset file set) is a row marked `hidden`, so that
-// "Everything else, at its default" never saves it unseen.
+// "Everything else, at its default" never saves it unseen. One that does
+// nothing on this photograph has no row: the exporter saves its default.
 import { PREP_SECTIONS, SECTIONS, OUTPUT_SECTIONS, COLOR_FILTERS, formatValue, optionTitle } from "./controls.js";
 import { DEFAULT_BORDER, STYLES } from "./border.js";
 import { tr } from "./i18n.mjs";
@@ -49,17 +50,42 @@ function same(a, b) {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
 
-// The params with each value that a film's presets fill back to null where it
-// is the film's own: an imported preset writes them all out, and the web shows
-// such a value as unchanged (app.js setStock). Saved so, another film takes
-// its own.
-function atStockNull(catalog, stock, params) {
+// The lab scanner's tunings that act on colour film alone.
+const LAB_COLOR_ONLY = ["saturation", "sat_damping", "skin_protect", "blue_protect", "shadow_desat", "highlight_desat",
+  "sat_in_film", "shadow_tint", "midtone_tint", "highlight_tint"].map((name) => `lab_scan.tuning.${name}`);
+const VIGNETTE_SHAPE = ["vignette.midpoint", "vignette.roundness", "vignette.feather"];
+
+// Whether the vignette is too weak to render, judged in f32 as the engine does
+// (spektrafilm_io::vignette::VignetteParams::is_identity).
+const vignetteOff = (params) => Math.abs(Math.fround(get(params, "vignette.amount") ?? 0)) < Math.fround(1e-6);
+
+// Whether the setting does nothing to this photograph, as the exporter judges
+// it (spektrafilm_core::preset_selection `without_effect`).
+function withoutEffect(path, params, stock) {
+  const is = (prefix) => under(path, prefix);
+  if (under(path, "lab_scan")) {
+    const chosenWithThePaper = ["lab_scan.active", "lab_scan.scanner"].some(is);
+    return (!get(params, "lab_scan.active") && !chosenWithThePaper) || (!!stock?.bw && LAB_COLOR_ONLY.some(is));
+  }
+  return vignetteOff(params) && VIGNETTE_SHAPE.some(is);
+}
+
+// The params with each value that the film's or paper's presets fill back to
+// null where it is the stock's own: an imported preset writes them all out,
+// and the web shows such a value as unchanged (app.js setStock). Saved so,
+// another stock takes its own.
+function atStockNull(catalog, film, paper, params) {
   const out = structuredClone(params);
   for (const path of catalog.nullable_paths) {
     const [root, module, field, more] = path.split(".");
     if (root !== "film_render" || !field || more !== undefined) continue;
     const value = out.film_render?.[module]?.[field];
-    if (value != null && same(value, stock?.[module]?.[field] ?? null)) out.film_render[module][field] = null;
+    if (value != null && same(value, film?.[module]?.[field] ?? null)) out.film_render[module][field] = null;
+  }
+  for (const [path, stock] of [[FILM_DEVELOPMENT, film], [PRINT_DEVELOPMENT, paper]]) {
+    const [root, field] = path.split(".");
+    const value = out[root]?.[field];
+    if (value != null && same(value, stock?.default_development_time ?? null)) out[root][field] = null;
   }
   return out;
 }
@@ -182,18 +208,20 @@ function webControls() {
 // `paths` the params paths it stands for, `hidden` that no control here shows
 // it. The film, the paper and what goes with the paper (Scan film directly,
 // the lab scanner) have no row here.
-export function changedSettings({ catalog, film, params }) {
-  const stock = catalog.profiles.find((p) => !p.paper && p.id === film);
-  return rowsOf(catalog, stock, atStockNull(catalog, stock, params));
+export function changedSettings({ catalog, film, paper, params }) {
+  const stock = stockOf(catalog, film, false);
+  return rowsOf(catalog, stock, atStockNull(catalog, stock, stockOf(catalog, paper, true), params));
 }
+
+const stockOf = (catalog, id, paper) => catalog.profiles.find((p) => p.paper === paper && p.id === id);
 
 function rowsOf(catalog, stock, params) {
   const { controls, modules } = webControls();
   const groups = catalog.preset_groups.map((g) => ({ id: g.id === "paper" ? "film" : g.id, paths: g.paths }));
   const carried = groups.flatMap((g) => g.paths);
   const negative = params.workflow?.route === NEGATIVE_ROUTE;
-  const shapeless = Math.abs(get(params, "vignette.amount") ?? 0) < 1e-6;
-  const changed = (path) => !same(get(params, path), get(catalog.defaults, path));
+  // Whatever weight it has, a vignette that renders is a change.
+  const changed = (path) => (path === "vignette.amount" ? !vignetteOff(params) : !same(get(params, path), get(catalog.defaults, path)));
   const value = (path, control) => {
     const current = get(params, path);
     if (path === FILM_DEVELOPMENT || path === PRINT_DEVELOPMENT) return minutes(current);
@@ -226,7 +254,7 @@ function rowsOf(catalog, stock, params) {
     // The film and paper rows are the choice's own.
     if (!group || group.id === "film" || taken.has(entry) || NEVER_OFFERED.includes(path)) continue;
     if (negative && catalog.preset_not_from_negative.some((p) => under(entry, p))) continue;
-    if (control?.vignette === "shape" && shapeless) continue;
+    if (withoutEffect(entry, params, stock)) continue;
     const paths = joined ? carried.filter((p) => under(p, joined)) : [path];
     if (!paths.some(changed)) continue;
     taken.add(entry);
@@ -329,8 +357,8 @@ const onAtFirst = (id) => id !== "prep" && id !== "border";
 // `dimmed` says why a group can't be saved. `remembered`: rememberedGroups'
 // result from the last preset, or null.
 export function presetChoice({ catalog, film, paper, params, border, remembered = null }) {
-  const stock = catalog.profiles.find((p) => !p.paper && p.id === film);
-  const copy = atStockNull(catalog, stock, params);
+  const stock = stockOf(catalog, film, false);
+  const copy = atStockNull(catalog, stock, stockOf(catalog, paper, true), params);
   const changed = rowsOf(catalog, stock, copy);
   const negative = copy.workflow?.route === NEGATIVE_ROUTE;
   const name = (id) => catalog.profiles.find((p) => p.id === id)?.name ?? id;
