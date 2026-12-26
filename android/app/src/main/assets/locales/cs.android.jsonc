@@ -1,0 +1,156 @@
+// The Android app's Czech strings that the web app's dictionary
+// (web/locales/cs.js, which I18n.kt reads first) doesn't have. Keys are the
+// English in the Kotlin sources; android/check-i18n.mjs checks that each is
+// still used, isn't the web's already, and keeps its {name} holes.
+{
+
+  // ---- Spouštění, otevírání, vykreslování ------------------------------------
+
+  "Preparing the film data…": "Připravuji data filmů…",
+  "Starting the engine…": "Spouštím výpočetní jádro…",
+  "Developing {name}…": "Vyvolávám {name}…",
+  "Couldn’t open the photo: {message}": "Fotografii se nepodařilo otevřít: {message}",
+  "{message}. Rendering again…": "{message}. Vykresluji znovu…",
+  "Couldn’t show the original": "Originál se nepodařilo zobrazit",
+  "The engine didn’t start": "Výpočetní jádro se nespustilo",
+  "The engine couldn’t be reached: {message}": "Nepodařilo se spojit s jádrem: {message}",
+  "The engine stopped responding": "Výpočetní jádro přestalo odpovídat",
+  "Android stopped the engine to free memory": "Android zastavil výpočetní jádro pro uvolnění paměti",
+  "The engine stopped (exit {code})": "Výpočetní jádro se zastavilo (kód {code})",
+  "Develop a photo on film": "Vyvolejte fotografii na film",
+  "Open a RAW, JPEG, PNG or TIFF. It stays on your phone.": "Otevřete RAW, JPEG, PNG nebo TIFF. Zůstane pouze ve vašem telefonu.",
+  "Open photo": "Otevřít fotografii",
+  "Browse files / RAW…": "Procházet soubory / RAW…",
+  "OK": "OK",
+
+  // ---- Horní lišta a nabídka -------------------------------------------------
+
+  "Undo": "Zpět",
+  "Redo": "Znovu",
+  "Crop and straighten": "Ořez a narovnání",
+  "Show histogram": "Zobrazit histogram",
+  "Hide histogram": "Skrýt histogram",
+  "Hide advanced controls": "Skrýt pokročilé prvky",
+  "Show advanced controls": "Zobrazit pokročilé prvky",
+  "Reset adjustments": "Resetovat úpravy",
+  "Settings…": "Nastavení…",
+  "About Negs…": "O aplikaci Negs…",
+  "Share…": "Sdílet…",
+
+  // ---- Export ----------------------------------------------------------------
+
+  "Rendering for export…": "Vykresluji pro export…",
+  "Decoding…": "Dekóduji…",
+  "Rendering tile {done}/{total}…": "Vykresluji dlaždici {done}/{total}…",
+  "Saving…": "Ukládám…",
+  "Cancelling export…": "Ruším export…",
+  "Export cancelled": "Export zrušen",
+  "Saved to Pictures/Negs": "Uloženo do Pictures/Negs",
+  "Export failed: {message}": "Export selhal: {message}",
+  "LUT exported": "LUT exportován",
+  "Balance Print failed: {message}": "Vyvážení zvětšeniny selhalo: {message}",
+  "Format": "Formát",
+  "Quality": "Kvalita",
+  "Bit depth": "Bitová hloubka",
+  "8-bit": "8 bitů",
+  "16-bit": "16 bitů",
+  "Long edge (px)": "Delší strana (px)",
+  "Color space": "Barevný prostor",
+  "Keep EXIF metadata": "Zachovat EXIF metadata",
+
+  // ---- Inspektor -------------------------------------------------------------
+
+  "Reset": "Reset",
+  "Starts at {ev} EV to match the camera.": "Začíná na {ev} EV podle jasu fotoaparátu.",
+  "Starts at {ev} EV to match the camera, held back to protect highlights.": "Začíná na {ev} EV podle jasu fotoaparátu (omezeno pro ochranu světel).",
+  "The camera preview is too dark or too bright to match.": "Náhled z fotoaparátu je pro přizpůsobení příliš tmavý nebo světlý.",
+  "Matching would take more than ±3 EV.": "Přizpůsobení by vyžadovalo více než ±3 EV.",
+  "The 35mm strip needs a 3:2 or 3:4 photograph. Crop it to one of those to see it.": "Proužek 35mm vyžaduje fotografii 3:2 nebo 3:4. Ořízněte ji na jeden z těchto poměrů.",
+  "White": "Bílá",
+  "Grey": "Šedá",
+  "Black": "Černá",
+  "Development time": "Doba vyvolání",
+  "Print development time": "Doba vyvolání papíru",
+  "Search films and papers": "Hledat filmy a papíry",
+  "Scanned directly: no paper.": "Skenováno přímo: bez papíru.",
+
+  // ---- Ořez ------------------------------------------------------------------
+
+  "Aspect ratio": "Poměr stran",
+  "Flip horizontal": "Překlopit vodorovně",
+  "Drag corners or edges to resize, or drag inside to move. Drag the dial below the photograph to level it. Borders are added after cropping.":
+    "Táhněte za rohy nebo hrany pro změnu velikosti, uvnitř pro posunutí. Horizont srovnáte tažením pravítka pod fotografií. Rámeček se přidává až po ořezu.",
+
+  // ---- Předvolby -------------------------------------------------------------
+
+  "Presets": "Předvolby",
+  "New preset": "Nová předvolba",
+  "Rename preset": "Přejmenovat předvolbu",
+  "Import…": "Importovat…",
+  "Save": "Uložit",
+  "Rename": "Přejmenovat",
+  "Apply": "Použít",
+  "Rename…": "Přejmenovat…",
+  "Save as file…": "Uložit jako soubor…",
+  "Move earlier": "Posunout dříve",
+  "Move later": "Posunout později",
+  "Delete": "Smazat",
+  "Delete…": "Smazat…",
+  "More for {name}": "Další akce pro {name}",
+  "A preset keeps a film, a paper and the Lab settings, to use again on other photos. Save this look with New preset, or import presets made in Negs or spektrafilm.":
+    "Předvolba uchovává film, papír a nastavení Temné komory pro další fotografie. Aktuální vzhled uložíte přes Nová předvolba, případně naimportujete předvolby z Negs či spektrafilmu.",
+  "tap to apply · hold for more": "klepnutím použijete · podržením otevřete další možnosti",
+  "scanned directly": "skenováno přímo",
+  "printed on {paper}": "zvětšeno na {paper}",
+  "Delete “{name}”?": "Smazat „{name}“?",
+  "The preset is removed from Negs. The photo you’re editing keeps its settings.": "Předvolba bude odstraněna z Negs. Upravená fotografie si své nastavení ponechá.",
+  "Share “{name}”": "Sdílet „{name}“",
+  "Saved “{name}”": "Uloženo „{name}“",
+  "Deleted “{name}”": "Smazáno „{name}“",
+  "Added “{name}” to the presets": "Přidáno „{name}“ mezi předvolby",
+  "Added {n} presets": "Přidáno předvoleb: {n}",
+  "Added {n} presets. Not imported: {failures}": "Přidáno předvoleb: {n}. Neimportováno: {failures}",
+  "No presets were imported. {failures}": "Žádné předvolby nebyly importovány. {failures}",
+  "Couldn’t import {failures}": "Nepodařilo se importovat {failures}",
+  "Couldn’t list the presets: {message}": "Seznam předvoleb se nepodařilo načíst: {message}",
+  "Couldn’t save the preset: {message}": "Předvolbu se nepodařilo uložit: {message}",
+  "Couldn’t add the preset: {message}": "Předvolbu se nepodařilo přidat: {message}",
+  "Couldn’t rename “{name}”: {message}": "Předvolbu „{name}“ se nepodařilo přejmenovat: {message}",
+  "Couldn’t delete “{name}”: {message}": "Předvolbu „{name}“ se nepodařilo smazat: {message}",
+  "Couldn’t share “{name}”: {message}": "Předvolbu „{name}“ se nepodařilo sdílet: {message}",
+  "Couldn’t save “{name}”: {message}": "Předvolbu „{name}“ se nepodařilo uložit: {message}",
+  "Couldn’t save the order: {message}": "Pořadí se nepodařilo uložit: {message}",
+  "A preset named “{name}” already exists.": "Předvolba s názvem „{name}“ už existuje.",
+  "“{name}” changed. The list has been updated; try again.": "„{name}“ se změnila. Seznam byl aktualizován, zkuste to znovu.",
+  "Couldn’t find a free name for the preset.": "Pro předvolbu se nepodařilo najít volný název.",
+  "Couldn’t rename the preset.": "Předvolbu se nepodařilo přejmenovat.",
+  "Couldn’t delete the preset.": "Předvolbu se nepodařilo smazat.",
+  "Couldn’t save the presets’ order.": "Pořadí předvoleb se nepodařilo uložit.",
+  "The file is too large to be a preset.": "Soubor je na předvolbu příliš velký.",
+  "The file isn’t text.": "Tento soubor není textový.",
+  "The engine didn’t read a film.": "Jádro nenačetlo žádný film.",
+  "The engine didn’t read a paper.": "Jádro nenačetlo žádný papír.",
+  "This version of Negs doesn’t have the preset’s film or paper.": "Tato verze Negs neobsahuje film ani papír použitý v předvolbě.",
+  "This preset link is from a newer Negs. Update the app, then open it again.": "Tento odkaz pochází z novější verze Negs. Aktualizujte aplikaci a otevřete ho znovu.",
+  "There’s no preset link in what was shared.": "Sdílený obsah neobsahuje odkaz na předvolbu.",
+
+  // ---- Nastavení a O aplikaci ------------------------------------------------
+
+  "Show each film and paper on your photograph. Off, the Stock tab lists them by name, and Negs uses less memory.":
+    "Zobrazí každý film a papír přímo na vaší fotografii. Při vypnutí vypíše záložka Materiál jen názvy a Negs spotřebuje méně paměti.",
+  "Histogram": "Histogram",
+  "Show a live RGB histogram over the photograph.": "Zobrazí živý RGB histogram nad fotografií.",
+  "The interface language.": "Jazyk rozhraní.",
+  "Free software by Noah Haasis, distributed under GPL-3.0. Based on spektrafilm by Andrea Volpato and spektrafilm-rs by turbasvin.":
+    "Svobodný software od Noaha Haasise šířený pod licencí GPL-3.0. Založeno na projektech spektrafilm (Andrea Volpato) a spektrafilm-rs (turbasvin).",
+  "Film & paper profiles": "Profily filmů a papírů",
+  "spektrafilm profiles and spectral tables by Andrea Volpato (CC BY-SA 4.0). Additional profiles adapted from Fotufilm by MUAStudio Inc. (CC BY-SA 4.0) and prepared for Negs from manufacturers’ datasheets (CC BY-SA 4.0).":
+    "Profily a spektrální tabulky spektrafilm od Andrea Volpata (CC BY-SA 4.0). Další profily převzaty z Fotufilm od MUAStudio Inc. (CC BY-SA 4.0) a připraveny pro Negs z technických listů výrobců (CC BY-SA 4.0).",
+  "Spectral tables & RAW": "Spektrální tabulky a RAW",
+  "Default spectral upsampling by Johannes Hanatos (vkdt); Mallett 2019 by Ian Mallett and Cem Yuksel. RAW decoding via rawler (LGPL-2.1).":
+    "Výchozí spektrální převod od Johannese Hanatose (vkdt); Mallett 2019 od Iana Malletta a Cema Yuksela. Dekódování RAW pomocí rawler (LGPL-2.1).",
+  "Borders & fonts": "Rámečky a písma",
+  "120 border from film-borders by romnn (MIT). 35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1).":
+    "Rámeček 120 z film-borders od romnn (MIT). Proužky 35mm ze skenu Konica VX 10 od Dmitrije Makeeva (CC BY-SA 4.0). Okrajový tisk v písmu Barlow Condensed a logo v Instrument Serif (SIL OFL 1.1).",
+  "All photo processing happens locally on your device.": "Veškeré zpracování fotografií probíhá lokálně ve vašem zařízení.",
+}
