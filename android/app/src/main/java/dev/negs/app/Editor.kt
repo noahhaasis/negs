@@ -104,6 +104,12 @@ class Editor(app: Application) : AndroidViewModel(app) {
     /** A camera RAW: Prep's white balance and brightness match apply. */
     var raw by mutableStateOf(false); private set
 
+    // ---- Universal Soft-Proof & Display Match (preview-only) ---------------
+    var proofOptions by mutableStateOf(loadProofOptions()); private set
+    var proofStats by mutableStateOf<SoftProof.ProofStats?>(null); private set
+    var proofBitmap by mutableStateOf<Bitmap?>(null); private set
+    private var proofJob: Job? = null
+
     data class Message(val text: String, val error: Boolean = false, val share: Uri? = null, val shareMime: String = "image/jpeg")
 
     private val undoStack = UndoStack()
@@ -1798,6 +1804,54 @@ class Editor(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 Log.w(Engine.TAG, "preset thumbnail ${preset.name}: ${e.message}")
             }
+        }
+    }
+
+    // ---- Universal Soft-Proof & Display Match (preview-only) ---------------
+
+    private fun loadProofOptions(): SoftProof.ProofOptions {
+        val profile = SoftProof.ProofProfile.fromId(prefs.getString("proof.target", "srgb") ?: "srgb")
+        val ambient = SoftProof.AmbientPreset.fromId(prefs.getString("proof.ambient", "office") ?: "office")
+        val offset = SoftProof.DeviceViewingOffset(
+            gammaOffset = prefs.getFloat("proof.gamma", 0f).toDouble(),
+            blackLift = prefs.getFloat("proof.blackLift", 0f).toDouble(),
+            whiteKelvinShift = prefs.getFloat("proof.kelvin", 0f).toDouble(),
+        ).clamped()
+        return SoftProof.ProofOptions(
+            enabled = false,
+            targetProfile = profile,
+            ambient = ambient,
+            deviceOffset = offset,
+        )
+    }
+
+    fun updateProofOptions(next: SoftProof.ProofOptions) {
+        val clamped = next.copy(deviceOffset = next.deviceOffset.clamped())
+        proofOptions = clamped
+        prefs.edit()
+            .putString("proof.target", clamped.targetProfile.id)
+            .putString("proof.ambient", clamped.ambient.id)
+            .putFloat("proof.gamma", clamped.deviceOffset.gammaOffset.toFloat())
+            .putFloat("proof.blackLift", clamped.deviceOffset.blackLift.toFloat())
+            .putFloat("proof.kelvin", clamped.deviceOffset.whiteKelvinShift.toFloat())
+            .apply()
+        recomputeProof(frame?.bitmap)
+    }
+
+    fun recomputeProof(source: Bitmap?) {
+        proofJob?.cancel()
+        val opts = proofOptions
+        if (!opts.enabled || source == null) {
+            proofBitmap = null
+            proofStats = null
+            return
+        }
+        proofJob = viewModelScope.launch {
+            val (bmp, stats) = withContext(Dispatchers.Default) {
+                SoftProof.proofBitmap(source, opts)
+            }
+            proofBitmap = bmp
+            proofStats = stats
         }
     }
 

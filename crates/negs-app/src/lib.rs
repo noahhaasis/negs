@@ -43,6 +43,7 @@ pub mod repair;
 pub mod sampler;
 pub mod session;
 pub mod sheet_rules;
+pub mod soft_proof;
 pub mod state;
 pub mod stock_list;
 pub mod theme;
