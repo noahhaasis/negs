@@ -16,7 +16,7 @@
 [Setup]
 AppId=dev.negs.app
 AppName=Negs
-AppVersion=0.22.1
+AppVersion=0.23.0
 AppPublisher=Negs
 DefaultDirName={localappdata}\Programs\Negs
 PrivilegesRequired=lowest

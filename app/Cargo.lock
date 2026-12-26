@@ -3700,7 +3700,7 @@ dependencies = [
 
 [[package]]
 name = "negs-app"
-version = "0.22.1"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "icu_normalizer",
@@ -3724,7 +3724,7 @@ dependencies = [
 
 [[package]]
 name = "negs-gpui"
-version = "0.22.1"
+version = "0.23.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -3750,15 +3750,15 @@ dependencies = [
 
 [[package]]
 name = "negs-library"
-version = "0.22.1"
+version = "0.23.0"
 
 [[package]]
 name = "negs-marks"
-version = "0.22.1"
+version = "0.23.0"
 
 [[package]]
 name = "negs-sheet"
-version = "0.22.1"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -5641,7 +5641,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-io"
-version = "0.22.1"
+version = "0.23.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -5657,7 +5657,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-math"
-version = "0.22.1"
+version = "0.23.0"
 dependencies = [
  "byteorder",
  "half",

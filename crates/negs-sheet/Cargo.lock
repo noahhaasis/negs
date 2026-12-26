@@ -371,11 +371,11 @@ dependencies = [
 
 [[package]]
 name = "negs-marks"
-version = "0.22.0"
+version = "0.23.0"
 
 [[package]]
 name = "negs-sheet"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "base64",
