@@ -20,7 +20,7 @@ import java.util.Locale
  */
 object I18n {
     /** The languages Settings offers, by their own names. */
-    val LANGUAGES = listOf("en" to "English", "zh-CN" to "简体中文")
+    val LANGUAGES = listOf("en" to "English", "cs" to "Čeština", "zh-CN" to "简体中文")
     private const val PREF = "lang"
 
     var lang by mutableStateOf("en"); private set
@@ -29,8 +29,12 @@ object I18n {
     /** The saved choice, else the phone's language; once, before the first frame. */
     fun start(context: Context) {
         val saved = prefs(context).getString(PREF, null)
-        val phone = Locale.getDefault().language
-        load(context, saved?.takeIf { s -> LANGUAGES.any { it.first == s } } ?: if (phone == "zh") "zh-CN" else "en")
+        val fallback = when (Locale.getDefault().language) {
+            "zh" -> "zh-CN"
+            "cs" -> "cs"
+            else -> "en"
+        }
+        load(context, saved?.takeIf { s -> LANGUAGES.any { it.first == s } } ?: fallback)
     }
 
     fun choose(context: Context, language: String) {
