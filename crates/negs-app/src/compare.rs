@@ -90,24 +90,39 @@ pub struct Offer {
 /// one compares with the current photograph, or with its original.
 pub fn offer(targets: &[Item], current: Option<&Item>, item: &Item, number: &dyn Fn(&Item) -> String, can_compare: bool, can_with_original: bool, original: &str) -> Offer {
     if targets.len() > 2 {
-        return Offer { title: "Compare Two Photographs".into(), enabled: false, pair: None, with_original: false };
+        return Offer { title: crate::i18n::tr("Compare Two Photographs").into_owned(), enabled: false, pair: None, with_original: false };
     }
     if let [first, second] = targets {
-        return Offer { title: format!("Compare {} and {}", number(first), number(second)), enabled: can_compare, pair: Some((first.clone(), second.clone())), with_original: false };
+        return Offer {
+            title: crate::i18n::trf("Compare {a} and {b}", &[("a", &number(first)), ("b", &number(second))]),
+            enabled: can_compare,
+            pair: Some((first.clone(), second.clone())),
+            with_original: false,
+        };
     }
     if let Some(current) = current.filter(|c| *c != item) {
-        return Offer { title: format!("Compare with {}", number(current)), enabled: can_compare, pair: Some((current.clone(), item.clone())), with_original: false };
+        return Offer {
+            title: crate::i18n::trf("Compare with {a}", &[("a", &number(current))]),
+            enabled: can_compare,
+            pair: Some((current.clone(), item.clone())),
+            with_original: false,
+        };
     }
-    Offer { title: format!("Compare with {original}"), enabled: can_compare && can_with_original, pair: None, with_original: true }
+    Offer {
+        title: crate::i18n::trf("Compare with {original}", &[("original", &crate::i18n::tr_str(original))]),
+        enabled: can_compare && can_with_original,
+        pair: None,
+        with_original: true,
+    }
 }
 
 /// The title bar's Compare word, the C key and View › Compare: whether
 /// they act on the selection (in shown order), and the word's tooltip.
 pub fn word(selected: &[Item], number: &dyn Fn(&Item) -> String, can_compare: bool) -> (bool, String) {
     match selected {
-        [first, second] if can_compare => (true, format!("Compare {} and {} (C)", number(first), number(second))),
-        _ if selected.len() > 2 => (false, "Compare takes two photographs. Three or more can't be compared.".into()),
-        _ => (false, "Select a second photograph to compare (Ctrl-click)".into()),
+        [first, second] if can_compare => (true, crate::i18n::trf("Compare {a} and {b} (C)", &[("a", &number(first)), ("b", &number(second))])),
+        _ if selected.len() > 2 => (false, crate::i18n::tr("Compare takes two photographs. Three or more can't be compared.").into_owned()),
+        _ => (false, crate::i18n::tr("Select a second photograph to compare (Ctrl-click)").into_owned()),
     }
 }
 
@@ -125,25 +140,25 @@ pub fn differences(a: Option<&[Option<String>; 5]>, b: Option<&[Option<String>; 
     if let (Some(a), Some(b)) = (a, b) {
         for (i, name) in PARTS.into_iter().enumerate() {
             if (a[i].is_some() || b[i].is_some()) && a[i] != b[i] {
-                names.push(name);
+                names.push(crate::i18n::tr_static(name));
             }
         }
     }
     if film.0 != film.1 {
-        names.push("film");
+        names.push(crate::i18n::tr_static("film"));
     }
     if paper.0 != paper.1 {
-        names.push("paper");
+        names.push(crate::i18n::tr_static("paper"));
     }
     match names.split_last() {
         None => String::new(),
         Some((last, [])) => last.to_string(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        Some((last, rest)) => crate::i18n::trf("{items} and {last}", &[("items", &rest.join(", ")), ("last", last)]),
     }
 }
 
 pub fn menu_title(comparing: bool) -> &'static str {
-    if comparing { "Stop C&omparing\tC" } else { "C&ompare\tC" }
+    crate::i18n::tr_static(if comparing { "Stop C&omparing\tC" } else { "C&ompare\tC" })
 }
 
 /// ← →: the photograph `offset` places from `from` in `order`, skipping
@@ -213,11 +228,11 @@ impl OriginalMode {
     }
 
     pub fn title(self) -> &'static str {
-        match self {
+        crate::i18n::tr_static(match self {
             OriginalMode::Hold => "Hold to see the whole",
             OriginalMode::Split => "Split line",
             OriginalMode::SideBySide => "Side by side",
-        }
+        })
     }
 
     /// The Original word's tooltip; `original` is "original" or "camera JPEG".

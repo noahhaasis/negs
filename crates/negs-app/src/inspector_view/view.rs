@@ -160,7 +160,16 @@ impl InspectorView {
 
 /// A tab's title with its count, for its word's screen-reader name.
 pub fn count_words(count: usize) -> &'static str {
-    if count == 1 { "edit" } else { "edits" }
+    crate::i18n::tr_static(match crate::i18n::current() {
+        crate::i18n::Lang::En => {
+            if count == 1 { "edit" } else { "edits" }
+        }
+        crate::i18n::Lang::Cs => match count {
+            1 => "edit",
+            2..=4 => "edits[few]",
+            _ => "edits",
+        },
+    })
 }
 
 /// Builds one row whether or not it shows on the active Adjustments tab:
@@ -233,8 +242,8 @@ pub fn more_line(facts: &InspectorFacts, more: More) -> Option<(String, MoreActi
     match more {
         More::Module(index) => edits::module_more(facts, index),
         More::Section(section) => edits::section_more(facts, section),
-        More::All => facts.prefs.lab_all_controls.then(|| ("Showing all controls. Show fewer".into(), MoreAction::ShowFewer)),
-        More::Backlight => (facts.is_negative() && !facts.negative.as_ref().is_some_and(|n| n.backlight_shown)).then(|| ("Backlight…".into(), MoreAction::ShowFewer)),
+        More::All => facts.prefs.lab_all_controls.then(|| (crate::i18n::tr("Showing all controls. Show fewer").into_owned(), MoreAction::ShowFewer)),
+        More::Backlight => (facts.is_negative() && !facts.negative.as_ref().is_some_and(|n| n.backlight_shown)).then(|| (crate::i18n::tr("Backlight…").into_owned(), MoreAction::ShowFewer)),
     }
 }
 
@@ -343,7 +352,7 @@ fn color_filter_hints(facts: &InspectorFacts, decimal: char) -> (String, String)
     let stops = chosen.and_then(|f| facts.color_filters.stops(&f.key));
     let hint = state::ColorFilter::hint(chosen, stops, film, metered, decimal);
     let warning = if chosen.is_some() && !facts.film_is_bw() {
-        "Taking filters are made for black-and-white film. On colour film this one tints the whole photograph.".to_string()
+        crate::i18n::tr("Taking filters are made for black-and-white film. On colour film this one tints the whole photograph.").into_owned()
     } else {
         String::new()
     };
@@ -358,8 +367,14 @@ pub fn export_summary(facts: &InspectorFacts) -> String {
     let depth = |d: u32| if d == 16 { 16 } else { 8 };
     let (kind, bits) = match format {
         OutputFormat::Jpeg => (format!("JPEG {}", prefs.jpeg_quality.clamp(QUALITY_RANGE.0, QUALITY_RANGE.1)), 8),
-        OutputFormat::Png => (format!("PNG {}-bit", depth(prefs.png_bit_depth)), depth(prefs.png_bit_depth)),
-        OutputFormat::Tiff => (format!("TIFF {}-bit", depth(prefs.tiff_bit_depth)), depth(prefs.tiff_bit_depth)),
+        OutputFormat::Png => {
+            let b = depth(prefs.png_bit_depth);
+            (crate::i18n::trf("PNG {bits}-bit", &[("bits", &b.to_string())]), b)
+        }
+        OutputFormat::Tiff => {
+            let b = depth(prefs.tiff_bit_depth);
+            (crate::i18n::trf("TIFF {bits}-bit", &[("bits", &b.to_string())]), b)
+        }
     };
     let chosen = COLOR_SPACES.iter().position(|s| *s == prefs.color_space).unwrap_or(0);
     let space = COLOR_SPACES[effective_space(chosen, bits)];
@@ -378,15 +393,19 @@ pub fn note_text(facts: &InspectorFacts, note: Note) -> String {
         Note::Repairs => String::new(),
         _ if negative.is_none() => String::new(),
         Note::NegativeBase => negative.map(|n| n.sentence.clone()).unwrap_or_default(),
-        Note::NegativeWarning => negative.and_then(|n| n.warning).unwrap_or_default().into(),
+        Note::NegativeWarning => negative.and_then(|n| n.warning).map(crate::i18n::tr_static).unwrap_or_default().into(),
         Note::NegativeGuess => match negative.and_then(|n| n.base.as_ref()) {
-            Some(base) if base.guessed() && state.roll.is_some() => "Pick from the rebate if the scan shows clear film; otherwise Use for whole roll on a frame that has it.".into(),
-            Some(base) if base.guessed() => "Pick from the rebate if the scan shows clear film; otherwise this guess can tint the print.".into(),
+            Some(base) if base.guessed() && state.roll.is_some() => {
+                crate::i18n::tr("Pick from the rebate if the scan shows clear film; otherwise Use for whole roll on a frame that has it.").into_owned()
+            }
+            Some(base) if base.guessed() => {
+                crate::i18n::tr("Pick from the rebate if the scan shows clear film; otherwise this guess can tint the print.").into_owned()
+            }
             _ => String::new(),
         },
         Note::FlatField => negative.and_then(|n| n.flat_field.hint()).unwrap_or_default(),
         Note::Roll if state.roll.is_some() => {
-            "A frame of a roll: the film, paper or lab scanner, backlight, base and filtration are the roll\u{2019}s; the print exposure is this frame\u{2019}s own.".into()
+            crate::i18n::tr("A frame of a roll: the film, paper or lab scanner, backlight, base and filtration are the roll\u{2019}s; the print exposure is this frame\u{2019}s own.").into_owned()
         }
         Note::OwnFiltration => match &state.roll {
             Some(roll) if !roll.filtered(state) => roll.own_filtration(state).into(),
@@ -396,19 +415,20 @@ pub fn note_text(facts: &InspectorFacts, note: Note) -> String {
         Note::CastRemoval => {
             let fit = facts.value("film_render.convert.cast_fit");
             if fit.is_null() {
-                "Find the base again to measure colour crossover.".into()
+                crate::i18n::tr("Find the base again to measure colour crossover.").into_owned()
             } else {
                 let conf = json::number(&fit["confidence"]);
                 if conf <= 1e-4 {
-                    "No reliable neutral tones found for crossover correction.".into()
+                    crate::i18n::tr("No reliable neutral tones found for crossover correction.").into_owned()
                 } else {
-                    format!("Crossover measured ({:.0}% confidence).", (conf * 100.0).clamp(0.0, 100.0))
+                    let pct = format!("{:.0}", (conf * 100.0).clamp(0.0, 100.0));
+                    crate::i18n::trf("Crossover measured ({pct}% confidence).", &[("pct", &pct)])
                 }
             }
         }
         Note::NegativeDaylight => {
             if facts.is_raw && json::string(facts.value("io.raw_white_balance.mode")) != "daylight" {
-                "Set White balance to Daylight for a negative on a daylight backlight; As shot can tint it.".into()
+                crate::i18n::tr("Set White balance to Daylight for a negative on a daylight backlight; As shot can tint it.").into_owned()
             } else {
                 String::new()
             }
@@ -458,13 +478,17 @@ fn lens_note(facts: &InspectorFacts) -> (String, String) {
 /// than the export; empty otherwise.
 fn size_note(facts: &InspectorFacts) -> String {
     if let Some(error) = facts.size_error {
-        return error.to_string();
+        return crate::i18n::tr_str(&error.to_string()).into_owned();
     }
     if let Some(Err(error)) = facts.resolved_size() {
-        return error.to_string();
+        return crate::i18n::tr_str(&error.to_string()).into_owned();
     }
     if facts.preview_scale < 1.0 && facts.image_shown {
-        return format!("The preview shows {} of these pixels. Exports develop all of them; inspect grain in an exported file.", percent(facts.preview_scale));
+        let pct = percent(facts.preview_scale);
+        return crate::i18n::trf(
+            "The preview shows {pct} of these pixels. Exports develop all of them; inspect grain in an exported file.",
+            &[("pct", &pct)],
+        );
     }
     String::new()
 }
@@ -627,10 +651,14 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
             }
         }
         Kind::Footer(text) => {
-            v.hint = text.to_string();
+            v.hint = if text.is_empty() { String::new() } else { crate::i18n::tr_static(text).to_string() };
             if text.is_empty() {
                 if let Some((w, h)) = facts.photo_pixels() {
-                    v.hint = format!("35mm needs a 3:2 or 3:4 photograph. This one is {}; crop it to 3:2 or 4:3 to use it.", state::ratio_name(w as f64, h as f64));
+                    let ratio = state::ratio_name(w as f64, h as f64);
+                    v.hint = crate::i18n::trf(
+                        "35mm needs a 3:2 or 3:4 photograph. This one is {ratio}; crop it to 3:2 or 4:3 to use it.",
+                        &[("ratio", &ratio)],
+                    );
                 }
                 v.warn = true;
             }
@@ -661,12 +689,12 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
             v.off = switch.is_some_and(|path| !switch_on(facts, path));
             v.skipped = (row.print && scanning) || module_skipped(facts, title);
             v.summary = match title {
-                "Color Filter" => facts.chosen_color_filter().map_or_else(|| "Off".into(), |f| f.name.clone()),
-                "Color Management" => state::option_title(&json::string(facts.value(state::UPSAMPLING))),
+                "Color Filter" => facts.chosen_color_filter().map_or_else(|| crate::i18n::tr("Off").into_owned(), |f| crate::i18n::tr_str(&f.name).into_owned()),
+                "Color Management" => crate::i18n::tr_str(&state::option_title(&json::string(facts.value(state::UPSAMPLING)))).into_owned(),
                 _ => index.and_then(|index| group_summary(facts, index, decimal)).unwrap_or_default(),
             };
             v.open = open;
-            v.status = if v.skipped && negative_skips(facts, title) {
+            v.status = crate::i18n::tr_static(if v.skipped && negative_skips(facts, title) {
                 "skipped on a negative"
             } else if v.skipped && lab_scan_skips(facts, title) {
                 "skipped by the lab scanner"
@@ -676,7 +704,7 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
                 "expanded"
             } else {
                 "collapsed"
-            };
+            });
             v.enabled = catalog;
             if let Some(path) = switch {
                 v.checked = switch_on(facts, path);
@@ -687,7 +715,7 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
             if let Some((value, default, low, high, step)) = slider_value(facts, &row.kind) {
                 if let Kind::Slider(Adjustment::Slider { title, path, .. }) = row.kind {
                     if let Some(bw) = state::bw_title(path) {
-                        v.title = Cow::Borrowed(if facts.film_is_bw() { bw } else { title });
+                        v.title = Cow::Borrowed(crate::i18n::tr_static(if facts.film_is_bw() { bw } else { title }));
                     }
                     if path == "film_render.convert.cast_removal" {
                         let fit = facts.value("film_render.convert.cast_fit");
@@ -726,7 +754,8 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
                     Kind::ExposureOffset => facts.exposure_offset_modified(),
                     _ => (value - default).abs() > 1e-7,
                 };
-                v.help = Some(Cow::Owned(format!("Reset to {}", format(default, step, decimal))));
+                let val_str = format(default, step, decimal);
+                v.help = Some(Cow::Owned(crate::i18n::trf("Reset to {value}", &[("value", &val_str)])));
                 if let Some(amount) = amount {
                     v.enabled &= amount.is_ok() && facts.lens_corrected();
                     if let Err(why) = amount {
@@ -746,12 +775,12 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
         }
         Kind::MatchBrightness => {
             let raw = facts.is_raw;
-            v.title = Cow::Borrowed(if raw { "Match camera brightness" } else { "Match original brightness" });
-            v.help = Some(Cow::Borrowed(if raw {
+            v.title = Cow::Borrowed(crate::i18n::tr_static(if raw { "Match camera brightness" } else { "Match original brightness" }));
+            v.help = Some(Cow::Borrowed(crate::i18n::tr_static(if raw {
                 "Develops the RAW about as bright as the camera’s own preview, and keeps it there when you change film, paper or a preset. Exposure adds to it."
             } else {
                 "Develops the photograph about as bright as the file itself, and keeps it there when you change film, paper or a preset. Exposure adds to it."
-            }));
+            })));
             v.checked = facts.matches_brightness();
         }
         Kind::FilmFormat => {
@@ -824,10 +853,10 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
             v.changed = facts.is_modified(path);
             v.enabled = catalog;
             v.buttons = vec![catalog && val > low + 1e-6, catalog && val < high - 1e-6];
-            v.help = Some(Cow::Borrowed("Soft ↔ Hard (reset to 0)"));
+            v.help = Some(Cow::Borrowed(crate::i18n::tr_static("Soft ↔ Hard (reset to 0)")));
         }
         Kind::BalancePrint(title, _) => {
-            v.title = Cow::Borrowed(if facts.balancing_print { "Balancing…" } else { title });
+            v.title = Cow::Borrowed(crate::i18n::tr_static(if facts.balancing_print { "Balancing…" } else { title }));
             v.enabled = on && facts.can_balance_print;
         }
         Kind::PreviewSpace => {
@@ -871,7 +900,7 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
         }
         Kind::DevTime(paper) => {
             let times = facts.stock_times(paper);
-            v.options = std::iter::once("Profile default".to_string()).chain(times.iter().map(|t| format!("{} min", state::format_value(*t, 0.01)))).collect();
+            v.options = std::iter::once(crate::i18n::tr("Profile default").into_owned()).chain(times.iter().map(|t| format!("{} min", state::format_value(*t, 0.01)))).collect();
             let path = if paper { edits::PRINT_DEVELOPMENT } else { edits::FILM_DEVELOPMENT };
             v.changed = facts.is_modified(path);
             let value = facts.value(path).as_f64();
@@ -886,8 +915,8 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
         Kind::Color(line) => {
             let color = if line { border.line_color } else { border.color };
             v.summary = match color {
-                BorderColor::WHITE => "White".to_string(),
-                BorderColor::BLACK => "Black".to_string(),
+                BorderColor::WHITE => crate::i18n::tr("White").into_owned(),
+                BorderColor::BLACK => crate::i18n::tr("Black").into_owned(),
                 c => c.hex().to_uppercase(),
             };
             let defaults = BorderSettings::default();

@@ -173,7 +173,7 @@ fn rows_of(app: &NegsApp, items: &[OwnedMenuItem], window: &Window, cx: &mut App
                     act: Act::Action(action.boxed_clone()),
                 });
             }
-            OwnedMenuItem::Submenu(menu) if menu.name.as_ref() == FILTER => {
+            OwnedMenuItem::Submenu(menu) if menu.name.as_ref() == FILTER || menu.name.as_ref() == negs_app::i18n::tr_static(FILTER) || plain(menu.name.as_ref()).0 == plain(negs_app::i18n::tr_static(FILTER)).0 => {
                 let rows = library_menu::filter_entries(app)
                     .into_iter()
                     .map(|e| match e.command().cloned() {

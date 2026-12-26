@@ -37,6 +37,9 @@ impl Tab {
             Tab::Look => "Look",
         }
     }
+    pub fn display_title(self) -> &'static str {
+        negs_app::i18n::tr_static(self.title())
+    }
     /// As the Mac stores it (`settingsTab`); anything else is Photographs.
     pub fn parse(text: &str) -> Tab {
         Tab::ALL.into_iter().find(|t| t.title() == text).unwrap_or(Tab::Photographs)
@@ -63,6 +66,7 @@ pub enum List {
     Fotufilm,
     Sheet,
     DisplayProfile,
+    Language,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +184,9 @@ pub fn rows(tab: Tab) -> Vec<Row> {
             Row::Hint(Hint::Text("The colour behind the photograph. Theme’s own follows the theme; a grey is fairer for judging a photograph. The caption and the label under it change their ink to suit.")),
             Row::List("Display profile", List::DisplayProfile),
             Row::Hint(Hint::DisplayProfile),
+            Row::Section("Language"),
+            Row::List("Language", List::Language),
+            Row::Hint(Hint::Text("The interface language.")),
         ],
     }
 }
@@ -216,7 +223,7 @@ pub fn set_tick(model: &mut negs_app::model::Model, tick: Tick, on: bool) {
 }
 
 pub fn hint_text(model: &negs_app::model::Model, theme: ThemeName, hint: Hint) -> &'static str {
-    match hint {
+    negs_app::i18n::tr_static(match hint {
         Hint::Text(text) => text,
         Hint::NewPhotos if model.new_photos_without_film() => NEW_PHOTOS_NO_FILM,
         Hint::NewPhotos => NEW_PHOTOS,
@@ -231,13 +238,13 @@ pub fn hint_text(model: &negs_app::model::Model, theme: ThemeName, hint: Hint) -
         Hint::Lightroom(Kind::Cloud) => LIGHTROOM_CLOUD,
         Hint::Lightroom(Kind::Classic) => LIGHTROOM_CLASSIC,
         Hint::AppDataBusy | Hint::DisplayProfile => "",
-    }
+    })
 }
 
 /// "4.9 MB", as the Mac's `ByteCountFormatter` in its file style.
 /// The line under the swatches: Darkroom is the default on every platform (L1).
 pub fn theme_hint(theme: ThemeName) -> &'static str {
-    match theme {
+    negs_app::i18n::tr_static(match theme {
         ThemeName::Darkroom => "Warm black, cream ink and the yellow pencil. The default.",
         ThemeName::Plain => "Black on light grey in the system font, with plain blue marks. The easiest to read.",
         ThemeName::PlainDark => {
@@ -248,7 +255,7 @@ pub fn theme_hint(theme: ThemeName) -> &'static str {
             }
         }
         other => other.hint(),
-    }
+    })
 }
 
 pub fn byte_count(bytes: u64) -> String {
@@ -293,6 +300,8 @@ pub struct SettingsView {
     next_height: Option<((Tab, Option<List>), f32)>,
     /// When the waiting page began to wait.
     waiting_since: Option<std::time::Instant>,
+    /// Tracks active language so the OS window title updates live.
+    last_lang: negs_app::i18n::Lang,
 }
 
 impl SettingsView {
@@ -314,6 +323,7 @@ impl SettingsView {
             shown,
             next_height: None,
             waiting_since: None,
+            last_lang: negs_app::i18n::current(),
         };
         view.measure_sent(cx);
         view.measure_thumbnails(cx);
@@ -405,6 +415,7 @@ impl SettingsView {
             }
             List::DisplayProfile if id == CHOOSE_PROFILE => {}
             List::DisplayProfile => app.choose_display_profile(display_profile::Choice::from_pref(&id)),
+            List::Language => app.choose_language(&id, cx),
         });
         if list == List::DisplayProfile {
             if picked == CHOOSE_PROFILE {
@@ -412,6 +423,9 @@ impl SettingsView {
             } else {
                 self.apply_display_profile(cx);
             }
+        }
+        if list == List::Language {
+            cx.notify();
         }
     }
 
@@ -626,9 +640,12 @@ impl SettingsView {
         };
         if kind == Kind::Classic {
             let alert = crate::alert::Alert::new(
-                "Delete the TIFFs sent to Lightroom Classic?",
-                Some("Lightroom Classic may still use them: photos it added from “Negs for Lightroom” go missing there."),
-                vec![crate::alert::Button::destructive("Delete"), crate::alert::Button::cancel("Cancel")],
+                negs_app::i18n::tr_static("Delete the TIFFs sent to Lightroom Classic?"),
+                Some(negs_app::i18n::tr_static("Lightroom Classic may still use them: photos it added from “Negs for Lightroom” go missing there.")),
+                vec![
+                    crate::alert::Button::destructive(negs_app::i18n::tr_static("Delete")),
+                    crate::alert::Button::cancel(negs_app::i18n::tr_static("Cancel")),
+                ],
             );
             let answer = self.app.update(cx, |app, cx| app.ask_front(alert, cx));
             cx.spawn(async move |this, cx| {
@@ -652,7 +669,7 @@ impl SettingsView {
         let kinds = model.lightroom_kinds();
         let (paper, label, dim, line) = (theme.paper, theme.label, theme.dim, theme.line);
         let (value_font, value_size) = theme.serif_spec(14.5, 400.0, false);
-        let app_data_wait = app.app_data_busy().then_some("Wait for the current save or export to finish before removing app data.");
+        let app_data_wait = app.app_data_busy().then_some(negs_app::i18n::tr_static("Wait for the current save or export to finish before removing app data."));
         let shown_kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| self.lightroom_shown(&kinds, *k)).collect();
         let mut page = div().relative().flex().flex_col().flex_none().w(px(WIDTH));
         let mut in_section = false;
@@ -668,7 +685,7 @@ impl SettingsView {
             }
             let el: AnyElement = match row {
                 Row::Section(title) => {
-                    let head = section(title, !in_section, &theme, window);
+                    let head = section(negs_app::i18n::tr_static(title), !in_section, &theme, window);
                     in_section = true;
                     head
                 }
@@ -688,11 +705,11 @@ impl SettingsView {
                 }
                 Row::Hint(h) => hint(hint_text(model, theme.name, h), h == Hint::Lightroom(Kind::Classic), &theme),
                 Row::Thumbnails => button_row(
-                    figure_text(None, self.thumbnail_bytes.map_or_else(|| "…".to_string(), byte_count), Some("of 1 GB"), &theme),
+                    figure_text(None, self.thumbnail_bytes.map_or_else(|| "…".to_string(), byte_count), Some(negs_app::i18n::tr_static("of 1 GB")), &theme),
                     {
                         let can = !self.emptying && self.thumbnail_bytes.is_some_and(|b| b > 0);
                         let look = can.then(|| ring.look(Stop::Setting(i, 0), None, paper, window, cx));
-                        let button = render_outlined_button("settings-empty-thumbnails", "Empty Thumbnail Cache", can, None, &theme, cx, |view: &mut SettingsView, _w, cx| view.empty_thumbnails(cx));
+                        let button = render_outlined_button("settings-empty-thumbnails", negs_app::i18n::tr_static("Empty Thumbnail Cache"), can, None, &theme, cx, |view: &mut SettingsView, _w, cx| view.empty_thumbnails(cx));
                         stop(look, button)
                     },
                 ),
@@ -703,7 +720,7 @@ impl SettingsView {
                         div().into_any_element(),
                         stop(
                             look,
-                            render_outlined_button("settings-remove-app-data", "Remove All App Data and Quit…", app_data_wait.is_none(), None, &theme, cx, move |_: &mut SettingsView, _window, cx| {
+                            render_outlined_button("settings-remove-app-data", negs_app::i18n::tr_static("Remove All App Data and Quit…"), app_data_wait.is_none(), None, &theme, cx, move |_: &mut SettingsView, _window, cx| {
                                 app_entity.update(cx, |app, cx| app.remove_app_data(cx));
                             }),
                         ),
@@ -722,7 +739,7 @@ impl SettingsView {
                         .h(px(ROW_HEIGHT))
                         .px(px(GUTTER))
                         .cursor_pointer()
-                        .child(row_label(title, false, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)))
+                        .child(row_label(negs_app::i18n::tr_static(title), false, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)))
                         .child(render_tick_box(format!("settings-box-{i}").into(), on, false, &theme, cx, |_: &mut SettingsView, _, _, _| {}))
                         .on_click(cx.listener(move |view, _, _w, cx| view.change(cx, move |app, _| set_tick(&mut app.model, tick, !on)))))
                 }
@@ -743,7 +760,7 @@ impl SettingsView {
                         .flex()
                         .flex_col()
                         .child(
-                            div().flex().items_center().gap(px(8.0)).h(px(ROW_HEIGHT)).px(px(GUTTER)).child(row_label(title, false, &theme).flex_1()).child(
+                            div().flex().items_center().gap(px(8.0)).h(px(ROW_HEIGHT)).px(px(GUTTER)).child(row_label(negs_app::i18n::tr_static(title), false, &theme).flex_1()).child(
                                 div()
                                     .relative()
                                     .font(value_font.clone())
@@ -763,7 +780,7 @@ impl SettingsView {
                                     ),
                             ),
                         )
-                        .child(hint("not printed — scanning the film", false, &theme))
+                        .child(hint(negs_app::i18n::tr_static("not printed — scanning the film"), false, &theme))
                         .into_any_element()
                 }
                 Row::List(title, List::DisplayProfile) if cfg!(target_os = "macos") => {
@@ -798,7 +815,7 @@ impl SettingsView {
                             .h(px(ROW_HEIGHT))
                             .px(px(GUTTER))
                             .when(!enabled, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
-                            .child(row_label(title, open, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)))
+                            .child(row_label(negs_app::i18n::tr_static(title), open, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)))
                             .child(
                                 div()
                                     .flex()
@@ -861,17 +878,17 @@ impl SettingsView {
                     el.into_any_element()
                 }
                 Row::Updates if crate::updates::configured() => button_row(
-                    crate::updates::last_check().map_or_else(|| div().into_any_element(), |when| figure_text(Some("Last checked"), when, None, &theme)),
-                    stop(Some(ring.look(Stop::Setting(i, 0), None, paper, window, cx)), render_outlined_button("settings-check-updates", "Check for Updates…", true, None, &theme, cx, |_: &mut SettingsView, _w, _cx| crate::updates::check(true))),
+                    crate::updates::last_check().map_or_else(|| div().into_any_element(), |when| figure_text(Some(negs_app::i18n::tr_static("Last checked")), when, None, &theme)),
+                    stop(Some(ring.look(Stop::Setting(i, 0), None, paper, window, cx)), render_outlined_button("settings-check-updates", negs_app::i18n::tr_static("Check for Updates…"), true, None, &theme, cx, |_: &mut SettingsView, _w, _cx| crate::updates::check(true))),
                 ),
-                Row::Updates => div().flex().items_center().min_h(px(ROW_HEIGHT)).px(px(GUTTER)).child(row_label("Updates are not configured for this build.", false, &theme)).into_any_element(),
+                Row::Updates => div().flex().items_center().min_h(px(ROW_HEIGHT)).px(px(GUTTER)).child(row_label(negs_app::i18n::tr_static("Updates are not configured for this build."), false, &theme)).into_any_element(),
                 Row::Lightroom(kind) => {
                     let bytes = self.sent[kind as usize];
                     let can = !self.deleting && !model.batch_running() && bytes.is_some_and(|b| b > 0);
                     let lead = (shown_kinds.len() > 1).then(|| kind.title());
-                    let title = if self.deleting { "Deleting…" } else if kind == Kind::Classic { "Delete Copies…" } else { "Delete Sent Copies" };
+                    let title = negs_app::i18n::tr_static(if self.deleting { "Deleting…" } else if kind == Kind::Classic { "Delete Copies…" } else { "Delete Sent Copies" });
                     button_row(
-                        figure_text(lead, bytes.map_or_else(|| "…".to_string(), byte_count), Some("sent"), &theme),
+                        figure_text(lead, bytes.map_or_else(|| "…".to_string(), byte_count), Some(negs_app::i18n::tr_static("sent")), &theme),
                         stop(
                             can.then(|| ring.look(Stop::Setting(i, 0), None, paper, window, cx)),
                             render_outlined_button(format!("settings-delete-sent-{i}"), title, can, None, &theme, cx, move |view: &mut SettingsView, window, cx| view.delete_sent(kind, window, cx)),
@@ -988,14 +1005,19 @@ fn list_choices(model: &negs_app::model::Model, list: List) -> (Vec<(String, Str
         List::Sheet => (ViewerSheet::ALL.iter().map(|s| (s.key().to_string(), s.title().to_string())).collect(), crate::sheet::from_prefs(&model.prefs).key().to_string(), true),
         List::DisplayProfile => {
             let chosen = model.prefs.display_profile.clone();
-            let mut choices = vec![(String::new(), "Automatic".to_string()), (display_profile::SRGB_KEY.to_string(), "sRGB".to_string())];
+            let mut choices = vec![(String::new(), negs_app::i18n::tr("Automatic").into_owned()), (display_profile::SRGB_KEY.to_string(), "sRGB".to_string())];
             if let display_profile::Choice::File(path) = display_profile::Choice::from_pref(&chosen) {
                 let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| chosen.clone());
                 choices.push((chosen.clone(), name));
             }
-            choices.push((CHOOSE_PROFILE.to_string(), "Choose File…".to_string()));
+            choices.push((CHOOSE_PROFILE.to_string(), negs_app::i18n::tr("Choose File…").into_owned()));
             (choices, chosen, true)
         }
+        List::Language => (
+            negs_app::i18n::LANGUAGES.iter().map(|&(code, name)| (code.to_string(), name.to_string())).collect(),
+            negs_app::i18n::current().code().to_string(),
+            true,
+        ),
     }
 }
 
@@ -1094,6 +1116,11 @@ pub(crate) fn theme_miniature(t: &crate::theme_gpui::GpuiTheme, height: f32) -> 
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = negs_app::i18n::current();
+        if lang != self.last_lang {
+            self.last_lang = lang;
+            window.set_window_title(negs_app::i18n::tr_static("Settings"));
+        }
         self.ring.begin_frame();
         let wanted = (self.tab(cx), self.open);
         self.settle_page(wanted, window, cx);
@@ -1128,7 +1155,7 @@ impl Render for SettingsView {
                     .font(title_font)
                     .text_size(px(title_size))
                     .text_color(paper)
-                    .child("Settings"),
+                    .child(negs_app::i18n::tr_static("Settings")),
             )
             .children(crate::titlebar::caption_buttons(&theme, window, crate::titlebar::Side::Right, true));
 
@@ -1142,7 +1169,7 @@ impl Render for SettingsView {
                     div()
                         .id(SharedString::from(format!("settings-tab-{}", t.title())))
                         .cursor_pointer()
-                        .child(crate::inspector::render_tab_word(t.title(), t == tab, &theme, window))
+                        .child(crate::inspector::render_tab_word(t.display_title(), t == tab, &theme, window))
                         .on_click(cx.listener(move |view, _, _w, cx| view.show_tab(t, cx))),
                 ),
             );
@@ -1256,7 +1283,7 @@ pub fn open(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             is_resizable: false,
-            titlebar: Some(gpui::TitlebarOptions { title: Some(SharedString::from("Settings")), appears_transparent: true, traffic_light_position: Some(gpui::Point::new(px(14.0), px(12.0))) }),
+            titlebar: Some(gpui::TitlebarOptions { title: Some(SharedString::from(negs_app::i18n::tr_static("Settings"))), appears_transparent: true, traffic_light_position: Some(gpui::Point::new(px(14.0), px(12.0))) }),
             app_id: Some(crate::LINUX_APP_ID.to_string()),
             window_decorations: crate::titlebar::window_decorations(),
             // On Linux a child of the main window (`xdg_toplevel.set_parent`),
@@ -1269,7 +1296,7 @@ pub fn open(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
         let opening = cx.open_window(options, move |window, cx| {
             // GPUI on Linux doesn't pass the options' title on: without
             // this GNOME's Overview and Alt+Tab show it untitled.
-            window.set_window_title("Settings");
+            window.set_window_title(negs_app::i18n::tr_static("Settings"));
             let view = cx.new(|cx| SettingsView::new(app_entity, cx));
             window.focus(&view.read(cx).focus.clone(), cx);
             view
@@ -1293,7 +1320,7 @@ mod tests {
         assert_eq!(sections(Tab::Photographs), ["New photographs", "Films", "RAW + JPEG", "Edits"]);
         assert_eq!(sections(Tab::Speed), ["Previews", "Export"]);
         assert_eq!(sections(Tab::Upkeep), ["Updates", "Thumbnails", "Lightroom", "App data"]);
-        assert_eq!(sections(Tab::Look), ["Theme", "Viewer"]);
+        assert_eq!(sections(Tab::Look), ["Theme", "Viewer", "Language"]);
         assert_eq!(Tab::parse("Look"), Tab::Look);
         assert_eq!(Tab::parse("nonsense"), Tab::Photographs);
     }

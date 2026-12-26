@@ -643,11 +643,14 @@ impl NegsApp {
         }
         let chosen = self.model.prefs.library.copy_groups();
         let mut alert = crate::alert::Alert::new(
-            "Copy Edits",
-            Some("Choose the edits Paste Edits applies."),
-            vec![crate::alert::Button::new("Copy"), crate::alert::Button::cancel("Cancel")],
+            negs_app::i18n::tr_static("Copy Edits"),
+            Some(negs_app::i18n::tr_static("Choose the edits Paste Edits applies.")),
+            vec![
+                crate::alert::Button::new(negs_app::i18n::tr_static("Copy")),
+                crate::alert::Button::cancel(negs_app::i18n::tr_static("Cancel")),
+            ],
         );
-        alert.choices = EditGroup::ALL.iter().map(|g| (g.title().to_string(), chosen.contains(g))).collect();
+        alert.choices = EditGroup::ALL.iter().map(|g| (negs_app::i18n::tr_str(g.title()).into_owned(), chosen.contains(g))).collect();
         let answer = self.ask(alert, cx);
         cx.spawn(async move |this, cx| {
             let Ok(answer) = answer.recv().await else { return };
@@ -667,9 +670,12 @@ impl NegsApp {
     /// A preset's Delete…: asks first, as on the Mac (`deletePreset`).
     pub(crate) fn ask_delete_preset(&mut self, file: negs_app::presets::PresetFile, _window: &mut Window, cx: &mut Context<Self>) {
         let alert = crate::alert::Alert::new(
-            format!("Delete the preset “{}”?", file.name()),
-            Some("This can’t be undone. Photographs edited with it keep their settings."),
-            vec![crate::alert::Button::destructive("Delete"), crate::alert::Button::cancel("Cancel")],
+            negs_app::i18n::trf("Delete the preset “{name}”?", &[("name", &file.name())]),
+            Some(negs_app::i18n::tr_static("This can’t be undone. Photographs edited with it keep their settings.")),
+            vec![
+                crate::alert::Button::destructive(negs_app::i18n::tr_static("Delete")),
+                crate::alert::Button::cancel(negs_app::i18n::tr_static("Cancel")),
+            ],
         );
         let answer = self.ask(alert, cx);
         cx.spawn(async move |this, cx| {
@@ -717,7 +723,14 @@ impl NegsApp {
             return;
         }
         let _ = window;
-        let alert = crate::alert::Alert::new(question.message.clone(), Some(&question.information), vec![crate::alert::Button::destructive(&question.button), crate::alert::Button::cancel("Cancel")]);
+        let alert = crate::alert::Alert::new(
+            negs_app::i18n::tr_str(&question.message).into_owned(),
+            Some(negs_app::i18n::tr_ref(&question.information)),
+            vec![
+                crate::alert::Button::destructive(negs_app::i18n::tr_ref(&question.button)),
+                crate::alert::Button::cancel(negs_app::i18n::tr_static("Cancel")),
+            ],
+        );
         let answer = self.ask(alert, cx);
         cx.spawn(async move |this, cx| {
             if answer.recv().await.is_ok_and(|a| a.button == 0) {

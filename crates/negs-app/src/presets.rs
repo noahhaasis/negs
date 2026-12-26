@@ -70,25 +70,25 @@ pub mod name {
     /// Why `name` can't name a preset, or None.
     pub fn problem(name: &str) -> Option<String> {
         if name.trim().is_empty() {
-            return Some("Enter a name.".into());
+            return Some(crate::i18n::tr("Enter a name.").into_owned());
         }
         if name.chars().count() > MAX_LENGTH {
-            return Some(format!("Use at most {MAX_LENGTH} characters."));
+            return Some(crate::i18n::trf("Use at most {max} characters.", &[("max", &MAX_LENGTH.to_string())]));
         }
         if name.chars().any(|c| c.is_control() || FORBIDDEN.contains(c)) {
-            return Some("A name can’t contain / \\ : * ? \" < > or |.".into());
+            return Some(crate::i18n::tr("A name can’t contain / \\ : * ? \" < > or |.").into_owned());
         }
         if name.starts_with('.') {
-            return Some("A name can’t start with a period.".into());
+            return Some(crate::i18n::tr("A name can’t start with a period.").into_owned());
         }
         if name.ends_with('.') || name.ends_with(' ') || name.starts_with(' ') {
-            return Some("A name can’t start with a space or end with a space or period.".into());
+            return Some(crate::i18n::tr("A name can’t start with a space or end with a space or period.").into_owned());
         }
         // Device names, also with an extension: "NUL.json" is NUL.
         let stem = name.split('.').next().unwrap_or("").trim().to_uppercase();
         let numbered = |prefix: &str| stem.strip_prefix(prefix).is_some_and(|n| n.len() == 1 && ('1'..='9').contains(&n.chars().next().unwrap()));
         if ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) || numbered("COM") || numbered("LPT") {
-            return Some(format!("“{name}” is reserved on Windows."));
+            return Some(crate::i18n::trf("“{name}” is reserved on Windows.", &[("name", name)]));
         }
         None
     }

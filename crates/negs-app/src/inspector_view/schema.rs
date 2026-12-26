@@ -477,7 +477,7 @@ impl Kind {
     /// The label of a row that has one (a slider's, a list's); a
     /// B&W film may rename a slider (`RowView::title`).
     pub fn label(&self) -> &'static str {
-        match *self {
+        crate::i18n::tr_static(match *self {
             Kind::Slider(Adjustment::Slider { title, .. }) | Kind::BorderSlider(title, _) => title,
             Kind::ExposureOffset => "Exposure (EV)",
             Kind::Toggle(title, _) | Kind::BorderToggle(title, _) | Kind::Choice(title, _, _) | Kind::BalancePrint(title, _) => title,
@@ -513,7 +513,7 @@ impl Kind {
             Kind::Section(title) | Kind::Footer(title) => title,
             Kind::Group { title, .. } => title,
             Kind::Slider(_) | Kind::More(_) | Kind::Note(_) | Kind::BorderStyles | Kind::ColorFilter | Kind::Actions(_) => "",
-        }
+        })
     }
 
     /// A slider's range and step: the Exposure's moves with the match
@@ -532,9 +532,9 @@ impl Kind {
     pub fn options(&self) -> Vec<String> {
         match *self {
             Kind::Choice(_, _, options) => options.iter().map(|o| state::option_title(o)).collect(),
-            Kind::FilmFormat => state::FILM_FORMATS.iter().map(|(name, _)| name.to_string()).chain(["Custom…".to_string()]).collect(),
+            Kind::FilmFormat => state::FILM_FORMATS.iter().map(|(name, _)| crate::i18n::tr_str(name).into_owned()).chain([crate::i18n::tr("Custom…").into_owned()]).collect(),
             Kind::PreviewSpace => super::output::COLOR_SPACES.iter().map(|s| s.to_string()).collect(),
-            Kind::SizeMode => SIZE_MODES.iter().map(|s| s.to_string()).collect(),
+            Kind::SizeMode => SIZE_MODES.iter().map(|s| crate::i18n::tr_str(s).into_owned()).collect(),
             Kind::FilterLink(_) => state::FilterLink::ALL.iter().map(|l| l.title().to_string()).collect(),
             Kind::BorderStyles => border::STYLES.iter().map(|s| border::title(*s).to_string()).collect(),
             _ => vec![],
@@ -547,25 +547,25 @@ impl Kind {
         match *self {
             Kind::Slider(Adjustment::Slider { path, .. }) => crate::help::text(path),
             Kind::Group { title, .. } => crate::help::group(title),
-            Kind::More(_) => Some(MORE_HELP),
-            Kind::Toggle("Scan film directly", _) => Some("Skip printing and scan the developed film, as for slides."),
-            Kind::Toggle("Lens corrections", _) => Some("Corrects distortion, vignetting and colour fringing with the data the camera recorded for its lens."),
-            Kind::Toggle("Auto exposure", _) => Some("Meters the photograph and exposes the film so the metered area lands on mid-grey, as a camera's meter does. Exposure adds to it."),
-            Kind::Toggle("Encode with the colour space’s curve", _) => Some("Off writes linear values, for further processing."),
+            Kind::More(_) => Some(crate::i18n::tr_static(MORE_HELP)),
+            Kind::Toggle("Scan film directly", _) => Some(crate::i18n::tr_static("Skip printing and scan the developed film, as for slides.")),
+            Kind::Toggle("Lens corrections", _) => Some(crate::i18n::tr_static("Corrects distortion, vignetting and colour fringing with the data the camera recorded for its lens.")),
+            Kind::Toggle("Auto exposure", _) => Some(crate::i18n::tr_static("Meters the photograph and exposes the film so the metered area lands on mid-grey, as a camera's meter does. Exposure adds to it.")),
+            Kind::Toggle("Encode with the colour space’s curve", _) => Some(crate::i18n::tr_static("Off writes linear values, for further processing.")),
             Kind::Toggle(_, path) | Kind::Choice(_, path, _) => crate::help::text(path),
-            Kind::BorderToggle(_, 0) => Some("Frames the photograph in a mat or a film frame. The preview always shows it; Include in export decides whether files get it."),
-            Kind::BorderToggle(_, 1) => Some("Adds white above and below, or at the sides, so Instagram shows the whole photograph in a 3:4 portrait post."),
-            Kind::BorderToggle(_, 2) => Some("Adds the border to exported photographs and saved previews."),
+            Kind::BorderToggle(_, 0) => Some(crate::i18n::tr_static("Frames the photograph in a mat or a film frame. The preview always shows it; Include in export decides whether files get it.")),
+            Kind::BorderToggle(_, 1) => Some(crate::i18n::tr_static("Adds white above and below, or at the sides, so Instagram shows the whole photograph in a 3:4 portrait post.")),
+            Kind::BorderToggle(_, 2) => Some(crate::i18n::tr_static("Adds the border to exported photographs and saved previews.")),
             Kind::FilmFormat => Some(crate::help::text(state::FILM_FORMAT.path()).unwrap_or_default()),
-            Kind::FlatField => Some(crate::negative::FlatField::HELP),
-            Kind::Lens => Some("The lens corrected for. Pick it by hand when the file doesn\u{2019}t name one that has been measured; a similar one can stand in."),
-            Kind::LensAperture => Some("The file has none, as from a lens without contacts. Vignetting depends on it."),
-            Kind::LensFocal => Some("The file has none. A zoom\u{2019}s corrections depend on it."),
-            Kind::BalancePrint(_, help) | Kind::FilterLink(help) => Some(help),
-            Kind::PreviewSpace => Some("The preview develops in this colour space, so it shows the colours an export in it can hold. Save and Export use it next, and switch it when you pick another."),
-            Kind::SizeMode => Some("Original develops the photograph’s own pixels. Longest side enlarges or reduces it first, so the cropped photograph has that many pixels on its longest side."),
-            Kind::LongestSide => Some("The cropped photograph’s longest side, before any border. Press Enter to apply. Exports can still be reduced in the save dialog."),
-            Kind::Photograph => Some("The exported photograph, cropped, before rotation, the border, and any export size."),
+            Kind::FlatField => Some(crate::i18n::tr_static(crate::negative::FlatField::HELP)),
+            Kind::Lens => Some(crate::i18n::tr_static("The lens corrected for. Pick it by hand when the file doesn\u{2019}t name one that has been measured; a similar one can stand in.")),
+            Kind::LensAperture => Some(crate::i18n::tr_static("The file has none, as from a lens without contacts. Vignetting depends on it.")),
+            Kind::LensFocal => Some(crate::i18n::tr_static("The file has none. A zoom\u{2019}s corrections depend on it.")),
+            Kind::BalancePrint(_, help) | Kind::FilterLink(help) => Some(crate::i18n::tr_static(help)),
+            Kind::PreviewSpace => Some(crate::i18n::tr_static("The preview develops in this colour space, so it shows the colours an export in it can hold. Save and Export use it next, and switch it when you pick another.")),
+            Kind::SizeMode => Some(crate::i18n::tr_static("Original develops the photograph’s own pixels. Longest side enlarges or reduces it first, so the cropped photograph has that many pixels on its longest side.")),
+            Kind::LongestSide => Some(crate::i18n::tr_static("The cropped photograph’s longest side, before any border. Press Enter to apply. Exports can still be reduced in the save dialog.")),
+            Kind::Photograph => Some(crate::i18n::tr_static("The exported photograph, cropped, before rotation, the border, and any export size.")),
             _ => None,
         }
     }

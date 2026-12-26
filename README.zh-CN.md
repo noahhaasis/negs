@@ -1,6 +1,6 @@
 # Negs
 
-[English](README.md) · **简体中文**
+[English](README.md) · [Čeština](README.cs.md) · **简体中文**
 
 [![Downloads](https://img.shields.io/github/downloads/noahhaasis/negs/total)](https://github.com/noahhaasis/negs/releases)
 

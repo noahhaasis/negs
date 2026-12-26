@@ -43,13 +43,13 @@ fn paint_sideways(line: &ShapedLine, cap: f32, centre: f32, top: f32, color: Hsl
 
 fn tooltip(pane: Pane) -> &'static str {
     let mac = cfg!(target_os = "macos");
-    match pane {
+    negs_app::i18n::tr_static(match pane {
         Pane::Adjustments if mac => "Show the adjustments (F7 or ⌥⌘I)",
         Pane::Adjustments => "Show the adjustments (F7)",
         Pane::Presets if mac => "Show the presets (F8 or ⌥⌘P)",
         Pane::Presets => "Show the presets (F8)",
         Pane::Retouch => "Heal, dodge and burn (F9, or H and B)",
-    }
+    })
 }
 
 /// The rail. While cropping or under the grid it stays, so nothing beside
@@ -143,9 +143,9 @@ fn tab(pane: Pane, open: bool, count: usize, active: bool, theme: &GpuiTheme, wi
 }
 
 pub fn pane_title(pane: Pane) -> &'static str {
-    match pane {
+    negs_app::i18n::tr_static(match pane {
         Pane::Adjustments => "Adjustments",
         Pane::Presets => "Presets",
         Pane::Retouch => "Retouch",
-    }
+    })
 }

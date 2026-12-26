@@ -322,7 +322,7 @@ pub fn render_scopes<V: 'static>(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_hist(this, "Histogram", window, cx);
                                 }))
-                                .child("Histogram")
+                                .child(negs_app::i18n::tr_static("Histogram"))
                                 .into_any_element(),
                         ))
                         .child(wrap(
@@ -337,7 +337,7 @@ pub fn render_scopes<V: 'static>(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_wave(this, "Waveform", window, cx);
                                 }))
-                                .child("Waveform")
+                                .child(negs_app::i18n::tr_static("Waveform"))
                                 .into_any_element(),
                         )),
                 )
@@ -370,7 +370,7 @@ pub fn render_scopes<V: 'static>(
                             .font(empty_font)
                             .text_size(px(empty_size))
                             .text_color(theme.dim)
-                            .child("No developed photograph"),
+                            .child(negs_app::i18n::tr_static("No developed photograph")),
                     )
                 }),
         )

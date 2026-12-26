@@ -35,20 +35,25 @@ pub enum Job {
 impl Job {
     pub fn title(&self) -> String {
         match self {
-            Job::Preview => "Save Preview".into(),
-            Job::Export => "Export Photograph".into(),
-            Job::Batch { targets, .. } if targets.len() == 1 => "Export Photograph".into(),
-            Job::Batch { targets, .. } => format!("Export {} Photographs", targets.len()),
-            Job::Sheet { .. } => "Export Contact Sheet".into(),
+            Job::Preview => negs_app::i18n::tr("Save Preview").into_owned(),
+            Job::Export => negs_app::i18n::tr("Export Photograph").into_owned(),
+            Job::Batch { targets, .. } if targets.len() == 1 => negs_app::i18n::tr("Export Photograph").into_owned(),
+            Job::Batch { targets, .. } => negs_app::i18n::tr_plural(
+                targets.len(),
+                "Export Photograph",
+                "Export {n} Photographs",
+                "Export {n} Photographs[few]",
+            ),
+            Job::Sheet { .. } => negs_app::i18n::tr("Export Contact Sheet").into_owned(),
         }
     }
     /// The card's button: it opens the save dialog, or the folder chooser.
     pub fn button(&self) -> &'static str {
-        match self {
+        negs_app::i18n::tr_static(match self {
             Job::Preview | Job::Sheet { .. } => "Save…",
             Job::Export => "Export…",
             Job::Batch { .. } => "Choose Folder…",
-        }
+        })
     }
     fn exports(&self) -> bool {
         !matches!(self, Job::Preview)
@@ -242,14 +247,14 @@ pub fn rows(job: &Job, c: &Choices) -> Vec<Row> {
     };
     let pick = |f: fn(&mut Choices, usize), i: usize| -> Pick { std::rc::Rc::new(move |c: &mut Choices| f(c, i)) };
     let formats = OutputFormat::ALL.into_iter().enumerate().map(|(i, f)| (f.title().to_string(), f == c.format, true, pick(|c, i| c.format = OutputFormat::ALL[i], i))).collect();
-    rows.push(Row::choice("export-format", "Format", words("export-format", formats)));
+    rows.push(Row::choice("export-format", negs_app::i18n::tr_static("Format"), words("export-format", formats)));
     if job.exports() {
         const ENGINES: [ExportEngine; 2] = [ExportEngine::Fast, ExportEngine::Reference];
-        let engines = ENGINES.into_iter().enumerate().map(|(i, e)| (e.title().to_string(), e == c.engine, true, pick(|c, i| c.engine = ENGINES[i], i))).collect();
-        rows.push(Row::choice("export-engine", "Engine", words("export-engine", engines)));
+        let engines = ENGINES.into_iter().enumerate().map(|(i, e)| (negs_app::i18n::tr_str(e.title()).into_owned(), e == c.engine, true, pick(|c, i| c.engine = ENGINES[i], i))).collect();
+        rows.push(Row::choice("export-engine", negs_app::i18n::tr_static("Engine"), words("export-engine", engines)));
     }
-    let edges = Edge::ALL.into_iter().enumerate().map(|(i, e)| (e.title().to_string(), e == c.edge, true, pick(|c, i| c.edge = Edge::ALL[i], i))).collect();
-    rows.push(Row::choice("export-size", "Size", words("export-size", edges)));
+    let edges = Edge::ALL.into_iter().enumerate().map(|(i, e)| (negs_app::i18n::tr_str(e.title()).into_owned(), e == c.edge, true, pick(|c, i| c.edge = Edge::ALL[i], i))).collect();
+    rows.push(Row::choice("export-size", negs_app::i18n::tr_static("Size"), words("export-size", edges)));
     let jpeg = c.format == OutputFormat::Jpeg;
     let depths = [8u32, 16]
         .into_iter()
@@ -264,26 +269,26 @@ pub fn rows(job: &Job, c: &Choices) -> Vec<Row> {
                 },
                 i,
             );
-            (format!("{d}-bit"), c.depth() == d, !jpeg, set)
+            (negs_app::i18n::trf("{bits}-bit", &[("bits", &d.to_string())]), c.depth() == d, !jpeg, set)
         })
         .collect();
-    rows.push(Row::choice("export-depth", "Bit depth", words("export-depth", depths)));
+    rows.push(Row::choice("export-depth", negs_app::i18n::tr_static("Bit depth"), words("export-depth", depths)));
     let effective = c.settings().color_space;
     let spaces = (0..COLOR_SPACES.len())
         .map(|i| {
-            let title = if i == PROPHOTO { "ProPhoto RGB (16-bit)".to_string() } else { COLOR_SPACES[i].to_string() };
+            let title = if i == PROPHOTO { negs_app::i18n::tr("ProPhoto RGB (16-bit)").into_owned() } else { COLOR_SPACES[i].to_string() };
             (title, i == effective, c.space_enabled(i), pick(|c, i| c.space = i, i))
         })
         .collect();
-    rows.push(Row::choice("export-space", "Colour space", words("export-space", spaces)));
+    rows.push(Row::choice("export-space", negs_app::i18n::tr_static("Colour space"), words("export-space", spaces)));
     if jpeg {
-        rows.push(Row::choice("export-quality-row", "JPEG quality", vec![]));
+        rows.push(Row::choice("export-quality-row", negs_app::i18n::tr_static("JPEG quality"), vec![]));
     }
     if matches!(job, Job::Batch { .. }) {
         let namings = Naming::ALL.into_iter().enumerate().map(|(i, n)| (n.title().to_string(), n == c.naming, true, pick(|c, i| c.naming = Naming::ALL[i], i))).collect();
-        rows.push(Row::choice("export-naming", "File name", words("export-naming", namings)));
+        rows.push(Row::choice("export-naming", negs_app::i18n::tr_static("File name"), words("export-naming", namings)));
         let existing = Existing::ALL.into_iter().enumerate().map(|(i, e)| (e.title().to_string(), e == c.existing, true, pick(|c, i| c.existing = Existing::ALL[i], i))).collect();
-        rows.push(Row::choice("export-existing", "If a file exists", words("export-existing", existing)));
+        rows.push(Row::choice("export-existing", negs_app::i18n::tr_static("If a file exists"), words("export-existing", existing)));
     }
     rows
 }
@@ -291,27 +296,27 @@ pub fn rows(job: &Job, c: &Choices) -> Vec<Row> {
 /// The contact sheet's rows (`design/proposals/r34-contact-sheet.html`).
 fn sheet_rows(o: &negs_sheet::Options) -> Vec<Row> {
     use negs_sheet::{Format, FrameSize, Ground, Paper, Upright};
-    let papers = Paper::ALL.into_iter().map(|v| word("", v.title(), v == o.paper, true, move |c| c.sheet.paper = v)).collect();
+    let papers = Paper::ALL.into_iter().map(|v| word("", negs_app::i18n::tr_str(v.title()).as_ref(), v == o.paper, true, move |c| c.sheet.paper = v)).collect();
     let sizes = FrameSize::ALL
         .into_iter()
-        .map(|v| word(if v == FrameSize::Actual { "sheet-size-actual" } else { "sheet-size-roll" }, v.title(), v == o.size, true, move |c| c.sheet.size = v))
+        .map(|v| word(if v == FrameSize::Actual { "sheet-size-actual" } else { "sheet-size-roll" }, negs_app::i18n::tr_str(v.title()).as_ref(), v == o.size, true, move |c| c.sheet.size = v))
         .collect();
-    let grounds = Ground::ALL.into_iter().map(|v| word("", v.title(), v == o.ground, true, move |c| c.sheet.ground = v)).collect();
-    let uprights = Upright::ALL.into_iter().map(|v| word("", v.title(), v == o.upright, true, move |c| c.sheet.upright = v)).collect();
-    let formats = Format::ALL.into_iter().map(|v| word("", v.title(), v == o.format, true, move |c| c.sheet.format = v)).collect();
+    let grounds = Ground::ALL.into_iter().map(|v| word("", negs_app::i18n::tr_str(v.title()).as_ref(), v == o.ground, true, move |c| c.sheet.ground = v)).collect();
+    let uprights = Upright::ALL.into_iter().map(|v| word("", negs_app::i18n::tr_str(v.title()).as_ref(), v == o.upright, true, move |c| c.sheet.upright = v)).collect();
+    let formats = Format::ALL.into_iter().map(|v| word("", negs_app::i18n::tr_str(v.title()).as_ref(), v == o.format, true, move |c| c.sheet.format = v)).collect();
     let include = vec![
-        word("sheet-rejects", "Rejected photographs", o.rejects, true, |c| c.sheet.rejects = !c.sheet.rejects),
-        word("sheet-flags", "Pick boxes and reject crosses", o.flags, true, |c| c.sheet.flags = !c.sheet.flags),
-        word("sheet-stars", "Stars", o.stars, true, |c| c.sheet.stars = !c.sheet.stars),
-        word("sheet-names", "File names along the film", o.names, true, |c| c.sheet.names = !c.sheet.names),
+        word("sheet-rejects", negs_app::i18n::tr_static("Rejected photographs"), o.rejects, true, |c| c.sheet.rejects = !c.sheet.rejects),
+        word("sheet-flags", negs_app::i18n::tr_static("Pick boxes and reject crosses"), o.flags, true, |c| c.sheet.flags = !c.sheet.flags),
+        word("sheet-stars", negs_app::i18n::tr_static("Stars"), o.stars, true, |c| c.sheet.stars = !c.sheet.stars),
+        word("sheet-names", negs_app::i18n::tr_static("File names along the film"), o.names, true, |c| c.sheet.names = !c.sheet.names),
     ];
     vec![
-        Row::choice("sheet-paper", "Paper", papers),
-        Row::choice("sheet-size", "Frames", sizes),
-        Row::choice("sheet-ground", "Around film", grounds),
-        Row::choice("sheet-upright", "Upright", uprights),
-        Row::choice("sheet-format", "Format", formats),
-        Row { id: "sheet-include", label: "Include", ticks: true, words: include },
+        Row::choice("sheet-paper", negs_app::i18n::tr_static("Paper"), papers),
+        Row::choice("sheet-size", negs_app::i18n::tr_static("Frames"), sizes),
+        Row::choice("sheet-ground", negs_app::i18n::tr_static("Around film"), grounds),
+        Row::choice("sheet-upright", negs_app::i18n::tr_static("Upright"), uprights),
+        Row::choice("sheet-format", negs_app::i18n::tr_static("Format"), formats),
+        Row { id: "sheet-include", label: negs_app::i18n::tr_static("Include"), ticks: true, words: include },
     ]
 }
 
@@ -874,7 +879,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
                 .justify_end()
                 .gap(px(10.0))
                 .pt(px(20.0))
-                .child(render_outlined_button("export-cancel", "Cancel", true, None, &theme, cx, |this: &mut NegsApp, _w, cx| close(this, cx)))
+                .child(render_outlined_button("export-cancel", negs_app::i18n::tr_static("Cancel"), true, None, &theme, cx, |this: &mut NegsApp, _w, cx| close(this, cx)))
                 .child(go),
         );
     // The theme's dimming under the title band, as under an alert.

@@ -43,7 +43,7 @@ pub const TIP: f64 = 7.0;
 
 /// Concise label for a group in the compact single-row category bar.
 pub fn tab_label(title: &str) -> &str {
-    match title {
+    crate::i18n::tr_ref(match title {
         "Color Negative" => "Negative",
         "Color Slide" => "Slide",
         "Motion Picture" => "Cinema",
@@ -51,7 +51,7 @@ pub fn tab_label(title: &str) -> &str {
         "Lab Scanners" => "Scanners",
         "Motion Picture Print" => "Cine Print",
         other => other,
-    }
+    })
 }
 
 /// How many rows of tiles `count` makes.

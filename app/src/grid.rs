@@ -1373,7 +1373,7 @@ impl SheetPaint {
         let kb = Bounds { origin: point(px(knob - 4.5), px(ky - 4.5)), size: size(px(9.0), px(9.0)) };
         window.paint_quad(gpui::quad(kb, px(4.5), self.ground, px(1.5), self.label, Default::default()));
         if labelled {
-            let label = shape(window, "Size", &self.ui, false, 11.0, self.dim);
+            let label = shape(window, negs_app::i18n::tr_static("Size"), &self.ui, false, 11.0, self.dim);
             paint_text(window, cx, &label, ox + slider_x as f32 - 14.0 - f32::from(label.width), foot_base);
         }
         places.push((Rect::new(track.x - 6.0, (foot_y - oy) as f64, track.w + 12.0, rules::FOOT), Act::Size));

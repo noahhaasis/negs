@@ -136,7 +136,11 @@ impl Model {
     /// "Export Photograph…", or "Export 12 Photographs…" for a grid selection.
     pub fn export_title(&self) -> String {
         let count = if self.exports_single() { 1 } else { self.export_targets().len() };
-        if count > 1 { format!("Export {count} Photographs…") } else { "Export Photograph…".into() }
+        if count > 1 {
+            crate::i18n::tr_plural(count, "Export Photograph…", "Export {n} Photographs…", "Export {n} Photographs…[few]")
+        } else {
+            crate::i18n::tr("Export Photograph…").into_owned()
+        }
     }
 
     /// What a contact sheet shows: the grid's selection, if it's more than
@@ -169,7 +173,7 @@ impl Model {
             targets.retain(|t| library.summary(t).flag != Some(negs_library::Flag::Reject));
         }
         if targets.is_empty() {
-            self.error = Some("Every photograph here is rejected, and rejected photographs are left off.".into());
+            self.error = Some(crate::i18n::tr("Every photograph here is rejected, and rejected photographs are left off.").into_owned());
             self.mark(dirty::ERROR);
             return;
         }

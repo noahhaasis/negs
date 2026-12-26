@@ -1232,7 +1232,7 @@ pub fn render_card(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
                     .font(hint_font)
                     .text_size(px(hint_size))
                     .text_color(dim)
-                    .child("Hover to read, click to pin"),
+                    .child(negs_app::i18n::tr_static("Hover to read, click to pin")),
             );
         }
     }
@@ -1341,7 +1341,7 @@ pub fn render_card(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
                                             this.sampler.pins.clear();
                                             cx.notify();
                                         }))
-                                        .child("Clear"),
+                                        .child(negs_app::i18n::tr_static("Clear")),
                                 )
                             }),
                     ),
@@ -1504,7 +1504,7 @@ pub fn render_menu(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
                                     .font(item_font.clone())
                                     .text_size(px(item_size))
                                     .text_color(if show_skin { paper } else { label })
-                                    .child("Skin-tone indicator"),
+                                    .child(negs_app::i18n::tr_static("Skin-tone indicator")),
                             ),
                     )
                     // Ansel Adams zone tile toggle
@@ -1563,7 +1563,7 @@ pub fn render_menu(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
                                             .font(item_font.clone())
                                             .text_size(px(item_size))
                                             .text_color(label)
-                                            .child("Clear Pins"),
+                                            .child(negs_app::i18n::tr_static("Clear Pins")),
                                     ),
                             )
                     }),

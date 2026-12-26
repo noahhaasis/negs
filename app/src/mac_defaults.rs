@@ -106,3 +106,23 @@ pub fn read(keys: &[(&str, &str)]) -> Option<Map<String, Value>> {
         Some(map)
     }
 }
+
+/// First preferred language tag from macOS (`NSLocale.preferredLanguages`),
+/// for GUI launches from Finder where `LANG` may be unset.
+pub fn preferred_language() -> Option<String> {
+    unsafe {
+        let langs: *mut Object = msg_send![class!(NSLocale), preferredLanguages];
+        if langs.is_null() {
+            return None;
+        }
+        let count: usize = msg_send![langs, count];
+        if count == 0 {
+            return None;
+        }
+        let first: *mut Object = msg_send![langs, objectAtIndex: 0usize];
+        if first.is_null() || !is(first, class!(NSString)) {
+            return None;
+        }
+        rust_string(first)
+    }
+}

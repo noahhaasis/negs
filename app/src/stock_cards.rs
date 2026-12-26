@@ -45,12 +45,12 @@ pub fn card_words(model: &Model) -> CardWords {
     }
     let negative = model.is_negative();
     let (output_title, output, scanned) = if model.lab_scan_active() {
-        ("Lab Scanner", model.lab_scanner_label(), true)
+        (negs_app::i18n::tr_static("Lab Scanner"), model.lab_scanner_label(), true)
     } else if negs_app::json::boolean(model.value("io.scan_film")) {
-        let route = if model.film_is_positive() { "Direct slide scan" } else { "Raw negative" };
-        ("Film Scan", route.into(), true)
+        let route = negs_app::i18n::tr_static(if model.film_is_positive() { "Direct slide scan" } else { "Raw negative" });
+        (negs_app::i18n::tr_static("Film Scan"), route.into(), true)
     } else {
-        ("Paper", model.paper_name(), false)
+        (negs_app::i18n::tr_static("Paper"), model.paper_name(), false)
     };
     CardWords {
         film: if negative { negs_app::negative::NAME.into() } else { model.film_name() },
@@ -147,9 +147,9 @@ pub fn render(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Contex
 
     // The film, and for a negative the film it's read as, which opens the colour negatives.
     let film = card("stock-card-film", film_open, enabled)
-        .tooltip(crate::tooltip::tip("Choose the film", theme))
+        .tooltip(crate::tooltip::tip(negs_app::i18n::tr_static("Choose the film"), theme))
         .child(tracker(app.tray.card_places[0].clone()))
-        .child(tracked_section_title("Film".into(), false, theme, window))
+        .child(tracked_section_title(negs_app::i18n::tr_static("Film").into(), false, theme, window))
         .child(if words.no_film { waiting(&words.film, 22.0, theme.paper).child(caret(theme.dim)) } else { name(&words.film, 22.0, theme.paper) })
         .when_some(words.read_as.clone(), |d, film| {
             d.child(
@@ -162,7 +162,7 @@ pub fn render(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Contex
                     .font(sub_font.clone())
                     .text_size(px(sub_size))
                     .text_color(theme.dim)
-                    .child("read as")
+                    .child(negs_app::i18n::tr_static("read as"))
                     .child(
                         div()
                             .min_w_0()

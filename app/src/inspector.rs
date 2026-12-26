@@ -307,7 +307,7 @@ pub fn apply_effects(
                     files: true,
                     directories: false,
                     multiple: false,
-                    prompt: Some(SharedString::from("Choose Light Frame")),
+                    prompt: Some(SharedString::from(negs_app::i18n::tr_static("Choose Light Frame"))),
                 });
                 cx.spawn(async move |this, cx| {
                     if let Ok(Ok(Some(paths))) = receiver.await {
@@ -1157,14 +1157,14 @@ fn render_pane_header(
                     0,
                     render_word_button(
                     "pane-presets-new",
-                    "New",
+                    negs_app::i18n::tr_static("New"),
                     scale::WORD_BUTTON,
                     can_new_preset,
-                    Some(SharedString::from(if cfg!(target_os = "macos") {
+                    Some(SharedString::from(negs_app::i18n::tr_static(if cfg!(target_os = "macos") {
                         "Save a preset and choose what goes in it (⇧⌘S)"
                     } else {
                         "Save a preset and choose what goes in it (Ctrl+Shift+S)"
-                    })),
+                    }))),
                     theme,
                     cx,
                     |this, _window, cx| {
@@ -1178,10 +1178,10 @@ fn render_pane_header(
                     1,
                     render_word_button(
                     "pane-presets-import",
-                    "Import…",
+                    negs_app::i18n::tr_static("Import…"),
                     scale::WORD_BUTTON,
                     can_presets,
-                    Some(SharedString::from(if cfg!(target_os = "macos") { "Import presets (⇧⌘O)" } else { "Import presets (Ctrl+Shift+O)" })),
+                    Some(SharedString::from(negs_app::i18n::tr_static(if cfg!(target_os = "macos") { "Import presets (⇧⌘O)" } else { "Import presets (Ctrl+Shift+O)" }))),
                     theme,
                     cx,
                     |_this, window, cx| {
@@ -1215,7 +1215,7 @@ fn render_pane_header(
                                     .font(count_word_font)
                                     .text_size(px(count_size))
                                     .text_color(theme.dim)
-                                    .child(if view.total == 1 { " edit" } else { " edits" }),
+                                    .child(format!(" {}", negs_app::inspector_view::count_words(view.total))),
                             ),
                     )
                 })
@@ -1223,12 +1223,12 @@ fn render_pane_header(
                     0,
                     render_word_button(
                     "pane-reset-all",
-                    "Reset",
+                    negs_app::i18n::tr_static("Reset"),
                     scale::WORD_BUTTON,
                     can_reset,
-                    Some(SharedString::from(
+                    Some(SharedString::from(negs_app::i18n::tr_static(
                         "Restore defaults on all tabs while keeping the film, paper, rotation, crop, border, and Image Size. You can undo this.",
-                    )),
+                    ))),
                     theme,
                     cx,
                     |this, _window, cx| {
@@ -1429,7 +1429,7 @@ fn render_tab_bar(
                                 .active(|s| s.opacity(0.62))
                                 .on_click(cx.listener(move |this, _, _window, cx| choose_tab(this, tab, cx)))
                         })
-                        .child(render_tab_word(tab.title(), active, theme, window));
+                        .child(render_tab_word(tab.display_title(), active, theme, window));
                     match &tab_looks[i] {
                         Some(look) => look.wrap(word),
                         None => word.into_any_element(),
@@ -1517,11 +1517,11 @@ fn render_output_foot(
 ) -> AnyElement {
     let can_export = view.can_export && !app.model.cropping();
     let export_title = app.model.export_title();
-    let export_tip = if export_title == "Export Photograph…" {
+    let export_tip = negs_app::i18n::tr_static(if app.model.exports_single() {
         "Export photograph (Ctrl+Shift+E)"
     } else {
         "Export the selected photographs (Ctrl+Shift+E)"
-    };
+    });
     let (sum_font, sum_size) = theme.serif_spec(scale::EXPORT_SUMMARY, 400.0, true);
     let (btn_font, btn_size) = theme.serif_spec(scale::EXPORT_BUTTON, 700.0, false);
     let btn_nudge = caps_nudge(cx.text_system(), &btn_font, btn_size);
@@ -2108,7 +2108,7 @@ fn render_color_picker_popover(
                                 cx.notify();
                             }
                         }))
-                        .child("Apply"),
+                        .child(negs_app::i18n::tr_static("Apply")),
                 ),
         )
         .into_any_element()
@@ -2187,7 +2187,7 @@ pub fn render_inspector_column(
                     .text_size(px(empty_size))
                     .line_height(px(20.0))
                     .text_color(theme.dim)
-                    .child("The film, the paper and every setting appear here once a photograph is open."),
+                    .child(negs_app::i18n::tr_static("The film, the paper and every setting appear here once a photograph is open.")),
             )
             .into_any_element()
     } else {

@@ -909,7 +909,7 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
     } else if selected {
         "Drag the dashed outline if the copied patch is wrong."
     } else {
-        "Click a speck, or drag along a hair or a wire. Negs copies a clean patch from nearby and matches its light. Hold Space to pan."
+        negs_app::i18n::tr_static("Click a speck, or drag along a hair or a wire. Negs copies a clean patch from nearby and matches its light. Hold Space to pan.")
     };
     let label_font = theme.ui_font(FontWeight::NORMAL);
     let nudge = word_button_nudge(14.0, label_drop(window, &label_font, 12.0, ROW_HEIGHT), theme, cx);
@@ -920,29 +920,28 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
         .h(px(ROW_HEIGHT))
         .px(px(GUTTER))
         .gap(px(18.0))
-        .child(wrap(ANOTHER, render_word_button("retouch-another", "Another source", 14.0, selected, Some("Copy from another place nearby (R)".into()), theme, cx, act(ANOTHER))))
-        .child(wrap(REMOVE, render_word_button("retouch-remove", "Remove", 14.0, selected, Some("Remove this repair (Delete)".into()), theme, cx, act(REMOVE))));
+        .child(wrap(ANOTHER, render_word_button("retouch-another", negs_app::i18n::tr_static("Another source"), 14.0, selected, Some(negs_app::i18n::tr_static("Copy from another place nearby (R)").into()), theme, cx, act(ANOTHER))))
+        .child(wrap(REMOVE, render_word_button("retouch-remove", negs_app::i18n::tr_static("Remove"), 14.0, selected, Some(negs_app::i18n::tr_static("Remove this repair (Delete)").into()), theme, cx, act(REMOVE))));
     let paper = theme.paper;
     let dust_row = wrap(
         DUST,
         div()
             .id("retouch-dust")
             .group("retouch-dust")
-            .tooltip(crate::tooltip::tip("A grey, very contrasty view in which dust is easy to see (D). Only a way of looking: nothing changes.", theme))
+            .tooltip(crate::tooltip::tip(negs_app::i18n::tr_static("A grey, very contrasty view in which dust is easy to see (D). Only a way of looking: nothing changes."), theme))
             .flex()
             .items_center()
             .h(px(ROW_HEIGHT))
             .px(px(GUTTER))
             .when(!usable, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
             .when(usable, |d| d.cursor_pointer().on_click(cx.listener(|this, _, window, cx| activate(this, DUST, window, cx))))
-            .child(row_label("Show dust", dust, theme).flex_1().group_hover("retouch-dust", move |s| s.text_color(paper)))
+            .child(row_label(negs_app::i18n::tr_static("Show dust"), dust, theme).flex_1().group_hover("retouch-dust", move |s| s.text_color(paper)))
             .child(render_tick_box("retouch-dust-box".into(), dust, usable, theme, cx, |this: &mut NegsApp, _, window, cx| activate(this, DUST, window, cx)))
             .into_any_element(),
     );
     let counted = match count {
-        0 => "None yet".to_string(),
-        1 => "1 repair on this photograph".into(),
-        n => format!("{n} repairs on this photograph"),
+        0 => negs_app::i18n::tr("None yet").into_owned(),
+        n => negs_app::i18n::tr_plural(n, "1 repair on this photograph", "{n} repairs on this photograph", "{n} repairs on this photograph[few]"),
     };
     let repairs = div()
         .flex()
@@ -953,15 +952,15 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
         .child(div().font(label_font).text_size(px(12.0)).text_color(theme.label).child(counted))
         .child(div().relative().top(px(nudge)).child(wrap(
             REMOVE_ALL,
-            render_word_button("retouch-remove-all", "Remove all", 14.0, usable && count > 0, Some("Remove every repair from this photograph".into()), theme, cx, act(REMOVE_ALL)),
+            render_word_button("retouch-remove-all", negs_app::i18n::tr_static("Remove all"), 14.0, usable && count > 0, Some(negs_app::i18n::tr_static("Remove every repair from this photograph").into()), theme, cx, act(REMOVE_ALL)),
         )));
     let mut rows = vec![
-        section("Brush", true, theme, window),
+        section(negs_app::i18n::tr_static("Brush"), true, theme, window),
         size,
         hint(words, false, theme),
         buttons.into_any_element(),
         dust_row,
-        section("Repairs", false, theme, window),
+        section(negs_app::i18n::tr_static("Repairs"), false, theme, window),
         repairs.into_any_element(),
     ];
     if !unfitting.is_empty() {

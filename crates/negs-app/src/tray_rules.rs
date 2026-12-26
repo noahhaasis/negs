@@ -361,8 +361,8 @@ pub const KEEP_PAPER_LABEL: &str = "Keep paper when changing film";
 /// The foot's hint: how to try before anything is tried, how to keep or go back after.
 pub fn hint(before: Option<&str>) -> String {
     match before {
-        None => "click to try · ← → to step".into(),
-        Some(name) => format!("return keeps · esc goes back to {name}"),
+        None => crate::i18n::tr("click to try · ← → to step").into_owned(),
+        Some(name) => crate::i18n::trf("return keeps · esc goes back to {name}", &[("name", name)]),
     }
 }
 
@@ -370,23 +370,28 @@ pub fn hint(before: Option<&str>) -> String {
 pub fn matches(count: usize) -> String {
     match count {
         0 => String::new(),
-        1 => "1 match · return tries the first".into(),
-        n => format!("{n} matches · return tries the first"),
+        n => crate::i18n::tr_plural(
+            n,
+            "1 match · return tries the first",
+            "{n} matches · return tries the first",
+            "{n} matches · return tries the first[few]",
+        ),
     }
 }
 
 pub fn no_match(query: &str, paper: bool) -> String {
-    format!("No {} match \u{201c}{}\u{201d}", if paper { "papers" } else { "films" }, query.trim())
+    let key = if paper { "No papers match “{query}”" } else { "No films match “{query}”" };
+    crate::i18n::trf(key, &[("query", query.trim())])
 }
 
 /// Done's tooltip.
 pub fn done_help(paper: bool) -> String {
-    format!("Keep this {} (Return)", if paper { "paper" } else { "film" })
+    crate::i18n::tr(if paper { "Keep this paper (Return)" } else { "Keep this film (Return)" }).into_owned()
 }
 
 /// The paper tray's switch for the paper lock.
 pub fn keep_paper_words(kept: bool) -> &'static str {
-    if kept { "Kept for every film" } else { "Keep for every film" }
+    crate::i18n::tr_static(if kept { "Kept for every film" } else { "Keep for every film" })
 }
 
 // MARK: A visit: trying, keeping and going back

@@ -67,9 +67,9 @@ impl ToneGraphState {
     pub fn label(&self, model: &Model, decimal: char) -> String {
         let Some(active) = self.active() else {
             return if model.tone_curve.is_none() {
-                "Tone graph".to_string()
+                negs_app::i18n::tr("Tone graph").into_owned()
             } else {
-                "Drag the curve or a handle".to_string()
+                negs_app::i18n::tr("Drag the curve or a handle").into_owned()
             };
         };
         let value = json::number(model.value(active.path()));
@@ -602,9 +602,9 @@ pub fn render_tone_graph<V: 'static>(
                 .font(axis_font)
                 .text_size(px(axis_size))
                 .text_color(theme.dim)
-                .child("shadows")
-                .child("midtones")
-                .child("highlights"),
+                .child(negs_app::i18n::tr_static("shadows"))
+                .child(negs_app::i18n::tr_static("midtones"))
+                .child(negs_app::i18n::tr_static("highlights")),
         )
         // Italic status / drag readout
         .child(

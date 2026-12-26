@@ -48,11 +48,17 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
         };
     }
     if is!(UndoAction) {
-        let title = model.undo_title().map_or_else(|| "&Undo".to_string(), |t| format!("&Undo {t}"));
+        let title = model.undo_title().map_or_else(
+            || negs_app::i18n::tr("&Undo").into_owned(),
+            |t| negs_app::i18n::trf("&Undo {action}", &[("action", &negs_app::i18n::tr_str(t))]),
+        );
         return Some(State { enabled: model.undo_title().is_some() && !cropping, checked: false, title: Some(title) });
     }
     if is!(RedoAction) {
-        let title = model.redo_title().map_or_else(|| "&Redo".to_string(), |t| format!("&Redo {t}"));
+        let title = model.redo_title().map_or_else(
+            || negs_app::i18n::tr("&Redo").into_owned(),
+            |t| negs_app::i18n::trf("&Redo {action}", &[("action", &negs_app::i18n::tr_str(t))]),
+        );
         return Some(State { enabled: model.redo_title().is_some() && !cropping, checked: false, title: Some(title) });
     }
     if is!(EditCut) || is!(EditCopy) || is!(EditPaste) || is!(EditDelete) || is!(EditSelectAll) {
@@ -139,8 +145,17 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     }
     if is!(TrashPhoto) {
         let count = model.delete_targets().len();
-        let bin = if windows { "Recycle Bin" } else { "Trash" };
-        let title = if count > 1 { format!("Move {count} Photographs to {bin}…") } else { format!("&Move to {bin}…") };
+        let title = if count > 1 {
+            if windows {
+                negs_app::i18n::tr_plural(count, "Move to Recycle Bin…", "Move {n} Photographs to Recycle Bin…", "Move {n} Photographs to Recycle Bin…[few]")
+            } else {
+                negs_app::i18n::tr_plural(count, "Move to Trash…", "Move {n} Photographs to Trash…", "Move {n} Photographs to Trash…[few]")
+            }
+        } else if windows {
+            negs_app::i18n::tr("&Move to Recycle Bin…").into_owned()
+        } else {
+            negs_app::i18n::tr("&Move to Trash…").into_owned()
+        };
         return Some(State { enabled: can && count > 0, checked: false, title: Some(title) });
     }
     if is!(TrashRejected) {
@@ -204,8 +219,8 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
         return on(model.image.is_some() && !model.browsing());
     }
     if is!(ToggleCrop) {
-        let title = if cropping { "Done &Cropping" } else { "&Crop" };
-        return Some(State { enabled: cropping || model.image.is_some(), checked: false, title: Some(title.into()) });
+        let title = negs_app::i18n::tr(if cropping { "Done &Cropping" } else { "&Crop" });
+        return Some(State { enabled: cropping || model.image.is_some(), checked: false, title: Some(title.into_owned()) });
     }
     let theme = app.theme.name;
     for (name, hit) in [

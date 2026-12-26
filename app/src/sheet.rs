@@ -48,7 +48,7 @@ impl ViewerSheet {
     }
 
     pub fn title(self) -> &'static str {
-        match self {
+        negs_app::i18n::tr_static(match self {
             Self::Theme => "Theme’s own",
             Self::Darkroom => "Darkroom",
             Self::Black => "Black",
@@ -57,7 +57,7 @@ impl ViewerSheet {
             Self::MiddleGrey => "Middle grey",
             Self::LightGrey => "Light grey",
             Self::Paper => "Paper",
-        }
+        })
     }
 
     /// 0xRRGGBB, sRGB, under `tokens` (the theme shown).

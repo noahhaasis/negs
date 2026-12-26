@@ -134,7 +134,12 @@ pub fn exposure_ev(roll: f64, scan_stops: Option<f64>) -> f64 {
 
 /// Use for whole roll's word for the photographs it left alone.
 pub fn skipped(count: usize) -> String {
-    if count == 1 { "1 photograph skipped: it doesn't look like a negative.".into() } else { format!("{count} photographs skipped: they don't look like negatives.") }
+    crate::i18n::tr_plural(
+        count,
+        "1 photograph skipped: it doesn't look like a negative.",
+        "{n} photographs skipped: they don't look like negatives.",
+        "{n} photographs skipped: they don't look like negatives.[few]",
+    )
 }
 
 pub fn is_negative(state: &EditState) -> bool {

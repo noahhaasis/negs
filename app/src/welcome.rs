@@ -330,7 +330,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         .pb(px(18.0))
         .border_b_1()
         .border_color(theme.line)
-        .child(div().font(title_font).text_size(px(title_size)).line_height(px(title_size * 1.15)).text_color(theme.paper).child("Welcome to Negs"))
+        .child(div().font(title_font).text_size(px(title_size)).line_height(px(title_size * 1.15)).text_color(theme.paper).child(negs_app::i18n::tr_static("Welcome to Negs")))
         .child(
             div()
                 .pt(px(4.0))
@@ -338,7 +338,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
                 .text_size(px(sub_size))
                 .line_height(px(sub_size * 1.35))
                 .text_color(theme.dim)
-                .child("Four choices before you start. Each one lives in Settings afterwards."),
+                .child(negs_app::i18n::tr_static("Four choices before you start. Each one lives in Settings afterwards.")),
         );
 
     let middle = div()
@@ -890,7 +890,7 @@ fn footer(app: &NegsApp, ring: &Ring, window: &Window, cx: &mut Context<NegsApp>
         .cursor_pointer()
         .hover(|s| s.opacity(0.94))
         .active(|s| s.opacity(0.84))
-        .child("Start developing")
+        .child(negs_app::i18n::tr_static("Start developing"))
         .on_click(cx.listener(|app, _, window, cx| close(app, window, cx)));
     div()
         .flex_none()
@@ -902,7 +902,7 @@ fn footer(app: &NegsApp, ring: &Ring, window: &Window, cx: &mut Context<NegsApp>
         .pb(px(18.0))
         .border_t_1()
         .border_color(theme.line)
-        .child(div().flex_1().min_w_0().font(note_font).text_size(px(note_size)).text_color(theme.dim).child("Photos you’ve already edited keep their films."))
+        .child(div().flex_1().min_w_0().font(note_font).text_size(px(note_size)).text_color(theme.dim).child(negs_app::i18n::tr_static("Photos you’ve already edited keep their films.")))
         .child(ring.look(Group::Start.stop(), None, theme.paper, window, cx).wrap(button))
         .into_any_element()
 }

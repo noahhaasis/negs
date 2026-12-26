@@ -944,7 +944,7 @@ fn render_foot(
                         cx.notify();
                     }),
                 )
-                .child("Done"),
+                .child(negs_app::i18n::tr_static("Done")),
         )
         .into_any_element()
 }

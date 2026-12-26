@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Result, anyhow};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::{
-    FIND_FROMSTART, FindNLSStringEx, LINGUISTIC_IGNORECASE, LINGUISTIC_IGNOREDIACRITIC,
-    LOCALE_NAME_INVARIANT, NormalizationC, NormalizeString,
+    FIND_FROMSTART, FindNLSStringEx, GetUserDefaultLocaleName, LINGUISTIC_IGNORECASE,
+    LINGUISTIC_IGNOREDIACRITIC, LOCALE_NAME_INVARIANT, NormalizationC, NormalizeString,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::*;
@@ -643,4 +643,15 @@ pub fn open_folder_in_file_manager(folder: &Path) {
         let _com = ComGuard::init_sta();
         open_folder_sync(&folder);
     });
+}
+
+/// Returns the user's Windows UI locale tag (for example `"cs-CZ"`).
+pub fn system_locale() -> Option<String> {
+    let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
+    let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
+    if len <= 1 {
+        return None;
+    }
+    let name = from_wide(&buf[..len as usize]);
+    (!name.is_empty()).then_some(name)
 }
