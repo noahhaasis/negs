@@ -88,6 +88,7 @@
   "New preset": "新建预设",
   "Rename preset": "重命名预设",
   "Import…": "导入…",
+  // A button here; on the web the heading over the ticks.
   "Save": "保存",
   "Rename": "重命名",
   "Apply": "应用",
@@ -98,8 +99,16 @@
   "Delete": "删除",
   "Delete…": "删除…",
   "More for {name}": "{name} 的更多操作",
-  "A preset keeps a film, a paper and the Lab settings, to use again on other photos. Save this look with New preset, or import presets made in Negs or spektrafilm.":
-    "预设保存胶片、相纸和暗房设置，可以在其他照片上再次使用。用“新建预设”保存当前效果，或导入在 Negs 或 spektrafilm 中制作的预设",
+  "Save this photograph’s look with New preset and choose what goes in it, or import presets made in Negs or spektrafilm.":
+    "用“新建预设”保存这张照片的效果并选择要包含的内容，或导入在 Negs 或 spektrafilm 中制作的预设。",
+  "Show {group} settings": "显示“{group}”的设置",
+  "Hide {group} settings": "隐藏“{group}”的设置",
+  "{ticked} of {all} changed": "已更改 {all} 项，选中 {ticked} 项",
+  "{all} changed": "已更改 {all} 项",
+  "Changed": "已更改",
+  "{group} without {settings}": "{group}（不含{settings}）",
+  "{name} only": "仅{name}",
+  "Saves {names}": "保存{names}",
   "tap to apply · hold for more": "轻点应用 · 长按查看更多",
   "scanned directly": "直接扫描",
   "printed on {paper}": "放印于 {paper}",

@@ -94,8 +94,11 @@ The emulator must be 35.x or newer for the API 35 image (31.2 boot-looped).
   Lab, and the Prep sliders if the file carries them; the Prep exposure stays,
   and the brightness match re-solves; one saved from a
   [choice of settings](presets-design.md#choosing-what-a-preset-saves) changes only those and
-  brings its border; the app has no chooser), New preset named
-  after the film (clashes refused case-insensitively, keyboard Done saves),
+  brings its border), the New preset sheet on API 33 (portrait, landscape,
+  360×740 dp, Chinese; saved files match the ticks; ticks and name survive
+  rotation and process death; saves after the engine is killed; keyboard
+  Done saves nothing), tiles that name what a preset leaves alone and draw
+  its border or the photo's,
   Rename, Move earlier/later, Delete, Share… (the file plus a web link; the
   link decodes with web/presets.js), a web link shared to Negs, a preset
   file shared to Negs ("name 2" on a clash), applying with no photo open,
@@ -107,8 +110,20 @@ As desktop's library (docs/presets-design.md), not the web's one-at-a-time
 import: one `<name>.json` per preset in `files/presets/`, with desktop's
 `.order.json`, name rules and name keys, so files move between the apps
 unchanged. The engine's `preset_import` / `preset_export` read and write
-them; the tiles are the helper's `thumbnail` with `preset`, keyed on what a
-preset keeps (`preset_kept` in the catalog).
+them.
+
+New preset opens a sheet (ui/PresetSheetUi.kt) with desktop's
+[choice of settings](presets-design.md#choosing-what-a-preset-saves): the
+groups and the settings changed on this photograph (PresetSheet.kt,
+PresetEdits.kt), on a copy of the edit and border taken as it opens and kept
+in saved state. `preset_export` gets the ticks as `selection`, and the
+border. The ticked groups are remembered after a save.
+
+The tiles are the helper's `thumbnail` with `preset`, keyed on the
+photograph, its crop, the preset, and what of the edit shows through it: the
+film or paper it leaves and the params outside `preset_import`'s `takes`.
+The preset's border, else the photograph's, is drawn over that picture in
+Compose (`drawPresented`), so a border change renders nothing.
 
 Incoming: preset files opened with or shared to Negs are added to the
 presets, and so is a web `#preset=` link shared as text. Tapping a

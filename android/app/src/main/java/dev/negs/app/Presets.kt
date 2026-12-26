@@ -3,6 +3,8 @@ package dev.negs.app
 import android.util.Base64
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -30,8 +32,119 @@ data class PresetFile(val file: File, val size: Long, val modified: Long) {
 
 /** What the engine made of a preset file. */
 sealed interface PresetStatus {
-    data class Valid(val film: String, val paper: String, val scan: Boolean, val text: String, val chosen: Boolean) : PresetStatus
+    data class Valid(
+        /** The preset's own film and paper; null for one it leaves as the photograph's. */
+        val film: String?,
+        val paper: String?,
+        /** The film is scanned, not printed; says something only with a [paper]. */
+        val scan: Boolean,
+        val text: String,
+        /** What the file says it includes (`negs_includes`); null for one that holds everything. */
+        val includes: JsonObject? = null,
+        /** The params applying it overwrites; the photograph's others show through. */
+        val takes: Set<String> = emptySet(),
+        /** It carries Prep sliders. */
+        val prep: Boolean = false,
+        val border: BorderSettings? = null,
+    ) : PresetStatus {
+        companion object {
+            /** From `preset_import` of [text] alone, where the engine stands in a film or paper the file leaves out. */
+            fun of(result: JsonObject, text: String): Valid {
+                val film = result["film"].text() ?: throw PresetError(tr("The engine didn’t read a film."))
+                val paper = result["paper"].text() ?: throw PresetError(tr("The engine didn’t read a paper."))
+                val includes = result["includes"] as? JsonObject
+                fun holds(key: String) = includes == null || includes[key].bool() == true
+                return Valid(
+                    film = film.takeIf { holds("film") },
+                    paper = paper.takeIf { holds("paper") },
+                    scan = result["params"].at("io.scan_film").bool() == true,
+                    text = text,
+                    includes = includes,
+                    takes = (result["takes"] as? JsonArray).orEmpty().mapNotNull { it.text() }.toSet(),
+                    prep = result["prep"].bool() == true,
+                    border = (result["border"] as? JsonObject)?.let(BorderSettings::fromPreset),
+                )
+            }
+        }
+    }
+
     data class Invalid(val reason: String) : PresetStatus
+}
+
+/** Every value a film's presets fill (macOS Stock.presetPaths): a film change resets them. */
+val STOCK_PRESET_PATHS = listOf("rms_granularity", "density_min", "uniformity", "particle_scale_sublayers")
+    .map { "film_render.grain.$it" } + listOf(
+    "film_render.dir_couplers.gamma_samelayer_rgb", "film_render.dir_couplers.gamma_interlayer_r_to_gb",
+    "film_render.dir_couplers.gamma_interlayer_g_to_rb", "film_render.dir_couplers.gamma_interlayer_b_to_rg",
+    "film_render.halation.halation_strength", "film_render.halation.halation_first_sigma_um",
+)
+
+/**
+ * [from] after this preset, as `preset_import` answered on [from]'s film,
+ * paper and params: the settings and the border together, one undo step. A
+ * preset that changes nothing in the edit (a border alone) leaves it exactly
+ * as it was, so nothing develops again.
+ */
+fun PresetStatus.Valid.applied(from: EditSnapshot, result: JsonObject): EditSnapshot {
+    val film = result["film"].text() ?: throw PresetError(tr("The engine didn’t read a film."))
+    val paper = result["paper"].text() ?: throw PresetError(tr("The engine didn’t read a paper."))
+    val params = result["params"] as? JsonObject ?: throw PresetError(tr("The engine didn’t read a film."))
+    return from.copy(edit = Edit(film, paper, params.spelledAs(from.edit.params) as JsonObject), border = border ?: from.border)
+}
+
+/**
+ * This, spelled as [old] wherever the engine only restated a value: it answers
+ * an f32 widened (0.815 as 0.8149999976158142) and a whole one as 1.0.
+ */
+private fun JsonElement.spelledAs(old: JsonElement?): JsonElement {
+    val next = when {
+        this is JsonObject && old is JsonObject -> JsonObject(mapValues { (key, value) -> value.spelledAs(old[key]) })
+        this is JsonArray && old is JsonArray && size == old.size -> JsonArray(mapIndexed { i, value -> value.spelledAs(old[i]) })
+        else -> this
+    }
+    val a = next.number()
+    val b = old.number()
+    // The same object keeps the old order of keys too: the render's key is its text.
+    return if (old != null && (next == old || a != null && b != null && a.toFloat() == b.toFloat())) old else next
+}
+
+/**
+ * What of [edit] a tile of this preset can depend on (negs-app
+ * `preset_replaces`): the params applying it doesn't overwrite, and the film
+ * and paper it leaves. [positive]: whether a film is a slide.
+ */
+fun PresetStatus.Valid.shownThrough(edit: Edit, positive: (String) -> Boolean): List<Any?> {
+    var replaced = takes
+    // Another film or paper brings its own presets where the choice doesn't
+    // say (presets::apply_on); a whole preset takes them all.
+    if (includes != null) {
+        val unticked = includes.values.flatMap { ((it as? JsonObject)?.get("except") as? JsonArray).orEmpty() }.mapNotNull { it.text() }
+        val reset = buildList {
+            if (film != null && film != edit.film) {
+                add("film_render.development_time")
+                addAll(STOCK_PRESET_PATHS)
+            }
+            if (paper != null && paper != edit.paper) add("print_render.development_time")
+        }
+        replaced = replaced + reset.filter { path -> unticked.none { nested(path, it) || nested(it, path) } }
+    }
+    return listOf(
+        edit.film.takeIf { film == null },
+        edit.paper.takeIf { paper == null },
+        // Without its paper, the scan route follows a film from negative to slide or back.
+        film != null && paper == null && positive(edit.film),
+        edit.params.blanked("", replaced),
+    )
+}
+
+private fun nested(path: String, prefix: String) = path == prefix || path.startsWith("$prefix.")
+
+/** This with the values at [paths] (dotted, array indexes too) nulled; it is at [path]. */
+private fun JsonElement.blanked(path: String, paths: Set<String>): JsonElement = when {
+    path in paths -> JsonNull
+    this is JsonObject -> JsonObject(mapValues { (key, value) -> value.blanked(if (path.isEmpty()) key else "$path.$key", paths) })
+    this is JsonArray -> JsonArray(mapIndexed { i, value -> value.blanked("$path.$i", paths) })
+    else -> this
 }
 
 /**

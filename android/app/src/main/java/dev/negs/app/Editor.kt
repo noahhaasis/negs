@@ -19,8 +19,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -161,7 +163,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
 
     // ---- Undo / Redo & Session Persistence --------------------------------
 
-    private fun currentSnapshot() = EditSnapshot(edit, crop, rotation, flip, border)
+    private fun currentSnapshot() = EditSnapshot(edit, crop, rotation, flip, border, match)
 
     private fun syncUndoState() {
         canUndo = undoStack.canUndo
@@ -171,7 +173,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
     private fun commitDrag() {
         val base = dragBase ?: return
         dragBase = null
-        if (base != currentSnapshot()) {
+        // A solve's answer during the drag is no step of the user's.
+        if (base.copy(match = match) != currentSnapshot()) {
             undoStack.record(base)
             syncUndoState()
         }
@@ -204,13 +207,16 @@ class Editor(app: Application) : AndroidViewModel(app) {
     private fun applySnapshot(snapshot: EditSnapshot) {
         val editChanged = edit != snapshot.edit
         val cropChanged = crop != snapshot.crop
+        val matchChanged = match != snapshot.match
+        match = snapshot.match
         edit = snapshot.edit
         crop = snapshot.crop
         rotation = snapshot.rotation
         flip = snapshot.flip
         border = snapshot.border
         syncUndoState()
-        if (editChanged) {
+        // A restored match may be stale: the render loop solves it again.
+        if (editChanged || matchChanged) {
             changed()
         } else {
             scheduleSaveSession()
@@ -394,14 +400,6 @@ class Editor(app: Application) : AndroidViewModel(app) {
         return fittedLong.roundToInt().coerceIn(min(MIN_INTERACTIVE_SIDE, cap.toInt().coerceAtLeast(1)), cap.toInt().coerceAtLeast(1))
     }
 
-    /** Every value a film's presets fill (macOS Stock.presetPaths): a film change resets them. */
-    private val presetPaths = listOf("rms_granularity", "density_min", "uniformity", "particle_scale_sublayers")
-        .map { "film_render.grain.$it" } + listOf(
-        "film_render.dir_couplers.gamma_samelayer_rgb", "film_render.dir_couplers.gamma_interlayer_r_to_gb",
-        "film_render.dir_couplers.gamma_interlayer_g_to_rb", "film_render.dir_couplers.gamma_interlayer_b_to_rg",
-        "film_render.halation.halation_strength", "film_render.halation.halation_first_sigma_um",
-    )
-
     /**
      * A new film brings its own grain, DIR and halation presets; a slide
      * scans directly, and a film with a target paper prints on it (macOS
@@ -415,7 +413,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
     private fun filmEdit(from: Edit, id: String): Edit {
         val catalog = catalog ?: return from
         var params = from.params.with("film_render.development_time", JsonNull)
-        for (path in presetPaths) params = params.with(path, JsonNull)
+        for (path in STOCK_PRESET_PATHS) params = params.with(path, JsonNull)
         val film = catalog.stock(id) ?: return from.copy(film = id, params = params)
         params = params.with("io.scan_film", film.positive.json())
         var paper = from.paper
@@ -683,6 +681,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
                     raw = isRaw
                     if (isRaw && match == null && matchNewRaws) {
                         match = Match()
+                        undoStack.startMatch(Match())
                     } else if (!isRaw) {
                         match = null
                         matchFailure = null
@@ -1153,17 +1152,13 @@ class Editor(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Moves the total with the match, keeping the user's exposure above it; under 0.05 EV it only marks it current. */
+    /** A solve's answer ([EditSnapshot.matched]); not an undo step of its own. */
     private fun applyMatch(ev: Double, limited: Boolean, inputs: String) {
-        val m = match ?: return
-        val offset = (get("prep.exposure_ev").number() ?: 0.0) - (m.ev ?: 0.0)
-        var next = m
-        if (m.ev == null || kotlin.math.abs(ev - m.ev) >= 0.05) {
-            next = next.copy(ev = ev)
-            edit = edit.copy(params = edit.params.with("prep.exposure_ev", (if (kotlin.math.abs(offset) < 1e-9) ev else ev + offset).coerceIn(-3.0, 3.0).json()))
-            changed()
-        }
-        match = next.copy(inputs = inputs, limited = limited)
+        val next = currentSnapshot().matched(ev, limited, inputs)
+        val moved = next.edit != edit
+        match = next.match
+        edit = next.edit
+        if (moved) changed()
     }
 
     /** Until a pending match is solved, for an export. */
@@ -1180,12 +1175,16 @@ class Editor(app: Application) : AndroidViewModel(app) {
     var borderTexture by mutableStateOf<Pair<String, Bitmap>?>(null); private set
     private var textureLoading: String? = null
 
-    /** The texture border `b` needs around a `w` × `h` photograph, or null. */
-    fun textureKey(w: Int, h: Int): String? {
+    /** The preset tiles' border textures, smaller than the view's, by key. */
+    val tileTextures = mutableStateMapOf<String, Bitmap>()
+    private val tileTexturesLoading = mutableSetOf<String>()
+
+    /** The texture [border] on [film] needs around a `w` × `h` photograph, or null. */
+    fun textureKey(w: Int, h: Int, border: BorderSettings = this.border, film: String = edit.film): String? {
         if (!border.shown(w, h)) return null
         return when (border.style) {
             BorderStyle.Film -> BorderLayout.FILM_TEXTURE
-            BorderStyle.Strip35 -> BorderLayout.filmFormat(w, h)?.let { BorderLayout.stripPath(it, edit.film) }
+            BorderStyle.Strip35 -> BorderLayout.filmFormat(w, h)?.let { BorderLayout.stripPath(it, film) }
             else -> null
         }
     }
@@ -1202,11 +1201,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
         textureLoading = key
         viewModelScope.launch {
             try {
-                val bitmap = if (key.startsWith("borders/35mm/")) {
-                    load35mmTexture(data, key)
-                } else {
-                    withContext(Dispatchers.IO) { decodeDownsampled(File(data, key)) }
-                }
+                val bitmap = loadTexture(data, key)
                 if (bitmap != null) borderTexture = key to bitmap
             } catch (e: Exception) {
                 Log.w(Engine.TAG, "border texture $key: ${e.message}")
@@ -1215,6 +1210,30 @@ class Editor(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /** [wantTexture] for a preset's tile, which keeps one of each it shows. */
+    fun wantTileTexture(key: String) {
+        if (key in tileTextures || key in tileTexturesLoading) return
+        val data = dataDir ?: return
+        tileTexturesLoading += key
+        viewModelScope.launch {
+            try {
+                val full = borderTexture?.takeIf { it.first == key }?.second ?: loadTexture(data, key)
+                val long = full?.let { max(it.width, it.height) } ?: return@launch
+                tileTextures[key] = if (long <= TILE_TEXTURE_SIDE) full else withContext(Dispatchers.Default) {
+                    Bitmap.createScaledBitmap(full, full.width * TILE_TEXTURE_SIDE / long, full.height * TILE_TEXTURE_SIDE / long, true)
+                }
+            } catch (e: Exception) {
+                Log.w(Engine.TAG, "border texture $key: ${e.message}")
+            } finally {
+                tileTexturesLoading -= key
+            }
+        }
+    }
+
+    private suspend fun loadTexture(data: File, key: String): Bitmap? =
+        if (key.startsWith("borders/35mm/")) load35mmTexture(data, key)
+        else withContext(Dispatchers.IO) { decodeDownsampled(File(data, key)) }
 
     private suspend fun load35mmTexture(data: File, key: String): Bitmap? {
         val parts = key.removePrefix("borders/35mm/").split('/')
@@ -1438,12 +1457,15 @@ class Editor(app: Application) : AndroidViewModel(app) {
     /** What the engine reads in preset [text]; throws if it can't be used here. */
     private suspend fun validate(text: String): PresetStatus.Valid {
         val r = engine.call("preset_import", buildJsonObject { put("text", text) }, urgent = false)
-        val film = r["film"].text() ?: throw PresetError(tr("The engine didn’t read a film."))
-        val paper = r["paper"].text() ?: throw PresetError(tr("The engine didn’t read a paper."))
-        if (catalog?.stock(film) == null || catalog?.stock(paper) == null) {
+        val status = PresetStatus.Valid.of(r, text)
+        requireStocks(status.film, status.paper)
+        return status
+    }
+
+    private fun requireStocks(vararg ids: String?) {
+        if (ids.filterNotNull().any { catalog?.stock(it) == null }) {
             throw PresetError(tr("This version of Negs doesn’t have the preset’s film or paper."))
         }
-        return PresetStatus.Valid(film, paper, r["params"].at("io.scan_film").bool() == true, text, r["includes"] is JsonObject)
     }
 
     /**
@@ -1467,17 +1489,16 @@ class Editor(app: Application) : AndroidViewModel(app) {
                         put("paper", snapshot.paper)
                     })
                     if (edit != snapshot) return@repeat
-                    val film = r["film"].text()!!
-                    val paper = r["paper"].text()!!
-                    if (catalog?.stock(film) == null || catalog?.stock(paper) == null) {
-                        throw PresetError(tr("This version of Negs doesn’t have the preset’s film or paper."))
-                    }
-                    val presetBorder = (r["border"] as? JsonObject)?.let(BorderSettings::fromPreset)
+                    // A crop or an export may have begun while it answered.
+                    if (!canChangePresets) return@launch
+                    val next = status.applied(currentSnapshot(), r)
+                    requireStocks(next.edit.film, next.edit.paper)
                     withUndo {
-                        edit = Edit(film, paper, r["params"] as JsonObject)
-                        presetBorder?.let { border = it }
+                        edit = next.edit
+                        border = next.border
                     }
-                    changed()
+                    // A border alone is only saved: nothing develops again.
+                    if (next.edit != snapshot) changed() else scheduleSaveSession()
                     appliedPreset = PresetName.key(preset.name)
                     message = Message(tr("Applied “{name}”.", "name" to preset.name))
                     return@launch
@@ -1499,27 +1520,74 @@ class Editor(app: Application) : AndroidViewModel(app) {
             presets.any { it != renaming && PresetName.key(it.name) == PresetName.key(n) }
         }?.let { tr("A preset named “{name}” already exists.", "name" to it) }
 
-    /** Saves the film, paper and Lab settings as a new preset named [name]. */
-    fun newPreset(name: String) {
-        if (!canChangePresets) return
-        val snapshot = edit
-        viewModelScope.launch {
+    /** A save of the New Preset sheet: under way, done, or refused. */
+    sealed interface PresetSave {
+        data object Running : PresetSave
+        data object Done : PresetSave
+        data class Failed(val reason: String) : PresetSave
+    }
+
+    var presetSave by mutableStateOf<PresetSave?>(null); private set
+    private var presetSaveJob: Job? = null
+
+    /** The sheet as New preset opens it, on a copy of the edit and border as they are now. */
+    fun openPresetSheet(): PresetSheet? {
+        val catalog = catalog ?: return null
+        if (!canChangePresets) return null
+        endPresetSave()
+        val remembered = PresetSheet.decodeGroups(prefs.getString(PresetSheet.GROUPS_PREF, null))
+        return PresetSheet.open(suggestedPresetName(), edit, border, catalog, remembered)
+    }
+
+    /**
+     * Saves what [sheet] has ticked, of the settings it was opened on, under
+     * its name. The answer is in [presetSave]. Ignored while one is under way.
+     */
+    fun savePreset(sheet: PresetSheet) {
+        val name = sheet.name.trim()
+        if (presetSave == PresetSave.Running || !sheet.canSave || PresetName.problem(name) != null) return
+        presetSave = PresetSave.Running
+        presetSaveJob = viewModelScope.launch {
             try {
-                val r = engine.call("preset_export", buildJsonObject {
-                    put("film", snapshot.film)
-                    put("paper", snapshot.paper)
-                    put("params", snapshot.params)
-                })
+                // The sheet can be back before the engine, after Android ended the app.
+                started.await()
+                val request = sheet.exportRequest()
+                suspend fun export() = engine.call("preset_export", request, timeoutMs = 45_000L)
+                // The engine may have been ending as it was asked: once more.
+                val r = try { export() } catch (e: EngineDied) { export() }
                 val text = r["text"].text()!!
-                val file = presetLock.withLock { withContext(Dispatchers.IO) { presetLibrary.add(text.toByteArray(), name) } }
-                // The edit's settings are this preset's: it's the one ringed.
-                appliedPreset = PresetName.key(file.name)
-                reloadPresets()
-                message = Message(tr("Saved “{name}”", "name" to file.name))
+                // From here the file is written: Cancel is too late.
+                withContext(NonCancellable) {
+                    val file = presetLock.withLock {
+                        withContext(Dispatchers.IO) {
+                            if (presetLibrary.list().any { PresetName.key(it.name) == PresetName.key(name) }) {
+                                throw PresetError(tr("A preset named “{name}” already exists.", "name" to name))
+                            }
+                            presetLibrary.add(text.toByteArray(), name)
+                        }
+                    }
+                    prefs.edit().putString(PresetSheet.GROUPS_PREF, PresetSheet.encodeGroups(sheet.remembered())).apply()
+                    // The edit's settings are this preset's: it's the one ringed.
+                    appliedPreset = PresetName.key(file.name)
+                    message = Message(tr("Saved “{name}”", "name" to file.name))
+                    presetSave = PresetSave.Done
+                    reloadPresets()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: PresetError) {
+                presetSave = PresetSave.Failed(e.message.orEmpty())
             } catch (e: Exception) {
-                message = Message(tr("Couldn’t save the preset: {message}", "message" to e.message), error = true)
+                presetSave = PresetSave.Failed(tr("Couldn’t save the preset: {message}", "message" to e.message))
             }
         }
+    }
+
+    /** The sheet is closed, or has read the answer. */
+    fun endPresetSave() {
+        presetSaveJob?.cancel()
+        presetSaveJob = null
+        presetSave = null
     }
 
     fun renamePreset(preset: PresetFile, name: String) {
@@ -1691,13 +1759,13 @@ class Editor(app: Application) : AndroidViewModel(app) {
     val presetThumbnails = mutableStateMapOf<String, Pair<String, Bitmap>>()
     private val presetThumbnailJobs = mutableMapOf<String, Job>()
 
-    /** What a preset's tile shows: the photograph, its crop, what the preset keeps, and the preset. */
+    /** What a preset's tile shows: the photograph, its crop, what of the edit shows through the preset, and the preset. */
     fun presetTileKey(preset: PresetFile): String? {
         val photo = photo ?: return null
         val status = presetStatus[preset] as? PresetStatus.Valid ?: return null
-        // A preset saved from a choice of settings lets the photograph's others through.
-        val kept = if (status.chosen) listOf(edit.film, edit.paper, edit.params) else catalog?.presetKept.orEmpty().map { edit.params.at(it) }
-        return listOf(photo.generation, crop.rect, crop.angle, kept, status.text.length, status.text.hashCode()).toString()
+        // The border isn't in it: the engine's thumbnail doesn't draw one.
+        val shown = status.shownThrough(edit) { catalog?.stock(it)?.positive == true }
+        return listOf(photo.generation, crop.rect, crop.angle, shown, status.text.length, status.text.hashCode()).toString()
     }
 
     /** Asks for [preset]'s preview: the photograph developed through it, behind the photograph's own renders. */
@@ -1762,6 +1830,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 }
                 // The border's texture loads again when it shows.
                 borderTexture = null
+                tileTextures.clear()
                 engine.call("release_thumbnails", urgent = false)
                 engine.call("release_film_cache", urgent = false)
             } catch (e: Exception) {
@@ -1783,6 +1852,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
         const val BUDGET_MS = 90.0
         const val MIN_INTERACTIVE_SCALE = 0.15
         const val MIN_INTERACTIVE_SIDE = 256
+        /** A preset tile is at most this wide, its border's texture too. */
+        const val TILE_TEXTURE_SIDE = 640
 
         /** Adaptive interactive slider scale step (web/app.js). */
         fun nextInteractiveScale(current: Double, elapsedMs: Double): Double =

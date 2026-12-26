@@ -27,6 +27,16 @@ data class Stock(
 
 data class ColorFilterGlass(val key: String, val name: String, val glass: String, val colour: Long)
 
+/** How the engine sorts what presets carry (spektrafilm-core preset_selection). */
+data class PresetTable(
+    /** The params paths of each group, by its id (`preset_groups`). */
+    val groups: Map<String, List<String>> = emptyMap(),
+    /** Settings chosen together: one row and one entry (`preset_joined`). */
+    val joined: List<String> = emptyList(),
+    /** What a preset saved from a scanned negative doesn't hold. */
+    val notFromNegative: List<String> = emptyList(),
+)
+
 /**
  * The engine's catalog: the stocks, the default params every edit starts
  * from, and the glasses for black-and-white film.
@@ -35,8 +45,7 @@ class Catalog(
     val stocks: List<Stock>,
     val defaults: JsonObject,
     val colorFilters: List<ColorFilterGlass>,
-    /** What a preset leaves as it is (presets::KEPT): a preset's tile changes only with these. */
-    val presetKept: List<String> = emptyList(),
+    val presets: PresetTable = PresetTable(),
 ) {
     fun stock(id: String) = stocks.firstOrNull { it.id == id }
     val films get() = stocks.filter { !it.paper }
@@ -114,8 +123,14 @@ class Catalog(
                     colour = 0xFF000000 or (f["colour"].text()?.removePrefix("#")?.toLongOrNull(16) ?: 0x808080),
                 )
             }
-            val kept = (result["preset_kept"] as? JsonArray).orEmpty().mapNotNull { it.text() }
-            return Catalog(stocks, result["defaults"]!!.jsonObject, filters, kept)
+            fun strings(value: JsonElement?) = (value as? JsonArray).orEmpty().mapNotNull { it.text() }
+            val presets = PresetTable(
+                groups = (result["preset_groups"] as? JsonArray).orEmpty().map { it.jsonObject }
+                    .associate { it["id"].text()!! to strings(it["paths"]) },
+                joined = strings(result["preset_joined"]),
+                notFromNegative = strings(result["preset_not_from_negative"]),
+            )
+            return Catalog(stocks, result["defaults"]!!.jsonObject, filters, presets)
         }
     }
 }
