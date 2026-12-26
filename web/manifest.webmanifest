@@ -30,7 +30,9 @@
         "image/x-olympus-orf": [".orf"],
         "image/x-panasonic-rw2": [".rw2"],
         "image/x-pentax-pef": [".pef"],
-        "image/x-samsung-srw": [".srw"]
+        "image/x-samsung-srw": [".srw"],
+        "image/x-hasselblad-3fr": [".3fr"],
+        "image/x-hasselblad-fff": [".fff"]
       }
     }
   ],

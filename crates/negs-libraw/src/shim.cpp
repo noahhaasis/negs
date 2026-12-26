@@ -141,6 +141,20 @@ int negs_libraw_unpack(void *handle, const void *data, size_t size, negs_libraw_
     for (int i = 0; i < 4; ++i)
       for (int j = 0; j < 3; ++j)
         info->cam_xyz[i][j] = d.color.cam_xyz[i][j];
+    // Hasselblad fallback: when cam_xyz is all zero, use MakerNote mnColorMatrix
+    // (ignoring placeholder rows of all 1s seen in some Phocus/FFF files).
+    bool has_cam_xyz = false;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j)
+        if (info->cam_xyz[i][j] != 0.0f)
+          has_cam_xyz = true;
+    const auto &mn = d.makernotes.hasselblad;
+    if (!has_cam_xyz && mn.mnColorMatrix[0][0] != 0.0 &&
+        !(mn.mnColorMatrix[0][0] == 1.0 && mn.mnColorMatrix[0][1] == 1.0 && mn.mnColorMatrix[0][2] == 1.0)) {
+      for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+          info->cam_xyz[i][j] = (float)mn.mnColorMatrix[i][j];
+    }
     std::strncpy(info->make, d.idata.make, sizeof info->make - 1);
     std::strncpy(info->model, d.idata.model, sizeof info->model - 1);
     info->flip = d.sizes.flip;
@@ -154,6 +168,12 @@ int negs_libraw_unpack(void *handle, const void *data, size_t size, negs_libraw_
         info->crop_width = crop.cwidth;
         info->crop_height = crop.cheight;
       }
+    } else if (mn.RecommendedCrop[0] > 0 && mn.RecommendedCrop[1] > 0 &&
+               (uint32_t)mn.RecommendedCrop[0] <= info->width && (uint32_t)mn.RecommendedCrop[1] <= info->height) {
+      info->crop_width = (uint32_t)mn.RecommendedCrop[0];
+      info->crop_height = (uint32_t)mn.RecommendedCrop[1];
+      info->crop_left = (info->width - info->crop_width) / 2;
+      info->crop_top = (info->height - info->crop_height) / 2;
     }
     libraw_decoder_info_t di;
     if (lr->get_decoder_info(&di) == LIBRAW_SUCCESS && di.decoder_name)
