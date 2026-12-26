@@ -104,6 +104,13 @@ class Editor(app: Application) : AndroidViewModel(app) {
     /** A camera RAW: Prep's white balance and brightness match apply. */
     var raw by mutableStateOf(false); private set
 
+    // ---- Google Photos Picker State ----------------------------------------
+    var googlePhotosActive by mutableStateOf(false); private set
+    var googlePhotosStatus by mutableStateOf<String?>(null); private set
+    var googlePhotosError by mutableStateOf(false); private set
+    private var googlePhotosJob: Job? = null
+    private var googlePhotosActiveSession: Pair<String, String>? = null
+
     data class Message(val text: String, val error: Boolean = false, val share: Uri? = null, val shareMime: String = "image/jpeg")
 
     private val undoStack = UndoStack()
@@ -1797,6 +1804,94 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 if (photo.generation == this@Editor.photo?.generation) presetThumbnails[path] = key to bitmap
             } catch (e: Exception) {
                 Log.w(Engine.TAG, "preset thumbnail ${preset.name}: ${e.message}")
+            }
+        }
+    }
+
+    // ---- Google Photos Picker API v1 ---------------------------------------
+
+    fun cancelGooglePhotosSession() {
+        val active = googlePhotosActiveSession
+        googlePhotosJob?.cancel()
+        googlePhotosJob = null
+        googlePhotosActive = false
+        googlePhotosError = false
+        googlePhotosStatus = tr("Google Photos import cancelled.")
+        googlePhotosActiveSession = null
+        if (active != null) {
+            viewModelScope.launch {
+                GooglePhotos.deleteSession(active.first, active.second)
+            }
+        }
+    }
+
+    fun startGooglePhotosPickerSession(activityContext: android.content.Context, accessToken: String) {
+        val token = accessToken.trim()
+        if (token.isEmpty() || googlePhotosActive) return
+        googlePhotosActive = true
+        googlePhotosError = false
+        googlePhotosStatus = tr("Connecting to Google Photos…")
+        googlePhotosJob = viewModelScope.launch {
+            var createdSessionId: String? = null
+            try {
+                message = Message(tr("Connecting to Google Photos…"))
+                val session = GooglePhotos.createSession(token)
+                createdSessionId = session.id
+                googlePhotosActiveSession = token to session.id
+                activityContext.startActivity(GooglePhotos.pickerIntent(session))
+                val waiting = tr("Waiting for Google Photos selection…")
+                googlePhotosStatus = waiting
+                message = Message(waiting)
+                val ready = GooglePhotos.waitForSelection(token, session)
+                if (!ready) {
+                    val timedOut = tr("Google Photos selection timed out.")
+                    googlePhotosStatus = timedOut
+                    googlePhotosError = true
+                    message = Message(timedOut, error = true)
+                    return@launch
+                }
+                val items = GooglePhotos.listMediaItems(token, session.id)
+                if (items.isEmpty()) {
+                    val none = tr("No photos were selected.")
+                    googlePhotosStatus = none
+                    googlePhotosError = false
+                    message = Message(none)
+                    return@launch
+                }
+                val destDir = File(getApplication<Application>().filesDir, "google_photos")
+                val summary = GooglePhotos.downloadOriginals(token, items, destDir) { done, total, name ->
+                    viewModelScope.launch {
+                        val prog = tr("Downloading {done}/{total}: {name}", "done" to done, "total" to total, "name" to name)
+                        googlePhotosStatus = prog
+                        message = Message(prog)
+                    }
+                }
+                summary.downloaded.firstOrNull()?.let { first -> open(Uri.fromFile(first)) }
+                val doneMsg = if (summary.failed.isEmpty()) {
+                    tr("Imported {n} from Google Photos", "n" to summary.downloaded.size)
+                } else {
+                    tr("Imported {ok}, {failed} failed", "ok" to summary.downloaded.size, "failed" to summary.failed.size)
+                }
+                googlePhotosStatus = doneMsg
+                googlePhotosError = summary.failed.isNotEmpty()
+                message = Message(doneMsg, error = summary.failed.isNotEmpty())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val safe = (e.message ?: "Request failed").replace(token, "[redacted]").take(200)
+                val err = tr("Google Photos error: {message}", "message" to safe)
+                googlePhotosStatus = err
+                googlePhotosError = true
+                message = Message(err, error = true)
+            } finally {
+                createdSessionId?.let { id ->
+                    withContext(NonCancellable) {
+                        GooglePhotos.deleteSession(token, id)
+                    }
+                }
+                googlePhotosActiveSession = null
+                googlePhotosActive = false
+                googlePhotosJob = null
             }
         }
     }

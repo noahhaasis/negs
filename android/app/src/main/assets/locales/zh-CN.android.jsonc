@@ -163,4 +163,26 @@
   "120 border from film-borders by romnn (MIT). 35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1).":
     "120 边框来自 romnn 的 film-borders（MIT）。35mm 底片条基于 Dmitry Makeev 的 Konica VX 10 扫描件（CC BY-SA 4.0）。边缘印字使用 Barlow Condensed，标识字使用 Instrument Serif（SIL OFL 1.1）。",
   "All photo processing happens locally on your device.": "所有照片处理均在你的设备本地完成。",
+
+  // ---- Google Photos ------------------------------------------------------
+
+  "Google Photos": "Google 相册",
+  "Google Photos…": "Google 相册…",
+  "Quick import (no setup)": "快速导入（无需配置）",
+  "Multi-select via Android Photo Picker.": "通过 Android 照片选择器多选。",
+  "Pick from Google Photos": "从 Google 相册选择",
+  "Photos Picker API (original quality)": "Photos Picker API（原图画质）",
+  "Temporary photospicker.mediaitems.readonly token (memory only).": "临时 photospicker.mediaitems.readonly 令牌（仅驻留内存）。",
+  "OAuth access token": "OAuth 访问令牌",
+  "Start Picker session": "启动 Picker 会话",
+  "Interactive pick required (API limit since Mar 2025).": "需交互式选择（Google 自 2025 年 3 月起限制 API）。",
+  "Connecting to Google Photos…": "正在连接 Google 相册…",
+  "Waiting for Google Photos selection…": "正在等待在 Google 相册中选择…",
+  "Google Photos selection timed out.": "Google 相册选择已超时。",
+  "Google Photos import cancelled.": "已取消从 Google 相册导入。",
+  "No photos were selected.": "未选择任何照片。",
+  "Downloading {done}/{total}: {name}": "正在下载 {done}/{total}：{name}",
+  "Imported {n} from Google Photos": "已从 Google 相册导入 {n} 张",
+  "Imported {ok}, {failed} failed": "已导入 {ok} 张，{failed} 张失败",
+  "Google Photos error: {message}": "Google 相册错误：{message}",
 }

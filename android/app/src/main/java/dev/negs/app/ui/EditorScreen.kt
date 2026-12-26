@@ -99,6 +99,9 @@ fun EditorScreen(editor: Editor) {
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         uri?.let(editor::open)
     }
+    val pickGooglePhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(100)) { uris ->
+        uris.firstOrNull()?.let(editor::open)
+    }
     val browseFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(editor::open)
     }
@@ -112,6 +115,10 @@ fun EditorScreen(editor: Editor) {
         uri?.let(editor::exportLut)
     }
     val exportLut = { saveLut.launch(editor.lutName()) }
+    val openCloudPicker = {
+        pickGooglePhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
+    var showGooglePhotos by remember { mutableStateOf(false) }
 
     // Kept here, not in the sheet or column, so turning the phone keeps them.
     val snap = rememberSaveable { mutableStateOf(Snap.Mid) }
@@ -139,7 +146,7 @@ fun EditorScreen(editor: Editor) {
             if (!sheet) {
                 val column = 360.dp
                 Row(Modifier.fillMaxSize()) {
-                    Stage(editor, openPhoto, browse, exportLut, Modifier.weight(1f).fillMaxHeight())
+                    Stage(editor, openPhoto, browse, exportLut, { showGooglePhotos = true }, Modifier.weight(1f).fillMaxHeight())
                     Surface(color = Palette.panel, modifier = Modifier.width(column).fillMaxHeight()) {
                         Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
                             InspectorBody(editor, tab, onTab = { tab.value = it }, newPreset)
@@ -148,12 +155,19 @@ fun EditorScreen(editor: Editor) {
                 }
             } else {
                 Column(Modifier.fillMaxSize()) {
-                    Stage(editor, openPhoto, browse, exportLut, Modifier.weight(1f).fillMaxWidth())
+                    Stage(editor, openPhoto, browse, exportLut, { showGooglePhotos = true }, Modifier.weight(1f).fillMaxWidth())
                     Sheet(editor, snap, tab, newPreset)
                 }
             }
         }
         NewPresetSheet(editor, presetSheet)
+        if (showGooglePhotos) {
+            GooglePhotosDialog(
+                editor = editor,
+                onSystemCloudPicker = openCloudPicker,
+                onDismiss = { showGooglePhotos = false },
+            )
+        }
     }
 }
 
@@ -164,6 +178,7 @@ private fun Stage(
     open: () -> Unit,
     browse: () -> Unit,
     exportLut: () -> Unit,
+    openGooglePhotos: () -> Unit,
     modifier: Modifier,
 ) {
     val context = LocalContext.current
@@ -198,7 +213,7 @@ private fun Stage(
             StraightenDial(session, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
             CropBar(editor, Modifier.align(Alignment.TopCenter).statusBarsPadding())
         } else {
-            TopBar(editor, open, browse, exportLut, Modifier.align(Alignment.TopCenter).statusBarsPadding())
+            TopBar(editor, open, browse, exportLut, openGooglePhotos, Modifier.align(Alignment.TopCenter).statusBarsPadding())
         }
         if (editor.showHistogram && editor.histogram != null && session == null && editor.photo != null && editor.message == null) {
             HistogramOverlay(
@@ -233,6 +248,7 @@ private fun TopBar(
     open: () -> Unit,
     browse: () -> Unit,
     exportLut: () -> Unit,
+    openGooglePhotos: () -> Unit,
     modifier: Modifier,
 ) {
     var menu by remember { mutableStateOf(false) }
@@ -293,6 +309,10 @@ private fun TopBar(
         Box {
             ToolButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, tr("More"), modifier = Modifier.size(20.dp)) }
             DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(
+                    text = { Text(tr("Google Photos…")) },
+                    onClick = { menu = false; openGooglePhotos() },
+                )
                 DropdownMenuItem(
                     text = { Text(tr("Browse files / RAW…")) },
                     onClick = { menu = false; browse() },

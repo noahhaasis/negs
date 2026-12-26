@@ -156,3 +156,9 @@ string the app shows has a translation and every app-own entry is used.
 - Remaining APK size: 21 MB LUTs (the 50 MB pre-rendered 35mm border PNGs
   have been replaced by on-demand `border_preview` rendering).
 - Comparing Android exports with the Linux/Windows Vulkan goldens.
+
+## Google Photos integration
+
+See [`docs/google-photos.md`](google-photos.md) for the Android Cloud Photo
+Picker + official Google Photos Picker API v1 (`photospicker.googleapis.com/v1`)
+and desktop Rust protocol module (`crates/negs-app/src/google_photos.rs`).

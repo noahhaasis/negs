@@ -19,6 +19,7 @@ pub mod engine;
 pub mod exact_fit;
 pub mod film_cache_release;
 pub mod folder_tree;
+pub mod google_photos;
 pub mod help;
 pub mod histogram;
 pub mod host;
