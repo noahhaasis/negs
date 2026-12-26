@@ -7,6 +7,7 @@
 
 pub mod batch;
 pub mod border;
+pub mod camera_interop;
 pub mod brightness;
 pub mod compare;
 pub mod crop;
