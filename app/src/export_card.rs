@@ -1207,7 +1207,7 @@ mod tests {
 
     #[test]
     fn appended_extension_numbers_existing_files_without_touching_confirmed_ones() {
-        let taken = |p: &Path| matches!(p.to_str(), Some("/a/b.jpg" | "/a/b 2.jpg" | "/a/b.JPEG" | "/a/b.v2.png"));
+        let taken = |p: &Path| ["/a/b.jpg", "/a/b 2.jpg", "/a/b.JPEG", "/a/b.v2.png"].iter().any(|t| p == Path::new(t));
         // Confirmed in the dialog as-is: keep the exact path so Replace still works.
         assert_eq!(destination_free(PathBuf::from("/a/b.jpg"), OutputFormat::Jpeg, taken), (PathBuf::from("/a/b.jpg"), OutputFormat::Jpeg));
         assert_eq!(destination_free(PathBuf::from("/a/b.JPEG"), OutputFormat::Png, taken), (PathBuf::from("/a/b.JPEG"), OutputFormat::Jpeg));
