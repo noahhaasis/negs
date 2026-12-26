@@ -15,6 +15,9 @@ object PresetFixture {
 
     fun edit(vararg changes: Pair<String, JsonElement>) = edit("kodak_portra_400", "kodak_portra_endura", *changes)
 
+    /** What the engine saves of each change on some photographs (`saves`). */
+    val saves = file["saves"]!!.jsonObject
+
     /** [film] as a preset of the defaults leaves it: the engine's own answer. */
     fun applied(film: String, paper: String) = Edit(film, paper, file["applied"]!!.jsonObject[film] as JsonObject)
 }

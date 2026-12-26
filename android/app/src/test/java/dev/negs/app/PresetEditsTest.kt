@@ -3,9 +3,12 @@ package dev.negs.app
 import dev.negs.app.PresetFixture.applied
 import dev.negs.app.PresetFixture.catalog
 import dev.negs.app.PresetFixture.edit
+import dev.negs.app.PresetFixture.saves
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -66,13 +69,68 @@ class PresetEditsTest {
         }
     }
 
+    /**
+     * As the web's test of the same name (preset-edits.test.mjs): a row exactly
+     * when the file saved with everything ticked changes. The fixture has what
+     * the engine saves (preset-fixture.py).
+     */
     @Test
-    fun nothingTheGroupsHoldIsSavedUnseen() {
-        val paper = catalog.presets.groups.getValue("paper")
-        val shape = listOf("vignette.midpoint", "vignette.roundness", "vignette.feather")
-        for (path in carried - paper.toSet() - shape.toSet()) {
-            val entries = presetEdits(changedEdit(path), catalog).map { it.entry }
-            assertTrue("$path gives no row", entries.any { under(it, path) || under(path, it) })
+    fun everySettingAPresetSavesHasARow() {
+        val unseen = mutableListOf<String>()
+        val nothing = mutableListOf<String>()
+        var checked = 0
+        for (photograph in saves["photographs"]!!.jsonArray.map { it.jsonObject }) {
+            val base = photograph["base"]!!.jsonObject.toList().toTypedArray()
+            val start = edit(photograph["film"].text()!!, photograph["paper"].text()!!, *base)
+            val unsaved = photograph["unsaved"]!!.jsonArray.map { it.text()!! }.toSet()
+            for ((name, change) in saves["changes"]!!.jsonObject + photograph["own"]!!.jsonObject) {
+                val (path, value) = change.jsonArray
+                val changed = start.copy(params = start.params.with(path.text()!!, value))
+                // "… as the film's" names a setting given its stock's own value.
+                val setting = name.substringBefore(" as ")
+                // The sheet's rows, which have no Prep on a negative.
+                val listed = PresetSheet.open("", changed, BorderSettings(), catalog, null).groups.flatMap { it.rows }
+                    .any { it.entry.isNotEmpty() && (under(setting, it.entry) || under(it.entry, setting)) }
+                val what = "$name on ${start.film} with ${photograph["base"]}"
+                if (name !in unsaved && !listed) unseen += what
+                if (name in unsaved && listed) nothing += what
+                checked++
+            }
+        }
+        assertEquals("saved without a row", emptyList<String>(), unseen)
+        assertEquals("a row that saves nothing", emptyList<String>(), nothing)
+        assertTrue("$checked changes", checked > 800)
+    }
+
+    @Test
+    fun labScannerSettingsDontCountWhileTheScannerIsOff() {
+        val settings = arrayOf(
+            "lab_scan.keys.c" to 2.0.json(), "lab_scan.contrast" to 1.0.json(),
+            "lab_scan.auto" to "color".json(), "lab_scan.tuning.gamma" to 1.3.json(),
+        )
+        assertEquals(emptyList<PresetEdit>(), presetEdits(edit(*settings), catalog))
+        assertEquals(4, presetEdits(edit(*settings, "lab_scan.active" to true.json()), catalog).size)
+    }
+
+    @Test
+    fun theColourTuningsDontCountOnABlackAndWhiteFilm() {
+        val settings = arrayOf(
+            "lab_scan.active" to true.json(), "lab_scan.tuning.saturation" to 1.5.json(),
+            "lab_scan.tuning.shadow_tint" to listOf(0.1, 0.0, -0.1).json(), "lab_scan.tuning.gamma" to 1.3.json(),
+        )
+        fun entries(edit: Edit) = presetEdits(edit, catalog).map { it.entry }
+        assertEquals(listOf("lab_scan.tuning.gamma"), entries(edit("ilford_hp5_plus", "ilford_mgrc_deluxe_grade2", *settings)))
+        assertEquals(3, entries(edit(*settings)).size)
+    }
+
+    @Test
+    fun theVignetteIsJudgedAsTheEngineJudgesItInF32() {
+        fun entries(amount: Double) =
+            presetEdits(edit("vignette.amount" to amount.json(), "vignette.midpoint" to 10.0.json()), catalog).map { it.entry }
+        assertEquals(emptyList<String>(), entries(5e-7))
+        // An f32 1e-6 written out in f64 is under 1e-6 there, and still renders.
+        for (amount in listOf(1e-6f.toDouble(), 1e-6)) {
+            assertEquals(listOf("vignette.amount", "vignette.midpoint"), entries(amount))
         }
     }
 
@@ -82,16 +140,15 @@ class PresetEditsTest {
     }
 
     @Test
-    fun aStocksOwnValuesAreNoChangeButGrainIsAsTheInspectorHasIt() {
-        assertEquals(
-            listOf("Grain · Granularity" to "4.5 / 4.5 / 4.5", "Grain · Uniformity" to "0.97 / 0.97 / 0.97", "Grain · Grain size" to "1 / 0.4 / 0.25"),
-            presetEdits(applied("kodak_portra_400", "kodak_portra_endura"), catalog).map { it.title to it.value },
-        )
-        // B&W: one channel, three sublayers, and the development time written out.
-        assertEquals(
-            listOf("Film development" to "6.5 min", "Grain · Granularity" to "16", "Grain · Uniformity" to "0.6", "Grain · Grain size" to "1 / 0.4 / 0.25"),
-            presetEdits(applied("ilford_hp5_plus", "ilford_mgrc_deluxe_grade2"), catalog).map { it.title to it.value },
-        )
+    fun aStocksOwnValuesAreNoChange() {
+        assertEquals(emptyList<PresetEdit>(), presetEdits(applied("kodak_portra_400", "kodak_portra_endura"), catalog))
+        // B&W, with the development time written out.
+        assertEquals(emptyList<PresetEdit>(), presetEdits(applied("ilford_hp5_plus", "ilford_mgrc_deluxe_grade2"), catalog))
+        // A paper's own development time too.
+        val times = listOf("film_render" to "ilford_hp5_plus", "print_render" to "kodak_2302").map { (side, stock) ->
+            "$side.development_time" to catalog.stock(stock)!!.json.at("default_development_time")!!
+        }.toTypedArray()
+        assertEquals(emptyList<PresetEdit>(), presetEdits(edit("ilford_hp5_plus", "kodak_2302", *times), catalog))
     }
 
     @Test
@@ -169,11 +226,21 @@ class PresetEditsTest {
                 Triple("scan", "Cyan key", "2"),
                 Triple("scan", "Scanner gamma", "1.4"),
                 Triple("scan", "Color Management · CAT16 adaptation", "Off"),
-                Triple("lab", "Grain · Monochrome", "On"),
-                Triple("lab", "Halation · Halation strength", "Changed"),
+                Triple("lab", "Halation · Halation strength", "0.1 / 0.02 / 0"),
                 Triple("scan", "Settings · Spectral gaussian blur", "2"),
             ),
             rows(changed),
+        )
+    }
+
+    @Test
+    fun arraysWithoutAControlShowTheirNumbers() {
+        fun value(path: String, value: JsonElement) = presetEdits(edit("lab_scan.active" to true.json(), path to value), catalog).single().value
+        assertEquals("0.1 / 0 / -0.1", value("lab_scan.tuning.shadow_tint", listOf(0.1, 0.0, -0.1).json()))
+        // Four decimals, and ∞ for a knee that's switched off.
+        assertEquals(
+            "∞ / 0.375 / 0.0125",
+            value("film_render.dir_couplers.langmuir_donor_k_rgb", JsonArray(listOf(JsonNull, 0.375.json(), 0.0125.json()))),
         )
     }
 

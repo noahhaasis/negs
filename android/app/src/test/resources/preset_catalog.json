@@ -1137,7 +1137,6 @@
     "camera.exposure_compensation_ev",
     "camera.film_format_mm",
     "camera.lens_blur_um",
-    "enlarger.c_filter_neutral",
     "enlarger.diffusion_filter.active",
     "enlarger.diffusion_filter.bloom_intensity",
     "enlarger.diffusion_filter.bloom_size",
@@ -1150,16 +1149,12 @@
     "enlarger.diffusion_filter.spatial_scale",
     "enlarger.diffusion_filter.strength",
     "enlarger.illuminant",
-    "enlarger.lens_blur",
-    "enlarger.m_filter_neutral",
     "enlarger.m_filter_shift",
-    "enlarger.normalize_print_exposure",
     "enlarger.preflash_exposure",
     "enlarger.preflash_m_filter_shift",
     "enlarger.preflash_y_filter_shift",
     "enlarger.print_exposure",
     "enlarger.print_exposure_compensation",
-    "enlarger.y_filter_neutral",
     "enlarger.y_filter_shift",
     "film_render.base.active",
     "film_render.base.cyan",
@@ -1189,10 +1184,6 @@
     "film_render.dir_couplers.inhibition_samelayer",
     "film_render.dir_couplers.langmuir_donor_k_rgb",
     "film_render.dir_couplers.langmuir_receiver_k_rgb",
-    "film_render.glare.active",
-    "film_render.glare.blur",
-    "film_render.glare.percent",
-    "film_render.glare.roughness",
     "film_render.grain.active",
     "film_render.grain.amount",
     "film_render.grain.blur",
@@ -1202,7 +1193,6 @@
     "film_render.grain.density_min",
     "film_render.grain.luma_grain",
     "film_render.grain.micro_structure",
-    "film_render.grain.monochrome",
     "film_render.grain.mult_usm_amount",
     "film_render.grain.mult_usm_sigma",
     "film_render.grain.particle_scale_sublayers",
@@ -1251,7 +1241,6 @@
    "paths": [
     "io.input_gamut_compress.algorithm",
     "io.input_gamut_compress.boundary",
-    "io.input_gamut_compress.center",
     "io.input_gamut_compress.hull_detail",
     "io.input_gamut_compress.knee",
     "io.output_gamut_compress.algorithm",
@@ -1355,6 +1344,7 @@
    "bw": false,
    "cine_print": false,
    "color_filter_stops": {},
+   "default_development_time": null,
    "development_times": [],
    "dir_couplers": {
     "gamma_interlayer_b_to_rg": [
@@ -1422,6 +1412,7 @@
    "bw": false,
    "cine_print": false,
    "color_filter_stops": {},
+   "default_development_time": null,
    "development_times": [],
    "dir_couplers": {
     "gamma_interlayer_b_to_rg": [
@@ -1495,6 +1486,7 @@
     "hoya_y2": 1.3,
     "hoya_ya3": 2.6
    },
+   "default_development_time": 6.5,
    "development_times": [
     6.5,
     9.5,
@@ -1566,6 +1558,7 @@
    "bw": false,
    "cine_print": false,
    "color_filter_stops": {},
+   "default_development_time": null,
    "development_times": [],
    "dir_couplers": {
     "gamma_interlayer_b_to_rg": [
@@ -1633,6 +1626,7 @@
    "bw": false,
    "cine_print": false,
    "color_filter_stops": {},
+   "default_development_time": null,
    "development_times": [],
    "dir_couplers": {
     "gamma_interlayer_b_to_rg": [
@@ -1700,6 +1694,7 @@
    "bw": true,
    "cine_print": false,
    "color_filter_stops": {},
+   "default_development_time": null,
    "development_times": [
     1.0
    ],
@@ -1764,6 +1759,1718 @@
    "paper": true,
    "positive": false,
    "target_print": null
+  },
+  {
+   "bw": true,
+   "cine_print": true,
+   "color_filter_stops": {},
+   "default_development_time": 5.0,
+   "development_times": [
+    2.0,
+    3.5,
+    5.0,
+    7.0,
+    9.0
+   ],
+   "dir_couplers": {
+    "gamma_interlayer_b_to_rg": [
+     0.0,
+     0.0
+    ],
+    "gamma_interlayer_g_to_rb": [
+     0.0,
+     0.0
+    ],
+    "gamma_interlayer_r_to_gb": [
+     0.0,
+     0.0
+    ],
+    "gamma_samelayer_rgb": [
+     0.5159,
+     0.5159,
+     0.5159
+    ]
+   },
+   "fotufilm": false,
+   "grain": {
+    "density_min": [
+     0.03,
+     0.03,
+     0.03
+    ],
+    "particle_scale_sublayers": [
+     1.0,
+     0.5,
+     0.25
+    ],
+    "rms_granularity": [
+     6.0,
+     6.0,
+     6.0
+    ],
+    "uniformity": [
+     0.97,
+     0.97,
+     0.97
+    ]
+   },
+   "halation": {
+    "halation_first_sigma_um": [
+     50.0,
+     50.0,
+     50.0
+    ],
+    "halation_strength": [
+     0.015,
+     0.015,
+     0.015
+    ]
+   },
+   "id": "kodak_2302",
+   "manufacturer_data": true,
+   "name": "Kodak Print Film 2302",
+   "negs_built": false,
+   "paper": true,
+   "positive": false,
+   "target_print": null
   }
- ]
+ ],
+ "saves": {
+  "changes": {
+   "camera.auto_exposure": [
+    "camera.auto_exposure",
+    false
+   ],
+   "camera.auto_exposure_method": [
+    "camera.auto_exposure_method",
+    "matrix"
+   ],
+   "camera.color_filter": [
+    "camera.color_filter",
+    "hoya_y2"
+   ],
+   "camera.diffusion_filter.active": [
+    "camera.diffusion_filter.active",
+    true
+   ],
+   "camera.diffusion_filter.bloom_intensity": [
+    "camera.diffusion_filter.bloom_intensity",
+    1.25
+   ],
+   "camera.diffusion_filter.bloom_size": [
+    "camera.diffusion_filter.bloom_size",
+    1.25
+   ],
+   "camera.diffusion_filter.core_intensity": [
+    "camera.diffusion_filter.core_intensity",
+    1.25
+   ],
+   "camera.diffusion_filter.core_size": [
+    "camera.diffusion_filter.core_size",
+    1.25
+   ],
+   "camera.diffusion_filter.filter_family": [
+    "camera.diffusion_filter.filter_family",
+    "cinebloom"
+   ],
+   "camera.diffusion_filter.halo_intensity": [
+    "camera.diffusion_filter.halo_intensity",
+    1.25
+   ],
+   "camera.diffusion_filter.halo_size": [
+    "camera.diffusion_filter.halo_size",
+    1.25
+   ],
+   "camera.diffusion_filter.halo_warmth": [
+    "camera.diffusion_filter.halo_warmth",
+    0.25
+   ],
+   "camera.diffusion_filter.spatial_scale": [
+    "camera.diffusion_filter.spatial_scale",
+    1.25
+   ],
+   "camera.diffusion_filter.strength": [
+    "camera.diffusion_filter.strength",
+    0.75
+   ],
+   "camera.exposure_compensation_ev": [
+    "camera.exposure_compensation_ev",
+    0.25
+   ],
+   "camera.film_format_mm": [
+    "camera.film_format_mm",
+    35.25
+   ],
+   "camera.lens_blur_um": [
+    "camera.lens_blur_um",
+    0.25
+   ],
+   "enlarger.c_filter_neutral": [
+    "enlarger.c_filter_neutral",
+    0.25
+   ],
+   "enlarger.diffusion_filter.active": [
+    "enlarger.diffusion_filter.active",
+    true
+   ],
+   "enlarger.diffusion_filter.bloom_intensity": [
+    "enlarger.diffusion_filter.bloom_intensity",
+    1.25
+   ],
+   "enlarger.diffusion_filter.bloom_size": [
+    "enlarger.diffusion_filter.bloom_size",
+    1.25
+   ],
+   "enlarger.diffusion_filter.core_intensity": [
+    "enlarger.diffusion_filter.core_intensity",
+    1.25
+   ],
+   "enlarger.diffusion_filter.core_size": [
+    "enlarger.diffusion_filter.core_size",
+    1.25
+   ],
+   "enlarger.diffusion_filter.filter_family": [
+    "enlarger.diffusion_filter.filter_family",
+    "cinebloom"
+   ],
+   "enlarger.diffusion_filter.halo_intensity": [
+    "enlarger.diffusion_filter.halo_intensity",
+    1.25
+   ],
+   "enlarger.diffusion_filter.halo_size": [
+    "enlarger.diffusion_filter.halo_size",
+    1.25
+   ],
+   "enlarger.diffusion_filter.halo_warmth": [
+    "enlarger.diffusion_filter.halo_warmth",
+    0.25
+   ],
+   "enlarger.diffusion_filter.spatial_scale": [
+    "enlarger.diffusion_filter.spatial_scale",
+    1.25
+   ],
+   "enlarger.diffusion_filter.strength": [
+    "enlarger.diffusion_filter.strength",
+    0.75
+   ],
+   "enlarger.illuminant": [
+    "enlarger.illuminant",
+    "D65"
+   ],
+   "enlarger.lens_blur": [
+    "enlarger.lens_blur",
+    0.25
+   ],
+   "enlarger.m_filter_neutral": [
+    "enlarger.m_filter_neutral",
+    65.25
+   ],
+   "enlarger.m_filter_shift": [
+    "enlarger.m_filter_shift",
+    0.25
+   ],
+   "enlarger.normalize_print_exposure": [
+    "enlarger.normalize_print_exposure",
+    false
+   ],
+   "enlarger.preflash_exposure": [
+    "enlarger.preflash_exposure",
+    0.25
+   ],
+   "enlarger.preflash_m_filter_shift": [
+    "enlarger.preflash_m_filter_shift",
+    0.25
+   ],
+   "enlarger.preflash_y_filter_shift": [
+    "enlarger.preflash_y_filter_shift",
+    0.25
+   ],
+   "enlarger.print_exposure": [
+    "enlarger.print_exposure",
+    1.25
+   ],
+   "enlarger.print_exposure_compensation": [
+    "enlarger.print_exposure_compensation",
+    false
+   ],
+   "enlarger.y_filter_neutral": [
+    "enlarger.y_filter_neutral",
+    55.25
+   ],
+   "enlarger.y_filter_shift": [
+    "enlarger.y_filter_shift",
+    0.25
+   ],
+   "film_render.base.active": [
+    "film_render.base.active",
+    false
+   ],
+   "film_render.base.cyan": [
+    "film_render.base.cyan",
+    1.25
+   ],
+   "film_render.base.magenta": [
+    "film_render.base.magenta",
+    1.25
+   ],
+   "film_render.base.scale": [
+    "film_render.base.scale",
+    1.25
+   ],
+   "film_render.base.tilt": [
+    "film_render.base.tilt",
+    0.25
+   ],
+   "film_render.base.yellow": [
+    "film_render.base.yellow",
+    1.25
+   ],
+   "film_render.density_curves_morph.active": [
+    "film_render.density_curves_morph.active",
+    true
+   ],
+   "film_render.density_curves_morph.developer_exhaustion": [
+    "film_render.density_curves_morph.developer_exhaustion",
+    0.25
+   ],
+   "film_render.density_curves_morph.gamma_factor": [
+    "film_render.density_curves_morph.gamma_factor",
+    1.25
+   ],
+   "film_render.density_curves_morph.gamma_factor_blue": [
+    "film_render.density_curves_morph.gamma_factor_blue",
+    1.25
+   ],
+   "film_render.density_curves_morph.gamma_factor_fast": [
+    "film_render.density_curves_morph.gamma_factor_fast",
+    1.25
+   ],
+   "film_render.density_curves_morph.gamma_factor_green": [
+    "film_render.density_curves_morph.gamma_factor_green",
+    1.25
+   ],
+   "film_render.density_curves_morph.gamma_factor_red": [
+    "film_render.density_curves_morph.gamma_factor_red",
+    1.25
+   ],
+   "film_render.density_curves_morph.gamma_factor_slow": [
+    "film_render.density_curves_morph.gamma_factor_slow",
+    1.25
+   ],
+   "film_render.development_time": [
+    "film_render.development_time",
+    9.25
+   ],
+   "film_render.dir_couplers.active": [
+    "film_render.dir_couplers.active",
+    false
+   ],
+   "film_render.dir_couplers.amount": [
+    "film_render.dir_couplers.amount",
+    1.25
+   ],
+   "film_render.dir_couplers.diffusion_size_um": [
+    "film_render.dir_couplers.diffusion_size_um",
+    20.25
+   ],
+   "film_render.dir_couplers.diffusion_tail_um": [
+    "film_render.dir_couplers.diffusion_tail_um",
+    200.25
+   ],
+   "film_render.dir_couplers.diffusion_tail_weight": [
+    "film_render.dir_couplers.diffusion_tail_weight",
+    0.28
+   ],
+   "film_render.dir_couplers.gamma_interlayer_b_to_rg.0": [
+    "film_render.dir_couplers.gamma_interlayer_b_to_rg",
+    [
+     0.4329,
+     0.1799
+    ]
+   ],
+   "film_render.dir_couplers.gamma_interlayer_b_to_rg.1": [
+    "film_render.dir_couplers.gamma_interlayer_b_to_rg",
+    [
+     0.1829,
+     0.4299
+    ]
+   ],
+   "film_render.dir_couplers.gamma_interlayer_g_to_rb.0": [
+    "film_render.dir_couplers.gamma_interlayer_g_to_rb",
+    [
+     0.4727,
+     0.434
+    ]
+   ],
+   "film_render.dir_couplers.gamma_interlayer_g_to_rb.1": [
+    "film_render.dir_couplers.gamma_interlayer_g_to_rb",
+    [
+     0.2227,
+     0.6839999999999999
+    ]
+   ],
+   "film_render.dir_couplers.gamma_interlayer_r_to_gb.0": [
+    "film_render.dir_couplers.gamma_interlayer_r_to_gb",
+    [
+     0.6532,
+     0.2488
+    ]
+   ],
+   "film_render.dir_couplers.gamma_interlayer_r_to_gb.1": [
+    "film_render.dir_couplers.gamma_interlayer_r_to_gb",
+    [
+     0.4032,
+     0.4988
+    ]
+   ],
+   "film_render.dir_couplers.gamma_samelayer_rgb.0": [
+    "film_render.dir_couplers.gamma_samelayer_rgb",
+    [
+     0.7659,
+     0.5934,
+     0.2829
+    ]
+   ],
+   "film_render.dir_couplers.gamma_samelayer_rgb.1": [
+    "film_render.dir_couplers.gamma_samelayer_rgb",
+    [
+     0.5159,
+     0.8434,
+     0.2829
+    ]
+   ],
+   "film_render.dir_couplers.gamma_samelayer_rgb.2": [
+    "film_render.dir_couplers.gamma_samelayer_rgb",
+    [
+     0.5159,
+     0.5934,
+     0.5328999999999999
+    ]
+   ],
+   "film_render.dir_couplers.inhibition_interlayer": [
+    "film_render.dir_couplers.inhibition_interlayer",
+    1.25
+   ],
+   "film_render.dir_couplers.inhibition_samelayer": [
+    "film_render.dir_couplers.inhibition_samelayer",
+    1.25
+   ],
+   "film_render.dir_couplers.langmuir_donor_k_rgb.0": [
+    "film_render.dir_couplers.langmuir_donor_k_rgb",
+    [
+     1.25,
+     1.0,
+     1.0
+    ]
+   ],
+   "film_render.dir_couplers.langmuir_donor_k_rgb.1": [
+    "film_render.dir_couplers.langmuir_donor_k_rgb",
+    [
+     1.0,
+     1.25,
+     1.0
+    ]
+   ],
+   "film_render.dir_couplers.langmuir_donor_k_rgb.2": [
+    "film_render.dir_couplers.langmuir_donor_k_rgb",
+    [
+     1.0,
+     1.0,
+     1.25
+    ]
+   ],
+   "film_render.dir_couplers.langmuir_receiver_k_rgb.0": [
+    "film_render.dir_couplers.langmuir_receiver_k_rgb",
+    [
+     1.25,
+     1.0,
+     1.0
+    ]
+   ],
+   "film_render.dir_couplers.langmuir_receiver_k_rgb.1": [
+    "film_render.dir_couplers.langmuir_receiver_k_rgb",
+    [
+     1.0,
+     1.25,
+     1.0
+    ]
+   ],
+   "film_render.dir_couplers.langmuir_receiver_k_rgb.2": [
+    "film_render.dir_couplers.langmuir_receiver_k_rgb",
+    [
+     1.0,
+     1.0,
+     1.25
+    ]
+   ],
+   "film_render.glare.active": [
+    "film_render.glare.active",
+    false
+   ],
+   "film_render.glare.blur": [
+    "film_render.glare.blur",
+    0.75
+   ],
+   "film_render.glare.percent": [
+    "film_render.glare.percent",
+    0.27999999932944775
+   ],
+   "film_render.glare.roughness": [
+    "film_render.glare.roughness",
+    0.949999988079071
+   ],
+   "film_render.grain.active": [
+    "film_render.grain.active",
+    false
+   ],
+   "film_render.grain.amount": [
+    "film_render.grain.amount",
+    1.25
+   ],
+   "film_render.grain.blur": [
+    "film_render.grain.blur",
+    1.1400000000000001
+   ],
+   "film_render.grain.blur_dye_clouds_um": [
+    "film_render.grain.blur_dye_clouds_um",
+    2.25
+   ],
+   "film_render.grain.clump_range": [
+    "film_render.grain.clump_range",
+    4.25
+   ],
+   "film_render.grain.clumping": [
+    "film_render.grain.clumping",
+    0.25
+   ],
+   "film_render.grain.density_min.0": [
+    "film_render.grain.density_min",
+    [
+     0.28,
+     0.03,
+     0.03
+    ]
+   ],
+   "film_render.grain.density_min.1": [
+    "film_render.grain.density_min",
+    [
+     0.03,
+     0.28,
+     0.03
+    ]
+   ],
+   "film_render.grain.density_min.2": [
+    "film_render.grain.density_min",
+    [
+     0.03,
+     0.03,
+     0.28
+    ]
+   ],
+   "film_render.grain.luma_grain": [
+    "film_render.grain.luma_grain",
+    0.25
+   ],
+   "film_render.grain.micro_structure.0": [
+    "film_render.grain.micro_structure",
+    [
+     0.45,
+     30.0
+    ]
+   ],
+   "film_render.grain.micro_structure.1": [
+    "film_render.grain.micro_structure",
+    [
+     0.2,
+     30.25
+    ]
+   ],
+   "film_render.grain.monochrome": [
+    "film_render.grain.monochrome",
+    true
+   ],
+   "film_render.grain.mult_usm_amount": [
+    "film_render.grain.mult_usm_amount",
+    1.75
+   ],
+   "film_render.grain.mult_usm_sigma": [
+    "film_render.grain.mult_usm_sigma",
+    0.95
+   ],
+   "film_render.grain.particle_scale_sublayers.0": [
+    "film_render.grain.particle_scale_sublayers",
+    [
+     1.25,
+     0.4,
+     0.25
+    ]
+   ],
+   "film_render.grain.particle_scale_sublayers.1": [
+    "film_render.grain.particle_scale_sublayers",
+    [
+     1.0,
+     0.65,
+     0.25
+    ]
+   ],
+   "film_render.grain.particle_scale_sublayers.2": [
+    "film_render.grain.particle_scale_sublayers",
+    [
+     1.0,
+     0.4,
+     0.5
+    ]
+   ],
+   "film_render.grain.rms_granularity.0": [
+    "film_render.grain.rms_granularity",
+    [
+     4.75,
+     4.5,
+     4.5
+    ]
+   ],
+   "film_render.grain.rms_granularity.1": [
+    "film_render.grain.rms_granularity",
+    [
+     4.5,
+     4.75,
+     4.5
+    ]
+   ],
+   "film_render.grain.rms_granularity.2": [
+    "film_render.grain.rms_granularity",
+    [
+     4.5,
+     4.5,
+     4.75
+    ]
+   ],
+   "film_render.grain.sparkle": [
+    "film_render.grain.sparkle",
+    0.25
+   ],
+   "film_render.grain.uniformity.0": [
+    "film_render.grain.uniformity",
+    [
+     1.22,
+     0.97,
+     0.97
+    ]
+   ],
+   "film_render.grain.uniformity.1": [
+    "film_render.grain.uniformity",
+    [
+     0.97,
+     1.22,
+     0.97
+    ]
+   ],
+   "film_render.grain.uniformity.2": [
+    "film_render.grain.uniformity",
+    [
+     0.97,
+     0.97,
+     1.22
+    ]
+   ],
+   "film_render.halation.active": [
+    "film_render.halation.active",
+    false
+   ],
+   "film_render.halation.boost_ev": [
+    "film_render.halation.boost_ev",
+    0.25
+   ],
+   "film_render.halation.boost_range": [
+    "film_render.halation.boost_range",
+    0.550000011920929
+   ],
+   "film_render.halation.halation_amount": [
+    "film_render.halation.halation_amount",
+    1.25
+   ],
+   "film_render.halation.halation_bounce_decay": [
+    "film_render.halation.halation_bounce_decay",
+    0.75
+   ],
+   "film_render.halation.halation_first_sigma_um.0": [
+    "film_render.halation.halation_first_sigma_um",
+    [
+     65.25,
+     65.0,
+     65.0
+    ]
+   ],
+   "film_render.halation.halation_first_sigma_um.1": [
+    "film_render.halation.halation_first_sigma_um",
+    [
+     65.0,
+     65.25,
+     65.0
+    ]
+   ],
+   "film_render.halation.halation_first_sigma_um.2": [
+    "film_render.halation.halation_first_sigma_um",
+    [
+     65.0,
+     65.0,
+     65.25
+    ]
+   ],
+   "film_render.halation.halation_n_bounces": [
+    "film_render.halation.halation_n_bounces",
+    4
+   ],
+   "film_render.halation.halation_renormalize": [
+    "film_render.halation.halation_renormalize",
+    false
+   ],
+   "film_render.halation.halation_spatial_scale": [
+    "film_render.halation.halation_spatial_scale",
+    1.25
+   ],
+   "film_render.halation.halation_strength.0": [
+    "film_render.halation.halation_strength",
+    [
+     0.265,
+     0.005,
+     0.0
+    ]
+   ],
+   "film_render.halation.halation_strength.1": [
+    "film_render.halation.halation_strength",
+    [
+     0.015,
+     0.255,
+     0.0
+    ]
+   ],
+   "film_render.halation.halation_strength.2": [
+    "film_render.halation.halation_strength",
+    [
+     0.015,
+     0.005,
+     0.25
+    ]
+   ],
+   "film_render.halation.protect_ev": [
+    "film_render.halation.protect_ev",
+    4.25
+   ],
+   "film_render.halation.scatter_amount": [
+    "film_render.halation.scatter_amount",
+    1.25
+   ],
+   "film_render.halation.scatter_core_um.0": [
+    "film_render.halation.scatter_core_um",
+    [
+     2.45,
+     2.0,
+     1.6
+    ]
+   ],
+   "film_render.halation.scatter_core_um.1": [
+    "film_render.halation.scatter_core_um",
+    [
+     2.2,
+     2.25,
+     1.6
+    ]
+   ],
+   "film_render.halation.scatter_core_um.2": [
+    "film_render.halation.scatter_core_um",
+    [
+     2.2,
+     2.0,
+     1.85
+    ]
+   ],
+   "film_render.halation.scatter_spatial_scale": [
+    "film_render.halation.scatter_spatial_scale",
+    1.25
+   ],
+   "film_render.halation.scatter_tail_um.0": [
+    "film_render.halation.scatter_tail_um",
+    [
+     9.55,
+     9.7,
+     9.1
+    ]
+   ],
+   "film_render.halation.scatter_tail_um.1": [
+    "film_render.halation.scatter_tail_um",
+    [
+     9.3,
+     9.95,
+     9.1
+    ]
+   ],
+   "film_render.halation.scatter_tail_um.2": [
+    "film_render.halation.scatter_tail_um",
+    [
+     9.3,
+     9.7,
+     9.35
+    ]
+   ],
+   "film_render.halation.scatter_tail_weight.0": [
+    "film_render.halation.scatter_tail_weight",
+    [
+     1.03,
+     0.65,
+     0.67
+    ]
+   ],
+   "film_render.halation.scatter_tail_weight.1": [
+    "film_render.halation.scatter_tail_weight",
+    [
+     0.78,
+     0.9,
+     0.67
+    ]
+   ],
+   "film_render.halation.scatter_tail_weight.2": [
+    "film_render.halation.scatter_tail_weight",
+    [
+     0.78,
+     0.65,
+     0.92
+    ]
+   ],
+   "io.input_gamut_compress.algorithm": [
+    "io.input_gamut_compress.algorithm",
+    "off"
+   ],
+   "io.input_gamut_compress.boundary": [
+    "io.input_gamut_compress.boundary",
+    "locus"
+   ],
+   "io.input_gamut_compress.center": [
+    "io.input_gamut_compress.center",
+    "reference"
+   ],
+   "io.input_gamut_compress.hull_detail": [
+    "io.input_gamut_compress.hull_detail",
+    5.25
+   ],
+   "io.input_gamut_compress.knee.0": [
+    "io.input_gamut_compress.knee",
+    [
+     1.0649999976158142,
+     1.0,
+     1.2000000476837158
+    ]
+   ],
+   "io.input_gamut_compress.knee.1": [
+    "io.input_gamut_compress.knee",
+    [
+     0.8149999976158142,
+     1.25,
+     1.2000000476837158
+    ]
+   ],
+   "io.input_gamut_compress.knee.2": [
+    "io.input_gamut_compress.knee",
+    [
+     0.8149999976158142,
+     1.0,
+     1.4500000476837158
+    ]
+   ],
+   "io.output_gamut_compress.algorithm": [
+    "io.output_gamut_compress.algorithm",
+    "aces_rgc"
+   ],
+   "io.output_gamut_compress.knee.0": [
+    "io.output_gamut_compress.knee",
+    [
+     1.199999988079071,
+     1.0,
+     1.600000023841858
+    ]
+   ],
+   "io.output_gamut_compress.knee.1": [
+    "io.output_gamut_compress.knee",
+    [
+     0.949999988079071,
+     1.25,
+     1.600000023841858
+    ]
+   ],
+   "io.output_gamut_compress.knee.2": [
+    "io.output_gamut_compress.knee",
+    [
+     0.949999988079071,
+     1.0,
+     1.850000023841858
+    ]
+   ],
+   "io.output_gamut_compress.lightness_compression.0": [
+    "io.output_gamut_compress.lightness_compression",
+    [
+     1.199999988079071,
+     1.0,
+     1.600000023841858
+    ]
+   ],
+   "io.output_gamut_compress.lightness_compression.1": [
+    "io.output_gamut_compress.lightness_compression",
+    [
+     0.949999988079071,
+     1.25,
+     1.600000023841858
+    ]
+   ],
+   "io.output_gamut_compress.lightness_compression.2": [
+    "io.output_gamut_compress.lightness_compression",
+    [
+     0.949999988079071,
+     1.0,
+     1.850000023841858
+    ]
+   ],
+   "io.raw_white_balance.mode": [
+    "io.raw_white_balance.mode",
+    "custom"
+   ],
+   "io.raw_white_balance.temperature": [
+    "io.raw_white_balance.temperature",
+    5500.25
+   ],
+   "io.raw_white_balance.tint": [
+    "io.raw_white_balance.tint",
+    1.25
+   ],
+   "lab_scan.auto": [
+    "lab_scan.auto",
+    "color"
+   ],
+   "lab_scan.contrast": [
+    "lab_scan.contrast",
+    0.25
+   ],
+   "lab_scan.highlights": [
+    "lab_scan.highlights",
+    0.25
+   ],
+   "lab_scan.hypertone": [
+    "lab_scan.hypertone",
+    0.5
+   ],
+   "lab_scan.keys.c": [
+    "lab_scan.keys.c",
+    0.25
+   ],
+   "lab_scan.keys.d": [
+    "lab_scan.keys.d",
+    0.25
+   ],
+   "lab_scan.keys.m": [
+    "lab_scan.keys.m",
+    0.25
+   ],
+   "lab_scan.keys.y": [
+    "lab_scan.keys.y",
+    0.25
+   ],
+   "lab_scan.midtone_contrast": [
+    "lab_scan.midtone_contrast",
+    0.25
+   ],
+   "lab_scan.shadows": [
+    "lab_scan.shadows",
+    0.25
+   ],
+   "lab_scan.tuning.black": [
+    "lab_scan.tuning.black",
+    0.5
+   ],
+   "lab_scan.tuning.blue_protect": [
+    "lab_scan.tuning.blue_protect",
+    0.5
+   ],
+   "lab_scan.tuning.gamma": [
+    "lab_scan.tuning.gamma",
+    0.5
+   ],
+   "lab_scan.tuning.highlight_desat": [
+    "lab_scan.tuning.highlight_desat",
+    0.5
+   ],
+   "lab_scan.tuning.highlight_tint": [
+    "lab_scan.tuning.highlight_tint",
+    [
+     0.1,
+     0,
+     -0.1
+    ]
+   ],
+   "lab_scan.tuning.midtone_tint": [
+    "lab_scan.tuning.midtone_tint",
+    [
+     0.1,
+     0,
+     -0.1
+    ]
+   ],
+   "lab_scan.tuning.sat_damping": [
+    "lab_scan.tuning.sat_damping",
+    0.5
+   ],
+   "lab_scan.tuning.sat_in_film": [
+    "lab_scan.tuning.sat_in_film",
+    false
+   ],
+   "lab_scan.tuning.saturation": [
+    "lab_scan.tuning.saturation",
+    0.5
+   ],
+   "lab_scan.tuning.shadow_desat": [
+    "lab_scan.tuning.shadow_desat",
+    0.5
+   ],
+   "lab_scan.tuning.shadow_tint": [
+    "lab_scan.tuning.shadow_tint",
+    [
+     0.1,
+     0,
+     -0.1
+    ]
+   ],
+   "lab_scan.tuning.shoulder": [
+    "lab_scan.tuning.shoulder",
+    0.5
+   ],
+   "lab_scan.tuning.skin_protect": [
+    "lab_scan.tuning.skin_protect",
+    0.5
+   ],
+   "lab_scan.tuning.toe": [
+    "lab_scan.tuning.toe",
+    0.5
+   ],
+   "lab_scan.tuning.white": [
+    "lab_scan.tuning.white",
+    0.5
+   ],
+   "prep.color_boost": [
+    "prep.color_boost",
+    0.25
+   ],
+   "prep.contrast": [
+    "prep.contrast",
+    0.25
+   ],
+   "prep.gain": [
+    "prep.gain",
+    0.25
+   ],
+   "prep.highlights": [
+    "prep.highlights",
+    0.25
+   ],
+   "prep.lift": [
+    "prep.lift",
+    0.25
+   ],
+   "prep.midtone_detail": [
+    "prep.midtone_detail",
+    0.25
+   ],
+   "prep.saturation": [
+    "prep.saturation",
+    0.25
+   ],
+   "prep.shadows": [
+    "prep.shadows",
+    0.25
+   ],
+   "print_render.base.active": [
+    "print_render.base.active",
+    false
+   ],
+   "print_render.base.cyan": [
+    "print_render.base.cyan",
+    1.25
+   ],
+   "print_render.base.magenta": [
+    "print_render.base.magenta",
+    1.25
+   ],
+   "print_render.base.scale": [
+    "print_render.base.scale",
+    1.25
+   ],
+   "print_render.base.yellow": [
+    "print_render.base.yellow",
+    1.25
+   ],
+   "print_render.density_curves_morph.active": [
+    "print_render.density_curves_morph.active",
+    true
+   ],
+   "print_render.density_curves_morph.developer_exhaustion": [
+    "print_render.density_curves_morph.developer_exhaustion",
+    0.25
+   ],
+   "print_render.density_curves_morph.gamma_factor": [
+    "print_render.density_curves_morph.gamma_factor",
+    1.25
+   ],
+   "print_render.density_curves_morph.gamma_factor_blue": [
+    "print_render.density_curves_morph.gamma_factor_blue",
+    1.25
+   ],
+   "print_render.density_curves_morph.gamma_factor_fast": [
+    "print_render.density_curves_morph.gamma_factor_fast",
+    1.25
+   ],
+   "print_render.density_curves_morph.gamma_factor_green": [
+    "print_render.density_curves_morph.gamma_factor_green",
+    1.25
+   ],
+   "print_render.density_curves_morph.gamma_factor_red": [
+    "print_render.density_curves_morph.gamma_factor_red",
+    1.25
+   ],
+   "print_render.density_curves_morph.gamma_factor_slow": [
+    "print_render.density_curves_morph.gamma_factor_slow",
+    1.25
+   ],
+   "print_render.development_time": [
+    "print_render.development_time",
+    9.25
+   ],
+   "print_render.glare.active": [
+    "print_render.glare.active",
+    false
+   ],
+   "print_render.glare.blur": [
+    "print_render.glare.blur",
+    0.75
+   ],
+   "print_render.glare.percent": [
+    "print_render.glare.percent",
+    0.27999999932944775
+   ],
+   "print_render.glare.roughness": [
+    "print_render.glare.roughness",
+    0.949999988079071
+   ],
+   "scanner.black_correction": [
+    "scanner.black_correction",
+    true
+   ],
+   "scanner.black_level": [
+    "scanner.black_level",
+    0.2599999997764826
+   ],
+   "scanner.chroma_noise_radius_um": [
+    "scanner.chroma_noise_radius_um",
+    40.25
+   ],
+   "scanner.chroma_noise_reduction": [
+    "scanner.chroma_noise_reduction",
+    0.25
+   ],
+   "scanner.lens_blur": [
+    "scanner.lens_blur",
+    0.25
+   ],
+   "scanner.unsharp_mask.0": [
+    "scanner.unsharp_mask",
+    [
+     0.949999988079071,
+     0.699999988079071
+    ]
+   ],
+   "scanner.unsharp_mask.1": [
+    "scanner.unsharp_mask",
+    [
+     0.699999988079071,
+     0.949999988079071
+    ]
+   ],
+   "scanner.white_correction": [
+    "scanner.white_correction",
+    true
+   ],
+   "scanner.white_level": [
+    "scanner.white_level",
+    1.2300000190734863
+   ],
+   "settings.apply_hanatos2025_adaptation_surface": [
+    "settings.apply_hanatos2025_adaptation_surface",
+    true
+   ],
+   "settings.apply_hanatos2025_adaptation_window": [
+    "settings.apply_hanatos2025_adaptation_window",
+    false
+   ],
+   "settings.rgb_to_raw_method": [
+    "settings.rgb_to_raw_method",
+    "mallett2019"
+   ],
+   "settings.spectral_gaussian_blur": [
+    "settings.spectral_gaussian_blur",
+    0.25
+   ],
+   "settings.use_cat16": [
+    "settings.use_cat16",
+    false
+   ],
+   "vignette.amount": [
+    "vignette.amount",
+    0.25
+   ],
+   "vignette.feather": [
+    "vignette.feather",
+    50.25
+   ],
+   "vignette.midpoint": [
+    "vignette.midpoint",
+    50.25
+   ],
+   "vignette.roundness": [
+    "vignette.roundness",
+    0.25
+   ]
+  },
+  "photographs": [
+   {
+    "base": {},
+    "film": "kodak_portra_400",
+    "own": {
+     "film_render.dir_couplers.gamma_interlayer_b_to_rg as the film's": [
+      "film_render.dir_couplers.gamma_interlayer_b_to_rg",
+      [
+       0.1829,
+       0.1799
+      ]
+     ],
+     "film_render.dir_couplers.gamma_interlayer_g_to_rb as the film's": [
+      "film_render.dir_couplers.gamma_interlayer_g_to_rb",
+      [
+       0.2227,
+       0.434
+      ]
+     ],
+     "film_render.dir_couplers.gamma_interlayer_r_to_gb as the film's": [
+      "film_render.dir_couplers.gamma_interlayer_r_to_gb",
+      [
+       0.4032,
+       0.2488
+      ]
+     ],
+     "film_render.dir_couplers.gamma_samelayer_rgb as the film's": [
+      "film_render.dir_couplers.gamma_samelayer_rgb",
+      [
+       0.5159,
+       0.5934,
+       0.2829
+      ]
+     ],
+     "film_render.grain.density_min as the film's": [
+      "film_render.grain.density_min",
+      [
+       0.03,
+       0.03,
+       0.03
+      ]
+     ],
+     "film_render.grain.particle_scale_sublayers as the film's": [
+      "film_render.grain.particle_scale_sublayers",
+      [
+       1.0,
+       0.4,
+       0.25
+      ]
+     ],
+     "film_render.grain.rms_granularity as the film's": [
+      "film_render.grain.rms_granularity",
+      [
+       4.5,
+       4.5,
+       4.5
+      ]
+     ],
+     "film_render.grain.uniformity as the film's": [
+      "film_render.grain.uniformity",
+      [
+       0.97,
+       0.97,
+       0.97
+      ]
+     ],
+     "film_render.halation.halation_first_sigma_um as the film's": [
+      "film_render.halation.halation_first_sigma_um",
+      [
+       65.0,
+       65.0,
+       65.0
+      ]
+     ],
+     "film_render.halation.halation_strength as the film's": [
+      "film_render.halation.halation_strength",
+      [
+       0.015,
+       0.005,
+       0.0
+      ]
+     ]
+    },
+    "paper": "kodak_portra_endura",
+    "unsaved": [
+     "enlarger.c_filter_neutral",
+     "enlarger.lens_blur",
+     "enlarger.m_filter_neutral",
+     "enlarger.normalize_print_exposure",
+     "enlarger.y_filter_neutral",
+     "film_render.dir_couplers.gamma_interlayer_b_to_rg as the film's",
+     "film_render.dir_couplers.gamma_interlayer_g_to_rb as the film's",
+     "film_render.dir_couplers.gamma_interlayer_r_to_gb as the film's",
+     "film_render.dir_couplers.gamma_samelayer_rgb as the film's",
+     "film_render.glare.active",
+     "film_render.glare.blur",
+     "film_render.glare.percent",
+     "film_render.glare.roughness",
+     "film_render.grain.density_min as the film's",
+     "film_render.grain.monochrome",
+     "film_render.grain.particle_scale_sublayers as the film's",
+     "film_render.grain.rms_granularity as the film's",
+     "film_render.grain.uniformity as the film's",
+     "film_render.halation.halation_first_sigma_um as the film's",
+     "film_render.halation.halation_strength as the film's",
+     "io.input_gamut_compress.center",
+     "lab_scan.auto",
+     "lab_scan.contrast",
+     "lab_scan.highlights",
+     "lab_scan.hypertone",
+     "lab_scan.keys.c",
+     "lab_scan.keys.d",
+     "lab_scan.keys.m",
+     "lab_scan.keys.y",
+     "lab_scan.midtone_contrast",
+     "lab_scan.shadows",
+     "lab_scan.tuning.black",
+     "lab_scan.tuning.blue_protect",
+     "lab_scan.tuning.gamma",
+     "lab_scan.tuning.highlight_desat",
+     "lab_scan.tuning.highlight_tint",
+     "lab_scan.tuning.midtone_tint",
+     "lab_scan.tuning.sat_damping",
+     "lab_scan.tuning.sat_in_film",
+     "lab_scan.tuning.saturation",
+     "lab_scan.tuning.shadow_desat",
+     "lab_scan.tuning.shadow_tint",
+     "lab_scan.tuning.shoulder",
+     "lab_scan.tuning.skin_protect",
+     "lab_scan.tuning.toe",
+     "lab_scan.tuning.white",
+     "vignette.feather",
+     "vignette.midpoint",
+     "vignette.roundness"
+    ]
+   },
+   {
+    "base": {
+     "lab_scan.active": true,
+     "vignette.amount": -30
+    },
+    "film": "kodak_portra_400",
+    "own": {
+     "film_render.dir_couplers.gamma_interlayer_b_to_rg as the film's": [
+      "film_render.dir_couplers.gamma_interlayer_b_to_rg",
+      [
+       0.1829,
+       0.1799
+      ]
+     ],
+     "film_render.dir_couplers.gamma_interlayer_g_to_rb as the film's": [
+      "film_render.dir_couplers.gamma_interlayer_g_to_rb",
+      [
+       0.2227,
+       0.434
+      ]
+     ],
+     "film_render.dir_couplers.gamma_interlayer_r_to_gb as the film's": [
+      "film_render.dir_couplers.gamma_interlayer_r_to_gb",
+      [
+       0.4032,
+       0.2488
+      ]
+     ],
+     "film_render.dir_couplers.gamma_samelayer_rgb as the film's": [
+      "film_render.dir_couplers.gamma_samelayer_rgb",
+      [
+       0.5159,
+       0.5934,
+       0.2829
+      ]
+     ],
+     "film_render.grain.density_min as the film's": [
+      "film_render.grain.density_min",
+      [
+       0.03,
+       0.03,
+       0.03
+      ]
+     ],
+     "film_render.grain.particle_scale_sublayers as the film's": [
+      "film_render.grain.particle_scale_sublayers",
+      [
+       1.0,
+       0.4,
+       0.25
+      ]
+     ],
+     "film_render.grain.rms_granularity as the film's": [
+      "film_render.grain.rms_granularity",
+      [
+       4.5,
+       4.5,
+       4.5
+      ]
+     ],
+     "film_render.grain.uniformity as the film's": [
+      "film_render.grain.uniformity",
+      [
+       0.97,
+       0.97,
+       0.97
+      ]
+     ],
+     "film_render.halation.halation_first_sigma_um as the film's": [
+      "film_render.halation.halation_first_sigma_um",
+      [
+       65.0,
+       65.0,
+       65.0
+      ]
+     ],
+     "film_render.halation.halation_strength as the film's": [
+      "film_render.halation.halation_strength",
+      [
+       0.015,
+       0.005,
+       0.0
+      ]
+     ]
+    },
+    "paper": "kodak_portra_endura",
+    "unsaved": [
+     "enlarger.c_filter_neutral",
+     "enlarger.lens_blur",
+     "enlarger.m_filter_neutral",
+     "enlarger.normalize_print_exposure",
+     "enlarger.y_filter_neutral",
+     "film_render.dir_couplers.gamma_interlayer_b_to_rg as the film's",
+     "film_render.dir_couplers.gamma_interlayer_g_to_rb as the film's",
+     "film_render.dir_couplers.gamma_interlayer_r_to_gb as the film's",
+     "film_render.dir_couplers.gamma_samelayer_rgb as the film's",
+     "film_render.glare.active",
+     "film_render.glare.blur",
+     "film_render.glare.percent",
+     "film_render.glare.roughness",
+     "film_render.grain.density_min as the film's",
+     "film_render.grain.monochrome",
+     "film_render.grain.particle_scale_sublayers as the film's",
+     "film_render.grain.rms_granularity as the film's",
+     "film_render.grain.uniformity as the film's",
+     "film_render.halation.halation_first_sigma_um as the film's",
+     "film_render.halation.halation_strength as the film's",
+     "io.input_gamut_compress.center"
+    ]
+   },
+   {
+    "base": {
+     "lab_scan.active": true
+    },
+    "film": "ilford_hp5_plus",
+    "own": {
+     "film_render.development_time as the stock's": [
+      "film_render.development_time",
+      6.5
+     ],
+     "film_render.dir_couplers.gamma_interlayer_b_to_rg as the film's": [
+      "film_render.dir_couplers.gamma_interlayer_b_to_rg",
+      [
+       0.0,
+       0.0
+      ]
+     ],
+     "film_render.dir_couplers.gamma_interlayer_g_to_rb as the film's": [
+      "film_render.dir_couplers.gamma_interlayer_g_to_rb",
+      [
+       0.0,
+       0.0
+      ]
+     ],
+     "film_render.dir_couplers.gamma_interlayer_r_to_gb as the film's": [
+      "film_render.dir_couplers.gamma_interlayer_r_to_gb",
+      [
+       0.0,
+       0.0
+      ]
+     ],
+     "film_render.dir_couplers.gamma_samelayer_rgb as the film's": [
+      "film_render.dir_couplers.gamma_samelayer_rgb",
+      [
+       0.5159,
+       0.5159,
+       0.5159
+      ]
+     ],
+     "film_render.grain.density_min as the film's": [
+      "film_render.grain.density_min",
+      [
+       0.01,
+       0.01,
+       0.01
+      ]
+     ],
+     "film_render.grain.particle_scale_sublayers as the film's": [
+      "film_render.grain.particle_scale_sublayers",
+      [
+       1.0,
+       0.4,
+       0.25
+      ]
+     ],
+     "film_render.grain.rms_granularity as the film's": [
+      "film_render.grain.rms_granularity",
+      [
+       16.0,
+       16.0,
+       16.0
+      ]
+     ],
+     "film_render.grain.uniformity as the film's": [
+      "film_render.grain.uniformity",
+      [
+       0.6,
+       0.6,
+       0.6
+      ]
+     ],
+     "film_render.halation.halation_first_sigma_um as the film's": [
+      "film_render.halation.halation_first_sigma_um",
+      [
+       65.0,
+       65.0,
+       65.0
+      ]
+     ],
+     "film_render.halation.halation_strength as the film's": [
+      "film_render.halation.halation_strength",
+      [
+       0.015,
+       0.015,
+       0.015
+      ]
+     ],
+     "print_render.development_time as the stock's": [
+      "print_render.development_time",
+      5.0
+     ]
+    },
+    "paper": "kodak_2302",
+    "unsaved": [
+     "enlarger.c_filter_neutral",
+     "enlarger.lens_blur",
+     "enlarger.m_filter_neutral",
+     "enlarger.normalize_print_exposure",
+     "enlarger.y_filter_neutral",
+     "film_render.development_time as the stock's",
+     "film_render.dir_couplers.gamma_interlayer_b_to_rg as the film's",
+     "film_render.dir_couplers.gamma_interlayer_g_to_rb as the film's",
+     "film_render.dir_couplers.gamma_interlayer_r_to_gb as the film's",
+     "film_render.dir_couplers.gamma_samelayer_rgb as the film's",
+     "film_render.glare.active",
+     "film_render.glare.blur",
+     "film_render.glare.percent",
+     "film_render.glare.roughness",
+     "film_render.grain.density_min as the film's",
+     "film_render.grain.monochrome",
+     "film_render.grain.particle_scale_sublayers as the film's",
+     "film_render.grain.rms_granularity as the film's",
+     "film_render.grain.uniformity as the film's",
+     "film_render.halation.halation_first_sigma_um as the film's",
+     "film_render.halation.halation_strength as the film's",
+     "io.input_gamut_compress.center",
+     "lab_scan.tuning.blue_protect",
+     "lab_scan.tuning.highlight_desat",
+     "lab_scan.tuning.highlight_tint",
+     "lab_scan.tuning.midtone_tint",
+     "lab_scan.tuning.sat_damping",
+     "lab_scan.tuning.sat_in_film",
+     "lab_scan.tuning.saturation",
+     "lab_scan.tuning.shadow_desat",
+     "lab_scan.tuning.shadow_tint",
+     "lab_scan.tuning.skin_protect",
+     "print_render.development_time as the stock's",
+     "vignette.feather",
+     "vignette.midpoint",
+     "vignette.roundness"
+    ]
+   },
+   {
+    "base": {
+     "workflow.route": "input > convert-film > print > scan"
+    },
+    "film": "kodak_portra_400",
+    "own": {
+     "film_render.dir_couplers.gamma_interlayer_b_to_rg as the film's": [
+      "film_render.dir_couplers.gamma_interlayer_b_to_rg",
+      [
+       0.1829,
+       0.1799
+      ]
+     ],
+     "film_render.dir_couplers.gamma_interlayer_g_to_rb as the film's": [
+      "film_render.dir_couplers.gamma_interlayer_g_to_rb",
+      [
+       0.2227,
+       0.434
+      ]
+     ],
+     "film_render.dir_couplers.gamma_interlayer_r_to_gb as the film's": [
+      "film_render.dir_couplers.gamma_interlayer_r_to_gb",
+      [
+       0.4032,
+       0.2488
+      ]
+     ],
+     "film_render.dir_couplers.gamma_samelayer_rgb as the film's": [
+      "film_render.dir_couplers.gamma_samelayer_rgb",
+      [
+       0.5159,
+       0.5934,
+       0.2829
+      ]
+     ],
+     "film_render.grain.density_min as the film's": [
+      "film_render.grain.density_min",
+      [
+       0.03,
+       0.03,
+       0.03
+      ]
+     ],
+     "film_render.grain.particle_scale_sublayers as the film's": [
+      "film_render.grain.particle_scale_sublayers",
+      [
+       1.0,
+       0.4,
+       0.25
+      ]
+     ],
+     "film_render.grain.rms_granularity as the film's": [
+      "film_render.grain.rms_granularity",
+      [
+       4.5,
+       4.5,
+       4.5
+      ]
+     ],
+     "film_render.grain.uniformity as the film's": [
+      "film_render.grain.uniformity",
+      [
+       0.97,
+       0.97,
+       0.97
+      ]
+     ],
+     "film_render.halation.halation_first_sigma_um as the film's": [
+      "film_render.halation.halation_first_sigma_um",
+      [
+       65.0,
+       65.0,
+       65.0
+      ]
+     ],
+     "film_render.halation.halation_strength as the film's": [
+      "film_render.halation.halation_strength",
+      [
+       0.015,
+       0.005,
+       0.0
+      ]
+     ]
+    },
+    "paper": "kodak_portra_endura",
+    "unsaved": [
+     "enlarger.c_filter_neutral",
+     "enlarger.lens_blur",
+     "enlarger.m_filter_neutral",
+     "enlarger.m_filter_shift",
+     "enlarger.normalize_print_exposure",
+     "enlarger.print_exposure",
+     "enlarger.y_filter_neutral",
+     "enlarger.y_filter_shift",
+     "film_render.base.active",
+     "film_render.base.cyan",
+     "film_render.base.magenta",
+     "film_render.base.scale",
+     "film_render.base.tilt",
+     "film_render.base.yellow",
+     "film_render.dir_couplers.gamma_interlayer_b_to_rg as the film's",
+     "film_render.dir_couplers.gamma_interlayer_g_to_rb as the film's",
+     "film_render.dir_couplers.gamma_interlayer_r_to_gb as the film's",
+     "film_render.dir_couplers.gamma_samelayer_rgb as the film's",
+     "film_render.glare.active",
+     "film_render.glare.blur",
+     "film_render.glare.percent",
+     "film_render.glare.roughness",
+     "film_render.grain.density_min as the film's",
+     "film_render.grain.monochrome",
+     "film_render.grain.particle_scale_sublayers as the film's",
+     "film_render.grain.rms_granularity as the film's",
+     "film_render.grain.uniformity as the film's",
+     "film_render.halation.halation_first_sigma_um as the film's",
+     "film_render.halation.halation_strength as the film's",
+     "io.input_gamut_compress.center",
+     "io.raw_white_balance.mode",
+     "io.raw_white_balance.temperature",
+     "io.raw_white_balance.tint",
+     "lab_scan.auto",
+     "lab_scan.contrast",
+     "lab_scan.highlights",
+     "lab_scan.hypertone",
+     "lab_scan.keys.c",
+     "lab_scan.keys.d",
+     "lab_scan.keys.m",
+     "lab_scan.keys.y",
+     "lab_scan.midtone_contrast",
+     "lab_scan.shadows",
+     "lab_scan.tuning.black",
+     "lab_scan.tuning.blue_protect",
+     "lab_scan.tuning.gamma",
+     "lab_scan.tuning.highlight_desat",
+     "lab_scan.tuning.highlight_tint",
+     "lab_scan.tuning.midtone_tint",
+     "lab_scan.tuning.sat_damping",
+     "lab_scan.tuning.sat_in_film",
+     "lab_scan.tuning.saturation",
+     "lab_scan.tuning.shadow_desat",
+     "lab_scan.tuning.shadow_tint",
+     "lab_scan.tuning.shoulder",
+     "lab_scan.tuning.skin_protect",
+     "lab_scan.tuning.toe",
+     "lab_scan.tuning.white",
+     "prep.color_boost",
+     "prep.contrast",
+     "prep.gain",
+     "prep.highlights",
+     "prep.lift",
+     "prep.midtone_detail",
+     "prep.saturation",
+     "prep.shadows",
+     "vignette.feather",
+     "vignette.midpoint",
+     "vignette.roundness"
+    ]
+   }
+  ]
+ }
 }
