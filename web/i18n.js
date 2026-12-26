@@ -9,7 +9,7 @@
 // web/checks/i18n.test.mjs checks every key against them.
 window.NEGS_I18N = (function () {
   // Languages with a dictionary in web/locales/, and their fallbacks.
-  const LANGS = { "zh-CN": "en" };
+  const LANGS = { "zh-CN": "en", cs: "en" };
   // The Settings switch keeps its choice as remember() writes it (JSON); a
   // hand-set raw string works too.
   let saved = null;
@@ -35,7 +35,7 @@ window.NEGS_I18N = (function () {
     try { history.replaceState(history.state, "", url.pathname + url.search + url.hash); } catch {}
   }
   const nav = (navigator.languages?.[0] ?? navigator.language ?? "en").toLowerCase();
-  const wanted = saved ?? (nav.startsWith("zh") ? "zh-CN" : "en");
+  const wanted = saved ?? (nav.startsWith("zh") ? "zh-CN" : nav.startsWith("cs") ? "cs" : "en");
   const lang = known(wanted) ? wanted : "en";
   const state = { lang, dict: null };
   // The website in each language, for the wordmark's link back to it.
