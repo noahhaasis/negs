@@ -1,9 +1,13 @@
 package dev.negs.app.ui
 
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.HapticFeedbackConstants
 import android.view.Surface
+import android.view.View
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -85,6 +89,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -128,6 +133,7 @@ fun CameraScreen(
     onCaptured: (CapturedPhoto) -> Unit,
 ) {
     val context = LocalContext.current
+    val hapticView = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val configuration = LocalConfiguration.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -296,6 +302,7 @@ fun CameraScreen(
             switchZoomingIn = (prev == null) || (next.equiv35mm >= prev.equiv35mm)
             switchingLabel = "${next.focalLabel} · ${next.zoomLabel}"
             isSwitchingLens = true
+            cameraHapticDetent(hapticView)
             renderer.notifyLensSwitching()
             selectedBackIdx = idx
         }
@@ -311,17 +318,20 @@ fun CameraScreen(
         switchZoomingIn = false
         switchingLabel = nextLens?.focalLabel ?: ""
         isSwitchingLens = true
+        cameraHapticDetent(hapticView)
         renderer.notifyLensSwitching()
         facing = nextFacing
     }
 
     val fireShutter = {
         if (!capturing && activeLens != null) {
+            cameraHapticDetent(hapticView)
             shutterFlash = true
             controller.capture(
                 saveToGallery = editor.cameraSaveToGallery,
                 onSaved = { shot ->
                     mainHandler.post {
+                        cameraHapticConfirm(hapticView)
                         lastShot = shot
                         if (editor.cameraQuickShoot) {
                             quickShotCount += 1
@@ -332,7 +342,10 @@ fun CameraScreen(
                     }
                 },
                 onError = { err ->
-                    mainHandler.post { shotMessage = err }
+                    mainHandler.post {
+                        cameraHapticReject(hapticView)
+                        shotMessage = err
+                    }
                 },
             )
         }
@@ -526,14 +539,22 @@ fun CameraScreen(
                     FormatPill(
                         activeLens = activeLens,
                         effectiveFormat = effectiveFormat,
-                        onClick = { editor.chooseCameraPreferRaw(!editor.cameraPreferRaw) },
+                        onClick = {
+                            val next = !editor.cameraPreferRaw
+                            cameraHapticToggle(hapticView, next)
+                            editor.chooseCameraPreferRaw(next)
+                        },
                     )
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (activeLens?.hasFlash == true && !exposure.manual) {
-                            FlashButton(flashMode, cycleFlash)
+                            FlashButton(flashMode) { cameraHapticTick(hapticView); cycleFlash() }
                         }
-                        GridButton(editor.cameraGrid, cycleGrid)
-                        LutButton(editor.cameraLiveLut) { editor.chooseCameraLiveLut(!editor.cameraLiveLut) }
+                        GridButton(editor.cameraGrid) { cameraHapticTick(hapticView); cycleGrid() }
+                        LutButton(editor.cameraLiveLut) {
+                            val next = !editor.cameraLiveLut
+                            cameraHapticToggle(hapticView, next)
+                            editor.chooseCameraLiveLut(next)
+                        }
                         CameraOptionsButton(
                             editor = editor,
                             expanded = optionsMenu,
@@ -601,7 +622,11 @@ fun CameraScreen(
                                         lens = lens,
                                         exposure = exposure,
                                         focusPeaking = editor.cameraFocusPeaking,
-                                        onToggleFocusPeaking = { editor.chooseCameraFocusPeaking(!editor.cameraFocusPeaking) },
+                                        onToggleFocusPeaking = {
+                                            val next = !editor.cameraFocusPeaking
+                                            cameraHapticToggle(hapticView, next)
+                                            editor.chooseCameraFocusPeaking(next)
+                                        },
                                     ) { next ->
                                         exposure = next
                                         controller.updateExposure(next)
@@ -647,7 +672,9 @@ fun CameraScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             IconButton(
                                 onClick = {
-                                    showLandscapeFilms = !showLandscapeFilms
+                                    val next = !showLandscapeFilms
+                                    cameraHapticToggle(hapticView, next)
+                                    showLandscapeFilms = next
                                     if (showLandscapeFilms) showProControls = false
                                 },
                                 modifier = Modifier
@@ -693,7 +720,9 @@ fun CameraScreen(
                             )
                             IconButton(
                                 onClick = {
-                                    showProControls = !showProControls
+                                    val next = !showProControls
+                                    cameraHapticToggle(hapticView, next)
+                                    showProControls = next
                                     if (showProControls) showLandscapeFilms = false
                                 },
                                 modifier = Modifier
@@ -735,14 +764,22 @@ fun CameraScreen(
                     FormatPill(
                         activeLens = activeLens,
                         effectiveFormat = effectiveFormat,
-                        onClick = { editor.chooseCameraPreferRaw(!editor.cameraPreferRaw) },
+                        onClick = {
+                            val next = !editor.cameraPreferRaw
+                            cameraHapticToggle(hapticView, next)
+                            editor.chooseCameraPreferRaw(next)
+                        },
                     )
                     Spacer(Modifier.weight(1f))
                     if (activeLens?.hasFlash == true && !exposure.manual) {
-                        FlashButton(flashMode, cycleFlash)
+                        FlashButton(flashMode) { cameraHapticTick(hapticView); cycleFlash() }
                     }
-                    GridButton(editor.cameraGrid, cycleGrid)
-                    LutButton(editor.cameraLiveLut) { editor.chooseCameraLiveLut(!editor.cameraLiveLut) }
+                    GridButton(editor.cameraGrid) { cameraHapticTick(hapticView); cycleGrid() }
+                    LutButton(editor.cameraLiveLut) {
+                        val next = !editor.cameraLiveLut
+                        cameraHapticToggle(hapticView, next)
+                        editor.chooseCameraLiveLut(next)
+                    }
                     CameraOptionsButton(
                         editor = editor,
                         expanded = optionsMenu,
@@ -793,7 +830,11 @@ fun CameraScreen(
                             lens = lens,
                             exposure = exposure,
                             focusPeaking = editor.cameraFocusPeaking,
-                            onToggleFocusPeaking = { editor.chooseCameraFocusPeaking(!editor.cameraFocusPeaking) },
+                            onToggleFocusPeaking = {
+                                val next = !editor.cameraFocusPeaking
+                                cameraHapticToggle(hapticView, next)
+                                editor.chooseCameraFocusPeaking(next)
+                            },
                             onChange = { next ->
                                 exposure = next
                                 controller.updateExposure(next)
@@ -847,7 +888,11 @@ fun CameraScreen(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         IconButton(
-                            onClick = { showProControls = !showProControls },
+                            onClick = {
+                                val next = !showProControls
+                                cameraHapticToggle(hapticView, next)
+                                showProControls = next
+                            },
                             modifier = Modifier
                                 .size(40.dp)
                                 .clip(CircleShape)
@@ -1120,6 +1165,7 @@ private fun FilmStrip(
     selectedId: String,
     onSelect: (String) -> Unit,
 ) {
+    val hapticView = LocalView.current
     Row(
         Modifier
             .fillMaxWidth()
@@ -1132,7 +1178,10 @@ private fun FilmStrip(
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = if (selected) Palette.accent else Palette.field.copy(alpha = 0.75f),
-                modifier = Modifier.clickable { onSelect(stock.id) },
+                modifier = Modifier.clickable {
+                    if (!selected) cameraHapticTick(hapticView)
+                    onSelect(stock.id)
+                },
             ) {
                 Text(
                     text = stock.name,
@@ -1207,6 +1256,7 @@ private fun ProControlsPanel(
                 valueText = ExposureMath.formatEv(ev),
                 value = exposure.evSteps.toFloat(),
                 range = lens.aeCompMin.toFloat()..lens.aeCompMax.toFloat(),
+                detent = 0f,
                 colors = colors,
                 onValueChange = { onChange(exposure.copy(evSteps = it.roundToInt())) },
             )
@@ -1217,6 +1267,7 @@ private fun ProControlsPanel(
                 valueText = "${exposure.iso}",
                 value = isoT,
                 range = 0f..1f,
+                detent = null,
                 colors = colors,
                 onValueChange = {
                     onChange(exposure.copy(iso = ExposureMath.sliderToIso(it, lens.minIso, lens.maxIso)))
@@ -1228,6 +1279,7 @@ private fun ProControlsPanel(
                 valueText = ExposureMath.formatShutter(exposure.shutterNs),
                 value = shutterT,
                 range = 0f..1f,
+                detent = null,
                 colors = colors,
                 onValueChange = {
                     onChange(exposure.copy(shutterNs = ExposureMath.sliderToShutter(it, lens.minExposureNs, lens.maxExposureNs)))
@@ -1241,6 +1293,7 @@ private fun ProControlsPanel(
                 valueText = ExposureMath.formatFocusDistance(exposure.focusDistance),
                 value = exposure.focusDistance,
                 range = 0f..lens.minFocusDistance,
+                detent = 0f,
                 colors = colors,
                 onValueChange = { onChange(exposure.copy(focusDistance = it)) },
             )
@@ -1250,10 +1303,14 @@ private fun ProControlsPanel(
 
 @Composable
 private fun ModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val hapticView = LocalView.current
     Surface(
         shape = RoundedCornerShape(6.dp),
         color = if (selected) Palette.accent else Palette.field,
-        modifier = Modifier.clickable(onClick = onClick),
+        modifier = Modifier.clickable {
+            cameraHapticTick(hapticView)
+            onClick()
+        },
     ) {
         Text(
             text = label,
@@ -1272,9 +1329,16 @@ private fun LabeledSlider(
     valueText: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
+    detent: Float?,
     colors: androidx.compose.material3.SliderColors,
     onValueChange: (Float) -> Unit,
 ) {
+    val hapticView = LocalView.current
+    val span = (range.endInclusive - range.start).coerceAtLeast(1e-4f)
+    val bucketSize = span / 24f
+    var lastBucket by remember { mutableStateOf<Int?>(null) }
+    var lastValue by remember { mutableStateOf<Float?>(null) }
+    var lastTickMs by remember { mutableStateOf(0L) }
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().height(34.dp)) {
         Text(
             label,
@@ -1285,7 +1349,35 @@ private fun LabeledSlider(
         )
         Slider(
             value = value.coerceIn(range.start, range.endInclusive),
-            onValueChange = onValueChange,
+            onValueChange = { raw ->
+                val clamped = raw.coerceIn(range.start, range.endInclusive)
+                val now = SystemClock.uptimeMillis()
+                val prev = lastValue
+                val nextBucket = ((clamped - range.start) / bucketSize).roundToInt()
+                if (prev != null) {
+                    val hitEdge = (clamped <= range.start + 1e-4f && prev > range.start + span * 0.02f) ||
+                        (clamped >= range.endInclusive - 1e-4f && prev < range.endInclusive - span * 0.02f)
+                    val hitDetent = detent != null && (
+                        (kotlin.math.abs(clamped - detent) <= span * 0.015f && kotlin.math.abs(prev - detent) > span * 0.015f) ||
+                            (prev < detent && clamped > detent) ||
+                            (prev > detent && clamped < detent)
+                        )
+                    if (hitEdge || hitDetent) {
+                        cameraHapticDetent(hapticView)
+                        lastTickMs = now
+                    } else if (nextBucket != lastBucket && now - lastTickMs >= 28L) {
+                        cameraHapticStepTick(hapticView)
+                        lastTickMs = now
+                    }
+                }
+                lastValue = clamped
+                lastBucket = nextBucket
+                onValueChange(clamped)
+            },
+            onValueChangeFinished = {
+                lastValue = null
+                lastBucket = null
+            },
             valueRange = range,
             colors = colors,
             modifier = Modifier.weight(1f),
@@ -1298,6 +1390,48 @@ private fun LabeledSlider(
             modifier = Modifier.width(64.dp),
         )
     }
+}
+
+private fun cameraHapticTick(view: View) {
+    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+}
+
+private fun cameraHapticStepTick(view: View) {
+    view.performHapticFeedback(
+        if (Build.VERSION.SDK_INT >= 34) HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+        else HapticFeedbackConstants.CLOCK_TICK,
+    )
+}
+
+private fun cameraHapticDetent(view: View) {
+    view.performHapticFeedback(
+        if (Build.VERSION.SDK_INT >= 34) HapticFeedbackConstants.SEGMENT_TICK
+        else HapticFeedbackConstants.CONTEXT_CLICK,
+    )
+}
+
+private fun cameraHapticToggle(view: View, on: Boolean) {
+    view.performHapticFeedback(
+        if (Build.VERSION.SDK_INT >= 34) {
+            if (on) HapticFeedbackConstants.TOGGLE_ON else HapticFeedbackConstants.TOGGLE_OFF
+        } else {
+            HapticFeedbackConstants.CLOCK_TICK
+        },
+    )
+}
+
+private fun cameraHapticConfirm(view: View) {
+    view.performHapticFeedback(
+        if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM
+        else HapticFeedbackConstants.CONTEXT_CLICK,
+    )
+}
+
+private fun cameraHapticReject(view: View) {
+    view.performHapticFeedback(
+        if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.REJECT
+        else HapticFeedbackConstants.LONG_PRESS,
+    )
 }
 
 @Composable
