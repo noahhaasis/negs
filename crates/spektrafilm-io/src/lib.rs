@@ -19,6 +19,7 @@ pub mod bounded;
 pub mod colour;
 pub mod crop;
 pub mod encoding;
+pub mod film120;
 pub mod film35;
 mod gain_map;
 mod highlights;

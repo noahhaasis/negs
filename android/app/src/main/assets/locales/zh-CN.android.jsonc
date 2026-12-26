@@ -160,7 +160,7 @@
   "Default spectral upsampling by Johannes Hanatos (vkdt); Mallett 2019 by Ian Mallett and Cem Yuksel. RAW decoding via rawler (LGPL-2.1).":
     "默认光谱上采样由 Johannes Hanatos（vkdt）提供；Mallett 2019 由 Ian Mallett 与 Cem Yuksel 提供。RAW 解码基于 rawler（LGPL-2.1）。",
   "Borders & fonts": "边框与字体",
-  "120 border from film-borders by romnn (MIT). 35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1).":
-    "120 边框来自 romnn 的 film-borders（MIT）。35mm 底片条基于 Dmitry Makeev 的 Konica VX 10 扫描件（CC BY-SA 4.0）。边缘印字使用 Barlow Condensed，标识字使用 Instrument Serif（SIL OFL 1.1）。",
+  "35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1).":
+    "35mm 底片条基于 Dmitry Makeev 的 Konica VX 10 扫描件（CC BY-SA 4.0）。边缘印字使用 Barlow Condensed，标识字使用 Instrument Serif（SIL OFL 1.1）。",
   "All photo processing happens locally on your device.": "所有照片处理均在你的设备本地完成。",
 }

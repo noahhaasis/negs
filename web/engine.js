@@ -31,6 +31,12 @@ export function client(wasm, kind) {
       wasm.registerData(path, bytes);
       return [...engine.borderTexture(path)];
     },
+    // A procedural 120 film border mask uploaded to the GPU canvas (and
+    // returned as RGBA bytes when the 2D canvas fallback needs a bitmap).
+    filmBorderTexture(width, height, seed, returnBytes = false) {
+      const rgba = engine.filmBorderTexture(width, height, seed, returnBytes);
+      return { width, height, rgba: returnBytes ? rgba : null };
+    },
     // A border around an export's bytes, as the CLI adds one.
     async addBorder(rgba, width, height, style, options, instagram, film) {
       return dataResult(wasm, () => wasm.addBorder(rgba, width, height, style, options, instagram, film), (r) =>

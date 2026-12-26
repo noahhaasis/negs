@@ -1052,7 +1052,11 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
         let r = state.crop.rect;
         command["crop"] = json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height, "angle": state.crop.angle});
     }
-    let finish = negs_app::thumb_compose::Finish::of(&state, model.engine_paths().map(|p| p.data.clone()));
+    let finish = negs_app::thumb_compose::Finish::of(
+        &state,
+        model.engine_paths().map(|p| p.data.clone()),
+        spektrafilm_io::film120::seed_from_path(&source),
+    );
     Some(DevelopJob { item: want.item.clone(), key, loose: want.loose.clone(), source: source.clone(), command, solve, raw: negs_app::model::is_raw(&source), finish })
 }
 

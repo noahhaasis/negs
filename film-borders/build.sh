@@ -25,7 +25,6 @@ cargo build --release --target wasm32-unknown-unknown -p negs-borders-wasm
 wasm-bindgen --target web --no-typescript --out-dir film-borders/pkg target/wasm32-unknown-unknown/release/negs_borders_wasm.wasm
 
 mkdir -p film-borders/data/borders/35mm
-cp data/borders/film.png data/borders/LICENSE-film-borders film-borders/data/borders/
 cp data/borders/35mm/material.png film-borders/data/borders/35mm/
 node film-borders/make-films.mjs
 

@@ -193,7 +193,7 @@ impl TiledExporter {
         if let Some(ref bj) = border_json {
             if let Ok(spec) = serde_json::from_str::<BorderSpec>(bj) {
                 if let Ok(style) = spec.style.parse::<BorderStyle>() {
-                    if matches!(style, BorderStyle::Film | BorderStyle::Film35) {
+                    if style == BorderStyle::Film35 {
                         let _ = spektrafilm_io::border::add_border_rgb8_with(
                             &[0u8; 18],
                             3,

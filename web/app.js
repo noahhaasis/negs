@@ -1554,11 +1554,15 @@ function rotate(quarterTurns) {
 const textures = new Map();   // what a texture is for (textureFor) → { path, bytes, width, height, bitmap } or its download
 let engineTexture = null;     // the texture the engine has
 
-// The border a `w` × `h` photograph shows, and the texture it needs: the
-// 120 frame's, or the film's 35mm strip.
+// The border a `w` × `h` photograph shows, and the texture it needs: a
+// procedural 120 frame mask keyed by size + photo seed, or the film's 35mm strip.
+const filmBorderSeed = () => Border.filmSeed(photo?.name ?? "");
 function textureFor(w, h) {
   const b = Border.shown(border, w, h);
-  if (b?.style === "film") return Border.FILM_TEXTURE.path;
+  if (b?.style === "film") {
+    const [tw, th] = Border.filmPreviewSize(w, h);
+    return `film:${tw}x${th}:${filmBorderSeed()}`;
+  }
   if (b?.style === "35mm") return Border.stripPath(Border.filmFormat(w, h), state.film);
   return null;
 }
@@ -1583,12 +1587,38 @@ function borderView() {
   return l ? Border.viewOf(l, size.width, size.height) : [];
 }
 
-// Fetch the texture the border needs, with progress, once: a film without
-// an edge print takes the generic strip.
+// Fetch or generate the texture the border needs: procedural 120 masks are
+// generated locally in WASM; 35mm strips are downloaded once per film.
 function fetchBorderTexture() {
   const size = photoSize();
   const key = photo && !cropSession && textureFor(size.width, size.height);
-  if (!key || textures.has(key)) return;
+  if (!key) return;
+  const existing = textures.get(key);
+  if (existing && (existing instanceof Promise || presenting || existing.bitmap)) return;
+  if (key.startsWith("film:")) {
+    const [tw, th] = Border.filmPreviewSize(size.width, size.height);
+    const seed = filmBorderSeed();
+    const needBitmap = !presenting;
+    const load = host.call("filmBorderTexture", tw, th, seed, needBitmap)
+      .then(async (r) => {
+        const bitmap = r.rgba
+          ? await createImageBitmap(new ImageData(new Uint8ClampedArray(r.rgba.buffer, r.rgba.byteOffset, r.rgba.length), tw, th),
+            { colorSpaceConversion: "none", premultiplyAlpha: "none" })
+          : null;
+        for (const [k, v] of textures) {
+          if (k.startsWith("film:") && k !== key) { v?.bitmap?.close?.(); textures.delete(k); }
+        }
+        const t = { path: key, format: null, film: { tw, th, seed }, width: tw, height: th, bitmap };
+        textures.set(key, t);
+        if (presenting) engineTexture = key;
+        view.refresh();
+      }, (e) => {
+        textures.delete(key);
+        console.warn(`The film border didn't render: ${e.message}`);
+      });
+    textures.set(key, load);
+    return;
+  }
   const style = Border.STYLES.find((s) => s.id === border.style).title;
   const progress = (f) => showMessage(tr("Downloading the {style} border… {percent}", { style: tr(style), percent: `${Math.floor(f * 100)}%` }));
   const get = (path) => download(`data/${path}`, undefined, progress).then((bytes) => ({ path, bytes }));
@@ -1600,7 +1630,7 @@ function fetchBorderTexture() {
     })
     .then(async ({ path, bytes }) => {
       const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
-      const format = key === Border.FILM_TEXTURE.path ? null : Border.filmFormat(size.width, size.height);
+      const format = Border.filmFormat(size.width, size.height);
       const t = { path, format, bytes, width: bitmap.width, height: bitmap.height, bitmap };
       textures.set(key, t);
       if (format) lastStrip = t;
@@ -1618,6 +1648,11 @@ function sendBorderTexture() {
   const t = borderTexture();
   if (!t || t.path === engineTexture) return;
   engineTexture = t.path;
+  if (t.film) {
+    host.call("filmBorderTexture", t.film.tw, t.film.th, t.film.seed, false)
+      .catch((e) => console.warn(`The film border didn't upload: ${e.message}`));
+    return;
+  }
   host.call("borderTexture", t.path, t.bytes).catch((e) => console.warn(`The border texture didn't load: ${e.message}`));
 }
 
@@ -2767,7 +2802,7 @@ async function exportFullTiled() {
   const autoexposureEv = await host.call("autoexposureEv", state.film, paramsJson).catch(() => null);
   const croppedSize = Crop.presentation(settings, turn, photo.width, photo.height);
   const b = Border.exported(border, croppedSize.width, croppedSize.height);
-  const borderSpec = b ? { style: b.style, options: Border.options(b), instagram: b.instagram } : null;
+  const borderSpec = b ? { style: b.style, options: Border.options(b, filmBorderSeed()), instagram: b.instagram } : null;
 
   // Release editing transient buffers before spawning the export worker so the
   // tab stays well below iOS's per-process memory limit.
@@ -2894,7 +2929,7 @@ async function exportRender() {
   const b = Border.exported(border, r.width, r.height);
   if (!b) return r;
   sendBorderTexture();
-  const bordered = await host.call("addBorder", r.rgba, r.width, r.height, b.style, JSON.stringify(Border.options(b)), b.instagram, state.film);
+  const bordered = await host.call("addBorder", r.rgba, r.width, r.height, b.style, JSON.stringify(Border.options(b, filmBorderSeed())), b.instagram, state.film);
   console.log(`border ${bordered.width}×${bordered.height} in ${bordered.elapsedMs.toFixed(0)} ms, ${bordered.memoryMiB} MiB`);
   return { ...bordered, unbordered: r };
 }

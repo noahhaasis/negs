@@ -2526,7 +2526,11 @@ impl Model {
         };
         let key = crate::edited_store::thumbnails().key(file, &item, look)?;
         let loose = crate::edited_store::Store::loose_key(file, &item, look);
-        let finish = crate::thumb_compose::Finish::of(&self.state, self.engine_paths().map(|p| p.data.clone()));
+        let finish = crate::thumb_compose::Finish::of(
+            &self.state,
+            self.engine_paths().map(|p| p.data.clone()),
+            spektrafilm_io::film120::seed_from_path(&item.photo),
+        );
         Some(OpenThumbnail { item, pixels, width, height, wide, crop: self.state.crop, finish, key, loose })
     }
 
@@ -3600,8 +3604,9 @@ impl Model {
         }
         let photo = self.photo_size();
         if let Some(border) = self.state.border.exported(photo.width as u32, photo.height as u32) {
+            let film_seed = self.source.as_deref().map(spektrafilm_io::film120::seed_from_path).unwrap_or(0);
             command["border"] = json!(crate::border::raw_value(border.style));
-            command["border_options"] = border.options();
+            command["border_options"] = border.options_for(film_seed);
             command["instagram"] = json!(border.instagram);
         }
         if let Some(fit) = size.json() {

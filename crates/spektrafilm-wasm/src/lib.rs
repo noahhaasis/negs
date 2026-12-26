@@ -547,9 +547,9 @@ impl Engine {
     }
 
     /// Decode the registered PNG at `path` in the data directory
-    /// (`borders/film.png`) and keep it as the border's texture on the
-    /// canvas, for views whose border has one; an empty path clears it.
-    /// Resolves to its `[width, height]`, or empty without a canvas.
+    /// (`borders/35mm/full/kodak_portra_400.png`) and keep it as the border's
+    /// texture on the canvas, for views whose border has one; an empty path
+    /// clears it. Resolves to its `[width, height]`, or empty without a canvas.
     #[wasm_bindgen(js_name = borderTexture)]
     pub fn border_texture(&self, path: &str) -> Result<Vec<u32>, JsError> {
         let gpu = {
@@ -569,6 +569,31 @@ impl Engine {
             return Ok(Vec::new());
         }
         Ok(vec![width, height])
+    }
+
+    /// Procedurally render a 120 film border mask of `width` × `height` for
+    /// `seed`, upload it to the WebGPU canvas when active, and return its RGBA
+    /// bytes when `return_bytes` is true (for the 2D canvas fallback).
+    #[wasm_bindgen(js_name = filmBorderTexture)]
+    pub fn film_border_texture(
+        &self,
+        width: u32,
+        height: u32,
+        seed: u32,
+        return_bytes: bool,
+    ) -> Result<Vec<u8>, JsError> {
+        if !(16..=4096).contains(&width) || !(16..=4096).contains(&height) {
+            return Err(JsError::new(&format!("invalid film border size: {width}x{height}")));
+        }
+        let image = spektrafilm_io::film120::Film120Frame::preview(width, height, seed);
+        let gpu = {
+            let state = self.state.borrow();
+            state.gpu.clone().filter(|_| state.canvas)
+        };
+        if let Some(gpu) = gpu {
+            gpu.set_border_texture(Some((width, height, image.as_raw())));
+        }
+        Ok(if return_bytes { image.into_raw() } else { Vec::new() })
     }
 
     /// The frame on the canvas and where it's drawn, in the canvas's device

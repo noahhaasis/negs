@@ -935,7 +935,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
                             put("flip", flipped)
                             if (border.exported(w, h)) {
                                 put("border", border.style.id)
-                                put("border_options", border.options())
+                                put("border_options", border.options(BorderLayout.filmSeed(photo.name)))
                                 put("instagram", border.instagram)
                             }
                             options.fitJson()?.let { put("fit", it) }
@@ -1183,7 +1183,10 @@ class Editor(app: Application) : AndroidViewModel(app) {
     fun textureKey(w: Int, h: Int, border: BorderSettings = this.border, film: String = edit.film): String? {
         if (!border.shown(w, h)) return null
         return when (border.style) {
-            BorderStyle.Film -> BorderLayout.FILM_TEXTURE
+            BorderStyle.Film -> {
+                val maxLong = (memory.previewLongSide * 3 / 4).coerceIn(768, 1600)
+                BorderLayout.filmKey(w, h, BorderLayout.filmSeed(photo?.name.orEmpty()), maxLong)
+            }
             BorderStyle.Strip35 -> BorderLayout.filmFormat(w, h)?.let { BorderLayout.stripPath(it, film) }
             else -> null
         }
@@ -1231,9 +1234,39 @@ class Editor(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun loadTexture(data: File, key: String): Bitmap? =
-        if (key.startsWith("borders/35mm/")) load35mmTexture(data, key)
-        else withContext(Dispatchers.IO) { decodeDownsampled(File(data, key)) }
+    private suspend fun loadTexture(data: File, key: String): Bitmap? = when {
+        key.startsWith("film:") -> loadFilm120Texture(key)
+        key.startsWith("borders/35mm/") -> load35mmTexture(data, key)
+        else -> withContext(Dispatchers.IO) { decodeDownsampled(File(data, key)) }
+    }
+
+    private suspend fun loadFilm120Texture(key: String): Bitmap? {
+        val parts = key.removePrefix("film:").split(':')
+        val dims = parts.getOrNull(0)?.split('x') ?: return null
+        val w = dims.getOrNull(0)?.toIntOrNull() ?: return null
+        val h = dims.getOrNull(1)?.toIntOrNull() ?: return null
+        val seed = parts.getOrNull(1)?.toLongOrNull() ?: return null
+        val cachedFile = File(context.cacheDir, "borders/film_${w}x${h}_${seed}.png")
+        if (withContext(Dispatchers.IO) { cachedFile.isFile }) {
+            val decoded = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(cachedFile.path) }
+            if (decoded != null) return decoded
+            withContext(Dispatchers.IO) { cachedFile.delete() }
+        }
+        return runCatching {
+            withContext(Dispatchers.IO) { cachedFile.parentFile?.mkdirs() }
+            engine.call(
+                "film_border_preview",
+                buildJsonObject {
+                    put("width", w)
+                    put("height", h)
+                    put("seed", seed)
+                    put("output", cachedFile.path)
+                },
+                urgent = false,
+            )
+            withContext(Dispatchers.IO) { BitmapFactory.decodeFile(cachedFile.path) }
+        }.onFailure { Log.w(Engine.TAG, "film_border_preview $key: ${it.message}") }.getOrNull()
+    }
 
     private suspend fun load35mmTexture(data: File, key: String): Bitmap? {
         val parts = key.removePrefix("borders/35mm/").split('/')

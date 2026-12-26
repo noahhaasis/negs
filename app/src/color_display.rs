@@ -1199,6 +1199,7 @@ pub fn prepare_zoomed_tile(
 pub fn prepare_film_frame_overlay(
     border: BorderSettings,
     film: &str,
+    film_seed: u32,
     oriented_w: u32,
     oriented_h: u32,
     target_w: u32,
@@ -1231,6 +1232,7 @@ pub fn prepare_film_frame_overlay(
         line: border.line,
         color: Rgb(border.color.0),
         line_color: Rgb(border.line_color.0),
+        seed: film_seed,
     };
     let load = |name: &str| -> anyhow::Result<image::DynamicImage> { Ok(image::open(data.join(name))?) };
     let bordered = |value: u8| -> Option<(Vec<u8>, u32, u32)> {
@@ -1578,7 +1580,7 @@ mod tests {
                 let (dw, dh) = border.document(ow, oh, "kodak_portra_400");
                 let started = std::time::Instant::now();
                 let (image, (w, h)) =
-                    prepare_film_frame_overlay(border, "kodak_portra_400", ow, oh, 2400, 2400, &data, None).expect("overlay");
+                    prepare_film_frame_overlay(border, "kodak_portra_400", 42, ow, oh, 2400, 2400, &data, None).expect("overlay");
                 eprintln!("{style:?} instagram {instagram}: {w}×{h} in {:?}", started.elapsed());
                 let doc_aspect = dw as f64 / dh as f64;
                 assert!(((w as f64 / h as f64) / doc_aspect - 1.0).abs() < 0.01, "{style:?} {w}×{h} vs {dw}×{dh}");
@@ -1590,7 +1592,7 @@ mod tests {
             }
         }
         let solid = BorderSettings { enabled: true, ..Default::default() };
-        assert!(prepare_film_frame_overlay(solid, "", 600, 400, 300, 200, &data, None).is_none());
+        assert!(prepare_film_frame_overlay(solid, "", 0, 600, 400, 300, 200, &data, None).is_none());
     }
 
     #[cfg(target_os = "macos")]

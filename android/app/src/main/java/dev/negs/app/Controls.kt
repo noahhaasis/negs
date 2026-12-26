@@ -300,7 +300,7 @@ object Controls {
             BorderControl("Add border", BorderField.Enabled,
                 help = "Frames the photograph in a mat or a film frame. The preview always shows it; Include in export decides whether files get it."),
             BorderControl("Style", BorderField.Style,
-                help = "Solid is a plain mat; Keyline adds a thin line around the photograph; Film is a scanned 120 film frame; 35mm a negative strip with the film’s edge print."),
+                help = "Solid is a plain mat; Keyline adds a thin line around the photograph; Film is a 120 film frame; 35mm a negative strip with the film’s edge print."),
             BorderControl("Width", BorderField.Width, listOf(BorderStyle.Solid, BorderStyle.Keyline), "The mat’s width, in percent of the photograph’s long edge."),
             BorderControl("Line width", BorderField.Line, listOf(BorderStyle.Keyline), "The line’s width, in percent of the photograph’s long edge."),
             BorderControl("Color", BorderField.Color, listOf(BorderStyle.Solid, BorderStyle.Keyline), "The mat’s colour."),

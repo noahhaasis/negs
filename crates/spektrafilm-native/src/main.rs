@@ -437,6 +437,14 @@ enum Command {
         px_per_mm: f32,
         output: PathBuf,
     },
+    /// Procedurally render a 120 film border mask PNG for a photo aspect and seed.
+    FilmBorderPreview {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        seed: u32,
+        output: PathBuf,
+    },
 }
 
 fn default_true() -> bool {
@@ -805,7 +813,7 @@ fn catalog(data: &Path) -> Result<Value> {
         data.display()
     );
     catalog["protocol"] = json!(1);
-    catalog["capabilities"] = json!({"save_options": true, "crop_after_post": true, "color_space": true, "presets": true, "input_interpretation": true, "preview_color_space": true, "tone_curve": true, "place_exposure": true, "brightness_reference": true, "export_tiled": true, "export_tiled_progress": true, "border_preview": true, "heal": true});
+    catalog["capabilities"] = json!({"save_options": true, "crop_after_post": true, "color_space": true, "presets": true, "input_interpretation": true, "preview_color_space": true, "tone_curve": true, "place_exposure": true, "brightness_reference": true, "export_tiled": true, "export_tiled_progress": true, "border_preview": true, "film_border_preview": true, "heal": true});
     Ok(catalog)
 }
 
@@ -2046,6 +2054,39 @@ impl Session {
                 };
                 let strip = spektrafilm_io::film35::Strip::load(data, &film, format)?;
                 let image = strip.preview(px_per_mm);
+                if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("Creating directory for {}", output.display()))?;
+                }
+                let tmp = output.with_extension("png.tmp");
+                if let Err(err) = image.save_with_format(&tmp, image::ImageFormat::Png) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err).with_context(|| format!("Writing {}", tmp.display()));
+                }
+                if let Err(err) = std::fs::rename(&tmp, &output) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err).with_context(|| {
+                        format!("Renaming {} to {}", tmp.display(), output.display())
+                    });
+                }
+                Ok(json!({
+                    "width": image.width(),
+                    "height": image.height(),
+                    "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            Command::FilmBorderPreview {
+                width,
+                height,
+                seed,
+                output,
+            } => {
+                let started = Instant::now();
+                ensure!(
+                    (16..=4096).contains(&width) && (16..=4096).contains(&height),
+                    "Invalid film border preview size: {width}x{height}"
+                );
+                let image = spektrafilm_io::film120::Film120Frame::preview(width, height, seed);
                 if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
                     std::fs::create_dir_all(parent)
                         .with_context(|| format!("Creating directory for {}", output.display()))?;
@@ -4323,6 +4364,53 @@ mod tests {
             &data,
         );
         assert!(bad_scale.unwrap_err().to_string().contains("Invalid px_per_mm"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn film_border_preview_renders_procedural_png_and_validates_inputs() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let dir = std::env::temp_dir().join(format!("negs-film-border-preview-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("nested/film_120.png");
+
+        let cat = catalog(&data).unwrap();
+        assert_eq!(cat["capabilities"]["film_border_preview"], true);
+
+        let mut session = Session::default();
+        let response = session
+            .handle(
+                Request {
+                    id: 1,
+                    command: Command::FilmBorderPreview {
+                        width: 600,
+                        height: 400,
+                        seed: spektrafilm_io::film120::seed_from_str("DSC_0001.NEF"),
+                        output: output.clone(),
+                    },
+                },
+                &data,
+            )
+            .unwrap();
+        assert_eq!((response["width"].as_u64(), response["height"].as_u64()), (Some(600), Some(400)));
+        let img = image::open(&output).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (600, 400));
+        assert_eq!(img.get_pixel(300, 200)[3], 0);
+        assert_eq!(img.get_pixel(0, 0)[3], 255);
+
+        let bad = session.handle(
+            Request {
+                id: 2,
+                command: Command::FilmBorderPreview {
+                    width: 4,
+                    height: 400,
+                    seed: 0,
+                    output: dir.join("bad.png"),
+                },
+            },
+            &data,
+        );
+        assert!(bad.unwrap_err().to_string().contains("Invalid film border preview size"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

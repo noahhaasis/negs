@@ -234,7 +234,7 @@ export const OUTPUT_SECTIONS = [
     { kind: "toggle", label: "Add border", border: "enabled",
       help: "Frames the photograph in a mat or a film frame. The preview always shows it; Include in export decides whether files get it." },
     { kind: "styles", label: "Style", border: "style",
-      help: "Solid is a plain mat; Keyline adds a thin line around the photograph; Film is a scanned 120 film frame; 35mm a negative strip with the film’s edge print." },
+      help: "Solid is a plain mat; Keyline adds a thin line around the photograph; Film is a 120 film frame; 35mm a negative strip with the film’s edge print." },
     borderSlider("Width", "width", 0, 15, 0.1, ["solid", "keyline"], "The mat’s width, in percent of the photograph’s long edge."),
     borderSlider("Line width", "line", 0.05, 2, 0.05, ["keyline"], "The line’s width, in percent of the photograph’s long edge."),
     { kind: "color", label: "Color", border: "color", styles: ["solid", "keyline"], help: "The mat’s colour." },

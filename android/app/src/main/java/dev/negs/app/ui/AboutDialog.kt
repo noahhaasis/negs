@@ -71,7 +71,7 @@ fun AboutDialog(onDismiss: () -> Unit) {
                 )
                 CreditHeading(tr("Borders & fonts"))
                 CreditBody(
-                    tr("120 border from film-borders by romnn (MIT). 35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1)."),
+                    tr("35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1)."),
                 )
                 HorizontalDivider(color = Palette.line)
                 CreditBody(

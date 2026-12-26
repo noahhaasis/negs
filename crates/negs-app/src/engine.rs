@@ -650,7 +650,8 @@ pub fn run_export(request: &ExportRequest, handle: &ExportHandle) -> Result<Expo
             command.args(["--crop".to_string(), format!("{},{},{},{},{}", r.x, r.y, r.width, r.height, crop.angle)]);
         }
         if let Some(border) = request.border {
-            command.args(border.arguments());
+            let film_seed = spektrafilm_io::film120::seed_from_path(&request.source);
+            command.args(border.arguments_for(film_seed));
         }
         command.args(&request.size_arguments);
         command.args(&request.save_arguments);
