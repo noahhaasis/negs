@@ -30,6 +30,9 @@ export const COLOR_FILTERS = {
 const METERING = ["average", "median", "center_weighted", "partial", "matrix", "multi_zone", "highlight_weighted"];
 export const RAW_WB_MODES = ["as_shot", "daylight", "tungsten", "custom"];
 const DIFFUSION_FILTERS = ["black_pro_mist", "glimmerglass", "pro_mist", "cinebloom"];
+const FULL_SPECTRUM_SOURCES = ["estimated_rgb", "full_spectrum_raw"];
+const FULL_SPECTRUM_FILTERS = ["full_spectrum", "uv_360", "ir_550", "ir_590", "ir_665", "ir_720", "ir_850", "ir_chrome"];
+const FULL_SPECTRUM_RECEIVERS = ["silicon_cmos", "aerochrome_1443", "kodak_hie", "rollei_ir_400"];
 const curves = (at) => [
   slider("Gamma", `${at}.gamma_factor`, 0.5, 2, 0.01),
   slider("Fast gamma", `${at}.gamma_factor_fast`, 0.5, 2, 0.01),
@@ -111,6 +114,17 @@ export const SECTIONS = [
       slider("Bloom intensity", "camera.diffusion_filter.bloom_intensity", 0, 2, 0.01),
       slider("Halo size", "camera.diffusion_filter.halo_size", 0.1, 3, 0.01),
       slider("Bloom size", "camera.diffusion_filter.bloom_size", 0.1, 3, 0.01),
+    ] },
+    { title: "Full Spectrum", basic: 3, enable: "camera.full_spectrum.active", controls: [
+      choice("Source", "camera.full_spectrum.source", FULL_SPECTRUM_SOURCES),
+      choice("Filter", "camera.full_spectrum.filter", FULL_SPECTRUM_FILTERS),
+      choice("Receiver", "camera.full_spectrum.receiver", FULL_SPECTRUM_RECEIVERS),
+      toggle("Channel swap (R↔B)", "camera.full_spectrum.channel_swap"),
+      toggle("IR white balance", "camera.full_spectrum.ir_white_balance"),
+      slider("IR focus shift (µm)", "camera.full_spectrum.ir_focus_shift_um", 0, 50, 0.5),
+      slider("Wood effect", "camera.full_spectrum.wood_effect", 0, 2, 0.05),
+      slider("Sky IR darkening", "camera.full_spectrum.sky_ir_darkening", 0, 2, 0.05),
+      slider("UV melanin contrast", "camera.full_spectrum.uv_melanin_contrast", 0, 2, 0.05),
     ] },
   ] },
   { title: "Film", groups: [
@@ -252,6 +266,12 @@ export const TITLES = {
   matrix: "Matrix", multi_zone: "Multi-Zone", highlight_weighted: "Highlight-Weighted",
   as_shot: "As Shot", daylight: "Daylight", tungsten: "Tungsten (2850 K)", custom: "Custom",
   black_pro_mist: "Black Pro-Mist", glimmerglass: "Glimmerglass", pro_mist: "Pro-Mist", cinebloom: "CineBloom",
+  full_spectrum: "Full Spectrum (Clear)", uv_360: "UV 360 nm (Bandpass)", ir_550: "550 nm (OG550)",
+  ir_590: "590 nm (Super Color IR)", ir_665: "665 nm (Enhanced IR)", ir_720: "720 nm (R72 Standard)",
+  ir_850: "850 nm (Deep B&W IR)", ir_chrome: "IR Chrome",
+  silicon_cmos: "Silicon CMOS (Bayer)", aerochrome_1443: "Kodak Aerochrome 1443",
+  kodak_hie: "Kodak HIE (Monochrome)", rollei_ir_400: "Rollei IR 400 (Monochrome)",
+  estimated_rgb: "Estimated from RGB", full_spectrum_raw: "Full-Spectrum RAW",
   off: "Off", oklch: "OKLCh", oklrab: "OKLrab", cam16ucs: "CAM16-UCS", aces_rgc: "ACES RGC", xy: "xy Chromaticity",
   hanatos2025: "Hanatos 2025", arctic2026beta04: "Arctic 2026 (Beta 04)", mallett2019: "Mallett 2019", athanor2027: "Athanor 2027",
 };
