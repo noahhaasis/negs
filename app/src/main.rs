@@ -1595,6 +1595,7 @@ impl gpui::Render for NegsApp {
         if viewport_w > 0.0 {
             self.inspector_width = inspector::clamp_inspector_width(self.inspector_width, viewport_w);
         }
+        self.model.set_zoomed(!self.canvas.fit);
         self.sprites.begin_frame();
         self.inspector.focus.begin_frame();
         let titlebar_el = render_titlebar(self, window, cx).into_any_element();
