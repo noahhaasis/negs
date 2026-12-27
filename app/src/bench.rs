@@ -1335,7 +1335,7 @@ impl Bench {
                 let position = gpui::point(gpui::px(rect.mid_x() as f32), gpui::px(rect.mid_y() as f32));
                 let modifiers = gpui::Modifiers { alt: true, ..Default::default() };
                 let delta = gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy)));
-                send(window, cx, vec![gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent { position, delta, modifiers, ..Default::default() })]);
+                send(window, cx, vec![gpui::PlatformInput::Scroll(gpui::ScrollEvent { position, delta, modifiers, ..Default::default() })]);
                 self.next();
             }
             Step::Press(key) | Step::Down(key) | Step::Up(key) => {
@@ -1343,7 +1343,7 @@ impl Bench {
                     let keystroke = keystroke.with_simulated_ime();
                     let mut events = vec![];
                     if !matches!(step, Step::Up(_)) {
-                        events.push(gpui::PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: false }));
+                        events.push(gpui::PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false }));
                     }
                     if !matches!(step, Step::Down(_)) {
                         events.push(gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));

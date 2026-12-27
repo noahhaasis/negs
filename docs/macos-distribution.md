@@ -131,7 +131,7 @@ renames. Keep the installed feed URL working if hosting changes.
 - GitHub marks `0.x` releases as prereleases. The update feed still offers these
   versions to pre-1.0 users; it does not use GitHub's “latest release” shortcut.
 
-macOS builds on the explicit `macos-15` Apple Silicon runner with Rust 1.93.1,
+macOS builds on the explicit `macos-15` Apple Silicon runner with Rust 1.100.0,
 the committed Cargo lockfiles (`Cargo.lock` and `app/Cargo.lock`) and Sparkle
 2.10.0 fetched by `scripts/fetch_sparkle.sh` (pinned by SHA-256). Each
 architecture's engine and app build in parallel; the app's tests run on

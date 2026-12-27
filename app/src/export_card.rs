@@ -608,7 +608,7 @@ pub fn close(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
 pub fn confirm(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
     let Some(mut card) = app.export_card.take() else { return };
     card.take_fields();
-    window.focus(&app.focus_handle.clone());
+    window.focus(&app.focus_handle.clone(), cx);
     let folder = save_folder(&app.model);
     let ExportCard { job, choices, .. } = card;
     cx.notify();
@@ -729,14 +729,14 @@ fn field_key(app: &mut NegsApp, event: &KeyDownEvent, which: u8, window: &mut Wi
             card.take_fields();
             card.pixels.sync_external(card.choices.pixels.to_string());
             card.quality.sync_external(card.choices.quality.to_string());
-            window.focus(&app.focus_handle.clone());
+            window.focus(&app.focus_handle.clone(), cx);
         }
         TextInputOutcome::Changed => card.take_fields(),
         TextInputOutcome::Cancel => {
             card.pixels.sync_external(card.choices.pixels.to_string());
             card.quality.sync_external(card.choices.quality.to_string());
             card.custom.sync_external(card.choices.custom.clone());
-            window.focus(&app.focus_handle.clone());
+            window.focus(&app.focus_handle.clone(), cx);
         }
         _ => {}
     }

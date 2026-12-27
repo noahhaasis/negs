@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, Bounds, ContentMask, Context, InteractiveElement, IntoElement, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    ScrollDelta, ScrollWheelEvent, Styled, Window, canvas, div, point, prelude::FluentBuilder, px, size,
+    ScrollDelta, ScrollEvent, Styled, Window, canvas, div, point, prelude::FluentBuilder, px, size,
 };
 use gpui::FontWeight;
 use negs_app::folder_tree::{self, Section};
@@ -322,7 +322,8 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
                 move |b: Bounds<Pixels>, _, window, _| {
                     let Some(thumb) = &thumb else { return };
                     window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
-                        let _ = window.paint_image(cover(b, thumb.width, thumb.height), Default::default(), thumb.image().clone(), 0, false);
+                        let at = cover(b, thumb.width, thumb.height);
+                        let _ = window.paint_image(at, at, Default::default(), thumb.image().clone(), 0, false);
                     });
                 },
             )
@@ -363,7 +364,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
             .on_mouse_move(cx.listener(|app, event: &MouseMoveEvent, _, cx| moved(app, event, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|app, _: &MouseUpEvent, _, cx| release(app, cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|app, _: &MouseUpEvent, _, cx| release(app, cx)))
-            .on_scroll_wheel(cx.listener(|app, event: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|app, event: &ScrollEvent, _, cx| {
                 cx.stop_propagation();
                 let dy = match event.delta {
                     ScrollDelta::Pixels(p) => f32::from(p.y) as f64,

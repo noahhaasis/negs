@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, Font, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels,
-    ScrollDelta, ScrollWheelEvent, SharedString, Styled, TextRun, Window, canvas, div, fill, font, point, px, size,
+    ScrollDelta, ScrollEvent, SharedString, Styled, TextRun, Window, canvas, div, fill, font, point, px, size,
 };
 use negs_app::model::dirty;
 use negs_app::sheet_rules::{self as rules, Part, Rect, SheetLayout, ThumbSize};
@@ -255,7 +255,6 @@ pub struct GridState {
     /// moved.
     pinch: Option<Pinching>,
     /// The pinch under way began over the folder panel: none of it sizes rows.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pinch_elsewhere: bool,
 }
 
@@ -294,7 +293,6 @@ impl Default for GridState {
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy)]
 struct Pinching {
     start: f64,
@@ -876,7 +874,6 @@ fn set_size_live(app: &mut NegsApp, size: f64) -> bool {
 /// A touchpad pinch over the open grid sizes its rows, as the foot's Size
 /// does, keeping the photograph under the fingers where it was. True if
 /// it changed anything.
-#[cfg(target_os = "macos")]
 pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
     let over_panel = event.at.0 < app.grid.left();
     let elsewhere = pinch_elsewhere(&mut app.grid.pinch_elsewhere, &event, over_panel);
@@ -902,7 +899,6 @@ pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
 
 /// Whether this event belongs to a pinch that began over the panel: the
 /// whole gesture does, wherever the pointer then goes.
-#[cfg(target_os = "macos")]
 fn pinch_elsewhere(state: &mut bool, event: &crate::pinch::Pinch, over_panel: bool) -> bool {
     if event.began {
         *state = over_panel;
@@ -1159,7 +1155,7 @@ fn shape_font(window: &mut Window, text: &str, (font, size_): &(Font, f32), colo
 /// Paints `line` with its baseline at `baseline`.
 fn paint_text(window: &mut Window, cx: &mut App, line: &gpui::ShapedLine, x: f32, baseline: f32) {
     let (ascent, descent) = (f32::from(line.ascent), f32::from(line.descent));
-    let _ = line.paint(point(px(x), px(baseline - ascent)), px(ascent + descent), window, cx);
+    let _ = line.paint(point(px(x), px(baseline - ascent)), px(ascent + descent), gpui::TextAlign::Left, None, window, cx);
 }
 
 fn stroke_line(window: &mut Window, a: (f32, f32), b: (f32, f32), width: f32, color: Hsla) {
@@ -1512,7 +1508,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
                             |_, _, _| {},
                             move |b, _, window, _| {
                                 window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
-                                    let _ = window.paint_image(cover_bounds(b, thumb.width, thumb.height), Default::default(), thumb.image().clone(), 0, false);
+                                    let _ = window.paint_image(cover_bounds(b, thumb.width, thumb.height), cover_bounds(b, thumb.width, thumb.height), Default::default(), thumb.image().clone(), 0, false);
                                 });
                             },
                         )
@@ -1539,7 +1535,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
                     |_, _, _| {},
                     move |b, _, window, _| {
                         window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
-                            let _ = window.paint_image(cover_bounds(b, thumb.width, thumb.height), Default::default(), thumb.image().clone(), 0, false);
+                            let _ = window.paint_image(cover_bounds(b, thumb.width, thumb.height), cover_bounds(b, thumb.width, thumb.height), Default::default(), thumb.image().clone(), 0, false);
                         });
                     },
                 )
@@ -1562,7 +1558,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
             .on_mouse_move(cx.listener(mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(mouse_up))
-            .on_scroll_wheel(cx.listener(scroll_wheel))
+            .on_scroll(cx.listener(scroll_wheel))
             .child(masked)
             .children(lifted)
             .into_any_element(),
@@ -1577,7 +1573,7 @@ fn xy(p: gpui::Point<Pixels>) -> (f64, f64) {
 
 fn mouse_down(app: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<NegsApp>) {
     app.close_menu();
-    window.focus(&app.focus_handle.clone());
+    window.focus(&app.focus_handle.clone(), cx);
     if app.grid.flight.is_some() {
         return;
     }
@@ -1717,7 +1713,7 @@ fn mouse_up(app: &mut NegsApp, event: &MouseUpEvent, _window: &mut Window, cx: &
     }
 }
 
-fn scroll_wheel(app: &mut NegsApp, event: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<NegsApp>) {
+fn scroll_wheel(app: &mut NegsApp, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<NegsApp>) {
     if app.grid.flight.is_some() {
         return;
     }

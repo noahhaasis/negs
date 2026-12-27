@@ -3,7 +3,9 @@
 Windows ships the GPUI app in `app/`, the same app as the Mac and Linux.
 Build it with `cargo build --release --locked --manifest-path app/Cargo.toml`
 (`app/target/release/Negs.exe`) and the helpers with the root workspace into
-`target/release`; [Packaging](#packaging) below still applies.
+`target/release`; [Packaging](#packaging) below still applies. The app's build
+compiles GPUI's Direct3D shaders with the Windows SDK's `fxc.exe`, which it
+finds itself (`GPUI_FXC_PATH` names another).
 
 The Win32 client that used to live in `windows/` was removed on 2026-12-21
 (it is in git history before that). The rest of this file is its record:

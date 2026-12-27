@@ -57,7 +57,7 @@ impl Sprite {
             origin: point(anchor.x + px(self.offset.0), anchor.y + px(self.offset.1)),
             size: size(px(self.size.0), px(self.size.1)),
         };
-        let _ = window.paint_image(bounds, Default::default(), image.clone(), 0, false);
+        let _ = window.paint_image(bounds, bounds, Default::default(), image.clone(), 0, false);
     }
 }
 

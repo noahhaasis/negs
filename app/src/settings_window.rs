@@ -1175,15 +1175,15 @@ impl Render for SettingsView {
         );
 
         // A focused control not drawn now (another page) gives the keys back.
-        self.ring.settle(&self.focus, window);
+        self.ring.settle(&self.focus, window, cx);
         div()
             .id("settings-root")
             .track_focus(&self.focus)
             .key_context("Settings")
             .on_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| view.key(e, window, cx)))
             // Any press hides the focus box; a control that had the keys gives them back.
-            .capture_any_mouse_down(cx.listener(|view, _: &gpui::MouseDownEvent, window, _cx| {
-                view.ring.mouse_down(&view.focus, window);
+            .capture_any_mouse_down(cx.listener(|view, _: &gpui::MouseDownEvent, window, cx| {
+                view.ring.mouse_down(&view.focus, window, cx);
             }))
             .size_full()
             .flex()
@@ -1201,12 +1201,22 @@ impl Render for SettingsView {
     }
 }
 
+thread_local! {
+    /// Between asking GPUI for the window and getting it: a second press then
+    /// would open a second Settings.
+    static OPENING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Opens Settings, or brings it to the front. The window opens after this
-/// update: `open_window` draws it at once, and its view reads the app.
+/// update (GPUI opens windows on a later turn of the loop), and its view reads
+/// the app.
 pub fn open(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     if let Some(handle) = app.settings_window
         && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
     {
+        return;
+    }
+    if OPENING.replace(true) {
         return;
     }
     let entity = cx.entity();
@@ -1231,17 +1241,20 @@ pub fn open(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
             ..Default::default()
         };
         let app_entity = entity.clone();
-        let handle: Option<WindowHandle<SettingsView>> = cx
-            .open_window(options, move |window, cx| {
-                // GPUI on Linux doesn't pass the options' title on: without
-                // this GNOME's Overview and Alt+Tab show it untitled.
-                window.set_window_title("Settings");
-                let view = cx.new(|cx| SettingsView::new(app_entity, cx));
-                window.focus(&view.read(cx).focus.clone());
-                view
-            })
-            .ok();
-        entity.update(cx, |app, _| app.settings_window = handle);
+        let opening = cx.open_window(options, move |window, cx| {
+            // GPUI on Linux doesn't pass the options' title on: without
+            // this GNOME's Overview and Alt+Tab show it untitled.
+            window.set_window_title("Settings");
+            let view = cx.new(|cx| SettingsView::new(app_entity, cx));
+            window.focus(&view.read(cx).focus.clone(), cx);
+            view
+        });
+        cx.spawn(async move |cx| {
+            let handle: Option<WindowHandle<SettingsView>> = opening.await.ok();
+            OPENING.set(false);
+            entity.update(cx, |app, _| app.settings_window = handle);
+        })
+        .detach();
     });
 }
 

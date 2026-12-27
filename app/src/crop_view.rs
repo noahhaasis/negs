@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, ContentMask, Context, Corners, CursorStyle, IntoElement, KeyDownEvent, MouseButton, Pixels, RenderImage, Window, div,
+    AnyElement, App, Bounds, ContentMask, Context, Corners, CursorStyle, IntoElement, KeyDownEvent, MouseButton, Pixels, RenderImage, Window, div,
     prelude::*, px,
 };
 use negs_app::crop::{self, CropAspect, CropSession, CropSettings, Handle, Orientation, Point, Rect, SavedRatio, Size};
@@ -326,9 +326,9 @@ pub fn paint(
         let b = crop::bounds(session.photo, session.angle);
         let at = Rect::new(frame.x + b.x * scale, frame.y + b.y * scale, b.width * scale, b.height * scale);
         let bounds = phys_bounds(at, sf);
-        let _ = p.window.paint_image(bounds, Corners::default(), dimmed, 0, false);
+        let _ = p.window.paint_image(bounds, bounds, Corners::default(), dimmed, 0, false);
         p.window.with_content_mask(Some(ContentMask { bounds: print::bounds(c) }), |window| {
-            let _ = window.paint_image(bounds, Corners::default(), plain, 0, false);
+            let _ = window.paint_image(bounds, bounds, Corners::default(), plain, 0, false);
         });
     }
     let paper = theme_paper;
@@ -593,7 +593,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .gap(px(10.0))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, w, cx| {
-                give_keys_back(this, w);
+                give_keys_back(this, w, cx);
                 if let Some(s) = this.model.crop_session.as_mut() {
                     s.choose(aspect);
                 }
@@ -647,7 +647,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .gap(px(10.0))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, w, cx| {
-                give_keys_back(this, w);
+                give_keys_back(this, w, cx);
                 open_ratios(this, None, cx);
             }))
             .on_mouse_down(
@@ -686,7 +686,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .relative()
             .when(turns, |d| d.cursor_pointer())
             .on_click(cx.listener(move |this, _, w, cx| {
-                give_keys_back(this, w);
+                give_keys_back(this, w, cx);
                 if let Some(s) = this.model.crop_session.as_mut()
                     && s.aspect.turns()
                 {
@@ -822,7 +822,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                             }
                             // As a slider: a click gives it the keys, without the box
                             // while dragging; a stationary tap on the knob shows the box on release.
-                            this.inspector.focus.focus(Stop::CropAngle, window);
+                            this.inspector.focus.focus(Stop::CropAngle, window, cx);
                             let (l, w) = this.crop_panel_track;
                             let press_x = f32::from(e.position.x);
                             let drag = crate::widgets::slider::TrackDrag::press(l, w, fraction, press_x);
@@ -883,7 +883,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .gap(px(8.0))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, w, cx| {
-                give_keys_back(this, w);
+                give_keys_back(this, w, cx);
                 this.model.flip();
                 this.after_model_update(cx);
                 cx.notify();
@@ -1103,9 +1103,9 @@ fn render_editor(app: &NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) 
 
 /// A click on a control takes the keys: back to the window, so Return
 /// applies the crop instead of choosing the control again.
-fn give_keys_back(app: &NegsApp, window: &mut Window) {
+fn give_keys_back(app: &NegsApp, window: &mut Window, cx: &mut App) {
     let root = app.focus_handle.clone();
-    window.focus(&root);
+    window.focus(&root, cx);
 }
 
 /// The saved ratio the crop uses.
@@ -1150,14 +1150,14 @@ pub fn edit_ratio(app: &mut NegsApp, index: Option<usize>, window: &mut Window, 
         field.begin(text, true);
     }
     app.crop_panel.editing = Some(Editing { index, problem: None });
-    app.crop_panel.edit[0].focus_handle.focus(window);
+    app.crop_panel.edit[0].focus_handle.focus(window, cx);
     cx.notify();
 }
 
 fn close_editor(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
     app.crop_panel.editing = None;
     let root = app.focus_handle.clone();
-    window.focus(&root);
+    window.focus(&root, cx);
     cx.notify();
 }
 
@@ -1252,7 +1252,7 @@ fn editor_key(app: &mut NegsApp, event: &KeyDownEvent, n: usize, window: &mut Wi
         match to {
             Some(to) if to < fields => {
                 app.crop_panel.edit[to].buffer.select_all();
-                app.crop_panel.edit[to].focus_handle.focus(window);
+                app.crop_panel.edit[to].focus_handle.focus(window, cx);
             }
             // Past the last, Cancel; before the first, Save.
             _ => app.inspector.focus.keyboard_to(Stop::CropEdit(if to.is_some() { 3 } else { 4 }), window, cx),
@@ -1300,15 +1300,15 @@ pub fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Con
             }
         }
         // Type it, as a click on it does.
-        Stop::CropRatio(0) => app.crop_panel.width.focus_handle.focus(window),
-        Stop::CropRatio(_) => app.crop_panel.height.focus_handle.focus(window),
+        Stop::CropRatio(0) => app.crop_panel.width.focus_handle.focus(window, cx),
+        Stop::CropRatio(_) => app.crop_panel.height.focus_handle.focus(window, cx),
         Stop::CropSaved => open_ratios(app, None, cx),
         Stop::CropSaveRatio => edit_ratio(app, None, window, cx),
         Stop::CropEdit(3) => close_editor(app, window, cx),
         Stop::CropEdit(4) => save_ratio(app, window, cx),
         Stop::CropEdit(n) => {
             if let Some(field) = app.crop_panel.edit.get(usize::from(n)) {
-                field.focus_handle.focus(window);
+                field.focus_handle.focus(window, cx);
             }
         }
         Stop::CropOrient(i) => {
@@ -1342,7 +1342,7 @@ fn ratio_key(app: &mut NegsApp, event: &KeyDownEvent, width: bool, window: &mut 
         if width != back {
             let other = if width { &mut app.crop_panel.height } else { &mut app.crop_panel.width };
             other.buffer.select_all();
-            other.focus_handle.focus(window);
+            other.focus_handle.focus(window, cx);
         } else {
             let writing = app.crop_panel.editing.as_ref().is_some_and(|e| e.index.is_none());
             let to = match (back, writing) {
@@ -1368,11 +1368,11 @@ fn ratio_key(app: &mut NegsApp, event: &KeyDownEvent, width: bool, window: &mut 
             }
             app.crop_panel.synced = Default::default();
             app.model.crop_changed();
-            give_keys_back(app, window);
+            give_keys_back(app, window, cx);
         }
         TextInputOutcome::Cancel => {
             app.crop_panel.synced = Default::default();
-            give_keys_back(app, window);
+            give_keys_back(app, window, cx);
         }
         _ => {}
     }

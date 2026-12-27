@@ -20,7 +20,7 @@ and measured: [gpui-linux-port.md](gpui-linux-port.md).
 
 ## Build and run from a checkout
 
-Rust **1.93.1** (`rustup toolchain install 1.93.1 --profile minimal`), a C
+Rust **1.100.0** (`rustup toolchain install 1.100.0 --profile minimal`), a C
 toolchain, pkgconf, and the development files of OpenBLAS, Wayland,
 xkbcommon (with X11), xcb and fontconfig. On Arch the PKGBUILD's `depends`
 are enough.

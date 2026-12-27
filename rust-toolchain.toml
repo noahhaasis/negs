@@ -1,0 +1,4 @@
+# GPUI 0.3.0 needs 1.100.0; every workspace, CI and the packages use the same.
+# Golden renders are byte-identical to 1.93.1's (2026-12-27).
+[toolchain]
+channel = "1.100.0"

@@ -681,7 +681,7 @@ pub fn overlay(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
                         let th = f32::from(shaped.ascent + shaped.descent);
                         let tx = bx + (badge_size - tw) * 0.5;
                         let ty = by + (badge_size - th) * 0.5 - 0.5;
-                        let _ = shaped.paint(point(px(tx), px(ty)), px(th), window, cx);
+                        let _ = shaped.paint(point(px(tx), px(ty)), px(th), gpui::TextAlign::Left, None, window, cx);
                     }
                 });
             },
@@ -1111,7 +1111,7 @@ pub fn render_card(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElemen
                 canvas(
                     |_b, _w, _cx| {},
                     move |bounds: Bounds<Pixels>, (), window, _cx| {
-                        let _ = window.paint_image(bounds, Corners::all(px(1.5)), img.clone(), 0, false);
+                        let _ = window.paint_image(bounds, bounds, Corners::all(px(1.5)), img.clone(), 0, false);
                     },
                 )
                 .size_full(),

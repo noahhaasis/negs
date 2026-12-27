@@ -144,7 +144,7 @@ pub fn close(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) 
         return;
     }
     app.model.welcome_closed();
-    window.focus(&app.focus_handle);
+    window.focus(&app.focus_handle, cx);
     cx.notify();
 }
 
@@ -181,9 +181,9 @@ pub fn close_on_quit(app: &mut NegsApp) {
 
 /// Any press: the focus box goes, and a control that had the keys gives
 /// them back to the card.
-pub fn mouse_down(app: &NegsApp, window: &mut Window) {
+pub fn mouse_down(app: &NegsApp, window: &mut Window, cx: &mut gpui::App) {
     if let Some(w) = &app.welcome {
-        w.ring.mouse_down(&w.focus, window);
+        w.ring.mouse_down(&w.focus, window, cx);
     }
 }
 
@@ -210,7 +210,7 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
         ("up" | "down", Some(Group::ListBody)) => {
             w.ring.mark_keyboard();
             let offset = w.list_scroll.offset();
-            let max = f32::from(w.list_scroll.max_offset().height);
+            let max = f32::from(w.list_scroll.max_offset().y);
             let y = (f32::from(offset.y) + if k == "down" { -LIST_STEP } else { LIST_STEP }).clamp(-max, 0.0);
             w.list_scroll.set_offset(gpui::point(offset.x, px(y)));
         }
@@ -301,7 +301,7 @@ fn first_sentence(text: &str) -> &str {
 pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
     let w = app.welcome.as_mut()?;
     if std::mem::take(&mut w.focus_pending) {
-        window.focus(&w.focus);
+        window.focus(&w.focus, cx);
     }
     let w = app.welcome.as_ref()?;
     w.ring.begin_frame();
@@ -375,8 +375,8 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         .flex()
         .rounded(corner)
         .shadow(vec![
-            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.7 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(18.0)), blur_radius: px(50.0), spread_radius: px(0.0) },
-            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.5 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(3.0)), blur_radius: px(10.0), spread_radius: px(0.0) },
+            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.7 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(18.0)), blur_radius: px(50.0), spread_radius: px(0.0), inset: false },
+            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.5 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(3.0)), blur_radius: px(10.0), spread_radius: px(0.0), inset: false },
         ])
         .text_color(theme.label)
         .font_family(theme.ui_family.clone())
@@ -388,7 +388,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
     });
 
     // A focused control not drawn now gives the keys back to the card.
-    w.ring.settle(&w.focus, window);
+    w.ring.settle(&w.focus, window, cx);
     Some(
         div()
             .id("welcome-cover")
@@ -408,7 +408,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
             // It takes the clicks meant for what's under it.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(pair)
             .into_any_element(),
     )
@@ -747,7 +747,7 @@ fn list_drawer(app: &NegsApp, w: &Welcome, family: FilmFamily, alone: bool, wind
         // Beside the card, no height of its own: the card sets the list's,
         // and this takes what's left. Alone, as tall as the window lets it.
         .when(!alone, |d| d.h(px(0.0)))
-        .flex_grow()
+        .flex_grow(1.0)
         .min_h_0()
         .when(body_boxed, |d| d.child(crate::focus::focus_box(theme.paper, -4.0, -4.0)));
 
@@ -822,7 +822,7 @@ fn render_switch(on: bool, theme: &GpuiTheme) -> gpui::Div {
                 .h(px(18.0))
                 .rounded_full()
                 .bg(knob)
-                .shadow(vec![gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.35), offset: gpui::point(px(0.0), px(1.0)), blur_radius: px(2.0), spread_radius: px(0.0) }]),
+                .shadow(vec![gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.35), offset: gpui::point(px(0.0), px(1.0)), blur_radius: px(2.0), spread_radius: px(0.0), inset: false }]),
         )
 }
 

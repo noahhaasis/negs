@@ -76,6 +76,12 @@ if [[ "${NEGS_PREBUILT_RUST:-}" == 1 ]]; then
         done
     done
 else
+    # rust-toolchain.toml pins a toolchain that starts with the host target only.
+    if [[ $DEV != 1 ]] && command -v rustup >/dev/null; then
+        for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            rustup target list --installed | grep -qx "$target" || rustup target add "$target"
+        done
+    fi
     cargo build --locked --release -p spektrafilm-native ${rust_targets[@]+"${rust_targets[@]}"} --target-dir "$BUILD_TARGET_DIR"
 fi
 if [[ "${NEGS_PREBUILT_RUST:-}" != 1 ]]; then
@@ -218,7 +224,7 @@ README
 # Exclude build products and local files unrelated to reproducing the app.
 if [[ $DEV != 1 ]]; then
     COPYFILE_DISABLE=1 tar --exclude='.DS_Store' --exclude='__pycache__' --exclude='app/target' \
-        -czf "$DIST_DIR/SOURCE.tar.gz" Cargo.toml Cargo.lock LICENSE README.md \
+        -czf "$DIST_DIR/SOURCE.tar.gz" Cargo.toml Cargo.lock rust-toolchain.toml LICENSE README.md \
         app crates vendor data assets scripts docs .github release
 fi
 

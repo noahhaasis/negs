@@ -187,6 +187,7 @@ pub fn render_scopes<V: 'static>(
                 if let Some(img) = &waveform_img {
                     let _ = window.paint_image(
                         bounds,
+                        bounds,
                         Corners::default(),
                         img.clone(),
                         0,

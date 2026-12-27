@@ -164,13 +164,14 @@ pub fn display_key(window: &Window, cx: &App) -> u64 {
         }
         _ => {}
     }
-    window.display(cx).map(|d| u64::from(u32::from(d.id()))).unwrap_or(0)
+    window.display(cx).map(|d| u64::from(d.id())).unwrap_or(0)
 }
 
 /// The canvas' profile for `window`, as `choice` (the setting) says.
 pub fn active_display_profile(window: &Window, cx: &App, choice: &display_profile::Choice) -> DisplayColorProfile {
     use display_profile::{Automatic, Downstream};
-    let display_id = window.display(cx).map(|d| u32::from(d.id()));
+    // CGDirectDisplayID on macOS, which monitor_icc_profile_bytes_for_display takes as u32.
+    let display_id = window.display(cx).map(|d| u64::from(d.id()) as u32);
     let display_key = display_key(window, cx);
 
     // macOS: GPUI's CAMetalLayer is tagged kCGColorSpaceDisplayP3, so the app

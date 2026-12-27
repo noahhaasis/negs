@@ -15,8 +15,10 @@ The same spectral integration the original Python project does (RGB → film dye
 
 ## Build
 
-Requires Rust stable (≥ 1.89) and the standard system toolchain. macOS packaging
-also requires Python 3.11+; set `PYTHON=/path/to/python3` if needed.
+Requires Rust 1.100.0, which `rustup` takes from `rust-toolchain.toml` (without
+rustup: the app needs 1.100, the engine alone 1.89), and the standard system
+toolchain. macOS packaging also requires Python 3.11+; set
+`PYTHON=/path/to/python3` if needed.
 
 ```bash
 git clone <this-repo> && cd negs
