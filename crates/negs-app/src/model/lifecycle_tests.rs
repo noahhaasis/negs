@@ -4260,3 +4260,130 @@ lifecycle_test! {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+lifecycle_test! {
+    /// Ticket 61: a RAW never developed opens on a quick view of its look,
+    /// which is kept nowhere; its match and develop are those it gets
+    /// without one. Set `NEGS_TEST_RAWS` to a folder with three RAWs that
+    /// Apple RAW 9 takes.
+    fn a_new_raw_opens_on_a_quick_view_of_its_look() {
+        let Some(folder) = std::env::var_os("NEGS_TEST_RAWS").map(std::path::PathBuf::from) else {
+            eprintln!("skipped: set NEGS_TEST_RAWS");
+            return;
+        };
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        if !h.model().has_first_view(std::path::Path::new("photo.nef")) {
+            eprintln!("skipped: no Apple RAW here");
+            return;
+        }
+        assert!(!h.model().has_first_view(std::path::Path::new("photo.png")));
+        crate::host::testing::set_fixed_reach(Some(crate::host::Reach::default()));
+        crate::edited_store::thumbnails().set_engine(Some("harness-engine".into()));
+        crate::edited_store::renders().set_engine(Some("harness-engine".into()));
+        let dir = std::env::temp_dir().join(format!("negs-harness-first-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut raws: Vec<_> = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()).filter(|p| super::is_raw(p)).collect();
+        raws.sort();
+        let paths: Vec<_> = raws.iter().take(3).map(|raw| {
+            let path = dir.join(raw.file_name().unwrap());
+            std::fs::copy(raw, &path).unwrap();
+            path
+        }).collect();
+        h.model().shelf.enabled = true;
+        let first_views = |commands: &[serde_json::Value]| commands.iter().filter(|c| c["first_view"] == true).map(|c| c["command"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+
+        // Shown before anything of the photograph itself is asked for.
+        h.clear_logs();
+        h.edit(|m| m.open(&paths[0]));
+        h.run_until("its first view", |m| m.first_view_shown);
+        assert_eq!(h.command_names(), ["thumbnail", "place_exposure", "render"]);
+        assert_eq!(first_views(&h.commands()).len(), 3);
+        let m = h.model();
+        let view = m.placeholder.clone().unwrap();
+        assert_eq!(view.width.max(view.height), 2560);
+        assert!(m.image.is_none() && !m.preview_current && !m.shows_exact_screen() && m.brightness_match_pending());
+        assert!(m.ahead.screen(&m.screen_key.clone().unwrap()).is_none(), "not its develop");
+        // Its own develop follows, from the photograph's own match.
+        h.idle();
+        assert_eq!(h.command_names()[3..], ["thumbnail", "place_exposure", "render", "render"]);
+        assert_eq!(first_views(&h.commands()).len(), 3);
+        assert_eq!(h.renders().iter().map(|r| r.kind).collect::<Vec<_>>(), [FrameKind::Quick, FrameKind::Settled]);
+        let m = h.model();
+        assert!(m.preview_current && !m.brightness_match_pending());
+        let (whole, solved) = (pixels(m), m.state.brightness_match.clone());
+
+        // As without one.
+        h.open(&paths[1]);
+        let item = negs_library::Item::photo(paths[0].clone());
+        let (key, _) = h.model().kept_key(&item).unwrap();
+        h.run_until("its develop filed", |_| crate::edited_store::renders().contains(&key));
+        crate::edited_store::renders().remove_all();
+        h.model().forget_screens();
+        // A stamp of its own: the match isn't read from the cache.
+        h.model().match_engine.as_mut().unwrap().2 = "another engine".into();
+        let capabilities = h.model().catalog["capabilities"].clone();
+        h.model().catalog["capabilities"]["first_view"] = serde_json::json!(false);
+        h.clear_logs();
+        h.open(&paths[0]);
+        assert!(first_views(&h.commands()).is_empty());
+        assert!(h.command_names().contains(&"place_exposure".to_owned()), "solved again");
+        assert_eq!(h.model().state.brightness_match, solved);
+        assert!(pixels(h.model()) == whole, "the same develop");
+        h.model().catalog["capabilities"] = capabilities;
+
+        // Gone back to, it shows its develop: no first view again.
+        h.open(&paths[1]);
+        h.clear_logs();
+        h.open(&paths[0]);
+        assert!(first_views(&h.commands()).is_empty());
+
+        // An edit ends it: what it would show is no longer the look.
+        h.clear_logs();
+        h.edit(|m| m.open(&paths[2]));
+        h.run_until("its first view starts", |m| m.making_first_view());
+        h.edit(|m| m.set("camera.exposure_compensation_ev", serde_json::json!(0.5)));
+        assert!(!h.model().making_first_view());
+        h.idle();
+        let m = h.model();
+        assert!(!m.first_view_shown && m.preview_current && !m.brightness_match_pending());
+        assert!(!first_views(&h.commands()).contains(&"render".to_owned()));
+
+        // Left, it never shows on the next one.
+        crate::edited_store::renders().remove_all();
+        h.model().forget_screens();
+        h.edit(|m| m.open(&paths[1]));
+        h.run_until("its first view starts", |m| m.making_first_view());
+        h.edit(|m| m.open(&paths[0]));
+        assert!(!h.model().making_first_view() && !h.model().first_view_shown);
+        h.idle();
+        assert!(h.model().preview_current && pixels(h.model()) == whole);
+
+        // Opened while it's being developed ahead, it doesn't wait for that
+        // to show; that one's its develop, and ends the view.
+        crate::edited_store::renders().remove_all();
+        h.model().forget_screens();
+        crate::host::testing::set_fixed_reach(Some(crate::host::Reach { ahead: 2, behind: 0, bytes: 0 }));
+        h.clear_logs();
+        h.edit(|m| m.open(&paths[1]));
+        h.run_until("p2 under way ahead", |m| m.ahead.commands().iter().any(|c| c["input"].as_str() == paths[2].to_str()));
+        let (key, _) = h.model().kept_key(&negs_library::Item::photo(paths[2].clone())).unwrap();
+        assert!(h.model().ahead.develops(&key));
+        // With nothing else being decoded, its own decode ran beside its view.
+        let beside = |commands: Vec<serde_json::Value>| commands.iter().filter(|c| c["whole_beside"] == true).count();
+        assert_eq!(beside(h.commands()), 1);
+        h.clear_logs();
+        h.edit(|m| m.open(&paths[2]));
+        h.run_until("its first view starts", |m| m.making_first_view());
+        assert!(h.model().develop_hold.is_some() && h.model().developing_ahead());
+        h.run_until("its develop ahead", |m| m.shows_exact_screen());
+        assert!(!h.model().making_first_view());
+        h.idle();
+        assert_eq!(beside(h.commands()), 0, "that would be a third decode at once");
+        assert_eq!(h.renders().iter().map(|r| r.kind).collect::<Vec<_>>(), [FrameKind::Settled], "only whole");
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        crate::host::testing::set_fixed_reach(None);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
