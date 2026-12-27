@@ -111,6 +111,9 @@ pub fn camera_preview(file: &[u8], expected: (u32, u32)) -> Result<image::RgbIma
 pub struct CameraPreview {
     /// None when it is too small to match.
     rgba: Option<image::RgbaImage>,
+    /// All of it as the reference, which it is unless it has bars to trim:
+    /// made here, where nothing waits for it.
+    whole: Option<image::RgbImage>,
     /// Its declared colour space can be read as sRGB.
     supported: bool,
 }
@@ -148,7 +151,7 @@ impl CameraPreview {
             _ => image,
         };
         if image.width() < 64 || image.height() < 64 {
-            return Ok(CameraPreview { rgba: None, supported: true });
+            return Ok(CameraPreview { rgba: None, whole: None, supported: true });
         }
         let declared = declared_for(file, from_thumbnail, metadata.as_ref().and_then(|m| m.exif.color_space));
         let mut rgba = image.to_rgba8();
@@ -161,7 +164,8 @@ impl CameraPreview {
             }
             Some(Declared::Other) => false,
         };
-        Ok(CameraPreview { rgba: Some(rgba), supported })
+        let whole = supported.then(|| reduced_ref(&rgba));
+        Ok(CameraPreview { rgba: Some(rgba), whole, supported })
     }
 
     /// The reference for a photograph of `expected` size (its decoded
@@ -183,7 +187,7 @@ impl CameraPreview {
             };
             return Ok(reduced_ref(&image::imageops::crop_imm(rgba, x as u32, y as u32, w as u32, h as u32).to_image()));
         }
-        Ok(reduced_ref(rgba))
+        Ok(self.whole.clone().unwrap_or_else(|| reduced_ref(rgba)))
     }
 }
 

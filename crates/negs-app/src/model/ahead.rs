@@ -11,6 +11,8 @@
 //!
 //! Only one photograph is decoded at a time, there or here: two at once each
 //! take two to three times as long (24 MP NEFs, M1 Pro: 5–8 s against 2.7).
+//! A first view's quick decode (`first_view.rs`) doesn't count: it hardly
+//! slows another.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,6 +114,61 @@ fn neighbours(count: usize, open: usize, direction: isize, reach: host::Reach) -
     ahead.chain(behind).filter_map(|by| open.checked_add_signed(by)).filter(|i| *i < count).collect()
 }
 
+/// Develops `photo` with the edits `state`, solved already, at screen size
+/// and as `render` would, unless it's `cancelled` by its turn. `buffer` is
+/// the scratch file its pixels come in; `first_view` as in
+/// `batch::solve_match`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn develop_screen(
+    engine: &EngineClient,
+    photo: &Path,
+    state: &EditState,
+    space: &str,
+    generation: u64,
+    buffer: PathBuf,
+    cancelled: &Arc<AtomicBool>,
+    first_view: bool,
+) -> Result<KeptDevelop> {
+    let mut rendered = state.clone();
+    json::set(&mut rendered.params, "io.output_color_space", json!(space));
+    let mut command = json!({
+        "command": "render", "input": photo, "source_generation": generation,
+        "film": rendered.film, "paper": rendered.paper, "params": rendered.params,
+        "limit_preview": rendered.limit_preview, "preview_path": buffer, "screen_side": RENDER_LONG_SIDE,
+    });
+    if first_view {
+        command["first_view"] = json!(true);
+    }
+    rendered.add_retouching(&mut command);
+    let crop = state.crop;
+    if state::size_mode(&state.params) == state::SizeMode::LongestSide && crop.cropped() {
+        let r = crop.rect;
+        command["crop"] = json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height, "angle": crop.angle});
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let wanted = cancelled.clone();
+    engine.request_while(command, engine::timeout_for("render"), move || !wanted.load(Ordering::Relaxed), move |result| {
+        let _ = sender.send(result);
+    });
+    let result = receiver.recv().map_err(|_| anyhow!("The helper stopped")).and_then(|r| r);
+    let pixels = std::fs::read(&buffer);
+    let _ = std::fs::remove_file(&buffer);
+    let (_, r) = result?;
+    let (width, height) = (json::number(&r["width"]) as u32, json::number(&r["height"]) as u32);
+    let pixels = pixels?;
+    ensure!(width > 0 && height > 0 && pixels.len() == width as usize * height as usize * 4, "Invalid preview buffer");
+    Ok(KeptDevelop {
+        picture: 0,
+        pixels: Arc::new(pixels),
+        width,
+        height,
+        photo: (json::number(&r["photo_width"]), json::number(&r["photo_height"])),
+        space: json::string(&r["display_color_space"]).to_string(),
+        revision: 0,
+        generation: 0,
+    })
+}
+
 impl Model {
     /// A photograph is being developed ahead: the strip's and grid's
     /// thumbnails wait for it.
@@ -129,7 +186,7 @@ impl Model {
             // Its screen frame looked at is time to use; passed, it isn't.
             && (self.develop_hold.is_none() || (self.shows_exact_screen() && !self.ahead.passing && !self.ahead.zoomed))
             // The open one is being decoded, or is about to be.
-            && (self.image.is_some() || !(self.rendering || self.pending_render || self.matching_brightness))
+            && (self.image.is_some() || !(self.making_first_view() || self.rendering || self.pending_render || self.matching_brightness))
             && !self.shelf.in_grid
             && self.comparison().is_none()
             && !self.cropping()
@@ -215,48 +272,15 @@ impl Model {
                 ensure!(!crate::platform::is_cloud_placeholder(&item.photo), "Only in the cloud");
                 let engine = engine.ok_or_else(|| anyhow!("The helper didn't start"))?;
                 let generation = 3_000_000_000 + sequence;
-                let state = match super::batch::solve_match(&engine, &item.photo, &state, needs_match, &solving, generation, "ahead") {
+                let state = match super::batch::solve_match(&engine, &item.photo, &state, needs_match, &solving, generation, "ahead", None) {
                     Ok((matched, _)) => matched,
                     // Unmatched, as it would open.
                     Err(_) => state,
                 };
                 ensure!(!cancelled.load(Ordering::Relaxed), crate::engine::Superseded);
-                let mut rendered = state.clone();
-                json::set(&mut rendered.params, "io.output_color_space", json!(space));
                 let buffer = engine.directory().join(format!("ahead-{sequence}.rgba"));
-                let mut command = json!({
-                    "command": "render", "input": item.photo, "source_generation": generation,
-                    "film": rendered.film, "paper": rendered.paper, "params": rendered.params,
-                    "limit_preview": rendered.limit_preview, "preview_path": buffer, "screen_side": RENDER_LONG_SIDE,
-                });
-                rendered.add_retouching(&mut command);
-                let crop = state.crop;
-                if state::size_mode(&state.params) == state::SizeMode::LongestSide && crop.cropped() {
-                    let r = crop.rect;
-                    command["crop"] = json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height, "angle": crop.angle});
-                }
-                let (sender, receiver) = std::sync::mpsc::channel();
-                let wanted = cancelled.clone();
-                engine.request_while(command, engine::timeout_for("render"), move || !wanted.load(Ordering::Relaxed), move |result| {
-                    let _ = sender.send(result);
-                });
-                let result = receiver.recv().map_err(|_| anyhow!("The helper stopped")).and_then(|r| r);
-                let pixels = std::fs::read(&buffer);
-                let _ = std::fs::remove_file(&buffer);
-                let (_, r) = result?;
-                let (width, height) = (json::number(&r["width"]) as u32, json::number(&r["height"]) as u32);
-                let pixels = pixels?;
-                ensure!(width > 0 && height > 0 && pixels.len() == width as usize * height as usize * 4, "Invalid preview buffer");
-                let kept = KeptDevelop {
-                    picture: 0,
-                    pixels: Arc::new(pixels),
-                    width,
-                    height,
-                    photo: (json::number(&r["photo_width"]), json::number(&r["photo_height"])),
-                    space: json::string(&r["display_color_space"]).to_string(),
-                    revision: 0,
-                    generation: 0,
-                };
+                let kept = develop_screen(&engine, &item.photo, &state, &space, generation, buffer, &cancelled, false)?;
+                let (crop, width, height) = (state.crop, kept.width, kept.height);
                 // Its strip and grid thumbnail too, as an open photograph's.
                 if let Some((key, loose)) = thumbnail {
                     let finish = crate::thumb_compose::Finish::of(&state, data, spektrafilm_io::film120::seed_from_path(&item.photo));
@@ -349,6 +373,7 @@ impl Model {
     /// edits, until the settled one arrives.
     pub(super) fn show_exact_screen(&mut self, screen: Screen) {
         crate::trace::event("exact_shown", || json!({"generation": self.source_generation}));
+        self.drop_first_view();
         self.stand_in = None;
         self.placeholder_size = screen.size;
         self.placeholder = Some(screen.picture);
@@ -398,7 +423,7 @@ impl Model {
                 self.pump_ahead();
             }
             if self.ahead.busy.is_some() {
-                return;
+                return self.start_first_view();
             }
         }
         self.release_develop();

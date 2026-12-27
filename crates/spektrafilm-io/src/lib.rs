@@ -167,6 +167,32 @@ pub fn load_image_colour_limited(
     load_image_colour_limited_inner(path, formats, wb, lens, interpretation, max_long_side, false)
 }
 
+/// A RAW's quick first view, whole ([`raw::decode_first_view`]), as
+/// [`load_image_colour_bounded_deferred_wb`] would load its develop.
+pub fn load_first_view(path: &Path, wb: RawWhiteBalance, lens: LensCorrection, defer_wb_adjustment: bool) -> Result<LoadedImage> {
+    if !is_raw(path) {
+        bail!("Only a RAW has a quicker first view");
+    }
+    let options = raw::RawDecodeOptions {
+        white_balance: wb,
+        lens_correction: lens,
+        defer_wb_adjustment,
+        ..Default::default()
+    };
+    Ok(loaded_raw(raw::decode_first_view(path, options)?))
+}
+
+fn loaded_raw(decoded: raw::DecodedRaw) -> LoadedImage {
+    let full_size = decoded.reduced_from.unwrap_or((decoded.image.width, decoded.image.height));
+    LoadedImage {
+        image: decoded.image,
+        colour: InputColour::raw(decoded.decoder),
+        lens_support: decoded.lens_support,
+        full_size,
+        wb_base: decoded.wb_base,
+    }
+}
+
 fn load_image_colour_limited_inner(
     path: &Path,
     formats: Formats,
@@ -189,14 +215,7 @@ fn load_image_colour_limited_inner(
             },
             raw::RawDecoderPreference::Auto,
         )?;
-        let full_size = decoded.reduced_from.unwrap_or((decoded.image.width, decoded.image.height));
-        return Ok(LoadedImage {
-            image: decoded.image,
-            colour: InputColour::raw(decoded.decoder),
-            lens_support: decoded.lens_support,
-            full_size,
-            wb_base: decoded.wb_base,
-        });
+        return Ok(loaded_raw(decoded));
     }
     if formats == Formats::TiffPngRaw && !matches!(ext.as_str(), "tif" | "tiff" | "png") {
         bail!("unsupported image format: .{ext} (supported: tiff, png, raw)");
