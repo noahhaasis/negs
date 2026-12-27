@@ -44,6 +44,11 @@
 //! `NEGS_BENCH_TOUR=order` puts the grid by date and back with its
 //! sentence's order menu, noting the photographs' order after each.
 //!
+//! `NEGS_BENCH_TOUR=browse` steps through the photographs with the arrow keys:
+//! looked at for a while, quickly, back again, and with the key held down
+//! (issue #40). What each step showed and when is in the render trace
+//! (`NEGS_RENDER_TRACE`; `scripts/browse_bench.py` runs and reads it).
+//!
 //! `NEGS_BENCH_SHOTS=<dir>`: at named moments (the strip, the grid with
 //! its marks and selection, filtered, halfway through an opening and a
 //! fold held still, other themes) it writes `<dir>/<name>.ready` and holds
@@ -186,6 +191,8 @@ enum Step {
     Negative,
     /// The status bar's Original, pressed or let go.
     HoldOriginal(bool),
+    /// Marks a phase in the render trace.
+    Trace(&'static str),
     Write,
 }
 
@@ -650,6 +657,27 @@ impl Bench {
             }
             return Some(Bench::with_steps(out, shots, steps));
         }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "browse") {
+            let mut steps = vec![WaitLoaded, WaitDeveloped, WaitThumbs(15.0), Trace("dwell")];
+            for _ in 0..4 {
+                steps.extend([Press("right"), Hold(5000)]);
+            }
+            // Over those just looked at, then on past them.
+            steps.push(Trace("back"));
+            for _ in 0..4 {
+                steps.extend([Press("left"), Hold(700)]);
+            }
+            steps.push(Trace("quick"));
+            for _ in 0..8 {
+                steps.extend([Press("right"), Hold(700)]);
+            }
+            steps.extend([WaitDeveloped, Hold(1500), Trace("held")]);
+            for _ in 0..16 {
+                steps.extend([Press("right"), Hold(40)]);
+            }
+            steps.extend([WaitDeveloped, Hold(2500), Trace("end"), Write]);
+            return Some(Bench::with_steps(out, shots, steps));
+        }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "large") {
             // Nothing waits for thumbnails: the point is how the window does
             // while they're coming. Nothing is marked either.
@@ -1099,6 +1127,10 @@ impl Bench {
                     }
                     self.next();
                 }
+            }
+            Step::Trace(phase) => {
+                negs_app::trace::event("bench_phase", || serde_json::json!({"phase": phase}));
+                self.next();
             }
             Step::OpenItem(n) => {
                 if let Some(item) = app.model.shown_items().get(n).cloned() {

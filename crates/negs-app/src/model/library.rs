@@ -727,7 +727,11 @@ impl Model {
         self.interaction_start = None;
         self.render_failed = false;
         self.develop_error = None;
-        self.source_generation += 1;
+        self.next_generation();
+        self.placeholder_exact = false;
+        self.screen_key = None;
+        self.develop_hold = None;
+        self.late_placeholder = None;
         map::drop_editor_steps(&mut self.undo.undo);
         map::drop_editor_steps(&mut self.undo.redo);
         self.status.clear();
@@ -837,6 +841,7 @@ impl Model {
         if next >= 0 && (next as usize) < order.len() {
             let item = order[next as usize].clone();
             self.shelf.selection.select(&item);
+            self.ahead.direction = by.signum();
             self.open_item(item);
         }
     }
