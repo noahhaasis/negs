@@ -24,7 +24,7 @@ use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::ColorSystem::GetICMProfileW;
-use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::{PCWSTR, PWSTR};
 
 use super::MoveError;
@@ -160,9 +160,9 @@ pub fn cache_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Negs")
 }
 
-pub fn pictures_dir() -> PathBuf {
+fn known_folder(id: &windows::core::GUID, name: &str) -> PathBuf {
     unsafe {
-        if let Ok(path) = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None) {
+        if let Ok(path) = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) {
             let found = path.to_string().ok().map(PathBuf::from);
             CoTaskMemFree(Some(path.0 as *const _));
             if let Some(found) = found {
@@ -170,7 +170,52 @@ pub fn pictures_dir() -> PathBuf {
             }
         }
     }
-    PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Pictures")
+    PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(name)
+}
+
+pub fn pictures_dir() -> PathBuf {
+    known_folder(&FOLDERID_Pictures, "Pictures")
+}
+
+pub fn downloads_dir() -> PathBuf {
+    known_folder(&FOLDERID_Downloads, "Downloads")
+}
+
+/// The drives but the system's, with their names: cards, sticks, other
+/// disks and mapped network drives. An empty card reader is left out. Reads
+/// the disks: off the UI thread.
+pub fn drives() -> Vec<(PathBuf, String)> {
+    // `GetDriveTypeW`'s answers.
+    const REMOVABLE: u32 = 2;
+    const FIXED: u32 = 3;
+    const REMOTE: u32 = 4;
+    const CDROM: u32 = 5;
+    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+    let letters = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| letters & (1 << i) != 0)
+        .filter_map(|i| {
+            let drive = format!("{}:", (b'A' + i) as char);
+            if drive == system {
+                return None;
+            }
+            let root = format!("{drive}\\");
+            let w = wide(&root);
+            let kind = unsafe { GetDriveTypeW(pcwstr(&w)) };
+            let named = match kind {
+                // A network drive isn't asked its label: that can hang.
+                REMOTE => None,
+                REMOVABLE | FIXED | CDROM => {
+                    let mut label = [0u16; 261];
+                    unsafe { GetVolumeInformationW(pcwstr(&w), Some(&mut label), None, None, None, None) }.ok()?;
+                    let end = label.iter().position(|&c| c == 0).unwrap_or(0);
+                    (end > 0).then(|| String::from_utf16_lossy(&label[..end]))
+                }
+                _ => return None,
+            };
+            Some((PathBuf::from(root), named.map_or(drive.clone(), |n| format!("{n} ({drive})"))))
+        })
+        .collect()
 }
 
 pub fn monotonic_ticks() -> i64 {
@@ -457,4 +502,145 @@ impl Drop for FolderWatch {
             let _ = SetEvent(self.0.0);
         }
     }
+}
+
+// MARK: File manager
+
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init_sta() -> Self {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+struct Pidl(*mut windows::Win32::UI::Shell::Common::ITEMIDLIST);
+
+impl Pidl {
+    fn from_normalized(path: &Path) -> Option<Self> {
+        let w = wide(path);
+        let ptr = unsafe { windows::Win32::UI::Shell::ILCreateFromPathW(pcwstr(&w)) };
+        (!ptr.is_null()).then_some(Self(ptr))
+    }
+
+    fn as_const(&self) -> *const windows::Win32::UI::Shell::Common::ITEMIDLIST {
+        self.0 as *const _
+    }
+
+    fn last_id(&self) -> *const windows::Win32::UI::Shell::Common::ITEMIDLIST {
+        unsafe { windows::Win32::UI::Shell::ILFindLastID(self.0) as *const _ }
+    }
+}
+
+impl Drop for Pidl {
+    fn drop(&mut self) {
+        unsafe { windows::Win32::UI::Shell::ILFree(Some(self.0)) };
+    }
+}
+
+/// Normalizes a path for Win32 Shell APIs: converts `/` to `\`, strips `\\?\`
+/// verbatim prefixes, and resolves relative paths via `GetFullPathNameW`.
+fn shell_path(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let cleaned = super::clean_windows_shell_wide(&raw);
+    if cleaned.is_empty() {
+        return PathBuf::new();
+    }
+    let mut wide_in = cleaned.clone();
+    wide_in.push(0);
+    let len = unsafe { GetFullPathNameW(pcwstr(&wide_in), None, None) };
+    if len == 0 {
+        return PathBuf::from(OsString::from_wide(&cleaned));
+    }
+    let mut buf = vec![0u16; len as usize];
+    let written = unsafe { GetFullPathNameW(pcwstr(&wide_in), Some(&mut buf), None) };
+    if written == 0 || written as usize >= buf.len() {
+        return PathBuf::from(OsString::from_wide(&cleaned));
+    }
+    let full = super::clean_windows_shell_wide(&buf[..written as usize]);
+    PathBuf::from(OsString::from_wide(&full))
+}
+
+fn open_folder_sync(folder: &Path) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::w;
+    let folder = shell_path(folder);
+    if folder.as_os_str().is_empty() {
+        return;
+    }
+    let w = wide(&folder);
+    unsafe {
+        ShellExecuteW(None, w!("open"), pcwstr(&w), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+fn reveal_in_explorer_sync(files: &[PathBuf]) {
+    use windows::Win32::UI::Shell::SHOpenFolderAndSelectItems;
+    let normalized: Vec<PathBuf> = files.iter().map(|f| shell_path(f)).filter(|p| !p.as_os_str().is_empty()).collect();
+    let Some(first) = normalized.first() else { return };
+    let Some(parent) = first.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        open_folder_sync(first);
+        return;
+    };
+
+    let item_pidls: Vec<Pidl> = normalized
+        .iter()
+        .filter(|p| p.parent().is_some_and(|dir| crate::session::same_path(dir, parent)))
+        .filter_map(|p| Pidl::from_normalized(p))
+        .collect();
+
+    if let Some(dir_pidl) = Pidl::from_normalized(parent)
+        && !item_pidls.is_empty()
+    {
+        let children: Vec<_> = item_pidls.iter().map(Pidl::last_id).collect();
+        if unsafe { SHOpenFolderAndSelectItems(dir_pidl.as_const(), Some(&children), 0) }.is_ok() {
+            return;
+        }
+    }
+
+    if let Some(first_pidl) = item_pidls.first()
+        && unsafe { SHOpenFolderAndSelectItems(first_pidl.as_const(), None, 0) }.is_ok()
+    {
+        return;
+    }
+
+    open_folder_sync(parent);
+}
+
+/// Shows `files` selected in Windows Explorer (`SHOpenFolderAndSelectItems`),
+/// falling back to opening the first file's folder. Avoids `explorer.exe
+/// /select,…`, whose command-line parser breaks on Rust's argument quoting
+/// when paths contain spaces (and on commas), causing Explorer to open
+/// Documents instead.
+pub fn reveal_in_file_manager(files: &[PathBuf]) {
+    if files.is_empty() {
+        return;
+    }
+    let files = files.to_vec();
+    let _ = std::thread::Builder::new().name("reveal-explorer".into()).spawn(move || {
+        let _com = ComGuard::init_sta();
+        reveal_in_explorer_sync(&files);
+    });
+}
+
+/// Opens `folder` in Windows Explorer.
+pub fn open_folder_in_file_manager(folder: &Path) {
+    let folder = folder.to_path_buf();
+    let _ = std::thread::Builder::new().name("open-explorer".into()).spawn(move || {
+        let _com = ComGuard::init_sta();
+        open_folder_sync(&folder);
+    });
 }

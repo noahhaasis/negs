@@ -28,6 +28,10 @@ const MENU_INSET: f32 = 6.0;
 /// Gap between the menu bar (or macOS traffic lights) and the title (`14 pt`).
 const NAME_GAP: f32 = 14.0;
 
+/// The folders' icon left of the name, and the space before it.
+const FOLDERS_WIDTH: f32 = 28.0;
+const FOLDERS_GAP: f32 = 10.0;
+
 /// Left inset on macOS in windowed mode (matches SwiftUI's `88 pt` = traffic
 /// lights ending at `74 pt` + `14 pt` gap).
 const MAC_TRAFFIC_LIGHT_CLEARANCE: f32 = 88.0;
@@ -40,6 +44,9 @@ const MAC_FULLSCREEN_INSET: f32 = 22.0;
 pub fn title_text(app: &NegsApp) -> String {
     if let Some(compare) = app.model.compare_title() {
         return compare;
+    }
+    if let Some(browsed) = app.model.browsed() {
+        return negs_app::folder_tree::folder_name(&browsed.folder);
     }
     if app.model.shelf.in_grid {
         if let Some(item) = app.model.shelf.selection.current() {
@@ -141,7 +148,8 @@ pub fn title_room(
     } else {
         MENU_INSET + menu_bar_width + NAME_GAP
     };
-    let view_switch_w = if has_photo { 196.0 + 18.0 } else { 0.0 };
+    // With a photograph, the folders' icon stands before the name.
+    let view_switch_w = if has_photo { 196.0 + 18.0 + FOLDERS_WIDTH + FOLDERS_GAP } else { 0.0 };
     let captions_w = captions as f32 * CAPTION_BUTTON_WIDTH;
     let right_gap = 16.0;
     (viewport_w - left_used - view_switch_w - captions_w - right_gap).max(0.0)
@@ -228,6 +236,58 @@ fn view_switch_word(
         .into_any_element()
 }
 
+/// The sidebar icon: shows and hides the folders beside the grid, brighter
+/// while they're open. Dimmed outside the grid, where there are none.
+fn folders_button(app: &NegsApp, cx: &mut Context<NegsApp>) -> AnyElement {
+    let theme = &app.theme;
+    // The model's word, not the sheet's: the title bar draws before the
+    // grid ends its flight.
+    let in_grid = app.model.shelf.in_grid && app.model.comparison().is_none();
+    let open = in_grid && app.model.prefs.folders_shown;
+    let (color, bright) = (if open { theme.paper } else { theme.dim }, theme.paper);
+    let tip = match (in_grid, cfg!(target_os = "macos")) {
+        (true, true) => "Folders (⇧F)",
+        (true, false) => "Folders (Shift+F)",
+        (false, _) => "Folders, in the grid (G)",
+    };
+    let icon = |color: gpui::Hsla| {
+        canvas(
+            |_, _, _| {},
+            move |b: Bounds<Pixels>, (), window, _| {
+                // 17 × 14: a window with its sidebar ruled off.
+                let x = f32::from(b.origin.x) + (f32::from(b.size.width) - 17.0) / 2.0;
+                let y = f32::from(b.origin.y) + (f32::from(b.size.height) - 14.0) / 2.0;
+                let frame = Bounds { origin: point(px(x), px(y)), size: size(px(17.0), px(14.0)) };
+                window.paint_quad(gpui::quad(frame, px(3.0), gpui::transparent_black(), px(1.3), color, Default::default()));
+                for r in [(5.4, 1.0, 1.2, 12.0), (2.6, 3.6, 1.8, 1.2), (2.6, 6.2, 1.8, 1.2)] {
+                    let line = Bounds { origin: point(px(x + r.0), px(y + r.1)), size: size(px(r.2), px(r.3)) };
+                    window.paint_quad(fill(line, color));
+                }
+            },
+        )
+        .size_full()
+    };
+    let mut button = div()
+        .id("tb-folders")
+        .relative()
+        .flex_none()
+        .w(px(FOLDERS_WIDTH))
+        .h(px(24.0))
+        .group("tb-folders")
+        .tooltip(crate::tooltip::tip(tip, theme));
+    if in_grid {
+        // Brighter under the pointer.
+        button = button
+            .child(icon(color))
+            .child(div().absolute().inset_0().invisible().group_hover("tb-folders", |s| s.visible()).child(icon(bright)))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| crate::folders::toggle(this, window, cx)));
+    } else {
+        button = button.opacity(DISABLED_OPACITY).child(icon(color));
+    }
+    button.into_any_element()
+}
+
 pub fn render_titlebar(
     app: &NegsApp,
     window: &mut Window,
@@ -297,12 +357,14 @@ pub fn render_titlebar(
             d.children(caption_buttons(theme, window, Side::Left, false)).child(div().flex_none().w(px(MENU_INSET)))
         })
         .children(crate::menu_bar::render_words(app, window, cx))
+        .when(has_photo, |d| d.when(!is_mac, |d| d.child(div().flex_none().w(px(FOLDERS_GAP)))).child(folders_button(app, cx)))
         .child(
             div()
                 .flex()
                 .items_center()
                 .h_full()
-                .when(!is_mac, |d| d.pl(px(NAME_GAP)))
+                .when(has_photo, |d| d.pl(px(FOLDERS_GAP)))
+                .when(!is_mac && !has_photo, |d| d.pl(px(NAME_GAP)))
                 .id("titlebar-name")
                 .map(drag_area)
                 .child(

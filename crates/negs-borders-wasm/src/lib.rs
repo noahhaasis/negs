@@ -53,6 +53,9 @@ pub struct Settings {
     /// Pad to 3:4 for Instagram.
     #[serde(default)]
     pub instagram: bool,
+    /// Deterministic 32-bit seed for the procedural 120 film border.
+    #[serde(default)]
+    pub seed: u32,
     /// The finished JPEG's long edge, border included.
     #[serde(default)]
     pub long_edge: u32,
@@ -95,6 +98,7 @@ impl Settings {
             line: self.line,
             color: self.color.parse::<Rgb>()?,
             line_color: self.line_color.parse::<Rgb>()?,
+            seed: self.seed,
         })
     }
 
@@ -186,8 +190,7 @@ thread_local! {
     static DATA: RefCell<HashMap<String, DynamicImage>> = RefCell::new(HashMap::new());
 }
 
-/// Border material (`borders/film.png`, `borders/35mm/material.png`) the
-/// page registered.
+/// Border material (`borders/35mm/material.png`) the page registered.
 fn load_data(path: &str) -> Result<DynamicImage> {
     DATA.with(|d| d.borrow().get(path).cloned())
         .ok_or_else(|| anyhow!("missing border material: {path}"))
@@ -420,10 +423,8 @@ mod tests {
 
     #[test]
     fn the_size_matches_the_border_drawn() {
-        let film = image::RgbaImage::new(2518, 1550);
         let material = image::GrayAlphaImage::new(4750, 4375);
         DATA.with(|d| {
-            d.borrow_mut().insert(border::FILM_TEXTURE.into(), DynamicImage::ImageRgba8(film));
             d.borrow_mut().insert(spektrafilm_io::film35::MATERIAL.into(), DynamicImage::ImageLumaA8(material));
         });
         for style in ["solid", "keyline", "film", "35mm"] {

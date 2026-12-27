@@ -19,6 +19,7 @@ use crate::histogram::{Histogram, Waveform};
 use crate::inspector_view;
 use crate::json;
 use crate::picture::Picture;
+use crate::preset_sheet::{PresetSheet, SheetInfo};
 use crate::presets::{self, PresetFile, Status as PresetStatus};
 use crate::previews::{self, Previews, Target};
 use crate::session::{CatalogCache, EditorSession, Preferences};
@@ -31,13 +32,17 @@ use crate::host;
 pub use crate::inspector_view::output::{BorderWidth, COLOR_SPACES, OutputFormat, PROPHOTO, QUALITY_RANGE, percent};
 #[cfg(test)]
 use crate::inspector_view::output::PROPHOTO_FALLBACK;
+#[cfg(test)]
+static BRIGHTNESS_SOLVE_PANIC_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // The library: sidecars, ratings, flags and per-photograph edits.
+mod ahead;
 mod batch;
 mod library;
 pub mod lightroom;
 pub mod library_map;
 mod recycle_bin;
+mod transfer;
 pub use library::Shelf;
 pub use library_map::{LibraryKey, LibraryPreferences, Step};
 
@@ -427,10 +432,21 @@ impl KeptDevelop {
     /// Writes it, 2560 px on its long side at most (off the UI thread),
     /// and points `loose` at it, so it still stands in after an update.
     fn save(self, key: &str, loose: Option<&str>) {
-        let store = crate::edited_store::renders();
-        if let Some(jpeg) = crate::edited_store::jpeg(&self.pixels, self.width, self.height, crate::sheet_rules::RENDER_LONG_SIDE) {
-            let _ = store.save(&crate::edited_store::render_file(jpeg, self.photo, &self.space), key, loose);
-        }
+        let _ = self.file(key, loose);
+    }
+
+    /// `save`, giving the JPEG as filed.
+    fn file(&self, key: &str, loose: Option<&str>) -> Option<Vec<u8>> {
+        let jpeg = crate::edited_store::jpeg(&self.pixels, self.width, self.height, crate::sheet_rules::RENDER_LONG_SIDE)?;
+        let file = crate::edited_store::render_file(jpeg, self.photo, &self.space);
+        let _ = crate::edited_store::renders().save(&file, key, loose);
+        Some(file)
+    }
+
+    /// It as the canvas shows it when its photograph opens.
+    fn screen(&self) -> ahead::Screen {
+        let picture = Picture::new(self.pixels.to_vec(), self.width, self.height).in_display_space(&self.space);
+        ahead::Screen { picture, size: Size::new(self.photo.0, self.photo.1) }
     }
 
     /// The kept develop filed as `key`, else the last one kept for the same
@@ -447,12 +463,18 @@ impl KeptDevelop {
         let key = if store.contains(key) { key.to_string() } else { store.previous(loose?)? };
         let key = key.as_str();
         let file = std::fs::read(store.path(key)).ok()?;
-        let ((w, h), space) = crate::edited_store::render_trailer(&file)?;
-        let (mut rgba, pw, ph) = crate::edited_store::decode(&file)?;
+        let pixels = Self::read(&file)?;
+        store.touch(key);
+        Some(pixels)
+    }
+
+    /// The pixels of a kept develop's file.
+    fn read(file: &[u8]) -> Option<(Vec<u8>, u32, u32, String, Size)> {
+        let ((w, h), space) = crate::edited_store::render_trailer(file)?;
+        let (mut rgba, pw, ph) = crate::edited_store::decode(file)?;
         for p in rgba.chunks_exact_mut(4) {
             p.swap(0, 2);
         }
-        store.touch(key);
         Some((rgba, pw, ph, space, Size::new(w, h)))
     }
 }
@@ -496,6 +518,28 @@ pub struct Model {
     /// kept develop or the camera's preview is read (`standIn`): cropped,
     /// turned and bordered already.
     pub stand_in: Option<Picture>,
+    /// `placeholder` is the photograph's develop at screen size, for the
+    /// edits it opened with (`model/ahead.rs`).
+    placeholder_exact: bool,
+    /// Nothing changed the photograph's edits since it opened; the match
+    /// solved for it doesn't count.
+    as_opened: bool,
+    /// When the photograph opened.
+    opened: Option<Instant>,
+    /// `edited_store::renders`' key for the open photograph as it opened.
+    screen_key: Option<String>,
+    /// The open photograph isn't developed yet: it's being passed, or its
+    /// screen frame is looked at (`hold_develop`). The hold's number, and
+    /// when it may end; and the last one's number.
+    develop_hold: Option<(u64, Instant)>,
+    hold_request: u64,
+    /// Reads the camera's preview of a photograph being passed on its
+    /// developed thumbnail, once it's stayed on.
+    late_placeholder: Option<Box<dyn FnOnce() + Send>>,
+    /// The Developing tag may show (`ahead::TAG_AFTER`).
+    develop_tag: bool,
+    /// The photographs next to the open one, developed ahead.
+    pub ahead: ahead::Ahead,
     /// The last settled develop's pixels, kept as the photograph is left
     /// (`edited_store::renders`), so it opens on them next time.
     kept: Option<KeptDevelop>,
@@ -558,6 +602,9 @@ pub struct Model {
     export: Option<ExportHandle>,
     revision: u64,
     source_generation: u64,
+    /// `source_generation` for the engine's thread and the readers', which
+    /// skip what a photograph already left was waiting for.
+    open_generation: Arc<std::sync::atomic::AtomicU64>,
     render_id: u64,
     /// The last render is at export size: saving it gives the same file as a
     /// Fast export, byte for byte.
@@ -571,6 +618,9 @@ pub struct Model {
     /// The last render's RAW carries lens corrections the decoder can apply
     /// (`lens_correction_supported`), which shows the Lens corrections switch.
     pub lens_supported: bool,
+    /// The lens those corrections are for, when they come from the lens
+    /// database rather than the camera or its decoder.
+    pub database_lens: Option<String>,
     /// The shown frame was rendered at canvas size while a slider moved;
     /// letting go renders the photograph at export size.
     showing_interactive_frame: bool,
@@ -607,10 +657,10 @@ pub struct Model {
     pub presets: Vec<PresetFile>,
     /// What the engine made of each listed file, by its identity.
     pub preset_status: HashMap<PresetFile, PresetStatus>,
-    /// The preset whose name is being edited.
-    pub renaming_preset: Option<PathBuf>,
-    /// New Preset's file while it is first named: Escape removes it.
-    unnamed_preset: Option<PathBuf>,
+    /// The New Preset sheet, while it is open.
+    pub preset_sheet: Option<PresetSheet>,
+    /// A preset the sheet has just added, for the list to scroll to.
+    pub preset_added: Option<PathBuf>,
     /// The preset applied last to each photograph, by its file: its tile
     /// has the pencil ring (`appliedPresets`).
     applied_presets: HashMap<PathBuf, PathBuf>,
@@ -742,6 +792,15 @@ impl Model {
             image: None,
             placeholder: None,
             stand_in: None,
+            placeholder_exact: false,
+            as_opened: false,
+            opened: None,
+            screen_key: None,
+            develop_hold: None,
+            hold_request: 0,
+            late_placeholder: None,
+            develop_tag: false,
+            ahead: Default::default(),
             kept: None,
             original: None,
             histogram: None,
@@ -782,12 +841,14 @@ impl Model {
             export: None,
             revision: 0,
             source_generation: 0,
+            open_generation: Arc::default(),
             render_id: 0,
             render_at_export_size: false,
             render_on_gpu: false,
             rendered_space: String::new(),
             input_colour: Value::Null,
             lens_supported: false,
+            database_lens: None,
             showing_interactive_frame: false,
             showing_cached_preview: false,
             preview_cache: RenderedPreviewCache::default(),
@@ -811,8 +872,8 @@ impl Model {
             preset_library: presets::Library::default(),
             presets: vec![],
             preset_status: HashMap::new(),
-            renaming_preset: None,
-            unnamed_preset: None,
+            preset_sheet: None,
+            preset_added: None,
             applied_presets: HashMap::new(),
             visible_presets: None,
             previews: Previews::default(),
@@ -1003,19 +1064,19 @@ impl Model {
         self.crop_session.is_some()
     }
     pub fn can_save(&self) -> bool {
-        self.preview_current && self.image.is_some() && !self.rendering && !self.saving && !self.cropping()
+        self.preview_current && self.image.is_some() && !self.rendering && !self.saving && !self.cropping() && !self.browsing()
     }
     pub fn can_export(&self) -> bool {
-        self.source.is_some() && self.ready && !self.exporting && !self.saving && !self.cropping()
+        self.source.is_some() && self.ready && !self.exporting && !self.saving && !self.cropping() && !self.moving() && !self.browsing()
     }
     pub fn can_export_lut(&self) -> bool {
-        self.has_catalog() && self.engine.is_some() && !self.saving && !self.exporting && !self.cropping()
+        self.has_catalog() && self.engine.is_some() && !self.saving && !self.exporting && !self.cropping() && !self.moving() && !self.browsing()
     }
     pub fn can_balance_print(&self) -> bool {
-        self.has_catalog() && self.engine.is_some() && !self.balancing_print && !self.cropping() && !(self.is_negative() && self.negative_busy()) && !json::boolean(self.value("io.scan_film"))
+        self.has_catalog() && self.engine.is_some() && !self.balancing_print && !self.cropping() && !self.browsing() && !(self.is_negative() && self.negative_busy()) && !json::boolean(self.value("io.scan_film"))
     }
     pub fn can_show_original(&self) -> bool {
-        self.image.is_some() && !self.cropping()
+        self.image.is_some() && !self.cropping() && !self.browsing()
     }
     pub fn interacting(&self) -> bool {
         self.interaction_start.is_some()
@@ -1127,8 +1188,13 @@ impl Model {
             }
         }
         self.ready = true;
-        self.check_presets();
-        if self.source.is_none() && self.status == "Starting…" {
+        // A remembered Presets panel was never opened, which lists the folder.
+        if self.inspector_visible && self.pane() == Pane::Presets {
+            self.refresh_presets();
+        } else {
+            self.check_presets();
+        }
+        if self.status == "Starting…" {
             self.status.clear();
         }
         self.mark(dirty::STATUS | dirty::CHROME | dirty::INSPECTOR);
@@ -1146,6 +1212,7 @@ impl Model {
         // The engine leaves lens corrections off for params from before them,
         // so their crops keep their place; the app corrects every new edit.
         json::set(&mut self.defaults, state::LENS_CORRECTION, Value::Bool(true));
+        json::set(&mut self.defaults, state::LENS_DATABASE, Value::Bool(true));
         self.nullable_paths = catalog["nullable_paths"]
             .as_array()
             .map(|paths| paths.iter().filter_map(|p| p.as_str().map(str::to_owned)).collect())
@@ -1227,6 +1294,8 @@ impl Model {
                 && lanes.iter().zip(&preset).all(|(a, b)| (a - b).abs() <= 1e-6 * b.abs().max(1.0));
             let new = if at_preset { Value::Null } else { Value::Array(lanes.into_iter().map(json::num).collect()) };
             json::set(&mut next.params, &array, new);
+        } else if path == state::LENS_CORRECTION {
+            state::set_lens_correction(next, json::boolean(&value), self.database_lens.is_some());
         } else {
             json::set(&mut next.params, path, value);
         }
@@ -1629,7 +1698,8 @@ impl Model {
     }
 
     fn apply(&mut self, next: EditState, action: impl Into<Cow<'static, str>>) {
-        if next == self.state {
+        // Over an empty folder there's no photograph to change.
+        if next == self.state || self.browsing() {
             return;
         }
         // Any other edit keeps the stock being tried and closes the tray, so
@@ -1706,10 +1776,16 @@ impl Model {
         if self.undo_pending_stroke() {
             return;
         }
+        // Over an empty folder only a move is undone: the rest would change
+        // photographs out of sight.
+        if self.browsing() && !matches!(self.undo.undo.last(), Some((Step::Moved(_), _))) {
+            return;
+        }
         let Some((step, action)) = self.undo.undo.pop() else { return };
         let previous = match step {
             Step::Edit(previous) => previous,
             Step::Library { before, after } => return self.library_undo(before, after, action, true),
+            Step::Moved(arrived) => return self.transfer_undo(arrived, action, true),
         };
         let previous = self.with_preferences(previous);
         if previous != self.state {
@@ -1722,13 +1798,14 @@ impl Model {
     }
 
     pub fn perform_redo(&mut self) {
-        if self.cropping() {
+        if self.cropping() || (self.browsing() && !matches!(self.undo.redo.last(), Some((Step::Moved(_), _)))) {
             return;
         }
         let Some((step, action)) = self.undo.redo.pop() else { return };
         let next = match step {
             Step::Edit(next) => next,
             Step::Library { before, after } => return self.library_undo(before, after, action, false),
+            Step::Moved(arrived) => return self.transfer_undo(arrived, action, false),
         };
         let next = self.with_preferences(next);
         if next != self.state {
@@ -1795,7 +1872,7 @@ impl Model {
         let mut saved = self.state.clone();
         // Include a crop being drawn, without forcing the user to press Done.
         if let Some(session) = &self.crop_session {
-            saved.crop = session.settings();
+            session.put(&mut saved);
         }
         // With a library, the photograph's sidecar keeps its edits.
         let library = self.library_item().is_some_and(|i| i.photo == source);
@@ -1916,8 +1993,15 @@ impl Model {
                 film: json::string(&result["film"]).into(),
                 paper: json::string(&result["paper"]).into(),
                 scan: json::boolean(&result["params"]["io"]["scan_film"]),
+                prep: json::boolean(&result["prep"]),
+                includes: Some(result["includes"].clone()).filter(|v| v.is_object()),
+                border: Some(result["border"].clone()).filter(Value::is_object).and_then(|v| serde_json::from_value(v).ok()),
+                white_balance: {
+                    let takes_it = result["takes"].as_array().is_some_and(|a| a.iter().any(|p| json::string(p).starts_with("io.raw_white_balance.")));
+                    if takes_it { result["params"]["io"]["raw_white_balance"].clone() } else { Value::Null }
+                },
+                takes: result["takes"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_owned)).collect(),
                 text,
-                white_balance: result["params"]["io"]["raw_white_balance"].clone(),
             },
             Err(error) => PresetStatus::Invalid(format!("{error:#}")),
         };
@@ -1925,9 +2009,11 @@ impl Model {
         self.mark(dirty::PRESETS);
     }
 
-    /// The film, paper and Lab settings of a preset, as one undo step. The
-    /// photograph's own settings stay: Image Size, rotation, crop, border,
-    /// output encoding, the preview limit and the Post tab.
+    /// The film, paper and Lab settings of a preset, its Prep sliders and
+    /// CAT16 when the file has them, as one undo step; of a preset saved from
+    /// a choice of settings, only those, with its border. The photograph's own
+    /// settings stay: Image Size, rotation, crop, output encoding, the preview
+    /// limit, the Prep exposure and the Post tab.
     pub fn apply_preset(&mut self, preset: &PresetFile) {
         if !self.can_change_presets() {
             return;
@@ -1946,7 +2032,8 @@ impl Model {
     fn request_preset(&mut self, preset: PathBuf, text: String, attempt: u32) {
         let Some(engine) = self.engine.clone() else { return };
         let snapshot = self.state.clone();
-        let command = json!({"command": "preset_import", "text": text, "params": snapshot.params});
+        let command = json!({"command": "preset_import", "text": text, "params": snapshot.params,
+            "film": snapshot.film, "paper": snapshot.paper});
         engine.request(command, engine::timeout_for("preset_import"), move |result| {
             host::post(move |model: &mut Model| model.preset_imported(preset, text, snapshot, attempt, result));
         });
@@ -1980,6 +2067,9 @@ impl Model {
         next.film = film;
         next.paper = paper;
         next.params = result["params"].clone();
+        if let Ok(border) = serde_json::from_value(result["border"].clone()) {
+            next.border = border;
+        }
         // On a negative a preset brings the look and the paper, never how it's read.
         let next = crate::negative::keeping_negative(&next, &self.state);
         self.apply(next, format!("Apply Preset “{name}”"));
@@ -1990,19 +2080,62 @@ impl Model {
         self.mark(dirty::STATUS | dirty::PRESETS);
     }
 
-    /// Saves the film, paper and Lab settings as a new preset, named after
-    /// the film, at the end of the list, and starts renaming it.
+    /// Opens the sheet that saves the settings as they are now as a preset,
+    /// with a name suggested after the film.
     pub fn new_preset(&mut self) {
-        if !self.can_change_presets() {
+        if !self.can_change_presets() || self.preset_sheet.is_some() {
             return;
         }
         self.show_pane(Pane::Presets);
+        let taken = self.presets.iter().map(|p| presets::name::key(&p.name())).collect();
+        let suggested = presets::name::unique(&presets::name::from_file_name(&self.film_name()), &taken);
+        let params = &self.state.params;
+        let shown_on = if state::lab_scan_active(params) {
+            Some(state::lab_scanner_name(state::lab_scanner_id(params)).to_string())
+        } else {
+            (!json::boolean(self.value("io.scan_film"))).then(|| self.paper_name())
+        };
+        let info = SheetInfo {
+            catalog: &self.catalog,
+            film_name: self.film_name(),
+            shown_on,
+            remembered: self.prefs.preset_groups.as_deref(),
+        };
+        self.preset_sheet = Some(PresetSheet::new(suggested, &self.inspector_facts(), info));
+        self.mark(dirty::PRESETS | dirty::LAYOUT);
+    }
+
+    pub fn cancel_preset_sheet(&mut self) {
+        self.preset_sheet = None;
+        self.mark(dirty::PRESETS | dirty::LAYOUT);
+    }
+
+    /// The sheet's Save: what it ticks, under `name`, at the end of the list.
+    /// The sheet stays for a name it can't take.
+    pub fn save_preset(&mut self, name: &str) {
+        let Some(sheet) = &self.preset_sheet else { return };
+        if !sheet.can_save() {
+            return;
+        }
+        let name = name.trim().to_string();
+        let problem = presets::name::problem(&name).or_else(|| {
+            let taken = self.presets.iter().any(|p| presets::name::key(&p.name()) == presets::name::key(&name));
+            taken.then(|| format!("A preset named “{name}” already exists."))
+        });
+        if let Some(problem) = problem {
+            if let Some(sheet) = &mut self.preset_sheet {
+                sheet.error = Some(problem);
+            }
+            return self.mark(dirty::PRESETS);
+        }
         let Some(engine) = self.engine.clone() else { return };
-        let name = presets::name::from_file_name(&self.film_name());
-        let command = json!({"command": "preset_export", "film": self.state.film, "paper": self.state.paper, "params": self.state.params});
-        engine.request(command, engine::timeout_for("preset_export"), move |result| {
+        let Some(sheet) = self.preset_sheet.take() else { return };
+        self.prefs.preset_groups = Some(sheet.remembered());
+        self.prefs.save();
+        engine.request(sheet.command(), engine::timeout_for("preset_export"), move |result| {
             host::post(move |model: &mut Model| model.preset_exported(name, result));
         });
+        self.mark(dirty::PRESETS | dirty::LAYOUT);
     }
 
     fn preset_exported(&mut self, name: String, result: Result<(u64, Value)>) {
@@ -2012,9 +2145,10 @@ impl Model {
         });
         match added {
             Ok(file) => {
+                self.status = format!("Saved “{}”", file.name());
                 self.refresh_presets();
-                self.unnamed_preset = Some(file.path.clone());
-                self.renaming_preset = Some(file.path);
+                self.preset_added = Some(file.path);
+                self.mark(dirty::STATUS | dirty::PRESETS);
             }
             Err(error) => self.report(&error),
         }
@@ -2095,22 +2229,6 @@ impl Model {
         self.refresh_presets();
     }
 
-    /// Escape while naming: keeps the old name, or removes the preset New
-    /// Preset just made.
-    pub fn cancel_rename(&mut self, preset: &PresetFile) {
-        self.renaming_preset = None;
-        self.mark(dirty::PRESETS);
-        if self.unnamed_preset.as_ref() != Some(&preset.path) {
-            return;
-        }
-        self.unnamed_preset = None;
-        self.forget_applied(&preset.path);
-        if let Err(error) = self.preset_library.delete(preset) {
-            self.report(&error);
-        }
-        self.refresh_presets();
-    }
-
     /// The preset applied last to the photograph on screen, if it's listed.
     pub fn applied_preset(&self) -> Option<&PathBuf> {
         self.source.as_ref().and_then(|s| self.applied_presets.get(s))
@@ -2130,11 +2248,7 @@ impl Model {
     }
 
     pub fn rename_preset(&mut self, preset: &PresetFile, name: &str) {
-        self.renaming_preset = None;
         self.mark(dirty::PRESETS);
-        if self.unnamed_preset.as_ref() == Some(&preset.path) {
-            self.unnamed_preset = None;
-        }
         if name == preset.name() {
             return;
         }
@@ -2171,7 +2285,7 @@ impl Model {
 
     /// Shows the whole developed photograph, without the border, to crop it.
     pub fn begin_crop(&mut self) {
-        if self.cropping() || self.image.is_none() || self.image_size.is_zero() {
+        if self.cropping() || self.browsing() || self.image.is_none() || self.image_size.is_zero() {
             return;
         }
         self.hold_original(false);
@@ -2195,10 +2309,11 @@ impl Model {
         if apply {
             let mut previous = self.state.clone();
             previous.crop = session.start.crop;
+            previous.crop_name = session.start.crop_name.clone();
             json::set(&mut previous.params, "io.rotate_cw", rotation);
             json::set(&mut previous.params, state::FLIP, flip);
             let mut next = self.state.clone();
-            next.crop = session.settings();
+            session.put(&mut next);
             if next != previous {
                 self.register_undo(previous, "Crop");
             }
@@ -2251,7 +2366,16 @@ impl Model {
         // come from its sidecar, as a restored session's do.
         let (path, session) = self.library_opening(path, session);
         if let (Some(kept), Some((key, loose))) = (kept, left.and_then(|item| self.kept_key(&item))) {
-            std::thread::spawn(move || kept.save(&key, loose.as_deref()));
+            // In memory as it is until it's been made smaller: going straight
+            // back shows it at once.
+            if let Some(picture) = self.image.clone().filter(|p| p.id == kept.picture) {
+                self.ahead.keep(key.clone(), ahead::Screen { picture, size: Size::new(kept.photo.0, kept.photo.1) });
+            }
+            std::thread::spawn(move || {
+                let Some((rgba, w, h, space, size)) = kept.file(&key, loose.as_deref()).and_then(|file| KeptDevelop::read(&file)) else { return };
+                let picture = Picture::new(rgba, w, h).in_display_space(&space);
+                host::post(move |model: &mut Model| model.ahead.keep(key, ahead::Screen { picture, size }));
+            });
         }
         if let Some(thumbnail) = thumbnail {
             thumbnail.file();
@@ -2263,6 +2387,14 @@ impl Model {
         // than an empty canvas. A restored session tries its saved frame
         // first, then reads it off the UI thread.
         let stand_in_key = self.library_item().and_then(|item| self.filed_key(crate::edited_store::thumbnails(), &item));
+        // For exactly its edits, in memory or on disk, it shows at once and
+        // without a tag; it's developed whole once it's been looked at.
+        let screen = kept_key.as_ref().filter(|_| !at_launch).and_then(|(key, _)| self.ahead.screen(key));
+        let screen_on_disk = screen.is_none() && !at_launch && kept_key.as_ref().is_some_and(|(key, _)| crate::edited_store::renders().contains(key));
+        let flipping = !at_launch && self.opened.replace(Instant::now()).is_some_and(|last| last.elapsed() < ahead::FLIP);
+        self.ahead.paused = false;
+        self.late_placeholder = None;
+        self.placeholder_exact = false;
         self.stand_in = None;
         let path = path.as_path();
         self.source = Some(path.to_path_buf());
@@ -2277,7 +2409,9 @@ impl Model {
         self.showing_cached_preview = false;
         self.render_failed = false;
         self.develop_error = None;
-        self.update_histogram();
+        if screen.is_none() {
+            self.update_histogram();
+        }
         if self.film_histogram.take().is_some() {
             self.mark(dirty::TONE_GRAPH);
         }
@@ -2291,13 +2425,15 @@ impl Model {
         self.cancel_brightness_match();
         self.drop_held("open");
         self.brightness_failure = None;
-        self.source_generation += 1;
+        self.next_generation();
         self.forget_negative();
         self.forget_retouch();
         let generation = self.source_generation;
+        crate::trace::event("open", || json!({"generation": generation, "name": file_name(path)}));
         let restoring = session.is_some();
         let fit = session.as_ref().map_or(true, |s| s.fit_image);
         let stand_in_key = match stand_in_key {
+            Some(_) if screen.is_some() => None,
             Some((key, loose)) if !at_launch => {
                 self.stand_in = stand_in(&key, loose.as_deref());
                 crate::trace::event("stand_in", || json!({"shown": self.stand_in.is_some()}));
@@ -2346,8 +2482,11 @@ impl Model {
                 json::set(&mut self.state.params, "io.input_interpretation", interpretation);
             }
             // Lens corrections are per photograph: on for a new one.
-            json::set(&mut self.state.params, state::LENS_CORRECTION, json::get(&self.defaults, state::LENS_CORRECTION).clone());
+            for path in [state::LENS_CORRECTION, state::LENS_DATABASE] {
+                json::set(&mut self.state.params, path, json::get(&self.defaults, path).clone());
+            }
             self.state.crop = CropSettings::default();
+            self.state.crop_name = None;
             self.state.repairs.clear();
             self.state.dodge_burn.clear();
             self.state.brightness_match = self.new_match();
@@ -2372,19 +2511,59 @@ impl Model {
         let state = self.render_state();
         self.input_colour = Value::Null;
         self.lens_supported = false;
+        self.database_lens = None;
+        // Passed quickly on its developed thumbnail, it isn't swapped for the
+        // camera's preview, which looks different, until it stays.
+        let current = self.open_generation.clone();
+        let left = move || current.load(std::sync::atomic::Ordering::Relaxed) != generation;
+        let screen_key = kept_key.as_ref().map(|(key, _)| key.clone());
+        let late = flipping && self.stand_in.is_some();
+        if late && !screen_on_disk {
+            #[cfg(test)]
+            let background = host::testing::background();
+            let (path, left) = (path.clone(), left.clone());
+            self.late_placeholder = Some(Box::new(move || {
+                #[cfg(test)]
+                let _background = background;
+                if !left() && let Some((picture, size)) = crate::thumbnail::placeholder(&path) {
+                    host::post(move |model: &mut Model| model.show_placeholder(picture, size, generation));
+                }
+            }));
+        }
+        let shown = screen.is_some();
         #[cfg(test)]
         let background = host::testing::background();
         let fallback = move || {
+            if shown || left() {
+                return;
+            }
             #[cfg(test)]
             let _background = background;
             if let Some(picture) = stand_in_key.and_then(|(key, loose)| stand_in(&key, loose.as_deref())) {
                 host::post(move |model: &mut Model| model.show_stand_in(picture, generation));
             }
-            if let Some((picture, size)) = kept_key.and_then(|(key, loose)| KeptDevelop::load(&key, loose.as_deref())).or_else(|| crate::thumbnail::placeholder(&path)) {
+            let exact = kept_key.as_ref().filter(|(key, _)| crate::edited_store::renders().contains(key));
+            if let Some((key, _)) = exact
+                && let Some((picture, size)) = KeptDevelop::load(key, None)
+            {
+                let (key, screen) = (key.clone(), ahead::Screen { picture, size });
+                return host::post(move |model: &mut Model| {
+                    model.ahead.keep(key, screen.clone());
+                    if generation == model.source_generation && model.image.is_none() {
+                        model.show_exact_screen(screen);
+                    }
+                });
+            }
+            let kept = kept_key.and_then(|(key, loose)| KeptDevelop::load(&key, loose.as_deref()));
+            let developed = kept.is_some();
+            if let Some((picture, size)) = kept.or_else(|| (!late).then(|| crate::thumbnail::placeholder(&path)).flatten()) {
+                crate::trace::event("placeholder", || json!({"generation": generation, "developed": developed}));
                 host::post(move |model: &mut Model| model.show_placeholder(picture, size, generation));
             }
         };
-        if restoring && let Some(paths) = self.paths.clone() {
+        // Only the photograph a launch restores can be in it; reading it for
+        // another would wait behind the last one's save.
+        if at_launch && let Some(paths) = self.paths.clone() {
             let expected = state.rendered();
             self.preview_cache.load(self.source.clone().unwrap(), state, paths, move |frame| {
                 if let Some(frame) = frame {
@@ -2392,12 +2571,12 @@ impl Model {
                     let source_size = (frame.source_width as u32, frame.source_height as u32);
                     let working = Size::new(frame.working_width, frame.working_height);
                     let scale = (frame.width as f64 / frame.working_width).min(1.0);
-                    let (raw, lens_supported) = (frame.raw, frame.lens_correction_supported);
+                    let (raw, lens_supported, database_lens) = (frame.raw, frame.lens_correction_supported, frame.lens_correction_lens);
                     let picture = Picture::new(frame.pixels, frame.width, frame.height).in_display_space(&frame.display_space);
                     host::post(move |model: &mut Model| {
                         if generation != model.source_generation || model.image.is_some() || model.closing { return; }
                         if model.render_state().rendered() != expected { std::thread::spawn(fallback); return; }
-                        model.image = Some(picture); model.image_size = size; model.is_raw = raw; model.lens_supported = lens_supported;
+                        model.image = Some(picture); model.image_size = size; model.is_raw = raw; model.lens_supported = lens_supported; model.database_lens = database_lens;
                         model.source_size = source_size; model.working_size = working; model.preview_scale = scale;
                         model.showing_cached_preview = true; model.placeholder = None; model.stand_in = None; model.hide_activity();
                         model.shown_frame = Some(FrameTag { request: 0, revision: model.revision, generation, kind: FrameKind::Cached });
@@ -2412,6 +2591,26 @@ impl Model {
             std::thread::spawn(fallback);
         }
         self.changed_with_cache(!restoring);
+        self.as_opened = true;
+        self.screen_key = screen_key;
+        self.develop_tag = false;
+        host::after(ahead::TAG_AFTER, move |model: &mut Model| {
+            if generation == model.source_generation {
+                model.develop_tag = true;
+                model.mark(dirty::CANVAS);
+            }
+        });
+        if let Some(screen) = screen {
+            self.show_exact_screen(screen);
+        }
+        self.hold_opened(shown || screen_on_disk, flipping);
+    }
+
+    /// Another photograph, or none, is open: what was asked for the last one
+    /// is no longer wanted.
+    fn next_generation(&mut self) {
+        self.source_generation += 1;
+        self.open_generation.store(self.source_generation, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Files the open photograph's thumbnail from its preview, as the grid
@@ -2470,7 +2669,11 @@ impl Model {
         };
         let key = crate::edited_store::thumbnails().key(file, &item, look)?;
         let loose = crate::edited_store::Store::loose_key(file, &item, look);
-        let finish = crate::thumb_compose::Finish::of(&self.state, self.engine_paths().map(|p| p.data.clone()));
+        let finish = crate::thumb_compose::Finish::of(
+            &self.state,
+            self.engine_paths().map(|p| p.data.clone()),
+            spektrafilm_io::film120::seed_from_path(&item.photo),
+        );
         Some(OpenThumbnail { item, pixels, width, height, wide, crop: self.state.crop, finish, key, loose })
     }
 
@@ -2731,26 +2934,69 @@ impl Model {
         }
         let checking = self.presets.iter().any(|p| matches!(self.preset_status.get(p), None | Some(PresetStatus::Checking)));
         if self.preset_thumbnails_shown() && !checking {
-            let kept: Option<Vec<String>> = self.catalog["preset_kept"].as_array().map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_owned)).collect());
             let visible = self.visible_presets.clone().unwrap_or(0..0);
-            let valid: Vec<(&PresetFile, &str, &Value)> = self
+            let valid: Vec<(&PresetFile, &str, &Value, &PresetStatus)> = self
                 .presets
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| visible.contains(i))
                 .map(|(_, p)| p)
                 .filter_map(|p| match self.preset_status.get(p) {
-                    Some(PresetStatus::Valid { text, white_balance, .. }) => Some((p, text.as_str(), white_balance)),
+                    Some(status @ PresetStatus::Valid { text, white_balance, .. }) => Some((p, text.as_str(), white_balance, status)),
                     _ => None,
                 })
                 .collect();
             let photo = state.value("io.raw_white_balance");
-            for (preset, text, _) in previews::render_order(valid, self.is_raw, |p| Some(p.2.clone()), photo) {
+            let kept_white_balance = |p: &(&PresetFile, &str, &Value, &PresetStatus)| (!p.2.is_null()).then(|| p.2.clone());
+            for (preset, text, _, status) in previews::render_order(valid, self.is_raw, kept_white_balance, photo) {
                 let command = previews::preset_command(text, &state, source, generation);
-                wanted.push((Target::Preset(preset.path.clone()), previews::preset_key(&command, kept.as_deref(), generation), command));
+                let replaced = self.preset_replaces(status, &state);
+                wanted.push((Target::Preset(preset.path.clone()), previews::preset_key(&command, &replaced, generation), command));
             }
         }
         wanted
+    }
+
+    /// What of `state` a preset's thumbnail can't depend on: the params
+    /// applying it overwrites, and the film and paper it brings.
+    fn preset_replaces(&self, status: &PresetStatus, state: &EditState) -> previews::Replaced {
+        let PresetStatus::Valid { film, paper, includes, takes, .. } = status else { return Default::default() };
+        let includes = includes.as_ref();
+        let brings = |key: &str| includes.is_none_or(|i| i[key] == Value::Bool(true));
+        let under = |path: &str, prefix: &str| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+        let mut params = takes.clone();
+        if crate::negative::is_negative(state) {
+            // It keeps its film and how it's read, and its Prep. The paper
+            // decides whether it's balanced anew, and the lab scanner how.
+            let kept = self.catalog["preset_kept_negative"].as_array();
+            let kept: Vec<&str> = kept.into_iter().flatten().filter_map(Value::as_str).chain(["prep", "lab_scan.active", crate::negative::LAB_AUTO]).collect();
+            params.retain(|path| !kept.iter().any(|kept| under(path, kept)));
+            return previews::Replaced { params, film: false, paper: false };
+        }
+        let (film_brought, paper_brought) = (brings("film"), brings("paper"));
+        // Another film or paper brings its own presets where the choice
+        // doesn't say (`presets::apply_on`); a whole preset takes them all.
+        if let Some(includes) = includes {
+            let unticked: Vec<&str> = includes
+                .as_object()
+                .into_iter()
+                .flat_map(|groups| groups.values())
+                .filter_map(|group| group["except"].as_array())
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let mut reset: Vec<String> = vec![];
+            if film_brought && *film != state.film {
+                reset.push(crate::edits::FILM_DEVELOPMENT.into());
+                reset.extend(state::DIR_HALATION_STOCK_PATHS.iter().map(|p| p.to_string()));
+                reset.extend(state::GRAIN_STOCK_FIELDS.iter().map(|f| format!("film_render.grain.{f}")));
+            }
+            if paper_brought && *paper != state.paper {
+                reset.push(crate::edits::PRINT_DEVELOPMENT.into());
+            }
+            params.extend(reset.into_iter().filter(|path| !unticked.iter().any(|u| under(path, u) || under(u, path))));
+        }
+        previews::Replaced { params, film: film_brought, paper: paper_brought }
     }
 
     /// Dims or blanks out-of-date thumbnails, and asks the engine for the
@@ -2777,7 +3023,7 @@ impl Model {
         self.previews.requests += 1;
         let buffer = engine.directory().join(format!("thumbnail-{}.rgba", self.previews.requests));
         command["preview_path"] = json!(buffer);
-        let (color, rotation, flip) = (self.previews.color.clone(), self.rotation(), self.state.flip());
+        let (color, color_epoch, rotation, flip) = (self.previews.color.clone(), self.previews.color_epoch, self.rotation(), self.state.flip());
         // A stock's tile can stand in for its develop when tried (`try_stock`).
         let stand_in = matches!(target, Target::Stock { .. });
         engine.request(command, engine::timeout_for("thumbnail"), move |result| {
@@ -2789,18 +3035,18 @@ impl Model {
                 Ok(if stand_in { bitmap.keeping(rgba, width, height, wide) } else { bitmap })
             });
             let _ = std::fs::remove_file(&buffer);
-            host::post(move |model: &mut Model| model.thumbnail_finished(target, key, bitmap));
+            host::post(move |model: &mut Model| model.thumbnail_finished(target, key, color_epoch, bitmap));
         });
         changed
     }
 
-    fn thumbnail_finished(&mut self, target: Target, key: previews::Key, bitmap: Result<previews::Bitmap>) {
+    fn thumbnail_finished(&mut self, target: Target, key: previews::Key, color_epoch: u64, bitmap: Result<previews::Bitmap>) {
         self.previews.busy = false;
         if self.closing || !self.prefs.previews {
             return;
         }
-        // The photograph changed meanwhile: drop it, the next pump asks again.
-        if key.generation == self.source_generation {
+        // The photograph or display profile changed meanwhile: drop it, the next pump asks again.
+        if key.generation == self.source_generation && color_epoch == self.previews.color_epoch {
             let bitmap = match bitmap {
                 Ok(bitmap) => Some(Arc::new(bitmap)),
                 // Leave the placeholder; a later edit retries. Don't spin on a failure.
@@ -2817,13 +3063,9 @@ impl Model {
     /// The canvas moved to a monitor with another profile: thumbnails are
     /// made again through it.
     pub fn set_preview_color(&mut self, color: Option<Arc<crate::icc::Transform>>) {
-        let same = match (&self.previews.color, &color) {
-            (Some(a), Some(b)) => a.profile == b.profile,
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
+        if !crate::icc::same_optional(self.previews.color.as_deref(), color.as_deref()) {
             self.previews.color = color;
+            self.previews.color_epoch += 1;
             self.previews.clear();
             self.mark(dirty::PREVIEWS);
         }
@@ -2876,6 +3118,8 @@ impl Model {
         // Every edit, undo, redo and new photograph comes here: a held frame
         // is of an older state, and the render scheduled below replaces it.
         self.drop_held("edit");
+        self.as_opened = false;
+        self.develop_hold = None;
         self.schedule_tone_curve();
         if invalidate {
             self.preview_cache.invalidate();
@@ -2910,7 +3154,7 @@ impl Model {
     }
 
     fn render(&mut self) {
-        if self.rendering || self.closing {
+        if self.rendering || self.closing || self.develop_hold.is_some() {
             return;
         }
         let (Some(source), Some(engine)) = (self.source.clone(), self.engine.clone()) else { return };
@@ -2970,7 +3214,26 @@ impl Model {
             self.quick_step == Some(frame),
             reuses_output,
         );
-        let (kind, interactive_scale) = (step.kind(), step.interactive_scale());
+        // A photograph's first develop is one at screen size, unless that
+        // shows already: the helper says if it was small enough to develop
+        // whole at once.
+        let screen = step == RenderStep::Settled
+            && self.image.is_none()
+            && !self.shows_exact_screen()
+            && !self.interacting()
+            && self.quick_step != Some(frame);
+        if step == RenderStep::Settled
+            && !self.interacting()
+            && self.as_opened
+            && self.quick_frame == Some(frame)
+            && let Some(rest) = self.opened.and_then(|at| ahead::DWELL.checked_sub(at.elapsed()))
+        {
+            return self.hold_develop(rest);
+        }
+        let (kind, interactive_scale) = (if screen { FrameKind::Quick } else { step.kind() }, step.interactive_scale());
+        if screen {
+            command["screen_side"] = json!(crate::sheet_rules::RENDER_LONG_SIDE);
+        }
         if let Some(scale) = interactive_scale {
             command["interactive_scale"] = json!(scale);
         }
@@ -2986,13 +3249,17 @@ impl Model {
         let started = Instant::now();
         let paths = self.paths.clone();
         let comparing = self.comparison().is_some();
+        let current = self.open_generation.clone();
+        let wanted = move || current.load(std::sync::atomic::Ordering::Relaxed) == generation;
         std::thread::spawn(move || {
             // The rendered-preview cache's name stats the helper and its
             // data files: worked out while the helper renders (ticket 39).
             let cache_key = interactive_scale.is_none().then(|| std::thread::spawn(move || paths.and_then(|paths| rendered_preview::key(&source, &state, &paths))));
             let client = engine.clone();
-            engine.request(command, engine::timeout_for("render"), move |result| {
-                let cache_key = cache_key.and_then(|key| key.join().ok().flatten());
+            engine.request_while(command, engine::timeout_for("render"), wanted, move |result| {
+                let whole = screen && result.as_ref().is_ok_and(|(_, r)| !json::boolean(&r["screen_frame"]));
+                let kind = if whole { FrameKind::Settled } else { kind };
+                let cache_key = cache_key.filter(|_| kind != FrameKind::Quick).and_then(|key| key.join().ok().flatten());
                 // The worker sends nothing between this request and its
                 // reply, so this is the epoch of the helper that kept it.
                 let kept = (kind == FrameKind::Settled && result.is_ok()).then(|| (client.helper_epoch(), key));
@@ -3015,6 +3282,7 @@ impl Model {
                         working_width: json::number(&result["working_width"]), working_height: json::number(&result["working_height"]),
                         raw: json::boolean(&result["raw"]), display_space: json::string(&result["display_color_space"]).to_string(),
                         lens_correction_supported: json::boolean(&result["lens_correction_supported"]),
+                        lens_correction_lens: result["lens_correction_lens"].as_str().map(str::to_string),
                         pixels: pixels.clone(),
                     }));
                     let live = (comparing && cached.is_none()).then(|| pixels.clone());
@@ -3026,12 +3294,16 @@ impl Model {
                     {
                         return Err(anyhow!("The graphics driver reset while developing the photograph, so this preview was discarded. Edit again to retry."));
                     }
-                    Ok(Rendered { id, revision, generation, interactive: interactive_scale.is_some(), result, picture, cached, live })
+                    Ok(Rendered { id, revision, generation, interactive: interactive_scale.is_some() || kind == FrameKind::Quick, result, picture, cached, live })
                 });
                 host::post(move |model: &mut Model| {
                     // Renders run one at a time: nothing replaced it since.
                     if kept.is_some() {
                         model.helper_output = kept;
+                    }
+                    #[cfg(test)]
+                    if whole && let Some(request) = model.render_log.last_mut() {
+                        request.kind = FrameKind::Settled;
                     }
                     model.render_finished(rendered, revision, generation, kind);
                 });
@@ -3125,6 +3397,8 @@ impl Model {
         self.release_held();
         self.settle_quick_frame();
         self.settle_outputs();
+        // The helper may be free of the last photograph's.
+        self.pump_ahead();
     }
 
     /// After a quick frame of the current edit, renders it at its settled
@@ -3198,6 +3472,7 @@ impl Model {
             session.update(shown, rotation, flip);
         }
         self.lens_supported = json::boolean(&result["lens_correction_supported"]);
+        self.database_lens = result["lens_correction_lens"].as_str().map(str::to_string);
         self.note_flat_field(&result["flat_field"]);
         self.rendered_space = json::string(&result["output_color_space"]).to_string();
         if self.input_colour != result["input_colour"] {
@@ -3251,6 +3526,14 @@ impl Model {
             format!("{} × {}{shown} · {time}{backend}", photograph.width as u64, photograph.height as u64)
         };
         self.mark(dirty::CANVAS | dirty::STATUS | dirty::INSPECTOR | dirty::CROP);
+        // A photograph's first frame is ready to come back to.
+        if kind == FrameKind::Quick
+            && self.as_opened
+            && let (Some(key), Some(picture)) = (self.screen_key.clone(), self.image.clone())
+        {
+            self.ahead.keep(key, ahead::Screen { picture, size: self.image_size });
+        }
+        self.pump_ahead();
         // Between a quick frame and its settled render the helper has nothing
         // else to do (ticket 28): the presets are checked after the latter.
         if kind != FrameKind::Quick {
@@ -3307,7 +3590,7 @@ impl Model {
     /// preview, crop or turn supersedes a count still running.
     fn update_histogram(&mut self) {
         self.histogram_request += 1;
-        let Some(image) = self.image.clone() else {
+        let Some(image) = self.image.clone().or_else(|| self.placeholder.clone().filter(|_| self.placeholder_exact)) else {
             self.histogram = None;
             self.waveform = None;
             self.mark(dirty::HISTOGRAM);
@@ -3449,12 +3732,15 @@ impl Model {
             return None;
         }
         if self.image.is_none() {
-            return Some("Developing");
+            // Not while its own develop shows, nor on one only passed.
+            return (self.develop_tag && !self.shows_exact_screen()).then_some("Developing");
         }
         if self.holding_original && self.original.is_none() {
             return Some(self.loading_original_title());
         }
-        self.shows_activity.then_some("Updating")
+        // An opening photograph's first frame has its look already.
+        let opening = self.as_opened && self.quick_frame == Some((self.revision, self.source_generation));
+        (self.shows_activity && !opening).then_some("Updating")
     }
 
     // MARK: Saving
@@ -3505,8 +3791,9 @@ impl Model {
         }
         let photo = self.photo_size();
         if let Some(border) = self.state.border.exported(photo.width as u32, photo.height as u32) {
+            let film_seed = self.source.as_deref().map(spektrafilm_io::film120::seed_from_path).unwrap_or(0);
             command["border"] = json!(crate::border::raw_value(border.style));
-            command["border_options"] = border.options();
+            command["border_options"] = border.options_for(film_seed);
             command["instagram"] = json!(border.instagram);
         }
         if let Some(fit) = size.json() {
@@ -3659,6 +3946,7 @@ impl Model {
             prefs: self.inspector_prefs(),
             is_raw: self.is_raw,
             lens_supported: self.lens_supported,
+            database_lens: self.database_lens.as_deref(),
             has_source: self.source.is_some(),
             photo_size: self.photo_size(),
             source_size: self.source_size,
@@ -3696,6 +3984,7 @@ impl Model {
     fn reconcile_brightness_match(&mut self) {
         // Cheap checks first: this runs on every edit, drag frames included.
         if self.matching_brightness
+            || self.develop_hold.is_some()
             || self.interacting()
             || self.rendering
             || !self.ready
@@ -3736,78 +4025,116 @@ impl Model {
         std::thread::spawn(move || {
             #[cfg(test)]
             let _background = background;
-            let superseded = || current.load(std::sync::atomic::Ordering::Relaxed) != id;
-            let answer = move |result: Result<Value>| host::post(move |model: &mut Model| model.brightness_solved(id, generation, inputs, result));
-            // Solved before on this file for this very request: the same value.
-            let key = stamp.and_then(|stamp| crate::match_cache::key(&source, &request, &stamp).map(|key| (key, stamp)));
-            if let Some((key, _)) = &key
-                && let Some((ev, limited)) = crate::match_cache::shared().solved(key)
+            let panic_inputs = inputs.clone();
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                #[cfg(test)]
+                if BRIGHTNESS_SOLVE_PANIC_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    panic!("injected brightness solve panic");
+                }
+                Self::run_brightness_solve(
+                    id, revision, generation, current, engine, source, request, inputs,
+                    decode, reference, made, stamp, named_raw,
+                );
+            }));
+            if run.is_err() {
+                host::post(move |model: &mut Model| {
+                    model.brightness_solved(id, generation, panic_inputs, Err(anyhow!("Brightness matching failed unexpectedly.")))
+                });
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_brightness_solve(
+        id: u64,
+        revision: u64,
+        generation: u64,
+        current: Arc<std::sync::atomic::AtomicU64>,
+        engine: Arc<EngineClient>,
+        source: PathBuf,
+        request: EditState,
+        inputs: Value,
+        decode: Value,
+        reference: PathBuf,
+        made: Option<(u64, (u32, u32), Arc<Vec<u8>>)>,
+        stamp: Option<String>,
+        named_raw: bool,
+    ) {
+        let superseded = || current.load(std::sync::atomic::Ordering::Relaxed) != id;
+        let answer = move |result: Result<Value>| host::post(move |model: &mut Model| model.brightness_solved(id, generation, inputs, result));
+        // Solved before on this file for this very request: the same value.
+        let key = stamp.and_then(|stamp| crate::match_cache::key(&source, &request, &stamp).map(|key| (key, stamp)));
+        if let Some((key, _)) = &key
+            && let Some((ev, limited)) = crate::match_cache::shared().solved(key)
+        {
+            return answer(Ok(json!({"exposure_ev": ev, "highlight_limited": limited, "kept": true})));
+        }
+        // The whole photograph, as a render decodes it, with the
+        // pipeline the solve and the render use; the camera preview is
+        // read meanwhile, once a photograph.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let wanted = {
+            let current = current.clone();
+            move || current.load(std::sync::atomic::Ordering::Relaxed) == id
+        };
+        engine.request_while(decode, engine::timeout_for("thumbnail"), wanted.clone(), move |result| {
+            let _ = sender.send(result);
+        });
+        let preview = (named_raw && made.is_none()).then(|| crate::brightness::read_camera_preview(&source));
+        let decoded = match receiver.recv() {
+            Ok(Ok((_, decoded))) => decoded,
+            // The render reports why, as it would without the match.
+            Ok(Err(error)) => {
+                return host::post(move |model: &mut Model| model.match_decode_failed(id, (revision, generation), error));
+            }
+            // Shut down.
+            Err(_) => return answer(Err(anyhow!("superseded"))),
+        };
+        let size = (json::number(&decoded["source_width"]) as u32, json::number(&decoded["source_height"]) as u32);
+        let raw = json::boolean(&decoded["raw"]);
+        crate::trace::event("match_decoded", || json!({"match": id, "generation": generation, "elapsed_ms": decoded["elapsed_ms"]}));
+        if superseded() {
+            return answer(Err(anyhow!("superseded")));
+        }
+        let png = match made.filter(|(_, at, _)| *at == size) {
+            Some((.., png)) => Ok(png),
+            None => crate::brightness::reference(&source, raw, preview, size).map(Arc::new),
+        };
+        host::post(move |model: &mut Model| model.match_decoded(generation, size, raw));
+        let png = match png {
+            Ok(png) => png,
+            Err(error) => return answer(Err(error)),
+        };
+        host::post({
+            let png = png.clone();
+            move |model: &mut Model| {
+                if model.source_generation == generation {
+                    model.match_reference = Some((generation, size, png));
+                }
+            }
+        });
+        if let Err(error) = std::fs::write(&reference, png.as_slice()) {
+            return answer(Err(error.into()));
+        }
+        if superseded() {
+            let _ = std::fs::remove_file(&reference);
+            return answer(Err(anyhow!("superseded")));
+        }
+        let command = json!({
+            "command": "place_exposure", "input": source, "source_generation": generation,
+            "film": request.film, "paper": request.paper, "params": request.params, "reference_path": reference,
+        });
+        engine.request_while(command, engine::timeout_for("place_exposure"), wanted, move |result| {
+            let _ = std::fs::remove_file(&reference);
+            let result = result.map(|(_, r)| r);
+            // Kept unless the file changed while it was solved.
+            if let (Ok(solved), Some((key, stamp))) = (&result, key)
+                && let Some(ev) = solved["exposure_ev"].as_f64().filter(|ev| ev.is_finite())
+                && crate::match_cache::key(&source, &request, &stamp).as_ref() == Some(&key)
             {
-                return answer(Ok(json!({"exposure_ev": ev, "highlight_limited": limited, "kept": true})));
+                crate::match_cache::shared().store(key, ev, json::boolean(&solved["highlight_limited"]));
             }
-            // The whole photograph, as a render decodes it, with the
-            // pipeline the solve and the render use; the camera preview is
-            // read meanwhile, once a photograph.
-            let (sender, receiver) = std::sync::mpsc::channel();
-            engine.request(decode, engine::timeout_for("thumbnail"), move |result| {
-                let _ = sender.send(result);
-            });
-            let preview = (named_raw && made.is_none()).then(|| crate::brightness::read_camera_preview(&source));
-            let decoded = match receiver.recv() {
-                Ok(Ok((_, decoded))) => decoded,
-                // The render reports why, as it would without the match.
-                Ok(Err(error)) => {
-                    return host::post(move |model: &mut Model| model.match_decode_failed(id, (revision, generation), error));
-                }
-                // Shut down.
-                Err(_) => return answer(Err(anyhow!("superseded"))),
-            };
-            let size = (json::number(&decoded["source_width"]) as u32, json::number(&decoded["source_height"]) as u32);
-            let raw = json::boolean(&decoded["raw"]);
-            crate::trace::event("match_decoded", || json!({"match": id, "generation": generation, "elapsed_ms": decoded["elapsed_ms"]}));
-            if superseded() {
-                return answer(Err(anyhow!("superseded")));
-            }
-            let png = match made.filter(|(_, at, _)| *at == size) {
-                Some((.., png)) => Ok(png),
-                None => crate::brightness::reference(&source, raw, preview, size).map(Arc::new),
-            };
-            host::post(move |model: &mut Model| model.match_decoded(generation, size, raw));
-            let png = match png {
-                Ok(png) => png,
-                Err(error) => return answer(Err(error)),
-            };
-            host::post({
-                let png = png.clone();
-                move |model: &mut Model| {
-                    if model.source_generation == generation {
-                        model.match_reference = Some((generation, size, png));
-                    }
-                }
-            });
-            if let Err(error) = std::fs::write(&reference, png.as_slice()) {
-                return answer(Err(error.into()));
-            }
-            if superseded() {
-                let _ = std::fs::remove_file(&reference);
-                return answer(Err(anyhow!("superseded")));
-            }
-            let command = json!({
-                "command": "place_exposure", "input": source, "source_generation": generation,
-                "film": request.film, "paper": request.paper, "params": request.params, "reference_path": reference,
-            });
-            engine.request(command, engine::timeout_for("place_exposure"), move |result| {
-                let _ = std::fs::remove_file(&reference);
-                let result = result.map(|(_, r)| r);
-                // Kept unless the file changed while it was solved.
-                if let (Ok(solved), Some((key, stamp))) = (&result, key)
-                    && let Some(ev) = solved["exposure_ev"].as_f64().filter(|ev| ev.is_finite())
-                    && crate::match_cache::key(&source, &request, &stamp).as_ref() == Some(&key)
-                {
-                    crate::match_cache::shared().store(key, ev, json::boolean(&solved["highlight_limited"]));
-                }
-                answer(result);
-            });
+            answer(result);
         });
     }
 
@@ -3930,7 +4257,10 @@ impl Model {
         }
         // As a batch applies it to a photograph it exports.
         let Some(next) = crate::batch::matched(&self.state, ev, limited, inputs) else { return };
+        // The photograph's own develop was matched too: it's still the one.
+        let as_opened = self.as_opened;
         self.replace_state(next);
+        self.as_opened = as_opened;
     }
 
     /// Save and Export wait for a pending match and its preview, and for the
@@ -3949,6 +4279,7 @@ impl Model {
     fn outputs_progressing(&self) -> bool {
         self.rendering
             || self.pending_render
+            || self.develop_hold.is_some()
             || self.matching_brightness
             || self.held.is_some()
             || self.interacting()
@@ -3967,6 +4298,10 @@ impl Model {
             return action(self);
         }
         self.waiting_output = Some((Instant::now(), output, Box::new(action)));
+        // It doesn't wait for the photographs developed ahead as well.
+        if self.develop_hold.is_some() {
+            self.release_develop();
+        }
         self.status = if self.quick_frame_unsettled() && !self.brightness_match_pending() && !self.matching_brightness {
             "Developing the preview…".into()
         } else {
@@ -4232,6 +4567,7 @@ impl Model {
     }
 
     pub fn shutdown(&mut self) {
+        self.stop_transfer();
         self.library_close_quietly();
         self.closing = true;
         self.cancel_brightness_match();
@@ -4239,6 +4575,7 @@ impl Model {
         self.waiting_output = None;
         self.cancel_export();
         self.stop_batch_for_quit();
+        self.close_ahead();
         if let Some(engine) = &self.engine {
             engine.stop();
         }
@@ -4249,6 +4586,9 @@ impl Model {
     /// Lets the helper free the film side it keeps between renders
     /// (ticket 41): the grid opened over the photograph, or memory is low.
     pub fn release_film_cache(&mut self, reason: crate::film_cache_release::Reason) {
+        if reason == crate::film_cache_release::Reason::MemoryPressure {
+            self.release_ahead();
+        }
         if let Some(engine) = &self.engine
             && !self.closing
         {
@@ -5163,6 +5503,7 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod preset_tests {
     use super::*;
+    use crate::preset_sheet::{Section, Tick};
     use std::sync::mpsc;
 
     struct Live {
@@ -5211,7 +5552,8 @@ mod preset_tests {
         /// What the panel does on a click, with the helper's answer.
         fn apply(&mut self, name: &str, text: &str) -> Result<()> {
             let snapshot = self.model.state.clone();
-            let result = ask(&self.engine, json!({"command": "preset_import", "text": text, "params": snapshot.params}))?;
+            let result = ask(&self.engine, json!({"command": "preset_import", "text": text, "params": snapshot.params,
+                "film": snapshot.film, "paper": snapshot.paper}))?;
             self.model.preset_imported(name.into(), text.into(), snapshot, 0, Ok((0, result)));
             match self.model.error.take() {
                 Some(error) => Err(anyhow!(error)),
@@ -5219,10 +5561,28 @@ mod preset_tests {
             }
         }
 
-        fn export(&self) -> String {
-            let state = &self.model.state;
-            let result = ask(&self.engine, json!({"command": "preset_export", "film": state.film, "paper": state.paper, "params": state.params})).unwrap();
+        /// The New Preset sheet as it opens, `ticked`, and saved.
+        fn export_with(&mut self, ticked: impl FnOnce(&mut PresetSheet)) -> String {
+            self.model.cancel_preset_sheet();
+            self.model.new_preset();
+            let mut sheet = self.model.preset_sheet.take().expect("the sheet opens");
+            ticked(&mut sheet);
+            let result = ask(&self.engine, sheet.command()).unwrap();
             result["text"].as_str().unwrap().to_owned()
+        }
+
+        /// With everything ticked.
+        fn export(&mut self) -> String {
+            self.export_with(|sheet| sheet.set_all(true))
+        }
+
+        /// What the panel does with a file it lists.
+        fn check(&mut self, name: &str, text: &str) -> PresetFile {
+            let file = self.model.preset_library.add(text.as_bytes(), name).unwrap();
+            self.model.refresh_presets();
+            let result = ask(&self.engine, json!({"command": "preset_import", "text": text}));
+            self.model.preset_checked(file.clone(), text.to_owned(), result.map(|v| (0, v)));
+            file
         }
     }
 
@@ -5269,6 +5629,373 @@ mod preset_tests {
     }
 
     #[test]
+    fn prep_and_cat16_travel_with_a_preset_and_apply_as_one_undo_step() {
+        let Some(mut live) = live("prep") else { return };
+        let model = &mut live.model;
+        model.set("prep.highlights", json!(-40));
+        model.set("prep.shadows", json!(25));
+        model.set("settings.use_cat16", json!(false));
+        // Prep starts unticked: the sheet as it opens leaves it out.
+        let without = live.export_with(|_| {});
+        assert!(serde_json::from_str::<Value>(&without).unwrap().get("prep").is_none());
+        let with = live.export_with(|sheet| sheet.toggle(Section::Prep));
+
+        // Another photograph, with its own Prep and matched exposure.
+        let model = &mut live.model;
+        for (path, value) in [("prep.highlights", json!(10)), ("prep.shadows", json!(0)), ("prep.contrast", json!(30)),
+            (state::PREP_EXPOSURE, json!(0.7)), ("settings.use_cat16", json!(true))] {
+            model.set(path, value);
+        }
+        model.state.brightness_match = Some(state::BrightnessMatch { ev: Some(0.4), ..Default::default() });
+        model.replace_state(model.state.clone());
+        let before = model.state.clone();
+        let steps = model.undo.undo.len();
+        let prep = |m: &Model, path: &str| json::number(m.value(path));
+
+        live.apply("Tone", &with).unwrap();
+        let model = &mut live.model;
+        assert_eq!(prep(model, "prep.highlights"), -40.0);
+        assert_eq!(prep(model, "prep.shadows"), 25.0);
+        assert_eq!(prep(model, "prep.contrast"), 0.0, "everything else at its default");
+        assert!((prep(model, state::PREP_EXPOSURE) - 0.7).abs() < 1e-6, "the photograph's exposure stays");
+        assert_eq!(model.state.brightness_match.as_ref().and_then(|m| m.ev), Some(0.4));
+        assert!((model.exposure_offset() - 0.3).abs() < 1e-6);
+        assert_eq!(model.value("settings.use_cat16"), &json!(false));
+        assert_eq!(model.undo.undo.len(), steps + 1);
+        model.perform_undo();
+        assert_eq!(model.state, before);
+
+        // Without Prep the photograph's stays; CAT16 still comes, with Scan.
+        live.apply("Look", &without).unwrap();
+        let model = &mut live.model;
+        assert_eq!(prep(model, "prep.highlights"), 10.0);
+        assert_eq!(prep(model, "prep.contrast"), 30.0);
+        assert_eq!(model.value("settings.use_cat16"), &json!(false));
+
+        // The list knows which file carries Prep.
+        for (text, name, carries) in [(&with, "Tone", true), (&without, "Look", false)] {
+            let file = live.check(name, text);
+            assert!(matches!(live.model.preset_status.get(&file), Some(PresetStatus::Valid { prep, .. }) if *prep == carries), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_preset_applies_only_what_it_holds_with_its_border() {
+        let Some(mut live) = live("chosen") else { return };
+        let model = &mut live.model;
+        model.choose_film("kodak_portra_400");
+        model.set("camera.lens_blur_um", json!(6.0));
+        model.set("camera.exposure_compensation_ev", json!(1.0));
+        model.set_border(|b| (b.enabled, b.color) = (true, BorderColor::BLACK), "Change Border");
+        // Lens blur and the border, nothing else.
+        let text = live.export_with(|sheet| {
+            sheet.set_all(false);
+            sheet.toggle(Section::Lab);
+            sheet.toggle_rest(Section::Lab);
+            let exposure = sheet.groups.iter().find(|g| g.section == Section::Lab).unwrap().rows.iter().position(|r| r.title == "Exposure compensation");
+            sheet.toggle_row(Section::Lab, exposure.unwrap());
+            sheet.toggle(Section::Border);
+        });
+        let model = &mut live.model;
+        model.choose_film("kodak_ektar_100");
+        model.set("camera.lens_blur_um", json!(0.0));
+        model.set("camera.exposure_compensation_ev", json!(-0.5));
+        model.set_border(|b| b.enabled = false, "Change Border");
+        let before = model.state.clone();
+        let steps = model.undo.undo.len();
+
+        live.apply("Soft", &text).unwrap();
+        let model = &mut live.model;
+        assert_eq!((model.state.film.as_str(), model.state.paper.as_str()), ("kodak_ektar_100", before.paper.as_str()));
+        assert_eq!(json::number(model.value("camera.lens_blur_um")), 6.0);
+        assert_eq!(model.value("camera.exposure_compensation_ev"), &json!(-0.5));
+        assert!(model.state.border.enabled);
+        assert_eq!(model.state.border.color, BorderColor::BLACK);
+        assert_eq!(model.undo.undo.len(), steps + 1);
+        model.perform_undo();
+        assert_eq!(model.state, before);
+
+        // Its tile depends on the film and everything but the lens blur.
+        let file = live.check("Soft", &text);
+        let model = &mut live.model;
+        let status = model.preset_status.get(&file).unwrap();
+        assert!(matches!(status, PresetStatus::Valid { includes: Some(_), border: Some(_), prep: false, .. }));
+        let replaced = model.preset_replaces(status, &model.state);
+        assert_eq!(replaced, previews::Replaced { params: vec!["camera.lens_blur_um".into()], film: false, paper: false });
+    }
+
+    #[test]
+    fn a_preset_on_a_negative_keeps_how_its_read_and_its_tile_follows_that() {
+        let Some(mut live) = live("chosen-negative") else { return };
+        let text = live.export();
+        let file = live.check("All", &text);
+        let model = &mut live.model;
+        let status = model.preset_status.get(&file).unwrap().clone();
+        let scene = model.preset_replaces(&status, &model.state);
+        assert!(scene.film && scene.paper);
+        for path in ["enlarger.print_exposure", "io.raw_white_balance.mode", "lab_scan.keys.d", "io.scan_film"] {
+            assert!(scene.params.iter().any(|p| p == path), "{path}");
+        }
+        let mut negative = model.state.clone();
+        json::set(&mut negative.params, crate::negative::ROUTE_PATH, json!(crate::negative::ROUTE));
+        let replaced = model.preset_replaces(&status, &negative);
+        assert!(!replaced.film && !replaced.paper);
+        for path in ["enlarger.print_exposure", "enlarger.m_filter_shift", "io.raw_white_balance.mode", "film_render.base.cyan", "lab_scan.keys.d",
+            "io.scan_film", "lab_scan.active"]
+        {
+            assert!(!replaced.params.iter().any(|p| p == path), "{path}");
+        }
+        assert!(replaced.params.iter().any(|p| p == "camera.lens_blur_um"));
+    }
+
+    #[test]
+    fn the_sheet_saves_under_a_free_name_and_remembers_its_groups() {
+        let Some(mut live) = live("sheet") else { return };
+        live.model.preset_library.add(DOUBLE_X.as_bytes(), "Mine").unwrap();
+        live.model.refresh_presets();
+        live.model.new_preset();
+        let film = live.model.film_name();
+        assert_eq!(live.model.preset_sheet.as_ref().unwrap().suggested, film);
+        // Cancel remembers nothing.
+        live.model.preset_sheet.as_mut().unwrap().set_all(false);
+        live.model.cancel_preset_sheet();
+        assert_eq!((live.model.preset_sheet.is_none(), &live.model.prefs.preset_groups), (true, &None));
+        // Nothing ticked: Save does nothing.
+        live.model.new_preset();
+        live.model.preset_sheet.as_mut().unwrap().set_all(false);
+        live.model.save_preset("New");
+        assert!(live.model.preset_sheet.is_some() && live.model.prefs.preset_groups.is_none());
+        live.model.preset_sheet.as_mut().unwrap().toggle(Section::Scan);
+        for (name, problem) in [("  ", "Enter a name."), ("mine", "A preset named “mine” already exists."), ("a/b", "can’t contain")] {
+            live.model.save_preset(name);
+            let error = live.model.preset_sheet.as_ref().unwrap().error.clone().unwrap();
+            assert!(error.contains(problem), "{error}");
+        }
+        live.model.save_preset(" Scan look ");
+        assert!(live.model.preset_sheet.is_none());
+        assert_eq!(live.model.prefs.preset_groups, Some(vec!["scan".to_string()]));
+        live.model.new_preset();
+        let sheet = live.model.preset_sheet.as_ref().unwrap();
+        assert_eq!(sheet.groups.iter().filter(|g| g.tick() == Tick::On).map(|g| g.section).collect::<Vec<_>>(), [Section::Scan]);
+    }
+
+    /// The entries of the New Preset sheet's rows for the settings as they
+    /// are, and the file saved with everything ticked.
+    fn rows_and_file(live: &mut Live) -> (Vec<String>, String) {
+        let mut entries = vec![];
+        let text = live.export_with(|sheet| {
+            // A choice with everything else and no ticks leaves out each row.
+            sheet.set_all(false);
+            for section in [Section::Lab, Section::Scan, Section::WhiteBalance, Section::Prep, Section::Vignette] {
+                sheet.toggle_rest(section);
+            }
+            let selection = sheet.command()["selection"].clone();
+            for group in selection.as_object().unwrap().values() {
+                entries.extend(group["except"].as_array().into_iter().flatten().map(|e| e.as_str().unwrap().to_owned()));
+            }
+            sheet.set_all(true);
+        });
+        (entries, text)
+    }
+
+    /// A value other than `value`, that the setting at `path` can hold.
+    fn another(path: &str, value: &Value) -> Value {
+        match value {
+            Value::Bool(on) => json!(!on),
+            Value::Number(n) => n.as_i64().map_or_else(|| json!(n.as_f64().unwrap() + 0.25), |n| json!(n + 1)),
+            Value::String(_) => json!(match path {
+                "io.raw_white_balance.mode" => "custom",
+                "camera.auto_exposure_method" => "matrix",
+                "camera.color_filter" => "hoya_y2",
+                "camera.diffusion_filter.filter_family" | "enlarger.diffusion_filter.filter_family" => "cinebloom",
+                "enlarger.illuminant" => "D65",
+                "lab_scan.scanner" => "noritsu",
+                "lab_scan.auto" => "color",
+                "io.input_gamut_compress.algorithm" => "off",
+                "io.input_gamut_compress.boundary" => "locus",
+                "io.input_gamut_compress.center" => "reference",
+                "io.output_gamut_compress.algorithm" => "aces_rgc",
+                "settings.rgb_to_raw_method" => "mallett2019",
+                _ => panic!("{path}: name another value"),
+            }),
+            // Unset, and the film has no value of its own.
+            Value::Null => match path {
+                "lab_scan.tuning.sat_in_film" => json!(false),
+                _ if path.ends_with("_tint") => json!([0.1, 0.0, -0.1]),
+                _ if path.starts_with("lab_scan.") => json!(0.5),
+                _ if path.ends_with("development_time") => json!(9.25),
+                _ => panic!("{path}: name a value"),
+            },
+            _ => panic!("{path}: {value}"),
+        }
+    }
+
+    /// Every setting applying a preset can change, changed on its own:
+    /// whenever the file saved with everything ticked changes, the sheet has a
+    /// row for it, and it has none that saves nothing. Those no file holds
+    /// aren't in the engine's groups, and get no row.
+    #[test]
+    fn every_setting_a_preset_saves_has_a_row() {
+        let Some(mut live) = live("rows") else { return };
+        let catalog = live.model.catalog.clone();
+        let fresh = live.model.state.clone();
+        let under = |path: &str, prefix: &str| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+        let photographs = [
+            // No lab scanner and no vignette, then both.
+            ("kodak_portra_400", vec![]),
+            ("kodak_portra_400", vec![("lab_scan.active", json!(true)), ("vignette.amount", json!(-30.0))]),
+            ("ilford_hp5_plus", vec![("lab_scan.active", json!(true))]),
+            ("kodak_portra_400", vec![(crate::negative::ROUTE_PATH, json!(crate::negative::ROUTE))]),
+        ];
+        // The groups' settings, and whatever else a preset doesn't keep.
+        let mut settings: Vec<(String, bool)> = catalog["preset_groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| group["paths"].as_array().unwrap().iter().map(|p| (p.as_str().unwrap().to_owned(), group["id"] == "paper")))
+            .collect();
+        let grouped = settings.len();
+        let kept = catalog["preset_kept"].as_array().unwrap();
+        let mut objects = vec![(String::new(), &catalog["defaults"])];
+        while let Some((path, value)) = objects.pop() {
+            if let Some(fields) = value.as_object() {
+                let join = |key: &str| if path.is_empty() { key.to_owned() } else { format!("{path}.{key}") };
+                objects.extend(fields.iter().map(|(key, value)| (join(key), value)));
+            } else if !kept.iter().any(|kept| under(&path, kept.as_str().unwrap())) && !settings.iter().any(|(p, _)| *p == path) {
+                settings.push((path, false));
+            }
+        }
+        assert!(settings.len() > grouped, "no setting outside the groups is checked");
+        let (mut checked, mut unseen, mut nothing) = (0, vec![], vec![]);
+        for (film, base) in photographs {
+            live.model.state = fresh.clone();
+            live.model.choose_film(film);
+            for (path, value) in &base {
+                json::set(&mut live.model.state.params, path, value.clone());
+            }
+            let start = live.model.state.clone();
+            let (_, plain) = rows_and_file(&mut live);
+            let own = catalog["profiles"].as_array().unwrap().iter().find(|p| p["paper"] == false && p["id"] == film).unwrap();
+            for (path, paper) in &settings {
+                let (path, paper) = (path.as_str(), *paper);
+                let mut current = start.value(path).clone();
+                if let Some((module, field)) = path.strip_prefix("film_render.").and_then(|p| p.split_once('.'))
+                    && current.is_null()
+                {
+                    current = own[module][field].clone();
+                }
+                // Each element of an array on its own.
+                let changes: Vec<(String, Value)> = match current.as_array() {
+                    Some(items) => (0..items.len())
+                        .map(|i| {
+                            let mut items = items.clone();
+                            items[i] = another(path, &items[i]);
+                            (format!("{path}.{i}"), Value::Array(items))
+                        })
+                        .collect(),
+                    None => vec![(path.to_owned(), another(path, &current))],
+                };
+                for (changed, value) in changes {
+                    live.model.state = start.clone();
+                    json::set(&mut live.model.state.params, path, value);
+                    let (entries, text) = rows_and_file(&mut live);
+                    // The film and paper group has its two rows always.
+                    let listed = paper || entries.iter().any(|e| under(&changed, e) || under(e, &changed));
+                    let case = format!("{changed} on {film} with {base:?}");
+                    if text != plain && !listed {
+                        unseen.push(case);
+                    } else if text == plain && listed && !paper {
+                        nothing.push(case);
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(unseen.is_empty(), "saved without a row: {unseen:#?}");
+        assert!(nothing.is_empty(), "a row that saves nothing: {nothing:#?}");
+        assert!(checked > 700, "{checked} changes");
+    }
+
+    /// A whole preset writes the stocks' grain, DIR, halation and development
+    /// values out as numbers: they aren't changes. Another time than the
+    /// stock's own is one.
+    #[test]
+    fn a_stock_s_own_values_written_out_have_no_row() {
+        let Some(mut live) = live("own-values") else { return };
+        let fresh = live.model.state.clone();
+        let development = [crate::edits::FILM_DEVELOPMENT, crate::edits::PRINT_DEVELOPMENT];
+        // The film, its paper, and another time of each family they have.
+        for (film, paper, others) in [
+            ("kodak_portra_400", "kodak_portra_endura", [None, None]),
+            ("ilford_hp5_plus", "ilford_mgrc_deluxe_grade2", [Some(9.5), None]),
+            ("kodak_doublex", "kodak_2302", [Some(5.0), Some(7.0)]),
+        ] {
+            live.model.state = fresh.clone();
+            live.model.choose_film(film);
+            live.model.state.paper = paper.into();
+            let state = &live.model.state;
+            let command = json!({"command": "preset_export", "film": state.film, "paper": state.paper, "params": state.params});
+            let whole = ask(&live.engine, command).unwrap();
+            live.apply("Whole", whole["text"].as_str().unwrap()).unwrap();
+            assert!(!live.model.value("film_render.dir_couplers.gamma_samelayer_rgb").is_null());
+            let written = development.map(|path| live.model.value(path).as_f64());
+            assert_eq!(written.map(|time| time.is_some()), others.map(|time| time.is_some()), "{film}: {written:?}");
+            let (entries, _) = rows_and_file(&mut live);
+            assert_eq!(entries, Vec::<String>::new(), "{film}");
+
+            let start = live.model.state.clone();
+            for (path, time) in development.into_iter().zip(others) {
+                let Some(time) = time else { continue };
+                live.model.state = start.clone();
+                json::set(&mut live.model.state.params, path, json!(time));
+                let (entries, text) = rows_and_file(&mut live);
+                assert_eq!(entries, [path], "{film}");
+                let file: Value = serde_json::from_str(&text.replace("Infinity", "null")).unwrap();
+                let section = if path == crate::edits::FILM_DEVELOPMENT { "film_chemistry" } else { "chemistry" };
+                assert_eq!(file[section]["development_time"], time, "{film}");
+            }
+        }
+    }
+
+    /// The vignette's rows show from the weight the engine renders it at, its
+    /// amount's too, however little it is.
+    #[test]
+    fn a_vignette_has_rows_from_the_weight_that_renders() {
+        let Some(mut live) = live("weak-vignette") else { return };
+        let start = live.model.state.clone();
+        for (amount, rows) in [
+            (5e-7, vec![]),
+            (f64::from(1e-6_f32), vec!["vignette.amount", "vignette.midpoint"]),
+            (1e-6, vec!["vignette.amount", "vignette.midpoint"]),
+        ] {
+            live.model.state = start.clone();
+            json::set(&mut live.model.state.params, "vignette.amount", json!(amount));
+            json::set(&mut live.model.state.params, "vignette.midpoint", json!(10.0));
+            let (mut entries, _) = rows_and_file(&mut live);
+            entries.sort();
+            assert_eq!(entries, rows, "{amount}");
+        }
+    }
+
+    #[test]
+    fn a_saved_white_balance_has_a_row_on_a_photograph_that_isnt_a_raw() {
+        let Some(mut live) = live("white-balance") else { return };
+        live.apply("Double-X", DOUBLE_X).unwrap();
+        assert!(!live.model.is_raw);
+        // Python's JSON writes an open Langmuir knee as Infinity.
+        let saved = |text: String| serde_json::from_str::<Value>(&text.replace("Infinity", "null")).unwrap()["load_raw"]["white_balance"].clone();
+        assert_eq!(saved(live.export_with(|_| {})), "daylight");
+        live.model.cancel_preset_sheet();
+        live.model.new_preset();
+        let sheet = live.model.preset_sheet.as_ref().unwrap();
+        let group = sheet.groups.iter().find(|g| g.section == Section::WhiteBalance).unwrap();
+        let rows: Vec<_> = group.rows.iter().map(|r| (r.title.as_str(), r.value.as_str(), r.ticked)).collect();
+        assert_eq!(rows, [("White balance", "Daylight", true)]);
+        // Unticked, "Everything else" doesn't bring it back.
+        assert_eq!(saved(live.export_with(|sheet| sheet.toggle_row(Section::WhiteBalance, 0))), "as_shot");
+    }
+
+    #[test]
     fn a_film_change_after_a_preset_brings_back_the_films_own_presets() {
         let Some(mut live) = live("films") else { return };
         let stock_paths: Vec<String> = state::DIR_HALATION_STOCK_PATHS
@@ -5311,33 +6038,23 @@ mod preset_tests {
     }
 
     #[test]
-    fn new_preset_saves_the_settings_and_escape_removes_it() {
+    fn a_saved_preset_joins_the_list_and_reads_back() {
         let Some(mut live) = live("new") else { return };
         live.apply("Double-X", DOUBLE_X).unwrap();
         live.model.preset_library.add(DOUBLE_X.as_bytes(), "Double-X").unwrap();
+        live.model.refresh_presets();
         let text = live.export();
         let name = presets::name::from_file_name(&live.model.film_name());
         live.model.preset_exported(name.clone(), Ok((0, json!({"text": text}))));
         let saved = live.model.presets.last().cloned().unwrap();
         assert_eq!(saved.name(), name);
-        assert_eq!(live.model.renaming_preset.as_ref(), Some(&saved.path));
+        assert_eq!(live.model.preset_added.as_ref(), Some(&saved.path));
+        assert_eq!(live.model.status, format!("Saved “{name}”"));
         // It reads back as the same stocks.
         let check = ask(&live.engine, json!({"command": "preset_import", "text": presets::text(&std::fs::read(&saved.path).unwrap()).unwrap()})).unwrap();
         assert_eq!((check["film"].as_str(), check["paper"].as_str()), (Some("kodak_doublex"), Some("kodak_2302")));
-        // Escape while naming it removes it again.
         let model = &mut live.model;
-        model.cancel_rename(&saved);
-        assert_eq!(model.presets.iter().map(PresetFile::name).collect::<Vec<_>>(), ["Double-X"]);
-        assert!(!saved.path.exists());
-
-        // Enter keeps it, under the typed name; Escape on it later only stops renaming.
-        model.preset_exported(name, Ok((0, json!({"text": text}))));
-        let kept = model.presets.last().cloned().unwrap();
-        model.rename_preset(&kept, "Mine");
-        let mine = model.presets.iter().find(|p| p.name() == "Mine").cloned().unwrap();
-        model.renaming_preset = Some(mine.path.clone());
-        model.cancel_rename(&mine);
-        assert!(model.renaming_preset.is_none() && mine.path.exists());
+        model.rename_preset(&saved, "Mine");
         // Dragging the last row to the top is remembered.
         let order = vec![model.presets[1].clone(), model.presets[0].clone()];
         model.move_presets(order);
@@ -5523,5 +6240,46 @@ mod preset_tests {
         let other = model.papers().into_iter().map(|s| s.id.clone()).find(|id| *id != model.state.paper).unwrap();
         model.choose_paper(&other);
         assert!(!model.tone_curve_current());
+    }
+
+    #[test]
+    fn preview_color_recalibration_clears_tiles_and_drops_stale_inflight_arrivals() {
+        let mut model = Model::new(Preferences::default());
+        model.prefs.previews = true;
+        let p3_colorants = [[0.5151, 0.2920, 0.1571], [0.2412, 0.6922, 0.0666], [-0.0011, 0.0419, 0.7841]];
+        let make_transform = |gamma: f64| {
+            let profile = crate::icc::MatrixProfile {
+                colorants: p3_colorants,
+                curves: [0, 1, 2].map(|_| crate::icc::Curve::Gamma(gamma)),
+            };
+            Arc::new(profile.transform(Path::new("Monitor.icc")).unwrap())
+        };
+        let target = previews::Target::Stock { id: "kodak_portra_400".into(), paper: false };
+        let key = previews::Key { generation: model.source_generation, request: "req".into() };
+        let bmp = || Ok(previews::Bitmap { bgra: vec![0; 16], width: 2, height: 2, source: None });
+
+        model.set_preview_color(Some(make_transform(2.2)));
+        let epoch_v1 = model.previews.color_epoch;
+        model.thumbnail_finished(target.clone(), key.clone(), epoch_v1, bmp());
+        assert!(model.previews.thumb(&target).and_then(|t| t.image.as_ref()).is_some());
+
+        // Same mapping under same path: keeps cached tiles and epoch.
+        model.set_preview_color(Some(make_transform(2.2)));
+        assert_eq!(model.previews.color_epoch, epoch_v1);
+        assert!(model.previews.thumb(&target).and_then(|t| t.image.as_ref()).is_some());
+
+        // Recalibrated under the exact same path ("Monitor.icc"): clears tiles and bumps epoch.
+        model.set_preview_color(Some(make_transform(2.4)));
+        assert_ne!(model.previews.color_epoch, epoch_v1);
+        assert!(model.previews.thumb(&target).is_none());
+
+        // An in-flight tile rendered with the old epoch is dropped on arrival.
+        model.thumbnail_finished(target.clone(), key.clone(), epoch_v1, bmp());
+        assert!(model.previews.thumb(&target).is_none());
+
+        // A tile rendered with the current epoch is accepted.
+        let epoch_v2 = model.previews.color_epoch;
+        model.thumbnail_finished(target.clone(), key, epoch_v2, bmp());
+        assert!(model.previews.thumb(&target).and_then(|t| t.image.as_ref()).is_some());
     }
 }

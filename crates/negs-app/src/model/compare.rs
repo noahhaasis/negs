@@ -275,12 +275,15 @@ impl Model {
     }
 
     pub fn can_toggle_compare(&self) -> bool {
-        self.comparison().is_some() || self.compare_word().0
+        self.comparison().is_some() || (!self.browsing() && self.compare_word().0)
     }
 
     /// C and View › Compare: in compare it leaves; else it compares the two
     /// selected. The UI closes the grid; `origin` is where it was entered.
     pub fn toggle_compare(&mut self, origin: Origin) {
+        if self.browsing() {
+            return;
+        }
         if self.comparison().is_some() {
             return self.leave_compare();
         }
@@ -465,7 +468,7 @@ impl Model {
     /// photograph's (`comparedState`), and whether its match is to be
     /// solved: wanted, possible, and not solved for these edits. The same
     /// edits as opening it, so its solve is the one opening it looks up.
-    fn compared_state(&self, item: &Item) -> Option<(EditState, bool)> {
+    pub(super) fn compared_state(&self, item: &Item) -> Option<(EditState, bool)> {
         let library = self.shelf.library.as_ref()?;
         let limit = self.state.limit_preview;
         let raw = is_raw(&item.photo);

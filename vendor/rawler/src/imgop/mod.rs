@@ -210,6 +210,22 @@ impl Rect {
     }
   }
 
+  /// [`Self::adapt`], or `None` when `self` doesn't lie inside `master`.
+  pub fn try_adapt(&self, master: &Self) -> Option<Self> {
+    self.lies_within(master).then(|| Self {
+      p: Point::new(self.p.x - master.p.x, self.p.y - master.p.y),
+      d: self.d,
+    })
+  }
+
+  /// Whether `self` lies inside `outer`.
+  pub fn lies_within(&self, outer: &Self) -> bool {
+    self.p.x >= outer.p.x
+      && self.p.y >= outer.p.y
+      && self.p.x.checked_add(self.d.w).is_some_and(|right| right <= outer.p.x + outer.d.w)
+      && self.p.y.checked_add(self.d.h).is_some_and(|bottom| bottom <= outer.p.y + outer.d.h)
+  }
+
   pub fn scale(&mut self, scale: f32) {
     self.d.w = ((self.d.w as f32) * scale) as usize;
     self.d.h = ((self.d.h as f32) * scale) as usize;
@@ -327,5 +343,15 @@ mod tests {
     let rect2 = Rect::new_with_points(Point::new(0, 0), Point::new(1, 1));
     assert_eq!(rect1, rect2);
     Ok(())
+  }
+
+  #[test]
+  fn try_adapt_checks_the_far_edges() {
+    let master = Rect::new(Point::new(0, 2), Dim2::new(104, 74));
+    let inside = Rect::new(Point::new(4, 4), Dim2::new(96, 68));
+    assert_eq!(inside.try_adapt(&master), Some(Rect::new(Point::new(4, 2), Dim2::new(96, 68))));
+    // As wide as the master, but starting 4 px in: runs past its right edge.
+    assert_eq!(Rect::new(Point::new(4, 4), Dim2::new(104, 68)).try_adapt(&master), None);
+    assert_eq!(Rect::new(Point::new(4, 1), Dim2::new(96, 68)).try_adapt(&master), None);
   }
 }

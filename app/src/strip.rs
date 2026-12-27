@@ -452,6 +452,11 @@ fn relist(app: &mut NegsApp) {
             strip.needs_centre = false;
         }
         strip.open = open_item;
+    } else if let (false, true, Some(i)) = (same_list, strip.cells.len() == cells.len(), open_index) {
+        // The same photographs in another order: the open one stays in the middle.
+        strip.glide = None;
+        strip.scroll = rules::centred(layout.middle(i), visible, layout.width);
+        strip.needs_centre |= visible <= 0.5;
     } else if same_list && strip.layout != layout && visible > 0.0 {
         // Shapes were read: the frame in the middle stays where it is.
         let anchor = open_index.or_else(|| strip.layout.index_at(strip.scroll + visible / 2.0)).unwrap_or(0);

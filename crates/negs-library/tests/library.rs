@@ -3,7 +3,7 @@
 
 use negs_library::edits::EditGroup;
 use negs_library::sidecar::{self, sidecar_path};
-use negs_library::{Config, EditState, Flag, FolderBin, Item, Json, Library};
+use negs_library::{Config, EditState, Flag, FolderBin, Item, Json, Library, Order, PhotoFile};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -495,4 +495,51 @@ fn fast_lookups_match_full_item_lists_and_unedited_look_tracks_defaults() {
     library.set_defaults(defaults);
     assert_eq!(library.unedited_look(), negs_library::thumbnail::unedited_look(&library.unedited_state()));
     assert_ne!(library.unedited_look(), before_look);
+}
+
+// MARK: Order
+
+#[test]
+fn photographs_go_by_date_then_name_and_new_ones_find_their_place() {
+    let folder = Folder::new("order", &["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+    let mut library = folder.library();
+    let names = |l: &Library| l.files().iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    let dates = |files: Vec<PhotoFile>, of: &[(&str, i64)]| -> Vec<(PhotoFile, i64)> {
+        files.into_iter().map(|f| { let t = of.iter().find(|(n, _)| *n == f.name).unwrap().1; (f, t) }).collect()
+    };
+    assert!(library.undated().is_empty(), "by name no date is needed");
+    library.set_order(Order::OldestFirst);
+    assert_eq!(library.undated().len(), 4);
+    let undated = library.undated();
+    // b and c in the same second: by name.
+    library.set_taken(dates(undated, &[("a.jpg", 300), ("b.jpg", 200), ("c.jpg", 200), ("d.jpg", 100)]));
+    assert_eq!(names(&library), ["d.jpg", "b.jpg", "c.jpg", "a.jpg"]);
+    assert!(library.undated().is_empty());
+
+    // What looks a photograph up follows, duplicates beside theirs.
+    let b = Item::photo(folder.photo("b.jpg"));
+    let duplicate = library.duplicate(&[b.clone()]).select[0].clone();
+    assert_eq!(library.items()[1..3], [b.clone(), duplicate]);
+    assert_eq!(library.frame_number(&b), "2");
+    assert_eq!(library.file(&b).unwrap().name, "b.jpg");
+
+    library.set_order(Order::NewestFirst);
+    assert_eq!(names(&library), ["a.jpg", "c.jpg", "b.jpg", "d.jpg"]);
+
+    // A new photograph, and one written again, are asked for; the rest keep
+    // their dates over a listing.
+    std::fs::write(folder.photo("e.jpg"), b"e").unwrap();
+    std::fs::write(folder.photo("a.jpg"), b"longer than before").unwrap();
+    library.refresh(false);
+    let undated = library.undated();
+    assert_eq!(undated.iter().map(|f| f.name.as_str()).collect::<std::collections::BTreeSet<_>>(), ["a.jpg", "e.jpg"].into());
+    library.set_taken(dates(undated, &[("a.jpg", 50), ("e.jpg", 250)]));
+    assert_eq!(names(&library), ["e.jpg", "c.jpg", "b.jpg", "d.jpg", "a.jpg"]);
+
+    library.set_order(Order::Name);
+    assert_eq!(names(&library), ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]);
+    for (order, _) in Order::CHOICES {
+        assert_eq!(Order::from_key(order.key()), order);
+    }
+    assert_eq!(Order::from_key("from a later version"), Order::Name);
 }

@@ -106,7 +106,7 @@ impl Model {
 
     /// One exporter at a time: not during a single export either.
     pub fn can_start_batch(&self) -> bool {
-        !self.closing && !self.batch_running() && !self.exporting && !self.saving && self.ready && self.has_catalog() && self.engine.is_some() && !self.cropping()
+        !self.closing && !self.moving() && !self.batch_running() && !self.exporting && !self.saving && self.ready && self.has_catalog() && self.engine.is_some() && !self.cropping()
     }
 
     /// Whether File › Export can start now, single or batch.

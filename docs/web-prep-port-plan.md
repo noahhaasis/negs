@@ -3,7 +3,7 @@
 **Status (2026-11-04):** built and merged to main: Prep | Lab | Output, Match camera
 brightness and the film and paper previews, and on the site's `/try`. Results in
 [Built](#built-2026-11-04); what's left in [Left to do](#left-to-do). Template:
-[the Windows port plan](windows-prep-port-plan.md), which shipped the same Mac features on
+[the Windows port plan](https://github.com/noahhaasis/negs/blob/b4d3bb83f0881a79277ac5b81959661e54bee4b8/docs/windows-prep-port-plan.md), which shipped the same Mac features on
 Windows.
 
 Three macOS features to bring to the browser app (`web/`), each **only if it stays fast
@@ -45,7 +45,7 @@ Phone limits we already know (iPhone 13 Pro, `iPhone14,3`, 6 GB, iOS 26.6):
 the WebContent process is killed at **2.2–2.7 GiB** footprint, WebGPU memory counts against
 it, and wasm memory never shrinks, so every peak is permanent for the tab. Current peaks:
 **1372 MiB** (24 MP RAW, whole sequence) and **1724 MiB** (60 MP Leica, bounded).
-Sources: [iPhone memory handoff](iphone-memory-handoff.md),
+Sources: [iPhone memory handoff](https://github.com/noahhaasis/negs/blob/9adf67edcf77f3eb96712cb0610f0271921ab27c/docs/iphone-memory-handoff.md),
 [stability follow-up](iphone-ipad-stability-followup.md).
 
 ## Decisions and Phase 0 results (2026-11-04)

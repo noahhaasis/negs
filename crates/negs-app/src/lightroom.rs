@@ -281,7 +281,7 @@ pub fn date_folders(capture: Option<Day>) -> Vec<String> {
         .collect()
 }
 
-fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = i64::from(y) - i64::from(m <= 2);
     let era = y.div_euclid(400);
     let yoe = y - era * 400;

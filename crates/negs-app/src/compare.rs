@@ -1,7 +1,7 @@
 //! Compare (ticket 46, `Compare.swift`): two photographs side by side or
 //! in one frame with a line between them, or a photograph against its
 //! original; and what Original ⌄ makes the Original word do. The rules and
-//! geometry, with no Win32, so `windows/library-map` tests them on any OS.
+//! geometry, with no platform code, so their tests run on any OS.
 
 use negs_library::Item;
 

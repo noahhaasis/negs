@@ -2,17 +2,18 @@
 //! edge between `state::EditState` (serde values, Windows' own crop and
 //! border types, a brightness match that remembers its inputs) and
 //! `negs_library::EditState` (the sidecar's JSON shapes, a match that is
-//! solved or not). No Win32 here, so `windows/library-map` tests it on any
-//! OS against the Mac's fixtures.
+//! solved or not). Tested against the Mac's fixtures in
+//! `tests/library_map.rs`.
 //!
 //! The round trip library → Windows → library is exact: opening a
 //! photograph and doing nothing must never write its sidecar.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use negs_library::{EditDefaults, EditGroup, Filter, Json};
+use negs_library::{EditDefaults, EditGroup, Filter, Json, Order};
 use serde_json::{Map, Value};
 
+use crate::crop::{CropAspect, CropSettings};
 use crate::json;
 use crate::state::{self, EditState, Stock};
 
@@ -52,11 +53,15 @@ pub fn to_library(win: &EditState) -> negs_library::EditState {
         // Solved for these very edits: the inputs it was solved for are current.
         solved: m.ev.is_some() && m.inputs.as_ref().is_some_and(|inputs| json::same(inputs, &state::match_inputs(win))),
     });
+    let mut crop = serde_json::to_value(win.crop).unwrap_or(Value::Null);
+    if let (Some(name), CropAspect::Custom, Some(fields)) = (&win.crop_name, win.crop.aspect, crop.as_object_mut()) {
+        fields.insert("name".into(), Value::String(name.clone()));
+    }
     negs_library::EditState {
         film: win.film.clone(),
         paper: win.paper.clone(),
         params: to_json(&win.params),
-        crop: to_json(&serde_json::to_value(win.crop).unwrap_or(Value::Null)),
+        crop: to_json(&crop),
         border: to_json(&serde_json::to_value(win.border).unwrap_or(Value::Null)),
         brightness_match,
         roll,
@@ -68,7 +73,7 @@ pub fn to_library(win: &EditState) -> negs_library::EditState {
 /// The library's state as the editor shows it. `limit_preview` is the
 /// preference, not an edit.
 pub fn from_library(edits: &negs_library::EditState, limit_preview: bool) -> Result<EditState, String> {
-    let crop = serde_json::from_value(to_value(&edits.crop)).map_err(|e| format!("crop: {e}"))?;
+    let crop: CropSettings = serde_json::from_value(to_value(&edits.crop)).map_err(|e| format!("crop: {e}"))?;
     let border = serde_json::from_value(to_value(&edits.border)).map_err(|e| format!("border: {e}"))?;
     let repairs = edits.repairs.iter().map(|r| serde_json::from_value(to_value(r))).collect::<Result<_, _>>().map_err(|e| format!("repairs: {e}"))?;
     let dodge_burn = edits.dodge_burn.iter().map(|a| serde_json::from_value(to_value(a))).collect::<Result<_, _>>().map_err(|e| format!("dodging and burning: {e}"))?;
@@ -79,6 +84,7 @@ pub fn from_library(edits: &negs_library::EditState, limit_preview: bool) -> Res
         limit_preview,
         border,
         crop,
+        crop_name: edits.crop.get("name").as_str().filter(|_| crop.aspect == CropAspect::Custom).map(String::from),
         brightness_match: None,
         roll: edits.roll.as_ref().map(|r| state::Roll { id: r.id.clone(), magenta: r.magenta, yellow: r.yellow, paper: r.paper.clone() }),
         repairs,
@@ -149,6 +155,9 @@ pub fn new_photo_stocks(chosen: (Option<&str>, Option<&str>), table: (&str, &str
 #[serde(default, rename_all = "camelCase")]
 pub struct LibraryPreferences {
     pub library_filter: Option<Value>,
+    /// The strip's and grid's order (`Order::key`); by name until chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_order: Option<String>,
     pub copy_edit_groups: Option<Vec<String>>,
     pub advance_after_rating: bool,
     /// Settings › New photographs › Film and Paper; the table's until chosen.
@@ -175,6 +184,14 @@ impl LibraryPreferences {
 
     pub fn set_filter(&mut self, filter: &Filter) {
         self.library_filter = filter.active().then(|| to_value(&filter.to_json()));
+    }
+
+    pub fn order(&self) -> Order {
+        self.library_order.as_deref().map(Order::from_key).unwrap_or_default()
+    }
+
+    pub fn set_order(&mut self, order: Order) {
+        self.library_order = order.by_date().then(|| order.key().to_string());
     }
 
     /// Copy Edits…'s last choice; a plain Copy Edits' groups until one is made.
@@ -225,6 +242,8 @@ pub enum Step {
     /// The open photograph before the action and after it (after advancing,
     /// say): undone at once, the view goes back too.
     Library { before: Option<negs_library::Item>, after: Option<negs_library::Item> },
+    /// Photographs moved to another folder. It outlives the folder's library.
+    Moved(std::sync::Arc<Vec<negs_library::transfer::Arrived>>),
 }
 
 impl Step {
@@ -263,5 +282,5 @@ pub fn note_duration(note: &negs_library::Note) -> std::time::Duration {
 /// replaced or another opens; the library's steps stay (`removeAllActions(
 /// withTarget: self)`).
 pub fn drop_editor_steps<T>(steps: &mut Vec<(Step, T)>) {
-    steps.retain(|(step, _)| step.is_library());
+    steps.retain(|(step, _)| !matches!(step, Step::Edit(_)));
 }

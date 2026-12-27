@@ -31,7 +31,7 @@ impl Model {
     /// Opens the film or paper tray on the current stock, keeping whatever
     /// the other tray was trying.
     pub fn open_tray(&mut self, paper: bool) {
-        if !self.can_open_tray(paper) {
+        if self.browsing() || !self.can_open_tray(paper) {
             return;
         }
         if let Some(tray) = &self.previews.tray {

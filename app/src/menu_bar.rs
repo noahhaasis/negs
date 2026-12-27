@@ -205,7 +205,7 @@ pub fn close(app: &mut NegsApp) -> bool {
 /// True when a modal or context menu owns the window, so the inline menu bar
 /// must stay quiet (neither mouse clicks nor Alt/F10 may steal focus).
 fn blocked(app: &NegsApp) -> bool {
-    app.export_card.is_some() || app.alerts.showing() || app.menu.is_some() || crate::welcome::showing(app)
+    app.export_card.is_some() || app.alerts.showing() || app.menu.is_some() || app.model.preset_sheet.is_some() || crate::welcome::showing(app)
 }
 
 fn is_text_edit_action(action: &dyn Action) -> bool {

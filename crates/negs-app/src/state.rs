@@ -23,6 +23,9 @@ pub struct EditState {
     /// Trims the developed photograph; not part of the render.
     #[serde(default)]
     pub crop: CropSettings,
+    /// The saved ratio a custom crop was drawn with, by name (`SavedRatio`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_name: Option<String>,
     /// Prep › Match camera brightness: present while it's on. Sessions from
     /// before it read as off and keep their exposure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +84,7 @@ impl Default for EditState {
             limit_preview: false,
             border: BorderSettings::default(),
             crop: CropSettings::default(),
+            crop_name: None,
             brightness_match: None,
             roll: None,
             repairs: vec![],
@@ -97,6 +101,7 @@ impl PartialEq for EditState {
             && self.limit_preview == other.limit_preview
             && self.border == other.border
             && self.crop == other.crop
+            && self.crop_name == other.crop_name
             && self.brightness_match == other.brightness_match
             && self.roll == other.roll
             && self.repairs == other.repairs
@@ -173,6 +178,7 @@ impl EditState {
         let mut state = self.clone();
         state.border = BorderSettings::default();
         state.crop = CropSettings::default();
+        state.crop_name = None;
         state.brightness_match = None;
         if size_mode(&self.params) == SizeMode::LongestSide && self.crop.cropped() {
             state.crop.rect.width = self.crop.rect.width;
@@ -222,21 +228,50 @@ pub const FLIP: &str = "io.flip";
 pub const SIZE_TARGET: &str = "io.photo_long_side_px";
 pub const SIZE_FACTOR: &str = "io.upscale_factor";
 
-/// The camera's own lens corrections for a RAW (`io.lens_correction`), as on
-/// macOS and Linux. Per photograph: on for each newly opened one and after
-/// Reset, kept when a preset is applied (the engine's `presets::KEPT`).
+/// Lens corrections for a RAW (`io.lens_correction`). Per photograph: on for
+/// each newly opened one and after Reset, kept when a preset is applied (the
+/// engine's `presets::KEPT`).
 pub const LENS_CORRECTION: &str = "io.lens_correction.enabled";
+
+/// Whether they may come from the lens database, for a RAW whose camera
+/// recorded none. On with every new edit; off for one from before there was a
+/// database, which was developed uncorrected however its switch stood, until
+/// the switch is turned on.
+pub const LENS_DATABASE: &str = "io.lens_correction.database";
+
+/// Whether lens corrections bend the photograph; `from_database` says where
+/// the ones for its lens come from.
+pub fn lens_corrected(state: &EditState, from_database: bool) -> bool {
+    json::boolean(state.value(LENS_CORRECTION)) && (!from_database || json::boolean(state.value(LENS_DATABASE)))
+}
+
+/// Turns the Lens corrections switch.
+pub fn set_lens_correction(state: &mut EditState, on: bool, from_database: bool) {
+    if on && !json::boolean(state.value(LENS_DATABASE)) {
+        json::set(&mut state.params, LENS_DATABASE, Value::Bool(true));
+        // Repairs made while the switch stood on and did nothing.
+        if from_database {
+            for repair in &mut state.repairs {
+                repair.lens = repair.lens.map(|_| false);
+            }
+        }
+    }
+    json::set(&mut state.params, LENS_CORRECTION, Value::Bool(on));
+}
 
 pub const UPSAMPLING: &str = "settings.rgb_to_raw_method";
 
 /// A saved edit's params on today's defaults. A session from before lens
-/// corrections was developed without them, so they stay off and its crop
-/// keeps its place. Replaced upsamplers (earlier Athanor 2026 betas and
+/// corrections, or from before the lens database, was developed without them,
+/// so they stay off and its crop keeps its place. Replaced upsamplers (earlier Athanor 2026 betas and
 /// Arctic alpha 02) switch to their current successors.
 pub fn restored_params(defaults: &Value, saved: &Value, nullable: &[String]) -> Value {
     let mut params = json::restoring(defaults, saved, nullable);
     if json::get(saved, LENS_CORRECTION).is_null() {
         json::set(&mut params, LENS_CORRECTION, Value::Bool(false));
+    }
+    if json::get(saved, LENS_DATABASE).is_null() {
+        json::set(&mut params, LENS_DATABASE, Value::Bool(false));
     }
     if let Some(method) = json::get(&params, UPSAMPLING).as_str() {
         let replacement = match method {
@@ -1291,13 +1326,45 @@ mod tests {
 
     #[test]
     fn sessions_before_lens_corrections_keep_them_off() {
-        let defaults = serde_json::json!({"io": {"lens_correction": {"enabled": true}, "rotate_cw": 0}});
+        let defaults = serde_json::json!({"io": {"lens_correction": {"enabled": true, "database": true}, "rotate_cw": 0}});
         let old = serde_json::json!({"io": {"rotate_cw": 1}});
-        assert_eq!(restored_params(&defaults, &old, &[]), serde_json::json!({"io": {"lens_correction": {"enabled": false}, "rotate_cw": 1}}));
+        assert_eq!(restored_params(&defaults, &old, &[]), serde_json::json!({"io": {"lens_correction": {"enabled": false, "database": false}, "rotate_cw": 1}}));
         for saved in [true, false] {
             let current = serde_json::json!({"io": {"lens_correction": {"enabled": saved}, "rotate_cw": 1}});
-            assert_eq!(json::get(&restored_params(&defaults, &current, &[]), LENS_CORRECTION), &Value::Bool(saved));
+            let restored = restored_params(&defaults, &current, &[]);
+            assert_eq!(json::get(&restored, LENS_CORRECTION), &Value::Bool(saved));
+            assert_eq!(json::get(&restored, LENS_DATABASE), &Value::Bool(false), "from before the database");
         }
+        let new = serde_json::json!({"io": {"lens_correction": {"enabled": true, "database": true}}});
+        assert_eq!(json::get(&restored_params(&defaults, &new, &[]), LENS_DATABASE), &Value::Bool(true));
+    }
+
+    /// An edit from before the database keeps its look with the switch on,
+    /// and is corrected once it's turned on again.
+    #[test]
+    fn an_older_edit_uses_the_lens_database_once_switched_on() {
+        let repair = |lens| crate::repair::Repair::new(vec![[0.2, 0.2]], 0.01, [0.1, 0.0], lens);
+        let old = EditState {
+            params: serde_json::json!({"io": {"lens_correction": {"enabled": true, "database": false}}}),
+            repairs: vec![repair(true), repair(false)],
+            ..Default::default()
+        };
+        assert!(lens_corrected(&old, false) && !lens_corrected(&old, true));
+        let made = |s: &EditState| s.repairs.iter().map(|r| r.lens).collect::<Vec<_>>();
+        let mut on = old.clone();
+        set_lens_correction(&mut on, true, true);
+        assert!(lens_corrected(&on, true));
+        assert_eq!(made(&on), [Some(false), Some(false)], "both were made on the bare photograph");
+        // The camera's corrections were in the picture.
+        let mut camera = old.clone();
+        set_lens_correction(&mut camera, true, false);
+        assert_eq!(made(&camera), [Some(true), Some(false)]);
+        // Off and on again changes no repair.
+        set_lens_correction(&mut on, false, true);
+        assert!(!lens_corrected(&on, true));
+        on.repairs.push(repair(true));
+        set_lens_correction(&mut on, true, true);
+        assert_eq!(made(&on), [Some(false), Some(false), Some(true)]);
     }
 
     #[test]

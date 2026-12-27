@@ -37,7 +37,9 @@ use crate::widgets::controls::{
 use crate::widgets::scopes::{
     ScopeHeightDrag, ScopesCache, render_scopes, scopes_total_height,
 };
-use crate::widgets::slider::{SliderCallbacks, SliderDrag, render_ink_slider};
+use crate::widgets::slider::{
+    SliderCallbacks, SliderDrag, TrackDrag, render_ink_slider, value_to_fraction,
+};
 use crate::widgets::text_input::{
     InlineTextState, TextInputOutcome, TextInputStyle, parse_number, parse_pixels,
     render_text_input,
@@ -115,6 +117,9 @@ pub struct InspectorState {
     pub scopes_cache: ScopesCache,
     pub tone_graph: ToneGraphState,
     pub active_slider_drag: Option<SliderDrag>,
+    /// Row whose most recent track press moved the value (so a double-click on
+    /// empty track unwinds click 1, while a double-click on the knob does not).
+    pub last_slider_press_moved: Option<RowId>,
     pub hovered_slider: Option<RowId>,
     pub active_scope_drag: Option<ScopeHeightDrag>,
     pub slider_bounds: HashMap<RowId, Bounds<Pixels>>,
@@ -139,6 +144,7 @@ impl InspectorState {
             scopes_cache: ScopesCache::default(),
             tone_graph: ToneGraphState::default(),
             active_slider_drag: None,
+            last_slider_press_moved: None,
             hovered_slider: None,
             active_scope_drag: None,
             slider_bounds: HashMap::new(),
@@ -167,6 +173,11 @@ impl InspectorState {
 
     pub fn set_track_bounds(&mut self, row_id: RowId, bounds: Bounds<Pixels>) {
         self.slider_bounds.insert(row_id, bounds);
+        if let Some(drag) = self.active_slider_drag.as_mut()
+            && drag.row_id == row_id
+        {
+            drag.track.set_track(f32::from(bounds.origin.x), f32::from(bounds.size.width));
+        }
     }
 }
 
@@ -388,10 +399,12 @@ pub fn handle_root_mouse_move(
     cx: &mut Context<NegsApp>,
 ) -> bool {
     if let Some(drag) = app.inspector.active_slider_drag.as_mut() {
-        let pos = drag.position_for_x(f32::from(event.position.x));
-        if drag.last_position != Some(pos) {
+        if let Some((_, pos)) = drag.move_to(f32::from(event.position.x))
+            && drag.last_position != Some(pos)
+        {
             drag.last_position = Some(pos);
             let row_id = drag.row_id;
+            app.inspector.last_slider_press_moved = Some(row_id);
             dispatch_row(app, row_id, RowAction::Track(pos, Track::Drag), window, cx);
         }
         return true;
@@ -428,8 +441,13 @@ pub fn handle_root_mouse_up(
     cx: &mut Context<NegsApp>,
 ) -> bool {
     if let Some(drag) = app.inspector.active_slider_drag.take() {
-        let pos = drag.last_position.unwrap_or(0);
-        dispatch_row(app, drag.row_id, RowAction::Track(pos, Track::End), window, cx);
+        if let Some(pos) = drag.last_position {
+            dispatch_row(app, drag.row_id, RowAction::Track(pos, Track::End), window, cx);
+        } else {
+            // Stationary tap on the knob: show the focus box without touching the value.
+            app.inspector.focus.mark_keyboard();
+            cx.notify();
+        }
         return true;
     }
 
@@ -516,6 +534,18 @@ fn handle_slider_edit_key(
     }
 }
 
+fn handle_slider_select(
+    app: &mut NegsApp,
+    row_id: RowId,
+    window: &mut Window,
+    cx: &mut Context<NegsApp>,
+) {
+    app.inspector.close_popovers();
+    app.inspector.editing_slider = None;
+    app.inspector.focus.keyboard_to(Stop::Row(row_id), window, cx);
+    cx.notify();
+}
+
 fn handle_slider_track_down(
     app: &mut NegsApp,
     row_id: RowId,
@@ -528,7 +558,8 @@ fn handle_slider_track_down(
     app.inspector.editing_slider = None;
 
     if event.click_count >= 2 {
-        dispatch_row(app, row_id, RowAction::Reset { double_click: true }, window, cx);
+        let double_click = app.inspector.last_slider_press_moved.take() == Some(row_id);
+        dispatch_row(app, row_id, RowAction::Reset { double_click }, window, cx);
         return;
     }
 
@@ -540,21 +571,30 @@ fn handle_slider_track_down(
         .unwrap_or_default();
     let track_left = f32::from(bounds.origin.x);
     let track_width = f32::from(bounds.size.width).max(1.0);
+    let current_frac = value_to_fraction(slider.value, slider.low, slider.high);
+    let press_x = f32::from(event.position.x);
     let mut drag = SliderDrag {
         row_id,
         low: slider.low,
         high: slider.high,
         step: slider.step,
-        track_left,
-        track_width,
+        track: TrackDrag::press(track_left, track_width, current_frac, press_x),
         last_position: None,
     };
-    let pos = drag.position_for_x(f32::from(event.position.x));
-    drag.last_position = Some(pos);
-    app.inspector.active_slider_drag = Some(drag);
-    // As on the Mac: a clicked slider has the keys (← → nudge it), without the box.
+    // As on the Mac: a clicked slider has the keys (← → nudge it), without the box
+    // while dragging; a stationary tap on the knob shows the box on release.
     app.inspector.focus.focus(Stop::Row(row_id), window, cx);
-    dispatch_row(app, row_id, RowAction::Track(pos, Track::Drag), window, cx);
+    if drag.track.moved {
+        let pos = drag.position_for_x(press_x);
+        drag.last_position = Some(pos);
+        app.inspector.last_slider_press_moved = Some(row_id);
+        app.inspector.active_slider_drag = Some(drag);
+        dispatch_row(app, row_id, RowAction::Track(pos, Track::Drag), window, cx);
+    } else {
+        app.inspector.last_slider_press_moved = None;
+        app.inspector.active_slider_drag = Some(drag);
+        cx.notify();
+    }
 }
 
 /// Resolves the dropdown options for any choice-like `RowView`.
@@ -716,6 +756,9 @@ fn render_row_body(
                     on_bounds: Box::new(|this, id, bounds| {
                         this.inspector.set_track_bounds(id, bounds);
                     }),
+                    on_select: Box::new(|this, id, win, cx| {
+                        handle_slider_select(this, id, win, cx);
+                    }),
                     on_track_down: Box::new(|this, id, sv, ev, win, cx| {
                         handle_slider_track_down(this, id, sv, ev, win, cx);
                     }),
@@ -728,11 +771,7 @@ fn render_row_body(
                     on_edit_key: Box::new(|this, id, ev, win, cx| {
                         handle_slider_edit_key(this, id, ev, win, cx);
                     }),
-                    on_edit_focus: Box::new(|this, win, cx| {
-                        if let Some((_, st)) = &this.inspector.editing_slider {
-                            win.focus(&st.focus_handle, cx);
-                        }
-                    }),
+                    edit_field: Box::new(|this| this.inspector.editing_slider.as_mut().map(|(_, state)| state)),
                     on_hover: Box::new(|this, id, inside, cx| {
                         let next = if inside {
                             Some(id)
@@ -1002,11 +1041,7 @@ fn render_row_body(
                     TextInputOutcome::Ignored => {}
                 }
             },
-            |this, window, cx| {
-                this.inspector.close_popovers();
-                window.focus(&this.inspector.longest_side_input.focus_handle, cx);
-                cx.notify();
-            },
+            |this: &mut NegsApp| Some(&mut this.inspector.longest_side_input),
         )
         .into_any_element(),
 
@@ -1089,9 +1124,11 @@ fn render_pane_header(
                     "New",
                     scale::WORD_BUTTON,
                     can_presets,
-                    Some(SharedString::from(
-                        "Save the film, paper and Lab settings as a preset (Ctrl+Shift+S)",
-                    )),
+                    Some(SharedString::from(if cfg!(target_os = "macos") {
+                        "Save a preset and choose what goes in it (⇧⌘S)"
+                    } else {
+                        "Save a preset and choose what goes in it (Ctrl+Shift+S)"
+                    })),
                     theme,
                     cx,
                     |this, _window, cx| {
@@ -1108,7 +1145,7 @@ fn render_pane_header(
                     "Import…",
                     scale::WORD_BUTTON,
                     can_presets,
-                    Some(SharedString::from("Import presets (Ctrl+Shift+O)")),
+                    Some(SharedString::from(if cfg!(target_os = "macos") { "Import presets (⇧⌘O)" } else { "Import presets (Ctrl+Shift+O)" })),
                     theme,
                     cx,
                     |_this, window, cx| {
@@ -1947,6 +1984,7 @@ fn render_color_picker_popover(
                         disabled: false,
                         ruled: false,
                         serif: false,
+                        quiet: false,
                     },
                     theme,
                     window,
@@ -1982,11 +2020,7 @@ fn render_color_picker_popover(
                             TextInputOutcome::Ignored => {}
                         }
                     },
-                    |this, window, cx| {
-                        if let Some(p) = &this.inspector.open_color_picker {
-                            window.focus(&p.hex_input.focus_handle, cx);
-                        }
-                    },
+                    |this: &mut NegsApp| this.inspector.open_color_picker.as_mut().map(|p| &mut p.hex_input),
                 ))
                 .child(
                     div()

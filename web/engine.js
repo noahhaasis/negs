@@ -1,4 +1,5 @@
 import { applyRgba } from "./crop.js";
+import { lensDatabase } from "./lens-data.js";
 
 // The engine inside the worker (web/worker.js): fetch whatever data files a
 // render asks for, then retry.
@@ -31,6 +32,12 @@ export function client(wasm, kind) {
       wasm.registerData(path, bytes);
       return [...engine.borderTexture(path)];
     },
+    // A procedural 120 film border mask uploaded to the GPU canvas (and
+    // returned as RGBA bytes when the 2D canvas fallback needs a bitmap).
+    filmBorderTexture(width, height, seed, returnBytes = false) {
+      const rgba = engine.filmBorderTexture(width, height, seed, returnBytes);
+      return { width, height, rgba: returnBytes ? rgba : null };
+    },
     // A border around an export's bytes, as the CLI adds one.
     async addBorder(rgba, width, height, style, options, instagram, film) {
       return dataResult(wasm, () => wasm.addBorder(rgba, width, height, style, options, instagram, film), (r) =>
@@ -43,18 +50,21 @@ export function client(wasm, kind) {
     // within `maxDim` and `maxPixels` (0: no limit). A RAW develops at
     // `whiteBalance` (io.raw_white_balance as JSON; omitted: As Shot);
     // `colour` is what the loader read the photograph as (InputColour JSON).
-    load(bytes, maxDim, maxPixels = 0, whiteBalance) {
+    // `lensCorrection` corrects a RAW's lens; `lens` is what can: undefined,
+    // "" (its camera's data), or the lens the database's corrections are for.
+    async load(bytes, maxDim, maxPixels = 0, whiteBalance, lensCorrection = false) {
+      if (lensCorrection) await lensDatabase(wasm, bytes);
       const t = performance.now();
       engine.forget();
-      const [kept, keptHeight, width, height] = engine.load(bytes, maxDim, maxPixels, whiteBalance);
-      return { width, height, kept, keptHeight, colour: engine.inputColour(), decodeMs: performance.now() - t };
+      const [kept, keptHeight, width, height] = engine.load(bytes, maxDim, maxPixels, whiteBalance, lensCorrection);
+      return { width, height, kept, keptHeight, colour: engine.inputColour(), lens: engine.lens, decodeMs: performance.now() - t };
     },
     // A photograph web/decoder.js decoded, as `load` keeps one. The last
     // goes before its pixels are copied in, which then take its room.
-    loadDecoded({ pixels, width, height, fullWidth, fullHeight, colour }) {
+    loadDecoded({ pixels, width, height, fullWidth, fullHeight, colour, lens }) {
       engine.forget();
       engine.loadDecoded(pixels, width, height, colour);
-      return { width: fullWidth, height: fullHeight, kept: width, keptHeight: height, colour };
+      return { width: fullWidth, height: fullHeight, kept: width, keptHeight: height, colour, lens };
     },
     // Prep › Match camera brightness (app.js): the engine's placement of
     // the loaded photograph against `reference` (linear sRGB, from
@@ -91,11 +101,18 @@ export function client(wasm, kind) {
         return { width: r.width, height: r.height, rgba: r.rgba, presented: r.presented, elapsedMs: r.elapsedMs, stages: r.stages };
       } finally { r.free(); }
     },
-    // A preset file applied to `current` params (crates/spektrafilm-wasm
-    // importPreset): { film, paper, params } as JSON, or the reason it can't.
-    importPreset: (text, current) => preset(wasm, () => wasm.importPreset(text, current), (r) => ({ film: r.film, paper: r.paper, params: r.text })),
-    // The edit as a desktop-compatible preset file's text.
-    exportPreset: (film, paper, params) => preset(wasm, () => wasm.exportPreset(film, paper, params), (r) => r.text),
+    // A preset file applied to `current` params on the edit's `film` and
+    // `paper` (crates/spektrafilm-wasm importPreset): { film, paper, params,
+    // border, includes, takes } with params, border and includes as JSON
+    // (border and includes unset where the file has none) and the params
+    // paths it overwrites, or the reason it can't.
+    importPreset: (text, current, film, paper) => preset(wasm, () => wasm.importPreset(text, current, film, paper),
+      (r) => ({ film: r.film, paper: r.paper, params: r.text, border: r.border, includes: r.includes, takes: r.takes })),
+    // The edit as a desktop-compatible preset file's text: all its settings,
+    // or those of `selection` (web/preset-edits.js selectionOf, as JSON),
+    // with `border` (the file's form, as JSON) if given.
+    exportPreset: (film, paper, params, selection, border) => preset(wasm,
+      () => wasm.exportPreset(film, paper, params, selection, border), (r) => r.text),
     // The edit's film/paper look as a `size`³ CUBE file's text (desktop's
     // Export LUT).
     exportLut: (film, paper, params, size) => preset(wasm, () => wasm.exportLut(film, paper, params, size), (r) => r.text),

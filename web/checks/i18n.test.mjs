@@ -14,7 +14,7 @@ import { STYLES } from "../border.js";
 import { ASPECTS } from "../crop.js";
 
 const read = (name) => readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
-const sources = ["app.js", "i18n.js", "stocks.js", "tutorial.js", "samples.js", "preset-ui.js", "presets.js", "crop-editor.js"].map(read).join("\n");
+const sources = ["app.js", "i18n.js", "stocks.js", "tutorial.js", "samples.js", "preset-ui.js", "preset-edits.js", "presets.js", "crop-editor.js"].map(read).join("\n");
 
 // The strings a page can show, in English: what tr() is called with.
 function english() {
@@ -51,7 +51,7 @@ function english() {
     strings.add(section.title);
     if (section.tab) strings.add(section.tab);
     if (section.footer) strings.add(section.footer);
-    for (const c of section.controls ?? []) for (const label of [c.label, c.bw, c.help, c.fileLabel, c.fileHelp]) if (label) strings.add(label);
+    for (const c of section.controls ?? []) for (const label of [c.label, c.bw, c.help, c.fileLabel, c.fileHelp, c.databaseHelp]) if (label) strings.add(label);
     for (const group of section.groups ?? []) {
       strings.add(group.title);
       for (const c of group.controls) {

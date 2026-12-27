@@ -87,7 +87,7 @@ paper, which are always written.
 | --- | --- |
 | `film`, `paper` | Stock ids from the engine's catalog. A reader that lacks one shows the table's film or paper (or its first) with a notice, and writes the saved id back unless the user picks another. |
 | `params` | The engine's parameters (the catalog's `defaults` shape) that differ from the table's `params`. Objects nest; any other value (number, string, bool, null, array) replaces the table's value whole. Values are compared exactly, so they read back bit for bit. |
-| `crop` | Differences from the table's `crop`: `rect` `[[x, y], [width, height]]` as fractions of the photo before rotation, `aspect` (`original`, `freeform`, `square`, `16:9`, `3:2`, `4:3`, `5:4`, `7:5`, `custom`), `custom` `[width, height]`, `angle` in degrees (±45). |
+| `crop` | Differences from the table's `crop`: `rect` `[[x, y], [width, height]]` as fractions of the photo before rotation, `aspect` (`original`, `freeform`, `square`, `16:9`, `3:2`, `4:3`, `5:4`, `7:5`, `custom`), `custom` `[width, height]`, `angle` in degrees (±45), and `name` (optional): the saved ratio a `custom` crop was drawn with. The numbers are the crop's own: a reader that doesn't have a saved ratio of that name and shape shows the crop as custom. |
 | `border` | Differences from the table's `border`: `enabled`, `style` (`white` is the solid mat, `keyline`, `film`, `film35`), `export`, `instagram`, `width`, `filmWidth`, `line` (fractions of the long edge), `color`, `lineColor` (`#rrggbb`). |
 | `brightnessMatch` | Present while Prep › *Match camera brightness* is on. `ev`: the solved exposure, if solved; `params.prep.exposure_ev` holds the total the engine sees (the match plus the user's own exposure). `highlightLimited`: the solve held exposure back for the highlights. `solved: false`: the stored `ev` was solved for earlier settings, so solve again on opening; absent means the `ev` belongs to these edits and is not solved again. |
 | `roll` | A scanned negative printed as a frame of a darkroom roll (Prep › *Use for whole roll*). `id`: the roll's, shared by its frames. `magenta`, `yellow`: the roll's enlarger filtration; a frame whose `params.enlarger` shifts differ set its own. `paper` (optional): the paper that filtration is balanced for; a frame on another paper has its own. The frame's `params` hold everything it prints with, so a reader that ignores `roll` renders it the same. |
@@ -101,7 +101,10 @@ paper, which are always written.
    merge key by key, anything else replaces).
 3. Fill in the engine's current defaults for parameters the table doesn't
    have, and drop the ones the engine no longer has, as the app does with
-   any saved edit (`JSONValue.restoring` in `Parameters.swift`).
+   any saved edit (`EditDefaults::restored`). One is not filled in:
+   `io.lens_correction.database` is false for edits stored without it. They
+   were made before the lens database (table 6), when the corrections could
+   be on and do nothing.
 
 Check the result: crop rectangle within `[0, 1]` with positive size, angle
 within ±45°, `io.rotate_cw` a whole number 0–3, `io.flip` (if there) true or
@@ -111,7 +114,7 @@ false. A sidecar that fails is not applied and not written over.
 
 `data/sidecar-defaults/v<n>.json` holds `defaultsVersion`, `film`, `paper`,
 `params` (the engine catalog's defaults, with
-`io.lens_correction.enabled` on, as the app sets it for new edits),
+`io.lens_correction` on, as the app sets it for new edits),
 `border` and `crop`. A diff only means something against the defaults it was
 saved with, so this works like Lightroom's process versions:
 

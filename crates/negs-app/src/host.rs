@@ -45,6 +45,12 @@ pub trait Host: Send + Sync + 'static {
         None
     }
 
+    /// How many photographs to develop ahead of the open one, and behind it.
+    /// None by default (tests, other shells).
+    fn develop_ahead(&self) -> Reach {
+        Reach::default()
+    }
+
     /// Marks background work starting (tracked by tests to determine quiescence).
     fn background_enter(&self) {}
 
@@ -116,6 +122,20 @@ pub fn canvas_scale() -> Option<f64> {
     current().canvas_scale()
 }
 
+/// What `Host::develop_ahead` allows this machine: the photographs ready
+/// before they're opened, and the memory their screen frames may take
+/// (0 for the default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reach {
+    pub ahead: usize,
+    pub behind: usize,
+    pub bytes: usize,
+}
+
+pub fn develop_ahead() -> Reach {
+    testing::fixed_reach().unwrap_or_else(|| current().develop_ahead())
+}
+
 pub fn display_reset_since(since: SystemTime) -> bool {
     current().display_reset_since(since)
 }
@@ -153,6 +173,7 @@ pub mod testing {
     thread_local! {
         pub(super) static TIMED: RefCell<Vec<(Instant, TimedModelTask)>> = const { RefCell::new(Vec::new()) };
         static FIXED_SCALE: Cell<Option<f64>> = const { Cell::new(None) };
+        static FIXED_REACH: Cell<Option<Reach>> = const { Cell::new(None) };
     }
 
     /// Runs the oldest posted task with `model`. Returns `false` when empty.
@@ -225,6 +246,15 @@ pub mod testing {
 
     pub fn fixed_scale() -> Option<f64> {
         FIXED_SCALE.with(Cell::get)
+    }
+
+    /// Overrides `develop_ahead()` on this thread.
+    pub fn set_fixed_reach(reach: Option<Reach>) {
+        FIXED_REACH.with(|r| r.set(reach));
+    }
+
+    pub fn fixed_reach() -> Option<Reach> {
+        FIXED_REACH.with(Cell::get)
     }
 
     /// Drops queued posted and timed tasks.

@@ -5,7 +5,8 @@
 // border styles, crop aspects, stock groups, tabs) — has an entry in the
 // web's dictionary (web/locales/<lang>.js) or the app's own
 // (app/src/main/assets/locales/<lang>.android.jsonc); the app's own entries
-// are each still used and not already the web's; and {name} holes match.
+// are each still used and not duplicating the web's (a different translation
+// overrides the web's, as I18n.kt loads it second); and {name} holes match.
 import { readFileSync, readdirSync } from "node:fs";
 
 const here = new URL(".", import.meta.url);
@@ -50,7 +51,7 @@ function english() {
   // Controls.kt: labels, B&W lanes, section and group titles, tabs, footers,
   // option titles and the glasses' effects.
   const controls = source["Controls.kt"];
-  for (const m of controls.matchAll(/\b(?:Slider|Toggle|Choice|MatchSwitch|ExposureOffset|MatchNote|Action|StockLane|ColorFilters|BorderControl|Group|Section)\(\s*"([^"]+)"/g)) add(m[1]);
+  for (const m of controls.matchAll(/\b(?:Slider|Toggle|Choice|LensSwitch|MatchSwitch|ExposureOffset|MatchNote|Action|StockLane|ColorFilters|BorderControl|Group|Section)\(\s*"([^"]+)"/g)) add(m[1]);
   for (const m of controls.matchAll(/\bSection\("[^"]+", "([^"]+)"/g)) add(m[1]);
   for (const m of controls.matchAll(/\bStockLane\(.*, "([^"]+)"\),?$/gm)) add(m[1]);
   for (const m of controls.matchAll(/footer = "([^"]+)"/g)) add(m[1]);
@@ -89,7 +90,7 @@ for (const name of readdirSync(new URL("app/src/main/assets/locales/", here))) {
   }
   for (const [en, translated] of own) {
     if (!strings.has(en)) fail(`${name}: not in the sources: ${JSON.stringify(en)}`);
-    if (en in web) fail(`${name}: the web's already: ${JSON.stringify(en)}`);
+    if (en in web && web[en] === translated) fail(`${name}: the web's already: ${JSON.stringify(en)}`);
     if (holes(en) !== holes(translated)) fail(`${name}: holes differ: ${JSON.stringify(en)}`);
   }
   const missing = [...strings].filter((s) => !own.has(s) && !(s in web) && !KEPT.has(s));

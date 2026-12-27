@@ -11,12 +11,22 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use negs_library::{selection, Config, EditGroup, Filter, Flag, Item, Library, Note, Outcome, Selection};
+use negs_library::{selection, Config, EditGroup, Filter, Flag, Item, Library, Note, Order, Outcome, Selection};
 
 use super::library_map::{self as map, LibraryKey, Step};
 use super::{Model, dirty, file_name};
 use crate::session::{EditorSession, same_path};
 use crate::host;
+
+/// A folder without photographs, chosen in the folder panel: the grid shows
+/// it, empty, while the photograph and library behind stay open. Nothing of
+/// theirs is shown or acted on meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Browsing {
+    pub folder: PathBuf,
+    /// The folders it holds.
+    pub folders: usize,
+}
 
 /// The open folder's library, and what the editor keeps about it.
 pub struct Shelf {
@@ -26,11 +36,15 @@ pub struct Shelf {
     watch: Option<crate::platform::FolderWatch>,
     /// Counts libraries, so a watcher's late news for an old folder is dropped.
     generation: u64,
+    /// The library (its generation) whose photographs' dates are being read.
+    dating: Option<u64>,
     /// The item `open_item` asked for, which `open_restoring` opens.
     opening: Option<Item>,
     /// A photograph opened before the catalog: the library opens it when the
     /// catalog arrives, as the Mac's `readoptSidecarEdits` does.
     pending: bool,
+    /// Whether `pending` came from restoring the previous session at launch.
+    pending_restore: bool,
     /// The edits a session from before the library kept, for `pending`.
     legacy: Option<crate::state::EditState>,
     /// The open item whose edits the editor couldn't show: never synced.
@@ -49,6 +63,10 @@ pub struct Shelf {
     /// While a context menu's command runs: the photographs it was opened
     /// on (`Model::acting_on`), which every command's targets become.
     acting_on: Option<Vec<Item>>,
+    /// The empty folder the grid shows instead of the library's.
+    browsing: Option<Browsing>,
+    /// Moves and copies to other folders (`model/transfer.rs`).
+    pub transfers: super::transfer::Transfers,
 }
 
 impl Default for Shelf {
@@ -58,8 +76,10 @@ impl Default for Shelf {
             selection: Selection::default(),
             watch: None,
             generation: 0,
+            dating: None,
             opening: None,
             pending: false,
+            pending_restore: false,
             legacy: None,
             blocked: None,
             table_stocks: std::cell::OnceCell::new(),
@@ -70,6 +90,8 @@ impl Default for Shelf {
             enabled: !cfg!(test),
             in_grid: false,
             acting_on: None,
+            browsing: None,
+            transfers: Default::default(),
         }
     }
 }
@@ -91,11 +113,45 @@ impl Model {
         self.shelf.blocked.is_some() && self.shelf.blocked == self.library_item()
     }
 
+    pub fn browsed(&self) -> Option<&Browsing> {
+        self.shelf.browsing.as_ref()
+    }
+
+    pub fn browsing(&self) -> bool {
+        self.shelf.browsing.is_some()
+    }
+
+    /// Shows `folder`, which has no photographs, in the grid.
+    pub fn browse(&mut self, folder: PathBuf, folders: usize) {
+        if self.cropping() {
+            return;
+        }
+        self.end_tray(true);
+        self.library_save();
+        self.shelf.browsing = Some(Browsing { folder, folders });
+        self.shelf.selection = Selection::default();
+        self.mark(dirty::STRIP | dirty::CHROME | dirty::STATUS);
+    }
+
+    /// Back to the library's photographs, the open one selected.
+    pub fn stop_browsing(&mut self) {
+        if self.shelf.browsing.take().is_none() {
+            return;
+        }
+        if let Some(open) = self.library_item() {
+            self.shelf.selection.select(&open);
+        }
+        self.mark(dirty::STRIP | dirty::CHROME | dirty::STATUS);
+    }
+
     /// What the strip and the grid list: the filter's photographs, and the
     /// current one always: the open one in the edit view, the grid's
     /// current one in the grid (`shownPhotos`).
     pub fn shown_items(&self) -> Vec<Item> {
         let Some(library) = &self.shelf.library else { return vec![] };
+        if self.browsing() {
+            return vec![];
+        }
         library.shown(if self.shelf.in_grid { self.shelf.selection.current() } else { library.open_item() })
     }
 
@@ -104,7 +160,7 @@ impl Model {
     pub fn ordered_selection(&self) -> Vec<Item> {
         let Some(library) = &self.shelf.library else { return vec![] };
         let selected = self.shelf.selection.selected();
-        if selected.is_empty() {
+        if selected.is_empty() || self.browsing() {
             return vec![];
         }
         let current = if self.shelf.in_grid { self.shelf.selection.current() } else { library.open_item() };
@@ -158,6 +214,9 @@ impl Model {
     /// What Copy Edits copies: the grid's current photograph, or the open one
     /// (`copySource`).
     pub fn copy_source(&self) -> Option<Item> {
+        if self.browsing() {
+            return None;
+        }
         if self.shelf.in_grid { self.shelf.selection.current().cloned() } else { self.library_item() }
     }
 
@@ -201,7 +260,7 @@ impl Model {
 
     /// Library commands wait for the library, and for a crop to be done.
     pub fn can_change_library(&self) -> bool {
-        self.shelf.library.is_some() && self.library_item().is_some() && !self.cropping() && self.ready
+        self.shelf.library.is_some() && self.library_item().is_some() && !self.cropping() && self.ready && !self.moving() && !self.browsing()
     }
 
     // MARK: Opening
@@ -209,6 +268,9 @@ impl Model {
     /// Opens a photograph or one of its duplicates.
     pub fn open_item(&mut self, item: Item) {
         let photo = item.photo.clone();
+        if self.leaving(&photo) {
+            return;
+        }
         self.shelf.opening = Some(item);
         self.open(&photo);
     }
@@ -234,6 +296,7 @@ impl Model {
     /// session to restore it with: the edits its sidecar keeps.
     pub(super) fn library_opening(&mut self, path: &Path, session: Option<EditorSession>) -> (PathBuf, Option<EditorSession>) {
         let wanted = self.shelf.opening.take().filter(|i| same_path(&i.photo, path));
+        self.shelf.browsing = None;
         if !self.shelf.enabled {
             return (path.to_path_buf(), session);
         }
@@ -241,13 +304,15 @@ impl Model {
             // Opened with the defaults; its edits come with the catalog. A
             // session from before the library is kept to hand on then.
             self.shelf.pending = true;
+            self.shelf.pending_restore = session.is_some();
             self.shelf.legacy = session.as_ref().filter(|s| !s.library && same_path(&s.source, path)).map(|s| s.state.clone());
             return (path.to_path_buf(), session);
         }
         self.shelf.pending = false;
+        self.shelf.pending_restore = false;
         self.shelf.legacy = None;
         let Some(folder) = path.parent().map(Path::to_path_buf) else { return (path.to_path_buf(), session) };
-        if !self.library_for(&folder) {
+        if !self.library_for(&folder, session.is_some()) {
             return (path.to_path_buf(), session);
         }
         // The photograph before is saved, saying if it can't be.
@@ -312,7 +377,9 @@ impl Model {
 
     /// Makes `folder` the library's, closing the last one. False if it can't
     /// be (the defaults tables are missing): the photograph opens without.
-    fn library_for(&mut self, folder: &Path) -> bool {
+    /// Only restoring the previous session keeps its filter; opening a new
+    /// folder starts showing all photographs (issue #70).
+    fn library_for(&mut self, folder: &Path, keep_filter: bool) -> bool {
         if self.shelf.library.as_ref().is_some_and(|l| l.folder() == folder) {
             return true;
         }
@@ -336,7 +403,12 @@ impl Model {
                 return false;
             }
         };
-        library.set_filter(self.prefs.library.filter());
+        if keep_filter {
+            library.set_filter(self.prefs.library.filter());
+        } else if self.prefs.library.library_filter.take().is_some() {
+            self.prefs.save();
+        }
+        library.set_order(self.prefs.library.order());
         library.set_defaults(self.library_defaults(&library));
         self.shelf.library = Some(library);
         self.shelf.selection = Selection::default();
@@ -353,7 +425,8 @@ impl Model {
             });
         })
         .ok();
-        self.mark(dirty::STRIP);
+        self.read_dates();
+        self.mark(dirty::STRIP | dirty::CHROME);
         true
     }
 
@@ -385,9 +458,10 @@ impl Model {
         }
         if self.shelf.pending {
             self.shelf.pending = false;
+            let restoring = std::mem::take(&mut self.shelf.pending_restore);
             let Some(source) = self.source.clone() else { return };
             let Some(folder) = source.parent().map(Path::to_path_buf) else { return };
-            if !self.library_for(&folder) {
+            if !self.library_for(&folder, restoring) {
                 return;
             }
         }
@@ -457,7 +531,7 @@ impl Model {
         // sidecar keeps the edit from before it until one is kept (`end_tray`).
         let mut state = self.previews.tray.as_ref().map_or_else(|| self.state.clone(), |t| t.before.clone());
         if let Some(session) = &self.crop_session {
-            state.crop = session.settings();
+            session.put(&mut state);
         }
         library.edit(map::to_library(&state));
     }
@@ -548,6 +622,7 @@ impl Model {
         let interacting = self.interacting() || self.cropping();
         let library = self.shelf.library.as_mut().expect("library");
         let (_, outcome) = library.refresh(interacting);
+        self.read_dates();
         self.library_outcome(outcome, None);
         self.prune_selection();
         self.mark(dirty::STRIP);
@@ -563,6 +638,7 @@ impl Model {
         self.prefs.save();
         if let Some(library) = self.shelf.library.as_mut() {
             library.set_pairing(!on);
+            self.read_dates();
             self.prune_selection();
             self.mark(dirty::STRIP | dirty::CHROME);
         }
@@ -634,7 +710,7 @@ impl Model {
 
     /// The open photograph went (deleted, or its duplicate) and nothing is
     /// left to show: the empty window, with the library kept for Undo.
-    fn close_photograph(&mut self) {
+    pub(super) fn close_photograph(&mut self) {
         self.cancel_brightness_match();
         self.drop_held("close");
         self.source = None;
@@ -651,7 +727,11 @@ impl Model {
         self.interaction_start = None;
         self.render_failed = false;
         self.develop_error = None;
-        self.source_generation += 1;
+        self.next_generation();
+        self.placeholder_exact = false;
+        self.screen_key = None;
+        self.develop_hold = None;
+        self.late_placeholder = None;
         map::drop_editor_steps(&mut self.undo.undo);
         map::drop_editor_steps(&mut self.undo.redo);
         self.status.clear();
@@ -761,6 +841,7 @@ impl Model {
         if next >= 0 && (next as usize) < order.len() {
             let item = order[next as usize].clone();
             self.shelf.selection.select(&item);
+            self.ahead.direction = by.signum();
             self.open_item(item);
         }
     }
@@ -823,7 +904,7 @@ impl Model {
     }
 
     pub fn rejected(&self) -> Vec<Item> {
-        self.shelf.library.as_ref().map(Library::rejected).unwrap_or_default()
+        self.shelf.library.as_ref().filter(|_| !self.browsing()).map(Library::rejected).unwrap_or_default()
     }
 
     /// The question before deleting `items`, and whether it must be asked
@@ -892,7 +973,52 @@ impl Model {
         self.mark(dirty::CHROME | dirty::STRIP);
     }
 
-    // MARK: Filter and settings
+    // MARK: Filter, order and settings
+
+    pub fn library_order(&self) -> Order {
+        self.shelf.library.as_ref().map_or_else(|| self.prefs.library.order(), Library::order)
+    }
+
+    /// The strip's and grid's order, kept for every folder.
+    pub fn set_library_order(&mut self, order: Order) {
+        self.prefs.library.set_order(order);
+        self.prefs.save();
+        if let Some(library) = self.shelf.library.as_mut() {
+            library.set_order(order);
+        }
+        self.read_dates();
+        self.mark(dirty::STRIP | dirty::CHROME);
+    }
+
+    /// In an order by date: reads the dates the library lacks on a thread,
+    /// then puts the photographs in place at once. Until then they go by
+    /// their files' dates.
+    fn read_dates(&mut self) {
+        let generation = self.shelf.generation;
+        let Some(library) = &self.shelf.library else { return };
+        if self.shelf.dating == Some(generation) {
+            // What came since is asked for when these are in.
+            return;
+        }
+        let files = library.undated();
+        if files.is_empty() {
+            return;
+        }
+        let read = std::thread::Builder::new().name("photo-dates".into()).spawn(move || {
+            let dates = crate::photo_date::read_all(files);
+            host::post(move |model: &mut Model| {
+                if model.shelf.generation != generation {
+                    return;
+                }
+                model.shelf.dating = None;
+                let Some(library) = model.shelf.library.as_mut() else { return };
+                library.set_taken(dates);
+                model.read_dates();
+                model.mark(dirty::STRIP | dirty::CHROME);
+            });
+        });
+        self.shelf.dating = read.is_ok().then_some(generation);
+    }
 
     pub fn set_library_filter(&mut self, filter: Filter) {
         self.prefs.library.set_filter(&filter);
@@ -912,7 +1038,7 @@ impl Model {
     /// one before at the end).
     fn filter_changed(&mut self) {
         let Some(library) = &self.shelf.library else { return };
-        if !self.shelf.in_grid {
+        if !self.shelf.in_grid || self.browsing() {
             return;
         }
         let filter = library.filter().clone();

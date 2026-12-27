@@ -4,8 +4,8 @@
 
 [rawler](https://github.com/dnglab/dnglab) (LGPL-2.1, see `rawler/LICENSE`)
 from crates.io, patched in through `[patch.crates-io]` in the workspace
-`Cargo.toml` and in `windows/Cargo.toml` (the Windows app's own workspace
-builds `spektrafilm-io` too). Six changes:
+`Cargo.toml`, `app/Cargo.toml` and `crates/negs-app/Cargo.toml` (the app's
+own workspaces build `spektrafilm-io` too). Seven changes:
 
 - `std::time::Instant` is `web_time::Instant` in
   `imgop/sensor/bayer/ppg.rs`, `imgop/sensor/xtrans/{bilinear,markesteijn}.rs`,
@@ -47,6 +47,16 @@ builds `spektrafilm-io` too). Six changes:
   and Custom white balance need it to work out the camera's neutral (issue
   #31). As shot is unchanged.
 
+- `decode_strips` (`decoders/mod.rs`) treats a single strip as covering the
+  whole image even when `RowsPerStrip` is smaller (Xiaomi 17T DNG preview
+  SubIFDs write `RowsPerStrip = 1` with one strip, which previously panicked
+  across Rayon workers in `strips[strip]`; issue #62) and returns an error
+  rather than panicking when there are too few strips (`strip_data` also
+  rejects empty `StripOffsets`, and `JpegDecompressor`/`LJpegDecompressor`
+  reject short or too-narrow streams instead of leaving black/sheared rows).
+  `dynamic_image_from_ifd` decodes single-strip 8-bit lossy JPEG previews
+  directly without widening to `u16` and copying back.
+
 Tests, benches and `data/testdata` are left out. Remove this directory and
 the patches once upstream rawler takes these changes.
 
@@ -74,8 +84,8 @@ overrides the Nikon HE tile loops, `nikonhe_decode_loop1`–`3`).
 ## GPUI 0.3.0
 
 [GPUI](https://github.com/zed-industries/gpui) (Apache-2.0, see each crate's
-`LICENSE-APACHE`) from crates.io: `gpui`, `gpui_platform_macos`,
-`gpui_platform_windows` and `gpui_platform_linux`, patched in through
+`LICENSE-APACHE`) from crates.io: `gpui`, `gpui_platform_apple`,
+`gpui_platform_macos`, `gpui_platform_windows` and `gpui_platform_linux`, patched in through
 `[patch.crates-io]` in `app/Cargo.toml`. Kept: everything except `examples`,
 `benches` and their `[[example]]`/`[[bench]]` tables, `Cargo.lock`,
 `Cargo.toml.orig` and `.cargo_vcs_info.json`. The app names the platform crates
@@ -89,6 +99,15 @@ Changes, each marked `Negs:`.
 clockwise, for the words on the inspector's side tabs. The shaders already
 take a transformation; only `paint_glyph` didn't. Monochrome only (no subpixel
 rendering).
+
+Display P3 on macOS
+(`gpui_platform_apple/src/{metal_renderer.rs,shaders.metal,text_system.rs}`):
+always tag the `CAMetalLayer` with `kCGColorSpaceDisplayP3` (the default sRGB
+tag caused macOS to convert Negs' colour-managed canvas a second time while
+clipping wide-gamut previews to sRGB; 0.3.0's `WindowOptions::use_display_p3`
+sets the same tag but converts nothing), convert GPUI's sRGB UI colours (`hsla_to_rgba` and Oklab
+gradients) into Display P3 in the Metal shader so chrome stays accurate, and
+rasterise colour emoji into Display P3.
 
 `CursorStyle::None` (`gpui/src/platform.rs`), which 0.2.2 had and 0.3.0
 dropped: no pointer at all while the healing and dodge & burn brushes draw

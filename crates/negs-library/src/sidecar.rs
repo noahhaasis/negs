@@ -17,7 +17,7 @@ pub const MAXIMUM_SIZE: usize = 1_048_576;
 /// New sidecars are stored against this defaults table
 /// (`SidecarDefaults.latest`). `tests/fixtures.rs` fails when
 /// `data/sidecar-defaults` gets a newer one.
-pub const LATEST_DEFAULTS: i64 = 5;
+pub const LATEST_DEFAULTS: i64 = 6;
 /// The `edits` keys this version reads and writes; others are kept as found.
 pub const EDIT_KEYS: [&str; 9] = ["film", "paper", "params", "crop", "border", "brightnessMatch", "roll", "repairs", "dodgeBurn"];
 /// What the top of a file may hold for a write to remove it once its one
@@ -441,7 +441,8 @@ impl DefaultsTable {
         }
         BTreeMap::from([
             ("params".to_string(), params),
-            ("crop".to_string(), vec![self.crop.clone()]),
+            // The saved ratio's name is in no table, but known: one dropped goes.
+            ("crop".to_string(), vec![self.crop.clone(), Json::from_pairs([("name", Json::string(""))])]),
             ("border".to_string(), vec![self.border.clone()]),
         ])
     }

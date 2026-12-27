@@ -131,7 +131,8 @@ fn pair_json([a, b]: [f64; 2]) -> Json {
 }
 
 /// The crop as `CropSettings` decodes it and encodes it again: every field
-/// there and of its type, others dropped.
+/// there and of its type, others dropped. `name`, the saved ratio a custom
+/// crop was drawn with, may be missing.
 fn decode_crop(crop: &Json) -> Option<Json> {
     let rect = crop.get("rect").as_array()?;
     let (origin, size) = (pair(rect.first()?)?, pair(rect.get(1)?)?);
@@ -141,12 +142,16 @@ fn decode_crop(crop: &Json) -> Option<Json> {
     }
     let custom = pair(crop.get("custom"))?;
     let angle = crop.get("angle").as_f64()?;
-    Some(Json::from_pairs([
+    let mut out = Json::from_pairs([
         ("rect", Json::Array(vec![pair_json(origin), pair_json(size)])),
         ("aspect", Json::string(aspect)),
         ("custom", pair_json(custom)),
         ("angle", Json::Number(angle)),
-    ]))
+    ]);
+    if let (Some(name), "custom", Json::Object(fields)) = (crop.get("name").as_str(), aspect, &mut out) {
+        fields.insert("name".into(), Json::string(name));
+    }
+    Some(out)
 }
 
 /// A `#rrggbb` colour in lower case, as `BorderColor` writes it.
@@ -467,14 +472,16 @@ impl EditGroup {
 pub const IMAGE_SIZE_PATH: &str = "io.photo_long_side_px";
 pub const IMAGE_SIZE_FACTOR_PATH: &str = "io.upscale_factor";
 pub const LENS_CORRECTION_PATH: &str = "io.lens_correction.enabled";
+/// Whether lens corrections may come from the lens database.
+pub const LENS_DATABASE_PATH: &str = "io.lens_correction.database";
 
 /// What working out a photograph's edits needs from the engine's catalog
 /// and the app's settings. Plain data: the front end fills it from the
 /// catalog once it has arrived (`for_table` stands in until then).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditDefaults {
-    /// The catalog's `defaults`, with `io.lens_correction.enabled` on, as
-    /// the app sets it for new edits.
+    /// The catalog's `defaults`, with `io.lens_correction` on, as the app
+    /// sets it for new edits.
     pub params: Json,
     /// The catalog's `nullable_paths`.
     pub nullable: Vec<String>,
@@ -542,7 +549,9 @@ impl EditDefaults {
         if !interpretation.is_null() {
             next.params.set_at("io.input_interpretation", interpretation);
         }
-        next.params.set_at(LENS_CORRECTION_PATH, self.params.at(LENS_CORRECTION_PATH).clone());
+        for path in [LENS_CORRECTION_PATH, LENS_DATABASE_PATH] {
+            next.params.set_at(path, self.params.at(path).clone());
+        }
         next.crop = self.crop.clone();
         next.brightness_match = if self.match_new_photos { Some(BrightnessMatch::default()) } else { None };
         next.roll = None;
@@ -565,6 +574,10 @@ impl EditDefaults {
         let factor = self.params.at(IMAGE_SIZE_FACTOR_PATH);
         if !factor.is_null() {
             restored.params.set_at(IMAGE_SIZE_FACTOR_PATH, factor.clone());
+        }
+        // Edits from before the lens database were developed without it.
+        if saved.params.at(LENS_DATABASE_PATH).is_null() && !self.params.at(LENS_DATABASE_PATH).is_null() {
+            restored.params.set_at(LENS_DATABASE_PATH, Json::Bool(false));
         }
         // The inspector no longer edits Post tone or colour.
         let post = self.params.get("post");
@@ -692,6 +705,22 @@ mod tests {
         // A new photograph's edits store only the film and paper.
         let plain = EditState::from_table(&table);
         assert_eq!(encode_edits(&plain, false, &table), Json::parse(br#"{"film": "kodak_gold_200", "paper": "kodak_portra_endura"}"#).unwrap());
+    }
+
+    #[test]
+    fn a_custom_crop_keeps_its_saved_ratios_name() {
+        let table = table();
+        let stored = Json::parse(br#"{"film": "kodak_gold_200", "paper": "kodak_portra_endura", "crop": {"aspect": "custom", "custom": [69.5, 56], "name": "RB67"}}"#).unwrap();
+        let read = decode_edits(&stored, &table).unwrap();
+        assert_eq!(read.state.crop.get("name").as_str(), Some("RB67"));
+        assert_eq!(encode_edits(&read.state, false, &table), stored);
+        // Dropped, it isn't kept as a newer version's.
+        let known = table.known(None);
+        let known: Vec<&Json> = known["crop"].iter().collect();
+        assert_eq!(stored.get("crop").unknown_to(&known), None);
+        // Not a name: the crop still reads.
+        let odd = decode_edits(&Json::parse(br#"{"crop": {"aspect": "custom", "name": 3}}"#).unwrap(), &table).unwrap();
+        assert!(odd.state.crop.get("name").is_null());
     }
 
     #[test]

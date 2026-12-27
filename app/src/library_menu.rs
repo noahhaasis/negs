@@ -12,7 +12,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use negs_app::model::LibraryKey;
-use negs_library::{EditsFilter, Filter, Flag, FlagFilter, Item, RatingFilter};
+use negs_library::{EditsFilter, Filter, Flag, FlagFilter, Item, Order, RatingFilter};
 
 use crate::NegsApp;
 
@@ -41,6 +41,8 @@ pub enum Command {
     FilterFlag(usize),
     FilterEdited,
     FilterUnedited,
+    /// The strip's and grid's order.
+    Order(Order),
     /// "Export 3 Photographs…": the export card (ticket 48).
     Export,
     /// Export Contact Sheet…: of these, if more than one, else of what the
@@ -56,8 +58,23 @@ pub enum Command {
     Edit,
     /// Show in Finder (Explorer): the targets' files.
     Reveal,
+    /// A folder's row in the folder panel.
+    PinFolder(std::path::PathBuf, bool),
+    RevealFolder(std::path::PathBuf),
     /// The preset's menu (`PresetInspector`).
     Preset(PresetAct, negs_app::presets::PresetFile),
+    /// A saved crop ratio's menu, by its place in the list.
+    Ratio(RatioAct, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RatioAct {
+    /// The list's own rows: crop with it.
+    Use,
+    Edit,
+    Up,
+    Down,
+    Delete,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,11 +152,13 @@ pub struct MenuState {
     typed: String,
     typed_at: Option<Instant>,
     scroll: ScrollHandle,
+    /// At least this wide (a list under its row).
+    min_width: f32,
 }
 
 impl MenuState {
     pub fn new(at: Point<Pixels>, entries: Vec<Entry>) -> Self {
-        MenuState { at, entries, from: None, targets: None, hot: None, sub: None, sub_hot: None, typed: String::new(), typed_at: None, scroll: ScrollHandle::new() }
+        MenuState { at, entries, from: None, targets: None, hot: None, sub: None, sub_hot: None, typed: String::new(), typed_at: None, scroll: ScrollHandle::new(), min_width: 0.0 }
     }
 
     fn sub_entries(&self) -> Option<&[Entry]> {
@@ -280,9 +299,20 @@ pub fn context_entries(app: &NegsApp, targets: &[Item], in_grid: bool, offer: &n
     let title = if count > 1 { format!("Move {count} Photographs to {trash}…") } else { format!("Move to {trash}…") };
     out.push(entry(title, hint("Del"), can && count > 0, false, Command::Trash));
     out.push(rule());
-    let show = if cfg!(target_os = "macos") { "Show in Finder" } else if cfg!(windows) { "Show in Explorer" } else { "Show in Files" };
-    out.push(entry(show, None, count > 0, false, Command::Reveal));
+    out.push(entry(reveal_words(), None, count > 0, false, Command::Reveal));
     out
+}
+
+fn reveal_words() -> &'static str {
+    if cfg!(target_os = "macos") { "Show in Finder" } else if cfg!(windows) { "Show in Explorer" } else { "Show in Files" }
+}
+
+/// A folder's menu in the folder panel.
+pub fn folder_entries(path: &std::path::Path, pinned: bool) -> Vec<Entry> {
+    vec![
+        entry(if pinned { "Unpin" } else { "Pin" }, None, true, false, Command::PinFolder(path.to_path_buf(), !pinned)),
+        entry(reveal_words(), None, true, false, Command::RevealFolder(path.to_path_buf())),
+    ]
 }
 
 /// The film or paper menu's entries, with the tiles off (`windows/`'s
@@ -356,6 +386,12 @@ pub fn filter_entries(app: &NegsApp) -> Vec<Entry> {
     out
 }
 
+/// The grid sentence's order menu.
+pub fn order_entries(model: &negs_app::model::Model) -> Vec<Entry> {
+    let (on, chosen) = (model.shelf.library.is_some(), model.library_order());
+    Order::CHOICES.iter().map(|&(order, title)| entry(title, None, on, order == chosen, Command::Order(order))).collect()
+}
+
 impl NegsApp {
     /// Right click on a frame: its menu, for it or the selection it's in
     /// (`contextTargets`); the selection stays as it is, as on the Mac.
@@ -415,6 +451,11 @@ impl NegsApp {
         cx.notify();
     }
 
+    pub fn open_order_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.menu = Some(MenuState::new(at, order_entries(&self.model)));
+        cx.notify();
+    }
+
     /// A preset's menu: Apply, Rename, Export…, Delete… (`PresetInspector`).
     pub fn open_preset_menu(&mut self, file: negs_app::presets::PresetFile, valid: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
         let can = self.model.can_change_presets();
@@ -425,6 +466,35 @@ impl NegsApp {
             item("Export…", PresetAct::Export, true),
             rule(),
             item("Delete…", PresetAct::Delete, can),
+        ];
+        self.menu = Some(MenuState::new(at, entries));
+        cx.notify();
+    }
+
+    /// The saved crop ratios as a list under `row`: name, numbers, in use.
+    pub fn open_ratio_list(&mut self, ratios: Vec<(String, String, bool)>, lit: Option<usize>, row: gpui::Bounds<Pixels>, cx: &mut Context<Self>) {
+        let entries = ratios.into_iter().enumerate().map(|(i, (name, numbers, used))| entry(name, Some(&numbers), true, used, Command::Ratio(RatioAct::Use, i))).collect();
+        let inset = px(12.0);
+        let mut menu = MenuState::new(gpui::point(row.origin.x + inset, row.origin.y + row.size.height), entries);
+        menu.min_width = f32::from(row.size.width - inset * 2.0);
+        menu.hot = lit;
+        if let Some(i) = lit {
+            menu.scroll.scroll_to_item(i);
+        }
+        self.menu = Some(menu);
+        cx.notify();
+    }
+
+    /// A saved crop ratio's menu: Edit…, Move Up, Move Down, Delete….
+    pub fn open_ratio_menu(&mut self, index: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let last = self.model.prefs.crop_ratios.len().saturating_sub(1);
+        let item = |label: &str, key: Option<&str>, act: RatioAct, enabled: bool| entry(label.to_string(), key, enabled, false, Command::Ratio(act, index));
+        let entries = vec![
+            item("Edit…", hint("F2"), RatioAct::Edit, true),
+            item("Move Up", None, RatioAct::Up, index > 0),
+            item("Move Down", None, RatioAct::Down, index < last),
+            rule(),
+            item("Delete…", hint("Del"), RatioAct::Delete, true),
         ];
         self.menu = Some(MenuState::new(at, entries));
         cx.notify();
@@ -457,6 +527,15 @@ impl NegsApp {
                 reveal(&self.model.rating_targets());
                 return;
             }
+            Command::PinFolder(path, pin) => {
+                crate::folders::set_pinned(self, path, *pin);
+                cx.notify();
+                return;
+            }
+            Command::RevealFolder(path) => {
+                negs_app::platform::reveal_in_file_manager(std::slice::from_ref(path));
+                return;
+            }
             Command::Preset(act, file) => {
                 let file = file.clone();
                 match act {
@@ -469,6 +548,17 @@ impl NegsApp {
                 cx.notify();
                 return;
             }
+            Command::Ratio(act, index) => {
+                let index = *index;
+                match act {
+                    RatioAct::Use => crate::crop_view::choose_ratio(self, index, cx),
+                    RatioAct::Edit => crate::crop_view::edit_ratio(self, Some(index), window, cx),
+                    RatioAct::Up => crate::crop_view::move_ratio(self, index, false, cx),
+                    RatioAct::Down => crate::crop_view::move_ratio(self, index, true, cx),
+                    RatioAct::Delete => self.ask_delete_ratio(index, cx),
+                }
+                return;
+            }
             _ => {}
         }
         if command == Command::CompareOffer {
@@ -479,7 +569,7 @@ impl NegsApp {
         }
         let model = &mut self.model;
         match command {
-            Command::CompareOffer | Command::Edit | Command::Reveal | Command::Preset(..) => {}
+            Command::CompareOffer | Command::Edit | Command::Reveal | Command::Preset(..) | Command::PinFolder(..) | Command::RevealFolder(..) | Command::Ratio(..) => {}
             Command::Export => return crate::export_card::open(self, true, cx),
             Command::ContactSheet => return crate::export_card::open_sheet(self, cx),
             Command::Lightroom(kind) => model.open_in_lightroom(kind),
@@ -518,6 +608,10 @@ impl NegsApp {
                 self.request_delete(Some(rejected), true, window, cx);
             }
             Command::Advance => model.toggle_advance_after_rating(),
+            Command::Order(order) => {
+                model.set_library_order(order);
+                self.grid.reordered();
+            }
             Command::ClearFilter => model.set_library_filter(Filter::default()),
             Command::FilterRating(i) => {
                 let mut filter = model.library_filter();
@@ -590,6 +684,23 @@ impl NegsApp {
         .detach();
     }
 
+    /// A saved crop ratio's Delete…: asks first, as for a preset.
+    pub(crate) fn ask_delete_ratio(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(ratio) = self.model.prefs.crop_ratios.get(index).cloned() else { return };
+        let alert = crate::alert::Alert::new(
+            format!("Delete the ratio “{}”?", ratio.name),
+            Some("This can’t be undone. Photographs cropped with it keep their crop."),
+            vec![crate::alert::Button::destructive("Delete"), crate::alert::Button::cancel("Cancel")],
+        );
+        let answer = self.ask(alert, cx);
+        cx.spawn(async move |this, cx| {
+            if answer.recv().await.is_ok_and(|a| a.button == 0) {
+                let _ = this.update(cx, |app, cx| crate::crop_view::delete_ratio(app, &ratio, cx));
+            }
+        })
+        .detach();
+    }
+
     /// Deletes the rating targets, or `items`, asking first when `asking`
     /// or when their volume has no Trash (`requestDelete`). Undo puts them
     /// back.
@@ -625,19 +736,7 @@ impl NegsApp {
 /// them selected.
 fn reveal(items: &[Item]) {
     let files: Vec<std::path::PathBuf> = items.iter().map(|i| i.photo.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-    if files.is_empty() {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg("-R").args(&files).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", files[0].display())).spawn();
-    }
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
+    if !files.is_empty() {
         negs_app::platform::reveal_in_file_manager(&files);
     }
 }
@@ -658,6 +757,7 @@ pub fn render_menu(app: &NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
         (w, h)
     };
     let (w, h) = measure(window, &menu.entries);
+    let w = w.max(menu.min_width);
     let (x, y) = dress::place((dress::f(menu.at.x), dress::f(menu.at.y)), (w, h), view);
     let main_ticked = ticked(&menu.entries);
     let mut list = dress::panel(theme).id("library-menu").absolute().left(px(x)).top(px(y)).w(px(w)).max_h(px(h)).overflow_y_scroll().track_scroll(&menu.scroll);
@@ -696,6 +796,17 @@ pub fn render_menu(app: &NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
             (Kind::Do(command), true) => {
                 let command = command.clone();
                 row.on_click(cx.listener(move |this, _, window, cx| this.choose(command.clone(), window, cx)))
+            }
+            _ => row,
+        };
+        let row = match &e.kind {
+            // A saved ratio in the list has a menu of its own.
+            Kind::Do(Command::Ratio(RatioAct::Use, index)) => {
+                let index = *index;
+                row.on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                    this.open_ratio_menu(index, event.position, cx);
+                }))
             }
             _ => row,
         };
@@ -768,7 +879,14 @@ pub fn menu_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx
         return false;
     }
     let mut chosen = None;
+    let ratio = match menu.hot.and_then(|i| menu.entries[i].command()) {
+        Some(Command::Ratio(RatioAct::Use, index)) => Some(*index),
+        _ => None,
+    };
     match k.key.as_str() {
+        // On a saved ratio in the list, as its own menu's.
+        "f2" if ratio.is_some() => chosen = ratio.map(|i| Command::Ratio(RatioAct::Edit, i)),
+        "delete" | "backspace" if ratio.is_some() => chosen = ratio.map(|i| Command::Ratio(RatioAct::Delete, i)),
         "escape" => {
             if menu.in_sub() {
                 menu.sub_hot = None;
@@ -857,6 +975,16 @@ mod stock_menu_tests {
         assert_eq!(menu.last().map(|e| e.label.to_string()), Some(negs_app::negative::NAME.to_string()));
         // Headings can't be chosen.
         assert!(menu.iter().any(|e| !e.enabled && e.command().is_some()));
+    }
+
+    #[test]
+    fn the_order_menu_ticks_the_order_kept() {
+        let mut model = model();
+        let ticked = |model: &negs_app::model::Model| order_entries(model).iter().filter(|e| e.checked).map(|e| e.label.to_string()).collect::<Vec<_>>();
+        assert_eq!(ticked(&model), ["Name"]);
+        model.prefs.library.set_order(Order::NewestFirst);
+        assert_eq!(ticked(&model), ["Date Taken, Newest First"]);
+        assert!(order_entries(&model).iter().all(|e| !e.enabled), "no folder is open");
     }
 
     #[test]

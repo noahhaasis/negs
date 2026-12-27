@@ -700,8 +700,14 @@ pub fn raw_preview(path: &Path, max_pixels: u32) -> Result<Decoded> {
     rawler_preview(path, max_pixels)
 }
 
-/// rawler's preview, decoded whole and shrunk.
+/// rawler's preview, decoded whole and shrunk. rawler's parsers still
+/// panic on some malformed files: that's an error here.
 fn rawler_preview(path: &Path, max_pixels: u32) -> Result<Decoded> {
+    std::panic::catch_unwind(|| rawler_preview_unguarded(path, max_pixels))
+        .unwrap_or_else(|_| bail!("rawler panicked reading the preview"))
+}
+
+fn rawler_preview_unguarded(path: &Path, max_pixels: u32) -> Result<Decoded> {
     let started = std::time::Instant::now();
     let source = rawler::rawsource::RawSource::new(path)?;
     let decoder = rawler::get_decoder(&source)?;

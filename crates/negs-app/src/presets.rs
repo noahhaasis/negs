@@ -16,6 +16,7 @@ use std::time::SystemTime;
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 
+use crate::border::BorderSettings;
 use crate::platform::{self, MoveError};
 
 /// A preset file as listed: its path as found on disk, size and
@@ -38,8 +39,23 @@ impl PresetFile {
 pub enum Status {
     /// Asked, not answered yet.
     Checking,
-    /// With the file's text and RAW white balance, for its preview.
-    Valid { film: String, paper: String, scan: bool, text: String, white_balance: Value },
+    /// With the file's text and, for its preview, the RAW white balance it
+    /// sets (null where it keeps the photograph's).
+    Valid {
+        film: String,
+        paper: String,
+        scan: bool,
+        /// Whether it carries Prep sliders.
+        prep: bool,
+        /// What the file says it includes (`negs_includes`); `None` for one
+        /// that holds everything.
+        includes: Option<Value>,
+        border: Option<BorderSettings>,
+        /// The params paths applying it overwrites, on a scene.
+        takes: Vec<String>,
+        text: String,
+        white_balance: Value,
+    },
     Invalid(String),
 }
 

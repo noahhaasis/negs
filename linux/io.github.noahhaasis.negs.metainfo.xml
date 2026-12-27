@@ -57,6 +57,11 @@
     <binary>negs</binary>
   </provides>
   <releases>
+    <release version="0.23.0" date="2026-12-26">
+      <description>
+        <p>A folder panel beside the grid with drag-to-folder, sorting by date taken, presets that save only what you choose, saved crop ratios, Ansel Adams zones in the colour sampler, and exports that keep both files by default.</p>
+      </description>
+    </release>
     <release version="0.22.1" date="2026-12-20">
       <description>
         <p>Develops RAW files with LibRaw when the built-in reader cannot, marks Film Base as inactive under a Lab Scanner, makes Retouch tick boxes toggle, opens folders first on Windows and Linux, and fixes the Windows title bar.</p>

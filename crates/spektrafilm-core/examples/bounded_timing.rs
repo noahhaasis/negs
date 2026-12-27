@@ -12,7 +12,7 @@ fn main() {
         for bounded in modes {
             let started = Instant::now();
             let image = if bounded {
-                let kept = bounded::load_raw_bytes_kept(&bytes, Default::default(), 0, 12e6, Mode::LargeBayer).unwrap();
+                let kept = bounded::load_raw_bytes_kept(&bytes, Default::default(), Default::default(), 0, 12e6, Mode::LargeBayer).unwrap();
                 kept.image.oriented(kept.orientation)
             } else {
                 let (full, orientation) = spektrafilm_io::load_raw_bytes_unoriented(&bytes, Default::default()).unwrap();

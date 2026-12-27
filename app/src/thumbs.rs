@@ -134,7 +134,13 @@ struct Display {
 
 fn display_lock() -> &'static RwLock<Display> {
     static DISPLAY: OnceLock<RwLock<Display>> = OnceLock::new();
-    DISPLAY.get_or_init(|| RwLock::new(Display { epoch: 1, transform: None }))
+    DISPLAY.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let transform = Some(crate::color_display::macos_display_p3());
+        #[cfg(not(target_os = "macos"))]
+        let transform = None;
+        RwLock::new(Display { epoch: 1, transform })
+    })
 }
 
 /// The display the workers convert to, and its epoch.
@@ -906,7 +912,8 @@ impl Thumbs {
         if edited_store::thumbnails().engine().is_none() {
             return edited_store::read_stamp(paths, |model| model.dirty |= dirty::STRIP);
         }
-        if !model.render_idle() {
+        // Nor beside a photograph developed ahead: its end pumps again.
+        if !model.render_idle() || model.developing_ahead() {
             return;
         }
         // File the open photograph's thumbnail from its settled preview before
@@ -1046,7 +1053,11 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
         let r = state.crop.rect;
         command["crop"] = json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height, "angle": state.crop.angle});
     }
-    let finish = negs_app::thumb_compose::Finish::of(&state, model.engine_paths().map(|p| p.data.clone()));
+    let finish = negs_app::thumb_compose::Finish::of(
+        &state,
+        model.engine_paths().map(|p| p.data.clone()),
+        spektrafilm_io::film120::seed_from_path(&source),
+    );
     Some(DevelopJob { item: want.item.clone(), key, loose: want.loose.clone(), source: source.clone(), command, solve, raw: negs_app::model::is_raw(&source), finish })
 }
 
@@ -1370,6 +1381,24 @@ pub mod machine {
         false
     }
 
+    /// Whether photographs shouldn't be developed ahead of being opened to
+    /// save power. (`low_power` leaves the Mac's thumbnails as they are.)
+    #[cfg(target_os = "macos")]
+    pub fn saves_power() -> bool {
+        use objc::runtime::{BOOL, NO, Object};
+        use objc::{class, msg_send, sel, sel_impl};
+        unsafe {
+            let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+            let low: BOOL = msg_send![info, isLowPowerModeEnabled];
+            low != NO
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn saves_power() -> bool {
+        low_power()
+    }
+
     /// The power saver profile (`powerprofilesctl`, a laptop's Fn key): the
     /// kernel's ACPI platform profile reads `low-power`.
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -1484,7 +1513,13 @@ mod tests {
         // Taken in early (another update drained them): the next result
         // wakes the UI thread again.
         deliver(Arrived::Headers { ratios: vec![], edited_ratios: vec![], cloud_placeholders: vec![] });
-        std::thread::sleep(DELIVERY_WAIT * 4);
+        // The wake thread can be starved on a loaded CI runner: wait for it
+        // (up to 5 s) rather than a fixed few delivery waits.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while WAKES.load(Ordering::Relaxed) - wakes < woken + 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(DELIVERY_WAIT * 2);
         assert_eq!(WAKES.load(Ordering::Relaxed) - wakes, woken + 1);
         thumbs.drain();
     }

@@ -61,6 +61,11 @@ export const PREP_SECTIONS = [
     choice("White balance", "io.raw_white_balance.mode", RAW_WB_MODES),
     { ...slider("Temperature (K)", "io.raw_white_balance.temperature", 1667, 25000, 1), when: ["io.raw_white_balance.mode", "custom"] },
     { ...slider("Tint", "io.raw_white_balance.tint", 0.01, 4, 0.01), when: ["io.raw_white_balance.mode", "custom"] },
+    // Shown when there are any for the photograph's lens, whose data
+    // `databaseHelp` then names (app.js).
+    { ...toggle("Lens corrections", "io.lens_correction.enabled"), lens: true,
+      help: "Corrects distortion, vignetting and colour fringing with the data the camera recorded for its lens.",
+      databaseHelp: "Corrects distortion, vignetting and colour fringing with the Lensfun database’s measurements of the {lens}." },
   ] },
   { title: "Brightness", tab: "Prep", controls: [
     { kind: "match", label: "Match camera brightness", fileLabel: "Match original brightness", tutorial: "match",
@@ -206,7 +211,7 @@ export const SECTIONS = [
       toggle("Black correction", "scanner.black_correction"),
       slider("Black level", "scanner.black_level", 0, 0.5, 0.01),
     ] },
-    // macOS Inspector's Color Management, less CAT16 (not a preset setting).
+    // Desktop's Color Management, less CAT16 (a preset can still set it).
     // Only the algorithms: their other settings stay as they are.
     { title: "Color Management", controls: [
       choice("Output gamut", "io.output_gamut_compress.algorithm", ["off", "oklch", "oklrab", "cam16ucs", "aces_rgc"]),
@@ -234,7 +239,7 @@ export const OUTPUT_SECTIONS = [
     { kind: "toggle", label: "Add border", border: "enabled",
       help: "Frames the photograph in a mat or a film frame. The preview always shows it; Include in export decides whether files get it." },
     { kind: "styles", label: "Style", border: "style",
-      help: "Solid is a plain mat; Keyline adds a thin line around the photograph; Film is a scanned 120 film frame; 35mm a negative strip with the film’s edge print." },
+      help: "Solid is a plain mat; Keyline adds a thin line around the photograph; Film is a 120 film frame; 35mm a negative strip with the film’s edge print." },
     borderSlider("Width", "width", 0, 15, 0.1, ["solid", "keyline"], "The mat’s width, in percent of the photograph’s long edge."),
     borderSlider("Line width", "line", 0.05, 2, 0.05, ["keyline"], "The line’s width, in percent of the photograph’s long edge."),
     { kind: "color", label: "Color", border: "color", styles: ["solid", "keyline"], help: "The mat’s colour." },

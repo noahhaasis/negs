@@ -424,6 +424,15 @@ fn summaries_follow_the_first_control_and_the_locale() {
     assert_eq!(row_of(&view, slider("enlarger.print_exposure")).value, "2", "whole numbers drop their decimals");
     f.set("enlarger.print_exposure", json!(1.25));
     assert_eq!(row_of(&f.view(), slider("enlarger.print_exposure")).value, "1,25");
+    // Color Management summarizes the selected spectral upsampler, not the first choice.
+    f.scan_tab = true;
+    f.tab = Tab::Scan;
+    f.all_open = false;
+    assert_eq!(row_of(&f.view(), group("Color Management")).summary, "Hanatos 2025");
+    f.set("io.output_gamut_compress.algorithm", json!("oklch"));
+    assert_eq!(row_of(&f.view(), group("Color Management")).summary, "Hanatos 2025");
+    f.set(state::UPSAMPLING, json!("athanor2027"));
+    assert_eq!(row_of(&f.view(), group("Color Management")).summary, "Athanor 2027");
 }
 
 #[test]
@@ -763,6 +772,27 @@ fn switching_lens_corrections_warns_of_repairs() {
     assert!(warning(&f).unwrap().starts_with("2 repairs were made with lens corrections on"));
     f.lens_supported = false;
     assert_eq!(warning(&f), None, "nothing bends this photograph");
+}
+
+/// The switch says which lens the database's corrections are for, and shows
+/// off for an edit from before the database, which is developed without them.
+#[test]
+fn the_lens_switch_names_the_databases_lens() {
+    let mut f = Fixture::new();
+    f.is_raw = true;
+    f.lens_supported = true;
+    crate::json::set(&mut f.defaults, state::LENS_CORRECTION, json!(true));
+    f.set("io.lens_correction", json!({"enabled": true, "database": false}));
+    let row = |f: &Fixture| f.view().rows.into_iter().find(|r| r.kind == Some(Kind::Toggle("Lens corrections", state::LENS_CORRECTION))).unwrap();
+    let camera = row(&f);
+    assert!(camera.checked && !camera.changed && camera.help.is_none());
+    f.database_lens = Some("Nikkor Z 28mm f/2.8".into());
+    let old = row(&f);
+    assert!(!old.checked && old.changed);
+    assert!(old.help.unwrap().contains("Lensfun database\u{2019}s measurements of the Nikkor Z 28mm f/2.8"));
+    f.set(state::LENS_DATABASE, json!(true));
+    let new = row(&f);
+    assert!(new.checked && !new.changed);
 }
 
 #[test]

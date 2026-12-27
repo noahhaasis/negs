@@ -69,7 +69,7 @@ impl Model {
 
     /// The helper can heal.
     pub fn can_heal(&self) -> bool {
-        self.has_catalog() && json::boolean(&self.catalog["capabilities"]["heal"])
+        self.has_catalog() && !self.browsing() && json::boolean(&self.catalog["capabilities"]["heal"])
     }
 
     /// The tool is in hand: its panel shows, over a photograph to work on.
@@ -302,8 +302,8 @@ impl Model {
         true
     }
 
-    fn lens_corrected(&self) -> bool {
-        json::boolean(self.value(state::LENS_CORRECTION))
+    pub fn lens_corrected(&self) -> bool {
+        state::lens_corrected(&self.state, self.database_lens.is_some())
     }
 
     fn add_repair(&mut self, stroke: Stroke, source: [f64; 2], found: Vec<[f64; 2]>) {
@@ -414,7 +414,7 @@ impl Model {
     /// How many repairs were made with lens corrections the other way: they
     /// bend the photograph, so these may no longer cover their dust.
     pub fn unfitting_repairs(&self) -> usize {
-        if self.is_raw && self.lens_supported { repair::unfitting(&self.state) } else { 0 }
+        if self.is_raw && self.lens_supported { repair::unfitting(&self.state, self.lens_corrected()) } else { 0 }
     }
 
     // MARK: Before

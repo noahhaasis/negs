@@ -61,18 +61,17 @@ pub fn point(p: Point) -> [f64; 2] {
 }
 
 /// How many of an edit's repairs were made with lens corrections switched
-/// the other way. Only a photograph with corrections for its lens is bent by
+/// the other way from `on` (`state::lens_corrected`). Only a photograph with corrections for its lens is bent by
 /// them, so ask for those alone.
-pub fn unfitting(state: &EditState) -> usize {
-    let on = crate::json::boolean(state.value(crate::state::LENS_CORRECTION));
+pub fn unfitting(state: &EditState, on: bool) -> usize {
     state.repairs.iter().filter(|r| r.lens.is_some_and(|made| made != on)).count()
 }
 
 /// The warning about them, under Prep's switch and in Retouch; empty
 /// without any.
-pub fn unfitting_words(state: &EditState) -> String {
-    let made = if crate::json::boolean(state.value(crate::state::LENS_CORRECTION)) { "off" } else { "on" };
-    match unfitting(state) {
+pub fn unfitting_words(state: &EditState, on: bool) -> String {
+    let made = if on { "off" } else { "on" };
+    match unfitting(state, on) {
         0 => String::new(),
         1 => format!("A repair was made with lens corrections {made} and may no longer cover its dust. Check it in Retouch."),
         n => format!("{n} repairs were made with lens corrections {made} and may no longer cover their dust. Check them in Retouch."),

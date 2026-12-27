@@ -369,7 +369,7 @@ pub fn note_text(facts: &InspectorFacts, note: Note) -> String {
     match note {
         Note::Size => size_note(facts),
         Note::Brightness => facts.brightness.note().unwrap_or_default(),
-        Note::Repairs if facts.is_raw && facts.lens_supported => crate::repair::unfitting_words(state),
+        Note::Repairs if facts.is_raw && facts.lens_supported => crate::repair::unfitting_words(state, facts.lens_corrected()),
         Note::Repairs => String::new(),
         _ if negative.is_none() => String::new(),
         Note::NegativeBase => negative.map(|n| n.sentence.clone()).unwrap_or_default(),
@@ -619,6 +619,7 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
             v.skipped = (row.print && scanning) || module_skipped(facts, title);
             v.summary = match title {
                 "Color Filter" => facts.chosen_color_filter().map_or_else(|| "Off".into(), |f| f.name.clone()),
+                "Color Management" => state::option_title(&json::string(facts.value(state::UPSAMPLING))),
                 _ => index.and_then(|index| group_summary(facts, index, decimal)).unwrap_or_default(),
             };
             v.open = open;
@@ -684,6 +685,11 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
         Kind::Toggle(_, path) => {
             v.checked = json::boolean(facts.value(path));
             v.changed = facts.is_modified(path);
+            if path == state::LENS_CORRECTION && let Some(lens) = facts.database_lens {
+                v.help = Some(Cow::Owned(format!(
+                    "Corrects distortion, vignetting and colour fringing with the Lensfun database\u{2019}s measurements of the {lens}."
+                )));
+            }
         }
         Kind::MatchBrightness => {
             let raw = facts.is_raw;

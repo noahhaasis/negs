@@ -9,7 +9,8 @@ implemented for Linux on 2026-11-01 (see "Phase 1b/2 results"), then
 OM/Olympus and Panasonic the same day. On macOS the Rust stage also covers
 files Apple decodes but cannot correct (see "macOS: Rust stage for files
 Apple cannot correct"). The Windows UI followed on 2026-11-02 (see
-"Windows UI"). Phase 3 is not started.
+"Windows UI"). Phase 3, the Lensfun database, followed on 2026-12-27 on
+every platform (see "Lensfun database").
 
 **Decided 2026-11-01 (Noah):** ship this stage; Phase 3 (lensfun, for Nikon,
 Canon and others) waits.
@@ -444,7 +445,7 @@ For Nikon, Canon and anything without embedded data:
   pick the lens when matching fails.
 - Decide on update policy (ship a snapshot per release).
 
-Only do this if users ask for Nikon/Canon coverage after Phase 2.
+Built on 2026-12-27: see "Lensfun database".
 
 ## Testing
 
@@ -568,3 +569,93 @@ uncorrected image, compared as above:
 
 The shapes agree. Negs keeps 1–2% more of the frame than Apple for OM and
 Panasonic, and does not correct Panasonic vignetting (Apple does).
+
+## Lensfun database (2026-12-27)
+
+Lenses with no recorded corrections (Nikon, Canon, Pentax, adapted and older
+ones) are corrected from the Lensfun project's measurements, on every
+platform. Android and the web got lens corrections with it.
+
+**Data.** `data/lensfun/lensfun.json` is Lensfun's database as one JSON file
+(1.9 MB, 1,580 lenses), written by `scripts/lensfun_data.py <checkout>`; run it
+again to update. CC BY-SA 3.0, so it stays a separate file with its licence
+(`data/lensfun/README.md`). Lensfun's library isn't used:
+`spektrafilm-io/src/lens/database.rs` has the models Lensfun's data uses, and
+`database/tests.rs` holds numbers from the library (within 0.05 px and
+0.2 % gain).
+
+**Which correction a file gets.** What the camera recorded, else the
+database's, else (macOS) Apple's. Edits with `database` off keep Apple's first
+on macOS, as they were made. See "macOS: Negs's corrections before Apple's".
+
+**Vignetting in a DNG's `OpcodeList2`** (a Fujifilm GFX 50R's, for one) was
+ignored until 2026-12-27, so corners stayed dark everywhere but on macOS, where
+Apple applies it. Its gain now multiplies `OpcodeList3`'s and is applied with
+the other recorded corrections, after the demosaic: within 0.5 % of Apple from
+centre to corner on that file. A DNG with nothing but this vignetting takes the
+database's correction if there is one, since that may have the distortion too.
+Edits with `database` off are developed without it, and show no switch if it is
+all the file has; Reset turns it on.
+
+**Finding the lens.** By name: the file's own lens name, then rawler's from the
+maker's lens number. A name must agree in every number and letter code that
+tells lenses apart (AF against AF-S, II, VR, DX), in maker, mount and range.
+When unsure there is no correction, since a wrong one is worse. A crop-sensor
+calibration isn't stretched over a larger sensor. Not corrected: finished
+linear DNGs (Lightroom's, DxO's), which may be corrected already, and lenses
+without contacts, which leave no name. There is no manual choice of lens yet.
+
+**Order.** Vignetting, then one bicubic resample for distortion and
+chromatic aberration together. The database's runs before the white balance's
+matrix, so dragging the temperature needs no new decode. The recorded
+corrections keep their place after it, so their exports don't change.
+
+**Exports in tiles** (Windows, Linux, Android, web) correct each tile from a
+slightly larger piece of the sensor (`lens::Piecewise`), bit for bit as the
+whole picture would be. Before, any lens correction made these exports develop
+the whole frame at once.
+
+**Settings.** `io.lens_correction.enabled` and `.database`. The second is false
+for edits from before the database: their switch may stand on, but they were
+developed without a correction, so they show "off" and keep their look until
+it is switched on. New photographs and Reset have both on. The switch's help
+names the lens.
+
+**Splitting CA from distortion later.** A `Calibration` keeps `distortion`,
+`tca` and `vignetting` apart, so each can be left out on its own. On macOS,
+RAW 9 removes lateral colour fringing whatever is asked, so a switch for it
+could only do something there with RAW 8.
+
+## macOS: Negs's corrections before Apple's (done 2026-12-27)
+
+**Decided 2026-12-27 (Noah).** Apple's switch is distortion only for most
+files, so the same photograph had darker corners on a Mac than elsewhere. With
+`io.lens_correction.database` on (new photographs and Reset), Apple's decoder
+now gets Negs's profile (`Profile::table`), and a Core Image kernel
+(`lens_source` in `apple_raw.m`) applies it inside Apple's render. The table
+holds a scale per colour and a gain over the radius. The result is within
+5e-3 of `lens::apply` (`apple_raw_corrects_the_lens_as_negs_does`).
+
+Apple's own correction stays for a lens only Apple knows, a database lens
+without distortion data, a DNG warp that isn't round, and a picture whose size
+doesn't fit the profile.
+
+What Apple corrects with its lens correction *off*, found by comparing its
+picture with rawler's by radius:
+
+- **Lateral colour fringing, RAW 9 only.** Correcting it again brought it back
+  the other way round (up to 2 px on an a6000), so Negs leaves it to RAW 9.
+  Files Negs already corrected after Apple had this fault, and old edits of
+  them keep it.
+- **Vignetting recorded in a DNG or by a Nikon Z** (a `RAWVignetteRadial` step
+  in Apple's private filter chain). Negs then leaves out its own gain. If the
+  chain can't be read, Negs leaves it out too.
+- **Vignetting recorded in a Fujifilm RAF** (`RAWVignetteTable`), on evenly
+  spaced radii instead of the file's own. Its gains are set to 1 and Negs's
+  are used.
+
+For a Nikon Z the camera's gain is weaker than the database's: corners come
+out 5-35 % darker than on Windows and Linux.
+
+RAW 9 runs its model again (2-4 s) if `outputImage` or `nativeSize` is read
+before all properties are set. The decoder reads neither early.

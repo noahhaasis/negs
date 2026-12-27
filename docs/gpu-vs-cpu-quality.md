@@ -311,7 +311,7 @@ kernels it replaced, even with the extra exponential-tail passes.
 ## Later on 19 October: every blur and the diffusion filter
 
 A second session (see the Results in
-[handoff-gpu-parity-next.md](handoff-gpu-parity-next.md)) lifted the 67 MP
+[handoff-gpu-parity-next.md](https://github.com/noahhaasis/negs/blob/a063de11a2f007b492a44e017e713388340056ac/docs/handoff-gpu-parity-next.md)) lifted the 67 MP
 limit, made the recursive blur well conditioned in f32 (`IirCascade`), moved
 every remaining GPU blur onto `RefBlur`, and replaced the downsampled
 diffusion filter with an FFT convolution of the CPU's exact PSF. It also

@@ -168,6 +168,17 @@ filled while a filter is on. Clear it from the same menu or with ⌥⌘L.
 A photograph you rate out of the filter stays until you move on, so rating a
 run of photographs never makes the selection jump.
 
+## Sorting
+
+The film strip and the grid show a folder by name, or by the date each
+photograph was taken, oldest or newest first. Click the word after the folder's
+name in the sentence over the grid ("by name", "oldest first"), or use View ›
+Sort By. The order is kept for every folder.
+
+The date is the camera's (EXIF), read from the first kilobytes of each file. A
+photograph without one, such as most scans, goes by the date its file was last
+changed. Photographs taken at the same time go by name.
+
 ## The grid
 
 The Photo | Grid switch in the toolbar, or these keys, change between editing
@@ -186,7 +197,7 @@ develops a RAW; only leaving it opens the current photograph.
 ## Large folders
 
 Measured on 2026-11-09 (ticket 30, phase 8) on an M1 Pro with a 120 Hz display,
-on mains power, with the benchmarks in [native-macos-ui.md](native-macos-ui.md#validation).
+on mains power, with the benchmarks in [native-macos-ui.md](https://github.com/noahhaasis/negs/blob/991afa096b2ca26114a4d500b773a15f52ef844a/docs/native-macos-ui.md#validation).
 The folders are APFS clones of one 24 MP NEF, 30% of them with a sidecar and
 half of those edited, read with a warm file cache.
 

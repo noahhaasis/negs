@@ -38,6 +38,17 @@
 //! added to it, one rubbed out, dodge, the mask, a gradient, an oval,
 //! before, and the keys, noting the adjustments after each.
 //!
+//! `NEGS_BENCH_TOUR=ratios` works the crop panel's saved ratios by keys:
+//! saves two, edits and deletes one, noting the list and the crop after each.
+//!
+//! `NEGS_BENCH_TOUR=order` puts the grid by date and back with its
+//! sentence's order menu, noting the photographs' order after each.
+//!
+//! `NEGS_BENCH_TOUR=browse` steps through the photographs with the arrow keys:
+//! looked at for a while, quickly, back again, and with the key held down
+//! (issue #40). What each step showed and when is in the render trace
+//! (`NEGS_RENDER_TRACE`; `scripts/browse_bench.py` runs and reads it).
+//!
 //! `NEGS_BENCH_SHOTS=<dir>`: at named moments (the strip, the grid with
 //! its marks and selection, filtered, halfway through an opening and a
 //! fold held still, other themes) it writes `<dir>/<name>.ready` and holds
@@ -93,6 +104,17 @@ enum Step {
     /// Begin cropping, or end it (applying or not).
     Crop(Option<bool>),
     Straighten(f64),
+    /// Notes the saved crop ratios and which the crop uses.
+    Ratios(&'static str),
+    /// Clicks one of the crop panel's controls.
+    ClickCrop(crate::focus::Stop),
+    /// Clicks the saved ratios' row (None), or right-clicks the `n`th in its
+    /// open list.
+    ClickRatio(Option<usize>),
+    /// Clicks the grid sentence's order word.
+    ClickOrder,
+    /// Notes the photographs in the order shown.
+    Order(&'static str),
     ImageOnly(bool),
     UpsideDown(bool),
     /// Compares the first two photographs (or the open one with its
@@ -169,6 +191,8 @@ enum Step {
     Negative,
     /// The status bar's Original, pressed or let go.
     HoldOriginal(bool),
+    /// Marks a phase in the render trace.
+    Trace(&'static str),
     Write,
 }
 
@@ -401,6 +425,76 @@ impl Bench {
             steps.extend([Press("escape"), Hold(200), Burn("escape"), Press("f9"), Hold(200), Burn("f9"), Press("enter"), Hold(200), Burn("return"), SaveLibrary, Hold(500), Write]);
             return Some(Bench::with_steps(out, shots, steps));
         }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "order") {
+            let mut steps = vec![WaitLoaded, WaitDeveloped, WaitThumbs(20.0), OpenGrid(None), WaitFlight, Hold(300), Order("at first"), Shot("order-first")];
+            steps.extend([ClickOrder, Hold(200), Shot("order-menu"), Press("down"), Press("down"), Press("enter"), Hold(800), Order("oldest first"), Shot("order-oldest")]);
+            steps.extend([ClickOrder, Hold(200), Press("down"), Press("down"), Press("down"), Press("enter"), Hold(800), Order("newest first"), Shot("order-newest")]);
+            steps.extend([Filtered(true), Hold(300), Shot("order-filtered"), Filtered(false), CloseGrid(None), WaitFlight, Hold(800), Shot("order-strip")]);
+            steps.extend([OpenGrid(None), WaitFlight, ClickOrder, Hold(200), Press("down"), Press("enter"), Hold(800), Order("name"), Write]);
+            return Some(Bench::with_steps(out, shots, steps));
+        }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "ratios") {
+            let mut steps = vec![WaitLoaded, WaitDeveloped];
+            // After a click, Return applies the crop ("done").
+            use crate::focus::Stop;
+            for (stop, when) in [(Stop::CropAspect(4), "3:2, Return"), (Stop::CropOrient(1), "Portrait, Return"), (Stop::CropFlip, "Flip, Return")] {
+                steps.extend([Crop(None), Hold(200), ClickCrop(stop), Hold(200), Press("enter"), Hold(200), Ratios(when), Crop(Some(false)), Hold(200)]);
+            }
+            // As it was.
+            steps.extend([Crop(None), Hold(200), ClickCrop(Stop::CropFlip), Hold(100), ClickCrop(Stop::CropAspect(0)), Hold(100), Crop(Some(true)), WaitDeveloped]);
+            steps.extend([Crop(None), Hold(500), Shot("ratios-none")]);
+            let press = |steps: &mut Vec<Step>, keys: &[&'static str]| {
+                for key in keys {
+                    steps.extend([Press(key), Hold(60)]);
+                }
+            };
+            // Back from the last control: Flip, Angle, Portrait, Landscape, Custom.
+            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "enter", "tab", "enter", "cmd-a", "6", "9", ".", "5", "tab", "5", "6", "tab"]);
+            steps.extend([Hold(300), Ratios("custom"), Shot("ratios-custom")]);
+            press(&mut steps, &["enter", "R", "B", "6", "7"]);
+            steps.extend([Hold(300), Shot("ratios-naming")]);
+            press(&mut steps, &["enter"]);
+            steps.extend([Hold(300), Ratios("saved"), Shot("ratios-saved")]);
+            // Custom again (its numbers stay), and a name that's taken.
+            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "enter", "tab", "tab", "tab", "enter", "r", "b", "6", "7", "enter"]);
+            steps.extend([Hold(300), Ratios("taken"), Shot("ratios-taken")]);
+            press(&mut steps, &["cmd-a", "R", "Z", "6", "7", "enter"]);
+            steps.extend([Hold(300), Ratios("two of a shape"), Crop(Some(true)), WaitDeveloped, SaveLibrary, Crop(None), Hold(300), Ratios("reopened"), Shot("ratios-reopened")]);
+            // F2 on the second, the one in use: its name kept, its width changed.
+            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "f2", "tab", "7", "0"]);
+            steps.extend([Hold(300), Shot("ratios-editing")]);
+            press(&mut steps, &["enter"]);
+            steps.extend([Hold(300), Ratios("edited"), Crop(Some(false)), Hold(300), Crop(None), Hold(300), Ratios("not applied"), Shot("ratios-not-applied")]);
+            // By mouse: the first moved down, then back up in the list that reopens.
+            steps.extend([ClickRatio(None), Hold(300), ClickRatio(Some(0)), Hold(300), Shot("ratios-menu")]);
+            press(&mut steps, &["down", "down", "enter"]);
+            steps.extend([Hold(300), Ratios("moved down"), Shot("ratios-moved"), ClickRatio(Some(1)), Hold(300)]);
+            press(&mut steps, &["down", "down", "enter", "escape"]);
+            steps.extend([Hold(300), Ratios("moved up")]);
+            // The list: the other one taken, then the first deleted from it.
+            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "enter"]);
+            steps.extend([Hold(300), Shot("ratios-list")]);
+            press(&mut steps, &["down", "enter"]);
+            steps.extend([Hold(300), Ratios("picked"), Theme(ThemeName::PlainDark), Hold(300)]);
+            press(&mut steps, &["enter"]);
+            steps.extend([Hold(300), Shot("ratios-list-plain-dark"), Theme(ThemeName::Darkroom)]);
+            press(&mut steps, &["up", "delete"]);
+            steps.extend([Hold(400), Shot("ratios-delete")]);
+            press(&mut steps, &["enter"]);
+            steps.extend([Hold(400), Ratios("deleted"), Shot("ratios-deleted")]);
+            // By mouse and Return: the first Return takes the lit row, the
+            // second applies the crop.
+            steps.extend([ClickRatio(None), Hold(300)]);
+            press(&mut steps, &["enter", "enter"]);
+            steps.extend([Hold(300), Ratios("applied"), Crop(None), Hold(300)]);
+            press(&mut steps, &["shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab"]);
+            // The last, in use, deleted: the row goes and the crop is Custom's.
+            press(&mut steps, &["delete"]);
+            steps.push(Hold(400));
+            press(&mut steps, &["enter"]);
+            steps.extend([Hold(400), Ratios("none left"), Shot("ratios-none-left"), Crop(Some(false)), Write]);
+            return Some(Bench::with_steps(out, shots, steps));
+        }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "look") {
             // The look-parity states in every theme (`NEGS_BENCH_THEMES`,
             // comma-separated keys, or all six): the photograph, both trays,
@@ -561,6 +655,27 @@ impl Bench {
             if shots.is_none() {
                 steps.retain(|s| !matches!(s, Shot(_)));
             }
+            return Some(Bench::with_steps(out, shots, steps));
+        }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "browse") {
+            let mut steps = vec![WaitLoaded, WaitDeveloped, WaitThumbs(15.0), Trace("dwell")];
+            for _ in 0..4 {
+                steps.extend([Press("right"), Hold(5000)]);
+            }
+            // Over those just looked at, then on past them.
+            steps.push(Trace("back"));
+            for _ in 0..4 {
+                steps.extend([Press("left"), Hold(700)]);
+            }
+            steps.push(Trace("quick"));
+            for _ in 0..8 {
+                steps.extend([Press("right"), Hold(700)]);
+            }
+            steps.extend([WaitDeveloped, Hold(1500), Trace("held")]);
+            for _ in 0..16 {
+                steps.extend([Press("right"), Hold(40)]);
+            }
+            steps.extend([WaitDeveloped, Hold(2500), Trace("end"), Write]);
             return Some(Bench::with_steps(out, shots, steps));
         }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "large") {
@@ -888,6 +1003,55 @@ impl Bench {
                 app.after_model_update(cx);
                 self.next();
             }
+            Step::ClickCrop(stop) => {
+                if let Some(b) = app.inspector.focus.bounds_of(stop) {
+                    let at = b.center();
+                    send(window, cx, vec![pointer(Pointer::Down, at), pointer(Pointer::Up, at)]);
+                }
+                self.next();
+            }
+            Step::ClickRatio(row) => {
+                if let Some(b) = app.inspector.focus.bounds_of(crate::focus::Stop::CropSaved) {
+                    use crate::widgets::menu as dress;
+                    let down = row.map_or(-f32::from(b.size.height) / 2.0, |n| 1.0 + dress::PAD + dress::ROW * (n as f32 + 0.5));
+                    let position = gpui::point(b.origin.x + gpui::px(60.0), b.origin.y + b.size.height + gpui::px(down));
+                    let button = if row.is_some() { gpui::MouseButton::Right } else { gpui::MouseButton::Left };
+                    let modifiers = gpui::Modifiers::default();
+                    let events = vec![
+                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }),
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button, position, modifiers, click_count: 1 }),
+                    ];
+                    send(window, cx, events);
+                }
+                self.next();
+            }
+            Step::ClickOrder => {
+                if let Some((x, y)) = app.grid.order_word() {
+                    let (position, button, modifiers) = (gpui::point(gpui::px(x as f32), gpui::px(y as f32)), gpui::MouseButton::Left, gpui::Modifiers::default());
+                    let events = vec![
+                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }),
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button, position, modifiers, click_count: 1 }),
+                    ];
+                    send(window, cx, events);
+                }
+                self.next();
+            }
+            Step::Order(when) => {
+                let names: Vec<&str> = app.grid.cells.iter().map(|c| c.name.as_str()).collect();
+                self.notes.push(format!("order {when}: {} (scrolled {:.0})", names.join(" "), app.grid.scroll));
+                self.next();
+            }
+            Step::Ratios(when) => {
+                let ratios = &app.model.prefs.crop_ratios;
+                let list: Vec<_> = ratios.iter().map(|r| format!("{} {}×{}", r.name, r.width, r.height)).collect();
+                let crop = app.model.crop_session.as_ref().map(|s| {
+                    let shown = s.shown();
+                    let used = s.saved(ratios).map_or(s.aspect.title(), |i| ratios[i].name.as_str());
+                    format!("{used} {}×{}, {:.4}", s.custom.width, s.custom.height, shown.width / shown.height)
+                });
+                self.notes.push(format!("ratios {when}: [{}] crop {}", list.join(", "), crop.unwrap_or("done".into())));
+                self.next();
+            }
             Step::Straighten(angle) => {
                 if let Some(s) = app.model.crop_session.as_mut() {
                     s.begin_straightening();
@@ -963,6 +1127,10 @@ impl Bench {
                     }
                     self.next();
                 }
+            }
+            Step::Trace(phase) => {
+                negs_app::trace::event("bench_phase", || serde_json::json!({"phase": phase}));
+                self.next();
             }
             Step::OpenItem(n) => {
                 if let Some(item) = app.model.shown_items().get(n).cloned() {

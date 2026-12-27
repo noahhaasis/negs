@@ -6,7 +6,7 @@ resolver = "2"
 
 [package]
 name = "negs-gpui"
-version = "0.22.1"
+version = "0.23.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -90,7 +90,7 @@ image = { version = "0.25", default-features = false, features = ["png", "ico"] 
 [profile.dev]
 debug = 1
 
-# Shipping profile (matches the root workspace and windows/). Local dev builds
+# Shipping profile (matches the root workspace). Local dev builds
 # override via CARGO_PROFILE_RELEASE_* env vars for fast incremental links.
 [profile.release]
 lto = "thin"
@@ -102,8 +102,10 @@ rawler = { path = "../vendor/rawler" }
 # GPUI 0.3.0 with Negs patches, each marked `Negs:` (vendor/README.md):
 # Window::paint_glyph_sideways for the inspector's side tabs, CursorStyle::None
 # for the brush ring on every platform, and on GNOME (Wayland) a window
-# un-tiled without a size goes back to its floating size.
+# un-tiled without a size goes back to its floating size. On macOS the window
+# is Display P3, with GPUI's own colours converted to it.
 gpui = { path = "../vendor/gpui" }
+gpui_platform_apple = { path = "../vendor/gpui_platform_apple" }
 gpui_platform_macos = { path = "../vendor/gpui_platform_macos" }
 gpui_platform_windows = { path = "../vendor/gpui_platform_windows" }
 gpui_platform_linux = { path = "../vendor/gpui_platform_linux" }

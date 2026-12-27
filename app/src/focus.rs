@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Div, FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Pixels, ScrollHandle, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
+    MouseButton, ParentElement, Pixels, ScrollHandle, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 use negs_app::edits::Tab;
 use negs_app::inspector_view::{Kind, RowAction, RowId};
@@ -62,6 +62,13 @@ pub enum Stop {
     CropAspect(u8),
     /// Crop: Custom's width (0) or height (1).
     CropRatio(u8),
+    /// Crop: the saved ratios' row, which opens their list.
+    CropSaved,
+    /// Crop: Save Ratio….
+    CropSaveRatio,
+    /// Crop: the saved ratio being written: its name (0), width (1), height
+    /// (2), Cancel (3) and Save (4).
+    CropEdit(u8),
     /// Crop: Landscape (0) or Portrait (1).
     CropOrient(u8),
     /// Crop: the Angle slider.
@@ -90,6 +97,10 @@ pub struct Ring {
     /// The last input was the keyboard's: the box shows. Any mouse press
     /// clears it, Tab or an arrow sets it (§4.13).
     keyboard: Cell<bool>,
+    /// The window's root focus handle (recorded by `settle` / `mouse_down`) so
+    /// mouse clicks on buttons, tabs and tick boxes don't let GPUI's
+    /// `track_focus` leave keyboard focus stranded on them.
+    root: Rc<RefCell<Option<FocusHandle>>>,
 }
 
 /// How a stop is drawn this frame.
@@ -101,6 +112,7 @@ pub struct Look {
     pub boxed: bool,
     ink: Hsla,
     bounds: Rc<RefCell<HashMap<Stop, Bounds<Pixels>>>>,
+    root: Rc<RefCell<Option<FocusHandle>>>,
 }
 
 /// The box: 1.5 px `paper`, radius 3, just outside the control (the Mac's
@@ -154,11 +166,24 @@ impl Look {
     pub fn wrapper(&self, el: impl IntoElement, own_box: bool) -> gpui::Stateful<Div> {
         let bounds = self.bounds.clone();
         let stop = self.stop;
+        let handle = self.handle.clone();
+        let root = self.root.clone();
         div()
             .id(("focus-stop", stop_id(stop)))
             .relative()
             .track_focus(&self.handle)
             .key_context(CONTEXT)
+            // GPUI's `track_focus` focuses `self.handle` on any mouse-down that
+            // bubbles to it. Sliders and text fields stop propagation and focus
+            // themselves; clicks on buttons, tabs and tick boxes hand the keys
+            // back to the window so Space (pan) and Esc/Return stay theirs.
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                if handle.is_focused(window)
+                    && let Some(root) = root.borrow().as_ref()
+                {
+                    window.focus(root, cx);
+                }
+            })
             .child(el)
             .child(
                 canvas(
@@ -197,6 +222,9 @@ fn stop_id(stop: Stop) -> usize {
         Stop::Setting(r, i) => (17, r, usize::from(i)),
         Stop::Welcome(i) => (18, 0, usize::from(i)),
         Stop::Retouch(i) => (19, 0, usize::from(i)),
+        Stop::CropSaved => (20, 0, 0),
+        Stop::CropSaveRatio => (21, 0, 0),
+        Stop::CropEdit(i) => (22, 0, usize::from(i)),
     };
     (a << 16) | (b << 5) | kind
 }
@@ -211,7 +239,14 @@ impl Ring {
     pub fn look(&self, stop: Stop, row: Option<usize>, ink: Hsla, window: &Window, cx: &App) -> Look {
         let handle = self.handles.borrow_mut().entry(stop).or_insert_with(|| cx.focus_handle()).clone();
         self.order.borrow_mut().push((stop, row));
-        Look { stop, boxed: self.keyboard.get() && handle.is_focused(window), handle, ink, bounds: self.bounds.clone() }
+        Look {
+            stop,
+            boxed: self.keyboard.get() && handle.is_focused(window),
+            handle,
+            ink,
+            bounds: self.bounds.clone(),
+            root: self.root.clone(),
+        }
     }
 
     /// The stop holding the keys, if one does.
@@ -223,6 +258,7 @@ impl Ring {
     /// its module folded, the pane changed) hands the keys back to the
     /// window, and handles of stops gone are dropped.
     pub fn settle(&self, root: &FocusHandle, window: &mut Window, cx: &mut App) {
+        *self.root.borrow_mut() = Some(root.clone());
         let order = self.order.borrow();
         let mut handles = self.handles.borrow_mut();
         let lost = handles.iter().any(|(s, h)| h.is_focused(window) && !order.iter().any(|(o, _)| o == s));
@@ -257,6 +293,7 @@ impl Ring {
     /// keys gives them back to the window (a click on a slider takes them
     /// again after this).
     pub fn mouse_down(&self, root: &FocusHandle, window: &mut Window, cx: &mut App) {
+        *self.root.borrow_mut() = Some(root.clone());
         self.keyboard.set(false);
         if self.handles.borrow().values().any(|h| h.is_focused(window)) {
             window.focus(root, cx);
@@ -331,7 +368,7 @@ fn reveal_in_app(app: &NegsApp, stop: Stop) {
     match stop {
         Stop::Row(_) | Stop::Part(..) | Stop::Retouch(_) => reveal(&app.inspector.scroll_handle, b),
         Stop::Preset(_) => reveal(&app.presets.scroll, b),
-        Stop::CropAspect(_) | Stop::CropRatio(_) | Stop::CropOrient(_) | Stop::CropAngle | Stop::CropFlip => {
+        Stop::CropAspect(_) | Stop::CropRatio(_) | Stop::CropSaved | Stop::CropSaveRatio | Stop::CropEdit(_) | Stop::CropOrient(_) | Stop::CropAngle | Stop::CropFlip => {
             reveal(&app.crop_panel.scroll, b)
         }
         _ => {}
@@ -408,12 +445,26 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
             if let Some((row_id, ..)) = slider {
                 if k == "enter" {
                     inspector::type_slider(app, row_id, window, cx);
+                } else {
+                    // Space on a slider has no action; let it reach the canvas (Space + drag pan).
+                    return false;
                 }
-            } else if stop != Stop::CropAngle && (k == "enter" || !is_retouch_slider(stop)) {
+            } else if stop == Stop::CropAngle || (k == "space" && is_retouch_slider(stop)) {
+                return false;
+            } else {
                 activate(app, stop, window, cx);
             }
         }
+        "f2" => {
+            let Some(index) = crate::crop_view::ratio_in_use(app).filter(|_| stop == Stop::CropSaved) else { return false };
+            crate::crop_view::edit_ratio(app, Some(index), window, cx);
+        }
         "backspace" | "delete" => {
+            if stop == Stop::CropSaved {
+                let Some(index) = crate::crop_view::ratio_in_use(app) else { return false };
+                app.ask_delete_ratio(index, cx);
+                return true;
+            }
             let Stop::Preset(index) = stop else { return false };
             let Some(file) = app.model.presets.get(index).cloned() else { return false };
             if app.model.can_change_presets() {
@@ -564,6 +615,9 @@ fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Context
         Stop::CropReset
         | Stop::CropAspect(_)
         | Stop::CropRatio(_)
+        | Stop::CropSaved
+        | Stop::CropSaveRatio
+        | Stop::CropEdit(_)
         | Stop::CropOrient(_)
         | Stop::CropAngle
         | Stop::CropFlip => crate::crop_view::activate(app, stop, window, cx),
@@ -651,6 +705,8 @@ mod tests {
             Stop::Setting(1, 0),
             Stop::Setting(0, 1),
             Stop::CropAspect(1),
+            Stop::CropSaved,
+            Stop::CropEdit(1),
             Stop::Swatch(1),
         ];
         let ids: std::collections::HashSet<usize> = stops.iter().map(|s| stop_id(*s)).collect();
