@@ -588,6 +588,15 @@ again to update. CC BY-SA 3.0, so it stays a separate file with its licence
 database's, else (macOS) Apple's. Edits with `database` off keep Apple's first
 on macOS, as they were made. See "macOS: Negs's corrections before Apple's".
 
+**Vignetting in a DNG's `OpcodeList2`** (a Fujifilm GFX 50R's, for one) was
+ignored until 2026-12-27, so corners stayed dark everywhere but on macOS, where
+Apple applies it. Its gain now multiplies `OpcodeList3`'s and is applied with
+the other recorded corrections, after the demosaic: within 0.5 % of Apple from
+centre to corner on that file. A DNG with nothing but this vignetting takes the
+database's correction if there is one, since that may have the distortion too.
+Edits with `database` off are developed without it, and show no switch if it is
+all the file has; Reset turns it on.
+
 **Finding the lens.** By name: the file's own lens name, then rawler's from the
 maker's lens number. A name must agree in every number and letter code that
 tells lenses apart (AF against AF-S, II, VR, DX), in maker, mount and range.

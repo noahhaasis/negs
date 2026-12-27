@@ -567,7 +567,7 @@ fn develop_unpacked(
     // Lens corrections are defined in sensor coordinates: before orientation.
     // Read profile beforehand so we know whether `lens::apply` runs before or
     // after WB.
-    let profile = lens::read_profile_from(src, libraw.is_some());
+    let profile = lens::read_profile_from(src, libraw.is_some(), lens_correction);
     let lens = lens::Support::of(profile.as_ref());
     let profile = profile.filter(|p| lens_correction.applies(p));
     let early = profile.as_ref().is_some_and(|p| p.precedes_white_balance());

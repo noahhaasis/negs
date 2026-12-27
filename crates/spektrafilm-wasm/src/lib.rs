@@ -1311,9 +1311,10 @@ impl Decoded {
     }
 }
 
-/// The browser app's lens corrections: all there are, or none.
+/// The browser app's lens corrections: all there are, or none. `database`
+/// stays on, so that a photograph has the same ones to offer either way.
 pub(crate) fn lens_correction(on: Option<bool>) -> spektrafilm_io::LensCorrection {
-    if on == Some(true) { spektrafilm_io::LensCorrection::ON } else { Default::default() }
+    spektrafilm_io::LensCorrection { enabled: on == Some(true), ..spektrafilm_io::LensCorrection::ON }
 }
 
 fn lens_name(lens: &spektrafilm_io::lens::Support) -> Option<String> {

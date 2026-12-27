@@ -2,8 +2,9 @@
 //! from the data the camera recorded in the RAW, or from the lensfun database
 //! for a file that has none ([`database`]).
 //!
-//! - DNG: `WarpRectilinear` and `FixVignetteRadial` from `OpcodeList3`, per
-//!   the DNG 1.6 specification ([`dng`]).
+//! - DNG: `WarpRectilinear` and `FixVignetteRadial` from `OpcodeList3`, and
+//!   `FixVignetteRadial` from `OpcodeList2`, per the DNG 1.6 specification
+//!   ([`dng`]).
 //! - Sony ARW, Fujifilm RAF, OM/Olympus ORF and Panasonic RW2: their
 //!   private correction tags, ported from darktable's embedded-metadata lens
 //!   correction ([`vendor`]).
@@ -24,6 +25,8 @@ use std::sync::Arc;
 use rayon::prelude::*;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{Scalar, from_f32, to_f32};
+
+use crate::LensCorrection;
 
 /// Where the correction data came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +122,7 @@ impl Profile {
 
     fn vignettes(&self) -> bool {
         match &self.model {
-            Model::Dng(o) => o.vignette.is_some(),
+            Model::Dng(o) => !o.vignettes.is_empty(),
             Model::Radial(r) => r.vig.iter().any(|&v| v != 1.0),
             Model::Calibrated(c) => c.vignetting.is_some(),
         }
@@ -174,19 +177,55 @@ impl Profile {
 /// photograph opens either way.
 pub fn read_profile(path: &Path) -> Option<Profile> {
     let src = rawler::rawsource::RawSource::new(path).ok()?;
-    read_profile_from(&src, false)
+    read_profile_from(&src, false, LensCorrection::ON)
+}
+
+/// [`read_profile`] for a file Apple develops, which undoes a DNG's
+/// `FixVignetteRadial` of either list itself. Edits from before the database
+/// (`database` off) keep `OpcodeList3`'s in the profile, as they always had.
+#[cfg(all(target_os = "macos", feature = "apple-raw"))]
+pub(crate) fn read_profile_for_apple(path: &Path, database: bool) -> Option<Profile> {
+    let src = rawler::rawsource::RawSource::new(path).ok()?;
+    // Without `OpcodeList2`: a file with nothing else has nothing left to
+    // correct.
+    let profile = read_profile_from(&src, false, LensCorrection { database: false, ..LensCorrection::ON })?;
+    if database { profile.after_apple() } else { Some(profile) }
 }
 
 /// `libraw`: whether LibRaw unpacked the sensor. The recorded corrections
 /// describe the frame rawler develops, so they aren't used there; the
 /// database's are measured from the picture's centre.
-pub(crate) fn read_profile_from(src: &rawler::rawsource::RawSource, libraw: bool) -> Option<Profile> {
+///
+/// `correction`: the edit's settings. One from before the database was
+/// developed without a DNG's `OpcodeList2` vignetting, so it isn't read then.
+pub(crate) fn read_profile_from(src: &rawler::rawsource::RawSource, libraw: bool, correction: LensCorrection) -> Option<Profile> {
     let recorded = if libraw { None } else { read_recorded_from(src) };
-    recorded.or_else(|| {
+    let early = if libraw || !correction.database || !crate::raw::is_dng(src.buf()) {
+        None
+    } else {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dng::read_early_vignette(src))).ok().flatten()
+    };
+    choose(recorded, early, || {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| database::find(src)))
             .ok()
             .flatten()
             .map(|lens| Profile { source: Source::Lensfun, model: Model::Calibrated(lens) })
+    })
+}
+
+/// What corrects a file: `recorded` with `early`, a DNG's `OpcodeList2`
+/// vignetting; else the database's, which may have the distortion too; else
+/// `early` alone.
+fn choose(recorded: Option<Profile>, early: Option<dng::Vignette>, database: impl FnOnce() -> Option<Profile>) -> Option<Profile> {
+    if let Some(mut profile) = recorded {
+        if let Model::Dng(opcodes) = &mut profile.model {
+            opcodes.vignettes.extend(early);
+        }
+        return Some(profile);
+    }
+    database().or_else(|| {
+        let opcodes = dng::Opcodes { warp: None, vignettes: vec![early?] };
+        Some(Profile { source: Source::Dng, model: Model::Dng(opcodes) })
     })
 }
 
@@ -205,7 +244,9 @@ fn read_recorded_from(src: &rawler::rawsource::RawSource) -> Option<Profile> {
         if matches!(buf.get(0..4), Some(b"IIRO" | b"IIRS" | b"MMOR")) {
             return vendor::olympus(src);
         }
-        dng::read(src).or_else(|| vendor::sony(src))
+        dng::read(src)
+            .map(|opcodes| Profile { source: Source::Dng, model: Model::Dng(opcodes) })
+            .or_else(|| vendor::sony(src))
     }))
     .ok()
     .flatten()
@@ -331,7 +372,7 @@ impl Profile {
     #[cfg_attr(not(all(target_os = "macos", feature = "apple-raw")), allow(dead_code))]
     pub(crate) fn after_apple(mut self) -> Option<Self> {
         if let Model::Dng(o) = &mut self.model {
-            o.vignette = None;
+            o.vignettes.clear();
         }
         self.effective()
     }

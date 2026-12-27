@@ -105,7 +105,7 @@ fn develop_kept(
     mode: Mode,
 ) -> Result<KeptRawPath> {
     let params = rawler::decoders::RawDecodeParams::default();
-    let profile = crate::lens::read_profile_from(&src, libraw.is_some());
+    let profile = crate::lens::read_profile_from(&src, libraw.is_some(), lens);
     let lens_support = crate::lens::Support::of(profile.as_ref());
     let monochrome = white_balance::is_monochrome(&raw);
     let gain_maps = if libraw.is_none() { crate::gain_map::read_from(&src) } else { Vec::new() };
@@ -237,7 +237,7 @@ fn develop_kept_bytes(
     decode_ms: f64,
 ) -> Result<KeptRaw> {
     let params = rawler::decoders::RawDecodeParams::default();
-    let profile = crate::lens::read_profile_from(&src, libraw.is_some());
+    let profile = crate::lens::read_profile_from(&src, libraw.is_some(), lens);
     let lens_support = crate::lens::Support::of(profile.as_ref());
     let monochrome = white_balance::is_monochrome(&raw);
     let gain_maps = if libraw.is_none() { crate::gain_map::read_from(&src) } else { Vec::new() };
@@ -938,7 +938,7 @@ impl CompactRawSensor {
         min_pixels: usize,
     ) -> Result<Option<Self>> {
         let params = rawler::decoders::RawDecodeParams::default();
-        let profile = crate::lens::read_profile_from(src, libraw.is_some());
+        let profile = crate::lens::read_profile_from(src, libraw.is_some(), lens);
         let gain_maps = if libraw.is_none() { crate::gain_map::read_from(src) } else { Vec::new() };
         let lens_support = crate::lens::Support::of(profile.as_ref());
         let profile = profile.filter(|p| lens.applies(p));

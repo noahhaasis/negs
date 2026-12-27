@@ -108,7 +108,7 @@ fn dng_opcodes_parse_and_skip_unknown_ones() {
     ]);
     let ops = dng::parse(&bytes).unwrap();
     assert_eq!(ops.warp.as_ref().unwrap().planes, vec![warp]);
-    assert_eq!(ops.vignette.as_ref().unwrap().centre, (0.4, 0.6));
+    assert_eq!(ops.vignettes[0].centre, (0.4, 0.6));
     // Identity warps and empty vignettes are not corrections.
     let identity = opcode_list(&[(1, warp_body(&[[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], (0.5, 0.5)))]);
     assert!(dng::parse(&identity).is_none());
@@ -155,6 +155,34 @@ fn dng_vignette_gain_at_the_corner_is_the_polynomial() {
     assert!((lens.gain(0.0, 0.0) - 1.4).abs() < 1e-12);
     assert_eq!(lens.gain(100.0, 50.0), 1.0);
     assert!(!p.warps());
+}
+
+/// A DNG's vignetting in `OpcodeList2`, `OpcodeList3` and both: the gains
+/// multiply, and a warp in list 2 is left alone.
+#[test]
+fn dng_vignetting_of_both_lists_is_corrected() {
+    let vignette = |k: f64| (3, doubles(&[k, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5]));
+    let warp = || (1, warp_body(&[[0.95, 0.0, 0.0, 0.0, 0.0, 0.0]], (0.5, 0.5)));
+    let early = || dng::early_vignette(dng::parse(&opcode_list(&[warp(), vignette(0.3)])).unwrap());
+    let late = |ops: &[(u32, Vec<u8>)]| Some(dng_profile(&opcode_list(ops)));
+    let corner = |p: &Profile| Prepared::new(p, 200.0, 100.0, None).gain(0.0, 0.0);
+    let unasked = || -> Option<Profile> { panic!("the file's own corrections go first") };
+
+    let list3 = choose(late(&[vignette(0.5), warp()]), None, unasked).unwrap();
+    assert!(list3.warps() && (corner(&list3) - 1.5).abs() < 1e-12);
+    let warp_and_list2 = choose(late(&[warp()]), early(), unasked).unwrap();
+    assert!(warp_and_list2.warps() && (corner(&warp_and_list2) - 1.3).abs() < 1e-12);
+    let both = choose(late(&[vignette(0.5)]), early(), unasked).unwrap();
+    assert!(!both.warps() && (corner(&both) - 1.95).abs() < 1e-12);
+    assert_eq!(both.table((200, 100), None).unwrap().centre, (100.0, 50.0));
+    assert!(both.after_apple().is_none(), "Apple corrects both");
+
+    let list2 = choose(None, early(), || None).unwrap();
+    assert_eq!((list2.source, list2.warps()), (Source::Dng, false));
+    assert!((corner(&list2) - 1.3).abs() < 1e-12);
+    // The database's may have the distortion too.
+    assert_eq!(choose(None, early(), || Some(calibrated())).unwrap().source, Source::Lensfun);
+    assert!(choose(None, None, || None).is_none());
 }
 
 fn constant(w: u32, h: u32, rgb: [f32; 3]) -> ImageBuf {

@@ -72,7 +72,8 @@ pub struct LensCorrection {
     /// Whether the database may be used, and Negs's corrections go before
     /// Apple's. Off for edits from before there was one: many are `enabled`
     /// for a photograph nothing could correct, or have Apple's correction, and
-    /// must keep their look.
+    /// must keep their look. For the same reason a DNG's `OpcodeList2`
+    /// vignetting is read only with it on.
     #[serde(default)]
     pub database: bool,
 }

@@ -166,8 +166,7 @@ fn decode_generation(major: i32, path: &Path, options: RawDecodeOptions, attempt
     // so a reduced read stays whole for a file Negs corrects itself.
     let database = options.lens_correction.database;
     let profile_read = database || options.lens_correction.enabled || options.max_long_side > 0;
-    let profile = if profile_read { crate::lens::read_profile(path) } else { None };
-    let profile = if database { profile.and_then(crate::lens::Profile::after_apple) } else { profile };
+    let profile = if profile_read { crate::lens::read_profile_for_apple(path, database) } else { None };
     decode_with(major, path, options, attempt, profile_read, profile)
 }
 
@@ -286,7 +285,7 @@ pub(super) fn decode_with(
     // so WB cannot be deferred past it without changing pixels. The
     // database's goes before WB.
     let negs_lens = if !lens_support.any() {
-        let profile = if profile_read { profile } else { crate::lens::read_profile(file) };
+        let profile = if profile_read { profile } else { crate::lens::read_profile_for_apple(file, database) };
         profile.and_then(|profile| {
             let (w, h) = (width as usize, height as usize);
             let size = if transposed { (h, w) } else { (w, h) };
