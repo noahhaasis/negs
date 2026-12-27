@@ -2355,19 +2355,6 @@
   {
     "type": "archive",
     "archive-type": "tar-gzip",
-    "url": "https://static.crates.io/crates/gpui_platform_apple/gpui_platform_apple-0.3.0.crate",
-    "sha256": "40c66e5c761edd470af0006b280667165bc660767e4baf1f426eed6315ee7c52",
-    "dest": "cargo/vendor/gpui_platform_apple-0.3.0"
-  },
-  {
-    "type": "inline",
-    "contents": "{\"package\": \"40c66e5c761edd470af0006b280667165bc660767e4baf1f426eed6315ee7c52\", \"files\": {}}",
-    "dest": "cargo/vendor/gpui_platform_apple-0.3.0",
-    "dest-filename": ".cargo-checksum.json"
-  },
-  {
-    "type": "archive",
-    "archive-type": "tar-gzip",
     "url": "https://static.crates.io/crates/gpui_refineable/gpui_refineable-0.3.0.crate",
     "sha256": "924741e3deba138f55e8801224f068d6a9c9c5241f05b641d29e1a5589f9c40f",
     "dest": "cargo/vendor/gpui_refineable-0.3.0"
@@ -2376,6 +2363,19 @@
     "type": "inline",
     "contents": "{\"package\": \"924741e3deba138f55e8801224f068d6a9c9c5241f05b641d29e1a5589f9c40f\", \"files\": {}}",
     "dest": "cargo/vendor/gpui_refineable-0.3.0",
+    "dest-filename": ".cargo-checksum.json"
+  },
+  {
+    "type": "archive",
+    "archive-type": "tar-gzip",
+    "url": "https://static.crates.io/crates/gpui_renderer_d3d11/gpui_renderer_d3d11-0.3.0.crate",
+    "sha256": "45d177a9bb51b2ce8ec40209b89bee463d9571e4cb6844546ee8455512e07447",
+    "dest": "cargo/vendor/gpui_renderer_d3d11-0.3.0"
+  },
+  {
+    "type": "inline",
+    "contents": "{\"package\": \"45d177a9bb51b2ce8ec40209b89bee463d9571e4cb6844546ee8455512e07447\", \"files\": {}}",
+    "dest": "cargo/vendor/gpui_renderer_d3d11-0.3.0",
     "dest-filename": ".cargo-checksum.json"
   },
   {

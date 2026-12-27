@@ -8,6 +8,7 @@ on:
       - '.github/workflows/linux.yml'
       - '.github/workflows/release.yml'
       - 'Cargo.*'
+      - 'rust-toolchain.toml'
       - 'app/**'
       - 'crates/**'
       - 'data/**'

@@ -88,6 +88,7 @@ jobs:
             shared: &shared
               - ".github/workflows/release.yml"
               - "Cargo.*"
+              - "rust-toolchain.toml"
               - "crates/**"
               - "data/**"
               - "assets/**"
@@ -147,31 +148,6 @@ jobs:
             app -> app/target
             . -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # GPUI 0.3's D3D11 renderer compiles its HLSL with fxc.exe at build time.
-      # Its build script finds the newest Windows SDK's fxc.exe for the host
-      # architecture; pin it explicitly (falling back to the x64 tool, which also
-      # runs on Windows on Arm) so a runner image without arm64 SDK tools still builds.
-      - name: Locate fxc.exe for GPUI shaders
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
-          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
-          $found = Get-ChildItem $kits -Recurse -Filter fxc.exe -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\10\.\d+\.\d+\.\d+\\(x64|arm64|x86)\\fxc\.exe$' } |
-            ForEach-Object {
-              [pscustomobject]@{
-                Path = $_.FullName
-                Version = [version]$_.Directory.Parent.Name
-                Rank = @($hostArch, 'x64', 'x86').IndexOf($_.Directory.Name)
-              }
-            } |
-            Where-Object { $_.Rank -ge 0 } |
-            Sort-Object @{ Expression = 'Rank' }, @{ Expression = 'Version'; Descending = $true }
-          if (-not $found) { throw "No fxc.exe under $kits" }
-          $fxc = @($found)[0].Path
-          "Using $fxc"
-          "GPUI_FXC_PATH=$fxc" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Test GPUI Windows app and shared core
         shell: bash
         run: cargo test --locked --manifest-path app/Cargo.toml -p negs-gpui -p negs-app -p negs-marks
@@ -238,31 +214,6 @@ jobs:
         with:
           workspaces: app -> app/target
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # GPUI 0.3's D3D11 renderer compiles its HLSL with fxc.exe at build time.
-      # Its build script finds the newest Windows SDK's fxc.exe for the host
-      # architecture; pin it explicitly (falling back to the x64 tool, which also
-      # runs on Windows on Arm) so a runner image without arm64 SDK tools still builds.
-      - name: Locate fxc.exe for GPUI shaders
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
-          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
-          $found = Get-ChildItem $kits -Recurse -Filter fxc.exe -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\10\.\d+\.\d+\.\d+\\(x64|arm64|x86)\\fxc\.exe$' } |
-            ForEach-Object {
-              [pscustomobject]@{
-                Path = $_.FullName
-                Version = [version]$_.Directory.Parent.Name
-                Rank = @($hostArch, 'x64', 'x86').IndexOf($_.Directory.Name)
-              }
-            } |
-            Where-Object { $_.Rank -ge 0 } |
-            Sort-Object @{ Expression = 'Rank' }, @{ Expression = 'Version'; Descending = $true }
-          if (-not $found) { throw "No fxc.exe under $kits" }
-          $fxc = @($found)[0].Path
-          "Using $fxc"
-          "GPUI_FXC_PATH=$fxc" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Build Negs.exe
         shell: pwsh
         env:
@@ -466,6 +417,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # BUILD-INFO records rustc: the version the builds above used.
+      - uses: dtolnay/rust-toolchain@1.100.0
       - name: Validate release metadata
         id: metadata
         run: python scripts/macos_release.py --github-output "$GITHUB_OUTPUT"
