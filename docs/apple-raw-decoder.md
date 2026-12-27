@@ -23,7 +23,18 @@ registered in this routing module without altering film processing.
 The existing `load_image_with_wb`, `load_raw`, `load_raw_with_wb`, and
 `load_raw_unoriented` APIs use Auto. The native helper, cross-platform GUI, CLI
 and f64 exporter therefore share the same policy and white-balance processing.
-There is no preview-only Apple path or external conversion subprocess.
+There is no external conversion subprocess, and one preview-only Apple path, which
+nothing kept or exported comes from:
+
+`decode_first_view` develops a file that Apple RAW 9 takes with RAW 8 instead, with
+RAW 8's luminance and colour noise reduction at 1. RAW 9 removes noise even with both at
+0, so the view then has about the noise of the develop that replaces it (Z 6 at ISO 4000,
+at 2560 px: luminance noise 0.9% of the level against 0.7%; 6.6% without). It takes 0.3-0.5 s
+where RAW 9 takes over 2 (24 MP, M1 Pro). The app shows it when a photograph never
+developed is opened (`crates/negs-app/src/model/first_view.rs`); the match and develop
+that follow decode again with Auto. It has a `CIContext` of its own, since one context
+renders one image at a time, so it doesn't wait for a RAW 9 decode in the same process: with
+16 GB and 8 cores the helper runs the photograph's own beside it (`whole_beside`).
 
 ## Apple development and quality contract
 
@@ -50,7 +61,7 @@ Product policy confirmed on 2026-10-19: keep highlight reconstruction enabled
 where supported, with no user-facing option for now. The rawler fallback has
 no equivalent reconstruction stage; this decision does not add one.
 This preserves a linear input for film simulation rather than applying Apple's
-default photographic look. Noise is intentionally retained.
+default photographic look. Noise reduction is off; RAW 9 removes most noise regardless.
 
 Core Image works and renders in extended linear sRGB at float32 RGBA precision;
 the bridge drops alpha into float RGB without an 8/16-bit image roundtrip.

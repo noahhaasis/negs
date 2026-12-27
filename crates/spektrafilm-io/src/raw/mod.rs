@@ -297,6 +297,27 @@ pub fn decode_raw(
         .map(|raw| DecodedRaw::new(raw, &RawlerDecoder))
 }
 
+/// Whether [`decode_first_view`] can develop anything here.
+pub const fn has_first_view() -> bool {
+    prefers_apple_raw()
+}
+
+/// A quick stand-in for [`decode_raw`]'s whole develop, for a photograph's
+/// first view only and never for anything kept or exported: Apple RAW 8 with
+/// its noise reduction, ~0.4 s where RAW 9 takes over 2 (24 MP, M1 Pro). An
+/// error where it would save nothing: files `decode_raw` doesn't develop
+/// with RAW 9, and other platforms.
+pub fn decode_first_view(path: &Path, options: RawDecodeOptions) -> Result<DecodedRaw> {
+    options.white_balance.validate()?;
+    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    return apple::decode_first_view(path, options).map(|raw| DecodedRaw::new(raw, &AppleRawDecoder));
+    #[cfg(not(all(target_os = "macos", feature = "apple-raw")))]
+    {
+        let _ = path;
+        Err(UnsupportedRaw("Only Apple RAW 9 has a quicker first view".into()).into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,7 +529,7 @@ mod tests {
             });
             for apply_orientation in [false, true] {
                 let options = RawDecodeOptions { apply_orientation, lens_correction: LensCorrection::ON, ..Default::default() };
-                let got = apple::decode_with(major, &path, options, &mut Default::default(), true, Some(lens.clone()))?;
+                let got = apple::decode_with(major, &path, options, &mut Default::default(), true, Some(lens.clone()), false)?;
                 assert_eq!(got.lens_support, LensSupport::of(Some(&lens)));
                 let furthest = expected.clone().map(|image| {
                     let image = if apply_orientation { image.oriented(turn) } else { image };
@@ -520,7 +541,7 @@ mod tests {
             }
             if major == 9 {
                 let options = RawDecodeOptions { apply_orientation: false, lens_correction: LensCorrection::ON, ..Default::default() };
-                let decode = |lens: &crate::lens::Profile| apple::decode_with(9, &path, options, &mut Default::default(), true, Some(lens.clone()));
+                let decode = |lens: &crate::lens::Profile| apple::decode_with(9, &path, options, &mut Default::default(), true, Some(lens.clone()), false);
                 let (with, without) = (decode(&fringing)?.image, decode(&lens)?.image);
                 let apart = with.data.iter().zip(&without.data).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / with.data.len() as f64;
                 eprintln!("RAW 9, with fringes to correct and without: {apart:.2e} apart");

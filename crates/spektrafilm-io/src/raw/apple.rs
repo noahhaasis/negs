@@ -58,6 +58,7 @@ unsafe extern "C" {
         max_long_side: u32,
         own_lens_profile: i32,
         lens: *const NativeLens,
+        first_view: i32,
         output: *mut NativeImage,
     ) -> i32;
     fn sf_apple_raw_free(pixels: *mut f32);
@@ -95,6 +96,23 @@ fn generation_name(major: i32) -> &'static str {
     if major == 9 { "Apple RAW 9" } else { "Apple RAW 8" }
 }
 
+/// Android's per-CFA GainMaps, which Apple's CIRAWFilter silently drops.
+fn declined_gain_maps(path: &Path) -> Result<()> {
+    if crate::gain_map::has_cfa_gain_maps(path) {
+        return Err(UnsupportedRaw(
+            "DNG carries CFA GainMap opcodes (OpcodeList2); deferring to rawler".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// See [`super::decode_first_view`].
+pub(super) fn decode_first_view(path: &Path, options: RawDecodeOptions) -> Result<RawImage> {
+    declined_gain_maps(path)?;
+    decode_apple(8, path, options, &mut Attempt::default(), true)
+}
+
 impl RawDecoder for AppleRawDecoder {
     fn name(&self) -> &'static str {
         "apple"
@@ -111,12 +129,7 @@ impl RawDecoder for AppleRawDecoder {
         // OpcodeList2 ("mismatch in green channels"), leaving phone DNGs with
         // dark, yellow-tinted corners. Defer those files to rawler, which
         // applies DNG GainMaps before demosaicing.
-        if crate::gain_map::has_cfa_gain_maps(path) {
-            return Err(UnsupportedRaw(
-                "DNG carries CFA GainMap opcodes (OpcodeList2); deferring to rawler".into(),
-            )
-            .into());
-        }
+        declined_gain_maps(path)?;
         let mut attempt = Attempt::default();
         let first = decode_generation(0, path, options, &mut attempt);
         let mut failures = Vec::new();
@@ -161,13 +174,17 @@ impl RawDecoder for AppleRawVersion {
 /// had: Apple's correction where it supports the file, which is of distortion
 /// only, otherwise the recorded one applied to the developed pixels.
 fn decode_generation(major: i32, path: &Path, options: RawDecodeOptions, attempt: &mut Attempt) -> Result<RawImage> {
+    decode_apple(major, path, options, attempt, false)
+}
+
+fn decode_apple(major: i32, path: &Path, options: RawDecodeOptions, attempt: &mut Attempt, first_view: bool) -> Result<RawImage> {
     options.white_balance.validate()?;
     // Read before decoding, so Apple can leave such a file unoriented, and
     // so a reduced read stays whole for a file Negs corrects itself.
     let database = options.lens_correction.database;
     let profile_read = database || options.lens_correction.enabled || options.max_long_side > 0;
     let profile = if profile_read { crate::lens::read_profile_for_apple(path, database) } else { None };
-    decode_with(major, path, options, attempt, profile_read, profile)
+    decode_with(major, path, options, attempt, profile_read, profile, first_view)
 }
 
 /// [`decode_generation`] with the file's lens corrections, if they were read.
@@ -178,6 +195,7 @@ pub(super) fn decode_with(
     attempt: &mut Attempt,
     profile_read: bool,
     profile: Option<crate::lens::Profile>,
+    first_view: bool,
 ) -> Result<RawImage> {
     let database = options.lens_correction.database;
     let own_lens = profile.as_ref().is_some_and(|p| options.lens_correction.applies(p));
@@ -229,6 +247,7 @@ pub(super) fn decode_with(
             options.max_long_side,
             needs_whole.into(),
             native_lens.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+            first_view.into(),
             &mut native,
         )
     };
