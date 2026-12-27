@@ -2798,36 +2798,40 @@ fn main() {
 
         let host_for_win = gpui_host.clone();
         startup.stamp("window_opening");
-        cx
-            .open_window(options, move |window, cx| {
-                let view = cx.new(|cx| {
-                    NegsApp::new(host_for_win, channels, cli_path, startup, window, cx)
-                });
-                let view_for_focus = view.clone();
-                window.focus(&view_for_focus.read(cx).focus_handle(cx), cx);
+        let opening = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| {
+                NegsApp::new(host_for_win, channels, cli_path, startup, window, cx)
+            });
+            let view_for_focus = view.clone();
+            window.focus(&view_for_focus.read(cx).focus_handle(cx), cx);
 
-                let view_for_close = view.clone();
-                window.on_window_should_close(cx, move |window, cx| {
-                    let (allow, settings) = view_for_close.update(cx, |app, cx| {
-                        if app.quit_needs_asking() {
-                            app.request_quit(window, cx);
-                            (false, None)
-                        } else {
-                            app.shutdown_cleanly();
-                            (true, app.settings_window.take())
-                        }
-                    });
-                    if allow {
-                        if let Some(handle) = settings {
-                            let _ = handle.update(cx, |_, w, _| w.remove_window());
-                        }
+            let view_for_close = view.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                let (allow, settings) = view_for_close.update(cx, |app, cx| {
+                    if app.quit_needs_asking() {
+                        app.request_quit(window, cx);
+                        (false, None)
+                    } else {
+                        app.shutdown_cleanly();
+                        (true, app.settings_window.take())
                     }
-                    allow
                 });
+                if allow {
+                    if let Some(handle) = settings {
+                        let _ = handle.update(cx, |_, w, _| w.remove_window());
+                    }
+                }
+                allow
+            });
 
-                view
-            })
-            .detach_and_log_err(cx);
+            view
+        });
+        // Without a window nothing can close, so `LastWindowClosed` would
+        // never quit: the process would stay, unseen and saying nothing.
+        cx.spawn(async move |_| {
+            opening.await.expect("failed to open Negs GPUI window");
+        })
+        .detach();
     });
 }
 
