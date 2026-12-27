@@ -6,7 +6,8 @@ in a folder, and reads the render trace.
     scripts/browse_bench.py --app app/target/release/Negs --raws ~/Pictures/roll
 
 For every step it gives the time from the key to the first developed picture
-at screen size or larger, and to the settled develop; per phase the median and
+at screen size or larger (a first view from RAW 8 counts: ticket 61), and to the
+settled develop; per phase the median and
 worst. "dwell" looks at each photograph for 5 s, "back" returns over those every
 0.7 s, "quick" goes on past them as fast, "held" holds the key down.
 """
@@ -59,7 +60,7 @@ def read(events):
             step = {"phase": phase, "at": at, "name": e["name"], "developed": None, "settled": None}
             steps.append(step)
             by_generation[e["generation"]] = step
-        elif name in ("placeholder", "exact_shown") and (name == "exact_shown" or e["developed"]):
+        elif name in ("exact_shown", "first_view_shown") or (name == "placeholder" and e["developed"]):
             step = by_generation.get(e["generation"])
             if step and step["developed"] is None:
                 step["developed"] = at - step["at"]

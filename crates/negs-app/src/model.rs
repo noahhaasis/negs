@@ -38,6 +38,7 @@ static BRIGHTNESS_SOLVE_PANIC_ONCE: std::sync::atomic::AtomicBool = std::sync::a
 // The library: sidecars, ratings, flags and per-photograph edits.
 mod ahead;
 mod batch;
+mod first_view;
 mod library;
 pub mod lightroom;
 pub mod library_map;
@@ -536,6 +537,13 @@ pub struct Model {
     /// Reads the camera's preview of a photograph being passed on its
     /// developed thumbnail, once it's stayed on.
     late_placeholder: Option<Box<dyn FnOnce() + Send>>,
+    /// The open photograph's quick view from RAW 8 (`model/first_view.rs`):
+    /// to be made before anything else of it is, being made, and shown; and
+    /// how many were.
+    first_view_due: bool,
+    first_view: Option<first_view::FirstView>,
+    first_view_shown: bool,
+    first_view_count: u64,
     /// The Developing tag may show (`ahead::TAG_AFTER`).
     develop_tag: bool,
     /// The photographs next to the open one, developed ahead.
@@ -799,6 +807,10 @@ impl Model {
             develop_hold: None,
             hold_request: 0,
             late_placeholder: None,
+            first_view_due: false,
+            first_view: None,
+            first_view_shown: false,
+            first_view_count: 0,
             develop_tag: false,
             ahead: Default::default(),
             kept: None,
@@ -2391,6 +2403,10 @@ impl Model {
         // without a tag; it's developed whole once it's been looked at.
         let screen = kept_key.as_ref().filter(|_| !at_launch).and_then(|(key, _)| self.ahead.screen(key));
         let screen_on_disk = screen.is_none() && !at_launch && kept_key.as_ref().is_some_and(|(key, _)| crate::edited_store::renders().contains(key));
+        // Developed before by an older engine, it opens on that.
+        let kept_before = || kept_key.as_ref().and_then(|(_, loose)| loose.as_ref()).is_some_and(|loose| crate::edited_store::renders().previous(loose).is_some());
+        let first_view = !at_launch && screen.is_none() && !screen_on_disk && self.has_first_view(&path) && !kept_before();
+        self.first_view_shown = false;
         let flipping = !at_launch && self.opened.replace(Instant::now()).is_some_and(|last| last.elapsed() < ahead::FLIP);
         self.ahead.paused = false;
         self.late_placeholder = None;
@@ -2592,6 +2608,7 @@ impl Model {
         }
         self.changed_with_cache(!restoring);
         self.as_opened = true;
+        self.first_view_due = first_view;
         self.screen_key = screen_key;
         self.develop_tag = false;
         host::after(ahead::TAG_AFTER, move |model: &mut Model| {
@@ -2609,6 +2626,7 @@ impl Model {
     /// Another photograph, or none, is open: what was asked for the last one
     /// is no longer wanted.
     fn next_generation(&mut self) {
+        self.drop_first_view();
         self.source_generation += 1;
         self.open_generation.store(self.source_generation, std::sync::atomic::Ordering::Relaxed);
     }
@@ -2708,7 +2726,8 @@ impl Model {
     }
 
     fn show_placeholder(&mut self, picture: Picture, size: Size, generation: u64) {
-        if generation != self.source_generation || self.image.is_some() {
+        // The camera's preview can come in after its first view.
+        if generation != self.source_generation || self.image.is_some() || self.first_view_shown {
             return;
         }
         self.stand_in = None;
@@ -3118,6 +3137,7 @@ impl Model {
         // Every edit, undo, redo and new photograph comes here: a held frame
         // is of an older state, and the render scheduled below replaces it.
         self.drop_held("edit");
+        self.drop_first_view();
         self.as_opened = false;
         self.develop_hold = None;
         self.schedule_tone_curve();
@@ -3154,7 +3174,10 @@ impl Model {
     }
 
     fn render(&mut self) {
-        if self.rendering || self.closing || self.develop_hold.is_some() {
+        if self.develop_hold.is_none() {
+            self.start_first_view();
+        }
+        if self.rendering || self.closing || self.develop_hold.is_some() || self.making_first_view() {
             return;
         }
         let (Some(source), Some(engine)) = (self.source.clone(), self.engine.clone()) else { return };
@@ -3985,6 +4008,8 @@ impl Model {
         // Cheap checks first: this runs on every edit, drag frames included.
         if self.matching_brightness
             || self.develop_hold.is_some()
+            || self.first_view_due
+            || self.making_first_view()
             || self.interacting()
             || self.rendering
             || !self.ready
@@ -4280,6 +4305,7 @@ impl Model {
         self.rendering
             || self.pending_render
             || self.develop_hold.is_some()
+            || self.making_first_view()
             || self.matching_brightness
             || self.held.is_some()
             || self.interacting()

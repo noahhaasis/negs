@@ -272,6 +272,11 @@ static CIImage *correct_lens(CIImage *image, const SFLens *lens, BOOL fringes, B
 // Apple can't lens-correct while Negs has a profile for it (`own_lens_profile`) is
 // read whole, since Negs corrects it in sensor pixels.
 // `lens`, when not null, replaces Apple's correction and the caller's.
+// `first_view`, with `decoder_major` 8, is a photograph's first view while its RAW 9
+// develop is on its way (ticket 61): RAW 8 with its noise reduction all the way up,
+// which RAW 9 does by itself even at 0, so the view has the noise of what replaces it.
+// A file without RAW 9 gains nothing and is declined (1) before it's developed. It
+// leaves the cache alone, so it doesn't wait for a develop that runs beside it.
 // Single-entry cache of the most recently decoded CIRAWFilter, keyed by
 // path, file size, and mtime. Inspired by Qlick Lab (GPL-3.0).
 // A filter whose neutralChromaticity was mutated is never reused for As Shot
@@ -304,8 +309,9 @@ static void clear_filter_cache_locked(void) {
     g_cached_unshaded = NO;
 }
 
+// While a decode runs there's nothing to clear: it replaces the filter as it ends.
 void sf_apple_raw_clear_cache(void) {
-    pthread_mutex_lock(&g_filter_lock);
+    if (pthread_mutex_trylock(&g_filter_lock) != 0) return;
     @autoreleasepool {
         clear_filter_cache_locked();
     }
@@ -314,9 +320,9 @@ void sf_apple_raw_clear_cache(void) {
 
 int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_shot,
                         int lens_correction, int defer_orientation, uint32_t max_long_side,
-                        int own_lens_profile, const SFLens *lens, SFAppleRaw *out) {
-    pthread_mutex_lock(&g_filter_lock);
+                        int own_lens_profile, const SFLens *lens, int first_view, SFAppleRaw *out) {
     const int orient_asked = orient;
+    if (!first_view) pthread_mutex_lock(&g_filter_lock);
     int rc = 2;
     BOOL reused = NO;
     @autoreleasepool {
@@ -335,7 +341,11 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
             uint32_t orig_orientation = 1;
             BOOL wb_mutated = NO;
 
-            if (have_stat && g_cached_filter != nil
+            if (first_view && decoder_versions(9).count == 0) {
+                rc = fail(out, 1, @"This macOS has no Apple RAW 9");
+                goto done;
+            }
+            if (!first_view && have_stat && g_cached_filter != nil
                 && [g_cached_path isEqualToString:key_path]
                 && g_cached_size == st.st_size
                 && g_cached_mtime_sec == st.st_mtimespec.tv_sec
@@ -355,6 +365,16 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
                 }
                 orig_orientation = (uint32_t)raw.orientation;
                 if (orig_orientation < 1 || orig_orientation > 8) orig_orientation = 1;
+            }
+
+            if (first_view) {
+                BOOL has_nine = NO;
+                for (CIRAWDecoderVersion candidate in decoder_versions(9))
+                    has_nine = has_nine || [raw.supportedDecoderVersions containsObject:candidate];
+                if (!has_nine) {
+                    rc = fail(out, 1, @"Apple RAW 9 is not supported for this file");
+                    goto done;
+                }
             }
 
             // Query this file, not an extension/camera allowlist. DNG uses its
@@ -425,8 +445,8 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
             // DNG's own warp/vignette opcodes unapplied.
             out->lens_correction_supported = raw.isLensCorrectionSupported;
             if (raw.isLensCorrectionSupported) raw.lensCorrectionEnabled = lens_correction ? YES : NO;
-            if (raw.isLuminanceNoiseReductionSupported) raw.luminanceNoiseReductionAmount = 0;
-            if (raw.isColorNoiseReductionSupported) raw.colorNoiseReductionAmount = 0;
+            if (raw.isLuminanceNoiseReductionSupported) raw.luminanceNoiseReductionAmount = first_view ? 1 : 0;
+            if (raw.isColorNoiseReductionSupported) raw.colorNoiseReductionAmount = first_view ? 1 : 0;
             if (raw.isSharpnessSupported) raw.sharpnessAmount = 0;
             if (raw.isContrastSupported) raw.contrastAmount = 0;
             if (raw.isDetailSupported) raw.detailAmount = 0;
@@ -559,16 +579,19 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
                 rc = fail(out, 2, @"Cannot allocate Apple RAW output");
                 goto done;
             }
-            static CIContext *context;
+            // A context renders one image at a time: a first view has its own, or
+            // it would wait for the RAW 9 develop beside it (0.4 s against 2.2).
+            static CIContext *contexts[2];
             static CGColorSpaceRef linear;
             static dispatch_once_t once;
             dispatch_once(&once, ^{
                 linear = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
-                context = [CIContext contextWithOptions:@{
-                    kCIContextWorkingColorSpace: (__bridge id)linear,
-                    kCIContextWorkingFormat: @(kCIFormatRGBAf),
-                    kCIContextCacheIntermediates: @NO
-                }];
+                for (int i = 0; i < 2; i++)
+                    contexts[i] = [CIContext contextWithOptions:@{
+                        kCIContextWorkingColorSpace: (__bridge id)linear,
+                        kCIContextWorkingFormat: @(kCIFormatRGBAf),
+                        kCIContextCacheIntermediates: @NO
+                    }];
             });
             CIRenderDestination *destination = [[CIRenderDestination alloc]
                 initWithBitmapData:out->pixels width:out->width height:out->height
@@ -579,7 +602,7 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
             destination.clamped = NO;
             destination.dithered = NO;
             NSError *error = nil;
-            CIRenderTask *task = [context startTaskToRender:image fromRect:bounds
+            CIRenderTask *task = [contexts[first_view ? 1 : 0] startTaskToRender:image fromRect:bounds
                 toDestination:destination atPoint:CGPointZero error:&error];
             if (!task || ![task waitUntilCompletedAndReturnError:&error]) {
                 rc = fail(out, 1, error.localizedDescription ?: @"Apple RAW rendering failed");
@@ -587,7 +610,7 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
             }
             // Keep filter only after a successful read. Don't let a reduced
             // thumbnail of another file evict a cached full-size photograph.
-            if (have_stat) {
+            if (have_stat && !first_view) {
                 BOOL is_full = (max_long_side == 0);
                 BOOL same_file = g_cached_path != nil && [g_cached_path isEqualToString:key_path];
                 if (is_full || same_file || g_cached_filter == nil || !g_cached_is_full) {
@@ -610,7 +633,7 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
     done:
         if (reused && rc != 0) clear_filter_cache_locked();
     }
-    pthread_mutex_unlock(&g_filter_lock);
+    if (!first_view) pthread_mutex_unlock(&g_filter_lock);
     return rc;
 }
 

@@ -595,7 +595,7 @@ impl Model {
             let generation = 2_000_000_000 + request;
             // Unmatched if the solve fails, as the photograph would open.
             let state = if needs_match {
-                super::batch::solve_match(&engine, &item.photo, &state, true, &solving, generation, "compare").map_or(state, |(solved, _)| solved)
+                super::batch::solve_match(&engine, &item.photo, &state, true, &solving, generation, "compare", None).map_or(state, |(solved, _)| solved)
             } else {
                 state
             };

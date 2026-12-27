@@ -231,6 +231,7 @@ impl Harness {
             && !m.pending_render
             && m.develop_hold.is_none()
             && !m.developing_ahead()
+            && !m.making_first_view()
             && !m.matching_brightness
             && !m.tone_curve_pending
             && !m.previews.busy
