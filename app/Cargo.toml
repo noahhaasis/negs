@@ -103,7 +103,8 @@ rawler = { path = "../vendor/rawler" }
 # GPUI 0.3.0 with Negs patches, each marked `Negs:` (vendor/README.md):
 # Window::paint_glyph_sideways for the inspector's side tabs, CursorStyle::None
 # for the brush ring on every platform, and on GNOME (Wayland) a window
-# un-tiled without a size goes back to its floating size. On macOS the window
+# un-tiled without a size goes back to its floating size. On Windows
+# a press on the top edge always resizes. On macOS the window
 # is Display P3, with GPUI's own colours converted to it.
 gpui = { path = "../vendor/gpui" }
 gpui_platform_apple = { path = "../vendor/gpui_platform_apple" }

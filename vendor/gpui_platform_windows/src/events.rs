@@ -1073,6 +1073,13 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        // Negs: a press on the top resize strip is the system's. Given to the
+        // app first, a view under it (menu, caption button) takes it and the
+        // window doesn't resize.
+        if matches!(wparam.0 as u32, HTTOP | HTTOPLEFT | HTTOPRIGHT) {
+            return None;
+        }
+
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
             let mut cursor_point = POINT {

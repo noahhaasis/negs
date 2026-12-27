@@ -85,8 +85,8 @@ overrides the Nikon HE tile loops, `nikonhe_decode_loop1`–`3`).
 
 [GPUI](https://github.com/zed-industries/gpui) (Apache-2.0, see each crate's
 `LICENSE-APACHE`) from crates.io: `gpui`, `gpui_platform_apple`,
-`gpui_platform_macos`, `gpui_platform_windows` and `gpui_platform_linux`, patched in through
-`[patch.crates-io]` in `app/Cargo.toml`. Kept: everything except `examples`,
+`gpui_platform_macos`, `gpui_platform_windows` and `gpui_platform_linux`,
+patched in through `[patch.crates-io]` in `app/Cargo.toml`. Kept: everything except `examples`,
 `benches` and their `[[example]]`/`[[bench]]` tables, `Cargo.lock`,
 `Cargo.toml.orig` and `.cargo_vcs_info.json`. The app names the platform crates
 itself (`app/src/gpui_os.rs`) instead of depending on `gpui_platform`, which
@@ -130,6 +130,11 @@ stayed half the screen wide. Un-maximising a window that was tiled first gave
 the tiled size back too. `window_bounds` now holds only untiled sizes, as
 GTK's floating size does, and is used for those configures; an explicit size
 from the compositor still wins.
+
+`gpui_platform_windows/src/events.rs`: a press on the top resize strip isn't
+given to the app, where a view under it (the menu words, a caption button)
+would take it and the window wouldn't resize. 0.3.0 hit-tests that strip
+before the title bar's areas, but still offers the app the press.
 
 Dropped with 0.3.0, which does the same itself: the Windows top-edge hit-test
 order, a title bar press counting as the app's only when propagation stops,
