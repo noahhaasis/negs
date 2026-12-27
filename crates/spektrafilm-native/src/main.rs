@@ -143,6 +143,12 @@ enum Command {
         /// size (the canvas resolution), a preview that is never saved.
         #[serde(default)]
         interactive_scale: Option<f32>,
+        /// Without an `interactive_scale`: a frame with this long side when
+        /// that is much less to develop than the whole photograph
+        /// (`screen_scale`), which the reply says as `screen_frame`. A
+        /// photograph's first frame, and one developed before it's opened.
+        #[serde(default)]
+        screen_side: Option<u32>,
         /// The crop, sent with an Image Size target only: the target describes
         /// the cropped photograph, so its extent sets the working size. The
         /// render itself is never cropped.
@@ -453,6 +459,16 @@ fn default_true() -> bool {
 
 fn default_mask_long_side() -> u32 {
     512
+}
+
+/// The scale of a frame `side` on its long side, when it has at most half the
+/// photograph's pixels and the photograph is large enough for that to save
+/// time (the app's rules for a quick frame, ticket 28); else None, and the
+/// photograph is developed whole.
+fn screen_scale((width, height): (u32, u32), side: u32) -> Option<f32> {
+    const MIN_PIXELS: f64 = 4.5e6;
+    let scale = f64::from(side) / f64::from(width.max(height).max(1));
+    (side > 0 && f64::from(width) * f64::from(height) >= MIN_PIXELS && scale * scale <= 0.5).then_some(scale as f32)
 }
 
 #[derive(Default)]
@@ -2117,6 +2133,7 @@ impl Session {
                 limit_preview,
                 preview_path,
                 interactive_scale,
+                screen_side,
                 crop,
                 max_source_pixels,
                 retain_output,
@@ -2180,6 +2197,8 @@ impl Session {
                 // enlarges the source. A bounded preview source also caps
                 // settled previews so we never upscale a 4 MP working copy.
                 let photo_dimensions = preview_cap(size.working, limit_preview);
+                let screen_scale = screen_side.filter(|_| interactive_scale.is_none()).and_then(|side| screen_scale(photo_dimensions, side));
+                let interactive_scale = interactive_scale.or(screen_scale);
                 let dimensions = match interactive_scale.filter(|&s| s < 1.0) {
                     Some(s) => interactive_dimensions(photo_dimensions, s, source_img_size),
                     None if source_reduced => interactive_dimensions(photo_dimensions, 1.0, source_img_size),
@@ -2402,6 +2421,7 @@ impl Session {
                         "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                         "film_histogram": histogram,
                         "cached_pipeline": cached_pipeline, "pipeline_ms": pipeline_ms,
+                    "screen_frame": screen_scale.is_some(),
                         "gpu_rgba8": true,
                     }));
                 }
@@ -2440,6 +2460,7 @@ impl Session {
                     "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                     "film_histogram": histogram,
                     "cached_pipeline": cached_pipeline, "pipeline_ms": pipeline_ms,
+                    "screen_frame": screen_scale.is_some(),
                 });
                 self.output = if retain {
                     Some(Rendered {
@@ -3077,7 +3098,7 @@ mod tests {
                         repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                         paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), limit_preview: false,
                         preview_path: Some(dir.join("render.rgba")), interactive_scale: None, crop: None,
-                        max_source_pixels: None, retain_output: None,
+                        max_source_pixels: None, screen_side: None, retain_output: None,
                     } }, &data).unwrap();
                     (rendered["source_width"].as_u64().unwrap() as u32, rendered["source_height"].as_u64().unwrap() as u32)
                 };
@@ -3258,7 +3279,7 @@ mod tests {
             repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params, limit_preview: false,
             preview_path: Some(preview.clone()), interactive_scale: None, crop: None,
-            max_source_pixels: None, retain_output: None,
+            max_source_pixels: None, screen_side: None, retain_output: None,
         };
         let response = session.handle(Request { id: 1, command: command(params.clone()) }, &data).unwrap();
         assert_eq!(response["output_color_space"], "Display P3");
@@ -3306,7 +3327,7 @@ mod tests {
             repairs: vec![], dodge_burn: vec![], input: input.into(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params: Box::new(params), limit_preview: false,
             preview_path: Some(preview.into()), interactive_scale, crop,
-            max_source_pixels: None, retain_output: None,
+            max_source_pixels: None, screen_side: None, retain_output: None,
         }
     }
 
@@ -3349,7 +3370,7 @@ mod tests {
             let Command::Render { input, source_generation, film, paper, limit_preview, preview_path, crop, max_source_pixels, retain_output, .. } =
                 render(&input, &preview, None, None, None) else { unreachable!() };
             Command::Render { input, source_generation, film, paper, params, limit_preview, preview_path, interactive_scale: scale,
-                crop, max_source_pixels, retain_output, repairs: repairs.to_vec(), dodge_burn: vec![] }
+                crop, max_source_pixels, screen_side: None, retain_output, repairs: repairs.to_vec(), dodge_burn: vec![] }
         };
         // The speck against the light beside it, in a preview.
         let depth = |width: usize| {
@@ -3458,7 +3479,7 @@ mod tests {
             params.film_render.grain.active = false;
             params.print_render.glare.active = false;
             Command::Render { input, source_generation, film, paper, params, limit_preview, preview_path, interactive_scale: scale,
-                crop, max_source_pixels, retain_output, repairs: vec![], dodge_burn: dodge_burn.to_vec() }
+                crop, max_source_pixels, screen_side: None, retain_output, repairs: vec![], dodge_burn: dodge_burn.to_vec() }
         };
         let mut session = Session::default();
         let mut id = 0;
@@ -3547,7 +3568,7 @@ mod tests {
             params.prep.highlights = -40.0;
             params.prep.shadows = 30.0;
             Command::Render { input, source_generation, film, paper, params, limit_preview, preview_path, interactive_scale: scale,
-                crop, max_source_pixels, retain_output, repairs: vec![], dodge_burn: dodge_burn.to_vec() }
+                crop, max_source_pixels, screen_side: None, retain_output, repairs: vec![], dodge_burn: dodge_burn.to_vec() }
         };
         let mut session = Session::default();
         let mut id = 0;
@@ -3674,7 +3695,7 @@ mod tests {
             Command::Render {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_portra_endura".into(),
                 params, limit_preview: false, preview_path: Some(preview.clone()), interactive_scale, crop: None,
-                max_source_pixels: None, retain_output: None,
+                max_source_pixels: None, screen_side: None, retain_output: None,
             }
         };
         let settled = |quick_first: bool| {
@@ -3715,7 +3736,7 @@ mod tests {
             Command::Render {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(), paper: "kodak_portra_endura".into(),
                 params, limit_preview: false, preview_path: Some(preview.clone()), interactive_scale, crop: None,
-                max_source_pixels: None, retain_output: None,
+                max_source_pixels: None, screen_side: None, retain_output: None,
             }
         };
         let settled = |decode_first: bool| {
@@ -3743,6 +3764,37 @@ mod tests {
         assert!(direct == after, "the settled render differs after a decode alone");
         assert!(direct_display == after_display, "the display buffer differs after a decode alone");
         assert_eq!(direct_histogram, after_histogram);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A screen frame is the interactive frame at its scale, and only for a
+    /// photograph large enough; a smaller one is developed whole, and says so.
+    #[test]
+    fn a_screen_frame_is_smaller_only_for_a_large_photograph() {
+        assert_eq!(screen_scale((6048, 4032), 2560), Some(2560.0 / 6048.0));
+        assert_eq!(screen_scale((4032, 6048), 2560), Some(2560.0 / 6048.0));
+        assert_eq!(screen_scale((3072, 2048), 2560), None, "over half its pixels");
+        assert_eq!(screen_scale((2400, 1600), 1000), None, "quick enough whole");
+        assert_eq!(screen_scale((6048, 4032), 0), None);
+
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let dir = std::env::temp_dir().join(format!("negs-screen-frame-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, preview) = (dir.join("input.png"), dir.join("preview.rgba"));
+        let pixels = (0..96 * 64 * 3).map(|i| ((i * 53) % 255) as spektrafilm_math::Scalar / 255.0).collect();
+        spektrafilm_io::save_image(&ImageBuf::from_data(96, 64, pixels), &input, None).unwrap();
+        let mut session = Session::default();
+        let mut command = render(&input, &preview, None, None, None);
+        let whole = session.handle(Request { id: 1, command }, &data).unwrap();
+        let whole_display = std::fs::read(&preview).unwrap();
+        command = render(&input, &preview, None, None, None);
+        if let Command::Render { screen_side, .. } = &mut command {
+            *screen_side = Some(48);
+        }
+        let asked = session.handle(Request { id: 2, command }, &data).unwrap();
+        assert_eq!((whole["screen_frame"].as_bool(), asked["screen_frame"].as_bool()), (Some(false), Some(false)));
+        assert_eq!((asked["width"].as_u64(), asked["export_resolution"].as_bool()), (Some(96), Some(true)));
+        assert!(whole_display == std::fs::read(&preview).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3794,7 +3846,7 @@ mod tests {
             params.io.upscale_factor = 0.5;
             Command::Render { repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
                 paper: "kodak_portra_endura".into(), params, limit_preview: false, preview_path: Some(preview.clone()),
-                interactive_scale: None, crop: None, max_source_pixels: None, retain_output: None }
+                interactive_scale: None, crop: None, max_source_pixels: None, screen_side: None, retain_output: None }
         };
         assert!(send(5, mixed).unwrap_err().to_string().contains("factor must be 1"));
         // Original never enlarges, whatever the target.
@@ -3972,7 +4024,7 @@ mod tests {
             repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), limit_preview: false,
             preview_path: Some(preview.clone()), interactive_scale: None, crop: None,
-            max_source_pixels: None, retain_output: None,
+            max_source_pixels: None, screen_side: None, retain_output: None,
         })
         .unwrap();
         let histogram = &response["film_histogram"];
@@ -4022,7 +4074,7 @@ mod tests {
                 repairs: vec![], dodge_burn: vec![], input: input.to_path_buf(), source_generation: generation, film: "kodak_portra_400".into(),
                 paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), limit_preview: false,
                 preview_path: Some(preview), interactive_scale: None, crop: None,
-                max_source_pixels: None, retain_output: None,
+                max_source_pixels: None, screen_side: None, retain_output: None,
             } }, &data).unwrap();
             let loads = session.source_loads;
             let answer = session.handle(Request { id: 2, command: Command::NegativeCheck {
@@ -4177,7 +4229,7 @@ mod tests {
             repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), limit_preview: false,
             preview_path: Some(preview.clone()), interactive_scale: None, crop: None,
-            max_source_pixels: None, retain_output: None,
+            max_source_pixels: None, screen_side: None, retain_output: None,
         };
         let tile = |params: &RuntimeParams| Command::Thumbnail {
             repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
@@ -4238,7 +4290,7 @@ mod tests {
                 interactive_scale: None,
                 crop: None,
                 max_source_pixels: Some(2400),
-                retain_output: Some(false),
+                screen_side: None, retain_output: Some(false),
             },
         }, &data).unwrap();
         assert_eq!((r_bounded["source_width"].as_u64(), r_bounded["source_height"].as_u64()), (Some(120), Some(80)));
@@ -4263,7 +4315,7 @@ mod tests {
                 interactive_scale: None,
                 crop: None,
                 max_source_pixels: Some(2400),
-                retain_output: Some(true),
+                screen_side: None, retain_output: Some(true),
             },
         }, &data).unwrap();
         assert_eq!((r_f32["width"].as_u64(), r_f32["height"].as_u64()), (Some(60), Some(40)));
@@ -4287,7 +4339,7 @@ mod tests {
                 interactive_scale: None,
                 crop: None,
                 max_source_pixels: Some(2400), // ignored when limit_preview == false
-                retain_output: None,
+                screen_side: None, retain_output: None,
             },
         }, &data).unwrap();
         assert_eq!(session.source_loads, 2, "limit_preview=false must reload full-resolution source");
@@ -4622,7 +4674,7 @@ mod tests {
                     interactive_scale: scale,
                     crop: None,
                     max_source_pixels: None,
-                    retain_output: Some(true),
+                    screen_side: None, retain_output: Some(true),
                     repairs: vec![],
                     dodge_burn: vec![],
                 },
@@ -4695,7 +4747,7 @@ mod tests {
                     interactive_scale: scale,
                     crop: None,
                     max_source_pixels: None,
-                    retain_output: Some(retain),
+                    screen_side: None, retain_output: Some(retain),
                     repairs: repairs.clone(),
                     dodge_burn: vec![],
                 },
