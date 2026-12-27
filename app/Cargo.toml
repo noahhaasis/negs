@@ -19,7 +19,7 @@ path = "src/main.rs"
 # GPUI's own Windows manifest (windows-manifest) lacks longPathAware and the
 # supported-OS entry: app/build.rs embeds negs.manifest instead. That is also
 # why the platform crates are named here rather than through gpui_platform,
-# which turns windows-manifest on (src/platform.rs picks the platform).
+# which turns windows-manifest on (src/gpui_os.rs picks the platform).
 gpui = { version = "0.3.0", default-features = false }
 negs-app = { path = "../crates/negs-app" }
 negs-marks = { path = "../crates/negs-marks" }
@@ -62,6 +62,7 @@ features = ["runtime_shaders", "font-kit"]
 [target.'cfg(target_os = "windows")'.dependencies.gpui_platform_windows]
 version = "0.3.0"
 default-features = false
+features = ["d3d11"]
 
 [target.'cfg(target_os = "linux")'.dependencies.gpui_platform_linux]
 version = "0.3.0"

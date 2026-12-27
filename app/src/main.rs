@@ -1677,7 +1677,6 @@ impl gpui::Render for NegsApp {
                 }
                 menu_bar::modifiers_changed(this, &event.modifiers, window, cx);
             }))
-            // Any press hides the focus box; a control that had the keys gives them back.
             // A touchpad pinch sizes the grid's rows, or zooms the photograph.
             .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _window, cx| {
                 let pinch = pinch::Pinch::from_event(event);
@@ -1685,6 +1684,7 @@ impl gpui::Render for NegsApp {
                     cx.notify();
                 }
             }))
+            // Any press hides the focus box; a control that had the keys gives them back.
             .capture_any_mouse_down(cx.listener(|this, _event: &gpui::MouseDownEvent, window, cx| {
                 let root = this.focus_handle.clone();
                 this.inspector.focus.mouse_down(&root, window, cx);
