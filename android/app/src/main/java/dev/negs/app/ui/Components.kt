@@ -376,6 +376,7 @@ fun SegmentedRail(
     var lastDetent by remember { mutableStateOf(selectedIndex) }
     val latestItems by rememberUpdatedState(items)
     val latestOnSelect by rememberUpdatedState(onSelect)
+    val latestSelectedIndex by rememberUpdatedState(selectedIndex)
 
     val animatedIndex by animateFloatAsState(
         targetValue = dragIndex ?: selectedIndex.toFloat(),
@@ -400,7 +401,7 @@ fun SegmentedRail(
                 detectTapGestures { offset ->
                     val slotW = widthPx / count.toFloat()
                     val idx = (offset.x / slotW).toInt().coerceIn(0, count - 1)
-                    if (idx != selectedIndex) {
+                    if (idx != latestSelectedIndex) {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         latestOnSelect(latestItems[idx].first)
                     }
@@ -415,9 +416,9 @@ fun SegmentedRail(
                         lastDetent = kotlin.math.round(raw).toInt().coerceIn(0, count - 1)
                     },
                     onDragEnd = {
-                        val finalIdx = kotlin.math.round(dragIndex ?: selectedIndex.toFloat()).toInt().coerceIn(0, count - 1)
+                        val finalIdx = kotlin.math.round(dragIndex ?: latestSelectedIndex.toFloat()).toInt().coerceIn(0, count - 1)
                         dragIndex = null
-                        if (finalIdx != selectedIndex) {
+                        if (finalIdx != latestSelectedIndex) {
                             latestOnSelect(latestItems[finalIdx].first)
                         }
                     },
