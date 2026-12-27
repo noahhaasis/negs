@@ -2156,6 +2156,15 @@ unsafe extern "C" fn step(view: *mut c_void) {
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
 
+    // The display link can tick faster than the display shows frames: 120 Hz
+    // for a ProMotion display that Low Power Mode holds at 60. Drawing at each
+    // tick then waits for a drawable on the main thread, which has no time left
+    // for the events: a trackpad's come late and all at once.
+    #[cfg(not(feature = "macos-blade"))]
+    if lock.renderer.display_is_behind() {
+        return;
+    }
+
     if let Some(mut callback) = lock.request_frame_callback.take() {
         drop(lock);
         callback(Default::default());

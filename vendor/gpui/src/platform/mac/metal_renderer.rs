@@ -26,7 +26,16 @@ use metal::{
 use objc::{self, msg_send, sel, sel_impl};
 use parking_lot::Mutex;
 
-use std::{cell::Cell, ffi::c_void, mem, ptr, sync::Arc};
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    mem, ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 // Exported to metal
 pub(crate) type PointF = crate::Point<f32>;
@@ -38,6 +47,52 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 // Use 4x MSAA, all devices support it.
 // https://developer.apple.com/documentation/metal/mtldevice/1433355-supportstexturesamplecount
 const PATH_SAMPLE_COUNT: u32 = 4;
+const DRAWABLE_COUNT: usize = 3;
+/// The frames that may wait for the display. A frame takes two to three
+/// refreshes to show, so fewer would leave some refreshes without one.
+const MAX_FRAMES_WAITING: usize = 3;
+
+/// The frames handed to the display that it hasn't shown yet.
+struct FramesWaiting {
+    count: Arc<AtomicUsize>,
+    since: Instant,
+}
+
+impl FramesWaiting {
+    /// After this long the display isn't showing them (a covered window):
+    /// they no longer count.
+    const FORGOTTEN: Duration = Duration::from_millis(100);
+
+    fn new() -> Self {
+        Self {
+            count: Arc::new(AtomicUsize::new(0)),
+            since: Instant::now(),
+        }
+    }
+
+    fn is_full(&mut self) -> bool {
+        if self.count.load(Ordering::Acquire) < MAX_FRAMES_WAITING {
+            return false;
+        }
+        if self.since.elapsed() < Self::FORGOTTEN {
+            return true;
+        }
+        *self = Self::new();
+        false
+    }
+
+    /// Counts `drawable` until it's shown, or dropped.
+    fn add(&mut self, drawable: &metal::MetalDrawableRef) {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        self.since = Instant::now();
+        let count = self.count.clone();
+        let shown = ConcreteBlock::new(move |_: *mut objc::runtime::Object| {
+            count.fetch_sub(1, Ordering::AcqRel);
+        })
+        .copy();
+        let _: () = unsafe { msg_send![drawable, addPresentedHandler: &*shown] };
+    }
+}
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -101,6 +156,7 @@ pub(crate) struct MetalRenderer {
     device: metal::Device,
     layer: metal::MetalLayer,
     presents_with_transaction: bool,
+    frames_waiting: FramesWaiting,
     command_queue: CommandQueue,
     paths_rasterization_pipeline_state: metal::RenderPipelineState,
     path_sprites_pipeline_state: metal::RenderPipelineState,
@@ -152,7 +208,7 @@ impl MetalRenderer {
             }
         }
         layer.set_opaque(false);
-        layer.set_maximum_drawable_count(3);
+        layer.set_maximum_drawable_count(DRAWABLE_COUNT as u64);
         unsafe {
             let _: () = msg_send![&*layer, setAllowsNextDrawableTimeout: NO];
             let _: () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: YES];
@@ -267,6 +323,7 @@ impl MetalRenderer {
             device,
             layer,
             presents_with_transaction: false,
+            frames_waiting: FramesWaiting::new(),
             command_queue,
             paths_rasterization_pipeline_state,
             path_sprites_pipeline_state,
@@ -359,6 +416,12 @@ impl MetalRenderer {
         // nothing to do
     }
 
+    /// Whether enough frames wait for the display: another would only wait
+    /// longer, and `draw` with it for a drawable.
+    pub fn display_is_behind(&mut self) -> bool {
+        self.frames_waiting.is_full()
+    }
+
     pub fn draw(&mut self, scene: &Scene) {
         let layer = self.layer.clone();
         let viewport_size = layer.drawable_size();
@@ -393,6 +456,7 @@ impl MetalRenderer {
                     });
                     let block = block.copy();
                     command_buffer.add_completed_handler(&block);
+                    self.frames_waiting.add(drawable);
 
                     if self.presents_with_transaction {
                         command_buffer.commit();
