@@ -5,6 +5,7 @@
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />
     <!-- Optional live film/preset camera shooter; devices without cameras still install cleanly. -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <application

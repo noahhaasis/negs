@@ -160,6 +160,12 @@ fun CameraScreen(editor: Editor, onClose: () -> Unit) {
     var manualIso by remember { mutableIntStateOf(400) }
     var manualShutterDenom by remember { mutableIntStateOf(125) }
     var isoRange by remember { mutableStateOf<Range<Int>?>(null) }
+    var manualFocus by remember { mutableStateOf(false) }
+    var focusDistance by remember { mutableFloatStateOf(0f) }
+    var minFocusDistance by remember { mutableFloatStateOf(0f) }
+    var availableResolutions by remember { mutableStateOf<List<Size>>(emptyList()) }
+    var selectedResolution by remember { mutableStateOf<Size?>(null) }
+    var livePreviewLook by remember { mutableStateOf(true) }
     var focusReticle by remember { mutableStateOf<Offset?>(null) }
     var shutterFlash by remember { mutableStateOf(false) }
     var cameraError by remember { mutableStateOf<String?>(null) }
@@ -240,11 +246,22 @@ fun CameraScreen(editor: Editor, onClose: () -> Unit) {
             evStops = evStops,
             manualIso = manualIso,
             manualShutterDenom = manualShutterDenom,
+            manualFocus = manualFocus,
+            focusDistance = focusDistance,
+            selectedResolution = selectedResolution,
+            liveLookKey = if (livePreviewLook) {
+                if (loadMode == "preset") selectedPreset?.name ?: "preset" else selectedFilmId
+            } else null,
             captureTrigger = captureTrigger,
             libraryDir = editor.libraryDir,
-            onCapabilities = { hasRaw, range ->
+            onCapabilities = { hasRaw, range, minFocus, sizes ->
                 rawSupported = hasRaw
                 isoRange = range
+                minFocusDistance = minFocus
+                availableResolutions = sizes
+                if (selectedResolution == null || selectedResolution !in sizes) {
+                    selectedResolution = sizes.firstOrNull()
+                }
                 if (!hasRaw) useRaw = false
             },
             onError = { cameraError = it },
@@ -428,6 +445,48 @@ fun CameraScreen(editor: Editor, onClose: () -> Unit) {
                             }
                         }
                     }
+                    // Manual Focus (AF / MF)
+                    if (minFocusDistance > 0f) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(tr("Focus"), style = NegsType.edgePrint, color = Palette.muted)
+                            OutlinedChoiceChip("AF", !manualFocus) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                manualFocus = false
+                            }
+                            OutlinedChoiceChip("MF", manualFocus) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                manualFocus = true
+                            }
+                            Spacer(Modifier.weight(1f))
+                            if (manualFocus) {
+                                Text(if (focusDistance <= 0.05f) "∞" else "%.1f D".format(Locale.ROOT, focusDistance), style = NegsType.numeric, color = Palette.fg)
+                            }
+                        }
+                        if (manualFocus) {
+                            NegsSlider(
+                                value = focusDistance,
+                                valueRange = 0f..minFocusDistance,
+                                neutralValue = 0f,
+                                valueLabel = if (focusDistance <= 0.05f) "∞" else "%.1f".format(Locale.ROOT, focusDistance),
+                                onValueChange = { focusDistance = it },
+                            )
+                        }
+                    }
+                    // Capture resolution + Live stock/preset look
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(tr("Res"), style = NegsType.edgePrint, color = Palette.faint, modifier = Modifier.padding(end = 2.dp))
+                        availableResolutions.forEach { sz ->
+                            val mp = ((sz.width.toLong() * sz.height.toLong()) / 1_000_000.0).roundToInt().coerceAtLeast(1)
+                            OutlinedChoiceChip("${mp}MP", selectedResolution == sz) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                selectedResolution = sz
+                            }
+                        }
+                        OutlinedChoiceChip(tr("Live look"), livePreviewLook) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            livePreviewLook = !livePreviewLook
+                        }
+                    }
                 }
             }
 
@@ -563,9 +622,13 @@ private fun Camera2Viewfinder(
     evStops: Float,
     manualIso: Int,
     manualShutterDenom: Int,
+    manualFocus: Boolean,
+    focusDistance: Float,
+    selectedResolution: Size?,
+    liveLookKey: String?,
     captureTrigger: Long,
     libraryDir: File,
-    onCapabilities: (Boolean, Range<Int>?) -> Unit,
+    onCapabilities: (Boolean, Range<Int>?, Float, List<Size>) -> Unit,
     onError: (String?) -> Unit,
     onCaptured: (File) -> Unit,
     onTapFocus: (Offset) -> Unit,
@@ -576,15 +639,18 @@ private fun Camera2Viewfinder(
         holder.startThread()
         onDispose { holder.release() }
     }
-    LaunchedEffect(frontLens) {
-        holder.reopen(frontLens)
+    LaunchedEffect(frontLens, selectedResolution) {
+        holder.reopen(frontLens, selectedResolution)
     }
-    LaunchedEffect(flash, manualExposure, evStops, manualIso, manualShutterDenom) {
-        holder.updatePreview(flash, manualExposure, evStops, manualIso, manualShutterDenom)
+    LaunchedEffect(flash, manualExposure, evStops, manualIso, manualShutterDenom, manualFocus, focusDistance) {
+        holder.updatePreview(flash, manualExposure, evStops, manualIso, manualShutterDenom, manualFocus, focusDistance)
+    }
+    LaunchedEffect(liveLookKey) {
+        holder.applyLiveLook(liveLookKey)
     }
     LaunchedEffect(captureTrigger) {
         if (captureTrigger > 0L) {
-            holder.takePhoto(wantRaw, flash, manualExposure, evStops, manualIso, manualShutterDenom)
+            holder.takePhoto(wantRaw, flash, manualExposure, evStops, manualIso, manualShutterDenom, manualFocus, focusDistance)
         }
     }
 
@@ -618,7 +684,7 @@ private fun Camera2Viewfinder(
 private class Camera2Holder(
     private val context: Context,
     private val libraryDir: File,
-    private val onCapabilities: (Boolean, Range<Int>?) -> Unit,
+    private val onCapabilities: (Boolean, Range<Int>?, Float, List<Size>) -> Unit,
     private val onError: (String?) -> Unit,
     private val onCaptured: (File) -> Unit,
 ) {
@@ -635,11 +701,14 @@ private class Camera2Holder(
     private var lastCaptureResult: TotalCaptureResult? = null
     private var hasRaw: Boolean = false
     private var lastFrontLens: Boolean = false
+    private var lastResolution: Size? = null
     private var currentFlash: CaptureFlash = CaptureFlash.Off
     private var currentManual: Boolean = false
     private var currentEv: Float = 0f
     private var currentIso: Int = 400
     private var currentShutterDenom: Int = 125
+    private var currentManualFocus: Boolean = false
+    private var currentFocusDistance: Float = 0f
     private var pendingRawImage: android.media.Image? = null
 
     fun startThread() {
@@ -654,11 +723,65 @@ private class Camera2Holder(
         openCamera(front)
     }
 
-    fun reopen(front: Boolean) {
-        if (lastFrontLens == front && camera != null) return
+    fun reopen(front: Boolean, resolution: Size?) {
+        if (lastFrontLens == front && lastResolution == resolution && camera != null) return
         lastFrontLens = front
+        lastResolution = resolution
         closeCamera()
         if (textureView?.isAvailable == true) openCamera(front)
+    }
+
+    fun applyLiveLook(lookKey: String?) {
+        val tv = textureView ?: return
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) return
+        tv.post {
+            if (lookKey == null) {
+                tv.setRenderEffect(null)
+            } else {
+                val lower = lookKey.lowercase(Locale.ROOT)
+                val cm = android.graphics.ColorMatrix()
+                when {
+                    "bw" in lower || "hp5" in lower || "tri-x" in lower || "trix" in lower || "delta" in lower || "ilford" in lower -> {
+                        cm.setSaturation(0f)
+                        cm.postConcat(android.graphics.ColorMatrix(floatArrayOf(
+                            1.12f, 0f, 0f, 0f, -8f,
+                            0f, 1.12f, 0f, 0f, -8f,
+                            0f, 0f, 1.12f, 0f, -8f,
+                            0f, 0f, 0f, 1f, 0f,
+                        )))
+                    }
+                    "cinestill" in lower || "800t" in lower -> {
+                        cm.setSaturation(1.08f)
+                        cm.postConcat(android.graphics.ColorMatrix(floatArrayOf(
+                            0.94f, 0f, 0f, 0f, -4f,
+                            0f, 1.02f, 0f, 0f, 2f,
+                            0f, 0f, 1.10f, 0f, 8f,
+                            0f, 0f, 0f, 1f, 0f,
+                        )))
+                    }
+                    "ektar" in lower || "velvia" in lower -> {
+                        cm.setSaturation(1.22f)
+                        cm.postConcat(android.graphics.ColorMatrix(floatArrayOf(
+                            1.06f, 0f, 0f, 0f, -2f,
+                            0f, 1.04f, 0f, 0f, -2f,
+                            0f, 0f, 1.04f, 0f, -2f,
+                            0f, 0f, 0f, 1f, 0f,
+                        )))
+                    }
+                    else -> {
+                        // Subtle warm filmic response for Portra / Gold / presets
+                        cm.setSaturation(1.06f)
+                        cm.postConcat(android.graphics.ColorMatrix(floatArrayOf(
+                            1.05f, 0f, 0f, 0f, 4f,
+                            0f, 1.01f, 0f, 0f, 1f,
+                            0f, 0f, 0.94f, 0f, -4f,
+                            0f, 0f, 0f, 1f, 0f,
+                        )))
+                    }
+                }
+                tv.setRenderEffect(android.graphics.RenderEffect.createColorFilterEffect(android.graphics.ColorMatrixColorFilter(cm)))
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -674,12 +797,23 @@ private class Camera2Holder(
             val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
             hasRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
             val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-            onCapabilities(hasRaw, isoRange)
+            val minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
 
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+            val allJpeg = map.getOutputSizes(ImageFormat.JPEG).orEmpty().sortedByDescending { it.width.toLong() * it.height.toLong() }
+            val jpegChoices = buildList {
+                if (allJpeg.isNotEmpty()) add(allJpeg.first())
+                for (targetMp in listOf(12_000_000L, 8_000_000L, 2_000_000L)) {
+                    val match = allJpeg.minByOrNull { kotlin.math.abs(it.width.toLong() * it.height.toLong() - targetMp) }
+                    if (match != null && match !in this) add(match)
+                }
+            }
+            onCapabilities(hasRaw, isoRange, minFocus, jpegChoices)
+
             val previews = map.getOutputSizes(SurfaceTexture::class.java).orEmpty()
-            previewSize = previews.minByOrNull { kotlin.math.abs(it.width * it.height - 1920 * 1080) } ?: Size(1280, 960)
-            val jpegSize = map.getOutputSizes(ImageFormat.JPEG).orEmpty().maxByOrNull { it.width.toLong() * it.height.toLong() } ?: Size(1920, 1080)
+            // Use a fast 1280x960-ish preview buffer for responsive live look rendering
+            previewSize = previews.minByOrNull { kotlin.math.abs(it.width * it.height - 1280 * 960) } ?: Size(1280, 960)
+            val jpegSize = lastResolution?.takeIf { it in jpegChoices } ?: jpegChoices.firstOrNull() ?: Size(1920, 1080)
             jpegReader?.close()
             jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2).apply {
                 setOnImageAvailableListener({ r ->
@@ -741,7 +875,7 @@ private class Camera2Holder(
             override fun onConfigured(s: CameraCaptureSession) {
                 session = s
                 tv.post { configureTransform(tv, tv.width, tv.height) }
-                updatePreview(currentFlash, currentManual, currentEv, currentIso, currentShutterDenom)
+                updatePreview(currentFlash, currentManual, currentEv, currentIso, currentShutterDenom, currentManualFocus, currentFocusDistance)
             }
             override fun onConfigureFailed(s: CameraCaptureSession) {
                 onError("Preview session failed")
@@ -767,8 +901,22 @@ private class Camera2Holder(
         tv.setTransform(matrix)
     }
 
-    private fun applyControls(b: CaptureRequest.Builder, flash: CaptureFlash, manual: Boolean, ev: Float, iso: Int, shutterDenom: Int) {
-        b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+    private fun applyControls(
+        b: CaptureRequest.Builder,
+        flash: CaptureFlash,
+        manual: Boolean,
+        ev: Float,
+        iso: Int,
+        shutterDenom: Int,
+        manualFocus: Boolean,
+        focusDistance: Float,
+    ) {
+        if (manualFocus) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
+        } else {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        }
         if (manual) {
             b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
@@ -788,19 +936,29 @@ private class Camera2Holder(
         }
     }
 
-    fun updatePreview(flash: CaptureFlash, manual: Boolean, ev: Float, iso: Int, shutterDenom: Int) {
+    fun updatePreview(
+        flash: CaptureFlash,
+        manual: Boolean,
+        ev: Float,
+        iso: Int,
+        shutterDenom: Int,
+        manualFocus: Boolean,
+        focusDistance: Float,
+    ) {
         currentFlash = flash
         currentManual = manual
         currentEv = ev
         currentIso = iso
         currentShutterDenom = shutterDenom
+        currentManualFocus = manualFocus
+        currentFocusDistance = focusDistance
         val dev = camera ?: return
         val s = session ?: return
         val st = textureView?.surfaceTexture ?: return
         runCatching {
             val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             b.addTarget(Surface(st))
-            applyControls(b, flash, manual, ev, iso, shutterDenom)
+            applyControls(b, flash, manual, ev, iso, shutterDenom, manualFocus, focusDistance)
             s.setRepeatingRequest(b.build(), null, handler)
         }
     }
@@ -817,7 +975,7 @@ private class Camera2Holder(
         runCatching {
             val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             b.addTarget(Surface(st))
-            applyControls(b, currentFlash, currentManual, currentEv, currentIso, currentShutterDenom)
+            applyControls(b, currentFlash, currentManual, currentEv, currentIso, currentShutterDenom, false, 0f)
             b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
             b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
             b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
@@ -825,7 +983,16 @@ private class Camera2Holder(
         }
     }
 
-    fun takePhoto(wantRaw: Boolean, flash: CaptureFlash, manual: Boolean, ev: Float, iso: Int, shutterDenom: Int) {
+    fun takePhoto(
+        wantRaw: Boolean,
+        flash: CaptureFlash,
+        manual: Boolean,
+        ev: Float,
+        iso: Int,
+        shutterDenom: Int,
+        manualFocus: Boolean,
+        focusDistance: Float,
+    ) {
         val dev = camera ?: return
         val s = session ?: return
         val useDng = wantRaw && hasRaw && rawReader != null
@@ -833,7 +1000,7 @@ private class Camera2Holder(
         runCatching {
             val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(targetSurface)
-            applyControls(b, flash, manual, ev, iso, shutterDenom)
+            applyControls(b, flash, manual, ev, iso, shutterDenom, manualFocus, focusDistance)
             val sensorOrient = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             b.set(CaptureRequest.JPEG_ORIENTATION, sensorOrient)
             b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())

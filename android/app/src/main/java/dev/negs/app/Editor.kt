@@ -467,7 +467,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
             memory.initialViewportLongSide.toDouble()
         }
         val maxByPixels = floor(sqrt(memory.maxPreviewSourcePixels.toDouble() * long / short))
-        val cap = min(long, min(maxByPixels, memory.previewLongSide.toDouble()))
+        val previewCap = if (performanceMode) min(memory.previewLongSide, 1080).toDouble() else memory.previewLongSide.toDouble()
+        val cap = min(long, min(maxByPixels, previewCap))
         return fittedLong.roundToInt().coerceIn(min(MIN_INTERACTIVE_SIDE, cap.toInt().coerceAtLeast(1)), cap.toInt().coerceAtLeast(1))
     }
 
@@ -1556,6 +1557,15 @@ class Editor(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Settings › Performance mode: lower preview resolution for faster interactive edits. */
+    var performanceMode by mutableStateOf(prefs.getBoolean("performanceMode", false)); private set
+
+    fun choosePerformanceMode(on: Boolean) {
+        performanceMode = on
+        prefs.edit().putBoolean("performanceMode", on).apply()
+        viewModelScope.launch { render() }
+    }
+
     // ---- Presets -------------------------------------------------------------------
 
     /*
@@ -2465,15 +2475,43 @@ class Editor(app: Application) : AndroidViewModel(app) {
     }
 
     private fun loadLibraryThumbnails(entries: List<LibraryEntry>) {
-        if (!::engine.isInitialized || catalog == null) return
         libraryThumbJob?.cancel()
         libraryThumbJob = viewModelScope.launch {
+            // Pass 1: instant local thumbnails (cached JPEG or fast downsampled decode).
+            for (entry in entries) {
+                if (libraryThumbnails.containsKey(entry.key)) continue
+                val fastFile = File(context.cacheDir, "thumbnails/fast-${Integer.toHexString(entry.key.hashCode())}.jpg").apply { parentFile?.mkdirs() }
+                val fastBmp = withContext(Dispatchers.IO) {
+                    if (fastFile.exists() && fastFile.lastModified() >= entry.file.lastModified()) {
+                        runCatching { android.graphics.BitmapFactory.decodeFile(fastFile.path) }.getOrNull()
+                    } else if (entry.file.extension.lowercase() in setOf("jpg", "jpeg", "png", "webp")) {
+                        runCatching {
+                            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            android.graphics.BitmapFactory.decodeFile(entry.file.path, bounds)
+                            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                            var sample = 1
+                            while (maxDim / sample > 480) sample *= 2
+                            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                            val decoded = android.graphics.BitmapFactory.decodeFile(entry.file.path, opts)
+                            if (decoded != null) {
+                                fastFile.outputStream().use { decoded.compress(Bitmap.CompressFormat.JPEG, 78, it) }
+                            }
+                            decoded
+                        }.getOrNull()
+                    } else null
+                }
+                if (fastBmp != null) libraryThumbnails[entry.key] = fastBmp
+            }
+            // Pass 2: film-rendered thumbnails from the engine in the background.
+            if (!::engine.isInitialized || catalog == null) return@launch
             val defaultFilm = edit.film.ifEmpty { "kodak_portra_400" }
             val defaultPaper = edit.paper.ifEmpty { "kodak_portra_endura" }
             val defaultParams = catalog?.defaults ?: edit.params
             for (entry in entries) {
-                if (libraryThumbnails.containsKey(entry.key)) continue
                 val out = File(context.cacheDir, "thumbnails/lib-${Integer.toHexString(entry.key.hashCode())}.rgba").apply { parentFile?.mkdirs() }
+                if (out.exists() && out.lastModified() >= entry.file.lastModified() && out.length() > 0L) {
+                    continue
+                }
                 runCatching {
                     val res = engine.call(
                         "thumbnail",
@@ -2767,9 +2805,14 @@ class Editor(app: Application) : AndroidViewModel(app) {
         val clip = copiedEdits ?: return
         val targets = libraryEntries.filter { it.key in selectedLibraryKeys }
         if (targets.isEmpty()) return
+        BackgroundNotifier.notifyProgress(context, BackgroundNotifier.ID_BATCH, "Applying edits", "0/${targets.size} photos", 0, targets.size)
         viewModelScope.launch(Dispatchers.IO) {
             val encoded = Sidecar.encodeEdits(clip.edit, CropSettings.Full, 0, false, clip.border, emptyList(), if (clip.includeDodgeBurn) clip.dodgeBurn else emptyList())
-            targets.forEach { runCatching { Library.updateSidecar(it.file, edits = encoded) } }
+            targets.forEachIndexed { idx, entry ->
+                runCatching { Library.updateSidecar(entry.file, edits = encoded) }
+                BackgroundNotifier.notifyProgress(context, BackgroundNotifier.ID_BATCH, "Applying edits", "${idx + 1}/${targets.size} photos", idx + 1, targets.size)
+            }
+            BackgroundNotifier.notifyComplete(context, BackgroundNotifier.ID_BATCH, "Edits applied", "Updated ${targets.size} photos")
             withContext(Dispatchers.Main) {
                 targets.forEach { libraryThumbnails.remove(it.key) }
                 refreshLibrary()
@@ -2859,6 +2902,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
                     if (cancelFile.exists()) break
                     coroutineContext.ensureActive()
                     message = Message(tr("Exporting {done}/{total}…", "done" to (idx + 1), "total" to targets.size))
+                    BackgroundNotifier.notifyProgress(context, BackgroundNotifier.ID_EXPORT, "Exporting photos", "${idx + 1}/${targets.size}", idx + 1, targets.size)
                     val sidecar = withContext(Dispatchers.IO) { runCatching { Sidecar.read(entry.file) }.getOrNull() }
                     val ed = sidecar?.primary?.edits
                     val film = ed?.get("film").text() ?: defaultFilm
@@ -2944,12 +2988,14 @@ class Editor(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
-                message = when {
-                    cancelFile.exists() -> Message(tr("Export cancelled"))
-                    failed > 0 -> Message(tr("Exported {ok}, {failed} failed", "ok" to ok, "failed" to failed), error = true)
-                    skipped > 0 -> Message(tr("Exported {ok}, {skipped} skipped", "ok" to ok, "skipped" to skipped))
-                    else -> Message(tr("Exported {n} photos", "n" to ok))
+                val summaryText = when {
+                    cancelFile.exists() -> tr("Export cancelled")
+                    failed > 0 -> tr("Exported {ok}, {failed} failed", "ok" to ok, "failed" to failed)
+                    skipped > 0 -> tr("Exported {ok}, {skipped} skipped", "ok" to ok, "skipped" to skipped)
+                    else -> tr("Exported {n} photos", "n" to ok)
                 }
+                message = Message(summaryText, error = failed > 0 && !cancelFile.exists())
+                BackgroundNotifier.notifyComplete(context, BackgroundNotifier.ID_EXPORT, "Export finished", summaryText)
             } finally {
                 exporting = false
                 exportCancelFile = null

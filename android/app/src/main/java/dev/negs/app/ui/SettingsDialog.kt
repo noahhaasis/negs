@@ -36,6 +36,10 @@ fun SettingsDialog(editor: Editor, onDismiss: () -> Unit) {
                     SwitchSetting(tr("Film and paper previews"), editor.stockPreviews, editor::chooseStockPreviews)
                     Hint(tr("Live preview tiles in Stock"))
                 }
+                Column {
+                    SwitchSetting(tr("Performance mode"), editor.performanceMode, editor::choosePerformanceMode)
+                    Hint(tr("Faster interactive edits at lower preview resolution"))
+                }
                 SwitchSetting(tr("Histogram"), editor.showHistogram, editor::chooseShowHistogram)
                 Column {
                     Text(tr("Fotufilm films"), color = Palette.fg, fontSize = 14.sp)
