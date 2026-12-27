@@ -478,6 +478,16 @@ impl Calibration {
         }
     }
 
+    /// [`Self::source_scale`] of the three planes.
+    #[inline]
+    pub fn source_scales(&self, r: f64) -> [f64; 3] {
+        let distorted = self.distortion.map_or(1.0, |d| d.scale(r));
+        match &self.tca {
+            Some(tca) => [distorted * tca.scale(0, r * distorted), distorted, distorted * tca.scale(1, r * distorted)],
+            None => [distorted; 3],
+        }
+    }
+
     /// The gain at a recorded radius of `r` mm.
     #[inline]
     pub fn gain(&self, r: f64) -> f64 {

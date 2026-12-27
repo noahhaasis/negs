@@ -45,6 +45,50 @@ pub(crate) fn calibrated() -> Profile {
     Profile { source: Source::Lensfun, model: Model::Calibrated(database::tests::wide_zoom()) }
 }
 
+/// The table the GPU corrects with against the model it was made from, all
+/// over the picture.
+#[test]
+fn a_table_is_the_profile() {
+    let sony = Profile {
+        source: Source::Sony,
+        model: Model::Radial(Radial {
+            knots_dist: vec![0.0, 0.3, 0.7, 1.0],
+            cor: [vec![1.0, 1.002, 0.99, 0.97], vec![1.0, 1.001, 0.991, 0.972], vec![1.0, 1.0, 0.992, 0.974]],
+            knots_vig: vec![0.0, 0.5, 1.0],
+            vig: vec![1.0, 0.9, 0.5],
+        }),
+    };
+    let round = [[0.99, -0.05, 0.01, 0.0, 0.0, 0.0], [0.99, -0.04, 0.01, 0.0, 0.0, 0.0], [0.99, -0.03, 0.01, 0.0, 0.0, 0.0]];
+    let dng = dng_profile(&opcode_list(&[(1, warp_body(&round, (0.48, 0.53)))]));
+    let (w, h) = (6000usize, 4000usize);
+    for profile in [sony, dng, calibrated()] {
+        let table = profile.table((w, h), None).unwrap();
+        let lens = Prepared::new(&profile, w as f64, h as f64, None);
+        assert_eq!(table.zoom, fill_zoom(&lens, w as f64, h as f64, profile.least_zoom()));
+        let entry = |r: f64| {
+            let at = r / table.reach * (table.entries.len() - 1) as f64;
+            let (i, t) = (at as usize, at.fract());
+            assert!(i + 1 < table.entries.len(), "past the table at {r}");
+            std::array::from_fn::<f64, 4, _>(|k| table.entries[i][k] as f64 * (1.0 - t) + table.entries[i + 1][k] as f64 * t)
+        };
+        for y in (0..=h).step_by(200) {
+            for x in (0..=w).step_by(200) {
+                let (x, y) = (w as f64 / 2.0 + (x as f64 - w as f64 / 2.0) / table.zoom, h as f64 / 2.0 + (y as f64 - h as f64 / 2.0) / table.zoom);
+                let (dx, dy) = (x - table.centre.0, y - table.centre.1);
+                let scale = entry(dx.hypot(dy));
+                for (plane, (sx, sy)) in lens.sources(x, y).into_iter().enumerate() {
+                    assert_eq!((sx, sy), lens.source(plane, x, y));
+                    let off = (table.centre.0 + dx * scale[plane] - sx).hypot(table.centre.1 + dy * scale[plane] - sy);
+                    assert!(off < 0.01, "{:?} plane {plane} at {x},{y}: {off} px", profile.source);
+                }
+                let gain = lens.gain(x, y);
+                assert!((entry(dx.hypot(dy))[3] / gain - 1.0).abs() < 1e-3, "{:?} gain at {x},{y}", profile.source);
+            }
+        }
+    }
+    assert!(warp_and_vignette().table((w, h), None).is_none(), "not round");
+}
+
 #[test]
 fn spline_is_linear_between_knots_and_constant_outside() {
     let (x, y) = ([0.0, 0.5, 1.0], [1.0, 2.0, 4.0]);

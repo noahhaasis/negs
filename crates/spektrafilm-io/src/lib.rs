@@ -713,17 +713,8 @@ fn without_data(raw: &mut rawler::RawImage) -> rawler::RawImage {
 /// metadata only.
 #[cfg(all(target_os = "macos", feature = "apple-raw"))]
 pub(crate) fn lens_placement(path: &Path, profile: &lens::Profile, size: (usize, usize)) -> Option<Option<lens::Area>> {
-    let src = rawler::rawsource::RawSource::new(path).ok()?;
-    let params = rawler::decoders::RawDecodeParams::default();
     let from_database = profile.source == lens::Source::Lensfun;
-    // A dummy decode reads the geometry without the sensor data; rawler
-    // panics on some malformed files.
-    let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rawler::get_decoder(&src).and_then(|d| d.raw_image(&src, &params, true)).ok()
-    }))
-    .ok()
-    .flatten();
-    let Some(raw) = raw else { return from_database.then_some(None) };
+    let Some(raw) = raw_geometry(path) else { return from_database.then_some(None) };
     if profile.source == lens::Source::Dng {
         let area = lens_area(&raw)?;
         return (area.developed == size).then_some(Some(area.area));
@@ -734,6 +725,32 @@ pub(crate) fn lens_placement(path: &Path, profile: &lens::Profile, size: (usize,
         return ((shape(developed.w, developed.h) / shape(size.0, size.1) - 1.0).abs() < 0.02).then_some(None);
     }
     ((developed.w, developed.h) == size).then_some(None)
+}
+
+/// The size of the picture rawler develops from `path`, unoriented, and where
+/// `profile`'s area lies in it.
+#[cfg(all(target_os = "macos", feature = "apple-raw"))]
+pub(crate) fn lens_frame(path: &Path, profile: &lens::Profile) -> Option<((usize, usize), Option<lens::Area>)> {
+    let raw = raw_geometry(path)?;
+    if profile.source == lens::Source::Dng {
+        let area = lens_area(&raw)?;
+        return Some((area.developed, Some(area.area)));
+    }
+    let developed = raw.crop_area.or(raw.active_area).map(|r| r.d).unwrap_or_else(|| raw.dim());
+    Some(((developed.w, developed.h), None))
+}
+
+/// A dummy decode: the geometry without the sensor data. rawler panics on
+/// some malformed files.
+#[cfg(all(target_os = "macos", feature = "apple-raw"))]
+fn raw_geometry(path: &Path) -> Option<rawler::RawImage> {
+    let src = rawler::rawsource::RawSource::new(path).ok()?;
+    let params = rawler::decoders::RawDecodeParams::default();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rawler::get_decoder(&src).and_then(|d| d.raw_image(&src, &params, true)).ok()
+    }))
+    .ok()
+    .flatten()
 }
 
 /// Text of a caught panic payload (`panic!` with a literal or a format).

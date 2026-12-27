@@ -278,6 +278,75 @@ impl Piecewise {
     }
 }
 
+/// A profile as a table over the radius, for the Apple decoder, which corrects
+/// on the GPU (`lens_kernel` in raw/apple_raw.m).
+#[cfg_attr(not(all(target_os = "macos", feature = "apple-raw")), allow(dead_code))]
+pub(crate) struct Table {
+    /// The developed, unoriented picture the table is for, in pixels.
+    pub size: (usize, usize),
+    /// The optical centre in it, from the top left.
+    pub centre: (f64, f64),
+    pub zoom: f64,
+    /// The radius of the last entry; the first is at the centre.
+    pub reach: f64,
+    /// What [`Prepared::source`] multiplies the radius by for red, green and
+    /// blue, and [`Prepared::gain`].
+    pub entries: Vec<[f32; 4]>,
+}
+
+impl Profile {
+    /// `None` for the few DNG warps that aren't round.
+    #[cfg_attr(not(all(target_os = "macos", feature = "apple-raw")), allow(dead_code))]
+    pub(crate) fn table(&self, size: (usize, usize), area: Option<Area>) -> Option<Table> {
+        const ENTRIES: usize = 4096;
+        let (w, h) = (size.0 as f64, size.1 as f64);
+        let lens = Prepared::new(self, w, h, area);
+        let centre = match &lens {
+            Prepared::Dng(d) => d.round_about()?,
+            _ => (w / 2.0, h / 2.0),
+        };
+        let zoom = if self.warps() { fill_zoom(&lens, w, h, self.least_zoom()) } else { 1.0 };
+        let corner = centre.0.max(w - centre.0).hypot(centre.1.max(h - centre.1));
+        let reach = corner / zoom.min(1.0) * 1.05;
+        let entries = (0..ENTRIES).map(|i| {
+            let r = reach * i as f64 / (ENTRIES - 1) as f64;
+            // The ratio has a limit at the centre, but no value.
+            let near = r.max(1e-2);
+            let sources = lens.sources(centre.0 + near, centre.1).map(|(x, _)| ((x - centre.0) / near) as f32);
+            [sources[0], sources[1], sources[2], lens.gain(centre.0 + r, centre.1) as f32]
+        });
+        Some(Table { size, centre, zoom, reach, entries: entries.collect() })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_vignetting(mut self) -> Self {
+        if let Model::Calibrated(c) = &mut self.model {
+            c.vignetting = None;
+        }
+        self
+    }
+
+    /// What is left to correct where Apple develops the file: it undoes a
+    /// DNG's `FixVignetteRadial` itself, with its lens correction on or off.
+    #[cfg_attr(not(all(target_os = "macos", feature = "apple-raw")), allow(dead_code))]
+    pub(crate) fn after_apple(mut self) -> Option<Self> {
+        if let Model::Dng(o) = &mut self.model {
+            o.vignette = None;
+        }
+        self.effective()
+    }
+
+    /// Whether it can stand in for the decoder's own correction of the same
+    /// file: a database entry may lack the distortion.
+    #[cfg_attr(not(all(target_os = "macos", feature = "apple-raw")), allow(dead_code))]
+    pub(crate) fn corrects_distortion(&self) -> bool {
+        match &self.model {
+            Model::Calibrated(c) => c.distortion.is_some(),
+            _ => true,
+        }
+    }
+}
+
 /// Undoes the vignetting of `image`, the picture's `window`.
 fn shade(image: &mut ImageBuf, window: Window, lens: &Prepared) {
     image.par_rows_mut().enumerate().for_each(|(y, row)| {
@@ -364,6 +433,26 @@ impl<'a> Prepared<'a> {
         }
     }
 
+    /// [`Self::source`] of red, green and blue, bit for bit.
+    #[inline(always)]
+    fn sources(&self, x: f64, y: f64) -> [(f64, f64); 3] {
+        match self {
+            Self::Dng(d) => d.sources(x, y),
+            Self::Radial { radial, cx, cy, norm } => {
+                let (dx, dy) = (x - cx, y - cy);
+                let between = segment(&radial.knots_dist, (dx * dx + dy * dy).sqrt() / norm);
+                std::array::from_fn(|plane| {
+                    let dr = between.of(&radial.cor[plane]);
+                    (cx + dr * dx, cy + dr * dy)
+                })
+            }
+            Self::Calibrated { lens, cx, cy, pitch } => {
+                let (dx, dy) = (x - cx, y - cy);
+                lens.source_scales((dx * dx + dy * dy).sqrt() * pitch).map(|scale| (cx + scale * dx, cy + scale * dy))
+            }
+        }
+    }
+
     /// Position in the uncorrected image that the corrected pixel (x, y) of
     /// `plane` (0 red, 1 green, 2 blue) shows.
     fn source(&self, plane: usize, x: f64, y: f64) -> (f64, f64) {
@@ -386,16 +475,39 @@ impl<'a> Prepared<'a> {
 /// darktable's `_interpolate_linear_spline`: linear between knots, constant
 /// outside them.
 fn spline(xi: &[f64], yi: &[f64], x: f64) -> f64 {
+    segment(xi, x).of(yi)
+}
+
+/// Where a value lies among a [`spline`]'s knots, for several curves over the
+/// same ones.
+enum Segment {
+    At(usize),
+    /// Before the knot, this far past the last one, of the span between them.
+    Before(usize, f64, f64),
+}
+
+#[inline(always)]
+fn segment(xi: &[f64], x: f64) -> Segment {
     if x < xi[0] {
-        return yi[0];
+        return Segment::At(0);
     }
     for i in 1..xi.len() {
         if x >= xi[i - 1] && x <= xi[i] {
             let span = xi[i] - xi[i - 1];
-            return if span > 0.0 { yi[i - 1] + (x - xi[i - 1]) * (yi[i] - yi[i - 1]) / span } else { yi[i] };
+            return if span > 0.0 { Segment::Before(i, x - xi[i - 1], span) } else { Segment::At(i) };
         }
     }
-    yi[yi.len() - 1]
+    Segment::At(xi.len() - 1)
+}
+
+impl Segment {
+    #[inline(always)]
+    fn of(&self, yi: &[f64]) -> f64 {
+        match *self {
+            Self::At(i) => yi[i],
+            Self::Before(i, past, span) => yi[i - 1] + past * (yi[i] - yi[i - 1]) / span,
+        }
+    }
 }
 
 /// The zoom about the image centre at which every border pixel of every
@@ -485,6 +597,29 @@ fn sample(data: &[Scalar], window: Window, (w, h): (usize, usize), x: f64, y: f6
     std::array::from_fn(|c| acc[c] + acc[3 + c] + acc[6 + c] + acc[9 + c])
 }
 
+/// Channel `c` of [`sample`], bit for bit.
+#[inline(always)]
+fn sample_plane(data: &[Scalar], window: Window, size: (usize, usize), x: f64, y: f64, c: usize) -> f32 {
+    let fx = (x - 0.5).clamp(0.0, (size.0 - 1) as f64);
+    let fy = (y - 0.5).clamp(0.0, (size.1 - 1) as f64);
+    let (ix, iy) = (fx as usize, fy as usize);
+    if !(ix > window.x && iy > window.y && ix + 2 < window.x + window.w && iy + 2 < window.y + window.h) {
+        return sample(data, window, size, x, y)[c];
+    }
+    let wx = cubic_weights((fx - ix as f64) as f32);
+    let wy = cubic_weights((fy - iy as f64) as f32);
+    let (ix, iy) = (ix - window.x, iy - window.y);
+    let mut acc = [0.0f32; 4];
+    for (j, wyj) in wy.iter().enumerate() {
+        let at = ((iy + j - 1) * window.w + ix - 1) * 3 + c;
+        let taps: &[Scalar; 10] = data[at..at + 10].try_into().unwrap();
+        for i in 0..4 {
+            acc[i] += wyj * wx[i] * to_f32(taps[i * 3]);
+        }
+    }
+    acc[0] + acc[1] + acc[2] + acc[3]
+}
+
 /// The corrected pixels of `part` of a picture of `size`, from `data`, its
 /// uncorrected `window`.
 fn resample(data: &[Scalar], window: Window, size: (usize, usize), part: Window, lens: &Prepared, zoom: f64) -> Vec<Scalar> {
@@ -502,9 +637,8 @@ fn resample(data: &[Scalar], window: Window, size: (usize, usize), part: Window,
                     *v = from_f32(s);
                 }
             } else {
-                for (c, v) in px.iter_mut().enumerate() {
-                    let (sx, sy) = lens.source(c, xq, yq);
-                    *v = from_f32(sample(data, window, size, sx, sy)[c]);
+                for (c, (v, (sx, sy))) in px.iter_mut().zip(lens.sources(xq, yq)).enumerate() {
+                    *v = from_f32(sample_plane(data, window, size, sx, sy, c));
                 }
             }
         }

@@ -584,8 +584,9 @@ again to update. CC BY-SA 3.0, so it stays a separate file with its licence
 `database/tests.rs` holds numbers from the library (within 0.05 px and
 0.2 % gain).
 
-**Which correction a file gets.** Apple's where Apple supports the file (macOS,
-as before), else what the camera recorded, else the database's.
+**Which correction a file gets.** What the camera recorded, else the
+database's, else (macOS) Apple's. Edits with `database` off keep Apple's first
+on macOS, as they were made. See "macOS: Negs's corrections before Apple's".
 
 **Finding the lens.** By name: the file's own lens name, then rawler's from the
 maker's lens number. A name must agree in every number and letter code that
@@ -613,5 +614,39 @@ names the lens.
 
 **Splitting CA from distortion later.** A `Calibration` keeps `distortion`,
 `tca` and `vignetting` apart, so each can be left out on its own. On macOS,
-Apple's correction is one switch for distortion only: separate switches there
-need Negs's corrections in place of Apple's for the files Apple supports.
+RAW 9 removes lateral colour fringing whatever is asked, so a switch for it
+could only do something there with RAW 8.
+
+## macOS: Negs's corrections before Apple's (done 2026-12-27)
+
+**Decided 2026-12-27 (Noah).** Apple's switch is distortion only for most
+files, so the same photograph had darker corners on a Mac than elsewhere. With
+`io.lens_correction.database` on (new photographs and Reset), Apple's decoder
+now gets Negs's profile (`Profile::table`), and a Core Image kernel
+(`lens_source` in `apple_raw.m`) applies it inside Apple's render. The table
+holds a scale per colour and a gain over the radius. The result is within
+5e-3 of `lens::apply` (`apple_raw_corrects_the_lens_as_negs_does`).
+
+Apple's own correction stays for a lens only Apple knows, a database lens
+without distortion data, a DNG warp that isn't round, and a picture whose size
+doesn't fit the profile.
+
+What Apple corrects with its lens correction *off*, found by comparing its
+picture with rawler's by radius:
+
+- **Lateral colour fringing, RAW 9 only.** Correcting it again brought it back
+  the other way round (up to 2 px on an a6000), so Negs leaves it to RAW 9.
+  Files Negs already corrected after Apple had this fault, and old edits of
+  them keep it.
+- **Vignetting recorded in a DNG or by a Nikon Z** (a `RAWVignetteRadial` step
+  in Apple's private filter chain). Negs then leaves out its own gain. If the
+  chain can't be read, Negs leaves it out too.
+- **Vignetting recorded in a Fujifilm RAF** (`RAWVignetteTable`), on evenly
+  spaced radii instead of the file's own. Its gains are set to 1 and Negs's
+  are used.
+
+For a Nikon Z the camera's gain is weaker than the database's: corners come
+out 5-35 % darker than on Windows and Linux.
+
+RAW 9 runs its model again (2-4 s) if `outputImage` or `nativeSize` is read
+before all properties are set. The decoder reads neither early.

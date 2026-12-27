@@ -61,16 +61,17 @@ impl FromStr for RawDecoderPreference {
     }
 }
 
-/// Lens corrections (distortion, colour fringing and vignetting): Apple's
-/// where it decodes the file and has them, else what the camera recorded in
-/// the RAW, else the lensfun database's for the lens. Off keeps the lens's own
+/// Lens corrections (distortion, colour fringing and vignetting): what the
+/// camera recorded in the RAW, else the lensfun database's for the lens, else
+/// Apple's where it decodes the file and has them. Off keeps the lens's own
 /// projection; see docs/lens-corrections-plan.md.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LensCorrection {
     #[serde(default)]
     pub enabled: bool,
-    /// Whether the database may be used. Off for edits from before there was
-    /// one: many are `enabled` for a photograph nothing could correct, and
+    /// Whether the database may be used, and Negs's corrections go before
+    /// Apple's. Off for edits from before there was one: many are `enabled`
+    /// for a photograph nothing could correct, or have Apple's correction, and
     /// must keep their look.
     #[serde(default)]
     pub database: bool,
@@ -480,7 +481,55 @@ mod tests {
         Ok(())
     }
 
-    /// Apple corrects within the same extent, so a crop keeps its size. A
+    /// Negs's correction in Apple's render is the one everything else gets,
+    /// less what Apple corrects unasked: RAW 9 the colour fringes, and for
+    /// some files the vignetting.
+    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[test]
+    fn apple_raw_corrects_the_lens_as_negs_does() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/sample/DSC_6028.dng");
+        if !path.is_file() {
+            return Ok(());
+        }
+        let fringing = crate::lens::tests::calibrated();
+        for major in [8, 9] {
+            let unoriented = RawDecodeOptions { apply_orientation: false, ..Default::default() };
+            let Ok(plain) = apple::AppleRawVersion(major).decode(&path, unoriented) else { continue };
+            let turn = crate::raw_exif_orientation(&rawler::rawsource::RawSource::new(&path)?, &Default::default());
+            // Without fringes to fill the frame for, RAW 9's would be a hair
+            // larger; it keeps the size other decoders give, so it is asked
+            // for a lens without any.
+            let lens = if major == 9 { fringing.clone().monochrome() } else { fringing.clone() };
+            let expected = [lens.clone(), lens.clone().without_vignetting()].map(|lens| {
+                let mut image = plain.image.clone();
+                crate::lens::apply(&mut image, &lens, None);
+                image
+            });
+            for apply_orientation in [false, true] {
+                let options = RawDecodeOptions { apply_orientation, lens_correction: LensCorrection::ON, ..Default::default() };
+                let got = apple::decode_with(major, &path, options, &mut Default::default(), true, Some(lens.clone()))?;
+                assert_eq!(got.lens_support, LensSupport::of(Some(&lens)));
+                let furthest = expected.clone().map(|image| {
+                    let image = if apply_orientation { image.oriented(turn) } else { image };
+                    assert_eq!((image.width, image.height), (got.image.width, got.image.height));
+                    image.data.iter().zip(&got.image.data).map(|(a, b)| (*a as f64 - *b as f64).abs()).fold(0.0, f64::max)
+                });
+                eprintln!("RAW {major}, oriented {apply_orientation}: furthest {furthest:?}");
+                assert!(furthest[0].min(furthest[1]) < 5e-3, "RAW {major}: {furthest:?}");
+            }
+            if major == 9 {
+                let options = RawDecodeOptions { apply_orientation: false, lens_correction: LensCorrection::ON, ..Default::default() };
+                let decode = |lens: &crate::lens::Profile| apple::decode_with(9, &path, options, &mut Default::default(), true, Some(lens.clone()));
+                let (with, without) = (decode(&fringing)?.image, decode(&lens)?.image);
+                let apart = with.data.iter().zip(&without.data).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / with.data.len() as f64;
+                eprintln!("RAW 9, with fringes to correct and without: {apart:.2e} apart");
+                assert!(apart < 2e-3, "RAW 9 corrected the fringes twice: {apart}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Any lens correction keeps the extent, so a crop keeps its size. A
     /// file without correction data is unchanged by the request.
     #[cfg(all(target_os = "macos", feature = "apple-raw"))]
     #[test]
@@ -489,14 +538,9 @@ mod tests {
         let path = std::env::var_os("SPEKTRAFILM_RAW_TEST_FILE")
             .context("SPEKTRAFILM_RAW_TEST_FILE is required")?;
         let path = Path::new(&path);
-        let off = AppleRawDecoder.decode(path, RawDecodeOptions::default())?;
-        let on = AppleRawDecoder.decode(
-            path,
-            RawDecodeOptions {
-                lens_correction: LensCorrection::ON,
-                ..Default::default()
-            },
-        )?;
+        let decode = |lens_correction| AppleRawDecoder.decode(path, RawDecodeOptions { lens_correction, ..Default::default() });
+        let off = decode(LensCorrection { enabled: false, ..LensCorrection::ON })?;
+        let on = decode(LensCorrection::ON)?;
         assert_eq!(off.lens_support, on.lens_support);
         assert_eq!(
             (off.image.width, off.image.height),

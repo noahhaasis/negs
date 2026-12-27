@@ -147,18 +147,34 @@ impl Placed<'_> {
         1.0 + r2 * (k[0] + r2 * (k[1] + r2 * (k[2] + r2 * (k[3] + r2 * k[4]))))
     }
 
+    /// The one centre everything is round about, if it is.
+    pub(super) fn round_about(&self) -> Option<(f64, f64)> {
+        let round = self.warp.is_none_or(|(w, ..)| w.planes.iter().all(|k| k[4] == 0.0 && k[5] == 0.0));
+        let warp = self.warp.map(|(_, cx, cy, _)| (cx, cy));
+        let vignette = self.vignette.map(|(_, cx, cy, _)| (cx, cy));
+        let centre = warp.or(vignette)?;
+        (round && vignette.is_none_or(|v| v == centre)).then_some(centre)
+    }
+
     pub(super) fn splits_planes(&self) -> bool {
         self.warp.is_some_and(|(w, ..)| w.planes.windows(2).any(|p| p[0] != p[1]))
     }
 
     pub(super) fn source(&self, plane: usize, x: f64, y: f64) -> (f64, f64) {
-        let Some((w, cx, cy, m)) = self.warp else { return (x, y) };
-        let k = &w.planes[plane.min(w.planes.len() - 1)];
+        self.sources(x, y)[plane]
+    }
+
+    #[inline(always)]
+    pub(super) fn sources(&self, x: f64, y: f64) -> [(f64, f64); 3] {
+        let Some((w, cx, cy, m)) = self.warp else { return [(x, y); 3] };
         let (dx, dy) = ((x - cx) / m, (y - cy) / m);
         let r2 = dx * dx + dy * dy;
-        let f = k[0] + r2 * (k[1] + r2 * (k[2] + r2 * k[3]));
-        let tx = k[4] * 2.0 * dx * dy + k[5] * (r2 + 2.0 * dx * dx);
-        let ty = k[5] * 2.0 * dx * dy + k[4] * (r2 + 2.0 * dy * dy);
-        (cx + m * (f * dx + tx), cy + m * (f * dy + ty))
+        std::array::from_fn(|plane| {
+            let k = &w.planes[plane.min(w.planes.len() - 1)];
+            let f = k[0] + r2 * (k[1] + r2 * (k[2] + r2 * k[3]));
+            let tx = k[4] * 2.0 * dx * dy + k[5] * (r2 + 2.0 * dx * dx);
+            let ty = k[5] * 2.0 * dx * dy + k[4] * (r2 + 2.0 * dy * dy);
+            (cx + m * (f * dx + tx), cy + m * (f * dy + ty))
+        })
     }
 }
