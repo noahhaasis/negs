@@ -1,7 +1,11 @@
 use rayon::prelude::*;
 use spektrafilm_math::image::ImageBuf;
-use spektrafilm_math::precision::{Scalar, from_f32, from_f64, to_f32};
+use spektrafilm_math::colorspace::mat3_mul_lanes;
+use spektrafilm_math::precision::{Scalar, from_f32, from_f64, to_f32, to_f64};
+use spektrafilm_math::simd::Madd;
+use spektrafilm_math::simd_kernel;
 use spektrafilm_math::spectral;
+use spektrafilm_math::vmath::{exp2_near, log10_lanes};
 
 use crate::{ComputeBackend, Lut3D};
 
@@ -87,6 +91,221 @@ fn dgemm_blas(
         });
     }
 }
+
+/// Pixels the CPU's print and scan kernels take side by side.
+pub const LANES: usize = 16;
+
+/// Values (whole blocks of pixels) one parallel task takes.
+pub const SPAN: usize = 3 * LANES * 256;
+
+/// [`LANES`] pixels' three values, channel by channel.
+pub type Block = [[f64; LANES]; 3];
+
+/// Up to [`LANES`] interleaved pixels; the lanes past the last one are 0.
+#[inline(always)]
+pub fn load_block(px: &[Scalar]) -> Block {
+    let mut d = [[0.0; LANES]; 3];
+    for (i, p) in px.chunks_exact(3).take(LANES).enumerate() {
+        for c in 0..3 {
+            d[c][i] = to_f64(p[c]);
+        }
+    }
+    d
+}
+
+/// The pixels of `d` back into `px`, as many as it holds.
+#[inline(always)]
+pub fn store_block(px: &mut [Scalar], d: &Block) {
+    for (i, p) in px.chunks_exact_mut(3).take(LANES).enumerate() {
+        for c in 0..3 {
+            p[c] = from_f64(d[c][i]);
+        }
+    }
+}
+
+/// `Σ_wl 10^-(density · channel_density + base) · illuminant · proj`: the
+/// integral of printing (`proj` is the paper's sensitivity) and of scanning
+/// (the CMFs). A NaN light counts as 0.
+///
+/// Nothing is kept per pixel and wavelength but `2^x`: base density and
+/// illuminant fold into one weight per wavelength and channel, the power is a
+/// polynomial, and [`LANES`] pixels run through both in SIMD lanes.
+pub struct SpectralIntegral {
+    /// Per wavelength: `-log2(10) · channel_density`, then the weights.
+    coef: Vec<[f64; 6]>,
+    /// The largest `|density|` the polynomial takes; negative: none.
+    limit: f64,
+    /// The inputs, for the pixels past `limit`.
+    channel_density: Vec<[f64; 3]>,
+    base_density: Vec<f64>,
+    illuminant: Vec<f64>,
+    proj: Vec<[f64; 3]>,
+}
+
+impl SpectralIntegral {
+    /// Over the wavelengths all three of `channel_density`, `illuminant` and
+    /// `proj` cover. A `base_density` shorter than that is ignored.
+    pub fn new(channel_density: &[[f64; 3]], base_density: &[f64], illuminant: &[f64], proj: &[[f64; 3]]) -> Self {
+        let n_wl = channel_density.len().min(illuminant.len()).min(proj.len());
+        let has_base = !base_density.is_empty() && base_density.len() >= n_wl;
+        let mut widest = 0.0f64;
+        let mut finite = true;
+        let coef = (0..n_wl)
+            .map(|w| {
+                let cd = channel_density[w];
+                let base = if has_base { base_density[w] } else { 0.0 };
+                // Such a wavelength's light is NaN for every pixel.
+                if cd.iter().chain([&base, &illuminant[w]]).any(|v| v.is_nan()) {
+                    return [0.0; 6];
+                }
+                let weight = 10f64.powf(-base) * illuminant[w];
+                let k = cd.map(|v| -(v * std::f64::consts::LOG2_10));
+                let weights = proj[w].map(|v| weight * v);
+                let span: f64 = k.iter().map(|v| v.abs()).sum();
+                finite &= span.is_finite() && weights.iter().all(|v| v.is_finite());
+                widest = widest.max(span);
+                [k[0], k[1], k[2], weights[0], weights[1], weights[2]]
+            })
+            .collect();
+        // Up to `limit` the power of two stays within 2^±1000.
+        let limit = if !finite {
+            -1.0
+        } else if widest > 1e-290 {
+            1000.0 / widest
+        } else {
+            1e290
+        };
+        Self {
+            coef,
+            limit,
+            channel_density: channel_density[..n_wl].to_vec(),
+            base_density: if has_base { base_density[..n_wl].to_vec() } else { Vec::new() },
+            illuminant: illuminant[..n_wl].to_vec(),
+            proj: proj[..n_wl].to_vec(),
+        }
+    }
+
+    /// Room for [`Self::integrate`]'s intermediate, one per task.
+    pub fn scratch(&self) -> Vec<[f64; LANES]> {
+        vec![[0.0; LANES]; self.coef.len()]
+    }
+
+    /// The three integrals of each pixel's densities `d`; `t` is from
+    /// [`Self::scratch`].
+    #[inline(always)]
+    pub fn integrate<M: Madd>(&self, d: &Block, t: &mut [[f64; LANES]]) -> Block {
+        const HALF: usize = LANES / 2;
+        // All the powers, then all the sums: one loop doing both runs out of
+        // vector registers, and so do sixteen pixels' sums at once.
+        for (t, k) in t.iter_mut().zip(&self.coef) {
+            for i in 0..LANES {
+                t[i] = exp2_near::<M>(M::f64(d[2][i], k[2], M::f64(d[1][i], k[1], d[0][i] * k[0])));
+            }
+        }
+        let mut out = [[0.0; LANES]; 3];
+        for half in [0, HALF] {
+            let mut sums = [[0.0; HALF]; 3];
+            for (t, k) in t.iter().zip(&self.coef) {
+                let v: &[f64; HALF] = t[half..half + HALF].try_into().unwrap();
+                for (sum, &weight) in sums.iter_mut().zip(&k[3..]) {
+                    for i in 0..HALF {
+                        sum[i] = M::f64(v[i], weight, sum[i]);
+                    }
+                }
+            }
+            for (out, sum) in out.iter_mut().zip(&sums) {
+                out[half..half + HALF].copy_from_slice(sum);
+            }
+        }
+        let mut within = true;
+        for v in d.as_flattened() {
+            within &= v.abs() <= self.limit;
+        }
+        if !within {
+            self.integrate_exact(d, &mut out);
+        }
+        out
+    }
+
+    /// The pixels the polynomial doesn't take (NaN, infinite, far out of
+    /// range), wavelength by wavelength with libm.
+    #[cold]
+    fn integrate_exact(&self, d: &Block, out: &mut Block) {
+        for i in 0..LANES {
+            if (0..3).all(|c| d[c][i].abs() <= self.limit) {
+                continue;
+            }
+            let mut sum = [0.0f64; 3];
+            for (w, cd) in self.channel_density.iter().enumerate() {
+                let mut density = d[0][i] * cd[0] + d[1][i] * cd[1] + d[2][i] * cd[2];
+                if let Some(base) = self.base_density.get(w) {
+                    density += base;
+                }
+                let light = 10f64.powf(-density) * self.illuminant[w];
+                let light = if light.is_nan() { 0.0 } else { light };
+                for (sum, weight) in sum.iter_mut().zip(self.proj[w]) {
+                    *sum += light * weight;
+                }
+            }
+            for c in 0..3 {
+                out[c][i] = sum[c];
+            }
+        }
+    }
+}
+
+/// The printing integral to `log_raw`: normalised, preflash added, as
+/// `log10(max(·, 0) + 1e-10)`.
+#[inline(always)]
+pub fn print_log_block<M: Madd>(raw: &mut Block, factor: f64, preflash: [f64; 3]) {
+    for (v, preflash) in raw.iter_mut().zip(preflash) {
+        for x in v.iter_mut() {
+            *x = (*x * factor + preflash).max(0.0) + 1e-10;
+        }
+        log10_lanes::<M, LANES>(v);
+    }
+}
+
+/// The scanning integral to the XYZ Python passes on,
+/// `10^log10(max(xyz / normalization, 0) + 1e-10)` without the roundtrip,
+/// which gives the same number to the last bit or two.
+#[inline(always)]
+pub fn scan_xyz_block(xyz: &mut Block, inv_normalization: f64) {
+    for x in xyz.as_flattened_mut() {
+        *x = (*x * inv_normalization).max(0.0) + 1e-10;
+    }
+}
+
+/// The CMFs as rows of `[x̄, ȳ, z̄]`, from the f64 constants: the f32 ones
+/// drop about 7 digits a sample.
+pub fn cmf_rows() -> [[f64; 3]; spectral::N_WAVELENGTHS] {
+    std::array::from_fn(|w| [spectral::CMF_X_F64[w], spectral::CMF_Y_F64[w], spectral::CMF_Z_F64[w]])
+}
+
+#[inline(always)]
+fn print_body<M: Madd>(integral: &SpectralIntegral, factor: f64, preflash: [f64; 3], src: &[Scalar], dst: &mut [Scalar]) {
+    let mut scratch = integral.scratch();
+    for (src, dst) in src.chunks(3 * LANES).zip(dst.chunks_mut(3 * LANES)) {
+        let mut d = integral.integrate::<M>(&load_block(src), &mut scratch);
+        print_log_block::<M>(&mut d, factor, preflash);
+        store_block(dst, &d);
+    }
+}
+simd_kernel!(fn print_span(integral: &SpectralIntegral, factor: f64, preflash: [f64; 3], src: &[Scalar], dst: &mut [Scalar]) = print_body);
+
+#[inline(always)]
+fn scan_body<M: Madd>(integral: &SpectralIntegral, inv_normalization: f64, cat: &[[f64; 3]; 3], xyz_to_rgb: &[[f64; 3]; 3], src: &[Scalar], dst: &mut [Scalar]) {
+    let mut scratch = integral.scratch();
+    for (src, dst) in src.chunks(3 * LANES).zip(dst.chunks_mut(3 * LANES)) {
+        let mut d = integral.integrate::<M>(&load_block(src), &mut scratch);
+        scan_xyz_block(&mut d, inv_normalization);
+        // Two matrices in sequence, as `colour.XYZ_to_RGB` applies them.
+        mat3_mul_lanes(cat, &mut d);
+        mat3_mul_lanes(xyz_to_rgb, &mut d);
+        store_block(dst, &d);
+    }
+}
+simd_kernel!(fn scan_span(integral: &SpectralIntegral, inv_normalization: f64, cat: &[[f64; 3]; 3], xyz_to_rgb: &[[f64; 3]; 3], src: &[Scalar], dst: &mut [Scalar]) = scan_body);
 
 pub struct CpuBackend;
 
@@ -181,6 +400,43 @@ impl ComputeBackend for CpuBackend {
         out
     }
 
+    fn print_spectral(
+        &self,
+        density_cmy: &ImageBuf,
+        channel_density: &[[f64; 3]],
+        base_density: &[f64],
+        illuminant: &[f64],
+        sensitivity: &[[f64; 3]],
+        normalization_factor: f64,
+        preflash: [f64; 3],
+    ) -> ImageBuf {
+        let integral = SpectralIntegral::new(channel_density, base_density, illuminant, sensitivity);
+        let mut out = ImageBuf::new(density_cmy.width, density_cmy.height);
+        out.data.par_chunks_mut(SPAN).zip(density_cmy.data.par_chunks(SPAN)).for_each(|(dst, src)| {
+            print_span(&integral, normalization_factor, preflash, src, dst);
+        });
+        out
+    }
+
+    fn scan_spectral(
+        &self,
+        density_cmy: &ImageBuf,
+        channel_density: &[[f64; 3]],
+        base_density: &[f64],
+        illuminant: &[f64],
+        normalization: f64,
+        cat: &[[f64; 3]; 3],
+        xyz_to_rgb: &[[f64; 3]; 3],
+    ) -> ImageBuf {
+        let integral = SpectralIntegral::new(channel_density, base_density, illuminant, &cmf_rows());
+        let inv_normalization = 1.0 / normalization;
+        let mut out = ImageBuf::new(density_cmy.width, density_cmy.height);
+        out.data.par_chunks_mut(SPAN).zip(density_cmy.data.par_chunks(SPAN)).for_each(|(dst, src)| {
+            scan_span(&integral, inv_normalization, cat, xyz_to_rgb, src, dst);
+        });
+        out
+    }
+
     fn name(&self) -> &str {
         "CPU (rayon)"
     }
@@ -266,6 +522,11 @@ fn spectral_to_proj_tiled(
     out
 }
 
+// The three functions below integrate through BLAS, bit for bit what numpy
+// gives. CPU renders use `SpectralIntegral` instead; these remain for numbers
+// GPU users get (the colour reference, the lab scanner's meter, the GPU
+// backends' fallbacks), which must not move.
+
 /// Same spectral-integration core as `scan_spectral_cpu`, but stops at
 /// `log_xyz = log10(max(xyz / normalization, 0) + 1e-10)` — i.e. it
 /// mirrors Python's `cmy_to_log_xyz` *exactly*. Used to build the
@@ -322,8 +583,6 @@ pub fn scan_log_xyz_cpu(
     xyz_flat
 }
 
-/// CPU spectral scanning: density CMY → RGB via 81-wavelength spectral integration.
-/// All inputs are f64 for Python parity. Python: `density_to_light` → einsum CMFs / norm.
 /// CPU spectral scanning: print/film density → final RGB via spectral
 /// integration. BLAS-backed GEMMs for numpy parity (same Accelerate
 /// BLAS that numpy uses on macOS).
@@ -523,6 +782,59 @@ mod tests {
                 (s - decoded).abs() < from_f64(1e-5),
                 "roundtrip failed for {v}: got {decoded}"
             );
+        }
+    }
+
+    /// Densities for `n` pixels, with values past the polynomial's range,
+    /// infinities and NaN among them.
+    fn densities(n: usize) -> ImageBuf {
+        let odd = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e6, -1e6, 0.0, -0.0, 40.0];
+        let data = (0..3 * n)
+            .map(|i| from_f64(if i % 23 == 7 { odd[i / 23 % odd.len()] } else { (i * 37 % 101) as f64 / 33.0 - 0.1 }))
+            .collect();
+        ImageBuf::from_data(n as u32, 1, data)
+    }
+
+    /// The same to rounding: the references sum in BLAS's order.
+    fn assert_close(got: &[Scalar], want: &[Scalar], what: &str) {
+        let tolerance = if size_of::<Scalar>() == 8 { 1e-12 } else { 3e-7 };
+        for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+            let (a, b) = (to_f64(a), to_f64(b));
+            let same = a == b || (a.is_nan() && b.is_nan()) || (a - b).abs() <= tolerance * b.abs().max(1.0);
+            assert!(same, "{what}, value {i}: {a:e} != {b:e}");
+        }
+    }
+
+    #[test]
+    fn the_spectral_kernels_match_the_reference_integration() {
+        use spektrafilm_math::simd::Unfused;
+        let n_wl = spectral::N_WAVELENGTHS;
+        let cd: Vec<[f64; 3]> = (0..n_wl)
+            .map(|w| std::array::from_fn(|c| 0.5 + 0.5 * ((w + 20 * c) as f64 / 13.0).sin()))
+            .collect();
+        let base: Vec<f64> = (0..n_wl).map(|w| 0.05 + w as f64 / 400.0).collect();
+        let light: Vec<f64> = (0..n_wl).map(|w| 1.0 + (w as f64 / 9.0).cos()).collect();
+        let sensitivity: Vec<[f64; 3]> = cd.iter().map(|c| c.map(|v| v * 0.02)).collect();
+        let normalization = light.iter().zip(cmf_rows()).map(|(l, c)| l * c[1]).sum::<f64>();
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let matrix = [[3.24, -1.54, -0.5], [-0.97, 1.88, 0.04], [0.06, -0.2, 1.06]];
+        let preflash = [0.0, 0.01, 0.02];
+        for n in [1, 5, 16, 17, 400] {
+            let img = densities(n);
+            let want = print_spectral_cpu(&img, &cd, &base, &light, &sensitivity, 0.7, preflash);
+            let got = CpuBackend.print_spectral(&img, &cd, &base, &light, &sensitivity, 0.7, preflash);
+            assert_close(&got.data, &want.data, "print");
+            let integral = SpectralIntegral::new(&cd, &base, &light, &sensitivity);
+            let mut unfused = vec![from_f64(0.0); 3 * n];
+            print_body::<Unfused>(&integral, 0.7, preflash, &img.data, &mut unfused);
+            assert_close(&unfused, &want.data, "print, unfused");
+
+            let want = scan_spectral_cpu(&img, &cd, &base, &light, normalization, &identity, &matrix);
+            let got = CpuBackend.scan_spectral(&img, &cd, &base, &light, normalization, &identity, &matrix);
+            assert_close(&got.data, &want.data, "scan");
+            let integral = SpectralIntegral::new(&cd, &base, &light, &cmf_rows());
+            scan_body::<Unfused>(&integral, 1.0 / normalization, &identity, &matrix, &img.data, &mut unfused);
+            assert_close(&unfused, &want.data, "scan, unfused");
         }
     }
 

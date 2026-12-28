@@ -17,5 +17,6 @@ pub mod spectral;
 pub mod stats;
 pub mod tetra3d;
 pub mod vforce;
+pub mod vmath;
 
 pub use precision::Scalar;
