@@ -5,8 +5,9 @@
 //! by the angle being drawn, fitted between the caption's and label's bands
 //! (no zoom); outside the crop it is dimmed (`CROP_SHADE` at 0.6, blended
 //! encoded as Core Animation does), with a white outline, thick corner
-//! brackets, a rule-of-thirds grid while a handle is dragged and a fine 9×9
-//! grid while straightening. The straightening dial takes the label's
+//! brackets, a rule-of-thirds grid while a handle is dragged (View › Guides'
+//! choice instead, all along, when there's one) and a fine 9×9 grid while
+//! straightening. The straightening dial takes the label's
 //! place. The crop panel replaces the inspector. Return applies, Esc
 //! cancels (unless a ratio field has focus).
 //!
@@ -28,6 +29,7 @@ use negs_app::picture::Picture;
 use crate::NegsApp;
 use crate::focus::Stop;
 use crate::color_display::{DisplayColorProfile, bgra_to_render_image, color_manage_srgb_to_bgra, resample_and_color_manage_bgra};
+use crate::guides::{self, Guide};
 use crate::print;
 use crate::sheet::SheetInk;
 use crate::theme_gpui::{GpuiTheme, hex, hex_alpha};
@@ -317,6 +319,7 @@ pub fn paint(
     theme_paper: u32,
     profile: &DisplayColorProfile,
     hot: Option<print::Target>,
+    guide: Guide,
 ) -> Vec<(print::Target, Rect)> {
     let sf = p.window.scale_factor();
     let (frame, scale) = layout(canvas, session);
@@ -332,7 +335,10 @@ pub fn paint(
         });
     }
     let paper = theme_paper;
-    let lines = if session.straightening { 9 } else if session.adjusting { 3 } else { 0 };
+    let lines = if session.straightening { 9 } else if session.adjusting && guide == Guide::None { 3 } else { 0 };
+    if !session.straightening {
+        guides::paint(p.window, c, guide);
+    }
     for i in 1..lines {
         let x = c.x + c.width * i as f64 / lines as f64;
         let y = c.y + c.height * i as f64 / lines as f64;

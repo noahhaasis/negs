@@ -404,9 +404,9 @@ pub fn note_words(app: &NegsApp) -> Option<(bool, String, String)> {
 /// the same image stretches on the GPU instead of spawning resamples every frame.
 pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, in_motion: bool, ink: &SheetInk, highlighter_tokens: &negs_app::theme::Tokens) {
     let sf = p.window.scale_factor().max(1.0) as f64;
-    let (comparison, profile) = {
+    let (comparison, profile, guide) = {
         let app = app_entity.read(p.cx);
-        (app.model.comparison().cloned(), app.canvas.display_profile.clone())
+        (app.model.comparison().cloned(), app.canvas.display_profile.clone(), crate::guides::Guide::from_key(&app.model.prefs.guides))
     };
     let Some(comparison) = comparison else { return };
     let slider = comparison.layout == Layout::Slider;
@@ -484,6 +484,7 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
         if let Some((at, image)) = draw {
             window.with_content_mask(Some(gpui::ContentMask { bounds: print::bounds(clip) }), |window| {
                 let _ = window.paint_image(print::bounds(*at), print::bounds(*at), Corners::default(), image.clone(), 0, false);
+                crate::guides::paint(window, *at, guide);
             });
         }
     };

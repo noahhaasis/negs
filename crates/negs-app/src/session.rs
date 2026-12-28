@@ -299,6 +299,8 @@ pub struct Preferences {
     /// "grey22", …). Old settings files lack it: the sheet nearest the
     /// custom background when that was on, else the theme's own.
     pub viewer_sheet: String,
+    /// View › Guides: the lines over the photograph ("thirds", …), "" none.
+    pub guides: String,
     /// Settings › Look › Viewer › Display profile (`display_profile::Choice`):
     /// "" Automatic, "srgb", or a chosen profile's absolute path.
     pub display_profile: String,
@@ -421,6 +423,7 @@ impl Default for Preferences {
             // A neutral dark grey, near the dark theme's.
             viewer_background: "#242424".into(),
             viewer_sheet: String::new(),
+            guides: String::new(),
             display_profile: String::new(),
             app_theme: String::new(),
             library: Default::default(),
