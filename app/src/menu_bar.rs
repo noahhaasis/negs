@@ -50,6 +50,19 @@ pub struct AltState {
     pub armed: bool,
 }
 
+impl AltState {
+    /// The state once `modifiers` are held, and whether Alt was just pressed
+    /// and released on its own. AltGr is Ctrl and Alt on Windows, which lets
+    /// go of Ctrl first: Alt held a moment longer isn't a press of its own.
+    fn changed(self, modifiers: &gpui::Modifiers) -> (Self, bool) {
+        if !modifiers.alt {
+            return (Self::default(), self.down && self.armed);
+        }
+        let alone = !modifiers.control && !modifiers.shift && !modifiers.platform;
+        (Self { down: true, armed: alone && (self.armed || !self.down) }, false)
+    }
+}
+
 pub enum Act {
     Action(Box<dyn Action>),
     Command(Command),
@@ -261,19 +274,13 @@ pub fn modifiers_changed(app: &mut NegsApp, modifiers: &gpui::Modifiers, window:
         }
         return;
     }
-    let alt_only = modifiers.alt && !modifiers.control && !modifiers.shift && !modifiers.platform;
-    if alt_only && !app.alt.down {
-        app.alt = AltState { down: true, armed: true };
+    let (alt, tapped) = app.alt.changed(modifiers);
+    if (alt.down, alt.armed) != (app.alt.down, app.alt.armed) {
+        app.alt = alt;
         cx.notify();
-    } else if !modifiers.alt && app.alt.down {
-        let armed = app.alt.armed;
-        app.alt = AltState::default();
-        if armed {
-            toggle_focus(app, window, cx);
-        }
-        cx.notify();
-    } else if !alt_only {
-        app.alt.armed = false;
+    }
+    if tapped {
+        toggle_focus(app, window, cx);
     }
 }
 
@@ -721,6 +728,24 @@ mod tests {
         assert_eq!(hint("]"), "]");
         assert_eq!(hint("p"), "P");
         assert_eq!(hint("shift-delete"), "Shift+Del");
+    }
+
+    #[test]
+    fn altgr_let_go_doesnt_open_the_menu_bar() {
+        let alt = gpui::Modifiers { alt: true, ..Default::default() };
+        let altgr = gpui::Modifiers { control: true, alt: true, ..Default::default() };
+        let taps = |held: &[gpui::Modifiers]| {
+            held.iter().fold((AltState::default(), false), |(state, tapped), m| {
+                let (state, now) = state.changed(m);
+                (state, tapped || now)
+            }).1
+        };
+        let none = gpui::Modifiers::default();
+        assert!(taps(&[alt, none]), "Alt on its own");
+        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        assert!(!taps(&[ctrl, altgr, alt, none]), "AltGr, Ctrl let go first");
+        assert!(!taps(&[alt, altgr, alt, none]), "Ctrl pressed while Alt is held");
+        assert!(taps(&[ctrl, altgr, alt, none, alt, none]), "and Alt again after it");
     }
 
     #[test]

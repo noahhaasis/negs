@@ -340,6 +340,13 @@ impl TextBuffer {
     }
 }
 
+/// Whether AltGr typed this key's character. Windows reports it as Ctrl and
+/// Alt, so `{` on a Swedish keyboard would otherwise look like a shortcut.
+pub fn altgr(event: &KeyDownEvent) -> bool {
+    let k = &event.keystroke;
+    event.prefer_character_input && k.modifiers.control && k.modifiers.alt && k.key_char.is_some()
+}
+
 /// Stateful GPUI text input combining a `TextBuffer` with a GPUI `FocusHandle`.
 #[derive(Clone)]
 pub struct InlineTextState {
@@ -415,7 +422,7 @@ impl InlineTextState {
     /// Handles a GPUI `KeyDownEvent`, integrating clipboard Copy/Cut/Paste.
     pub fn handle_key_event(&mut self, event: &KeyDownEvent, cx: &mut App) -> TextInputOutcome {
         let ks = &event.keystroke;
-        let cmd_or_ctrl = ks.modifiers.secondary(cx) || ks.modifiers.control;
+        let cmd_or_ctrl = (ks.modifiers.secondary(cx) || ks.modifiers.control) && !altgr(event);
         let paste_text = if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("v") {
             cx.read_from_clipboard().and_then(|item| item.text())
         } else {
@@ -758,6 +765,21 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn altgr_types_and_ctrl_doesnt() {
+        let event = |key: &'static str, char: Option<&str>, prefer_character_input: bool| KeyDownEvent {
+            keystroke: gpui::Keystroke { key_char: char.map(String::from), ..gpui::Keystroke::parse(key).unwrap() },
+            is_held: false,
+            prefer_character_input,
+        };
+        // AltGr+7 on a Swedish keyboard, AltGr+Q on a German one.
+        assert!(altgr(&event("ctrl-alt-7", Some("{"), true)));
+        assert!(altgr(&event("ctrl-alt-q", Some("@"), true)));
+        assert!(!altgr(&event("ctrl-v", None, false)));
+        assert!(!altgr(&event("ctrl-alt-o", None, false)), "a shortcut that types nothing");
+        assert!(!altgr(&event("7", Some("7"), false)));
+    }
 
     #[test]
     fn text_buffer_insert_backspace_delete_and_cursor_movement() {
