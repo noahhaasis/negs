@@ -8,7 +8,12 @@
 //!   for the developed thumbnail filed under the photograph's key, then the
 //!   last one saved under an older engine (a stand-in, developed again),
 //!   else reads the embedded preview (RAW) or the file
-//!   (`negs_app::thumbnail::read`).
+//!   (`negs_app::thumbnail::read`). The grid asks by the screen, further the
+//!   way it scrolls (`rules::read_order`).
+//! - **Stand-ins**: a card reads about a hundred previews a second, fewer
+//!   than a fling passes. The thread that reads the folder's shapes also
+//!   takes each RAW's small thumbnail (8 KB beside the header), and those
+//!   around the view are kept decoded, shown until the preview is read.
 //! - **Colour**: every thumbnail arrives as sRGB; the worker converts it to
 //!   the window's display (macOS Display P3 / the monitor's ICC profile,
 //!   `color_display::active_display_profile`) and wraps the BGRA8 pixels in
@@ -28,7 +33,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -39,6 +44,7 @@ use negs_app::host;
 use negs_app::icc;
 use negs_app::model::{Model, dirty};
 use negs_app::sheet_rules::{self as rules, Lru, ThumbSize};
+use negs_app::thumbnail::Small;
 use negs_app::{json as js, state};
 use negs_library::Item;
 use serde_json::{Value, json};
@@ -219,7 +225,8 @@ fn make_thumb(mut bgra: Vec<u8>, width: u32, height: u32, stale: bool, cm: Optio
 enum Arrived {
     Edited { item: Item, key: String, thumb: Arc<Thumb>, read: Option<(PathBuf, ThumbSize)>, epoch: u64 },
     Embedded { path: PathBuf, size: ThumbSize, thumb: Option<Arc<Thumb>>, epoch: u64 },
-    Headers { ratios: Vec<(PathBuf, f64)>, edited_ratios: Vec<(Item, String, f64)>, cloud_placeholders: Vec<PathBuf> },
+    Headers { ratios: Vec<(PathBuf, f64)>, edited_ratios: Vec<(Item, String, f64)>, cloud_placeholders: Vec<PathBuf>, smalls: Vec<(PathBuf, Small)> },
+    Small { path: PathBuf, thumb: Option<Arc<Thumb>>, epoch: u64 },
     Developed { item: Item, key: String, thumb: Option<Arc<Thumb>>, found: bool, epoch: u64 },
     /// A cloud-only placeholder file skipped by the background develop worker.
     CloudSkipped { path: PathBuf, key: String },
@@ -379,6 +386,47 @@ struct Queue {
     ready: Condvar,
 }
 
+/// A photograph whose header is to be read.
+struct HeaderTask {
+    path: PathBuf,
+    read_source: bool,
+    edited: Option<(Item, String, Option<String>)>,
+}
+
+/// The headers still to read, by place in the folder, and where the view is:
+/// each batch is the one nearest it then, so a scroll away from where the
+/// folder opened finds its shapes and small thumbnails too.
+struct HeaderPass {
+    tasks: Mutex<Vec<(usize, HeaderTask)>>,
+    centre: AtomicUsize,
+    /// Photographs left whose files aren't read yet, batches under way included.
+    left: AtomicUsize,
+}
+
+/// Threads reading headers: a card answers two askers a little faster.
+const HEADER_READERS: usize = 2;
+
+impl HeaderPass {
+    fn next(&self) -> Vec<HeaderTask> {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let centre = self.centre.load(Ordering::Relaxed);
+        // Farthest first: the nearest come off the end.
+        tasks.sort_by_key(|(i, _)| std::cmp::Reverse((i.abs_diff(centre), *i)));
+        let from = tasks.len().saturating_sub(rules::HEADER_BATCH);
+        tasks.drain(from..).rev().map(|(_, t)| t).collect()
+    }
+}
+
+/// Small thumbnails to decode, nearest the view first.
+#[derive(Default)]
+struct SmallQueue {
+    jobs: Mutex<std::collections::VecDeque<(PathBuf, Arc<Small>)>>,
+    ready: Condvar,
+}
+
+/// The small thumbnails' JPEGs kept at most (some 8,000 photographs').
+const SMALLS_KEPT: usize = 64 << 20;
+
 /// Counters for the bench and the progress log.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
@@ -391,6 +439,13 @@ pub struct Stats {
 pub struct Thumbs {
     embedded: [Lru<PathBuf, Arc<Thumb>>; 3],
     edited: Lru<String, Arc<Thumb>>,
+    /// The cameras' small thumbnails: every RAW's as its JPEG, and those
+    /// around the view decoded, or being decoded.
+    smalls: HashMap<PathBuf, Arc<Small>>,
+    smalls_bytes: usize,
+    small: Lru<PathBuf, Arc<Thumb>>,
+    small_asked: HashSet<PathBuf>,
+    small_queue: Option<Arc<SmallQueue>>,
     /// Each item's most recently shown edited thumbnail, kept across edit saves
     /// until the new key's thumbnail arrives so cropped/rotated/negative frames
     /// never flash back to the raw embedded preview or jump in width.
@@ -401,6 +456,7 @@ pub struct Thumbs {
     /// so rows and frames don't move as they arrive; and those asked for.
     header_ratios: HashMap<PathBuf, f64>,
     headers_asked: HashSet<PathBuf>,
+    header_passes: Vec<Arc<HeaderPass>>,
     reading: HashSet<(PathBuf, ThumbSize)>,
     /// Developed thumbnails' keys looked for on disk already. Without it a
     /// photograph whose embedded preview was read before its key was known
@@ -467,11 +523,17 @@ impl Default for Thumbs {
         };
         Self {
             embedded: [lru(ThumbSize::Strip), lru(ThumbSize::Medium), lru(ThumbSize::Large)],
-            edited: Lru::new(160 << 20, 600),
-            last_edited: Lru::new(160 << 20, 600),
+            edited: Lru::new(EDITED_ROOM.0, EDITED_ROOM.1),
+            smalls: HashMap::new(),
+            smalls_bytes: 0,
+            small: Lru::new(64 << 20, 2000),
+            small_asked: HashSet::new(),
+            small_queue: None,
+            last_edited: Lru::new(EDITED_ROOM.0, EDITED_ROOM.1),
             ratios: HashMap::new(),
             header_ratios: HashMap::new(),
             headers_asked: HashSet::new(),
+            header_passes: vec![],
             reading: HashSet::new(),
             looked_up: HashSet::new(),
             unreadable: HashSet::new(),
@@ -500,6 +562,9 @@ impl Default for Thumbs {
         }
     }
 }
+
+/// The developed thumbnails kept: bytes and count.
+const EDITED_ROOM: (usize, usize) = (160 << 20, 600);
 
 fn slot(size: ThumbSize) -> usize {
     size as usize
@@ -542,13 +607,14 @@ impl Thumbs {
 
     /// The thumbnail to paint for `want` at `size`: its developed one (or the
     /// last developed one shown for this item while a new edit is being filed),
-    /// else its embedded preview at this size or another.
+    /// else its embedded preview at this size or another, else the camera's
+    /// small thumbnail.
     pub fn shown(&self, want: &Want, size: ThumbSize) -> Option<Arc<Thumb>> {
         if let Some(t) = self.edited_for(want) {
             return Some(t.clone());
         }
         let path = &want.item.photo;
-        std::iter::once(size).chain(ThumbSize::ALL).find_map(|s| self.embedded[slot(s)].peek(path)).cloned()
+        std::iter::once(size).chain(ThumbSize::ALL).find_map(|s| self.embedded[slot(s)].peek(path)).or_else(|| self.small.peek(path)).cloned()
     }
 
     /// The photograph's shape as shown: its developed thumbnail's (cropped
@@ -584,6 +650,11 @@ impl Thumbs {
         }
         self.edited.clear();
         self.last_edited.clear();
+        self.small.clear();
+        self.small_asked.clear();
+        if let Some(queue) = &self.small_queue {
+            queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.reading.clear();
         self.looked_up.clear();
         self.filing.clear();
@@ -630,6 +701,11 @@ impl Thumbs {
             self.ratios.clear();
             self.header_ratios.clear();
             self.headers_asked.clear();
+            for pass in self.header_passes.drain(..) {
+                pass.tasks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+            self.smalls.clear();
+            self.smalls_bytes = 0;
             self.edited_ratios.clear();
             self.last_edited_ratios.clear();
             self.edited_headers_asked.clear();
@@ -654,9 +730,20 @@ impl Thumbs {
 
     fn arrived(&mut self, arrived: Arrived) -> (bool, bool) {
         let now = display_epoch();
+        let request_revision = self.request_revision;
         self.revision += 1;
         let (ratios_changed, pump_freed) = match arrived {
-            Arrived::Headers { ratios, edited_ratios, cloud_placeholders } => {
+            Arrived::Headers { ratios, edited_ratios, cloud_placeholders, smalls } => {
+                for (path, small) in smalls {
+                    if self.in_folder(&path) && self.smalls_bytes + small.bytes() <= SMALLS_KEPT {
+                        self.smalls_bytes += small.bytes();
+                        if let Some(old) = self.smalls.insert(path, Arc::new(small)) {
+                            self.smalls_bytes -= old.bytes();
+                        }
+                        // The views ask for those near them (`read_small`).
+                        self.request_revision = request_revision + 1;
+                    }
+                }
                 for p in cloud_placeholders {
                     if self.in_folder(&p) {
                         self.header_cloud.insert(p);
@@ -706,6 +793,23 @@ impl Thumbs {
                 self.stats.read += 1;
                 let changed = self.insert_edited(item, key, thumb);
                 (changed, false)
+            }
+            Arrived::Small { path, thumb, epoch } => {
+                // One converted for another display was asked for anew since.
+                if epoch == now {
+                    self.small_asked.remove(&path);
+                    match thumb {
+                        Some(thumb) if self.in_folder(&path) => {
+                            let bytes = thumb.bytes();
+                            self.small.insert(path, thumb, bytes);
+                        }
+                        Some(_) => {}
+                        None => {
+                            self.smalls.remove(&path);
+                        }
+                    }
+                }
+                (false, false)
             }
             Arrived::Missed { path, size } => {
                 self.reading.remove(&(path, size));
@@ -780,15 +884,12 @@ impl Thumbs {
     /// developed thumbnail header on disk — nearest `centre` first, on a
     /// thread, a batch at a time (`PhotoAspects.read`).
     pub fn read_headers(&mut self, cells: &[crate::strip::Cell], centre: usize) {
-        struct HeaderTask {
-            path: PathBuf,
-            read_source: bool,
-            edited: Option<(Item, String, Option<String>)>,
-        }
         let mut missing: Vec<(usize, HeaderTask)> = Vec::new();
         for (i, c) in cells.iter().enumerate() {
             let path = &c.want.item.photo;
-            let read_source = !self.ratios.contains_key(path) && !self.headers_asked.contains(path);
+            // Its shape may be known from its preview, read first: its small
+            // thumbnail is still wanted for when that has gone.
+            let read_source = !self.headers_asked.contains(path) && !(self.ratios.contains_key(path) && self.smalls.contains_key(path));
             let edited = (c.summary.edited || c.want.item.variant.is_some())
                 .then(|| c.want.key.as_ref())
                 .flatten()
@@ -801,8 +902,7 @@ impl Thumbs {
         if missing.is_empty() {
             return;
         }
-        let order = rules::outward(missing, centre);
-        for task in &order {
+        for (_, task) in &missing {
             if task.read_source {
                 self.headers_asked.insert(task.path.clone());
             }
@@ -810,33 +910,102 @@ impl Thumbs {
                 self.edited_headers_asked.insert(key.clone());
             }
         }
-        let _ = std::thread::Builder::new().name("negs-headers".into()).spawn(move || {
-            negs_app::thumbnail::com_thread();
-            let store = edited_store::thumbnails();
-            for batch in order.chunks(rules::HEADER_BATCH) {
-                let mut ratios = Vec::new();
-                let mut edited_ratios = Vec::new();
-                let mut cloud_placeholders = Vec::new();
-                for task in batch {
-                    if task.read_source {
-                        if negs_app::platform::is_cloud_placeholder(&task.path) {
-                            cloud_placeholders.push(task.path.clone());
-                        } else if let Some(r) = negs_app::thumbnail::header_ratio(&task.path) {
-                            ratios.push((task.path.clone(), r));
+        let left = missing.iter().filter(|(_, t)| t.read_source).count();
+        let pass = Arc::new(HeaderPass { tasks: Mutex::new(missing), centre: AtomicUsize::new(centre), left: AtomicUsize::new(left) });
+        self.header_passes.retain(|p| p.left.load(Ordering::Relaxed) > 0);
+        self.header_passes.push(pass.clone());
+        for _ in 0..HEADER_READERS {
+            let pass = pass.clone();
+            let _ = std::thread::Builder::new().name("negs-headers".into()).spawn(move || {
+                negs_app::thumbnail::com_thread();
+                let store = edited_store::thumbnails();
+                loop {
+                    let batch = pass.next();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let mut ratios = Vec::new();
+                    let mut edited_ratios = Vec::new();
+                    let mut cloud_placeholders = Vec::new();
+                    let mut smalls = Vec::new();
+                    for task in &batch {
+                        if task.read_source {
+                            if negs_app::platform::is_cloud_placeholder(&task.path) {
+                                cloud_placeholders.push(task.path.clone());
+                            } else {
+                                let (ratio, small) = negs_app::thumbnail::header(&task.path);
+                                ratios.extend(ratio.map(|r| (task.path.clone(), r)));
+                                smalls.extend(small.map(|s| (task.path.clone(), s)));
+                            }
+                        }
+                        if let Some((item, key, loose)) = &task.edited {
+                            let found = store.contains(key).then(|| key.clone()).or_else(|| loose.as_deref().and_then(|l| store.previous(l)));
+                            if let Some(found) = found
+                                && let Some(r) = negs_app::thumbnail::header_ratio(&store.path(&found))
+                            {
+                                edited_ratios.push((item.clone(), key.clone(), r));
+                            }
                         }
                     }
-                    if let Some((item, key, loose)) = &task.edited {
-                        let found = store.contains(key).then(|| key.clone()).or_else(|| loose.as_deref().and_then(|l| store.previous(l)));
-                        if let Some(found) = found
-                            && let Some(r) = negs_app::thumbnail::header_ratio(&store.path(&found))
-                        {
-                            edited_ratios.push((item.clone(), key.clone(), r));
-                        }
-                    }
+                    deliver(Arrived::Headers { ratios, edited_ratios, cloud_placeholders, smalls });
+                    pass.left.fetch_sub(batch.iter().filter(|t| t.read_source).count(), Ordering::Relaxed);
                 }
-                deliver(Arrived::Headers { ratios, edited_ratios, cloud_placeholders });
+            });
+        }
+    }
+
+    /// The headers nearest `centre` are read next.
+    pub fn headers_from(&self, centre: usize) {
+        for pass in &self.header_passes {
+            pass.centre.store(centre, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a scroll does better to leave the card to the headers: they
+    /// are still being read, and bring small thumbnails for most
+    /// photographs, a hundred for the time ten previews take.
+    pub fn headers_first(&self) -> bool {
+        let left: usize = self.header_passes.iter().map(|p| p.left.load(Ordering::Relaxed)).sum();
+        left > 0 && self.smalls.len() * 2 > self.headers_asked.len().saturating_sub(left)
+    }
+
+    /// Decodes the small thumbnails of `cells` within `SMALL_REACH` of
+    /// `centre`, nearest first, replacing what was asked before.
+    pub fn read_small(&mut self, cells: &[crate::strip::Cell], centre: usize) {
+        if self.smalls.is_empty() || cells.is_empty() {
+            return;
+        }
+        let queue = self.small_queue.get_or_insert_with(start_small_readers).clone();
+        let mut queued = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for (path, _) in queued.drain(..) {
+            self.small_asked.remove(&path);
+        }
+        let centre = centre.min(cells.len() - 1);
+        let near = |d: usize| [centre.checked_sub(d), Some(centre + d).filter(|&i| d > 0 && i < cells.len())];
+        for index in (0..=rules::SMALL_REACH).flat_map(near).flatten() {
+            let path = &cells[index].want.item.photo;
+            if self.small.contains(path) {
+                self.small.touch(path);
+            } else if let Some(small) = self.smalls.get(path)
+                && self.small_asked.insert(path.clone())
+            {
+                queued.push_back((path.clone(), small.clone()));
             }
-        });
+        }
+        if !queued.is_empty() {
+            queue.ready.notify_all();
+        }
+    }
+
+    /// Room for the `on_screen` photographs of a grid at `size` and those
+    /// read ahead of them, developed or not.
+    pub fn make_room(&mut self, size: ThumbSize, on_screen: usize) {
+        let (bytes, count) = size.cache_room(on_screen);
+        self.embedded[slot(size)].set_limits(bytes, count);
+        let kept = on_screen * size.screens().1;
+        let (bytes, count) = (EDITED_ROOM.0.max(kept * rules::cost(rules::EDITED_LONG_SIDE)), EDITED_ROOM.1.max(kept));
+        self.edited.set_limits(bytes, count);
+        self.last_edited.set_limits(bytes, count);
     }
 
     /// Asks for `wants` at `size`, most wanted first (replacing what was
@@ -857,6 +1026,16 @@ impl Thumbs {
             }
         }
         *queued = kept;
+        // What's wanted goes last from the caches, the most wanted at the end.
+        for want in wants.iter().rev() {
+            for lru in &mut self.embedded {
+                lru.touch(&want.item.photo);
+            }
+            if let Some(key) = &want.key {
+                self.edited.touch(key);
+                self.last_edited.touch(&want.item);
+            }
+        }
         for want in wants {
             let path = &want.item.photo;
             let has_edited = want.key.as_ref().is_some_and(|k| self.edited.contains(k));
@@ -1159,6 +1338,33 @@ fn start_readers() -> Arc<Queue> {
                     jobs.remove(0)
                 };
                 deliver(read_one(job));
+            }
+        });
+    }
+    queue
+}
+
+/// Decoding one takes up to 2 ms where `image` does it (Linux), and a hard
+/// fling passes 600 photographs a second: up to three threads.
+fn start_small_readers() -> Arc<SmallQueue> {
+    let queue = Arc::new(SmallQueue::default());
+    for _ in 0..(machine::cores() / 3).clamp(1, 3) {
+        let jobs = queue.clone();
+        let _ = std::thread::Builder::new().name("negs-smalls".into()).spawn(move || {
+            negs_app::thumbnail::com_thread();
+            loop {
+                let (path, small) = {
+                    let mut waiting = jobs.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        match waiting.pop_front() {
+                            Some(job) => break job,
+                            None => waiting = jobs.ready.wait(waiting).unwrap_or_else(|e| e.into_inner()),
+                        }
+                    }
+                };
+                let (epoch, cm) = display();
+                let thumb = small.decode().and_then(|(bgra, w, h)| make_thumb(bgra, w, h, false, cm.as_deref()));
+                deliver(Arrived::Small { path, thumb, epoch });
             }
         });
     }
@@ -1507,7 +1713,7 @@ mod tests {
         thumbs.drain();
         let wakes = WAKES.load(Ordering::Relaxed);
         let workers: Vec<_> = (0..4)
-            .map(|_| std::thread::spawn(|| (0..50).for_each(|_| deliver(Arrived::Headers { ratios: vec![], edited_ratios: vec![], cloud_placeholders: vec![] }))))
+            .map(|_| std::thread::spawn(|| (0..50).for_each(|_| deliver(Arrived::Headers { ratios: vec![], edited_ratios: vec![], cloud_placeholders: vec![], smalls: vec![] }))))
             .collect();
         workers.into_iter().for_each(|w| w.join().unwrap());
         std::thread::sleep(DELIVERY_WAIT * 4);
@@ -1518,7 +1724,7 @@ mod tests {
         assert!(!thumbs.drain().any);
         // Taken in early (another update drained them): the next result
         // wakes the UI thread again.
-        deliver(Arrived::Headers { ratios: vec![], edited_ratios: vec![], cloud_placeholders: vec![] });
+        deliver(Arrived::Headers { ratios: vec![], edited_ratios: vec![], cloud_placeholders: vec![], smalls: vec![] });
         // The wake thread can be starved on a loaded CI runner: wait for it
         // (up to 5 s) rather than a fixed few delivery waits.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1615,6 +1821,73 @@ mod tests {
         thumbs.busy = 1;
         thumbs.arrived(Arrived::Developed { item, key: "k2".into(), thumb: make_thumb(vec![6; 16], 2, 2, false, None), found: false, epoch: display_epoch() });
         assert!(!thumbs.redo.contains("k2") && thumbs.on_disk.contains("k2"), "developed again");
+    }
+
+    #[test]
+    fn a_small_thumbnail_stands_in_until_the_preview_is_read_and_after_it_goes() {
+        let _serial = serial();
+        let mut thumbs = Thumbs::default();
+        let path = PathBuf::from("/nonexistent/negs-test/DSC_0003.NEF");
+        let want = Want { item: Item::photo(&path), key: None, loose: None };
+        let small = |epoch| Arrived::Small { path: path.clone(), thumb: make_thumb(vec![1; 6 * 4 * 4], 6, 4, false, None), epoch };
+        let ratio_revision = thumbs.ratio_revision;
+        thumbs.arrived(small(display_epoch()));
+        assert_eq!(thumbs.shown(&want, ThumbSize::Medium).map(|t| t.width), Some(6));
+        assert_eq!(thumbs.ratio_revision, ratio_revision, "it says nothing of the photograph's shape");
+        thumbs.read(&[&want], ThumbSize::Medium);
+        assert_eq!(thumbs.outstanding(), 1, "the preview is still read");
+        let preview = make_thumb(vec![2; 12 * 8 * 4], 12, 8, false, None);
+        thumbs.arrived(Arrived::Embedded { path: path.clone(), size: ThumbSize::Medium, thumb: preview, epoch: display_epoch() });
+        assert_eq!(thumbs.shown(&want, ThumbSize::Medium).map(|t| t.width), Some(12), "and shown instead");
+        thumbs.embedded[slot(ThumbSize::Medium)].clear();
+        assert_eq!(thumbs.shown(&want, ThumbSize::Medium).map(|t| t.width), Some(6), "the small one again, not a blank");
+        // Another display: it goes, and one converted for the old one is dropped.
+        let old = display_epoch();
+        thumbs.set_display(None);
+        assert!(thumbs.shown(&want, ThumbSize::Medium).is_none());
+        thumbs.arrived(small(old));
+        assert!(thumbs.shown(&want, ThumbSize::Medium).is_none());
+        thumbs.shutdown();
+    }
+
+    #[test]
+    fn the_header_pass_follows_the_view() {
+        let task = |i: usize| (i, HeaderTask { path: PathBuf::from(format!("{i}")), read_source: true, edited: None });
+        let pass = HeaderPass { tasks: Mutex::new((0..1000).map(task).collect()), centre: AtomicUsize::new(900), left: AtomicUsize::new(1000) };
+        let names = |batch: Vec<HeaderTask>| batch.iter().map(|t| t.path.to_string_lossy().parse::<usize>().unwrap()).collect::<Vec<_>>();
+        let first = names(pass.next());
+        assert_eq!((first[..3].to_vec(), first.len()), (vec![900, 899, 901], rules::HEADER_BATCH));
+        // Flung to the top: what's there comes next, not what's around 900.
+        pass.centre.store(0, Ordering::Relaxed);
+        assert_eq!(names(pass.next()), (0..rules::HEADER_BATCH).collect::<Vec<_>>());
+        let mut read = first.len() + rules::HEADER_BATCH;
+        loop {
+            let batch = pass.next();
+            if batch.is_empty() {
+                break;
+            }
+            read += batch.len();
+        }
+        assert_eq!(read, 1000, "each once");
+    }
+
+    #[test]
+    fn photographs_asked_for_again_outlast_those_that_arrive() {
+        let _serial = serial();
+        let mut thumbs = Thumbs::default();
+        thumbs.embedded[slot(ThumbSize::Medium)].set_limits(usize::MAX, 3);
+        let want = |n: usize| Want { item: Item::photo(PathBuf::from(format!("/nonexistent/negs-test/{n}.NEF"))), key: None, loose: None };
+        let arrive = |thumbs: &mut Thumbs, n: usize| {
+            let thumb = make_thumb(vec![1; 16], 2, 2, false, None);
+            thumbs.arrived(Arrived::Embedded { path: want(n).item.photo.clone(), size: ThumbSize::Medium, thumb, epoch: display_epoch() });
+        };
+        (0..3).for_each(|n| arrive(&mut thumbs, n));
+        // The oldest is on screen; what arrives for further on takes another's place.
+        thumbs.read(&[&want(0)], ThumbSize::Medium);
+        (3..5).for_each(|n| arrive(&mut thumbs, n));
+        assert!(thumbs.shown(&want(0), ThumbSize::Medium).is_some());
+        assert!(thumbs.shown(&want(1), ThumbSize::Medium).is_none());
+        thumbs.shutdown();
     }
 
     #[test]
@@ -1730,7 +2003,7 @@ mod tests {
         let rev0 = thumbs.ratio_revision;
 
         // Header introduces initial ratio: bumps ratio_revision.
-        let (changed, freed) = thumbs.arrived(Arrived::Headers { ratios: vec![(path.clone(), 1.5)], edited_ratios: vec![], cloud_placeholders: vec![] });
+        let (changed, freed) = thumbs.arrived(Arrived::Headers { ratios: vec![(path.clone(), 1.5)], edited_ratios: vec![], cloud_placeholders: vec![], smalls: vec![] });
         assert!(changed && !freed);
         assert_eq!(thumbs.ratio_revision, rev0 + 1);
 
@@ -1846,7 +2119,7 @@ mod tests {
         let cells = crate::strip::cells(&model, &[]);
         let mut thumbs = Thumbs::default();
         let cloud_paths: Vec<PathBuf> = cells.iter().map(|c| c.want.item.photo.clone()).collect();
-        thumbs.arrived(Arrived::Headers { ratios: vec![], edited_ratios: vec![], cloud_placeholders: cloud_paths.clone() });
+        thumbs.arrived(Arrived::Headers { ratios: vec![], edited_ratios: vec![], cloud_placeholders: cloud_paths.clone(), smalls: vec![] });
         assert_eq!(thumbs.header_cloud.len(), 5);
         if model.engine_paths().is_some() {
             thumbs.pump(&mut model, &cells, 0..5, None);
@@ -1899,7 +2172,7 @@ mod tests {
         thumbs.set_folder(Some(folder.clone()));
 
         // Raw 3:2 landscape DSLR scan of a vertical negative (embedded preview is 300×200).
-        thumbs.arrived(Arrived::Headers { ratios: vec![(path.clone(), 1.5)], edited_ratios: vec![], cloud_placeholders: vec![] });
+        thumbs.arrived(Arrived::Headers { ratios: vec![(path.clone(), 1.5)], edited_ratios: vec![], cloud_placeholders: vec![], smalls: vec![] });
         thumbs.arrived(Arrived::Embedded {
             path: path.clone(),
             size: ThumbSize::Strip,
