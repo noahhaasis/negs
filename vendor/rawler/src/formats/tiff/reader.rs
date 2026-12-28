@@ -291,6 +291,11 @@ impl<'a, R: Read + Seek + 'a> EndianReader<'a, R> {
     Ok(self.inner.stream_position().map(|v| v as u32)?)
   }
 
+  /// Negs: the length of the whole file; the position is lost.
+  pub fn length(&mut self) -> Result<u64> {
+    Ok(self.inner.seek(SeekFrom::End(0))?)
+  }
+
   // TODO: try_from?
 
   pub fn goto(&mut self, offset: u32) -> Result<()> {

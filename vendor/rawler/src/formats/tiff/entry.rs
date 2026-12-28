@@ -105,6 +105,11 @@ impl Entry {
       return Err(TiffError::Overflow(format!("Offset {} is invalid for tag 0x{:X}", offset, tag)));
     }
 
+    // Negs: a damaged count may ask for gigabytes; the file has to hold them.
+    if bytesize > 1 << 20 && bytesize as u64 > reader.length()?.saturating_sub(u64::from(base + offset)) {
+      return Err(TiffError::Overflow(format!("Tag 0x{:X} has {} values, more than the file", tag, count)));
+    }
+
     reader.goto(base + offset)?;
     let entry = match typ {
       TYPE_BYTE => {

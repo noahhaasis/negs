@@ -175,8 +175,22 @@ pub fn correct_blacklevel_cfa(raw: &mut [f32], width: usize, _height: usize, bla
   let clip = |v: f32| {
     if v.is_sign_negative() { 0.0 } else { v }
   };
+  // Negs: the last value of an odd line, and an odd last line (rawler left
+  // both unscaled).
+  let last_value = |line: &mut [f32], i: usize| {
+    if let [v] = line.chunks_exact_mut(2).into_remainder() {
+      *v = clip(*v - blacklevel[i]) / max[i];
+    }
+  };
+  let paired = raw.len() - raw.len() % (width * 2);
+  let (pairs, last) = raw.split_at_mut(paired);
+  last.chunks_exact_mut(2).for_each(|a| {
+    a[0] = clip(a[0] - blacklevel[0]) / max[0];
+    a[1] = clip(a[1] - blacklevel[1]) / max[1];
+  });
+  last_value(last, 0);
   // Process two bayer lines at once.
-  raw.par_chunks_exact_mut(width * 2).for_each(|lines| {
+  pairs.par_chunks_exact_mut(width * 2).for_each(|lines| {
     // It's bayer data, so we have two lines for sure.
     let (line0, line1) = lines.split_at_mut(width);
     //line0.array_chunks_mut::<2>().zip(line1.array_chunks_mut::<2>()).for_each(|(a, b)| {
@@ -186,6 +200,8 @@ pub fn correct_blacklevel_cfa(raw: &mut [f32], width: usize, _height: usize, bla
       b[0] = clip(b[0] - blacklevel[2]) / max[2];
       b[1] = clip(b[1] - blacklevel[3]) / max[3];
     });
+    last_value(line0, 0);
+    last_value(line1, 2);
   });
 }
 

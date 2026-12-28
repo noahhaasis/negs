@@ -57,7 +57,12 @@ pub(crate) fn unpack(src: &RawSource, metadata: Metadata) -> Result<Unpacked, ne
     }
     let m = negs_libraw::unpack(src.buf(), Area::Visible)?;
     let orientation = Some(m.orientation);
-    Ok(Unpacked { raw: from_libraw(m), orientation, version })
+    // rawler panics on mosaics it has no demosaic for.
+    let raw = crate::catch_panic(|| Ok(from_libraw(m))).map_err(|e| negs_libraw::Error::Unsupported(format!("LibRaw: {e:#}")))?;
+    if !raw.levels_are_apart() {
+        return Err(negs_libraw::Error::Failed("LibRaw: the white level is not above the black level".into()));
+    }
+    Ok(Unpacked { raw, orientation, version })
 }
 
 /// rawler's metadata-only decode (no sensor data), for a Bayer or X-Trans

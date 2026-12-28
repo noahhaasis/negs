@@ -921,6 +921,8 @@ fn flatten_rgb(pixels: Vec<[f32; 3]>) -> Vec<f32> {
 
 #[cfg(test)]
 mod wb_tests;
+#[cfg(test)]
+mod dng_tests;
 
 #[cfg(test)]
 mod tests {
