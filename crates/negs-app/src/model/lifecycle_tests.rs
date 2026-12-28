@@ -4183,6 +4183,50 @@ lifecycle_test! {
     }
 }
 
+lifecycle_test! {
+    /// A pasted preset link goes through the importer a file does: the same
+    /// checks, names and messages. Copy link makes such a link.
+    fn a_pasted_preset_link_is_imported_as_a_file_is() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let text = r#"{"simulation": {"film_stock": "kodak_portra_400", "print_paper": "kodak_portra_endura"},
+            "couplers": {"langmuir_donor_k_rgb": [Infinity, 1.0, 1.0]}}"#;
+        let link = crate::preset_link::encode("Warm: roll", text).unwrap();
+        for _ in 0..2 {
+            h.edit(|m| m.paste_preset_link(Some(&format!("Try this {link} today"))));
+            h.idle();
+        }
+        let names: Vec<String> = h.model().presets.iter().map(|p| p.name()).collect();
+        assert_eq!(names, ["Warm roll", "Warm roll 2"]);
+        assert_eq!(h.model().status, "Imported 1 preset");
+        assert_eq!(h.model().pane(), crate::model::Pane::Presets);
+        assert!(h.model().notice.is_none(), "{:?}", h.model().notice);
+        let first = h.model().presets[0].clone();
+        assert_eq!(std::fs::read_to_string(&first.path).unwrap(), text);
+
+        // Copy link holds the file as it is, under its name.
+        let copied = h.edit(|m| m.preset_link(&first)).unwrap();
+        let (name, held) = crate::preset_link::decode(crate::preset_link::find(&copied).unwrap()).unwrap();
+        assert_eq!((name.as_str(), held.as_str()), ("Warm roll", text));
+        assert_eq!(h.model().status, "Copied link to “Warm roll”");
+
+        // What the engine refuses, a bad link and no link add nothing.
+        let refused = crate::preset_link::encode("Not one", "[]").unwrap();
+        h.edit(|m| m.paste_preset_link(Some(&refused)));
+        h.idle();
+        let (lead, why) = h.model().notice.take().expect("a notice");
+        assert_eq!(lead, "No presets were imported.");
+        assert!(why.starts_with("Not one: "), "{why}");
+        h.edit(|m| m.paste_preset_link(Some("https://getnegs.com/try/#preset=AQ")));
+        assert_eq!(h.model().notice.take().expect("a notice").1, "This preset link is damaged or incomplete.");
+        for clipboard in [None, Some("some text")] {
+            h.edit(|m| m.paste_preset_link(clipboard));
+            assert_eq!(h.model().notice.take().expect("a notice").0, "There’s no preset link on the clipboard.");
+        }
+        assert_eq!(h.model().presets.len(), 2);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
 // MARK: Stepping through photographs (issue #40)
 
 /// A folder of `count` photographs large enough for a screen frame (4200 ×

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 
 use crate::border::{BorderColor, BorderSettings, BorderStyle};
@@ -19,6 +19,7 @@ use crate::histogram::{Histogram, Waveform};
 use crate::inspector_view;
 use crate::json;
 use crate::picture::Picture;
+use crate::preset_link;
 use crate::preset_sheet::{PresetSheet, SheetInfo};
 use crate::presets::{self, PresetFile, Status as PresetStatus};
 use crate::previews::{self, Previews, Target};
@@ -782,11 +783,44 @@ impl Pane {
 
 /// Files being imported, one engine check at a time.
 struct PresetImport {
-    paths: VecDeque<PathBuf>,
+    sources: VecDeque<PresetSource>,
     /// Dropped between rows: the index to insert the imported presets at.
     position: Option<usize>,
     added: Vec<PathBuf>,
     failures: Vec<String>,
+}
+
+/// Where an imported preset comes from.
+enum PresetSource {
+    File(PathBuf),
+    /// What a pasted preset link holds.
+    Link { name: String, text: String },
+}
+
+impl PresetSource {
+    /// What a failure calls it.
+    fn label(&self) -> String {
+        match self {
+            Self::File(path) => file_name(path),
+            Self::Link { name, .. } => name.clone(),
+        }
+    }
+
+    /// Its preset name and bytes, within the size limit.
+    fn read(self) -> Result<(String, Vec<u8>)> {
+        match self {
+            Self::File(path) => {
+                let data = presets::read_file(&path)?;
+                Ok((presets::name::from_file_name(&path.file_stem().unwrap_or_default().to_string_lossy()), data))
+            }
+            Self::Link { name, text } => {
+                if text.len() as u64 > presets::MAX_FILE_SIZE {
+                    bail!("The file is too large to be a preset.");
+                }
+                Ok((name, text.into_bytes()))
+            }
+        }
+    }
 }
 
 impl Model {
@@ -2218,31 +2252,68 @@ impl Model {
             return;
         }
         self.show_pane(Pane::Presets);
-        self.import_next(PresetImport { paths: paths.into(), position, added: vec![], failures: vec![] });
+        self.import_next(PresetImport { sources: paths.into_iter().map(PresetSource::File).collect(), position, added: vec![], failures: vec![] });
+    }
+
+    /// Paste preset link: the preset in the link in `clipboard`, imported as a
+    /// file is, or a notice saying why not.
+    pub fn paste_preset_link(&mut self, clipboard: Option<&str>) {
+        if !self.can_change_presets() {
+            return;
+        }
+        self.show_pane(Pane::Presets);
+        let (lead, why) = match clipboard.and_then(preset_link::find).map(preset_link::decode) {
+            Some(Ok((name, text))) => {
+                let source = PresetSource::Link { name, text };
+                return self.import_next(PresetImport { sources: [source].into(), position: None, added: vec![], failures: vec![] });
+            }
+            Some(Err(error)) => ("No presets were imported.", format!("{error:#}")),
+            None => ("There’s no preset link on the clipboard.", "Copy a preset link, then paste it again.".to_string()),
+        };
+        self.notice = Some((lead.into(), why));
+        self.mark(dirty::ERROR);
+    }
+
+    /// Copy link: the link that holds `preset`, to put on the clipboard. None,
+    /// with the reason reported, if it has none.
+    pub fn preset_link(&mut self, preset: &PresetFile) -> Option<String> {
+        let link = self.preset_library.read(preset).and_then(|data| preset_link::encode(&preset.name(), &presets::text(&data)?));
+        match link {
+            Ok(link) => {
+                self.status = format!("Copied link to “{}”", preset.name());
+                self.mark(dirty::STATUS);
+                Some(link)
+            }
+            Err(error) => {
+                self.report(&error);
+                self.refresh_presets();
+                None
+            }
+        }
     }
 
     fn import_next(&mut self, mut job: PresetImport) {
-        while let Some(path) = job.paths.pop_front() {
-            let read = presets::read_file(&path).and_then(|data| Ok((presets::text(&data)?, data)));
+        while let Some(source) = job.sources.pop_front() {
+            let label = source.label();
+            let read = source.read().and_then(|(name, data)| Ok((presets::text(&data)?, name, data)));
             match (read, self.engine.clone()) {
-                (Ok(_), None) => job.failures.push(format!("{}: {}", file_name(&path), engine::STOPPED)),
-                (Ok((text, data)), Some(engine)) => {
+                (Ok(_), None) => job.failures.push(format!("{label}: {}", engine::STOPPED)),
+                (Ok((text, name, data)), Some(engine)) => {
                     engine.request(json!({"command": "preset_import", "text": text}), engine::timeout_for("preset_import"), move |result| {
-                        host::post(move |model: &mut Model| model.import_checked(job, path, data, result));
+                        host::post(move |model: &mut Model| model.import_checked(job, label, name, data, result));
                     });
                     return;
                 }
-                (Err(error), _) => job.failures.push(format!("{}: {error:#}", file_name(&path))),
+                (Err(error), _) => job.failures.push(format!("{label}: {error:#}")),
             }
         }
         self.finish_import(job);
     }
 
-    fn import_checked(&mut self, mut job: PresetImport, path: PathBuf, data: Vec<u8>, result: Result<(u64, Value)>) {
-        let name = presets::name::from_file_name(&path.file_stem().unwrap_or_default().to_string_lossy());
+    fn import_checked(&mut self, mut job: PresetImport, label: String, name: String, data: Vec<u8>, result: Result<(u64, Value)>) {
         match result.and_then(|_| self.preset_library.add(&data, &name)) {
             Ok(file) => job.added.push(file.path),
-            Err(error) => job.failures.push(format!("{}: {error:#}", file_name(&path))),
+            Err(error) => job.failures.push(format!("{label}: {error:#}")),
         }
         self.import_next(job);
     }
@@ -6259,9 +6330,10 @@ mod preset_tests {
         std::fs::write(&outside, br#"{"simulation": {"film_stock": "kodak_unknown"}}"#).unwrap();
         let text = presets::text(&std::fs::read(&outside).unwrap()).unwrap();
         let result = ask(&live.engine, json!({"command": "preset_import", "text": text}));
-        let job = PresetImport { paths: VecDeque::new(), position: None, added: vec![], failures: vec![] };
+        let job = PresetImport { sources: VecDeque::new(), position: None, added: vec![], failures: vec![] };
         live.model.engine = None;
-        live.model.import_checked(job, outside.clone(), text.into_bytes(), result.map(|v| (0, v)));
+        let label = file_name(&outside);
+        live.model.import_checked(job, label, "Refused".into(), text.into_bytes(), result.map(|v| (0, v)));
         let _ = std::fs::remove_file(&outside);
         let (message, reasons) = live.model.notice.take().unwrap_or_default();
         assert_eq!(message, "No presets were imported.");
