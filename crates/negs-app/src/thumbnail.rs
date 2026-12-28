@@ -693,7 +693,8 @@ pub fn raw_preview(path: &Path, max_pixels: u32) -> Result<Decoded> {
                 serde_json::json!({"fast": true, "find_ms": ms(found), "decode_ms": ms(started.elapsed() - found), "preview": [jpeg.width, jpeg.height], "ok": decoded.is_ok()})
             });
             if let Ok(decoded) = decoded {
-                return Ok(Decoded { full: Size::new(decoded.width as f64, decoded.height as f64), ..decoded });
+                let whole = open.previews().largest().unwrap_or(jpeg);
+                return Ok(Decoded { full: upright((whole.width, whole.height), (decoded.width, decoded.height)), ..decoded });
             }
         }
     }
@@ -743,7 +744,14 @@ fn rawler_preview_unguarded(path: &Path, max_pixels: u32) -> Result<Decoded> {
     if width == 0 || height == 0 {
         bail!("Empty preview");
     }
-    Ok(Decoded { rgba: rgba.into_raw(), width, height, full: Size::new(width as f64, height as f64) })
+    Ok(Decoded { rgba: rgba.into_raw(), width, height, full: upright((pw, ph), (width, height)) })
+}
+
+/// A preview's size turned as its picture `shown` is.
+fn upright(size: (u32, u32), shown: (u32, u32)) -> Size {
+    let turned = (size.0 > size.1) != (shown.0 > shown.1);
+    let (width, height) = if turned { (size.1, size.0) } else { size };
+    Size::new(width as f64, height as f64)
 }
 
 /// The photograph at once, laid out at its full size so the canvas doesn't
@@ -756,8 +764,19 @@ pub fn placeholder(path: &Path) -> Option<(Picture, Size)> {
 /// `placeholder`'s RGBA pixels, kept on the CPU (Compare's stand-in).
 pub fn placeholder_pixels(path: &Path) -> Option<(Vec<u8>, u32, u32, Size)> {
     com_thread();
-    let decoded = if is_raw(path) { raw_preview(path, 2048).ok()? } else { decode_file(path, 2048, false).ok()? };
-    Some((decoded.rgba, decoded.width, decoded.height, decoded.full))
+    let raw = is_raw(path);
+    let decoded = if raw { raw_preview(path, 2048).ok()? } else { decode_file(path, 2048, false).ok()? };
+    let full = if raw { Size::new(decoded.width as f64, decoded.height as f64) } else { decoded.full };
+    Some((decoded.rgba, decoded.width, decoded.height, full))
+}
+
+/// The camera's own picture for a photograph without a film, `pixels` on
+/// its long side at most, and its whole size: a RAW's largest embedded
+/// preview, the file itself otherwise.
+pub fn camera_picture(path: &Path, pixels: u32) -> Option<(Picture, Size)> {
+    com_thread();
+    let decoded = if is_raw(path) { raw_preview(path, pixels).ok()? } else { decode_file(path, pixels, false).ok()? };
+    Some((Picture::new(decoded.rgba, decoded.width, decoded.height), decoded.full))
 }
 
 /// Show Original for JPEG, PNG and TIFF: the file itself with its colour

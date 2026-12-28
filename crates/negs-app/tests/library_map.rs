@@ -46,7 +46,7 @@ fn stocks() -> Vec<Stock> {
 
 fn defaults() -> EditDefaults {
     let base = EditDefaults::for_table(&table(LATEST_DEFAULTS));
-    edit_defaults(&base, &catalog_defaults(), &[], &stocks(), (None, None), true)
+    edit_defaults(&base, &catalog_defaults(), &[], &stocks(), (None, None), false, true)
 }
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -192,13 +192,13 @@ fn editor_state_maps_there_and_back_unchanged() {
 #[test]
 fn new_photographs_take_the_settings_stocks_or_the_tables() {
     let base = EditDefaults::for_table(&table(LATEST_DEFAULTS));
-    let d = edit_defaults(&base, &catalog_defaults(), &[], &stocks(), (Some("fujifilm_provia_100f"), Some("gone_paper")), false);
+    let d = edit_defaults(&base, &catalog_defaults(), &[], &stocks(), (Some("fujifilm_provia_100f"), Some("gone_paper")), false, false);
     assert_eq!((d.new_photo_film.as_str(), d.new_photo_paper.as_str()), ("fujifilm_provia_100f", "kodak_portra_endura"));
     assert_eq!(d.films.get("fujifilm_provia_100f"), Some(&true));
     assert!(!d.match_new_photos);
     let plain = d.plain_state();
     assert_eq!(plain.params.at("io.scan_film"), &Json::Bool(true), "a slide film scans directly");
-    let none = edit_defaults(&base, &catalog_defaults(), &[], &[], (None, None), true);
+    let none = edit_defaults(&base, &catalog_defaults(), &[], &[], (None, None), false, true);
     assert_eq!(none.new_photo_film, base.table_film);
     // Neither the choice nor the table's in the catalog: its first, by id.
     let first_film = stocks().iter().filter(|s| !s.paper).map(|s| s.id.clone()).min().unwrap();
@@ -278,7 +278,7 @@ fn defaults_read_from_the_catalogs_text_are_the_tables() {
     assert_eq!(catalog.changes_from(&t.params), None);
 
     let base = EditDefaults::for_table(&t);
-    let defaults = edit_defaults(&base, &parsed, &[], &stocks(), (None, None), true);
+    let defaults = edit_defaults(&base, &parsed, &[], &stocks(), (None, None), false, true);
     let mut fresh = negs_library::EditState::from_table(&t);
     fresh.params = defaults.params.clone();
     let mut win = from_library(&fresh, false).unwrap();

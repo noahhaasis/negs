@@ -18,8 +18,9 @@ impl Model {
     /// The film's or the output/paper tray can open whenever tiles are on,
     /// a photograph is open and not being cropped (lab scanners live in the
     /// output tray alongside papers).
-    pub fn can_open_tray(&self, _paper: bool) -> bool {
-        self.prefs.previews && self.source.is_some() && self.has_catalog() && !self.cropping()
+    /// The output waits for a film.
+    pub fn can_open_tray(&self, paper: bool) -> bool {
+        self.prefs.previews && !(paper && self.state.undeveloped) && self.source.is_some() && self.has_catalog() && !self.cropping()
     }
 
     /// The open tray, film (false) or paper (true), while its tiles are on
@@ -52,7 +53,8 @@ impl Model {
 
     /// The tile the tray rings: for output (`paper == true`), the active lab
     /// scanner, Raw negative, or paper stock; for film, Your negative while
-    /// read as one, else the film (or the film it's read as).
+    /// read as one, else the film (or the film it's read as). None ("")
+    /// before there's a film.
     pub fn tray_current(&self, paper: bool, read_as: bool) -> String {
         if paper {
             if state::lab_scan_active(&self.state.params) {
@@ -62,6 +64,8 @@ impl Model {
             } else {
                 self.state.paper.clone()
             }
+        } else if self.state.undeveloped {
+            String::new()
         } else if self.is_negative() && !read_as {
             crate::negative::STOCK_ID.into()
         } else {
@@ -253,6 +257,9 @@ impl Model {
         let current = self.tray_current(tray.paper, tray.read_as);
         if tray.before_id == crate::negative::STOCK_ID {
             return tray.tried(&current).then(|| crate::negative::NAME.into());
+        }
+        if tray.before_id.is_empty() {
+            return tray.tried(&current).then(|| super::NO_FILM.to_lowercase());
         }
         if let Some(name) = rules::scanner_tile_name(&tray.before_id) {
             return tray.tried(&current).then(|| name.into());

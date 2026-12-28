@@ -178,7 +178,7 @@ impl Model {
 
     /// Nothing develops ahead while this photograph is worked on or passed.
     fn may_develop_ahead(&self) -> bool {
-        let shown = self.shows_exact_screen() || self.image.is_some();
+        let shown = self.shows_exact_screen() || self.image.is_some() || self.shows_camera_picture();
         shown
             && self.ready
             && !self.closing
@@ -448,6 +448,9 @@ impl Model {
     /// Whether the canvas shows the photograph larger than fits: its whole
     /// develop then doesn't wait for the next photograph's.
     pub fn set_zoomed(&mut self, zoomed: bool) {
+        if zoomed {
+            self.sharpen_camera_picture();
+        }
         if std::mem::replace(&mut self.ahead.zoomed, zoomed) != zoomed && zoomed {
             self.develop_when_due();
         }
@@ -457,6 +460,17 @@ impl Model {
     /// own screen frame shows or is being read.
     pub(super) fn hold_opened(&mut self, ready: bool, flipping: bool) {
         self.ahead.passing = flipping;
+        // Nothing of it is developed; photographs near it that were edited are.
+        if self.state.undeveloped {
+            let generation = self.source_generation;
+            host::after(FLIP, move |model: &mut Model| {
+                if generation == model.source_generation {
+                    model.ahead.passing = false;
+                    model.pump_ahead();
+                }
+            });
+            return;
+        }
         let awaited = self.screen_key.as_ref().is_some_and(|key| self.ahead.develops(key));
         // Another developed ahead stops at its next step: this one needs the
         // machine.

@@ -54,6 +54,11 @@ pub struct EditState {
     /// photograph's own and never in a preset; copied only when Copy Edits
     /// Choosing… is asked to.
     pub dodge_burn: Vec<Json>,
+    /// Without a film, as Settings › New photographs › Film: None opens a
+    /// photograph: it shows the camera's own picture, and `film` and `paper`
+    /// only hold a place. Never stored: a photograph is edited by choosing
+    /// its film, and one without a film has no edits.
+    pub undeveloped: bool,
 }
 
 impl EditState {
@@ -69,6 +74,7 @@ impl EditState {
             roll: None,
             repairs: Vec::new(),
             dodge_burn: Vec::new(),
+            undeveloped: false,
         }
     }
 
@@ -85,6 +91,7 @@ impl EditState {
             roll: None,
             repairs: Vec::new(),
             dodge_burn: Vec::new(),
+            undeveloped: false,
         }
     }
 
@@ -330,7 +337,7 @@ pub fn decode_edits(edits: &Json, table: &DefaultsTable) -> Result<SavedEdits, P
         Some(Json::Array(items)) if items.iter().all(is_adjustment) => items.clone(),
         Some(_) => return Err(unreadable("dodging and burning")),
     };
-    let state = EditState { film, paper, params, crop, border, brightness_match, roll, repairs, dodge_burn };
+    let state = EditState { film, paper, params, crop, border, brightness_match, roll, repairs, dodge_burn, undeveloped: false };
     if !validate(&state) {
         return Err(unreadable("edits out of range"));
     }
@@ -433,6 +440,7 @@ impl EditGroup {
             merged.film = source.film.clone();
             merged.paper = source.paper.clone();
             merged.roll = source.roll.clone();
+            merged.undeveloped = source.undeveloped;
         }
         if groups.contains(&EditGroup::Border) {
             merged.border = source.border.clone();
@@ -499,6 +507,8 @@ pub struct EditDefaults {
     /// Settings › New photographs.
     pub new_photo_film: String,
     pub new_photo_paper: String,
+    /// Its film is None: a new photograph has none until one is chosen.
+    pub without_film: bool,
     /// Settings › Match camera brightness for new photographs.
     pub match_new_photos: bool,
 }
@@ -518,6 +528,7 @@ impl EditDefaults {
             table_paper: table.paper.clone(),
             new_photo_film: table.film.clone(),
             new_photo_paper: table.paper.clone(),
+            without_film: false,
             match_new_photos: false,
         }
     }
@@ -557,6 +568,7 @@ impl EditDefaults {
         next.roll = None;
         next.repairs = Vec::new();
         next.dodge_burn = Vec::new();
+        next.undeveloped = self.without_film;
         next
     }
 
@@ -601,9 +613,10 @@ impl EditDefaults {
     /// After pasting `groups` from a photograph without edits: `pasted` has
     /// none either when everything else is as a photograph without edits
     /// has it. The film and paper must be among `groups`, since a film kept
-    /// in a sidecar is an edit, whichever it is (`holdsNoEdits`).
+    /// in a sidecar is an edit, whichever it is (`holdsNoEdits`). While new
+    /// photographs have no film, any film is one.
     pub fn holds_no_edits(&self, pasted: &EditState, groups: &BTreeSet<EditGroup>) -> bool {
-        if !groups.contains(&EditGroup::FilmAndPaper) {
+        if self.without_film || !groups.contains(&EditGroup::FilmAndPaper) {
             return false;
         }
         pasted.user_edits() == EditGroup::merge(groups, pasted, &self.plain_state()).user_edits()

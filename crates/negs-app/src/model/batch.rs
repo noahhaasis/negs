@@ -87,8 +87,24 @@ impl Model {
     }
 
     /// What Export acts on: the grid's selection, else the open photograph.
+    /// Those without a film stay out (`export_left_out`).
     pub fn export_targets(&self) -> Vec<negs_library::Item> {
-        self.rating_targets()
+        self.with_film(self.rating_targets())
+    }
+
+    fn with_film(&self, mut items: Vec<negs_library::Item>) -> Vec<negs_library::Item> {
+        items.retain(|i| self.has_film(i));
+        items
+    }
+
+    /// How many of what Export acts on stay out, for want of a film.
+    pub fn export_left_out(&self) -> usize {
+        self.rating_targets().iter().filter(|i| !self.has_film(i)).count()
+    }
+
+    /// The same of the contact sheet.
+    pub fn sheet_left_out(&self) -> usize {
+        self.sheet_candidates().iter().filter(|i| !self.has_film(i)).count()
     }
 
     /// Export is a single export: the edit view's photograph, or the open
@@ -125,8 +141,12 @@ impl Model {
 
     /// What a contact sheet shows: the grid's selection, if it's more than
     /// one photograph, else every photograph the filter shows, in the
-    /// grid's order.
+    /// grid's order. Those without a film stay out.
     pub fn sheet_targets(&self) -> Vec<negs_library::Item> {
+        self.with_film(self.sheet_candidates())
+    }
+
+    fn sheet_candidates(&self) -> Vec<negs_library::Item> {
         let chosen = self.rating_targets();
         if chosen.len() > 1 { chosen } else { self.shown_items() }
     }
@@ -257,10 +277,11 @@ impl Model {
     }
 
     fn start_export_batch(&mut self, targets: &[negs_library::Item], folder: PathBuf, options: Options, named: Option<String>) -> bool {
+        let targets = self.with_film(targets.to_vec());
         if !self.can_start_batch() || targets.is_empty() {
             return false;
         }
-        let mut items = self.batch_items(targets, &options);
+        let mut items = self.batch_items(&targets, &options);
         if let (Some(named), [item]) = (named, items.as_mut_slice()) {
             item.file_name = named;
         }

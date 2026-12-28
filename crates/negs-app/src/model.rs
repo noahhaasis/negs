@@ -38,12 +38,14 @@ static BRIGHTNESS_SOLVE_PANIC_ONCE: std::sync::atomic::AtomicBool = std::sync::a
 // The library: sidecars, ratings, flags and per-photograph edits.
 mod ahead;
 mod batch;
+mod camera_picture;
 mod first_view;
 mod library;
 pub mod lightroom;
 pub mod library_map;
 mod recycle_bin;
 mod transfer;
+pub use camera_picture::NO_FILM;
 pub use library::Shelf;
 pub use library_map::{LibraryKey, LibraryPreferences, Step};
 
@@ -515,6 +517,13 @@ pub struct Model {
     pub image: Option<Picture>,
     /// The unprocessed photograph, shown while the first render develops.
     pub placeholder: Option<Picture>,
+    /// The camera's picture a photograph without a film showed, and the size
+    /// it's laid out at: back at once when its film is taken back.
+    camera_picture: Option<(Picture, Size)>,
+    /// The photograph whose camera picture was read whole (`source_generation`).
+    sharpened: Option<u64>,
+    /// The photograph the helper decoded last for its films' tiles.
+    decoded: Option<u64>,
     /// The photograph's developed thumbnail, shown as it opens until the
     /// kept develop or the camera's preview is read (`standIn`): cropped,
     /// turned and bordered already.
@@ -799,6 +808,9 @@ impl Model {
             source: None,
             image: None,
             placeholder: None,
+            camera_picture: None,
+            sharpened: None,
+            decoded: None,
             stand_in: None,
             placeholder_exact: false,
             as_opened: false,
@@ -1067,6 +1079,9 @@ impl Model {
             .collect()
     }
     pub fn film_name(&self) -> String {
+        if self.state.undeveloped {
+            return NO_FILM.into();
+        }
         self.stocks.iter().find(|s| !s.paper && s.id == self.state.film).map_or_else(|| self.state.film.clone(), |s| s.name.clone())
     }
     pub fn paper_name(&self) -> String {
@@ -1079,13 +1094,13 @@ impl Model {
         self.preview_current && self.image.is_some() && !self.rendering && !self.saving && !self.cropping() && !self.browsing()
     }
     pub fn can_export(&self) -> bool {
-        self.source.is_some() && self.ready && !self.exporting && !self.saving && !self.cropping() && !self.moving() && !self.browsing()
+        self.source.is_some() && !self.state.undeveloped && self.ready && !self.exporting && !self.saving && !self.cropping() && !self.moving() && !self.browsing()
     }
     pub fn can_export_lut(&self) -> bool {
-        self.has_catalog() && self.engine.is_some() && !self.saving && !self.exporting && !self.cropping() && !self.moving() && !self.browsing()
+        self.has_catalog() && self.engine.is_some() && !self.state.undeveloped && !self.saving && !self.exporting && !self.cropping() && !self.moving() && !self.browsing()
     }
     pub fn can_balance_print(&self) -> bool {
-        self.has_catalog() && self.engine.is_some() && !self.balancing_print && !self.cropping() && !self.browsing() && !(self.is_negative() && self.negative_busy()) && !json::boolean(self.value("io.scan_film"))
+        self.has_catalog() && self.engine.is_some() && !self.state.undeveloped && !self.balancing_print && !self.cropping() && !self.browsing() && !(self.is_negative() && self.negative_busy()) && !json::boolean(self.value("io.scan_film"))
     }
     pub fn can_show_original(&self) -> bool {
         self.image.is_some() && !self.cropping() && !self.browsing()
@@ -1714,6 +1729,10 @@ impl Model {
         if next == self.state || self.browsing() {
             return;
         }
+        // Without a film, only a film can be chosen.
+        if self.state.undeveloped && next.undeveloped {
+            return;
+        }
         // Any other edit keeps the stock being tried and closes the tray, so
         // the visit stays one undo step before it.
         self.end_tray(true);
@@ -1748,8 +1767,14 @@ impl Model {
             }
         }
         self.mark(dirty::INSPECTOR | dirty::CANVAS | dirty::CHROME | if structure { dirty::STRUCTURE } else { 0 });
+        if self.state.undeveloped && !old.undeveloped {
+            self.drop_develop();
+        }
         if render {
             self.changed();
+        }
+        if old.undeveloped && !self.state.undeveloped {
+            self.first_film();
         }
         self.reconcile_brightness_match();
         self.release_held();
@@ -1905,7 +1930,10 @@ impl Model {
     // MARK: Presets
 
     pub fn pane(&self) -> Pane {
-        [Pane::Presets, Pane::Retouch].into_iter().find(|p| self.prefs.inspector_pane == p.key()).unwrap_or(Pane::Adjustments)
+        let pane = [Pane::Presets, Pane::Retouch].into_iter().find(|p| self.prefs.inspector_pane == p.key()).unwrap_or(Pane::Adjustments);
+        // Retouching waits for a film; its panel is back with the next
+        // photograph that has one.
+        if pane == Pane::Retouch && self.state.undeveloped { Pane::Adjustments } else { pane }
     }
 
     /// The toolbar's Adjustments and Presets buttons: show that panel, or
@@ -1933,6 +1961,9 @@ impl Model {
     /// Shows a panel, remembered across launches. Opening Presets lists the
     /// folder again, so files copied in by hand appear.
     pub fn show_pane(&mut self, pane: Pane) {
+        if pane == Pane::Retouch && self.state.undeveloped {
+            return;
+        }
         let opening = !self.inspector_visible || self.pane() != pane;
         self.inspector_visible = true;
         if self.pane() != pane {
@@ -2078,6 +2109,7 @@ impl Model {
         let mut next = self.state.clone();
         next.film = film;
         next.paper = paper;
+        next.undeveloped = false;
         next.params = result["params"].clone();
         if let Ok(border) = serde_json::from_value(result["border"].clone()) {
             next.border = border;
@@ -2095,7 +2127,7 @@ impl Model {
     /// Opens the sheet that saves the settings as they are now as a preset,
     /// with a name suggested after the film.
     pub fn new_preset(&mut self) {
-        if !self.can_change_presets() || self.preset_sheet.is_some() {
+        if !self.can_change_presets() || self.state.undeveloped || self.preset_sheet.is_some() {
             return;
         }
         self.show_pane(Pane::Presets);
@@ -2405,7 +2437,8 @@ impl Model {
         let screen_on_disk = screen.is_none() && !at_launch && kept_key.as_ref().is_some_and(|(key, _)| crate::edited_store::renders().contains(key));
         // Developed before by an older engine, it opens on that.
         let kept_before = || kept_key.as_ref().and_then(|(_, loose)| loose.as_ref()).is_some_and(|loose| crate::edited_store::renders().previous(loose).is_some());
-        let first_view = !at_launch && screen.is_none() && !screen_on_disk && self.has_first_view(&path) && !kept_before();
+        let without_film = session.as_ref().map_or(self.new_photos_without_film(), |s| s.state.undeveloped);
+        let first_view = !at_launch && !without_film && screen.is_none() && !screen_on_disk && self.has_first_view(&path) && !kept_before();
         self.first_view_shown = false;
         let flipping = !at_launch && self.opened.replace(Instant::now()).is_some_and(|last| last.elapsed() < ahead::FLIP);
         self.ahead.paused = false;
@@ -2417,6 +2450,7 @@ impl Model {
         self.image = None;
         self.shown_frame = None;
         self.placeholder = None;
+        self.camera_picture = None;
         self.source_size = (0, 0);
         self.working_size = Size::ZERO;
         self.preview_scale = 1.0;
@@ -2506,6 +2540,7 @@ impl Model {
             self.state.repairs.clear();
             self.state.dodge_burn.clear();
             self.state.brightness_match = self.new_match();
+            self.state.undeveloped = self.new_photos_without_film();
             if !self.prefs.fresh_edits {
                 let (low, high) = state::PREP_EXPOSURE_RANGE;
                 json::set(&mut self.state.params, state::PREP_EXPOSURE, json::num(previous_offset.clamp(low, high)));
@@ -2579,7 +2614,9 @@ impl Model {
         };
         // Only the photograph a launch restores can be in it; reading it for
         // another would wait behind the last one's save.
-        if at_launch && let Some(paths) = self.paths.clone() {
+        if self.state.undeveloped {
+            self.load_camera_picture(camera_picture::PIXELS);
+        } else if at_launch && let Some(paths) = self.paths.clone() {
             let expected = state.rendered();
             self.preview_cache.load(self.source.clone().unwrap(), state, paths, move |frame| {
                 if let Some(frame) = frame {
@@ -2679,9 +2716,9 @@ impl Model {
         let look = match library.look(&item) {
             Some(look) => look,
             None if !library.open_edited()
-                && library.state().is_some_and(|s| negs_library::thumbnail::unedited_look(s) == library.unedited_look()) =>
+                && library.state().is_some_and(|s| Some(negs_library::thumbnail::unedited_look(s).as_str()) == library.unedited_look()) =>
             {
-                library.unedited_look()
+                library.unedited_look()?
             }
             None => return None,
         };
@@ -2705,14 +2742,8 @@ impl Model {
     fn filed_key(&self, store: &crate::edited_store::Store, item: &negs_library::Item) -> Option<(String, Option<String>)> {
         let library = self.shelf.library.as_ref()?;
         let file = library.file(item)?;
-        let unedited;
-        let look = match library.look(item) {
-            Some(look) => look,
-            None => {
-                unedited = negs_library::thumbnail::unedited_look(&library.unedited_state());
-                &unedited
-            }
-        };
+        // Without edits and without a film there's no develop to file.
+        let look = library.look(item).or(library.unedited_look())?;
         let key = store.key(file, item, look)?;
         Some((key, crate::edited_store::Store::loose_key(file, item, look)))
     }
@@ -2732,8 +2763,15 @@ impl Model {
         }
         self.stand_in = None;
         self.placeholder_size = size;
+        if self.state.undeveloped {
+            self.camera_picture = Some((picture.clone(), size));
+        }
         self.placeholder = Some(picture);
-        self.mark(dirty::CANVAS | dirty::INSPECTOR);
+        self.mark(dirty::CANVAS | dirty::INSPECTOR | dirty::STATUS);
+        if self.state.undeveloped {
+            self.update_histogram();
+            self.pump_ahead();
+        }
     }
 
     // MARK: Original
@@ -2914,6 +2952,9 @@ impl Model {
 
     /// The main preview has nothing to do: thumbnails may use the engine.
     fn previews_may_render(&self) -> bool {
+        if self.state.undeveloped {
+            return self.ready && !self.closing && !self.rendering && self.matched_for_films();
+        }
         self.ready
             && !self.closing
             && !self.rendering
@@ -3025,6 +3066,10 @@ impl Model {
         if !self.prefs.previews {
             return false;
         }
+        // The films shown are matched to the camera's brightness first.
+        if self.state.undeveloped {
+            self.reconcile_brightness_match();
+        }
         let mut changed = false;
         let mut next = None;
         for (target, key, command) in self.wanted_previews() {
@@ -3067,7 +3112,10 @@ impl Model {
         // The photograph or display profile changed meanwhile: drop it, the next pump asks again.
         if key.generation == self.source_generation && color_epoch == self.previews.color_epoch {
             let bitmap = match bitmap {
-                Ok(bitmap) => Some(Arc::new(bitmap)),
+                Ok(bitmap) => {
+                    self.decoded = Some(key.generation);
+                    Some(Arc::new(bitmap))
+                }
                 // Leave the placeholder; a later edit retries. Don't spin on a failure.
                 Err(error) => {
                     eprintln!("thumbnail {target:?}: {error:#}");
@@ -3154,7 +3202,7 @@ impl Model {
             self.mark(dirty::CANVAS);
         }
         self.mark(dirty::CHROME | dirty::STATUS);
-        if !self.ready || self.source.is_none() || self.closing {
+        if !self.ready || self.source.is_none() || self.closing || self.state.undeveloped {
             return;
         }
         self.schedule_render();
@@ -3174,6 +3222,10 @@ impl Model {
     }
 
     fn render(&mut self) {
+        // Without a film there's nothing to develop.
+        if self.state.undeveloped {
+            return;
+        }
         if self.develop_hold.is_none() {
             self.start_first_view();
         }
@@ -3613,7 +3665,7 @@ impl Model {
     /// preview, crop or turn supersedes a count still running.
     fn update_histogram(&mut self) {
         self.histogram_request += 1;
-        let Some(image) = self.image.clone().or_else(|| self.placeholder.clone().filter(|_| self.placeholder_exact)) else {
+        let Some(image) = self.image.clone().or_else(|| self.placeholder.clone().filter(|_| self.placeholder_exact || self.state.undeveloped)) else {
             self.histogram = None;
             self.waveform = None;
             self.mark(dirty::HISTOGRAM);
@@ -3667,7 +3719,7 @@ impl Model {
     /// Asks the helper for the current settings' curve, one request at a
     /// time; edits made meanwhile ask again once it answers.
     fn schedule_tone_curve(&mut self) {
-        if !self.tone_graph_shown || !self.has_catalog() || self.closing || !json::boolean(&self.catalog["capabilities"]["tone_curve"]) {
+        if !self.tone_graph_shown || self.state.undeveloped || !self.has_catalog() || self.closing || !json::boolean(&self.catalog["capabilities"]["tone_curve"]) {
             return;
         }
         let Some(engine) = self.engine.clone() else { return };
@@ -3751,7 +3803,7 @@ impl Model {
     /// tag's running line says something is on its way, and the caption
     /// under the print already says Original.
     pub fn badge(&self) -> Option<&'static str> {
-        if self.source.is_none() || self.render_failed {
+        if self.source.is_none() || self.render_failed || self.state.undeveloped {
             return None;
         }
         if self.image.is_none() {
@@ -4016,6 +4068,8 @@ impl Model {
             || self.cropping()
             || self.closing
             || self.state.brightness_match.is_none()
+            // Until its films are looked at, a photograph without one isn't decoded.
+            || (self.state.undeveloped && !self.previews_on_screen())
             || self.match_decode_failed == Some((self.revision, self.source_generation))
             || !self.brightness_match_pending()
         {
@@ -4179,6 +4233,7 @@ impl Model {
         if generation == self.source_generation && !self.closing && size.0 > 0 && size.1 > 0 {
             self.source_size = size;
             self.is_raw = raw;
+            self.decoded = Some(generation);
         }
     }
 
@@ -4208,6 +4263,7 @@ impl Model {
         if !self.ready
             || self.source.is_none()
             || self.closing
+            || self.state.undeveloped
             || self.preview_current
             || self.render_failed
             || self.rendering
@@ -4267,6 +4323,9 @@ impl Model {
     /// solve running or due, and the shown preview is the current edit's (or
     /// it failed). The render benchmark (`crate::trace`) waits for this.
     pub fn render_idle(&self) -> bool {
+        if self.state.undeveloped {
+            return !self.rendering && !self.matching_brightness;
+        }
         !self.rendering
             && !self.pending_render
             && !self.matching_brightness

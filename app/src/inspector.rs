@@ -194,7 +194,20 @@ pub fn inspector_ui(model: &Model) -> InspectorUi<'_> {
 pub fn build_inspector_view(model: &Model) -> InspectorView {
     let facts = model.inspector_facts();
     let ui = inspector_ui(model);
-    inspector_view::build(&facts, &ui)
+    let mut view = inspector_view::build(&facts, &ui);
+    if model.state.undeveloped {
+        // Nothing here applies until the photograph has a film (`Model::apply`).
+        for row in &mut view.rows {
+            row.enabled = false;
+            row.switch_enabled = false;
+            row.buttons.fill(false);
+            // Nothing is matched or read before the film.
+            if matches!(row.kind, Some(Kind::Note(_))) {
+                row.visible = false;
+            }
+        }
+    }
+    view
 }
 
 /// One row's full view whether or not its tab is open (Dodge & Burn borrows
@@ -1063,8 +1076,9 @@ fn render_pane_header(
     let pane = app.model.pane();
     let is_presets = pane == Pane::Presets;
     let has_photo = app.model.source.is_some();
-    let can_reset = has_photo && !app.model.stocks.is_empty() && !app.model.cropping();
+    let can_reset = has_photo && !app.model.stocks.is_empty() && !app.model.cropping() && !app.model.state.undeveloped;
     let can_presets = app.model.can_change_presets();
+    let can_new_preset = can_presets && !app.model.state.undeveloped;
     let word_font = theme.ui_font(FontWeight::MEDIUM);
     let (count_num_font, count_size) = theme.serif_spec(scale::EDIT_COUNT, 700.0, true);
     let (count_word_font, _) = theme.serif_spec(scale::EDIT_COUNT, 400.0, true);
@@ -1077,7 +1091,7 @@ fn render_pane_header(
     let ring = &app.inspector.focus;
     // Retouch's is `retouch_view::header`.
     let header_enabled = match pane {
-        Pane::Presets => [can_presets, can_presets],
+        Pane::Presets => [can_new_preset, can_presets],
         Pane::Adjustments => [can_reset && has_photo, false],
         Pane::Retouch => [false, false],
     };
@@ -1123,7 +1137,7 @@ fn render_pane_header(
                     "pane-presets-new",
                     "New",
                     scale::WORD_BUTTON,
-                    can_presets,
+                    can_new_preset,
                     Some(SharedString::from(if cfg!(target_os = "macos") {
                         "Save a preset and choose what goes in it (⇧⌘S)"
                     } else {
@@ -1360,7 +1374,9 @@ fn render_tab_bar(
 ) -> AnyElement {
     let active_tab = view.tab;
     let count_font = theme.ui_font(FontWeight::SEMIBOLD);
-    let tab_looks = [0u8, 1, 2, 3].map(|i| app.inspector.focus.look(Stop::Tab(i), None, theme.paper, window, cx));
+    // Without a film the tabs wait with their rows.
+    let live = !app.model.state.undeveloped;
+    let tab_looks = [0u8, 1, 2, 3].map(|i| live.then(|| app.inspector.focus.look(Stop::Tab(i), None, theme.paper, window, cx)));
     let place = app.inspector.tab_bar_place.clone();
 
     div()
@@ -1376,20 +1392,27 @@ fn render_tab_bar(
         .border_t_1()
         .border_b_1()
         .border_color(theme.line)
+        .when(!live, |d| d.opacity(DISABLED_OPACITY as f32))
         .children(Tab::WITH_SCAN.into_iter().enumerate().map(|(i, tab)| {
             let active = tab == active_tab;
             let count = view.count(tab);
             div()
                 .flex()
                 .items_start()
-                .child(tab_looks[i].wrap(
-                    div()
+                .child({
+                    let word = div()
                         .id(SharedString::from(format!("insp-tab-{}", tab.title())))
-                        .cursor_pointer()
-                        .active(|s| s.opacity(0.62))
-                        .on_click(cx.listener(move |this, _, _window, cx| choose_tab(this, tab, cx)))
-                        .child(render_tab_word(tab.title(), active, theme, window)),
-                ))
+                        .when(live, |d| {
+                            d.cursor_pointer()
+                                .active(|s| s.opacity(0.62))
+                                .on_click(cx.listener(move |this, _, _window, cx| choose_tab(this, tab, cx)))
+                        })
+                        .child(render_tab_word(tab.title(), active, theme, window));
+                    match &tab_looks[i] {
+                        Some(look) => look.wrap(word),
+                        None => word.into_any_element(),
+                    }
+                })
                 .when(count > 0, |el| {
                     el.child(
                         div()
@@ -1440,6 +1463,22 @@ fn render_tab_bar(
                     )
                 })
         }))
+        .into_any_element()
+}
+
+/// Over the dimmed rows of a photograph without a film.
+fn no_film_note(theme: &GpuiTheme) -> AnyElement {
+    let (font, size) = theme.serif_spec(14.0, 400.0, true);
+    div()
+        .w_full()
+        .px(px(GUTTER))
+        .pt(px(12.0))
+        .pb(px(2.0))
+        .font(font)
+        .text_size(px(size))
+        .line_height(px(18.0))
+        .text_color(theme.dim)
+        .child("Crop, retouching and adjustments open once there’s a film.")
         .into_any_element()
 }
 
@@ -2171,6 +2210,7 @@ pub fn render_inspector_column(
         }
         let cards = crate::stock_cards::render(app, &theme, window, cx);
         let tab_bar = render_tab_bar(app, &view, &theme, window, cx);
+        let no_film = app.model.state.undeveloped;
 
         // Render visible rows, grouping consecutive revealed sub-rows into `RevealedRows` (`L21`).
         let mut visible_elements: Vec<AnyElement> = Vec::new();
@@ -2204,6 +2244,13 @@ pub fn render_inspector_column(
 
         for (idx, row) in view.rows.iter().filter(|r| r.visible).enumerate() {
             let el = render_row(app, row, idx == 0, prev_visible_kind, &theme, window, cx);
+            // Heads and small text don't dim themselves.
+            let el = match row.kind {
+                Some(Kind::Section(_) | Kind::Footer(_) | Kind::Group { .. } | Kind::More(_) | Kind::Photograph) if no_film => {
+                    div().w_full().opacity(DISABLED_OPACITY as f32).child(el).into_any_element()
+                }
+                _ => el,
+            };
             prev_visible_kind = row.kind;
             let help = match row.kind {
                 Some(Kind::MatchBrightness) => row.help.clone().map(SharedString::from),
@@ -2247,6 +2294,7 @@ pub fn render_inspector_column(
             .pb(px(16.0))
             .flex()
             .flex_col()
+            .when(no_film, |d| d.child(no_film_note(&theme)))
             .children(visible_elements);
 
         let output_foot =

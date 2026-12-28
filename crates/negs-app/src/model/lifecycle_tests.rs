@@ -4387,3 +4387,173 @@ lifecycle_test! {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// MARK: Without a film
+
+/// Two photographs in a library whose new ones have no film; tiles on or off.
+fn without_film(name: &str, previews: bool) -> Option<(Harness, std::path::PathBuf, [std::path::PathBuf; 2])> {
+    let mut prefs = harness::prefs(true);
+    prefs.previews = previews;
+    prefs.library.new_photos_without_film = true;
+    let mut h = Harness::start(prefs)?;
+    crate::edited_store::thumbnails().set_engine(Some("harness-engine".into()));
+    crate::edited_store::renders().set_engine(Some("harness-engine".into()));
+    let dir = std::env::temp_dir().join(format!("negs-harness-no-film-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let small = image::open(&h.photo).unwrap().resize_exact(600, 400, image::imageops::FilterType::Triangle);
+    let paths = ["a.png", "b.png"].map(|n| dir.join(n));
+    for path in &paths {
+        small.save(path).unwrap();
+    }
+    h.model().shelf.enabled = true;
+    h.clear_logs();
+    Some((h, dir, paths))
+}
+
+lifecycle_test! {
+    /// Without a film a photograph shows the camera's picture: the helper is
+    /// asked nothing, only a film can be chosen, and nothing is saved. The
+    /// film develops it; Undo and Reset bring the camera's picture back.
+    fn a_photograph_without_a_film_waits_for_one() {
+        let Some((mut h, dir, [a, b])) = without_film("waits", false) else { return };
+        let sidecar = negs_library::sidecar::sidecar_path(&a);
+        h.open(&a);
+        h.fire_timers(std::time::Duration::from_secs(1));
+        h.idle();
+        assert_eq!(h.command_names(), [""; 0], "nothing decoded or developed");
+        let m = h.model();
+        assert!(m.shows_camera_picture() && m.image.is_none() && m.badge().is_none() && m.render_idle());
+        assert!(m.histogram.is_some(), "the camera picture's");
+        assert_eq!(m.placeholder_size, crate::crop::Size::new(600.0, 400.0));
+        assert_eq!((m.film_name().as_str(), m.can_export(), m.can_save(), m.can_open_tray(true)), ("No film", false, false, false));
+        let before = m.state.clone();
+        h.edit(|m| {
+            m.set("prep.contrast", serde_json::json!(0.4));
+            m.turn(true);
+            m.begin_crop();
+            m.choose_paper("kodak_ektacolor_edge");
+            m.set_border(|b| b.enabled = true, "Change Border");
+            m.balance_print();
+            m.reset();
+        });
+        assert!(h.model().state == before && !h.model().cropping() && h.model().undo_title().is_none(), "locked");
+        h.open(&b);
+        h.open(&a);
+        assert_eq!(h.command_names(), [""; 0]);
+        assert!(!sidecar.exists());
+
+        // The film the settings hold a place with is a choice like any other.
+        let film = h.model().state.film.clone();
+        h.edit(|m| m.choose_film(&film));
+        assert_eq!(h.model().badge(), Some("Developing"));
+        h.idle();
+        let m = h.model();
+        assert!(m.preview_current && m.image.is_some() && m.can_export() && !m.brightness_match_pending());
+        assert_eq!(m.undo_title(), Some("Change Film"));
+        h.edit(|m| m.library_save());
+        assert!(sidecar.exists());
+
+        h.clear_logs();
+        h.edit(|m| m.perform_undo());
+        assert!(h.model().shows_camera_picture(), "back at once");
+        h.idle();
+        assert_eq!(h.command_names(), [""; 0]);
+        h.edit(|m| m.library_save());
+        assert!(!sidecar.exists(), "no edits again");
+        h.edit(|m| m.perform_redo());
+        h.idle();
+        assert!(h.model().preview_current && h.model().image.is_some());
+        h.edit(|m| m.reset_photo_edits());
+        h.idle();
+        assert!(h.model().shows_camera_picture() && !sidecar.exists());
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// Its films' tiles: the photograph is decoded and matched once they're
+    /// looked at, not before. Esc goes back to no film; the one kept is one
+    /// undo step from none.
+    fn the_films_of_a_photograph_without_one_are_matched_when_looked_at() {
+        let Some((mut h, dir, [a, _])) = without_film("tiles", true) else { return };
+        h.open(&a);
+        assert_eq!(h.command_names(), [""; 0]);
+        h.edit(|m| m.open_tray(false));
+        assert_eq!(h.model().tray_current(false, false), "");
+        h.run_until("a tile", |m| m.previews.requests > 1);
+        let names = h.command_names();
+        assert_eq!(names.iter().filter(|n| *n == "place_exposure").count(), 1, "{names:?}");
+        assert!(!names.contains(&"render".to_owned()), "{names:?}");
+        let m = h.model();
+        assert!(m.state.undeveloped && m.state.brightness_match.as_ref().unwrap().ev.is_some());
+        assert!(m.shows_camera_picture());
+        h.edit(|m| m.step_tray(1));
+        assert!(!h.model().state.undeveloped);
+        assert_eq!(h.model().tray_before_name().as_deref(), Some("no film"));
+        h.run_until("its develop", |m| m.image.is_some());
+        h.edit(|m| m.end_tray(false));
+        assert!(h.model().shows_camera_picture() && h.model().undo_title().is_none());
+        h.edit(|m| m.open_tray(false));
+        h.edit(|m| m.try_stock(PORTRA));
+        h.edit(|m| m.end_tray(true));
+        let m = h.model();
+        assert_eq!((m.state.film.as_str(), m.undo_title()), (PORTRA, Some("Change Film")));
+        h.idle();
+        assert!(h.model().preview_current);
+        h.edit(|m| m.perform_undo());
+        assert!(h.model().shows_camera_picture());
+        h.idle();
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// Export, contact sheets and Lightroom take the photographs with a
+    /// film, and say how many have none. Settings' None and back is followed
+    /// by the open photograph.
+    fn photographs_without_a_film_are_left_out_of_exports() {
+        let Some((mut h, dir, [a, b])) = without_film("exports", false) else { return };
+        h.open(&a);
+        h.edit(|m| m.choose_film(PORTRA));
+        h.idle();
+        h.open(&b);
+        h.edit(|m| {
+            m.shelf.in_grid = true;
+            let shown = m.shown_items();
+            m.shelf.selection.select_all(&shown);
+        });
+        let m = h.model();
+        let only = [negs_library::Item::photo(a.clone())];
+        assert_eq!((m.export_targets().as_slice(), m.export_left_out()), (&only[..], 1));
+        assert_eq!((m.sheet_targets().as_slice(), m.sheet_left_out()), (&only[..], 1));
+        assert_eq!(m.export_title(), "Export Photograph…");
+        assert!(m.kept_key(&only[0]).is_some());
+        assert!(m.kept_key(&negs_library::Item::photo(b.clone())).is_none(), "nothing to develop ahead or file");
+        assert_eq!(m.compared_stocks(&negs_library::Item::photo(b.clone())), ("No film".into(), None));
+        h.edit(|m| m.shelf.in_grid = false);
+
+        // The film before None comes back with it.
+        let (film, _) = h.model().new_photo_stocks();
+        h.edit(|m| m.set_new_photos_without_film(false));
+        h.idle();
+        let m = h.model();
+        assert!(!m.state.undeveloped && m.state.film == film && m.preview_current);
+        assert_eq!(m.export_left_out(), 0);
+        h.edit(|m| m.set_new_photos_without_film(true));
+        h.idle();
+        assert!(h.model().shows_camera_picture());
+        h.edit(|m| m.set_new_photo_film(PORTRA));
+        h.idle();
+        let m = h.model();
+        assert!(!m.new_photos_without_film() && m.state.film == PORTRA && m.preview_current);
+        assert!(!negs_library::sidecar::sidecar_path(&b).exists());
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

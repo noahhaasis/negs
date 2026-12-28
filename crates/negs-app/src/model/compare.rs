@@ -460,6 +460,11 @@ impl Model {
         if kept.is_none() {
             self.load_compared_stand_in(&item, &state, StandInFor::Other(request));
         }
+        // Without a film the camera's picture is what there is of it.
+        if state.undeveloped {
+            self.compare.waiting = None;
+            return;
+        }
         self.compare.waiting = Some(Waiting { item, state, needs_match, request });
         self.pump_compared();
     }
@@ -930,6 +935,9 @@ impl Model {
     /// "Kodak Professional Portra Endura" or "Frontier"), from its sidecar
     /// unless it's open; no paper when the raw film is scanned.
     pub fn compared_stocks(&self, item: &Item) -> (String, Option<String>) {
+        if !self.has_film(item) {
+            return (NO_FILM.into(), None);
+        }
         let name = |id: &str, paper: bool| self.stocks.iter().find(|s| s.paper == paper && s.id == id).map_or_else(|| id.to_string(), |s| s.name.clone());
         let (film, paper, scanning, lab_active, lab_scanner) = if self.library_item().as_ref() == Some(item) {
             (
