@@ -51,6 +51,12 @@ pub trait Host: Send + Sync + 'static {
         Reach::default()
     }
 
+    /// How many of a contact sheet's photographs develop at once, each in an
+    /// exporter of about 1.1 GB (24 MP).
+    fn sheet_developers(&self) -> usize {
+        1
+    }
+
     /// Marks background work starting (tracked by tests to determine quiescence).
     fn background_enter(&self) {}
 
@@ -136,6 +142,10 @@ pub fn develop_ahead() -> Reach {
     testing::fixed_reach().unwrap_or_else(|| current().develop_ahead())
 }
 
+pub fn sheet_developers() -> usize {
+    current().sheet_developers()
+}
+
 pub fn display_reset_since(since: SystemTime) -> bool {
     current().display_reset_since(since)
 }
@@ -159,6 +169,11 @@ impl Host for TestHost {
     fn after(&self, delay: Duration, task: TimedModelTask) {
         let due = Instant::now() + delay;
         testing::TIMED.with(|t| t.borrow_mut().push((due, task)));
+    }
+
+    /// Two, or `NEGS_SHEET_DEVELOPERS`, to time one against two.
+    fn sheet_developers(&self) -> usize {
+        std::env::var("NEGS_SHEET_DEVELOPERS").ok().and_then(|n| n.parse().ok()).unwrap_or(2)
     }
 }
 

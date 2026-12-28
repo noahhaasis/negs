@@ -25,6 +25,7 @@ mod gain_map;
 mod highlights;
 pub mod icc;
 pub mod image_size;
+mod jpeg;
 pub mod lens;
 #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
 mod libraw;

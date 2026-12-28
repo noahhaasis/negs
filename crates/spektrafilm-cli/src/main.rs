@@ -189,6 +189,12 @@ enum Commands {
         /// its short edge. Never enlarges.
         #[arg(long)]
         short_edge: Option<u32>,
+        /// Develop the photograph (after the crop) at this many pixels on
+        /// its long edge if it is larger: quicker, for a small result.
+        /// Grain, glare and the scanner's blurs keep the size they have in
+        /// a full-size export, but its exact grain differs.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        develop_edge: Option<u32>,
         /// Run the pipeline N times in the same process. Each iteration is
         /// timed individually so you can see cold-start vs warm-cache speed.
         /// Default: 1 (no repetition).
@@ -281,6 +287,7 @@ fn main() -> Result<()> {
             instagram,
             long_edge,
             short_edge,
+            develop_edge,
             iters,
             data_dir,
         } => {
@@ -336,6 +343,7 @@ fn main() -> Result<()> {
                 &border_options,
                 instagram,
                 fit,
+                develop_edge,
                 iters,
                 &data_dir,
             )?;
@@ -410,6 +418,14 @@ struct LabScanCliOptions {
     hypertone: Option<f32>,
 }
 
+/// The `working` frame reduced so that the `photo` cropped from it is `edge`
+/// pixels on its long side. None if it already fits.
+fn reduced_frame(working: (u32, u32), photo: (u32, u32), edge: u32) -> Option<(u32, u32)> {
+    let scale = f64::from(edge) / f64::from(photo.0.max(photo.1));
+    let side = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
+    (scale < 1.0).then(|| (side(working.0), side(working.1)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_process(
     input: &Path,
@@ -435,6 +451,7 @@ fn cmd_process(
     border_options: &spektrafilm_io::border::BorderOptions,
     instagram: bool,
     fit: Option<Fit>,
+    develop_edge: Option<u32>,
     iters: usize,
     data_dir: &Path,
 ) -> Result<()> {
@@ -585,8 +602,9 @@ fn cmd_process(
 
     // Auto exposure meters the full source, before any resize, as the native
     // preview does, so an export has the preview's exposure.
-    // It and the lab scanner meter the photograph without its repairs.
-    let metering = (params.camera.auto_exposure || !repairs.is_empty())
+    // It and the lab scanner meter the photograph without its repairs, and
+    // before it is reduced.
+    let metering = (params.camera.auto_exposure || !repairs.is_empty() || develop_edge.is_some())
         .then(|| spektrafilm_core::stages::filming::metering_preview(&image));
 
     if !repairs.is_empty() {
@@ -613,6 +631,17 @@ fn cmd_process(
         );
     }
 
+    // The film then develops a reduced frame, as the app's preview does.
+    let full = (image.width, image.height);
+    let image = match develop_edge.and_then(|edge| reduced_frame(full, size.photo, edge)) {
+        Some(reduced) => {
+            eprintln!("Developing at {}x{}", reduced.0, reduced.1);
+            spektrafilm_core::preview::downsample_area(&image, reduced)
+        }
+        None => image,
+    };
+    let pixel_scale = spektrafilm_core::preview::export_scale((image.width, image.height), full);
+
     // Select backend
     let backend = spektrafilm_gpu::select_backend();
 
@@ -625,7 +654,8 @@ fn cmd_process(
     let mut pipeline = Pipeline::new_with_spectral(film, print, params, data_dir)
         .map_err(anyhow::Error::msg)
         .context("building spectral pipeline")?
-        .with_dodge_burn(spektrafilm_core::dodge_burn::DodgeBurn::new(dodge_burn));
+        .with_dodge_burn(spektrafilm_core::dodge_burn::DodgeBurn::new(dodge_burn))
+        .with_pixel_scale(pixel_scale);
     if let Some(metering) = metering {
         pipeline = pipeline.with_metering_preview(metering);
     }

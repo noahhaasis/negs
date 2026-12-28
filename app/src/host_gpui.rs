@@ -152,6 +152,12 @@ impl Host for GpuiHost {
         }
     }
 
+    /// Two where two thumbnails develop at once.
+    fn sheet_developers(&self) -> usize {
+        use crate::thumbs::machine;
+        negs_app::sheet_rules::helpers(machine::cores(), machine::memory(), machine::low_power())
+    }
+
     fn owner_window_handle(&self) -> isize {
         self.owner_hwnd.load(Ordering::Relaxed)
     }
