@@ -46,6 +46,9 @@ data class Choice(
     override val whenValue: String? = null,
 ) : Control
 
+/** Prep › Lens corrections, for a RAW that has any; its help names the lens the database's are for. */
+data class LensSwitch(override val label: String, override val help: String? = null, val databaseHelp: String) : Control
+
 /** Prep › Match camera brightness, for camera RAWs (web/app.js `match`). */
 data class MatchSwitch(override val label: String, override val help: String? = null) : Control
 
@@ -151,8 +154,9 @@ object Controls {
                 whenPath = "io.raw_white_balance.mode", whenValue = "custom"),
             Slider("Tint", "io.raw_white_balance.tint", 0.01, 4.0, 0.01,
                 whenPath = "io.raw_white_balance.mode", whenValue = "custom"),
-            Toggle("Lens corrections", "io.lens_correction.enabled",
-                help = "Applies embedded distortion, vignetting and chromatic aberration data when the RAW carries it."),
+            LensSwitch("Lens corrections",
+                help = "Corrects distortion, vignetting and colour fringing with the data the camera recorded for its lens.",
+                databaseHelp = "Corrects distortion, vignetting and colour fringing with the Lensfun database’s measurements of the {lens}."),
         )),
         Section("Brightness", "Prep", controls = listOf(
             MatchSwitch("Match camera brightness",
@@ -323,7 +327,7 @@ object Controls {
             BorderControl("Add border", BorderField.Enabled,
                 help = "Frames the photograph in a mat or a film frame. The preview always shows it; Include in export decides whether files get it."),
             BorderControl("Style", BorderField.Style,
-                help = "Solid is a plain mat; Keyline adds a thin line around the photograph; Film is a scanned 120 film frame; 35mm a negative strip with the film’s edge print."),
+                help = "Solid is a plain mat; Keyline adds a thin line around the photograph; Film is a 120 film frame; 35mm a negative strip with the film’s edge print."),
             BorderControl("Width", BorderField.Width, listOf(BorderStyle.Solid, BorderStyle.Keyline), "The mat’s width, in percent of the photograph’s long edge."),
             BorderControl("Line width", BorderField.Line, listOf(BorderStyle.Keyline), "The line’s width, in percent of the photograph’s long edge."),
             BorderControl("Color", BorderField.Color, listOf(BorderStyle.Solid, BorderStyle.Keyline), "The mat’s colour."),

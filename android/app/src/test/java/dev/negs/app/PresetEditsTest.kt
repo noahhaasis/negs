@@ -36,7 +36,7 @@ class PresetEditsTest {
                 // a new kind of control without a path needs a decision here.
                 assertTrue(
                     control.label,
-                    kept || control is BorderControl || control is MatchSwitch || control is ExposureOffset ||
+                    kept || control is BorderControl || control is LensSwitch || control is MatchSwitch || control is ExposureOffset ||
                         control is MatchNote || control is Action,
                 )
             } else {

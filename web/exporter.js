@@ -4,6 +4,7 @@
 // the editing engine keeps its compact working copy.
 
 import { fetchFailed } from "./engine.js";
+import { lensDatabase } from "./lens-data.js";
 import { threadPool } from "./pool.js";
 
 const pool = threadPool();
@@ -16,7 +17,7 @@ async function fetchData(wasm, paths) {
   }));
 }
 
-onmessage = async ({ data: { threads, useGpu, bytes, film, paper, params, whiteBalance, autoexposureEv, crop, rotation, border, quality = 92 } }) => {
+onmessage = async ({ data: { threads, useGpu, bytes, film, paper, params, whiteBalance, lensCorrection = false, autoexposureEv, crop, rotation, border, quality = 92 } }) => {
   let wasm, exporter;
   try {
     const started = performance.now();
@@ -39,7 +40,8 @@ onmessage = async ({ data: { threads, useGpu, bytes, film, paper, params, whiteB
     }
 
     postMessage({ progress: { stage: "decode" } });
-    const plan = exporter.start(bytes, whiteBalance, autoexposureEv);
+    if (lensCorrection) await lensDatabase(wasm, bytes, { required: true });
+    const plan = exporter.start(bytes, whiteBalance, autoexposureEv, lensCorrection);
     let width, height, totalTiles, tileWidth, tileHeight, halo, sourceKind, memoryMiB;
     try {
       ({ width, height, totalTiles, tileWidth, tileHeight, halo, sourceKind, memoryMiB } = plan);

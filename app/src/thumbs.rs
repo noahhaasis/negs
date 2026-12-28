@@ -912,7 +912,8 @@ impl Thumbs {
         if edited_store::thumbnails().engine().is_none() {
             return edited_store::read_stamp(paths, |model| model.dirty |= dirty::STRIP);
         }
-        if !model.render_idle() {
+        // Nor beside a photograph developed ahead: its end pumps again.
+        if !model.render_idle() || model.developing_ahead() {
             return;
         }
         // File the open photograph's thumbnail from its settled preview before
@@ -1052,7 +1053,11 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
         let r = state.crop.rect;
         command["crop"] = json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height, "angle": state.crop.angle});
     }
-    let finish = negs_app::thumb_compose::Finish::of(&state, model.engine_paths().map(|p| p.data.clone()));
+    let finish = negs_app::thumb_compose::Finish::of(
+        &state,
+        model.engine_paths().map(|p| p.data.clone()),
+        spektrafilm_io::film120::seed_from_path(&source),
+    );
     Some(DevelopJob { item: want.item.clone(), key, loose: want.loose.clone(), source: source.clone(), command, solve, raw: negs_app::model::is_raw(&source), finish })
 }
 
@@ -1374,6 +1379,24 @@ pub mod machine {
     #[cfg(target_os = "macos")]
     pub fn low_power() -> bool {
         false
+    }
+
+    /// Whether photographs shouldn't be developed ahead of being opened to
+    /// save power. (`low_power` leaves the Mac's thumbnails as they are.)
+    #[cfg(target_os = "macos")]
+    pub fn saves_power() -> bool {
+        use objc::runtime::{BOOL, NO, Object};
+        use objc::{class, msg_send, sel, sel_impl};
+        unsafe {
+            let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+            let low: BOOL = msg_send![info, isLowPowerModeEnabled];
+            low != NO
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn saves_power() -> bool {
+        low_power()
     }
 
     /// The power saver profile (`powerprofilesctl`, a laptop's Fn key): the

@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createSourceQueue, isRawColour, sameWb, wbKey } from "../raw-wb.js";
+import { createSourceQueue, isRawColour, sameDevelopment, sameWb, wbKey } from "../raw-wb.js";
 import { PREP_SECTIONS, RAW_WB_MODES, SECTIONS, optionTitle } from "../controls.js";
 
 const web = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -41,6 +41,12 @@ test("helpers: effective WB keys, RAW classification, serial source queue", asyn
   assert.ok(!sameWb({ mode: "custom", temperature: 5500, tint: 1 }, { mode: "custom", temperature: 5501, tint: 1 }));
   assert.ok(isRawColour('{"source":"raw"}') && isRawColour({ source: "raw" }));
   assert.ok(!isRawColour('{"source":"embedded_profile"}') && !isRawColour("not json") && !isRawColour(null));
+
+  // The Lens corrections switch develops again only where it does something.
+  const wb = { mode: "as_shot" }, on = { wb, lensOn: true }, off = { wb, lensOn: false };
+  assert.ok(!sameDevelopment(on, off, "Nikkor Z 28mm f/2.8") && !sameDevelopment(on, off, ""));
+  assert.ok(sameDevelopment(on, off, null) && sameDevelopment(on, on, ""));
+  assert.ok(!sameDevelopment(on, { wb: { mode: "daylight" }, lensOn: true }, null));
 
   const queue = createSourceQueue(), order = [];
   let release;

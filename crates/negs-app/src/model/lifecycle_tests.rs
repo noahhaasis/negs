@@ -3472,6 +3472,9 @@ lifecycle_test! {
         h.open(&b);
         h.run_until("the thumbnail filed", |_| crate::edited_store::thumbnails().contains(&key));
         h.idle();
+        // Its last develop would show instead.
+        h.model().forget_screens();
+        crate::edited_store::renders().remove_all();
         h.edit(|m| m.open(&a));
         let m = h.model();
         let stand_in = m.stand_in.as_ref().expect("the developed thumbnail stands in at once");
@@ -4027,5 +4030,233 @@ lifecycle_test! {
         let Some(mut h) = Harness::start(prefs) else { return };
         h.idle();
         assert_eq!(h.model().presets.iter().map(|p| p.name()).collect::<Vec<_>>(), ["Kept"]);
+    }
+}
+
+// MARK: Stepping through photographs (issue #40)
+
+/// A folder of `count` photographs large enough for a screen frame (4200 ×
+/// 2800), with the library on and the stores ready. `name` keeps it apart.
+fn roll(h: &mut Harness, name: &str, count: usize) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
+    crate::edited_store::thumbnails().set_engine(Some("harness-engine".into()));
+    crate::edited_store::renders().set_engine(Some("harness-engine".into()));
+    let dir = std::env::temp_dir().join(format!("negs-harness-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let large = image::open(&h.photo).unwrap().resize_exact(4200, 2800, image::imageops::FilterType::Nearest).to_rgb8();
+    let paths: Vec<_> = (0..count).map(|n| dir.join(format!("p{n}.png"))).collect();
+    let file = std::io::BufWriter::new(std::fs::File::create(&paths[0]).unwrap());
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(file, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Sub);
+    image::ImageEncoder::write_image(encoder, large.as_raw(), 4200, 2800, image::ExtendedColorType::Rgb8).unwrap();
+    for path in &paths[1..] {
+        std::fs::copy(&paths[0], path).unwrap();
+    }
+    h.model().shelf.enabled = true;
+    (dir, paths)
+}
+
+/// The photographs a helper command was for, by name, in order.
+fn inputs(commands: &[serde_json::Value], command: &str) -> Vec<String> {
+    commands.iter().filter(|c| c["command"] == command).map(|c| super::file_name(std::path::Path::new(c["input"].as_str().unwrap_or_default()))).collect()
+}
+
+lifecycle_test! {
+    /// A request nobody wants by its turn never reaches the helper, and says so.
+    fn a_superseded_request_is_never_sent() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        h.clear_logs();
+        let engine = h.model().engine.clone().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for wanted in [false, true] {
+            let sender = sender.clone();
+            engine.request_while(serde_json::json!({"command": "catalog"}), std::time::Duration::from_secs(60), move || wanted, move |r| {
+                let _ = sender.send(r.map_err(|e| e.is::<crate::engine::Superseded>()));
+            });
+        }
+        assert!(matches!(receiver.recv().unwrap(), Err(true)));
+        assert!(receiver.recv().unwrap().is_ok());
+        h.idle();
+        assert_eq!(h.command_names(), ["catalog"]);
+    }
+}
+
+lifecycle_test! {
+    /// Issue #40: with the key held down, the photographs passed aren't
+    /// decoded, matched or developed; the one stopped at is.
+    fn photographs_passed_quickly_are_not_developed() {
+        for matched in [false, true] {
+            let Some(mut h) = Harness::start(harness::prefs(matched)) else { return };
+            let (dir, paths) = roll(&mut h, &format!("passed-{matched}"), 7);
+            h.open(&paths[0]);
+            h.clear_logs();
+            for _ in 0..6 {
+                h.edit(|m| m.step_photo(1));
+                // The posted tasks run between two key repeats.
+                while h.step() {}
+            }
+            assert_eq!(h.model().source.as_ref(), Some(&paths[6]));
+            assert_eq!(h.model().badge(), None, "nothing says Developing over what's only passed");
+            h.idle();
+            let m = h.model();
+            assert!(m.preview_current && m.image.is_some() && !m.brightness_match_pending());
+            let commands = h.commands();
+            let decoded = inputs(&commands, "thumbnail");
+            let developed = inputs(&commands, "render");
+            // The first step may start: it isn't known to be passed yet.
+            let expected = |names: &[String]| names.iter().all(|n| n == "p1.png" || n == "p6.png") && names.iter().filter(|n| *n == "p1.png").count() <= 1;
+            assert!(expected(&decoded) && expected(&developed), "matched {matched}: decoded {decoded:?}, developed {developed:?}");
+            assert_eq!(developed.iter().filter(|n| *n == "p6.png").count(), 2, "at screen size, then whole: {developed:?}");
+            assert!(h.errors.is_empty(), "{:?}", h.errors);
+            drop(h);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+lifecycle_test! {
+    /// A photograph opens on a develop at screen size, then the whole one,
+    /// the same as without it. Going back to one shows its develop at once,
+    /// with no tag, and develops it whole only once it's been looked at.
+    fn a_photograph_opens_at_screen_size_and_is_there_when_gone_back_to() {
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        let (dir, paths) = roll(&mut h, "screen", 2);
+        h.clear_logs();
+        h.open(&paths[0]);
+        let kinds: Vec<_> = h.renders().iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [FrameKind::Quick, FrameKind::Settled]);
+        let renders: Vec<_> = h.commands().into_iter().filter(|c| c["command"] == "render").collect();
+        assert_eq!((renders[0]["screen_side"].as_u64(), renders[1].get("screen_side")), (Some(2560), None));
+        let m = h.model();
+        assert_eq!(m.image.as_ref().map(|p| (p.width, p.height)), Some((4200, 2800)));
+        let whole = pixels(m);
+
+        // Straight back: nothing is read or developed for it to show.
+        h.open(&paths[1]);
+        h.clear_logs();
+        h.edit(|m| m.open(&paths[0]));
+        let m = h.model();
+        assert!(m.shows_exact_screen() && m.stand_in.is_none() && m.badge().is_none());
+        assert_eq!(m.placeholder_size, crate::crop::Size::new(4200.0, 2800.0));
+        while h.step() {}
+        assert!(h.command_names().is_empty(), "looked at first: {:?}", h.command_names());
+        h.idle();
+        assert_eq!(h.renders().iter().map(|r| r.kind).collect::<Vec<_>>(), [FrameKind::Settled], "whole at once");
+        assert!(pixels(h.model()) == whole, "the same develop");
+
+        // From disk, as in another session.
+        h.open(&paths[1]);
+        h.model().forget_screens();
+        h.edit(|m| m.open(&paths[0]));
+        assert!(!h.model().shows_exact_screen() && h.model().badge().is_none());
+        h.run_until("its kept develop", |m| m.shows_exact_screen());
+        // An edit doesn't wait, and what shows is no longer its develop.
+        // (On a busy machine the read can outlast the hold, and the develop
+        // under way since is then the edit's first frame.)
+        let held = h.model().develop_hold.is_some();
+        h.clear_logs();
+        h.edit(|m| m.set("camera.exposure_compensation_ev", serde_json::json!(0.5)));
+        let m = h.model();
+        assert!(m.develop_hold.is_none() && !m.shows_exact_screen());
+        h.idle();
+        assert!(h.model().preview_current);
+        if held {
+            assert_eq!(h.renders().iter().map(|r| r.kind).collect::<Vec<_>>(), [FrameKind::Quick, FrameKind::Settled]);
+        }
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// The next photographs are developed while one is looked at, in a
+    /// helper of their own, exactly as opening them would: each then shows
+    /// at once. One opened while it's under way is waited for, not
+    /// developed twice.
+    fn the_next_photographs_are_ready_when_stepped_to() {
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        let (dir, paths) = roll(&mut h, "ahead", 6);
+        // What opening p1 shows first, developed on its own.
+        h.open(&paths[1]);
+        let item = h.model().library_item().unwrap();
+        let (key, _) = h.model().kept_key(&item).unwrap();
+        h.model().forget_screens();
+        h.edit(|m| m.open(&paths[1]));
+        h.run_until("its first frame", |m| m.image.is_some() || m.shows_exact_screen());
+        h.idle();
+        crate::edited_store::renders().remove_all();
+        h.model().forget_screens();
+        h.model().kept = None;
+        h.edit(|m| m.open(&paths[1]));
+        h.run_until("its screen frame", |m| m.image.is_some());
+        let opened = pixels(h.model());
+        h.idle();
+
+        h.model().kept = None;
+        h.model().forget_screens();
+        crate::edited_store::renders().remove_all();
+        crate::edited_store::thumbnails().remove_all();
+        crate::host::testing::set_fixed_reach(Some(crate::host::Reach { ahead: 2, behind: 1, bytes: 0 }));
+        h.open(&paths[0]);
+        let commands = h.model().ahead.commands();
+        assert_eq!(inputs(&commands, "render"), ["p1.png", "p2.png"]);
+        let ready = h.model().ahead.screen(&key).expect("p1 is ready");
+        assert_eq!((ready.picture.width, ready.size), (2560, crate::crop::Size::new(4200.0, 2800.0)));
+        assert!(ready.picture.with_pixels(|p| p == opened).unwrap(), "the frame opening it shows");
+        let (thumbnail, _) = h.model().filed_key(crate::edited_store::thumbnails(), &item).unwrap();
+        h.run_until("its thumbnail filed", |_| crate::edited_store::thumbnails().contains(&thumbnail));
+        h.run_until("filed for another session", |_| crate::edited_store::renders().contains(&key));
+
+        h.clear_logs();
+        h.edit(|m| m.step_photo(1));
+        assert!(h.model().shows_exact_screen() && h.model().badge().is_none());
+        h.idle();
+        let m = h.model();
+        assert!(m.preview_current && !m.brightness_match_pending());
+        assert_eq!(h.command_names(), ["render"], "its match was solved ahead");
+        assert_eq!(inputs(&h.model().ahead.commands(), "render"), ["p1.png", "p2.png", "p3.png"]);
+
+        // Opened while it's being developed ahead.
+        h.edit(|m| m.step_photo(1));
+        h.run_until("p4 under way", |m| m.ahead.commands().iter().any(|c| c["input"].as_str().is_some_and(|i| i.ends_with("p4.png"))));
+        h.clear_logs();
+        h.edit(|m| m.open(&paths[4]));
+        assert!(h.model().develop_hold.is_some());
+        h.run_until("its develop ahead", |m| m.shows_exact_screen());
+        h.idle();
+        assert_eq!(inputs(&h.commands(), "render"), ["p4.png"], "only whole");
+        assert_eq!(inputs(&h.model().ahead.commands(), "render").iter().filter(|n| *n == "p4.png").count(), 1);
+
+        // One is decoded at a time: the next photograph while the open one's
+        // screen frame shows, then the open one whole.
+        let only = |h: &mut Harness, ready: usize| {
+            h.idle();
+            h.model().kept = None;
+            h.model().source = None;
+            let item = negs_library::Item::photo(paths[ready].clone());
+            let (key, _) = h.model().kept_key(&item).unwrap();
+            let screen = h.model().ahead.screen(&key).unwrap();
+            h.model().forget_screens();
+            crate::edited_store::renders().remove_all();
+            h.model().ahead.keep(key, screen);
+            h.model().ahead.commands().len()
+        };
+        let sent = only(&mut h, 3);
+        h.edit(|m| m.open(&paths[3]));
+        h.run_until("p3 whole", |m| m.image.is_some());
+        assert_eq!(inputs(&h.model().ahead.commands()[sent..], "render").len(), 1, "the next one first");
+        // Zoomed into, it doesn't wait.
+        let sent = only(&mut h, 3);
+        h.model().set_zoomed(true);
+        h.edit(|m| m.open(&paths[3]));
+        assert!(h.model().shows_exact_screen());
+        h.run_until("p3 whole", |m| m.image.is_some());
+        assert_eq!(inputs(&h.model().ahead.commands()[sent..], "render").len(), 0, "the open one first");
+        h.model().set_zoomed(false);
+        h.idle();
+        crate::host::testing::set_fixed_reach(None);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

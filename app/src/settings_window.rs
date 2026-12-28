@@ -354,6 +354,7 @@ impl SettingsView {
             let _ = this.update(cx, |view, cx| {
                 view.change(cx, |app, _| {
                     app.thumbs.emptied();
+                    app.model.forget_screens();
                     app.model.dirty |= negs_app::model::dirty::STRIP;
                 });
                 view.emptying = false;

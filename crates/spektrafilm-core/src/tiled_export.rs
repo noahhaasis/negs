@@ -127,14 +127,15 @@ impl ExportSource {
     }
 
     /// Open a native file path compactly (no extra full-file byte buffer copy,
-    /// LibRaw fallback supported). Returns `(source, input_colour, lens_supported)`.
+    /// LibRaw fallback supported). Returns `(source, input_colour, lens_support)`.
     pub fn open_path(
         path: &Path,
         wb: RawWhiteBalance,
         lens: LensCorrection,
         interpretation: &InputInterpretation,
         compact_min_pixels: usize,
-    ) -> Result<(Self, InputColour, bool)> {
+    ) -> Result<(Self, InputColour, spektrafilm_io::lens::Support)> {
+        use spektrafilm_io::lens::Support;
         if spektrafilm_io::is_raw(path) {
             wb.validate()?;
             // On macOS builds with Apple RAW enabled, whole-frame `render`
@@ -147,25 +148,26 @@ impl ExportSource {
                 && let Some(sensor) = CompactRawSensor::try_open_path(path, wb, lens, compact_min_pixels)?
             {
                 let colour = InputColour::raw(sensor.decoder_name());
-                let lens_supported = sensor.lens_correction_supported();
-                return Ok((Self::CompactRaw(sensor), colour, lens_supported));
+                let support = sensor.lens_support().clone();
+                return Ok((Self::CompactRaw(sensor), colour, support));
             }
             let loaded = spektrafilm_io::load_image_colour(path, Formats::Any, wb, lens, interpretation)?;
-            return Ok((Self::Full(loaded.image), loaded.colour, loaded.lens_correction_supported));
+            return Ok((Self::Full(loaded.image), loaded.colour, loaded.lens_support));
         }
 
         // Raster file: keep 8-bit sRGB/ICC images as compact 3 B/px RGB8.
         if let Ok(compact) = decode_raster_path_compact(path, interpretation) {
-            return Ok((compact.0, compact.1, false));
+            return Ok((compact.0, compact.1, Support::None));
         }
         let loaded = spektrafilm_io::load_image_colour(path, Formats::Any, wb, lens, interpretation)?;
-        Ok((Self::Full(loaded.image), loaded.colour, false))
+        Ok((Self::Full(loaded.image), loaded.colour, Support::None))
     }
 
     /// Open an in-memory file byte buffer compactly (browser/WASM).
     pub fn open_bytes(
         bytes: &[u8],
         wb: RawWhiteBalance,
+        lens: LensCorrection,
         xtrans_bilinear_above: usize,
         compact_min_pixels: usize,
     ) -> Result<(Self, InputColour)> {
@@ -175,7 +177,7 @@ impl ExportSource {
             }
         }
         wb.validate()?;
-        if let Some(sensor) = CompactRawSensor::try_open_bytes(bytes, wb, compact_min_pixels)? {
+        if let Some(sensor) = CompactRawSensor::try_open_bytes(bytes, wb, lens, compact_min_pixels)? {
             let colour = InputColour::raw(sensor.decoder_name());
             return Ok((Self::CompactRaw(sensor), colour));
         }
@@ -186,7 +188,7 @@ impl ExportSource {
                 spektrafilm_io::XTransDemosaic::Markesteijn
             }
         };
-        let (image, exif) = spektrafilm_io::load_raw_bytes_unoriented_with(bytes, wb, xtrans)?;
+        let (image, exif, _) = spektrafilm_io::load_raw_bytes_unoriented_with(bytes, wb, lens, xtrans)?;
         Ok((Self::Full(image.oriented(exif)), InputColour::raw("rawler")))
     }
 

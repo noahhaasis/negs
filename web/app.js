@@ -20,7 +20,7 @@ import { fetchFailed } from "./engine.js";
 import { DEFAULT_SAMPLE, createSamplePicker } from "./samples.js";
 import { createPresets } from "./preset-ui.js";
 import { borderFromFile, scannerName } from "./preset-edits.js";
-import { RAW_WB_PATH, createSourceQueue, isRawColour, sameWb } from "./raw-wb.js";
+import { LENS_PATH, RAW_WB_PATH, createSourceQueue, isRawColour, sameDevelopment, sameWb } from "./raw-wb.js";
 import { createTutorial } from "./tutorial.js";
 import { tr, lang } from "./i18n.mjs";
 
@@ -410,6 +410,7 @@ function helpFor(c) {
   if (c.kind === "match") {
     return () => (!photo || photo.raw ? c.help : c.fileHelp);
   }
+  if (c.lens) return () => (photo?.lens ? tr(c.databaseHelp, { lens: photo.lens }) : c.help);
   return c.help ?? Help.PATHS[c.path] ?? null;
 }
 
@@ -423,6 +424,7 @@ function buildControl(c) {
     else if (c.kind === "styles") row.prepend(el("div", { className: "head" }, el("span", { className: "label", textContent: c.label }), button));
     else row.querySelector(".head > .label, :scope > label > span")?.after(button);
   }
+  if (c.lens) syncs.push(() => { row.hidden = photo?.lens == null; });
   // While matched the meter only sets where the highlight limit starts, so
   // Auto exposure shows when matching is off, or when it's changed.
   if (c.metering) {
@@ -1264,17 +1266,17 @@ const fullExportActive = () => !COARSE || fullExportOn;
 const keptPixels = () => query.has("kept") ? Number(query.get("kept")) // measurement only: the working copy's size
   : (COARSE ? Math.min(MAX_PIXELS, limits?.pixels ?? MAX_PIXELS) : 0);
 // The engine's photograph from `bytes`, a RAW developed at `wb` (the edit's
-// io.raw_white_balance). Only through `source` (below). A decode made in
+// io.raw_white_balance), its lens corrected with `lensOn`. Only through `source` (below). A decode made in
 // web/decoder.js is dropped instead of kept when `stale()` says by then it
 // isn't wanted; the engine's own load keeps what it decodes. A failure of
 // the engine's call (`forgot`) has let the last photograph go.
 const superseded = () => Object.assign(new Error("superseded"), { stale: true });
 const forgot = (e) => { throw Object.assign(e, { forgot: true }); };
-async function loadPhoto(bytes, wb, { stale = () => false } = {}) {
+async function loadPhoto(bytes, { wb, lensOn }, { stale = () => false } = {}) {
   if (stale()) throw superseded();
   const whiteBalance = JSON.stringify(wb ?? {});
   const pixels = keptPixels();
-  if (!pixels) return host.call("load", bytes, 0, 0, whiteBalance).catch(forgot);
+  if (!pixels) return host.call("load", bytes, 0, 0, whiteBalance, !!lensOn).catch(forgot);
   // Decoded in a worker that then ends, so the engine's memory holds only
   // the copy it keeps, never the decode's peak.
   // Leave the old source/display intact for failed-decode recovery, but do
@@ -1282,7 +1284,7 @@ async function loadPhoto(bytes, wb, { stale = () => false } = {}) {
   await host.call("releaseRenderBuffers");
   if (stale()) throw superseded();
   const t = performance.now();
-  const decoded = await decodeKept(bytes, pixels, whiteBalance);
+  const decoded = await decodeKept(bytes, pixels, whiteBalance, !!lensOn);
   if (stale()) throw superseded();
   const size = await host.call("loadDecoded", decoded).catch(forgot);
   console.log(`decoded in a worker in ${decoded.decodeMs.toFixed(0)} ms (ready after ${decoded.readyMs.toFixed(0)} ms), ${decoded.memoryMiB} MiB; kept after ${(performance.now() - t).toFixed(0)} ms; RAW develop: ${decoded.bounded ? "bounded" : "legacy"}`);
@@ -1297,7 +1299,7 @@ function startDecoder(useThreads = threads) {
   worker.postMessage({ threads: useThreads });
   return worker;
 }
-function decodeKeptWith(bytes, maxPixels, whiteBalance, worker) {
+function decodeKeptWith(bytes, maxPixels, whiteBalance, lensCorrection, worker) {
   // A panic on one of its rayon threads says so here, as the engine's do;
   // its instance is 0, which no engine is.
   const panics = new BroadcastChannel(`${NS}negs-engine-panic`);
@@ -1305,21 +1307,21 @@ function decodeKeptWith(bytes, maxPixels, whiteBalance, worker) {
     worker.onmessage = ({ data: { result, error } }) => error ? reject(new Error(error)) : resolve(result);
     worker.onerror = (ev) => reject(new Error(ev.message || "the decoder stopped"));
     panics.onmessage = ({ data }) => data.instance === 0 && reject(new Error(`the decoder crashed: ${data.message}`));
-    worker.postMessage({ bytes, maxDim: 0, maxPixels, rawDevelop: query.get("rawDevelop"), whiteBalance });
+    worker.postMessage({ bytes, maxDim: 0, maxPixels, rawDevelop: query.get("rawDevelop"), whiteBalance, lensCorrection });
   }).finally(() => {
     panics.close();
     worker.terminate();
   });
 }
-async function decodeKept(bytes, maxPixels, whiteBalance) {
+async function decodeKept(bytes, maxPixels, whiteBalance, lensCorrection) {
   try {
-    return await decodeKeptWith(bytes, maxPixels, whiteBalance, startDecoder());
+    return await decodeKeptWith(bytes, maxPixels, whiteBalance, lensCorrection, startDecoder());
   } catch (e) {
     // In long-lived Safari tabs, creating another 4 GiB shared WebAssembly.Memory
     // for rayon can fail with Out of memory; retry once without shared memory.
     if (!threads || !/out of memory/i.test(String(e?.message ?? e))) throw e;
     console.warn("Threaded decoder hit Out of memory; retrying single-threaded.");
-    return decodeKeptWith(bytes, maxPixels, whiteBalance, startDecoder(false));
+    return decodeKeptWith(bytes, maxPixels, whiteBalance, lensCorrection, startDecoder(false));
   }
 }
 // A diffusion filter's FFT grid, several times the frame, may take this much
@@ -1554,11 +1556,15 @@ function rotate(quarterTurns) {
 const textures = new Map();   // what a texture is for (textureFor) → { path, bytes, width, height, bitmap } or its download
 let engineTexture = null;     // the texture the engine has
 
-// The border a `w` × `h` photograph shows, and the texture it needs: the
-// 120 frame's, or the film's 35mm strip.
+// The border a `w` × `h` photograph shows, and the texture it needs: a
+// procedural 120 frame mask keyed by size + photo seed, or the film's 35mm strip.
+const filmBorderSeed = () => Border.filmSeed(photo?.name ?? "");
 function textureFor(w, h) {
   const b = Border.shown(border, w, h);
-  if (b?.style === "film") return Border.FILM_TEXTURE.path;
+  if (b?.style === "film") {
+    const [tw, th] = Border.filmPreviewSize(w, h);
+    return `film:${tw}x${th}:${filmBorderSeed()}`;
+  }
   if (b?.style === "35mm") return Border.stripPath(Border.filmFormat(w, h), state.film);
   return null;
 }
@@ -1583,12 +1589,38 @@ function borderView() {
   return l ? Border.viewOf(l, size.width, size.height) : [];
 }
 
-// Fetch the texture the border needs, with progress, once: a film without
-// an edge print takes the generic strip.
+// Fetch or generate the texture the border needs: procedural 120 masks are
+// generated locally in WASM; 35mm strips are downloaded once per film.
 function fetchBorderTexture() {
   const size = photoSize();
   const key = photo && !cropSession && textureFor(size.width, size.height);
-  if (!key || textures.has(key)) return;
+  if (!key) return;
+  const existing = textures.get(key);
+  if (existing && (existing instanceof Promise || presenting || existing.bitmap)) return;
+  if (key.startsWith("film:")) {
+    const [tw, th] = Border.filmPreviewSize(size.width, size.height);
+    const seed = filmBorderSeed();
+    const needBitmap = !presenting;
+    const load = host.call("filmBorderTexture", tw, th, seed, needBitmap)
+      .then(async (r) => {
+        const bitmap = r.rgba
+          ? await createImageBitmap(new ImageData(new Uint8ClampedArray(r.rgba.buffer, r.rgba.byteOffset, r.rgba.length), tw, th),
+            { colorSpaceConversion: "none", premultiplyAlpha: "none" })
+          : null;
+        for (const [k, v] of textures) {
+          if (k.startsWith("film:") && k !== key) { v?.bitmap?.close?.(); textures.delete(k); }
+        }
+        const t = { path: key, format: null, film: { tw, th, seed }, width: tw, height: th, bitmap };
+        textures.set(key, t);
+        if (presenting) engineTexture = key;
+        view.refresh();
+      }, (e) => {
+        textures.delete(key);
+        console.warn(`The film border didn't render: ${e.message}`);
+      });
+    textures.set(key, load);
+    return;
+  }
   const style = Border.STYLES.find((s) => s.id === border.style).title;
   const progress = (f) => showMessage(tr("Downloading the {style} border… {percent}", { style: tr(style), percent: `${Math.floor(f * 100)}%` }));
   const get = (path) => download(`data/${path}`, undefined, progress).then((bytes) => ({ path, bytes }));
@@ -1600,7 +1632,7 @@ function fetchBorderTexture() {
     })
     .then(async ({ path, bytes }) => {
       const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
-      const format = key === Border.FILM_TEXTURE.path ? null : Border.filmFormat(size.width, size.height);
+      const format = Border.filmFormat(size.width, size.height);
       const t = { path, format, bytes, width: bitmap.width, height: bitmap.height, bitmap };
       textures.set(key, t);
       if (format) lastStrip = t;
@@ -1618,6 +1650,11 @@ function sendBorderTexture() {
   const t = borderTexture();
   if (!t || t.path === engineTexture) return;
   engineTexture = t.path;
+  if (t.film) {
+    host.call("filmBorderTexture", t.film.tw, t.film.th, t.film.seed, false)
+      .catch((e) => console.warn(`The film border didn't upload: ${e.message}`));
+    return;
+  }
   host.call("borderTexture", t.path, t.bytes).catch((e) => console.warn(`The border texture didn't load: ${e.message}`));
 }
 
@@ -1810,7 +1847,7 @@ function hud(r, interactive) {
     : r.stages;
 }
 
-// ---- RAW white balance ---------------------------------------------------------
+// ---- RAW white balance and lens corrections ------------------------------------
 
 // A RAW's input white balance (io.raw_white_balance) is in the engine's
 // decoded pixels, developed by spektrafilm-io from the original bytes; the
@@ -1818,7 +1855,9 @@ function hud(r, interactive) {
 // engine's pixels were developed at, the edit's is the one wanted, and a RAW
 // whose two differ develops again from `photo.bytes`, never from the last
 // development. Crop, rotation, view, border, sample and every other setting
-// stay as they are: this isn't an opening.
+// stay as they are: this isn't an opening. Lens corrections are the same:
+// `photo.lensOn` is whether the engine's pixels were asked for them, and
+// `photo.lens` what they come from.
 //
 // Everything that replaces the engine's photograph goes through `source`, one
 // at a time: an opening, a development, a reload after an engine restart.
@@ -1826,7 +1865,7 @@ function hud(r, interactive) {
 // wanted, on the same engine before its pixels are installed (or, where the
 // engine decodes them itself, records what it installed), so a stale one never
 // installs or is taken for the WB shown. A failed one is reported, the edit's
-// WB returns to the photograph's (nothing else of it), and the
+// WB (or Lens corrections) returns to the photograph's (nothing else of it), and the
 // development stays what it was; trying again may succeed.
 //
 // Programmatic changes (Reset, `negs`, a preset) take the same path: change
@@ -1835,13 +1874,16 @@ function hud(r, interactive) {
 const source = createSourceQueue();
 const sourceOp = (operation) => source.run(operation).finally(() => { if (wanted && !source.busy) pump(); });
 const wantedWb = () => structuredClone(get(RAW_WB_PATH) ?? defaultValue(RAW_WB_PATH) ?? { mode: "as_shot" });
-// What a load says the photograph was read as, and the WB it developed at.
-function developedAs(size, wb) {
+// How the edit develops a RAW: its white balance, and Lens corrections.
+const wantedDevelopment = () => ({ wb: wantedWb(), lensOn: !!get(LENS_PATH) });
+// What a load says the photograph was read as and what can correct its lens
+// (`lens`, null: nothing), and how it developed.
+function developedAs(size, { wb, lensOn }) {
   let colour = null;
   try { colour = size.colour ? JSON.parse(size.colour) : null; } catch {}
-  return { colour, raw: isRawColour(colour), wb: structuredClone(wb) };
+  return { colour, raw: isRawColour(colour), lens: size.lens ?? null, lensOn, wb: structuredClone(wb) };
 }
-const needsDevelop = () => !!photo?.raw && !sameWb(wantedWb(), photo.wb);
+const needsDevelop = () => !!photo?.raw && !sameDevelopment(wantedDevelopment(), photo, photo.lens);
 // The engine has the photograph the edit develops: nothing replacing it or
 // about to.
 const sourceCurrent = () => !!photo && !loading && !source.busy && !needsDevelop();
@@ -1864,42 +1906,50 @@ async function redevelop() {
   developing = true;
   try {
     while (photo && !loading && needsDevelop()) {
-      const target = photo, wb = wantedWb(), opening = opens, engine = host;
+      const target = photo, wanted = wantedDevelopment(), opening = opens, engine = host;
       const current = () => photo === target && opening === opens;
+      const outdated = () => !sameDevelopment(wanted, wantedDevelopment(), target.lens);
       setBadge("Developing");
       $("busy").classList.add("on");
       try {
         const outcome = await sourceOp(async () => {
-          if (!current() || !sameWb(wb, wantedWb())) return "stale";
+          if (!current() || outdated()) return "stale";
           try {
-            const size = await loadPhoto(target.bytes, wb, { stale: () => !current() || host !== engine || !sameWb(wb, wantedWb()) });
+            const size = await loadPhoto(target.bytes, wanted, { stale: () => !current() || host !== engine || outdated() });
             // The engine has it, even if a newer WB or photograph is wanted
             // by now: that one replaces it next.
             if (!current()) return "stale";
-            Object.assign(target, developedAs(size, wb));
+            // Without them nothing was looked up: what can correct the lens is
+            // what it was.
+            const { lens } = target;
+            Object.assign(target, developedAs(size, wanted), wanted.lensOn ? {} : { lens });
             return "developed";
           } catch (e) {
             if (e.stale) return "stale";
             if (e.restarted) return "restarted";
             // The engine's own load let the last development go: back to it.
-            if (e.forgot && current()) await loadPhoto(target.bytes, target.wb).catch((again) => console.error(again));
+            if (e.forgot && current()) await loadPhoto(target.bytes, target).catch((again) => console.error(again));
             throw e;
           }
         });
         if (outcome === "restarted") break; // The new engine reloads it, then develops.
         if (outcome === "developed") {
-          console.log(`developed ${target.name} again at RAW white balance ${JSON.stringify(wb)}`);
+          console.log(`developed ${target.name} again at RAW white balance ${JSON.stringify(wanted.wb)}, lens corrections ${wanted.lensOn ? "on" : "off"}`);
           invalidateOriginal();
           schedule("settled");
         }
       } catch (e) {
         developFailures++;
-        // The failed WB, only, returns to the one developed; a newer one is
+        // What failed, only, returns to what is developed; a newer change is
         // tried next.
-        if (photo === target && sameWb(wantedWb(), wb)) set(RAW_WB_PATH, structuredClone(target.wb));
+        const rebalanced = !sameWb(wanted.wb, target.wb);
+        if (photo === target && !outdated()) {
+          set(RAW_WB_PATH, structuredClone(target.wb));
+          set(LENS_PATH, target.lensOn);
+        }
         sync();
         setBadge(null);
-        const what = tr("The RAW white balance couldn't be applied");
+        const what = rebalanced ? tr("The RAW white balance couldn't be applied") : tr("The lens corrections couldn't be changed");
         // Shown for a while: the frames that follow (of the development
         // restored) leave it up. A crash restarts the engine, as for a render.
         if (e.crashed) await failed(e, what);
@@ -2546,12 +2596,13 @@ async function open(name, data, sampleId = null) {
     // After any other change of the engine's photograph, at the edit's RAW
     // white balance then. Switching engines restarts the worker under a
     // load: load again.
-    const { size, wb } = await sourceOp(async () => {
+    // Lens corrections are per photograph: on for a new one.
+    const { size, development } = await sourceOp(async () => {
       for (;;) {
         try {
           await host.ready;
-          const wb = wantedWb();
-          return { size: await loadPhoto(bytes, wb, { stale: () => opening !== opens }), wb };
+          const development = { wb: wantedWb(), lensOn: true };
+          return { size: await loadPhoto(bytes, development, { stale: () => opening !== opens }), development };
         } catch (e) {
           if (!e.restarted) throw e;
         }
@@ -2565,7 +2616,8 @@ async function open(name, data, sampleId = null) {
     // The exposure set above the last photograph's match carries over; the
     // match is solved anew (macOS EditorModel.open).
     const offset = (get("prep.exposure_ev") ?? 0) - (state.match?.ev ?? 0);
-    photo = { ...opened(name, bytes, size), sampleId, ...developedAs(size, wb) };
+    photo = { ...opened(name, bytes, size), sampleId, ...developedAs(size, development) };
+    set(LENS_PATH, true);
     state.match = newMatch();
     set("prep.exposure_ev", Math.min(3, Math.max(-3, offset)));
     crop = Crop.defaults();
@@ -2767,7 +2819,7 @@ async function exportFullTiled() {
   const autoexposureEv = await host.call("autoexposureEv", state.film, paramsJson).catch(() => null);
   const croppedSize = Crop.presentation(settings, turn, photo.width, photo.height);
   const b = Border.exported(border, croppedSize.width, croppedSize.height);
-  const borderSpec = b ? { style: b.style, options: Border.options(b), instagram: b.instagram } : null;
+  const borderSpec = b ? { style: b.style, options: Border.options(b, filmBorderSeed()), instagram: b.instagram } : null;
 
   // Release editing transient buffers before spawning the export worker so the
   // tab stays well below iOS's per-process memory limit.
@@ -2807,6 +2859,8 @@ async function exportFullTiled() {
       paper: state.paper,
       params: paramsJson,
       whiteBalance,
+      // As shown: without the lens database there may have been none.
+      lensCorrection: photo.lens != null && photo.lensOn,
       autoexposureEv,
       crop: settings,
       rotation: turn,
@@ -2894,7 +2948,7 @@ async function exportRender() {
   const b = Border.exported(border, r.width, r.height);
   if (!b) return r;
   sendBorderTexture();
-  const bordered = await host.call("addBorder", r.rgba, r.width, r.height, b.style, JSON.stringify(Border.options(b)), b.instagram, state.film);
+  const bordered = await host.call("addBorder", r.rgba, r.width, r.height, b.style, JSON.stringify(Border.options(b, filmBorderSeed())), b.instagram, state.film);
   console.log(`border ${bordered.width}×${bordered.height} in ${bordered.elapsedMs.toFixed(0)} ms, ${bordered.memoryMiB} MiB`);
   return { ...bordered, unbordered: r };
 }
@@ -2913,7 +2967,7 @@ function reloadSource({ unlessOpening = false } = {}) {
   return sourceOp(async () => {
     if (!photo || (unlessOpening && loading)) return;
     const p = photo;
-    await loadPhoto(p.bytes, p.wb);
+    await loadPhoto(p.bytes, p);
   });
 }
 
@@ -3126,6 +3180,9 @@ buildPanes();
 buildSheet();
 touchSlider($("crop-angle-track"), $("crop-angle"));
 catalog = await (await fetch("catalog.json")).json();
+// The engine leaves lens corrections off for params from before them; every
+// new edit has them on, as on desktop.
+catalog.defaults.io.lens_correction = { enabled: true, database: true };
 fillStocks();
 crashCheck();
 // Leaving loses the edit: only an exported JPEG keeps it. While a photograph
@@ -3172,7 +3229,7 @@ globalThis.negs = {
   reset: () => $("reset").click(),
   // The engine's photograph: what it was read as, the RAW WB it developed
   // at, and whether it is the edit's; `whenDeveloped` waits until it is.
-  source: () => photo && { raw: photo.raw, colour: photo.colour, wb: structuredClone(photo.wb),
+  source: () => photo && { raw: photo.raw, colour: photo.colour, lens: photo.lens, lensOn: photo.lensOn, wb: structuredClone(photo.wb),
     current: sourceCurrent(), busy: source.busy, developing, needsDevelop: needsDevelop(), failures: developFailures },
   whenDeveloped: () => sourceReady(),
   // Applies preset text as Import preset does; resolves to whether it did.
@@ -3414,10 +3471,10 @@ if (query.get("image")) {
   try {
     const bytes = new Uint8Array(await (await fetch(query.get("image"))).arrayBuffer());
     const t = performance.now();
-    const wb = wantedWb();
-    const size = await sourceOp(() => loadPhoto(bytes, wb));
+    const development = wantedDevelopment();
+    const size = await sourceOp(() => loadPhoto(bytes, development));
     const loadMs = performance.now() - t;
-    photo = { ...opened("automation", bytes, size), ...developedAs(size, wb) };
+    photo = { ...opened("automation", bytes, size), ...developedAs(size, development) };
     const max = Number(query.get("max") ?? 2048);
     // The frame 1:1, so the canvas shows its pixels (or those that fit).
     const long = Math.max(photo.width, photo.height);

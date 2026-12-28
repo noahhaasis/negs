@@ -14,13 +14,30 @@ export const DEFAULT_BORDER = Object.freeze({
 // In macOS BorderStyle's order. `id` is the exporter's name.
 export const STYLES = [
   { id: "solid", title: "Solid", help: "A plain mat around the photograph." },
-  { id: "film", title: "Film", help: "A scanned 120 film frame with an irregular black edge." },
+  { id: "film", title: "Film", help: "A 120 film frame with an irregular black edge." },
   { id: "keyline", title: "Keyline", help: "A mat with a thin line around the photograph." },
   { id: "35mm", title: "35mm", help: "A 35mm negative strip with the film’s edge print. Needs a 3:2 or 3:4 photograph." },
 ];
 
-// The 120 frame's texture, and its size (data/borders/film.png).
-export const FILM_TEXTURE = { path: "borders/film.png", width: 2518, height: 1550 };
+// Deterministic 32-bit FNV-1a seed from a photograph's UTF-8 filename
+// (matches `spektrafilm_io::film120::seed_from_str` and Android's `filmSeed`).
+const _utf8 = new TextEncoder();
+export function filmSeed(name) {
+  let h = 0x811c9dc5;
+  for (const b of _utf8.encode(name || "")) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  return h;
+}
+
+// Procedural 120 film mask size for a `w` × `h` photograph: matches the
+// framed canvas's exact aspect ratio (photo + inset) within `maxLong` pixels.
+export function filmPreviewSize(w, h, maxLong = 2048) {
+  const { inset } = filmGeometry(w, h);
+  const [iw, ih] = [w + 2 * inset, h + 2 * inset];
+  const long = Math.max(iw, ih);
+  if (long <= maxLong) return [Math.max(16, iw), Math.max(16, ih)];
+  const k = maxLong / long;
+  return [Math.max(16, Math.round(iw * k)), Math.max(16, Math.round(ih * k))];
+}
 
 // The 35mm frame a photograph fills, by its aspect ratio within 1%
 // (border.rs FilmFormat::of): "full" (36 × 24 mm, 3:2), "half" (18 × 24 mm,
@@ -52,10 +69,11 @@ export const shown = (b, width, height) => (b.enabled && fits(b.style, width, he
 export const exported = (b, width, height) => (b.export ? shown(b, width, height) : null);
 
 // The exporter's options (BorderOptions in border.rs; macOS `options`).
-export function options(b) {
+export function options(b, seed = 0) {
   const o = { line: b.line, color: b.color, line_color: b.lineColor };
   const width = styleWidth(b);
   if (width !== null) o.width = width;
+  if (b.style === "film" && seed) o.seed = seed;
   return o;
 }
 function styleWidth(b) {
@@ -115,15 +133,13 @@ export function layout(b, w, h, texture = null) {
     [width, height, x, y] = [w + 2 * (m + l), h + 2 * (m + l), m + l, m + l];
     if (l) line = [m, m, w + 2 * l, h + 2 * l];
   } else if (b.style === "film") {
-    const { inset, pad } = filmGeometry(w, h);
+    const { inset } = filmGeometry(w, h);
     const extra = margin(w, h, b.filmWidth);
     const [iw, ih] = [w + 2 * inset, h + 2 * inset];
     [width, height, x, y] = [iw + 2 * extra, ih + 2 * extra, inset + extra, inset + extra];
-    // Laid out landscape, turned for a portrait photograph; corners keep
-    // `pad` pixels (overlay_nine_patch).
+    // Procedural 120 frame mask matches the framed aspect ratio directly.
     if (texture) {
-      const scale = Math.min(iw, ih) / Math.min(texture.width, texture.height);
-      patch = { kind: 1, rect: [extra, extra, iw, ih], turned: h > w, pad, scale };
+      patch = { kind: 2, rect: [extra, extra, iw, ih], turned: false, pad: 0, scale: 0 };
     }
   } else {
     const format = filmFormat(w, h);

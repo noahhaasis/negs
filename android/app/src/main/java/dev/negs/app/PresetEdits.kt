@@ -45,9 +45,9 @@ val Control.paramsPath: String?
         is Choice -> path
         is StockLane -> path
         is ColorFilters -> path
-        // The border is the sheet's own group; image size stays with the photo;
+        // The border is the sheet's own group; lens corrections, image size,
         // the match and the exposure above it are never saved; a note and a command hold nothing.
-        is BorderControl, is ImageSizeControl, is MatchSwitch, is ExposureOffset, is MatchNote, is Action -> null
+        is BorderControl, is ImageSizeControl, is LensSwitch, is MatchSwitch, is ExposureOffset, is MatchNote, is Action -> null
     }?.takeUnless { it in KEPT_WITH_PHOTO }
 
 private class Setting(

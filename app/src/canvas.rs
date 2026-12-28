@@ -232,13 +232,14 @@ struct FrameKey {
     instagram: bool,
     film_width_bits: u64,
     film: String,
+    film_seed: u32,
     photo: (u32, u32),
     icc_label: String,
     display_key: u64,
 }
 
 impl FrameKey {
-    fn new(b: BorderSettings, film: &str, photo: (u32, u32), profile: &DisplayColorProfile) -> Option<Self> {
+    fn new(b: BorderSettings, film: &str, film_seed: u32, photo: (u32, u32), profile: &DisplayColorProfile) -> Option<Self> {
         let style = match b.style {
             BorderStyle::Film => 1,
             BorderStyle::Film35 => 2,
@@ -250,6 +251,8 @@ impl FrameKey {
             film_width_bits: b.film_width.to_bits(),
             // Only the 35mm strip prints the film's name.
             film: if b.style == BorderStyle::Film35 { film.to_string() } else { String::new() },
+            // Only the procedural 120 frame varies with the photo's seed.
+            film_seed: if b.style == BorderStyle::Film { film_seed } else { 0 },
             photo,
             icc_label: profile.label.clone(),
             display_key: profile.display_key,
@@ -297,6 +300,7 @@ fn resolve_frame(
     canvas: &mut CanvasState,
     border: BorderSettings,
     film: &str,
+    film_seed: u32,
     oriented: (u32, u32),
     target: (u32, u32),
     data: Option<std::path::PathBuf>,
@@ -304,7 +308,7 @@ fn resolve_frame(
     profile: &DisplayColorProfile,
     cx: &mut Context<NegsApp>,
 ) -> Option<CachedFrame> {
-    let key = FrameKey::new(border, film, oriented, profile)?;
+    let key = FrameKey::new(border, film, film_seed, oriented, profile)?;
     let slot = &mut canvas.frame;
     if slot.cached.as_ref().is_some_and(|c| c.key != key) {
         if let Some(old) = slot.cached.take() {
@@ -334,7 +338,7 @@ fn resolve_frame(
         let film = film.to_string();
         let transform = profile.transform.clone();
         let bg = cx.background_executor().spawn(async move {
-            prepare_film_frame_overlay(border, &film, oriented.0, oriented.1, wanted.0, wanted.1, &data, transform.as_deref())
+            prepare_film_frame_overlay(border, &film, film_seed, oriented.0, oriented.1, wanted.0, wanted.1, &data, transform.as_deref())
         });
         cx.spawn(async move |this, cx| {
             let built = bg.await;
@@ -1945,12 +1949,13 @@ pub fn render_canvas(
                     } else {
                         (None, None)
                     };
+                    let film_seed = this.model.source.as_deref().map(spektrafilm_io::film120::seed_from_path).unwrap_or(0);
                     let frame = frame_border.and_then(|b| {
                         let target = (
                             ((doc_w as f64 * effective_zoom).round() as u32).max(1),
                             ((doc_h as f64 * effective_zoom).round() as u32).max(1),
                         );
-                        resolve_frame(&mut this.canvas, b, &film, (oriented_w, oriented_h), target, data_dir.clone(), in_motion, &profile, cx)
+                        resolve_frame(&mut this.canvas, b, &film, film_seed, (oriented_w, oriented_h), target, data_dir.clone(), in_motion, &profile, cx)
                     });
                     if frame_border.is_none() && (this.canvas.frame.cached.is_some() || this.canvas.frame.in_flight.is_some()) {
                         let mut drops = std::mem::take(&mut this.canvas.pending_drops);
