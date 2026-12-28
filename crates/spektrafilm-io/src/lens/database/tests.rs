@@ -213,3 +213,69 @@ fn every_entry_has_models_the_reader_knows() {
         }
     }
 }
+
+const ZF: (&str, &str) = ("NIKON CORPORATION", "NIKON Z f");
+const NOKTON: &str = "Voigtl\u{e4}nder Nokton 28mm F1.5 Aspherical";
+
+/// A lens without contacts, picked by hand: by the name its camera's owner
+/// gave it the database has none.
+#[test]
+fn a_lens_is_picked_by_hand() {
+    let shot = shot(ZF, ("", "THYPOCH 28"), 28.0, 1.4);
+    assert_eq!(database().find(&shot), None);
+    let found = database().find_chosen(&shot, NOKTON).unwrap();
+    assert_eq!(found.name, NOKTON);
+    let corner = FULL_FRAME / 2.0;
+    assert!((found.vignetting.unwrap().gain(corner).log2() - 2.66).abs() < 0.05);
+    assert!((found.distortion.unwrap().scale(corner) - 1.0 + 0.0087).abs() < 2e-3);
+    // Under a name from another version of the database.
+    assert_eq!(database().find_chosen(&shot, "Voigtlander Nokton 28mm F1.5 Aspherical").unwrap().name, NOKTON);
+    assert_eq!(database().find_chosen(&shot, "Thypoch Simera 28mm f/1.4"), None);
+}
+
+/// A file with no focal length and no aperture: a prime says the first
+/// itself, the rest has to be said.
+#[test]
+fn a_picked_lens_works_without_what_the_file_lacks() {
+    let bare = Shot { focal: 0.0, aperture: None, lenses: Vec::new(), ..shot(ZF, ("", ""), 0.0, 1.0) };
+    assert_eq!(database().find(&bare), None);
+    let prime = database().find_chosen(&bare, NOKTON).unwrap();
+    assert!(prime.distortion.is_some() && prime.vignetting.is_none());
+    let set = |focal, aperture| bare.clone().completed(Set { focal, aperture });
+    assert!(database().find_chosen(&set(0.0, 2.8), NOKTON).unwrap().vignetting.is_some());
+    let zoom = database().find(&shot(Z6, ("", "NIKKOR Z 24-120mm f/4 S"), 24.0, 4.0)).unwrap();
+    assert_eq!(database().find_chosen(&bare, &zoom.name), None);
+    let picked = database().find_chosen(&set(24.0, 4.0), &zoom.name).unwrap();
+    assert_eq!((picked.distortion, picked.vignetting), (zoom.distortion, zoom.vignetting));
+    // What the file says goes before what was set.
+    let said = shot(ZF, ("", ""), 28.0, 1.4).completed(Set { focal: 50.0, aperture: 8.0 });
+    assert_eq!((said.focal, said.aperture), (28.0, Some(1.4)));
+}
+
+#[test]
+fn the_lenses_to_pick_from_start_with_the_likest() {
+    let thypoch = shot(ZF, ("", "THYPOCH 28"), 28.0, 1.4);
+    let mut choices = database().choices(&thypoch);
+    choices.sort_by(|a, b| a.unlike.total_cmp(&b.unlike));
+    let first: Vec<&str> = choices.iter().take(2).map(|c| c.name.as_str()).collect();
+    assert_eq!(first, ["Sigma 28mm F1.4 DG HSM | Art", NOKTON]);
+    let nokton = &choices[1];
+    assert!(!nokton.zoom() && nokton.widest == Some(1.5) && nokton.at == 1.4);
+    let details = Details::of(&database().called(NOKTON));
+    assert!(!details.zoom() && details.widest == Some(1.5) && details.focals == [28.0] && details.distortion && details.vignetting);
+    assert!((nokton.vignetting.unwrap() - 2.66).abs() < 0.05 && nokton.distortion.unwrap() < 0.0);
+    // Every one offered corrects the photograph, under the name it has here.
+    for choice in &choices {
+        let found = database().find_chosen(&thypoch, &choice.name).unwrap_or_else(|| panic!("{} corrects nothing", choice.name));
+        assert_eq!(found.name, choice.name);
+    }
+    // A picture from a small sensor isn't stretched over a large one.
+    assert!(!choices.iter().any(|c| c.name.contains("AF-S DX")));
+    let bare = Shot { focal: 0.0, aperture: None, lenses: Vec::new(), ..thypoch };
+    let choices = database().choices(&bare);
+    let named = |part: &str| choices.iter().find(|c| c.name.contains(part)).unwrap();
+    assert_eq!((named("Nokton 28mm").at, named("Nokton 28mm").vignetting.is_some()), (1.5, true));
+    let zoom = named("Z 24-120mm");
+    assert!(zoom.zoom() && zoom.distortion.is_none());
+    assert!(Details::of(&database().called(&zoom.name)).focals.len() > 2);
+}

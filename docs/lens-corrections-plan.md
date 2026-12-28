@@ -603,7 +603,33 @@ tells lenses apart (AF against AF-S, II, VR, DX), in maker, mount and range.
 When unsure there is no correction, since a wrong one is worse. A crop-sensor
 calibration isn't stretched over a larger sensor. Not corrected: finished
 linear DNGs (Lightroom's, DxO's), which may be corrected already, and lenses
-without contacts, which leave no name. There is no manual choice of lens yet.
+without contacts, until one is picked for them.
+
+**Picking a lens** (2026-12-28, Noah's idea A of round 43). Prep › Lens shows
+for every RAW, and its Lens row opens a list of the database's lenses with the
+ones most like the photograph's first (`database::choices`,
+`negs-app/src/lens_list.rs`, `model/lens.rs`, `app/src/lens_view.rs`).
+
+- `io.lens_correction` has `lens` (its name in the database; "" for the
+  file's own), `focal` and `aperture` for a file that lacks them (0: not
+  said), and `distortion` and `vignetting` in percent. At the defaults an
+  image is byte for byte what it was before they existed.
+- Vignetting waits for an aperture. A zoom waits for a focal length; a prime
+  has its own. A lens that doesn't reach the photograph's focal length stands
+  in with the nearest it has.
+- A pick is remembered by the name the files give the lens, such as the name
+  typed into a Nikon Z's list of lenses without contacts, and new photographs
+  with that name start with it. It isn't an edit of theirs. "Only this one"
+  keeps it to the photograph. A file that names no lens has nothing to
+  remember it by. The picks are in the app's settings (`lenses`), so they
+  don't follow a photograph to another computer, but its own edit does.
+- On the Mac a picked lens replaces Apple's correction. With the file's own
+  lens, amounts other than 100% scale whichever is used.
+- A Nikon Z file made with a lens without contacts carries a vignetting step
+  whose terms are all 0. Core Image reports it as a correction; it counts as
+  none.
+- Still missing: the web and Android apps have no list yet, though they
+  develop an edit that has a lens.
 
 **Order.** Vignetting, then one bicubic resample for distortion and
 chromatic aberration together. The database's runs before the white balance's

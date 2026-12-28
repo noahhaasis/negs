@@ -11,7 +11,7 @@
 //! second after the last edit, on leaving the photograph and at quit.
 
 use crate::delete::{Bin, DeletePlan};
-use crate::edits::{decode_edits, encode_edits, EditDefaults, EditGroup, EditState, SavedEdits};
+use crate::edits::{decode_edits, encode_edits, EditDefaults, EditGroup, EditState, RememberedLenses, SavedEdits, LENS_PATH};
 use crate::filter::Filter;
 use crate::folder::{self, PhotoFile};
 use crate::item::{file_name, flag_text, items_of, rating_text, Item, Summary};
@@ -250,6 +250,9 @@ pub struct Library {
     tables: Tables,
     defaults: EditDefaults,
     unedited_look: String,
+    /// Those of photographs that start with a lens picked by hand, by the
+    /// name of the one they were made with.
+    lens_looks: HashMap<String, String>,
     app: String,
     bin: Box<dyn Bin + Send>,
     pairing: bool,
@@ -296,6 +299,7 @@ impl Library {
             tables,
             defaults,
             unedited_look,
+            lens_looks: HashMap::new(),
             app: config.app,
             bin: config.bin,
             pairing: config.pairing,
@@ -529,6 +533,30 @@ impl Library {
         self.defaults.new_photo_state(&EditState::empty())
     }
 
+    /// [`Self::unedited_state`] of `photo`, with the lens picked for the one
+    /// it was made with.
+    pub fn unedited_state_of(&self, photo: &Path) -> EditState {
+        self.defaults.plain_state_of(photo)
+    }
+
+    /// [`Self::unedited_look`] of `photo`; None too until its lens's name is
+    /// known, when some lens is remembered. Reads no file.
+    pub fn unedited_look_of(&self, photo: &Path) -> Option<&str> {
+        let plain = self.unedited_look()?;
+        let Some(names) = self.defaults.lenses.names.filter(|_| !self.lens_looks.is_empty()) else { return Some(plain) };
+        let name = (names.known)(photo)?;
+        Some(name.and_then(|name| self.lens_looks.get(&name)).map_or(plain, String::as_str))
+    }
+
+    /// The lens the open photograph starts with is no longer the one for
+    /// every new photograph made with its lens: it is an edit of its own,
+    /// saved as one.
+    pub fn keep_lens_as_edit(&mut self) {
+        if let Some(open) = self.open.as_mut() {
+            open.opened.params.set_at(LENS_PATH, self.defaults.params.at(LENS_PATH).clone());
+        }
+    }
+
     /// The cached look hash of `unedited_state()`, updated whenever defaults
     /// change. None while new photographs have no film: without edits there
     /// is nothing to develop, and the camera's own picture shows.
@@ -655,7 +683,13 @@ impl Library {
         let stocks = |d: &EditDefaults| (d.new_photo_film.clone(), d.new_photo_paper.clone(), d.without_film);
         let stocks_changed = stocks(&defaults) != stocks(&self.defaults);
         self.defaults = defaults;
-        self.unedited_look = crate::thumbnail::unedited_look(&self.defaults.new_photo_state(&EditState::empty()));
+        let plain = self.defaults.new_photo_state(&EditState::empty());
+        self.unedited_look = crate::thumbnail::unedited_look(&plain);
+        self.lens_looks = self.defaults.lenses.by_name.iter().filter(|_| !self.defaults.lenses.is_empty()).map(|(name, lens)| {
+            let mut state = plain.clone();
+            RememberedLenses::put(lens, &mut state.params);
+            (name.clone(), crate::thumbnail::unedited_look(&state))
+        }).collect();
         let mut outcome = Outcome::default();
         if !stocks_changed {
             return outcome;
@@ -992,7 +1026,7 @@ impl Library {
                 }
                 restored
             }
-            _ => self.defaults.new_photo_state(previous),
+            _ => self.defaults.new_state_of(&item.photo, previous),
         };
         self.summaries.entry(item.clone()).or_insert(Summary {
             rating: restore.rating,
@@ -1214,14 +1248,14 @@ impl Library {
             return Some((open.state.user_edits(), self.open_edited()));
         }
         if !self.sidecars {
-            return Some((self.defaults.plain_state().user_edits(), false));
+            return Some((self.defaults.plain_state_of(&item.photo).user_edits(), false));
         }
         let restore = self.restore(&item.photo, item.variant.as_deref());
         if restore.problem.is_some() {
             return None;
         }
         match restore.edits {
-            None => Some((self.defaults.plain_state().user_edits(), false)),
+            None => Some((self.defaults.plain_state_of(&item.photo).user_edits(), false)),
             Some(saved) => Some((self.defaults.restored(&saved.state).user_edits(), true)),
         }
     }
@@ -1274,14 +1308,14 @@ impl Library {
             return Some(open.state.clone());
         }
         if !self.sidecars {
-            return Some(self.defaults.plain_state());
+            return Some(self.defaults.plain_state_of(&item.photo));
         }
         let restore = self.restore(&item.photo, item.variant.as_deref());
         if restore.problem.is_some() {
             return None;
         }
         Some(match restore.edits {
-            None => self.defaults.plain_state(),
+            None => self.defaults.plain_state_of(&item.photo),
             Some(saved) => self.defaults.restored(&saved.state),
         })
     }
@@ -1314,7 +1348,7 @@ impl Library {
         if !self.sidecars {
             // Nothing is saved per photograph: only the open one changes.
             if let Some(open) = self.open.as_mut().filter(|o| items.contains(&o.item)) {
-                let next = if reset { self.defaults.new_photo_state(&open.state) } else { transform(&open.item, &open.state) };
+                let next = if reset { self.defaults.new_state_of(&open.item.photo, &open.state) } else { transform(&open.item, &open.state) };
                 if reset || !next.undeveloped {
                     open.state = next;
                     outcome.open_changed = true;
@@ -1361,12 +1395,12 @@ impl Library {
                     unsaved.get_or_insert(NO_FILM.into());
                     continue;
                 }
-                let cleared = from_unedited.as_ref().is_some_and(|g| self.defaults.holds_no_edits(&pasted, g));
+                let cleared = from_unedited.as_ref().is_some_and(|g| self.defaults.holds_no_edits(&photo, &pasted, g));
                 recorder.touch(&photo);
                 outcome.open_changed = true;
                 if reset || cleared {
                     // Without edits it shows what a new photograph does now.
-                    let next = self.defaults.new_photo_state(&open.state);
+                    let next = self.defaults.new_state_of(&photo, &open.state);
                     let patch = Patch { primary: open.variant_is_new || open.item.variant.is_none(), edits: Some(None), ..Patch::new(&open.variant, open.defaults_version, &self.app) };
                     let open = self.open.as_mut().expect("open");
                     open.state = next;
@@ -1420,7 +1454,7 @@ impl Library {
                 };
                 let base = match saved {
                     Some(saved) => self.defaults.restored(&saved.state),
-                    None => self.defaults.plain_state(),
+                    None => self.defaults.plain_state_of(&photo),
                 };
                 let pasted = transform(item, &base);
                 if pasted.undeveloped {
@@ -1428,7 +1462,7 @@ impl Library {
                     continue;
                 }
                 // Its match, if on, is solved again when it opens.
-                if !from_unedited.as_ref().is_some_and(|g| self.defaults.holds_no_edits(&pasted, g)) {
+                if !from_unedited.as_ref().is_some_and(|g| self.defaults.holds_no_edits(&photo, &pasted, g)) {
                     edits = Some(encode_edits(&pasted, false, &table));
                 }
             }

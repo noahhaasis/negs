@@ -9,9 +9,11 @@
 //! bases, whether an engine is running) come computed.
 
 use serde_json::Value;
+use spektrafilm_io::lens::database::{Details, PhotoLens};
 
 use crate::crop::Size;
 use crate::json;
+use crate::model::lens;
 use crate::negative::{self as neg, BaseStatus, FlatField};
 use crate::state::{self, ColorFilter, EditState, FilterLink, SizeMode, Stock};
 
@@ -288,6 +290,22 @@ pub struct NegativeFacts {
     pub backlight_shown: bool,
 }
 
+/// What Prep › Lens knows besides the edit.
+#[derive(Clone, Default)]
+pub struct LensFacts<'a> {
+    /// What the RAW says about its lens; None until it's read.
+    pub file: Option<&'a PhotoLens>,
+    /// The last render had these to correct, in the amounts set.
+    pub distortion: bool,
+    pub vignetting: bool,
+    /// The database's words on the lens picked.
+    pub details: Option<std::sync::Arc<Details>>,
+    /// The pick, or having none, is what a new photograph starts with.
+    pub starts_with: bool,
+    /// The pick is this photograph's alone.
+    pub only_here: bool,
+}
+
 /// Everything the inspector's view and edit lists read from the model.
 #[derive(Clone)]
 pub struct InspectorFacts<'a> {
@@ -300,6 +318,7 @@ pub struct InspectorFacts<'a> {
     pub lens_supported: bool,
     /// The lens they are for, when they come from the lens database.
     pub database_lens: Option<&'a str>,
+    pub lens: LensFacts<'a>,
     /// A photograph is open.
     pub has_source: bool,
     /// The shown photograph's size after cropping, before rotation; zero
@@ -339,6 +358,43 @@ impl<'a> InspectorFacts<'a> {
     }
     pub fn is_modified(&self, path: &str) -> bool {
         self.params.is_modified(path) || path == state::LENS_CORRECTION && !json::same(self.value(path), self.default_value(path))
+    }
+    /// The lens picked by hand.
+    pub fn picked_lens(&self) -> Option<&'a str> {
+        self.params.value(lens::LENS).as_str().filter(|l| !l.is_empty())
+    }
+    /// There are corrections to switch on.
+    pub fn has_lens(&self) -> bool {
+        self.lens_supported || self.picked_lens().is_some()
+    }
+    /// What the file says of the lens that a pick needs and it doesn't.
+    fn lens_lacks(&self, has: impl Fn(&PhotoLens) -> Option<f64>) -> bool {
+        self.picked_lens().is_some() && self.lens.file.is_some_and(|f| has(f).is_none())
+    }
+    /// The aperture is asked for: vignetting depends on it.
+    pub fn asks_lens_aperture(&self) -> bool {
+        self.lens_lacks(|f| f.aperture)
+    }
+    /// The focal length is: a zoom's corrections all do.
+    pub fn asks_lens_focal(&self) -> bool {
+        self.lens_lacks(|f| f.focal) && self.lens.details.as_ref().is_some_and(|d| d.zoom())
+    }
+    /// How much of `path` (`lens::DISTORTION`, `VIGNETTING`) can be set, or
+    /// why it can't: "none" measured, or "–" until the file's gap is filled.
+    pub fn lens_amount(&self, path: &str) -> Result<(), &'static str> {
+        let vignetting = path == lens::VIGNETTING;
+        let has = match &self.lens.details {
+            Some(d) if self.picked_lens().is_some() => if vignetting { d.vignetting } else { d.distortion },
+            _ => if vignetting { self.lens.vignetting } else { self.lens.distortion },
+        };
+        let set = |path| json::number(self.value(path)) > 0.0;
+        if !has {
+            Err("none")
+        } else if self.asks_lens_focal() && !set(lens::FOCAL) || vignetting && self.asks_lens_aperture() && !set(lens::APERTURE) {
+            Err("\u{2013}")
+        } else {
+            Ok(())
+        }
     }
     /// Whether lens corrections bend this photograph.
     pub fn lens_corrected(&self) -> bool {

@@ -26,7 +26,7 @@ fn warp_body(planes: &[[f64; 6]], centre: (f64, f64)) -> Vec<u8> {
 }
 
 fn dng_profile(bytes: &[u8]) -> Profile {
-    Profile { source: Source::Dng, model: Model::Dng(dng::parse(bytes).unwrap()) }
+    Profile { source: Source::Dng, model: Model::Dng(dng::parse(bytes).unwrap()), amounts: Amounts::ALL, chosen: false }
 }
 
 /// A DNG's: each plane its own warp, off centre, and vignetting.
@@ -42,7 +42,36 @@ pub(crate) fn warp_and_vignette() -> Profile {
 
 /// The database's, for a zoom at its wide end.
 pub(crate) fn calibrated() -> Profile {
-    Profile { source: Source::Lensfun, model: Model::Calibrated(database::tests::wide_zoom()) }
+    Profile { source: Source::Lensfun, model: Model::Calibrated(database::tests::wide_zoom()), amounts: Amounts::ALL, chosen: false }
+}
+
+/// Distortion and vignetting each in the amount asked for, colour fringing
+/// always; all of both is the profile as it was, to the bit.
+#[test]
+fn a_profile_is_applied_in_part() {
+    let (w, h) = (6000.0, 4000.0);
+    let whole = calibrated();
+    let with = |distortion, vignetting| {
+        let set = LensCorrection { distortion, vignetting, ..LensCorrection::ON };
+        Profile { amounts: Amounts::of(set), ..whole.clone() }
+    };
+    let (all, none, half) = (with(100.0, 100.0), with(0.0, 0.0), with(50.0, 50.0));
+    assert!(matches!(Prepared::new(&all, w, h, None), Prepared::Calibrated { .. }));
+    assert!(none.warps() && !none.vignettes(), "the fringes are still corrected");
+    assert!(!none.clone().monochrome().warps());
+    let [all, none, half] = [&all, &none, &half].map(|p| Prepared::new(p, w, h, None));
+    for (x, y) in [(3000.5, 2000.5), (10.0, 20.0), (4321.0, 1234.0), (5990.0, 60.0)] {
+        assert!((half.gain(x, y).log2() * 2.0 - all.gain(x, y).log2()).abs() < 1e-9);
+        let (a, n, p) = (all.sources(x, y), none.sources(x, y), half.sources(x, y));
+        assert!((n[1].0 - x).abs() < 1e-9 && (n[1].1 - y).abs() < 1e-9, "green stays");
+        assert!((p[1].0 - (x + a[1].0) / 2.0).abs() < 1e-9);
+        for plane in [0, 2] {
+            assert!((n[plane].0 - x - (a[plane].0 - a[1].0)).abs() < 1e-9);
+            assert_eq!(p[plane], half.source(plane, x, y));
+        }
+    }
+    // What a file can't mean.
+    assert_eq!(with(f32::NAN, 900.0).amounts, Amounts { distortion: 1.0, vignetting: 2.0 });
 }
 
 /// The table the GPU corrects with against the model it was made from, all
@@ -57,11 +86,15 @@ fn a_table_is_the_profile() {
             knots_vig: vec![0.0, 0.5, 1.0],
             vig: vec![1.0, 0.9, 0.5],
         }),
+        amounts: Amounts::ALL,
+        chosen: false,
     };
     let round = [[0.99, -0.05, 0.01, 0.0, 0.0, 0.0], [0.99, -0.04, 0.01, 0.0, 0.0, 0.0], [0.99, -0.03, 0.01, 0.0, 0.0, 0.0]];
     let dng = dng_profile(&opcode_list(&[(1, warp_body(&round, (0.48, 0.53)))]));
     let (w, h) = (6000usize, 4000usize);
-    for profile in [sony, dng, calibrated()] {
+    let half = Amounts { distortion: 0.5, vignetting: 1.5 };
+    let partly = [Profile { amounts: half, ..sony.clone() }, Profile { amounts: half, ..dng.clone() }, Profile { amounts: half, ..calibrated() }];
+    for profile in [sony, dng, calibrated()].into_iter().chain(partly) {
         let table = profile.table((w, h), None).unwrap();
         let lens = Prepared::new(&profile, w as f64, h as f64, None);
         assert_eq!(table.zoom, fill_zoom(&lens, w as f64, h as f64, profile.least_zoom()));

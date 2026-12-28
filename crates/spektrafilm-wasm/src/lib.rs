@@ -1321,8 +1321,8 @@ fn lens_name(lens: &spektrafilm_io::lens::Support) -> Option<String> {
     use spektrafilm_io::lens::Support;
     match lens {
         Support::None => None,
-        Support::Recorded => Some(String::new()),
-        Support::Database(name) => Some(name.to_string()),
+        Support::Recorded(_) => Some(String::new()),
+        Support::Database(name, _) => Some(name.to_string()),
     }
 }
 

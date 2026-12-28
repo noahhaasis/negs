@@ -12,7 +12,9 @@ use crate::border::{BorderColor, BorderSettings, BorderStyle};
 use crate::crop::Size;
 use crate::edits::{self, MoreAction, Tab, Target};
 use crate::json as js;
+use crate::model::lens;
 use crate::state::{self, Adjustment, Section};
+use spektrafilm_io::lens::database::{Details, PhotoLens};
 
 /// The kinds of the rows that show.
 fn shown(f: &Fixture) -> Vec<Kind> {
@@ -113,6 +115,9 @@ fn every_row_kind_shows() {
     f.lens_supported = true;
     f.tab = Tab::Prep;
     look(&f);
+    pick(&mut f, "Zoom 24-70mm", PhotoLens::default(), zoom());
+    look(&f);
+    f.set(lens::LENS, json!(""));
     f.set(state::SIZE_TARGET, json!(2000));
     f.tab = Tab::Output;
     f.state.border.enabled = true;
@@ -806,4 +811,113 @@ fn print_exposure_builds_off_the_lab_tab_and_on_film_scans() {
     f.set("io.scan_film", json!(true));
     let dimmed = build_row(&f.facts(), &f.ui(), id);
     assert!(dimmed.slider.is_some() && !dimmed.enabled, "populated but dimmed when scanning film");
+}
+
+/// A lens picked by hand, for a file that says `file` of its own.
+fn pick(f: &mut Fixture, name: &str, file: PhotoLens, details: Details) {
+    f.set("io.lens_correction", json!({"enabled": true, "database": true, "lens": name, "focal": 0, "aperture": 0, "distortion": 100, "vignetting": 100}));
+    f.lens = LensFacts { file: Some(Box::leak(Box::new(file))), details: Some(std::sync::Arc::new(details)), ..Default::default() };
+}
+
+fn zoom() -> Details {
+    Details { focal: [24.0, 70.0], widest: Some(2.8), focals: vec![24.0, 35.0, 70.0], distortion: true, vignetting: true }
+}
+
+fn prime() -> Details {
+    Details { focal: [28.0; 2], widest: Some(1.4), focals: vec![28.0], distortion: true, vignetting: true }
+}
+
+fn lens_fixture(file: PhotoLens) -> Fixture {
+    let mut f = Fixture::new();
+    f.is_raw = true;
+    f.tab = Tab::Prep;
+    f.image_shown = true;
+    js::set(&mut f.defaults, state::LENS_CORRECTION, json!(true));
+    f.lens.file = Some(Box::leak(Box::new(file)));
+    f
+}
+
+fn lens_edits(f: &Fixture) -> Vec<(String, String)> {
+    let edits = edits::edits(Tab::Prep, &f.facts(), '.');
+    edits.into_iter().filter(|e| e.target == Target::Lens || ["Lens corrections", "Distortion", "Vignetting"].contains(&e.title.as_ref())).map(|e| (e.title.to_string(), e.value.to_string())).collect()
+}
+
+/// A RAW always has the Lens row; without a lens it asks for one, and says
+/// why there is none.
+#[test]
+fn a_lens_can_be_chosen_when_the_file_has_none() {
+    let named = PhotoLens { named: Some("THYPOCH 28".into()), focal: Some(28.0), aperture: Some(1.4) };
+    let mut f = lens_fixture(named.clone());
+    let row = |f: &Fixture, kind: Kind| row_of(&f.view(), |k| *k == kind);
+    assert!(!shows(&f, |k| matches!(k, Kind::Toggle("Lens corrections", _))));
+    assert_eq!(row(&f, Kind::Lens).value, "");
+    assert_eq!(row(&f, Kind::LensNote).hint, "No measurements for \u{201c}THYPOCH 28\u{201d}. A similar lens can stand in.");
+    assert!(!shows(&f, slider(lens::DISTORTION)) && lens_edits(&f).is_empty());
+    assert_eq!(dispatch(&f.facts(), &f.ui(), id_of(|k| *k == Kind::Lens), RowAction::Press(0)), [Effect::ChooseLens]);
+    assert_eq!(row(&lens_fixture(PhotoLens::default()), Kind::LensNote).hint, "The file names no lens.");
+
+    // Picked: the switch, both amounts, and the memory with its way out.
+    pick(&mut f, "Sigma 28mm f/1.4", named, prime());
+    assert!(shows(&f, |k| matches!(k, Kind::Toggle("Lens corrections", _))) && !shows(&f, |k| matches!(k, Kind::LensAperture | Kind::LensFocal)));
+    assert_eq!(row(&f, Kind::Lens).value, "Sigma 28mm f/1.4");
+    let view = f.view();
+    let vignetting = row_of(&view, slider(lens::VIGNETTING));
+    assert!(vignetting.enabled && vignetting.slider.unwrap().high == 200.0);
+    let note = row(&f, Kind::LensNote);
+    assert_eq!((note.hint.as_str(), note.title.as_ref()), ("New photographs with \u{201c}THYPOCH 28\u{201d} start with this.", "Only this one"));
+    assert_eq!(dispatch(&f.facts(), &f.ui(), id_of(|k| *k == Kind::LensNote), RowAction::Press(0)), [Effect::LensOnlyHere(true)]);
+    f.lens.only_here = true;
+    let note = row(&f, Kind::LensNote);
+    assert_eq!((note.hint.as_str(), note.title.as_ref()), ("Only this photograph.", "Use for \u{201c}THYPOCH 28\u{201d}"));
+    assert_eq!(dispatch(&f.facts(), &f.ui(), id_of(|k| *k == Kind::LensNote), RowAction::Press(0)), [Effect::LensOnlyHere(false)]);
+
+    // One edit, unless a new photograph starts with it.
+    assert_eq!(lens_edits(&f), [("Lens".into(), "Sigma 28mm f/1.4".into())]);
+    f.lens.starts_with = true;
+    assert!(lens_edits(&f).is_empty());
+}
+
+/// What the file lacks is asked for, and what needs it waits.
+#[test]
+fn a_chosen_lens_asks_for_the_aperture_and_a_zooms_focal_length() {
+    let mut f = lens_fixture(PhotoLens::default());
+    pick(&mut f, "Sigma 28mm f/1.4", PhotoLens::default(), prime());
+    let view = f.view();
+    let aperture = row_of(&view, |k| *k == Kind::LensAperture);
+    assert_eq!((aperture.value.as_str(), &aperture.options[..3], aperture.selected), ("Choose\u{2026}", &["f/1.4".to_string(), "f/2".into(), "f/2.8".into()][..], None));
+    assert!(!shows(&f, |k| *k == Kind::LensFocal), "a prime has its own");
+    let vignetting = row_of(&view, slider(lens::VIGNETTING));
+    assert!(!vignetting.enabled && vignetting.value == "\u{2013}" && row_of(&view, slider(lens::DISTORTION)).enabled);
+    assert_eq!(row_of(&view, |k| *k == Kind::LensNote).hint, "The file has no aperture. Vignetting needs it. This stays with the photograph: the file names no lens to remember it by.");
+    let id = id_of(|k| *k == Kind::LensAperture);
+    assert_eq!(dispatch(&f.facts(), &f.ui(), id, RowAction::Select(2)), [Effect::Set(lens::APERTURE, js::num(2.8))]);
+    f.set(lens::APERTURE, js::num(2.8));
+    let view = f.view();
+    assert_eq!(row_of(&view, |k| *k == Kind::LensAperture).selected, Some(2));
+    assert!(row_of(&view, slider(lens::VIGNETTING)).enabled);
+
+    pick(&mut f, "Zoom 24-70mm", PhotoLens::default(), Details { vignetting: false, ..zoom() });
+    let view = f.view();
+    assert_eq!(row_of(&view, |k| *k == Kind::LensFocal).options, ["24 mm", "35 mm", "70 mm"]);
+    assert_eq!(row_of(&view, slider(lens::DISTORTION)).value, "\u{2013}");
+    assert_eq!(row_of(&view, slider(lens::VIGNETTING)).value, "none");
+    assert_eq!(dispatch(&f.facts(), &f.ui(), id_of(|k| *k == Kind::LensFocal), RowAction::Select(1)), [Effect::Set(lens::FOCAL, js::num(35.0))]);
+}
+
+/// The file's own corrections come in amounts too, each an edit.
+#[test]
+fn the_files_own_lens_has_amounts() {
+    let mut f = lens_fixture(PhotoLens { named: Some("NIKKOR Z 28mm f/2.8".into()), focal: Some(28.0), aperture: Some(2.8) });
+    f.lens.starts_with = true;
+    f.lens_supported = true;
+    f.database_lens = Some("Nikkor Z 28mm f/2.8".into());
+    f.set("io.lens_correction", json!({"enabled": true, "database": true}));
+    f.lens.distortion = true;
+    let view = f.view();
+    assert_eq!(row_of(&view, |k| *k == Kind::Lens).value, "Nikkor Z 28mm f/2.8");
+    assert!(!shows(&f, |k| *k == Kind::LensNote));
+    assert!(row_of(&view, slider(lens::DISTORTION)).enabled);
+    assert_eq!(row_of(&view, slider(lens::VIGNETTING)).value, "none");
+    f.set(lens::DISTORTION, js::num(50.0));
+    assert_eq!(lens_edits(&f), [("Distortion".into(), "50%".into())]);
 }

@@ -215,6 +215,7 @@ impl Model {
     /// stock being tried, as one undo step from the stock before the tray
     /// opened; Esc puts that one back (§5.1). Either closes the tray.
     pub fn end_tray(&mut self, keep: bool) {
+        self.end_lens_list(keep);
         let Some(tray) = self.previews.tray.take() else { return };
         let before = self.with_preferences(tray.before.clone());
         match rules::ending(keep, before, &self.state, tray.action()) {

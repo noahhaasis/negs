@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use crate::border::{self, BorderColor, BorderSettings, BorderStyle};
 use crate::edits::{self, MoreAction, Tab};
 use crate::json;
+use crate::model::lens;
 use crate::state::{self, ADJUSTMENT_GROUPS, Adjustment, Section};
 
 use super::facts::InspectorFacts;
@@ -274,7 +275,11 @@ pub fn visible(row: &Row, facts: &InspectorFacts, group_shown: &dyn Fn(usize) ->
         When::FilmTimes => facts.stock_times(false).len() > 1,
         When::PaperTimes => !lab_scan && !scanning && facts.stock_times(true).len() > 1,
         When::Raw => facts.is_raw,
-        When::LensCorrection => facts.is_raw && facts.lens_supported,
+        When::Lens => facts.is_raw && (facts.lens_supported || facts.lens.file.is_some()),
+        When::LensCorrection => facts.is_raw && facts.has_lens(),
+        When::LensFocal => facts.is_raw && facts.asks_lens_focal(),
+        When::LensAperture => facts.is_raw && facts.asks_lens_aperture(),
+        When::LensAmounts => facts.is_raw && (facts.picked_lens().is_some() || facts.lens_supported && (facts.lens.distortion || facts.lens.vignetting)),
         When::NotRaw => !facts.is_raw,
         When::AssumeInput => !facts.is_raw && json::string(facts.value("io.input_interpretation.mode")) == "assume",
         When::ManualInput => !facts.is_raw && json::string(facts.value("io.input_interpretation.mode")) == "manual",
@@ -407,6 +412,44 @@ pub fn note_text(facts: &InspectorFacts, note: Note) -> String {
             } else {
                 String::new()
             }
+        }
+    }
+}
+
+/// What the file's missing aperture or focal length can be said to be.
+pub fn lens_values(facts: &InspectorFacts, focal: bool) -> Vec<f64> {
+    match facts.lens.details.as_deref() {
+        Some(d) if focal => d.focals.clone(),
+        Some(d) => crate::lens_list::apertures(d.widest),
+        None => vec![],
+    }
+}
+
+fn lens_value_words(value: f64, focal: bool, decimal: char) -> String {
+    let number = crate::lens_list::number(value).replace('.', &decimal.to_string());
+    if focal { format!("{number} mm") } else { format!("f/{number}") }
+}
+
+/// Under Prep › Lens: that nothing is known of the lens, or whether the one
+/// picked is remembered, and the words that change that ("" without).
+fn lens_note(facts: &InspectorFacts) -> (String, String) {
+    let Some(file) = facts.lens.file else { return Default::default() };
+    let name = file.named.as_deref();
+    match (facts.picked_lens(), name) {
+        (None, _) if facts.lens_supported => Default::default(),
+        // Until a render has looked for the file's own, nothing is said.
+        (None, _) if !facts.image_shown => Default::default(),
+        (None, Some(name)) => (format!("No measurements for \u{201c}{name}\u{201d}. A similar lens can stand in."), String::new()),
+        (None, None) => ("The file names no lens.".into(), String::new()),
+        (Some(_), Some(name)) if facts.lens.only_here => ("Only this photograph.".into(), format!("Use for \u{201c}{name}\u{201d}")),
+        (Some(_), Some(name)) => (format!("New photographs with \u{201c}{name}\u{201d} start with this."), "Only this one".into()),
+        (Some(_), None) => {
+            let needs = match (facts.lens_amount(lens::DISTORTION), facts.lens_amount(lens::VIGNETTING)) {
+                (Err("\u{2013}"), _) => "The file has no focal length. This zoom needs it. ",
+                (_, Err("\u{2013}")) => "The file has no aperture. Vignetting needs it. ",
+                _ => "",
+            };
+            (format!("{needs}This stays with the photograph: the file names no lens to remember it by."), String::new())
         }
     }
 }
@@ -670,6 +713,10 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
                         }
                     }
                 }
+                let amount = match row.kind {
+                    Kind::Slider(Adjustment::Slider { path, .. }) if row.when == When::LensAmounts => Some(facts.lens_amount(path)),
+                    _ => None,
+                };
                 let position = ((value - low) / step).round() as isize;
                 let default_position = ((default - low) / step).round() as isize;
                 v.slider = Some(SliderValue { value, default, low, high, step, position, default_position });
@@ -680,6 +727,12 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
                     _ => (value - default).abs() > 1e-7,
                 };
                 v.help = Some(Cow::Owned(format!("Reset to {}", format(default, step, decimal))));
+                if let Some(amount) = amount {
+                    v.enabled &= amount.is_ok() && facts.lens_corrected();
+                    if let Err(why) = amount {
+                        v.value = why.into();
+                    }
+                }
             }
         }
         Kind::Toggle(_, path) => {
@@ -723,6 +776,30 @@ fn row_view(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, row: &Row, open
         Kind::Actions(buttons) => {
             v.enabled = catalog && !facts.negative_busy();
             v.buttons = vec![v.enabled; buttons.len()];
+        }
+        Kind::Lens => {
+            v.value = match (facts.picked_lens(), facts.database_lens) {
+                (Some(lens), _) | (None, Some(lens)) => lens.into(),
+                (None, None) if facts.lens_supported => facts.lens.file.and_then(|f| f.named.clone()).unwrap_or_else(|| "From the file".into()),
+                _ => String::new(),
+            };
+            v.changed = facts.picked_lens().is_some();
+        }
+        Kind::LensAperture | Kind::LensFocal => {
+            let details = facts.lens.details.as_deref();
+            let focal = row.kind == Kind::LensFocal;
+            let values = lens_values(facts, focal);
+            let set = json::number(facts.value(if focal { lens::FOCAL } else { lens::APERTURE }));
+            v.options = values.iter().map(|&n| lens_value_words(n, focal, decimal)).collect();
+            v.selected = values.iter().position(|n| (n - set).abs() < 1e-3);
+            v.value = if set > 0.0 { lens_value_words(set, focal, decimal) } else { "Choose\u{2026}".into() };
+            v.enabled &= details.is_some() && facts.lens_corrected();
+        }
+        Kind::LensNote => {
+            let (text, link) = lens_note(facts);
+            v.hint = text;
+            v.title = Cow::Owned(link);
+            v.visible = !v.hint.is_empty();
         }
         Kind::FlatField => {
             let flat = facts.negative.as_ref().map(|n| n.flat_field.clone()).unwrap_or_default();

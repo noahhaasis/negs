@@ -25,6 +25,8 @@ typedef struct {
     int32_t major;
     // The `lens` given is this file's, and corrected it where it is enabled.
     uint32_t own_lens;
+    // It corrects vignetting unasked, which `radial_share` scales.
+    uint32_t vignettes;
     char declined[768];
     char version[32];
     char error[768];
@@ -94,17 +96,96 @@ static NSArray *chain_of(CIRAWFilter *raw) {
     }
 }
 
+// The terms of a `RAWVignetteRadial` step, whose gain is 1 + K0 r² + K1 r⁴ + …
+// up to r¹⁰, r being 1 in the corners; nil if they can't be read.
+enum { RADIAL_TERMS = 5 };
+static NSArray<NSNumber *> *radial_terms(id filter) {
+    @try {
+        NSMutableArray<NSNumber *> *terms = [NSMutableArray array];
+        for (int i = 0; i < RADIAL_TERMS; i++) {
+            id term = [filter valueForKey:[NSString stringWithFormat:@"inputVignetteK%d", i]];
+            if (![term isKindOfClass:[NSNumber class]]) return nil;
+            [terms addObject:term];
+        }
+        return terms;
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
 // Whether Apple leaves the lens's vignetting for Negs to correct. With its lens
 // correction off, too, it applies what a DNG (`FixVignetteRadial`) or a Nikon Z
 // camera recorded, as a `RAWVignetteRadial` step. That is the photograph's own
 // data and stays; Negs's gain on top would brighten the corners twice. YES only
-// when the chain says so.
+// when the chain says so. A lens without contacts on a Nikon Z has the step
+// with nothing in it, which corrects nothing.
 static BOOL leaves_vignetting(CIRAWFilter *raw) {
     NSArray *filters = chain_of(raw);
     if (!filters) return NO;
     for (id filter in filters)
-        if (![filter isKindOfClass:[CIFilter class]] || [[filter name] isEqualToString:@"RAWVignetteRadial"]) return NO;
+        if (![filter isKindOfClass:[CIFilter class]]) return NO;
+        else if ([[filter name] isEqualToString:@"RAWVignetteRadial"]) {
+            NSArray<NSNumber *> *terms = radial_terms(filter);
+            if (!terms) return NO;
+            for (NSNumber *term in terms)
+                if (term.doubleValue != 0) return NO;
+        }
     return YES;
+}
+
+// Whether that step is there and corrects something.
+static BOOL has_radial(CIRAWFilter *raw) {
+    @try {
+        for (id filter in chain_of(raw))
+            if ([filter isKindOfClass:[CIFilter class]] && [[filter name] isEqualToString:@"RAWVignetteRadial"])
+                for (NSNumber *term in radial_terms(filter))
+                    if (term.doubleValue != 0) return YES;
+    } @catch (NSException *exception) {
+    }
+    return NO;
+}
+
+// Leaves `share` (in stops) of the vignetting that step corrects, whose own
+// terms are `recorded`, or the filter's where that is nil. A gain changes no
+// geometry. Returns the step's own terms, nil if there is nothing to change.
+static NSArray<NSNumber *> *share_radial(CIRAWFilter *raw, double share, NSArray<NSNumber *> *recorded) {
+    if (share == 1 && !recorded) return nil;
+    @try {
+        for (id filter in chain_of(raw)) {
+            if (![filter isKindOfClass:[CIFilter class]] || ![[filter name] isEqualToString:@"RAWVignetteRadial"]) continue;
+            NSArray<NSNumber *> *own = recorded ?: radial_terms(filter);
+            if (!own) return nil;
+            double terms[RADIAL_TERMS];
+            BOOL any = NO;
+            for (int i = 0; i < RADIAL_TERMS; i++) any = (terms[i] = own[i].doubleValue) != 0 || any;
+            if (!any) return nil;
+            if (share != 1) {
+                // The polynomial through the wanted gain at as many radii.
+                double rows[RADIAL_TERMS][RADIAL_TERMS + 1];
+                for (int i = 0; i < RADIAL_TERMS; i++) {
+                    double r2 = (i + 1.0) / RADIAL_TERMS, gain = 1, power = 1;
+                    for (int j = 0; j < RADIAL_TERMS; j++) {
+                        rows[i][j] = power *= r2;
+                        gain += terms[j] * power;
+                    }
+                    rows[i][RADIAL_TERMS] = pow(MAX(gain, 1e-4), share) - 1;
+                }
+                for (int i = 0; i < RADIAL_TERMS; i++)
+                    for (int k = 0; k < RADIAL_TERMS; k++) {
+                        if (k == i) continue;
+                        double times = rows[k][i] / rows[i][i];
+                        for (int j = i; j <= RADIAL_TERMS; j++) rows[k][j] -= times * rows[i][j];
+                    }
+                for (int i = 0; i < RADIAL_TERMS; i++) terms[i] = rows[i][RADIAL_TERMS] / rows[i][i];
+            }
+            for (int i = 0; i < RADIAL_TERMS; i++)
+                [filter setValue:@(terms[i]) forKey:[NSString stringWithFormat:@"inputVignetteK%d", i]];
+            return own;
+        }
+    } @catch (NSException *exception) {
+        // A missing key or class on another macOS: the chain stays Apple's.
+    }
+    return nil;
 }
 
 // Apple also corrects a Fujifilm RAF's vignetting unasked, even one it reports
@@ -295,6 +376,9 @@ static BOOL g_cached_is_full = NO;
 // Its vignetting tables were taken out (`unshade`), which only a read with
 // Negs's own lens correction may see.
 static BOOL g_cached_unshaded = NO;
+// What its `RAWVignetteRadial` step had before `share_radial` changed it; nil
+// if nothing did.
+static NSArray<NSNumber *> *g_cached_radial = nil;
 
 static void clear_filter_cache_locked(void) {
     g_cached_filter = nil;
@@ -307,6 +391,7 @@ static void clear_filter_cache_locked(void) {
     g_cached_wb_mutated = NO;
     g_cached_is_full = NO;
     g_cached_unshaded = NO;
+    g_cached_radial = nil;
 }
 
 // While a decode runs there's nothing to clear: it replaces the filter as it ends.
@@ -320,7 +405,8 @@ void sf_apple_raw_clear_cache(void) {
 
 int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_shot,
                         int lens_correction, int defer_orientation, uint32_t max_long_side,
-                        int own_lens_profile, const SFLens *lens, int first_view, SFAppleRaw *out) {
+                        int own_lens_profile, const SFLens *lens, int first_view,
+                        double radial_share, SFAppleRaw *out) {
     const int orient_asked = orient;
     if (!first_view) pthread_mutex_lock(&g_filter_lock);
     int rc = 2;
@@ -535,6 +621,17 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
                     goto done;
                 }
             }
+            // After the last property change, and before the image is read for
+            // good.
+            out->vignettes = (reused && g_cached_radial) || has_radial(raw);
+            NSArray<NSNumber *> *radial = share_radial(raw, radial_share, reused ? g_cached_radial : nil);
+            if (radial && !scaled_here) {
+                image = raw.outputImage;
+                if (!image || !CGRectEqualToRect(CGRectIntegral(image.extent), CGRectIntegral(bounds))) {
+                    rc = fail(out, 1, @"Apple RAW changed the image when its vignetting correction was changed");
+                    goto done;
+                }
+            }
             BOOL unshaded = NO;
             if (lens) {
                 // After the last property change, and before the image is read
@@ -623,6 +720,7 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
                     g_cached_major = major;
                     g_cached_wb_mutated = wb_mutated;
                     g_cached_unshaded = unshaded;
+                    g_cached_radial = radial;
                     g_cached_is_full = g_cached_is_full && same_file ? YES : is_full;
                 }
             }

@@ -1039,7 +1039,7 @@ impl Adjustment {
     }
 }
 
-const fn slider(title: &'static str, path: &'static str, low: f64, high: f64, step: f64) -> Adjustment {
+pub const fn slider(title: &'static str, path: &'static str, low: f64, high: f64, step: f64) -> Adjustment {
     Adjustment::Slider { title, path, low, high, step }
 }
 const fn toggle(title: &'static str, path: &'static str) -> Adjustment {

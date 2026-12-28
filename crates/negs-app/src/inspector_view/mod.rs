@@ -29,7 +29,7 @@ mod tests;
 #[allow(unused_imports)]
 pub use command::{BorderChange, EditChoice, Effect, NegativeAction, RowAction, Track, dispatch, edit_list, edits_head, has_reset, resettable};
 #[allow(unused_imports)]
-pub use facts::{Brightness, ColorFilters, InspectorFacts, NegativeFacts, Params, Prefs};
+pub use facts::{Brightness, ColorFilters, InspectorFacts, LensFacts, NegativeFacts, Params, Prefs};
 #[allow(unused_imports)]
 pub use output::{BorderWidth, COLOR_SPACES, OutputFormat, PROPHOTO, PROPHOTO_FALLBACK, QUALITY_RANGE, percent};
 #[allow(unused_imports)]

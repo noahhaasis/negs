@@ -656,3 +656,64 @@ fn photographs_go_by_date_then_name_and_new_ones_find_their_place() {
     }
     assert_eq!(Order::from_key("from a later version"), Order::Name);
 }
+
+/// The lens a test photograph was made with, by its name.
+fn lens_of(photo: &Path) -> Option<String> {
+    let name = photo.file_name()?.to_str()?;
+    name.starts_with("old").then(|| "OLD 28".to_string())
+}
+
+/// A lens picked by hand is what every other photograph made with the same
+/// one starts with, without that being an edit of theirs.
+#[test]
+fn a_lens_is_remembered_for_the_photographs_made_with_it() {
+    use negs_library::{LensNames, RememberedLenses};
+    const LENS: &str = "io.lens_correction.lens";
+    let folder = Folder::new("lenses", &["new.dng", "old1.dng", "old2.dng"]);
+    let [new, old1, old2] = ["new.dng", "old1.dng", "old2.dng"].map(|n| Item::photo(folder.photo(n)));
+    let mut library = folder.library();
+    let names = Some(LensNames { read: lens_of, known: |p| if p.ends_with("old2.dng") { None } else { Some(lens_of(p)) } });
+    let remember = |library: &mut Library, lens: Option<&str>| {
+        let by_name = lens.map(|lens| ("OLD 28".to_string(), Json::parse(format!(r#"{{"lens": "{lens}", "vignetting": 120}}"#).as_bytes()).unwrap()));
+        let defaults = negs_library::EditDefaults { lenses: RememberedLenses { by_name: by_name.into_iter().collect(), names }, ..library.defaults().clone() };
+        assert!(!library.set_defaults(defaults).open_changed);
+    };
+    remember(&mut library, None);
+    let plain = library.unedited_look().unwrap().to_owned();
+    assert!([&new, &old1, &old2].iter().all(|i| library.unedited_look_of(&i.photo) == Some(plain.as_str())));
+
+    // Picked on one: an edit there, and what the others start with.
+    let mut state = library.open(&old1).state;
+    state.params.set_at(LENS, Json::string("Similar 28mm"));
+    state.params.set_at("io.lens_correction.vignetting", Json::Number(120.0));
+    library.edit(state);
+    remember(&mut library, Some("Similar 28mm"));
+    library.save().unwrap();
+    assert!(folder.sidecar("old1.dng").unwrap().contains("Similar 28mm"));
+    let state = library.open(&old2).state;
+    assert_eq!((state.params.at(LENS), state.params.at("io.lens_correction.vignetting")), (&Json::string("Similar 28mm"), &Json::Number(120.0)));
+    assert_eq!(state.params.at("io.lens_correction.enabled"), &Json::Bool(true));
+    assert!(!library.open_edited() && !library.unsaved());
+    let state = library.open(&new).state;
+    assert_eq!(state.params.at(LENS), library.defaults().params.at(LENS));
+
+    // Each one's thumbnail: a name not read yet leaves it to the camera's picture.
+    assert_eq!(library.unedited_look_of(&new.photo), Some(plain.as_str()));
+    assert_eq!(library.unedited_look_of(&old2.photo), None);
+    let look = library.unedited_look_of(&old1.photo).unwrap().to_owned();
+    assert_ne!(look, plain);
+    assert_eq!(look, negs_library::thumbnail::unedited_look(&library.unedited_state_of(&old2.photo)));
+
+    // Reset goes back to it; nothing pasted from an unedited one is an edit.
+    library.reset_edits(&[old1.clone()]);
+    assert!(!folder.sidecar("old1.dng").is_some_and(|s| s.contains("Similar")));
+    assert_eq!(library.opening_state(&old1).unwrap().params.at(LENS), &Json::string("Similar 28mm"));
+
+    // Kept for the open one alone, it becomes an edit of its own.
+    library.open(&old2);
+    remember(&mut library, None);
+    library.keep_lens_as_edit();
+    library.save().unwrap();
+    assert!(folder.sidecar("old2.dng").unwrap().contains("Similar 28mm"));
+    assert_eq!(library.opening_state(&old1).unwrap().params.at(LENS), library.defaults().params.at(LENS));
+}

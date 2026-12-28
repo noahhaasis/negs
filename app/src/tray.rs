@@ -1065,7 +1065,7 @@ fn film_pencil(theme: &GpuiTheme) -> impl Fn(Bounds<Pixels>, &mut Window) + 'sta
 
 /// A band along the foot of its parent, `height` tall, `drop` below it,
 /// with the film's pencil in it.
-fn pencil_under(theme: &GpuiTheme, height: f32, drop: f32) -> impl IntoElement {
+pub(crate) fn pencil_under(theme: &GpuiTheme, height: f32, drop: f32) -> impl IntoElement {
     let paint = film_pencil(theme);
     canvas(|_b, _w, _cx| {}, move |bounds: Bounds<Pixels>, (), window, _cx| paint(bounds, window))
         .absolute()

@@ -354,10 +354,12 @@ thread_local! {
     static KEYS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The unedited look, once a library is open (cached in `Library`). None
-/// while new photographs have no film: the camera's preview is what they show.
-pub fn unedited_look(model: &Model) -> Option<&str> {
-    model.shelf.library.as_ref().and_then(|l| l.unedited_look())
+/// The unedited look of `photo`, once a library is open (cached in
+/// `Library`). None while new photographs have no film: the camera's preview
+/// is what they show; and until its lens's name is read, where one picked for
+/// others made with it may be remembered.
+pub fn unedited_look<'a>(model: &'a Model, photo: &Path) -> Option<&'a str> {
+    model.shelf.library.as_ref().and_then(|l| l.unedited_look_of(photo))
 }
 
 // MARK: The cache
@@ -1037,7 +1039,7 @@ struct DevelopJob {
 
 fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
     let library = model.shelf.library.as_ref()?;
-    let (stored, solved) = library.thumbnail_state(&want.item).unwrap_or_else(|| (library.unedited_state(), false));
+    let (stored, solved) = library.thumbnail_state(&want.item).unwrap_or_else(|| (library.unedited_state_of(&want.item.photo), false));
     let mut state = negs_app::model::library_map::from_library(&stored, false).ok()?;
     if state.undeveloped {
         return None;

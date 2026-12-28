@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::json;
 use crate::inspector_view::{COLOR_SPACES, InspectorFacts};
+use crate::model::lens;
 use crate::state::{self, ADJUSTMENT_GROUPS, Adjustment, Section};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -61,6 +62,9 @@ pub enum Target {
     Border,
     /// Camera › Film format: the value, and the Custom pick.
     FilmFormat,
+    /// Prep › Lens: the lens picked and its amounts, back to what new
+    /// photographs made with the same one start with.
+    Lens,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -249,6 +253,26 @@ pub fn brightness_count(facts: &InspectorFacts) -> usize {
         + ["camera.auto_exposure", "camera.auto_exposure_method"].iter().filter(|p| facts.is_modified(p)).count()
 }
 
+/// Prep › Lens: the switch, then the lens picked, or how much of the file's
+/// own corrections.
+fn lens_edits(facts: &InspectorFacts) -> Vec<Edit> {
+    let mut out = vec![];
+    if facts.has_lens() && facts.is_modified(state::LENS_CORRECTION) {
+        out.push(Edit { title: "Lens corrections".into(), value: on_off(json::boolean(facts.value(state::LENS_CORRECTION))), target: Target::Param(state::LENS_CORRECTION) });
+    }
+    if !facts.lens.starts_with {
+        let picked = facts.picked_lens();
+        out.push(Edit { title: "Lens".into(), value: picked.unwrap_or("From the file").into(), target: Target::Lens });
+    } else if facts.picked_lens().is_none() && facts.lens_supported {
+        for (title, path, has) in [("Distortion", lens::DISTORTION, facts.lens.distortion), ("Vignetting", lens::VIGNETTING, facts.lens.vignetting)] {
+            if has && facts.is_modified(path) {
+                out.push(Edit { title: title.into(), value: format!("{}%", json::number(facts.value(path)).round()), target: Target::Param(path) });
+            }
+        }
+    }
+    out
+}
+
 fn prep_count(facts: &InspectorFacts) -> usize {
     let mut count = brightness_count(facts);
     if facts.is_negative() && facts.is_modified(crate::negative::CAST_REMOVAL.path()) {
@@ -257,9 +281,7 @@ fn prep_count(facts: &InspectorFacts) -> usize {
     count += state::PREP_TONE.iter().chain(state::PREP_COLOR).chain(state::PREP_DETAIL).filter(|c| control_modified(c, facts)).count();
     if facts.is_raw {
         count += WHITE_BALANCE_PATHS.iter().filter(|p| facts.is_modified(p)).count();
-        if facts.lens_supported && facts.is_modified(state::LENS_CORRECTION) {
-            count += 1;
-        }
+        count += lens_edits(facts).len();
     } else {
         count += INPUT_PATHS.iter().filter(|p| facts.is_modified(p)).count();
     }
@@ -334,9 +356,7 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
                 append(&mut out, control, None, facts, &f);
             }
             if facts.is_raw {
-                if facts.lens_supported {
-                    path(&mut out, "Lens corrections", state::LENS_CORRECTION, "");
-                }
+                out.extend(lens_edits(facts));
             } else {
                 for input in INPUT_PATHS {
                     path(&mut out, &format!("Input {}", words(input)), input, "");
