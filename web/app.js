@@ -2084,7 +2084,8 @@ const matchedEv = () => (matchActive() ? state.match.ev ?? 0 : 0);
 // The note under the Exposure slider.
 function matchNote() {
   if (!state.match || !photo) return null;
-  if (LabScan.autoBalanced(state.params)) return tr("The scanner’s Auto balance sets the brightness.");
+  // A match solved before Auto balance rested it stays, and is named below.
+  if (LabScan.autoBalanced(state.params) && (!state.match.ev || matchPending())) return tr("The scanner’s Auto balance sets the brightness.");
   if (matchUnavailable()) return matchUnavailable();
   if (matchFailedHere()) return matchFailure.message;
   if (matchPending() || matching) return tr("Matching…");

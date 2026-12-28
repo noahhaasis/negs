@@ -177,7 +177,9 @@ impl Brightness<'_> {
         if !self.matches() {
             return None;
         }
-        if self.auto_balanced() {
+        // A match solved before Auto balance rested it stays, and is named below.
+        let stored = self.params.state.brightness_match.as_ref().and_then(|m| m.ev).unwrap_or(0.0);
+        if self.auto_balanced() && (stored == 0.0 || self.pending()) {
             return Some("The scanner\u{2019}s Auto balance sets the brightness.".into());
         }
         if let Some(unavailable) = self.unavailable() {

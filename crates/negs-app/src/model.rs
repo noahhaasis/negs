@@ -5409,6 +5409,12 @@ mod tests {
             assert_eq!(model.brightness_match_note().as_deref(), Some("The scanner’s Auto balance sets the brightness."));
         }
         assert!(model.brightness_match_active() && !model.shows_meter());
+        // One solved under Auto balance before it rested stays, and is named.
+        let kept = model.state.brightness_match.clone();
+        model.state.brightness_match.as_mut().unwrap().ev = Some(-2.0);
+        assert!(!model.brightness_match_pending());
+        assert_eq!(model.brightness_match_note().as_deref(), Some("Starts at −2.00 EV to match the camera."));
+        model.state.brightness_match = kept;
         // Nor does a photograph without a camera preview stand in the way.
         model.brightness_failure = Some((model.source_generation, None, "This RAW has no camera preview to match.".into()));
         assert_eq!(model.brightness_match_unavailable(), None);

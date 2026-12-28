@@ -1080,7 +1080,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
     fun matchNote(): String? {
         val m = match ?: return null
         if (!raw) return null
-        if (edit.autoBalanced) return tr("The scanner’s Auto balance sets the brightness.")
+        // A match solved before Auto balance rested it stays, and is named below.
+        if (edit.autoBalanced && ((m.ev ?: 0.0) == 0.0 || matchPending())) return tr("The scanner’s Auto balance sets the brightness.")
         matchUnavailable()?.let { return it }
         if (matchFailedHere()) return matchFailure?.message
         if (matchPending() || matching) return tr("Matching…")
