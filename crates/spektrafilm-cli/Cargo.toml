@@ -56,5 +56,5 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 rayon.workspace = true
 tiff = "0.10"
-# golden_probes drives the numpy-compatible samplers with their own MT19937.
-rand_mt = "5"
+# golden_probes drives the grain sampler.
+spektrafilm-model.workspace = true

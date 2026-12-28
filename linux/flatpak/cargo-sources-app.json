@@ -5228,19 +5228,6 @@
   {
     "type": "archive",
     "archive-type": "tar-gzip",
-    "url": "https://static.crates.io/crates/rand_mt/rand_mt-5.0.0.crate",
-    "sha256": "a9375873db1061df25ed185eb584cd8839196db7a43803daa0612c5ae53be5b5",
-    "dest": "cargo/vendor/rand_mt-5.0.0"
-  },
-  {
-    "type": "inline",
-    "contents": "{\"package\": \"a9375873db1061df25ed185eb584cd8839196db7a43803daa0612c5ae53be5b5\", \"files\": {}}",
-    "dest": "cargo/vendor/rand_mt-5.0.0",
-    "dest-filename": ".cargo-checksum.json"
-  },
-  {
-    "type": "archive",
-    "archive-type": "tar-gzip",
     "url": "https://static.crates.io/crates/range-alloc/range-alloc-0.1.5.crate",
     "sha256": "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08",
     "dest": "cargo/vendor/range-alloc-0.1.5"

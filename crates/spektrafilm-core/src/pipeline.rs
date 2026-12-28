@@ -2085,8 +2085,7 @@ impl Pipeline {
         });
 
         // Grain in the resident chain — the same multilayer model, inputs and
-        // exact Poisson/binomial algorithms as `apply_grain`; only the random
-        // stream differs.
+        // random streams as `apply_grain`.
         let grain = (film_effects && crate::grain::grain_active(&self.params)).then(|| {
             let mut gp = spektrafilm_model::grain::gpu_params(
                 &crate::grain::grain_curves(&self.film),

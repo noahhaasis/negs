@@ -4334,15 +4334,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rand_mt"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9375873db1061df25ed185eb584cd8839196db7a43803daa0612c5ae53be5b5"
-dependencies = [
- "rand_core 0.9.5",
-]
-
-[[package]]
 name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5061,7 +5052,6 @@ dependencies = [
  "libm",
  "rand 0.9.5",
  "rand_distr",
- "rand_mt",
  "rayon",
  "serde",
  "thiserror 2.0.21",

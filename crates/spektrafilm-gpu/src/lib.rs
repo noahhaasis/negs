@@ -338,10 +338,10 @@ pub struct FilmChainParams<'a> {
     /// `Some`, inserted on the film density buffer between filming and
     /// printing. Re-interpolates density curves using `density_curves_0`.
     pub dir_couplers: Option<DirCouplersGpuParams<'a>>,
-    /// Optional grain pass — the multilayer Poisson-binomial model on the
+    /// Optional grain pass — the multilayer Poisson model on the
     /// film density buffer, after DIR couplers and before print spectral.
-    /// Draws Poisson and binomial counts with the same exact algorithms as
-    /// the CPU (numpy's), from a per-pixel random stream.
+    /// Draws the same Poisson counts as the CPU, from the same per-pixel
+    /// random streams.
     pub grain: Option<GrainGpuParams>,
     /// Optional viewing glare pass — applied after scan spectral on the
     /// final RGB buffer. Lognormal-distributed per-pixel surface noise +

@@ -1872,15 +1872,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rand_mt"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9375873db1061df25ed185eb584cd8839196db7a43803daa0612c5ae53be5b5"
-dependencies = [
- "rand_core",
-]
-
-[[package]]
 name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2207,13 +2198,13 @@ dependencies = [
  "clap",
  "exr",
  "image",
- "rand_mt",
  "rayon",
  "serde_json",
  "spektrafilm-core",
  "spektrafilm-gpu",
  "spektrafilm-io",
  "spektrafilm-math",
+ "spektrafilm-model",
  "tiff 0.10.3",
  "tracing",
  "tracing-subscriber",
@@ -2291,7 +2282,6 @@ dependencies = [
  "libm",
  "rand",
  "rand_distr",
- "rand_mt",
  "rayon",
  "serde",
  "serde_json",
@@ -2304,7 +2294,6 @@ version = "0.23.0"
 dependencies = [
  "rand",
  "rand_distr",
- "rand_mt",
  "rayon",
  "spektrafilm-gpu",
  "spektrafilm-math",

@@ -19,8 +19,9 @@
 //! `use_fast_stats=False` instead: numba's `fast_binomial` inverts the CDF
 //! from `(1 − p)^n`, which underflows to 0 for many grains at high
 //! development, and then returns n (every grain developed). That biases the
-//! fast mean density up by up to ~0.007 in the denser fixture cases; numpy's
-//! exact sampler, which Rust reproduces, has no such bias. The floors are
+//! fast mean density up by up to ~0.007 in the denser fixture cases; the exact
+//! samplers have no such bias. Rust draws Poisson(λp), the same distribution
+//! as their Binomial(Poisson(λ), p). The floors are
 //! 1 % of the RMS, 0.01 of an autocorrelation and 0.05 (× 1000 density) of a
 //! mean shift; the test prints how far each statistic is in σ.
 

@@ -9,7 +9,6 @@ pub mod interp;
 pub mod light_mask;
 pub mod lut;
 pub mod npy;
-pub mod numpy_rng;
 pub mod pchip3d;
 pub mod precision;
 pub mod simd;
