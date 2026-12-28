@@ -3196,6 +3196,51 @@ lifecycle_test! {
 // MARK: Batch export
 
 lifecycle_test! {
+    /// An edit under a lab scanner's Auto balance whose match isn't solved
+    /// (pasted, or never opened since) exports at 0 EV without a solve, and
+    /// that match is stored with it.
+    fn a_batch_rests_the_match_under_a_scanners_auto_balance() {
+        use crate::batch::{Options, Status};
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-auto-balance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (photos, out) = (dir.join("photos"), dir.join("out"));
+        for folder in [&photos, &out] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let small = image::open(&h.photo).unwrap().resize_exact(480, 320, image::imageops::FilterType::Triangle);
+        let (a, b) = (photos.join("a.png"), photos.join("b.png"));
+        for photo in [&a, &b] {
+            small.save(photo).unwrap();
+        }
+        let sidecar = r#"{"negs": 1, "defaultsVersion": 1, "variants": [{"id": "b1", "edits": {"film": "kodak_portra_400", "paper": "kodak_portra_endura", "params": {"prep": {"exposure_ev": 0.25}, "lab_scan": {"active": true, "auto": "color"}}, "brightnessMatch": {"highlightLimited": false}}}]}"#;
+        std::fs::write(negs_library::sidecar::sidecar_path(&b), sidecar).unwrap();
+        h.model().batch_journal = dir.join("journal").join("active-export.json");
+        h.model().shelf.enabled = true;
+        h.open(&a);
+        h.idle();
+        h.edit(|m| {
+            m.shelf.in_grid = true;
+            let shown = m.shown_items();
+            m.shelf.selection.select_all(&shown);
+        });
+        let targets = h.model().export_targets();
+        let options = Options { format: "png".into(), ..Options::default() };
+        h.edit(|m| m.export_batch(targets, out.clone(), options, None));
+        h.run_until("the batch", |m| !m.batch_running());
+        h.idle();
+        assert!(h.model().batch.is_none(), "{:?}", h.model().batch.as_ref().map(|r| r.journal.items.iter().map(|i| (i.status, i.reason.clone())).collect::<Vec<(Status, _)>>()));
+        let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(negs_library::sidecar::sidecar_path(&b)).unwrap()).unwrap();
+        let edits = &stored["variants"][0]["edits"];
+        assert_eq!(edits["brightnessMatch"]["ev"].as_f64(), Some(0.0), "{edits}");
+        assert_eq!(edits["brightnessMatch"].get("solved"), None, "{edits}");
+        assert_eq!(edits["params"]["prep"]["exposure_ev"].as_f64(), Some(0.25), "{edits}");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
     /// The Mac's `testBatchExportsEachPhotographWithItsOwnEdits`: the grid's
     /// three photographs export with their own edits, names and ratings; an
     /// edited one whose match isn't solved for its edits is solved and the

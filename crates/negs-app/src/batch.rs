@@ -390,12 +390,13 @@ pub fn unique(names: &[String]) -> Vec<String> {
 /// A match solved for `state`'s edits applied as opening applies it
 /// (`Model::apply_brightness_match`): the total moves with the match,
 /// keeping the user's exposure above it; a change under 0.05 EV keeps the
-/// values and only marks them current. None without the match on.
+/// values and only marks them current, but 0 (a scanner's Auto balance) is
+/// always reached. None without the match on.
 pub fn matched(state: &EditState, ev: f64, limited: bool, inputs: Value) -> Option<EditState> {
     let mut matched = state.brightness_match.clone()?;
     let mut next = state.clone();
     let offset = crate::json::number(next.value(state::PREP_EXPOSURE)) - matched.ev.unwrap_or(0.0);
-    if matched.ev.is_none_or(|old| (ev - old).abs() >= 0.05) {
+    if ev == 0.0 || matched.ev.is_none_or(|old| (ev - old).abs() >= 0.05) {
         matched.ev = Some(ev);
         let (low, high) = state::PREP_EXPOSURE_RANGE;
         let total = if offset.abs() < 1e-9 { ev } else { ev + offset };
@@ -405,6 +406,13 @@ pub fn matched(state: &EditState, ev: f64, limited: bool, inputs: Value) -> Opti
     matched.highlight_limited = limited;
     next.brightness_match = Some(matched);
     Some(next)
+}
+
+/// Under a lab scanner's Auto balance the match is 0 EV: there's nothing to
+/// decode or solve. `state`, whose match isn't solved yet, with that applied;
+/// None where the match is solved as usual, or is off.
+pub fn rested(state: &EditState) -> Option<EditState> {
+    state::lab_auto_balanced(&state.params).then(|| matched(state, 0.0, false, state::match_inputs(state))).flatten()
 }
 
 /// A batch as the status line and its popover show it: running, or
@@ -599,6 +607,34 @@ pub fn message(count: usize, engine: ExportEngine, size: ExportSize, save: SaveS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_match_rests_only_under_a_scanners_auto_balance() {
+        let mut state = EditState { brightness_match: Some(Default::default()), ..Default::default() };
+        let set = |state: &mut EditState, path: &str, value: Value| crate::json::set(&mut state.params, path, value);
+        set(&mut state, state::PREP_EXPOSURE, 0.25.into());
+        set(&mut state, "lab_scan.auto", "color".into());
+        assert_eq!(rested(&state), None, "a paper is chosen");
+        set(&mut state, "lab_scan.active", true.into());
+        set(&mut state, "lab_scan.auto", "off".into());
+        assert_eq!(rested(&state), None);
+        for auto in ["density", "color"] {
+            set(&mut state, "lab_scan.auto", auto.into());
+            let next = rested(&state).unwrap();
+            let found = next.brightness_match.clone().unwrap();
+            assert_eq!(found.ev, Some(0.0));
+            assert_eq!(found.inputs, Some(state::match_inputs(&state)));
+            assert_eq!(crate::json::number(next.value(state::PREP_EXPOSURE)), 0.25, "the user's own");
+        }
+        // Zero is reached even from under the 0.05 EV a solve would keep.
+        state.brightness_match.as_mut().unwrap().ev = Some(0.03);
+        set(&mut state, state::PREP_EXPOSURE, 0.03.into());
+        let next = rested(&state).unwrap();
+        assert_eq!(next.brightness_match.as_ref().unwrap().ev, Some(0.0));
+        assert_eq!(crate::json::number(next.value(state::PREP_EXPOSURE)), 0.0);
+        state.brightness_match = None;
+        assert_eq!(rested(&state), None, "matching is off");
+    }
 
     #[test]
     fn names() {

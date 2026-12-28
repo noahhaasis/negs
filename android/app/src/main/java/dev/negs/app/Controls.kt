@@ -96,6 +96,8 @@ data class Group(
     val basic: Int = Int.MAX_VALUE,
     val open: Boolean = false,
     val colorFilter: Boolean = false,
+    /** A lab scanner doesn't see what it does. */
+    val labSkips: Boolean = false,
 ) {
     fun helpText(): String? = HelpTexts.forGroup(title)
 }
@@ -110,6 +112,10 @@ data class Section(
     /** For camera RAWs only. */
     val raw: Boolean = false,
     val footer: String? = null,
+    /** While a lab scanner is on, only then. */
+    val lab: Boolean = false,
+    /** The footer under its title while a lab scanner is on. */
+    val scanFooter: String? = null,
 )
 
 object Controls {
@@ -193,7 +199,9 @@ object Controls {
                 Slider("Bloom size", "camera.diffusion_filter.bloom_size", 0.1, 3.0, 0.01),
             )),
         )),
-        Section("Film", "Film", groups = listOf(
+        Section("Film", "Film",
+            scanFooter = "The lab scanner reads density above the film base, as a real one does, so Film Base doesn’t change the scan.",
+            groups = listOf(
             Group("Film Curves", curves("film_render.density_curves_morph"), enable = "film_render.density_curves_morph.active", basic = 1),
             Group("Grain", enable = "film_render.grain.active", basic = 3, controls = listOf(
                 Slider("Amount", "film_render.grain.amount", 0.0, 2.0, 0.01),
@@ -231,7 +239,7 @@ object Controls {
                 Slider("Tail (µm)", "film_render.dir_couplers.diffusion_tail_um", 0.0, 400.0, 1.0),
                 Slider("Tail weight", "film_render.dir_couplers.diffusion_tail_weight", 0.0, 1.0, 0.01),
             )),
-            Group("Film Base", enable = "film_render.base.active", basic = 1, controls = listOf(
+            Group("Film Base", enable = "film_render.base.active", basic = 1, labSkips = true, controls = listOf(
                 Slider("Density", "film_render.base.scale", 0.0, 2.0, 0.01),
                 Slider("Tilt", "film_render.base.tilt", -1.0, 1.0, 0.01),
                 Slider("Cyan", "film_render.base.cyan", 0.0, 2.0, 0.01),
@@ -239,7 +247,7 @@ object Controls {
                 Slider("Yellow", "film_render.base.yellow", 0.0, 2.0, 0.01),
             )),
         )),
-        Section("Print", "Print", print = true, footer = "Printing is skipped while scanning film directly.", groups = listOf(
+        Section("Print", "Print", print = true, footer = "Skipped while scanning: the film isn’t printed. Choose a paper to print it.", groups = listOf(
             Group("Enlarger", open = true, basic = 4, controls = listOf(
                 Slider("Print exposure", "enlarger.print_exposure", 0.1, 5.0, 0.01),
                 Slider("Magenta shift", "enlarger.m_filter_shift", -50.0, 50.0, 0.1),
@@ -276,6 +284,33 @@ object Controls {
                 Slider("Blur (px)", "print_render.glare.blur", 0.0, 5.0, 0.01),
             )),
         )),
+        Section("Lab Scanner", "Scan", lab = true, controls = listOf(
+            Choice("Scanner", "lab_scan.scanner", LabScan.SCANNERS),
+            Choice("Auto balance", "lab_scan.auto", listOf("off", "density", "color")),
+            Slider("Cyan key", "lab_scan.keys.c", -24.0, 24.0, 1.0),
+            Slider("Magenta key", "lab_scan.keys.m", -24.0, 24.0, 1.0),
+            Slider("Yellow key", "lab_scan.keys.y", -24.0, 24.0, 1.0),
+            Slider("Density key", "lab_scan.keys.d", -24.0, 24.0, 1.0),
+            Slider("Contrast", "lab_scan.contrast", -5.0, 5.0, 1.0),
+            Slider("Midtone contrast", "lab_scan.midtone_contrast", -5.0, 5.0, 1.0),
+            Slider("HyperTone", "lab_scan.hypertone", 0.0, 1.0, 0.01),
+        ), groups = listOf(
+            Group("Tone & Tuning", listOf(
+                Slider("Highlights", "lab_scan.highlights", -4.0, 4.0, 1.0),
+                Slider("Shadows", "lab_scan.shadows", -4.0, 4.0, 1.0),
+                Slider("Gamma", "lab_scan.tuning.gamma", 0.6, 2.2, 0.02),
+                Slider("Shoulder", "lab_scan.tuning.shoulder", 0.8, 5.0, 0.05),
+                Slider("Toe", "lab_scan.tuning.toe", 0.8, 5.0, 0.05),
+                Slider("Saturation", "lab_scan.tuning.saturation", 0.0, 2.0, 0.02, colorOnly = true),
+                Slider("Vibrance damping", "lab_scan.tuning.sat_damping", 0.0, 1.0, 0.02, colorOnly = true),
+                Slider("Skin protection", "lab_scan.tuning.skin_protect", 0.0, 1.0, 0.02, colorOnly = true),
+                Slider("Blue protection", "lab_scan.tuning.blue_protect", 0.0, 1.0, 0.02, colorOnly = true),
+                Slider("Shadow desat", "lab_scan.tuning.shadow_desat", 0.0, 1.0, 0.02, colorOnly = true),
+                Slider("Highlight desat", "lab_scan.tuning.highlight_desat", 0.0, 1.0, 0.02, colorOnly = true),
+                Slider("White ceiling", "lab_scan.tuning.white", 0.85, 0.999, 0.005),
+                Slider("Black floor", "lab_scan.tuning.black", 0.0005, 0.04, 0.0005),
+            )),
+        )),
         Section("Scan & Color", "Scan", groups = listOf(
             Group("Scanner", basic = 0, controls = listOf(
                 Slider("Lens blur (px)", "scanner.lens_blur", 0.0, 5.0, 0.01),
@@ -290,6 +325,7 @@ object Controls {
             Group("Color Management", basic = 0, controls = listOf(
                 Choice("Output gamut", "io.output_gamut_compress.algorithm", listOf("off", "oklch", "oklrab", "cam16ucs", "aces_rgc")),
                 Choice("Input gamut", "io.input_gamut_compress.algorithm", listOf("off", "xy")),
+                Toggle("CAT16 adaptation", "settings.use_cat16"),
                 Choice("Spectral upsampling", "settings.rgb_to_raw_method", listOf("hanatos2025", "arctic2026beta04", "mallett2019", "athanor2027")),
             )),
         )),
@@ -324,6 +360,7 @@ object Controls {
         "matrix" to "Matrix", "multi_zone" to "Multi-Zone", "highlight_weighted" to "Highlight-Weighted",
         "as_shot" to "As Shot", "daylight" to "Daylight", "tungsten" to "Tungsten (2850 K)", "custom" to "Custom",
         "black_pro_mist" to "Black Pro-Mist", "glimmerglass" to "Glimmerglass", "pro_mist" to "Pro-Mist", "cinebloom" to "CineBloom",
+        "frontier" to "Frontier", "noritsu" to "Noritsu", "neutral" to "Neutral", "density" to "Density only", "color" to "Density + Colour",
         "off" to "Off", "oklch" to "OKLCh", "oklrab" to "OKLrab", "cam16ucs" to "CAM16-UCS", "aces_rgc" to "ACES RGC", "xy" to "xy Chromaticity",
         "hanatos2025" to "Hanatos 2025", "arctic2026beta04" to "Arctic 2026 (Beta 04)", "mallett2019" to "Mallett 2019", "athanor2027" to "Athanor 2027",
     )

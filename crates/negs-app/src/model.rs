@@ -3243,6 +3243,8 @@ impl Model {
         if self.state.undeveloped {
             return;
         }
+        // Before the revision is read: it may move the exposure.
+        self.rest_brightness_match();
         if self.develop_hold.is_none() {
             self.start_first_view();
         }
@@ -4067,6 +4069,18 @@ impl Model {
         }
     }
 
+    /// Under a lab scanner's Auto balance the match is 0 EV for the current
+    /// settings, applied at once, though not between a slider's frames or in
+    /// Crop.
+    fn rest_brightness_match(&mut self) {
+        if self.closing || self.interacting() || self.cropping() || !self.brightness().auto_balanced() || !self.brightness_match_pending() {
+            return;
+        }
+        // A solve for the settings before would keep Save and Export waiting.
+        self.cancel_brightness_match();
+        self.apply_brightness_match(0.0, false, state::match_inputs(&self.state));
+    }
+
     /// Solves the match when it's on and stale, before anything renders
     /// (ticket 39): a decode alone first, which the helper keeps for the
     /// render (nearly free when it holds the photograph already), with the
@@ -4078,6 +4092,8 @@ impl Model {
     /// its own: Undo restores a state together with the match solved for it,
     /// and a restored state whose match is stale is solved again.
     fn reconcile_brightness_match(&mut self) {
+        // Nothing to decode or solve, so before all a solve waits for.
+        self.rest_brightness_match();
         // Cheap checks first: this runs on every edit, drag frames included.
         if self.matching_brightness
             || self.develop_hold.is_some()
@@ -4373,7 +4389,8 @@ impl Model {
     fn outputs_wait(&self) -> bool {
         self.brightness_match_pending()
             || self.matching_brightness
-            || (!self.preview_current && !self.render_failed && self.brightness_match_active())
+            // Under a scanner's Auto balance there's no matched frame to wait for.
+            || (!self.preview_current && !self.render_failed && self.brightness_match_active() && !self.brightness().auto_balanced())
             || self.quick_frame_unsettled()
     }
 
@@ -5365,6 +5382,62 @@ mod tests {
         let (inputs, generation) = (state::match_inputs(&model.state), model.source_generation);
         model.brightness_solved(id, generation, inputs, Ok(json!({"exposure_ev": 2.0})));
         assert!(model.brightness_match_pending());
+    }
+
+    #[test]
+    fn a_scanners_auto_balance_rests_the_match() {
+        let mut model = catalog_model(Preferences::default());
+        model.is_raw = true;
+        model.set_matches_brightness(true);
+        let inputs = state::match_inputs(&model.state);
+        solve(&mut model, inputs, 0.8);
+        model.set_exposure_offset(0.5);
+        // `matched` is the total the engine gets.
+        let ev = |m: &Model| m.state.brightness_match.as_ref().and_then(|m| m.ev);
+        // A scanner without Auto balance is matched as a paper is.
+        model.choose_lab_scanner("frontier");
+        assert!(model.brightness_match_pending());
+        let inputs = state::match_inputs(&model.state);
+        solve(&mut model, inputs, 0.6);
+        assert!((matched(&model) - 1.1).abs() < 1e-9);
+        // With it, the match is 0 EV at once and the user's exposure stays.
+        for auto in ["density", "color"] {
+            model.set("lab_scan.auto", json!(auto));
+            assert!(!model.brightness_match_pending() && !model.matching_brightness && !model.outputs_wait(), "{auto}");
+            assert_eq!(ev(&model), Some(0.0), "{auto}");
+            assert!((matched(&model) - 0.5).abs() < 1e-9 && (model.exposure_offset() - 0.5).abs() < 1e-9, "{auto}");
+            assert_eq!(model.brightness_match_note().as_deref(), Some("The scanner’s Auto balance sets the brightness."));
+        }
+        assert!(model.brightness_match_active() && !model.shows_meter());
+        // One solved under Auto balance before it rested stays, and is named.
+        let kept = model.state.brightness_match.clone();
+        model.state.brightness_match.as_mut().unwrap().ev = Some(-2.0);
+        assert!(!model.brightness_match_pending());
+        assert_eq!(model.brightness_match_note().as_deref(), Some("Starts at −2.00 EV to match the camera."));
+        model.state.brightness_match = kept;
+        // Nor does a photograph without a camera preview stand in the way.
+        model.brightness_failure = Some((model.source_generation, None, "This RAW has no camera preview to match.".into()));
+        assert_eq!(model.brightness_match_unavailable(), None);
+        model.brightness_failure = None;
+        // Undo brings the scanner back with the match it had.
+        model.perform_undo();
+        model.perform_redo();
+        assert_eq!(ev(&model), Some(0.0));
+        assert!((matched(&model) - 0.5).abs() < 1e-9);
+        // Not between a slider's frames.
+        model.begin_interaction();
+        model.set("lab_scan.contrast", json!(1.0));
+        assert!(model.brightness_match_pending());
+        model.end_interaction("Change Adjustment");
+        assert!(!model.brightness_match_pending());
+        // Back to a paper: solved again, under the same exposure of the user's.
+        model.choose_paper("crystal");
+        assert!(model.brightness_match_pending());
+        assert_eq!(model.brightness_match_note().as_deref(), Some("Matching…"));
+        let inputs = state::match_inputs(&model.state);
+        solve(&mut model, inputs, 1.2);
+        assert_eq!(ev(&model), Some(1.2));
+        assert!((matched(&model) - 1.7).abs() < 1e-9 && (model.exposure_offset() - 0.5).abs() < 1e-9);
     }
 
     #[test]

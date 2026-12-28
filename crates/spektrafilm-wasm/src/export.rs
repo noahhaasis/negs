@@ -280,6 +280,16 @@ impl TiledExporter {
             0.0
         };
 
+        // A lab scanner's balance and HyperTone come from the whole frame, as
+        // in the preview; unsupplied, each tile would meter only itself.
+        let pipeline = if params.lab_scan.active {
+            let preview = source.metering_preview().map_err(js_error)?;
+            let meter = pipeline.meter_lab_scan(&preview, ae_ev);
+            pipeline.with_lab_meter(std::sync::Arc::new(meter))
+        } else {
+            pipeline
+        };
+
         let converting = params.workflow.converts_film();
         let need_tiled_prep = !converting && !params.prep.is_identity() && !params.prep.is_exposure_only();
         let tiled_prep = if need_tiled_prep {

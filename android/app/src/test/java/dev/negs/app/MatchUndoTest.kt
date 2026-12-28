@@ -43,6 +43,16 @@ class MatchUndoTest {
         assertEquals(0.35, redone.offset(), 1e-9)
     }
 
+    /** A scanner's Auto balance: 0 EV is reached even from within the 0.05 EV a solve leaves alone. */
+    @Test
+    fun aMatchOfZeroIsAlwaysReached() {
+        val near = step().matched(-0.03, false, "paper")
+        assertEquals(0.32, near.exposure(), 1e-9)
+        val scanned = near.matched(0.0, false, "scanner")
+        assertEquals(0.0, scanned.match!!.ev!!, 0.0)
+        assertEquals(0.35, scanned.exposure(), 1e-9)
+    }
+
     @Test
     fun aStepTakenWhileItsSolveRanKeepsTheOffset() {
         val stack = UndoStack()

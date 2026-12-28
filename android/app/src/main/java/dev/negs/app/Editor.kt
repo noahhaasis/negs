@@ -145,7 +145,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 status = tr("Starting the engine…")
                 val loaded = Catalog.parse(engine.call("catalog"))
                 catalog = loaded
-                edit = filmEdit(Edit("", "kodak_portra_endura", loaded.defaults), "kodak_portra_400")
+                edit = Edit("", "kodak_portra_endura", loaded.defaults).choosingFilm("kodak_portra_400", loaded)
                 undoStack.reset(currentSnapshot())
                 syncUndoState()
                 status = ""
@@ -159,6 +159,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 startupError = e.message ?: e.toString()
             }
             for (signal in dirty) {
+                // Nothing to solve under a scanner's Auto balance: 0 EV before the frame.
+                if (!dragging && cropSession == null && edit.autoBalanced) reconcileMatch()
                 render()
                 // A settled frame of this edit: the brightness match, if it's due.
                 if (!dragging && frame?.edit == edit && cropSession == null) reconcileMatch()
@@ -412,42 +414,21 @@ class Editor(app: Application) : AndroidViewModel(app) {
         return fittedLong.roundToInt().coerceIn(min(MIN_INTERACTIVE_SIDE, cap.toInt().coerceAtLeast(1)), cap.toInt().coerceAtLeast(1))
     }
 
-    /**
-     * A new film brings its own grain, DIR and halation presets; a slide
-     * scans directly, and a film with a target paper prints on it (macOS
-     * EditorModel.chooseFilm).
-     */
     fun chooseFilm(id: String) {
-        withUndo { edit = filmEdit(edit, id) }
+        val catalog = catalog ?: return
+        withUndo { edit = edit.choosingFilm(id, catalog) }
         changed()
     }
 
-    private fun filmEdit(from: Edit, id: String): Edit {
-        val catalog = catalog ?: return from
-        var params = from.params.with("film_render.development_time", JsonNull)
-        for (path in STOCK_PRESET_PATHS) params = params.with(path, JsonNull)
-        val film = catalog.stock(id) ?: return from.copy(film = id, params = params)
-        params = params.with("io.scan_film", film.positive.json())
-        var paper = from.paper
-        if (film.targetPrint != null && catalog.papers.any { it.id == film.targetPrint } && paper != film.targetPrint) {
-            paper = film.targetPrint
-            params = params.with("print_render.development_time", JsonNull)
-        }
-        return Edit(id, paper, params)
-    }
-
+    /** An entry of the paper list: a paper, a lab scanner or the raw negative. */
     fun choosePaper(id: String) {
-        withUndo { edit = paperEdit(edit, id) }
+        withUndo { edit = edit.choosingOutput(id) }
         changed()
     }
 
-    private fun paperEdit(from: Edit, id: String) =
-        from.copy(paper = id, params = from.params.with("print_render.development_time", JsonNull))
-
+    /** "Scan film directly", for a slide. */
     fun setScanFilm(scan: Boolean) {
-        withUndo {
-            edit = edit.copy(params = edit.params.with("io.scan_film", scan.json()))
-        }
+        withUndo { edit = edit.withFilmScan(scan) }
         changed()
     }
 
@@ -527,6 +508,9 @@ class Editor(app: Application) : AndroidViewModel(app) {
         // A pending brightness match waited for the crop.
         dirty.trySend(Unit)
     }
+
+    /** The border colour being picked in the Custom dialog. */
+    var pickingColor by mutableStateOf<BorderField?>(null)
 
     fun updateBorder(interactive: Boolean = false, change: (BorderSettings) -> BorderSettings) {
         if (interactive) {
@@ -787,8 +771,9 @@ class Editor(app: Application) : AndroidViewModel(app) {
     val thumbnails = mutableStateMapOf<String, Pair<String, Bitmap>>()
     private val thumbnailJobs = mutableMapOf<String, Job>()
 
-    /** The edit a film's or paper's tile shows: this one with that stock. */
-    fun tileEdit(stock: Stock): Edit = if (stock.paper) paperEdit(edit, stock.id) else filmEdit(edit, stock.id)
+    /** The edit a film's, paper's or scanner's tile shows: this one with that chosen. */
+    fun tileEdit(stock: Stock): Edit =
+        if (stock.paper) edit.choosingOutput(stock.id) else catalog?.let { edit.choosingFilm(stock.id, it) } ?: edit
 
     /** What a tile shows: the photograph, its crop and the tile's edit. */
     fun tileKey(stock: Stock): String? = photo?.let { listOf(it.generation, crop.rect, crop.angle, tileEdit(stock)).toString() }
@@ -1082,7 +1067,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
         return listOf(edit.film, edit.paper, p).toString()
     }
 
-    private fun matchUnavailable() = matchFailure?.takeIf { it.generation == photo?.generation && it.inputs == null }?.message
+    private fun matchUnavailable() =
+        if (edit.autoBalanced) null else matchFailure?.takeIf { it.generation == photo?.generation && it.inputs == null }?.message
     private fun matchFailedHere() = matchFailure?.let { it.generation == photo?.generation && it.inputs != null && it.inputs == matchInputs() } ?: false
     /** On, possible, and not failed for these settings. */
     fun matchActive() = match != null && raw && matchUnavailable() == null && !matchFailedHere()
@@ -1094,6 +1080,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
     fun matchNote(): String? {
         val m = match ?: return null
         if (!raw) return null
+        // A match solved before Auto balance rested it stays, and is named below.
+        if (edit.autoBalanced && ((m.ev ?: 0.0) == 0.0 || matchPending())) return tr("The scanner’s Auto balance sets the brightness.")
         matchUnavailable()?.let { return it }
         if (matchFailedHere()) return matchFailure?.message
         if (matchPending() || matching) return tr("Matching…")
@@ -1131,10 +1119,16 @@ class Editor(app: Application) : AndroidViewModel(app) {
      * Solves the match when it's on and stale: the camera's own preview as
      * the reference (`brightness_reference`, once a photograph), then the
      * exposure that develops the RAW as bright (`place_exposure`). A result
-     * applies only if the inputs it was solved for are still current.
+     * applies only if the inputs it was solved for are still current. Under a
+     * scanner's Auto balance the match is 0 EV, without a reference or a solve.
      */
     private suspend fun reconcileMatch() {
-        if (matching || !matchPending()) return
+        if (!matchPending()) return
+        if (edit.autoBalanced) {
+            applyMatch(0.0, false, matchInputs())
+            return
+        }
+        if (matching) return
         val photo = photo ?: return
         val (w, h) = photoSize ?: return
         val inputs = matchInputs()
@@ -1202,8 +1196,9 @@ class Editor(app: Application) : AndroidViewModel(app) {
     /** Until a pending match is solved, for an export. */
     private suspend fun awaitMatch() {
         repeat(1200) {
-            if (!matchPending() && !matching) return
-            if (!matching) reconcileMatch() else delay(25)
+            // A solve still running under Auto balance is for settings since left.
+            if (!matchPending() && (!matching || edit.autoBalanced)) return
+            if (!matching || edit.autoBalanced) reconcileMatch() else delay(25)
         }
     }
 
@@ -1390,7 +1385,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
     // ---- LUT ---------------------------------------------------------------------
 
     /** The `.cube` name desktop suggests (File › Export LUT…). */
-    fun lutName() = "${edit.film}_${edit.paper}.cube"
+    fun lutName() = edit.lutName()
 
     /** A 33³ `.cube` of the film and paper as set, written to `uri`. */
     fun exportLut(uri: Uri) {
@@ -1935,7 +1930,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
 
         /** Settings that can't change how bright the photograph develops, or are the user's own. */
         val MATCH_IGNORES = listOf(
-            "prep", "enlarger.print_exposure", "post", "vignette", "film_render.grain", "io.rotate_cw", "io.flip", "io.crop",
+            "prep", "enlarger.print_exposure", "lab_scan.keys", "post", "vignette", "film_render.grain", "io.rotate_cw", "io.flip", "io.crop",
             "io.crop_center", "io.crop_size", "io.output_color_space", "io.output_cctf_encoding", "settings.serial_grain",
         )
 

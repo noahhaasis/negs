@@ -1224,6 +1224,12 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
         return None;
     }
     js::set(&mut state.params, "io.output_color_space", Value::String("sRGB".into()));
+    // A scanner's Auto balance leaves nothing to solve.
+    let rested = (!solved).then(|| negs_app::batch::rested(&state)).flatten();
+    let solved = solved || rested.is_some();
+    if let Some(rested) = rested {
+        state = rested;
+    }
     let solve = (state.brightness_match.is_some() && !solved).then(|| {
         let ev = state.brightness_match.as_ref().and_then(|m| m.ev).unwrap_or(0.0);
         js::number(state.value(state::PREP_EXPOSURE)) - ev

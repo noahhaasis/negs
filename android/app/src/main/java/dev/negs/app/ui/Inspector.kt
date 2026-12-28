@@ -17,15 +17,21 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Star
@@ -51,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,12 +67,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import dev.negs.app.Action
 import dev.negs.app.BorderControl
 import dev.negs.app.BorderField
@@ -80,6 +92,7 @@ import dev.negs.app.ExposureOffset
 import dev.negs.app.Group
 import dev.negs.app.HelpTexts
 import dev.negs.app.LENS_CORRECTION
+import dev.negs.app.LabScan
 import dev.negs.app.LensSwitch
 import dev.negs.app.MatchNote
 import dev.negs.app.MatchSwitch
@@ -90,10 +103,17 @@ import dev.negs.app.StockLane
 import dev.negs.app.Toggle
 import dev.negs.app.bool
 import dev.negs.app.json
+import dev.negs.app.labScanActive
+import dev.negs.app.labScanner
 import dev.negs.app.number
+import dev.negs.app.outputEntry
+import dev.negs.app.outputName
+import dev.negs.app.scansFilm
 import dev.negs.app.text
 import dev.negs.app.tr
 import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.serialization.json.JsonNull
 
 /** The sheet's tabs and their contents (web/app.js TABS, buildControls). */
 object Inspector {
@@ -104,7 +124,8 @@ object Inspector {
         val order = listOf("Prep", "Stock") + (Controls.LAB + Controls.OUTPUT).map { it.tab } + "Presets"
         return order.distinct().filter { tab ->
             // Scan's sections are all advanced: it shows with them, or once changed.
-            tab != "Scan" || editor.advanced || sections.filter { it.tab == "Scan" }.any { s -> s.groups.any { g -> g.controls.any { modified(editor, it) } } }
+            tab != "Scan" || editor.advanced || editor.edit.labScanActive ||
+                sections.filter { it.tab == "Scan" && !it.lab }.any { s -> s.groups.any { g -> g.controls.any { modified(editor, it) } } }
         }
     }
 
@@ -125,8 +146,10 @@ object Inspector {
 
         LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 24.dp)) {
             if (tab == "Stock") stockItems(editor, showHelp)
-            else sections.filter { it.tab == tab && (!it.raw || editor.raw) }.forEach { section -> sectionItems(editor, section, open, showHelp) }
+            else sections.filter { it.tab == tab && (!it.raw || editor.raw) && (!it.lab || editor.edit.labScanActive) }.forEach { section -> sectionItems(editor, section, open, showHelp) }
         }
+
+        editor.pickingColor?.let { ColorDialog(editor, it) }
 
         helpDialog?.let { (title, body) ->
             AlertDialog(
@@ -142,34 +165,40 @@ object Inspector {
     private fun LazyListScope.sectionItems(
         editor: Editor, section: Section, open: MutableMap<String, Boolean>, showHelp: (String, String) -> Unit,
     ) {
-        val skipped = section.print && editor.get("io.scan_film").bool() == true
+        val lab = editor.edit.labScanActive
+        // Nothing is printed while the film is scanned, by a scanner or directly.
+        val skipped = section.print && (lab || editor.edit.scansFilm)
+        val loose = section.controls.filter { shows(editor, it, basic = !it.advanced) }
+        // Scan's other groups are all advanced: no title over nothing.
+        if (loose.isEmpty() && section.groups.none { groupShows(editor, it) }) return
         item(key = "h:${section.title}") {
             Text(
                 tr(section.title).uppercase(), color = Palette.faint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
                 letterSpacing = 0.7.sp, modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 6.dp),
             )
         }
-        if (skipped && section.footer != null) {
+        val footer = section.footer.takeIf { skipped } ?: section.scanFooter.takeIf { lab }
+        if (footer != null) {
             item(key = "f:${section.title}") {
-                Text(tr(section.footer), color = Palette.muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+                Text(tr(footer), color = Palette.muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
             }
         }
-        val loose = section.controls.filter { shows(editor, it, basic = !it.advanced) }
         items(loose, key = { "c:${section.title}:${it.label}:${(it as? Slider)?.path ?: ""}" }) { control ->
             Box(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) { ControlRow(editor, control, enabled = !skipped, showHelp = showHelp) }
         }
         for (group in section.groups) {
             if (!groupShows(editor, group)) continue
             val id = "${section.title}/${group.title}"
+            val unused = skipped || lab && group.labSkips
             item(key = "g:$id") {
-                GroupHeader(editor, group, open[id] ?: group.open, enabled = !skipped, showHelp = showHelp) { open[id] = !(open[id] ?: group.open) }
+                GroupHeader(editor, group, open[id] ?: group.open, enabled = !unused, showHelp = showHelp) { open[id] = !(open[id] ?: group.open) }
             }
             if (open[id] ?: group.open) {
                 val shown = group.controls.withIndex().filter { (i, c) -> shows(editor, c, basic = i < group.basic) }.map { it.value }
                 val active = group.enable == null || editor.get(group.enable).bool() == true
                 items(shown, key = { "c:$id:${it.label}:${pathOf(it)}" }) { control ->
                     Box(Modifier.padding(start = 32.dp, end = 14.dp, top = 4.dp, bottom = 4.dp)) {
-                        ControlRow(editor, control, enabled = active && !skipped, showHelp = showHelp)
+                        ControlRow(editor, control, enabled = active && !unused, showHelp = showHelp)
                     }
                 }
             }
@@ -260,7 +289,10 @@ object Inspector {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = Palette.faint, modifier = Modifier.size(18.dp))
-            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, modifier = Modifier.padding(start = 6.dp))
+            Text(
+                title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = if (enabled) Color.Unspecified else Palette.faint,
+                modifier = Modifier.padding(start = 6.dp),
+            )
             HelpIcon(title, group.helpText(), showHelp)
             Spacer(Modifier.weight(1f))
             val enable = group.enable
@@ -286,11 +318,18 @@ object Inspector {
         when (c) {
             is Slider -> {
                 val vignetteActive = c.path !in VIGNETTE_SHAPE_PATHS || abs(editor.get("vignette.amount").number() ?: 0.0) > 1e-6
+                // A lab scanner setting left unset shows the scanner's own for this film.
+                val scanner = LabScan.hasDefault(c.path)
+                val default = if (scanner) LabScan.default(editor.currentFilm(), editor.edit.labScanner, c.path)
+                else editor.defaultValue(c.path).number()
                 SliderRow(
-                    tr(c.label), editor.get(c.path).number() ?: editor.defaultValue(c.path).number() ?: c.min,
-                    c.min, c.max, c.step, enabled && vignetteActive, editor.isModified(c.path),
+                    tr(c.label), editor.get(c.path).number() ?: default ?: c.min,
+                    c.min, c.max, c.step, enabled && vignetteActive && LabScan.applies(c.path, editor.edit, editor.currentFilm()),
+                    editor.isModified(c.path),
                     help = help, showHelp = showHelp,
-                    onReset = { editor.defaultValue(c.path)?.let { editor.set(c.path, it) } },
+                    onReset = {
+                        if (scanner) editor.set(c.path, JsonNull) else editor.defaultValue(c.path)?.let { editor.set(c.path, it) }
+                    },
                     onChange = { v, moving -> editor.set(c.path, v.json(), moving) },
                     onDone = editor::settle,
                 )
@@ -311,7 +350,7 @@ object Inspector {
             is Choice -> ChoiceRow(tr(c.label), editor.get(c.path).text() ?: "", c.options, enabled, help, showHelp) { editor.set(c.path, it.json()) }
             is Action -> Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(onClick = editor::balancePrint, enabled = enabled && !editor.balancing) {
-                    Text(if (editor.balancing) tr("Balancing…") else tr(c.label), color = Palette.fg)
+                    Text(if (editor.balancing) tr("Balancing…") else tr(c.label), color = if (enabled) Palette.fg else Palette.faint)
                 }
                 Spacer(Modifier.width(4.dp))
                 HelpIcon(tr(c.label), help, showHelp)
@@ -499,8 +538,8 @@ object Inspector {
                 BorderField.Width -> PercentRow(label, b.width, 0.0, 15.0, on, help = help, showHelp = showHelp) { v -> editor.updateBorder { it.copy(width = v) } }
                 BorderField.FilmWidth -> PercentRow(label, b.filmWidth, 0.0, 15.0, on, help = help, showHelp = showHelp) { v -> editor.updateBorder { it.copy(filmWidth = v) } }
                 BorderField.Line -> PercentRow(label, b.line, 0.05, 2.0, on, step = 0.05, help = help, showHelp = showHelp) { v -> editor.updateBorder { it.copy(line = v) } }
-                BorderField.Color -> SwatchRow(label, b.color, on, help, showHelp) { v -> editor.updateBorder { it.copy(color = v) } }
-                BorderField.LineColor -> SwatchRow(label, b.lineColor, on, help, showHelp) { v -> editor.updateBorder { it.copy(lineColor = v) } }
+                BorderField.Color -> SwatchRow(label, b.color, on, help, showHelp, { editor.pickingColor = c.field }) { v -> editor.updateBorder { it.copy(color = v) } }
+                BorderField.LineColor -> SwatchRow(label, b.lineColor, on, help, showHelp, { editor.pickingColor = c.field }) { v -> editor.updateBorder { it.copy(lineColor = v) } }
                 BorderField.Instagram -> SwitchRow(label, b.instagram, on, help, showHelp) { v -> editor.updateBorder { it.copy(instagram = v) } }
                 BorderField.Export -> SwitchRow(label, b.export, on, help, showHelp) { v -> editor.updateBorder { it.copy(export = v) } }
             }
@@ -530,34 +569,117 @@ object Inspector {
     @Composable
     private fun swatchDescription(rgb: Int): String = when (rgb and 0xFFFFFF) {
         0xFFFFFF -> tr("White")
-        0xF2EEE6 -> tr("Paper")
-        0x808080 -> tr("Grey")
         0x000000 -> tr("Black")
+        0xF5EFE6 -> tr("Warm")
+        0xEDE4D3 -> tr("Cream")
+        0xF2EEE6 -> tr("Paper white")
+        0x808080 -> tr("Grey")
         else -> BorderSettings.hex(rgb)
     }
 
+    /** The named colours and Custom, under the label so they fit a 360 dp phone. */
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun SwatchRow(
         label: String, value: Int, enabled: Boolean,
-        help: String? = null, showHelp: ((String, String) -> Unit)? = null,
-        onChange: (Int) -> Unit,
+        help: String?, showHelp: (String, String) -> Unit,
+        onCustom: () -> Unit, onChange: (Int) -> Unit,
     ) {
-        Row(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                Text(label, color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
-                if (help != null && showHelp != null) HelpIcon(label, help, showHelp)
+        val custom = value !in BorderSettings.SWATCHES
+        Column(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 6.dp)) {
+                Text(label, color = Palette.muted, fontSize = 13.sp)
+                if (help != null) HelpIcon(label, help, showHelp)
             }
-            BorderSettings.SWATCHES.forEach { rgb ->
-                val desc = swatchDescription(rgb)
-                Box(
-                    Modifier.padding(start = 8.dp).size(28.dp).clip(CircleShape)
-                        .background(Color(0xFF000000 or rgb.toLong()))
-                        .border(2.dp, if (rgb == value) Palette.accent else Palette.line, CircleShape)
-                        .semantics { contentDescription = desc }
-                        .clickable(enabled = enabled) { onChange(rgb) },
-                )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                BorderSettings.SWATCHES.forEach { rgb ->
+                    Swatch(rgb, rgb == value, enabled, swatchDescription(rgb)) { onChange(rgb) }
+                }
+                val name = if (custom) "${tr("Custom")}, ${BorderSettings.hex(value).uppercase()}" else tr("Custom")
+                Swatch(value.takeIf { custom }, custom, enabled, name, onCustom)
             }
         }
+    }
+
+    /** A colour's circle; without one ([rgb] null), a plus. */
+    @Composable
+    private fun Swatch(rgb: Int?, chosen: Boolean, enabled: Boolean, description: String, onClick: () -> Unit) {
+        Box(
+            Modifier.size(28.dp).clip(CircleShape)
+                .background(rgb?.let { swatchColor(it) } ?: Palette.field)
+                .border(2.dp, if (chosen) Palette.accent else Palette.line, CircleShape)
+                .semantics { contentDescription = description }
+                .selectable(selected = chosen, enabled = enabled, role = Role.RadioButton, onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (rgb == null) Icon(Icons.Filled.Add, null, tint = Palette.muted, modifier = Modifier.size(16.dp))
+        }
+    }
+
+    private fun swatchColor(rgb: Int) = Color(0xFF000000 or rgb.toLong())
+
+    /** Any colour for the mat or the line: a preview, its hex and three sliders; Done is one undo step. */
+    @Composable
+    private fun ColorDialog(editor: Editor, field: BorderField) {
+        val line = field == BorderField.LineColor
+        val start = if (line) editor.border.lineColor else editor.border.color
+        var rgb by rememberSaveable(field) { mutableStateOf(start) }
+        var text by rememberSaveable(field) { mutableStateOf(BorderSettings.hex(start).uppercase()) }
+        val valid = BorderSettings.parseHex(text) != null
+        val close = { editor.pickingColor = null }
+        val done = {
+            BorderSettings.parseHex(text)?.let { picked ->
+                editor.updateBorder { if (line) it.copy(lineColor = picked) else it.copy(color = picked) }
+                close()
+            }
+        }
+        AlertDialog(
+            onDismissRequest = close,
+            // Tall enough for the keyboard to cover Done: it keeps above it and scrolls.
+            modifier = Modifier.safeDrawingPadding(),
+            properties = DialogProperties(decorFitsSystemWindows = false),
+            title = { Text(tr(if (line) "Line color" else "Color")) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Box(
+                        Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(6.dp))
+                            .background(swatchColor(rgb)).border(1.dp, Palette.line, RoundedCornerShape(6.dp)),
+                    )
+                    OutlinedTextField(
+                        text,
+                        onValueChange = { typed ->
+                            text = typed.take(7)
+                            BorderSettings.parseHex(text)?.let { rgb = it }
+                        },
+                        label = { Text(tr("Hex")) }, singleLine = true, isError = !valid,
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.Characters, autoCorrectEnabled = false,
+                            keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done,
+                        ),
+                        keyboardActions = KeyboardActions(onDone = { done() }),
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    )
+                    if (!valid) Text(tr("Six hex digits, such as #EDE4D3."), color = Palette.danger, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+                    listOf(tr("Red") to 16, tr("Green") to 8, tr("Blue") to 0).forEach { (name, shift) ->
+                        SliderRow(
+                            name, ((rgb shr shift) and 0xFF).toDouble(), 0.0, 255.0, 1.0, true, false,
+                            onReset = {}, onDone = {}, resettable = false,
+                            onChange = { v, _ ->
+                                rgb = (rgb and (0xFF shl shift).inv()) or (v.roundToInt() shl shift)
+                                text = BorderSettings.hex(rgb).uppercase()
+                            },
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { done() }, enabled = valid) {
+                    Text(tr("Done"), fontWeight = FontWeight.SemiBold, color = if (valid) Palette.accent else Palette.faint)
+                }
+            },
+            dismissButton = { TextButton(onClick = close) { Text(tr("Cancel"), color = Palette.fg) } },
+            containerColor = Palette.panel,
+        )
     }
 
     // ---- Stock --------------------------------------------------------------
@@ -576,8 +698,10 @@ object Inspector {
             return listOf(FAVORITES to favorites) + groups
         }
         val film = editor.currentFilm()
-        val scanFilm = editor.get("io.scan_film").bool() == true
-        val showScanToggle = editor.advanced || editor.isModified("io.scan_film") || film?.positive == true
+        val slide = film?.positive == true
+        // What the film is shown on, chosen in the paper list.
+        val output = editor.edit.outputEntry(slide)
+        val printed = !editor.edit.labScanActive && !editor.edit.scansFilm
 
         stockGrid(
             title = "Film",
@@ -585,6 +709,8 @@ object Inspector {
             editor = editor,
             help = HelpTexts.FILM,
             showHelp = showHelp,
+            chosen = editor.edit.film,
+            summary = film?.name ?: editor.edit.film,
             headerExtras = {
                 val devTimes = film?.developmentTimes.orEmpty()
                 if (devTimes.size > 1) {
@@ -599,12 +725,13 @@ object Inspector {
                         )
                     }
                 }
-                if (showScanToggle) {
+                // A negative's is the paper list's Raw negative.
+                if (slide) {
                     item(key = "scan-film") {
                         Box(Modifier.padding(horizontal = 14.dp, vertical = 2.dp)) {
                             SwitchRow(
                                 label = tr("Scan film directly"),
-                                checked = scanFilm,
+                                checked = editor.edit.scansFilm,
                                 enabled = true,
                                 help = HelpTexts.forPath("io.scan_film"),
                                 showHelp = showHelp,
@@ -616,38 +743,34 @@ object Inspector {
             },
         ) { editor.chooseFilm(it.id) }
 
-        if (!scanFilm) {
-            val paper = editor.currentPaper()
-            stockGrid(
-                title = "Paper",
-                groups = withFavorites(catalog.paperGroups(editor.edit.paper, editor.showNegsBuilt), editor.favoritePapers),
-                editor = editor,
-                help = HelpTexts.PAPER,
-                showHelp = showHelp,
-                headerExtras = {
-                    val devTimes = paper?.developmentTimes.orEmpty()
-                    if (devTimes.size > 1) {
-                        item(key = "paper-dev-time") {
-                            DevelopmentTimeRow(
-                                label = tr("Print development time"),
-                                current = editor.get("print_render.development_time").number(),
-                                times = devTimes,
-                                help = HelpTexts.forPath("print_render.development_time"),
-                                showHelp = showHelp,
-                                onSelect = editor::setPaperDevelopmentTime,
-                            )
-                        }
+        val paper = editor.currentPaper()
+        // The scanners first; searched by name, or all by "scanner".
+        val scanners = LabScan.entries(slide).filter { query.isEmpty() || query in it.name.lowercase() || query in "scanner" }
+        stockGrid(
+            title = "Paper",
+            groups = listOf(SCANNERS to scanners) +
+                withFavorites(catalog.paperGroups(editor.edit.paper, editor.showNegsBuilt), editor.favoritePapers),
+            editor = editor,
+            help = HelpTexts.PAPER,
+            showHelp = showHelp,
+            chosen = output,
+            summary = editor.edit.outputName(catalog),
+            headerExtras = {
+                val devTimes = paper?.developmentTimes.orEmpty()
+                if (printed && devTimes.size > 1) {
+                    item(key = "paper-dev-time") {
+                        DevelopmentTimeRow(
+                            label = tr("Print development time"),
+                            current = editor.get("print_render.development_time").number(),
+                            times = devTimes,
+                            help = HelpTexts.forPath("print_render.development_time"),
+                            showHelp = showHelp,
+                            onSelect = editor::setPaperDevelopmentTime,
+                        )
                     }
-                },
-            ) { editor.choosePaper(it.id) }
-        } else {
-            item(key = "scanned") {
-                Text(
-                    tr("Scanned directly: no paper."), color = Palette.faint, fontSize = 12.sp,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                )
-            }
-        }
+                }
+            },
+        ) { editor.choosePaper(it.id) }
     }
 
     @Composable
@@ -699,22 +822,25 @@ object Inspector {
     private const val COLUMNS = 3
     /** The favourites' group, ahead of the others. */
     private const val FAVORITES = "★ Favorites"
+    /** The lab scanners' group, ahead of the favourites. */
+    private const val SCANNERS = "Lab Scanners"
 
     private fun LazyListScope.stockGrid(
         title: String, groups: List<Pair<String, List<Stock>>>, editor: Editor,
         help: String?, showHelp: (String, String) -> Unit,
+        /** The chosen entry's id, and what the title's line calls it. */
+        chosen: String?, summary: String,
         headerExtras: LazyListScope.() -> Unit = {},
         choose: (Stock) -> Unit,
     ) {
         if (groups.all { it.second.isEmpty() }) return
         item(key = "t:$title") {
-            val current = if (title == "Film") editor.edit.film else editor.edit.paper
             val translated = tr(title)
             Row(Modifier.padding(start = 14.dp, end = 14.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(translated, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 HelpIcon(translated, help, showHelp)
                 Spacer(Modifier.weight(1f))
-                Text(editor.catalog?.stock(current)?.name ?: current, color = Palette.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(summary, color = Palette.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         headerExtras()
@@ -722,19 +848,24 @@ object Inspector {
             if (stocks.isEmpty()) continue
             item(key = "gt:$title:$group") {
                 Text(
-                    (if (group == FAVORITES) "★ " + tr("Favorites") else tr(group)).uppercase(), color = Palette.faint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                    when (group) {
+                        FAVORITES -> "★ " + tr("Favorites")
+                        SCANNERS -> tr("Lab Scanners")
+                        else -> tr(group)
+                    }.uppercase(),
+                    color = Palette.faint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(start = 14.dp, top = 12.dp, bottom = 6.dp),
                 )
             }
             if (editor.stockPreviews) {
                 items(stocks.chunked(COLUMNS), key = { row -> "r:$title:$group:" + row.joinToString { it.id } }) { row ->
                     Row(Modifier.padding(horizontal = 14.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        row.forEach { stock -> StockTile(editor, stock, Modifier.weight(1f), choose) }
+                        row.forEach { stock -> StockTile(editor, stock, stock.id == chosen, Modifier.weight(1f), choose) }
                         repeat(COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
                     }
                 }
             } else {
-                items(stocks, key = { "s:$title:$group:${it.id}" }) { stock -> StockRow(editor, stock, choose) }
+                items(stocks, key = { "s:$title:$group:${it.id}" }) { stock -> StockRow(editor, stock, stock.id == chosen, choose) }
             }
         }
     }
@@ -742,12 +873,13 @@ object Inspector {
     /** Without previews (Settings › Film and paper previews): the stock by name, as the web's menus list it. */
     @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     @Composable
-    private fun StockRow(editor: Editor, stock: Stock, choose: (Stock) -> Unit) {
-        val selected = stock.id == (if (stock.paper) editor.edit.paper else editor.edit.film)
+    private fun StockRow(editor: Editor, stock: Stock, selected: Boolean, choose: (Stock) -> Unit) {
+        // A lab scanner is no stock to star.
+        val star = !LabScan.isEntry(stock.id)
         val favorite = editor.isFavorite(stock)
         Row(
             Modifier.fillMaxWidth().height(40.dp)
-                .combinedClickable(onClick = { choose(stock) }, onLongClick = { editor.toggleFavorite(stock) })
+                .combinedClickable(onClick = { choose(stock) }, onLongClick = if (star) ({ editor.toggleFavorite(stock) }) else null)
                 .background(if (selected) Palette.accent.copy(alpha = .15f) else Color.Transparent)
                 .padding(start = 14.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -756,19 +888,21 @@ object Inspector {
                 stock.name, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 color = if (selected) Palette.fg else Palette.muted, modifier = Modifier.weight(1f),
             )
-            Icon(
-                if (favorite) Icons.Default.Star else Icons.Default.StarBorder,
-                tr(if (favorite) "Remove {name} from favorites" else "Add {name} to favorites", "name" to stock.name),
-                tint = if (favorite) Palette.accent else Palette.faint,
-                modifier = Modifier.clip(CircleShape).clickable { editor.toggleFavorite(stock) }.padding(8.dp).size(18.dp),
-            )
+            if (star) {
+                Icon(
+                    if (favorite) Icons.Default.Star else Icons.Default.StarBorder,
+                    tr(if (favorite) "Remove {name} from favorites" else "Add {name} to favorites", "name" to stock.name),
+                    tint = if (favorite) Palette.accent else Palette.faint,
+                    modifier = Modifier.clip(CircleShape).clickable { editor.toggleFavorite(stock) }.padding(8.dp).size(18.dp),
+                )
+            }
         }
     }
 
     @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     @Composable
-    private fun StockTile(editor: Editor, stock: Stock, modifier: Modifier, choose: (Stock) -> Unit) {
-        val selected = stock.id == (if (stock.paper) editor.edit.paper else editor.edit.film)
+    private fun StockTile(editor: Editor, stock: Stock, selected: Boolean, modifier: Modifier, choose: (Stock) -> Unit) {
+        val star = !LabScan.isEntry(stock.id)
         val thumbnail = editor.thumbnails[stock.id]
         val longSide = with(LocalDensity.current) { 140.dp.roundToPx() }
         // Asked for as the tile shows, and again once the edit it shows is stale.
@@ -776,7 +910,7 @@ object Inspector {
         LaunchedEffect(wanted) { if (wanted != null) editor.wantThumbnail(stock, longSide) }
         val favorite = editor.isFavorite(stock)
         // Tap to choose; long press, or the star, to add to or remove from the favourites.
-        Column(modifier.combinedClickable(onClick = { choose(stock) }, onLongClick = { editor.toggleFavorite(stock) })) {
+        Column(modifier.combinedClickable(onClick = { choose(stock) }, onLongClick = if (star) ({ editor.toggleFavorite(stock) }) else null)) {
             Box(
                 Modifier.fillMaxWidth().aspectRatio(1.3f).clip(RoundedCornerShape(5.dp)).background(Palette.field)
                     .then(if (selected) Modifier.border(2.dp, Palette.accent, RoundedCornerShape(5.dp)) else Modifier),
@@ -791,13 +925,15 @@ object Inspector {
                         modifier = Modifier.fillMaxWidth().aspectRatio(1.3f),
                     )
                 }
-                Icon(
-                    if (favorite) Icons.Default.Star else Icons.Default.StarBorder,
-                    tr(if (favorite) "Remove {name} from favorites" else "Add {name} to favorites", "name" to stock.name),
-                    tint = if (favorite) Palette.accent else Color.White.copy(alpha = .7f),
-                    modifier = Modifier.align(Alignment.TopEnd).clickable { editor.toggleFavorite(stock) }
-                        .padding(3.dp).size(18.dp),
-                )
+                if (star) {
+                    Icon(
+                        if (favorite) Icons.Default.Star else Icons.Default.StarBorder,
+                        tr(if (favorite) "Remove {name} from favorites" else "Add {name} to favorites", "name" to stock.name),
+                        tint = if (favorite) Palette.accent else Color.White.copy(alpha = .7f),
+                        modifier = Modifier.align(Alignment.TopEnd).clickable { editor.toggleFavorite(stock) }
+                            .padding(3.dp).size(18.dp),
+                    )
+                }
             }
             Text(
                 stock.name, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,

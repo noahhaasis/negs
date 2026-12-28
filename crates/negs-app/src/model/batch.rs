@@ -681,7 +681,13 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
     let mut size = item.size;
     let border = state.border;
     let needs_size = size.is_none() && border.enabled && border.export && border.style == crate::border::BorderStyle::Film35;
-    if item.needs_match || needs_size {
+    // A scanner's Auto balance leaves nothing to solve, and needs no helper.
+    let rested = item.needs_match.then(|| batch::rested(&state)).flatten();
+    let solve = item.needs_match && rested.is_none();
+    if let Some(rested) = rested {
+        state = rested;
+    }
+    if solve || needs_size {
         // One solve at a time: they share the helper and its files' names.
         let mut helper = helper.lock().unwrap();
         if helper.is_none() {
@@ -693,7 +699,7 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
         }
         if let Some(engine) = helper.as_ref() {
             let id = generation.fetch_add(1, Ordering::SeqCst) + 1;
-            match solve_match(engine, &item.photo, &item.state, item.needs_match, &setup.solving(), id, "batch", None) {
+            match solve_match(engine, &item.photo, &state, solve, &setup.solving(), id, "batch", None) {
                 Ok((solved, decoded)) => {
                     state = solved;
                     size = Some((decoded.0 as f64, decoded.1 as f64));
@@ -798,6 +804,9 @@ pub(super) fn solve_match(
     if first_view.is_some_and(|asked| asked.whole_beside) {
         decode["whole_beside"] = json!(true);
     }
+    // A scanner's Auto balance: the match is applied, not solved.
+    let rested = needs_match.then(|| batch::rested(edits)).flatten();
+    let needs_match = needs_match && rested.is_none();
     let raw_named = is_raw(source);
     let (decoded, preview) = std::thread::scope(|scope| {
         let preview = (raw_named && needs_match).then(|| scope.spawn(|| crate::brightness::read_camera_preview(source)));
@@ -811,7 +820,7 @@ pub(super) fn solve_match(
     };
     let size = (js::number(&decoded["source_width"]) as u32, js::number(&decoded["source_height"]) as u32);
     if !needs_match {
-        return Ok((edits.clone(), size));
+        return Ok((rested.unwrap_or_else(|| edits.clone()), size));
     }
     let key = setup.stamp.as_ref().and_then(|stamp| crate::match_cache::key(source, &request, stamp));
     let kept = key.as_ref().and_then(|key| crate::match_cache::shared().solved(key));

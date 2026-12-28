@@ -4,7 +4,11 @@ use std::{fmt::Write, path::Path};
 use spektrafilm_gpu::cpu_backend::CpuBackend;
 use spektrafilm_math::{image::ImageBuf, precision::from_f64};
 
-use crate::{params::RuntimeParams, pipeline::Pipeline, profile};
+use crate::{
+    params::{LabAutoBalance, RuntimeParams},
+    pipeline::Pipeline,
+    profile,
+};
 
 /// Keep color and tone controls, removing operations that depend on an image's
 /// dimensions, other pixels, or random noise. DIR's color inhibition is retained;
@@ -33,6 +37,10 @@ pub fn per_pixel_params(mut params: RuntimeParams) -> RuntimeParams {
     params.scanner.chroma_noise_reduction = 0.0;
     params.scanner.white_correction = false;
     params.scanner.black_correction = false;
+    // A lab scanner's Auto balance and HyperTone meter the photograph, which
+    // here would be the grid itself: its size would change the colours.
+    params.lab_scan.auto = LabAutoBalance::Off;
+    params.lab_scan.hypertone = Some(0.0);
     // Per-image trims: representable in a LUT, but corrections for one
     // negative. A LUT is image-agnostic, so upstream bakes them neutral.
     params.enlarger.y_filter_shift = 0.0;
@@ -93,6 +101,7 @@ pub fn cube(
     }
     let params = per_pixel_params(params);
     let scan_film = params.io.scan_film;
+    let scanner = params.lab_scan.active.then(|| params.lab_scan.scanner.display_name());
     let print = if scan_film { film } else { paper };
     let pipeline = Pipeline::new_with_spectral(
         profile::load_profile_by_name(data, film).map_err(|e| e.to_string())?,
@@ -101,17 +110,21 @@ pub fn cube(
         data,
     )?;
     let output = pipeline.process(input, &CpuBackend);
-    let title = format!(
-        "Negs {film} - {}",
-        if scan_film { "direct scan" } else { paper }
-    )
-    .replace(['"', '\n', '\r'], " ");
+    // A lab scanner reads the film whatever else is chosen.
+    let output_name = scanner.unwrap_or(if scan_film { "direct scan" } else { paper });
+    let title = format!("Negs {film} - {output_name}").replace(['"', '\n', '\r'], " ");
+    let metered = if scanner.is_some() {
+        "# Excludes the lab scanner's Auto balance and HyperTone, which meter a photograph.\n"
+    } else {
+        ""
+    };
     let mut text = format!(
         "# Created by Negs / spektrafilm\n\
          # Input: sRGB encoded, range 0..1. Output: sRGB encoded.\n\
          # Uses the current film/paper color and tone settings, including manual exposure.\n\
          # Excludes auto exposure, grain, halation, scatter, highlight boost, glare,\n\
          # diffusion, lens blur, sharpening, RAW development, resizing and Prep/Post edits.\n\
+         {metered}\
          # Print filter shifts, preflash and scanner white/black correction are neutral.\n\
          # DIR color inhibition is retained without spatial diffusion.\n\
          TITLE \"{title}\"\nLUT_3D_SIZE {size}\n\

@@ -54,7 +54,7 @@ function english() {
   for (const m of controls.matchAll(/\b(?:Slider|Toggle|Choice|LensSwitch|MatchSwitch|ExposureOffset|MatchNote|Action|StockLane|ColorFilters|BorderControl|Group|Section)\(\s*"([^"]+)"/g)) add(m[1]);
   for (const m of controls.matchAll(/\bSection\("[^"]+", "([^"]+)"/g)) add(m[1]);
   for (const m of controls.matchAll(/\bStockLane\(.*, "([^"]+)"\),?$/gm)) add(m[1]);
-  for (const m of controls.matchAll(/footer = "([^"]+)"/g)) add(m[1]);
+  for (const m of controls.matchAll(/[fF]ooter = "([^"]+)"/g)) add(m[1]);
   const block = (text, name) => text.slice(text.indexOf(name), text.indexOf(")\n", text.indexOf(name)));
   for (const m of block(controls, "val TITLES").matchAll(/"[^"]+" to ("[^"]+")/g)) add(unquote(m[1]));
   for (const m of block(controls, "val COLOR_FILTER_EFFECTS").matchAll(/"[^"]+" to ("[^"]+")/g)) add(unquote(m[1]));
@@ -69,7 +69,7 @@ function english() {
 }
 
 // Names and symbols every language shows as they are.
-const KEPT = new Set(["Black Pro-Mist", "Glimmerglass", "Pro-Mist", "CineBloom", "OKLCh", "OKLrab", "CAM16-UCS", "ACES RGC",
+const KEPT = new Set(["Frontier", "Noritsu", "Black Pro-Mist", "Glimmerglass", "Pro-Mist", "CineBloom", "OKLCh", "OKLrab", "CAM16-UCS", "ACES RGC",
   "Hanatos 2025", "Arctic 2026 (Beta 04)", "Mallett 2019", "Athanor 2027", "35mm", "16:9", "3:2 · 35mm", "4:3 · 645", "5:4 · 4×5", "7:5 · 5×7"]);
 const holes = (s) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join(",");
 let failed = false;
