@@ -9,7 +9,7 @@ use crate::{
     stages::{filming, scanning},
 };
 use serde::Serialize;
-use spektrafilm_gpu::ComputeBackend;
+use spektrafilm_gpu::{ChainOutput, ChainResult, ComputeBackend, PendingFilmChain};
 use spektrafilm_math::{
     image::ImageBuf,
     precision::{from_f64, to_f64},
@@ -87,7 +87,10 @@ fn distribution(
     {
         return Err("Invalid Auto exposure analysis dimensions".into());
     }
-    let mut luminances = Vec::new();
+    // Every pixel's luminance is needed only to rank it, so it is read off a
+    // table, and worked out exactly near the quantiles (`exact_quantiles`).
+    let decode = decode_table();
+    let mut luminances = Vec::with_capacity(pixels.len());
     let mut near_white = 0;
     // Fixed central 80% region reduces camera-vignette/crop differences. Use
     // distributions, not unregistered per-pixel correspondences.
@@ -99,11 +102,16 @@ fn distribution(
                 continue;
             }
             let rgb = [p[0] as f64, p[1] as f64, p[2] as f64];
-            let luma = y(rgb.map(inverse_srgb));
+            // Out of range (a wide output space's), the sign has to be right.
+            let luma = if rgb.iter().all(|v| (0. ..=1.).contains(v)) {
+                y(rgb.map(|v| decoded(decode, v)))
+            } else {
+                y(rgb.map(inverse_srgb))
+            };
             if !luma.is_finite() || luma < 0. {
                 continue;
             }
-            luminances.push(luma);
+            luminances.push(((luma * STEPS).min(STEPS) as u32, [p[0], p[1], p[2]]));
             if y(rgb) >= thresholds.waveform || (0..3).any(|c| rgb[c] >= thresholds.channels[c]) {
                 near_white += 1;
             }
@@ -112,12 +120,55 @@ fn distribution(
     if luminances.len() < MIN_SAMPLES {
         return Err("Insufficient opaque finite pixels for Auto exposure".into());
     }
-    luminances.sort_unstable_by(f64::total_cmp);
     Ok(Distribution {
-        quantiles: QUANTILES
-            .map(|q| luminances[((luminances.len() - 1) as f64 * q).round() as usize]),
+        quantiles: exact_quantiles(&luminances),
         near_white_fraction: near_white as f64 / luminances.len() as f64,
         samples: luminances.len(),
+    })
+}
+/// Luminances are ranked in steps this fine first.
+const STEPS: f64 = 16384.;
+/// [`inverse_srgb`] at 4097 even steps from 0 to 1, and one past it.
+fn decode_table() -> &'static [f64] {
+    static TABLE: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| (0..=4097).map(|i| inverse_srgb(i as f64 / 4096.)).collect())
+}
+/// [`inverse_srgb`] of `x`, from 0 to 1, within 1e-6 and without its `powf`.
+fn decoded(table: &[f64], x: f64) -> f64 {
+    let at = x * 4096.;
+    let i = at as usize;
+    table[i] + (table[i + 1] - table[i]) * (at - i as f64)
+}
+/// The [`QUANTILES`] of the exact luminances of `pixels`, given with the step
+/// each is on. [`decoded`] is off by far less than a step, so the exact
+/// quantile is on the step the steps' own quantile gives or one beside it.
+fn exact_quantiles(pixels: &[(u32, [f32; 3])]) -> [f64; 9] {
+    let mut on_step = vec![0usize; STEPS as usize + 1];
+    for (step, _) in pixels {
+        on_step[*step as usize] += 1;
+    }
+    let (mut step, mut up_to) = (0, on_step[0]);
+    let mut near: Option<(usize, Vec<f64>)> = None;
+    QUANTILES.map(|q| {
+        let index = ((pixels.len() - 1) as f64 * q).round() as usize;
+        while up_to <= index {
+            step += 1;
+            up_to += on_step[step];
+        }
+        // The luminances around this step, sorted; the last quantile's if it
+        // was on the same one.
+        if near.as_ref().is_none_or(|(at, _)| *at != step) {
+            let around = step.saturating_sub(1) as u32..=step as u32 + 1;
+            let mut exact: Vec<f64> = pixels
+                .iter()
+                .filter(|(step, _)| around.contains(step))
+                .map(|(_, p)| y(p.map(|v| inverse_srgb(v as f64))))
+                .collect();
+            exact.sort_unstable_by(f64::total_cmp);
+            near = Some((step, exact));
+        }
+        let before = up_to - on_step[step] - if step > 0 { on_step[step - 1] } else { 0 };
+        near.as_ref().unwrap().1[index - before]
     })
 }
 fn calibration_thresholds(white: [f64; 3]) -> Result<WhiteThresholds, String> {
@@ -138,6 +189,18 @@ pub type Rendering<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = R
 /// as [`Pipeline::process`] does. A browser awaits the GPU's readback.
 pub trait Renderer {
     fn render<'a>(&'a mut self, pipeline: &'a Pipeline, image: ImageBuf) -> Rendering<'a, ImageBuf>;
+
+    /// Submits the render `render` would make, without waiting for it, so
+    /// several are on the GPU at once. None where that isn't possible;
+    /// `render` then makes it when its turn comes.
+    fn start(&mut self, _pipeline: &Pipeline, _image: &ImageBuf) -> Option<Box<dyn PendingFilmChain>> {
+        None
+    }
+
+    /// What [`Self::start`] submitted; None if it failed.
+    fn finish(&mut self, _pipeline: &Pipeline, _started: Box<dyn PendingFilmChain>) -> Option<ImageBuf> {
+        None
+    }
 }
 
 /// Renders on `backend` at once, as [`place_exposure`] does.
@@ -145,6 +208,21 @@ struct Now<'b>(&'b dyn ComputeBackend);
 impl Renderer for Now<'_> {
     fn render<'a>(&'a mut self, pipeline: &'a Pipeline, image: ImageBuf) -> Rendering<'a, ImageBuf> {
         Box::pin(std::future::ready(Ok(pipeline.process(image, self.0))))
+    }
+
+    fn start(&mut self, pipeline: &Pipeline, image: &ImageBuf) -> Option<Box<dyn PendingFilmChain>> {
+        // Not on phones, whose drivers and memory it wasn't tried with.
+        if cfg!(target_os = "android") || !self.0.is_gpu() || !self.0.is_healthy() {
+            return None;
+        }
+        pipeline.submit_resident(image, None, self.0, ChainOutput::Scan, Box::new(|| {}))
+    }
+
+    fn finish(&mut self, pipeline: &Pipeline, started: Box<dyn PendingFilmChain>) -> Option<ImageBuf> {
+        match pipeline.try_finish_submitted(started, self.0) {
+            Ok(ChainResult::Scan(image)) => Some(image),
+            _ => None,
+        }
     }
 }
 
@@ -161,11 +239,53 @@ fn now<T>(future: impl std::future::Future<Output = T>) -> T {
 /// The solve's trials: the distribution of the output at an exposure.
 trait Trials {
     fn render(&mut self, ev: f64) -> Rendering<'_, Distribution>;
+
+    /// `render` will probably be asked for these next, in this order. Only a
+    /// hint: it changes when they are rendered, never what they give.
+    fn expect(&mut self, _evs: &[f64]) {}
+
+    /// Whether `render` has this one, or it was expected.
+    fn expects(&self, _ev: f64) -> bool {
+        true
+    }
 }
 impl<F: FnMut(f64) -> Result<Distribution, String>> Trials for F {
     fn render(&mut self, ev: f64) -> Rendering<'_, Distribution> {
         Box::pin(std::future::ready(self(ev)))
     }
+}
+
+/// The exposures a bisection of `steps` between `lo` and `hi` will try, if
+/// the function measured at `points` (exposure, value) crosses 0 where they
+/// say, and where it ends. Below 0 the bisection goes up.
+fn bisection(points: &[(f64, f64)], mut lo: f64, mut hi: f64, steps: usize) -> (Vec<f64>, f64) {
+    let middle = (lo + hi) * 0.5;
+    // The two points around the crossing, and two more for the curve's bend.
+    let mut near: Vec<_> = points.to_vec();
+    near.sort_by(|a, b| (a.0 - middle).abs().total_cmp(&(b.0 - middle).abs()));
+    near.truncate(4);
+    // The exposure as a function of the value (Lagrange), at 0.
+    let through = |points: &[(f64, f64)]| -> f64 {
+        (0..points.len())
+            .map(|i| {
+                (0..points.len())
+                    .filter(|&j| j != i)
+                    .fold(points[i].0, |x, j| x * points[j].1 / (points[j].1 - points[i].1))
+            })
+            .sum()
+    };
+    let crossing = [&near[..], &near[..near.len().min(2)]]
+        .map(through)
+        .into_iter()
+        .find(|x| (lo..=hi).contains(x))
+        .unwrap_or(middle);
+    let mut path = Vec::with_capacity(steps);
+    for _ in 0..steps {
+        let mid = (lo + hi) * 0.5;
+        path.push(mid);
+        if mid < crossing { lo = mid } else { hi = mid }
+    }
+    (path, (lo + hi) * 0.5)
 }
 
 #[derive(Debug)]
@@ -211,15 +331,21 @@ async fn solve_with(target: &Distribution, trials: &mut dyn Trials) -> Result<So
             .collect();
         median(&mut v)
     };
+    let sweep: [f64; 13] = std::array::from_fn(|i| -MAX_EV + i as f64 * 0.5);
+    let mut first = sweep;
+    first[..=6].rotate_right(1); // the baseline, at 0
+    trials.expect(&first);
     let baseline = trials.render(0.).await?;
     let before = residual(&baseline);
     let budget =
         (baseline.near_white_fraction.max(target.near_white_fraction) + EXTRA_WHITE_AREA).min(1.);
     let mut points = Vec::new();
-    for i in 0..=12 {
-        let ev = -MAX_EV + i as f64 * 0.5;
+    // How far over the budget each trial's near-white area is.
+    let mut whites = Vec::new();
+    for ev in sweep {
         let d = trials.render(ev).await?;
         points.push((ev, residual(&d)));
+        whites.push((ev, d.near_white_fraction - budget));
     }
     // A robust residual must actually be bracketed and monotone here. Never
     // blindly bisect pathological/extreme material settings.
@@ -237,29 +363,47 @@ async fn solve_with(target: &Distribution, trials: &mut dyn Trials) -> Result<So
             break;
         }
     }
-    for _ in 0..8 {
+    let nearest = |ev: f64| (ev * 100.).round() / 100.;
+    for step in 0..8 {
         let mid = (lo + hi) * 0.5;
-        if residual(&trials.render(mid).await?) < 0. {
+        if !trials.expects(mid) {
+            let (mut path, end) = bisection(&points, lo, hi, 8 - step);
+            path.push(nearest(end));
+            trials.expect(&path);
+        }
+        let d = trials.render(mid).await?;
+        let error = residual(&d);
+        points.push((mid, error));
+        whites.push((mid, d.near_white_fraction - budget));
+        if error < 0. {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    let requested = (((lo + hi) * 0.5) * 100.).round() / 100.;
+    let requested = nearest((lo + hi) * 0.5);
     let mut ev = requested;
     let mut after = trials.render(ev).await?;
     let limited = ev > 0. && after.near_white_fraction > budget;
     if limited {
+        let below = |ev: f64| (ev * 100.).floor() / 100.;
         let (mut lo, mut hi) = (0., ev);
-        for _ in 0..10 {
+        for step in 0..10 {
             let mid = (lo + hi) * 0.5;
-            if trials.render(mid).await?.near_white_fraction <= budget {
+            if !trials.expects(mid) {
+                let (mut path, end) = bisection(&whites, lo, hi, 10 - step);
+                path.push(below(end));
+                trials.expect(&path);
+            }
+            let white = trials.render(mid).await?.near_white_fraction;
+            whites.push((mid, white - budget));
+            if white <= budget {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        ev = (lo * 100.).floor() / 100.;
+        ev = below(lo);
         after = trials.render(ev).await?;
     }
     Ok(Solution {
@@ -385,6 +529,12 @@ pub async fn place_exposure_with(
     let mut meter = pipeline.clone().with_autoexposure_ev(fixed_ev).with_input_wb_matrix(None);
     deterministic(&mut meter);
     meter.params.prep.exposure_ev = 0.;
+    meter.params.io.input_cctf_decoding = false;
+    // An overexposed uniform patch measures this film/paper/finishing white,
+    // including sub-digital whites that a fixed clipping threshold would miss.
+    // The GPU renders it while the proxies are made.
+    let white_source = ImageBuf::from_data(16, 16, vec![from_f64(65536.); 16 * 16 * 3]);
+    let white = renderer.start(&meter, &white_source);
     // Average in linear light, while retaining the original frame's AE value.
     let decoded = if pipeline.params.io.input_cctf_decoding {
         let mut image = match pipeline.input_wb_matrix() {
@@ -403,16 +553,16 @@ pub async fn place_exposure_with(
     if source.data.iter().any(|v| !v.is_finite()) {
         return Err("Source has non-finite pixels for exposure placement".into());
     }
-    meter.params.io.input_cctf_decoding = false;
     let mut reference = proxy(reference);
     for v in &mut reference.data {
         *v = from_f64(srgb(to_f64(*v)));
     }
 
-    // An overexposed uniform patch measures this film/paper/finishing white,
-    // including sub-digital whites that a fixed clipping threshold would miss.
-    let white_source = ImageBuf::from_data(16, 16, vec![from_f64(65536.); 16 * 16 * 3]);
-    let white = display_srgb(renderer.render(&meter, white_source).await?, &meter);
+    let white = match white.and_then(|started| renderer.finish(&meter, started)) {
+        Some(white) => white,
+        None => renderer.render(&meter, white_source).await?,
+    };
+    let white = display_srgb(white, &meter);
     let white = std::array::from_fn(|c| white.pixels().map(|p| to_f64(p[c])).fold(0., f64::max));
     let thresholds = calibration_thresholds(white)?;
     let target = distribution(
@@ -421,7 +571,7 @@ pub async fn place_exposure_with(
         reference.height,
         thresholds,
     )?;
-    let mut trials = Placement { meter, source, thresholds, cache: Default::default(), renderer };
+    let mut trials = Placement { meter, source, thresholds, cache: Default::default(), started: Default::default(), expected: Default::default(), renderer };
     let solution = solve_with(&target, &mut trials).await?;
     let source = trials.source;
     Ok(PlacementAnalysis {
@@ -441,6 +591,10 @@ pub async fn place_exposure_with(
         preview_dimensions: [source.width, source.height],
     })
 }
+/// Trials on the GPU at once: one more than it works on, so it doesn't wait
+/// for the CPU. More gain little and keep another process' render (the open
+/// photograph's) waiting longer.
+const AHEAD: usize = 2;
 /// The solve's trials through the selected film: the proxy at each
 /// exposure, displayed and measured, each exposure once.
 struct Placement<'r> {
@@ -448,19 +602,63 @@ struct Placement<'r> {
     source: ImageBuf,
     thresholds: WhiteThresholds,
     cache: std::collections::HashMap<u64, Distribution>,
+    /// Expected trials, on the GPU already.
+    started: std::collections::HashMap<u64, Box<dyn PendingFilmChain>>,
+    /// Expected trials that aren't, in the order they'll be asked for.
+    expected: std::collections::VecDeque<f64>,
     renderer: &'r mut dyn Renderer,
 }
+impl Placement<'_> {
+    /// Prep's stored value is f32; use that same value in every trial/cache.
+    fn key(ev: f64) -> (f32, u64) {
+        let ev = ev as f32;
+        (ev, (ev as f64).to_bits())
+    }
+
+    /// Keeps the GPU busy with expected trials.
+    fn start_expected(&mut self) {
+        while self.started.len() < AHEAD
+            && let Some(ev) = self.expected.pop_front()
+        {
+            let (ev, key) = Self::key(ev);
+            if self.cache.contains_key(&key) || self.started.contains_key(&key) {
+                continue;
+            }
+            self.meter.params.prep.exposure_ev = ev;
+            let Some(started) = self.renderer.start(&self.meter, &self.source) else {
+                self.expected.clear();
+                return;
+            };
+            self.started.insert(key, started);
+        }
+    }
+}
 impl Trials for Placement<'_> {
+    fn expect(&mut self, evs: &[f64]) {
+        // What was expected wrongly before isn't waited for.
+        self.started.retain(|key, _| evs.iter().any(|ev| Self::key(*ev).1 == *key));
+        self.expected = evs.iter().copied().collect();
+        self.start_expected();
+    }
+
+    fn expects(&self, ev: f64) -> bool {
+        let (_, key) = Self::key(ev);
+        self.cache.contains_key(&key) || self.started.contains_key(&key) || self.expected.iter().any(|ev| Self::key(*ev).1 == key)
+    }
+
     fn render(&mut self, ev: f64) -> Rendering<'_, Distribution> {
         Box::pin(async move {
-            // Prep's stored value is f32; use that same value in every trial/cache.
-            let ev = ev as f32;
-            let key = (ev as f64).to_bits();
+            let (ev, key) = Self::key(ev);
             if let Some(d) = self.cache.get(&key) {
                 return Ok(d.clone());
             }
+            let started = self.started.remove(&key);
+            self.start_expected();
             self.meter.params.prep.exposure_ev = ev;
-            let output = self.renderer.render(&self.meter, self.source.clone()).await?;
+            let output = match started.and_then(|started| self.renderer.finish(&self.meter, started)) {
+                Some(output) => output,
+                None => self.renderer.render(&self.meter, self.source.clone()).await?,
+            };
             let output = display_srgb(output, &self.meter);
             let d = distribution(&rgba(&output), output.width, output.height, self.thresholds)?;
             self.cache.insert(key, d.clone());
@@ -474,6 +672,95 @@ mod tests {
     use super::*;
     fn threshold() -> WhiteThresholds {
         calibration_thresholds([1.; 3]).unwrap()
+    }
+    /// The quantiles are those of the sorted exact luminances, bit for bit.
+    #[test]
+    fn quantiles_from_the_table_are_exact() {
+        for i in 0..100_000 {
+            let x = i as f64 / 99_999.;
+            assert!((decoded(decode_table(), x) - inverse_srgb(x)).abs() < 1e-6, "{x}");
+        }
+        let mut state = 1u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1 << 24) as f32
+        };
+        // Spread out, nearly flat (many pixels at a quantile), and out of range.
+        let mut frames: Vec<Vec<[f32; 4]>> = [(1., 0.), (0.1, 0.), (1e-6, 0.4), (0., 0.4), (1.3, -0.05), (0.001, 0.04)]
+            .map(|(scale, offset)| {
+                (0..100 * 70).map(|_| [next() * scale + offset, next() * scale + offset, next() * scale + offset, 1.]).collect()
+            })
+            .into();
+        // Many colours as bright as each other, on the edge of a step, where
+        // the table puts some on the wrong side.
+        frames.extend([1000., 4096., 9001.].map(|step| {
+            let mut colour = || {
+                let (r, b) = (next() * 0.3, next() * 0.3);
+                let rest = y([inverse_srgb(r as f64), 0., inverse_srgb(b as f64)]);
+                [r, srgb((step / STEPS - rest) / 0.7152) as f32, b, 1.]
+            };
+            (0..100 * 70).map(|_| colour()).collect()
+        }));
+        for frame in frames {
+            let mut exact: Vec<f64> = (7..63)
+                .flat_map(|row| (10..90).map(move |col| row * 100 + col))
+                .map(|i: usize| y([0, 1, 2].map(|c| inverse_srgb(frame[i][c] as f64))))
+                .filter(|luma| *luma >= 0.)
+                .collect();
+            exact.sort_unstable_by(f64::total_cmp);
+            let found = distribution(&frame, 100, 70, threshold()).unwrap();
+            assert_eq!(found.samples, exact.len());
+            for (q, found) in QUANTILES.iter().zip(found.quantiles) {
+                assert_eq!(found.to_bits(), exact[((exact.len() - 1) as f64 * q).round() as usize].to_bits());
+            }
+        }
+    }
+    /// What `solve_with` asks for, and the exposures it was told to expect.
+    struct Recorded<F> {
+        response: F,
+        expected: Vec<Vec<f64>>,
+        asked: Vec<f64>,
+    }
+    impl<F: Fn(f64) -> Distribution> Trials for Recorded<F> {
+        fn render(&mut self, ev: f64) -> Rendering<'_, Distribution> {
+            self.asked.push(ev);
+            let d = (self.response)(ev);
+            Box::pin(std::future::ready(Ok(d)))
+        }
+        fn expect(&mut self, evs: &[f64]) {
+            self.expected.push(evs.to_vec());
+        }
+        fn expects(&self, ev: f64) -> bool {
+            self.asked.contains(&ev) || self.expected.iter().flatten().any(|e| *e == ev)
+        }
+    }
+    /// Expecting trials changes neither the solution nor what is tried, and
+    /// guesses nearly all of it.
+    #[test]
+    fn expected_trials_are_the_ones_asked_for() {
+        for at in [-2.3, -0.27, 0.004, 0.81, 2.6] {
+            for budget_at in [9., 0.3] {
+                let response = |ev: f64| Distribution {
+                    quantiles: [0.2 * ((ev - at) * 1.3 + 0.1 * (ev - at) * ev).exp2(); 9],
+                    near_white_fraction: ((ev - budget_at).max(0.) * 0.3).powi(2),
+                    samples: 1024,
+                };
+                let target = Distribution { quantiles: [0.2; 9], near_white_fraction: 0., samples: 1024 };
+                let mut asked = Vec::new();
+                let plain = solve(&target, |ev| {
+                    asked.push(ev);
+                    Ok(response(ev))
+                })
+                .unwrap();
+                let mut trials = Recorded { response, expected: Vec::new(), asked: Vec::new() };
+                let solution = now(solve_with(&target, &mut trials)).unwrap();
+                assert_eq!(format!("{plain:?}"), format!("{solution:?}"));
+                assert_eq!(asked, trials.asked);
+                let wasted = trials.expected.iter().flatten().filter(|e| !asked.contains(e)).count();
+                let rounds = if solution.limited { 8 } else { 4 };
+                assert!(trials.expected.len() <= rounds && wasted <= 12, "{at} {budget_at}: {:?}", trials.expected);
+            }
+        }
     }
     fn simple_frame(ev: f64) -> Vec<[f32; 4]> {
         (0..1024)

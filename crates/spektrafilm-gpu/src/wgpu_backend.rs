@@ -2624,7 +2624,7 @@ impl WgpuBackend {
         // Everything since function entry: CPU-side param prep, buffer
         // creation/uploads, and command encoding.
         let cpu_setup_ms = t_start.elapsed().as_secs_f32() * 1000.0;
-        self.queue.submit(Some(encoder.finish()));
+        let submission = self.queue.submit(Some(encoder.finish()));
         self.release_transient();
         if let Some(entry) = film_store {
             self.film_cache.lock().unwrap().push(entry);
@@ -2654,6 +2654,7 @@ impl WgpuBackend {
         FilmChainReadback {
             device: self.device.clone(),
             device_lost: self.device_lost.clone(),
+            submission,
             buffer,
             output,
             mapped: rx,
@@ -3812,6 +3813,9 @@ impl WgpuBackend {
 pub struct FilmChainReadback {
     device: wgpu::Device,
     device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Only Android waits by polling instead.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    submission: wgpu::SubmissionIndex,
     buffer: wgpu::Buffer,
     output: crate::ChainOutput,
     mapped: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
@@ -3864,7 +3868,9 @@ impl FilmChainReadback {
         };
         #[cfg(not(target_os = "android"))]
         let map_result = {
-            self.device.poll(wgpu::Maintain::Wait);
+            // This chain only: later ones may still be running (the brightness
+            // match's trials).
+            self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(self.submission));
             self.mapped.recv().map_err(|_| {
                 self.device_lost.store(true, std::sync::atomic::Ordering::Release);
                 "GPU readback channel disconnected".to_string()
