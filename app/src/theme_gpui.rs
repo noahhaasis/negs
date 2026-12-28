@@ -216,11 +216,10 @@ fn fonts_to_warm(ui_family: &'static str) -> Vec<Font> {
 }
 
 /// One line cut with "…" where it doesn't fit (`lineLimit(1)` +
-/// `.truncationMode(.tail)`). Not GPUI's `truncate()`: with `nowrap` its
-/// text keeps the width it measured before its box had one (0.2.2's text
-/// layout cache), so it clips without the ellipsis.
+/// `.truncationMode(.tail)`). Not `line_clamp(1)`: GPUI 0.3.0 adds up the
+/// letters' widths without kerning there, and cuts names that fit.
 pub fn one_line<E: gpui::Styled>(element: E) -> E {
-    element.overflow_hidden().text_ellipsis().line_clamp(1)
+    element.truncate()
 }
 
 /// Converts a packed `0xRRGGBB` sRGB token into a GPUI `Hsla` color.
