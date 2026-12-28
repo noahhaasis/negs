@@ -111,7 +111,6 @@ window.NEGS_I18N.dict = {
   "Contrast": "对比度",
   "Lift": "提升",
   "Gain": "增益",
-  "Color": "色彩",
   "Color Boost": "色彩增强",
   "Saturation": "饱和度",
   "Detail": "细节",
@@ -262,7 +261,6 @@ window.NEGS_I18N.dict = {
   "Drag to resize, or tap": "拖动调整大小，或点击",
   "Original": "原比例",
   "Freeform": "自由",
-  "Square · 6×6": "正方形 · 6×6",
   "Custom ratio width": "自定义比例宽度",
   "Custom ratio height": "自定义比例高度",
   "Crop orientation": "裁剪方向",
@@ -652,8 +650,6 @@ window.NEGS_I18N.dict = {
   "Softness of the taking lens, measured on the film. 0 is a perfect lens.": "拍摄镜头的柔和程度，以胶片上的尺度衡量。0 为理想镜头。",
   "The filter in front of the lens. Glimmerglass is the subtlest and tightest; Black Pro-Mist a concentrated, warm halo that also lifts the shadows; Pro-Mist a wider glow; CineBloom the widest, warmest bloom.":
     "镜头前的柔光镜。Glimmerglass 最轻最收敛；Black Pro-Mist 是集中而偏暖的光晕，同时略微提亮阴影；Pro-Mist 光晕更宽；CineBloom 最宽、暖调最重。",
-  "The filter’s grade, as sold: 1/8, 1/4, 1/2, 1 and 2. More spreads more light into the halo, which also lifts shadows and lowers contrast.":
-    "滤镜的市售规格：1/8、1/4、1/2、1 和 2。数值越大散入光晕的光越多，同时提亮阴影、降低对比。",
   "How far the halo spreads from each highlight, without changing how much light it takes.":
     "光晕从每个高光向外散布的距离，不改变它分走的光量。",
   "Warms (right) or cools (left) the halo, on top of the filter’s own tint. 0 keeps the filter’s.":
