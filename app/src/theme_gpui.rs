@@ -172,6 +172,49 @@ pub fn register_fonts(cx: &App) -> anyhow::Result<()> {
     res
 }
 
+/// Linux: finds each style's place among the installed fonts on a background
+/// thread, while the window waits for the GPU. cosmic-text 0.19 opens every
+/// installed font when a style is first drawn (~9 ms each with 800 fonts), so
+/// the nine styles of the first window held it back by 85 ms. One at a time,
+/// the first window's first: whoever draws meanwhile waits for one style at
+/// most.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn warm_fonts(cx: &App) {
+    let text = cx.text_system().clone();
+    cx.background_executor()
+        .spawn(async move {
+            for font in fonts_to_warm(system_ui_font()) {
+                text.prewarm_fonts(std::slice::from_ref(&font));
+            }
+        })
+        .detach();
+}
+
+/// Every style the themes draw, in the order the first window needs them.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn fonts_to_warm(ui_family: &'static str) -> Vec<Font> {
+    let ui = |weight| Font { weight, ..gpui::font(ui_family) };
+    let serif = |size, weight, italic| serif_font_spec(false, &ui_family.into(), size, weight, italic).0;
+    vec![
+        serif(scale::TITLE_NAME, 600.0, false),
+        ui(FontWeight::NORMAL),
+        serif(scale::WORD_BUTTON, 400.0, true),
+        serif(scale::TITLE_NAME, 700.0, false),
+        serif(scale::TAB, 700.0, false),
+        serif(scale::TAB, 500.0, false),
+        serif(scale::HINT, 400.0, true),
+        serif(scale::WORD_BUTTON, 400.0, false),
+        serif(scale::HINT, 400.0, false),
+        serif(scale::VIEW_SWITCH, 400.0, true),
+        serif(scale::VIEW_SWITCH, 400.0, false),
+        serif(scale::MODULE_TITLE, 500.0, false),
+        serif(scale::MODULE_TITLE, 700.0, true),
+        serif(scale::TAB, 600.0, false),
+        ui(FontWeight::MEDIUM),
+        ui(FontWeight::SEMIBOLD),
+    ]
+}
+
 /// One line cut with "…" where it doesn't fit (`lineLimit(1)` +
 /// `.truncationMode(.tail)`). Not GPUI's `truncate()`: with `nowrap` its
 /// text keeps the width it measured before its box had one (0.2.2's text
@@ -578,6 +621,16 @@ pub fn sync_window_appearance(_window: &gpui::Window, _dark: bool) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn every_embedded_style_is_warmed_once() {
+        let fonts = fonts_to_warm("Adwaita Sans");
+        let distinct: std::collections::HashSet<_> = fonts.iter().map(|f| (f.family.clone(), f.weight.0 as u32, f.style)).collect();
+        assert_eq!(distinct.len(), fonts.len(), "a style twice");
+        // The 13 faces `register_fonts` adds, and three weights of the UI font.
+        assert_eq!(fonts.len(), 13 + 3);
+    }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     #[test]
