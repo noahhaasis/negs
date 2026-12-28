@@ -386,11 +386,10 @@ impl Pipeline {
         };
 
         let stops = if kind.is_positive() {
-            let rgb = stages::scanning::scan_film_linear_rec709(
+            let rgb = stages::scanning::meter_film_linear_rec709(
                 filmed,
                 &meter_pipe.film,
                 &meter_pipe.params,
-                &CPU,
                 &color_ref,
             );
             crate::lab_scan::to_stops_image(&rgb, None)

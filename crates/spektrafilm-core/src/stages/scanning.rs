@@ -3,12 +3,21 @@
 /// Dispatches the spectral integration to the GPU backend when available.
 use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
-use spektrafilm_math::colorspace::{self, RgbColourspace};
+use spektrafilm_gpu::cpu_backend::{
+    Block, LANES, SPAN, SpectralIntegral, cmf_rows, load_block, scan_log_xyz_cpu, scan_spectral_cpu, scan_xyz_block,
+    store_block,
+};
+use spektrafilm_math::colorspace::{self, RgbColourspace, mat3_mul_lanes};
 use spektrafilm_math::image::ImageBuf;
-use spektrafilm_math::tetra3d::tetrahedral_interp;
-use spektrafilm_math::precision::{Scalar, from_f64};
+use spektrafilm_math::precision::{Scalar, from_f64, to_f64};
+use spektrafilm_math::simd::Madd;
+use spektrafilm_math::simd_kernel;
 use spektrafilm_math::spectral;
+use spektrafilm_math::tetra3d::BoxLut;
+use spektrafilm_math::vmath::exp10_lanes;
 
+use crate::color_reference::ColorReference;
+use crate::gamut_compression::OutputGamutCompress;
 use crate::params::{OutputAdaptation, RuntimeParams};
 use crate::profile::Profile;
 
@@ -76,97 +85,126 @@ fn scanner_lut_bounds(profile: &Profile, params: &RuntimeParams) -> ([f64; 3], [
     (dm, dx)
 }
 
-/// The scan through Python's `cmy_to_log_xyz`, then `10^log_xyz → CAT →
-/// xyz_to_rgb` to get RGB, with the B&W/slide luminance remap on the
-/// pre-CAT XYZ in between. With `lut` (`(data_min, data_max, steps)`),
-/// `log_xyz` comes from a `steps³` LUT interpolated tetrahedrally per pixel
-/// (Python's `use_scanner_lut`); without it, it's computed per pixel, as
-/// Python does with the LUT off. Glare is added after this returns in RGB
-/// space — algebraically equivalent to Python's add_glare-in-XYZ
-/// because the matrices are linear (see comment in `scan()` below).
-///
-/// This LUTs the *same intermediate quantity* Python LUTs
-/// (`cmy_to_log_xyz`), not the post-`10^x`/post-matrix RGB output —
-/// interpolating the smoother log10-domain surface, for bit-identical
-/// parity with Python's LUT path.
-#[allow(clippy::too_many_arguments)]
-fn scan_spectral_log_xyz(
-    density_cmy: ImageBuf,
-    channel_density: &[[f64; 3]],
-    base_density: &[f64],
-    illuminant: &[f64],
-    normalization: f64,
-    cat: &[[f64; 3]; 3],
-    xyz_to_rgb: &[[f64; 3]; 3],
-    lut: Option<([f64; 3], [f64; 3], usize)>,
-    color_ref: &crate::color_reference::ColorReference,
-) -> ImageBuf {
-    let log_xyz_of = |image: &ImageBuf| {
-        spektrafilm_gpu::cpu_backend::scan_log_xyz_cpu(
-            image,
-            channel_density,
-            base_density,
-            illuminant,
-            normalization,
-        )
-    };
-    // Exactly per pixel, or a log_xyz LUT — the same function Python LUTs.
-    enum Source {
-        Exact(Vec<f64>),
-        Lut { table: Vec<f64>, steps: usize, data_min: [f64; 3], inv: [f64; 3] },
+/// Where a pixel's linear output RGB comes from.
+enum RgbSource<'a> {
+    /// The spectral integral of the densities the image holds.
+    Densities { integral: &'a SpectralIntegral, inv_normalization: f64 },
+    /// The scanner LUT: `log10 XYZ` at those densities.
+    Lut(&'a BoxLut),
+    /// The image itself: a GPU backend scanned.
+    Given,
+}
+
+/// The scan's XYZ to linear output RGB: the B&W/slide luminance remap on the
+/// XYZ (Python's black_white_xyz_correction, a scale from Y; 1 without a
+/// remap), then `colour.XYZ_to_RGB`'s two matrices in sequence.
+struct ToRgb<'a> {
+    color_ref: &'a ColorReference,
+    cat: &'a [[f64; 3]; 3],
+    xyz_to_rgb: &'a [[f64; 3]; 3],
+}
+
+impl ToRgb<'_> {
+    #[inline(always)]
+    fn apply(&self, d: &mut Block) {
+        let [x, y, z] = d;
+        for ((x, y), z) in x.iter_mut().zip(y).zip(z) {
+            let scale = self.color_ref.xyz_scale(*y);
+            (*x, *y, *z) = (*x * scale, *y * scale, *z * scale);
+        }
+        mat3_mul_lanes(self.cat, d);
+        mat3_mul_lanes(self.xyz_to_rgb, d);
     }
-    let source = match lut {
-        None => Source::Exact(log_xyz_of(&density_cmy)),
-        Some((data_min, data_max, steps)) => {
-            let scale = (steps - 1) as f64;
-            Source::Lut {
-                table: log_xyz_of(&build_lut_grid(steps, data_min, data_max)),
-                steps,
-                data_min,
-                inv: [
-                    scale / (data_max[0] - data_min[0]),
-                    scale / (data_max[1] - data_min[1]),
-                    scale / (data_max[2] - data_min[2]),
-                ],
-            }
+}
+
+/// What happens to a linear RGB pixel after the scan, before anything that
+/// looks at its neighbours.
+#[derive(Default)]
+struct Finish<'a> {
+    /// Dodging and burning without paper, one factor per pixel.
+    light: Option<&'a [f32]>,
+    /// Glare per pixel, and its colour per unit of amount.
+    glare: Option<(&'a [Scalar], [Scalar; 3])>,
+    gamut: Option<&'a OutputGamutCompress>,
+    /// The output space to encode in, when nothing spatial comes between.
+    encode: Option<&'static RgbColourspace>,
+}
+
+/// Each pixel's three values times its `light`.
+#[inline(always)]
+fn multiply_light(rgb: &mut [Scalar], light: &[f32]) {
+    for (px, &m) in rgb.chunks_exact_mut(3).zip(light) {
+        for v in px {
+            *v = from_f64(to_f64(*v) * f64::from(m));
         }
+    }
+}
+
+/// [`encode_output`] on up to [`LANES`] pixels.
+#[inline(always)]
+fn encode_block<M: Madd>(px: &mut [Scalar], output: &RgbColourspace) {
+    let mut d = load_block(px);
+    mat3_mul_lanes(&output.rgb_to_rgb_self, &mut d);
+    let v: &mut [f64; 3 * LANES] = d.as_flattened_mut().try_into().unwrap();
+    // The matrix's result passes through the image's precision first.
+    for x in v.iter_mut() {
+        *x = to_f64(from_f64(*x));
+    }
+    output.cctf.encode_lanes::<M, { 3 * LANES }>(v);
+    store_block(px, &d);
+}
+
+/// The scan of a run of pixels, the first of them `first`.
+#[inline(always)]
+fn scan_body<M: Madd>(px: &mut [Scalar], first: usize, from: &RgbSource, to_rgb: &ToRgb, finish: &Finish) {
+    let mut scratch = match from {
+        RgbSource::Densities { integral, .. } => integral.scratch(),
+        _ => Vec::new(),
     };
-    let mut out = density_cmy;
-    out.data.par_chunks_exact_mut(3).enumerate().for_each(|(i, dst)| {
-        let log_xyz = match &source {
-            Source::Exact(all) => [all[3 * i], all[3 * i + 1], all[3 * i + 2]],
-            Source::Lut { table, steps, data_min, inv } => {
-                let r = (dst[0] as f64 - data_min[0]) * inv[0];
-                let g = (dst[1] as f64 - data_min[1]) * inv[1];
-                let b = (dst[2] as f64 - data_min[2]) * inv[2];
-                tetrahedral_interp(table, *steps, r, g, b)
+    for (n, px) in px.chunks_mut(3 * LANES).enumerate() {
+        let pixel = first + n * LANES;
+        match *from {
+            RgbSource::Densities { integral, inv_normalization } => {
+                let mut d = integral.integrate::<M>(&load_block(px), &mut scratch);
+                scan_xyz_block(&mut d, inv_normalization);
+                to_rgb.apply(&mut d);
+                store_block(px, &d);
             }
-        };
-        // Post-LUT: 10^log_xyz → CAT → xyz_to_rgb, mirroring Python's
-        // `_density_to_rgb` AFTER the LUT call. bw_correction and
-        // glare run after this returns (RGB space).
-        let mut xyz = [
-            10.0f64.powf(log_xyz[0]),
-            10.0f64.powf(log_xyz[1]),
-            10.0f64.powf(log_xyz[2]),
-        ];
-        // B&W/slide luminance remap on the pre-CAT scan XYZ (Python's
-        // black_white_xyz_correction). Scalar scale from the Y channel;
-        // no-op when color_ref has no remap.
-        let scale = color_ref.xyz_scale(xyz[1]);
-        if scale != 1.0 {
-            xyz[0] *= scale;
-            xyz[1] *= scale;
-            xyz[2] *= scale;
+            RgbSource::Lut(lut) => {
+                let mut d = load_block(px);
+                let [c, m, y] = &mut d;
+                for ((c, m), y) in c.iter_mut().zip(m).zip(y).take(px.len() / 3) {
+                    [*c, *m, *y] = lut.at([*c, *m, *y]);
+                }
+                d.iter_mut().for_each(exp10_lanes::<M, LANES>);
+                to_rgb.apply(&mut d);
+                store_block(px, &d);
+            }
+            RgbSource::Given => {}
         }
-        let xa = cat[0][0] * xyz[0] + cat[0][1] * xyz[1] + cat[0][2] * xyz[2];
-        let ya = cat[1][0] * xyz[0] + cat[1][1] * xyz[1] + cat[1][2] * xyz[2];
-        let za = cat[2][0] * xyz[0] + cat[2][1] * xyz[1] + cat[2][2] * xyz[2];
-        dst[0] = from_f64(xyz_to_rgb[0][0] * xa + xyz_to_rgb[0][1] * ya + xyz_to_rgb[0][2] * za);
-        dst[1] = from_f64(xyz_to_rgb[1][0] * xa + xyz_to_rgb[1][1] * ya + xyz_to_rgb[1][2] * za);
-        dst[2] = from_f64(xyz_to_rgb[2][0] * xa + xyz_to_rgb[2][1] * ya + xyz_to_rgb[2][2] * za);
+        if let Some(light) = finish.light {
+            multiply_light(px, &light[pixel..]);
+        }
+        if let Some((amount, offset)) = finish.glare {
+            spektrafilm_model::glare::add_glare_to(px, &amount[pixel..], offset);
+        }
+        if let Some(gamut) = finish.gamut {
+            let mut d = load_block(px);
+            gamut.compress_lanes::<M, LANES>(&mut d);
+            store_block(px, &d);
+        }
+        if let Some(output) = finish.encode {
+            encode_block::<M>(px, output);
+        }
+    }
+}
+simd_kernel!(fn scan_span(px: &mut [Scalar], first: usize, from: &RgbSource, to_rgb: &ToRgb, finish: &Finish) = scan_body);
+
+/// [`scan_body`] over the whole image, in place.
+fn scan_pixels(image: &mut ImageBuf, from: &RgbSource, to_rgb: &ToRgb, finish: &Finish) {
+    image.data.par_chunks_mut(SPAN).enumerate().for_each(|(n, px)| {
+        scan_span(px, n * SPAN / 3, from, to_rgb, finish);
     });
-    out
 }
 
 /// The scan's luminance normalization `Σ illuminant·ȳ` and the viewing
@@ -229,6 +267,45 @@ pub fn scan(
     scan_tiled(density_cmy, profile, params, backend, color_ref, gamut, None, None, 1.0)
 }
 
+/// What [`scan_film_linear_rec709`] and its meter's twin integrate and convert
+/// with.
+struct FilmScan {
+    channel_density: Vec<[f64; 3]>,
+    base_density: Vec<f64>,
+    illuminant: Vec<f64>,
+    normalization: f64,
+    adapt: [[f64; 3]; 3],
+    xyz_to_rgb: [[f64; 3]; 3],
+}
+
+impl FilmScan {
+    fn new(film: &Profile, params: &RuntimeParams) -> Self {
+        let channel_density: Vec<[f64; 3]> = film
+            .data
+            .channel_density
+            .iter()
+            .map(|row| {
+                [
+                    row.first().copied().unwrap_or(0.0),
+                    row.get(1).copied().unwrap_or(0.0),
+                    row.get(2).copied().unwrap_or(0.0),
+                ]
+            })
+            .collect();
+        let base_density = crate::bases::film_base_density(film, params);
+        let illuminant: Vec<f64> =
+            crate::illuminants::select_illuminant_f64(&film.info.viewing_illuminant).into_owned();
+        let n_wl = illuminant
+            .len()
+            .min(channel_density.len())
+            .min(spectral::N_WAVELENGTHS);
+        let (normalization, viewing_white) = scan_normalization_and_white(&illuminant, n_wl);
+        let rec709 = RgbColourspace::output("sRGB");
+        let adapt = output_adaptation(viewing_white, rec709, params.settings.output_adaptation);
+        Self { channel_density, base_density, illuminant, normalization, adapt, xyz_to_rgb: rec709.xyz_to_rgb }
+    }
+}
+
 /// Colorimetric film scan to unclamped linear Rec.709 (sRGB primaries, D65),
 /// with no glare, gamut compression, blur, sharpening, or output curve.
 /// Used for slides and B&W reversal films entering the lab-scanner back end.
@@ -237,53 +314,67 @@ pub(crate) fn scan_film_linear_rec709(
     film: &Profile,
     params: &RuntimeParams,
     backend: &dyn ComputeBackend,
-    color_ref: &crate::color_reference::ColorReference,
+    color_ref: &ColorReference,
 ) -> ImageBuf {
-    let channel_density: Vec<[f64; 3]> = film
-        .data
-        .channel_density
-        .iter()
-        .map(|row| {
-            [
-                row.first().copied().unwrap_or(0.0),
-                row.get(1).copied().unwrap_or(0.0),
-                row.get(2).copied().unwrap_or(0.0),
-            ]
-        })
-        .collect();
-    let base_density = crate::bases::film_base_density(film, params);
-    let illuminant: Vec<f64> =
-        crate::illuminants::select_illuminant_f64(&film.info.viewing_illuminant).into_owned();
-    let n_wl = illuminant
-        .len()
-        .min(channel_density.len())
-        .min(spectral::N_WAVELENGTHS);
-    let (normalization, viewing_white) = scan_normalization_and_white(&illuminant, n_wl);
-    let rec709 = RgbColourspace::output("sRGB");
-    let adapt = output_adaptation(viewing_white, rec709, params.settings.output_adaptation);
-    if color_ref.has_remap() {
-        scan_spectral_log_xyz(
-            density_cmy,
-            &channel_density,
-            &base_density,
-            &illuminant,
-            normalization,
-            &adapt,
-            &rec709.xyz_to_rgb,
-            None,
-            color_ref,
-        )
-    } else {
-        backend.scan_spectral(
+    let scan = FilmScan::new(film, params);
+    if backend.is_gpu() && !color_ref.has_remap() {
+        return backend.scan_spectral(
             &density_cmy,
-            &channel_density,
-            &base_density,
-            &illuminant,
-            normalization,
-            &adapt,
-            &rec709.xyz_to_rgb,
-        )
+            &scan.channel_density,
+            &scan.base_density,
+            &scan.illuminant,
+            scan.normalization,
+            &scan.adapt,
+            &scan.xyz_to_rgb,
+        );
     }
+    let integral = SpectralIntegral::new(&scan.channel_density, &scan.base_density, &scan.illuminant, &cmf_rows());
+    let from = RgbSource::Densities { integral: &integral, inv_normalization: 1.0 / scan.normalization };
+    let to_rgb = ToRgb { color_ref, cat: &scan.adapt, xyz_to_rgb: &scan.xyz_to_rgb };
+    let mut rgb = density_cmy;
+    scan_pixels(&mut rgb, &from, &to_rgb, &Finish::default());
+    rgb
+}
+
+/// [`scan_film_linear_rec709`] for the lab scanner's meter, whose numbers the
+/// GPU chain gets: the reference arithmetic, not the CPU render's.
+pub(crate) fn meter_film_linear_rec709(
+    density_cmy: ImageBuf,
+    film: &Profile,
+    params: &RuntimeParams,
+    color_ref: &ColorReference,
+) -> ImageBuf {
+    let scan = FilmScan::new(film, params);
+    if !color_ref.has_remap() {
+        return scan_spectral_cpu(
+            &density_cmy,
+            &scan.channel_density,
+            &scan.base_density,
+            &scan.illuminant,
+            scan.normalization,
+            &scan.adapt,
+            &scan.xyz_to_rgb,
+        );
+    }
+    let log_xyz = scan_log_xyz_cpu(
+        &density_cmy,
+        &scan.channel_density,
+        &scan.base_density,
+        &scan.illuminant,
+        scan.normalization,
+    );
+    let (cat, m) = (&scan.adapt, &scan.xyz_to_rgb);
+    let mut out = density_cmy;
+    out.data.par_chunks_exact_mut(3).zip(log_xyz.par_chunks_exact(3)).for_each(|(dst, log_xyz)| {
+        let mut xyz: [f64; 3] = std::array::from_fn(|c| 10.0f64.powf(log_xyz[c]));
+        let scale = color_ref.xyz_scale(xyz[1]);
+        xyz = xyz.map(|v| v * scale);
+        let adapted: [f64; 3] = std::array::from_fn(|c| cat[c][0] * xyz[0] + cat[c][1] * xyz[1] + cat[c][2] * xyz[2]);
+        for c in 0..3 {
+            dst[c] = from_f64(m[c][0] * adapted[0] + m[c][1] * adapted[1] + m[c][2] * adapted[2]);
+        }
+    });
+    out
 }
 
 /// A scanner length in the export's pixels, in this frame's
@@ -368,72 +459,18 @@ pub(crate) fn scan_tiled(
     let adapt = output_adaptation(viewing_white, output, params.settings.output_adaptation);
     let base_xyz_to_rgb = output.xyz_to_rgb;
 
-    // Dispatch spectral integration to backend (GPU or CPU). The backend
-    // applies the two matrices in sequence — we pass them separately.
-    //
-    // `use_scanner_lut` path: evaluate `scan_spectral` on a 17³ CMY
-    // grid and interpolate tetrahedrally per pixel. Glare is added in RGB
-    // space after this returns (the existing post-step at the bottom
-    // of this function), so swapping to the LUT path is glare-safe.
-    // The faithful B&W/slide luminance remap (color_ref.has_remap) applies
-    // per-pixel on the scan XYZ inside scan_spectral_log_xyz, the only path
-    // that exposes the pre-CAT XYZ, so it runs whenever the remap is active,
-    // with the LUT only if use_scanner_lut asks for it.
-    let mut rgb = if color_ref.has_remap() || params.settings.use_scanner_lut {
-        let lut = params.settings.use_scanner_lut.then(|| {
-            let (data_min, data_max) = scanner_lut_bounds(profile, params);
-            (data_min, data_max, params.settings.lut_resolution as usize)
-        });
-        scan_spectral_log_xyz(
-            density_cmy,
-            &channel_density,
-            &base_density,
-            &illuminant,
-            normalization,
-            &adapt,
-            &base_xyz_to_rgb,
-            lut,
-            color_ref,
-        )
-    } else {
-        let rgb = backend.scan_spectral(
-            &density_cmy,
-            &channel_density,
-            &base_density,
-            &illuminant,
-            normalization,
-            &adapt,
-            &base_xyz_to_rgb,
-        );
-        drop(density_cmy);
-        rgb
-    };
-
-    // Dodging and burning a scan with no paper (`crate::dodge_burn`): its
-    // linear light, before glare, gamut compression and the output's curve.
-    if let Some(light) = light {
-        multiply_light(&mut rgb, light);
-    }
-
-    // White/black correction is fully handled by color_ref's XYZ luminance
-    // remap (applied inside the scan paths above). For the combos where no
-    // remap is built we apply nothing: scan_film+negative because upstream
-    // Python explicitly skips it (`black_white_xyz_correction`: "do not
-    // correct negative film scans"), and a positive print paper because
-    // upstream crashes there (its printing exposure correction returns None)
-    // — unsupported, and unrepresentable with the shipped profiles anyway.
-
     // Viewing glare (Python: `add_glare(xyz, illuminant_xyz, glare)` between scan_spectral
     // and chromatic adapt + matrix). Since CAT+matrix is linear, we equivalently add
     // glare in RGB space by pre-multiplying the illuminant XYZ through the same matrix.
     //   Python: rgb = M @ (xyz + g*illu) = M@xyz + g*(M@illu)
     //   Rust:   rgb = M @ xyz; then rgb += g * (M@illu)
+    let (width, height) = (density_cmy.width, density_cmy.height);
     let glare = if params.io.scan_film {
         &params.film_render.glare
     } else {
         &params.print_render.glare
     };
-    if glare.active && glare.percent > 0.0 {
+    let glare = (glare.active && glare.percent > 0.0).then(|| {
         let (roughness, blur) = glare_px(glare, &params.scanner, pixel_scale);
         // Illuminant XYZ (Y=1) from the SPD (matches Python `contract('k,kl->l', illu, CMFs)/norm`).
         // Use the unnormalized integration here — the scaling cancels because we apply M next.
@@ -472,8 +509,8 @@ pub(crate) fn scan_tiled(
         ];
         let glare_amount = if let Some((fw, _, ox, oy)) = tile {
             spektrafilm_model::glare::compute_random_glare_amount_tiled(
-                rgb.width,
-                rgb.height,
+                width,
+                height,
                 glare.percent,
                 roughness,
                 blur,
@@ -482,60 +519,108 @@ pub(crate) fn scan_tiled(
             )
         } else {
             spektrafilm_model::glare::compute_random_glare_amount(
-                rgb.width,
-                rgb.height,
+                width,
+                height,
                 glare.percent,
                 roughness,
                 blur,
                 42, // fixed seed for reproducible parity tests; Python uses np.random which differs
             )
         };
-        spektrafilm_model::glare::add_glare_with_amount(&mut rgb, &glare_amount, glare_rgb_offset);
-    }
+        (glare_amount, glare_rgb_offset)
+    });
 
-    // Output gamut compression — mirrors Python's `compress_rgb` after
-    // XYZ→RGB and glare, before blur/unsharp. No-op when inactive.
-    if gamut.is_active() {
-        rgb.data.par_chunks_exact_mut(3).for_each(|px| {
-            let out = gamut.compress([px[0] as f64, px[1] as f64, px[2] as f64]);
-            px[0] = from_f64(out[0]);
-            px[1] = from_f64(out[1]);
-            px[2] = from_f64(out[2]);
-        });
+    // Colour noise reduction: the scanner software's, before it sharpens.
+    let (phys_w, phys_h) = tile.map_or((width, height), |(fw, fh, _, _)| (fw, fh));
+    let chroma = chroma_denoise_params(params, phys_w, phys_h);
+    let [usm_sigma, usm_amount] = params.scanner.unsharp_mask;
+    let sharpen = usm_sigma > 0.0 && usm_amount > 0.0;
+    let lens_blur = params.scanner.lens_blur > 0.0;
+
+    // Everything up to the first spatial step runs pixel block by pixel block
+    // in the image's own buffer: the scan, dodging and burning a scan with no
+    // paper (`crate::dodge_burn`: its linear light), glare, output gamut
+    // compression (Python's `compress_rgb` after XYZ→RGB and glare) and, when
+    // nothing spatial follows, the encoding.
+    if let Some(light) = light {
+        assert_eq!(light.len(), density_cmy.pixel_count(), "one light value per pixel");
     }
+    let fused = !lens_blur && chroma.is_none() && !sharpen;
+    let finish = Finish {
+        light,
+        glare: glare.as_ref().map(|(amount, offset)| (amount.as_slice(), *offset)),
+        gamut: gamut.is_active().then_some(gamut),
+        encode: (params.io.output_cctf_encoding && fused).then_some(output),
+    };
+
+    // White/black correction is fully handled by color_ref's XYZ luminance
+    // remap (`ToRgb`). For the combos where no remap is built we apply
+    // nothing: scan_film+negative because upstream Python explicitly skips it
+    // (`black_white_xyz_correction`: "do not correct negative film scans"),
+    // and a positive print paper because upstream crashes there (its printing
+    // exposure correction returns None) — unsupported, and unrepresentable
+    // with the shipped profiles anyway.
+    let to_rgb = ToRgb { color_ref, cat: &adapt, xyz_to_rgb: &base_xyz_to_rgb };
+    // `use_scanner_lut`: `log_xyz` on a `steps³` cmy grid, interpolated
+    // tetrahedrally per pixel. It's the quantity Python LUTs
+    // (`cmy_to_log_xyz`), not the smaller-ranged RGB, with the same numbers.
+    let lut = params.settings.use_scanner_lut.then(|| {
+        let (data_min, data_max) = scanner_lut_bounds(profile, params);
+        let steps = params.settings.lut_resolution as usize;
+        let table = scan_log_xyz_cpu(
+            &build_lut_grid(steps, data_min, data_max),
+            &channel_density,
+            &base_density,
+            &illuminant,
+            normalization,
+        );
+        BoxLut::new(table, steps, data_min, data_max)
+    });
+    // A GPU backend scans whole images, unless the remap or the LUT ask for
+    // what only the pixel loop does.
+    let integral;
+    let (mut rgb, from) = match &lut {
+        Some(lut) => (density_cmy, RgbSource::Lut(lut)),
+        None if backend.is_gpu() && !color_ref.has_remap() => {
+            let rgb = backend.scan_spectral(
+                &density_cmy,
+                &channel_density,
+                &base_density,
+                &illuminant,
+                normalization,
+                &adapt,
+                &base_xyz_to_rgb,
+            );
+            drop(density_cmy);
+            (rgb, RgbSource::Given)
+        }
+        None => {
+            integral = SpectralIntegral::new(&channel_density, &base_density, &illuminant, &cmf_rows());
+            (density_cmy, RgbSource::Densities { integral: &integral, inv_normalization: 1.0 / normalization })
+        }
+    };
+    scan_pixels(&mut rgb, &from, &to_rgb, &finish);
+    drop(glare);
 
     // Lens blur
-    if params.scanner.lens_blur > 0.0 {
+    if lens_blur {
         rgb = backend.gaussian_blur_owned(rgb, sigma_px(params.scanner.lens_blur, pixel_scale));
     }
 
-    // Colour noise reduction: the scanner software's, before it sharpens.
-    let (phys_w, phys_h) = tile.map_or((rgb.width, rgb.height), |(fw, fh, _, _)| (fw, fh));
-    if let Some(chroma) = chroma_denoise_params(params, phys_w, phys_h) {
+    if let Some(chroma) = chroma {
         spektrafilm_gpu::chroma_denoise::apply(&mut rgb, &chroma);
     }
 
     // Unsharp mask
-    let [usm_sigma, usm_amount] = params.scanner.unsharp_mask;
-    if usm_sigma > 0.0 && usm_amount > 0.0 {
+    if sharpen {
         rgb = spektrafilm_model::diffusion::apply_unsharp_mask(rgb, sigma_px(usm_sigma, pixel_scale), usm_amount, backend);
     }
 
-    if params.io.output_cctf_encoding {
+    if params.io.output_cctf_encoding && !fused {
         encode_output(&mut rgb, &params.io.output_color_space);
     }
 
     rgb
-}
-
-/// Each pixel's three values times its `light`.
-pub(crate) fn multiply_light(rgb: &mut ImageBuf, light: &[f32]) {
-    assert_eq!(light.len(), rgb.pixel_count(), "one light value per pixel");
-    rgb.data.par_chunks_exact_mut(3).zip(light.par_iter()).for_each(|(px, &m)| {
-        for v in px {
-            *v = from_f64(*v as f64 * f64::from(m));
-        }
-    });
 }
 
 /// The scan's CCTF encoding, without a clip: like Python, the scan returns
@@ -556,18 +641,16 @@ pub(crate) fn multiply_light(rgb: &mut ImageBuf, light: &[f32]) {
 /// too (the GPU chains as well), then encode with the space's own curve.
 pub fn encode_output(rgb: &mut ImageBuf, output_color_space: &str) {
     let output = RgbColourspace::output(output_color_space);
-    let m = output.rgb_to_rgb_self;
-    let cctf = output.cctf;
-    let encode = |v: f64| from_f64(cctf.encode(from_f64(v) as f64));
-    rgb.data.par_chunks_exact_mut(3).for_each(|px| {
-        let r = px[0] as f64;
-        let g = px[1] as f64;
-        let b = px[2] as f64;
-        px[0] = encode(m[0][0] * r + m[0][1] * g + m[0][2] * b);
-        px[1] = encode(m[1][0] * r + m[1][1] * g + m[1][2] * b);
-        px[2] = encode(m[2][0] * r + m[2][1] * g + m[2][2] * b);
-    });
+    rgb.data.par_chunks_mut(SPAN).for_each(|px| encode_span(px, output));
 }
+
+#[inline(always)]
+fn encode_body<M: Madd>(px: &mut [Scalar], output: &RgbColourspace) {
+    for px in px.chunks_mut(3 * LANES) {
+        encode_block::<M>(px, output);
+    }
+}
+simd_kernel!(fn encode_span(px: &mut [Scalar], output: &RgbColourspace) = encode_body);
 
 /// The scan's XYZ adaptation, from the viewing illuminant's white to
 /// `output`'s white (see [`OutputAdaptation`]). The CPU scan and the GPU

@@ -8,6 +8,8 @@
 /// All matrices are row-major: output[i] = dot(matrix[i], input).
 pub use crate::colorspace_data::{CAT02, CAT02_INVERSE, CAT16, CAT16_INVERSE, COLOURSPACES};
 use crate::colorspace_data as data;
+use crate::simd::Madd;
+use crate::vmath::cbrt_lanes;
 
 /// A colourspace of `colour.RGB_COLOURSPACES`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -194,9 +196,47 @@ impl Cctf {
         }
     }
 
+    /// [`Self::encode`] for `N` values in place, for use inside a
+    /// [`simd_kernel!`](crate::simd_kernel). The sRGB curve runs in SIMD
+    /// lanes, with `x^(1/2.4)` as `cbrt(x · x^(1/4))`; a set holding a NaN or
+    /// a value beyond ±1e4 goes through `encode`, as `1.0 / 2.4` isn't quite
+    /// 5/12 and the difference grows with `ln x`.
+    #[inline(always)]
+    pub fn encode_lanes<M: Madd, const N: usize>(self, v: &mut [f64; N]) {
+        let mut plain = self == Cctf::Srgb;
+        for x in v.iter() {
+            plain &= x.abs() <= 1e4;
+        }
+        if !plain {
+            v.iter_mut().for_each(|x| *x = self.encode(*x));
+            return;
+        }
+        let mut root = [0.0; N];
+        for i in 0..N {
+            let x = v[i].max(0.0031308);
+            root[i] = x * x.sqrt().sqrt();
+        }
+        cbrt_lanes::<M, N>(&mut root);
+        for i in 0..N {
+            v[i] = if v[i] <= 0.0031308 { v[i] * 12.92 } else { 1.055 * root[i] - 0.055 };
+        }
+    }
+
     /// The sRGB curve, which the GPU post-scan passes implement.
     pub fn is_srgb(self) -> bool {
         self == Cctf::Srgb
+    }
+}
+
+/// `m · (x, y, z)` for `N` pixels in place, held channel by channel.
+#[inline(always)]
+pub fn mat3_mul_lanes<const N: usize>(m: &[[f64; 3]; 3], v: &mut [[f64; N]; 3]) {
+    let [x, y, z] = v;
+    for i in 0..N {
+        let (a, b, c) = (x[i], y[i], z[i]);
+        x[i] = m[0][0] * a + m[0][1] * b + m[0][2] * c;
+        y[i] = m[1][0] * a + m[1][1] * b + m[1][2] * c;
+        z[i] = m[2][0] * a + m[2][1] * b + m[2][2] * c;
     }
 }
 
@@ -462,6 +502,28 @@ mod tests {
                 rgb[i],
                 rgb2[i]
             );
+        }
+    }
+
+    #[test]
+    fn encode_lanes_is_encode() {
+        use crate::simd::{Fused, Unfused};
+        let plain: [f64; 16] = [0.0, -0.0, 1e-12, 0.0031308, 0.0031309, 0.01, 0.18, 0.5, 0.999, 1.0, 1.5, 24.0, -0.5, -3.0, 1e3, 1e4];
+        let mut odd = plain;
+        odd[..5].copy_from_slice(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e99, 1e300]);
+        for cs in &COLOURSPACES {
+            for set in [plain, odd] {
+                let (mut fused, mut unfused) = (set, set);
+                cs.cctf.encode_lanes::<Fused, 16>(&mut fused);
+                cs.cctf.encode_lanes::<Unfused, 16>(&mut unfused);
+                for i in 0..16 {
+                    let want = cs.cctf.encode(set[i]);
+                    for got in [fused[i], unfused[i]] {
+                        let same = got == want || (got.is_nan() && want.is_nan()) || (got - want).abs() <= 1e-15 * want.abs().max(1.0);
+                        assert!(same, "{} {:e}: {got:e} != {want:e}", cs.name, set[i]);
+                    }
+                }
+            }
         }
     }
 }

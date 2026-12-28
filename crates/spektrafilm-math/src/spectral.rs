@@ -1,6 +1,9 @@
 use crate::colorspace;
 use crate::image::ImageBuf;
 use crate::lut;
+use crate::precision::Scalar;
+use crate::simd::Madd;
+use crate::simd_kernel;
 use byteorder::{LittleEndian, ReadBytesExt};
 /// Spectral upsampling (Hanatos2025 method) and spectral constants.
 ///
@@ -1228,6 +1231,38 @@ pub fn hanatos2025_rgb_to_raw(
     cat16: bool,
     guard: bool,
 ) -> ImageBuf {
+    let (rgb_to_xyz, adapt) = input_matrices(color_space, ref_illuminant, cat16);
+    hanatos2025_rgb_to_raw_prepared(image, tc_lut, &rgb_to_xyz, &adapt, guard)
+}
+
+/// [`hanatos2025_rgb_to_raw`] of an owned image, in its own buffer, each value
+/// passed through `prepare` on the way: the input preparation and the lookup
+/// in one pass over the image.
+pub fn hanatos2025_prepared_rgb_to_raw(
+    mut image: ImageBuf,
+    tc_lut: &TcLut,
+    color_space: &str,
+    ref_illuminant: &[f32],
+    cat16: bool,
+    guard: bool,
+    prepare: impl Fn(Scalar) -> Scalar + Sync,
+) -> ImageBuf {
+    use rayon::prelude::*;
+    let (rgb_to_xyz, adapt) = input_matrices(color_space, ref_illuminant, cat16);
+    let lookup = Lookup::new(tc_lut, &rgb_to_xyz, &adapt, guard);
+    assert_eq!(image.data.len(), image.width as usize * image.height as usize * 3);
+    image.data.par_chunks_mut(3 * PIXELS).for_each(|pixels| {
+        for v in pixels.iter_mut() {
+            *v = prepare(*v);
+        }
+        lookup_pixels(pixels, &lookup);
+    });
+    image
+}
+
+/// The `RGB → XYZ` matrix of a colourspace and the adaptation of its white to
+/// the illuminant's.
+fn input_matrices(color_space: &str, ref_illuminant: &[f32], cat16: bool) -> ([[f64; 3]; 3], [[f64; 3]; 3]) {
     let rgb_to_xyz = colorspace_to_xyz_f64(color_space);
     let src_white = colorspace_white_xyz_f64(color_space);
     let dst_white = illuminant_xyz_f64(ref_illuminant);
@@ -1236,7 +1271,7 @@ pub fn hanatos2025_rgb_to_raw(
     } else {
         colorspace::chromatic_adaptation_matrix_f64(src_white, dst_white)
     };
-    hanatos2025_rgb_to_raw_prepared(image, tc_lut, &rgb_to_xyz, &adapt, guard)
+    (rgb_to_xyz, adapt)
 }
 
 /// Apply the Hanatos2025 TC LUT with precomputed colour matrices.
@@ -1252,52 +1287,156 @@ pub fn hanatos2025_rgb_to_raw_prepared(
     guard: bool,
 ) -> ImageBuf {
     use rayon::prelude::*;
-    let size = tc_lut.size;
-    let channels = tc_lut.channels;
-    assert_eq!(channels, 3);
-    assert_eq!(tc_lut.data.len(), size * size * channels);
+    let lookup = Lookup::new(tc_lut, rgb_to_xyz, adapt, guard);
     assert_eq!(image.data.len(), image.width as usize * image.height as usize * 3);
-
-    let white = colorspace::mat3_vec_f64(adapt, matrix_white(rgb_to_xyz));
     let mut output = ImageBuf::new(image.width, image.height);
-
     output
         .data
-        .par_chunks_exact_mut(3)
-        .zip(image.data.par_chunks_exact(3))
-        .for_each(|(out, px)| {
-            let r = px[0] as f64;
-            let g = px[1] as f64;
-            let b_in = px[2] as f64;
-            let xyz_native = [
-                rgb_to_xyz[0][0] * r + rgb_to_xyz[0][1] * g + rgb_to_xyz[0][2] * b_in,
-                rgb_to_xyz[1][0] * r + rgb_to_xyz[1][1] * g + rgb_to_xyz[1][2] * b_in,
-                rgb_to_xyz[2][0] * r + rgb_to_xyz[2][1] * g + rgb_to_xyz[2][2] * b_in,
-            ];
-            let xyz = [
-                adapt[0][0] * xyz_native[0]
-                    + adapt[0][1] * xyz_native[1]
-                    + adapt[0][2] * xyz_native[2],
-                adapt[1][0] * xyz_native[0]
-                    + adapt[1][1] * xyz_native[1]
-                    + adapt[1][2] * xyz_native[2],
-                adapt[2][0] * xyz_native[0]
-                    + adapt[2][1] * xyz_native[1]
-                    + adapt[2][2] * xyz_native[2],
-            ];
-            let (tc, brightness) = adapted_xyz_to_tc_b(xyz, white, guard);
-
-            let lut_x = tc.0 * (size - 1) as f64;
-            let lut_y = tc.1 * (size - 1) as f64;
-
-            let interp = lut::bicubic_2d_f64_rgb(&tc_lut.data, size, size, lut_x, lut_y);
-
-            out[0] = crate::precision::from_f64(interp[0] * brightness);
-            out[1] = crate::precision::from_f64(interp[1] * brightness);
-            out[2] = crate::precision::from_f64(interp[2] * brightness);
+        .par_chunks_mut(3 * PIXELS)
+        .zip(image.data.par_chunks(3 * PIXELS))
+        .for_each(|(out, pixels)| {
+            out.copy_from_slice(pixels);
+            lookup_pixels(out, &lookup);
         });
-    assert_eq!(output.data.len(), image.data.len());
     output
+}
+
+/// Pixels one task looks up.
+const PIXELS: usize = 4096;
+
+/// What the lookup of a pixel reads.
+struct Lookup<'a> {
+    lut: &'a [f64],
+    size: usize,
+    rgb_to_xyz: [[f64; 3]; 3],
+    adapt: [[f64; 3]; 3],
+    /// The adapted white, see [`adapted_xyz_to_tc_b`].
+    white: [f64; 3],
+    guard: bool,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(tc_lut: &'a TcLut, rgb_to_xyz: &[[f64; 3]; 3], adapt: &[[f64; 3]; 3], guard: bool) -> Self {
+        let size = tc_lut.size;
+        assert_eq!(tc_lut.channels, 3);
+        assert!(size >= 2);
+        assert_eq!(tc_lut.data.len(), size * size * 3);
+        Lookup {
+            lut: &tc_lut.data,
+            size,
+            rgb_to_xyz: *rgb_to_xyz,
+            adapt: *adapt,
+            white: colorspace::mat3_vec_f64(adapt, matrix_white(rgb_to_xyz)),
+            guard,
+        }
+    }
+
+    /// The film raw exposure of one linear RGB pixel.
+    #[inline(always)]
+    fn raw(&self, [r, g, b]: [f64; 3]) -> [f64; 3] {
+        let [m, a] = [&self.rgb_to_xyz, &self.adapt];
+        let native = [
+            m[0][0] * r + m[0][1] * g + m[0][2] * b,
+            m[1][0] * r + m[1][1] * g + m[1][2] * b,
+            m[2][0] * r + m[2][1] * g + m[2][2] * b,
+        ];
+        let xyz = [
+            a[0][0] * native[0] + a[0][1] * native[1] + a[0][2] * native[2],
+            a[1][0] * native[0] + a[1][1] * native[1] + a[1][2] * native[2],
+            a[2][0] * native[0] + a[2][1] * native[1] + a[2][2] * native[2],
+        ];
+        let (tc, brightness) = adapted_xyz_to_tc_b(xyz, self.white, self.guard);
+        // Python: `lut[tc[0]_idx, tc[1]_idx]` — first axis = tc.0.
+        let max = (self.size - 1) as f64;
+        let interp = bicubic(self.lut, self.size, tc.0 * max, tc.1 * max);
+        interp.map(|v| v * brightness)
+    }
+}
+
+simd_kernel!(
+    /// Interleaved RGB pixels to film raw, in place.
+    fn lookup_pixels(pixels: &mut [Scalar], lookup: &Lookup) = lookup_pixels_body
+);
+
+/// `simd_kernel!` picks the body by its `Madd`; this one never fuses.
+#[inline(always)]
+#[allow(clippy::extra_unused_type_parameters)]
+fn lookup_pixels_body<M: Madd>(pixels: &mut [Scalar], lookup: &Lookup) {
+    for px in pixels.chunks_exact_mut(3) {
+        let raw = lookup.raw([px[0] as f64, px[1] as f64, px[2] as f64]);
+        for c in 0..3 {
+            px[c] = crate::precision::from_f64(raw[c]);
+        }
+    }
+}
+
+/// [`lut::bicubic_2d_f64_rgb`] on a square table, the same arithmetic. Inside
+/// the table, where no index mirrors, the 4×4 texels are four runs of twelve
+/// values and each weight's polynomial is known.
+#[inline(always)]
+fn bicubic(data: &[f64], size: usize, x: f64, y: f64) -> [f64; 3] {
+    let max = (size - 1) as f64;
+    let (xf, yf) = (x.clamp(0.0, max), y.clamp(0.0, max));
+    let xi = if xf >= max { size - 2 } else { xf as usize };
+    let yi = if yf >= max { size - 2 } else { yf as usize };
+    if !(xi >= 1 && yi >= 1 && xi + 2 < size && yi + 2 < size) {
+        return lut::bicubic_2d_f64_rgb(data, size, size, x, y);
+    }
+    let wx = weights(xf - xi as f64);
+    let wy = weights(yf - yi as f64);
+    let base = ((xi - 1) * size + yi - 1) * 3;
+    let mut result = [0.0f64; 3];
+    let mut weight_sum = 0.0f64;
+    for i in 0..4 {
+        let row: &[f64; 12] = data[base + i * size * 3..][..12].try_into().unwrap();
+        for j in 0..4 {
+            let weight = wx[i] * wy[j];
+            weight_sum += weight;
+            for c in 0..3 {
+                result[c] += weight * row[3 * j + c];
+            }
+        }
+    }
+    if weight_sum != 0.0 {
+        for acc in &mut result {
+            *acc /= weight_sum;
+        }
+    }
+    result
+}
+
+/// The Mitchell-Netravali weights (B = C = 1/3) of the four texels around a
+/// cell at the fraction `f`: at distances `f + 1`, `f`, `1 - f` and `2 - f`.
+#[inline(always)]
+fn weights(f: f64) -> [f64; 4] {
+    const B: f64 = 1.0 / 3.0;
+    const C: f64 = 1.0 / 3.0;
+    let near = |x: f64| {
+        (1.0 / 6.0)
+            * ((12.0 - 9.0 * B - 6.0 * C) * x * x * x
+                + (-18.0 + 12.0 * B + 6.0 * C) * x * x
+                + (6.0 - 2.0 * B))
+    };
+    let far = |x: f64| {
+        (1.0 / 6.0)
+            * ((-B - 6.0 * C) * x * x * x
+                + (6.0 * B + 30.0 * C) * x * x
+                + (-12.0 * B - 48.0 * C) * x
+                + (8.0 * B + 24.0 * C))
+    };
+    // Away from the ends no distance rounds onto the next piece.
+    if f > 1e-9 && f < 1.0 - 1e-9 {
+        return [far(f + 1.0), near(f), near(1.0 - f), far(2.0 - f)];
+    }
+    [f + 1.0, f, (f - 1.0).abs(), (f - 2.0).abs()].map(|x| {
+        if x < 1.0 {
+            near(x)
+        } else if x < 2.0 {
+            far(x)
+        } else {
+            0.0
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1464,4 +1603,44 @@ mod tests {
         assert!(b > 0.0 && b < 1e-10);
         assert!(tc.0.is_finite() && tc.1.is_finite());
     }
+
+    /// The kernel's sampler against the general one, inside, at the edges, on
+    /// grid points and just beside them.
+    #[test]
+    fn bicubic_matches_the_general_sampler() {
+        let size = 9;
+        let data: Vec<f64> = (0..size * size * 3).map(|i| ((i * 37 % 101) as f64).sin()).collect();
+        let max = (size - 1) as f64;
+        let mut at = vec![0.0, max, -1.5, max + 2.0, f64::NAN, f64::INFINITY];
+        for cell in 0..size {
+            for f in [0.0, 1e-300, 1e-17, 1e-9, 2e-9, 0.25, 0.5, 0.999_999, 1.0 - 2e-9, 1.0 - 1e-12] {
+                at.push(cell as f64 + f);
+            }
+        }
+        for &x in &at {
+            for &y in &at {
+                let want = lut::bicubic_2d_f64_rgb(&data, size, size, x, y);
+                let got = bicubic(&data, size, x, y);
+                for c in 0..3 {
+                    assert!(got[c].to_bits() == want[c].to_bits() || got[c].is_nan() && want[c].is_nan(), "({x}, {y}) channel {c}");
+                }
+            }
+        }
+    }
+
+    /// Without fused multiply-add the kernel gives the same bits.
+    #[test]
+    fn unfused_lookup_matches() {
+        let size = 16;
+        let data = (0..size * size * 3).map(|i| ((i * 37 % 101) as f64).sin()).collect();
+        let tc_lut = TcLut { size, channels: 3, data };
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let lookup = Lookup::new(&tc_lut, &identity, &identity, true);
+        let mut got: Vec<Scalar> = (0..900).map(|i| crate::precision::from_f64((i * 7919 % 997) as f64 / 500.0 - 0.1)).collect();
+        let mut want = got.clone();
+        lookup_pixels_body::<crate::simd::Unfused>(&mut got, &lookup);
+        lookup_pixels(&mut want, &lookup);
+        assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+
 }
