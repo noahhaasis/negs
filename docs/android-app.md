@@ -106,7 +106,10 @@ The emulator must be 35.x or newer for the API 35 image (31.2 boot-looped).
   Rename, Move earlier/later, Delete, Share… (the file plus a web link; the
   link decodes with web/presets.js), a web link shared to Negs, a preset
   file shared to Negs ("name 2" on a clash), applying with no photo open,
-  Save as file… (byte-identical to the imported file).
+  Save as file… (byte-identical to the imported file), a tapped `/try` link
+  (app closed and open; added once across a turn, process death and a return
+  from recents; without a preset it only opens the app; emulator, with the
+  link allowed by hand).
 - Lab scanners: each on a colour negative, a black-and-white film and a
   slide, Raw negative and back to paper; undo and redo; restart; a preset
   saved with a tuned Noritsu and applied after Reset adjustments. With Auto
@@ -155,10 +158,36 @@ The preset's border, else the photograph's, is drawn over that picture in
 Compose (`drawPresented`), so a border change renders nothing.
 
 Incoming: preset files opened with or shared to Negs are added to the
-presets, and so is a web `#preset=` link shared as text. Tapping a
-getnegs.com link doesn't open the app: that needs App Links (an
-`assetlinks.json` on the site). Share… sends the file with the link as
-text; Save as file… writes a copy through the system's save dialog.
+presets, and so is a `#preset=` link, shared as text or tapped
+(`https://getnegs.com/try`, with or without the slash). A tapped link without
+a preset only opens the app. Share… sends the file with the link as text;
+Save as file… writes a copy through the system's save dialog.
+
+Android opens tapped links in Negs by itself only once the site serves
+`https://getnegs.com/.well-known/assetlinks.json` (as `application/json`,
+without a redirect):
+
+```json
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "dev.negs.app",
+      "sha256_cert_fingerprints": [
+        "9A:CC:FC:99:26:D6:71:EF:F4:24:31:0A:65:86:B7:C1:AC:88:2B:B0:DA:A0:6F:DE:7A:0B:4F:7A:41:3E:B9:8A"
+      ]
+    }
+  }
+]
+```
+
+The package is `applicationId` in `android/app/build.gradle.kts`. The
+fingerprint is the release certificate's (`CN=Negs`), read from a published
+APK with `apksigner verify --print-certs`; a new signing key needs a new one.
+Until the file is there the links open in the browser, unless allowed by hand
+(app info › Open by default). A debug build has another certificate:
+`adb shell pm set-app-links-user-selection --user 0 --package dev.negs.app true getnegs.com`.
 
 Desktop sorts by dragging; here the tile menu has Move earlier/later.
 
