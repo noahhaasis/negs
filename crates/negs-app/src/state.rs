@@ -744,6 +744,13 @@ pub fn lab_scan_active(params: &Value) -> bool {
     json::boolean(json::get(params, "lab_scan.active"))
 }
 
+/// A lab scanner whose Auto balance sets the brightness. Match camera
+/// brightness rests then: solved on top of it, matches came out at −1.8 to
+/// −2.9 EV.
+pub fn lab_auto_balanced(params: &Value) -> bool {
+    lab_scan_active(params) && matches!(json::string(json::get(params, "lab_scan.auto")), "density" | "color")
+}
+
 /// Active lab scanner id (`"frontier"`, `"noritsu"`, `"neutral"`).
 pub fn lab_scanner_id(params: &Value) -> &str {
     match json::string(json::get(params, "lab_scan.scanner")) {
