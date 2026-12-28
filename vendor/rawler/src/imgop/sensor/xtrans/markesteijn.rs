@@ -966,7 +966,10 @@ fn rb_interpolation(
         let base = (dir_base + d) * tpix;
         let rix = |off: i32| -> &[f32; 3] { &rgb[(base as i32 + ti as i32 + off) as usize] };
 
-        let dir = if d > 1 || ((d as i32 ^ c) & 1) != 0 // Keep
+        // Negs: whether `c` is a row step, not `c`'s own parity: a tile cut
+        // short by the right edge can have an odd width, which took the
+        // horizontal and vertical estimates for each other.
+        let dir = if d > 1 || ((d as i32 ^ (c == 1) as i32) & 1) != 0 // Keep
           || ((rix(0)[1] - rix(c)[1]).abs() + (rix(0)[1] - rix(-c)[1]).abs()) // Keep
             < 2.0 * ((rix(0)[1] - rix(h)[1]).abs() + (rix(0)[1] - rix(-h)[1]).abs())
         // Keep

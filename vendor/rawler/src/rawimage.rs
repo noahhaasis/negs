@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use itertools::Itertools;
 use log::debug;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -513,28 +514,67 @@ impl RawImage {
     }
   }
 
+  /// Negs: whether every white level is above its black levels.
+  pub fn levels_are_apart(&self) -> bool {
+    let (black, white) = (self.blacklevel.as_vec(), self.whitelevel.as_vec());
+    let of = |i: usize| white.get(i % self.blacklevel.cpp).or(white.last()).copied().unwrap_or(0.0);
+    black.iter().enumerate().all(|(i, black)| *black < of(i))
+  }
+
+  /// Negs: whether an image without a mosaic has black levels that repeat
+  /// over several pixels, or not as many as white levels.
+  pub(crate) fn levels_repeat(&self) -> bool {
+    self.blacklevel.width * self.blacklevel.height != 1 || self.blacklevel.levels.len() != self.whitelevel.0.len()
+  }
+
   /// Apply blacklevel and whitelevel scaling, replacing raw image data
   /// with floating point values in range 0.0 .. 1.0.
   /// Internal blacklevel and whitelevel is reset to 0.0 and 1.0 to match image data.
   pub fn apply_scaling(&mut self) -> crate::Result<()> {
-    let mut pixels = self.data.as_f32();
+    // Negs: converted (and faulted in) by all threads, and a float image
+    // scaled where it is instead of in a copy.
+    let mut pixels: Vec<f32> = match std::mem::replace(&mut self.data, RawImageData::Integer(Vec::new())) {
+      RawImageData::Integer(data) => data.par_iter().map(|&v| f32::from(v)).collect(),
+      RawImageData::Float(data) => data,
+    };
     match &self.photometric {
       RawPhotometricInterpretation::BlackIsZero => todo!(),
       RawPhotometricInterpretation::Cfa(_) => {
         correct_blacklevel_cfa(
-          pixels.to_mut(),
+          &mut pixels,
           self.width,
           self.height,
           &self.blacklevel.as_bayer_array(),
           &self.whitelevel.as_bayer_array(),
         );
-        self.data = RawImageData::Float(pixels.into_owned());
       }
       RawPhotometricInterpretation::LinearRaw => {
-        correct_blacklevel(pixels.to_mut(), &self.blacklevel.as_vec(), &self.whitelevel.as_vec());
-        self.data = RawImageData::Float(pixels.into_owned());
+        let (black, white) = (self.blacklevel.as_vec(), self.whitelevel.as_vec());
+        if self.levels_repeat() {
+          // Negs: rawler skipped these. The pattern starts at the active area.
+          let (cpp, repeat) = (self.cpp, &self.blacklevel);
+          let origin = self.active_area.map(|area| area.p).unwrap_or(Point::zero());
+          let phase = |at: usize, origin: usize, period: usize| (at + period - origin % period) % period;
+          pixels.par_chunks_mut((self.width * cpp).max(1)).enumerate().for_each(|(y, row)| {
+            let y = phase(y, origin.y, repeat.height) * repeat.width;
+            for (x, pixel) in row.chunks_mut(cpp).enumerate() {
+              let levels = &black[(y + phase(x, origin.x, repeat.width)) * repeat.cpp..][..repeat.cpp];
+              for (c, v) in pixel.iter_mut().enumerate() {
+                let (black, white) = (levels[c.min(repeat.cpp - 1)], white[c.min(white.len() - 1)]);
+                *v = (*v - black).max(0.0) / (white - black);
+              }
+            }
+          });
+          self.blacklevel = BlackLevel::zero(1, 1, cpp);
+          self.whitelevel = WhiteLevel::new(vec![1; cpp]);
+        } else {
+          // As many values as there are levels, or a multiple, to each piece.
+          let piece = black.len().max(1) * 16384;
+          pixels.par_chunks_mut(piece).for_each(|p| correct_blacklevel(p, &black, &white));
+        }
       }
     }
+    self.data = RawImageData::Float(pixels);
     self.blacklevel.levels.iter_mut().for_each(|x| *x = Rational::new(0, 1));
     self.whitelevel.0.iter_mut().for_each(|x| *x = 1);
     Ok(())
