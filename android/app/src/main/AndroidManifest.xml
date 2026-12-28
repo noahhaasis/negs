@@ -53,6 +53,18 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
+            <!-- Preset links tapped anywhere: https://getnegs.com/try/#preset=…
+                 Opens without asking once the site's assetlinks.json names this
+                 app (docs/android-app.md). -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="getnegs.com" />
+                <data android:path="/try" />
+                <data android:path="/try/" />
+            </intent-filter>
         </activity>
         <!-- Shared presets, from the cache. -->
         <provider

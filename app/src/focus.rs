@@ -36,7 +36,7 @@ pub const CONTEXT: &str = "InspectorControl";
 pub enum Stop {
     /// The rail's tabs: Adjustments (0), Presets (1) or Retouch (2).
     Pane(u8),
-    /// The header's word buttons: Reset, or New and Import….
+    /// The header's word buttons: Reset, or New, Import… and Paste link.
     Header(u8),
     /// Histogram (0) or Waveform (1).
     Scope(u8),
@@ -579,7 +579,8 @@ fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Context
                 app.model.new_preset();
                 app.after_model_update(cx);
             }
-            (Pane::Presets, _) => crate::presets::PresetsState::prompt_import_presets(window, cx),
+            (Pane::Presets, 1) => crate::presets::PresetsState::prompt_import_presets(window, cx),
+            (Pane::Presets, _) => crate::presets::PresetsState::paste_link(app, cx),
             (Pane::Retouch, _) => {
                 app.model.remove_all_retouching();
                 app.after_model_update(cx);
