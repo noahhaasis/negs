@@ -185,33 +185,26 @@ pub fn compute_exposure_correction(
     receiver: Option<&Langmuir>,
     positive: bool,
 ) -> ImageBuf {
-    let mut density_silver = density_cmy;
-
-    if positive {
-        let dmax = density_max.map(from_f64);
-        density_silver.par_pixels_mut().for_each(|px| {
-            for c in 0..3 {
-                px[c] = dmax[c] - px[c];
-            }
-        });
-    }
-    if let Some(donor) = donor {
-        let lm = donor.scalars();
-        density_silver.par_pixels_mut().for_each(|px| {
-            for c in 0..3 {
-                px[c] = saturate(px[c], lm[c]);
-            }
-        });
-    }
-
-    // log_raw_correction = einsum('ijk, km->ijm', donor, couplers_matrix)
+    let dmax = density_max.map(from_f64);
+    let donor = donor.map(Langmuir::scalars);
     let cm: [[Scalar; 3]; 3] = couplers_matrix.map(|row| row.map(from_f64));
-    // Each pixel's three source lanes must be captured before overwriting.
-    let mut correction = density_silver;
-    correction.data.par_chunks_exact_mut(3).for_each(|out| {
-        let px = [out[0], out[1], out[2]];
+
+    // What each pixel's layers release: the silver (of a reversal film), its
+    // donor saturation, then `einsum('ijk, km->ijm', donor, couplers_matrix)`,
+    // all in the density's own buffer.
+    let mut correction = density_cmy;
+    correction.data.par_chunks_exact_mut(3).for_each(|px| {
+        let mut silver = [px[0], px[1], px[2]];
+        for c in 0..3 {
+            if positive {
+                silver[c] = dmax[c] - silver[c];
+            }
+            if let Some(donor) = &donor {
+                silver[c] = saturate(silver[c], donor[c]);
+            }
+        }
         for m in 0..3 {
-            out[m] = px[0] * cm[0][m] + px[1] * cm[1][m] + px[2] * cm[2][m];
+            px[m] = silver[0] * cm[0][m] + silver[1] * cm[1][m] + silver[2] * cm[2][m];
         }
     });
 
@@ -222,40 +215,33 @@ pub fn compute_exposure_correction(
         // another Gaussian — using two Gaussians here was a structural
         // diff vs Python.
         use spektrafilm_math::gaussian::{exponential_filter_channel, gaussian_blur_channel};
-        let w_img = correction.width;
-        let h_img = correction.height;
-        let n_pix = (w_img as usize) * (h_img as usize);
+        let (w_img, h_img) = (correction.width, correction.height);
         let w = from_f64(diffusion_tail_weight);
         let one = from_f64(1.0);
         for c in 0..3 {
-            let ch = correction.extract_channel(c);
-            let mut g = gaussian_blur_channel(&ch, w_img, h_img, diffusion_size_pixel);
+            let ch: Vec<Scalar> = correction.data.par_iter().skip(c).step_by(3).copied().collect();
+            let g = gaussian_blur_channel(&ch, w_img, h_img, diffusion_size_pixel);
             let t = exponential_filter_channel(&ch, w_img, h_img, diffusion_tail_pixel);
-            for i in 0..n_pix {
-                g[i] = (one - w) * g[i] + w * t[i];
-            }
-            correction.write_channel(c, &g);
+            correction
+                .data
+                .par_chunks_exact_mut(3)
+                .zip(g.par_iter().zip(&t))
+                .for_each(|(px, (&g, &t))| px[c] = (one - w) * g + w * t);
         }
     }
 
     // Receiver-side saturation of the inhibitor that arrives, i.e. after the
     // spatial diffusion. Positives only.
-    if let Some(receiver) = receiver {
-        let lm = receiver.scalars();
-        correction.par_pixels_mut().for_each(|px| {
-            for c in 0..3 {
-                px[c] = saturate(px[c], lm[c]);
-            }
-        });
-    }
-
+    let receiver = receiver.map(Langmuir::scalars);
     let mut result = log_raw;
     result
         .data
-        .par_iter_mut()
-        .zip(correction.data.par_iter())
-        .for_each(|(r, c)| {
-            *r -= c;
+        .par_chunks_exact_mut(3)
+        .zip(correction.data.par_chunks_exact(3))
+        .for_each(|(out, px)| {
+            for c in 0..3 {
+                out[c] -= receiver.map_or(px[c], |lm| saturate(px[c], lm[c]));
+            }
         });
     result
 }

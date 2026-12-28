@@ -12,6 +12,7 @@ pub mod npy;
 pub mod numpy_rng;
 pub mod pchip3d;
 pub mod precision;
+pub mod simd;
 pub mod spectral;
 pub mod stats;
 pub mod tetra3d;

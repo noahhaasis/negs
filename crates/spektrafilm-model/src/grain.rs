@@ -16,10 +16,12 @@
 // `tests/grain_statistics.rs` (spektrafilm-core) checks the statistics against
 // Python.
 
+mod draw;
+
 use rayon::prelude::*;
 use spektrafilm_math::gaussian;
 use spektrafilm_math::image::ImageBuf;
-use spektrafilm_math::numpy_rng::{GaussRng, rk_binomial, rk_poisson};
+use spektrafilm_math::numpy_rng::GaussRng;
 use spektrafilm_math::precision::{Scalar, ZERO, from_f64, to_f64};
 use web_time::Instant;
 
@@ -349,7 +351,15 @@ pub struct LayerInterp {
     xs: Vec<f64>,
     inv_dx: Vec<f64>,
     sign: f64,
+    /// For a rising axis, `starts[b]..starts[b + 1]` are the samples of
+    /// bucket `b` of its range, so the search looks at those alone; empty
+    /// otherwise.
+    starts: Vec<u32>,
+    scale: f64,
 }
+
+/// Buckets of [`LayerInterp`]'s search.
+const BUCKETS: usize = 1024;
 
 /// Where a density falls on the total curve.
 #[derive(Clone, Copy)]
@@ -370,7 +380,21 @@ impl LayerInterp {
                 if dx != 0.0 { 1.0 / dx } else { 0.0 }
             })
             .collect();
-        Self { xs, inv_dx, sign }
+        let scale = BUCKETS as f64 / (xs[xs.len() - 1] - xs[0]);
+        let mut interp = Self { xs, inv_dx, sign, starts: Vec::new(), scale };
+        if interp.xs.windows(2).all(|w| w[0] <= w[1]) {
+            interp.starts = (0..=BUCKETS)
+                .map(|b| interp.xs.partition_point(|&v| interp.bucket(v) < b) as u32)
+                .collect();
+        }
+        interp
+    }
+
+    /// Never falls as `x` rises, so every sample of an earlier bucket is below
+    /// `x` and every sample of a later one above it.
+    #[inline(always)]
+    fn bucket(&self, x: f64) -> usize {
+        (((x - self.xs[0]) * self.scale) as usize).min(BUCKETS - 1)
     }
 
     pub fn locate(&self, density: f64) -> CurvePosition {
@@ -382,7 +406,13 @@ impl LayerInterp {
             CurvePosition::Last
         } else {
             // np.searchsorted(xs, x, side='right') - 1
-            let low = self.xs.partition_point(|&v| v <= x) - 1;
+            let (from, to) = if self.starts.is_empty() {
+                (0, k)
+            } else {
+                let b = self.bucket(x);
+                (self.starts[b] as usize, self.starts[b + 1] as usize)
+            };
+            let low = from + self.xs[from..to].partition_point(|&v| v <= x) - 1;
             CurvePosition::Between(low, (x - self.xs[low]) * self.inv_dx[low])
         }
     }
@@ -431,81 +461,20 @@ pub fn layer_particle_model(
     seed: u32,
     dye_cloud_sigma_px: f64,
 ) -> Vec<Scalar> {
-    layer_particle_model_coupled(
-        density,
-        width,
-        height,
+    let stream = draw::Stream {
         density_max,
-        n_particles_per_pixel,
-        grain_uniformity,
+        particles: n_particles_per_pixel,
+        uniformity: grain_uniformity,
         seed,
-        dye_cloud_sigma_px,
-        0.0,
-        0,
-        0,
-    )
-}
-
-/// [`layer_particle_model`] with optional cross-channel luma coupling:
-/// uncoupled pixels keep the exact MT19937 Poisson-binomial draw (so nudging
-/// luma grain from 0% to 1% only changes ~1% of pixels), while masked pixels
-/// (`hash_uniform(idx, base_seed + 500 + 10·layer) < coupling`) draw from a
-/// shared uniform via comonotonic inverse-CDF Poisson thinning.
-#[allow(clippy::too_many_arguments)]
-fn layer_particle_model_coupled(
-    mut density: Vec<Scalar>,
-    width: u32,
-    height: u32,
-    density_max: f64,
-    n_particles_per_pixel: f64,
-    grain_uniformity: f64,
-    seed: u32,
-    dye_cloud_sigma_px: f64,
-    coupling: f64,
-    layer_idx: u32,
-    base_seed: u32,
-) -> Vec<Scalar> {
-    let dmax = density_max;
-    let npp = n_particles_per_pixel;
-    let probability_and_saturation = |d: Scalar| {
-        let p = (to_f64(d) / dmax).clamp(1e-6, 1.0 - 1e-6);
-        (p, 1.0 - p * grain_uniformity * (1.0 - 1e-6))
+        coupling: 0.0,
+        mask_key: 0,
+        shared_key: 0,
     };
-    if !(npp.is_finite() && npp > 0.0) {
-        // RMS granularity 0: infinitely many grains develop the mean exactly.
-        for d in &mut density {
-            *d = from_f64(probability_and_saturation(*d).0 * dmax);
-        }
-        return density;
-    }
-    let od_particle = dmax / npp;
-    let mut rng = rand_mt::Mt::new(seed);
-    let mask_key = base_seed.wrapping_add(500 + layer_idx * 10);
-    let shared_key = base_seed.wrapping_add(300 + layer_idx * 10);
-    // Counts stay far below u32::MAX (λ is at most a few thousand).
-    let seeds: Vec<u32> = density
-        .iter()
-        .map(|&d| {
-            let (_, sat) = probability_and_saturation(d);
-            rk_poisson(&mut rng, npp / sat).min(u32::MAX as u64) as u32
-        })
-        .collect();
-    for (idx, (d, &n)) in density.iter_mut().zip(&seeds).enumerate() {
-        let (p, sat) = probability_and_saturation(*d);
-        // Always advance the MT stream so uncoupled pixels never shift when
-        // coupling moves off 0.
-        let developed = rk_binomial(&mut rng, n as u64, p);
-        if coupling > 0.0 && hash_uniform(idx as u32, mask_key) < coupling {
-            let u = hash_uniform(idx as u32, shared_key);
-            let coupled = poisson_icdf(u, npp * p / sat);
-            *d = from_f64(coupled * od_particle * sat);
-        } else {
-            *d = from_f64((developed as f64) * od_particle * sat);
-        }
-    }
-    drop(seeds);
-    blur_plane(&mut density, width, height, dye_cloud_sigma_px);
-    density
+    let mut grain = vec![ZERO; density.len()];
+    draw::draw(&stream, |i| density[i], &mut grain);
+    drop(density);
+    blur_plane(&mut grain, width, height, dye_cloud_sigma_px);
+    grain
 }
 
 /// Upstream `add_micro_structure` on one channel: multiplicative lognormal
@@ -610,33 +579,29 @@ pub fn apply_grain(
 
     let sub_layer = |ch: usize, l: usize| -> Vec<Scalar> {
         let t = Instant::now();
-        // Sub-layer density offset by its floor, built straight from the
-        // shared image so no copy of the channel is held.
+        let stream = draw::Stream {
+            density_max: lp.density_max_layers[l][ch],
+            particles: lp.n_particles_per_pixel[l][ch],
+            uniformity: settings.uniformity[ch],
+            seed: (ch + 10 * l) as u32,
+            coupling,
+            // The keys of `grain.wgsl`'s coupled path.
+            mask_key: 500 + l as u32 * 10,
+            shared_key: 300 + l as u32 * 10,
+        };
+        // Sub-layer density offset by its floor, read straight from the
+        // shared image so no copy of it is held.
         let interp = &interps[ch];
         let dmin_l = from_f64(lp.density_min_layers[l][ch]);
-        let layer: Vec<Scalar> = density_cmy
-            .data
-            .par_chunks_exact(3)
-            .map(|px| {
-                let pos = interp.locate(to_f64(px[ch]));
-                from_f64(layer_density(curves, pos, l, ch)) + dmin_l
-            })
-            .collect();
-        let g = layer_particle_model_coupled(
-            layer,
-            w,
-            h,
-            lp.density_max_layers[l][ch],
-            lp.n_particles_per_pixel[l][ch],
-            settings.uniformity[ch],
-            (ch + 10 * l) as u32,
-            lp.dye_cloud_sigma(settings.blur_dye_clouds_um, l, ch),
-            coupling,
-            l as u32,
-            0,
-        );
+        let density = |i: usize| {
+            let pos = interp.locate(to_f64(density_cmy.data[i * 3 + ch]));
+            from_f64(layer_density(curves, pos, l, ch)) + dmin_l
+        };
+        let mut grain = vec![ZERO; density_cmy.pixel_count()];
+        draw::draw(&stream, density, &mut grain);
+        blur_plane(&mut grain, w, h, lp.dye_cloud_sigma(settings.blur_dye_clouds_um, l, ch));
         print_stage_timing(stage_timings, "grain.layer_particle_model", t);
-        g
+        grain
     };
 
     // The sub-layers sum in order, so the rounding is the same whichever
@@ -1747,6 +1712,35 @@ mod tests {
                 let pos = interp.locate(c.total[k][1]);
                 let sum: f64 = (0..3).map(|l| layer_density(&c, pos, l, 1)).sum();
                 assert!((sum - c.total[k][1]).abs() < 1e-12, "positive={positive} k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn bucketed_search_finds_what_the_plain_search_finds() {
+        // Flat stretches and crowded samples, as at a curve's toe and shoulder.
+        let total: Vec<[f64; 3]> = (0..256)
+            .map(|i| {
+                let t = (i as f64 - 128.0) / 20.0;
+                [2.0 / (1.0 + (-t).exp()), (i / 40) as f64, i as f64 * 0.01]
+            })
+            .collect();
+        for (ch, positive) in [(0, false), (1, false), (2, false), (0, true)] {
+            let mut rows = total.clone();
+            if positive {
+                rows.reverse();
+            }
+            let interp = LayerInterp::new(&GrainCurves::single_layer(rows), ch, positive);
+            assert!(!interp.starts.is_empty());
+            let xs = &interp.xs;
+            let near = xs.iter().flat_map(|&v| [v, v.next_down(), v.next_up()]);
+            let spread = (0..5000).map(|i| xs[0] + (xs[255] - xs[0]) * i as f64 / 4999.0);
+            for x in near.chain(spread).filter(|&x| x > xs[0] && x < xs[255]) {
+                let low = xs.partition_point(|&v| v <= x) - 1;
+                match interp.locate(interp.sign * x) {
+                    CurvePosition::Between(got, _) => assert_eq!(got, low, "ch {ch}, x {x}"),
+                    _ => panic!("{x} is inside the axis"),
+                }
             }
         }
     }
