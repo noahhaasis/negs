@@ -38,9 +38,9 @@ def main():
     reply = subprocess.run([str(args.helper), "--data-dir", str(ROOT / "data")], input='{"id":1,"command":"catalog"}\n',
                            capture_output=True, text=True, check=True).stdout
     params = json.loads(reply)["result"]["defaults"]
-    # The engine leaves lens correction off for params from before it; the
-    # app corrects every new edit (`EditorModel.apply(catalog:)`).
-    params["io"]["lens_correction"]["enabled"] = True
+    # The engine leaves lens correction, and its database, off for params from
+    # before them; the app corrects every new edit (`Model::apply_catalog`).
+    params["io"]["lens_correction"] = {"enabled": True, "database": True}
     table = {"defaultsVersion": args.version, "film": FILM, "paper": PAPER, "params": params, "border": BORDER, "crop": CROP}
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(table, indent=2, sort_keys=True) + "\n")

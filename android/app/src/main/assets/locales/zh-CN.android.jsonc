@@ -48,6 +48,7 @@
   "Export cancelled": "已取消导出",
   "Saved to Pictures/Negs": "已保存到 Pictures/Negs",
   "Export failed: {message}": "导出失败：{message}",
+  "Rendered, but couldn’t save to Pictures/Negs: {message}": "已渲染完成，但无法保存到 Pictures/Negs：{message}",
   "LUT exported": "LUT 已导出",
   "Balance Print failed: {message}": "放印平衡失败：{message}",
   "Format": "格式",
@@ -154,14 +155,16 @@
   "Free software by Noah Haasis, distributed under GPL-3.0. Based on spektrafilm by Andrea Volpato and spektrafilm-rs by turbasvin.":
     "由 Noah Haasis 开发的自由软件，基于 GPL-3.0 协议发布。基于 Andrea Volpato 的 spektrafilm 与 turbasvin 的 spektrafilm-rs。",
   "Film & paper profiles": "胶片与相纸配置",
+  "Lens corrections for cameras that record none come from the Lensfun database by its contributors (CC BY-SA 3.0).":
+    "对于未记录镜头校正数据的相机，镜头校正来自 Lensfun 贡献者制作的数据库（CC BY-SA 3.0）。",
   "spektrafilm profiles and spectral tables by Andrea Volpato (CC BY-SA 4.0). Additional profiles adapted from Fotufilm by MUAStudio Inc. (CC BY-SA 4.0) and prepared for Negs from manufacturers’ datasheets (CC BY-SA 4.0).":
     "spektrafilm 配置与光谱表由 Andrea Volpato 制作（CC BY-SA 4.0）。部分配置改编自 MUAStudio Inc. 的 Fotufilm（CC BY-SA 4.0），另有部分由 Negs 根据厂商数据表制作（CC BY-SA 4.0）。",
   "Spectral tables & RAW": "光谱表与 RAW",
   "Default spectral upsampling by Johannes Hanatos (vkdt); Mallett 2019 by Ian Mallett and Cem Yuksel. RAW decoding via rawler (LGPL-2.1).":
     "默认光谱上采样由 Johannes Hanatos（vkdt）提供；Mallett 2019 由 Ian Mallett 与 Cem Yuksel 提供。RAW 解码基于 rawler（LGPL-2.1）。",
   "Borders & fonts": "边框与字体",
-  "120 border from film-borders by romnn (MIT). 35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1).":
-    "120 边框来自 romnn 的 film-borders（MIT）。35mm 底片条基于 Dmitry Makeev 的 Konica VX 10 扫描件（CC BY-SA 4.0）。边缘印字使用 Barlow Condensed，标识字使用 Instrument Serif（SIL OFL 1.1）。",
+  "35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1).":
+    "35mm 底片条基于 Dmitry Makeev 的 Konica VX 10 扫描件（CC BY-SA 4.0）。边缘印字使用 Barlow Condensed，标识字使用 Instrument Serif（SIL OFL 1.1）。",
   "All photo processing happens locally on your device.": "所有照片处理均在你的设备本地完成。",
 
   // ---- Soft-Proof & Display Match ------------------------------------------------

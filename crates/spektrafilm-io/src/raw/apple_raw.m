@@ -23,6 +23,8 @@ typedef struct {
     // was chosen. With `decoder_major` 0 and no RAW 9 for this file, `declined`
     // says why, as asking for 9 alone would have failed.
     int32_t major;
+    // The `lens` given is this file's, and corrected it where it is enabled.
+    uint32_t own_lens;
     char declined[768];
     char version[32];
     char error[768];
@@ -78,6 +80,186 @@ static NSArray<CIRAWDecoderVersion> *decoder_versions(int major) {
     return found;
 }
 
+// The steps of Apple's private filter chain, nil if they can't be read. They
+// are built anew whenever a property changes.
+static NSArray *chain_of(CIRAWFilter *raw) {
+    @try {
+        id implementation = [raw valueForKey:@"filterImplementation"];
+        SEL selector = NSSelectorFromString(@"filters");
+        if (!implementation || ![implementation respondsToSelector:selector]) return nil;
+        id filters = ((id (*)(id, SEL))[implementation methodForSelector:selector])(implementation, selector);
+        return [filters isKindOfClass:[NSArray class]] && [filters count] ? filters : nil;
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+// Whether Apple leaves the lens's vignetting for Negs to correct. With its lens
+// correction off, too, it applies what a DNG (`FixVignetteRadial`) or a Nikon Z
+// camera recorded, as a `RAWVignetteRadial` step. That is the photograph's own
+// data and stays; Negs's gain on top would brighten the corners twice. YES only
+// when the chain says so.
+static BOOL leaves_vignetting(CIRAWFilter *raw) {
+    NSArray *filters = chain_of(raw);
+    if (!filters) return NO;
+    for (id filter in filters)
+        if (![filter isKindOfClass:[CIFilter class]] || [[filter name] isEqualToString:@"RAWVignetteRadial"]) return NO;
+    return YES;
+}
+
+// Apple also corrects a Fujifilm RAF's vignetting unasked, even one it reports
+// as not lens-correctable: a `RAWVignetteTable` step whose table is 100 / the
+// RAF's VignettingParams on evenly spaced radii (not the RAF's own knots, as
+// darktable and Negs place them). Where Negs corrects the lens itself, this
+// sets the table's gains to 1, which leaves that step's input exactly as it is.
+// Without a well-formed table nothing changes. Call it after the last property
+// change; YES if outputImage must be read again.
+static BOOL unshade(CIRAWFilter *raw) {
+    BOOL changed = NO;
+    @try {
+        for (id filter in chain_of(raw)) {
+            if (![filter isKindOfClass:[CIFilter class]] || ![[filter name] isEqualToString:@"RAWVignetteTable"]) continue;
+            NSArray<NSString *> *keys = [filter inputKeys];
+            if (![keys containsObject:@"inputVignetteTableData"] || ![keys containsObject:@"inputVignetteTableDataSize"]) continue;
+            id data = [filter valueForKey:@"inputVignetteTableData"];
+            id size = [filter valueForKey:@"inputVignetteTableDataSize"];
+            if (![data isKindOfClass:[NSData class]] || ![size isKindOfClass:[NSNumber class]]) continue;
+            // `size` float gains, then unused (zero) entries.
+            NSInteger count = [size integerValue];
+            if (count < 1 || (NSUInteger)count > [data length] / sizeof(float)) continue;
+            NSMutableData *unit = [data mutableCopy];
+            float *gains = unit.mutableBytes;
+            for (NSInteger i = 0; i < count; i++) gains[i] = 1.0f;
+            [filter setValue:unit forKey:@"inputVignetteTableData"];
+            changed = YES;
+        }
+    } @catch (NSException *exception) {
+        // A missing key or class on another macOS: the chain stays Apple's.
+    }
+    return changed;
+}
+
+// Negs's own lens correction (crate::lens) as part of the render. The table
+// holds, over the corrected picture's radius, what to multiply it by for the
+// radius each colour was recorded at, and the vignetting's gain at a radius.
+// Distances are pixels of the picture the table was made for, from its bottom
+// left as Core Image counts; the picture may be a smaller copy.
+typedef struct {
+    const float *entries; // red, green, blue, gain
+    uint32_t count, enabled;
+    // Whether it goes before Apple's correction of the file, and whether it is
+    // for any picture of this shape rather than of this size.
+    uint32_t over_apple, any_size;
+    double width, height, centre_x, centre_y, zoom, reach;
+} SFLens;
+
+static NSString *const lens_source = @"#include <CoreImage/CoreImage.h>\n"
+"using namespace metal;\n"
+"static float4 weights(float t) {\n"
+"    float t2 = t * t, t3 = t2 * t;\n"
+"    return 0.5 * float4(2.0 * t2 - t3 - t, 3.0 * t3 - 5.0 * t2 + 2.0, 4.0 * t2 - 3.0 * t3 + t, t3 - t2);\n"
+"}\n"
+"static float4 entry(coreimage::sampler table, float at, float last) {\n"
+"    at = clamp(at, 0.0, last);\n"
+"    float i = min(floor(at), last - 1.0);\n"
+"    return mix(table.sample(table.transform(float2(i + 0.5, 0.5))), table.sample(table.transform(float2(i + 1.5, 0.5))), at - i);\n"
+"}\n"
+"static float3 cubic(coreimage::sampler image, float2 at, float2 size) {\n"
+"    float2 f = clamp(at - 0.5, 0.0, size - 1.0), base = floor(f);\n"
+"    float4 wx = weights(f.x - base.x), wy = weights(f.y - base.y);\n"
+"    float3 sum = 0.0;\n"
+"    for (int j = 0; j < 4; j++) {\n"
+"        float3 row = 0.0;\n"
+"        for (int i = 0; i < 4; i++) {\n"
+"            float2 tap = clamp(base + float2(i - 1, j - 1), 0.0, size - 1.0) + 0.5;\n"
+"            row += wx[i] * image.sample(image.transform(tap)).rgb;\n"
+"        }\n"
+"        sum += wy[j] * row;\n"
+"    }\n"
+"    return sum;\n"
+"}\n"
+"[[ stitchable ]] float4 negs_lens(coreimage::sampler image, coreimage::sampler table, float4 frame, float4 lens, float2 kind, coreimage::destination to) {\n"
+"    float2 size = frame.xy, scale = size / frame.zw, middle = 0.5 * frame.zw, centre = lens.xy;\n"
+"    float last = kind.x;\n"
+"    float2 off = middle + (to.coord() / scale - middle) * lens.z - centre;\n"
+"    float r = length(off);\n"
+"    float4 e = entry(table, r * lens.w, last);\n"
+"    float3 out;\n"
+"    if (kind.y > 0.5) {\n"
+"        out = cubic(image, (centre + off * e.g) * scale, size) * entry(table, r * e.g * lens.w, last).a;\n"
+"    } else {\n"
+"        for (int c = 0; c < 3; c++)\n"
+"            out[c] = cubic(image, (centre + off * e[c]) * scale, size)[c] * entry(table, r * e[c] * lens.w, last).a;\n"
+"    }\n"
+"    return float4(out, 1.0);\n"
+"}\n";
+
+static CIKernel *lens_kernel(void) {
+    static CIKernel *kernel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *error = nil;
+        kernel = [CIKernel kernelsWithMetalString:lens_source error:&error].firstObject;
+        if (!kernel) fprintf(stderr, "WARN lens correction kernel: %s\n", error.localizedDescription.UTF8String ?: "none");
+    });
+    return kernel;
+}
+
+// Whether a picture of this size, unoriented, is the one `lens` is for.
+static BOOL lens_fits(const SFLens *lens, CGSize size) {
+    if (!lens->any_size) return size.width == lens->width && size.height == lens->height;
+    return fabs(size.width / size.height / (lens->width / lens->height) - 1) < 0.02;
+}
+
+// `image`, unoriented and at the origin, corrected, for its colour fringes and
+// vignetting where that is asked for. nil if it can't be.
+static CIImage *correct_lens(CIImage *image, const SFLens *lens, BOOL fringes, BOOL vignetting) {
+    CGSize size = image.extent.size;
+    NSMutableData *entries = [NSMutableData dataWithBytes:lens->entries length:lens->count * 4 * sizeof(float)];
+    if (!vignetting)
+        for (uint32_t i = 0; i < lens->count; i++) ((float *)entries.mutableBytes)[i * 4 + 3] = 1;
+    CIImage *table = [CIImage imageWithBitmapData:entries bytesPerRow:entries.length
+        size:CGSizeMake(lens->count, 1) format:kCIFormatRGBAf colorSpace:nil];
+    const float *values = entries.bytes;
+    // One warp for the three colours where theirs are the same.
+    BOOL shared = YES;
+    for (uint32_t i = 0; i < lens->count && shared; i++)
+        shared = values[i * 4] == values[i * 4 + 1] && values[i * 4 + 2] == values[i * 4 + 1];
+    shared = shared || !fringes;
+    double last = lens->count - 1, per_pixel = last / lens->reach;
+    double w = lens->width, h = lens->height, sx = size.width / w, sy = size.height / h;
+    double cx = lens->centre_x, cy = h - lens->centre_y, zoom = 1 / lens->zoom;
+    uint32_t count = lens->count;
+    // What a piece is made from: a correction moves neighbours together, so its
+    // border's reach encloses its inside's.
+    CGRect (^reach)(int, CGRect) = ^CGRect(int index, CGRect piece) {
+        if (index == 1) return CGRectMake(0, 0, count, 1);
+        const float *table_values = entries.bytes;
+        double lo[2] = {INFINITY, INFINITY}, hi[2] = {-INFINITY, -INFINITY};
+        for (int side = 0; side < 4; side++) for (int step = 0; step <= 32; step++) {
+            double t = step / 32.0;
+            double x = CGRectGetMinX(piece) + piece.size.width * (side == 0 ? 0 : side == 1 ? 1 : t);
+            double y = CGRectGetMinY(piece) + piece.size.height * (side == 2 ? 0 : side == 3 ? 1 : t);
+            double dx = w / 2 + (x / sx - w / 2) * zoom - cx, dy = h / 2 + (y / sy - h / 2) * zoom - cy;
+            uint32_t at = (uint32_t)fmin(fmax(hypot(dx, dy) * per_pixel, 0), last);
+            for (int c = 0; c < 3; c++) {
+                double px = (cx + dx * table_values[at * 4 + c]) * sx, py = (cy + dy * table_values[at * 4 + c]) * sy;
+                lo[0] = fmin(lo[0], px); hi[0] = fmax(hi[0], px);
+                lo[1] = fmin(lo[1], py); hi[1] = fmax(hi[1], py);
+            }
+        }
+        // The bicubic's taps, and room between the steps. The edge repeats, so
+        // a piece that reaches past it needs the pixels just inside.
+        double x0 = fmin(fmax(floor(lo[0]) - 8, 0), size.width - 1), y0 = fmin(fmax(floor(lo[1]) - 8, 0), size.height - 1);
+        double x1 = fmax(fmin(ceil(hi[0]) + 8, size.width), x0 + 1), y1 = fmax(fmin(ceil(hi[1]) + 8, size.height), y0 + 1);
+        return CGRectMake(x0, y0, x1 - x0, y1 - y0);
+    };
+    return [lens_kernel() applyWithExtent:image.extent roiCallback:reach arguments:@[image, table,
+        [CIVector vectorWithX:size.width Y:size.height Z:w W:h],
+        [CIVector vectorWithX:cx Y:cy Z:zoom W:per_pixel],
+        [CIVector vectorWithX:last Y:shared ? 1 : 0]]];
+}
+
 // 0 success, 1 incompatible decoder, 2 fatal I/O/resource failure. The caller always frees
 // pixels, including on exceptions. No exception crosses the C ABI.
 // `defer_orientation` leaves a file Apple cannot lens-correct unoriented, so the
@@ -89,6 +271,7 @@ static NSArray<CIRAWDecoderVersion> *decoder_versions(int major) {
 // side, through the same processing, which is far quicker for a small copy. A file
 // Apple can't lens-correct while Negs has a profile for it (`own_lens_profile`) is
 // read whole, since Negs corrects it in sensor pixels.
+// `lens`, when not null, replaces Apple's correction and the caller's.
 // Single-entry cache of the most recently decoded CIRAWFilter, keyed by
 // path, file size, and mtime. Inspired by Qlick Lab (GPL-3.0).
 // A filter whose neutralChromaticity was mutated is never reused for As Shot
@@ -104,6 +287,9 @@ static uint32_t g_cached_orig_orientation = 1;
 static int g_cached_major = 0;
 static BOOL g_cached_wb_mutated = NO;
 static BOOL g_cached_is_full = NO;
+// Its vignetting tables were taken out (`unshade`), which only a read with
+// Negs's own lens correction may see.
+static BOOL g_cached_unshaded = NO;
 
 static void clear_filter_cache_locked(void) {
     g_cached_filter = nil;
@@ -115,6 +301,7 @@ static void clear_filter_cache_locked(void) {
     g_cached_major = 0;
     g_cached_wb_mutated = NO;
     g_cached_is_full = NO;
+    g_cached_unshaded = NO;
 }
 
 void sf_apple_raw_clear_cache(void) {
@@ -127,8 +314,9 @@ void sf_apple_raw_clear_cache(void) {
 
 int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_shot,
                         int lens_correction, int defer_orientation, uint32_t max_long_side,
-                        int own_lens_profile, SFAppleRaw *out) {
+                        int own_lens_profile, const SFLens *lens, SFAppleRaw *out) {
     pthread_mutex_lock(&g_filter_lock);
+    const int orient_asked = orient;
     int rc = 2;
     BOOL reused = NO;
     @autoreleasepool {
@@ -153,7 +341,8 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
                 && g_cached_mtime_sec == st.st_mtimespec.tv_sec
                 && g_cached_mtime_nsec == st.st_mtimespec.tv_nsec
                 && (decoder_major == 0 || g_cached_major == decoder_major)
-                && !(as_shot && g_cached_wb_mutated)) {
+                && !(as_shot && g_cached_wb_mutated)
+                && !(g_cached_unshaded && !lens)) {
                 raw = g_cached_filter;
                 orig_orientation = g_cached_orig_orientation;
                 wb_mutated = g_cached_wb_mutated;
@@ -210,9 +399,18 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
             raw.draftModeEnabled = NO;
             raw.scaleFactor = 1;
             out->orientation = orig_orientation;
+            if (lens && raw.isLensCorrectionSupported && !lens->over_apple) lens = NULL;
+            if (lens && !lens_kernel()) lens = NULL;
+            // Nothing may ask the filter for its image or size before all of
+            // it is set: RAW 9 then runs its model again, for seconds, the
+            // next time this file is read.
+            const int apple_lens = lens_correction, apple_defers = defer_orientation;
+        settle:
+            if (lens) lens_correction = defer_orientation = 0;
+            orient = orient_asked;
             if (defer_orientation && !raw.isLensCorrectionSupported) orient = 0;
             out->oriented = orient && out->orientation != 1;
-            raw.orientation = orient ? (CGImagePropertyOrientation)orig_orientation : kCGImagePropertyOrientationUp;
+            raw.orientation = orient && !lens ? (CGImagePropertyOrientation)orig_orientation : kCGImagePropertyOrientationUp;
             // Explicit scene-linear development: no automatic photographic look.
             raw.exposure = 0;
             raw.baselineExposure = 0;
@@ -265,11 +463,19 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
                 rc = status;
                 goto done;
             }
+            if (lens && !lens_fits(lens, bounds.size)) {
+                // Not the picture the correction is for: Apple's own, then.
+                lens = NULL;
+                lens_correction = apple_lens;
+                defer_orientation = apple_defers;
+                goto settle;
+            }
             out->full_width = (uint32_t)bounds.size.width;
             out->full_height = (uint32_t)bounds.size.height;
             uint32_t long_side = MAX(out->full_width, out->full_height);
+            BOOL scaled_here = NO;
             if (max_long_side > 0 && long_side > max_long_side
-                && !(own_lens_profile && !raw.isLensCorrectionSupported)) {
+                && !(own_lens_profile && !lens && !raw.isLensCorrectionSupported)) {
                 double scale = (double)max_long_side / long_side;
                 // Apple RAW 9's DNG path (9.dng, macOS 27.2.1) assumes
                 // RAWDemosaicProcessorV9 halved the image whenever
@@ -293,6 +499,7 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
                           withInputParameters:@{kCIInputScaleKey: @(scale),
                                                 kCIInputAspectRatioKey: @1.0}];
                     image = [image imageByCroppingToRect:target];
+                    scaled_here = YES;
                 } else {
                     raw.scaleFactor = scale;
                     image = raw.outputImage;
@@ -307,6 +514,42 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
                     rc = status;
                     goto done;
                 }
+            }
+            BOOL unshaded = NO;
+            if (lens) {
+                // After the last property change, and before the image is read
+                // for good. A gain changes no geometry.
+                unshaded = unshade(raw);
+                if (unshaded && !scaled_here) {
+                    image = raw.outputImage;
+                    if (!image || !CGRectEqualToRect(CGRectIntegral(image.extent), bounds)) {
+                        rc = fail(out, 1, @"Apple RAW changed the image when its vignetting correction was removed");
+                        goto done;
+                    }
+                }
+                image = [[image imageByClampingToExtent] imageByCroppingToRect:bounds];
+                if (bounds.origin.x != 0 || bounds.origin.y != 0)
+                    image = [image imageByApplyingTransform:
+                        CGAffineTransformMakeTranslation(-bounds.origin.x, -bounds.origin.y)];
+                // Core Image may correct a large picture in pieces, which
+                // must not each develop it again.
+                if (lens->enabled) image = correct_lens([image imageByInsertingIntermediate:YES], lens,
+                    // RAW 9 undoes lateral colour fringing itself, lens
+                    // correction on or off; doing it again brings it back the
+                    // other way round (2-3 px in a Sony's corners).
+                    major != 9 && !out->monochrome, leaves_vignetting(raw));
+                if (image && out->oriented) image = [image imageByApplyingCGOrientation:(CGImagePropertyOrientation)out->orientation];
+                if (!image) {
+                    rc = fail(out, 1, @"The lens correction could not be applied to Apple RAW's image");
+                    goto done;
+                }
+                bounds = image.extent;
+                if (out->oriented && out->orientation >= 5) {
+                    uint32_t width = out->full_width;
+                    out->full_width = out->full_height;
+                    out->full_height = width;
+                }
+                out->own_lens = 1;
             }
             out->width = (uint32_t)bounds.size.width;
             out->height = (uint32_t)bounds.size.height;
@@ -356,6 +599,7 @@ int sf_apple_raw_decode(const char *path, int decoder_major, int orient, int as_
                     g_cached_orig_orientation = orig_orientation;
                     g_cached_major = major;
                     g_cached_wb_mutated = wb_mutated;
+                    g_cached_unshaded = unshaded;
                     g_cached_is_full = g_cached_is_full && same_file ? YES : is_full;
                 }
             }

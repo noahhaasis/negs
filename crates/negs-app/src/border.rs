@@ -25,7 +25,7 @@ pub fn title(style: BorderStyle) -> &'static str {
 pub fn help(style: BorderStyle) -> &'static str {
     match style {
         BorderStyle::Solid => "A plain mat around the photograph.",
-        BorderStyle::Film => "A scanned 120 film frame with an irregular black edge.",
+        BorderStyle::Film => "A 120 film frame with an irregular black edge.",
         BorderStyle::Keyline => "A mat with a thin line around the photograph.",
         BorderStyle::Film35 => "A 35mm negative strip with the film’s edge print. Needs a 3:2 or 3:4 photograph.",
     }
@@ -190,15 +190,28 @@ impl BorderSettings {
     /// The helper's `border_options`, as `BorderOptions` in
     /// `spektrafilm-io::border` reads them.
     pub fn options(&self) -> Value {
+        self.options_for(0)
+    }
+
+    /// [`options`] with a deterministic seed for the procedural 120 film border.
+    pub fn options_for(&self, film_seed: u32) -> Value {
         let mut options = json!({"line": self.line, "color": self.color.hex(), "line_color": self.line_color.hex()});
         if let Some(width) = self.style_width() {
             options["width"] = json!(width);
+        }
+        if self.style == BorderStyle::Film && film_seed != 0 {
+            options["seed"] = json!(film_seed);
         }
         options
     }
 
     /// The same options as `spektrafilm process` arguments.
     pub fn arguments(&self) -> Vec<String> {
+        self.arguments_for(0)
+    }
+
+    /// [`arguments`] with a deterministic seed for the procedural 120 film border.
+    pub fn arguments_for(&self, film_seed: u32) -> Vec<String> {
         let mut arguments: Vec<String> = vec![
             "--border".into(),
             raw_value(self.style).into(),
@@ -211,6 +224,9 @@ impl BorderSettings {
         ];
         if let Some(width) = self.style_width() {
             arguments.extend(["--border-width".into(), format!("{width}")]);
+        }
+        if self.style == BorderStyle::Film && film_seed != 0 {
+            arguments.extend(["--border-seed".into(), film_seed.to_string()]);
         }
         if self.instagram {
             arguments.push("--instagram".into());

@@ -774,6 +774,27 @@ fn switching_lens_corrections_warns_of_repairs() {
     assert_eq!(warning(&f), None, "nothing bends this photograph");
 }
 
+/// The switch says which lens the database's corrections are for, and shows
+/// off for an edit from before the database, which is developed without them.
+#[test]
+fn the_lens_switch_names_the_databases_lens() {
+    let mut f = Fixture::new();
+    f.is_raw = true;
+    f.lens_supported = true;
+    crate::json::set(&mut f.defaults, state::LENS_CORRECTION, json!(true));
+    f.set("io.lens_correction", json!({"enabled": true, "database": false}));
+    let row = |f: &Fixture| f.view().rows.into_iter().find(|r| r.kind == Some(Kind::Toggle("Lens corrections", state::LENS_CORRECTION))).unwrap();
+    let camera = row(&f);
+    assert!(camera.checked && !camera.changed && camera.help.is_none());
+    f.database_lens = Some("Nikkor Z 28mm f/2.8".into());
+    let old = row(&f);
+    assert!(!old.checked && old.changed);
+    assert!(old.help.unwrap().contains("Lensfun database\u{2019}s measurements of the Nikkor Z 28mm f/2.8"));
+    f.set(state::LENS_DATABASE, json!(true));
+    let new = row(&f);
+    assert!(new.checked && !new.changed);
+}
+
 #[test]
 fn print_exposure_builds_off_the_lab_tab_and_on_film_scans() {
     let mut f = Fixture::new();

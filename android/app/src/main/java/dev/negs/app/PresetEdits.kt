@@ -36,9 +36,9 @@ val Control.paramsPath: String?
         is Choice -> path
         is StockLane -> path
         is ColorFilters -> path
-        // The border is the sheet's own group; the match and the exposure above
-        // it are never saved; a note and a command hold nothing.
-        is BorderControl, is MatchSwitch, is ExposureOffset, is MatchNote, is Action -> null
+        // The border is the sheet's own group; lens corrections, the match and
+        // the exposure above it are never saved; a note and a command hold nothing.
+        is BorderControl, is LensSwitch, is MatchSwitch, is ExposureOffset, is MatchNote, is Action -> null
     }
 
 private class Setting(

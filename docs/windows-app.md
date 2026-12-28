@@ -162,7 +162,7 @@ and the match (`lifecycle_tests.rs`, "Film search with the held and quick frames
 ## Lens corrections
 
 A RAW whose decode finds the camera's lens data (DNG opcodes; Sony, Fujifilm, OM/Olympus
-and Panasonic maker notes) shows a "Lens corrections" checkbox after RAW White Balance. It
+and Panasonic maker notes), or its lens in the Lensfun database, shows a "Lens corrections" checkbox after RAW White Balance. It
 is on for each newly opened photograph and after Reset Adjustments, off for sessions saved
 before it, and kept when a preset is applied. Details:
 [lens-corrections-plan.md](lens-corrections-plan.md#windows-ui-done-2026-11-02).

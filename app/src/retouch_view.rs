@@ -892,7 +892,7 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
     let usable = model.healing();
     let (count, selected) = (model.repairs().len(), model.selected_repair().is_some() && usable);
     let dust = model.shows_dust();
-    let unfitting = if model.unfitting_repairs() > 0 { repair::unfitting_words(&model.state) } else { String::new() };
+    let unfitting = if model.unfitting_repairs() > 0 { repair::unfitting_words(&model.state, model.lens_corrected()) } else { String::new() };
     let comparing = model.comparison().is_some();
     let ring = &app.inspector.focus;
     let ink = theme.paper;
