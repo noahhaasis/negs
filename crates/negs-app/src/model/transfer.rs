@@ -97,7 +97,7 @@ impl Model {
         if self.closing || self.shelf.library.is_none() {
             return Some("No folder is open.");
         }
-        if self.shelf.transfers.running.is_some() {
+        if self.shelf.transfers.running.is_some() || self.shelf.moving_files {
             return Some("Wait for the last move or copy to finish.");
         }
         if self.cropping() {

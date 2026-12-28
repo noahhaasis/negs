@@ -247,6 +247,10 @@ fn load_view(app: &mut NegsApp, work: impl Into<Work>, resume: LibraryResume, cx
     if app.library_view.busy || !app.model.ready || app.model.cropping() {
         return;
     }
+    // A move from the Folders tab ends by changing the list of imports too.
+    if app.model.moving() && !matches!(work, Work::Change(Change::Read)) {
+        return app.tell(Alert::note("Photographs are still being moved.", Some("Try again once they are in their folder.")), cx);
+    }
     let Some(config) = app.model.library_config() else { return };
     if let Err(error) = app.model.library_save_now() {
         return app.tell(Alert::error(&error), cx);

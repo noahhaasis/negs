@@ -2908,6 +2908,7 @@ lifecycle_test! {
             assert!(m.source.is_none() && m.undo_title().is_some());
             // Its file is on the move: nothing is written beside it.
             m.shelf.moving_files = true;
+            assert!(m.transfer_refusal(negs_library::transfer::Kind::Move).is_some());
             m.rotate_photos(true);
             m.library_key(crate::model::LibraryKey::Rate(3));
             m.perform_undo();
