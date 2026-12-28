@@ -26,6 +26,12 @@ new crate dependencies:
 - Optional neural depth models requiring external weight downloads.
 - Contact sheet layout (already covered by `negs-sheet`).
 
+## Wiring status
+
+This PR ships the pure-Rust `camera_interop` modules and their unit tests only.
+No desktop GPUI panel or Android UI entry point is wired to these functions yet;
+they are exposed for follow-up UI and controller integration.
+
 ## Verification
 
 ```sh
