@@ -315,6 +315,39 @@ Open, all looks rather than faults (for Noah):
 - Under Xwayland Mutter's title bar is light while the app is dark;
   `_GTK_THEME_VARIANT=dark` on the window would make it dark.
 
+## GPUI 0.3.0 on the PC (2026-12-28)
+
+Before is `f2ec6ede` (GPUI 0.2.2, blade), after is 0.3.0 (wgpu). GTX 1660,
+NVIDIA 620, Hyprland; a private headless sway for pointer tests; GNOME Shell 51
+in the VM.
+
+| Launch, medians of 4 | 0.2.2 | 0.3.0 | 0.3.0 with `warm_fonts` |
+|---|---|---|---|
+| window on screen | 227–235 ms | 327 ms | 254 ms |
+| camera preview on screen | 299–308 ms | 368 ms | 322 ms |
+| developed photograph | 1.23 s | 1.26 s | 1.25 s |
+| app PSS | 236 MB | 253 MB | 266 MB |
+
+- cosmic-text 0.19 opens every installed font when a style is first drawn
+  (~9 ms a style with 800 fonts). `theme_gpui::warm_fonts` does it on a
+  background thread while the GPU starts. What is left is wgpu's start.
+- `line_clamp(1)` with an ellipsis cuts names that fit: 0.3.0 adds up letter
+  widths without kerning. `one_line` uses `truncate()`, which measures first.
+- The 3,000-photo tour stays at ~60 fps, with less CPU in the strip (34/30 to
+  22/22 %) and the same or slightly more in the grid; the grid's worst frame
+  went from 18–19 to 28 ms.
+- The photograph is pixel-identical at 100 % on Hyprland for all six display
+  profile cases (grain and glare off). The driver still tags the surface sRGB,
+  now twice: once for GPUI's trial swapchain and once for the real one.
+- With Vulkan validation on, 0.3.0 reports only
+  `VUID-StandaloneSpirv-None-10684` (naga's layout decorations). 0.2.2
+  reported `VUID-vkDestroyImage-image-01000`: images destroyed while the GPU
+  still used them.
+- Arch package, per-user bundle, AppImage (Ubuntu 24.04, Fedora 43, Arch) and
+  Flatpak build with Rust 1.100.0 and pass their checks. KDE wasn't tested.
+- A drag that ends without a drop (Escape) leaves "drop to open it" on the
+  canvas until the next drag. 0.2.2 did the same; not fixed.
+
 ## Colour profiles
 
 Built on branch `display-profiles` (2026-12-16; in main since `21fa1501`), on the Mac,
@@ -490,7 +523,7 @@ Proposal item 4, merged into this branch with the display profiles (18f2917c).
   `wp_color_management_surface_v1` when GPUI makes its swapchain and tags
   it sRGB, so a second one is the protocol error `surface_exists` and the
   app dies. Converting into the display's description and tagging it (and
-  showing more than sRGB) needs GPUI/blade to choose the swapchain's colour
+  showing more than sRGB) needs GPUI/wgpu to choose the swapchain's colour
   space; that's upstream work.
 - **So the canvas stays sRGB on Wayland**, the driver tags it sRGB, and the
   compositor converts it to the display. The line says what to: "sRGB: the
