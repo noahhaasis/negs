@@ -2766,6 +2766,10 @@ fn main() {
             eprintln!("warning: could not register embedded Newsreader fonts: {err:#}");
         }
         startup.stamp("fonts_registered");
+        // Grey edges, as on the Mac. GPUI 0.3 would follow Windows' ClearType
+        // (and fontconfig), whose coloured edges tint the words around the
+        // photograph.
+        cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
         bind_shortcuts(cx);
         install_menus(cx);
         cx.activate(true);
