@@ -48,7 +48,8 @@ fn f64_bits(v: f64) -> u64 {
 }
 
 /// Stable hash of everything that affects the film's `CMY -> stops` mapping:
-/// film stock, curves/development, base tuning, DIR couplers, and halation equilibrium.
+/// film stock, curves/development, base tuning, DIR couplers, and halation equilibrium,
+/// and how a grey reaches the film (camera filter, input colour, spectral method).
 fn lut_cache_key(film: &Profile, params: &RuntimeParams) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     film.info.name.hash(&mut h);
@@ -78,6 +79,13 @@ fn lut_cache_key(film: &Profile, params: &RuntimeParams) -> u64 {
         if let Ok(s) = serde_json::to_string(m) {
             s.hash(&mut h);
         }
+    }
+    // The table's grey axis is filmed through the camera's filter, from the
+    // input colour space, by the chosen spectral method.
+    params.camera.color_filter.hash(&mut h);
+    params.io.input_color_space.hash(&mut h);
+    for part in [serde_json::to_string(&params.io.input_gamut_compress), serde_json::to_string(&params.settings)] {
+        part.ok().hash(&mut h);
     }
     // Include grain density_min since it sets the lower LUT bound.
     for v in crate::grain::density_min(film, params) {
@@ -273,5 +281,39 @@ impl LabExposureLut {
             out.push(0.0);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A setting changed in a running app gets its own table, not the one
+    /// cached for the settings before it.
+    #[test]
+    fn a_changed_setting_gets_its_own_table() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let table = |change: &dyn Fn(&mut RuntimeParams)| {
+            let mut params = RuntimeParams::default();
+            params.lab_scan.active = true;
+            change(&mut params);
+            let load = |name| crate::profile::load_profile_by_name(&data, name).unwrap();
+            let pipeline = Pipeline::new_with_spectral(load("kodak_portra_400"), load("kodak_portra_endura"), params, &data).unwrap();
+            let cached = LabExposureLut::for_pipeline(&pipeline);
+            assert_eq!(cached.table, LabExposureLut::build(&pipeline).table);
+            cached
+        };
+        let plain = table(&|_| {});
+        let filtered = table(&|p| p.camera.color_filter = "hoya_r1".into());
+        assert_ne!(plain.table, filtered.table);
+        table(&|p| p.settings.rgb_to_raw_method = "mallett2019".into());
+        table(&|p| p.settings.apply_hanatos2025_adaptation_window = false);
+        table(&|p| p.settings.use_cat16 = false);
+        table(&|p| p.io.input_color_space = "Adobe RGB (1998)".into());
+        table(&|p| p.io.input_gamut_compress.algorithm = "off".into());
+        table(&|p| p.film_render.development_time = Some(5.0));
+        table(&|p| p.film_render.dir_couplers.gamma_samelayer_rgb = Some([0.1; 3]));
+        // Back to the first settings, the first table.
+        assert_eq!(plain.table, table(&|_| {}).table);
     }
 }

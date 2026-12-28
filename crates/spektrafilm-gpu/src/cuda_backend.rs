@@ -840,10 +840,9 @@ extern "C" __global__ void unsharp_combine_kernel(
 
 // One emulsion sub-layer of upstream experimental's multilayer grain; a port
 // of `grain.wgsl` (see there and `spektrafilm_model::grain::apply_grain`).
-// Exact numpy Poisson (multiplication / PTRS) and binomial (inversion / BTPE)
-// algorithms on a per-pixel PCG32 stream. `layer_params` holds, per
-// sub-layer, the floor, the absolute maximum and the grains per pixel (9
-// floats; 0 grains is the noise-free limit). `curves` is
+// Exact numpy Poisson algorithms (multiplication / PTRS) on a per-pixel PCG32
+// stream. `layer_params` holds, per sub-layer, the floor, the absolute maximum
+// and the grains per pixel (9 floats; 0 grains is the noise-free limit). `curves` is
 // [x (n_samples × 3)] [1/dx (n_samples × 3)] [layers (n_samples × n_layers × 3)].
 struct GrainRng {
     unsigned int state;
@@ -858,7 +857,7 @@ __device__ unsigned int grain_next_u32(GrainRng* rng) {
 }
 
 __device__ float grain_uniform01(GrainRng* rng) {
-    return ((float)(grain_next_u32(rng) >> 8u) + 0.5f) * (1.0f / 16777216.0f);
+    return fminf(((float)(grain_next_u32(rng) >> 8u) + 0.5f) * (1.0f / 16777216.0f), 0.99999994f);
 }
 
 __device__ float grain_log_factorial(float k) {
@@ -872,8 +871,18 @@ __device__ float grain_log_factorial(float k) {
         - 1.0f / (360.0f * x * x * x);
 }
 
+__device__ float grain_log_poisson(float k, float lam, float loglam) {
+    float x = (k - lam) / lam;
+    if (lam >= 2000.0f && fabsf(x) < 0.2f) {
+        float h = x * x * (1.0f / 2.0f - x * (1.0f / 6.0f - x * (1.0f / 12.0f - x * (1.0f / 20.0f
+            - x * (1.0f / 30.0f - x * (1.0f / 42.0f - x * (1.0f / 56.0f)))))));
+        return -lam * h - 0.5f * logf(k) - 0.91893853320467274f - 1.0f / (12.0f * k);
+    }
+    return -lam + k * loglam - grain_log_factorial(k);
+}
+
 __device__ float grain_poisson(float lam, GrainRng* rng) {
-    if (lam <= 0.0f) return 0.0f;
+    if (!(lam > 0.0f)) return 0.0f;
     if (lam < 10.0f) {
         float enlam = expf(-lam);
         float x = 0.0f;
@@ -889,7 +898,7 @@ __device__ float grain_poisson(float lam, GrainRng* rng) {
     float a = -0.059f + 0.02483f * b;
     float invalpha = 1.1239f + 1.1328f / (b - 3.4f);
     float vr = 0.9277f - 3.6224f / (b - 2.0f);
-    while (true) {
+    for (int tries = 0; tries < 1000; tries++) {
         float u = grain_uniform01(rng) - 0.5f;
         float v = grain_uniform01(rng);
         float us = 0.5f - fabsf(u);
@@ -897,114 +906,9 @@ __device__ float grain_poisson(float lam, GrainRng* rng) {
         if (us >= 0.07f && v <= vr) return k;
         if (k < 0.0f || (us < 0.013f && v > us)) continue;
         float lhs = logf(v) + logf(invalpha) - logf(a / (us * us) + b);
-        float rhs = -lam + k * loglam - grain_log_factorial(k);
-        if (lhs <= rhs) return k;
+        if (lhs <= grain_log_poisson(k, lam, loglam)) return k;
     }
-}
-
-__device__ float grain_binomial_inversion(float n, float p, GrainRng* rng) {
-    float q = 1.0f - p;
-    float qn = expf(n * logf(q));
-    float np = n * p;
-    float bound = floorf(fminf(n, np + 10.0f * sqrtf(np * q + 1.0f)));
-    float x = 0.0f;
-    float px = qn;
-    float u = grain_uniform01(rng);
-    while (u > px) {
-        x += 1.0f;
-        if (x > bound) {
-            x = 0.0f;
-            px = qn;
-            u = grain_uniform01(rng);
-        } else {
-            u -= px;
-            px = ((n - x + 1.0f) * p * px) / (x * q);
-        }
-    }
-    return x;
-}
-
-__device__ float grain_stirling(float x) {
-    float x2 = x * x;
-    return (13680.0f - (462.0f - (132.0f - (99.0f - 140.0f / x2) / x2) / x2) / x2) / x / 166320.0f;
-}
-
-__device__ float grain_binomial_btpe(float n, float p, GrainRng* rng) {
-    float r = p;
-    float q = 1.0f - r;
-    float fm = n * r + r;
-    float m = floorf(fm);
-    float p1 = floorf(2.195f * sqrtf(n * r * q) - 4.6f * q) + 0.5f;
-    float xm = m + 0.5f;
-    float xl = xm - p1;
-    float xr = xm + p1;
-    float c = 0.134f + 20.5f / (15.3f + m);
-    float a1 = (fm - xl) / (fm - xl * r);
-    float laml = a1 * (1.0f + a1 / 2.0f);
-    float a2 = (xr - fm) / (xr * q);
-    float lamr = a2 * (1.0f + a2 / 2.0f);
-    float p2 = p1 * (1.0f + 2.0f * c);
-    float p3 = p2 + c / laml;
-    float p4 = p3 + c / lamr;
-    float nrq = n * r * q;
-    while (true) {
-        float u = grain_uniform01(rng) * p4;
-        float v = grain_uniform01(rng);
-        float y;
-        if (u <= p1) {
-            return floorf(xm - p1 * v + u);
-        } else if (u <= p2) {
-            float x = xl + (u - p1) / c;
-            v = v * c + 1.0f - fabsf(m - x + 0.5f) / p1;
-            if (v > 1.0f) continue;
-            y = floorf(x);
-        } else if (u <= p3) {
-            y = floorf(xl + logf(v) / laml);
-            if (y < 0.0f) continue;
-            v *= (u - p2) * laml;
-        } else {
-            y = floorf(xr - logf(v) / lamr);
-            if (y > n) continue;
-            v *= (u - p3) * lamr;
-        }
-        float k = fabsf(y - m);
-        if (k <= 20.0f || k >= nrq / 2.0f - 1.0f) {
-            float s = r / q;
-            float a = s * (n + 1.0f);
-            float f = 1.0f;
-            if (m < y) {
-                for (float i = m + 1.0f; i <= y; i += 1.0f) f *= a / i - s;
-            } else if (m > y) {
-                for (float i = y + 1.0f; i <= m; i += 1.0f) f /= a / i - s;
-            }
-            if (v > f) continue;
-            return y;
-        }
-        float rho = (k / nrq) * ((k * (k / 3.0f + 0.625f) + 0.16666666666666666f) / nrq + 0.5f);
-        float t = -k * k / (2.0f * nrq);
-        float a_log = logf(v);
-        if (a_log < t - rho) return y;
-        if (a_log > t + rho) continue;
-        float x1 = y + 1.0f;
-        float f1 = m + 1.0f;
-        float z = n - m + 1.0f;
-        float w = n - y + 1.0f;
-        float bound = xm * logf(f1 / x1) + (n - m + 0.5f) * logf(z / w) + (y - m) * logf(w * r / (x1 * q))
-            + grain_stirling(f1) + grain_stirling(z) + grain_stirling(x1) + grain_stirling(w);
-        if (a_log > bound) continue;
-        return y;
-    }
-}
-
-__device__ float grain_binomial(float n, float p, GrainRng* rng) {
-    if (n <= 0.0f) return 0.0f;
-    if (p <= 0.5f) {
-        if (p * n <= 30.0f) return grain_binomial_inversion(n, p, rng);
-        return grain_binomial_btpe(n, p, rng);
-    }
-    float q = 1.0f - p;
-    if (q * n <= 30.0f) return n - grain_binomial_inversion(n, q, rng);
-    return n - grain_binomial_btpe(n, q, rng);
+    return 0.0f;
 }
 
 __device__ float grain_layer_density(
@@ -1063,14 +967,12 @@ extern "C" __global__ void grain_layer_kernel(
         } else {
             float od_particle = dmax / npp;
             float saturation = 1.0f - p * gu[ch] * (1.0f - 1e-6f);
-            float lambda = npp / saturation;
             unsigned int seed_ch = monochrome != 0u ? 0u : ch;
             unsigned int layer_seed = seed_ch + layer * 10u + base_seed;
             GrainRng rng;
             rng.state = splitmix32_hash(layer_seed) ^ splitmix32_hash(idx);
             rng.inc = (splitmix32_hash(idx ^ 0x9e3779b9u) << 1u) | 1u;
-            float n_seeds = grain_poisson(lambda, &rng);
-            float developed = grain_binomial(n_seeds, p, &rng);
+            float developed = grain_poisson(npp * p / saturation, &rng);
             value = developed * od_particle * saturation;
         }
         out[base + ch] = accumulate != 0u ? out[base + ch] + value : value;

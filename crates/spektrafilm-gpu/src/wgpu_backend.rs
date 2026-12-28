@@ -8675,13 +8675,12 @@ mod grain_tests {
         out
     }
 
-    /// Poisson(λ) thinned by Binomial(·, p) is Poisson(λp), so on a flat
-    /// density the GPU grain has a known mean and variance. The three
-    /// channels exercise every sampler branch: Poisson multiplication (λ < 10)
-    /// and PTRS, binomial inversion, BTPE, and the p > 0.5 mirror. Catches
-    /// samplers that are wrong or a dispatch the driver silently drops.
+    /// On a flat density the GPU grain has a known mean and variance. The rates
+    /// exercise every branch of the sampler: multiplication (λ < 10), PTRS and
+    /// its form for high rates. Catches a sampler that is wrong or a dispatch
+    /// the driver silently drops.
     #[test]
-    fn grain_matches_poisson_binomial_moments() {
+    fn grain_matches_poisson_moments() {
         let Some(backend) = WgpuBackend::new() else {
             eprintln!("no GPU adapter; skipping");
             return;
@@ -8691,57 +8690,59 @@ mod grain_tests {
         let density = [0.3f32, 1.8, 1.0];
         let density_min = [0.03f32; 3];
         let density_max = [2.5f32 + 0.03; 3];
-        let npp = [4.0f32, 40.0, 400.0];
         let uniformity = [0.97f32, 0.99, 0.97];
-        // One sub-layer whose curve is the total, so it sees the density as is.
-        let gp = crate::GrainGpuParams {
-            interp_x: vec![[0.0; 3], [3.0; 3]],
-            positive: false,
-            interp_inv_dx: vec![[1.0 / 3.0; 3], [0.0; 3]],
-            curves_layers: vec![[0.0; 3], [3.0; 3]],
-            density_min_layers: vec![density_min],
-            density_max_layers: vec![density_max],
-            n_particles_per_pixel: vec![npp],
-            dye_cloud_sigma_px: vec![[0.0; 3]],
-            grain_uniformity: uniformity,
-            density_min,
-            micro_structure: None,
-            blur_px: 0.0,
-            mult_usm: None,
-            mult_usm_sums_override: None,
-            base_seed: 0,
-            monochrome: false,
-            amount: 1.0,
-            luma_grain: 0.0,
-            sparkle: 0.0,
-            sparkle_lam: 0.1,
-            clump: None,
-        };
-        let data: Vec<f32> = (0..n).flat_map(|_| density).collect();
-        let out = backend.run_grain(&ImageBuf::from_data(width, height, f32_to_scalars(data)), &gp);
-        let out: Vec<f32> = out.data.iter().map(|&v| v as f32).collect();
+        // Up to the rates of a fine-grained film in a drag preview (λ ≈ 500 000).
+        for npp in [[4.0f32, 40.0, 400.0], [3_000.0, 200_000.0, 400_000.0]] {
+            // One sub-layer whose curve is the total, so it sees the density as is.
+            let gp = crate::GrainGpuParams {
+                interp_x: vec![[0.0; 3], [3.0; 3]],
+                positive: false,
+                interp_inv_dx: vec![[1.0 / 3.0; 3], [0.0; 3]],
+                curves_layers: vec![[0.0; 3], [3.0; 3]],
+                density_min_layers: vec![density_min],
+                density_max_layers: vec![density_max],
+                n_particles_per_pixel: vec![npp],
+                dye_cloud_sigma_px: vec![[0.0; 3]],
+                grain_uniformity: uniformity,
+                density_min,
+                micro_structure: None,
+                blur_px: 0.0,
+                mult_usm: None,
+                mult_usm_sums_override: None,
+                base_seed: 0,
+                monochrome: false,
+                amount: 1.0,
+                luma_grain: 0.0,
+                sparkle: 0.0,
+                sparkle_lam: 0.1,
+                clump: None,
+            };
+            let data: Vec<f32> = (0..n).flat_map(|_| density).collect();
+            let out = backend.run_grain(&ImageBuf::from_data(width, height, f32_to_scalars(data)), &gp);
+            let out: Vec<f32> = out.data.iter().map(|&v| v as f32).collect();
 
-        for c in 0..3 {
-            let d_in = (density[c] + density_min[c]) as f64;
-            let dmax = density_max[c] as f64;
-            let p = (d_in / dmax).clamp(1e-6, 1.0 - 1e-6);
-            let sat = 1.0 - p * uniformity[c] as f64 * (1.0 - 1e-6);
-            let lambda = npp[c] as f64 / sat;
-            let od = dmax / npp[c] as f64;
-            let expected_mean = lambda * p * od * sat - density_min[c] as f64;
-            let expected_var = lambda * p * (od * sat).powi(2);
-            let values: Vec<f64> = out.iter().skip(c).step_by(3).map(|&v| v as f64).collect();
-            let mean = values.iter().sum::<f64>() / n as f64;
-            let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
-            let mean_tol = 5.0 * (expected_var / n as f64).sqrt() + 1e-5;
-            assert!(
-                (mean - expected_mean).abs() < mean_tol,
-                "channel {c}: mean {mean} vs expected {expected_mean}"
-            );
-            assert!(
-                (var / expected_var - 1.0).abs() < 0.02,
-                "channel {c}: variance {var} vs expected {expected_var}"
-            );
+            for c in 0..3 {
+                let d_in = (density[c] + density_min[c]) as f64;
+                let dmax = density_max[c] as f64;
+                let p = (d_in / dmax).clamp(1e-6, 1.0 - 1e-6);
+                let sat = 1.0 - p * uniformity[c] as f64 * (1.0 - 1e-6);
+                let lambda = npp[c] as f64 / sat;
+                let od = dmax / npp[c] as f64;
+                let expected_mean = lambda * p * od * sat - density_min[c] as f64;
+                let expected_var = lambda * p * (od * sat).powi(2);
+                let values: Vec<f64> = out.iter().skip(c).step_by(3).map(|&v| v as f64).collect();
+                let mean = values.iter().sum::<f64>() / n as f64;
+                let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+                let mean_tol = 5.0 * (expected_var / n as f64).sqrt() + 1e-5;
+                assert!(
+                    (mean - expected_mean).abs() < mean_tol,
+                    "channel {c}: mean {mean} vs expected {expected_mean}"
+                );
+                assert!(
+                    (var / expected_var - 1.0).abs() < 0.02,
+                    "channel {c}: variance {var} vs expected {expected_var}"
+                );
+            }
         }
     }
 }

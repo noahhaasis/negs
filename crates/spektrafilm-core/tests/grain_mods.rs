@@ -373,7 +373,7 @@ fn luma_grain_one_percent_does_not_reroll_uncoupled_pixels() {
     let s0 = grain::grain_settings(&film, &gp0);
     let s1 = grain::grain_settings(&film, &gp1);
 
-    // Whole-frame CPU (MT19937 hybrid)
+    // Whole-frame CPU
     let c0 = apply_grain(field.clone(), 6.0, &s0, &curves, film.is_positive(), false, false);
     let c1 = apply_grain(field.clone(), 6.0, &s1, &curves, film.is_positive(), false, false);
     let changed_cpu = c0
@@ -385,7 +385,7 @@ fn luma_grain_one_percent_does_not_reroll_uncoupled_pixels() {
     // 3 sublayers × 1% ≈ 3% of pixels touch at least one coupled sublayer.
     assert!(frac_cpu < 0.06, "CPU 0%->1% re-rolled too many pixels: {:.1}%", frac_cpu * 100.0);
 
-    // GPU (PCG hybrid)
+    // GPU
     if let Some(gpu) = WgpuBackend::new() {
         let g0 = gpu.run_grain(&field, &gpu_params(&curves, &s0, 6.0, film.is_positive(), false));
         let g1 = gpu.run_grain(&field, &gpu_params(&curves, &s1, 6.0, film.is_positive(), false));

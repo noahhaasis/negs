@@ -2628,19 +2628,6 @@
   {
     "type": "archive",
     "archive-type": "tar-gzip",
-    "url": "https://static.crates.io/crates/rand_mt/rand_mt-5.0.0.crate",
-    "sha256": "a9375873db1061df25ed185eb584cd8839196db7a43803daa0612c5ae53be5b5",
-    "dest": "cargo/vendor/rand_mt-5.0.0"
-  },
-  {
-    "type": "inline",
-    "contents": "{\"package\": \"a9375873db1061df25ed185eb584cd8839196db7a43803daa0612c5ae53be5b5\", \"files\": {}}",
-    "dest": "cargo/vendor/rand_mt-5.0.0",
-    "dest-filename": ".cargo-checksum.json"
-  },
-  {
-    "type": "archive",
-    "archive-type": "tar-gzip",
     "url": "https://static.crates.io/crates/raw-window-handle/raw-window-handle-0.6.2.crate",
     "sha256": "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539",
     "dest": "cargo/vendor/raw-window-handle-0.6.2"
