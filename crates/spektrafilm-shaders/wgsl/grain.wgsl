@@ -45,6 +45,7 @@ struct Params {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> density_cmy: array<f32>;
 // [x (n_samples × 3)] [1/dx (n_samples × 3)] [layers (n_samples × n_layers × 3)]
+// [buckets per density (3)] [low, high (BUCKETS × 3 × 2)]
 @group(0) @binding(2) var<storage, read> curves: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
@@ -173,8 +174,9 @@ fn log_poisson(k: f32, lam: f32, loglam: f32) -> f32 {
 }
 
 // numpy `rk_poisson`: multiplication of uniforms below λ = 10, Hörmann's PTRS
-// transformed rejection from 10 on. It accepts about nine of ten proposals; the
-// limit only ends the loop for a rate that is not a number.
+// transformed rejection from 10 on. It accepts about nine of ten proposals. The
+// limits only end the loops for a rate that is not a number: the host builds
+// this shader without naga's own limit (`relaxed_loop_bounding`).
 fn sample_poisson(lam: f32, rng: ptr<function, Rng>) -> f32 {
     if !(lam > 0.0) {
         return 0.0;
@@ -183,7 +185,7 @@ fn sample_poisson(lam: f32, rng: ptr<function, Rng>) -> f32 {
         let enlam = exp(-lam);
         var x = 0.0;
         var prod = 1.0;
-        loop {
+        for (var draws = 0u; draws < 1000u; draws += 1u) {
             prod *= uniform01(rng);
             if prod > enlam {
                 x += 1.0;
@@ -191,6 +193,7 @@ fn sample_poisson(lam: f32, rng: ptr<function, Rng>) -> f32 {
                 return x;
             }
         }
+        return x;
     }
     let slam = sqrt(lam);
     let loglam = log(lam);
@@ -217,8 +220,12 @@ fn sample_poisson(lam: f32, rng: ptr<function, Rng>) -> f32 {
     return 0.0;
 }
 
+// The host's `GRAIN_BUCKETS`.
+const BUCKETS: u32 = 1024u;
+
 // Upstream `fast_interp`: the end samples outside the curve, else a binary
-// search for the last sample at or below `x` (`searchsorted(side='right')`).
+// search for the last sample at or below `x` (`searchsorted(side='right')`),
+// between the samples the host found for `x`'s bucket (`grain_search_table`).
 fn layer_density(x: f32, ch: u32) -> f32 {
     let k = params.n_samples;
     let layers_base = 6u * k;
@@ -230,8 +237,11 @@ fn layer_density(x: f32, ch: u32) -> f32 {
     if x >= curves[(k - 1u) * 3u + ch] {
         return curves[layers_base + (k - 1u) * stride + off];
     }
-    var lo = 0u;
-    var hi = k - 1u;
+    let table = layers_base + k * stride;
+    let bucket = min(u32(max((x - curves[ch]) * curves[table + ch], 0.0)), BUCKETS - 1u);
+    let range = table + 3u + (bucket * 3u + ch) * 2u;
+    var lo = u32(curves[range]);
+    var hi = u32(curves[range + 1u]);
     while hi - lo > 1u {
         let mid = (lo + hi) / 2u;
         if curves[mid * 3u + ch] <= x {
