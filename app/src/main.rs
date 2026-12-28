@@ -2784,6 +2784,8 @@ fn main() {
         // (and fontconfig), whose coloured edges tint the words around the
         // photograph.
         cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
+        #[cfg(not(any(target_os = "macos", windows)))]
+        theme_gpui::warm_fonts(cx);
         bind_shortcuts(cx);
         install_menus(cx);
         cx.activate(true);

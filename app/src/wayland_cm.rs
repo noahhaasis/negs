@@ -1,14 +1,17 @@
 //! What a Wayland compositor says the main window's display is
-//! (`wp_color_management_v1`), on GPUI's own connection: GPUI 0.2.2
+//! (`wp_color_management_v1`), on GPUI's own connection: GPUI 0.3.0
 //! doesn't speak the protocol, so this binds it beside GPUI with its own
 //! event queue (wayland-backend's foreign display, the way graphics
 //! libraries share a connection).
 //!
 //! Only read, never tagged: the Vulkan driver's WSI claims the surface's
-//! one `wp_color_management_surface_v1` when GPUI makes its swapchain, and
-//! tags it sRGB (a second one is the protocol error `surface_exists`). So
-//! the compositor converts the sRGB canvas to the display, and drawing
-//! beyond sRGB would need GPUI to choose the swapchain's colour space.
+//! one `wp_color_management_surface_v1` when wgpu makes GPUI's swapchain,
+//! and tags it sRGB (a second one is the protocol error `surface_exists`).
+//! GPUI tries the adapter with a first swapchain, whose tag the driver
+//! destroys before the real one claims the surface (seen on Hyprland with
+//! NVIDIA 620). So the compositor converts the sRGB canvas to the display,
+//! and drawing beyond sRGB would need GPUI to choose the swapchain's colour
+//! space: it asks wgpu for `SurfaceColorSpace::Auto`.
 //!
 //! Everything runs on the main thread; the compositor answers
 //! `get_preferred` at once, so the round trips are short and happen only
