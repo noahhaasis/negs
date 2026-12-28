@@ -25,6 +25,13 @@ Software soft-proofing cannot override OS display brightness, OLED tone
 mapping, or uncalibrated ambient light sensors. Match screens at a steady
 brightness level using the reference chart.
 
+## Wiring status
+
+The Rust module (`crates/negs-app/src/soft_proof.rs`, 6 tests) and the Android
+soft-proof sheet (`SoftProof.kt` / `SoftProofSheet.kt` / `SoftProofTest.kt`)
+are implemented. No desktop GPUI panel is wired to `soft_proof.rs` in this PR;
+desktop integration remains follow-up work.
+
 ## Verification
 
 ```sh
