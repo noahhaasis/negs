@@ -19,7 +19,8 @@ import { createCropEditor } from "./crop-editor.js";
 import { fetchFailed } from "./engine.js";
 import { DEFAULT_SAMPLE, createSamplePicker } from "./samples.js";
 import { createPresets } from "./preset-ui.js";
-import { borderFromFile, scannerName } from "./preset-edits.js";
+import { borderFromFile } from "./preset-edits.js";
+import * as LabScan from "./lab-scan.js";
 import { LENS_PATH, RAW_WB_PATH, createSourceQueue, isRawColour, sameDevelopment, sameWb } from "./raw-wb.js";
 import { createTutorial } from "./tutorial.js";
 import { tr, lang } from "./i18n.mjs";
@@ -231,14 +232,15 @@ function chooseFilm(id, into = state) {
 function choosePaper(id, into = state) {
   into.paper = id;
   set("print_render.development_time", null, into.params);
-  // A paper takes over from a lab scanner (desktop's `choosing`).
-  if (get("lab_scan.active", into.params)) {
-    set("lab_scan.active", false, into.params);
-    set("io.scan_film", false, into.params);
-  }
+  // A paper takes over from a lab scanner and from a direct scan, on a slide
+  // too (desktop's `choosing`).
+  LabScan.printOnPaper(into.params);
 }
-// The lab scanner the edit renders with (only a preset turns one on here).
-const labScanner = () => (get("lab_scan.active") ? scannerName(get("lab_scan.scanner")) : null);
+// A choice in the paper list: a lab scanner, Raw negative or a paper.
+function chooseOutput(id, into = state) {
+  if (LabScan.isScanEntry(id)) LabScan.chooseEntry(id, into.params);
+  else choosePaper(id, into);
+}
 // Scan film directly is what's shown: a lab scanner's scan overrides it.
 const scanningFilm = () => !!get("io.scan_film") && !get("lab_scan.active");
 // A slide scans directly; a film with a target paper prints on it. Others,
@@ -247,9 +249,6 @@ function pairFilm(into = state) {
   const f = stock(into.film);
   if (!f) return;
   set("io.scan_film", f.positive, into.params);
-  // The film set Scan film directly, not you: its row shows while on and
-  // hides again with a negative film.
-  if (into === state) revealed.delete("io.scan_film");
   if (!get("lab_scan.active", into.params) && papers().some((p) => p.id === f.target_print) && into.paper !== f.target_print) {
     into.paper = f.target_print;
     set("print_render.development_time", null, into.params);
@@ -319,8 +318,21 @@ function binding(c) {
       modified: () => (c.percent ? Math.abs(border[c.border] - initial) > 1e-9 : border[c.border] !== initial),
     };
   }
+  if (c.look) {
+    // Null until changed, showing the chosen scanner's own value for the film.
+    const initial = () => LabScan.lookDefault(stock(state.film), state.params, c.look) ?? 0;
+    return {
+      get: () => get(c.path) ?? initial(),
+      set: (v) => set(c.path, v),
+      initial,
+      reset: () => set(c.path, null),
+      modified: () => get(c.path) !== null,
+    };
+  }
   return { get: () => get(c.path), set: (v) => set(c.path, v), initial: () => defaultValue(c.path), modified: () => isModified(c.path) };
 }
+// Back to its default: a nullable setting is unset rather than written.
+const restore = (b) => (b.reset ? b.reset() : b.set(b.initial()));
 
 const el = (tag, props = {}, ...children) => {
   const e = Object.assign(document.createElement(tag), props);
@@ -332,7 +344,7 @@ const el = (tag, props = {}, ...children) => {
 function resetButton(title, b, after) {
   const button = el("button", { type: "button", className: "reset", textContent: "↺", hidden: true });
   button.setAttribute("aria-label", tr("Reset {title}", { title: tr(title) }));
-  button.addEventListener("click", () => { b.set(b.initial()); after(); });
+  button.addEventListener("click", () => { restore(b); after(); });
   return button;
 }
 
@@ -342,7 +354,7 @@ const shownWhen = (when) => !when || (Array.isArray(when) ? get(when[0]) === whe
 
 // Commands the controls' `action` buttons run, with whether each may run now.
 const actions = {
-  balancePrint: { run: balancePrint, busy: () => balancing, busyLabel: "Balancing…", enabled: () => !balancing && !!host && !get("io.scan_film") },
+  balancePrint: { run: balancePrint, busy: () => balancing, busyLabel: "Balancing…", enabled: () => !balancing && !!host && !get("io.scan_film") && !get("lab_scan.active") },
 };
 
 // The (i) beside a control: its tooltip in a bubble, on click or tap, since
@@ -520,7 +532,7 @@ function buildRow(c) {
   range.setAttribute("aria-label", tr(c.label));
   range.addEventListener("input", () => { b.set(snap(Number(range.value), c)); changed("interactive"); });
   range.addEventListener("change", () => { b.set(snap(Number(range.value), c)); changed("settled"); });
-  const resetToInitial = () => { b.set(b.initial()); changed("settled"); };
+  const resetToInitial = () => { restore(b); changed("settled"); };
   title.addEventListener("dblclick", resetToInitial);
   // Double-click or Option/Alt-click on the slider resets it, as in
   // Lightroom (macOS ResettableSlider). A double-click's first click still
@@ -536,7 +548,8 @@ function buildRow(c) {
     }, { capture: true });
   }
   value.addEventListener("click", () => {
-    const field = el("input", { className: "value-field", inputMode: "decimal", value: formatValue(b.get(), c.step) });
+    const shown = formatValue(b.get(), c.step);
+    const field = el("input", { className: "value-field", inputMode: "decimal", value: shown });
     field.setAttribute("aria-label", tr(c.label));
     // Return, Tab and clicking elsewhere commit; Escape discards the typing.
     // Not through blur alone: removing a focused field doesn't fire it.
@@ -546,7 +559,9 @@ function buildRow(c) {
       done = true;
       const typed = Number(field.value.replace(",", "."));
       field.replaceWith(value);
-      if (commit && field.value.trim() && Number.isFinite(typed)) { b.set(snap(typed, c)); changed("settled"); }
+      // Left as it was shown, nothing is written: a preset's value between
+      // the steps stays as it is.
+      if (commit && field.value !== shown && field.value.trim() && Number.isFinite(typed)) { b.set(snap(typed, c)); changed("settled"); }
     };
     field.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") finish(true);
@@ -568,6 +583,12 @@ function buildRow(c) {
     reset.hidden = !b.modified();
     reset.title = tr("Reset to {value}", { value: formatValue(b.initial(), c.step) });
     row.classList.toggle("changed", b.modified());
+    if (c.needsSaturation) {
+      const off = !LabScan.saturationBoosted(stock(state.film), state.params);
+      range.disabled = off;
+      value.disabled = off;
+      row.classList.toggle("off", off);
+    }
     if (c.vignette === "shape") {
       const off = Math.abs(get("vignette.amount") ?? 0) < 1e-6;
       range.disabled = off;
@@ -850,6 +871,15 @@ function buildControls() {
           controls.disabled = !sw.checked;
         });
         summary.append(sw);
+        // A lab scanner skips it; after the switch's sync, which it overrides.
+        if (group.labSkips) {
+          syncs.push(() => {
+            const skipped = !!get("lab_scan.active");
+            details.classList.toggle("skipped", skipped);
+            sw.disabled = skipped;
+            if (skipped) controls.disabled = true;
+          });
+        }
       }
       if (group.colorFilter) {
         // On brings back the last glass chosen, off takes it away (macOS
@@ -880,21 +910,39 @@ function buildControls() {
       const footer = el("p", { className: "hint footer", textContent: tr(section.footer) });
       body.append(footer);
       syncs.push(() => {
-        body.disabled = get("io.scan_film");
+        // Skipped whenever the film is scanned, by a lab scanner too.
+        body.disabled = !!(get("io.scan_film") || get("lab_scan.active"));
         footer.hidden = !body.disabled;
       });
     } else if (section.footer) {
       body.append(el("p", { className: "hint footer", textContent: tr(section.footer) }));
     }
+    if (section.labFooter) {
+      const footer = el("p", { className: "hint footer", textContent: tr(section.labFooter) });
+      body.append(footer);
+      syncs.push(() => { footer.hidden = !get("lab_scan.active"); });
+    }
     $(pane === "lab" ? "sections" : `${pane}-sections`).append(body);
-    if (lab) {
+    if (section.labScan) {
+      // Only while a lab scanner is chosen, whatever Advanced controls says.
+      syncs.push(() => {
+        const on = !!get("lab_scan.active");
+        body.classList.toggle("tucked", !on);
+        // Its tab's sections keep their titles only while there are two.
+        for (const s of $("sections").querySelectorAll(`.section[data-tab="${body.dataset.tab}"]`)) s.classList.toggle("titled", on);
+      });
+    } else if (lab) {
       tuck(body, () => parts.some((shown) => shown()));
+    }
+    // One per tab, after its last section.
+    if (lab && SECTIONS.findLast((s) => sectionId(s) === sectionId(section)) === section) {
       $("sections").append(advancedHint(sectionId(section)));
     }
   }
   $("sections").append(advancedHint(null));
-  // Scan film directly, beside the stocks: few photographs want it.
-  tuck($("scan-film").closest("label"), () => changedShows("io.scan_film", get("io.scan_film")));
+  // Scan film directly, beside the stocks, for slides: the other films have
+  // Raw negative in the paper list.
+  syncs.push(() => { $("scan-film").closest("label").hidden = !stock(state.film)?.positive; });
 }
 
 // Desktop's Prep | Lab | Output switch (macOS AdjustmentInspector): which
@@ -941,6 +989,8 @@ const unlistedFilms = () => films().filter((s) => !listsFilm(s) && s.id !== stat
 const listsPaper = (s) => showNegsBuilt || s.negs_built !== true;
 const listedPapers = () => papers().filter((s) => listsPaper(s) || s.id === state.paper);
 const unlistedPapers = () => papers().filter((s) => !listsPaper(s) && s.id !== state.paper).map((s) => s.id);
+// What the Paper grid leaves out: those, and a slide's Raw negative.
+const hiddenPapers = () => [...unlistedPapers(), ...(stock(state.film)?.positive ? [LabScan.RAW_NEGATIVE] : [])];
 function filmGroups(all = false) {
   const cinemaPrints = new Set(papers().filter(isMotionPicturePrint).map((p) => p.id));
   const stocks = all ? films : listedFilms;
@@ -974,13 +1024,22 @@ function fillFavorites(which) {
   if (which === "film") select.value = state.film;
   else showPaper();
 }
-// Under a lab scanner the Paper menu names it, not a paper, as desktop's
-// does, so that any paper can be chosen, the one before it too.
+// The Paper menu's lab scanners, before the favourites, and what's selected:
+// a scanner or Raw negative rather than a paper, so that any paper can be
+// chosen, the one before it too. A slide scanned directly is none of them.
 function showPaper() {
-  const select = $("paper"), scanner = labScanner();
-  select.querySelector("option.scanner")?.remove();
-  if (scanner !== null) select.prepend(Object.assign(new Option(scanner, ""), { className: "scanner", disabled: true }));
-  select.value = scanner === null ? state.paper : "";
+  const select = $("paper"), film = stock(state.film);
+  const selected = LabScan.selectedEntry(state, film);
+  const group = select.querySelector("optgroup.scanners")
+    ?? Object.assign(document.createElement("optgroup"), { label: tr("Lab Scanners"), className: "scanners" });
+  group.replaceChildren(...LabScan.entries(film).map((e) => new Option(
+    e.id === selected && LabScan.labScanning(state.params) ? LabScan.scannerLabel(state.params) : e.name, e.id)));
+  if (select.firstElementChild !== group) select.prepend(group);
+  select.querySelector("option.direct")?.remove();
+  if (selected === null) {
+    select.prepend(Object.assign(new Option(tr("Direct slide scan"), ""), { className: "direct", disabled: true, hidden: true }));
+  }
+  select.value = selected ?? "";
 }
 
 // The Film menu again, after Settings › Fotufilm films or a film change
@@ -998,14 +1057,16 @@ function refillFilms() {
 }
 let paperMenuListed = "";
 function refillPapers() {
-  const listed = listedPapers().map((s) => s.id).join();
+  // A slide has no Raw negative.
+  const listed = `${listedPapers().map((s) => s.id).join()} ${!!stock(state.film)?.positive}`;
   if (listed === paperMenuListed) return;
   paperMenuListed = listed;
   const select = $("paper");
   for (const og of [...select.querySelectorAll("optgroup")]) og.remove();
   fillGroups(select, paperGroups());
   fillFavorites("paper");
-  folds?.paper.hide(unlistedPapers());
+  showPaper();
+  folds?.paper.hide(hiddenPapers());
 }
 function fillGroups(select, groups) {
   for (const g of groups) {
@@ -2005,7 +2066,7 @@ let lastSolve = null;  // how long the last took: { solveMs, totalMs, ev }
 // developed photograph is, except the brightness edits that are the user's
 // own (Prep, and the enlarger's print exposure) and settings that can't
 // change it. A change re-solves the match; Prep edits never do.
-const MATCH_IGNORES = ["prep", "enlarger.print_exposure", "post", "vignette", "film_render.grain", "io.rotate_cw", "io.crop",
+const MATCH_IGNORES = ["prep", "enlarger.print_exposure", "lab_scan.keys", "post", "vignette", "film_render.grain", "io.rotate_cw", "io.crop",
   "io.crop_center", "io.crop_size", "io.output_color_space", "io.output_cctf_encoding", "settings.serial_grain"];
 function matchInputs() {
   const p = structuredClone(state.params);
@@ -2172,28 +2233,30 @@ function buildPreviews() {
   // One grid open at a time: opening one folds the other (and a remembered
   // pair opens on the film's).
   if (opened.film && opened.paper) opened.paper = false;
-  folds = { film: fold("film", "Film", filmGroups(true), chooseFilm, "Search films"), paper: fold("paper", "Paper", paperGroups(true), choosePaper) };
+  const scanners = { title: "Lab Scanners", pinned: true, stocks: LabScan.entries(null) };
+  folds = { film: fold("film", "Film", filmGroups(true), chooseFilm, "Search films"), paper: fold("paper", "Paper", [scanners, ...paperGroups(true)], chooseOutput) };
   for (const [one, other] of [[folds.film, folds.paper], [folds.paper, folds.film]]) {
     one.root.addEventListener("toggle", () => { if (one.root.open) other.root.open = false; });
   }
   folds.film.root.querySelector(".stock-title").after(info("Film", Help.FILM));
   folds.paper.root.querySelector(".stock-title").after(info("Paper", Help.PAPER));
   folds.film.hide(unlistedFilms());
-  folds.paper.hide(unlistedPapers());
+  folds.paper.hide(hiddenPapers());
   $("film").closest("label").after(folds.film.root);
   $("paper-row").after(folds.paper.root);
   $("previews").addEventListener("change", () => setPreviews($("previews").checked));
   syncs.push(() => {
-    // Scanned film isn't printed: no paper. Until a photograph is open the
-    // tiles would be blank, so the menus show.
+    // Until a photograph is open the tiles would be blank, so the menus show.
+    // The paper list stays while the film is scanned: it has the scanners.
     const tiles = previewsOn && !!photo;
     $("film").closest("label").hidden = tiles;
-    $("paper-row").hidden = tiles || scanningFilm();
+    $("paper-row").hidden = tiles;
     folds.film.root.hidden = !tiles;
-    folds.paper.root.hidden = !tiles || scanningFilm();
+    folds.paper.root.hidden = !tiles;
     folds.film.select(state.film);
-    const scanner = labScanner();
-    folds.paper.select(scanner === null ? state.paper : null, scanner);
+    const selected = LabScan.selectedEntry(state, stock(state.film));
+    folds.paper.select(selected, LabScan.labScanning(state.params) ? LabScan.scannerLabel(state.params)
+      : selected === null ? tr("Direct slide scan") : "");
     $("previews").checked = previewsOn;
     refreshPreviews();
   });
@@ -2315,7 +2378,7 @@ $("lang").addEventListener("change", () => {
 // What tile `id` of `which` renders: the edit with that stock chosen.
 function tileRequest(which, id) {
   const into = { film: state.film, paper: state.paper, params: structuredClone(state.params) };
-  (which === "film" ? chooseFilm : choosePaper)(id, into);
+  (which === "film" ? chooseFilm : chooseOutput)(id, into);
   const request = { film: into.film, paper: into.paper, params: JSON.stringify({ ...into.params, io: { ...into.params.io, rotate_cw: 0 } }) };
   return { ...request, key: JSON.stringify([request, crop, rotation()]) };
 }
@@ -3336,7 +3399,7 @@ globalThis.negs = {
 
 syncs.push(fetchBorderTexture);
 $("film").addEventListener("change", () => { chooseFilm(stockValue($("film").value)); sync(); schedule("settled"); });
-$("paper").addEventListener("change", () => { choosePaper(stockValue($("paper").value)); sync(); schedule("settled"); });
+$("paper").addEventListener("change", () => { chooseOutput(stockValue($("paper").value)); sync(); schedule("settled"); });
 $("reset").addEventListener("click", () => { resetAdjustments(); forgetRevealed(); schedule("settled"); });
 $("scan-film").addEventListener("change", () => {
   set("io.scan_film", $("scan-film").checked);

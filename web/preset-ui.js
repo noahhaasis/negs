@@ -8,8 +8,9 @@ import { MAX_FILE_BYTES, LinkError, decodeLink, encodeLink, linkUrl, linkValue, 
 import { tr } from "./i18n.mjs";
 import {
   canOpen, canSave, exportArguments, groupTick, groupValue, hasRest, holdsSummary, presetChoice, rememberedGroups, setAll,
-  toggleGroup, toggleRest, toggleRow,
+  scannerName, toggleGroup, toggleRest, toggleRow,
 } from "./preset-edits.js";
+import { labScanning, lutName, scannerId } from "./lab-scan.js";
 
 export function createPresets(app) {
   const $ = (id) => document.getElementById(id);
@@ -179,7 +180,7 @@ export function createPresets(app) {
   async function exportLut() {
     if (!ready() || lutting) return;
     const { film, paper, params } = app.state();
-    const filename = `${film}_${params.io?.scan_film ? "direct_scan" : paper}.cube`;
+    const filename = lutName(film, paper, params);
     lutting = true;
     sync();
     app.message(tr("Exporting LUT…"));
@@ -490,7 +491,9 @@ export function createPresets(app) {
       return [holds, tr("keeps the photo’s film")].filter(Boolean).join("\n");
     }
     if (includes && !includes.paper) return `${film}\n${tr("keeps the photo’s paper")}`;
-    return JSON.parse(r.params).io.scan_film ? tr("{film} · scanned directly", { film }) : `${film} · ${paper}`;
+    const params = JSON.parse(r.params);
+    if (labScanning(params)) return `${film} · ${scannerName(scannerId(params))}`;
+    return params.io.scan_film ? tr("{film} · scanned directly", { film }) : `${film} · ${paper}`;
   }
   function showIncoming({ loading = false, name = "", stocks = "", problem = null }) {
     $("incoming-preset").hidden = !!problem;

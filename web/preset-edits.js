@@ -5,8 +5,8 @@
 // Node can test it. The groups and their params paths are the catalog's
 // (`preset_groups`, `preset_joined`, `preset_not_from_negative`).
 //
-// A setting with no control here (the lab scanner and its settings, CAT16,
-// anything else a preset file set) is a row marked `hidden`, so that
+// A setting with no control here (CAT16, a scanner's tints, anything else a
+// preset file set) is a row marked `hidden`, so that
 // "Everything else, at its default" never saves it unseen. One that does
 // nothing on this photograph has no row: the exporter saves its default.
 import { PREP_SECTIONS, SECTIONS, OUTPUT_SECTIONS, COLOR_FILTERS, formatValue, optionTitle } from "./controls.js";
@@ -183,7 +183,9 @@ function webControls() {
     const title = group ? `${tr(group.title)} · ${tr(control.label)}` : tr(control.label);
     out.push({ path: control.path, title, control });
   };
-  for (const section of [...PREP_SECTIONS, ...SECTIONS, ...OUTPUT_SECTIONS]) {
+  // The Lab Scanner section's rows have desktop's names and order
+  // (`labScanTitles`).
+  for (const section of [...PREP_SECTIONS, ...SECTIONS, ...OUTPUT_SECTIONS].filter((s) => !s.labScan)) {
     if (section.title === "Film") out.push({ path: FILM_DEVELOPMENT });
     if (section.print) out.push({ path: PRINT_DEVELOPMENT });
     for (const control of section.controls ?? []) add(control, section.title === "Vignette" ? section : null);
@@ -228,13 +230,17 @@ function rowsOf(catalog, stock, params) {
     return control ? controlValue(control, current, catalog) : plain(current);
   };
 
-  // What has a control, then what hasn't: the lab scanner's in desktop's
-  // order, the rest in the catalog's.
+  // The controls, then the lab scanner's in desktop's order, then what has no
+  // control, in the catalog's.
   const candidates = controls.map((c) => ({ ...c, hidden: false }));
   const shown = new Set(controls.map((c) => c.path));
   const hidden = (path, title) => candidates.push({ path, title: title ?? desktopTitle(path) ?? fallbackTitle(path, modules), hidden: true });
   const lab = labScanTitles();
-  for (const [path, title] of lab) if (carried.includes(path) && !shown.has(path)) hidden(path, title);
+  const labControls = new Map(SECTIONS.filter((s) => s.labScan)
+    .flatMap((s) => [...s.controls, ...s.groups.flatMap((g) => g.controls)]).map((c) => [c.path, c]));
+  for (const [path, title] of lab) {
+    if (carried.includes(path)) candidates.push({ path, title, control: labControls.get(path), hidden: !labControls.has(path) });
+  }
   for (const path of carried) {
     if (shown.has(path) || lab.some(([p]) => p === path)) continue;
     // An array whose elements have controls: the others by element.
@@ -371,10 +377,10 @@ export function presetChoice({ catalog, film, paper, params, border, remembered 
       remembered: Array.isArray(remembered) ? remembered.includes(id) : onAtFirst(id),
     };
     if (id === "film") {
-      const row = (title, value, paths, hidden) => ({ group: id, entry: "", paths, title, value, hidden, ticked: false });
+      const row = (title, value, paths) => ({ group: id, entry: "", paths, title, value, hidden: false, ticked: false });
       group.rows = [
-        row(tr("Film"), name(film), [], false),
-        row(tr("Paper"), shownOn ?? tr("not printed"), ["io.scan_film", "lab_scan.active", "lab_scan.scanner"], scanner !== null),
+        row(tr("Film"), name(film), []),
+        row(tr("Paper"), shownOn ?? tr("not printed"), ["io.scan_film", "lab_scan.active", "lab_scan.scanner"]),
       ];
       group.summary = shownOn === null
         ? tr("{film}, not printed", { film: name(film) })

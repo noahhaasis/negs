@@ -231,6 +231,7 @@ test("settings without a control are marked rows, never left out", () => {
     "lab_scan.scanner": "noritsu",
     "lab_scan.keys.c": 2,
     "lab_scan.tuning.gamma": 1.3,
+    "lab_scan.tuning.shadow_tint": [0.1, 0, -0.1],
     "lab_scan.auto": "color",
     "settings.use_cat16": false,
     "settings.spectral_gaussian_blur": 0.3,
@@ -245,9 +246,7 @@ test("settings without a control are marked rows, never left out", () => {
   });
   const found = rows(params);
   assert.deepEqual(found.filter((r) => r.hidden).map((r) => [r.group, r.title, r.value]), [
-    ["scan", "Cyan key", "2"],
-    ["scan", "Auto balance", "Color"],
-    ["scan", "Scanner gamma", "1.3"],
+    ["scan", "Shadow tint", "0.1 / 0 / -0.1"],
     ["lab", "DIR Couplers · Gamma interlayer g to rb", "0.11 / 0.22"],
     ["lab", "DIR Couplers · Langmuir donor k rgb", "∞ / 0.37 / ∞"],
     ["lab", "Grain · Minimum density", "0.05 / 0.06 / 0.07"],
@@ -257,11 +256,14 @@ test("settings without a control are marked rows, never left out", () => {
     ["scan", "Color Management · Spectral gaussian blur", "0.3"],
     ["scan", "Color Management · CAT16 adaptation", "Off"],
   ]);
-  // The print's glare has a control. The film's glare isn't in a file: no row.
-  assert.deepEqual(found.filter((r) => !r.hidden).map((r) => r.title), ["Glare · Amount"]);
+  // The print's glare and the Lab Scanner section's settings have controls, the
+  // latter under desktop's names. The film's glare isn't in a file: no row.
+  assert.deepEqual(found.filter((r) => !r.hidden).map((r) => [r.title, r.value]), [
+    ["Glare · Amount", "0.05"], ["Cyan key", "+2"], ["Auto balance", "Density + Colour"], ["Scanner gamma", "1.3"],
+  ]);
   // The lab scanner goes with the paper, and is named there.
   const film = group(choose(params), "film");
-  assert.deepEqual([film.rows[1].value, film.rows[1].hidden, groupValue(film)], ["Noritsu", true, "Kodak Portra 400 on Noritsu"]);
+  assert.deepEqual([film.rows[1].value, film.rows[1].hidden, groupValue(film)], ["Noritsu", false, "Kodak Portra 400 on Noritsu"]);
 });
 
 // The engine's groups say what a preset carries: each path, changed, shows.

@@ -196,6 +196,8 @@
   summary .switch { margin-left: auto; }
   .controls { display: grid; gap: 12px; padding: 4px 14px 14px 32px; }
   .controls:disabled .ctl { opacity: .45; }
+  /* A group the lab scanner skips (app.js). */
+  details.skipped > summary { opacity: .45; }
   .ctl[hidden] { display: none; }
   .ctl .head, .ctl > label { display: flex; flex: 1; align-items: center; gap: 6px; color: var(--muted); }
   .ctl .head .label, .ctl > label > span { margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

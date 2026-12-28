@@ -10,8 +10,9 @@ const el = (tag, props = {}, ...children) => {
   return e;
 };
 
-// `groups`: [{ title, stocks: [{ id, name }] }]. `choose(id)` is the menu's
-// choice. `shown()` says which tiles are on screen changed (the viewport's
+// `groups`: [{ title, stocks: [{ id, name }] }]; a `pinned` group comes before
+// the favourites and has no stars (the paper list's lab scanners). `choose(id)`
+// is the menu's choice. `shown()` says which tiles are on screen changed (the viewport's
 // observer, which the panel's scroll clips). `starred`: the favourite ids in
 // the order starred (macOS Previews.favoriteFilms), which `starredChanged`
 // hears of. The favourites come first, untitled, and each stays in its group
@@ -38,16 +39,17 @@ export function foldout(title, groups, choose, shown, open = false, starred = []
   let hidden = new Set();
   const anyFavorite = () => favorites.some((id) => tiles.has(id) && !hidden.has(id));
   // A tile's cell: the button that chooses, and the star over its corner,
-  // outside it so a click stars rather than chooses.
+  // outside it so a click stars rather than chooses. Pinned tiles have none.
   const cell = (tile) => {
     const canvas = el("canvas", { className: "stock-thumb", width: 3, height: 2 });
     const button = el("button", { type: "button", className: "stock-tile blank", title: tile.name }, canvas, el("span", { textContent: tile.name }));
     button.dataset.id = tile.id;
     button.addEventListener("click", () => choose(tile.id));
-    const star = el("button", { type: "button", className: "stock-star" });
-    star.addEventListener("click", () => toggle(tile.id));
+    const star = tile.pinned ? null : el("button", { type: "button", className: "stock-star" });
+    star?.addEventListener("click", () => toggle(tile.id));
     observer.observe(button);
-    return { root: el("div", { className: "stock-cell" }, button, star), button, canvas, star };
+    const root = el("div", { className: "stock-cell" }, button, ...(star ? [star] : []));
+    return { root, button, canvas, star };
   };
   const sections = [];
   for (const g of groups) {
@@ -57,21 +59,35 @@ export function foldout(title, groups, choose, shown, open = false, starred = []
     for (const s of g.stocks) {
       // key: what the picture shows; photo: whose; failed: the key it failed at.
       // text: what a search looks in (macOS StockGroup.matching).
-      const tile = { id: s.id, name: s.name, key: null, photo: null, failed: null, copy: null,
+      const tile = { id: s.id, name: s.name, pinned: !!g.pinned, key: null, photo: null, failed: null, copy: null,
         text: `${s.name} ${s.id.replaceAll("_", " ")} ${g.title} ${tr(g.title)}`.toLocaleLowerCase() };
       Object.assign(tile, cell(tile));
       grid.append(tile.root);
       tiles.set(s.id, tile);
       section.tiles.push(tile);
     }
+    section.pinned = !!g.pinned;
     sections.push(section);
     body.append(heading, grid);
   }
   const favoriteGrid = el("div", { className: "stock-grid stock-favorites" });
   body.prepend(favoriteGrid);
+  // The favourites are untitled where they lead the grid; under a pinned
+  // group they need a heading to tell the two apart.
+  const pinned = sections.filter((s) => s.pinned);
+  const favoriteHeading = pinned.length ? el("h3", { textContent: tr("Favorites") }) : null;
+  if (favoriteHeading) {
+    favoriteGrid.before(favoriteHeading);
+    body.prepend(...pinned.flatMap((s) => [s.heading, s.grid]));
+  }
+  const showFavorites = (on) => {
+    favoriteGrid.hidden = !on;
+    if (favoriteHeading) favoriteHeading.hidden = !on;
+  };
 
   const markStars = () => {
     for (const t of tiles.values()) {
+      if (t.pinned) continue;
       const on = favorites.includes(t.id);
       for (const view of [t, t.copy].filter(Boolean)) {
         view.root.classList.toggle("favorite", on);
@@ -103,7 +119,7 @@ export function foldout(title, groups, choose, shown, open = false, starred = []
       t.copy.root.hidden = hidden.has(id);
       favoriteGrid.append(t.copy.root);
     }
-    favoriteGrid.hidden = !anyFavorite() || !!query.trim();
+    showFavorites(anyFavorite() && !query.trim());
     markStars();
   };
   const toggle = (id) => {
@@ -145,7 +161,7 @@ export function foldout(title, groups, choose, shown, open = false, starred = []
       for (const t of s.tiles) t.root.hidden = !hits.has(t);
       s.heading.hidden = s.grid.hidden = !s.tiles.some((t) => hits.has(t));
     }
-    favoriteGrid.hidden = searching || !anyFavorite();
+    showFavorites(!searching && anyFavorite());
     empty.hidden = !searching || hits.size > 0;
     empty.textContent = tr("No {what} match “{query}”", { what: tr(`${title.toLowerCase()}s`), query: query.trim() });
     if (searching) body.scrollTop = 0; else center();
@@ -172,13 +188,13 @@ export function foldout(title, groups, choose, shown, open = false, starred = []
   return {
     root: details,
     tiles,
-    // The tiles the scroll shows (or nearly), favourites first, then in
-    // grid order; none while folded or hidden.
+    // The tiles the scroll shows (or nearly), pinned and favourites first,
+    // then in grid order; none while folded or hidden.
     onScreen: () => {
       if (!details.open || !details.isConnected) return [];
       const on = (t) => !hidden.has(t.id) && (visible.has(t.button) || (t.copy && visible.has(t.copy.button)));
-      const first = favorites.map((id) => tiles.get(id)).filter((t) => t && on(t));
-      return [...first, ...[...tiles.values()].filter((t) => on(t) && !favorites.includes(t.id))];
+      const first = [...[...tiles.values()].filter((t) => t.pinned), ...favorites.map((id) => tiles.get(id))].filter((t) => t && on(t));
+      return [...first, ...[...tiles.values()].filter((t) => on(t) && !first.includes(t))];
     },
     favorites: () => favorites.filter((id) => tiles.has(id)),
     // Leaves `ids` out of the grid and its search; the others come back.
@@ -187,9 +203,10 @@ export function foldout(title, groups, choose, shown, open = false, starred = []
       layOut();
       filter(query);
     },
-    // `other`: what stands in the heading when `id` is none of the tiles.
-    select(id, other = "") {
-      current.textContent = tiles.get(id)?.name ?? other;
+    // `label`: what stands in the heading instead of `id`'s name, or when
+    // `id` is none of the tiles.
+    select(id, label = "") {
+      current.textContent = label || (tiles.get(id)?.name ?? "");
       for (const t of tiles.values()) for (const view of [t, t.copy].filter(Boolean)) view.button.classList.toggle("selected", t.id === id);
       if (id !== selected) { selected = id; center(); }
     },
