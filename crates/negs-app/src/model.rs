@@ -2421,6 +2421,7 @@ impl Model {
         // Its folder's library opens it, saving the one before: the edits
         // come from its sidecar, as a restored session's do.
         let (path, session) = self.library_opening(path, session);
+        self.leave_stale_compare();
         if let (Some(kept), Some((key, loose))) = (kept, left.and_then(|item| self.kept_key(&item))) {
             // In memory as it is until it's been made smaller: going straight
             // back shows it at once.

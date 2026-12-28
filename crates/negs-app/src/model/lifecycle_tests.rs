@@ -2377,6 +2377,60 @@ lifecycle_test! {
 }
 
 lifecycle_test! {
+    /// A comparison ends when a photograph outside it opens, or one of its
+    /// two is deleted; clicking or stepping within it doesn't end it.
+    fn a_comparison_ends_with_its_photographs() {
+        use crate::compare::Origin;
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-compare-ends-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(480, 320, image::imageops::FilterType::Triangle);
+        for name in ["a", "b", "c", "d"] {
+            small.save(dir.join(format!("{name}.png"))).unwrap();
+        }
+        h.model().shelf.enabled = true;
+        h.open(&dir.join("a.png"));
+        h.idle();
+        let items = h.model().shown_items();
+        assert_eq!(items.len(), 4);
+        h.edit(|m| m.compare(items[0].clone(), items[1].clone(), Origin::Grid));
+        h.idle();
+        h.edit(|m| m.activate_compared(false));
+        h.idle();
+        assert!(h.model().comparison().is_some() && h.model().library_item().as_ref() == Some(&items[1]));
+        h.edit(|m| m.step_compared(1));
+        h.idle();
+        assert!(h.model().comparison().is_some() && h.model().library_item().as_ref() == Some(&items[2]));
+        // Another photograph opened.
+        h.edit(|m| m.open_item(items[3].clone()));
+        h.idle();
+        assert!(h.model().comparison().is_none(), "D isn't in it");
+        assert_eq!(h.model().library_item().as_ref(), Some(&items[3]));
+        // The one that isn't open deleted, then the open one.
+        for gone in [1, 0] {
+            h.edit(|m| m.compare(items[gone].clone(), items[3].clone(), Origin::Photo));
+            h.idle();
+            assert!(h.model().comparison().is_some());
+            if gone == 0 {
+                h.edit(|m| m.activate_compared(true));
+                h.idle();
+            }
+            h.edit(|m| {
+                let (plan, ..) = m.delete_question(&[items[gone].clone()]).expect("a plan");
+                m.delete_photos(plan);
+            });
+            h.idle();
+            assert!(!h.model().shown_items().contains(&items[gone]), "deleted: {:?}", h.errors);
+            assert!(h.model().comparison().is_none(), "one of the two is gone");
+        }
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
     /// Noah's stale pair: A and B compared, then C and D, and one side
     /// showed A until C developed. Each side shows only its own photograph,
     /// from the first moment (its stand-in) to its develop, and the edited

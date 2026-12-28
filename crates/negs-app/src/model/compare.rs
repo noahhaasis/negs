@@ -359,6 +359,21 @@ impl Model {
         self.mark(dirty::LAYOUT | dirty::CANVAS | dirty::CHROME | dirty::STATUS | dirty::COMPARE);
     }
 
+    /// Leaves a comparison that no longer holds: another photograph was
+    /// opened than the one it edits, or one of its two is gone (deleted).
+    pub(super) fn leave_stale_compare(&mut self) {
+        let Some(c) = self.comparison() else { return };
+        let holds = self.source.is_some()
+            && self.library_item().as_ref() == Some(c.edited())
+            && self.shelf.library.as_ref().is_some_and(|library| {
+                let items = library.items();
+                items.contains(c.first.item()) && items.contains(c.second.item())
+            });
+        if !holds {
+            self.leave_compare();
+        }
+    }
+
     /// S: side by side ↔ slider.
     pub fn set_compare_layout(&mut self, layout: Layout) {
         if let Some(c) = &mut self.compare.comparison {

@@ -698,6 +698,7 @@ impl Model {
                 None => self.close_photograph(),
             }
         }
+        self.leave_stale_compare();
         self.mark(dirty::STRIP | dirty::CHROME);
     }
 
