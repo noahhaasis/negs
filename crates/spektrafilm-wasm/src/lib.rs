@@ -1546,7 +1546,7 @@ async fn render(
         let mut state = state.borrow_mut();
         if !state.backend.is_gpu() {
             let (width, height) = state.size_at(max_dim).ok_or_else(|| JsError::new("no image loaded"))?;
-            // The exact CPU convolution keeps three complex FFT planes
+            // The exact CPU convolution keeps about two buffers of this size
             // alive, plus the PSF, RGB images, and decoded source. Leave
             // room for those in wasm32's 4 GiB address space. The iPad
             // reproduction requested a 2.7 GiB Vec (itself > isize::MAX).
