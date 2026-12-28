@@ -733,9 +733,10 @@ impl NegsApp {
         self.model.show_tone_graph(tone_graph_visible);
         let _ = self.model.pump_previews();
 
-        // The first developed picture is up: the strip's thumbnails (which
-        // waited, so as not to slow it) may develop now.
-        if self.model.image.is_some() && !self.model.first_render_shown {
+        // The first developed picture is up (or the camera's, without a film):
+        // the strip's thumbnails (which waited, so as not to slow it) may
+        // develop now.
+        if (self.model.image.is_some() || self.model.shows_camera_picture()) && !self.model.first_render_shown {
             self.model.first_render_shown = true;
             self.model.dirty |= negs_app::model::dirty::STRIP;
             self.startup.stamp("first_image_scene");
@@ -891,7 +892,7 @@ impl NegsApp {
     /// H: the healing brush in the hand, or put down again; B the same for
     /// dodging and burning. One of them in hand, the other's key swaps.
     fn retouch_tool(&mut self, tab: negs_app::model::retouch::RetouchTab, cx: &mut Context<Self>) {
-        if !self.model.can_heal() || self.model.cropping() || self.grid.covers() {
+        if !self.model.can_heal() || self.model.state.undeveloped || self.model.cropping() || self.grid.covers() {
             return;
         }
         let held = retouch_view::in_hand(self) && self.model.retouch_tab() == tab;

@@ -1,12 +1,13 @@
 //! The first-run welcome card (ticket 56, canvas R32 artboard A): theme,
-//! sheet and the two optional film families, shown once to everyone, new
+//! sheet, whether new photographs start with a film (round 42, option B)
+//! and the two optional film families, shown once to everyone, new
 //! users and people updating alike (`Preferences::welcome_seen`). Each
 //! control applies at once through the setters Settings uses, so the window
 //! behind the card is the preview and closing has nothing left to commit.
 //! Closing it any way (Start developing, Return, Esc, quitting) marks it seen.
 //!
 //! It lies over the window below the title band, which dims, 620 wide; on a
-//! short window its three sections scroll between the fixed header and
+//! short window its four sections scroll between the fixed header and
 //! footer. Alerts asked meanwhile wait until it closes.
 //!
 //! "See all N ›" under each film family opens the film list (artboard A2):
@@ -36,6 +37,8 @@ enum Group {
     Themes,
     /// The eight sheets: one stop, ← →.
     Sheets,
+    /// New photographs on a film or without: one stop, ← →.
+    NewPhotos,
     NegsBuilt,
     /// "See all N ›" under the Negs-built films.
     NegsList,
@@ -51,9 +54,10 @@ enum Group {
 }
 
 impl Group {
-    const ALL: [Group; 10] = [
+    const ALL: [Group; 11] = [
         Group::Themes,
         Group::Sheets,
+        Group::NewPhotos,
         Group::NegsBuilt,
         Group::NegsList,
         Group::Fotufilm,
@@ -263,6 +267,7 @@ fn step(app: &mut NegsApp, group: Group, by: isize, window: &mut Window, cx: &mu
                 app.choose_sheet(to, cx);
             }
         }
+        Group::NewPhotos => set_without_film(app, by > 0, cx),
         Group::Fotufilm => {
             let current = app.model.fotufilm_films();
             let at = FotufilmFilms::ALL.iter().position(|f| *f == current).unwrap_or(0);
@@ -284,6 +289,14 @@ fn set_negs_built(app: &mut NegsApp, on: bool, cx: &mut Context<NegsApp>) {
     app.model.set_show_negs_built_films(on);
     app.after_model_update(cx);
     cx.notify();
+}
+
+fn set_without_film(app: &mut NegsApp, without: bool, cx: &mut Context<NegsApp>) {
+    if app.model.new_photos_without_film() != without {
+        app.model.set_new_photos_without_film(without);
+        app.after_model_update(cx);
+        cx.notify();
+    }
 }
 
 fn set_fotufilm(app: &mut NegsApp, films: FotufilmFilms, cx: &mut Context<NegsApp>) {
@@ -325,7 +338,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
                 .text_size(px(sub_size))
                 .line_height(px(sub_size * 1.35))
                 .text_color(theme.dim)
-                .child("Three choices before you start. Each one lives in Settings afterwards."),
+                .child("Four choices before you start. Each one lives in Settings afterwards."),
         );
 
     let middle = div()
@@ -338,6 +351,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         .flex_col()
         .child(themes_section(app, &w.ring, window, cx))
         .child(sheets_section(app, &w.ring, window, cx))
+        .child(new_photos_section(app, &w.ring, window, cx))
         .child(films_section(app, &w.ring, window, cx));
 
     // The list beside the card when both fit, else in its place.
@@ -537,6 +551,51 @@ fn sheets_section(app: &NegsApp, ring: &Ring, window: &Window, cx: &mut Context<
     section(section_head("Sheet", "The colour behind your photograph. A grey is fairer for judging.", theme, window), row).into_any_element()
 }
 
+/// One of a segmented control's choices.
+fn segment(id: SharedString, title: impl Into<SharedString>, on: bool, theme: &GpuiTheme) -> gpui::Stateful<gpui::Div> {
+    let hover = theme.subtle_hover;
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(5.0))
+        .font(theme.ui_font(gpui::FontWeight::NORMAL))
+        .text_size(px(12.0))
+        .line_height(px(15.0))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .when(on, |d| d.bg(theme.fill).text_color(theme.on_fill))
+        .when(!on, |d| d.text_color(theme.label).hover(move |s| s.bg(hover)))
+        .child(title.into())
+}
+
+fn segments(theme: &GpuiTheme) -> gpui::Div {
+    div().flex().rounded(px(6.0)).border_1().border_color(theme.track).overflow_hidden()
+}
+
+/// What the choice for new photographs means, in a line or two.
+fn new_photos_text(without: bool) -> &'static str {
+    if without {
+        "The camera’s own picture. Folders are ready at once; crop and sliders wait for a film."
+    } else {
+        "A print straight away. A big folder develops in the background for a few minutes."
+    }
+}
+
+/// On the new-photograph film, or without one until it's chosen.
+fn new_photos_section(app: &NegsApp, ring: &Ring, window: &Window, cx: &mut Context<NegsApp>) -> AnyElement {
+    let theme = &app.theme;
+    let without = app.model.new_photos_without_film();
+    let film = app.model.new_photo_stocks().0;
+    // Before the catalog arrives the film has no name yet.
+    let on_film = app.model.stocks.iter().find(|s| !s.paper && s.id == film).map_or_else(|| "On a film".to_string(), |s| format!("On {}", s.name));
+    let control = segments(theme)
+        .child(segment("welcome-new-on-film".into(), on_film, !without, theme).on_click(cx.listener(|app, _, _w, cx| set_without_film(app, false, cx))))
+        .child(segment("welcome-new-without".into(), "Without a film", without, theme).on_click(cx.listener(|app, _, _w, cx| set_without_film(app, true, cx))));
+    let control = ring.look(Group::NewPhotos.stop(), None, theme.paper, window, cx).wrap(control);
+    let row = div().pt(px(12.0)).child(film_row("Open them", new_photos_text(without).into(), None, control, theme));
+    section(section_head("New photographs", "You can change the film and paper later in Settings.", theme, window), row).into_any_element()
+}
+
 /// A film family's row: its title, description and the link to its list,
 /// the control at the right.
 fn film_row(title: &'static str, text: String, link: Option<AnyElement>, control: AnyElement, theme: &GpuiTheme) -> gpui::Div {
@@ -573,23 +632,10 @@ fn films_section(app: &NegsApp, ring: &Ring, window: &Window, cx: &mut Context<N
     // Stops go in the order they're drawn: each link after its family's control.
     let negs_link = list_link(app, ring, FilmFamily::NegsBuilt, window, cx);
     let chosen = app.model.fotufilm_films();
-    let mut segments = div().flex().rounded(px(6.0)).border_1().border_color(theme.track).overflow_hidden();
+    let mut segments = segments(theme);
     for films in FotufilmFilms::ALL {
-        let on = films == chosen;
-        let hover = theme.subtle_hover;
         segments = segments.child(
-            div()
-                .id(SharedString::from(format!("welcome-fotufilm-{}", films.key())))
-                .px(px(10.0))
-                .py(px(5.0))
-                .font(theme.ui_font(gpui::FontWeight::NORMAL))
-                .text_size(px(12.0))
-                .line_height(px(15.0))
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .when(on, |d| d.bg(theme.fill).text_color(theme.on_fill))
-                .when(!on, |d| d.text_color(theme.label).hover(move |s| s.bg(hover)))
-                .child(films.title())
+            segment(format!("welcome-fotufilm-{}", films.key()).into(), films.title(), films == chosen, theme)
                 .on_click(cx.listener(move |app, _, _w, cx| set_fotufilm(app, films, cx))),
         );
     }

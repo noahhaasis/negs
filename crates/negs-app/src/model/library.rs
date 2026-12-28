@@ -445,6 +445,7 @@ impl Model {
             &self.nullable_paths,
             &self.stocks,
             (library_prefs.new_photo_film.as_deref(), library_prefs.new_photo_paper.as_deref()),
+            library_prefs.new_photos_without_film,
             self.prefs.match_new_photos,
         )
     }
@@ -716,6 +717,7 @@ impl Model {
         self.source = None;
         self.image = None;
         self.placeholder = None;
+        self.camera_picture = None;
         self.original = None;
         self.original_cache = None;
         self.original_loading = false;
@@ -1120,23 +1122,46 @@ impl Model {
         let (old_film, old_paper) = self.new_photo_stocks();
         let choice = crate::state::EditState { film: old_film, paper: old_paper, ..Default::default() };
         let chosen = crate::state::choosing(&choice, film, false, self.prefs.keep_paper, &self.stocks);
-        self.set_new_photo_stocks(chosen.film, chosen.paper);
+        self.set_new_photo_stocks(chosen.film, chosen.paper, false);
     }
 
     pub fn set_new_photo_paper(&mut self, paper: &str) {
         let (film, _) = self.new_photo_stocks();
-        self.set_new_photo_stocks(film, paper.to_string());
+        self.set_new_photo_stocks(film, paper.to_string(), self.new_photos_without_film());
+    }
+
+    /// Settings › New photographs › Film is None: a photograph has no film
+    /// until one is chosen.
+    pub fn new_photos_without_film(&self) -> bool {
+        self.prefs.library.new_photos_without_film
+    }
+
+    /// Film: None, or back to the film it was before.
+    pub fn set_new_photos_without_film(&mut self, without: bool) {
+        let (film, paper) = self.new_photo_stocks();
+        self.set_new_photo_stocks(film, paper, without);
+    }
+
+    /// `item` has a film: chosen, or a new photograph's. One without is
+    /// neither developed nor exported.
+    pub fn has_film(&self, item: &Item) -> bool {
+        if self.library_item().as_ref() == Some(item) {
+            return !self.state.undeveloped;
+        }
+        !self.new_photos_without_film() || self.shelf.library.as_ref().is_some_and(|l| l.look(item).is_some())
     }
 
     /// Keeps the choice under the Mac's keys. The library measures from it,
     /// and an open photograph without edits of its own follows it, without
     /// an undo step and without writing anything (`followNewPhotoStocks`).
-    fn set_new_photo_stocks(&mut self, film: String, paper: String) {
-        if self.new_photo_stocks() == (film.clone(), paper.clone()) && self.prefs.library.new_photo_film.is_some() {
+    fn set_new_photo_stocks(&mut self, film: String, paper: String, without: bool) {
+        let same = self.new_photo_stocks() == (film.clone(), paper.clone()) && without == self.new_photos_without_film();
+        if same && self.prefs.library.new_photo_film.is_some() {
             return;
         }
         self.prefs.library.new_photo_film = Some(film);
         self.prefs.library.new_photo_paper = Some(paper);
+        self.prefs.library.new_photos_without_film = without;
         self.prefs.save();
         if self.shelf.library.is_none() {
             return;

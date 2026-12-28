@@ -60,7 +60,12 @@ pub fn render(app: &NegsApp, active: bool, window: &Window, cx: &mut Context<Neg
     let retouch = app.model.can_heal() || !app.model.has_catalog();
     let tabs = PANES.into_iter().enumerate().filter(|(_, pane)| *pane != Pane::Retouch || retouch).map(|(i, pane)| {
         let count = if pane == Pane::Retouch { app.model.repairs().len() + app.model.adjustments().len() } else { 0 };
-        let tab = tab(pane, pane == open, count, active, &theme, window, cx);
+        // Retouching waits for a film.
+        let waits = active && pane == Pane::Retouch && app.model.state.undeveloped;
+        let tab = tab(pane, pane == open, count, active && !waits, &theme, window, cx);
+        if waits {
+            return div().flex_shrink_0().opacity(0.45).child(tab).into_any_element();
+        }
         if !active {
             return tab;
         }

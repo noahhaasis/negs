@@ -39,6 +39,11 @@ pub struct EditState {
     /// Retouch › Dodge & Burn, in the order made; part of the render.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dodge_burn: Vec<crate::dodge_burn::Adjustment>,
+    /// Without a film: the camera's own picture shows, nothing is developed
+    /// and nothing but the film can be chosen (`negs_library::EditState`).
+    /// `film` and `paper` hold a place until then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undeveloped: bool,
 }
 
 /// A darkroom roll (§9.2, `NegativeRoll`): frames printed alike, as a
@@ -89,6 +94,7 @@ impl Default for EditState {
             roll: None,
             repairs: vec![],
             dodge_burn: vec![],
+            undeveloped: false,
         }
     }
 }
@@ -106,6 +112,7 @@ impl PartialEq for EditState {
             && self.roll == other.roll
             && self.repairs == other.repairs
             && self.dodge_burn == other.dodge_burn
+            && self.undeveloped == other.undeveloped
     }
 }
 
@@ -696,7 +703,8 @@ impl Stock {
 /// a preview tile makes it (`PreviewRules.choosing`). A film resets its
 /// development time and its grain, DIR and halation presets, sets scanning
 /// for slides and brings its own paper unless `keep_paper` (Settings › Keep
-/// paper when changing film); a paper keeps the film.
+/// paper when changing film); a paper keeps the film. The first film of a
+/// photograph without one always brings its paper: there's none to keep.
 pub fn choosing(state: &EditState, id: &str, paper: bool, keep_paper: bool, stocks: &[Stock]) -> EditState {
     let mut next = state.clone();
     if paper {
@@ -716,7 +724,8 @@ pub fn choosing(state: &EditState, id: &str, paper: bool, keep_paper: bool, stoc
     for path in DIR_HALATION_STOCK_PATHS {
         json::set(&mut next.params, path, Value::Null);
     }
-    pair_film(&mut next, stocks, !keep_paper);
+    next.undeveloped = false;
+    pair_film(&mut next, stocks, !keep_paper || state.undeveloped);
     next
 }
 

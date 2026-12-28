@@ -291,6 +291,7 @@ impl Model {
         json::set(&mut next.params, "io.scan_film", json!(false));
         // The camera's preview is of the orange negative: nothing to match.
         next.brightness_match = None;
+        next.undeveloped = false;
         neg::balance_scanner(&mut next, from);
         next
     }

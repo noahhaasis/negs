@@ -354,9 +354,10 @@ thread_local! {
     static KEYS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The unedited look, once a library is open (cached in `Library`).
+/// The unedited look, once a library is open (cached in `Library`). None
+/// while new photographs have no film: the camera's preview is what they show.
 pub fn unedited_look(model: &Model) -> Option<&str> {
-    model.shelf.library.as_ref().map(|l| l.unedited_look())
+    model.shelf.library.as_ref().and_then(|l| l.unedited_look())
 }
 
 // MARK: The cache
@@ -859,7 +860,7 @@ impl Thumbs {
             let has_edited = want.key.as_ref().is_some_and(|k| self.edited.contains(k));
             // The strip's (432) serves the grid's smaller size (384) as well;
             // a previous edited thumbnail for this item already covers it too.
-            let covered = self.last_edited.contains(&want.item)
+            let covered = (want.key.is_some() && self.last_edited.contains(&want.item))
                 || ThumbSize::ALL.iter().any(|s| s.pixels() >= size.pixels() && self.embedded[slot(*s)].contains(path));
             if has_edited || self.unreadable.contains(path) {
                 continue;
@@ -1038,6 +1039,9 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
     let library = model.shelf.library.as_ref()?;
     let (stored, solved) = library.thumbnail_state(&want.item).unwrap_or_else(|| (library.unedited_state(), false));
     let mut state = negs_app::model::library_map::from_library(&stored, false).ok()?;
+    if state.undeveloped {
+        return None;
+    }
     js::set(&mut state.params, "io.output_color_space", Value::String("sRGB".into()));
     let solve = (state.brightness_match.is_some() && !solved).then(|| {
         let ev = state.brightness_match.as_ref().and_then(|m| m.ev).unwrap_or(0.0);
@@ -2120,6 +2124,82 @@ mod tests {
         for key in &cleanup_keys {
             let _ = std::fs::remove_file(edited_store::thumbnails().path(key));
         }
+        edited_store::thumbnails().set_engine(old_engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder whose photographs have no film shows their embedded previews
+    /// and develops nothing; the one given a film gets its key, and after a
+    /// reset its embedded preview is read again.
+    #[test]
+    fn a_folder_without_films_develops_nothing() {
+        let _serial = serial();
+        negs_app::host::register(Arc::new(FilingTestHost));
+        let dir = std::env::temp_dir().join(format!("negs-gpui-no-film-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..3 {
+            image::RgbImage::from_fn(96, 64, |x, y| image::Rgb([(x * 2) as u8, (y * 3) as u8, 120])).save(dir.join(format!("DSC{i:04}.png"))).unwrap();
+        }
+        let mut prefs = negs_app::session::Preferences::default();
+        prefs.library.new_photos_without_film = true;
+        let mut model = Model::new(prefs);
+        model.shelf.enabled = true;
+        model.launch();
+        if model.engine_paths().is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let wait = |model: &mut Model, what: &str, done: &dyn Fn(&Model) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !done(model) {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                if !negs_app::host::testing::run_posted(model) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        wait(&mut model, "the catalog", &|m| m.has_catalog());
+        // Keys need an engine's stamp.
+        let old_engine = edited_store::thumbnails().engine();
+        edited_store::thumbnails().set_engine(Some(format!("no-film-test-{}", std::process::id())));
+        assert!(model.open_folder(&dir));
+        wait(&mut model, "the camera's picture", &|m| m.shows_camera_picture() && m.placeholder.is_some());
+
+        let mut thumbs = Thumbs::default();
+        let size = ThumbSize::ALL[0];
+        let read = |thumbs: &mut Thumbs, cells: &[crate::strip::Cell]| {
+            thumbs.read(&cells.iter().map(|c| &c.want).collect::<Vec<_>>(), size);
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while thumbs.outstanding() > 0 && std::time::Instant::now() < deadline {
+                thumbs.drain();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let cells = crate::strip::cells(&model, &[]);
+        assert!(cells.len() == 3 && cells.iter().all(|c| c.want.key.is_none()));
+        thumbs.pump(&mut model, &cells, 0..3, Some(0));
+        assert_eq!(thumbs.outstanding(), 0, "nothing to develop");
+        read(&mut thumbs, &cells);
+        assert!(cells.iter().all(|c| thumbs.embedded[slot(size)].contains(&c.want.item.photo)));
+
+        let film = model.state.film.clone();
+        model.choose_film(&film);
+        model.library_save();
+        let cells = crate::strip::cells(&model, &[]);
+        assert_eq!(cells.iter().filter(|c| c.want.key.is_some()).count(), 1);
+        let item = cells[0].want.item.clone();
+        thumbs.last_edited.insert(item.clone(), make_thumb(vec![20; 96 * 64 * 4], 96, 64, false, None).unwrap(), 1);
+        thumbs.embedded[slot(size)].clear();
+        model.reset_photo_edits();
+        let cells = crate::strip::cells(&model, &[]);
+        assert!(cells[0].want.key.is_none() && thumbs.edited_for(&cells[0].want).is_none());
+        read(&mut thumbs, &cells);
+        assert!(thumbs.embedded[slot(size)].contains(&item.photo), "read again after the reset");
+
+        thumbs.shutdown();
+        model.shutdown();
+        while negs_app::host::testing::run_posted(&mut model) {}
         edited_store::thumbnails().set_engine(old_engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

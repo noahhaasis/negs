@@ -450,7 +450,7 @@ fn fast_lookups_match_full_item_lists_and_unedited_look_tracks_defaults() {
     let mut library = folder.library();
     let (a, b, c) = (Item::photo(folder.photo("a.jpg")), Item::photo(folder.photo("b.jpg")), Item::photo(folder.photo("c.jpg")));
     assert_eq!(library.item_count(), library.items().len());
-    assert_eq!(library.unedited_look(), negs_library::thumbnail::unedited_look(&library.unedited_state()));
+    assert_eq!(library.unedited_look(), Some(negs_library::thumbnail::unedited_look(&library.unedited_state()).as_str()));
 
     // Create two duplicates of b so we test duplicate ordering & frame numbers.
     let dup1 = library.duplicate(&[b.clone()]).select.into_iter().next().unwrap();
@@ -489,12 +489,125 @@ fn fast_lookups_match_full_item_lists_and_unedited_look_tracks_defaults() {
     }
 
     // Cached `unedited_look` updates when defaults change.
-    let before_look = library.unedited_look().to_string();
+    let before_look = library.unedited_look().map(str::to_string);
     let mut defaults = library.defaults().clone();
     defaults.new_photo_film = "ilford_hp5_plus_400".into();
     library.set_defaults(defaults);
-    assert_eq!(library.unedited_look(), negs_library::thumbnail::unedited_look(&library.unedited_state()));
-    assert_ne!(library.unedited_look(), before_look);
+    assert_eq!(library.unedited_look(), Some(negs_library::thumbnail::unedited_look(&library.unedited_state()).as_str()));
+    assert_ne!(library.unedited_look(), before_look.as_deref());
+}
+
+// MARK: Without a film
+
+/// Settings › New photographs › Film: None.
+fn without_film(library: &mut Library) {
+    let mut defaults = library.defaults().clone();
+    defaults.without_film = true;
+    library.set_defaults(defaults);
+}
+
+/// `state` with `film` chosen.
+fn on_film(state: &EditState, film: &str) -> EditState {
+    let mut next = state.clone();
+    next.film = film.into();
+    next.undeveloped = false;
+    next
+}
+
+#[test]
+fn a_photograph_without_a_film_is_edited_by_choosing_one() {
+    let folder = Folder::new("no-film", &["a.jpg", "b.jpg"]);
+    let mut library = folder.library();
+    let (a, b) = (Item::photo(folder.photo("a.jpg")), Item::photo(folder.photo("b.jpg")));
+    without_film(&mut library);
+    assert_eq!(library.unedited_look(), None, "nothing to develop");
+    let opened = library.open(&a).state;
+    assert!(opened.undeveloped);
+    library.open(&b);
+    assert_eq!(folder.sidecar("a.jpg"), None, "opening saves nothing");
+    // The very film that holds the place is an edit like any other.
+    let place = library.open(&a).state;
+    library.edit(on_film(&place, &place.film));
+    assert!(library.open_edited());
+    library.save().unwrap();
+    assert_eq!(folder.raw("a.jpg").unwrap().at("variants.0.edits.film").as_str(), Some(place.film.as_str()));
+    library.open(&b);
+    assert!(!library.open(&a).state.undeveloped);
+    // Reset: without a film again, and without a sidecar.
+    library.reset_edits(&[a.clone()]);
+    assert!(library.state().unwrap().undeveloped);
+    assert_eq!(folder.sidecar("a.jpg"), None);
+}
+
+#[test]
+fn taking_the_film_back_removes_the_edits() {
+    let folder = Folder::new("no-film-undo", &["a.jpg"]);
+    let mut library = folder.library();
+    without_film(&mut library);
+    let before = library.open(&Item::photo(folder.photo("a.jpg"))).state;
+    library.edit(on_film(&before, "kodak_portra_400"));
+    library.save().unwrap();
+    assert!(folder.sidecar("a.jpg").is_some());
+    library.edit(before);
+    library.save().unwrap();
+    assert_eq!(folder.sidecar("a.jpg"), None);
+}
+
+#[test]
+fn an_open_photograph_follows_the_film_of_new_ones_to_none_and_back() {
+    let folder = Folder::new("no-film-follow", &["a.jpg", "b.jpg"]);
+    let mut library = folder.library();
+    let (a, b) = (Item::photo(folder.photo("a.jpg")), Item::photo(folder.photo("b.jpg")));
+    library.open(&a);
+    let with_film = library.defaults().clone();
+    without_film(&mut library);
+    assert!(library.state().unwrap().undeveloped);
+    assert!(!library.open_edited());
+    assert!(library.set_defaults(with_film).open_changed);
+    assert!(!library.state().unwrap().undeveloped);
+    // One with edits keeps its film.
+    library.open(&b);
+    let edited = with_contrast(library.state().unwrap(), 0.3);
+    library.edit(edited.clone());
+    without_film(&mut library);
+    assert_eq!(library.state(), Some(&edited));
+}
+
+#[test]
+fn only_a_film_pasted_develops_a_photograph() {
+    let folder = Folder::new("no-film-paste", &["a.jpg", "b.jpg", "c.jpg"]);
+    let mut library = folder.library();
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|n| Item::photo(folder.photo(n)));
+    without_film(&mut library);
+    let state = library.open(&a).state;
+    // One without a film has nothing to copy.
+    let note = library.copy_edits(&a, EditGroup::standard()).note.unwrap();
+    assert_eq!((note.text.as_str(), library.copied().is_some()), ("Edits Not Copied", false));
+    library.edit(with_contrast(&on_film(&state, "kodak_portra_400"), 0.4));
+    library.copy_edits(&a, BTreeSet::from([EditGroup::Prep]));
+    library.open(&b);
+    let note = library.paste_edits(&[b.clone(), c.clone()]).note.unwrap();
+    assert_eq!(note.detail.as_deref(), Some("Not changed: it has no film yet"));
+    assert!(library.state().unwrap().undeveloped);
+    assert_eq!((folder.sidecar("b.jpg"), folder.sidecar("c.jpg")), (None, None));
+    library.copy_edits(&a, EditGroup::standard());
+    library.paste_edits(&[b.clone(), c.clone()]);
+    let pasted = library.state().unwrap();
+    assert_eq!((pasted.film.as_str(), pasted.undeveloped), ("kodak_portra_400", false));
+    assert!(folder.sidecar("b.jpg").is_some() && folder.sidecar("c.jpg").is_some());
+}
+
+#[test]
+fn a_new_photographs_film_pasted_while_there_is_none_is_an_edit() {
+    let folder = Folder::new("no-film-from-new", &["a.jpg", "b.jpg"]);
+    let mut library = folder.library();
+    let (a, b) = (Item::photo(folder.photo("a.jpg")), Item::photo(folder.photo("b.jpg")));
+    library.open(&a);
+    library.copy_edits(&a, EditGroup::standard());
+    without_film(&mut library);
+    library.paste_edits(&[a.clone(), b.clone()]);
+    assert!(!library.state().unwrap().undeveloped);
+    assert!(folder.sidecar("a.jpg").is_some() && folder.sidecar("b.jpg").is_some());
 }
 
 // MARK: Order
