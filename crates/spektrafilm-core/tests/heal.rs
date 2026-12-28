@@ -237,6 +237,18 @@ fn the_source_is_clean_lines_up_and_lies_inside() {
     }
 }
 
+/// A dead pixel in a floating-point file is a blemish like any other.
+#[test]
+fn a_pixel_that_is_not_a_number_heals() {
+    let mut image = picture(80, 60, |_, _, _| 0.3);
+    image.set(40, 30, [from_f64(f64::NAN), from_f64(f64::INFINITY), from_f64(f64::NEG_INFINITY)]);
+    let repair = spot(&image, 40.5, 30.5, 4.0, (20.0, 0.0));
+    heal::apply(&mut image, &[repair]);
+    for c in 0..3 {
+        assert!((f64::from(image.get(40, 30)[c]) - 0.3).abs() < 1e-3, "{:?}", image.get(40, 30));
+    }
+}
+
 #[test]
 fn odd_photographs_do_not_panic() {
     let mut holes = textured(64, 48);
