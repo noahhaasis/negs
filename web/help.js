@@ -1,7 +1,6 @@
 // The inspector's tooltips, behind each control's (i): the desktop app's
 // texts (crates/negs-app/src/help.rs), keyed by parameter path and group title (checks/help.test.mjs keeps
-// them equal), then the web's own: Print Diffusion, which the Mac hasn't
-// shipped, and the controls the Mac describes in place.
+// them equal), then the web's own: the controls the Mac describes in place.
 
 export const FILM = "The film the photograph is shot on: its colour response, contrast, grain and halation, from the stock’s measured data.";
 // The Mac's text, less its Keep paper setting, which the web doesn't have.
