@@ -84,6 +84,9 @@ The emulator must be 35.x or newer for the API 35 image (31.2 boot-looped).
 - Borders: solid, keyline, the 120 film frame and the 35mm strip (with the
   film's edge print, turned for portrait) preview as they export; a
   6384 × 5880 35mm export matched the preview.
+- Border colours: desktop's White, Black, Warm and Cream, the app's Paper white
+  and Grey, and Custom (hex and RGB sliders; one undo step); a preset's other
+  colour shows as Custom.
 - Match camera brightness on the sample DNG: −0.33 EV, solved in ≈1–2 s
   (`brightness_reference`, then `place_exposure`); Exposure is the offset
   above it; turning it off keeps the brightness; an export waits for a

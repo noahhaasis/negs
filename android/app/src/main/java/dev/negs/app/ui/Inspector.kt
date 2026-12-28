@@ -17,15 +17,21 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Star
@@ -51,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,12 +67,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import dev.negs.app.Action
 import dev.negs.app.BorderControl
 import dev.negs.app.BorderField
@@ -99,8 +111,9 @@ import dev.negs.app.outputName
 import dev.negs.app.scansFilm
 import dev.negs.app.text
 import dev.negs.app.tr
-import kotlinx.serialization.json.JsonNull
 import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.serialization.json.JsonNull
 
 /** The sheet's tabs and their contents (web/app.js TABS, buildControls). */
 object Inspector {
@@ -135,6 +148,8 @@ object Inspector {
             if (tab == "Stock") stockItems(editor, showHelp)
             else sections.filter { it.tab == tab && (!it.raw || editor.raw) && (!it.lab || editor.edit.labScanActive) }.forEach { section -> sectionItems(editor, section, open, showHelp) }
         }
+
+        editor.pickingColor?.let { ColorDialog(editor, it) }
 
         helpDialog?.let { (title, body) ->
             AlertDialog(
@@ -523,8 +538,8 @@ object Inspector {
                 BorderField.Width -> PercentRow(label, b.width, 0.0, 15.0, on, help = help, showHelp = showHelp) { v -> editor.updateBorder { it.copy(width = v) } }
                 BorderField.FilmWidth -> PercentRow(label, b.filmWidth, 0.0, 15.0, on, help = help, showHelp = showHelp) { v -> editor.updateBorder { it.copy(filmWidth = v) } }
                 BorderField.Line -> PercentRow(label, b.line, 0.05, 2.0, on, step = 0.05, help = help, showHelp = showHelp) { v -> editor.updateBorder { it.copy(line = v) } }
-                BorderField.Color -> SwatchRow(label, b.color, on, help, showHelp) { v -> editor.updateBorder { it.copy(color = v) } }
-                BorderField.LineColor -> SwatchRow(label, b.lineColor, on, help, showHelp) { v -> editor.updateBorder { it.copy(lineColor = v) } }
+                BorderField.Color -> SwatchRow(label, b.color, on, help, showHelp, { editor.pickingColor = c.field }) { v -> editor.updateBorder { it.copy(color = v) } }
+                BorderField.LineColor -> SwatchRow(label, b.lineColor, on, help, showHelp, { editor.pickingColor = c.field }) { v -> editor.updateBorder { it.copy(lineColor = v) } }
                 BorderField.Instagram -> SwitchRow(label, b.instagram, on, help, showHelp) { v -> editor.updateBorder { it.copy(instagram = v) } }
                 BorderField.Export -> SwitchRow(label, b.export, on, help, showHelp) { v -> editor.updateBorder { it.copy(export = v) } }
             }
@@ -554,34 +569,117 @@ object Inspector {
     @Composable
     private fun swatchDescription(rgb: Int): String = when (rgb and 0xFFFFFF) {
         0xFFFFFF -> tr("White")
-        0xF2EEE6 -> tr("Paper")
-        0x808080 -> tr("Grey")
         0x000000 -> tr("Black")
+        0xF5EFE6 -> tr("Warm")
+        0xEDE4D3 -> tr("Cream")
+        0xF2EEE6 -> tr("Paper white")
+        0x808080 -> tr("Grey")
         else -> BorderSettings.hex(rgb)
     }
 
+    /** The named colours and Custom, under the label so they fit a 360 dp phone. */
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun SwatchRow(
         label: String, value: Int, enabled: Boolean,
-        help: String? = null, showHelp: ((String, String) -> Unit)? = null,
-        onChange: (Int) -> Unit,
+        help: String?, showHelp: (String, String) -> Unit,
+        onCustom: () -> Unit, onChange: (Int) -> Unit,
     ) {
-        Row(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                Text(label, color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
-                if (help != null && showHelp != null) HelpIcon(label, help, showHelp)
+        val custom = value !in BorderSettings.SWATCHES
+        Column(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 6.dp)) {
+                Text(label, color = Palette.muted, fontSize = 13.sp)
+                if (help != null) HelpIcon(label, help, showHelp)
             }
-            BorderSettings.SWATCHES.forEach { rgb ->
-                val desc = swatchDescription(rgb)
-                Box(
-                    Modifier.padding(start = 8.dp).size(28.dp).clip(CircleShape)
-                        .background(Color(0xFF000000 or rgb.toLong()))
-                        .border(2.dp, if (rgb == value) Palette.accent else Palette.line, CircleShape)
-                        .semantics { contentDescription = desc }
-                        .clickable(enabled = enabled) { onChange(rgb) },
-                )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                BorderSettings.SWATCHES.forEach { rgb ->
+                    Swatch(rgb, rgb == value, enabled, swatchDescription(rgb)) { onChange(rgb) }
+                }
+                val name = if (custom) "${tr("Custom")}, ${BorderSettings.hex(value).uppercase()}" else tr("Custom")
+                Swatch(value.takeIf { custom }, custom, enabled, name, onCustom)
             }
         }
+    }
+
+    /** A colour's circle; without one ([rgb] null), a plus. */
+    @Composable
+    private fun Swatch(rgb: Int?, chosen: Boolean, enabled: Boolean, description: String, onClick: () -> Unit) {
+        Box(
+            Modifier.size(28.dp).clip(CircleShape)
+                .background(rgb?.let { swatchColor(it) } ?: Palette.field)
+                .border(2.dp, if (chosen) Palette.accent else Palette.line, CircleShape)
+                .semantics { contentDescription = description }
+                .selectable(selected = chosen, enabled = enabled, role = Role.RadioButton, onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (rgb == null) Icon(Icons.Filled.Add, null, tint = Palette.muted, modifier = Modifier.size(16.dp))
+        }
+    }
+
+    private fun swatchColor(rgb: Int) = Color(0xFF000000 or rgb.toLong())
+
+    /** Any colour for the mat or the line: a preview, its hex and three sliders; Done is one undo step. */
+    @Composable
+    private fun ColorDialog(editor: Editor, field: BorderField) {
+        val line = field == BorderField.LineColor
+        val start = if (line) editor.border.lineColor else editor.border.color
+        var rgb by rememberSaveable(field) { mutableStateOf(start) }
+        var text by rememberSaveable(field) { mutableStateOf(BorderSettings.hex(start).uppercase()) }
+        val valid = BorderSettings.parseHex(text) != null
+        val close = { editor.pickingColor = null }
+        val done = {
+            BorderSettings.parseHex(text)?.let { picked ->
+                editor.updateBorder { if (line) it.copy(lineColor = picked) else it.copy(color = picked) }
+                close()
+            }
+        }
+        AlertDialog(
+            onDismissRequest = close,
+            // Tall enough for the keyboard to cover Done: it keeps above it and scrolls.
+            modifier = Modifier.safeDrawingPadding(),
+            properties = DialogProperties(decorFitsSystemWindows = false),
+            title = { Text(tr(if (line) "Line color" else "Color")) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Box(
+                        Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(6.dp))
+                            .background(swatchColor(rgb)).border(1.dp, Palette.line, RoundedCornerShape(6.dp)),
+                    )
+                    OutlinedTextField(
+                        text,
+                        onValueChange = { typed ->
+                            text = typed.take(7)
+                            BorderSettings.parseHex(text)?.let { rgb = it }
+                        },
+                        label = { Text(tr("Hex")) }, singleLine = true, isError = !valid,
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.Characters, autoCorrectEnabled = false,
+                            keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done,
+                        ),
+                        keyboardActions = KeyboardActions(onDone = { done() }),
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    )
+                    if (!valid) Text(tr("Six hex digits, such as #EDE4D3."), color = Palette.danger, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+                    listOf(tr("Red") to 16, tr("Green") to 8, tr("Blue") to 0).forEach { (name, shift) ->
+                        SliderRow(
+                            name, ((rgb shr shift) and 0xFF).toDouble(), 0.0, 255.0, 1.0, true, false,
+                            onReset = {}, onDone = {}, resettable = false,
+                            onChange = { v, _ ->
+                                rgb = (rgb and (0xFF shl shift).inv()) or (v.roundToInt() shl shift)
+                                text = BorderSettings.hex(rgb).uppercase()
+                            },
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { done() }, enabled = valid) {
+                    Text(tr("Done"), fontWeight = FontWeight.SemiBold, color = if (valid) Palette.accent else Palette.faint)
+                }
+            },
+            dismissButton = { TextButton(onClick = close) { Text(tr("Cancel"), color = Palette.fg) } },
+            containerColor = Palette.panel,
+        )
     }
 
     // ---- Stock --------------------------------------------------------------

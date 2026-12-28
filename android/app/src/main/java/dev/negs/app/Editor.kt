@@ -509,6 +509,9 @@ class Editor(app: Application) : AndroidViewModel(app) {
         dirty.trySend(Unit)
     }
 
+    /** The border colour being picked in the Custom dialog. */
+    var pickingColor by mutableStateOf<BorderField?>(null)
+
     fun updateBorder(interactive: Boolean = false, change: (BorderSettings) -> BorderSettings) {
         if (interactive) {
             if (dragBase == null) dragBase = currentSnapshot()

@@ -92,8 +92,19 @@ data class BorderSettings(
                 lineColor = colour("lineColor", default.lineColor),
             )
         }
-        /** macOS's mat colours: white, paper, grey, black. */
-        val SWATCHES = listOf(0xFFFFFF, 0xF2EEE6, 0x808080, 0x000000)
+        /**
+         * Desktop's named colours (app/src/widgets/controls.rs
+         * BORDER_COLOR_PRESETS: white, black, warm, cream), then the app's own
+         * paper white and grey. Any other colour is the Custom swatch's.
+         */
+        val SWATCHES = listOf(0xFFFFFF, 0x000000, 0xF5EFE6, 0xEDE4D3, 0xF2EEE6, 0x808080)
+
+        /** A typed "#RRGGBB", the "#" optional; null if it isn't one. */
+        fun parseHex(text: String): Int? {
+            val digits = text.trim().removePrefix("#")
+            if (digits.length != 6 || !digits.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+            return digits.toInt(16)
+        }
     }
 }
 
