@@ -1,9 +1,11 @@
 //! The stock catalog the apps build their pickers and parameter defaults
 //! from: each profile's kind and pairing, the per-stock preset values an edit
-//! shows while it leaves them unset (null), the engine's defaults and the
-//! paths where null is a value. The native helper answers `catalog` with it,
+//! shows while it leaves them unset (null), each film's lab scanner looks,
+//! the engine's defaults and the paths where null is a value. The native helper answers `catalog` with it,
 //! and the browser build generates `web/catalog.json` from it.
-use crate::{params::RuntimeParams, preset_selection, presets, profile};
+use crate::lab_scan::look::{FilmKind, ScannerLook};
+use crate::params::{LabScannerModel, RuntimeParams};
+use crate::{preset_selection, presets, profile};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -44,7 +46,7 @@ pub fn catalog(data: &Path, stocks: impl IntoIterator<Item = String>) -> Result<
                 }
             }
         }
-        profiles.push(json!({
+        let mut entry = json!({
             "color_filter_stops": stops,
             "id": stock, "name": p.info.name.as_ref().unwrap_or(&stock),
             "paper": p.info.support == "paper" || p.info.stage == "printing",
@@ -72,7 +74,13 @@ pub fn catalog(data: &Path, stocks: impl IntoIterator<Item = String>) -> Result<
             "halation": {
                 "halation_strength": halation.strength(), "halation_first_sigma_um": halation.first_sigma_um(),
             },
-        }));
+        });
+        // What each lab scanner gives this film where an edit leaves
+        // `lab_scan.hypertone` and `lab_scan.tuning.*` unset.
+        if is_camera_film {
+            entry["lab_scan"] = lab_scan_looks(&p);
+        }
+        profiles.push(entry);
     }
     profiles.sort_by_key(|p| p["name"].as_str().unwrap_or_default().to_lowercase());
     let color_filters: Vec<Value> = filters
@@ -92,4 +100,61 @@ pub fn catalog(data: &Path, stocks: impl IntoIterator<Item = String>) -> Result<
               "preset_groups": preset_selection::group_table(), "preset_joined": preset_selection::JOINED,
               // What a preset saved from a negative doesn't hold.
               "preset_not_from_negative": presets::FRAME}))
+}
+
+/// Each scanner's own values for `film`, under the names the edit's settings
+/// have: `hypertone`, and the rest under `lab_scan.tuning`.
+fn lab_scan_looks(film: &profile::Profile) -> Value {
+    let kind = FilmKind::of(film);
+    // The looks are decimal constants; this only rounds away float noise.
+    let round = |v: f64| (v * 1e6).round() / 1e6;
+    let looks = LabScannerModel::ALL.map(|model| {
+        let look = ScannerLook::base(model, kind);
+        (model.id().to_string(), json!({
+            "hypertone": round(look.hypertone), "gamma": round(look.gamma),
+            "shoulder": round(look.p_s), "toe": round(look.p_t),
+            "saturation": round(look.subtractive_sat), "sat_damping": round(look.sat_damping),
+            "skin_protect": round(look.skin_protect), "blue_protect": round(look.blue_protect),
+            "shadow_desat": round(look.shadow_desat), "highlight_desat": round(look.highlight_desat),
+            "white": round(look.white), "black": round(look.black),
+        }))
+    });
+    Value::Object(looks.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn films_carry_each_lab_scanner_s_own_values_and_papers_none() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let films = [
+            ("kodak_portra_400", FilmKind::ColorNegative),
+            ("ilford_hp5_plus", FilmKind::BlackAndWhite { positive: false }),
+            ("fujifilm_velvia_50", FilmKind::Slide),
+        ];
+        let stocks = films.iter().map(|(id, _)| *id).chain(["kodak_portra_endura"]);
+        let catalog = catalog(&data, stocks.map(String::from)).unwrap();
+        let entry = |id: &str| catalog["profiles"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap();
+        for (id, kind) in films {
+            let looks = entry(id)["lab_scan"].as_object().unwrap();
+            assert_eq!(looks.len(), LabScannerModel::ALL.len(), "{id}");
+            for model in LabScannerModel::ALL {
+                let look = ScannerLook::base(model, kind);
+                let got = &looks[model.id()];
+                assert_eq!(got.as_object().unwrap().len(), 12, "{id} {model:?}");
+                for (key, value) in [
+                    ("hypertone", look.hypertone), ("gamma", look.gamma), ("shoulder", look.p_s),
+                    ("toe", look.p_t), ("saturation", look.subtractive_sat), ("sat_damping", look.sat_damping),
+                    ("skin_protect", look.skin_protect), ("blue_protect", look.blue_protect),
+                    ("shadow_desat", look.shadow_desat), ("highlight_desat", look.highlight_desat),
+                    ("white", look.white), ("black", look.black),
+                ] {
+                    assert!((got[key].as_f64().unwrap() - value).abs() < 1e-6, "{id} {model:?} {key}");
+                }
+            }
+        }
+        assert!(entry("kodak_portra_endura").get("lab_scan").is_none());
+    }
 }
