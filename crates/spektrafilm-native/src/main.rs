@@ -2437,13 +2437,11 @@ impl Session {
                     .backend
                     .get_or_insert_with(spektrafilm_gpu::select_backend);
                 let encoding = Encoding::new(&params.io.output_color_space, params.io.output_cctf_encoding);
-                let slide_scan = !pipeline.params.lab_scan.active && pipeline.params.io.scan_film && pipeline.film.is_positive();
 
                 // Preview-only sRGB renders that don't need a retained float
                 // scan read back 4 B/px RGBA8 directly from the GPU, skipping
                 // the 12 B/px float readback and CPU tone-pack pass.
                 let gpu_rgba8 = if !retain
-                    && !slide_scan
                     && preview_path.is_some()
                     && dimensions.0 as usize <= DISPLAY_MAX_DIM
                     && dimensions.1 as usize <= DISPLAY_MAX_DIM
@@ -2502,14 +2500,10 @@ impl Session {
                     }));
                 }
 
-                let (output, used_backend) = if slide_scan {
-                    pipeline.process_with_backend(working.clone(), backend.as_ref())
-                } else {
-                    pipeline
-                        .process_resident_borrowed(working, backend.as_ref())
-                        .map(|output| (output, backend.name()))
-                        .unwrap_or_else(|| pipeline.process_with_backend(working.clone(), backend.as_ref()))
-                };
+                let (output, used_backend) = pipeline
+                    .process_resident_borrowed(working, backend.as_ref())
+                    .map(|output| (output, backend.name()))
+                    .unwrap_or_else(|| pipeline.process_with_backend(working.clone(), backend.as_ref()));
                 let (width, height) = match &preview_path {
                     Some(path) => write_display(&output, encoding, &post, path)?,
                     None => (output.width as usize, output.height as usize),

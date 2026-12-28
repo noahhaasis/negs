@@ -495,3 +495,93 @@ fn export_source_open_path_matches_load_image_colour_on_bundled_dng() {
         }
     }
 }
+
+/// A scanned slide with the scanner's white and black correction and grain.
+fn slide_pipeline() -> Pipeline {
+    let data = data_dir();
+    let mut params = RuntimeParams::default();
+    params.io.apply_input_colour(&InputColour::raw("rawler"));
+    params.io.scan_film = true;
+    params.settings.serial_grain = false;
+    // Off, as above: their long blurs round by the segment.
+    params.film_render.halation.active = false;
+    params.film_render.dir_couplers.active = false;
+    params.film_render.grain.active = true;
+    params.scanner.white_correction = true;
+    params.scanner.black_correction = true;
+    params.scanner.unsharp_mask = [1.2, 0.35];
+    params.prep.highlights = -35.0;
+    params.prep.shadows = 25.0;
+    let film = profile::load_profile_by_name(&data, "fujifilm_provia_100f").unwrap();
+    assert!(film.is_positive());
+    let paper = profile::load_profile_by_name(&data, "kodak_portra_endura").unwrap();
+    Pipeline::new_with_spectral(film, paper, params, &data).unwrap()
+}
+
+/// Slide tiles render on the GPU, both read back as display bytes (no Post)
+/// and as a float scan (with Post), and match the whole frame.
+#[test]
+fn tiled_slide_scan_renders_on_the_gpu_and_matches_the_whole_frame() {
+    let backend = spektrafilm_gpu::select_backend();
+    let img = synthetic_scene(640, 440);
+    let pipeline = slide_pipeline();
+    let source = ExportSource::from_image(img.clone());
+    let mut graded = PostParams::default();
+    graded.contrast = 12.0;
+    graded.saturation = 8.0;
+    for post in [PostParams::default(), graded] {
+        let whole = whole_frame_rgb8(&img, &pipeline, &post, backend.as_ref());
+        let (_, _, tiled, report) =
+            export_tiled_rgb8(&source, &pipeline, &post, backend.as_ref(), 90_000, DEFAULT_MAX_TILE_HALO).unwrap();
+        assert!(report.total_tiles > 1);
+        assert_eq!(report.backend, backend.name(), "slide tiles left the GPU");
+        let (max_d, diff_px) = max_diff(&whole, &tiled);
+        assert!(max_d <= 1 && diff_px * 1000 <= whole.len() / 3, "max {max_d}, {diff_px} pixels differ");
+    }
+}
+
+/// A GPU that says it can render and then returns nothing.
+struct FailingGpu;
+
+impl ComputeBackend for FailingGpu {
+    fn try_run_film_chain(&self, _: &spektrafilm_gpu::FilmChainParams<'_>) -> Option<ImageBuf> {
+        None
+    }
+    fn colorspace_convert(&self, image: &ImageBuf, matrix: &[[f32; 3]; 3]) -> ImageBuf {
+        CpuBackend.colorspace_convert(image, matrix)
+    }
+    fn cctf_encode_srgb(&self, image: &ImageBuf) -> ImageBuf {
+        CpuBackend.cctf_encode_srgb(image)
+    }
+    fn cctf_decode_srgb(&self, image: &ImageBuf) -> ImageBuf {
+        CpuBackend.cctf_decode_srgb(image)
+    }
+    fn gaussian_blur(&self, image: &ImageBuf, sigma: f32) -> ImageBuf {
+        CpuBackend.gaussian_blur(image, sigma)
+    }
+    fn table_lookup(&self, image: &ImageBuf, curve_x: &[f32], curve_y: &[[f32; 3]]) -> ImageBuf {
+        CpuBackend.table_lookup(image, curve_x, curve_y)
+    }
+    fn lut3d_interp(&self, image: &ImageBuf, lut: &spektrafilm_gpu::Lut3D) -> ImageBuf {
+        CpuBackend.lut3d_interp(image, lut)
+    }
+    fn is_gpu(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &str {
+        "failing test GPU"
+    }
+}
+
+#[test]
+fn tiled_slide_scan_falls_back_to_the_cpu_when_the_gpu_fails() {
+    let pipeline = slide_pipeline();
+    let source = ExportSource::from_image(synthetic_scene(480, 320));
+    let export = |backend: &dyn ComputeBackend| {
+        export_tiled_rgb8(&source, &pipeline, &PostParams::default(), backend, 80_000, DEFAULT_MAX_TILE_HALO).unwrap()
+    };
+    let (_, _, cpu, _) = export(&CpuBackend);
+    let (_, _, fallback, report) = export(&FailingGpu);
+    assert_eq!(report.backend, CpuBackend.name());
+    assert_eq!(max_diff(&cpu, &fallback), (0, 0));
+}

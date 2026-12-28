@@ -967,7 +967,6 @@ pub fn export_tiled_rgb8(
     let mut out_rgb = vec![0u8; out_len];
     let encoding = Encoding::new(&params.io.output_color_space, params.io.output_cctf_encoding);
     let post_cpu = (!post.is_identity()).then(|| PostProcess::new(post, encoding.encoded, encoding.space.name));
-    let slide_scan = !params.lab_scan.active && params.io.scan_film && pipeline.film.is_positive();
 
     for idx in 0..total_tiles {
         let tile = grid.tile(idx);
@@ -987,8 +986,7 @@ pub fn export_tiled_rgb8(
             tpipe = tpipe.with_prep_applied();
         }
 
-        let gpu_rgba = if !slide_scan
-            && post_cpu.is_none()
+        let gpu_rgba = if post_cpu.is_none()
             && backend.is_gpu()
             && backend.is_healthy()
             && tpipe.display_on_gpu(backend)
@@ -1010,15 +1008,8 @@ pub fn export_tiled_rgb8(
         if let Some((tw, rgba)) = gpu_rgba {
             copy_rgba_interior_to_rgb8(&rgba, tw, &tile, full_w as usize, &mut out_rgb);
         } else {
-            let (mut scan, ub) = if !slide_scan && backend.is_gpu() && backend.is_healthy() {
-                tpipe
-                    .process_resident_borrowed(&tile_buf, backend)
-                    .map(|s| (s, backend.name()))
-                    .unwrap_or_else(|| tpipe.process_with_backend(tile_buf, &CpuBackend))
-            } else {
-                tpipe.process_with_backend(tile_buf, &CpuBackend)
-            };
-            used_backend = ub.to_owned();
+            let (mut scan, ub) = render_tile_scan(&tpipe, tile_buf, backend);
+            used_backend = ub;
             clip_to_display(&mut scan, encoding.encoded);
             if let Some(pp) = &post_cpu {
                 pp.apply(&mut scan);
@@ -1255,7 +1246,6 @@ pub fn export_tiled_to_file_with_progress(
     let pass1_ms = if two_pass_usm { t_pass1.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
     let t_ren = Instant::now();
-    let slide_scan = !params.lab_scan.active && params.io.scan_film && pipeline.film.is_positive();
     let post_cpu = (!finish.post.is_identity())
         .then(|| PostProcess::new(&finish.post, encoding.encoded, encoding.space.name));
     let mut used_backend = backend.name().to_owned();
@@ -1307,8 +1297,7 @@ pub fn export_tiled_to_file_with_progress(
                 tpipe = tpipe.with_prep_applied();
             }
 
-            let gpu_rgba = if !slide_scan
-                && post_cpu.is_none()
+            let gpu_rgba = if post_cpu.is_none()
                 && !has_vignette
                 && backend.is_gpu()
                 && backend.is_healthy()
@@ -1331,7 +1320,7 @@ pub fn export_tiled_to_file_with_progress(
             if let Some((tw, rgba)) = gpu_rgba {
                 copy_rgba_interior_to_rgb8(&rgba, tw, &tile, work_w as usize, &mut out_rgb);
             } else {
-                let (mut scan, ub) = render_tile_scan(&tpipe, tile_buf, slide_scan, backend);
+                let (mut scan, ub) = render_tile_scan(&tpipe, tile_buf, backend);
                 used_backend = ub;
                 clip_to_display(&mut scan, encoding.encoded);
                 if let Some(pp) = &post_cpu {
@@ -1442,7 +1431,7 @@ pub fn export_tiled_to_file_with_progress(
                 prep.apply_tile(&mut tile_buf, tile.ox, tile.oy).map_err(anyhow::Error::msg)?;
                 tpipe = tpipe.with_prep_applied();
             }
-            let (mut scan, ub) = render_tile_scan(&tpipe, tile_buf, slide_scan, backend);
+            let (mut scan, ub) = render_tile_scan(&tpipe, tile_buf, backend);
             used_backend = ub;
             clip_to_display(&mut scan, encoding.encoded);
             if let Some(pp) = &post_cpu {
@@ -1532,7 +1521,7 @@ pub fn export_tiled_to_file_with_progress(
                 prep.apply_tile(&mut tile_buf, tile.ox, tile.oy).map_err(anyhow::Error::msg)?;
                 tpipe = tpipe.with_prep_applied();
             }
-            let (mut scan, ub) = render_tile_scan(&tpipe, tile_buf, slide_scan, backend);
+            let (mut scan, ub) = render_tile_scan(&tpipe, tile_buf, backend);
             used_backend = ub;
             clip_to_display(&mut scan, encoding.encoded);
             if finish.crop_after_post {
@@ -1631,7 +1620,7 @@ pub fn export_tiled_to_file_with_progress(
                 prep.apply_tile(&mut tile_buf, tile.ox, tile.oy).map_err(anyhow::Error::msg)?;
                 tpipe = tpipe.with_prep_applied();
             }
-            let (mut scan, ub) = render_tile_scan(&tpipe, tile_buf, slide_scan, backend);
+            let (mut scan, ub) = render_tile_scan(&tpipe, tile_buf, backend);
             used_backend = ub;
             clip_to_display(&mut scan, encoding.encoded);
             if let Some(pp) = &post_cpu {
@@ -1708,10 +1697,9 @@ pub fn export_tiled_to_file_with_progress(
 fn render_tile_scan(
     tpipe: &Pipeline,
     tile_buf: ImageBuf,
-    slide_scan: bool,
     backend: &dyn ComputeBackend,
 ) -> (ImageBuf, String) {
-    if !slide_scan && backend.is_gpu() && backend.is_healthy() {
+    if backend.is_gpu() && backend.is_healthy() {
         if let Some(scan) = tpipe.process_resident_borrowed(&tile_buf, backend) {
             return (scan, backend.name().to_owned());
         }
