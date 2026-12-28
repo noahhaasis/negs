@@ -1,8 +1,7 @@
 # Android app
 
 A native Android app (Kotlin, Jetpack Compose) with the web app's
-one-photo workflow: open a photo, develop it, export it. Branch
-`android-app`, folder `android/`.
+one-photo workflow: open a photo, develop it, export it. Folder `android/`.
 
 ## How it fits together
 
@@ -12,6 +11,7 @@ Compose UI (android/app/src/main/java/dev/negs/app)
                   match, LUT export, favourites, presets (web/app.js)
   Presets.kt      preset names, the presets folder, web preset links
   Controls.kt     the inspector's controls (web/controls.js)
+  LabScan.kt      the lab scanners: choosing one, its defaults and names
   Crop.kt         crop geometry and the crop session (web/crop.js)
   Border.kt       border settings and layout (web/border.js)
   ui/             photo view, crop editor, sheet with tabs, stock grid
@@ -104,6 +104,31 @@ The emulator must be 35.x or newer for the API 35 image (31.2 boot-looped).
   link decodes with web/presets.js), a web link shared to Negs, a preset
   file shared to Negs ("name 2" on a clash), applying with no photo open,
   Save as file… (byte-identical to the imported file).
+- Lab scanners: each on a colour negative, a black-and-white film and a
+  slide, Raw negative and back to paper; undo and redo; restart; a preset
+  saved with a tuned Noritsu and applied after Reset adjustments. With Auto
+  balance on Density + Colour, a full-size tiled TIFF export matched the
+  preview (mean difference 0.2 of 255 over a 16 × 12 grid, no visible seams).
+  Phone and tablet (1280 × 800 dp) layouts.
+
+## Lab scanners
+
+As desktop. The paper list starts with the Lab Scanners
+group (Frontier, Noritsu, Neutral and, for negatives, Raw negative), with
+tiles rendered on the photograph. A scanner stays chosen through a film
+change and the remembered paper comes back with any paper tile. Scan film
+directly is offered for slide films only.
+
+While a scanner is on, the Scan tab starts with the Lab Scanner section
+(Controls.kt); sliders the edit leaves at `null` show the film's own value for
+that scanner, from the catalog's `lab_scan`, and Reset returns them to
+`null`. The Print tab and Film Base show as skipped, and the scanner is named
+where the paper would be: the Stock header, presets and LUT file names.
+
+With Auto balance on Density only or Density + Colour, the scanner takes out
+much of what the exposure changes, so Match camera brightness can solve a
+large EV or give up outside ±3 EV; other stocks' tiles render with that EV
+until one is chosen. The helper and desktop do the same.
 
 ## Presets
 
