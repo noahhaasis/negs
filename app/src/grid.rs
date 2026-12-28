@@ -241,6 +241,13 @@ pub struct GridState {
     pub list_dirty: bool,
     /// `Thumbs::ratio_revision` when `layout` was last built.
     pub ratio_synced: u64,
+    /// Where the grid was scrolled at the last request, which way it had
+    /// moved (1 down, -1 up), and when it last did.
+    requested_at: f64,
+    way: i32,
+    moved_at: Option<Instant>,
+    /// Developing waits for the scroll to end.
+    pump_waits: bool,
     /// `Thumbs::request_revision` when `request` last ran.
     pub request_synced: u64,
     /// `Thumbs::folder_generation` for which `read_headers` has already checked `cells`.
@@ -283,6 +290,10 @@ impl Default for GridState {
             flight: None,
             list_dirty: true,
             ratio_synced: u64::MAX,
+            requested_at: 0.0,
+            way: 0,
+            moved_at: None,
+            pump_waits: false,
             request_synced: u64::MAX,
             headers_asked_gen: None,
             needs_centre: false,
@@ -344,6 +355,18 @@ impl GridState {
 
     pub fn flying(&self) -> bool {
         self.flight.is_some()
+    }
+
+    /// Which way the grid is scrolling at this request: 1 down, -1 up, 0
+    /// once it has been still for `SCROLLING`.
+    fn scrolling_way(&mut self, now: Instant) -> i32 {
+        let moved = self.scroll - self.requested_at;
+        self.requested_at = self.scroll;
+        if moved.abs() > 0.5 {
+            self.way = if moved > 0.0 { 1 } else { -1 };
+            self.moved_at = Some(now);
+        }
+        if self.moved_at.is_some_and(|at| now.saturating_duration_since(at) < SCROLLING) { self.way } else { 0 }
     }
 
     /// Scrolls to `y` at once (the bench's sweeps).
@@ -555,7 +578,7 @@ pub fn slide_panel(app: &mut NegsApp, from: f64) {
 
 /// Kicks the background thumbnail pump for the grid without rebuilding cells or layout.
 pub fn pump_now(app: &mut NegsApp) {
-    if !app.grid.shown || app.grid.layout.frames.len() != app.grid.cells.len() {
+    if !app.grid.shown || app.grid.layout.frames.len() != app.grid.cells.len() || app.grid.pump_waits {
         return;
     }
     let range = app.grid.on_screen();
@@ -586,8 +609,14 @@ pub fn request_now(app: &mut NegsApp) {
     request(app);
 }
 
-/// The rows in view, then ±32 around them; the pump develops what's missing.
+/// A scroll still counts as one this long after it last moved.
+const SCROLLING: Duration = Duration::from_millis(250);
+
+/// The rows in view, then on the way the grid scrolls; the pump develops
+/// what's missing once it's still: each develop reads its whole RAW, and
+/// from a card that kept the previews waiting.
 fn request(app: &mut NegsApp) {
+    let way = app.grid.scrolling_way(Instant::now());
     let grid = &app.grid;
     if grid.layout.frames.len() != grid.cells.len() {
         return;
@@ -595,16 +624,26 @@ fn request(app: &mut NegsApp) {
     let range = grid.on_screen();
     let shown: Vec<usize> = range.clone().collect();
     let open = grid.cells.iter().position(|c| c.open);
-    let ahead = rules::prefetch_order(grid.cells.len(), &shown, open);
-    let wants: Vec<&Want> = shown.iter().chain(&ahead).map(|&i| &grid.cells[i].want).collect();
     let size = ThumbSize::for_rows(app.model.prefs.grid_size, grid.scale.max(1.0));
-    app.thumbs.read(&wants, size);
+    let order = if shown.is_empty() { rules::prefetch_order(grid.cells.len(), &shown, open) } else { rules::read_order(grid.cells.len(), range.clone(), way, size.screens().0) };
+    let wants: Vec<&Want> = order.iter().map(|&i| &grid.cells[i].want).collect();
+    app.thumbs.make_room(size, shown.len());
+    let middle = rules::thumbnail_centre(&shown, open);
+    // A screen on, where the scroll will be once they're read.
+    let coming = middle.saturating_add_signed(way as isize * shown.len() as isize);
+    app.thumbs.headers_from(coming);
+    let wants = if way != 0 && app.thumbs.headers_first() { &wants[..0] } else { &wants[..] };
+    app.thumbs.read(wants, size);
     if !grid.cells.is_empty() && grid.headers_asked_gen != Some(app.thumbs.folder_generation) {
         let centre = rules::thumbnail_centre(&shown, open);
         app.thumbs.read_headers(&grid.cells, centre);
         app.grid.headers_asked_gen = Some(app.thumbs.folder_generation);
     }
-    app.thumbs.pump(&mut app.model, &app.grid.cells, range, open);
+    app.thumbs.read_small(&app.grid.cells, coming);
+    app.grid.pump_waits = way != 0;
+    if way == 0 {
+        app.thumbs.pump(&mut app.model, &app.grid.cells, range, open);
+    }
     app.grid.request_synced = app.thumbs.request_revision;
 }
 
@@ -979,6 +1018,14 @@ fn step_scroll(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
                 request(app);
             }
             window.request_animation_frame();
+        }
+    }
+    if app.grid.pump_waits {
+        if app.grid.moved_at.is_some_and(|at| now - at < SCROLLING) {
+            window.request_animation_frame();
+        } else {
+            // Still: what's around it now, and developing again.
+            request(app);
         }
     }
     let grid = &mut app.grid;
@@ -1396,6 +1443,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
     } else {
         0..0
     };
+    let painted = range.clone();
     let cells: Vec<CellPaint> = range
         .map(|i| {
             let f = grid.layout.frames[i];
@@ -1415,6 +1463,10 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
             }
         })
         .collect();
+    if crate::bench::counting() {
+        let on_screen = grid.on_screen();
+        crate::bench::note_pictures(painted.zip(&cells).filter(|(i, _)| on_screen.contains(i)).map(|(i, c)| (i, c.frame.thumb.as_ref().map(|t| t.width.max(t.height)))));
+    }
     let paint = SheetPaint {
         cells,
         width: beside,
@@ -1879,6 +1931,20 @@ mod tests {
         assert_eq!(f.cell_alpha(0, 0.0).0, 0.0);
         assert!(f.cell_alpha(0, 0.0).1 > 0.99);
         assert!(f.done(DURATION));
+    }
+
+    #[test]
+    fn a_scroll_has_a_direction_until_it_has_been_still_a_while() {
+        let mut grid = GridState::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(grid.scrolling_way(at(0)), 0, "opened, not scrolled");
+        grid.scroll = 400.0;
+        assert_eq!(grid.scrolling_way(at(10)), 1);
+        grid.scroll = 300.0;
+        assert_eq!(grid.scrolling_way(at(20)), -1);
+        assert_eq!(grid.scrolling_way(at(100)), -1, "thumbnails arriving mid-scroll keep it");
+        assert_eq!(grid.scrolling_way(at(400)), 0);
     }
 
     #[test]

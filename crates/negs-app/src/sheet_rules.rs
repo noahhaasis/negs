@@ -436,6 +436,20 @@ impl ThumbSize {
         Self::grid(size * 1.5, scale)
     }
 
+    /// How many screens the grid reads ahead of a scroll at this size, and
+    /// how many its cache holds: the large size costs four times the memory.
+    pub fn screens(self) -> (usize, usize) {
+        if self == ThumbSize::Large { (1, 3) } else { (2, 4) }
+    }
+
+    /// `cache_limits`, or more where the window shows so many photographs
+    /// that those on screen and read ahead wouldn't fit.
+    pub fn cache_room(self, on_screen: usize) -> (usize, usize) {
+        let (bytes, count) = self.cache_limits();
+        let kept = on_screen * self.screens().1;
+        (bytes.max(kept * cost(self.pixels())), count.max(kept))
+    }
+
     /// Each size's memory cache: bytes and count (`PhotoThumbnails.caches`).
     pub fn cache_limits(self) -> (usize, usize) {
         match self {
@@ -445,6 +459,43 @@ impl ThumbSize {
         }
     }
 }
+
+/// The bytes of a 3:2 thumbnail `pixels` on its long side.
+pub fn cost(pixels: u32) -> usize {
+    let pixels = pixels as usize;
+    pixels * pixels * 2 / 3 * 4
+}
+
+/// The order the grid reads thumbnails in: those on screen, then beyond it.
+/// Still (`way` 0), from the top, then a screen either side, nearest first.
+/// Scrolling down (above 0) or up (below), from the edge coming into view,
+/// whose photographs stay longest, then `ahead` screens further that way and
+/// half a screen back. At least `PREFETCH_REACH` where a screen holds fewer.
+pub fn read_order(count: usize, on_screen: std::ops::Range<usize>, way: i32, ahead: usize) -> Vec<usize> {
+    let (start, end) = (on_screen.start.min(count), on_screen.end.min(count));
+    let shown = end.saturating_sub(start);
+    let after = |n: usize| end..(end + n.max(PREFETCH_REACH)).min(count);
+    let before = |n: usize| (start.saturating_sub(n.max(PREFETCH_REACH))..start).rev();
+    match way {
+        0 => {
+            let (mut down, mut up) = (after(shown), before(shown));
+            let mut order: Vec<usize> = (start..end).collect();
+            loop {
+                let (a, b) = (down.next(), up.next());
+                if a.is_none() && b.is_none() {
+                    return order;
+                }
+                order.extend(a.into_iter().chain(b));
+            }
+        }
+        1.. => (start..end).rev().chain(after(shown * ahead)).chain(before(shown / 2)).collect(),
+        _ => (start..end).chain(before(shown * ahead)).chain(after(shown / 2)).collect(),
+    }
+}
+
+/// How far either side of the view the cameras' small thumbnails are kept
+/// decoded: a scroll outrunning the card shows those.
+pub const SMALL_REACH: usize = 400;
 
 /// How far either side of the middle of the view thumbnails are read ahead.
 pub const PREFETCH_REACH: usize = 32;
@@ -568,6 +619,16 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         self.order.push_back((key.clone(), tick));
         self.compact();
         self.map.get(key).map(|e| &e.0)
+    }
+
+    /// Makes `key` the most recently used, if it's held.
+    pub fn touch(&mut self, key: &K) {
+        let _ = self.get(key);
+    }
+
+    /// Other limits, kept to from the next insertion on.
+    pub fn set_limits(&mut self, max_bytes: usize, max_count: usize) {
+        (self.max_bytes, self.max_count) = (max_bytes, max_count);
     }
 
     /// The keys held, in no order.
@@ -1158,6 +1219,25 @@ mod tests {
         assert_eq!(thumbnail_centre(&[], Some(7)), 7);
         assert_eq!(thumbnail_centre(&[3, 4, 5, 6], None), 5);
         assert_eq!(outward(vec![(1, 'a'), (3, 'b'), (5, 'c'), (2, 'd'), (4, 'e')], 3), vec!['b', 'd', 'e', 'a', 'c']);
+        // Still: the screen, then a screen (32 at least) either side.
+        let still = read_order(1000, 500..580, 0, 2);
+        assert_eq!(still[..80], (500..580).collect::<Vec<_>>());
+        assert_eq!(still[80..84], [580, 499, 581, 498]);
+        assert_eq!((still.len(), *still.iter().min().unwrap(), *still.iter().max().unwrap()), (240, 420, 659));
+        // Scrolling: from the edge coming into view, on past it, a little back.
+        let up = read_order(1000, 500..580, -1, 2);
+        assert_eq!((up[0], up[79], up[80], up[239], up[240], up.len()), (500, 579, 499, 340, 580, 280));
+        let down = read_order(1000, 500..580, 1, 1);
+        assert_eq!((down[0], down[79], down[80], down[159], down[160], down.len()), (579, 500, 580, 659, 499, 200));
+        assert_eq!(read_order(5, 0..5, -1, 2), vec![0, 1, 2, 3, 4]);
+        assert_eq!(read_order(3, 7..9, 1, 2), vec![2, 1, 0], "a range past the end");
+        for size in ThumbSize::ALL {
+            let (bytes, count) = size.cache_room(80);
+            for way in [-1, 0, 1] {
+                let order = read_order(1000, 500..580, way, size.screens().0);
+                assert!(order.len() <= count && order.len() * cost(size.pixels()) <= bytes, "{size:?}: what's read ahead fits");
+            }
+        }
         let order = prefetch_order(100, &[40, 41, 42], None);
         assert_eq!(order[..4], [39, 43, 38, 44]);
         assert!(!order.contains(&41));

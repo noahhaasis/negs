@@ -75,6 +75,13 @@ impl Previews {
         self.jpegs.iter().filter(shaped).filter(|j| j.long_side() >= pixels).min_by_key(|j| (j.long_side(), j.length)).copied().or(Some(largest))
     }
 
+    /// The camera's own small thumbnail (160 × 120, as a rule): the largest
+    /// up to `pixels` on its long side and `bytes` long. It may be of
+    /// another shape than the photograph, with black bands round it.
+    pub fn small(&self, pixels: u32, bytes: u64) -> Option<Jpeg> {
+        self.jpegs.iter().filter(|j| j.long_side() <= pixels && j.length <= bytes).max_by_key(|j| j.long_side()).copied()
+    }
+
     /// Width ÷ height as shown upright: the largest preview's, turned by
     /// the orientation.
     pub fn ratio(&self) -> Option<f64> {

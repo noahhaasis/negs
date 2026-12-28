@@ -799,16 +799,78 @@ pub fn header_ratio(path: &Path) -> Option<f64> {
     backend::non_raw_header_ratio(path)
 }
 
+/// The small thumbnail a camera writes into its RAWs, as its JPEG: some
+/// 8 KB beside the header, where the previews the strip and grid show are
+/// most of a megabyte. Shown until one of those is read.
+pub struct Small {
+    jpeg: Vec<u8>,
+    orientation: Option<u16>,
+    /// The photograph's shape, upright.
+    ratio: f64,
+}
+
+/// The small thumbnail's long side and length at most.
+const SMALL_PIXELS: u32 = 320;
+const SMALL_BYTES: u64 = 64 << 10;
+
+impl Small {
+    pub fn bytes(&self) -> usize {
+        self.jpeg.len()
+    }
+
+    /// As BGRA, upright, without the bands that fill it to 4:3.
+    pub fn decode(&self) -> Option<(Vec<u8>, u32, u32)> {
+        let decoded = decode_jpeg(&self.jpeg, SMALL_PIXELS, self.orientation).ok()?;
+        let (rgba, width, height) = centre_crop(decoded.rgba, decoded.width, decoded.height, self.ratio);
+        Some((to_bgra(rgba), width, height))
+    }
+}
+
+/// The middle of a picture, cut to `ratio` (width ÷ height).
+fn centre_crop(rgba: Vec<u8>, width: u32, height: u32, ratio: f64) -> (Vec<u8>, u32, u32) {
+    let (w, h) = (width as f64, height as f64);
+    let cut_w = if w > h * ratio { ((h * ratio).floor() as u32).clamp(1, width) } else { width };
+    let cut_h = if w > h * ratio { height } else { ((w / ratio).floor() as u32).clamp(1, height) };
+    // Within a pixel of it already.
+    if !(ratio.is_finite() && ratio > 0.0) || (width - cut_w <= 1 && height - cut_h <= 1) {
+        return (rgba, width, height);
+    }
+    let (left, top) = (((width - cut_w).div_ceil(2)) as usize, ((height - cut_h).div_ceil(2)) as usize);
+    let (stride, row) = (width as usize * 4, cut_w as usize * 4);
+    let mut out = Vec::with_capacity(row * cut_h as usize);
+    for y in top..top + cut_h as usize {
+        let start = y * stride + left * 4;
+        out.extend_from_slice(&rgba[start..start + row]);
+    }
+    (out, cut_w, cut_h)
+}
+
+/// `header_ratio`, and a RAW's small thumbnail read along with it.
+pub fn header(path: &Path) -> (Option<f64>, Option<Small>) {
+    if !is_raw(path) {
+        return (header_ratio(path), None);
+    }
+    let Some(mut open) = crate::embedded_preview::open(path) else { return (None, None) };
+    let previews = open.previews();
+    let orientation = previews.orientation;
+    let Some(ratio) = orientation.and_then(|_| previews.ratio()) else { return (None, None) };
+    let small = previews.small(SMALL_PIXELS, SMALL_BYTES);
+    (Some(ratio), small.and_then(|j| open.bytes(&j)).map(|jpeg| Small { jpeg, orientation, ratio }))
+}
+
+fn to_bgra(mut rgba: Vec<u8>) -> Vec<u8> {
+    for p in rgba.chunks_exact_mut(4) {
+        p.swap(0, 2);
+        p[3] = 255;
+    }
+    rgba
+}
+
 /// A strip or grid thumbnail, as BGRA: the embedded preview of a RAW, the
 /// file itself otherwise, `pixels` on its long side at most.
 pub fn read(path: &Path, pixels: u32) -> Option<(Vec<u8>, u32, u32)> {
     let decoded = if is_raw(path) { raw_preview(path, pixels).ok()? } else { decode_file(path, pixels, false).ok()? };
-    let mut bgra = decoded.rgba;
-    for p in bgra.chunks_exact_mut(4) {
-        p.swap(0, 2);
-        p[3] = 255;
-    }
-    Some((bgra, decoded.width, decoded.height))
+    Some((to_bgra(decoded.rgba), decoded.width, decoded.height))
 }
 
 #[cfg(test)]
@@ -872,11 +934,68 @@ mod tests {
     }
 
     #[test]
+    fn a_small_thumbnail_loses_its_bands_and_keeps_its_middle() {
+        // 160 × 120 with a 3:2 picture in it: rows 7 to 112 are the picture.
+        let mut rgba = vec![0u8; 160 * 120 * 4];
+        rgba[7 * 160 * 4..113 * 160 * 4].fill(200);
+        let (cut, w, h) = centre_crop(rgba.clone(), 160, 120, 1.5);
+        assert_eq!((w, h, cut.len()), (160, 106, 160 * 106 * 4));
+        assert!(cut.iter().all(|&v| v == 200), "no band left");
+        // Turned upright, the bands stand at its sides.
+        let (cut, w, h) = centre_crop(vec![1; 120 * 160 * 4], 120, 160, 1.0 / 1.5);
+        assert_eq!((w, h, cut.len()), (106, 160, 106 * 160 * 4));
+        // Already its shape, or no shape to cut to: left alone.
+        assert_eq!(centre_crop(vec![1; 160 * 107 * 4], 160, 107, 1.5).2, 107);
+        assert_eq!(centre_crop(rgba, 160, 120, f64::NAN).2, 120);
+    }
+
+    #[test]
     fn decode_jpeg_refuses_truncated_input() {
         com_thread();
         let jpeg = quadrant_jpeg(64, 48);
         assert!(decode_jpeg(&jpeg, 64, None).is_ok());
         assert!(decode_jpeg(&jpeg[..jpeg.len() / 2], 64, None).is_err());
+    }
+
+    /// `NEGS_PREVIEW_FOLDER=<folder>`: each RAW's small thumbnail against
+    /// the preview it stands in for: the same shape, nearly the same picture.
+    #[test]
+    #[ignore]
+    fn small_thumbnails_match_the_previews() {
+        let Some(folder) = std::env::var_os("NEGS_PREVIEW_FOLDER") else { return };
+        com_thread();
+        let mut paths: Vec<_> = std::fs::read_dir(folder).unwrap().flatten().map(|e| e.path()).filter(|p| is_raw(p)).collect();
+        paths.sort();
+        let (mut failures, mut without) = (vec![], 0);
+        for path in &paths {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let (Some(small), Some((bgra, w, h))) = (header(path).1, read(path, 384)) else {
+                without += 1;
+                println!("  none {name}");
+                continue;
+            };
+            let bytes = small.bytes();
+            let started = std::time::Instant::now();
+            let (stand_in, sw, sh) = small.decode().unwrap();
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            let shape = (sw as f64 / sh as f64) / (w as f64 / h as f64) - 1.0;
+            let real = image::imageops::resize(&image::RgbaImage::from_raw(w, h, bgra).unwrap(), sw, sh, image::imageops::FilterType::Triangle);
+            let diff = stand_in.iter().zip(real.as_raw()).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / stand_in.len() as f64;
+            // The first and last rows and columns: a band left there is black.
+            let edge = |x: u32, y: u32| stand_in[((y * sw + x) * 4 + 1) as usize] as f64 - real.get_pixel(x, y)[1] as f64;
+            let sides = [
+                (0..sw).map(|x| edge(x, 0)).sum::<f64>() / sw as f64,
+                (0..sw).map(|x| edge(x, sh - 1)).sum::<f64>() / sw as f64,
+                (0..sh).map(|y| edge(0, y)).sum::<f64>() / sh as f64,
+                (0..sh).map(|y| edge(sw - 1, y)).sum::<f64>() / sh as f64,
+            ];
+            println!("{ms:>5.2} ms {bytes:>6} B {sw}x{sh} vs {w}x{h} shape {shape:+.3} diff {diff:.1} edges {sides:.0?} {name}");
+            if shape.abs() > 0.02 || diff > 12.0 {
+                failures.push(name);
+            }
+        }
+        println!("{} RAWs, {without} without", paths.len());
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     /// `NEGS_PREVIEW_FOLDER=<folder>`: each RAW's preview from its header

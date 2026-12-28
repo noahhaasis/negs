@@ -499,6 +499,10 @@ fn request(app: &mut NegsApp) {
         app.thumbs.read_headers(&strip.cells, open.unwrap_or_else(|| rules::thumbnail_centre(&on_screen, None)));
         app.strip.headers_asked_gen = Some(app.thumbs.folder_generation);
     }
+    // Under an open grid, the small thumbnails follow the grid's place.
+    if !app.grid.shown {
+        app.thumbs.read_small(&app.strip.cells, rules::thumbnail_centre(&on_screen, open));
+    }
     app.thumbs.pump(&mut app.model, &app.strip.cells, range, open);
     app.strip.request_synced = app.thumbs.request_revision;
 }
