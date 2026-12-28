@@ -1,14 +1,15 @@
 //! Running a batch export (the Mac's `exportBatch` and `runBatch`): each
 //! photograph of the grid's selection with its edits as they were when
-//! Export was chosen, one after another, on a worker thread. A photograph
+//! Export was chosen, one after another, on a worker thread (a contact
+//! sheet's two at once, where the machine can: `workers`). A photograph
 //! whose Match camera brightness isn't solved for its edits is solved just
 //! before it exports, in the batch's own helper, as opening it would solve
 //! it (the match cache too), and the match is stored with its edits. The
 //! journal keeps an unfinished batch for the next launch.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -25,7 +26,8 @@ use crate::json as js;
 pub struct Control {
     cancelled: AtomicBool,
     closing: AtomicBool,
-    export: Mutex<Option<ExportHandle>>,
+    /// The exporters running now.
+    exports: Mutex<Vec<ExportHandle>>,
 }
 
 impl Control {
@@ -38,9 +40,20 @@ impl Control {
         } else {
             self.cancelled.store(true, Ordering::SeqCst);
         }
-        if let Some(handle) = &*self.export.lock().unwrap() {
+        for handle in &*self.exports.lock().unwrap() {
             handle.cancel();
         }
+    }
+    /// Runs `export` with a handle that `stop` cancels meanwhile.
+    fn exporting<T>(&self, export: impl FnOnce(&ExportHandle) -> T) -> T {
+        let handle = ExportHandle::default();
+        self.exports.lock().unwrap().push(handle.clone());
+        if self.stopped() {
+            handle.cancel();
+        }
+        let outcome = export(&handle);
+        self.exports.lock().unwrap().retain(|h| !h.is(&handle));
+        outcome
     }
 }
 
@@ -490,28 +503,58 @@ fn store_match(model: &mut Model, item: &Item) {
     }
 }
 
-/// The worker: what's waiting, one photograph at a time.
-fn run_batch(journal: Journal, setup: Setup, control: Arc<Control>) {
-    let mut helper: Option<EngineClient> = None;
-    let generation = AtomicU64::new(0);
-    let mut items = journal.items.clone();
-    for (index, item) in journal.items.iter().enumerate() {
-        if control.stopped() {
-            break;
-        }
-        if item.status != Status::Waiting {
-            continue;
-        }
-        host::post(move |model: &mut Model| model.batch_progress(index, None));
-        let done = export_item(item.clone(), &journal, &setup, &control, &mut helper, &generation);
-        // Cancelled, or quitting: it stays waiting.
-        if done.status == Status::Waiting {
-            break;
-        }
-        items[index] = done.clone();
-        host::post(move |model: &mut Model| model.batch_progress(index, Some(done)));
+/// A photograph whose file is at least this large develops alone: reading
+/// it takes most of a frame's memory (a second exporter adds about 1.1 GB at
+/// 24 MP), so two of 100 MP could fill a 16 GB machine.
+const DEVELOPS_ALONE: u64 = 80 << 20;
+
+/// How many photographs develop at once: a contact sheet's two where the
+/// shell says the machine can (a third gains nothing), any other batch's
+/// one, whose exports are the size of the photograph.
+fn workers(options: &Options, waiting: usize) -> usize {
+    if options.sheet.is_none() || options.low_memory {
+        return 1;
     }
-    if let Some(helper) = helper {
+    host::sheet_developers().clamp(1, 2).min(waiting.max(1))
+}
+
+/// The worker: what's waiting, in order.
+fn run_batch(journal: Journal, setup: Setup, control: Arc<Control>) {
+    let helper: Mutex<Option<EngineClient>> = Mutex::new(None);
+    let generation = AtomicU64::new(0);
+    let items = Mutex::new(journal.items.clone());
+    let waiting: Vec<usize> = journal.items.iter().enumerate().filter(|(_, i)| i.status == Status::Waiting).map(|(index, _)| index).collect();
+    let next = AtomicUsize::new(0);
+    // Held shared by a photograph, whole by one that develops alone.
+    let room = RwLock::new(());
+    let work = || {
+        while !control.stopped() {
+            let Some(&index) = waiting.get(next.fetch_add(1, Ordering::SeqCst)) else { break };
+            let item = journal.items[index].clone();
+            let large = std::fs::metadata(&item.photo).is_ok_and(|m| m.len() >= DEVELOPS_ALONE);
+            let _alone = large.then(|| room.write().unwrap());
+            let _beside = (!large).then(|| room.read().unwrap());
+            if control.stopped() {
+                break;
+            }
+            host::post(move |model: &mut Model| model.batch_progress(index, None));
+            let done = export_item(item, &journal, &setup, &control, &helper, &generation);
+            // Cancelled, or quitting: it stays waiting.
+            if done.status == Status::Waiting {
+                break;
+            }
+            items.lock().unwrap()[index] = done.clone();
+            host::post(move |model: &mut Model| model.batch_progress(index, Some(done)));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers(&journal.options, waiting.len()) {
+            scope.spawn(work);
+        }
+        work();
+    });
+    let items = items.into_inner().unwrap();
+    if let Some(helper) = helper.into_inner().unwrap() {
         helper.stop();
     }
     if let Some(sheet) = &journal.options.sheet {
@@ -602,7 +645,7 @@ fn make_sheet(sheet: &batch::Sheet, items: &[Item], control: &Control) -> Result
 
 /// One photograph: its match solved if it needs one, then the exporter.
 /// Still waiting if it was cancelled.
-fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Control, helper: &mut Option<EngineClient>, generation: &AtomicU64) -> Item {
+fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Control, helper: &Mutex<Option<EngineClient>>, generation: &AtomicU64) -> Item {
     let failed = |mut item: Item, reason: String| {
         item.status = Status::Failed;
         item.reason = Some(reason);
@@ -639,6 +682,8 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
     let border = state.border;
     let needs_size = size.is_none() && border.enabled && border.export && border.style == crate::border::BorderStyle::Film35;
     if item.needs_match || needs_size {
+        // One solve at a time: they share the helper and its files' names.
+        let mut helper = helper.lock().unwrap();
         if helper.is_none() {
             match EngineClient::start(setup.paths.clone()) {
                 Ok(started) => *helper = Some(started),
@@ -685,19 +730,13 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
         crop: state.crop.cropped().then_some(state.crop),
         // A sheet draws the film round its frames itself.
         border: if options.sheet.is_some() { None } else { state.border.exported(photo.width as u32, photo.height as u32) },
-        size_arguments: options.size().arguments(),
+        size_arguments: options.size_arguments(),
         save_arguments: options.save().arguments(),
     };
-    let handle = ExportHandle::default();
-    *control.export.lock().unwrap() = Some(handle.clone());
-    if control.stopped() {
-        handle.cancel();
-    }
-    let outcome = engine::run_export(&request, &handle).and_then(|done| match item.rating {
+    let outcome = control.exporting(|handle| engine::run_export(&request, handle)).and_then(|done| match item.rating {
         Some(rating) => negs_library::xmp::embed_in_file(&destination, rating).map(|_| done).map_err(anyhow::Error::from),
         None => Ok(done),
     });
-    *control.export.lock().unwrap() = None;
     match outcome {
         Ok(_) => {
             item.state = state;

@@ -636,6 +636,11 @@ impl ExportHandle {
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
+
+    /// Whether `other` is this export's handle too.
+    pub fn is(&self, other: &ExportHandle) -> bool {
+        Arc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
 }
 
 pub struct Cancelled;

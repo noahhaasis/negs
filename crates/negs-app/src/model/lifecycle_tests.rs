@@ -3384,6 +3384,57 @@ lifecycle_test! {
 }
 
 lifecycle_test! {
+    /// Two photographs develop at once: Cancel stops both exporters, no
+    /// sheet is written and the frames go; the same sheet then develops
+    /// whole, its frames in order.
+    fn a_cancelled_contact_sheet_stops_both_exporters() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-sheet-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photos = dir.join("Roll");
+        std::fs::create_dir_all(&photos).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(480, 320, image::imageops::FilterType::Triangle);
+        for (n, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            small.crop_imm(0, 0, 480 - 20 * n as u32, 320).save(photos.join(format!("{name}.png"))).unwrap();
+        }
+        h.model().batch_journal = dir.join("journal").join("active-export.json");
+        h.model().shelf.enabled = true;
+        h.open(&photos.join("a.png"));
+        h.idle();
+        h.edit(|m| m.shelf.in_grid = true);
+        let targets = h.model().sheet_targets();
+        assert_eq!(targets.len(), 5);
+        let pdf = dir.join("sheet.pdf");
+        h.edit(|m| m.export_sheet(targets.clone(), pdf.clone(), negs_sheet::Options::default()));
+        h.run_until("the second photograph", |m| m.batch.as_ref().is_some_and(|b| b.current == Some(1)));
+        h.edit(|m| m.cancel_batch());
+        h.run_until("the cancel", |m| !m.batch_running());
+        h.idle();
+        let run = h.model().batch.as_ref().expect("to look at");
+        assert!(run.cancelled && run.journal.remaining() >= 3 && run.failures().is_empty(), "{run:?}");
+        assert!(!pdf.exists());
+        assert!(!super::batch::sheet_frames_folder().exists(), "the frames go");
+
+        h.edit(|m| m.clear_batch());
+        h.edit(|m| m.export_sheet(targets, pdf.clone(), negs_sheet::Options::default()));
+        // Each photograph is 20 px narrower than the one before it.
+        let sizes = std::cell::RefCell::new(vec![]);
+        h.run_until("the sheet", |m| {
+            if let Some(run) = m.batch.as_ref().filter(|b| b.running && b.journal.remaining() == 0) {
+                *sizes.borrow_mut() = run.journal.items.iter().map(|i| image::image_dimensions(i.written.as_ref().unwrap()).unwrap()).collect();
+            }
+            !m.batch_running()
+        });
+        h.idle();
+        assert_eq!(h.model().status, "Contact sheet saved as “sheet.pdf”");
+        assert_eq!(sizes.into_inner(), [(480, 320), (460, 320), (440, 320), (420, 320), (400, 320)]);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
     /// Not a check: ticket 37's time and memory for a sheet of every
     /// photograph in `NEGS_SHEET_BENCH` (a folder of copies), A4 at actual
     /// size, Reference. Peak memory: the most this process and its export

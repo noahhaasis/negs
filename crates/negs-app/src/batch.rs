@@ -122,9 +122,13 @@ pub struct Sheet {
 
 impl Sheet {
     /// The frames' long edge: a 36 mm frame at about 700 dpi, so a sheet
-    /// prints sharp and zooms in a PDF viewer. Each is developed at full
-    /// size first, then scaled down, so its grain is the photograph's own.
+    /// prints sharp and zooms in a PDF viewer.
     pub const FRAME_PIXELS: u32 = 1000;
+
+    /// Each is developed at this long edge, then scaled down: three times
+    /// as fast as at full size. Its grain is as strong as the photograph's
+    /// own, but not the same grains (`docs/grain-preview-scale.md`).
+    pub const DEVELOP_PIXELS: u32 = 2000;
 
     /// The batch's own options for a sheet's frames: JPEG, sRGB, without
     /// a 35mm border (the sheet draws the film) or a rating.
@@ -205,6 +209,15 @@ impl Options {
     }
     pub fn size(&self) -> ExportSize {
         ExportSize { edge: Edge::from_key(&self.edge), pixels: self.pixels }
+    }
+    /// The exporter's arguments for the size, and for a contact sheet's
+    /// frames the size they are developed at.
+    pub fn size_arguments(&self) -> Vec<String> {
+        let mut arguments = self.size().arguments();
+        if self.sheet.is_some() {
+            arguments.extend(["--develop-edge".into(), Sheet::DEVELOP_PIXELS.to_string()]);
+        }
+        arguments
     }
     pub fn save(&self) -> SaveSettings {
         let bit_depth = if self.output_format() == OutputFormat::Jpeg { 8 } else { self.bit_depth };
