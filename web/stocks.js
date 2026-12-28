@@ -119,8 +119,9 @@ export function foldout(title, groups, choose, shown, open = false, starred = []
   const center = () => {
     const tile = tiles.get(selected);
     if (!details.open || !tile || body.scrollHeight <= body.clientHeight) return;
-    const button = (tile.copy ?? tile).button;
-    body.scrollTop = button.offsetTop - (body.clientHeight - button.offsetHeight) / 2;
+    // The cell's offset, in the scroll: the button's own is within the cell.
+    const { root } = tile.copy ?? tile;
+    body.scrollTop = root.offsetTop - (body.clientHeight - root.offsetHeight) / 2;
   };
   details.addEventListener("toggle", () => { center(); shown(); });
   favorites = starred.slice();
