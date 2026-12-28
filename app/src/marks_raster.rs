@@ -62,7 +62,7 @@ impl Sprite {
             origin: point(anchor.x + px(self.offset.0), anchor.y + px(self.offset.1)),
             size: size(px(self.size.0), px(self.size.1)),
         };
-        let _ = window.paint_image(bounds, Default::default(), image.clone(), 0, false);
+        let _ = window.paint_image(bounds, bounds, Default::default(), image.clone(), 0, false);
     }
 }
 
@@ -87,7 +87,8 @@ fn color_key(c: Hsla) -> u32 {
 
 fn rgba(c: Hsla) -> [f32; 4] {
     let r: Rgba = c.into();
-    [r.r, r.g, r.b, r.a]
+    let [rr, gg, bb] = crate::color_display::srgb_to_surface_f32([r.r, r.g, r.b]);
+    [rr, gg, bb, r.a]
 }
 
 /// A control's mark, about its centre (DIPs).

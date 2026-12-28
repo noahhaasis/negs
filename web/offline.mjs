@@ -7,7 +7,7 @@ import { join, relative } from "node:path";
 
 // The app's own files, at the site's root as in web/.
 export const SHELL = ["index.html", "credits.html", "app.js", "border.js", "crop.js", "crop-editor.js", "controls.js", "help.js", "stocks.js", "engine.js", "view.js", "placeholder.js", "samples.js",
-  "raw-wb.js", "presets.js", "preset-ui.js", "tutorial.js", "tutorial.css", "worker.js", "decoder.js", "exporter.js", "pool.js", "catalog.json", "manifest.webmanifest", "i18n.js", "i18n.mjs", "locales", "icons", "fonts", "pkg", "pkg-threads"];
+  "raw-wb.js", "lens-data.js", "presets.js", "preset-ui.js", "preset-edits.js", "tutorial.js", "tutorial.css", "worker.js", "decoder.js", "exporter.js", "pool.js", "catalog.json", "manifest.webmanifest", "i18n.js", "i18n.mjs", "locales", "icons", "fonts", "pkg", "pkg-threads"];
 // The spectral table the defaults use; the others are downloaded when chosen.
 const DEFAULT_LUT = "data/luts/spectral_upsampling/hanatos2025_irradiance_xy_tc";
 
@@ -25,7 +25,7 @@ export function role(path) {
   if (path.endsWith(".d.ts") || path.endsWith(".sh")) return null;
   const top = path.split("/")[0];
   if (SHELL.includes(path) || SHELL.includes(top)) return "install";
-  if (/^data\/(profiles|filters)\//.test(path) || path.startsWith(DEFAULT_LUT) || /^data\/luts\/.*\.toml$/.test(path)) return "install";
+  if (/^data\/(profiles|filters|lensfun)\//.test(path) || path.startsWith(DEFAULT_LUT) || /^data\/luts\/.*\.toml$/.test(path)) return "install";
   return "use";
 }
 
@@ -57,7 +57,8 @@ export function asset(path, file) {
 }
 
 // What the dev server serves of what a package would hold: web/'s shell
-// and sample, and data/'s profiles, filters, borders and spectral tables.
+// and sample, and data/'s profiles, filters, lens database, borders and
+// spectral tables.
 export function devAssets(web, data) {
   const walk = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)]));
   const files = [];
@@ -65,7 +66,7 @@ export function devAssets(web, data) {
     const path = join(web, name);
     for (const file of statSync(path).isDirectory() ? walk(path) : [path]) files.push(asset(relative(web, file), file));
   }
-  for (const dir of ["profiles", "filters", "borders", "luts/spectral_upsampling"]) {
+  for (const dir of ["profiles", "filters", "lensfun", "borders", "luts/spectral_upsampling"]) {
     for (const file of walk(join(data, dir))) {
       if (dir.startsWith("luts") && !/\.(npy|toml)$/.test(file)) continue;
       files.push(asset(`data/${relative(data, file)}`, file));

@@ -8,13 +8,14 @@ use serde_json::Value;
 use crate::border::{self, BorderColor, BorderSettings, BorderStyle};
 use crate::edits::{Edit, MoreAction, Tab, Target};
 use crate::json;
+use crate::model::lens;
 use crate::negative::Pick;
 use crate::state::{self, Adjustment, FilterLink, SizeMode};
 
 use super::facts::InspectorFacts;
 use super::output::{BorderWidth, COLOR_SPACES};
 use super::schema::{Kind, More, RowId, TONE_CHANNELS, rows};
-use super::view::{InspectorUi, more_line, slider_value};
+use super::view::{InspectorUi, lens_values, more_line, slider_value};
 
 /// How a trackbar moved.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,6 +120,10 @@ pub enum Effect {
     ChooseImageSize(SizeMode),
     SetFilterLink(FilterLink),
     BalancePrint,
+    /// `Model::toggle_lens_list`.
+    ChooseLens,
+    /// `Model::set_lens_only_here`.
+    LensOnlyHere(bool),
     /// Ask for the light frame (a file dialog), then `choose_flat_field`.
     ChooseLightFrame,
     ClearFlatField,
@@ -213,6 +218,13 @@ pub fn dispatch(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, action: Row
         (Kind::More(more), RowAction::Press(_)) => more_line(facts, more).map(|(_, action)| Effect::More(action)).into_iter().collect(),
         (Kind::FilmFormat, RowAction::Select(index)) => vec![Effect::ChooseFilmFormat(usize::try_from(index).ok().filter(|&i| i < state::FILM_FORMATS.len()))],
         (Kind::BalancePrint(..), RowAction::Press(_)) => vec![Effect::BalancePrint],
+        (Kind::Lens, RowAction::Press(_)) => vec![Effect::ChooseLens],
+        (Kind::LensNote, RowAction::Press(_)) => vec![Effect::LensOnlyHere(!facts.lens.only_here)],
+        (Kind::LensAperture | Kind::LensFocal, RowAction::Select(index)) => {
+            let focal = kind == Kind::LensFocal;
+            let value = usize::try_from(index).ok().and_then(|i| lens_values(facts, focal).get(i).copied());
+            value.map(|v| Effect::Set(if focal { lens::FOCAL } else { lens::APERTURE }, json::num(v))).into_iter().collect()
+        }
         (Kind::FlatField, RowAction::Press(0)) => vec![Effect::ChooseLightFrame],
         (Kind::FlatField, RowAction::Press(1)) => vec![Effect::ClearFlatField],
         (Kind::Actions(buttons), RowAction::Press(n)) => {

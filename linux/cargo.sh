@@ -9,7 +9,7 @@ if ! command -v cargo >/dev/null; then
 fi
 # The app's own workspace (`app/`), apart from the engine's precision features.
 export CARGO_TARGET_DIR="${NEGS_UI_TARGET_DIR:-$root/app/target}"
-read -r -a toolchain <<< "${NEGS_TOOLCHAIN-+1.93.1}"
+read -r -a toolchain <<< "${NEGS_TOOLCHAIN-+1.100.0}"
 command="$1"
 shift
 exec cargo "${toolchain[@]}" "$command" --manifest-path "$root/app/Cargo.toml" "$@"

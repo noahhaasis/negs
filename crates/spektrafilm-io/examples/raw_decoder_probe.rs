@@ -5,12 +5,13 @@ use std::{path::PathBuf, time::Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use spektrafilm_io::{
-    RawWhiteBalanceMode,
+    LensCorrection, RawWhiteBalanceMode,
     raw::{RawDecodeOptions, RawDecoderPreference, decode_raw},
 };
 use spektrafilm_math::precision::to_f32;
 
 fn main() -> Result<()> {
+    spektrafilm_io::lens::database::use_data_folder(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"));
     let mut args = std::env::args().skip(1);
     let mut decoder = RawDecoderPreference::Auto;
     let mut iterations = 1usize;
@@ -23,7 +24,9 @@ fn main() -> Result<()> {
             "--iterations" => iterations = args.next().context("missing iterations")?.parse()?,
             "--no-orient" => options.apply_orientation = false,
             "--max-long-side" => options.max_long_side = args.next().context("missing size")?.parse()?,
-            "--lens-correction" => options.lens_correction.enabled = true,
+            "--lens-correction" => options.lens_correction = LensCorrection::ON,
+            // As an edit from before the lens database: Apple's correction first.
+            "--old-lens-correction" => options.lens_correction = LensCorrection { database: false, ..LensCorrection::ON },
             "--wb" => {
                 options.white_balance =
                     serde_json::from_value(json!({"mode":args.next().context("missing WB")?}))?
@@ -44,7 +47,7 @@ fn main() -> Result<()> {
             }
             "--help" => {
                 println!(
-                    "raw_decoder_probe [--decoder auto|apple|apple9|apple8|rawler|libraw|libraw-only] [--iterations N] [--no-orient] [--max-long-side PX] [--lens-correction] [--wb as_shot|daylight|tungsten|custom] [--temperature K] [--tint T] [--output DIR] INPUT"
+                    "raw_decoder_probe [--decoder auto|apple|apple9|apple8|rawler|libraw|libraw-only] [--iterations N] [--no-orient] [--max-long-side PX] [--lens-correction|--old-lens-correction] [--wb as_shot|daylight|tungsten|custom] [--temperature K] [--tint T] [--output DIR] INPUT"
                 );
                 return Ok(());
             }
@@ -120,7 +123,7 @@ fn main() -> Result<()> {
     let report = json!({"success":true,"input":input.file_name().unwrap().to_string_lossy(),"decoder":decoded.decoder,
         "decoder_version":decoded.decoder_version,
         "requested":format!("{decoder:?}"),"white_balance":options.white_balance,"oriented":options.apply_orientation,
-        "lens_correction":options.lens_correction.enabled,"lens_correction_supported":decoded.lens_correction_supported,
+        "lens_correction":options.lens_correction.enabled,"lens_support":format!("{:?}", decoded.lens_support),
         "width":image.width,"height":image.height,"decode_ms":times,"min":minimum,"max":maximum,
         "mean":sum.map(|s|s/image.pixel_count() as f64),"zeros":zero,"above_one":above_one,"nonfinite":nonfinite});
     if let Some(out) = output {

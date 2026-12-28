@@ -229,6 +229,9 @@ impl Harness {
             && m.engine.as_ref().is_none_or(|e| e.inflight.load(Ordering::SeqCst) == 0)
             && !m.rendering
             && !m.pending_render
+            && m.develop_hold.is_none()
+            && !m.developing_ahead()
+            && !m.making_first_view()
             && !m.matching_brightness
             && !m.tone_curve_pending
             && !m.previews.busy

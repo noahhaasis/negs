@@ -51,7 +51,7 @@ For neutral B&W negatives with normalized print exposure, the unknown common spe
 
 | Check | Result |
 |---|---|
-| Workspace f32 / f64 on the new base | 157 / 159 passed, zero failures, one existing external-RAW fixture test ignored in each; recorded in the [resume handoff](handoff-bw-expansion-resume.md) |
+| Workspace f32 / f64 on the new base | 157 / 159 passed, zero failures, one existing external-RAW fixture test ignored in each; recorded in the [resume handoff](https://github.com/noahhaasis/negs/blob/958f61f795bce4a2b4bd97d42f12e34f51acfc50/docs/handoff-bw-expansion-resume.md) |
 | Python parity comparator unit tests | 7 passed |
 | Clean pinned Python comparison, repeated 19 October | 30 cases using the extracted current package across new pair, Double-X/new paper and new film/2302; LUT on/off; all four intermediate/final stages pass at absolute tolerance 1e-6 |
 | Physical diagnostics | Neutral ramp, coloured patches, exact black, near-black and HDR through 1e6 finite; monotonic neutral response; reflection-density check passes |
@@ -73,6 +73,6 @@ SPEKTRAFILM_BACKEND=cpu \
   --data-dir dist/spektrafilm-bw-sharing-20261019/Spektrafilm.app/Contents/Resources/data
 ```
 
-[Controlled settings](bw-expansion-review/recipes/trix-paper.json), [balanced settings](bw-expansion-review/recipes/balanced.json) and [punchy settings](bw-expansion-review/recipes/punchy.json) are separate from material calibration. Render commands, input/profile hashes and backend are preserved in [the manifest](bw-expansion-review/render-manifest.json). Technical details and next steps are in [the results handoff](handoff-bw-expansion-results.md).
+[Controlled settings](bw-expansion-review/recipes/trix-paper.json), [balanced settings](bw-expansion-review/recipes/balanced.json) and [punchy settings](bw-expansion-review/recipes/punchy.json) are separate from material calibration. Render commands, input/profile hashes and backend are preserved in [the manifest](bw-expansion-review/render-manifest.json). Technical details and next steps are in [the results handoff](https://github.com/noahhaasis/negs/blob/dccc254b246178cabb3605fb656e784c35c16f41/docs/handoff-bw-expansion-results.md).
 
 The next investment should be a calibrated step-wedge print and spectral reflectance measurements for this paper, followed by a small set of matched real negatives/prints. That would resolve paper tint and validate the complete look. Adding another film before that would expand choice without addressing the largest fidelity uncertainty.

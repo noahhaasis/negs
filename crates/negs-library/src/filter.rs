@@ -5,7 +5,7 @@ use crate::folder::PhotoFile;
 use crate::item::Summary;
 use crate::json::Json;
 use crate::sidecar::Flag;
-use crate::sort::{Facts, day};
+use crate::facts::{Facts, day};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

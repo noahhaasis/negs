@@ -1,6 +1,6 @@
 # Bounded Leica RAW prototype: results (2026-10-30)
 
-**Later follow-up, now paused:** see [the regression handoff](iphone-leica-bounded-regression-handoff.md) for genuine original-versus-current production timing and WASM pixel comparisons. Typical 24 MP native times were essentially unchanged, but latency tails remain unresolved. Further phone testing was stopped at the user's request after device/automation problems. The results below describe the earlier experiment, not a completed new A/B matrix.
+**Later follow-up, now paused:** see [the regression handoff](https://github.com/noahhaasis/negs/blob/5261a1174d912ab75f45df9cc05f65763bb04915/docs/iphone-leica-bounded-regression-handoff.md) for genuine original-versus-current production timing and WASM pixel comparisons. Typical 24 MP native times were essentially unchanged, but latency tails remain unresolved. Further phone testing was stopped at the user's request after device/automation problems. The results below describe the earlier experiment, not a completed new A/B matrix.
 
 ## Decision: useful decode improvement, **not an iPhone reliability pass**
 
@@ -27,7 +27,7 @@ were the existing **4246 × 2826 working-copy exports**, each 2,765,063 bytes,
 not 60 MP exports. No embedded JPEG was substituted for RAW development.
 
 See [the original failure](iphone-leica-60mp.md),
-[the implementation request](iphone-leica-streaming-prototype-handoff.md), and
+[the implementation request](https://github.com/noahhaasis/negs/blob/d2a180bfbc05de2280fab50b5585052288ca9196/docs/iphone-leica-streaming-prototype-handoff.md), and
 [device testing](apple-device-testing.md).
 
 ## Implementation and routing

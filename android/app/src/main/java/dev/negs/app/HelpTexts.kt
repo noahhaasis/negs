@@ -341,6 +341,7 @@ object HelpTexts {
         is ColorFilters -> control.help ?: PATHS[control.path]
         is BorderControl -> control.help
         is Action -> control.help ?: PATHS[control.action]
+        is LensSwitch -> control.help
         is MatchSwitch -> control.help ?: PATHS["match"]
         is ExposureOffset -> if (matched) EXPOSURE_MATCHED else EXPOSURE_UNMATCHED
         is MatchNote -> null

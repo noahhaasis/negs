@@ -186,9 +186,23 @@ impl ExportRecord {
 }
 
 type Reply = Box<dyn FnOnce(Result<(u64, Value)>) + Send>;
+type Wanted = Box<dyn Fn() -> bool + Send>;
+
+/// The answer to a request nobody wanted any more by its turn: it never
+/// went to the helper (`EngineClient::request_while`).
+#[derive(Clone, Copy, Debug)]
+pub struct Superseded;
+
+impl std::fmt::Display for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("superseded")
+    }
+}
+
+impl std::error::Error for Superseded {}
 
 enum Message {
-    Request { command: Value, timeout: Duration, reply: Reply },
+    Request { command: Value, timeout: Duration, wanted: Option<Wanted>, reply: Reply },
     Stop,
 }
 
@@ -272,6 +286,18 @@ impl EngineClient {
     /// Sends `command`; `reply` runs on the worker thread with the request's
     /// id and result.
     pub fn request(&self, command: Value, timeout: Duration, reply: impl FnOnce(Result<(u64, Value)>) + Send + 'static) {
+        self.send(command, timeout, None, reply);
+    }
+
+    /// `request`, unless `wanted` no longer holds when its turn comes: then
+    /// the helper never sees it and `reply` gets `Superseded`. The helper
+    /// runs one request at a time and can't stop one, so work for a
+    /// photograph already left mustn't wait in line (issue #40).
+    pub fn request_while(&self, command: Value, timeout: Duration, wanted: impl Fn() -> bool + Send + 'static, reply: impl FnOnce(Result<(u64, Value)>) + Send + 'static) {
+        self.send(command, timeout, Some(Box::new(wanted)), reply);
+    }
+
+    fn send(&self, command: Value, timeout: Duration, wanted: Option<Wanted>, reply: impl FnOnce(Result<(u64, Value)>) + Send + 'static) {
         if self.stopped.load(Ordering::Relaxed) {
             return;
         }
@@ -285,11 +311,11 @@ impl EngineClient {
             }
         };
         #[cfg(test)]
-        if self.sender.send(Message::Request { command, timeout, reply: Box::new(reply) }).is_err() {
+        if self.sender.send(Message::Request { command, timeout, wanted, reply: Box::new(reply) }).is_err() {
             self.inflight.fetch_sub(1, Ordering::SeqCst);
         }
         #[cfg(not(test))]
-        let _ = self.sender.send(Message::Request { command, timeout, reply: Box::new(reply) });
+        let _ = self.sender.send(Message::Request { command, timeout, wanted, reply: Box::new(reply) });
     }
 
     pub fn directory(&self) -> &Path {
@@ -358,7 +384,12 @@ impl Worker {
     fn run(mut self, receiver: Receiver<Message>) {
         while let Ok(message) = receiver.recv() {
             match message {
-                Message::Request { command, timeout, reply } => {
+                Message::Request { command, timeout, wanted, reply } => {
+                    if wanted.is_some_and(|wanted| !wanted()) {
+                        crate::trace::event("helper_skipped", || json!({"command": command["command"]}));
+                        reply(Err(anyhow!(Superseded)));
+                        continue;
+                    }
                     let result = self.exchange(command, timeout);
                     // Once the helper has the GPU open (before, Windows
                     // has no GPU process to set it on).
@@ -650,7 +681,8 @@ pub fn run_export(request: &ExportRequest, handle: &ExportHandle) -> Result<Expo
             command.args(["--crop".to_string(), format!("{},{},{},{},{}", r.x, r.y, r.width, r.height, crop.angle)]);
         }
         if let Some(border) = request.border {
-            command.args(border.arguments());
+            let film_seed = spektrafilm_io::film120::seed_from_path(&request.source);
+            command.args(border.arguments_for(film_seed));
         }
         command.args(&request.size_arguments);
         command.args(&request.save_arguments);

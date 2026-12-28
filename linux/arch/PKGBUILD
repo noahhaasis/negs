@@ -14,9 +14,9 @@ sha256sums=('SKIP') # package.sh replaces this with the local source SHA-256.
 
 prepare() {
     cd "$srcdir/negs-$pkgver"
-    rustup toolchain install 1.93.1 --profile minimal
-    cargo +1.93.1 fetch --locked
-    cargo +1.93.1 fetch --locked --manifest-path app/Cargo.toml
+    rustup toolchain install 1.100.0 --profile minimal
+    cargo +1.100.0 fetch --locked
+    cargo +1.100.0 fetch --locked --manifest-path app/Cargo.toml
 }
 
 build() {
@@ -26,7 +26,9 @@ build() {
 
 check() {
     cd "$srcdir/negs-$pkgver"
-    cargo +1.93.1 test --release --locked --offline -p spektrafilm-native
+    cargo +1.100.0 test --release --locked --offline -p spektrafilm-native
+    # The listing, sidecars, and moving and copying originals.
+    cargo +1.100.0 test --release --locked --offline -p negs-library
     # The app and its shared model; NEGS_TRASH_DIR and friends stay test-only.
     # Run one smoke lifecycle test against the live helper instead of all ~65
     # serial 6.3 MP renders (which take ~45 min on CPU-only builders).

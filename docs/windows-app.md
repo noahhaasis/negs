@@ -1,10 +1,15 @@
 # Windows app
 
-The Win32 client lives in `windows/`, in its own Cargo workspace. Build with
-`cargo build --release --locked --manifest-path windows/Cargo.toml` and test
-with `cargo test --locked --manifest-path windows/Cargo.toml`.
-Run `windows/target/release/Negs.exe` from the checkout; the helper and exporters
-must already be built in `target/release` (see `windows-agent-handoff.md`).
+Windows ships the GPUI app in `app/`, the same app as the Mac and Linux.
+Build it with `cargo build --release --locked --manifest-path app/Cargo.toml`
+(`app/target/release/Negs.exe`) and the helpers with the root workspace into
+`target/release`; [Packaging](#packaging) below still applies. The app's build
+compiles GPUI's Direct3D shaders with the Windows SDK's `fxc.exe`, which it
+finds itself (`GPUI_FXC_PATH` names another).
+
+The Win32 client that used to live in `windows/` was removed on 2026-12-21
+(it is in git history before that). The rest of this file is its record:
+decisions, measurements and validation from when it shipped.
 
 ## Approved decisions (2026-10-23)
 
@@ -134,9 +139,9 @@ Film and Paper are foldouts of thumbnails of the photograph under each stock, an
 preset row has a thumbnail, as on macOS and Linux ([stock-previews.md](stock-previews.md)).
 File ▸ Settings… turns them off ("Film, paper and preset previews", the `previews`
 preference), which brings back the menus and the plain preset list. Design, measurements and
-screenshots: [the handoff's Windows results](handoff-stock-previews-windows.md#windows-results).
+screenshots: [the handoff's Windows results](https://github.com/noahhaasis/negs/blob/da776890220bd7575244b6069853e04bc0f75c4d/docs/handoff-stock-previews-windows.md#windows-results).
 Settings also has "Keep paper when changing film" (`keep_paper`, off by default; see
-[handoff-keep-paper.md](handoff-keep-paper.md)).
+[handoff-keep-paper.md](https://github.com/noahhaasis/negs/blob/0ec6792841e29bc8996d33c52153fbe0597e3891/docs/handoff-keep-paper.md)).
 
 ### Film search
 
@@ -159,7 +164,7 @@ and the match (`lifecycle_tests.rs`, "Film search with the held and quick frames
 ## Lens corrections
 
 A RAW whose decode finds the camera's lens data (DNG opcodes; Sony, Fujifilm, OM/Olympus
-and Panasonic maker notes) shows a "Lens corrections" checkbox after RAW White Balance. It
+and Panasonic maker notes), or its lens in the Lensfun database, shows a "Lens corrections" checkbox after RAW White Balance. It
 is on for each newly opened photograph and after Reset Adjustments, off for sessions saved
 before it, and kept when a preset is applied. Details:
 [lens-corrections-plan.md](lens-corrections-plan.md#windows-ui-done-2026-11-02).
@@ -425,7 +430,7 @@ favourite's filled star.
 
 ## Visual polish (2026-11-03)
 
-[handoff-windows-ui-polish.md](handoff-windows-ui-polish.md), on Win32 and GDI as before.
+[handoff-windows-ui-polish.md](https://github.com/noahhaasis/negs/blob/9a866b9524a3299f8940e9fa5f1fa9804f61074b/docs/handoff-windows-ui-polish.md), on Win32 and GDI as before.
 Every control stays the real one (window class, focus, keys, accessible name); only
 its painting changed.
 
@@ -891,7 +896,7 @@ payloads passed archive, executable-hash and install/uninstall checks on
 closed cleanly. See the validation report for coverage limits.
 
 Continuation results and the current release checklist are in
-[windows-ui-validation.md](windows-ui-validation.md). Software presentation
+[windows-ui-validation.md](https://github.com/noahhaasis/negs/blob/2e0a3a7f5e2bf51f25936167e6117c405bc2e7c7/docs/windows-ui-validation.md). Software presentation
 is implemented, and the Vulkan startup/shutdown defects found interactively
 are fixed. 47 Windows tests pass; the Mac workspace build/tests pass. Inno
 Setup 6.7.3 compilation and all 35 association install/uninstall checks pass.

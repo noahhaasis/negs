@@ -6,7 +6,7 @@
 
 use gpui::{Action, App, Window};
 use negs_app::model::Pane;
-use negs_library::Flag;
+use negs_library::{Flag, Order};
 
 use crate::*;
 
@@ -154,6 +154,24 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     if is!(ClearFilter) {
         return on(model.library_filter().active());
     }
+    for (order, hit) in [
+        (Order::Folder, is!(OrderByFolder)),
+        (Order::Name, is!(OrderByName)),
+        (Order::NameReversed, is!(OrderByNameReversed)),
+        (Order::OldestFirst, is!(OrderOldestFirst)),
+        (Order::NewestFirst, is!(OrderNewestFirst)),
+        (Order::HighestRated, is!(OrderHighestRated)),
+        (Order::LowestRated, is!(OrderLowestRated)),
+    ] {
+        if hit {
+            // A folder's photographs are all in one.
+            let possible = order != Order::Folder || model.browsing_imports();
+            return tick(library.is_some() && possible, model.library_order() == order);
+        }
+    }
+    if is!(ToggleFolders) {
+        return tick(app.grid.covers(), crate::library_view::side(app) == Some(crate::library_view::Side::Folders));
+    }
     if is!(ToggleFilmstrip) {
         return tick(true, model.prefs.filmstrip_visible);
     }
@@ -204,7 +222,7 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
         return on(has_rating);
     }
     if is!(RotatePhoto) || is!(RotateCounterclockwise) || is!(FlipPhoto) {
-        return on(model.image.is_some());
+        return on(model.image.is_some() && !model.browsing());
     }
     if is!(ToggleCrop) {
         let title = if cropping { "Done &Cropping" } else { "&Crop" };

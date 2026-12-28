@@ -1,12 +1,14 @@
 //! Home and the left edge of the contact sheet. The grid owns selection,
 //! navigation and thumbnails, including when a folder is selected here.
 use std::collections::{BTreeSet, HashSet};
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::sync::atomic::Ordering;
 
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    AnyElement, Bounds, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
     px,
 };
 use negs_app::imports::{self, Change, Folder, Imports};
@@ -31,14 +33,35 @@ const BUTTON_RADIUS: f32 = 3.;
 const RATING_WIDTH: f32 = 20.;
 const RATING_HEIGHT: f32 = 24.;
 const NAV_MARGIN: f32 = 10.;
-const TITLE_PAD: f32 = 17.;
 const SECTION_TOP: f32 = 15.;
 /// The stars and flags at the end of the grid's sentence.
 pub const RATING_BAR: f32 = GUTTER + 7. * RATING_WIDTH + 1. + 3. * ROW_GAP;
 
-pub fn width(window: f64) -> f64 {
-    // Fit five rating targets and both flags, even beside a narrow sheet.
-    (window * 0.23).clamp(9. * GUTTER as f64, 11. * GUTTER as f64).min(window)
+/// The tabs at the top of the column.
+pub const TABS: f32 = 46.;
+
+/// What the column beside the grid lists: the Library's folders, or the
+/// disks' (`folders.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Side {
+    #[default]
+    Library,
+    Folders,
+}
+
+/// What the column shows, if anything. The Library always has its list; a
+/// folder opened on its own has a column if one was asked for.
+pub fn side(app: &NegsApp) -> Option<Side> {
+    match app.library_view.tab {
+        None if app.model.browsing_library() => Some(Side::Library),
+        None => app.model.prefs.folders_shown.then_some(Side::Folders),
+        tab => tab,
+    }
+}
+
+/// How wide the column stands in a window this wide.
+pub fn width(app: &NegsApp, window: f64) -> f64 {
+    negs_app::sheet_rules::panel_width(side(app).is_some(), app.model.prefs.folders_width, window)
 }
 
 #[derive(Default)]
@@ -55,6 +78,12 @@ pub struct LibraryView {
     /// Files or `imports.json` being written, and when that's done (`settle`).
     writing: Option<(Arc<Progress>, mpsc::Receiver<()>)>,
     pub search: Option<InlineTextState>,
+    /// The column's tab chosen while this source shows (`side`).
+    pub tab: Option<Side>,
+    drawn: Side,
+    in_library: bool,
+    /// Where each folder's row is in the window, to drop photographs on.
+    rows: Rc<RefCell<Vec<(PathBuf, Bounds<Pixels>)>>>,
     saved: bool,
     anchor: Option<PathBuf>,
     pub card: Option<crate::import_card::ImportCard>,
@@ -97,6 +126,11 @@ impl LibraryView {
 }
 
 impl LibraryView {
+    /// Opens `path`'s row, folded, for a drag held over it.
+    pub fn unfold(&mut self, path: &std::path::Path) {
+        self.collapsed.remove(path);
+    }
+
     pub fn folder(&self, path: &std::path::Path) -> Option<&Folder> {
         self.folders.iter().find(|f| f.path == path)
     }
@@ -136,6 +170,12 @@ pub fn sync(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
         field.sync_external(text);
     }
     app.refresh_filter_menu();
+    // Another source brings its own column.
+    let in_library = app.model.browsing_library();
+    if std::mem::replace(&mut app.library_view.in_library, in_library) != in_library {
+        app.library_view.tab = None;
+        app.grid.list_dirty = true;
+    }
     // Deletion, undo and RAW pairing can change the folder counts. Moving
     // the selection or changing the scope doesn't require a new tree.
     let view = &mut app.library_view;
@@ -395,6 +435,7 @@ fn show(app: &mut NegsApp, folders: BTreeSet<PathBuf>, cx: &mut Context<NegsApp>
     if !app.model.browsing_imports() && app.library_view.saved {
         return load(app, None, folders, cx);
     }
+    app.model.stop_browsing();
     // The sidebar changes sources only. Keep the bottom bar's filter intact.
     app.model.browse_folders(folders);
     app.grid.set_scroll(0.);
@@ -475,8 +516,11 @@ pub fn choose_and_move(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
 }
 
 /// Dropped on a folder: a slip of the hand shouldn't move files on disk.
-pub fn ask_to_move(app: &mut NegsApp, folder: PathBuf, cx: &mut Context<NegsApp>) {
-    let photos: BTreeSet<PathBuf> = selected_paths(app).into_iter().filter(|p| p.parent() != Some(&folder)).collect();
+pub fn ask_to_move(app: &mut NegsApp, photos: BTreeSet<PathBuf>, folder: PathBuf, cx: &mut Context<NegsApp>) {
+    let Some(library) = &app.model.shelf.library else { return };
+    // A RAW's JPEG goes along.
+    let pairs: Vec<PathBuf> = photos.iter().filter_map(|p| library.companion(p)).map(PathBuf::from).collect();
+    let photos: BTreeSet<PathBuf> = photos.into_iter().chain(pairs).filter(|p| p.parent() != Some(&folder)).collect();
     if photos.is_empty() || app.library_view.busy {
         return;
     }
@@ -492,20 +536,6 @@ pub fn ask_to_move(app: &mut NegsApp, folder: PathBuf, cx: &mut Context<NegsApp>
     .detach();
 }
 
-/// What the pointer holds, beside it.
-pub fn carried(app: &NegsApp) -> Option<AnyElement> {
-    let carry = app.grid.carry.as_ref().filter(|c| c.moved)?;
-    let t = &app.theme;
-    let count = app.model.shelf.selection.selected().len();
-    let label = div()
-        .absolute().left(carry.at.x + px(GUTTER / 2.)).top(carry.at.y + px(ROW_GAP))
-        .px(px(ROW_GAP)).h(px(ROW_HEIGHT)).flex().items_center().rounded(px(BUTTON_RADIUS))
-        .bg(t.panel).border_1().border_color(t.line).shadow_sm()
-        .font(t.ui_font(FontWeight::NORMAL)).text_size(px(scale::STATUS)).text_color(t.paper)
-        .child(negs_library::filter::photographs(count));
-    Some(gpui::deferred(label).with_priority(5).into_any_element())
-}
-
 fn search_field(app: &NegsApp, field: &InlineTextState, width: f32, window: &Window, cx: &mut Context<NegsApp>) -> impl IntoElement {
     let style = TextInputStyle { width, height: ROW_HEIGHT, font_size: scale::ROW_LABEL, placeholder: "Search".into(), ..Default::default() };
     render_text_input(
@@ -518,20 +548,16 @@ fn search_field(app: &NegsApp, field: &InlineTextState, width: f32, window: &Win
         |app, e, w, cx| {
             let Some(field) = &mut app.library_view.search else { return };
             match field.handle_key_event(e, cx) {
-                TextInputOutcome::Commit(_) => app.focus_handle.focus(w),
+                TextInputOutcome::Commit(_) => app.focus_handle.focus(w, cx),
                 TextInputOutcome::Cancel => {
                     field.sync_external("");
-                    app.focus_handle.focus(w);
+                    app.focus_handle.focus(w, cx);
                 }
                 _ => {}
             }
             searched(app, cx);
         },
-        |app, w, _| {
-            if let Some(field) = &app.library_view.search {
-                field.focus_handle.focus(w);
-            }
-        },
+        |app: &mut NegsApp| app.library_view.search.as_mut(),
     )
 }
 
@@ -555,7 +581,7 @@ pub fn find(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
     if let Some(field) = &mut app.library_view.search {
         let text = field.text().to_owned();
         field.begin(text, true);
-        field.focus_handle.focus(window);
+        field.focus_handle.focus(window, cx);
         cx.notify();
     }
 }
@@ -631,6 +657,12 @@ fn row(theme: &GpuiTheme, selected: bool) -> gpui::Div {
         .text_color(if selected { theme.paper } else { theme.label })
         .when(selected, |d| d.bg(theme.subtle_active))
         .when(!selected, |d| d.hover(move |s| s.bg(hover)))
+}
+
+/// The folder of the Library whose row is at `at` in the window.
+pub fn folder_at(app: &NegsApp, (x, y): (f64, f64)) -> Option<PathBuf> {
+    let at = gpui::point(px(x as f32), px(y as f32));
+    app.library_view.rows.borrow().iter().find(|(_, b)| b.contains(&at)).map(|(path, _)| path.clone())
 }
 
 fn folder_list(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
@@ -727,6 +759,7 @@ fn folder_list(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
         }
     }
     let mut hidden = None;
+    view.rows.borrow_mut().clear();
     for (i, folder) in view.folders.iter().enumerate() {
         if hidden.is_some_and(|depth| folder.depth > depth) {
             continue;
@@ -739,7 +772,7 @@ fn folder_list(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
         let toggle = path.clone();
         let context = path.clone();
         let target = path.clone();
-        let over = !folder.offline() && app.grid.carry.as_ref().is_some_and(|c| c.over.as_ref() == Some(&path));
+        let over = !folder.offline() && app.drag.target().is_some_and(|(_, p)| p == path);
         let offline = folder.offline();
         let hint = if offline {
             "Offline. Right-click to locate the folder".to_owned()
@@ -754,12 +787,12 @@ fn folder_list(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
                     cx.stop_propagation();
                     app.open_folder_menu(Some(&context), event.position, cx);
                 }))
-                .on_mouse_move(cx.listener(move |app, event: &gpui::MouseMoveEvent, _, cx| {
-                    if app.grid.carry.is_some() {
-                        cx.stop_propagation();
-                        crate::grid::carry_to(app, event, Some(&target).filter(|_| !offline).map(PathBuf::as_path), cx);
-                    }
-                }))
+                .relative()
+                .when(!offline, |d| {
+                    // What of the row shows in the list.
+                    let rows = view.rows.clone();
+                    d.child(gpui::canvas(move |b, window, _| rows.borrow_mut().push((target, b.intersect(&window.content_mask().bounds))), |_, _, _, _| {}).absolute().inset_0())
+                })
                 .when(over, |d| d.bg(theme.subtle_active).text_color(theme.paper))
                 .when(offline, |d| d.opacity(negs_app::theme::DISABLED_OPACITY as f32))
                 .pl(px(GUTTER - FOLDER_INDENT + folder.depth.min(MAX_INDENTS) as f32 * FOLDER_INDENT))
@@ -946,13 +979,13 @@ pub fn filter_bar(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> 
     let t = &app.theme;
     let filter = app.model.library_filter();
     let w = f32::from(window.viewport_size().width) as f64;
-    let left = width(w);
+    let left = app.grid.left();
     let sheet = w - left;
     let available = sheet as f32 - crate::grid::SIZE_SPACE - VIEW_WIDTH - 4. * ROW_GAP;
     let inline = available >= INLINE_FILTERS + COUNT_WIDTH;
     let reading = app.model.reading_facts() && app.model.shelf.library.as_ref().is_some_and(|l| l.wants_facts());
     let shown = app.grid.cells.len();
-    let total = app.model.shelf.library.as_ref().map_or(0, |lib| lib.item_count());
+    let total = if app.model.browsing() { 0 } else { app.model.shelf.library.as_ref().map_or(0, |lib| lib.item_count()) };
     let selected = app.model.shelf.selection.selected().len();
     let mut count = negs_app::sheet_rules::foot(shown, total, selected, filter.active());
     if filter.active() && selected > 0 {
@@ -961,8 +994,11 @@ pub fn filter_bar(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> 
     if reading {
         count = "Reading photographs…".into();
     }
+    // What a move or the folder panel has to say takes the count's place.
+    let note = app.model.transfer_line().or_else(|| app.folders.note.as_ref().map(|n| n.0.clone()));
     let compact = available < COUNT_WIDTH + 4. * GUTTER;
     let short = if compact && selected > 0 && !reading { format!("{shown} · {selected} selected") } else { count.clone() };
+    let (count, short) = note.map_or((count, short), |note| (note.clone(), note));
     let bar = div().id("library-filter-bar").absolute().left(px(left as f32))
         .right(px(crate::grid::SIZE_SPACE)).bottom_0().h(px(TOOLBAR_HEIGHT))
         .border_t_1().border_color(t.line).bg(t.panel).occlude()
@@ -1067,13 +1103,71 @@ fn star(t: &GpuiTheme, i: u8, color: gpui::Hsla, active: bool) -> AnyElement {
     icon(mark, color).size_full().into_any_element()
 }
 
-pub fn render(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
-    if app.model.source.is_some() && !app.grid.covers() {
+/// Without a photograph or a grid the column stands on its own.
+pub fn home(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
+    if app.model.source.is_some() || app.grid.shown {
         return None;
     }
+    let size = window.viewport_size();
+    let (w, h) = (f32::from(size.width) as f64, f32::from(size.height) - crate::titlebar::TITLEBAR_HEIGHT);
+    let column = column(app, width(app, w), h as f64, window, cx);
+    Some(div().absolute().left_0().top(px(crate::titlebar::TITLEBAR_HEIGHT)).child(column).into_any_element())
+}
+
+/// The column beside the grid, `width` × `height`.
+pub fn column(app: &mut NegsApp, width: f64, height: f64, window: &mut Window, cx: &mut Context<NegsApp>) -> AnyElement {
+    // Folding away, it still shows what it did.
+    let shown = side(app).unwrap_or(app.library_view.drawn);
+    app.library_view.drawn = shown;
+    let t = &app.theme;
+    let mut tabs = div().h(px(TABS)).flex_shrink_0().flex().items_center().px(px(GUTTER)).gap(px(GUTTER));
+    for (id, label, tip, tab) in
+        [("side-library", "Library", "The photographs you imported", Side::Library), ("side-folders", "Folders", "The folders on your disks", Side::Folders)]
+    {
+        // Home has no grid for a folder to open in.
+        if tab == Side::Folders && !app.grid.shown {
+            continue;
+        }
+        let active = tab == shown;
+        let hover = t.label;
+        tabs = tabs.child(
+            div()
+                .id(id)
+                .text_color(if active { t.paper } else { t.dim })
+                .when(!active, |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| s.text_color(hover))
+                        .tooltip(crate::tooltip::tip(tip, t))
+                        .on_click(cx.listener(move |app, _, window, cx| crate::folders::show(app, Some(tab), window, cx)))
+                })
+                .font(t.serif_spec(scale::TAB, 600., false).0)
+                .text_size(px(t.serif_spec(scale::TAB, 600., false).1))
+                .child(label),
+        );
+    }
+    let (ground, line) = (t.panel, t.line);
+    let height = (height - TABS as f64).max(0.);
+    let list = match shown {
+        Side::Library => library_side(app, width as f32, window, cx).into_any_element(),
+        Side::Folders => crate::folders::render(app, width, height, window, cx),
+    };
+    div()
+        .id("library-sidebar")
+        .relative()
+        .w(px(width as f32))
+        .h(px(height as f32 + TABS))
+        .bg(ground)
+        .occlude()
+        .child(tabs)
+        .child(div().h(px(height as f32)).child(list))
+        .child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(line))
+        .child(div().absolute().top_0().bottom_0().right_0().w(px(1.)).bg(line))
+        .into_any_element()
+}
+
+fn library_side(app: &NegsApp, w: f32, window: &Window, cx: &mut Context<NegsApp>) -> impl IntoElement + use<> {
     let t = &app.theme;
     let view = &app.library_view;
-    let (font, size) = t.serif_spec(scale::TAB, 600., false);
     let enabled = !view.busy && app.model.ready;
     let library = app.model.shelf.library.as_ref();
     let has_library = library.is_some() || view.saved;
@@ -1108,62 +1202,46 @@ pub fn render(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> Opti
     let export_button = primary_button("library-export", "Export…", export, t, cx)
         .bg(gpui::transparent_black()).border_1().border_color(t.track).text_color(t.paper)
         .when(export, |d| d.on_click(cx.listener(|app, _, _, cx| crate::export_card::open(app, true, cx))));
-    let window_width = f32::from(window.viewport_size().width) as f64;
-    let w = width(window_width);
 
-    Some(
-        div()
-            .id("library-sidebar")
-            .absolute()
-            .top(px(crate::titlebar::TITLEBAR_HEIGHT))
-            .left_0()
-            .bottom_0()
-            .w(px(w as f32))
-            .bg(t.panel)
-            .border_t_1()
-            .border_r_1()
-            .border_color(t.line)
-            .occlude()
-            .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, _, cx| crate::grid::carry_to(app, event, None, cx)))
-            .flex()
-            .flex_col()
-            .font(t.ui_font(FontWeight::NORMAL))
-            .text_size(px(scale::ROW_LABEL))
-            .text_color(t.label)
-            .child(div().px(px(GUTTER)).pt(px(TITLE_PAD)).font(font).text_size(px(size)).text_color(t.paper).child("Library"))
-            .children(view.search.as_ref().filter(|_| can_find(app)).map(|field| {
-                div().px(px(GUTTER)).pt(px(NAV_MARGIN)).child(search_field(app, field, w as f32 - 2. * GUTTER - 1., window, cx))
-            }))
-            .child(nav)
-            .when(app.model.browsing_imports() && !view.last.is_empty(), |d| {
-                d.child(row(t, library.is_some_and(|l| l.in_collection())).id("last-import").cursor_pointer()
-                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(|app, event: &gpui::MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        app.open_folder_menu(None, event.position, cx);
-                    })).child("Last Import").on_click(cx.listener(
-                    |app, _, _, cx| {
-                        app.model.browse_collection(app.library_view.last.clone());
-                        app.grid.set_scroll(0.);
-                        app.after_model_update(cx);
-                        cx.notify();
-                    },
-                )))
-            })
-            .child(div().px(px(GUTTER)).pt(px(SECTION_TOP)).pb(px(SECTION_PAD)).border_t_1().border_color(t.line).child(tracked_section_title(
-                "Folders".into(),
-                false,
-                t,
-                window,
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .font(t.ui_font(FontWeight::NORMAL))
+        .text_size(px(scale::ROW_LABEL))
+        .text_color(t.label)
+        .children(view.search.as_ref().filter(|_| can_find(app)).map(|field| {
+            div().px(px(GUTTER)).pt(px(SECTION_PAD)).child(search_field(app, field, w - 2. * GUTTER - 1., window, cx))
+        }))
+        .child(nav)
+        .when(app.model.browsing_imports() && !view.last.is_empty(), |d| {
+            d.child(row(t, library.is_some_and(|l| l.in_collection())).id("last-import").cursor_pointer()
+                .on_mouse_down(gpui::MouseButton::Right, cx.listener(|app, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    app.open_folder_menu(None, event.position, cx);
+                })).child("Last Import").on_click(cx.listener(
+                |app, _, _, cx| {
+                    app.model.stop_browsing();
+                    app.model.browse_collection(app.library_view.last.clone());
+                    app.grid.set_scroll(0.);
+                    app.after_model_update(cx);
+                    cx.notify();
+                },
             )))
-            .child(folder_list(app, cx))
-            .child(
-                div().h(px(TOOLBAR_HEIGHT)).flex_shrink_0().flex().items_center().px(px(ROW_GAP)).gap(px(ROW_GAP))
-                    .border_t_1().border_color(t.line)
-                    .child(div().flex_1().min_w_0().child(import_button))
-                    .child(div().flex_1().min_w_0().child(export_button))
-            )
-            .into_any_element(),
-    )
+        })
+        .child(div().px(px(GUTTER)).pt(px(SECTION_TOP)).pb(px(SECTION_PAD)).border_t_1().border_color(t.line).child(tracked_section_title(
+            "Folders".into(),
+            false,
+            t,
+            window,
+        )))
+        .child(folder_list(app, cx))
+        .child(
+            div().h(px(TOOLBAR_HEIGHT)).flex_shrink_0().flex().items_center().px(px(ROW_GAP)).gap(px(ROW_GAP))
+                .border_t_1().border_color(t.line)
+                .child(div().flex_1().min_w_0().child(import_button))
+                .child(div().flex_1().min_w_0().child(export_button))
+        )
 }
 
 #[cfg(test)]

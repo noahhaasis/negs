@@ -11,7 +11,7 @@ import kotlin.math.roundToInt
 /** web/border.js STYLES, in macOS BorderStyle's order; [id] is the exporter's name. */
 enum class BorderStyle(val id: String, val title: String, val help: String) {
     Solid("white", "Solid", "A plain mat around the photograph."),
-    Film("film", "Film", "A scanned 120 film frame with an irregular black edge."),
+    Film("film", "Film", "A 120 film frame with an irregular black edge."),
     Keyline("keyline", "Keyline", "A mat with a thin line around the photograph."),
     Strip35("35mm", "35mm", "A 35mm negative strip with the film’s edge print. Needs a 3:2 or 3:4 photograph."),
 }
@@ -45,19 +45,53 @@ data class BorderSettings(
     fun exported(width: Int, height: Int) = export && shown(width, height)
 
     /** The exporter's BorderOptions. */
-    fun options(): JsonObject = buildJsonObject {
+    fun options(filmSeed: Long = 0L): JsonObject = buildJsonObject {
         put("line", line)
         put("color", hex(color))
         put("line_color", hex(lineColor))
         when (style) {
             BorderStyle.Solid, BorderStyle.Keyline -> put("width", width)
-            BorderStyle.Film -> put("width", filmWidth)
+            BorderStyle.Film -> {
+                put("width", filmWidth)
+                if (filmSeed != 0L) put("seed", filmSeed)
+            }
             BorderStyle.Strip35 -> {}
         }
     }
 
+    /** As a preset holds it (`preset_export`'s "border"): colours as "#rrggbb", not the session's numbers. */
+    fun toPreset(): JsonObject = buildJsonObject {
+        put("enabled", enabled)
+        put("style", style.id)
+        put("export", export)
+        put("instagram", instagram)
+        put("width", width)
+        put("filmWidth", filmWidth)
+        put("line", line)
+        put("color", hex(color))
+        put("lineColor", hex(lineColor))
+    }
+
     companion object {
         fun hex(rgb: Int) = "#%06x".format(rgb and 0xFFFFFF)
+
+        /** A preset's border (`preset_import`'s "border"): colours as "#rrggbb". */
+        fun fromPreset(border: JsonObject): BorderSettings {
+            val default = BorderSettings()
+            fun colour(key: String, fallback: Int) = border[key].text()?.removePrefix("#")?.toIntOrNull(16) ?: fallback
+            return BorderSettings(
+                enabled = true,
+                // "solid" is the web's name for the plain mat.
+                style = border["style"].text().let { id -> if (id == "solid") BorderStyle.Solid else BorderStyle.entries.firstOrNull { it.id == id } } ?: default.style,
+                export = border["export"].bool() ?: default.export,
+                instagram = border["instagram"].bool() ?: default.instagram,
+                width = border["width"].number() ?: default.width,
+                filmWidth = border["filmWidth"].number() ?: default.filmWidth,
+                line = border["line"].number() ?: default.line,
+                color = colour("color", default.color),
+                lineColor = colour("lineColor", default.lineColor),
+            )
+        }
         /** macOS's mat colours: white, paper, grey, black. */
         val SWATCHES = listOf(0xFFFFFF, 0xF2EEE6, 0x808080, 0x000000)
     }
@@ -86,7 +120,34 @@ data class BorderLayout(
     val fill: Int, val mat: Int, val lineColor: Int,
 ) {
     companion object {
-        const val FILM_TEXTURE = "borders/film.png"
+        /**
+         * Deterministic 32-bit FNV-1a seed from a photograph's UTF-8 filename
+         * (matches `spektrafilm_io::film120::seed_from_str` and `web/border.js`).
+         */
+        fun filmSeed(name: String): Long {
+            var h = 0x811c9dc5.toInt()
+            for (b in name.toByteArray(Charsets.UTF_8)) {
+                h = (h xor (b.toInt() and 0xff)) * 0x01000193
+            }
+            return h.toLong() and 0xffffffffL
+        }
+
+        /** Target dimensions for a procedural 120 border mask around a `w` × `h` photo. */
+        fun filmPreviewSize(w: Int, h: Int, maxLong: Int = 1600): Pair<Int, Int> {
+            val short = min(w, h)
+            val inset = max(1, (short * 0.003).roundToInt())
+            val iw = w + 2 * inset
+            val ih = h + 2 * inset
+            val long = max(iw, ih)
+            if (long <= maxLong) return max(16, iw) to max(16, ih)
+            val k = maxLong.toDouble() / long
+            return max(16, (iw * k).roundToInt()) to max(16, (ih * k).roundToInt())
+        }
+
+        fun filmKey(w: Int, h: Int, seed: Long, maxLong: Int = 1600): String {
+            val (tw, th) = filmPreviewSize(w, h, maxLong)
+            return "film:${tw}x${th}:$seed"
+        }
 
         /** "full" (36 × 24 mm, 3:2), "half" (18 × 24 mm, 3:4) or null, within 1%. */
         fun filmFormat(w: Int, h: Int): String? {
@@ -141,14 +202,12 @@ data class BorderLayout(
                 BorderStyle.Film -> {
                     val short = min(w, h)
                     val inset = max(1, (short * 0.003).roundToInt())
-                    val pad = max(2, (short * 0.025).roundToInt())
                     val extra = margin(w, h, b.filmWidth)
                     val iw = w + 2 * inset
                     val ih = h + 2 * inset
                     width = iw + 2 * extra; height = ih + 2 * extra; x = inset + extra; y = inset + extra
                     if (texture != null) {
-                        val scale = min(iw, ih).toDouble() / min(texture.first, texture.second)
-                        patch = BorderPatch(1, IRect(extra, extra, iw, ih), h > w, pad, scale)
+                        patch = BorderPatch(2, IRect(extra, extra, iw, ih), false, 0, 0.0)
                     }
                 }
                 BorderStyle.Strip35 -> {

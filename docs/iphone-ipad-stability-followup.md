@@ -1,6 +1,6 @@
 # iPhone/iPad stability follow-up — 2026-10-31
 
-Continuation of [the bounded RAW regression handoff](iphone-leica-bounded-regression-handoff.md).
+Continuation of [the bounded RAW regression handoff](https://github.com/noahhaasis/negs/blob/5261a1174d912ab75f45df9cc05f65763bb04915/docs/iphone-leica-bounded-regression-handoff.md).
 
 **Status: the final candidate passed two short physical iPhone sequences;
 NOT a complete reliability sign-off or a deployed release.**

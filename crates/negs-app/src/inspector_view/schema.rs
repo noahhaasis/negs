@@ -40,8 +40,16 @@ pub enum When {
     FilmTimes,
     PaperTimes,
     Raw,
-    /// A RAW whose decode found corrections for its lens.
+    /// A RAW, once its file has said what it can about the lens, or its
+    /// decode found corrections for it.
+    Lens,
+    /// One with corrections to switch on.
     LensCorrection,
+    /// One whose file lacks what the lens picked needs.
+    LensFocal,
+    LensAperture,
+    /// One whose corrections can be applied in part.
+    LensAmounts,
     CustomWhiteBalance,
     Scanning,
     Ratio35,
@@ -137,6 +145,13 @@ pub enum Kind {
     ColorFilter,
     /// Prep's buttons on a negative, at the row's end: title, tooltip.
     Actions(&'static [(&'static str, &'static str)]),
+    /// Prep › Lens: the lens's name; a click opens the list of them.
+    Lens,
+    /// The aperture, or a zoom's focal length, where the file has none.
+    LensAperture,
+    LensFocal,
+    /// How a lens picked by hand is remembered, with the way out of it.
+    LensNote,
     /// Prep › Flat field: the light frame's name, Choose… and Off (`FlatFieldRow`).
     FlatField,
     /// SP-3000-inspired minilab CMYD operator keypad (`lab_scan.keys.*`).
@@ -181,6 +196,12 @@ pub enum More {
     /// Prep › Film base on a negative: "Backlight…" (`NegativePrep`'s `MoreLine`).
     Backlight,
 }
+
+/// How much of the lens's corrections, in percent of what was measured.
+pub const LENS_AMOUNTS: [Adjustment; 2] = [
+    state::slider("Distortion", crate::model::lens::DISTORTION, 0.0, 200.0, 5.0),
+    state::slider("Vignetting", crate::model::lens::VIGNETTING, 0.0, 200.0, 5.0),
+];
 
 /// Prep's buttons on a negative (`NegativePrep`).
 pub const FIND_BUTTONS: &[(&str, &str)] = &[
@@ -301,8 +322,15 @@ fn build_rows() -> Vec<Row> {
         row.scene = true;
     }
     // How the file is read; set once per photograph.
-    add(&mut rows, Kind::Section("Lens"), prep, None, When::LensCorrection);
+    add(&mut rows, Kind::Section("Lens"), prep, None, When::Lens);
     add(&mut rows, Kind::Toggle("Lens corrections", state::LENS_CORRECTION), prep, None, When::LensCorrection);
+    add(&mut rows, Kind::Lens, prep, None, When::Lens);
+    add(&mut rows, Kind::LensFocal, prep, None, When::LensFocal);
+    add(&mut rows, Kind::LensAperture, prep, None, When::LensAperture);
+    for slider in LENS_AMOUNTS {
+        add(&mut rows, Kind::Slider(slider), prep, None, When::LensAmounts);
+    }
+    add(&mut rows, Kind::LensNote, prep, None, When::Lens);
     add(&mut rows, Kind::Note(Note::Repairs), prep, None, When::Note);
     add(&mut rows, Kind::Section(""), prep, None, When::NotRaw);
     let input = add(&mut rows, Kind::Group { title: "Input Colour", enable: None }, prep, None, When::NotRaw);
@@ -475,6 +503,10 @@ impl Kind {
                 }
             }
             Kind::FlatField => "Flat field",
+            Kind::Lens => "Lens",
+            Kind::LensAperture => "Aperture",
+            Kind::LensFocal => "Focal length",
+            Kind::LensNote => "",
             Kind::LabKeypad => "Color & density keys",
             Kind::LabStepper(title, ..) => title,
             Kind::ToneGraph => "Tone graph",
@@ -526,6 +558,9 @@ impl Kind {
             Kind::BorderToggle(_, 2) => Some("Adds the border to exported photographs and saved previews."),
             Kind::FilmFormat => Some(crate::help::text(state::FILM_FORMAT.path()).unwrap_or_default()),
             Kind::FlatField => Some(crate::negative::FlatField::HELP),
+            Kind::Lens => Some("The lens corrected for. Pick it by hand when the file doesn\u{2019}t name one that has been measured; a similar one can stand in."),
+            Kind::LensAperture => Some("The file has none, as from a lens without contacts. Vignetting depends on it."),
+            Kind::LensFocal => Some("The file has none. A zoom\u{2019}s corrections depend on it."),
             Kind::BalancePrint(_, help) | Kind::FilterLink(help) => Some(help),
             Kind::PreviewSpace => Some("The preview develops in this colour space, so it shows the colours an export in it can hold. Save and Export use it next, and switch it when you pick another."),
             Kind::SizeMode => Some("Original develops the photograph’s own pixels. Longest side enlarges or reduces it first, so the cropped photograph has that many pixels on its longest side."),
@@ -537,6 +572,6 @@ impl Kind {
 
     /// Text drawn grey: footers, notes and the tone graph's label.
     pub fn quiet(&self) -> bool {
-        matches!(self, Kind::Footer(_) | Kind::Note(_) | Kind::ToneGraph)
+        matches!(self, Kind::Footer(_) | Kind::Note(_) | Kind::LensNote | Kind::ToneGraph)
     }
 }

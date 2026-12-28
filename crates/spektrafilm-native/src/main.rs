@@ -8,9 +8,10 @@ use spektrafilm_core::{
     dodge_burn::{Adjustment, DodgeBurn},
     heal::{self, Healed, Repair},
     image_size,
-    params::RuntimeParams,
+    params::{LabAutoBalance, RuntimeParams},
     pipeline::Pipeline,
     post::{PostParams, PostProcess},
+    preset_selection::Selection,
     presets,
     preview::*,
     profile,
@@ -39,6 +40,17 @@ const DISPLAY_MAX_DIM: usize = 8192;
 #[derive(Deserialize)]
 struct Request {
     id: u64,
+    /// With a decode alone, `place_exposure` or `render`: from a RAW's quick
+    /// first view (`spektrafilm_io::load_first_view`) unless the session
+    /// holds its whole develop already. Shown until that one is there and
+    /// never kept: anything asked without this reads the photograph itself,
+    /// and Save has no output of it. An error where it would save nothing.
+    #[serde(default)]
+    first_view: bool,
+    /// With `first_view`: also starts decoding the photograph itself, beside
+    /// the first view, for the request after it that needs it.
+    #[serde(default)]
+    whole_beside: bool,
     #[serde(flatten)]
     command: Command,
 }
@@ -66,17 +78,32 @@ enum Command {
     /// A preset file's text (Python spektrafilm's GUI state) as the stocks
     /// and params to apply over `params`, which keeps what a preset doesn't
     /// carry (see `spektrafilm_core::presets::KEPT`). Without `params`, over
-    /// the defaults: enough to check a file.
+    /// the defaults: enough to check a file. `film` and `paper` are the
+    /// photograph's, which a preset that leaves one out keeps
+    /// (`presets::apply_on`). The answer also says what the file includes
+    /// (`includes`, null for a file that holds everything), its `border` (or
+    /// null), whether it carries Prep sliders (`prep`) and the params paths
+    /// it overwrites (`takes`).
     PresetImport {
         text: String,
         #[serde(default)]
         params: Option<Box<RuntimeParams>>,
+        #[serde(default)]
+        film: Option<String>,
+        #[serde(default)]
+        paper: Option<String>,
     },
-    /// The settings as a preset file's text.
+    /// The settings as a preset file's text: all of them, or those
+    /// `selection` names (`spektrafilm_core::preset_selection`), with
+    /// `border` when there is one.
     PresetExport {
         film: String,
         paper: String,
         params: Box<RuntimeParams>,
+        #[serde(default)]
+        selection: Option<Value>,
+        #[serde(default)]
+        border: Option<Value>,
     },
     Original {
         input: PathBuf,
@@ -127,6 +154,12 @@ enum Command {
         /// size (the canvas resolution), a preview that is never saved.
         #[serde(default)]
         interactive_scale: Option<f32>,
+        /// Without an `interactive_scale`: a frame with this long side when
+        /// that is much less to develop than the whole photograph
+        /// (`screen_scale`), which the reply says as `screen_frame`. A
+        /// photograph's first frame, and one developed before it's opened.
+        #[serde(default)]
+        screen_side: Option<u32>,
         /// The crop, sent with an Image Size target only: the target describes
         /// the cropped photograph, so its extent sets the working size. The
         /// render itself is never cropped.
@@ -166,8 +199,8 @@ enum Command {
         /// main preview, then cut, so grain and halation keep their scale.
         #[serde(default)]
         crop: Option<Crop>,
-        /// A preset file's text, applied over `params` as `preset_import`
-        /// applies it; its film and paper replace `film` and `paper`.
+        /// A preset file's text, applied over `film`, `paper` and `params` as
+        /// `preset_import` applies it.
         #[serde(default)]
         preset: Option<String>,
         /// Read a RAW only as large as this thumbnail needs, where the decoder
@@ -421,6 +454,14 @@ enum Command {
         px_per_mm: f32,
         output: PathBuf,
     },
+    /// Procedurally render a 120 film border mask PNG for a photo aspect and seed.
+    FilmBorderPreview {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        seed: u32,
+        output: PathBuf,
+    },
 }
 
 fn default_true() -> bool {
@@ -431,9 +472,25 @@ fn default_mask_long_side() -> u32 {
     512
 }
 
+/// The scale of a frame `side` on its long side, when it has at most half the
+/// photograph's pixels and the photograph is large enough for that to save
+/// time (the app's rules for a quick frame, ticket 28); else None, and the
+/// photograph is developed whole.
+fn screen_scale((width, height): (u32, u32), side: u32) -> Option<f32> {
+    const MIN_PIXELS: f64 = 4.5e6;
+    let scale = f64::from(side) / f64::from(width.max(height).max(1));
+    (side > 0 && f64::from(width) * f64::from(height) >= MIN_PIXELS && scale * scale <= 0.5).then_some(scale as f32)
+}
+
 #[derive(Default)]
 struct Session {
     source_generation: u64,
+    /// The request being answered takes a first view ([`Request::first_view`]),
+    /// and has the photograph itself decoded beside it.
+    first_view: bool,
+    whole_beside: bool,
+    /// The photograph's own decode, started beside its first view.
+    beside: Option<Beside>,
     backend: Option<Box<dyn ComputeBackend>>,
     source: Option<Source>,
     /// The source resized to the working/preview dimensions, so edits that
@@ -607,12 +664,14 @@ struct Source {
     full: (u32, u32),
     /// Whether the read was reduced by long side or pixel budget.
     decode_limit: DecodeLimit,
+    /// Only the RAW's quick first view ([`Request::first_view`]).
+    first_view: bool,
     wb: spektrafilm_io::RawWhiteBalance,
     /// Whether `image` is a reusable WB base (`D65Unadjusted` / `Monochrome`)
     /// or `Fixed` (already balanced for `wb`, or non-reusable).
     wb_base: spektrafilm_io::RawWbBase,
     lens: spektrafilm_io::LensCorrection,
-    lens_correction_supported: bool,
+    lens_support: spektrafilm_io::lens::Support,
     interpretation: spektrafilm_io::InputInterpretation,
     colour: spektrafilm_io::InputColour,
     /// The decoded photograph, with the repairs `healed` holds. When `wb_base`
@@ -623,6 +682,17 @@ struct Source {
     /// The light frame a negative asked to be divided by
     /// ([`flat_field::requested`]), and whether `image` was.
     flat: Option<(LightFrame, flat_field::Applied)>,
+}
+
+/// A decode running beside the session, and what it's of. One at a time: it
+/// can't be stopped, and two take two to three times as long.
+struct Beside {
+    path: PathBuf,
+    source_generation: u64,
+    wb: spektrafilm_io::RawWhiteBalance,
+    lens: spektrafilm_io::LensCorrection,
+    defer_wb: bool,
+    decode: std::thread::JoinHandle<Result<spektrafilm_io::LoadedImage>>,
 }
 
 /// A light frame as a flat field names it: its path, with its size and last
@@ -737,6 +807,11 @@ impl Source {
         self.decode_limit != DecodeLimit::Full
     }
 
+    /// Whether this may answer a request that takes a first view, or doesn't.
+    fn serves(&self, first_view: bool) -> bool {
+        first_view || !self.first_view
+    }
+
     /// Large enough for a read limited to `max_long_side` and/or `max_pixels`
     /// (0 for both means the whole photograph).
     fn covers(&self, max_long_side: u32, max_pixels: usize) -> bool {
@@ -789,9 +864,7 @@ fn catalog(data: &Path) -> Result<Value> {
         data.display()
     );
     catalog["protocol"] = json!(1);
-    catalog["capabilities"] = json!({"save_options": true, "crop_after_post": true, "color_space": true, "presets": true, "input_interpretation": true, "preview_color_space": true, "tone_curve": true, "place_exposure": true, "brightness_reference": true, "export_tiled": true, "export_tiled_progress": true, "border_preview": true, "heal": true});
-    // What a preset leaves as it is: a preset's thumbnail changes only with these.
-    catalog["preset_kept"] = json!(presets::KEPT);
+    catalog["capabilities"] = json!({"save_options": true, "crop_after_post": true, "color_space": true, "presets": true, "input_interpretation": true, "preview_color_space": true, "tone_curve": true, "place_exposure": true, "brightness_reference": true, "export_tiled": true, "export_tiled_progress": true, "border_preview": true, "film_border_preview": true, "heal": true, "first_view": spektrafilm_io::raw::has_first_view()});
     Ok(catalog)
 }
 
@@ -860,9 +933,13 @@ impl Session {
         params: &RuntimeParams,
     ) -> Result<()> {
         let flat = LightFrame::requested(params);
+        // One nobody will ask for any more: its photograph was left, or is held.
+        let held = self.source.as_ref().is_some_and(|s| !s.first_view && s.path == input);
+        self.beside.take_if(|b| b.decode.is_finished() && (held || b.path != input || b.source_generation != source_generation));
         let current = self.source_generation == source_generation
             && self.source.as_ref().is_some_and(|source| {
-                source.current(input, wb, lens, &interpretation, flat.as_ref())
+                source.serves(self.first_view)
+                    && source.current(input, wb, lens, &interpretation, flat.as_ref())
                     && source.covers(max_long_side, max_pixels)
             });
         if current {
@@ -872,7 +949,8 @@ impl Session {
         // across white balance changes when proven bit-identical to a reload.
         let rebalance = self.source_generation == source_generation
             && self.source.as_ref().is_some_and(|source| {
-                source.can_rebalance_to(input, wb, lens, flat.as_ref())
+                source.serves(self.first_view)
+                    && source.can_rebalance_to(input, wb, lens, flat.as_ref())
                     && source.covers(max_long_side, max_pixels)
             });
         if rebalance {
@@ -893,16 +971,40 @@ impl Session {
         self.thumbnail_wb_sources = Vec::new();
         self.invalidate_source_derived();
         let defer_wb = flat.is_none();
-        let loaded = spektrafilm_io::load_image_colour_bounded_deferred_wb(
-            input,
-            spektrafilm_io::Formats::Any,
-            wb,
-            lens,
-            &interpretation,
-            max_long_side,
-            max_pixels,
-            defer_wb,
-        )?;
+        // Decoded beside its first view already, or still being. One that
+        // failed is decoded here, which says why.
+        let beside = self
+            .beside
+            .take_if(|b| {
+                !self.first_view
+                    && (max_long_side, max_pixels) == (0, 0)
+                    && (b.path.as_path(), b.source_generation, b.wb, b.lens, b.defer_wb) == (input, source_generation, wb, lens, defer_wb)
+            })
+            .and_then(|b| b.decode.join().ok()?.ok());
+        let loaded = if let Some(loaded) = beside {
+            loaded
+        } else if self.first_view {
+            if self.whole_beside && self.beside.as_ref().is_none_or(|b| b.decode.is_finished()) {
+                let (path, interpretation) = (input.to_path_buf(), interpretation.clone());
+                let decode = std::thread::spawn({
+                    let path = path.clone();
+                    move || spektrafilm_io::load_image_colour_bounded_deferred_wb(&path, spektrafilm_io::Formats::Any, wb, lens, &interpretation, 0, 0, defer_wb)
+                });
+                self.beside = Some(Beside { path, source_generation, wb, lens, defer_wb, decode });
+            }
+            spektrafilm_io::load_first_view(input, wb, lens, defer_wb)?
+        } else {
+            spektrafilm_io::load_image_colour_bounded_deferred_wb(
+                input,
+                spektrafilm_io::Formats::Any,
+                wb,
+                lens,
+                &interpretation,
+                max_long_side,
+                max_pixels,
+                defer_wb,
+            )?
+        };
         let reduced = loaded.full_size != (loaded.image.width, loaded.image.height);
         if reduced && max_pixels > 0 {
             eprintln!(
@@ -937,10 +1039,11 @@ impl Session {
             path: input.to_path_buf(),
             full: loaded.full_size,
             decode_limit,
+            first_view: self.first_view,
             wb,
             wb_base,
             lens,
-            lens_correction_supported: loaded.lens_correction_supported,
+            lens_support: loaded.lens_support,
             interpretation,
             colour: loaded.colour,
             image,
@@ -1066,17 +1169,29 @@ impl Session {
         if let Some(text) = preset {
             let preset = presets::import(&text, data).map_err(anyhow::Error::msg)?;
             let negative = params.workflow.converts_film();
-            params = Box::new(presets::apply(&preset.params, &params));
+            let (scanning, auto) = (params.lab_scan.active, params.lab_scan.auto);
+            let applied = presets::apply_on(&preset, &film, &paper, &params, data).map_err(anyhow::Error::msg)?;
+            params = Box::new(applied.params);
             if negative {
+                // As the app balances a negative's lab scanner
+                // (`negative::balance_scanner`): one in use keeps its auto
+                // balance, and a new one starts on colour.
+                if params.lab_scan.active {
+                    if scanning {
+                        params.lab_scan.auto = auto;
+                    } else if params.lab_scan.auto == LabAutoBalance::Off {
+                        params.lab_scan.auto = LabAutoBalance::Color;
+                    }
+                }
                 // A negative is still read as its film, with its base and
                 // balance (`presets::KEPT_NEGATIVE`). A new paper prints it
                 // as Auto does there, as the app does when a preset changes it.
-                if preset.paper != paper {
-                    self.auto_negative_for_tile(&input, source_generation, &film, &preset.paper, &mut params, auto_bounds, data)?;
+                if applied.paper != paper {
+                    self.auto_negative_for_tile(&input, source_generation, &film, &applied.paper, &mut params, auto_bounds, data)?;
                 }
-                paper = preset.paper;
+                paper = applied.paper;
             } else {
-                (film, paper) = (preset.film, preset.paper);
+                (film, paper) = (applied.film, applied.paper);
             }
         } else if auto_negative.is_some() {
             self.auto_negative_for_tile(&input, source_generation, &film, &paper, &mut params, auto_bounds, data)?;
@@ -1392,6 +1507,12 @@ impl Session {
         data: &Path,
         on_progress: &mut dyn FnMut(&str, usize, usize),
     ) -> Result<Value> {
+        self.first_view = request.first_view;
+        self.whole_beside = request.whole_beside;
+        ensure!(
+            !request.first_view || matches!(request.command, Command::Thumbnail { decode_only: true, .. } | Command::PlaceExposure { .. } | Command::Render { .. }),
+            "This can't be answered from a first view"
+        );
         match request.command {
             Command::Catalog => catalog(data),
             Command::BalancePrint { film, paper, params } => {
@@ -1414,13 +1535,22 @@ impl Session {
                 std::fs::write(&output, cube)?;
                 Ok(json!({"size": size, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0}))
             }
-            Command::PresetImport { text, params } => {
+            Command::PresetImport { text, params, film, paper } => {
                 let preset = presets::import(&text, data).map_err(anyhow::Error::msg)?;
-                let params = presets::apply(&preset.params, &params.unwrap_or_default());
-                Ok(json!({"film": preset.film, "paper": preset.paper, "params": params}))
+                let current = params.unwrap_or_default();
+                let film = film.unwrap_or_else(|| preset.film.clone());
+                let paper = paper.unwrap_or_else(|| preset.paper.clone());
+                let applied = presets::apply_on(&preset, &film, &paper, &current, data).map_err(anyhow::Error::msg)?;
+                let includes = preset.includes.as_ref().map(|includes| includes.to_json());
+                let border = preset.includes.as_ref().and_then(|includes| includes.border.clone());
+                Ok(json!({"film": applied.film, "paper": applied.paper, "params": applied.params, "prep": preset.prep.is_some(),
+                    "includes": includes, "border": border, "takes": presets::taken(&preset, current.workflow.converts_film())}))
             }
-            Command::PresetExport { film, paper, params } => {
-                let text = presets::export(&film, &paper, &params, data).map_err(anyhow::Error::msg)?;
+            Command::PresetExport { film, paper, params, selection, border } => {
+                ensure!(selection.as_ref().is_none_or(Value::is_object), "A preset's selection must be an object");
+                let selection = selection.as_ref().map(Selection::from_json);
+                let text = presets::export(&film, &paper, &params, selection.as_ref(), border.as_ref(), data)
+                    .map_err(anyhow::Error::msg)?;
                 Ok(json!({"text": text}))
             }
             Command::Original { input, params, limit_preview, preview_path, max_source_pixels } => {
@@ -1444,7 +1574,7 @@ impl Session {
                             params.io.lens_correction,
                             &params.io.input_interpretation,
                             None,
-                        ) && s.covers(0, max_pixels)
+                        ) && s.serves(false) && s.covers(0, max_pixels)
                     });
                 let owned_loaded = if reusable {
                     None
@@ -1744,6 +1874,7 @@ impl Session {
                     "Unknown output colour space: {}", params.io.output_color_space);
                 let source = self.source.as_ref().context("Open a photograph and wait for its preview before placing exposure")?;
                 ensure!(self.source_generation == source_generation
+                    && source.serves(self.first_view)
                     && source.current(&input, params.io.raw_white_balance, params.io.lens_correction,
                                       &params.io.input_interpretation, LightFrame::requested(&params).as_ref()),
                     "The photograph or RAW settings changed; wait for its current preview and try again");
@@ -1926,6 +2057,7 @@ impl Session {
                 self.edge_brushes.clear();
                 self.mask_source = None;
                 self.source = None;
+                self.beside = None;
                 self.metering = None;
                 self.lab_meter = None;
                 self.refresh_backend();
@@ -2032,6 +2164,39 @@ impl Session {
                     "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                 }))
             }
+            Command::FilmBorderPreview {
+                width,
+                height,
+                seed,
+                output,
+            } => {
+                let started = Instant::now();
+                ensure!(
+                    (16..=4096).contains(&width) && (16..=4096).contains(&height),
+                    "Invalid film border preview size: {width}x{height}"
+                );
+                let image = spektrafilm_io::film120::Film120Frame::preview(width, height, seed);
+                if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("Creating directory for {}", output.display()))?;
+                }
+                let tmp = output.with_extension("png.tmp");
+                if let Err(err) = image.save_with_format(&tmp, image::ImageFormat::Png) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err).with_context(|| format!("Writing {}", tmp.display()));
+                }
+                if let Err(err) = std::fs::rename(&tmp, &output) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err).with_context(|| {
+                        format!("Renaming {} to {}", tmp.display(), output.display())
+                    });
+                }
+                Ok(json!({
+                    "width": image.width(),
+                    "height": image.height(),
+                    "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
             Command::Render {
                 input,
                 source_generation,
@@ -2041,6 +2206,7 @@ impl Session {
                 limit_preview,
                 preview_path,
                 interactive_scale,
+                screen_side,
                 crop,
                 max_source_pixels,
                 retain_output,
@@ -2086,6 +2252,7 @@ impl Session {
                 let source_entry = self.source.as_ref().unwrap();
                 let (source_width, source_height) = source_entry.full;
                 let source_reduced = source_entry.is_reduced();
+                let source_first_view = source_entry.first_view;
                 let Source { image: source, colour: input_colour, .. } = source_entry;
                 // RAW and decoded files are the engine's linear sRGB; manual
                 // pass-through keeps the params' input fields, as 0.8 did.
@@ -2104,6 +2271,8 @@ impl Session {
                 // enlarges the source. A bounded preview source also caps
                 // settled previews so we never upscale a 4 MP working copy.
                 let photo_dimensions = preview_cap(size.working, limit_preview);
+                let screen_scale = screen_side.filter(|_| interactive_scale.is_none()).and_then(|side| screen_scale(photo_dimensions, side));
+                let interactive_scale = interactive_scale.or(screen_scale);
                 let dimensions = match interactive_scale.filter(|&s| s < 1.0) {
                     Some(s) => interactive_dimensions(photo_dimensions, s, source_img_size),
                     None if source_reduced => interactive_dimensions(photo_dimensions, 1.0, source_img_size),
@@ -2228,7 +2397,7 @@ impl Session {
                 let wb_matrix = source_entry.wb_matrix();
                 let source = &source_entry.image;
                 let input_colour = source_entry.colour.clone();
-                let lens_correction_supported = source_entry.lens_correction_supported;
+                let lens_support = source_entry.lens_support.clone();
                 // The grain, the glare and the scanner's blurs keep the size
                 // they have in the export, however small this frame is.
                 pipeline = pipeline.with_pixel_scale(export_scale(dimensions, size.working));
@@ -2318,13 +2487,17 @@ impl Session {
                         "export_resolution": false,
                         "raw": spektrafilm_io::is_raw(&input), "backend": used_backend,
                         "input_colour": input_colour,
-                        "lens_correction_supported": lens_correction_supported,
+                        "lens_correction_supported": lens_support.any(),
+                        "lens_correction_lens": lens_support.database_lens(),
+                        "lens_correction_distortion": lens_support.parts().distortion,
+                        "lens_correction_vignetting": lens_support.parts().vignetting,
                         "flat_field": flat_answer,
                         "output_color_space": encoding.space.name,
                         "display_color_space": DisplaySpace::of(encoding).name(),
                         "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                         "film_histogram": histogram,
                         "cached_pipeline": cached_pipeline, "pipeline_ms": pipeline_ms,
+                    "screen_frame": screen_scale.is_some(),
                         "gpu_rgba8": true,
                     }));
                 }
@@ -2345,7 +2518,7 @@ impl Session {
                 // a Fast (GPU) export, so the app can save it instead of
                 // rendering again. The display proxy's limit doesn't matter:
                 // Save uses this float output.
-                let export_resolution = !source_reduced && (output.width, output.height) == size.working;
+                let export_resolution = !source_reduced && !source_first_view && (output.width, output.height) == size.working;
                 let response = json!({
                     "width": width, "height": height, "output_width": output.width, "output_height": output.height,
                     "photo_width": photo_dimensions.0, "photo_height": photo_dimensions.1,
@@ -2355,15 +2528,19 @@ impl Session {
                     "export_resolution": export_resolution,
                     "raw": spektrafilm_io::is_raw(&input), "backend": used_backend,
                     "input_colour": input_colour,
-                    "lens_correction_supported": lens_correction_supported,
+                    "lens_correction_supported": lens_support.any(),
+                    "lens_correction_lens": lens_support.database_lens(),
+                    "lens_correction_distortion": lens_support.parts().distortion,
+                    "lens_correction_vignetting": lens_support.parts().vignetting,
                     "flat_field": flat_answer,
                     "output_color_space": encoding.space.name,
                     "display_color_space": DisplaySpace::of(encoding).name(),
                     "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                     "film_histogram": histogram,
                     "cached_pipeline": cached_pipeline, "pipeline_ms": pipeline_ms,
+                    "screen_frame": screen_scale.is_some(),
                 });
-                self.output = if retain {
+                self.output = if retain && !source_first_view {
                     Some(Rendered {
                         id: request.id,
                         key: render_key,
@@ -2553,6 +2730,7 @@ fn main() -> Result<()> {
         bail!("Usage: spektrafilm-native --data-dir PATH");
     }
     let data = PathBuf::from(&args[2]);
+    spektrafilm_io::lens::database::use_data_folder(&data);
     let mut session = Session::default();
     let mut stdout = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
@@ -2613,7 +2791,7 @@ mod tests {
         let command = |reference_path| Command::BrightnessReference {
             input: input.clone(), reference_path, expected_width: 4, expected_height: 2,
         };
-        let result = session.handle(Request { id: 8, command: command(output.clone()) }, Path::new(".")).unwrap();
+        let result = session.handle(Request { id: 8, first_view: false, whole_beside: false, command: command(output.clone()) }, Path::new(".")).unwrap();
         assert_eq!((result["usable"].as_bool(), result["width"].as_u64(), result["height"].as_u64()),
             (Some(true), Some(4), Some(2)));
         assert!(session.source.is_none() && !session.pipelines.has_main());
@@ -2623,12 +2801,12 @@ mod tests {
         assert_eq!(retained.image.data, source.data);
         let reference = placement_reference(&output, &source).unwrap();
         assert_eq!(reference.width, 4);
-        let error = session.handle(Request { id: 9, command: command(input.clone()) }, Path::new(".")).unwrap_err();
+        let error = session.handle(Request { id: 9, first_view: false, whole_beside: false, command: command(input.clone()) }, Path::new(".")).unwrap_err();
         assert!(error.to_string().contains("must not replace"));
         assert_eq!(std::fs::read(&input).unwrap(), before);
         let alpha = dir.join("alpha.png");
         image::RgbaImage::from_pixel(4, 2, image::Rgba([128, 128, 128, 255])).save(&alpha).unwrap();
-        let unsuitable = session.handle(Request { id: 10, command: Command::BrightnessReference {
+        let unsuitable = session.handle(Request { id: 10, first_view: false, whole_beside: false, command: Command::BrightnessReference {
             input: alpha, reference_path: output, expected_width: 4, expected_height: 2,
         } }, Path::new(".")).unwrap();
         assert_eq!(unsuitable["usable"], false);
@@ -2698,24 +2876,68 @@ mod tests {
         current.camera.exposure_compensation_ev = 1.0;
         let text = r#"{"simulation": {"film_stock": "kodak_portra_400", "route": "input > film > scan"},
                        "couplers": {"langmuir_donor_k_rgb": [Infinity, 1.0, 1.0]}}"#;
-        let imported = session.handle(Request { id: 1, command: Command::PresetImport {
-            text: text.into(), params: Some(Box::new(current)),
+        let imported = session.handle(Request { id: 1, first_view: false, whole_beside: false, command: Command::PresetImport {
+            text: text.into(), params: Some(Box::new(current)), film: None, paper: None,
         } }, &data).unwrap();
+        // As before the choice of what to save: everything, and no border.
+        assert_eq!((&imported["includes"], &imported["border"]), (&Value::Null, &Value::Null));
         assert_eq!(imported["film"], "kodak_portra_400");
         assert_eq!(imported["params"]["io"]["photo_long_side_px"], 2400);
         assert_eq!(imported["params"]["io"]["scan_film"], true);
         assert_eq!(imported["params"]["camera"]["exposure_compensation_ev"], 0.0);
         assert_eq!(imported["params"]["film_render"]["dir_couplers"]["langmuir_donor_k_rgb"][0], Value::Null);
         let params: RuntimeParams = serde_json::from_value(imported["params"].clone()).unwrap();
-        let exported = session.handle(Request { id: 2, command: Command::PresetExport {
-            film: "kodak_portra_400".into(), paper: "kodak_supra_endura".into(), params: Box::new(params),
+        let exported = session.handle(Request { id: 2, first_view: false, whole_beside: false, command: Command::PresetExport {
+            film: "kodak_portra_400".into(), paper: "kodak_supra_endura".into(), params: Box::new(params), selection: None, border: None,
         } }, &data).unwrap();
         let text = exported["text"].as_str().unwrap();
         assert!(text.contains("Infinity"), "{text}");
-        let refused = session.handle(Request { id: 3, command: Command::PresetImport {
-            text: r#"{"simulation": {"film_stock": "kodak_unknown"}}"#.into(), params: None,
+        assert!(!text.contains("negs_includes"), "{text}");
+        let refused = session.handle(Request { id: 3, first_view: false, whole_beside: false, command: Command::PresetImport {
+            text: r#"{"simulation": {"film_stock": "kodak_unknown"}}"#.into(), params: None, film: None, paper: None,
         } }, &data).unwrap_err();
         assert!(refused.to_string().contains("kodak_unknown"), "{refused}");
+    }
+
+    /// A choice of settings and a border go into the file, and applying it
+    /// to another photograph keeps that one's film and the rest.
+    #[test]
+    fn a_preset_saves_and_applies_a_choice_of_settings() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let mut session = Session::default();
+        let mut ask = |command: Value| {
+            let mut command = command;
+            command["id"] = json!(1);
+            session.handle(serde_json::from_value(command).unwrap(), &data)
+        };
+        let mut params = RuntimeParams::default();
+        params.camera.lens_blur_um = 8.0;
+        params.camera.exposure_compensation_ev = 1.0;
+        params.prep.contrast = 25.0;
+        let exported = ask(json!({"command": "preset_export", "film": "kodak_portra_400", "paper": "kodak_portra_endura", "params": params,
+            "selection": {"lab": {"only": ["camera.lens_blur_um"]}, "prep": {"except": []}},
+            "border": {"enabled": true, "style": "solid", "color": "#102030"}}))
+        .unwrap();
+        let text = exported["text"].as_str().unwrap();
+        let mut current = RuntimeParams::default();
+        current.camera.exposure_compensation_ev = -0.5;
+        let imported = ask(json!({"command": "preset_import", "text": text, "params": current,
+            "film": "kodak_ektar_100", "paper": "kodak_supra_endura"}))
+        .unwrap();
+        assert_eq!((imported["film"].as_str(), imported["paper"].as_str()), (Some("kodak_ektar_100"), Some("kodak_supra_endura")));
+        assert_eq!(imported["params"]["camera"]["lens_blur_um"], 8.0);
+        assert_eq!(imported["params"]["camera"]["exposure_compensation_ev"], -0.5);
+        assert_eq!(imported["params"]["prep"]["contrast"], 25.0);
+        assert_eq!(imported["prep"], true);
+        assert_eq!(imported["includes"]["film"], false);
+        assert_eq!(imported["includes"]["lab"], json!({"only": ["camera.lens_blur_um"]}));
+        assert_eq!((imported["border"]["style"].as_str(), imported["border"]["color"].as_str()), (Some("white"), Some("#102030")));
+        let takes: Vec<&str> = imported["takes"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+        assert!(takes.contains(&"camera.lens_blur_um") && takes.contains(&"prep.contrast"), "{takes:?}");
+        assert!(!takes.contains(&"camera.exposure_compensation_ev"), "{takes:?}");
+        assert!(ask(json!({"command": "preset_export", "film": "kodak_portra_400", "paper": "kodak_portra_endura",
+            "params": params, "selection": "lab"}))
+        .is_err());
     }
 
     /// A preset's thumbnail is the thumbnail of what `preset_import` makes of
@@ -2736,7 +2958,7 @@ mod tests {
         let mut session = Session::default();
         let thumbnail = |session: &mut Session, film: &str, paper: &str, params: RuntimeParams, preset: Option<&str>, name: &str| {
             let preview = dir.join(name);
-            let response = session.handle(Request { id: 1, command: Command::Thumbnail {
+            let response = session.handle(Request { id: 1, first_view: false, whole_beside: false, command: Command::Thumbnail {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: paper.into(),
                 params: Box::new(params), long_side: 24, preview_path: preview.clone(), crop: None,
                 preset: preset.map(str::to_string), reduced_decode: false, decode_only: false, preview_colour_space: false, read_negative: None, auto_negative: None,
@@ -2748,8 +2970,8 @@ mod tests {
         assert_eq!((response["width"].as_u64(), response["height"].as_u64()), (Some(24), Some(16)));
         // The photograph's colour space stays; the preset's look comes in.
         assert_eq!(response["display_color_space"], DisplaySpace::Rec2020SrgbTransfer.name());
-        let imported = session.handle(Request { id: 2, command: Command::PresetImport {
-            text: text.into(), params: Some(Box::new(current.clone())),
+        let imported = session.handle(Request { id: 2, first_view: false, whole_beside: false, command: Command::PresetImport {
+            text: text.into(), params: Some(Box::new(current.clone())), film: None, paper: None,
         } }, &data).unwrap();
         assert_eq!(imported["params"]["camera"]["exposure_compensation_ev"], 1.5);
         let params: RuntimeParams = serde_json::from_value(imported["params"].clone()).unwrap();
@@ -2760,6 +2982,19 @@ mod tests {
         let (_, plain) = thumbnail(&mut session, "kodak_gold_200", "kodak_supra_endura", current.clone(), None, "plain.rgba");
         assert_ne!(with_preset, plain);
 
+        // A preset without a film develops the photograph's.
+        let mut grain = current.clone();
+        grain.film_render.grain.amount = 2.0;
+        let selection = Selection { lab: Some(spektrafilm_core::preset_selection::Pick::everything()), ..Default::default() };
+        let filmless = presets::export("kodak_portra_400", "kodak_portra_endura", &grain, Some(&selection), None, &data).unwrap();
+        let (_, with_preset) =
+            thumbnail(&mut session, "kodak_ektar_100", "kodak_supra_endura", current.clone(), Some(&filmless), "filmless.rgba");
+        let preset = presets::import(&filmless, &data).unwrap();
+        let applied = presets::apply_on(&preset, "kodak_ektar_100", "kodak_supra_endura", &current, &data).unwrap();
+        assert_eq!(applied.film, "kodak_ektar_100");
+        let (_, expected) = thumbnail(&mut session, &applied.film, &applied.paper, applied.params, None, "filmless-applied.rgba");
+        assert_eq!(with_preset, expected);
+
         // On a negative the preset keeps the film it's read as, its base and
         // its balance; on its own paper it's printed as Auto prints it there.
         let mut negative = current;
@@ -2768,9 +3003,9 @@ mod tests {
         negative.enlarger.print_exposure = 0.9;
         let (_, with_preset) =
             thumbnail(&mut session, "kodak_gold_200", "kodak_supra_endura", negative.clone(), Some(text), "negative-preset.rgba");
-        let mut expected = presets::apply(&presets::import(text, &data).unwrap().params, &negative);
+        let mut expected = presets::apply(&presets::import(text, &data).unwrap(), &negative);
         assert_eq!((expected.film_render.base.cyan, expected.enlarger.print_exposure), (1.05, 0.9));
-        let auto = session.handle(Request { id: 3, command: Command::NegativeAuto {
+        let auto = session.handle(Request { id: 3, first_view: false, whole_beside: false, command: Command::NegativeAuto {
             input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(), paper: "kodak_portra_endura".into(),
             params: Box::new(expected.clone()), bounds: None,
         } }, &data).unwrap();
@@ -2779,6 +3014,18 @@ mod tests {
         expected.enlarger.print_exposure = auto["print_exposure"].as_f64().unwrap() as f32;
         assert_ne!(expected.enlarger.print_exposure, 0.9);
         let (_, applied) = thumbnail(&mut session, "kodak_gold_200", "kodak_portra_endura", expected, None, "negative-applied.rgba");
+        assert_eq!(with_preset, applied);
+
+        // A preset that puts a negative on a lab scanner shows the colour
+        // auto balance the app adds when it applies it.
+        let lab = r#"{"simulation": {"film_stock": "kodak_portra_400", "print_paper": "kodak_portra_endura"},
+                      "lab_scan": {"active": true, "scanner": "frontier"}}"#;
+        let (_, with_preset) =
+            thumbnail(&mut session, "kodak_gold_200", "kodak_portra_endura", negative.clone(), Some(lab), "lab-preset.rgba");
+        let mut expected = presets::apply(&presets::import(lab, &data).unwrap(), &negative);
+        assert_eq!(expected.lab_scan.auto, LabAutoBalance::Off);
+        expected.lab_scan.auto = LabAutoBalance::Color;
+        let (_, applied) = thumbnail(&mut session, "kodak_gold_200", "kodak_portra_endura", expected, None, "lab-applied.rgba");
         assert_eq!(with_preset, applied);
         assert!(session.output.is_none() && !session.pipelines.has_main());
         std::fs::remove_dir_all(dir).unwrap();
@@ -2818,7 +3065,7 @@ mod tests {
         let mut session = Session::default();
         let mut thumbnail = |reduced_decode: bool| {
             let preview = dir.join(format!("{reduced_decode}.rgba"));
-            let response = session.handle(Request { id: 1, command: Command::Thumbnail {
+            let response = session.handle(Request { id: 1, first_view: false, whole_beside: false, command: Command::Thumbnail {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                 paper: "kodak_supra_endura".into(), params: Box::default(), long_side: 24,
                 preview_path: preview.clone(), crop: None, preset: None, reduced_decode, decode_only: false,
@@ -2835,7 +3082,7 @@ mod tests {
 
         // Decoded alone: the size, no preview, and nothing declared.
         let preview = dir.join("decoded.rgba");
-        let decoded = session.handle(Request { id: 1, command: Command::Thumbnail {
+        let decoded = session.handle(Request { id: 1, first_view: false, whole_beside: false, command: Command::Thumbnail {
             repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 2, film: "kodak_gold_200".into(),
             paper: "kodak_supra_endura".into(), params: Box::default(), long_side: 24,
             preview_path: preview.clone(), crop: None, preset: None, reduced_decode: true, decode_only: true,
@@ -2862,7 +3109,7 @@ mod tests {
         let reference = dir.join("reference.png");
         let placed = |decode_only: bool| {
             let mut session = Session::default();
-            let decoded = session.handle(Request { id: 1, command: Command::Thumbnail {
+            let decoded = session.handle(Request { id: 1, first_view: false, whole_beside: false, command: Command::Thumbnail {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                 paper: "kodak_supra_endura".into(), params: Box::new(params.clone()), long_side: 512,
                 preview_path: dir.join("thumbnail.rgba"), crop: None, preset: None, reduced_decode: true, decode_only,
@@ -2870,11 +3117,11 @@ mod tests {
             } }, &data).unwrap();
             let (width, height) = (decoded["source_width"].as_u64().unwrap() as u32, decoded["source_height"].as_u64().unwrap() as u32);
             if !reference.exists() {
-                session.handle(Request { id: 2, command: Command::BrightnessReference {
+                session.handle(Request { id: 2, first_view: false, whole_beside: false, command: Command::BrightnessReference {
                     input: input.clone(), reference_path: reference.clone(), expected_width: width, expected_height: height,
                 } }, &data).unwrap();
             }
-            let placed = session.handle(Request { id: 3, command: Command::PlaceExposure {
+            let placed = session.handle(Request { id: 3, first_view: false, whole_beside: false, command: Command::PlaceExposure {
                 input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(), paper: "kodak_supra_endura".into(),
                 params: Box::new(params.clone()), reference_path: reference.clone(),
             } }, &data).unwrap();
@@ -2884,9 +3131,104 @@ mod tests {
         let (decoded, alone) = placed(true);
         assert_eq!(whole["exposure_ev"], alone["exposure_ev"]);
         assert_eq!(whole["highlight_limited"], alone["highlight_limited"]);
-        let declared = Session::default().handle(Request { id: 4, command: Command::PreviewColourSpace { input: input.clone() } }, &data).unwrap();
+        let declared = Session::default().handle(Request { id: 4, first_view: false, whole_beside: false, command: Command::PreviewColourSpace { input: input.clone() } }, &data).unwrap();
         assert_eq!(decoded["preview_colour_space"], declared["colour_space"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Ticket 61: a RAW's quick first view (matched and developed at screen
+    /// size) changes nothing after it: the decode, match and develop are
+    /// those of a helper that never showed one, also when that decode ran
+    /// beside it, and Save has no output of it.
+    /// Several files, separated by `:`, one of them best at a high ISO.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires local camera RAWs: set SPEKTRAFILM_TEST_RAWS"]
+    fn a_first_view_leaves_the_develop_as_it_was() {
+        let files = std::env::var("SPEKTRAFILM_TEST_RAWS").expect("SPEKTRAFILM_TEST_RAWS");
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let dir = std::env::temp_dir().join(format!("negs-first-view-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (input, beside) in files.split(':').filter(|f| !f.is_empty()).flat_map(|f| [(f, false), (f, true)]) {
+            let (reference, preview) = (dir.join("reference.png"), dir.join("render.rgba"));
+            let _ = std::fs::remove_file(&reference);
+            let ask = |session: &mut Session, first_view: bool, mut command: Value| {
+                command["whole_beside"] = json!(first_view && beside);
+                command["input"] = json!(input);
+                command["id"] = json!(5);
+                command["first_view"] = json!(first_view);
+                if command["command"] != "brightness_reference" {
+                    command["source_generation"] = json!(1);
+                    command["film"] = json!("kodak_portra_400");
+                    command["paper"] = json!("kodak_portra_endura");
+                    let mut params = RuntimeParams::default();
+                    params.io.lens_correction = spektrafilm_io::LensCorrection::ON;
+                    params.prep.exposure_ev = command["ev"].as_f64().unwrap_or(0.0) as f32;
+                    command["params"] = serde_json::to_value(params).unwrap();
+                }
+                session.handle(parse_request(&command.to_string()).unwrap(), &data)
+            };
+            // A decode alone, the match and a screen-size develop, as the app asks.
+            let develop = |session: &mut Session, first_view: bool| -> Result<(Value, f64, Value, Vec<u8>)> {
+                let decoded = ask(session, first_view, json!({"command": "thumbnail", "long_side": 16, "preview_path": preview, "decode_only": true}))?;
+                if !reference.exists() {
+                    ask(session, false, json!({"command": "brightness_reference", "reference_path": reference,
+                        "expected_width": decoded["source_width"], "expected_height": decoded["source_height"]}))?;
+                }
+                let ev = if reference.exists() {
+                    ask(session, first_view, json!({"command": "place_exposure", "reference_path": reference}))?["exposure_ev"].as_f64().unwrap()
+                } else {
+                    0.0
+                };
+                let mut shown = ask(session, first_view, json!({"command": "render", "limit_preview": false, "preview_path": preview, "screen_side": 2560, "ev": ev}))?;
+                for timing in ["elapsed_ms", "pipeline_ms", "cached_pipeline"] {
+                    shown.as_object_mut().unwrap().remove(timing);
+                }
+                Ok((decoded["source_width"].clone(), ev, shown, std::fs::read(&preview).unwrap()))
+            };
+            let mut plain = Session::default();
+            let whole = develop(&mut plain, false).unwrap();
+
+            let mut session = Session::default();
+            let view = develop(&mut session, true);
+            match &view {
+                Ok(view) => {
+                    assert!(session.source.as_ref().unwrap().first_view && session.output.is_none(), "nothing to save");
+                    assert_eq!((&view.0, &view.2["width"], &view.2["height"]), (&whole.0, &whole.2["width"], &whole.2["height"]));
+                    assert!(view.3 != whole.3, "a develop of its own");
+                    let apart = view.3.iter().zip(&whole.3).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / whole.3.len() as f64;
+                    println!("{input}: match {:+.3} EV, then {:+.3}; {apart:.2} of 255 apart on average", view.1, whole.1);
+                    assert!((view.1 - whole.1).abs() < 0.1 && apart < 6.0);
+                    // Not even asked for in between does it stand in for the photograph.
+                    let error = ask(&mut session, false, json!({"command": "place_exposure", "reference_path": reference})).unwrap_err();
+                    assert!(error.to_string().contains("wait for its current preview"));
+                }
+                Err(error) => println!("{input}: no first view: {error:#}"),
+            }
+            assert_eq!(session.beside.is_some(), beside);
+            let after = develop(&mut session, false).unwrap();
+            assert!(session.beside.is_none(), "taken as the photograph's own decode");
+            assert!(!session.source.as_ref().unwrap().first_view && session.output.is_some());
+            assert_eq!((after.1, &after.2), (whole.1, &whole.2), "{input}");
+            assert!(after.3 == whole.3, "{input}: the develop changed");
+            // Its whole develop held, that's what a first view shows.
+            let again = develop(&mut session, true).unwrap();
+            assert!(!session.source.as_ref().unwrap().first_view && again.3 == whole.3);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_first_view_is_only_for_a_decode_a_match_and_a_develop() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let ask = |text: &str| Session::default().handle(parse_request(text).unwrap(), &data).unwrap_err().to_string();
+        assert!(ask(r#"{"id": 1, "first_view": true, "command": "catalog"}"#).contains("first view"));
+        // Nothing but a RAW has one.
+        let params = serde_json::to_value(RuntimeParams::default()).unwrap();
+        let render = json!({"id": 1, "first_view": true, "command": "render", "input": "photo.png", "film": "kodak_gold_200",
+            "paper": "kodak_supra_endura", "params": params, "limit_preview": false});
+        assert_eq!(ask(&render.to_string()), "Only a RAW has a quicker first view");
+        assert_eq!(catalog(&data).unwrap()["capabilities"]["first_view"], json!(cfg!(target_os = "macos")));
     }
 
     /// Ticket 39: the editor solves a new photograph's match on a whole
@@ -2907,7 +3249,7 @@ mod tests {
             let placed = |decode_first: bool| {
                 let mut session = Session::default();
                 let (width, height) = if decode_first {
-                    let decoded = session.handle(Request { id: 1, command: Command::Thumbnail {
+                    let decoded = session.handle(Request { id: 1, first_view: false, whole_beside: false, command: Command::Thumbnail {
                         repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                         paper: "kodak_supra_endura".into(), params: Box::new(params.clone()), long_side: 16,
                         preview_path: dir.join("decode.rgba"), crop: None, preset: None, reduced_decode: false, decode_only: true,
@@ -2916,20 +3258,20 @@ mod tests {
                     assert_eq!(decoded["raw"].as_bool(), Some(true));
                     (decoded["source_width"].as_u64().unwrap() as u32, decoded["source_height"].as_u64().unwrap() as u32)
                 } else {
-                    let rendered = session.handle(Request { id: 1, command: Command::Render {
+                    let rendered = session.handle(Request { id: 1, first_view: false, whole_beside: false, command: Command::Render {
                         repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                         paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), limit_preview: false,
                         preview_path: Some(dir.join("render.rgba")), interactive_scale: None, crop: None,
-                        max_source_pixels: None, retain_output: None,
+                        max_source_pixels: None, screen_side: None, retain_output: None,
                     } }, &data).unwrap();
                     (rendered["source_width"].as_u64().unwrap() as u32, rendered["source_height"].as_u64().unwrap() as u32)
                 };
                 if !reference.exists() {
-                    session.handle(Request { id: 2, command: Command::BrightnessReference {
+                    session.handle(Request { id: 2, first_view: false, whole_beside: false, command: Command::BrightnessReference {
                         input: input.clone(), reference_path: reference.clone(), expected_width: width, expected_height: height,
                     } }, &data).unwrap();
                 }
-                let placed = session.handle(Request { id: 3, command: Command::PlaceExposure {
+                let placed = session.handle(Request { id: 3, first_view: false, whole_beside: false, command: Command::PlaceExposure {
                     input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(), paper: "kodak_supra_endura".into(),
                     params: Box::new(params.clone()), reference_path: reference.clone(),
                 } }, &data).unwrap();
@@ -2956,7 +3298,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut session = Session::default();
         let mut thumbnail = |long_side: u32, reduced_decode: bool| {
-            session.handle(Request { id: 1, command: Command::Thumbnail {
+            session.handle(Request { id: 1, first_view: false, whole_beside: false, command: Command::Thumbnail {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                 paper: "kodak_supra_endura".into(), params: Box::default(), long_side,
                 preview_path: dir.join("thumbnail.rgba"), crop: None, preset: None, reduced_decode, decode_only: false,
@@ -3014,7 +3356,7 @@ mod tests {
         // The right three columns, flipped, then a quarter turn clockwise.
         let saved = dir.join("saved.png");
         let crop = Crop { x: 0.25, y: 0.0, width: 0.75, height: 1.0, angle: 0.0 };
-        session.handle(Request { id: 2, command: Command::Save {
+        session.handle(Request { id: 2, first_view: false, whole_beside: false, command: Command::Save {
             render_id: 1, output: saved.clone(), save_options: Default::default(), crop_after_post: false, border: None,
             border_options: BorderOptions::default(), instagram: false,
             crop: Some(crop), rotate_cw: 1, flip: true, fit: None, vignette: None,
@@ -3046,7 +3388,7 @@ mod tests {
             ..Default::default()
         };
         let params = Box::new(RuntimeParams::default());
-        let response = session.handle(Request { id: 8, command: Command::Original {
+        let response = session.handle(Request { id: 8, first_view: false, whole_beside: false, command: Command::Original {
             input: input.clone(), params, limit_preview: false, preview_path: preview.clone(), max_source_pixels: None,
         } }, Path::new(".")).unwrap();
         assert_eq!(response["width"], 2);
@@ -3056,7 +3398,7 @@ mod tests {
         assert_eq!(retained.id, 7);
         assert_eq!(retained.image.data, source.data);
         let saved = dir.join("saved.png");
-        session.handle(Request { id: 9, command: Command::Save {
+        session.handle(Request { id: 9, first_view: false, whole_beside: false, command: Command::Save {
             render_id: 7, output: saved.clone(), save_options: Default::default(), crop_after_post: false, border: None,
             border_options: BorderOptions::default(), instagram: false,
             crop: None, rotate_cw: 0, flip: false, fit: None, vignette: None,
@@ -3067,7 +3409,7 @@ mod tests {
         let save_options = spektrafilm_io::save::SaveOptions {
             bit_depth: Some(16), color_space: "Display P3".into(), ..Default::default()
         };
-        session.handle(Request { id: 10, command: Command::Save {
+        session.handle(Request { id: 10, first_view: false, whole_beside: false, command: Command::Save {
             render_id: 7, output: wide.clone(), save_options, crop_after_post: false, border: None,
             border_options: BorderOptions::default(), instagram: false,
             crop: None, rotate_cw: 0, flip: false, fit: None, vignette: None,
@@ -3101,9 +3443,9 @@ mod tests {
             repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params, limit_preview: false,
             preview_path: Some(preview.clone()), interactive_scale: None, crop: None,
-            max_source_pixels: None, retain_output: None,
+            max_source_pixels: None, screen_side: None, retain_output: None,
         };
-        let response = session.handle(Request { id: 1, command: command(params.clone()) }, &data).unwrap();
+        let response = session.handle(Request { id: 1, first_view: false, whole_beside: false, command: command(params.clone()) }, &data).unwrap();
         assert_eq!(response["output_color_space"], "Display P3");
         assert_eq!(response["display_color_space"], DisplaySpace::Rec2020SrgbTransfer.name());
         let rendered = session.output.as_ref().unwrap();
@@ -3116,7 +3458,7 @@ mod tests {
             let save_options = spektrafilm_io::save::SaveOptions {
                 bit_depth: Some(16), color_space: space.into(), ..Default::default()
             };
-            session.handle(Request { id: 2, command: Command::Save {
+            session.handle(Request { id: 2, first_view: false, whole_beside: false, command: Command::Save {
                 render_id: 1, output: output.clone(), save_options, crop_after_post: false, border: None,
                 border_options: BorderOptions::default(), instagram: false, crop: None, rotate_cw: 0, flip: false, fit: None, vignette: None,
             } }, &data).unwrap();
@@ -3134,7 +3476,7 @@ mod tests {
         }
         assert_ne!(p3, srgb);
 
-        let original = session.handle(Request { id: 3, command: Command::Original {
+        let original = session.handle(Request { id: 3, first_view: false, whole_beside: false, command: Command::Original {
             input: input.clone(), params, limit_preview: false, preview_path: dir.join("original.rgba"),
             max_source_pixels: None,
         } }, &data).unwrap();
@@ -3149,7 +3491,7 @@ mod tests {
             repairs: vec![], dodge_burn: vec![], input: input.into(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params: Box::new(params), limit_preview: false,
             preview_path: Some(preview.into()), interactive_scale, crop,
-            max_source_pixels: None, retain_output: None,
+            max_source_pixels: None, screen_side: None, retain_output: None,
         }
     }
 
@@ -3176,7 +3518,7 @@ mod tests {
         let mut id = 0;
         let mut ask = |session: &mut Session, command: Command| {
             id += 1;
-            (id, session.handle(Request { id, command }, &data).unwrap())
+            (id, session.handle(Request { id, first_view: false, whole_beside: false, command }, &data).unwrap())
         };
         let points = vec![[120.0 / 360.0, 100.0 / 240.0]];
         let (_, found) = ask(&mut session, Command::HealSources {
@@ -3192,7 +3534,7 @@ mod tests {
             let Command::Render { input, source_generation, film, paper, limit_preview, preview_path, crop, max_source_pixels, retain_output, .. } =
                 render(&input, &preview, None, None, None) else { unreachable!() };
             Command::Render { input, source_generation, film, paper, params, limit_preview, preview_path, interactive_scale: scale,
-                crop, max_source_pixels, retain_output, repairs: repairs.to_vec(), dodge_burn: vec![] }
+                crop, max_source_pixels, screen_side: None, retain_output, repairs: repairs.to_vec(), dodge_burn: vec![] }
         };
         // The speck against the light beside it, in a preview.
         let depth = |width: usize| {
@@ -3225,7 +3567,7 @@ mod tests {
         // The original shows the photograph as it was taken, healed or not.
         let original = |session: &mut Session| {
             let path = dir.join("original.rgba");
-            session.handle(Request { id: 900, command: Command::Original {
+            session.handle(Request { id: 900, first_view: false, whole_beside: false, command: Command::Original {
                 input: input.clone(), params: Box::default(), limit_preview: true, preview_path: path.clone(), max_source_pixels: None,
             } }, &data).unwrap();
             std::fs::read(path).unwrap()
@@ -3238,7 +3580,7 @@ mod tests {
         // A thumbnail, and one that needs its own decode, heal too.
         let thumbnail = |session: &mut Session, repairs: &[Repair]| {
             let path = dir.join("thumbnail.rgba");
-            session.handle(Request { id: 901, command: Command::Thumbnail {
+            session.handle(Request { id: 901, first_view: false, whole_beside: false, command: Command::Thumbnail {
                 input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(), paper: "kodak_portra_endura".into(),
                 params: Box::default(), long_side: 180, preview_path: path.clone(), crop: None, preset: None, reduced_decode: false,
                 decode_only: false, preview_colour_space: false, read_negative: None, auto_negative: None, repairs: repairs.to_vec(),
@@ -3261,9 +3603,9 @@ mod tests {
             if let Command::Render { params: p, .. } = &mut command {
                 *p = params.clone();
             }
-            session.handle(Request { id: 1, command }, &data).unwrap();
+            session.handle(Request { id: 1, first_view: false, whole_beside: false, command }, &data).unwrap();
             let picture = std::fs::read(&preview).unwrap();
-            let mut answer = session.handle(Request { id: 2, command: Command::NegativeBase {
+            let mut answer = session.handle(Request { id: 2, first_view: false, whole_beside: false, command: Command::NegativeBase {
                 input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(), paper: "kodak_portra_endura".into(),
                 params, point: None,
             } }, &data).unwrap();
@@ -3301,13 +3643,13 @@ mod tests {
             params.film_render.grain.active = false;
             params.print_render.glare.active = false;
             Command::Render { input, source_generation, film, paper, params, limit_preview, preview_path, interactive_scale: scale,
-                crop, max_source_pixels, retain_output, repairs: vec![], dodge_burn: dodge_burn.to_vec() }
+                crop, max_source_pixels, screen_side: None, retain_output, repairs: vec![], dodge_burn: dodge_burn.to_vec() }
         };
         let mut session = Session::default();
         let mut id = 0;
         let mut ask = |session: &mut Session, command: Command| {
             id += 1;
-            (id, session.handle(Request { id, command }, &data).unwrap())
+            (id, session.handle(Request { id, first_view: false, whole_beside: false, command }, &data).unwrap())
         };
         // Green at a place under the stroke and one far from it.
         let at = |width: usize, x: usize, y: usize| {
@@ -3338,7 +3680,7 @@ mod tests {
 
         let thumbnail = |session: &mut Session, dodge_burn: &[Adjustment]| {
             let path = dir.join("thumbnail.rgba");
-            session.handle(Request { id: 901, command: Command::Thumbnail {
+            session.handle(Request { id: 901, first_view: false, whole_beside: false, command: Command::Thumbnail {
                 input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(), paper: "kodak_portra_endura".into(),
                 params: Box::default(), long_side: 180, preview_path: path.clone(), crop: None, preset: None, reduced_decode: false,
                 decode_only: false, preview_colour_space: false, read_negative: None, auto_negative: None, repairs: vec![],
@@ -3390,13 +3732,13 @@ mod tests {
             params.prep.highlights = -40.0;
             params.prep.shadows = 30.0;
             Command::Render { input, source_generation, film, paper, params, limit_preview, preview_path, interactive_scale: scale,
-                crop, max_source_pixels, retain_output, repairs: vec![], dodge_burn: dodge_burn.to_vec() }
+                crop, max_source_pixels, screen_side: None, retain_output, repairs: vec![], dodge_burn: dodge_burn.to_vec() }
         };
         let mut session = Session::default();
         let mut id = 0;
         let mut ask = |session: &mut Session, command: Command| {
             id += 1;
-            (id, session.handle(Request { id, command }, &data).unwrap())
+            (id, session.handle(Request { id, first_view: false, whole_beside: false, command }, &data).unwrap())
         };
         let at = |width: usize, x: usize, y: usize| {
             let rgba = std::fs::read(&preview).unwrap();
@@ -3445,6 +3787,7 @@ mod tests {
                 .handle(
                     Request {
                         id: 950,
+                        first_view: false, whole_beside: false,
                         command: Command::Thumbnail {
                             input: input.clone(),
                             source_generation: 1,
@@ -3517,18 +3860,18 @@ mod tests {
             Command::Render {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_portra_endura".into(),
                 params, limit_preview: false, preview_path: Some(preview.clone()), interactive_scale, crop: None,
-                max_source_pixels: None, retain_output: None,
+                max_source_pixels: None, screen_side: None, retain_output: None,
             }
         };
         let settled = |quick_first: bool| {
             let mut session = Session::default();
-            session.handle(Request { id: 1, command: with_film("kodak_portra_400", None) }, &data).unwrap();
+            session.handle(Request { id: 1, first_view: false, whole_beside: false, command: with_film("kodak_portra_400", None) }, &data).unwrap();
             if quick_first {
-                let quick = session.handle(Request { id: 2, command: with_film("kodak_gold_200", Some(0.5)) }, &data).unwrap();
+                let quick = session.handle(Request { id: 2, first_view: false, whole_beside: false, command: with_film("kodak_gold_200", Some(0.5)) }, &data).unwrap();
                 assert_eq!(quick["output_width"].as_u64(), Some(48));
                 assert_eq!(quick["export_resolution"].as_bool(), Some(false));
             }
-            let response = session.handle(Request { id: 3, command: with_film("kodak_gold_200", None) }, &data).unwrap();
+            let response = session.handle(Request { id: 3, first_view: false, whole_beside: false, command: with_film("kodak_gold_200", None) }, &data).unwrap();
             assert_eq!(response["export_resolution"].as_bool(), Some(true));
             (session.output.unwrap().image.data, std::fs::read(&preview).unwrap())
         };
@@ -3558,14 +3901,14 @@ mod tests {
             Command::Render {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(), paper: "kodak_portra_endura".into(),
                 params, limit_preview: false, preview_path: Some(preview.clone()), interactive_scale, crop: None,
-                max_source_pixels: None, retain_output: None,
+                max_source_pixels: None, screen_side: None, retain_output: None,
             }
         };
         let settled = |decode_first: bool| {
             let mut session = Session::default();
             if decode_first {
                 let Command::Render { params, .. } = command(None) else { unreachable!() };
-                let decoded = session.handle(Request { id: 1, command: Command::Thumbnail {
+                let decoded = session.handle(Request { id: 1, first_view: false, whole_beside: false, command: Command::Thumbnail {
                     repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
                     paper: "kodak_portra_endura".into(), params, long_side: 16,
                     preview_path: dir.join("decode.rgba"), crop: None, preset: None, reduced_decode: false, decode_only: true,
@@ -3574,9 +3917,9 @@ mod tests {
                 assert_eq!((decoded["source_width"].as_u64(), decoded["source_height"].as_u64()), (Some(96), Some(64)));
                 assert_eq!(decoded["raw"].as_bool(), Some(false));
                 assert!(session.thumbnail_source.is_none(), "a decode alone shrinks nothing");
-                session.handle(Request { id: 2, command: command(Some(0.5)) }, &data).unwrap();
+                session.handle(Request { id: 2, first_view: false, whole_beside: false, command: command(Some(0.5)) }, &data).unwrap();
             }
-            let response = session.handle(Request { id: 3, command: command(None) }, &data).unwrap();
+            let response = session.handle(Request { id: 3, first_view: false, whole_beside: false, command: command(None) }, &data).unwrap();
             assert_eq!(response["export_resolution"].as_bool(), Some(true));
             assert_eq!(response["raw"].as_bool(), Some(false));
             (session.output.unwrap().image.data, std::fs::read(&preview).unwrap(), response["film_histogram"].clone())
@@ -3589,6 +3932,37 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A screen frame is the interactive frame at its scale, and only for a
+    /// photograph large enough; a smaller one is developed whole, and says so.
+    #[test]
+    fn a_screen_frame_is_smaller_only_for_a_large_photograph() {
+        assert_eq!(screen_scale((6048, 4032), 2560), Some(2560.0 / 6048.0));
+        assert_eq!(screen_scale((4032, 6048), 2560), Some(2560.0 / 6048.0));
+        assert_eq!(screen_scale((3072, 2048), 2560), None, "over half its pixels");
+        assert_eq!(screen_scale((2400, 1600), 1000), None, "quick enough whole");
+        assert_eq!(screen_scale((6048, 4032), 0), None);
+
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let dir = std::env::temp_dir().join(format!("negs-screen-frame-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, preview) = (dir.join("input.png"), dir.join("preview.rgba"));
+        let pixels = (0..96 * 64 * 3).map(|i| ((i * 53) % 255) as spektrafilm_math::Scalar / 255.0).collect();
+        spektrafilm_io::save_image(&ImageBuf::from_data(96, 64, pixels), &input, None).unwrap();
+        let mut session = Session::default();
+        let mut command = render(&input, &preview, None, None, None);
+        let whole = session.handle(Request { id: 1, first_view: false, whole_beside: false, command }, &data).unwrap();
+        let whole_display = std::fs::read(&preview).unwrap();
+        command = render(&input, &preview, None, None, None);
+        if let Command::Render { screen_side, .. } = &mut command {
+            *screen_side = Some(48);
+        }
+        let asked = session.handle(Request { id: 2, first_view: false, whole_beside: false, command }, &data).unwrap();
+        assert_eq!((whole["screen_frame"].as_bool(), asked["screen_frame"].as_bool()), (Some(false), Some(false)));
+        assert_eq!((asked["width"].as_u64(), asked["export_resolution"].as_bool()), (Some(96), Some(true)));
+        assert!(whole_display == std::fs::read(&preview).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn image_size_renders_report_sizes_reuse_pans_and_keep_drags_within_the_source() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -3598,7 +3972,7 @@ mod tests {
         let pixels = (0..40 * 30 * 3).map(|i| ((i * 37) % 255) as spektrafilm_math::Scalar / 255.0).collect();
         spektrafilm_io::save_image(&ImageBuf::from_data(40, 30, pixels), &input, None).unwrap();
         let mut session = Session::default();
-        let mut send = |id, command| session.handle(Request { id, command }, &data);
+        let mut send = |id, command| session.handle(Request { id, first_view: false, whole_beside: false, command }, &data);
 
         // A centred half-extent crop at 60 px develops the whole frame at 120 × 90.
         let centre = Crop { x: 0.25, y: 0.25, width: 0.5, height: 0.5, angle: 0.0 };
@@ -3611,7 +3985,7 @@ mod tests {
         let image = session.output.as_ref().unwrap().image.data.as_ptr();
 
         // Panning the crop reuses the simulation and reports its own pixels.
-        let mut send = |id, command| session.handle(Request { id, command }, &data);
+        let mut send = |id, command| session.handle(Request { id, first_view: false, whole_beside: false, command }, &data);
         let panned = Crop { x: 0.2, y: 0.3, ..centre };
         let reused = send(2, render(&input, &preview, Some(60), Some(panned), None)).unwrap();
         assert_eq!(reused["photo_crop_width"].as_u64(), Some(60));
@@ -3622,7 +3996,7 @@ mod tests {
 
         // Zoomed past fit on a 3x enlargement, a drag frame stays inside the
         // source and is never saved as an export.
-        let mut send = |id, command| session.handle(Request { id, command }, &data);
+        let mut send = |id, command| session.handle(Request { id, first_view: false, whole_beside: false, command }, &data);
         let drag = send(3, render(&input, &preview, Some(120), None, Some(0.6))).unwrap();
         assert_eq!((drag["output_width"].as_u64(), drag["output_height"].as_u64()), (Some(40), Some(30)));
         assert_eq!(drag["export_resolution"], false);
@@ -3637,7 +4011,7 @@ mod tests {
             params.io.upscale_factor = 0.5;
             Command::Render { repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
                 paper: "kodak_portra_endura".into(), params, limit_preview: false, preview_path: Some(preview.clone()),
-                interactive_scale: None, crop: None, max_source_pixels: None, retain_output: None }
+                interactive_scale: None, crop: None, max_source_pixels: None, screen_side: None, retain_output: None }
         };
         assert!(send(5, mixed).unwrap_err().to_string().contains("factor must be 1"));
         // Original never enlarges, whatever the target.
@@ -3746,6 +4120,7 @@ mod tests {
         };
         let request = Request {
             id: 3,
+            first_view: false, whole_beside: false,
             command: Command::Save {
                 render_id: 1,
                 output: "unused.png".into(),
@@ -3799,7 +4174,7 @@ mod tests {
         spektrafilm_io::save::save_image_with_options(&ImageBuf::from_data(w, h, pixels), &input, None, &options).unwrap();
 
         let mut session = Session::default();
-        let mut request = |id, command| session.handle(Request { id, command }, &data);
+        let mut request = |id, command| session.handle(Request { id, first_view: false, whole_beside: false, command }, &data);
         let meter = |bounds| Command::NegativeMeter {
             input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), bounds,
@@ -3815,7 +4190,7 @@ mod tests {
             repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), limit_preview: false,
             preview_path: Some(preview.clone()), interactive_scale: None, crop: None,
-            max_source_pixels: None, retain_output: None,
+            max_source_pixels: None, screen_side: None, retain_output: None,
         })
         .unwrap();
         let histogram = &response["film_histogram"];
@@ -3861,14 +4236,14 @@ mod tests {
         let mut session = Session::default();
         let check = |session: &mut Session, input: &Path, generation: u64| {
             let preview = dir.join("preview.rgba");
-            session.handle(Request { id: 1, command: Command::Render {
+            session.handle(Request { id: 1, first_view: false, whole_beside: false, command: Command::Render {
                 repairs: vec![], dodge_burn: vec![], input: input.to_path_buf(), source_generation: generation, film: "kodak_portra_400".into(),
                 paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), limit_preview: false,
                 preview_path: Some(preview), interactive_scale: None, crop: None,
-                max_source_pixels: None, retain_output: None,
+                max_source_pixels: None, screen_side: None, retain_output: None,
             } }, &data).unwrap();
             let loads = session.source_loads;
-            let answer = session.handle(Request { id: 2, command: Command::NegativeCheck {
+            let answer = session.handle(Request { id: 2, first_view: false, whole_beside: false, command: Command::NegativeCheck {
                 input: input.to_path_buf(), source_generation: generation, film: "kodak_portra_400".into(),
                 params: Box::new(params.clone()),
             } }, &data).unwrap();
@@ -3880,7 +4255,7 @@ mod tests {
         // As negative_base says, read as a negative.
         let mut read = params.clone();
         read.workflow.route = spektrafilm_core::params::ROUTE_CONVERT_PRINT.into();
-        let found = session.handle(Request { id: 3, command: Command::NegativeBase {
+        let found = session.handle(Request { id: 3, first_view: false, whole_beside: false, command: Command::NegativeBase {
             input: negative.clone(), source_generation: 3, film: "kodak_portra_400".into(), paper: "kodak_portra_endura".into(),
             params: Box::new(read), point: None,
         } }, &data).unwrap();
@@ -3913,7 +4288,7 @@ mod tests {
 
         let mut session = Session::default();
         let film = "kodak_gold_200";
-        let found = session.handle(Request { id: 1, command: Command::NegativeBase {
+        let found = session.handle(Request { id: 1, first_view: false, whole_beside: false, command: Command::NegativeBase {
             input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_portra_endura".into(),
             params: Box::new(params.clone()), point: None,
         } }, &data).unwrap();
@@ -3927,7 +4302,7 @@ mod tests {
         // Prep's Auto, in the picture found, changes nothing after it.
         let side = |k: &str| found["picture"][k].as_f64();
         let picture = side("x0").map(|x0| [x0, side("y0").unwrap(), side("x1").unwrap(), side("y1").unwrap()]);
-        let pressed = session.handle(Request { id: 10, command: Command::NegativeAuto {
+        let pressed = session.handle(Request { id: 10, first_view: false, whole_beside: false, command: Command::NegativeAuto {
             input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_portra_endura".into(),
             params: Box::new(chosen.clone()), bounds: picture,
         } }, &data).unwrap();
@@ -3936,7 +4311,7 @@ mod tests {
         }
         let mut tile = |id, params: &RuntimeParams, read_negative, name: &str| {
             let preview = dir.join(name);
-            session.handle(Request { id, command: Command::Thumbnail {
+            session.handle(Request { id, first_view: false, whole_beside: false, command: Command::Thumbnail {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_portra_endura".into(),
                 params: Box::new(params.clone()), long_side: 32, preview_path: preview.clone(), crop: None, preset: None,
                 reduced_decode: false, decode_only: false, preview_colour_space: false, read_negative, auto_negative: None,
@@ -3952,7 +4327,7 @@ mod tests {
         let bounds = [0.15, 0.05, 0.95, 0.95];
         let mut paper_tile = |id, params: &RuntimeParams, auto_negative, name: &str| {
             let preview = dir.join(name);
-            session.handle(Request { id, command: Command::Thumbnail {
+            session.handle(Request { id, first_view: false, whole_beside: false, command: Command::Thumbnail {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_endura_premier".into(),
                 params: Box::new(params.clone()), long_side: 32, preview_path: preview.clone(), crop: None, preset: None,
                 reduced_decode: false, decode_only: false, preview_colour_space: false, read_negative: None, auto_negative,
@@ -3961,7 +4336,7 @@ mod tests {
         };
         let printed = paper_tile(5, &chosen, Some(AutoNegative { bounds: Some(bounds) }), "auto.rgba");
         let stale = paper_tile(6, &chosen, None, "carried.rgba");
-        let auto = session.handle(Request { id: 7, command: Command::NegativeAuto {
+        let auto = session.handle(Request { id: 7, first_view: false, whole_beside: false, command: Command::NegativeAuto {
             input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_endura_premier".into(),
             params: Box::new(chosen.clone()), bounds: Some(bounds),
         } }, &data).unwrap();
@@ -3971,7 +4346,7 @@ mod tests {
         auto_printed.enlarger.print_exposure = auto["print_exposure"].as_f64().unwrap() as f32;
         let mut paper_tile = |id, params: &RuntimeParams, name: &str| {
             let preview = dir.join(name);
-            session.handle(Request { id, command: Command::Thumbnail {
+            session.handle(Request { id, first_view: false, whole_beside: false, command: Command::Thumbnail {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: film.into(), paper: "kodak_endura_premier".into(),
                 params: Box::new(params.clone()), long_side: 32, preview_path: preview.clone(), crop: None, preset: None,
                 reduced_decode: false, decode_only: false, preview_colour_space: false, read_negative: None, auto_negative: None,
@@ -4015,12 +4390,12 @@ mod tests {
         scene.film_render.convert = Default::default();
 
         let mut session = Session::default();
-        let request = |session: &mut Session, id, command| session.handle(Request { id, command }, &data).unwrap();
+        let request = |session: &mut Session, id, command| session.handle(Request { id, first_view: false, whole_beside: false, command }, &data).unwrap();
         let render = |params: &RuntimeParams| Command::Render {
             repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_portra_400".into(),
             paper: "kodak_portra_endura".into(), params: Box::new(params.clone()), limit_preview: false,
             preview_path: Some(preview.clone()), interactive_scale: None, crop: None,
-            max_source_pixels: None, retain_output: None,
+            max_source_pixels: None, screen_side: None, retain_output: None,
         };
         let tile = |params: &RuntimeParams| Command::Thumbnail {
             repairs: vec![], dodge_burn: vec![], input: input.clone(), source_generation: 1, film: "kodak_gold_200".into(),
@@ -4070,6 +4445,7 @@ mod tests {
         //    source is capped to ~2400 px (60x40), true source_width/height stay 120x80.
         let r_bounded = session.handle(Request {
             id: 1,
+            first_view: false, whole_beside: false,
             command: Command::Render {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(),
                 source_generation: 1,
@@ -4081,7 +4457,7 @@ mod tests {
                 interactive_scale: None,
                 crop: None,
                 max_source_pixels: Some(2400),
-                retain_output: Some(false),
+                screen_side: None, retain_output: Some(false),
             },
         }, &data).unwrap();
         assert_eq!((r_bounded["source_width"].as_u64(), r_bounded["source_height"].as_u64()), (Some(120), Some(80)));
@@ -4095,6 +4471,7 @@ mod tests {
         // Compare GPU RGBA8 bytes against f32 write_display at the same size.
         let r_f32 = session.handle(Request {
             id: 2,
+            first_view: false, whole_beside: false,
             command: Command::Render {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(),
                 source_generation: 1,
@@ -4106,7 +4483,7 @@ mod tests {
                 interactive_scale: None,
                 crop: None,
                 max_source_pixels: Some(2400),
-                retain_output: Some(true),
+                screen_side: None, retain_output: Some(true),
             },
         }, &data).unwrap();
         assert_eq!((r_f32["width"].as_u64(), r_f32["height"].as_u64()), (Some(60), Some(40)));
@@ -4119,6 +4496,7 @@ mod tests {
         //    and skips writing any preview file, while still allowing Save.
         let r_export = session.handle(Request {
             id: 3,
+            first_view: false, whole_beside: false,
             command: Command::Render {
                 repairs: vec![], dodge_burn: vec![], input: input.clone(),
                 source_generation: 1,
@@ -4130,7 +4508,7 @@ mod tests {
                 interactive_scale: None,
                 crop: None,
                 max_source_pixels: Some(2400), // ignored when limit_preview == false
-                retain_output: None,
+                screen_side: None, retain_output: None,
             },
         }, &data).unwrap();
         assert_eq!(session.source_loads, 2, "limit_preview=false must reload full-resolution source");
@@ -4139,6 +4517,7 @@ mod tests {
         let saved = dir.join("export.jpg");
         session.handle(Request {
             id: 4,
+            first_view: false, whole_beside: false,
             command: Command::Save {
                 render_id: 3,
                 output: saved.clone(),
@@ -4175,6 +4554,7 @@ mod tests {
             .handle(
                 Request {
                     id: 1,
+                    first_view: false, whole_beside: false,
                     command: Command::BorderPreview {
                         film: "kodak_portra_400".into(),
                         format: "full".into(),
@@ -4195,6 +4575,7 @@ mod tests {
         let bad_fmt = session.handle(
             Request {
                 id: 2,
+                first_view: false, whole_beside: false,
                 command: Command::BorderPreview {
                     film: "kodak_portra_400".into(),
                     format: "panorama".into(),
@@ -4209,6 +4590,7 @@ mod tests {
         let bad_scale = session.handle(
             Request {
                 id: 3,
+                first_view: false, whole_beside: false,
                 command: Command::BorderPreview {
                     film: "kodak_portra_400".into(),
                     format: "full".into(),
@@ -4219,6 +4601,55 @@ mod tests {
             &data,
         );
         assert!(bad_scale.unwrap_err().to_string().contains("Invalid px_per_mm"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn film_border_preview_renders_procedural_png_and_validates_inputs() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let dir = std::env::temp_dir().join(format!("negs-film-border-preview-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("nested/film_120.png");
+
+        let cat = catalog(&data).unwrap();
+        assert_eq!(cat["capabilities"]["film_border_preview"], true);
+
+        let mut session = Session::default();
+        let response = session
+            .handle(
+                Request {
+                    id: 1,
+                    first_view: false, whole_beside: false,
+                    command: Command::FilmBorderPreview {
+                        width: 600,
+                        height: 400,
+                        seed: spektrafilm_io::film120::seed_from_str("DSC_0001.NEF"),
+                        output: output.clone(),
+                    },
+                },
+                &data,
+            )
+            .unwrap();
+        assert_eq!((response["width"].as_u64(), response["height"].as_u64()), (Some(600), Some(400)));
+        let img = image::open(&output).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (600, 400));
+        assert_eq!(img.get_pixel(300, 200)[3], 0);
+        assert_eq!(img.get_pixel(0, 0)[3], 255);
+
+        let bad = session.handle(
+            Request {
+                id: 2,
+                first_view: false, whole_beside: false,
+                command: Command::FilmBorderPreview {
+                    width: 4,
+                    height: 400,
+                    seed: 0,
+                    output: dir.join("bad.png"),
+                },
+            },
+            &data,
+        );
+        assert!(bad.unwrap_err().to_string().contains("Invalid film border preview size"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4244,6 +4675,7 @@ mod tests {
             .handle_with_progress(
                 Request {
                     id: 1,
+                    first_view: false, whole_beside: false,
                     command: Command::ExportTiled {
                         repairs: vec![], dodge_burn: vec![], input: input.clone(),
                         film: "kodak_portra_400".into(),
@@ -4282,6 +4714,7 @@ mod tests {
             .handle_with_progress(
                 Request {
                     id: 2,
+                    first_view: false, whole_beside: false,
                     command: Command::ExportTiled {
                         repairs: vec![], dodge_burn: vec![], input: input.clone(),
                         film: "kodak_portra_400".into(),
@@ -4317,6 +4750,7 @@ mod tests {
             .handle_with_progress(
                 Request {
                     id: 3,
+                    first_view: false, whole_beside: false,
                     command: Command::ExportTiled {
                         repairs: vec![], dodge_burn: vec![], input,
                         film: "kodak_portra_400".into(),
@@ -4370,7 +4804,7 @@ mod tests {
         let make_params = |wb: RawWhiteBalance, lens: bool, prep_highlights: f32| {
             let mut p = RuntimeParams::default();
             p.io.raw_white_balance = wb;
-            p.io.lens_correction = LensCorrection { enabled: lens };
+            p.io.lens_correction = if lens { LensCorrection::ON } else { LensCorrection::default() };
             p.camera.auto_exposure = true;
             p.prep.highlights = prep_highlights;
             p
@@ -4407,6 +4841,7 @@ mod tests {
             let out_fresh = dir.join(format!("fresh_{i}.rgba"));
             let req = |id, preview_path| Request {
                 id,
+                first_view: false, whole_beside: false,
                 command: Command::Render {
                     input: photo.to_path_buf(),
                     source_generation: 0,
@@ -4418,7 +4853,7 @@ mod tests {
                     interactive_scale: scale,
                     crop: None,
                     max_source_pixels: None,
-                    retain_output: Some(true),
+                    screen_side: None, retain_output: Some(true),
                     repairs: vec![],
                     dodge_burn: vec![],
                 },
@@ -4480,6 +4915,7 @@ mod tests {
             let out_f = dir.join(format!("{label}_fresh.rgba"));
             let mk = |id, path| Request {
                 id,
+                first_view: false, whole_beside: false,
                 command: Command::Render {
                     input: photo.clone(),
                     source_generation: 0,
@@ -4491,7 +4927,7 @@ mod tests {
                     interactive_scale: scale,
                     crop: None,
                     max_source_pixels: None,
-                    retain_output: Some(retain),
+                    screen_side: None, retain_output: Some(retain),
                     repairs: repairs.clone(),
                     dodge_burn: vec![],
                 },
@@ -4520,6 +4956,7 @@ mod tests {
         req_id += 1;
         let hs_r = reused.handle(Request {
             id: req_id,
+            first_view: false, whole_beside: false,
             command: Command::HealSources {
                 input: photo.clone(),
                 source_generation: 0,
@@ -4532,6 +4969,7 @@ mod tests {
         let mut fresh = Session::default();
         let hs_f = fresh.handle(Request {
             id: 1,
+            first_view: false, whole_beside: false,
             command: Command::HealSources {
                 input: photo.clone(),
                 source_generation: 0,
@@ -4561,6 +4999,7 @@ mod tests {
             req_id += 1;
             let mk_orig = |id, path| Request {
                 id,
+                first_view: false, whole_beside: false,
                 command: Command::Original {
                     input: photo.clone(),
                     params: Box::new(p_wb(wb)),
@@ -4602,6 +5041,7 @@ mod tests {
             req_id += 1;
             let mk_thumb = |id, path| Request {
                 id,
+                first_view: false, whole_beside: false,
                 command: Command::Thumbnail {
                     input: photo.clone(),
                     source_generation: 0,

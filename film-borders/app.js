@@ -58,11 +58,21 @@ function engine() {
 }
 const previews = engine();
 
-// What the engine needs, the same for every photo.
-const settingsJson = () => JSON.stringify({
+// Deterministic 32-bit FNV-1a seed from a photograph's UTF-8 filename
+// (matches `spektrafilm_io::film120::seed_from_str`).
+const _utf8 = new TextEncoder();
+const filmSeed = (name) => {
+  let h = 0x811c9dc5;
+  for (const b of _utf8.encode(name || "")) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  return h;
+};
+
+// What the engine needs for photograph `f`: the same settings, plus `f`'s
+// deterministic 120 film border seed.
+const settingsJson = (f) => JSON.stringify({
   style: s.style, width: s.width, filmWidth: s.filmWidth, line: s.line, color: s.color, lineColor: s.lineColor,
   film: s.film, custom: s.custom ? { text: s.customText, kind: s.customKind } : null,
-  instagram: s.instagram, longEdge: s.longEdge, quality: s.quality,
+  instagram: s.instagram, seed: f ? filmSeed(f.name) : 0, longEdge: s.longEdge, quality: s.quality,
 });
 
 const ratio = (w, h) => Math.max(w, h) / Math.min(w, h);
@@ -206,7 +216,7 @@ async function preview() {
       const edit = Crop.applyRgba(src.rgba, src.w, src.h, f.crop, f.turns);
       const rgba = edit.rgba === src.rgba ? src.rgba.slice() : edit.rgba;
       const [w0, h0] = sizeOf(f);
-      const settings = settingsJson();
+      const settings = settingsJson(f);
       const [img, size] = await Promise.all([
         previews("preview", { rgba, w: edit.width, h: edit.height, settings, frame: frameOf(f) }, [rgba.buffer]),
         previews("size", { w: w0, h: h0, settings }),
@@ -561,7 +571,6 @@ async function save() {
   if (!list.length || saving) return;
   saving = true;
   drawPlate();
-  const settings = settingsJson();
   if (cropping) endCrop();
   const frames = list.map(frameOf);
   const run = engine();
@@ -571,7 +580,7 @@ async function save() {
     for (const [i, f] of list.entries()) {
       status(`<span>Saving ${i + 1} of ${list.length}: ${esc(f.name)}…</span>`);
       const bytes = new Uint8Array(await f.file.arrayBuffer());
-      const r = await run("export", { bytes, settings, frame: frames[i], edit: editJson(f) }, [bytes.buffer]);
+      const r = await run("export", { bytes, settings: settingsJson(f), frame: frames[i], edit: editJson(f) }, [bytes.buffer]);
       out.push({ name: outName(f, taken), data: r.bytes });
     }
   } catch (e) {

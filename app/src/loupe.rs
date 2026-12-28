@@ -234,7 +234,7 @@ fn cached(store: &edited_store::Store, key: Option<String>) -> Option<(Vec<u8>, 
 pub fn fit(app: &mut NegsApp, window: &Window, cx: &mut Context<NegsApp>) {
     let size = window.viewport_size();
     let (width, height) = (f32::from(size.width), f32::from(size.height));
-    let mut width = width - library_view::width(width as f64) as f32;
+    let mut width = width - library_view::width(app, width as f64) as f32;
     if app.library_view.loupe.comparing() {
         width /= 2.;
     }
@@ -367,7 +367,7 @@ fn photo(app: &NegsApp, item: &Item, active: bool, window: &Window) -> impl Into
     // Fitted until every pixel is read.
     let zoom = loupe.zoom.filter(|_| active).and_then(|at| Some((at, frame?.zoomed()?.clone())));
     let thumb = zoom.as_ref().map(|z| z.1.clone()).or_else(|| frame?.fit.clone()).or_else(|| {
-        let want = thumbs::want(&app.model, item, thumbs::unedited_look(&app.model));
+        let want = thumbs::want(&app.model, item, thumbs::unedited_look(&app.model, &item.photo));
         app.thumbs.shown(&want, ThumbSize::Large)
     });
     let summary = app.model.shelf.library.as_ref().map(|lib| lib.summary(item)).unwrap_or_default();
@@ -406,7 +406,7 @@ fn photo(app: &NegsApp, item: &Item, active: bool, window: &Window) -> impl Into
             } else {
                 rect
             };
-            let _ = w.paint_image(rect, Default::default(), thumb.image().clone(), 0, false);
+            let _ = w.paint_image(rect, rect, Default::default(), thumb.image().clone(), 0, false);
         },
     )
     .size_full();
@@ -430,8 +430,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         return None;
     }
     let current = app.model.shelf.selection.current()?;
-    let width = f32::from(window.viewport_size().width) as f64;
-    let left = library_view::width(width);
+    let left = app.grid.left();
     let mut photos = div()
         .flex_1()
         .min_h_0()
@@ -441,7 +440,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|app, e: &gpui::MouseDownEvent, w, cx| {
-                w.focus(&app.focus_handle.clone());
+                w.focus(&app.focus_handle.clone(), cx);
                 press(app, e.position, w.scale_factor());
                 cx.notify();
             }),
@@ -458,7 +457,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
             cx.notify();
         }))
         .on_mouse_up_out(MouseButton::Left, cx.listener(|app, _, _, _| app.library_view.loupe.grab = None))
-        .on_scroll_wheel(cx.listener(|app, e: &gpui::ScrollWheelEvent, w, cx| {
+        .on_scroll(cx.listener(|app, e: &gpui::ScrollEvent, w, cx| {
             if app.library_view.loupe.pan(e.delta.pixel_delta(px(NOTCH)), w.scale_factor()) {
                 cx.notify();
             }

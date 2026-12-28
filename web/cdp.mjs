@@ -2,8 +2,9 @@
 // Opens url in a windowed Chrome with WebGPU (as web/bench.sh), prints console
 // messages, Chrome's log (WebGPU errors land there) and exceptions, then evaluates the script (an async function body)
 // in the page and prints its result. A script ending in .mjs runs in Node
-// instead, as its default export ({ send, evaluate }) => result, for input
-// the page can't make itself, such as touches (Input.dispatchTouchEvent). SHOT=<file.png> also saves a screenshot;
+// instead, as its default export ({ send, evaluate, openTab }) => result, for input
+// the page can't make itself, such as touches (Input.dispatchTouchEvent), and
+// for going on in a new tab (openTab(url)). SHOT=<file.png> also saves a screenshot;
 // VIEW=<w>x<h>[@<dpr>][m] emulates that viewport (m: a touch phone or tablet).
 // The page exposes `negs` for this (web/app.js). Chrome profiles
 // go in $CDP_TMP (default: the system temp dir) and are deleted when Chrome
@@ -43,11 +44,9 @@ for (let i = 0; i < 100; i++) {
   try { targets = await (await fetch(`http://127.0.0.1:${port}/json`)).json(); if (targets.some((t) => t.type === "page")) break; } catch {}
   await sleep(100);
 }
-const ws = new WebSocket(targets.find((t) => t.type === "page").webSocketDebuggerUrl);
-await new Promise((r) => (ws.onopen = r));
-let id = 0;
+let ws, id = 0;
 const waiting = new Map();
-ws.onmessage = ({ data }) => {
+const received = ({ data }) => {
   const m = JSON.parse(data);
   if (m.id && waiting.has(m.id)) { waiting.get(m.id)(m); waiting.delete(m.id); }
   else if (m.method === "Runtime.consoleAPICalled") console.log(`[console.${m.params.type}]`, m.params.args.map((a) => a.value ?? a.description).join(" "));
@@ -55,17 +54,30 @@ ws.onmessage = ({ data }) => {
   else if (m.method === "Runtime.exceptionThrown") console.log("[exception]", m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text);
 };
 const send = (method, params = {}) => new Promise((r) => { waiting.set(++id, r); ws.send(JSON.stringify({ id, method, params })); });
-await send("Runtime.enable");
-await send("Page.enable");
-await send("Log.enable");
 const view = process.env.VIEW?.match(/^(\d+)x(\d+)(?:@([\d.]+))?(m)?$/);
-if (view) {
-  const [, width, height, dpr = "1", mobile] = view;
-  await send("Emulation.setDeviceMetricsOverride", { width: +width, height: +height, deviceScaleFactor: +dpr, mobile: !!mobile });
-  if (mobile) await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+// Makes `target` (from /json) the page that send and evaluate speak to.
+async function connect(target) {
+  ws?.close();
+  ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((r) => (ws.onopen = r));
+  ws.onmessage = received;
+  await send("Runtime.enable");
+  await send("Page.enable");
+  await send("Log.enable");
+  if (view) {
+    const [, width, height, dpr = "1", mobile] = view;
+    await send("Emulation.setDeviceMetricsOverride", { width: +width, height: +height, deviceScaleFactor: +dpr, mobile: !!mobile });
+    if (mobile) await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+  }
 }
+await connect(targets.find((t) => t.type === "page"));
 await send("Page.navigate", { url });
 await sleep(Number(waitMs));
+// Goes on in a new tab at `url`.
+async function openTab(url) {
+  await connect(await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json());
+  await send("Page.navigate", { url });
+}
 // Runs an async function body in the page and returns its value.
 async function evaluate(body) {
   const r = await send("Runtime.evaluate", { expression: `(async () => { ${body} })()`, awaitPromise: true, returnByValue: true });
@@ -77,7 +89,7 @@ let scriptFailed = false;
 if (scriptFile && scriptFile !== "-") {
   try {
     const result = scriptFile.endsWith(".mjs")
-      ? await (await import(pathToFileURL(resolve(scriptFile)))).default({ send, evaluate })
+      ? await (await import(pathToFileURL(resolve(scriptFile)))).default({ send, evaluate, openTab })
       : await evaluate(readFileSync(scriptFile, "utf8"));
     console.log(JSON.stringify(result, null, 1));
   } catch (e) {

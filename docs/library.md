@@ -58,8 +58,9 @@ returns to the last grid and folder selection or the photograph being edited.
 
 ## Move photographs to another folder
 
-Drag the selected photographs onto a folder in the sidebar, or right-click
-them and choose **Move to Folder…** for a folder that isn't there yet. The
+Drag the selected photographs onto a folder in the **Library** tab, or
+right-click them and choose **Move to Folder…** for a folder that isn't there
+yet. The
 originals move on disk, with their `.negs` files and the other half of a
 RAW+JPEG pair. A name already taken in the folder gets a number. To another
 drive, Negs copies each file, checks the copy byte for byte and only then
@@ -68,6 +69,12 @@ everything back. Ratings and edits wait until the move is done.
 **Undo Move** works as Undo Rename does.
 
 ## Choose folders and filter
+
+The column beside the grid has two tabs. **Library** lists the folders of the
+photographs you imported. **Folders** lists the folders on your disks: one
+opens there on its own, without importing it. Drag the column's edge to
+change its width; ⇧F switches tabs, or hides the column in a folder opened on
+its own.
 
 Click a folder to see its photographs and those in its subfolders.
 ⌘-click (Ctrl-click on Windows and Linux) to add or remove a folder,
@@ -87,13 +94,7 @@ name, folder name, camera, lens and date (`2026-12`). Every word has to match.
 Click the underlined word in **Showing all** above the grid to filter by
 **Camera** or **Lens**.
 
-The words after it say the order: by folder, by file name, by capture time or
-by rating, from either end. Click them to change it. A photograph without a
-capture time, such as a scan, goes by when its file was written. Rating a
-photograph doesn't move it. To sort by the new ratings, choose **Rating**
-again. A photograph's number is its place in the folders, whatever the order.
-
-Cameras, lenses and capture times are read from the files the first time
+Cameras and lenses are read from the files the first time
 they're needed, in the background, and kept in the cache folder.
 
 **File › Open** still browses a single folder directly. In the grid, choose
@@ -160,6 +161,21 @@ emptied by the same button): a large JPEG takes a tenth of a second to read, its
 preview a few milliseconds. They're made in the background as the Library opens, with
 a tiny stand-in in memory for scrolling faster than previews are read.
 
+### Without a film
+
+Settings › New photographs › Film › None (also on the first-run card, as Without
+a film) leaves photographs you haven't edited undeveloped: they show the camera's
+own preview, large and in the strip and grid. Nothing is decoded or developed for
+them and no thumbnail is kept, so a folder is ready at once. Crop, retouching and
+the adjustments wait until the photograph has a film. The first film brings its
+paper, and a preset or Your negative develops the photograph too. Opening the
+film list decodes the photograph once, to show it on each film. Undo and Reset
+Edits go back to the camera's preview.
+
+A photograph without a film has no edits, so no sidecar is written for it. Export,
+contact sheets and Open in Lightroom leave it out and say how many they left out.
+The film and paper chosen before None are kept for when you choose a film again.
+
 ## Edits per photograph
 
 Opening a photograph shows its own edits. One you have never edited starts from
@@ -202,6 +218,11 @@ photograph.
 
 A duplicate copies no file: it lives in the photograph's `.negs` file, so it
 shows the same photograph developed its own way.
+
+A new photograph also starts with the lens picked by hand for others whose
+files name the same one (Prep › Lens; see "Picking a lens" in
+`lens-corrections-plan.md`). Its thumbnail waits for its lens's name, read on a
+thread once a pick is remembered.
 
 ## Deleting
 
@@ -274,6 +295,19 @@ filled while a filter is on. Clear it from the same menu or with ⌥⌘L.
 A photograph you rate out of the filter stays until you move on, so rating a
 run of photographs never makes the selection jump.
 
+## Sorting
+
+The film strip and the grid show photographs by name, by the date each was
+taken or by rating, from either end; in the Library also folder by folder,
+which is how it starts. Click the word for it in the sentence over the grid
+("by name", "oldest first"), or use View › Sort By. The order is kept for
+every folder. Rating a photograph doesn't move it: choose the rating order
+again to sort by the new ratings.
+
+The date is the camera's (EXIF), read from the first kilobytes of each file. A
+photograph without one, such as most scans, goes by the date its file was last
+changed. Photographs taken at the same time go by name.
+
 ## The grid
 
 Use **Library** and **Photo** in the toolbar to switch between the grid and
@@ -305,7 +339,7 @@ and zooming out lets it go. Zoom is limited to the available preview pixels.
 ## Large folders
 
 Measured on 2026-11-09 (ticket 30, phase 8) on an M1 Pro with a 120 Hz display,
-on mains power, with the benchmarks in [native-macos-ui.md](native-macos-ui.md#validation).
+on mains power, with the benchmarks in [native-macos-ui.md](https://github.com/noahhaasis/negs/blob/991afa096b2ca26114a4d500b773a15f52ef844a/docs/native-macos-ui.md#validation).
 The folders are APFS clones of one 24 MP NEF, 30% of them with a sidecar and
 half of those edited, read with a warm file cache.
 

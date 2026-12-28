@@ -174,7 +174,7 @@ fn byte_loaders_apply_the_same_wb_as_path_loaders() {
         assert_eq!(orientation, 6);
         assert_eq!(unoriented.oriented(orientation).data, path.data, "{:?}", wb.mode);
         for mode in [bounded::Mode::LargeBayer, bounded::Mode::ForceBayer] {
-            match bounded::load_raw_bytes_kept(&bytes, wb, 0, 1e9, mode) {
+            match bounded::load_raw_bytes_kept(&bytes, wb, LensCorrection::default(), 0, 1e9, mode) {
                 Ok(kept) => assert_eq!(kept.image.oriented(kept.orientation).data, path.data, "{:?} {mode:?}", wb.mode),
                 // The linear fixture isn't a Bayer mosaic: forcing the banded
                 // developer refuses it rather than ignoring the WB.
@@ -193,7 +193,7 @@ fn byte_loaders_apply_the_same_wb_as_path_loaders() {
     for error in [
         load_raw_bytes(&bytes, invalid).unwrap_err(),
         load_raw_bytes_unoriented(&bytes, invalid).unwrap_err(),
-        bounded::load_raw_bytes_kept(&bytes, invalid, 0, 1e9, bounded::Mode::LargeBayer).err().unwrap(),
+        bounded::load_raw_bytes_kept(&bytes, invalid, LensCorrection::default(), 0, 1e9, bounded::Mode::LargeBayer).err().unwrap(),
     ] {
         assert!(format!("{error:#}").contains("temperature must be between 1667 and 25000 K"), "{error:#}");
     }
@@ -388,7 +388,7 @@ fn xtrans_demosaic_is_markesteijn_unless_asked() {
     let bytes = std::fs::read(&file.0).unwrap();
     let (default, _) = load_raw_bytes_unoriented(&bytes, RawWhiteBalance::default()).unwrap();
     let mut asked = 0;
-    let (markesteijn, _) = load_raw_bytes_unoriented_with(&bytes, RawWhiteBalance::default(), |pixels| {
+    let (markesteijn, _, _) = load_raw_bytes_unoriented_with(&bytes, RawWhiteBalance::default(), LensCorrection::default(), |pixels| {
         asked = pixels;
         XTransDemosaic::Markesteijn
     })
@@ -396,7 +396,7 @@ fn xtrans_demosaic_is_markesteijn_unless_asked() {
     assert_eq!(asked, 72 * 72);
     assert_eq!(markesteijn.data, default.data);
     assert_eq!(load_raw_bytes(&bytes, RawWhiteBalance::default()).unwrap().data, default.data);
-    let (bilinear, _) = load_raw_bytes_unoriented_with(&bytes, RawWhiteBalance::default(), |_| XTransDemosaic::Bilinear).unwrap();
+    let (bilinear, _, _) = load_raw_bytes_unoriented_with(&bytes, RawWhiteBalance::default(), LensCorrection::default(), |_| XTransDemosaic::Bilinear).unwrap();
     assert_eq!((bilinear.width, bilinear.height), (default.width, default.height));
     assert_ne!(bilinear.data, default.data);
 
@@ -573,6 +573,7 @@ fn deferred_wb_rawler_special_cases_are_bit_identical() {
 #[ignore = "requires local camera RAW files in SPEKTRAFILM_TEST_RAWS"]
 fn deferred_wb_and_filter_cache_real_raw_special_cases() {
     use crate::raw::{RawDecodeOptions, RawDecoderPreference, clear_decoder_cache, decode_raw};
+    crate::lens::database::use_data_folder(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"));
     let paths = std::env::var_os("SPEKTRAFILM_TEST_RAWS").expect("set SPEKTRAFILM_TEST_RAWS");
     let wbs = [
         RawWhiteBalance::default(),
@@ -586,7 +587,7 @@ fn deferred_wb_and_filter_cache_real_raw_special_cases() {
         let name = path.file_name().unwrap().to_string_lossy();
         for pref in [RawDecoderPreference::Auto, RawDecoderPreference::Rawler] {
             for lens_enabled in [false, true] {
-                let lens = LensCorrection { enabled: lens_enabled };
+                let lens = if lens_enabled { LensCorrection::ON } else { LensCorrection::default() };
                 let sizes: &[u32] = if pref == RawDecoderPreference::Auto { &[1024, 0] } else { &[0] };
                 for &max_long_side in sizes {
                     // First decode fresh uncached references (exact baseline path).
@@ -633,7 +634,7 @@ fn deferred_wb_and_filter_cache_real_raw_special_cases() {
                             let d = decode_raw(&path, opts, pref).unwrap();
                             bases.push(d.wb_base);
                             assert_eq!(d.decoder, want.decoder, "{name}");
-                            assert_eq!(d.lens_correction_supported, want.lens_correction_supported, "{name}");
+                            assert_eq!(d.lens_support, want.lens_support, "{name}");
                             assert_eq!(d.reduced_from, want.reduced_from, "{name}");
                             match d.wb_base {
                                 RawWbBase::D65Unadjusted => {
@@ -673,14 +674,14 @@ fn deferred_wb_and_filter_cache_real_raw_special_cases() {
                                 .filter(|(a, b)| a.to_bits() != b.to_bits())
                                 .count();
                             panic!(
-                                "MISMATCH {name} pref={pref:?} decoder={} lens={lens_enabled} (sup={}) side={max_long_side} step={idx} wb={wb:?}: {diff_count} floats differ, max_diff={max_diff:.3e}",
-                                want.decoder, want.lens_correction_supported
+                                "MISMATCH {name} pref={pref:?} decoder={} lens={lens_enabled} (sup={:?}) side={max_long_side} step={idx} wb={wb:?}: {diff_count} floats differ, max_diff={max_diff:.3e}",
+                                want.decoder, want.lens_support
                             );
                         }
                     }
                     eprintln!(
-                        "OK {name:<50} pref={pref:?} decoder={} lens={lens_enabled}(sup={}) side={max_long_side:<4} bases={bases:?}",
-                        refs[0].decoder, refs[0].lens_correction_supported
+                        "OK {name:<50} pref={pref:?} decoder={} lens={lens_enabled}(sup={:?}) side={max_long_side:<4} bases={bases:?}",
+                        refs[0].decoder, refs[0].lens_support
                     );
                 }
             }
@@ -696,6 +697,15 @@ fn deferred_wb_and_filter_cache_real_raw_special_cases() {
 fn crop_past_the_width(raw: &mut RawImage) {
     use rawler::imgop::{Dim2, Point, Rect};
     raw.crop_area = Some(Rect::new(Point::new(16, 0), Dim2::new(raw.width - 8, raw.height - 2)));
+}
+
+/// Makes rawler's develop panic: an active area on a sensor whose rotation
+/// isn't normalised hits its `panic!`.
+#[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+fn panics_in_develop(raw: &mut RawImage) {
+    use rawler::imgop::{Point, Rect};
+    raw.fuji_rotation_width = Some(raw.width);
+    raw.active_area = Some(Rect::new(Point::new(0, 0), raw.dim()));
 }
 
 /// Applies `hook` to what rawler decodes on this thread until dropped.
@@ -722,12 +732,12 @@ fn a_raw_rawler_decodes_but_cannot_develop_develops_with_libraw() {
     let options = raw::RawDecodeOptions::default();
     assert_eq!(raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Rawler).unwrap().decoder, "rawler");
 
-    // rawler alone: the crop assertion fires in the develop.
+    // rawler alone: the develop rejects the crop (it used to panic).
     let src = rawler::rawsource::RawSource::new(&file.0).unwrap();
     let mut decoded = rawler::decode(&src, &Default::default()).unwrap();
     crop_past_the_width(&mut decoded);
     let error = format!("{:#}", develop_decoded(decoded, RawWhiteBalance::default()).unwrap_err());
-    assert!(error.contains("panicked: assertion failed: area.x() + area.width() <= width"), "{error}");
+    assert!(error.contains("lies outside the active area"), "{error}");
 
     let _hook = RawlerDecodedHook::set(crop_past_the_width);
     let fallback = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Rawler).unwrap();
@@ -735,7 +745,7 @@ fn a_raw_rawler_decodes_but_cannot_develop_develops_with_libraw() {
     assert_eq!(fallback.decoder, libraw::NAME);
     assert_eq!(fallback.decoder_version, libraw.decoder_version);
     assert!(fallback.decoder_version.as_deref().is_some_and(|v| v.starts_with(libraw::VERSION_PREFIX)));
-    assert!(!fallback.lens_correction_supported);
+    assert!(!fallback.lens_support.any());
     assert_eq!((fallback.image.width, fallback.image.height), (libraw.image.width, libraw.image.height));
     assert!(fallback.image.data == libraw.image.data);
 
@@ -755,7 +765,52 @@ fn a_failed_libraw_fallback_names_rawlers_develop_error_then_libraws() {
     let _hook = RawlerDecodedHook::set(crop_past_the_width);
     let error = raw::decode_raw(&file.0, raw::RawDecodeOptions::default(), raw::RawDecoderPreference::Rawler).err().unwrap();
     let error = format!("{error:#}");
-    let rawler = error.find("RAW develop failed: panicked").unwrap_or_else(|| panic!("{error}"));
+    let rawler = error.find("RAW develop failed").unwrap_or_else(|| panic!("{error}"));
     let libraw = error.find("; LibRaw: ").unwrap_or_else(|| panic!("{error}"));
     assert!(rawler < libraw, "{error}");
+}
+
+#[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+#[test]
+fn a_raw_whose_develop_panics_develops_with_libraw() {
+    let file = write_bayer_dng_fixture(false);
+    let src = rawler::rawsource::RawSource::new(&file.0).unwrap();
+    let mut decoded = rawler::decode(&src, &Default::default()).unwrap();
+    panics_in_develop(&mut decoded);
+    let error = format!("{:#}", develop_decoded(decoded, RawWhiteBalance::default()).unwrap_err());
+    assert!(error.contains("panicked: ActiveArea is not possible"), "{error}");
+
+    let _hook = RawlerDecodedHook::set(panics_in_develop);
+    let options = raw::RawDecodeOptions::default();
+    let fallback = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Rawler).unwrap();
+    let libraw = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::LibRawOnly).unwrap();
+    assert_eq!(fallback.decoder, libraw::NAME);
+    assert!(fallback.image.data == libraw.image.data);
+}
+
+/// The bounded loaders (Android's previews, the web app's) retry with LibRaw
+/// as the main path does, whether rawler's develop errors or panics.
+#[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+#[test]
+fn bounded_loaders_develop_with_libraw_when_rawler_cannot() {
+    let file = write_bayer_dng_fixture(false);
+    let bytes = std::fs::read(&file.0).unwrap();
+    let wb = RawWhiteBalance::default();
+    let upright = raw::decode_raw(&file.0, raw::RawDecodeOptions::default(), raw::RawDecoderPreference::LibRawOnly).unwrap().image;
+    let unoriented = raw::RawDecodeOptions { apply_orientation: false, ..Default::default() };
+    let unoriented = raw::decode_raw(&file.0, unoriented, raw::RawDecoderPreference::LibRawOnly).unwrap().image;
+    for hook in [crop_past_the_width as fn(&mut RawImage), panics_in_develop] {
+        let _hook = RawlerDecodedHook::set(hook);
+        for mode in [bounded::Mode::AutoBayer, bounded::Mode::ForceBayer] {
+            let kept = bounded::load_raw_path_kept(&file.0, wb, LensCorrection::default(), 0, 1e9, mode).unwrap();
+            assert_eq!(kept.decoder, libraw::NAME, "{mode:?}");
+            assert_eq!((kept.image.width, kept.image.height), (upright.width, upright.height), "{mode:?}");
+            assert!(kept.image.data == upright.data, "{mode:?}");
+
+            let kept = bounded::load_raw_bytes_kept(&bytes, wb, LensCorrection::default(), 0, 1e9, mode).unwrap();
+            assert!(kept.image.data == unoriented.data, "{mode:?}");
+        }
+        // The compact sensor leaves such a RAW to the full-frame develop.
+        assert!(bounded::CompactRawSensor::try_open_path(&file.0, wb, LensCorrection::default(), 1).unwrap().is_none());
+    }
 }

@@ -104,7 +104,7 @@ fn taken(time: &str, fraction: Option<&str>) -> Option<i64> {
     let seconds = if let [h @ 0..24, m @ 0..60, s @ 0..=60] = clock[..] { h * 3600 + m * 60 + s } else { 0 };
     let digits: String = fraction.unwrap_or_default().chars().take_while(char::is_ascii_digit).take(3).collect();
     let millis = format!("{digits:0<3}").parse::<i64>().unwrap_or(0);
-    Some((negs_library::sort::days_from_civil(year.into(), month.into(), day.into()) * 86_400 + seconds) * 1000 + millis)
+    Some((negs_library::facts::days_from_civil(year.into(), month.into(), day.into()) * 86_400 + seconds) * 1000 + millis)
 }
 
 #[cfg(test)]
@@ -116,7 +116,7 @@ mod tests {
         assert_eq!(taken("1970:01:02 00:00:01", None), Some(86_401_000));
         assert_eq!(taken("1970:01:01 00:00:00", Some("07")), Some(70));
         assert_eq!(taken("1970:01:01 00:00:00", Some("123456 ")), Some(123));
-        assert_eq!(taken("2026:12:21", None).map(negs_library::sort::day).as_deref(), Some("2026-12-21"));
+        assert_eq!(taken("2026:12:21", None).map(negs_library::facts::day).as_deref(), Some("2026-12-21"));
         assert_eq!(taken("0000:00:00 00:00:00", None), None);
         assert_eq!(taken("", None), None);
     }

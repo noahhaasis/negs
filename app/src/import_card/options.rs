@@ -73,7 +73,7 @@ fn field(card: &ImportCard, i: usize, width: f32, app: &NegsApp, window: &Window
             let field = &mut card.fields[i];
             let result = field.handle_key_event(e, cx);
             if matches!(result, TextInputOutcome::Commit(_) | TextInputOutcome::Cancel) {
-                app.focus_handle.focus(w);
+                app.focus_handle.focus(w, cx);
             }
             let text = field.text();
             match i {
@@ -84,11 +84,7 @@ fn field(card: &ImportCard, i: usize, width: f32, app: &NegsApp, window: &Window
             }
             cx.notify();
         },
-        move |app, w, _| {
-            if let Some(card) = &app.library_view.card {
-                card.fields[i].focus_handle.focus(w);
-            }
-        },
+        move |app: &mut NegsApp| app.library_view.card.as_mut().map(|card| &mut card.fields[i]),
     )
     .into_any_element()
 }

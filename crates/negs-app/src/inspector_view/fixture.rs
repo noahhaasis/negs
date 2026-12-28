@@ -7,7 +7,7 @@ use crate::crop::Size;
 use crate::edits::Tab;
 use crate::state::{ColorFilter, EditState, Stock};
 
-use super::facts::{Brightness, ColorFilters, InspectorFacts, NegativeFacts, Params, Prefs};
+use super::facts::{Brightness, ColorFilters, InspectorFacts, LensFacts, NegativeFacts, Params, Prefs};
 use super::view::{Expanded, InspectorUi};
 
 pub struct Fixture {
@@ -28,6 +28,8 @@ pub struct Fixture {
     pub tone_graph_channel: String,
     pub is_raw: bool,
     pub lens_supported: bool,
+    pub database_lens: Option<String>,
+    pub lens: LensFacts<'static>,
     pub has_source: bool,
     pub photo_size: Size,
     pub source_size: (u32, u32),
@@ -104,6 +106,8 @@ impl Fixture {
             tone_graph_channel: "rgb".into(),
             is_raw: false,
             lens_supported: false,
+            database_lens: None,
+            lens: LensFacts { starts_with: true, ..Default::default() },
             has_source: true,
             photo_size: Size::ZERO,
             source_size: (0, 0),
@@ -147,6 +151,8 @@ impl Fixture {
             },
             is_raw: self.is_raw,
             lens_supported: self.lens_supported,
+            database_lens: self.database_lens.as_deref(),
+            lens: self.lens.clone(),
             has_source: self.has_source,
             photo_size: self.photo_size,
             source_size: self.source_size,

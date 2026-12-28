@@ -483,7 +483,7 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
     let paint_in = |window: &mut Window, clip: Rect, draw: &Option<(Rect, Arc<RenderImage>)>| {
         if let Some((at, image)) = draw {
             window.with_content_mask(Some(gpui::ContentMask { bounds: print::bounds(clip) }), |window| {
-                let _ = window.paint_image(print::bounds(*at), Corners::default(), image.clone(), 0, false);
+                let _ = window.paint_image(print::bounds(*at), print::bounds(*at), Corners::default(), image.clone(), 0, false);
             });
         }
     };

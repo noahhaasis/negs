@@ -7,30 +7,11 @@
 //   node web/serve.mjs 8137 &
 //   node web/cdp.mjs http://localhost:8137/ web/checks/presets.mjs 3000
 //   VIEW=390x844@3m node web/cdp.mjs http://localhost:8137/ web/checks/presets.mjs 3000   (phone)
-export default async ({ send, evaluate }) => {
+import { helpers } from "./preset-page.mjs";
+
+export default async ({ evaluate, openTab }) => {
   const log = [], failures = [];
   const check = (name, ok, detail) => { log.push({ name, ok: !!ok, ...(detail === undefined ? {} : { detail }) }); if (!ok) failures.push(name); };
-  const helpers = `
-    globalThis.wait = (ms) => new Promise((r) => setTimeout(r, ms));
-    globalThis.$ = (id) => document.getElementById(id);
-    globalThis.until = async (f, ms = 60000) => { for (const end = Date.now() + ms; Date.now() < end; await wait(25)) { const v = await f(); if (v) return v; } return false; };
-    globalThis.settle = async () => until(async () => { const s = negs.source(); if (!(s && s.current && !s.busy && negs.idle() && !negs.presetBusy() && !document.querySelector("#busy.on"))) return false; await wait(80); return negs.source().current && negs.idle(); }, 120000);
-    globalThis.engineReady = () => until(() => $("engine-info").textContent.includes("·"));
-    // Sample photographs fetched (the picker's own catalog.json isn't one).
-    globalThis.samples = () => performance.getEntriesByType("resource").filter((r) => r.name.includes("/sample/") && !r.name.endsWith(".json")).map((r) => r.name.split("/").at(-1));
-    globalThis.msg = () => !$("message").hidden && $("message").textContent;
-    // Every message shown, as a slow engine's frames may hide one before a check reads it.
-    globalThis.messages = [];
-    new MutationObserver(() => !$("message").hidden && messages.push($("message").textContent)).observe($("message"), { childList: true, characterData: true, subtree: true, attributes: true });
-    globalThis.choose = (select, value) => { select.value = value; select.dispatchEvent(new Event("change")); };
-    globalThis.ctl = (label) => [...document.querySelectorAll(".ctl.choice")].find((r) => r.querySelector("label span")?.textContent === label);
-    globalThis.importFile = (name, text) => { const dt = new DataTransfer(); dt.items.add(new File([text], name, { type: "application/json" })); $("preset-file").files = dt.files; $("preset-file").dispatchEvent(new Event("change")); };
-    // Downloads made with a link's click: their names and texts.
-    globalThis.downloads = [];
-    const click = HTMLAnchorElement.prototype.click;
-    HTMLAnchorElement.prototype.click = function () { if (this.download) { const a = this; downloads.push(fetch(a.href).then((r) => r.text()).then((text) => ({ name: a.download, text }))); return; } return click.call(this); };
-    globalThis.key = (k, target = document.activeElement) => target.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
-  `;
   const ev = (body) => evaluate(body);
   await ev(helpers);
 
@@ -124,15 +105,35 @@ export default async ({ send, evaluate }) => {
 
   // Refusals leave the edit as it was.
   const refused = await ev(`
-    const before = JSON.stringify(negs.state());
+    const state = negs.state(), before = JSON.stringify(state);
     const results = [];
     for (const [name, text] of [["Broken.json", "{"], ["Jz.json", '{"output_gamut_compress": {"algorithm": "jzazbz"}}'], ["Unknown.json", '{"simulation": {"film_stock": "kodak_nonexistent"}}']]) {
       importFile(name, text); await until(() => negs.presetBusy(), 500); await until(() => !negs.presetBusy());
       results.push(msg());
     }
-    return { same: JSON.stringify(negs.state()) === before, results, samples: samples().length };`);
+    return { same: JSON.stringify(negs.state()) === before, differs: differences(state, negs.state()), results, samples: samples().length };`);
   check("refused files leave the edit unchanged", refused.same && refused.samples === 1, refused);
   check("refusals say why", /valid JSON/.test(refused.results[0]) && /jzazbz/.test(refused.results[1]) && /doesn't have the film “kodak_nonexistent”/.test(refused.results[2]), refused.results);
+
+  // A refusal shown while a render or a development is still to come stays up
+  // over its frame, and goes by itself.
+  const during = await ev(`
+    const trial = async (path, value, text) => {
+      await settle(); messages.length = 0;
+      const n = negs.renders.length;
+      negs.edit(path, value); importFile("Refused.json", text);
+      await until(() => messages.some((m) => m.startsWith("Couldn’t apply")), 20000);
+      await settle(); await wait(100);
+      return { frames: negs.renders.length - n, shown: msg() };
+    };
+    const ev0 = negs.state().params.camera.exposure_compensation_ev;
+    const results = [await trial("camera.exposure_compensation_ev", ev0 + 0.5, "x".repeat(3e6)),
+      await trial("io.raw_white_balance.mode", "daylight", "{")];
+    const gone = await until(() => !msg(), 15000);
+    negs.edit("camera.exposure_compensation_ev", ev0); negs.edit("io.raw_white_balance.mode", "as_shot"); await settle();
+    return { results, gone };`);
+  check("a refusal stays up over the frames that follow it", during.results.every((r) => r.frames > 0 && /^Couldn’t apply “Refused”/.test(r.shown)), during.results);
+  check("…and goes by itself", during.gone);
 
   // Reset after an import: the stocks' defaults, Post reset, stocks kept, RAW developed at As Shot.
   const reset = await ev(`
@@ -170,17 +171,26 @@ export default async ({ send, evaluate }) => {
   check("invalid name disables download and link", exp.invalid.download && exp.invalid.copy && /can’t contain/.test(exp.invalid.problem), exp.invalid);
   check("dialog keys don't rotate the photograph", exp.rot, exp.rot);
   check("Close dismisses and restores focus to ⋯", exp.closed && exp.focus === "more", exp);
+  // The file says which of its values are the stock's own (`stock_defaults`):
+  // applying leaves those to the stock (null), which renders the same. Nothing
+  // else may differ.
   const roundTrip = await ev(`
-    const before = negs.state();
-    importFile("Round trip.json", (await downloads.at(-1)).text); await until(() => negs.presetBusy(), 1000); await settle();
-    const after = negs.state();
-    return { same: JSON.stringify(after.params) === JSON.stringify(before.params) && after.film === before.film && after.paper === before.paper };`);
-  check("exported file imports back to the same edit", roundTrip.same, roundTrip);
+    const before = negs.state(), render = async () => new Uint8Array((await negs.read(256)).rgba);
+    const pixels = await render();
+    const text = (await downloads.at(-1)).text;
+    importFile("Round trip.json", text); await until(() => negs.presetBusy(), 1000); await settle();
+    const after = negs.state(), again = await render();
+    const stocks = (JSON.parse(text.replaceAll("Infinity", "1e999")).negs_includes.stock_defaults ?? []).map((p) => "params." + p);
+    const get = (path) => path.split(".").reduce((o, k) => o?.[k], after);
+    const left = (path) => stocks.some((p) => (path === p || path.startsWith(p + ".")) && get(p) == null);
+    return { differs: differences(before, after).filter(([path]) => !left(path)), stocks, film: after.film === before.film && after.paper === before.paper,
+      rendered: pixels.length > 0 && pixels.length === again.length && pixels.every((v, i) => v === again[i]) };`);
+  check("exported file imports back to the same edit", roundTrip.film && !roundTrip.differs.length && roundTrip.rendered, roundTrip);
 
   // Incoming link, while Sample 1 is open: modal, Download and Close don't apply or fetch samples.
   const incoming = await ev(`
     negs.reset(); await settle();
-    const before = JSON.stringify(negs.state()), sampleCount = samples().length;
+    const state = negs.state(), before = JSON.stringify(state), sampleCount = samples().length;
     location.hash = new URL(${JSON.stringify(exp.renamed)}).hash;
     await until(() => $("incoming-dialog").open && !$("incoming-try").disabled);
     const shown = { name: $("incoming-name").textContent, stocks: $("incoming-stocks").textContent, hash: location.hash };
@@ -188,7 +198,7 @@ export default async ({ send, evaluate }) => {
     key("c", $("incoming-download")); await wait(50);
     const cropping = !!negs.cropSession();
     $("incoming-dialog").querySelector(".dismiss").click(); await wait(100);
-    return { shown, file: file.name, cropping, closed: !$("incoming-dialog").open, unchanged: JSON.stringify(negs.state()) === before, samples: samples().length - sampleCount };`);
+    return { shown, file: file.name, cropping, closed: !$("incoming-dialog").open, unchanged: JSON.stringify(negs.state()) === before, differs: differences(state, negs.state()), samples: samples().length - sampleCount };`);
   check("incoming link shows its name and stocks; fragment cleared", incoming.shown.name === "Été · 夕方" && /Double-X.* · /.test(incoming.shown.stocks) && !incoming.shown.hash, incoming.shown);
   check("incoming Download gives the file", incoming.file === "Été · 夕方.json", incoming.file);
   check("incoming Close applies nothing, no sample requests, no editor shortcuts", incoming.closed && incoming.unchanged && incoming.samples === 0 && !incoming.cropping, incoming);
@@ -207,8 +217,61 @@ export default async ({ send, evaluate }) => {
     return { reason, closed: !$("incoming-dialog").open };`);
   check("broken link gives a reason and continues", /damaged|incomplete/.test(broken.reason) && broken.closed, broken);
 
+  // A preset's lab scanner gives way to a chosen paper or Scan film directly,
+  // as on desktop; a film change keeps it, and the paper.
+  const lab = await ev(`
+    const PORTRA = "kodak_portra_400", ENDURA = "kodak_portra_endura", SUPRA = "kodak_supra_endura";
+    const scanned = (film, paper) => JSON.stringify({ simulation: { film_stock: film, print_paper: paper }, lab_scan: { active: true, scanner: "frontier" } });
+    const pixels = async () => { await settle(); return (await negs.read(256)).rgba.join(); };
+    const scan = async (film = PORTRA, paper = ENDURA) => { messages.length = 0; await negs.applyPreset(scanned(film, paper), "Lab"); await settle(); };
+    const now = () => { const s = negs.state(); return { film: s.film, paper: s.paper, lab: s.params.lab_scan.active, scan: s.params.io.scan_film }; };
+    const menu = () => $("paper").selectedOptions[0]?.textContent;
+    const fold = document.querySelectorAll(".stock-fold")[1];
+    const tile = (id) => fold.querySelector('.stock-tile[data-id="' + id + '"]');
+    const marked = () => fold.querySelectorAll(".stock-tile.selected").length;
+    const heading = () => fold.querySelector(".stock-current").textContent;
+    negs.setMatch(false); await settle();
+    const r = {};
+    // What each paper prints of this preset.
+    const printed = async (paper) => { await scan(); negs.replaceSettings({ paper, params: { ...negs.state().params, lab_scan: { ...negs.state().params.lab_scan, active: false } } }); return pixels(); };
+    const endura = await printed(ENDURA), supra = await printed(SUPRA);
+    await scan();
+    r.on = { ...now(), menu: menu(), marked: marked(), heading: heading(), paperHidden: fold.hidden && $("paper-row").hidden };
+    const scannerPixels = await pixels();
+    // The menu, as it shows with the previews off; then the grid again.
+    $("previews").click();
+    r.on.menuShown = !$("paper-row").hidden;
+    choose($("paper"), ENDURA);
+    r.same = { ...now(), menu: menu(), marked: marked(), prints: (await pixels()) === endura, differs: endura !== scannerPixels && endura !== supra };
+    $("previews").click();
+    await scan();
+    tile(SUPRA).click();
+    r.tile = { ...now(), heading: heading(), prints: (await pixels()) === supra };
+    // A paper that isn't Ektar's own.
+    await scan(PORTRA, SUPRA);
+    choose($("film"), "kodak_ektar_100");
+    r.film = now();
+    const ektarScanned = await pixels();
+    $("scan-film").click();
+    r.raw = { ...now(), switch: $("scan-film").checked, changed: (await pixels()) !== ektarScanned, paperHidden: fold.hidden && $("paper-row").hidden };
+    await scan("fujifilm_provia_100f");
+    r.slide = { ...now(), switch: $("scan-film").checked, menu: menu(), paperHidden: fold.hidden && $("paper-row").hidden };
+    choose($("paper"), SUPRA); await settle();
+    r.slidePaper = { ...now(), menu: menu() };
+    return r;`);
+  const printedOn = (r, paper) => r.lab === false && r.scan === false && r.paper === paper;
+  check("a preset's lab scanner is named by the Paper menu and grid, no paper marked",
+    lab.on.lab && lab.on.menu === "Frontier" && lab.on.heading === "Frontier" && lab.on.marked === 0 && !lab.on.paperHidden && lab.on.menuShown, lab.on);
+  check("choosing the paper from before the lab scanner prints on it", printedOn(lab.same, "kodak_portra_endura") && lab.same.prints && lab.same.differs
+    && /Portra Endura/.test(lab.same.menu) && lab.same.marked > 0, lab.same);
+  check("a paper's tile prints on it too", printedOn(lab.tile, "kodak_supra_endura") && lab.tile.prints && /Supra/.test(lab.tile.heading), lab.tile);
+  check("a film change keeps the lab scanner and the paper", lab.film.film === "kodak_ektar_100" && lab.film.lab && lab.film.paper === "kodak_supra_endura", lab.film);
+  check("Scan film directly takes over from the lab scanner", !lab.raw.lab && lab.raw.scan && lab.raw.switch && lab.raw.changed && lab.raw.paperHidden, lab.raw);
+  check("a slide under a lab scanner: switch off, paper choosable", lab.slide.lab && !lab.slide.switch && lab.slide.menu === "Frontier" && !lab.slide.paperHidden
+    && printedOn(lab.slidePaper, "kodak_supra_endura") && /Supra/.test(lab.slidePaper.menu), [lab.slide, lab.slidePaper]);
+
   // Fresh tab arriving with a link: the modal, no sample request until Try, which opens Sample 1.
-  await send("Page.navigate", { url: exp.renamed.replace(/#/, "?fresh=1#") });
+  await openTab(exp.renamed.replace(/#/, "?fresh=1#"));
   await new Promise((r) => setTimeout(r, 3000));
   await ev(helpers);
   const fresh = await ev(`

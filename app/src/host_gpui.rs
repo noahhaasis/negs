@@ -146,6 +146,20 @@ impl Host for GpuiHost {
         }
     }
 
+    /// Two photographs on and one back, in a helper of about 1 GB more (a
+    /// 24 MP photograph); only the next one with less memory or few cores.
+    fn develop_ahead(&self) -> negs_app::host::Reach {
+        use crate::thumbs::machine;
+        use negs_app::host::Reach;
+        let large = machine::cores() >= 8 && machine::memory() >= 16 << 30;
+        let bytes = if large { 320 << 20 } else { 128 << 20 };
+        match (machine::saves_power(), large) {
+            (true, _) => Reach { bytes, ..Reach::default() },
+            (false, true) => Reach { ahead: 2, behind: 1, bytes },
+            (false, false) => Reach { ahead: 1, behind: 0, bytes },
+        }
+    }
+
     fn owner_window_handle(&self) -> isize {
         self.owner_hwnd.load(Ordering::Relaxed)
     }

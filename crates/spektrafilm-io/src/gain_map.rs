@@ -1080,9 +1080,9 @@ mod tests {
         assert!(corner_with > corner_without * 2.0, "corner_with={corner_with} vs corner_without={corner_without}");
 
         // Bounded ForceBayer and CompactRawSensor must match load_raw_bytes bit-for-bit!
-        let kept = crate::bounded::load_raw_bytes_kept(&dng_with, wb, 0, 1e9, crate::bounded::Mode::ForceBayer).unwrap();
+        let kept = crate::bounded::load_raw_bytes_kept(&dng_with, wb, crate::LensCorrection::default(), 0, 1e9, crate::bounded::Mode::ForceBayer).unwrap();
         assert_eq!(kept.image.data, img_with.data, "bounded CFA DNG mismatch");
-        let compact = crate::bounded::CompactRawSensor::try_open_bytes(&dng_with, wb, 1).unwrap().unwrap();
+        let compact = crate::bounded::CompactRawSensor::try_open_bytes(&dng_with, wb, crate::LensCorrection::default(), 1).unwrap().unwrap();
         let rect = compact.extract_upright_rect(0, 0, w, h).unwrap();
         assert_eq!(rect.data, img_with.data, "CompactRawSensor CFA DNG mismatch");
 
@@ -1093,7 +1093,7 @@ mod tests {
         let lin_op2 = encode_opcode_list(&[(OPCODE_GAIN_MAP, &lin_body)]);
         let lin_dng = build_synthetic_dng(w, h, true, &lin_pixels, Some(&lin_op2));
         let lin_full = crate::load_raw_bytes(&lin_dng, wb).unwrap();
-        let lin_compact = crate::bounded::CompactRawSensor::try_open_bytes(&lin_dng, wb, 1).unwrap().unwrap();
+        let lin_compact = crate::bounded::CompactRawSensor::try_open_bytes(&lin_dng, wb, crate::LensCorrection::default(), 1).unwrap().unwrap();
         let lin_rect = lin_compact.extract_upright_rect(0, 0, w, h).unwrap();
         assert_eq!(lin_rect.data, lin_full.data, "CompactRawSensor LinearRaw DNG mismatch");
 

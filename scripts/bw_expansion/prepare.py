@@ -148,8 +148,9 @@ def make_profile(recipe, kind, log_exposure, densities, base, sensitivity, model
     centers, amplitudes, sigmas = [np.array(model[k][0]) for k in ("centers", "amplitudes", "sigmas")]
     data["density_curves_layers"] = (ndtr((log_exposure[:, None]-centers)/sigmas)*amplitudes)[:, :, None].tolist()
     source = recipe["sources"]["kodak" if kind == "film" else "ilford"]
+    holder = "Eastman Kodak Company" if kind == "film" else "HARMAN technology Limited"
     return dict(metadata=dict(version="bw-expansion-1", created="2026-10-18",
-                copyright="New preparation: spektrafilm-rs contributors (Codex-assisted), 2026. Manufacturer source rights retained.",
+                copyright=f"Copyright (c) 2026 Noah Haasis (Negs preparation). Spektrafilm schema and pipeline by Andrea Volpato. Measurement data (c) {holder}.",
                 license="New preparation and profile: CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/ . Manufacturer graph excerpts retain their original rights.",
                 citation="Spektrafilm by Andrea Volpato and contributors; https://github.com/andreavolpato/spektrafilm . New calibration, not an upstream stock profile.",
                 datasource=f"{source['document']}; {source['url']}; SHA256 {source['sha256']}. Reproduce with scripts/bw_expansion/prepare.py; source points, assumptions and conditions: data/profile-sources/bw-expansion/recipe.json. " + cfg["sensitivity_note"]),

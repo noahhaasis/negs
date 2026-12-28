@@ -17,7 +17,7 @@ use rawler::formats::tiff::reader::TiffReader;
 use rawler::formats::tiff::{GenericTiffReader, IFD, Value};
 use rawler::rawsource::RawSource;
 
-use super::{Model, Profile, Radial, Source, spline};
+use super::{Amounts, Model, Profile, Radial, Source, spline};
 
 /// Knots of the radius darktable resamples Fujifilm's curves onto.
 const MAXKNOTS: usize = 16;
@@ -46,7 +46,7 @@ pub(super) fn sony(src: &RawSource) -> Option<Profile> {
     let dist = values(ifd, 0x7037)?;
     let ca = values(ifd, 0x7035)?;
     let vig = values(ifd, 0x7032)?;
-    sony_radial(&dist, &ca, &vig).map(|radial| Profile { source: Source::Sony, model: Model::Radial(radial) })
+    sony_radial(&dist, &ca, &vig).map(|radial| Profile { source: Source::Sony, model: Model::Radial(radial), amounts: Amounts::ALL, chosen: false })
 }
 
 pub(super) fn sony_radial(dist: &[f64], ca: &[f64], vig: &[f64]) -> Option<Radial> {
@@ -87,7 +87,7 @@ pub(super) fn fujifilm(src: &RawSource) -> Option<Profile> {
     let dist = values(ifd, 0xf00b)?;
     let ca = values(ifd, 0xf00f)?;
     let vig = values(ifd, 0xf010)?;
-    fuji_radial(&dist, &ca, &vig).map(|radial| Profile { source: Source::Fujifilm, model: Model::Radial(radial) })
+    fuji_radial(&dist, &ca, &vig).map(|radial| Profile { source: Source::Fujifilm, model: Model::Radial(radial), amounts: Amounts::ALL, chosen: false })
 }
 
 /// Per-knot data in darktable's order: knots, distortion (percent), red and
@@ -171,7 +171,7 @@ pub(super) fn panasonic(src: &RawSource) -> Option<Profile> {
         Value::Undefined(b) | Value::Byte(b) => b.clone(),
         _ => return None,
     };
-    panasonic_radial(&bytes).map(|radial| Profile { source: Source::Panasonic, model: Model::Radial(radial) })
+    panasonic_radial(&bytes).map(|radial| Profile { source: Source::Panasonic, model: Model::Radial(radial), amounts: Amounts::ALL, chosen: false })
 }
 
 pub(super) fn panasonic_radial(bytes: &[u8]) -> Option<Radial> {
@@ -284,7 +284,7 @@ pub(super) fn olympus(src: &RawSource) -> Option<Profile> {
     let dist = notes.entry(processing, start, 0x150a).and_then(|e| notes.floats(e));
     let ca = notes.entry(processing, start, 0x150c).and_then(|e| notes.floats(e));
     olympus_radial(dist.as_deref(), ca.as_deref())
-        .map(|radial| Profile { source: Source::Olympus, model: Model::Radial(radial) })
+        .map(|radial| Profile { source: Source::Olympus, model: Model::Radial(radial), amounts: Amounts::ALL, chosen: false })
 }
 
 fn index_of(dir: &Dir, at: usize, tag: u16) -> Option<usize> {

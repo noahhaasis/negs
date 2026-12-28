@@ -186,8 +186,9 @@ export function foldout(title, groups, choose, shown, open = false, starred = []
       layOut();
       filter(query);
     },
-    select(id) {
-      current.textContent = tiles.get(id)?.name ?? "";
+    // `other`: what stands in the heading when `id` is none of the tiles.
+    select(id, other = "") {
+      current.textContent = tiles.get(id)?.name ?? other;
       for (const t of tiles.values()) for (const view of [t, t.copy].filter(Boolean)) view.button.classList.toggle("selected", t.id === id);
       if (id !== selected) { selected = id; center(); }
     },

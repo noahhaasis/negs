@@ -291,6 +291,7 @@ impl Model {
         json::set(&mut next.params, "io.scan_film", json!(false));
         // The camera's preview is of the orange negative: nothing to match.
         next.brightness_match = None;
+        next.undeveloped = false;
         neg::balance_scanner(&mut next, from);
         next
     }
@@ -799,6 +800,9 @@ impl Model {
     /// Auto, or the neutral picker: the magenta and yellow, then the print
     /// exposure metered for them, as one undo step.
     fn negative_print(&mut self, name: &'static str, point: Option<[f64; 2]>, working: &str, action: &'static str) {
+        if self.browsing() {
+            return;
+        }
         if !self.is_negative() || self.negative_busy() {
             return;
         }

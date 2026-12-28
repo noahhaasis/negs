@@ -19,6 +19,8 @@ mod crop_view;
 mod facts;
 mod dust;
 mod focus;
+mod drag;
+mod folders;
 mod grid;
 mod host_gpui;
 mod inspector;
@@ -31,9 +33,10 @@ mod mac_defaults;
 mod marks_gpui;
 mod marks_raster;
 mod motion;
-#[cfg(target_os = "macos")]
 mod pinch;
 mod place;
+mod gpui_os;
+mod preset_sheet_view;
 mod presets;
 mod print;
 mod rail;
@@ -58,6 +61,7 @@ mod tile_cache;
 mod titlebar;
 mod tooltip;
 mod stock_cards;
+mod lens_view;
 mod tray;
 mod widgets;
 
@@ -67,7 +71,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, AppContext, Application, Context, FocusHandle, Focusable, IntoElement, KeyBinding,
+    AnyElement, App, AppContext, Context, FocusHandle, Focusable, IntoElement, KeyBinding,
     KeyDownEvent, Menu, MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
     Pixels, Point, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
     prelude::*, px, size,
@@ -100,6 +104,7 @@ use crate::inspector::{
     InspectorState, build_inspector_view, handle_root_mouse_move, handle_root_mouse_up,
     render_inspector_column,
 };
+use crate::export_card::ExportCard;
 use crate::grid::GridState;
 use crate::library_menu::MenuState;
 use crate::marks_raster::MarkSprites;
@@ -110,6 +115,7 @@ use crate::status::render_status_bar;
 use crate::theme_gpui::{GpuiTheme, initial_theme, next_theme, register_fonts, sync_window_appearance};
 use crate::titlebar::render_titlebar;
 use crate::tray::{TrayState, render_stock_list};
+use crate::widgets::text_input::{InlineTextState, TextEditOp};
 
 actions!(
     negs,
@@ -132,6 +138,13 @@ actions!(
         TrashRejected,
         ToggleAdvance,
         ClearFilter,
+        OrderByFolder,
+        OrderByName,
+        OrderByNameReversed,
+        OrderOldestFirst,
+        OrderNewestFirst,
+        OrderHighestRated,
+        OrderLowestRated,
         RaiseRating,
         LowerRating,
         OpenInLightroom,
@@ -184,6 +197,7 @@ actions!(
         HealTool,
         BurnTool,
         ToggleGrid,
+        ToggleFolders,
         ToggleFilmstrip,
         ToggleCrop,
         RotatePhoto,
@@ -294,12 +308,16 @@ pub struct NegsApp {
     pub canvas: CanvasState,
     pub inspector: InspectorState,
     pub presets: PresetsState,
+    pub preset_sheet: preset_sheet_view::PresetSheetUi,
     pub tray: TrayState,
+    pub lens_view: lens_view::LensView,
     /// The strip's and grid's thumbnails, their frames, and the marks' sprites.
     pub thumbs: Thumbs,
     pub strip: StripState,
     pub grid: GridState,
     library_view: library_view::LibraryView,
+    pub folders: folders::FoldersState,
+    pub drag: drag::DragState,
     pub sprites: MarkSprites,
     /// The camera's facts, for the caption.
     pub facts: facts::Facts,
@@ -445,37 +463,6 @@ impl NegsApp {
         })
         .detach();
 
-        // A touchpad pinch sizes the grid's rows, or zooms the photograph
-        // (GPUI drops them).
-        #[cfg(target_os = "macos")]
-        {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(handle) = HasWindowHandle::window_handle(window)
-                && let RawWindowHandle::AppKit(view) = handle.as_raw()
-            {
-                let (sender, pinches) = async_channel::unbounded();
-                pinch::watch(view.ns_view.as_ptr(), sender);
-                cx.spawn(async move |this, cx| {
-                    while let Ok(first) = pinches.recv().await {
-                        let mut batch = vec![first];
-                        while let Ok(more) = pinches.try_recv() {
-                            batch.push(more);
-                        }
-                        let updated = this.update(cx, |app, cx| {
-                            let changed = |app: &mut NegsApp, p| grid::pinch(app, p) | canvas::pinch(app, p);
-                            if batch.into_iter().fold(false, |any, p| changed(app, p) | any) {
-                                cx.notify();
-                            }
-                        });
-                        if updated.is_err() {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-            }
-        }
-
         // Spawn foreground task driving `Host::after` UI-thread timers.
         let timer_rx = channels.timers;
         cx.spawn(async move |this, cx| {
@@ -539,6 +526,7 @@ impl NegsApp {
                 this.recheck_display_profile(window, cx);
             }
             if window.is_window_active() && (this.model.first_render_shown || this.grid.covers()) {
+                folders::refresh(this);
                 this.model.library_refresh();
                 if this.model.lightroom_detected() {
                     this.model.refresh_lightroom(Duration::ZERO);
@@ -552,6 +540,7 @@ impl NegsApp {
         let inspector = InspectorState::new(initial_scope_height, cx);
         let presets = PresetsState::new(cx);
         let tray = TrayState::new(cx);
+        let lens_view = lens_view::LensView::new(cx);
         let appearance_dark = theme.tokens.dark;
         let mut app = Self {
             model,
@@ -563,11 +552,15 @@ impl NegsApp {
             canvas: CanvasState::with_display_profile(display_profile),
             inspector,
             presets,
+            preset_sheet: Default::default(),
             tray,
+            lens_view,
             thumbs,
             strip: StripState::default(),
             grid: GridState::default(),
             library_view,
+            folders: folders::FoldersState::new(cx),
+            drag: Default::default(),
             sprites: MarkSprites::default(),
             facts: facts::Facts::default(),
             crop_panel: crop_view::CropPanel::new(cx),
@@ -684,12 +677,18 @@ impl NegsApp {
     /// Re-queries the window's active display ICC profile and invalidates cached textures on change.
     pub fn recheck_display_profile(&mut self, window: &Window, cx: &App) {
         let next = active_display_profile(window, cx, &display_profile::Choice::from_pref(&self.model.prefs.display_profile));
-        let changed = next.display_key != self.canvas.display_profile.display_key
+        let transform_changed = !negs_app::icc::same_optional(
+            self.canvas.display_profile.transform.as_deref(),
+            next.transform.as_deref(),
+        );
+        let meta_changed = next.display_key != self.canvas.display_profile.display_key
             || next.label != self.canvas.display_profile.label
             || next.note != self.canvas.display_profile.note;
-        if changed {
+        if transform_changed || meta_changed {
             log_display_profile(&next);
             self.canvas.display_profile = next.clone();
+        }
+        if transform_changed {
             self.canvas.invalidate_images();
             self.compare.display_changed();
             self.presets.tile_cache.invalidate();
@@ -757,9 +756,10 @@ impl NegsApp {
         self.model.show_tone_graph(tone_graph_visible);
         let _ = self.model.pump_previews();
 
-        // The first developed picture is up: the strip's thumbnails (which
-        // waited, so as not to slow it) may develop now.
-        if self.model.image.is_some() && !self.model.first_render_shown {
+        // The first developed picture is up (or the camera's, without a film):
+        // the strip's thumbnails (which waited, so as not to slow it) may
+        // develop now.
+        if (self.model.image.is_some() || self.model.shows_camera_picture()) && !self.model.first_render_shown {
             self.model.first_render_shown = true;
             self.model.dirty |= negs_app::model::dirty::STRIP;
             self.startup.stamp("first_image_scene");
@@ -789,7 +789,7 @@ impl NegsApp {
 
         // Thumbnails that arrived; the strip and grid follow the model.
         // No single-folder guard on thumbnail arrivals in a multi-folder library.
-        let folder = self.model.shelf.library.as_ref().and_then(|l| l.folder()).map(Path::to_path_buf);
+        let folder = self.model.shelf.library.as_ref().and_then(|l| l.folder()).map(std::path::Path::to_path_buf);
         self.thumbs.set_folder(folder);
         let arrived = self.thumbs.drain();
         let dirty_bits = self.model.dirty;
@@ -917,7 +917,7 @@ impl NegsApp {
     /// H: the healing brush in the hand, or put down again; B the same for
     /// dodging and burning. One of them in hand, the other's key swaps.
     fn retouch_tool(&mut self, tab: negs_app::model::retouch::RetouchTab, cx: &mut Context<Self>) {
-        if !self.model.can_heal() || self.model.cropping() || self.grid.covers() {
+        if !self.model.can_heal() || self.model.state.undeveloped || self.model.cropping() || self.grid.covers() {
             return;
         }
         let held = retouch_view::in_hand(self) && self.model.retouch_tab() == tab;
@@ -1098,7 +1098,7 @@ impl NegsApp {
     /// Help › About Negs: the version, the credits and the licence.
     pub fn about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let detail = format!(
-            "Version {}\n\nNegs is built on Andrea Volpato's spektrafilm, the spectral film simulation behind every stock, and turbasvin's spektrafilm-rs, the Rust port that runs it on the GPU.\n\nLicensed under the GNU General Public License, version 3.",
+            "Version {}\n\nNegs is built on Andrea Volpato's spektrafilm, the spectral film simulation behind every stock, and turbasvin's spektrafilm-rs, the Rust port that runs it on the GPU. Lens corrections for cameras that record none come from the Lensfun database by its contributors (CC BY-SA 3.0).\n\nLicensed under the GNU General Public License, version 3.",
             env!("CARGO_PKG_VERSION")
         );
         let _ = window;
@@ -1109,7 +1109,7 @@ impl NegsApp {
     /// (`applicationShouldTerminate`); a Save Preview being written holds
     /// the quit until it's done.
     pub fn quit_needs_asking(&self) -> bool {
-        self.model.exporting || self.model.batch_running() || self.model.saving
+        self.model.exporting || self.model.batch_running() || self.model.saving || self.model.copying()
     }
 
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1123,7 +1123,9 @@ impl NegsApp {
             cx.quit();
             return;
         }
-        let (message, detail) = if self.model.batch_running() {
+        let (message, detail) = if self.model.copying() {
+            ("Photographs are still being copied.", "Quitting stops the copy. The originals are not touched.")
+        } else if self.model.batch_running() {
             ("A batch export is still in progress.", "Quitting stops it. Negs offers to finish it when you open it again.")
         } else {
             ("An export is still in progress.", "Quitting cancels it. Any existing file at the destination is left unchanged.")
@@ -1132,7 +1134,7 @@ impl NegsApp {
         if self.alerts.showing() {
             return;
         }
-        let answer = self.ask(alert::Alert::new(message, Some(detail), vec![alert::Button::cancel("Continue Exporting"), alert::Button::new("Quit")]), cx);
+        let answer = self.ask(alert::Alert::new(message, Some(detail), vec![alert::Button::cancel(if self.model.copying() { "Continue Copying" } else { "Continue Exporting" }), alert::Button::new("Quit")]), cx);
         cx.spawn(async move |this, cx| {
             if answer.recv().await.is_ok_and(|a| a.button == 1) {
                 let _ = this.update(cx, |app, cx| {
@@ -1306,7 +1308,7 @@ impl NegsApp {
 
     pub fn toggle_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         grid::toggle(self, window);
-        window.focus(&self.focus_handle.clone());
+        window.focus(&self.focus_handle.clone(), cx);
         self.after_model_update(cx);
         cx.notify();
     }
@@ -1328,11 +1330,15 @@ impl NegsApp {
             self.after_model_update(cx);
             cx.notify();
         }
-        if self.crop_panel.slider.take().is_some() {
-            if let Some(s) = self.model.crop_session.as_mut() {
-                s.end_straightening();
+        if let Some(drag) = self.crop_panel.slider.take() {
+            if drag.moved {
+                if let Some(s) = self.model.crop_session.as_mut() {
+                    s.end_straightening();
+                }
+                self.model.crop_changed();
+            } else {
+                self.inspector.focus.mark_keyboard();
             }
-            self.model.crop_changed();
             cx.notify();
         }
         if self.canvas.pressed.take().is_some() {
@@ -1519,42 +1525,56 @@ impl NegsApp {
         true
     }
 
-    /// Routes Edit › Cut/Copy/Paste/Delete/Select All to the currently focused
-    /// inline text field (if any). Returns true if a text field handled it.
-    fn dispatch_text_edit(&mut self, op: crate::widgets::text_input::TextEditOp, window: &Window, cx: &mut Context<Self>) -> bool {
-        if let Some((_, input)) = self.inspector.editing_slider.as_mut()
-            && input.is_focused(window)
-        {
-            input.handle_edit_op(op, cx);
-            return true;
-        }
-        if self.inspector.longest_side_input.is_focused(window) {
-            self.inspector.longest_side_input.handle_edit_op(op, cx);
-            return true;
-        }
-        if let Some(picker) = self.inspector.open_color_picker.as_mut()
-            && picker.hex_input.is_focused(window)
-        {
-            if picker.hex_input.handle_edit_op(op, cx) {
+    /// The text field with the keys.
+    fn text_field(&mut self, window: &Window) -> Option<&mut InlineTextState> {
+        let inspector = &mut self.inspector;
+        [
+            inspector.editing_slider.as_mut().map(|(_, value)| value),
+            Some(&mut inspector.longest_side_input),
+            inspector.open_color_picker.as_mut().map(|p| &mut p.hex_input),
+            self.preset_sheet.name_field(),
+            self.presets.rename_field(),
+            self.retouch.typing.as_mut(),
+            self.dodge_burn.value_field(),
+            Some(&mut self.tray.search),
+            Some(&mut self.lens_view.search),
+            self.library_view.search.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.crop_panel.fields())
+        .chain(self.export_card.iter_mut().flat_map(ExportCard::fields))
+        .find(|f| f.is_focused(window))
+    }
+
+    /// Edit › Cut, Copy, Paste, Delete and Select All in the text field with
+    /// the keys; false without one.
+    fn dispatch_text_edit(&mut self, op: TextEditOp, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(field) = self.text_field(window) else { return false };
+        if field.handle_edit_op(op, cx) {
+            // What typing there does too.
+            if let Some(picker) = self.inspector.open_color_picker.as_mut() {
                 picker.hex_error = false;
             }
-            return true;
-        }
-        if self.crop_panel.width.is_focused(window) {
-            self.crop_panel.width.handle_edit_op(op, cx);
-            return true;
-        }
-        if self.library_view.search.as_ref().is_some_and(|f| f.is_focused(window)) {
-            if self.library_view.search.as_mut().is_some_and(|f| f.handle_edit_op(op, cx)) {
+            if let Some(sheet) = self.model.preset_sheet.as_mut() {
+                sheet.error = None;
+            }
+            self.presets.rename_changed();
+            self.crop_panel.edit_changed();
+            if let Some(card) = self.export_card.as_mut() {
+                card.take_fields();
+            }
+            if self.tray.is_search_focused(window) {
+                self.tray.search_changed(&mut self.model, window, cx);
+            }
+            if self.lens_view.is_search_focused(window) {
+                lens_view::search_changed(self, window, cx);
+            }
+            if self.library_view.search.as_ref().is_some_and(|f| f.is_focused(window)) {
                 library_view::searched(self, cx);
             }
-            return true;
         }
-        if self.crop_panel.height.is_focused(window) {
-            self.crop_panel.height.handle_edit_op(op, cx);
-            return true;
-        }
-        false
+        true
     }
 }
 
@@ -1578,7 +1598,10 @@ impl gpui::Render for NegsApp {
         }
         thumbs::flush_drops(window);
         // None over an open menu or alert either.
-        tooltip::set_quiet(self.inspector.active_slider_drag.is_some() || self.menu.is_some() || self.alerts.showing() || welcome::showing(self));
+        tooltip::set_state(
+            self.inspector.active_slider_drag.is_some() || self.menu.is_some() || self.alerts.showing() || welcome::showing(self),
+            self.export_card.is_some() || self.model.preset_sheet.is_some(),
+        );
         self.windows_chrome(window, cx);
         if std::mem::take(&mut self.resume_offer) && self.bench.is_none() {
             batch_view::offer_resume(self, window, cx);
@@ -1591,6 +1614,7 @@ impl gpui::Render for NegsApp {
         if viewport_w > 0.0 {
             self.inspector_width = inspector::clamp_inspector_width(self.inspector_width, viewport_w);
         }
+        self.model.set_zoomed(!self.canvas.fit);
         self.sprites.begin_frame();
         self.inspector.focus.begin_frame();
         let titlebar_el = render_titlebar(self, window, cx).into_any_element();
@@ -1598,11 +1622,10 @@ impl gpui::Render for NegsApp {
         let grid_el = grid::render_grid(self, window, cx);
         loupe::fit(self, window, cx);
         let loupe_el = loupe::render(self, window, cx);
-        let library_el = library_view::render(self, window, cx);
+        let library_el = library_view::home(self, window, cx);
         let ratings_el = library_view::rating_bar(self, cx);
         let filter_el = library_view::filter_bar(self, window, cx);
         let import_el = import_card::render(self, window, cx);
-        let carried_el = library_view::carried(self);
         // Under the open grid the photograph view isn't drawn (its size is
         // kept, so the strip under it stays laid out for the fold).
         let covered = self.grid.covers();
@@ -1631,7 +1654,10 @@ impl gpui::Render for NegsApp {
             render_inspector_column(self, window, cx)
         };
         let strip_el = if image_only { None } else { strip_el };
+        preset_sheet_view::sync(self, window, cx);
+        let preset_sheet_el = preset_sheet_view::render(self, window, cx);
         let menu_el = library_menu::render_menu(self, window, cx);
+        let drag_el = drag::render(self, window, cx);
         let card_el = export_card::render(self, window, cx);
         let alert_el = alert::render(self, window, cx);
         let welcome_el = welcome::render(self, window, cx);
@@ -1644,12 +1670,13 @@ impl gpui::Render for NegsApp {
         // window left with nothing focused (a field blurred as it closed:
         // a preset's rename) gives them to the root, or no key would reach
         // the app until a click.
-        self.inspector.focus.settle(&self.focus_handle, window);
+        self.inspector.focus.settle(&self.focus_handle, window, cx);
         if window.focused(cx).is_none() {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
         }
         // The film or paper list, over the canvas column beside its card.
         let list_el = if image_only { None } else { render_stock_list(self, window, cx) };
+        let lens_list_el = if image_only { None } else { lens_view::render_lens_list(self, window, cx) };
         let show_status = !image_only && !home;
         let status_el = if show_status { render_status_bar(self, cx) } else { None };
         let strip_leader_el = strip::render_strip_leader(self, cx);
@@ -1666,7 +1693,7 @@ impl gpui::Render for NegsApp {
         div()
             .id("negs-app-root")
             .track_focus(&self.focus_handle)
-            .key_context(if self.library_view.card.is_some() || self.export_card.is_some() || self.alerts.showing() || self.menu.is_some() || welcome::showing(self) {
+            .key_context(if self.library_view.card.is_some() || self.export_card.is_some() || self.alerts.showing() || self.menu.is_some() || welcome::showing(self) || self.model.preset_sheet.is_some() {
                 "NegsApp Modal"
             } else if self.menu_bar.is_some() {
                 "NegsApp MenuBar"
@@ -1675,12 +1702,24 @@ impl gpui::Render for NegsApp {
             })
             // The menu bar's keys come first (off the Mac): Alt, F10, Alt+letter, and all keys while it has focus.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Photographs are being dragged: Esc drops none, and no other key acts.
+                if this.drag.active() {
+                    if event.keystroke.key == "escape" {
+                        drag::cancel(this);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 // The welcome card takes every plain key, then an alert, then an open menu.
                 if welcome::key(this, event, window, cx) {
                     cx.stop_propagation();
                     return;
                 }
-                if alert::key(this, event.keystroke.key.as_str(), cx) || library_menu::menu_key(this, event, window, cx) {
+                if alert::key(this, event.keystroke.key.as_str(), cx)
+                    || preset_sheet_view::key(this, event, window, cx)
+                    || library_menu::menu_key(this, event, window, cx)
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -1702,11 +1741,18 @@ impl gpui::Render for NegsApp {
                 }
                 menu_bar::modifiers_changed(this, &event.modifiers, window, cx);
             }))
+            // A touchpad pinch sizes the grid's rows, or zooms the photograph.
+            .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _window, cx| {
+                let pinch = pinch::Pinch::from_event(event);
+                if grid::pinch(this, pinch) | canvas::pinch(this, pinch) {
+                    cx.notify();
+                }
+            }))
             // Any press hides the focus box; a control that had the keys gives them back.
-            .capture_any_mouse_down(cx.listener(|this, _event: &gpui::MouseDownEvent, window, _cx| {
+            .capture_any_mouse_down(cx.listener(|this, _event: &gpui::MouseDownEvent, window, cx| {
                 let root = this.focus_handle.clone();
-                this.inspector.focus.mouse_down(&root, window);
-                welcome::mouse_down(this, window);
+                this.inspector.focus.mouse_down(&root, window, cx);
+                welcome::mouse_down(this, window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 // Tab into the inspector, and a focused control's own keys.
@@ -1714,7 +1760,9 @@ impl gpui::Render for NegsApp {
                     cx.stop_propagation();
                     return;
                 }
-                if this.tray.handle_key_down(event, &mut this.model, window, cx) {
+                if this.lens_view.handle_key_down(event, &mut this.model, window, cx)
+                    || this.tray.handle_key_down(event, &mut this.model, window, cx)
+                {
                     this.after_model_update(cx);
                     return;
                 }
@@ -1797,11 +1845,15 @@ impl gpui::Render for NegsApp {
                         return;
                     }
                 }
-                if let Some((l, w)) = this.crop_panel.slider
+                if let Some(drag) = this.crop_panel.slider.as_mut()
                     && event.pressed_button == Some(MouseButton::Left)
+                    && let Some((started, frac)) = drag.move_to(f32::from(event.position.x))
                 {
                     if let Some(s) = this.model.crop_session.as_mut() {
-                        s.straighten(crop_view::slider_angle(f32::from(event.position.x), l, w));
+                        if started {
+                            s.begin_straightening();
+                        }
+                        s.straighten(crop_view::fraction_angle(frac));
                     }
                     this.model.crop_changed();
                     cx.notify();
@@ -2061,6 +2113,9 @@ impl gpui::Render for NegsApp {
                     this.toggle_grid(window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleFolders, window, cx| {
+                folders::toggle(this, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleFilmstrip, _window, cx| {
                 this.toggle_filmstrip(cx);
             }))
@@ -2074,26 +2129,26 @@ impl gpui::Render for NegsApp {
             // input has focus, operate on it (so the Windows menu bar's Edit
             // items work while typing); otherwise Copy/Paste act on edits.
             .on_action(cx.listener(|this, _: &EditCut, window, cx| {
-                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::Cut, window, cx) {
+                if this.dispatch_text_edit(TextEditOp::Cut, window, cx) {
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &EditCopy, window, cx| {
-                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::Copy, window, cx) {
+                if this.dispatch_text_edit(TextEditOp::Copy, window, cx) {
                     cx.notify();
                 } else if !window.context_stack().iter().any(|c| c.contains("TextInput")) {
                     this.run_command(library_menu::Command::CopyEdits, None, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &EditPaste, window, cx| {
-                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::Paste, window, cx) {
+                if this.dispatch_text_edit(TextEditOp::Paste, window, cx) {
                     cx.notify();
                 } else if !window.context_stack().iter().any(|c| c.contains("TextInput")) && this.model.can_paste_edits() {
                     this.run_command(library_menu::Command::PasteEdits, None, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &EditDelete, window, cx| {
-                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::Delete, window, cx) {
+                if this.dispatch_text_edit(TextEditOp::Delete, window, cx) {
                     cx.notify();
                 }
             }))
@@ -2120,6 +2175,27 @@ impl gpui::Render for NegsApp {
             }))
             .on_action(cx.listener(|this, _: &ClearFilter, window, cx| {
                 this.run_command(library_menu::Command::ClearFilter, None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderByFolder, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::Folder), None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderByNameReversed, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::NameReversed), None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderHighestRated, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::HighestRated), None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderLowestRated, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::LowestRated), None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderByName, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::Name), None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderOldestFirst, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::OldestFirst), None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderNewestFirst, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::NewestFirst), None, window, cx);
             }))
             .on_action(cx.listener(|this, _: &RaiseRating, window, cx| {
                 this.run_command(library_menu::Command::Raise, None, window, cx);
@@ -2174,7 +2250,7 @@ impl gpui::Render for NegsApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &EditSelectAll, window, cx| {
-                if this.dispatch_text_edit(crate::widgets::text_input::TextEditOp::SelectAll, window, cx) {
+                if this.dispatch_text_edit(TextEditOp::SelectAll, window, cx) {
                     cx.notify();
                 } else if this.selecting() {
                     let items = this.model.shown_items();
@@ -2215,7 +2291,7 @@ impl gpui::Render for NegsApp {
                     .min_h_0()
                     .flex()
                     .flex_row()
-                    .when(home, |d| d.pl(px(library_view::width(viewport_w as f64) as f32)))
+                    .when(home, |d| d.pl(px(library_view::width(self, viewport_w as f64) as f32)))
                     .child(
                         div()
                             .relative()
@@ -2240,7 +2316,8 @@ impl gpui::Render for NegsApp {
                             .when_some(sample_card_el, |el, card| el.child(card))
                             .when_some(sample_menu_el, |el, menu| el.child(menu))
                             .when_some(original_menu_el, |el, menu| el.child(menu))
-                            .when_some(list_el, |el, list| el.child(list)),
+                            .when_some(list_el, |el, list| el.child(list))
+                            .when_some(lens_list_el, |el, list| el.child(list)),
                     )
                     .when_some(inspector_el, |el, col| {
                         el.child(
@@ -2284,11 +2361,12 @@ impl gpui::Render for NegsApp {
             .children(ratings_el)
             .children(filter_el)
             .children(import_el)
-            .children(carried_el)
             .when_some(menu_el, |el, menu| el.child(menu))
+            .when_some(drag_el, |el, drag| el.child(drag))
             .when_some(menu_scrim, |el, scrim| el.child(scrim))
             .when_some(batch_el, |el, popover| el.child(popover))
             .when_some(card_el, |el, card| el.child(card))
+            .when_some(preset_sheet_el, |el, sheet| el.child(sheet))
             .when_some(alert_el, |el, alert| el.child(alert))
             .when_some(welcome_el, |el, welcome| el.child(welcome))
             .children(edges_el)
@@ -2345,25 +2423,31 @@ pub(crate) fn compare_note(app: &NegsApp, (original, number, place): (bool, Stri
         .into_any_element()
 }
 
+/// GPUI 0.3 wants `&'static str` key strings. Bindings are made once at
+/// startup, so leaking the few formatted ones costs nothing.
+fn keys(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
 fn bind_shortcuts(cx: &mut App) {
     let modifier = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
     let non_text = Some("NegsApp && !TextInput && !Modal && !MenuBar");
     let non_modal = Some("NegsApp && !Modal && !MenuBar");
     cx.bind_keys([
-        KeyBinding::new(&format!("{modifier}-s"), SavePreview, non_modal),
-        KeyBinding::new(&format!("{modifier}-shift-e"), ExportPhoto, non_modal),
-        KeyBinding::new(&format!("{modifier}-shift-l"), ExportLut, non_modal),
-        KeyBinding::new(&format!("{modifier}-,"), OpenSettings, non_modal),
-        KeyBinding::new(&format!("{modifier}-shift-c"), CopyEdits, non_text),
-        KeyBinding::new(&format!("{modifier}-shift-v"), PasteEdits, non_text),
-        KeyBinding::new(&format!("{modifier}-d"), DuplicatePhoto, non_text),
-        KeyBinding::new(&format!("{modifier}-shift-r"), ResetEdits, non_text),
+        KeyBinding::new(keys(format!("{modifier}-s")), SavePreview, non_modal),
+        KeyBinding::new(keys(format!("{modifier}-shift-e")), ExportPhoto, non_modal),
+        KeyBinding::new(keys(format!("{modifier}-shift-l")), ExportLut, non_modal),
+        KeyBinding::new(keys(format!("{modifier}-,")), OpenSettings, non_modal),
+        KeyBinding::new(keys(format!("{modifier}-shift-c")), CopyEdits, non_text),
+        KeyBinding::new(keys(format!("{modifier}-shift-v")), PasteEdits, non_text),
+        KeyBinding::new(keys(format!("{modifier}-d")), DuplicatePhoto, non_text),
+        KeyBinding::new(keys(format!("{modifier}-shift-r")), ResetEdits, non_text),
         KeyBinding::new("]", RaiseRating, non_text),
-        KeyBinding::new(&format!("{modifier}-shift-o"), ImportPresets, non_text),
+        KeyBinding::new(keys(format!("{modifier}-shift-o")), ImportPresets, non_text),
         KeyBinding::new(if cfg!(target_os = "macos") { "ctrl-cmd-f" } else { "f11" }, ToggleFullScreen, non_modal),
         KeyBinding::new("[", LowerRating, non_text),
-        KeyBinding::new(&format!("{modifier}-z"), UndoAction, non_text),
-        KeyBinding::new(&format!("{modifier}-shift-z"), RedoAction, non_text),
+        KeyBinding::new(keys(format!("{modifier}-z")), UndoAction, non_text),
+        KeyBinding::new(keys(format!("{modifier}-shift-z")), RedoAction, non_text),
         // Windows' own Redo key.
         KeyBinding::new("ctrl-y", RedoAction, if cfg!(target_os = "macos") { Some("Never") } else { non_text }),
         // \ (and O off the Mac) is the window's own, by Original ⌄'s
@@ -2371,10 +2455,10 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("shift-\\", ToggleSplit, non_text),
         KeyBinding::new("|", ToggleSplit, non_text),
         KeyBinding::new("z", ToggleZoomFit, non_text),
-        KeyBinding::new(&format!("{modifier}-="), ZoomIn, non_modal),
-        KeyBinding::new(&format!("{modifier}-+"), ZoomIn, non_modal),
-        KeyBinding::new(&format!("{modifier}--"), ZoomOut, non_modal),
-        KeyBinding::new(&format!("{modifier}-0"), ZoomFit, non_modal),
+        KeyBinding::new(keys(format!("{modifier}-=")), ZoomIn, non_modal),
+        KeyBinding::new(keys(format!("{modifier}-+")), ZoomIn, non_modal),
+        KeyBinding::new(keys(format!("{modifier}--")), ZoomOut, non_modal),
+        KeyBinding::new(keys(format!("{modifier}-0")), ZoomFit, non_modal),
         KeyBinding::new("0", Rate0, non_text),
         KeyBinding::new("1", Rate1, non_text),
         KeyBinding::new("2", Rate2, non_text),
@@ -2384,28 +2468,29 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("p", FlagPick, non_text),
         KeyBinding::new("x", FlagReject, non_text),
         KeyBinding::new("u", FlagUnflag, non_text),
-        KeyBinding::new(&format!("{modifier}-k"), ToggleCrop, non_modal),
-        KeyBinding::new(&format!("{modifier}-r"), RotatePhoto, non_modal),
-        KeyBinding::new(&format!("{modifier}-f"), FindPhotos, non_modal),
+        KeyBinding::new(keys(format!("{modifier}-k")), ToggleCrop, non_modal),
+        KeyBinding::new(keys(format!("{modifier}-r")), RotatePhoto, non_modal),
+        KeyBinding::new(keys(format!("{modifier}-f")), FindPhotos, non_modal),
         KeyBinding::new("f", ToggleImageOnly, non_text),
         KeyBinding::new("c", ToggleCompare, non_text),
-        KeyBinding::new(&format!("{modifier}-1"), ZoomActual, non_modal),
+        KeyBinding::new(keys(format!("{modifier}-1")), ZoomActual, non_modal),
         KeyBinding::new("i", ToggleInspector, non_text),
         KeyBinding::new("shift-i", ToggleSample, non_text),
         KeyBinding::new("g", ToggleGrid, non_text),
+        KeyBinding::new("shift-f", ToggleFolders, non_text),
         KeyBinding::new("h", HealTool, non_text),
         KeyBinding::new("b", BurnTool, non_text),
         KeyBinding::new("f9", ShowRetouch, non_modal),
         KeyBinding::new("f7", ShowAdjustments, non_modal),
         KeyBinding::new("f8", ShowPresets, non_modal),
-        KeyBinding::new(&format!("{modifier}-q"), QuitApp, None),
+        KeyBinding::new(keys(format!("{modifier}-q")), QuitApp, None),
         // Outside a text field, Copy and Paste copy and paste the
         // photograph's edits, as on the Mac (`EditorWindowController.copy`);
         // a field keeps its own (`text_input.rs`).
-        KeyBinding::new(&format!("{modifier}-c"), EditCopy, non_text),
-        KeyBinding::new(&format!("{modifier}-v"), EditPaste, non_text),
-        KeyBinding::new(&format!("{modifier}-a"), EditSelectAll, non_text),
-        KeyBinding::new(&format!("{modifier}-shift-s"), NewPreset, non_text),
+        KeyBinding::new(keys(format!("{modifier}-c")), EditCopy, non_text),
+        KeyBinding::new(keys(format!("{modifier}-v")), EditPaste, non_text),
+        KeyBinding::new(keys(format!("{modifier}-a")), EditSelectAll, non_text),
+        KeyBinding::new(keys(format!("{modifier}-shift-s")), NewPreset, non_text),
     ]);
     // Each platform keeps the keys its own app had: `MainMenu.swift` on the
     // Mac, `windows/src/ui/mod.rs`' accelerators elsewhere.
@@ -2458,10 +2543,10 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             .map(|(path, action)| {
                 let raw = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let name = if mac { raw } else { raw.replace('&', "&&") };
-                MenuItem::Action { name: name.into(), action, os_action: None }
+                MenuItem::Action { name: name.into(), action, os_action: None, checked: false, disabled: false }
             })
             .collect();
-        file.push(MenuItem::submenu(Menu { name: "Open &Recent".into(), items }));
+        file.push(MenuItem::submenu(Menu { name: "Open &Recent".into(), disabled: false, items }));
     }
     file.push(MenuItem::separator());
     file.extend([
@@ -2486,6 +2571,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
     if mac {
         out.push(Menu {
             name: "Negs".into(),
+            disabled: false,
             items: vec![
                 MenuItem::action("About Negs", AboutNegs),
                 MenuItem::action("Check for Updates…", CheckForUpdates),
@@ -2496,7 +2582,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             ],
         });
     }
-    out.push(Menu { name: "&File".into(), items: file });
+    out.push(Menu { name: "&File".into(), disabled: false, items: file });
     let edit_items = if mac {
         vec![
             MenuItem::os_action("Undo", UndoAction, gpui::OsAction::Undo),
@@ -2526,14 +2612,16 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::action("&Find", FindPhotos),
         ]
     };
-    out.push(Menu { name: "&Edit".into(), items: edit_items });
+    out.push(Menu { name: "&Edit".into(), disabled: false, items: edit_items });
     let photo_menu = Menu {
         name: "&Photo".into(),
+        disabled: false,
         items: vec![
             MenuItem::action("Show &Original", ToggleOriginal),
             MenuItem::separator(),
             MenuItem::submenu(Menu {
                 name: "R&ating".into(),
+                disabled: false,
                 items: vec![
                     MenuItem::action("&None", Rate0),
                     MenuItem::separator(),
@@ -2549,6 +2637,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             }),
             MenuItem::submenu(Menu {
                 name: "&Flag".into(),
+                disabled: false,
                 items: vec![MenuItem::action("&Pick", FlagPick), MenuItem::action("&Reject", FlagReject), MenuItem::action("&Unflagged", FlagUnflag)],
             }),
             MenuItem::separator(),
@@ -2565,14 +2654,16 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::separator(),
             MenuItem::action("Advance After Ra&ting", ToggleAdvance),
             MenuItem::separator(),
-            MenuItem::submenu(Menu { name: menu_bar::FILTER.into(), items: vec![] }),
+            MenuItem::submenu(Menu { name: menu_bar::FILTER.into(), disabled: false, items: vec![] }),
             MenuItem::action("C&lear Filter", ClearFilter),
         ],
     };
     let mut view_menu = Menu {
         name: "&View".into(),
+        disabled: false,
         items: vec![
             MenuItem::action("&Film Strip", ToggleFilmstrip),
+            MenuItem::action("F&olders", ToggleFolders),
             MenuItem::action("&Adjustments", ShowAdjustments),
             MenuItem::action("&Presets", ShowPresets),
             MenuItem::action("R&etouch", ShowRetouch),
@@ -2580,6 +2671,19 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::action("&Image Only", ToggleImageOnly),
             MenuItem::action("F&ull Screen", ToggleFullScreen),
             MenuItem::action("&Library", ToggleGrid),
+            MenuItem::submenu(Menu {
+                name: "Sort &By".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("&Folder", OrderByFolder),
+                    MenuItem::action("&Name", OrderByName),
+                    MenuItem::action("Name, &Z to A", OrderByNameReversed),
+                    MenuItem::action("Date Taken, &Oldest First", OrderOldestFirst),
+                    MenuItem::action("Date Taken, Ne&west First", OrderNewestFirst),
+                    MenuItem::action("&Highest Rated First", OrderHighestRated),
+                    MenuItem::action("&Lowest Rated First", OrderLowestRated),
+                ],
+            }),
             MenuItem::action("C&ompare", ToggleCompare),
             MenuItem::action("S&plit Before/After", ToggleSplit),
             MenuItem::action("Sample Co&lour", ToggleSample),
@@ -2597,6 +2701,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::separator(),
             MenuItem::submenu(Menu {
                 name: "T&heme".into(),
+                disabled: false,
                 items: vec![
                     MenuItem::action("&Darkroom", ThemeDarkroom),
                     MenuItem::action("&Contact Sheet", ThemeContactSheet),
@@ -2608,6 +2713,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             }),
             MenuItem::submenu(Menu {
                 name: "&Viewer Sheet".into(),
+                disabled: false,
                 items: vec![
                     MenuItem::action("&Theme’s Own", SheetTheme),
                     MenuItem::action("&Darkroom", SheetDarkroom),
@@ -2635,6 +2741,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
         out.push(photo_menu);
         out.push(Menu {
             name: "Window".into(),
+            disabled: false,
             items: vec![
                 MenuItem::action("Minimize", WindowMinimize),
                 MenuItem::action("Zoom", WindowZoom),
@@ -2642,6 +2749,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
         });
         out.push(Menu {
             name: "Help".into(),
+            disabled: false,
             items: vec![MenuItem::action("About Negs", AboutNegs)],
         });
     } else {
@@ -2653,7 +2761,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
         } else {
             vec![MenuItem::action("&About Negs", AboutNegs)]
         };
-        out.push(Menu { name: "&Help".into(), items });
+        out.push(Menu { name: "&Help".into(), disabled: false, items });
     }
     if mac {
         // The Mac's menus have no access keys.
@@ -2756,7 +2864,10 @@ fn main() {
     host::register(gpui_host.clone());
 
     let mut startup = startup;
-    let application = Application::new();
+    // Closing the main window quits, on macOS too, where the app would
+    // otherwise stay in the Dock with no window to bring back. Closing it
+    // also closes Settings (`on_window_should_close` below).
+    let application = crate::gpui_os::application().with_quit_mode(gpui::QuitMode::LastWindowClosed);
     startup.stamp("platform_ready");
     #[cfg(target_os = "macos")]
     application.on_open_urls(|urls| {
@@ -2770,6 +2881,10 @@ fn main() {
             eprintln!("warning: could not register embedded Newsreader fonts: {err:#}");
         }
         startup.stamp("fonts_registered");
+        // Grey edges, as on the Mac. GPUI 0.3 would follow Windows' ClearType
+        // (and fontconfig), whose coloured edges tint the words around the
+        // photograph.
+        cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
         bind_shortcuts(cx);
         install_menus(cx);
         cx.activate(true);
@@ -2785,7 +2900,7 @@ fn main() {
             (Some(b), Some(area)) => place::fit(b, area),
             (Some(b), None) => b,
             (None, Some(area)) => place::centred(wanted, area),
-            (None, None) => WindowBounds::centered(wanted, cx),
+            (None, None) => WindowBounds::centered(None, wanted, cx),
         };
         let options = WindowOptions {
             window_bounds: Some(bounds),
@@ -2803,43 +2918,38 @@ fn main() {
 
         let host_for_win = gpui_host.clone();
         startup.stamp("window_opening");
-        let window_handle = cx
-            .open_window(options, move |window, cx| {
-                let view = cx.new(|cx| {
-                    NegsApp::new(host_for_win, channels, cli_path, startup, window, cx)
-                });
-                let view_for_focus = view.clone();
-                window.focus(&view_for_focus.read(cx).focus_handle(cx));
+        let opening = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| {
+                NegsApp::new(host_for_win, channels, cli_path, startup, window, cx)
+            });
+            let view_for_focus = view.clone();
+            window.focus(&view_for_focus.read(cx).focus_handle(cx), cx);
 
-                let view_for_close = view.clone();
-                window.on_window_should_close(cx, move |window, cx| {
-                    let (allow, settings) = view_for_close.update(cx, |app, cx| {
-                        if app.quit_needs_asking() {
-                            app.request_quit(window, cx);
-                            (false, None)
-                        } else {
-                            app.shutdown_cleanly();
-                            (true, app.settings_window.take())
-                        }
-                    });
-                    if allow {
-                        if let Some(handle) = settings {
-                            let _ = handle.update(cx, |_, w, _| w.remove_window());
-                        }
+            let view_for_close = view.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                let (allow, settings) = view_for_close.update(cx, |app, cx| {
+                    if app.quit_needs_asking() {
+                        app.request_quit(window, cx);
+                        (false, None)
+                    } else {
+                        app.shutdown_cleanly();
+                        (true, app.settings_window.take())
                     }
-                    allow
                 });
+                if allow {
+                    if let Some(handle) = settings {
+                        let _ = handle.update(cx, |_, w, _| w.remove_window());
+                    }
+                }
+                allow
+            });
 
-                view
-            })
-            .expect("failed to open Negs GPUI window");
-
-        // Closing the main window quits, on macOS too, where the app would
-        // otherwise stay in the Dock with no window to bring back.
-        cx.on_window_closed(move |cx| {
-            if !cx.windows().contains(&window_handle.into()) {
-                cx.quit();
-            }
+            view
+        });
+        // Without a window nothing can close, so `LastWindowClosed` would
+        // never quit: the process would stay, unseen and saying nothing.
+        cx.spawn(async move |_| {
+            opening.await.expect("failed to open Negs GPUI window");
         })
         .detach();
     });

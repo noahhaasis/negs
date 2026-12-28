@@ -99,6 +99,54 @@ impl SkinToneReading {
     }
 }
 
+/// One of Ansel Adams' print zones, `0` (black) to `X` (white), in even steps
+/// of CIE `L*`: zone n is centred on `L* = 10 n`, so zone V is middle grey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Zone(u8);
+
+impl Zone {
+    /// The zone nearest to `lstar` (`45 <= L* < 55` is zone V).
+    pub fn from_lstar(lstar: f64) -> Self {
+        Self((lstar / 10.0).round().clamp(0.0, 10.0) as u8)
+    }
+
+    pub fn numeral(self) -> &'static str {
+        const NUMERALS: [&str; 11] = ["0", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
+        NUMERALS[usize::from(self.0)]
+    }
+
+    /// How the zone looks in a print.
+    pub fn description(self) -> &'static str {
+        const DESCRIPTIONS: [&str; 11] = [
+            "black",
+            "nearly black, no texture",
+            "first hint of texture",
+            "dark, with full texture",
+            "open shadow",
+            "middle grey",
+            "light midtone",
+            "light, with full texture",
+            "near white, slight texture",
+            "nearly white, no texture",
+            "white",
+        ];
+        DESCRIPTIONS[usize::from(self.0)]
+    }
+
+    /// The zone's own neutral grey, as an sRGB-encoded level in `[0, 1]`.
+    pub fn grey(self) -> f32 {
+        let lstar = f64::from(self.0) * 10.0;
+        let y = if lstar > 8.0 { ((lstar + 16.0) / 116.0).powi(3) } else { lstar * 27.0 / 24389.0 };
+        let encoded = if y <= 0.003_130_8 { 12.92 * y } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
+        encoded.clamp(0.0, 1.0) as f32
+    }
+
+    /// Whether black ink reads better than white on [`Self::grey`].
+    pub fn dark_ink(self) -> bool {
+        self.0 >= 5
+    }
+}
+
 /// Numeric readout colour model shown in the sampler card.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SampleFormat {
@@ -300,6 +348,11 @@ impl SampledColor {
     /// Percentage RGB (`0.0..=100.0`) in the active Preview/Export colour space.
     pub fn rgb_percent(&self) -> [f64; 3] {
         self.rgb_encoded.map(|v| v.clamp(0.0, 1.0) * 100.0)
+    }
+
+    /// The print zone of this colour's `L*`.
+    pub fn zone(&self) -> Zone {
+        Zone::from_lstar(self.lab[0])
     }
 
     /// Evaluates this colour's space-independent CIE LCh hue against the
@@ -688,6 +741,24 @@ mod tests {
         assert_eq!(set.pins()[2].pos, [1.0, 0.0]);
         set.clear();
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn zones_are_even_steps_of_lstar() {
+        let numeral = |l: f64| Zone::from_lstar(l).numeral();
+        assert_eq!(
+            [-0.1, 4.9, 5.0, 25.0, 34.9, 45.0, 54.9, 94.9, 95.0, 100.4].map(numeral),
+            ["0", "0", "I", "III", "III", "V", "V", "IX", "X", "X"]
+        );
+        let zone = |v: f64| color_from_proxy_linear([v; 3], false, "sRGB").zone().numeral();
+        assert_eq!([0.0, 0.18, 1.0].map(zone), ["0", "V", "X"]);
+        // Each zone's grey reads back as that zone.
+        for n in 0..=10u8 {
+            let grey = f64::from(Zone(n).grey());
+            let linear = if grey <= 0.04045 { grey / 12.92 } else { ((grey + 0.055) / 1.055).powf(2.4) };
+            let back = color_from_proxy_linear([linear; 3], false, "sRGB");
+            assert!((back.lab[0] - f64::from(n) * 10.0).abs() < 0.05, "zone {n}: {}", back.lab[0]);
+        }
     }
 
     #[test]

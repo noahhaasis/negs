@@ -19,13 +19,15 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_ID = 'io.github.noahhaasis.negs'
 # Exclude private validation material and historical image-heavy review docs.
 SOURCE_PATHS = [
-    '.gitattributes', 'Cargo.toml', 'Cargo.lock', 'LICENSE', 'crates', 'data',
+    '.gitattributes', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'LICENSE', 'crates', 'data',
     # The patched rawler the workspace builds with ([patch.crates-io]).
     'vendor',
     # The app (GPUI) and the vendored crates it patches in.
     'app', 'linux', 'scripts', 'assets/negs-icon.png', 'assets/negs-icon.svg',
     'docs/linux-app.md', 'docs/linux-core-validation.md',
     'docs/linux-distribution.md', 'docs/linux-release.md',
+    # Shared .negs sidecar fixtures exercised by negs-app and negs-library tests.
+    'docs/sidecar-fixtures',
 ]
 
 

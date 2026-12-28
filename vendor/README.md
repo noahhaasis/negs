@@ -4,8 +4,8 @@
 
 [rawler](https://github.com/dnglab/dnglab) (LGPL-2.1, see `rawler/LICENSE`)
 from crates.io, patched in through `[patch.crates-io]` in the workspace
-`Cargo.toml` and in `windows/Cargo.toml` (the Windows app's own workspace
-builds `spektrafilm-io` too). Six changes:
+`Cargo.toml`, `app/Cargo.toml` and `crates/negs-app/Cargo.toml` (the app's
+own workspaces build `spektrafilm-io` too). Seven changes:
 
 - `std::time::Instant` is `web_time::Instant` in
   `imgop/sensor/bayer/ppg.rs`, `imgop/sensor/xtrans/{bilinear,markesteijn}.rs`,
@@ -47,6 +47,16 @@ builds `spektrafilm-io` too). Six changes:
   and Custom white balance need it to work out the camera's neutral (issue
   #31). As shot is unchanged.
 
+- `decode_strips` (`decoders/mod.rs`) treats a single strip as covering the
+  whole image even when `RowsPerStrip` is smaller (Xiaomi 17T DNG preview
+  SubIFDs write `RowsPerStrip = 1` with one strip, which previously panicked
+  across Rayon workers in `strips[strip]`; issue #62) and returns an error
+  rather than panicking when there are too few strips (`strip_data` also
+  rejects empty `StripOffsets`, and `JpegDecompressor`/`LJpegDecompressor`
+  reject short or too-narrow streams instead of leaving black/sheared rows).
+  `dynamic_image_from_ifd` decodes single-strip 8-bit lossy JPEG previews
+  directly without widening to `u16` and copying back.
+
 Tests, benches and `data/testdata` are left out. Remove this directory and
 the patches once upstream rawler takes these changes.
 
@@ -71,50 +81,72 @@ To update: download the new snapshot, replace the kept directories and files,
 and check `crates/negs-libraw/src/shim.cpp` against `libraw/libraw.h` (it
 overrides the Nikon HE tile loops, `nikonhe_decode_loop1`–`3`).
 
-## xattr 0.2.3
+## GPUI 0.3.0
 
-[xattr](https://github.com/Stebalien/xattr) (MIT/Apache-2.0, see
-`xattr/LICENSE-*`) from crates.io, patched in through `[patch.crates-io]` in
-`app/Cargo.toml`. GPUI's HTTP client reads tar files with `zed-async-tar`,
-which pins xattr 0.2. That version names `libc::ENOATTR`, which libc 0.2.187+
-dropped on Linux (it was an alias of `ENODATA`), so the GPUI app didn't build
-on Linux. One change: `src/sys/mod.rs` uses `ENODATA` on Linux and Android.
+[GPUI](https://github.com/zed-industries/gpui) (Apache-2.0, see each crate's
+`LICENSE-APACHE`) from crates.io: `gpui`, `gpui_platform_apple`,
+`gpui_platform_macos`, `gpui_platform_windows` and `gpui_platform_linux`,
+patched in through `[patch.crates-io]` in `app/Cargo.toml`. Kept: everything except `examples`,
+`benches` and their `[[example]]`/`[[bench]]` tables, `Cargo.lock`,
+`Cargo.toml.orig` and `.cargo_vcs_info.json`. The app names the platform crates
+itself (`app/src/gpui_os.rs`) instead of depending on `gpui_platform`, which
+turns on gpui's `windows-manifest`, clashing with the `negs.manifest` that
+`app/build.rs` embeds.
 
-## gpui 0.2.2
+Changes, each marked `Negs:`.
 
-[GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)
-(Apache-2.0, see `gpui/LICENSE-APACHE`) from crates.io, patched in through
-`[patch.crates-io]` in `app/Cargo.toml`. Kept: `src`, `build.rs`, `docs`,
-`resources`, `tests`, the licence and README. Left out: `examples` (4.7 MB of
-sample code and images) and their `[[example]]` entries in `Cargo.toml`.
-
-Five changes, each marked `Negs:`.
-
-In `src/platform/linux/wayland/window.rs`: a
-Wayland window goes back to its floating size when the compositor un-tiles
-it without a size. GNOME sends a 0×0 configure ("the client picks") for
-Super+Down on a tiled window and for a drag off the screen edge, and GPUI
-kept the tiled size, so Negs stayed half the screen wide. Un-maximising a
-window that was tiled first gave the tiled size back too. `window_bounds` now
-holds only untiled sizes, as GTK's floating size does, and is used for those
-configures; an explicit size from the compositor still wins.
-
-In `src/window.rs`: `Window::paint_glyph_sideways`, a glyph turned a quarter
+`gpui/src/window.rs`: `Window::paint_glyph_sideways`, a glyph turned a quarter
 clockwise, for the words on the inspector's side tabs. The shaders already
-take a transformation; only `paint_glyph` didn't. And `DispatchEventResult` is
-public, as `dispatch_event` already was, so `app/src/bench.rs` can call it.
+take a transformation; only `paint_glyph` didn't. Monochrome only (no subpixel
+rendering).
 
-In `src/platform/windows/events.rs`: the top edge of a window with our own
-title bar resizes it (diagonally at the corners over the side frames). The title bar's drag and caption
-areas were hit-tested first, so dragging the edge moved the window. A press
-there also no longer reaches the app, where a view could take it. Upstream
-(`gpui_platform_windows` 0.3.0) has the hit-test order; it does not skip the
-press.
+Display P3 on macOS
+(`gpui_platform_apple/src/{metal_renderer.rs,shaders.metal,text_system.rs}`):
+always tag the `CAMetalLayer` with `kCGColorSpaceDisplayP3` (the default sRGB
+tag caused macOS to convert Negs' colour-managed canvas a second time while
+clipping wide-gamut previews to sRGB; 0.3.0's `WindowOptions::use_display_p3`
+sets the same tag but converts nothing), convert GPUI's sRGB UI colours (`hsla_to_rgba` and Oklab
+gradients) into Display P3 in the Metal shader so chrome stays accurate, and
+rasterise colour emoji into Display P3.
 
-In the same file: a press on a title bar area is only the app's if a listener
-stops propagation, not if it merely prevented the default, which the window's
-focus grab does on every click. GPUI 0.3.0 does the same.
+`CursorStyle::None` (`gpui/src/platform.rs`), which 0.2.2 had and 0.3.0
+dropped: no pointer at all while the healing and dodge & burn brushes draw
+their ring in its place. 0.3.0 only hides the pointer until the mouse moves.
+- macOS (`gpui_platform_macos/src/window.rs`): a 1×1 transparent `NSCursor` in
+  the view's cursor rects (`blank_cursor`). This replaced the app's own
+  `NSCursor` workaround.
+- Windows (`gpui_platform_windows/src/util.rs`): no cursor, so WM_SETCURSOR
+  sets none.
+- Linux: Wayland sets no cursor surface (`wayland/client.rs`: set, restore
+  after a hide, pointer enter); X11 uses its invisible cursor
+  (`x11/client.rs`). The cursor-name and shape tables only map it so the
+  matches stay complete (`platform.rs`, `wayland.rs`).
 
-To update: take the new crate from `~/.cargo/registry/src/*/gpui-*`, drop
-`examples` and the `[[example]]` tables, and carry the `Negs:` changes over
-(or drop one once GPUI does the same).
+`gpui_platform_linux/src/linux/wayland/window.rs`: a Wayland window goes back
+to its floating size when the compositor un-tiles it without a size. GNOME
+sends a 0×0 configure ("the client picks") for Super+Down on a tiled window
+and for a drag off the screen edge, and GPUI kept the tiled size, so Negs
+stayed half the screen wide. Un-maximising a window that was tiled first gave
+the tiled size back too. `window_bounds` now holds only untiled sizes, as
+GTK's floating size does, and is used for those configures; an explicit size
+from the compositor still wins.
+
+`gpui_platform_windows/src/events.rs`: a press on the top resize strip isn't
+given to the app, where a view under it (the menu words, a caption button)
+would take it and the window wouldn't resize. 0.3.0 hit-tests that strip
+before the title bar's areas, but still offers the app the press.
+
+`gpui_platform_macos/src/window.rs` and `gpui_platform_apple/src/metal_renderer.rs`:
+a display tick is skipped while three frames wait to be shown. The display link
+can tick at 120 Hz on a ProMotion display that Low Power Mode holds at 60; each
+tick then waited for a drawable on the main thread, and a trackpad's events
+came late and all at once.
+
+Dropped with 0.3.0, which does the same itself: the Windows top-edge hit-test
+order, a title bar press counting as the app's only when propagation stops,
+and `DispatchEventResult` being public. Also dropped: the `xattr` patch
+(0.3.0's HTTP client no longer reads tar files).
+
+To update: run each crate from `~/.cargo/registry/src/*/` through the same
+trimming, and carry the `Negs:` changes over (or drop one once GPUI does the
+same). `grep -rn "Negs:" vendor/gpui*` lists them.

@@ -10,7 +10,7 @@ The user wants the web and macOS outputs to be the same for two supplied RAWs an
 
 **Latest user priority for the next session:** the visibly different **IMG_0316 +
 09 COOKED** output is the **first debugging target**. Follow the focused
-[IMG_0316 / COOKED debugging handoff](handoff-img0316-cooked-debug.md) before the
+[IMG_0316 / COOKED debugging handoff](https://github.com/noahhaasis/negs/blob/f0a45f841d1ee96079f60d4deeea99fa6ec6d5cd/docs/handoff-img0316-cooked-debug.md) before the
 generic task-3 triage order below. That handoff was written without starting
 an investigation or changing rendering code.
 

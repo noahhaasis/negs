@@ -193,6 +193,19 @@ impl Imports {
         library.save(&file)
     }
 
+    /// Called after files moved, each given as its old and new path: those in
+    /// the Library stay in it. Nothing is written when none are.
+    pub fn moved<'a>(files: impl IntoIterator<Item = &'a (PathBuf, PathBuf)>) -> Result<()> {
+        let file = Self::path();
+        let mut library = Self::load(&file)?;
+        let paths: BTreeMap<_, _> = files.into_iter().filter(|(old, new)| library.photos.contains(old) && !library.photos.contains(new)).cloned().collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        library.change(Change::Relink(paths))?;
+        library.save(&file)
+    }
+
     pub fn missing(lib: &negs_library::Library) -> Vec<PathBuf> {
         let Some(paths) = lib.imports() else { return vec![] };
         let companions: BTreeSet<_> = lib.files().iter().filter_map(|f| lib.companion(&f.path)).collect();

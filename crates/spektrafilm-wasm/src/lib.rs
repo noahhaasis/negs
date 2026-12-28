@@ -82,6 +82,13 @@ pub fn register_data(path: &str, bytes: Vec<u8>) {
     data_fs::register(Path::new(DATA_DIR).join(path), bytes);
 }
 
+/// The lens database (`data/lensfun/lensfun.json`), for RAWs whose camera
+/// recorded no lens corrections. Without it only the recorded ones are made.
+#[wasm_bindgen(js_name = useLensDatabase)]
+pub fn use_lens_database(json: &[u8]) -> Result<(), JsError> {
+    spektrafilm_io::lens::database::use_bytes(json).map_err(js_error)
+}
+
 /// The stock catalog of these profiles, as the native helper's `catalog`
 /// gives it (without its protocol fields), as JSON. Their profiles must be
 /// registered; `web/make-catalog.mjs` runs it at build time.
@@ -139,36 +146,78 @@ pub struct Balanced {
 
 /// A preset file's settings applied to the edit's params (`current`, as
 /// JSON), as desktop applies one: [`spektrafilm_core::presets::import`] and
-/// [`spektrafilm_core::presets::apply`], so the [`presets::KEPT`] values stay
-/// the edit's. The stocks' profiles must be registered; until they are,
-/// `missing` names them (and `error` says the stock is unknown, which is
-/// the reason should they not exist).
+/// [`spektrafilm_core::presets::apply_on`]. A file that holds everything
+/// keeps the [`presets::KEPT`] values the edit's, except the Prep sliders and
+/// CAT16 when it carries them; one that says what it includes changes only
+/// that. `film` and `paper` are the edit's, which a preset that leaves one
+/// out keeps: pass them. The result also has the file's `includes`, its
+/// `border` and the params paths it overwrites (`takes`). The stocks'
+/// profiles must be registered; until they are, `missing` names them (and
+/// `error` says the stock is unknown, which is the reason should they not
+/// exist).
 ///
 /// [`presets::KEPT`]: spektrafilm_core::presets::KEPT
 #[wasm_bindgen(js_name = importPreset)]
-pub fn import_preset(text: &str, current_json: &str) -> Result<PresetResult, JsError> {
+pub fn import_preset(
+    text: &str,
+    current_json: &str,
+    film: Option<String>,
+    paper: Option<String>,
+) -> Result<PresetResult, JsError> {
     let current = parse_params(current_json).map_err(js_error)?;
+    let data = Path::new(DATA_DIR);
     data_fs::take_missing();
-    let imported = spektrafilm_core::presets::import(text, Path::new(DATA_DIR));
+    let imported = spektrafilm_core::presets::import(text, data).and_then(|preset| {
+        let film = film.as_deref().unwrap_or(&preset.film);
+        let paper = paper.as_deref().unwrap_or(&preset.paper);
+        let applied = spektrafilm_core::presets::apply_on(&preset, film, paper, &current, data)?;
+        Ok((preset, applied))
+    });
     let missing = missing();
     Ok(match imported {
-        Ok(preset) => {
-            let params = spektrafilm_core::presets::apply(&preset.params, &current);
-            let params = serde_json::to_string(&params).map_err(|e| JsError::new(&e.to_string()))?;
-            PresetResult { film: preset.film, paper: preset.paper, text: params, error: String::new(), missing }
+        Ok((preset, applied)) => {
+            let takes = spektrafilm_core::presets::taken(&preset, current.workflow.converts_film());
+            let params = serde_json::to_string(&applied.params).map_err(|e| JsError::new(&e.to_string()))?;
+            PresetResult {
+                film: applied.film,
+                paper: applied.paper,
+                text: params,
+                includes: preset.includes.as_ref().map(|includes| includes.to_json().to_string()),
+                border: preset.includes.and_then(|includes| includes.border).map(|border| border.to_string()),
+                takes,
+                missing,
+                ..Default::default()
+            }
         }
         Err(error) => PresetResult { error, missing, ..Default::default() },
     })
 }
 
 /// The edit as a preset file Python spektrafilm and desktop Negs load
-/// ([`spektrafilm_core::presets::export`]), in `text`; `missing` and `error`
-/// as for [`import_preset`].
+/// ([`spektrafilm_core::presets::export`]), in `text`: all its settings, or
+/// those `selection_json` names (`spektrafilm_core::preset_selection`), with
+/// the border of `border_json` when there is one. `missing` and `error` as
+/// for [`import_preset`].
 #[wasm_bindgen(js_name = exportPreset)]
-pub fn export_preset(film: &str, paper: &str, params_json: &str) -> Result<PresetResult, JsError> {
+pub fn export_preset(
+    film: &str,
+    paper: &str,
+    params_json: &str,
+    selection_json: Option<String>,
+    border_json: Option<String>,
+) -> Result<PresetResult, JsError> {
     let params = parse_params(params_json).map_err(js_error)?;
+    let json = |text: Option<String>| -> Result<Option<serde_json::Value>, JsError> {
+        text.map(|text| serde_json::from_str(&text).map_err(|e| JsError::new(&e.to_string()))).transpose()
+    };
+    let selection = json(selection_json)?;
+    if selection.as_ref().is_some_and(|s| !s.is_object()) {
+        return Err(JsError::new("A preset's selection must be an object"));
+    }
+    let selection = selection.as_ref().map(spektrafilm_core::preset_selection::Selection::from_json);
+    let border = json(border_json)?;
     data_fs::take_missing();
-    let exported = spektrafilm_core::presets::export(film, paper, &params, Path::new(DATA_DIR));
+    let exported = spektrafilm_core::presets::export(film, paper, &params, selection.as_ref(), border.as_ref(), Path::new(DATA_DIR));
     let missing = missing();
     Ok(match exported {
         Ok(text) => PresetResult { text, missing, ..Default::default() },
@@ -204,6 +253,13 @@ pub struct PresetResult {
     /// Why it failed, for the user; empty if it didn't.
     pub error: String,
     pub missing: Vec<String>,
+    /// An imported preset's `negs_includes` as JSON; unset for a file that
+    /// holds everything.
+    pub includes: Option<String>,
+    /// Its border as JSON, if it has one.
+    pub border: Option<String>,
+    /// The params paths it overwrites.
+    pub takes: Vec<String>,
 }
 
 /// Applies post-crop vignette to an 8-bit sRGB RGBA buffer (used by web exports and thumbnails).
@@ -358,6 +414,7 @@ struct State {
     /// slider that doesn't change those skips the spectral pass.
     autoexposure: Option<(String, f64)>,
     input_colour: Option<spektrafilm_io::InputColour>,
+    lens_support: spektrafilm_io::lens::Support,
     /// The spectral pipeline of the last render, by `preview_pipeline_cache_key`.
     pipeline: Option<(String, Pipeline)>,
     /// The source reduced for the stock previews ([`Engine::thumbnail`]).
@@ -404,6 +461,7 @@ impl Engine {
             metering: None,
             autoexposure: None,
             input_colour: None,
+            lens_support: Default::default(),
             pipeline: None,
             thumbnail_source: None,
             thumbnail_pipelines: Vec::new(),
@@ -498,9 +556,9 @@ impl Engine {
     }
 
     /// Decode the registered PNG at `path` in the data directory
-    /// (`borders/film.png`) and keep it as the border's texture on the
-    /// canvas, for views whose border has one; an empty path clears it.
-    /// Resolves to its `[width, height]`, or empty without a canvas.
+    /// (`borders/35mm/full/kodak_portra_400.png`) and keep it as the border's
+    /// texture on the canvas, for views whose border has one; an empty path
+    /// clears it. Resolves to its `[width, height]`, or empty without a canvas.
     #[wasm_bindgen(js_name = borderTexture)]
     pub fn border_texture(&self, path: &str) -> Result<Vec<u32>, JsError> {
         let gpu = {
@@ -520,6 +578,31 @@ impl Engine {
             return Ok(Vec::new());
         }
         Ok(vec![width, height])
+    }
+
+    /// Procedurally render a 120 film border mask of `width` × `height` for
+    /// `seed`, upload it to the WebGPU canvas when active, and return its RGBA
+    /// bytes when `return_bytes` is true (for the 2D canvas fallback).
+    #[wasm_bindgen(js_name = filmBorderTexture)]
+    pub fn film_border_texture(
+        &self,
+        width: u32,
+        height: u32,
+        seed: u32,
+        return_bytes: bool,
+    ) -> Result<Vec<u8>, JsError> {
+        if !(16..=4096).contains(&width) || !(16..=4096).contains(&height) {
+            return Err(JsError::new(&format!("invalid film border size: {width}x{height}")));
+        }
+        let image = spektrafilm_io::film120::Film120Frame::preview(width, height, seed);
+        let gpu = {
+            let state = self.state.borrow();
+            state.gpu.clone().filter(|_| state.canvas)
+        };
+        if let Some(gpu) = gpu {
+            gpu.set_border_texture(Some((width, height, image.as_raw())));
+        }
+        Ok(if return_bytes { image.into_raw() } else { Vec::new() })
     }
 
     /// The frame on the canvas and where it's drawn, in the canvas's device
@@ -560,17 +643,34 @@ impl Engine {
     /// (`io.raw_white_balance`); omitted or empty means As Shot. It applies
     /// to RAWs only, as spektrafilm-io's loaders apply it; an invalid active
     /// Custom value fails a RAW's load. [`Engine::input_colour`] then says
-    /// what the photograph was read as.
-    pub fn load(&self, bytes: &[u8], max_dim: u32, max_pixels: f64, white_balance: Option<String>) -> Result<Vec<u32>, JsError> {
+    /// what the photograph was read as. `lens_correction` corrects a RAW's
+    /// lens, off when omitted; [`Engine::lens`] then says what can.
+    pub fn load(
+        &self,
+        bytes: &[u8],
+        max_dim: u32,
+        max_pixels: f64,
+        white_balance: Option<String>,
+        lens_correction: Option<bool>,
+    ) -> Result<Vec<u32>, JsError> {
         let wb = parse_white_balance(white_balance.as_deref())?;
         // The last photograph goes first, so its memory holds the new one's
         // decode: wasm's memory never shrinks, so its peak is what stays.
         // A failed load leaves none.
         self.forget();
-        let (image, colour, full) = decode_photo(bytes, max_dim, max_pixels, wb)?;
+        let Photo { image, colour, full, lens, .. } = decode_photo(bytes, max_dim, max_pixels, None, wb, crate::lens_correction(lens_correction))?;
         let size = vec![image.width, image.height, full.0, full.1];
         self.keep(image, colour);
+        self.state.borrow_mut().lens_support = lens;
         Ok(size)
+    }
+
+    /// What can correct the lens of the photograph [`Engine::load`] decoded:
+    /// none, "" for the corrections its camera recorded, or the name of the
+    /// lens the database's are for.
+    #[wasm_bindgen(getter)]
+    pub fn lens(&self) -> Option<String> {
+        lens_name(&self.state.borrow().lens_support)
     }
 
     /// Keep a photograph [`decode`] made elsewhere: its `width` × `height`
@@ -649,6 +749,7 @@ impl Engine {
         state.autoexposure = None;
         state.shown = None;
         state.input_colour = None;
+        state.lens_support = Default::default();
         state.thumbnail_source = None;
         state.thumbnail_autoexposure.clear();
     }
@@ -1178,6 +1279,7 @@ pub struct Decoded {
     #[wasm_bindgen(js_name = fullHeight)]
     pub full_height: u32,
     colour: String,
+    lens: Option<String>,
     /// Benchmark routing evidence, not inferred from the query flag.
     pub bounded: bool,
 }
@@ -1195,33 +1297,68 @@ impl Decoded {
     pub fn colour(&self) -> String {
         self.colour.clone()
     }
+
+    /// As [`Engine::lens`].
+    #[wasm_bindgen(getter)]
+    pub fn lens(&self) -> Option<String> {
+        self.lens.clone()
+    }
+
+    fn new(photo: Photo) -> Result<Self, JsError> {
+        let Photo { image, colour, full: (full_width, full_height), lens, bounded } = photo;
+        let colour = serde_json::to_string(&colour).map_err(|e| js_error(e.into()))?;
+        Ok(Self { width: image.width, height: image.height, pixels: image.data, full_width, full_height, colour, lens: lens_name(&lens), bounded })
+    }
+}
+
+/// The browser app's lens corrections: all there are, or none. `database`
+/// stays on, so that a photograph has the same ones to offer either way.
+pub(crate) fn lens_correction(on: Option<bool>) -> spektrafilm_io::LensCorrection {
+    spektrafilm_io::LensCorrection { enabled: on == Some(true), ..spektrafilm_io::LensCorrection::ON }
+}
+
+fn lens_name(lens: &spektrafilm_io::lens::Support) -> Option<String> {
+    use spektrafilm_io::lens::Support;
+    match lens {
+        Support::None => None,
+        Support::Recorded(_) => Some(String::new()),
+        Support::Database(name, _) => Some(name.to_string()),
+    }
 }
 
 /// Decode a photograph as [`Engine::load`] does, without an engine,
-/// developing a RAW at `white_balance` as `load` does.
+/// developing a RAW at `white_balance` and `lens_correction` as `load` does.
 #[wasm_bindgen(js_name = decode)]
-pub fn decode_kept(bytes: &[u8], max_dim: u32, max_pixels: f64, white_balance: Option<String>) -> Result<Decoded, JsError> {
+pub fn decode_kept(
+    bytes: &[u8],
+    max_dim: u32,
+    max_pixels: f64,
+    white_balance: Option<String>,
+    lens: Option<bool>,
+) -> Result<Decoded, JsError> {
     let wb = parse_white_balance(white_balance.as_deref())?;
-    let (image, colour, (full_width, full_height)) = decode_photo(bytes, max_dim, max_pixels, wb)?;
-    let colour = serde_json::to_string(&colour).map_err(|e| js_error(e.into()))?;
-    let (width, height) = (image.width, image.height);
-    Ok(Decoded { pixels: image.data, width, height, full_width, full_height, colour, bounded: false })
+    Decoded::new(decode_photo(bytes, max_dim, max_pixels, None, wb, lens_correction(lens))?)
 }
 
 /// Benchmark-only opt-in. Default `decode`/Engine::load remain legacy.
 /// `force` also selects small Bayer files; neither mode affects rasters or
 /// uncapped desktop loads. Unsupported selected RAWs fail before full RGB.
 #[wasm_bindgen(js_name = decodeBounded)]
-pub fn decode_bounded(bytes: &[u8], max_dim: u32, max_pixels: f64, force: bool, white_balance: Option<String>) -> Result<Decoded, JsError> {
+pub fn decode_bounded(
+    bytes: &[u8],
+    max_dim: u32,
+    max_pixels: f64,
+    force: bool,
+    white_balance: Option<String>,
+    lens: Option<bool>,
+) -> Result<Decoded, JsError> {
     let wb = parse_white_balance(white_balance.as_deref())?;
     let mode = (max_pixels > 0.0).then_some(if force {
         spektrafilm_io::bounded::Mode::ForceBayer
     } else {
         spektrafilm_io::bounded::Mode::LargeBayer
     });
-    let (image, colour, (full_width, full_height), bounded) = decode_photo_mode(bytes, max_dim, max_pixels, mode, wb)?;
-    let colour = serde_json::to_string(&colour).map_err(|e| js_error(e.into()))?;
-    Ok(Decoded { width: image.width, height: image.height, pixels: image.data, full_width, full_height, colour, bounded })
+    Decoded::new(decode_photo(bytes, max_dim, max_pixels, mode, wb, lens_correction(lens))?)
 }
 
 /// Mobile working-copy decode: uses bounded banded Bayer development for >40 MP
@@ -1229,23 +1366,26 @@ pub fn decode_bounded(bytes: &[u8], max_dim: u32, max_pixels: f64, force: bool, 
 /// ~406 MiB with bit-identical pixels) and the standard path for all other
 /// RAWs (including bilinear X-Trans above 30 MP) and rasters.
 #[wasm_bindgen(js_name = decodeAuto)]
-pub fn decode_auto(bytes: &[u8], max_dim: u32, max_pixels: f64, white_balance: Option<String>) -> Result<Decoded, JsError> {
-    let wb = parse_white_balance(white_balance.as_deref())?;
-    let mode = (max_pixels > 0.0).then_some(spektrafilm_io::bounded::Mode::AutoBayer);
-    let (image, colour, (full_width, full_height), bounded) = decode_photo_mode(bytes, max_dim, max_pixels, mode, wb)?;
-    let colour = serde_json::to_string(&colour).map_err(|e| js_error(e.into()))?;
-    Ok(Decoded { width: image.width, height: image.height, pixels: image.data, full_width, full_height, colour, bounded })
-}
-
-/// The kept image, how to read it and its size as decoded, upright.
-fn decode_photo(
+pub fn decode_auto(
     bytes: &[u8],
     max_dim: u32,
     max_pixels: f64,
-    wb: spektrafilm_io::RawWhiteBalance,
-) -> Result<(ImageBuf, spektrafilm_io::InputColour, (u32, u32)), JsError> {
-    let (image, colour, full, _) = decode_photo_mode(bytes, max_dim, max_pixels, None, wb)?;
-    Ok((image, colour, full))
+    white_balance: Option<String>,
+    lens: Option<bool>,
+) -> Result<Decoded, JsError> {
+    let wb = parse_white_balance(white_balance.as_deref())?;
+    let mode = (max_pixels > 0.0).then_some(spektrafilm_io::bounded::Mode::AutoBayer);
+    Decoded::new(decode_photo(bytes, max_dim, max_pixels, mode, wb, lens_correction(lens))?)
+}
+
+/// A decoded photograph: the kept image, how to read it, its size as
+/// decoded, upright, and what can correct its lens.
+struct Photo {
+    image: ImageBuf,
+    colour: spektrafilm_io::InputColour,
+    full: (u32, u32),
+    lens: spektrafilm_io::lens::Support,
+    bounded: bool,
 }
 
 /// The X-Trans sensors, in pixels, past which a reduced copy (`max_pixels`
@@ -1265,15 +1405,17 @@ fn decode_photo(
 /// Markesteijn.
 const REDUCED_XTRANS_BILINEAR_ABOVE: usize = 30_000_000;
 
-fn decode_photo_mode(
+fn decode_photo(
     bytes: &[u8],
     max_dim: u32,
     max_pixels: f64,
     mode: Option<spektrafilm_io::bounded::Mode>,
     wb: spektrafilm_io::RawWhiteBalance,
-) -> Result<(ImageBuf, spektrafilm_io::InputColour, (u32, u32), bool), JsError> {
+    correction: spektrafilm_io::LensCorrection,
+) -> Result<Photo, JsError> {
     // A RAW turns upright after it shrinks: a smaller copy to turn.
     let mut orientation = 1;
+    let mut lens = Default::default();
     let (image, colour) = match decode(bytes) {
         Ok((image, info, format)) => {
             let interpretation = spektrafilm_io::InputInterpretation::default();
@@ -1284,10 +1426,16 @@ fn decode_photo_mode(
             // An invalid active Custom WB is the reason, not a damaged image.
             wb.validate().map_err(js_error)?;
             if let Some(mode) = mode {
-                let kept = spektrafilm_io::bounded::load_raw_bytes_kept(bytes, wb, max_dim, max_pixels, mode).map_err(js_error)?;
+                let kept = spektrafilm_io::bounded::load_raw_bytes_kept(bytes, wb, correction, max_dim, max_pixels, mode).map_err(js_error)?;
                 let (width, height) = kept.full_size;
                 let full = if (5..=8).contains(&kept.orientation) { (height, width) } else { (width, height) };
-                return Ok((kept.image.oriented(kept.orientation), spektrafilm_io::InputColour::raw("rawler"), full, kept.bounded));
+                return Ok(Photo {
+                    image: kept.image.oriented(kept.orientation),
+                    colour: spektrafilm_io::InputColour::raw("rawler"),
+                    full,
+                    lens: kept.lens_support,
+                    bounded: kept.bounded,
+                });
             }
             // A camera RAW the decoder knows but can't read says so;
             // anything else may have been a damaged image.
@@ -1298,7 +1446,7 @@ fn decode_photo_mode(
                     spektrafilm_io::XTransDemosaic::Markesteijn
                 }
             };
-            let (image, exif) = spektrafilm_io::load_raw_bytes_unoriented_with(bytes, wb, xtrans).map_err(|raw| {
+            let (image, exif, support) = spektrafilm_io::load_raw_bytes_unoriented_with(bytes, wb, correction, xtrans).map_err(|raw| {
                 let raw = format!("{raw:#}");
                 match raw.split_once("DecoderFailed(\"") {
                     Some((_, reason)) => JsError::new(reason.split('"').next().unwrap_or(&raw)),
@@ -1306,6 +1454,7 @@ fn decode_photo_mode(
                 }
             })?;
             orientation = exif;
+            lens = support;
             (image, spektrafilm_io::InputColour::raw("rawler"))
         }
     };
@@ -1320,7 +1469,7 @@ fn decode_photo_mode(
         small
     };
     let full = if (5..=8).contains(&orientation) { (height, width) } else { (width, height) };
-    Ok((image.oriented(orientation), colour, full, false))
+    Ok(Photo { image: image.oriented(orientation), colour, full, lens, bounded: false })
 }
 
 #[derive(Clone, Copy, PartialEq)]

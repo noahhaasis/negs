@@ -20,7 +20,7 @@ use crate::inspector;
 use crate::theme_gpui::GpuiTheme;
 use crate::widgets::baseline::label_drop;
 use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_tick_box, render_word_button, word_button_nudge};
-use crate::widgets::slider::{SliderCallbacks, render_ink_slider};
+use crate::widgets::slider::{SliderCallbacks, TrackDrag, render_ink_slider, value_to_fraction};
 use crate::widgets::text_input::{InlineTextState, TextInputOutcome, parse_number};
 
 /// The pane's stops, in Tab order (`Stop::Retouch`).
@@ -51,11 +51,11 @@ pub struct RetouchState {
     /// The pointer over the canvas, in the window.
     pub(crate) pointer: Option<(f64, f64)>,
     drag: Option<Drag>,
-    /// The Size slider's track while it's dragged.
-    sizing: Option<(f32, f32)>,
+    /// The Size slider's track while it's pressed or dragged.
+    sizing: Option<TrackDrag>,
     track: (f32, f32),
     size_hovered: bool,
-    typing: Option<InlineTextState>,
+    pub typing: Option<InlineTextState>,
     /// A key moved or chose something: the marks show without the pointer.
     pub(crate) keyed: bool,
     /// Space held: the pointer moves the photograph.
@@ -229,12 +229,16 @@ pub fn drag_move(app: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<Neg
     if crate::dodge_burn_view::drag_move(app, event, cx) {
         return true;
     }
-    if let Some((left, width)) = app.retouch.sizing {
+    if let Some(drag) = app.retouch.sizing.as_mut() {
         if event.dragging() {
-            let fraction = f64::from(((f32::from(event.position.x) - left) / width.max(1.0)).clamp(0.0, 1.0));
-            app.model.set_brush_radius(repair::size_at((fraction * STEPS).round() / STEPS));
-            app.after_model_update(cx);
-            cx.notify();
+            if let Some((started, frac)) = drag.move_to(f32::from(event.position.x)) {
+                if started {
+                    app.model.begin_interaction();
+                }
+                app.model.set_brush_radius(repair::size_at((f64::from(frac) * STEPS).round() / STEPS));
+                app.after_model_update(cx);
+                cx.notify();
+            }
         } else {
             end(app, cx);
         }
@@ -281,9 +285,16 @@ pub fn end(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     if crate::dodge_burn_view::end(app, cx) {
         return;
     }
-    if app.retouch.sizing.take().is_some() {
-        app.model.end_interaction("Change Repair Size");
-        app.model.prefs.save();
+    if let Some(drag) = app.retouch.sizing.take() {
+        if drag.moved {
+            app.model.end_interaction("Change Repair Size");
+            app.model.prefs.save();
+            app.after_model_update(cx);
+        } else {
+            app.inspector.focus.mark_keyboard();
+        }
+        cx.notify();
+        return;
     } else {
         match app.retouch.drag.take() {
             Some(Drag::Stroke(points)) => app.model.heal(&points),
@@ -366,7 +377,9 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, cx: &mut Context<NegsApp>) -
         "space" => {
             if !app.retouch.space {
                 app.retouch.space = true;
+                cx.notify();
             }
+            return true;
         }
         _ => match typed {
             "," => app.model.step_brush(false),
@@ -500,96 +513,11 @@ pub(crate) fn stroke(window: &mut Window, pieces: &[Vec<(f64, f64)>], width: f32
 /// A repair or stroke too small to see still gets a ring this size.
 pub(crate) const LEAST_RING: f64 = 3.0;
 
-/// Sets the overlay's cursor style, keeping the system pointer invisible across
-/// mouse moves on macOS while a brush ring stands in for it.
-///
-/// GPUI's macOS backend implements `CursorStyle::None` via
-/// `[NSCursor setHiddenUntilMouseMoves:YES]`, which leaves `currentCursor`
-/// untouched (often a hand cursor) and unhides it on every mouse move until the
-/// next frame re-hides it. Installing a 1×1 transparent `NSCursor` prevents
-/// flashing while letting GPUI restore any real `CursorStyle` automatically.
-pub(crate) fn set_cursor(cursor: CursorStyle, hovered: bool, window: &mut Window, hitbox: &gpui::Hitbox) {
+/// Sets the overlay's cursor style. `CursorStyle::None` hides the pointer
+/// while a brush ring stands in for it (a patch in the vendored GPUI platform
+/// crates, vendor/README.md).
+pub(crate) fn set_cursor(cursor: CursorStyle, window: &mut Window, hitbox: &gpui::Hitbox) {
     window.set_cursor_style(cursor, hitbox);
-    #[cfg(target_os = "macos")]
-    if hovered {
-        if cursor == CursorStyle::None {
-            mac_cursor::set_blank();
-        } else {
-            mac_cursor::restore_visibility();
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = hovered;
-}
-
-#[cfg(target_os = "macos")]
-mod mac_cursor {
-    use std::ffi::c_void;
-    use std::sync::OnceLock;
-
-    use objc::runtime::{NO, Object};
-    use objc::{class, msg_send, sel, sel_impl};
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSPoint {
-        x: f64,
-        y: f64,
-    }
-
-    /// Valid 1×1 transparent RGBA PNG (IHDR + IDAT + IEND).
-    pub(super) const TRANSPARENT_1X1_PNG: &[u8] = &[
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
-        0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00,
-        0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0x7a, 0x5e, 0xab, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
-
-    pub(super) fn blank() -> *mut Object {
-        static CURSOR: OnceLock<usize> = OnceLock::new();
-        *CURSOR.get_or_init(|| unsafe {
-            let data: *mut Object = msg_send![class!(NSData), alloc];
-            let data: *mut Object = msg_send![data, initWithBytes: TRANSPARENT_1X1_PNG.as_ptr() as *const c_void length: TRANSPARENT_1X1_PNG.len()];
-            if data.is_null() {
-                return 0;
-            }
-            let image: *mut Object = msg_send![class!(NSImage), alloc];
-            let image: *mut Object = msg_send![image, initWithData: data];
-            let _: () = msg_send![data, release];
-            if image.is_null() {
-                return 0;
-            }
-            let cursor: *mut Object = msg_send![class!(NSCursor), alloc];
-            let cursor: *mut Object = msg_send![cursor, initWithImage: image hotSpot: NSPoint { x: 0.0, y: 0.0 }];
-            let _: () = msg_send![image, release];
-            cursor as usize
-        }) as *mut Object
-    }
-
-    pub(super) fn set_blank() {
-        let blank = blank();
-        if blank.is_null() {
-            return;
-        }
-        unsafe {
-            let current: *mut Object = msg_send![class!(NSCursor), currentCursor];
-            if current != blank {
-                let _: () = msg_send![blank, set];
-            }
-        }
-    }
-
-    pub(super) fn restore_visibility() {
-        let blank = blank();
-        if blank.is_null() {
-            return;
-        }
-        unsafe {
-            let current: *mut Object = msg_send![class!(NSCursor), currentCursor];
-            if current == blank {
-                let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves: NO];
-            }
-        }
-    }
 }
 
 /// The marks over the photograph, and the brush's ring in place of the
@@ -611,7 +539,7 @@ pub fn overlay(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
                     if let Some(band) = band {
                         window.with_content_mask(Some(gpui::ContentMask { bounds: band }), |window| {
                             for (line, at) in words {
-                                let _ = line.paint(at, px(13.0), window, cx);
+                                let _ = line.paint(at, px(13.0), gpui::TextAlign::Left, None, window, cx);
                             }
                         });
                     }
@@ -629,23 +557,23 @@ pub fn overlay(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
                 let drawing = matches!(state.drag, Some(Drag::Stroke(_)));
                 let dragging = matches!(state.drag, Some(Drag::Repair { .. }));
                 let ring = on_photo && !dragging && !state.space && !over_source && over.is_none() && !moving;
-                let cursor = if moving {
+                let cursor = if moving || dragging {
                     Some(CursorStyle::ClosedHand)
+                } else if drawing {
+                    Some(CursorStyle::None)
                 } else if state.space {
                     Some(CursorStyle::OpenHand)
-                } else if dragging {
-                    Some(CursorStyle::ClosedHand)
                 } else if over_source || over.is_some_and(|i| model.selected_repair() == Some(i)) {
                     Some(CursorStyle::OpenHand)
                 } else if over.is_some() {
                     Some(CursorStyle::PointingHand)
-                } else if ring || drawing {
+                } else if ring {
                     Some(CursorStyle::None)
                 } else {
                     Some(CursorStyle::Arrow).filter(|_| app.canvas.hot.is_none())
                 };
                 if let Some(cursor) = cursor {
-                    set_cursor(cursor, hovered, window, &hitbox);
+                    set_cursor(cursor, window, &hitbox);
                 }
                 if pointer.is_none() && !state.keyed && state.sizing.is_none() || app.canvas.before_after {
                     return;
@@ -721,7 +649,7 @@ pub fn type_size(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsAp
     let text = format!("{}", size_value(app.model.brush_radius()));
     let mut state = InlineTextState::new(cx.focus_handle(), text.clone());
     state.begin(text, true);
-    window.focus(&state.focus_handle);
+    window.focus(&state.focus_handle, cx);
     app.retouch.typing = Some(state);
     cx.notify();
 }
@@ -731,7 +659,7 @@ fn size_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &m
     match state.handle_key_event(event, cx) {
         TextInputOutcome::Commit(text) => {
             app.retouch.typing = None;
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
             if let Some(value) = parse_number(&text) {
                 app.model.set_brush_radius(repair::size_at(value / STEPS));
                 app.after_model_update(cx);
@@ -739,7 +667,7 @@ fn size_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &m
         }
         TextInputOutcome::Cancel => {
             app.retouch.typing = None;
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
         }
         TextInputOutcome::Changed | TextInputOutcome::Handled => {}
         TextInputOutcome::Ignored => return,
@@ -879,7 +807,7 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
     let usable = model.healing();
     let (count, selected) = (model.repairs().len(), model.selected_repair().is_some() && usable);
     let dust = model.shows_dust();
-    let unfitting = if model.unfitting_repairs() > 0 { repair::unfitting_words(&model.state) } else { String::new() };
+    let unfitting = if model.unfitting_repairs() > 0 { repair::unfitting_words(&model.state, model.lens_corrected()) } else { String::new() };
     let comparing = model.comparison().is_some();
     let ring = &app.inspector.focus;
     let ink = theme.paper;
@@ -920,20 +848,37 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
         window,
         cx,
         SliderCallbacks {
-            on_bounds: Box::new(|this: &mut NegsApp, _, b: Bounds<Pixels>| this.retouch.track = (f32::from(b.origin.x), f32::from(b.size.width))),
-            on_track_down: Box::new(|this, _, _, event, window, cx| {
-                this.inspector.focus.focus(Stop::Retouch(SIZE), window);
+            on_bounds: Box::new(|this: &mut NegsApp, _, b: Bounds<Pixels>| {
+                let (left, width) = (f32::from(b.origin.x), f32::from(b.size.width));
+                this.retouch.track = (left, width);
+                if let Some(drag) = this.retouch.sizing.as_mut() {
+                    drag.set_track(left, width);
+                }
+            }),
+            on_select: Box::new(|this, _, window, cx| {
+                this.retouch.typing = None;
+                this.inspector.focus.keyboard_to(Stop::Retouch(SIZE), window, cx);
+                cx.notify();
+            }),
+            on_track_down: Box::new(|this, _, sv, event, window, cx| {
                 this.retouch.typing = None;
                 if event.click_count >= 2 {
                     this.model.set_brush_radius(repair::DEFAULT_RADIUS);
+                    this.after_model_update(cx);
                 } else {
+                    this.inspector.focus.focus(Stop::Retouch(SIZE), window, cx);
                     let (left, width) = this.retouch.track;
-                    this.retouch.sizing = Some((left, width));
-                    this.model.begin_interaction();
-                    let fraction = f64::from(((f32::from(event.position.x) - left) / width.max(1.0)).clamp(0.0, 1.0));
-                    this.model.set_brush_radius(repair::size_at((fraction * STEPS).round() / STEPS));
+                    let press_x = f32::from(event.position.x);
+                    let frac = value_to_fraction(sv.value, sv.low, sv.high);
+                    let drag = TrackDrag::press(left, width, frac, press_x);
+                    if drag.moved {
+                        this.model.begin_interaction();
+                        let fraction = f64::from(drag.fraction_for_x(press_x));
+                        this.model.set_brush_radius(repair::size_at((fraction * STEPS).round() / STEPS));
+                        this.after_model_update(cx);
+                    }
+                    this.retouch.sizing = Some(drag);
                 }
-                this.after_model_update(cx);
                 cx.notify();
             }),
             on_action: Box::new(|this, _, action, _, cx| {
@@ -945,11 +890,7 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
             }),
             on_begin_edit: Box::new(|this, _, _, window, cx| type_size(this, window, cx)),
             on_edit_key: Box::new(|this, _, event, window, cx| size_key(this, event, window, cx)),
-            on_edit_focus: Box::new(|this, window, _| {
-                if let Some(state) = &this.retouch.typing {
-                    window.focus(&state.focus_handle);
-                }
-            }),
+            edit_field: Box::new(|this| this.retouch.typing.as_mut()),
             on_hover: Box::new(|this, _, inside, cx| {
                 this.retouch.size_hovered = inside;
                 cx.notify();
@@ -968,7 +909,7 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
     } else if selected {
         "Drag the dashed outline if the copied patch is wrong."
     } else {
-        "Click a speck, or drag along a hair or a wire. Negs copies a clean patch from nearby and matches its light."
+        "Click a speck, or drag along a hair or a wire. Negs copies a clean patch from nearby and matches its light. Hold Space to pan."
     };
     let label_font = theme.ui_font(FontWeight::NORMAL);
     let nudge = word_button_nudge(14.0, label_drop(window, &label_font, 12.0, ROW_HEIGHT), theme, cx);
@@ -1111,14 +1052,5 @@ mod tests {
         assert!(lie.on_photo((400.0, 300.0)));
         assert!(!lie.on_photo((400.0, 30.0)), "the caption above");
         assert!(!lie.on_photo((400.0, 590.0)), "the label below");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn mac_blank_cursor_is_a_valid_transparent_pixel() {
-        let img = image::load_from_memory(mac_cursor::TRANSPARENT_1X1_PNG).expect("valid 1x1 png").to_rgba8();
-        assert_eq!(img.dimensions(), (1, 1));
-        assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 0]);
-        assert!(!mac_cursor::blank().is_null(), "NSCursor built from 1x1 transparent PNG");
     }
 }

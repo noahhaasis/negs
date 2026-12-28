@@ -211,6 +211,11 @@ pub struct Preferences {
     pub filmstrip_visible: bool,
     /// The grid's row height (its Size).
     pub grid_size: f64,
+    /// The folder panel beside the grid: whether it shows, its width, and
+    /// the folders pinned at its top.
+    pub folders_shown: bool,
+    pub folders_width: f64,
+    pub pinned_folders: Vec<PathBuf>,
     /// Comma-separated titles of the expanded groups.
     pub expanded_adjustments: String,
     pub inspector_tab: String,
@@ -251,6 +256,9 @@ pub struct Preferences {
     /// Settings › Film, paper and preset previews (the Mac's `previews`).
     /// Old settings files lack it: on.
     pub previews: bool,
+    /// The New Preset sheet's groups ticked when a preset was last saved;
+    /// `None` before the first.
+    pub preset_groups: Option<Vec<String>>,
     /// The paper lock on "printed on", once Settings › Keep paper when changing film (the Mac's `keep_paper`).
     /// Old settings files lack it: off, the paper follows the film.
     #[serde(rename = "keep_paper")]
@@ -331,10 +339,20 @@ pub struct Preferences {
     pub original_mode: String,
     pub original_reference: String,
     /// Colour sampler readout format ("rgb", "rgbPercent", "lab", "lch", "hsl"),
-    /// averaging patch side in pixels (5, 11, 25), and skin-tone hue indicator toggle.
+    /// averaging patch side in pixels (5, 11, 25), and the skin-tone hue
+    /// indicator and Ansel Adams zone toggles.
     pub sample_format: String,
     pub sample_patch: u32,
     pub sample_skin_indicator: bool,
+    pub sample_zones: bool,
+    /// The crop panel's saved ratios, in its order.
+    pub crop_ratios: Vec<crate::crop::SavedRatio>,
+    /// The lenses picked by hand, by the name files give the one they were
+    /// made with, and the ones picked last.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lenses: std::collections::BTreeMap<String, crate::model::lens::Picked>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_lenses: Vec<String>,
     /// The Settings tab last shown (the Mac's `settingsTab`).
     pub settings_tab: String,
     /// The batch dialog's File Name, its Custom text and If a File Exists,
@@ -372,6 +390,9 @@ impl Default for Preferences {
             recent_files: vec![],
             filmstrip_visible: true,
             grid_size: crate::sheet_rules::GRID_DEFAULT,
+            folders_shown: false,
+            folders_width: crate::sheet_rules::PANEL_DEFAULT,
+            pinned_folders: vec![],
             expanded_adjustments: "Enlarger".into(),
             inspector_tab: "Prep".into(),
             inspector_tab_chosen: false,
@@ -395,6 +416,7 @@ impl Default for Preferences {
             check_for_updates: true,
             image_size_long_side: None,
             previews: true,
+            preset_groups: None,
             keep_paper: false,
             tone_graph_channel: "rgb".into(),
             fresh_edits: true,
@@ -426,6 +448,10 @@ impl Default for Preferences {
             sample_format: crate::sampler::SampleFormat::default().key().into(),
             sample_patch: crate::sampler::PatchSize::default().key(),
             sample_skin_indicator: true,
+            sample_zones: false,
+            crop_ratios: vec![],
+            lenses: Default::default(),
+            recent_lenses: vec![],
             batch_naming: "nameFilm".into(),
             batch_custom_name: "{name}_{film}".into(),
             batch_existing: "number".into(),
@@ -541,9 +567,27 @@ impl Preferences {
     }
 }
 
-/// Paths compare case-insensitively on Windows.
+/// Paths compare case-insensitively and by component (so `/` and `\` match on
+/// Windows).
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
+    let mut ac = a.components();
+    let mut bc = b.components();
+    loop {
+        match (ac.next(), bc.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                if x == y {
+                    continue;
+                }
+                let (xs, ys) = (x.as_os_str().to_string_lossy(), y.as_os_str().to_string_lossy());
+                let norm = |c: char| if cfg!(windows) && c == '/' { '\\' } else { c };
+                if !xs.chars().flat_map(char::to_lowercase).map(norm).eq(ys.chars().flat_map(char::to_lowercase).map(norm)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Whether two spellings name one file or folder. Windows and most Mac volumes
@@ -812,33 +856,53 @@ mod tests {
     }
 
     #[test]
+    fn saved_crop_ratios_round_trip() {
+        assert!(serde_json::from_str::<Preferences>("{}").unwrap().crop_ratios.is_empty());
+        let gate = crate::crop::SavedRatio { name: "Hasselblad 500C/M".into(), width: 55.75, height: 55.5 };
+        let text = serde_json::to_string(&Preferences { crop_ratios: vec![gate.clone()], ..Preferences::default() }).unwrap();
+        assert!(text.contains(r#""cropRatios":[{"name":"Hasselblad 500C/M","width":55.75,"height":55.5}]"#), "{text}");
+        assert_eq!(serde_json::from_str::<Preferences>(&text).unwrap().crop_ratios, [gate]);
+    }
+
+    #[test]
     fn sampler_preferences_default_and_round_trip() {
         let fresh = Preferences::default();
         assert_eq!(fresh.sample_format, "rgb");
         assert_eq!(fresh.sample_patch, 11);
         assert!(fresh.sample_skin_indicator);
+        assert!(!fresh.sample_zones);
         let older: Preferences = serde_json::from_str("{}").unwrap();
         assert_eq!(
-            (older.sample_format, older.sample_patch, older.sample_skin_indicator),
-            ("rgb".to_string(), 11, true)
+            (older.sample_format, older.sample_patch, older.sample_skin_indicator, older.sample_zones),
+            ("rgb".to_string(), 11, true, false)
         );
         let custom = Preferences {
             sample_format: "lab".into(),
             sample_patch: 25,
             sample_skin_indicator: false,
+            sample_zones: true,
             ..Preferences::default()
         };
         let text = serde_json::to_string(&custom).unwrap();
         assert!(
             text.contains(r#""sampleFormat":"lab""#)
                 && text.contains(r#""samplePatch":25"#)
-                && text.contains(r#""sampleSkinIndicator":false"#),
+                && text.contains(r#""sampleSkinIndicator":false"#)
+                && text.contains(r#""sampleZones":true"#),
             "{text}"
         );
         let back: Preferences = serde_json::from_str(&text).unwrap();
         assert_eq!(
-            (back.sample_format, back.sample_patch, back.sample_skin_indicator),
-            ("lab".to_string(), 25, false)
+            (back.sample_format, back.sample_patch, back.sample_skin_indicator, back.sample_zones),
+            ("lab".to_string(), 25, false, true)
         );
+    }
+
+    #[test]
+    fn same_path_compares_by_component_and_case_insensitively() {
+        assert!(same_path(Path::new("/u/Pictures/2026"), Path::new("/u/pictures/2026/")));
+        assert!(same_path(&Path::new("/u/Pictures").join("2026"), Path::new("/u/Pictures/2026")));
+        assert!(same_path(&Path::new("/u/Pictures").join("2026"), Path::new("/u/pictures/2026")));
+        assert!(!same_path(Path::new("/u/Pictures/2025"), Path::new("/u/Pictures/2026")));
     }
 }

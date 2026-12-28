@@ -87,8 +87,24 @@ impl Model {
     }
 
     /// What Export acts on: the grid's selection, else the open photograph.
+    /// Those without a film stay out (`export_left_out`).
     pub fn export_targets(&self) -> Vec<negs_library::Item> {
-        self.rating_targets()
+        self.with_film(self.rating_targets())
+    }
+
+    fn with_film(&self, mut items: Vec<negs_library::Item>) -> Vec<negs_library::Item> {
+        items.retain(|i| self.has_film(i));
+        items
+    }
+
+    /// How many of what Export acts on stay out, for want of a film.
+    pub fn export_left_out(&self) -> usize {
+        self.rating_targets().iter().filter(|i| !self.has_film(i)).count()
+    }
+
+    /// The same of the contact sheet.
+    pub fn sheet_left_out(&self) -> usize {
+        self.sheet_candidates().iter().filter(|i| !self.has_film(i)).count()
     }
 
     /// Export is a single export: the edit view's photograph, or the open
@@ -106,7 +122,7 @@ impl Model {
 
     /// One exporter at a time: not during a single export either.
     pub fn can_start_batch(&self) -> bool {
-        !self.closing && !self.batch_running() && !self.exporting && !self.saving && self.ready && self.has_catalog() && self.engine.is_some() && !self.cropping()
+        !self.closing && !self.moving() && !self.batch_running() && !self.exporting && !self.saving && self.ready && self.has_catalog() && self.engine.is_some() && !self.cropping()
     }
 
     /// Whether File › Export can start now, single or batch.
@@ -125,8 +141,12 @@ impl Model {
 
     /// What a contact sheet shows: the grid's selection, if it's more than
     /// one photograph, else every photograph the filter shows, in the
-    /// grid's order.
+    /// grid's order. Those without a film stay out.
     pub fn sheet_targets(&self) -> Vec<negs_library::Item> {
+        self.with_film(self.sheet_candidates())
+    }
+
+    fn sheet_candidates(&self) -> Vec<negs_library::Item> {
         let chosen = self.rating_targets();
         if chosen.len() > 1 { chosen } else { self.shown_items() }
     }
@@ -217,7 +237,7 @@ impl Model {
                     }
                 } else {
                     // Never edited: as opening it now would show it.
-                    let fresh = library.defaults().new_photo_state(&previous);
+                    let fresh = library.defaults().new_state_of(&target.photo, &previous);
                     if let Ok(state) = map::from_library(&fresh, limit) {
                         item.state = state;
                     }
@@ -258,10 +278,11 @@ impl Model {
     }
 
     fn start_export_batch(&mut self, targets: &[negs_library::Item], folder: PathBuf, options: Options, named: Option<String>) -> bool {
+        let targets = self.with_film(targets.to_vec());
         if !self.can_start_batch() || targets.is_empty() {
             return false;
         }
-        let mut items = self.batch_items(targets, &options);
+        let mut items = self.batch_items(&targets, &options);
         if let (Some(named), [item]) = (named, items.as_mut_slice()) {
             item.file_name = named;
         }
@@ -628,7 +649,7 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
         }
         if let Some(engine) = helper.as_ref() {
             let id = generation.fetch_add(1, Ordering::SeqCst) + 1;
-            match solve_match(engine, &item.photo, &item.state, item.needs_match, &setup.solving(), id, "batch") {
+            match solve_match(engine, &item.photo, &item.state, item.needs_match, &setup.solving(), id, "batch", None) {
                 Ok((solved, decoded)) => {
                     state = solved;
                     size = Some((decoded.0 as f64, decoded.1 as f64));
@@ -696,7 +717,10 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
 /// (`reconcile_brightness_match`: the same request, reference and match
 /// cache), and gives its size, which the decode reads. The state comes back
 /// matched, or as it was if its match isn't needed (`needs_match`).
-/// `name` keeps its scratch files apart.
+/// `name` keeps its scratch files apart. With `first_view` all of it is from
+/// the RAW's quick first view, and the match is only read from the cache
+/// (`model/first_view.rs`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn solve_match(
     engine: &EngineClient,
     source: &std::path::Path,
@@ -705,13 +729,21 @@ pub(super) fn solve_match(
     setup: &Solving,
     generation: u64,
     name: &str,
+    first_view: Option<&super::first_view::Asked>,
 ) -> Result<(EditState, (u32, u32))> {
-    let ask = |command: Value| -> Result<Value> {
+    let ask = |mut command: Value| -> Result<Value> {
         let name = command["command"].as_str().unwrap_or_default().to_string();
         let (sender, receiver) = std::sync::mpsc::channel();
-        engine.request(command, engine::timeout_for(&name), move |result| {
+        let reply = move |result: Result<(u64, Value)>| {
             let _ = sender.send(result.map(|(_, v)| v));
-        });
+        };
+        match first_view.map(|asked| asked.cancelled.clone()) {
+            Some(cancelled) => {
+                command["first_view"] = json!(true);
+                engine.request_while(command, engine::timeout_for(&name), move || !cancelled.load(Ordering::Relaxed), reply);
+            }
+            None => engine.request(command, engine::timeout_for(&name), reply),
+        }
         receiver.recv()?
     };
     let mut request = edits.clone();
@@ -720,11 +752,14 @@ pub(super) fn solve_match(
     js::set(&mut request.params, "enlarger.print_exposure", setup.print_exposure.clone());
     js::set(&mut request.params, "vignette", json!(spektrafilm_io::vignette::VignetteParams::default()));
     let buffer = engine.directory().join(format!("{name}-decode.rgba"));
-    let decode = json!({
+    let mut decode = json!({
         "command": "thumbnail", "input": source, "source_generation": generation,
         "film": request.film, "paper": request.paper, "params": request.params,
         "long_side": 16, "preview_path": buffer, "reduced_decode": false, "decode_only": true,
     });
+    if first_view.is_some_and(|asked| asked.whole_beside) {
+        decode["whole_beside"] = json!(true);
+    }
     let raw_named = is_raw(source);
     let (decoded, preview) = std::thread::scope(|scope| {
         let preview = (raw_named && needs_match).then(|| scope.spawn(|| crate::brightness::read_camera_preview(source)));
@@ -732,7 +767,10 @@ pub(super) fn solve_match(
         (decoded, preview.map(|thread| thread.join().unwrap_or_else(|_| Err(anyhow!("The camera preview couldn’t be read.")))))
     });
     let _ = std::fs::remove_file(&buffer);
-    let decoded = decoded?;
+    let decoded = match decoded {
+        Err(error) if first_view.is_some() && !error.is::<engine::Superseded>() => return Err(error.context(super::first_view::NoFirstView)),
+        decoded => decoded?,
+    };
     let size = (js::number(&decoded["source_width"]) as u32, js::number(&decoded["source_height"]) as u32);
     if !needs_match {
         return Ok((edits.clone(), size));
@@ -754,7 +792,7 @@ pub(super) fn solve_match(
             let ev = placed["exposure_ev"].as_f64().filter(|ev| ev.is_finite() && (state::PREP_EXPOSURE_RANGE.0..=state::PREP_EXPOSURE_RANGE.1).contains(ev));
             let ev = ev.ok_or_else(|| anyhow!("No reliable brightness match with these settings."))?;
             let limited = js::boolean(&placed["highlight_limited"]);
-            if let Some(key) = key.filter(|key| setup.stamp.as_ref().and_then(|stamp| crate::match_cache::key(source, &request, stamp)).as_ref() == Some(key)) {
+            if let Some(key) = key.filter(|key| first_view.is_none() && setup.stamp.as_ref().and_then(|stamp| crate::match_cache::key(source, &request, stamp)).as_ref() == Some(key)) {
                 crate::match_cache::shared().store(key, ev, limited);
             }
             (ev, limited)

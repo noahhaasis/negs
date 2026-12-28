@@ -360,7 +360,7 @@ fn tile(app: &mut NegsApp, i: usize, cx: &mut Context<NegsApp>) -> gpui::Statefu
                 let s = (f32::from(b.size.width) / thumb.width as f32).min(f32::from(b.size.height) / thumb.height as f32);
                 let size = gpui::size(px(thumb.width as f32 * s), px(thumb.height as f32 * s));
                 let r = gpui::Bounds::centered_at(b.center(), size);
-                let _ = window.paint_image(r, Default::default(), thumb.image().clone(), 0, false);
+                let _ = window.paint_image(r, r, Default::default(), thumb.image().clone(), 0, false);
             }
         },
     )
@@ -542,7 +542,7 @@ pub fn render(app: &NegsApp, window: &Window, cx: &mut Context<NegsApp>) -> Opti
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(card.scroll.clone())
+        .track_scroll(&card.scroll)
         .flex_1()
         .min_h_0()
         .w_full()

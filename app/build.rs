@@ -1,7 +1,7 @@
 //! On Windows: the manifest (common controls 6, per-monitor DPI v2, long
 //! paths), the icon (resource 1, which GPUI's window class loads) and the
-//! version resource, as `windows/build.rs` makes them. Without the Windows
-//! SDK's rc.exe the linker embeds the manifest and the icon is left out.
+//! version resource. Without the Windows SDK's rc.exe the linker
+//! embeds the manifest and the icon is left out.
 
 use std::path::{Path, PathBuf};
 

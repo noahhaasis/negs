@@ -18,8 +18,9 @@ impl Model {
     /// The film's or the output/paper tray can open whenever tiles are on,
     /// a photograph is open and not being cropped (lab scanners live in the
     /// output tray alongside papers).
-    pub fn can_open_tray(&self, _paper: bool) -> bool {
-        self.prefs.previews && self.source.is_some() && self.has_catalog() && !self.cropping()
+    /// The output waits for a film.
+    pub fn can_open_tray(&self, paper: bool) -> bool {
+        self.prefs.previews && !(paper && self.state.undeveloped) && self.source.is_some() && self.has_catalog() && !self.cropping()
     }
 
     /// The open tray, film (false) or paper (true), while its tiles are on
@@ -31,7 +32,7 @@ impl Model {
     /// Opens the film or paper tray on the current stock, keeping whatever
     /// the other tray was trying.
     pub fn open_tray(&mut self, paper: bool) {
-        if !self.can_open_tray(paper) {
+        if self.browsing() || !self.can_open_tray(paper) {
             return;
         }
         if let Some(tray) = &self.previews.tray {
@@ -52,7 +53,8 @@ impl Model {
 
     /// The tile the tray rings: for output (`paper == true`), the active lab
     /// scanner, Raw negative, or paper stock; for film, Your negative while
-    /// read as one, else the film (or the film it's read as).
+    /// read as one, else the film (or the film it's read as). None ("")
+    /// before there's a film.
     pub fn tray_current(&self, paper: bool, read_as: bool) -> String {
         if paper {
             if state::lab_scan_active(&self.state.params) {
@@ -62,6 +64,8 @@ impl Model {
             } else {
                 self.state.paper.clone()
             }
+        } else if self.state.undeveloped {
+            String::new()
         } else if self.is_negative() && !read_as {
             crate::negative::STOCK_ID.into()
         } else {
@@ -211,6 +215,7 @@ impl Model {
     /// stock being tried, as one undo step from the stock before the tray
     /// opened; Esc puts that one back (§5.1). Either closes the tray.
     pub fn end_tray(&mut self, keep: bool) {
+        self.end_lens_list(keep);
         let Some(tray) = self.previews.tray.take() else { return };
         let before = self.with_preferences(tray.before.clone());
         match rules::ending(keep, before, &self.state, tray.action()) {
@@ -253,6 +258,9 @@ impl Model {
         let current = self.tray_current(tray.paper, tray.read_as);
         if tray.before_id == crate::negative::STOCK_ID {
             return tray.tried(&current).then(|| crate::negative::NAME.into());
+        }
+        if tray.before_id.is_empty() {
+            return tray.tried(&current).then(|| super::NO_FILM.to_lowercase());
         }
         if let Some(name) = rules::scanner_tile_name(&tray.before_id) {
             return tray.tried(&current).then(|| name.into());

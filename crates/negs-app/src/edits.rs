@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::json;
 use crate::inspector_view::{COLOR_SPACES, InspectorFacts};
+use crate::model::lens;
 use crate::state::{self, ADJUSTMENT_GROUPS, Adjustment, Section};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -61,6 +62,9 @@ pub enum Target {
     Border,
     /// Camera › Film format: the value, and the Custom pick.
     FilmFormat,
+    /// Prep › Lens: the lens picked and its amounts, back to what new
+    /// photographs made with the same one start with.
+    Lens,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -104,6 +108,92 @@ pub const LAB_SCAN_EDITS: &[(&str, &str)] = &[
     ("Scanner white", "lab_scan.tuning.white"),
     ("Scanner black", "lab_scan.tuning.black"),
 ];
+
+/// The names of the rows that aren't a module's control.
+const LOOSE: &[(&str, &str)] = &[
+    ("io.raw_white_balance", "White balance"),
+    ("io.raw_white_balance.mode", "White balance"),
+    ("io.raw_white_balance.temperature", "Temperature (K)"),
+    ("io.raw_white_balance.tint", "Tint"),
+    ("camera.auto_exposure", "Auto exposure"),
+    ("camera.auto_exposure_method", "Metering"),
+    ("camera.exposure_compensation_ev", "Exposure compensation"),
+    ("camera.film_format_mm", "Film format"),
+    ("camera.lens_blur_um", "Lens blur (µm)"),
+    (state::ColorFilter::PATH, "Color filter"),
+    (FILM_DEVELOPMENT, "Film development"),
+    (PRINT_DEVELOPMENT, "Print development"),
+    ("io.scan_film", "Scan film directly"),
+    ("film_render.grain.rms_granularity", "Grain · Granularity"),
+    ("film_render.grain.density_min", "Grain · Minimum density"),
+    ("film_render.grain.uniformity", "Grain · Uniformity"),
+    ("film_render.grain.particle_scale_sublayers", "Grain · Grain size"),
+];
+
+fn loose(path: &str) -> &'static str {
+    LOOSE.iter().find(|(p, _)| *p == path).map_or("", |(_, title)| title)
+}
+
+/// The module of the settings under `parent`, for one that has no control.
+fn module(parent: &str) -> Option<&'static str> {
+    if parent == "film_render.glare" {
+        return Some("Film glare");
+    }
+    let controls = || ADJUSTMENT_GROUPS.iter().flat_map(|group| group.controls.iter().map(move |control| (group.title, control)));
+    // A gamut's other settings go by their algorithm's name.
+    let algorithm = format!("{parent}.algorithm");
+    if let Some((_, &Adjustment::Choice { title, .. })) = controls().find(|(_, c)| c.path() == algorithm) {
+        return Some(title);
+    }
+    controls().find(|(_, c)| c.path().rsplit_once('.').is_some_and(|(p, _)| p == parent)).map(|(group, _)| group)
+}
+
+/// A setting's name as the edits list has it, "Group · Title" for a module's
+/// control; for one the list never shows, its module and its path's last
+/// part, as the web names it.
+pub fn title(path: &str) -> String {
+    // No Print Diffusion module here yet: its settings are named as Lens
+    // Diffusion's, as the web's controls name them.
+    if let Some(rest) = path.strip_prefix("enlarger.diffusion_filter.") {
+        return title(&format!("camera.diffusion_filter.{rest}")).replacen("Lens Diffusion", "Print Diffusion", 1);
+    }
+    let named = |control: &Adjustment| match *control {
+        Adjustment::Slider { title, path: p, .. } | Adjustment::Toggle { title, path: p } | Adjustment::Choice { title, path: p, .. } => {
+            (p == path).then_some(title)
+        }
+        Adjustment::BalancePrint { .. } | Adjustment::FilterLink { .. } => None,
+    };
+    if !loose(path).is_empty() {
+        return loose(path).into();
+    }
+    if let Some((title, _)) = LAB_SCAN_EDITS.iter().find(|(_, p)| *p == path) {
+        return title.to_string();
+    }
+    for group in ADJUSTMENT_GROUPS {
+        if group.enable == Some(path) {
+            return group.title.into();
+        }
+        if let Some(title) = group.controls.iter().find_map(named) {
+            return format!("{} · {title}", group.title);
+        }
+    }
+    if let Some(title) = state::PREP_TONE.iter().chain(state::PREP_COLOR).chain(state::PREP_DETAIL).find_map(named) {
+        return title.into();
+    }
+    if let Some(title) = state::VIGNETTE.iter().find_map(named) {
+        return format!("Vignette · {title}");
+    }
+    let words = words(path);
+    match path.rsplit_once('.').and_then(|(parent, _)| module(parent)) {
+        Some(module) => format!("{module} · {words}"),
+        None => words,
+    }
+}
+
+/// A value as the list writes it.
+pub fn value_text(value: &Value, decimal: char) -> String {
+    Format { decimal }.display(value)
+}
 
 pub fn lab_scan_count(facts: &InspectorFacts) -> usize {
     if !state::lab_scan_active(&facts.state().params) {
@@ -163,6 +253,26 @@ pub fn brightness_count(facts: &InspectorFacts) -> usize {
         + ["camera.auto_exposure", "camera.auto_exposure_method"].iter().filter(|p| facts.is_modified(p)).count()
 }
 
+/// Prep › Lens: the switch, then the lens picked, or how much of the file's
+/// own corrections.
+fn lens_edits(facts: &InspectorFacts) -> Vec<Edit> {
+    let mut out = vec![];
+    if facts.has_lens() && facts.is_modified(state::LENS_CORRECTION) {
+        out.push(Edit { title: "Lens corrections".into(), value: on_off(json::boolean(facts.value(state::LENS_CORRECTION))), target: Target::Param(state::LENS_CORRECTION) });
+    }
+    if !facts.lens.starts_with {
+        let picked = facts.picked_lens();
+        out.push(Edit { title: "Lens".into(), value: picked.unwrap_or("From the file").into(), target: Target::Lens });
+    } else if facts.picked_lens().is_none() && facts.lens_supported {
+        for (title, path, has) in [("Distortion", lens::DISTORTION, facts.lens.distortion), ("Vignetting", lens::VIGNETTING, facts.lens.vignetting)] {
+            if has && facts.is_modified(path) {
+                out.push(Edit { title: title.into(), value: format!("{}%", json::number(facts.value(path)).round()), target: Target::Param(path) });
+            }
+        }
+    }
+    out
+}
+
 fn prep_count(facts: &InspectorFacts) -> usize {
     let mut count = brightness_count(facts);
     if facts.is_negative() && facts.is_modified(crate::negative::CAST_REMOVAL.path()) {
@@ -171,9 +281,7 @@ fn prep_count(facts: &InspectorFacts) -> usize {
     count += state::PREP_TONE.iter().chain(state::PREP_COLOR).chain(state::PREP_DETAIL).filter(|c| control_modified(c, facts)).count();
     if facts.is_raw {
         count += WHITE_BALANCE_PATHS.iter().filter(|p| facts.is_modified(p)).count();
-        if facts.lens_supported && facts.is_modified(state::LENS_CORRECTION) {
-            count += 1;
-        }
+        count += lens_edits(facts).len();
     } else {
         count += INPUT_PATHS.iter().filter(|p| facts.is_modified(p)).count();
     }
@@ -207,6 +315,17 @@ pub fn count(tab: Tab, facts: &InspectorFacts) -> usize {
     }
 }
 
+/// White balance's changed settings. The Prep tab lists them for a RAW alone;
+/// a preset carries them from any photograph.
+pub fn white_balance_edits(facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
+    let f = Format { decimal };
+    WHITE_BALANCE_PATHS
+        .into_iter()
+        .filter(|path| facts.is_modified(path))
+        .map(|path| Edit { title: loose(path).into(), value: f.display(facts.value(path)), target: Target::Param(path) })
+        .collect()
+}
+
 /// The controls on `tab` that are off their defaults, in the tab's order.
 /// Always as many as `count(tab, facts)`.
 pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
@@ -220,9 +339,7 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
     match tab {
         Tab::Prep => {
             if facts.is_raw {
-                path(&mut out, "White balance", WHITE_BALANCE_PATHS[0], "");
-                path(&mut out, "Temperature (K)", WHITE_BALANCE_PATHS[1], "");
-                path(&mut out, "Tint", WHITE_BALANCE_PATHS[2], "");
+                out.extend(white_balance_edits(facts, decimal));
             }
             if facts.is_negative() {
                 path(&mut out, "Cast removal", crate::negative::CAST_REMOVAL.path(), "");
@@ -233,15 +350,13 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
             if facts.exposure_offset_modified() {
                 out.push(Edit { title: "Exposure".into(), value: f.signed(facts.exposure_offset()), target: Target::Exposure });
             }
-            path(&mut out, "Auto exposure", "camera.auto_exposure", "");
-            path(&mut out, "Metering", "camera.auto_exposure_method", "");
+            path(&mut out, loose("camera.auto_exposure"), "camera.auto_exposure", "");
+            path(&mut out, loose("camera.auto_exposure_method"), "camera.auto_exposure_method", "");
             for control in state::PREP_TONE.iter().chain(state::PREP_COLOR).chain(state::PREP_DETAIL) {
                 append(&mut out, control, None, facts, &f);
             }
             if facts.is_raw {
-                if facts.lens_supported {
-                    path(&mut out, "Lens corrections", state::LENS_CORRECTION, "");
-                }
+                out.extend(lens_edits(facts));
             } else {
                 for input in INPUT_PATHS {
                     path(&mut out, &format!("Input {}", words(input)), input, "");
@@ -257,21 +372,21 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
             for &section in sections {
                 match section {
                     Section::Camera => {
-                        path(&mut out, "Exposure compensation", "camera.exposure_compensation_ev", "");
+                        path(&mut out, loose("camera.exposure_compensation_ev"), "camera.exposure_compensation_ev", "");
                         let format = state::FILM_FORMAT.path();
                         if facts.is_modified(format) {
                             let mm = json::number(facts.value(format));
                             let value = state::film_format(mm).map_or_else(|| format!("{} mm", f.number(mm)), |i| state::FILM_FORMATS[i].0.to_string());
-                            out.push(Edit { title: "Film format".into(), value, target: Target::FilmFormat });
+                            out.push(Edit { title: loose(format).into(), value, target: Target::FilmFormat });
                         }
-                        path(&mut out, "Lens blur (µm)", "camera.lens_blur_um", "");
+                        path(&mut out, loose("camera.lens_blur_um"), "camera.lens_blur_um", "");
                         if facts.is_modified(state::ColorFilter::PATH) {
                             let value = facts.chosen_color_filter().map_or_else(|| "None".into(), |f| f.name.clone());
-                            out.push(Edit { title: "Color filter".into(), value, target: Target::Param(state::ColorFilter::PATH) });
+                            out.push(Edit { title: loose(state::ColorFilter::PATH).into(), value, target: Target::Param(state::ColorFilter::PATH) });
                         }
                     }
-                    Section::Film => path(&mut out, "Film development", FILM_DEVELOPMENT, " min"),
-                    Section::Print if facts.scan_tab => path(&mut out, "Print development", PRINT_DEVELOPMENT, " min"),
+                    Section::Film => path(&mut out, loose(FILM_DEVELOPMENT), FILM_DEVELOPMENT, " min"),
+                    Section::Print if facts.scan_tab => path(&mut out, loose(PRINT_DEVELOPMENT), PRINT_DEVELOPMENT, " min"),
                     Section::Print => {
                         if state::lab_scan_active(&facts.state().params) {
                             let bw = facts.film_is_bw();
@@ -282,9 +397,9 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
                             }
                         } else {
                             if scan_film_modified(facts) {
-                                out.push(Edit { title: "Scan film directly".into(), value: on_off(json::boolean(facts.value("io.scan_film"))), target: Target::ScanFilm });
+                                out.push(Edit { title: loose("io.scan_film").into(), value: on_off(json::boolean(facts.value("io.scan_film"))), target: Target::ScanFilm });
                             }
-                            path(&mut out, "Print development", PRINT_DEVELOPMENT, " min");
+                            path(&mut out, loose(PRINT_DEVELOPMENT), PRINT_DEVELOPMENT, " min");
                         }
                     }
                     Section::Scan => {
@@ -298,7 +413,7 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
                                 }
                             }
                             if scan_film_modified(facts) {
-                                out.push(Edit { title: "Scan film directly".into(), value: on_off(json::boolean(facts.value("io.scan_film"))), target: Target::ScanFilm });
+                                out.push(Edit { title: loose("io.scan_film").into(), value: on_off(json::boolean(facts.value("io.scan_film"))), target: Target::ScanFilm });
                             }
                         }
                         if facts.preview_space() != COLOR_SPACES[0] {

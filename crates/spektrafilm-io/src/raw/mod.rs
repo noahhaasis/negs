@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use spektrafilm_math::image::ImageBuf;
 
 use crate::RawWhiteBalance;
+use crate::lens::Support as LensSupport;
 
 mod dng;
 pub use dng::is_dng;
@@ -60,13 +61,87 @@ impl FromStr for RawDecoderPreference {
     }
 }
 
-/// The lens corrections the camera maker recorded in the RAW (distortion and
-/// vignetting), applied by the decoder where it supports the file. Off keeps
-/// the lens's own projection; see docs/lens-corrections-plan.md.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Lens corrections (distortion, colour fringing and vignetting): what the
+/// camera recorded in the RAW, else the lensfun database's for the lens, else
+/// Apple's where it decodes the file and has them. Off keeps the lens's own
+/// projection; see docs/lens-corrections-plan.md.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LensCorrection {
-    #[serde(default)]
     pub enabled: bool,
+    /// Whether the database may be used, and Negs's corrections go before
+    /// Apple's. Off for edits from before there was one: many are `enabled`
+    /// for a photograph nothing could correct, or have Apple's correction, and
+    /// must keep their look. For the same reason a DNG's `OpcodeList2`
+    /// vignetting is read only with it on.
+    pub database: bool,
+    /// The database's lens to correct for instead of the one the file names,
+    /// by the name [`crate::lens::database::choices`] gives it; empty for the
+    /// file's own.
+    pub lens: LensName,
+    /// For a chosen lens, what the photograph was made at where the file
+    /// doesn't say (a lens without contacts): the focal length in mm, which
+    /// only a zoom needs, and the f-number, which vignetting needs. 0: not
+    /// said.
+    pub focal: f32,
+    pub aperture: f32,
+    /// How much of each correction, in percent of what was measured.
+    pub distortion: f32,
+    pub vignetting: f32,
+}
+
+impl Default for LensCorrection {
+    fn default() -> Self {
+        Self { enabled: false, database: false, ..Self::ON }
+    }
+}
+
+impl LensCorrection {
+    /// Every correction there is, for the lens the file names.
+    pub const ON: Self =
+        Self { enabled: true, database: true, lens: LensName(""), focal: 0.0, aperture: 0.0, distortion: 100.0, vignetting: 100.0 };
+
+    /// The lens picked by hand. It needs the database.
+    pub fn chosen(&self) -> Option<&'static str> {
+        (self.database && !self.lens.0.is_empty()).then_some(self.lens.0)
+    }
+
+    /// Whether these settings apply `profile`.
+    pub fn applies(self, profile: &crate::lens::Profile) -> bool {
+        self.enabled && (self.database || profile.source != crate::lens::Source::Lensfun)
+    }
+}
+
+/// A lens's name in [`LensCorrection`]. The settings are copied freely, so the
+/// few names a run meets are kept for good.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LensName(&'static str);
+
+impl From<&str> for LensName {
+    fn from(name: &str) -> Self {
+        static NAMES: std::sync::Mutex<std::collections::BTreeSet<&'static str>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        if name.is_empty() {
+            return Self("");
+        }
+        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        Self(names.get(name).copied().unwrap_or_else(|| {
+            let kept: &'static str = Box::leak(name.into());
+            names.insert(kept);
+            kept
+        }))
+    }
+}
+
+impl Serialize for LensName {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for LensName {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        Ok(Self::from(&*String::deserialize(from)?))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -122,9 +197,9 @@ pub struct RawImage {
     /// The size of the whole read, upright as `image`, when this is a reduced
     /// one ([`RawDecodeOptions::max_long_side`]); None when it is the whole.
     pub reduced_from: Option<(u32, u32)>,
-    /// The decoder can apply [`LensCorrection`] to this file, whether or not
-    /// it was requested.
-    pub lens_correction_supported: bool,
+    /// What [`LensCorrection`] can use for this file, whether or not it was
+    /// requested.
+    pub lens_support: LensSupport,
     /// Actual Apple decoder identifier, including the DNG suffix where used.
     pub decoder_version: Option<String>,
     /// Whether `image` can be re-balanced across white balances without re-decoding.
@@ -151,7 +226,7 @@ impl RawDecoder for RawlerDecoder {
         Ok(RawImage {
             image: raw.image,
             reduced_from: None,
-            lens_correction_supported: raw.lens.is_some(),
+            lens_support: raw.lens,
             decoder_version: raw.libraw,
             wb_base: raw.wb_base,
         })
@@ -163,7 +238,7 @@ pub struct DecodedRaw {
     /// As [`RawImage::reduced_from`].
     pub reduced_from: Option<(u32, u32)>,
     pub decoder: &'static str,
-    pub lens_correction_supported: bool,
+    pub lens_support: LensSupport,
     pub decoder_version: Option<String>,
     pub wb_base: crate::RawWbBase,
 }
@@ -179,7 +254,7 @@ impl DecodedRaw {
                 Some(v) if decoder.name() == "rawler" && v.starts_with(crate::libraw::VERSION_PREFIX) => crate::libraw::NAME,
                 _ => decoder.name(),
             },
-            lens_correction_supported: raw.lens_correction_supported,
+            lens_support: raw.lens_support,
             decoder_version: raw.decoder_version,
             wb_base: raw.wb_base,
         }
@@ -267,7 +342,7 @@ pub fn decode_raw(
         {
             let unpacker = if preference == RawDecoderPreference::LibRaw { crate::Unpacker::LibRaw } else { crate::Unpacker::LibRawOnly };
             let raw = crate::load_raw_rawler_with_deferred(path, options.apply_orientation, options.white_balance, options.lens_correction, unpacker, options.defer_wb_adjustment)?;
-            let raw = RawImage { image: raw.image, reduced_from: None, lens_correction_supported: false, decoder_version: raw.libraw, wb_base: raw.wb_base };
+            let raw = RawImage { image: raw.image, reduced_from: None, lens_support: raw.lens, decoder_version: raw.libraw, wb_base: raw.wb_base };
             return Ok(DecodedRaw::new(raw, &RawlerDecoder));
         }
         #[cfg(not(all(feature = "libraw", not(target_arch = "wasm32"))))]
@@ -276,6 +351,27 @@ pub fn decode_raw(
     RawlerDecoder
         .decode(path, options)
         .map(|raw| DecodedRaw::new(raw, &RawlerDecoder))
+}
+
+/// Whether [`decode_first_view`] can develop anything here.
+pub const fn has_first_view() -> bool {
+    prefers_apple_raw()
+}
+
+/// A quick stand-in for [`decode_raw`]'s whole develop, for a photograph's
+/// first view only and never for anything kept or exported: Apple RAW 8 with
+/// its noise reduction, ~0.4 s where RAW 9 takes over 2 (24 MP, M1 Pro). An
+/// error where it would save nothing: files `decode_raw` doesn't develop
+/// with RAW 9, and other platforms.
+pub fn decode_first_view(path: &Path, options: RawDecodeOptions) -> Result<DecodedRaw> {
+    options.white_balance.validate()?;
+    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    return apple::decode_first_view(path, options).map(|raw| DecodedRaw::new(raw, &AppleRawDecoder));
+    #[cfg(not(all(target_os = "macos", feature = "apple-raw")))]
+    {
+        let _ = path;
+        Err(UnsupportedRaw("Only Apple RAW 9 has a quicker first view".into()).into())
+    }
 }
 
 #[cfg(test)]
@@ -301,7 +397,7 @@ mod tests {
                 _ => Ok(RawImage {
                     image: ImageBuf::new(1, 1),
                     reduced_from: None,
-                    lens_correction_supported: false,
+                    lens_support: LensSupport::None,
                     decoder_version: None,
                     wb_base: crate::RawWbBase::Fixed,
                 }),
@@ -463,7 +559,110 @@ mod tests {
         Ok(())
     }
 
-    /// Apple corrects within the same extent, so a crop keeps its size. A
+    /// Negs's correction in Apple's render is the one everything else gets,
+    /// less what Apple corrects unasked: RAW 9 the colour fringes, and for
+    /// some files the vignetting.
+    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[test]
+    fn apple_raw_corrects_the_lens_as_negs_does() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/sample/DSC_6028.dng");
+        if !path.is_file() {
+            return Ok(());
+        }
+        let fringing = crate::lens::tests::calibrated();
+        for major in [8, 9] {
+            let unoriented = RawDecodeOptions { apply_orientation: false, ..Default::default() };
+            let Ok(plain) = apple::AppleRawVersion(major).decode(&path, unoriented) else { continue };
+            let turn = crate::raw_exif_orientation(&rawler::rawsource::RawSource::new(&path)?, &Default::default());
+            // Without fringes to fill the frame for, RAW 9's would be a hair
+            // larger; it keeps the size other decoders give, so it is asked
+            // for a lens without any.
+            let lens = if major == 9 { fringing.clone().monochrome() } else { fringing.clone() };
+            let expected = [lens.clone(), lens.clone().without_vignetting()].map(|lens| {
+                let mut image = plain.image.clone();
+                crate::lens::apply(&mut image, &lens, None);
+                image
+            });
+            for apply_orientation in [false, true] {
+                let options = RawDecodeOptions { apply_orientation, lens_correction: LensCorrection::ON, ..Default::default() };
+                let got = apple::decode_with(major, &path, options, &mut Default::default(), true, Some(lens.clone()), false)?;
+                assert_eq!(got.lens_support, LensSupport::of(Some(&lens)));
+                let furthest = expected.clone().map(|image| {
+                    let image = if apply_orientation { image.oriented(turn) } else { image };
+                    assert_eq!((image.width, image.height), (got.image.width, got.image.height));
+                    image.data.iter().zip(&got.image.data).map(|(a, b)| (*a as f64 - *b as f64).abs()).fold(0.0, f64::max)
+                });
+                eprintln!("RAW {major}, oriented {apply_orientation}: furthest {furthest:?}");
+                assert!(furthest[0].min(furthest[1]) < 5e-3, "RAW {major}: {furthest:?}");
+            }
+            if major == 9 {
+                let options = RawDecodeOptions { apply_orientation: false, lens_correction: LensCorrection::ON, ..Default::default() };
+                let decode = |lens: &crate::lens::Profile| apple::decode_with(9, &path, options, &mut Default::default(), true, Some(lens.clone()), false);
+                let (with, without) = (decode(&fringing)?.image, decode(&lens)?.image);
+                let apart = with.data.iter().zip(&without.data).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / with.data.len() as f64;
+                eprintln!("RAW 9, with fringes to correct and without: {apart:.2e} apart");
+                assert!(apart < 2e-3, "RAW 9 corrected the fringes twice: {apart}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lens_settings_from_before_the_choice_read_as_they_were() {
+        let read = |json: &str| serde_json::from_str::<LensCorrection>(json).unwrap();
+        assert_eq!(read("{}"), LensCorrection::default());
+        assert_eq!(read(r#"{"enabled": true, "database": true}"#), LensCorrection::ON);
+        let old = read(r#"{"enabled": true}"#);
+        assert!(old.enabled && !old.database && old.distortion == 100.0 && old.vignetting == 100.0);
+        let chosen = LensCorrection { lens: "Some 28mm f/2".into(), aperture: 2.0, vignetting: 120.0, ..LensCorrection::ON };
+        assert_eq!(read(&serde_json::to_string(&chosen).unwrap()), chosen);
+        assert_eq!(chosen.chosen(), Some("Some 28mm f/2"));
+        assert_eq!(LensCorrection { database: false, ..chosen }.chosen(), None);
+    }
+
+    /// A lens picked by hand brightens the corners as much from Apple's
+    /// decoder as from rawler's, whatever vignetting Apple corrects unasked,
+    /// and a file read again with other amounts shows them.
+    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[test]
+    #[ignore = "requires a full-frame RAW at a focal length around 28 mm or 85 mm: set SPEKTRAFILM_RAW_TEST_FILE"]
+    fn a_picked_lens_corrects_apple_raw() -> Result<()> {
+        let path = std::env::var_os("SPEKTRAFILM_RAW_TEST_FILE").context("SPEKTRAFILM_RAW_TEST_FILE is required")?;
+        let path = Path::new(&path);
+        crate::lens::database::use_data_folder(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"));
+        let mut lenses = crate::lens::database::choices(path, 0.0, 0.0);
+        lenses.retain(|l| l.vignetting.is_some() && l.distortion.is_some());
+        lenses.sort_by(|a, b| a.unlike.total_cmp(&b.unlike));
+        let lens = lenses.first().context("no lens")?;
+        let darker = lens.vignetting.unwrap();
+        // The corners' light against the middle's, in stops, for a decoder.
+        let corners = |correction: LensCorrection| -> Result<f64> {
+            let image = AppleRawDecoder.decode(path, RawDecodeOptions { lens_correction: correction, max_long_side: 1200, ..Default::default() })?.image;
+            let (w, h) = (image.width as usize, image.height as usize);
+            let mean = |x0: usize, y0: usize| {
+                let side = w.min(h) / 24;
+                (y0..y0 + side).flat_map(|y| (x0..x0 + side).map(move |x| (x, y))).map(|(x, y)| image.data[(y * w + x) * 3 + 1] as f64).sum::<f64>()
+            };
+            let side = w.min(h) / 24;
+            Ok([(0, 0), (w - side, 0), (0, h - side), (w - side, h - side)].map(|(x, y)| (mean(x, y) / mean((w - side) / 2, (h - side) / 2)).log2()).iter().sum::<f64>() / 4.0)
+        };
+        let picked = LensCorrection { lens: lens.name.as_str().into(), distortion: 0.0, ..LensCorrection::ON };
+        let bare = corners(LensCorrection { vignetting: 0.0, ..picked })?;
+        for (vignetting, times) in [(100.0, 1.0), (50.0, 0.5), (0.0, 0.0), (100.0, 1.0)] {
+            let lifted = corners(LensCorrection { vignetting, ..picked })? - bare;
+            eprintln!("{} at {vignetting}%: corners {lifted:.2} stops brighter, measured {darker:.2} at the very corner", lens.name);
+            assert!(lifted > darker * times * 0.8 - 0.05 && lifted < darker * times + 0.1);
+        }
+        // Back to the file's own, and what Apple does unasked by amount.
+        let own = corners(LensCorrection { vignetting: 0.0, ..LensCorrection::ON })?;
+        let shares = [50.0, 100.0, 200.0].map(|vignetting| corners(LensCorrection { vignetting, ..LensCorrection::ON }).unwrap() - own);
+        let off = corners(LensCorrection { enabled: false, ..LensCorrection::ON })? - own;
+        eprintln!("the file's own at 50, 100, 200%: {shares:.2?} stops; switched off {off:.2}");
+        assert!((shares[0] * 2.0 - shares[1]).abs() < 0.05 && (shares[2] - shares[1] * 2.0).abs() < 0.1);
+        Ok(())
+    }
+
+    /// Any lens correction keeps the extent, so a crop keeps its size. A
     /// file without correction data is unchanged by the request.
     #[cfg(all(target_os = "macos", feature = "apple-raw"))]
     #[test]
@@ -472,20 +671,15 @@ mod tests {
         let path = std::env::var_os("SPEKTRAFILM_RAW_TEST_FILE")
             .context("SPEKTRAFILM_RAW_TEST_FILE is required")?;
         let path = Path::new(&path);
-        let off = AppleRawDecoder.decode(path, RawDecodeOptions::default())?;
-        let on = AppleRawDecoder.decode(
-            path,
-            RawDecodeOptions {
-                lens_correction: LensCorrection { enabled: true },
-                ..Default::default()
-            },
-        )?;
-        assert_eq!(off.lens_correction_supported, on.lens_correction_supported);
+        let decode = |lens_correction| AppleRawDecoder.decode(path, RawDecodeOptions { lens_correction, ..Default::default() });
+        let off = decode(LensCorrection { enabled: false, ..LensCorrection::ON })?;
+        let on = decode(LensCorrection::ON)?;
+        assert_eq!(off.lens_support, on.lens_support);
         assert_eq!(
             (off.image.width, off.image.height),
             (on.image.width, on.image.height)
         );
-        assert_eq!(off.image.data != on.image.data, on.lens_correction_supported);
+        assert_eq!(off.image.data != on.image.data, on.lens_support.any());
         Ok(())
     }
 
@@ -522,7 +716,7 @@ mod tests {
         let path = std::env::var_os("SPEKTRAFILM_RAW_TEST_FILE")
             .context("SPEKTRAFILM_RAW_TEST_FILE is required")?;
         let path = Path::new(&path);
-        for lens_correction in [LensCorrection { enabled: false }, LensCorrection { enabled: true }] {
+        for lens_correction in [LensCorrection::default(), LensCorrection::ON] {
             let whole = AppleRawDecoder.decode(path, RawDecodeOptions { lens_correction, ..Default::default() })?;
             let full = &whole.image;
             assert!(whole.reduced_from.is_none());
@@ -530,7 +724,7 @@ mod tests {
                 path,
                 RawDecodeOptions { lens_correction, max_long_side: 1200, ..Default::default() },
             )?;
-            assert_eq!(reduced.lens_correction_supported, whole.lens_correction_supported);
+            assert_eq!(reduced.lens_support, whole.lens_support);
             let small = &reduced.image;
             if reduced.reduced_from.is_none() {
                 // Files Negs lens-corrects itself (Apple unsupported, Negs profile present)
@@ -592,7 +786,7 @@ mod tests {
         for path in std::env::split_paths(&paths) {
             for options in [
                 RawDecodeOptions::default(),
-                RawDecodeOptions { lens_correction: LensCorrection { enabled: true }, max_long_side: 1200, ..Default::default() },
+                RawDecodeOptions { lens_correction: LensCorrection::ON, max_long_side: 1200, ..Default::default() },
             ] {
                 let started = std::time::Instant::now();
                 let tried = decode_compatible(&[&apple::AppleRawVersion(9), &apple::AppleRawVersion(8)], &path, options)?;
@@ -604,7 +798,7 @@ mod tests {
                 assert_eq!((chosen.image.width, chosen.image.height), (tried.image.width, tried.image.height));
                 assert!(chosen.image.data == tried.image.data, "{}", path.display());
                 assert_eq!(chosen.reduced_from, tried.reduced_from);
-                assert_eq!(chosen.lens_correction_supported, tried.lens_correction_supported);
+                assert_eq!(chosen.lens_support, tried.lens_support);
             }
         }
         Ok(())
@@ -635,7 +829,7 @@ mod tests {
                     mode: crate::RawWhiteBalanceMode::Daylight,
                     ..Default::default()
                 },
-                lens_correction: LensCorrection { enabled: true },
+                lens_correction: LensCorrection::ON,
                 ..Default::default()
             },
             RawDecodeOptions { apply_orientation: false, ..Default::default() },
@@ -654,7 +848,7 @@ mod tests {
             assert_eq!((got.image.width, got.image.height), (want.image.width, want.image.height), "case {i}");
             assert_eq!(got.image.data, want.image.data, "case {i} pixel mismatch with cached CIRAWFilter");
             assert_eq!(got.reduced_from, want.reduced_from, "case {i}");
-            assert_eq!(got.lens_correction_supported, want.lens_correction_supported, "case {i}");
+            assert_eq!(got.lens_support, want.lens_support, "case {i}");
             if i == 2 {
                 let _ = AppleRawDecoder.decode(
                     &photo_b,

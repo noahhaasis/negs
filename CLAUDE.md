@@ -16,7 +16,10 @@ variables for both sides.
   `dist/negs-macos`, which may be the app Noah is running. The SwiftUI app
   that `macos/` held is retired; it is in git history before its removal.
 - GPUI app tests: `cargo test --release --manifest-path app/Cargo.toml`
-  (`-p negs-app` for the shared model).
+  (`-p negs-app` for the shared model, `-p negs-sheet` for contact sheets).
+  Avoid running Cargo directly on `crates/negs-app/Cargo.toml` or
+  `crates/negs-sheet/Cargo.toml`: both are standalone workspaces and compile
+  separate multi-GB `target/` directories instead of reusing `app/target`.
 - Rust tests: run the crate or test you touched
   (`cargo test --release -p spektrafilm-core --test prep`) before the whole
   workspace (`cargo test --release --workspace --exclude spektrafilm-wasm`).
@@ -26,12 +29,19 @@ variables for both sides.
   (`scripts/seed_worktree_build.sh --install`), so only the workspace crates
   build. Don't point a worktree's `--target-dir` at the main checkout: shared
   build directories serialise sessions and rebuild each other's crates.
+- **Worktree & build storage hygiene:** Each worktree accumulates 20–30 GB of
+  Rust build outputs once compiled. Remove a worktree under
+  `.claude/worktrees/<name>` (`git worktree remove <path>`) as soon as its
+  branch is merged or abandoned. To reclaim stale incremental caches, Cargo
+  artifacts, and merged `.claude/worktrees/*` safely in one step, run
+  `python3 scripts/cleanup_storage.py --apply --sweep 7 --worktrees` (omit
+  `--apply` for a dry run).
 
 # Windows PC
 
 All Windows work happens in `C:\Users\Noah\Projects\negs`, which stays on
 main. `C:\Users\Noah\.negs\build-main.cmd` pulls GitHub's main and builds it:
-the app is `C:\Users\Noah\Projects\negs\windows\target\release\Negs.exe`. A
+the app is `C:\Users\Noah\Projects\negs\app\target\release\Negs.exe`. A
 branch gets a worktree under `negs\worktrees\<name>` with
 `C:\Users\Noah\.negs\wt.cmd <name> <mac-branch> [build]`; remove it when done.
 Don't clone the repo into `.negs` or make other `Projects\negs-*` folders.

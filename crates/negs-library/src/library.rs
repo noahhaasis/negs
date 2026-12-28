@@ -11,13 +11,14 @@
 //! second after the last edit, on leaving the photograph and at quit.
 
 use crate::delete::{Bin, DeletePlan};
-use crate::edits::{decode_edits, encode_edits, EditDefaults, EditGroup, EditState, SavedEdits};
+use crate::edits::{decode_edits, encode_edits, EditDefaults, EditGroup, EditState, RememberedLenses, SavedEdits, LENS_PATH};
+use crate::facts::Facts;
 use crate::filter::Filter;
 use crate::folder::{self, PhotoFile};
 use crate::item::{file_name, flag_text, items_of, rating_text, Item, Summary};
 use crate::json::Json;
+use crate::order::{Order, Taken};
 use crate::sidecar::{self, removing_variant, Flag, Patch, Sidecar, Tables, LATEST_DEFAULTS, SCHEMA};
-use crate::sort::{Facts, Sort, SortBy};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -242,9 +243,11 @@ impl Stamp {
 }
 
 /// Whether sidecars can be written in `folder` (a locked card, a
-/// read-only share can't).
+/// read-only share can't). Windows' read-only attribute on a folder doesn't
+/// stop writes inside it (Downloads often has it): there the write itself
+/// says so.
 pub fn can_write(folder: &Path) -> bool {
-    std::fs::metadata(folder).map(|m| !m.permissions().readonly()).unwrap_or(false)
+    std::fs::metadata(folder).map(|m| cfg!(windows) || !m.permissions().readonly()).unwrap_or(false)
 }
 
 /// A live directory follows additions on disk. An import remembers only
@@ -269,12 +272,8 @@ pub struct Library {
     listing_revision: u64,
     folders: BTreeSet<PathBuf>,
     collection: Option<Arc<BTreeSet<PathBuf>>>,
-    /// In the listing's order, for lookups.
+    /// Which of `files` the folders or the collection show, in order.
     visible: Vec<usize>,
-    sort: Sort,
-    /// `visible` in the chosen order, and each file's place in it. None
-    /// while that's the listing's own.
-    arranged: Option<(Vec<usize>, HashMap<usize, usize>)>,
     facts: Arc<HashMap<PathBuf, Facts>>,
     /// The listing `facts` were read for.
     facts_revision: u64,
@@ -283,12 +282,20 @@ pub struct Library {
     tables: Tables,
     defaults: EditDefaults,
     unedited_look: String,
+    /// Those of photographs that start with a lens picked by hand, by the
+    /// name of the one they were made with.
+    lens_looks: HashMap<String, String>,
     app: String,
     bin: Box<dyn Bin + Send>,
     pairing: bool,
     sidecars: bool,
     filter: Filter,
+    /// In `order`.
     files: Arc<[PhotoFile]>,
+    order: Order,
+    /// When each photograph was taken, with the listing it was read for
+    /// (`set_taken`). Kept over a listing, read again for a changed file.
+    taken: HashMap<PathBuf, (Stamp, Taken)>,
     /// Where each photograph is in `files`: the strip and grid look up
     /// every cell's file on each sync, which searching made quadratic.
     file_index: HashMap<PathBuf, usize>,
@@ -310,6 +317,9 @@ pub struct Library {
     ids: Ids,
 }
 
+/// Why edits without a film among them don't change a photograph that has none.
+const NO_FILM: &str = "Not changed: it has no film yet";
+
 impl Library {
     /// The library of `folder`, listed and its sidecars read.
     pub fn new(folder: impl Into<PathBuf>, config: Config) -> Result<Library, String> {
@@ -322,6 +332,7 @@ impl Library {
     }
 
     fn load(source: Source, config: Config) -> Result<Library, String> {
+        let order = if matches!(source, Source::Imports(_)) { Order::Folder } else { Order::Name };
         let tables = Tables::new(config.data);
         let defaults = EditDefaults::for_table(&*tables.latest()?);
         let unedited_look = crate::thumbnail::unedited_look(&defaults.new_photo_state(&EditState::empty()));
@@ -331,19 +342,20 @@ impl Library {
             folders: BTreeSet::new(),
             collection: None,
             visible: Vec::new(),
-            sort: Sort::default(),
-            arranged: None,
             facts: Arc::default(),
             facts_revision: 0,
             found: None,
             tables,
             defaults,
             unedited_look,
+            lens_looks: HashMap::new(),
             app: config.app,
             bin: config.bin,
             pairing: config.pairing,
             sidecars: config.sidecars,
             filter: Filter::default(),
+            order,
+            taken: HashMap::new(),
             files: Arc::default(),
             file_index: HashMap::new(),
             companions: Arc::default(),
@@ -392,65 +404,37 @@ impl Library {
         self.open_item().is_some_and(|i| self.item_order_key(i).is_some())
     }
 
-    /// An empty selection means All Photographs. Each subtree occupies a
-    /// contiguous range in the parent-sorted listing. Overlapping selections
-    /// contribute each original once, in the same order as All Photographs.
+    /// An empty selection means All Photographs. Overlapping folders show
+    /// each original once; one without photographs is dropped.
     pub fn set_folders(&mut self, mut folders: BTreeSet<PathBuf>) {
+        folders.retain(|dir| self.files.iter().any(|f| f.path.starts_with(dir)));
         self.collection = None;
-        self.visible.clear();
-        folders.retain(|dir| {
-            let start = self.files.partition_point(|f| f.path.parent() < Some(dir.as_path()));
-            let end = start + self.files[start..].partition_point(|f| f.path.starts_with(dir));
-            let first = self.visible.last().map_or(start, |last| start.max(last + 1));
-            self.visible.extend(first..end);
-            start < end
-        });
-        if folders.is_empty() {
-            self.visible.extend(0..self.files.len());
-        }
         self.folders = folders;
-        self.arrange();
+        self.show_scope();
     }
 
     /// A temporary collection uses the same ordering and filters as folders.
     pub fn set_collection(&mut self, paths: Arc<BTreeSet<PathBuf>>) {
         self.folders.clear();
-        self.visible = self.files.iter().enumerate().filter_map(|(i, f)| {
-            (paths.contains(&f.path) || self.companion(&f.path).is_some_and(|p| paths.contains(p))).then_some(i)
-        }).collect();
         self.collection = Some(paths);
-        self.arrange();
+        self.show_scope();
+    }
+
+    fn show_scope(&mut self) {
+        let shows = |f: &PhotoFile| match &self.collection {
+            Some(paths) => paths.contains(&f.path) || self.companion(&f.path).is_some_and(|p| paths.contains(p)),
+            None => self.folders.is_empty() || f.path.ancestors().skip(1).any(|dir| self.folders.contains(dir)),
+        };
+        self.visible = self.files.iter().enumerate().filter_map(|(i, f)| shows(f).then_some(i)).collect();
     }
 
     pub fn in_collection(&self) -> bool {
         self.collection.is_some()
     }
 
-    pub fn sort(&self) -> Sort {
-        self.sort
-    }
-
-    /// Choosing the same order again sorts by the ratings as they are now.
-    pub fn set_sort(&mut self, sort: Sort) {
-        self.sort = sort;
-        self.arrange();
-    }
-
-    /// Not after each rating: rating a run of photographs must not move
-    /// them from under the pointer.
-    fn arrange(&mut self) {
-        self.arranged = (self.sort != Sort::default()).then(|| {
-            let mut order = self.visible.clone();
-            let summaries = &self.summaries;
-            self.sort.arrange(&mut order, &self.files, &self.facts, |f| summaries.get(&Item::photo(&f.path)).map_or(0, |s| s.rating));
-            let places = order.iter().enumerate().map(|(place, &file)| (file, place)).collect();
-            (order, places)
-        });
-    }
-
-    /// Whether the order or the filter needs facts that weren't read yet.
+    /// Whether the filter needs facts that weren't read yet.
     pub fn wants_facts(&self) -> bool {
-        (self.sort.by == SortBy::Taken || self.filter.searches()) && !self.has_facts()
+        self.filter.searches() && !self.has_facts()
     }
 
     pub fn has_facts(&self) -> bool {
@@ -470,9 +454,6 @@ impl Library {
         self.facts = Arc::new(facts);
         self.facts_revision = revision;
         self.search();
-        if self.sort.by == SortBy::Taken {
-            self.arrange();
-        }
     }
 
     fn search(&mut self) {
@@ -498,7 +479,8 @@ impl Library {
         self.listing_revision
     }
 
-    /// All available originals, including those outside the selected folders.
+    /// The photographs, in `order`: all of them, outside the chosen folders
+    /// too.
     pub fn files(&self) -> &[PhotoFile] {
         &self.files
     }
@@ -506,7 +488,7 @@ impl Library {
     /// The photographs, each followed by its duplicates.
     pub fn items(&self) -> Vec<Item> {
         let mut items = Vec::with_capacity(self.item_count());
-        for &index in self.arranged.as_ref().map_or(&self.visible, |(order, _)| order) {
+        for &index in &self.visible {
             let file = &self.files[index];
             items.push(Item::photo(&file.path));
             for id in self.duplicates.get(&file.path).into_iter().flatten() {
@@ -532,10 +514,7 @@ impl Library {
     /// where `0` is the primary photograph and `1..` are its duplicates in
     /// order. `None` if `item` is not in the library.
     pub fn item_order_key(&self, item: &Item) -> Option<(usize, usize)> {
-        let mut file_index = self.visible_index(&item.photo)?;
-        if let Some((_, places)) = &self.arranged {
-            file_index = *places.get(&file_index)?;
-        }
+        let file_index = self.visible_index(&item.photo)?;
         match &item.variant {
             None => Some((file_index, 0)),
             Some(id) => {
@@ -558,8 +537,7 @@ impl Library {
     }
 
     /// The photograph's number on the roll (1-based, with a duplicate letter
-    /// suffix such as `7b`), as `compare::frame_number` counts `items()` in
-    /// the listing's order. Sorting doesn't renumber the roll.
+    /// suffix such as `7b`), as `compare::frame_number` counts `items()`.
     pub fn frame_number(&self, item: &Item) -> String {
         let Some(index) = self.visible_index(&item.photo) else {
             return String::new();
@@ -701,9 +679,35 @@ impl Library {
         self.defaults.new_photo_state(&EditState::empty())
     }
 
-    /// The cached look hash of `unedited_state()`, updated whenever defaults change.
-    pub fn unedited_look(&self) -> &str {
-        &self.unedited_look
+    /// [`Self::unedited_state`] of `photo`, with the lens picked for the one
+    /// it was made with.
+    pub fn unedited_state_of(&self, photo: &Path) -> EditState {
+        self.defaults.plain_state_of(photo)
+    }
+
+    /// [`Self::unedited_look`] of `photo`; None too until its lens's name is
+    /// known, when some lens is remembered. Reads no file.
+    pub fn unedited_look_of(&self, photo: &Path) -> Option<&str> {
+        let plain = self.unedited_look()?;
+        let Some(names) = self.defaults.lenses.names.filter(|_| !self.lens_looks.is_empty()) else { return Some(plain) };
+        let name = (names.known)(photo)?;
+        Some(name.and_then(|name| self.lens_looks.get(&name)).map_or(plain, String::as_str))
+    }
+
+    /// The lens the open photograph starts with is no longer the one for
+    /// every new photograph made with its lens: it is an edit of its own,
+    /// saved as one.
+    pub fn keep_lens_as_edit(&mut self) {
+        if let Some(open) = self.open.as_mut() {
+            open.opened.params.set_at(LENS_PATH, self.defaults.params.at(LENS_PATH).clone());
+        }
+    }
+
+    /// The cached look hash of `unedited_state()`, updated whenever defaults
+    /// change. None while new photographs have no film: without edits there
+    /// is nothing to develop, and the camera's own picture shows.
+    pub fn unedited_look(&self) -> Option<&str> {
+        (!self.defaults.without_film).then_some(self.unedited_look.as_str())
     }
 
     /// A RAW's camera JPEG, which goes with it.
@@ -727,6 +731,49 @@ impl Library {
 
     pub fn set_filter(&mut self, filter: Filter) {
         self.filter = filter;
+        self.search();
+    }
+
+    pub fn order(&self) -> Order {
+        self.order
+    }
+
+    /// Choosing one by rating again sorts by the ratings as they are now.
+    pub fn set_order(&mut self, order: Order) {
+        if order != self.order || order.by_rating() {
+            self.order = order;
+            self.arrange();
+        }
+    }
+
+    /// The photographs whose date is still to be read, for an order by date:
+    /// none by name.
+    pub fn undated(&self) -> Vec<PhotoFile> {
+        if !self.order.by_date() {
+            return Vec::new();
+        }
+        self.files.iter().filter(|f| self.taken.get(&f.path).is_none_or(|(stamp, _)| *stamp != Stamp::of(f))).cloned().collect()
+    }
+
+    /// The dates read for `undated`'s photographs.
+    pub fn set_taken(&mut self, dates: Vec<(PhotoFile, Taken)>) {
+        self.taken.extend(dates.into_iter().map(|(file, taken)| (file.path.clone(), (Stamp::of(&file), taken))));
+        self.arrange();
+    }
+
+    /// Puts `files` in `order`. Not after each rating: rating a run of
+    /// photographs must not move them from under the pointer.
+    fn arrange(&mut self) {
+        let mut files = self.files.to_vec();
+        let (taken, summaries) = (&self.taken, &self.summaries);
+        self.order.arrange(
+            &mut files,
+            |f| taken.get(&f.path).map(|(_, taken)| *taken),
+            |f| summaries.get(&Item::photo(&f.path)).map_or(0, |s| s.rating),
+        );
+        self.files = files.into();
+        self.file_index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+        self.show_scope();
         self.search();
     }
 
@@ -782,10 +829,16 @@ impl Library {
     /// open without edits of its own follows a new film or paper, without
     /// an undo step (`followNewPhotoStocks`): `open_changed` then.
     pub fn set_defaults(&mut self, defaults: EditDefaults) -> Outcome {
-        let stocks_changed = (defaults.new_photo_film.as_str(), defaults.new_photo_paper.as_str())
-            != (self.defaults.new_photo_film.as_str(), self.defaults.new_photo_paper.as_str());
+        let stocks = |d: &EditDefaults| (d.new_photo_film.clone(), d.new_photo_paper.clone(), d.without_film);
+        let stocks_changed = stocks(&defaults) != stocks(&self.defaults);
         self.defaults = defaults;
-        self.unedited_look = crate::thumbnail::unedited_look(&self.defaults.new_photo_state(&EditState::empty()));
+        let plain = self.defaults.new_photo_state(&EditState::empty());
+        self.unedited_look = crate::thumbnail::unedited_look(&plain);
+        self.lens_looks = self.defaults.lenses.by_name.iter().filter(|_| !self.defaults.lenses.is_empty()).map(|(name, lens)| {
+            let mut state = plain.clone();
+            RememberedLenses::put(lens, &mut state.params);
+            (name.clone(), crate::thumbnail::unedited_look(&state))
+        }).collect();
         let mut outcome = Outcome::default();
         if !stocks_changed {
             return outcome;
@@ -795,6 +848,7 @@ impl Library {
             let mut next = edits.clone();
             next.film = defaults.new_photo_film.clone();
             next.paper = defaults.new_photo_paper.clone();
+            next.undeveloped = defaults.without_film;
             next.params.set_at("io.scan_film", Json::Bool(defaults.films.get(&next.film).copied().unwrap_or(false)));
             next
         };
@@ -855,9 +909,11 @@ impl Library {
                 Ok(listing) => listing,
                 Err(error) => return Some(Err(error)),
             };
+            let known: HashMap<&Path, &PhotoFile> = files.iter().map(|f| (f.path.as_path(), f)).collect();
             let changed = failed
                 || matches!(&source, Source::Folder(dir) if read_only == can_write(dir))
-                || listing.photos.as_slice() != files.as_ref()
+                || listing.photos.len() != files.len()
+                || listing.photos.iter().any(|f| known.get(f.path.as_path()) != Some(&f))
                 || listing.companions != *companions
                 || sidecars && files.iter().any(|file| {
                     let stamp = listing.sidecars.get(&file.path).map(Stamp::of);
@@ -890,17 +946,12 @@ impl Library {
         self.failed = None;
         self.listing_revision += 1;
         self.files = listing.photos.into();
+        self.folders.retain(|dir| self.files.iter().any(|f| f.path.starts_with(dir)));
         self.companions = Arc::new(listing.companions);
-        if let Some(paths) = self.collection.take() {
-            self.set_collection(paths);
-        } else {
-            let folders = std::mem::take(&mut self.folders);
-            self.set_folders(folders);
-        }
-        self.file_index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
-        self.search();
         self.read_only = self.folder().is_some_and(|dir| !can_write(dir));
         let present: HashSet<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
+        self.taken.retain(|p, _| present.contains(p));
+        self.arrange();
         Arc::make_mut(&mut self.sidecar_files).retain(|p, _| present.contains(p));
         self.duplicates.retain(|p, _| present.contains(p));
         self.summaries.retain(|i, _| present.contains(&i.photo));
@@ -923,7 +974,7 @@ impl Library {
                 self.reload(&file.path);
             }
         }
-        if self.sort.by == SortBy::Rating {
+        if self.order.by_rating() {
             self.arrange();
         }
         if let Some(open) = &self.open {
@@ -1169,7 +1220,7 @@ impl Library {
                 }
                 restored
             }
-            _ => self.defaults.new_photo_state(previous),
+            _ => self.defaults.new_state_of(&item.photo, previous),
         };
         self.summaries.entry(item.clone()).or_insert(Summary {
             rating: restore.rating,
@@ -1392,14 +1443,14 @@ impl Library {
             return Some((open.state.user_edits(), self.open_edited()));
         }
         if !self.sidecars {
-            return Some((self.defaults.plain_state().user_edits(), false));
+            return Some((self.defaults.plain_state_of(&item.photo).user_edits(), false));
         }
         let restore = self.restore(&item.photo, item.variant.as_deref());
         if restore.problem.is_some() {
             return None;
         }
         match restore.edits {
-            None => Some((self.defaults.plain_state().user_edits(), false)),
+            None => Some((self.defaults.plain_state_of(&item.photo).user_edits(), false)),
             Some(saved) => Some((self.defaults.restored(&saved.state).user_edits(), true)),
         }
     }
@@ -1409,6 +1460,7 @@ impl Library {
     pub fn copy_edits(&mut self, item: &Item, groups: BTreeSet<EditGroup>) -> Outcome {
         let note = match self.user_edits_of(item) {
             None => Note { text: "Edits Not Copied".into(), detail: Some("Its .negs file can’t be read".into()), count: 1 },
+            Some((state, _)) if state.undeveloped => Note { text: "Edits Not Copied".into(), detail: Some("It has no film yet".into()), count: 1 },
             Some((state, edited)) => {
                 self.copied = Some(CopiedEdits { state, groups, edited });
                 Note { text: "Edits Copied".into(), detail: None, count: 1 }
@@ -1420,7 +1472,8 @@ impl Library {
     /// Paste Edits onto `items`, as one undo step.
     pub fn paste_edits(&mut self, items: &[Item]) -> Outcome {
         let Some(copied) = self.copied.clone() else { return Outcome::default() };
-        let from_unedited = (!copied.edited).then(|| copied.groups.clone());
+        // Onto a photograph without a film, a new photograph's is an edit.
+        let from_unedited = (!copied.edited && !self.defaults.without_film).then(|| copied.groups.clone());
         self.change_edits(items, "Paste Edits", "Edits Pasted", false, from_unedited, |_, target| EditGroup::merge(&copied.groups, &copied.state, target))
     }
 
@@ -1461,14 +1514,14 @@ impl Library {
             return Some(open.state.clone());
         }
         if !self.sidecars {
-            return Some(self.defaults.plain_state());
+            return Some(self.defaults.plain_state_of(&item.photo));
         }
         let restore = self.restore(&item.photo, item.variant.as_deref());
         if restore.problem.is_some() {
             return None;
         }
         Some(match restore.edits {
-            None => self.defaults.plain_state(),
+            None => self.defaults.plain_state_of(&item.photo),
             Some(saved) => self.defaults.restored(&saved.state),
         })
     }
@@ -1497,21 +1550,27 @@ impl Library {
             return outcome;
         }
         let open_item = self.open.as_ref().map(|o| o.item.clone());
+        let mut unsaved: Option<String> = None;
         if !self.sidecars {
             // Nothing is saved per photograph: only the open one changes.
             if let Some(open) = self.open.as_mut().filter(|o| items.contains(&o.item)) {
-                let next = if reset { self.defaults.new_photo_state(&open.state) } else { transform(&open.item, &open.state) };
-                open.state = next;
-                outcome.open_changed = true;
+                let next = if reset { self.defaults.new_state_of(&open.item.photo, &open.state) } else { transform(&open.item, &open.state) };
+                if reset || !next.undeveloped {
+                    open.state = next;
+                    outcome.open_changed = true;
+                } else {
+                    unsaved = Some(NO_FILM.into());
+                }
             }
-            let unsaved = items.iter().any(|i| Some(i) != open_item.as_ref()).then(|| "Not saved: Settings › Save ratings and edits is off".to_string());
+            if items.iter().any(|i| Some(i) != open_item.as_ref()) {
+                unsaved = Some("Not saved: Settings › Save ratings and edits is off".into());
+            }
             outcome.note = Some(Note { text: note.into(), detail: unsaved, count: items.len() });
             return outcome;
         }
         // The open photograph's own edits are in its sidecar before it's kept.
         let _ = self.save();
         let mut recorder = Recorder::default();
-        let mut unsaved: Option<String> = None;
         let cant = "Not saved: its .negs file can’t be changed";
         for item in items {
             let photo = item.photo.clone();
@@ -1537,12 +1596,17 @@ impl Library {
                     continue;
                 }
                 let pasted = transform(item, &open.state);
-                let cleared = from_unedited.as_ref().is_some_and(|g| self.defaults.holds_no_edits(&pasted, g));
+                // Only a film develops it.
+                if !reset && pasted.undeveloped {
+                    unsaved.get_or_insert(NO_FILM.into());
+                    continue;
+                }
+                let cleared = from_unedited.as_ref().is_some_and(|g| self.defaults.holds_no_edits(&photo, &pasted, g));
                 recorder.touch(&photo);
                 outcome.open_changed = true;
                 if reset || cleared {
                     // Without edits it shows what a new photograph does now.
-                    let next = self.defaults.new_photo_state(&open.state);
+                    let next = self.defaults.new_state_of(&photo, &open.state);
                     let patch = Patch { primary: open.variant_is_new || open.item.variant.is_none(), edits: Some(None), ..Patch::new(&open.variant, open.defaults_version, &self.app) };
                     let open = self.open.as_mut().expect("open");
                     open.state = next;
@@ -1596,11 +1660,15 @@ impl Library {
                 };
                 let base = match saved {
                     Some(saved) => self.defaults.restored(&saved.state),
-                    None => self.defaults.plain_state(),
+                    None => self.defaults.plain_state_of(&photo),
                 };
                 let pasted = transform(item, &base);
+                if pasted.undeveloped {
+                    unsaved.get_or_insert(NO_FILM.into());
+                    continue;
+                }
                 // Its match, if on, is solved again when it opens.
-                if !from_unedited.as_ref().is_some_and(|g| self.defaults.holds_no_edits(&pasted, g)) {
+                if !from_unedited.as_ref().is_some_and(|g| self.defaults.holds_no_edits(&photo, &pasted, g)) {
                     edits = Some(encode_edits(&pasted, false, &table));
                 }
             }

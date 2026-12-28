@@ -93,6 +93,9 @@ window.NEGS_I18N.dict = {
   "White balance": "白平衡",
   "Temperature (K)": "色温 (K)",
   "Tint": "色调",
+  "Lens corrections": "镜头校正",
+  "Corrects distortion, vignetting and colour fringing with the data the camera recorded for its lens.": "使用相机为镜头记录的数据，校正畸变、暗角和色边。",
+  "Corrects distortion, vignetting and colour fringing with the Lensfun database’s measurements of the {lens}.": "使用 Lensfun 数据库对 {lens} 的测量数据，校正畸变、暗角和色边。",
   "Brightness": "亮度",
   "Match camera brightness": "匹配相机亮度",
   "Match original brightness": "匹配原图亮度",
@@ -311,14 +314,81 @@ window.NEGS_I18N.dict = {
   "Name": "名称",
   "Preset link": "预设链接",
   "Copy link": "复制链接",
-  "Includes Lab settings only. Your photo, Prep adjustments, crop and border are not included.":
-    "只包含暗房设置。不包含照片、预处理调整、裁剪和边框",
   "Close": "关闭",
   "Download preset": "下载预设",
   "Shared preset": "收到的预设",
   "Try on a sample photo": "在示例照片上试用",
   "No photograph is included in this link.": "此链接不包含照片",
   "Continue to the editor": "继续进入编辑器",
+
+  // ---- 导出预设：选择要保存的内容（preset-ui.js、preset-edits.js）--------------------
+
+  "Save": "保存内容",
+  "Show {group}": "展开{group}",
+  "Tick at least one.": "请至少勾选一项。",
+  "Everything else, at its default": "其余设置用默认值",
+  "Crop, image size and retouching always stay with each photo.": "裁剪、图像尺寸和修图始终保留在各张照片上。",
+  "Film and paper": "胶片与相纸",
+  "White balance and metering": "白平衡与测光",
+  "Prep tone, color and detail": "预处理的影调、色彩与细节",
+  "{film} on {paper}": "{film}，放印于 {paper}",
+  "{film}, not printed": "{film}，不放印",
+  "not printed": "不放印",
+  "at default": "默认值",
+  "nothing set": "未调整",
+  "not on a negative": "负片扫描不适用",
+  "no border": "无边框",
+  "{n} changed": "改动 {n} 项",
+  "{ticked} of {n} changed": "改动 {n} 项，已选 {ticked} 项",
+  "On": "开启",
+  "white": "白色",
+  "black": "黑色",
+  "Film format": "胶片规格",
+  "Film development": "胶片显影",
+  "Minimum density": "最小密度",
+  "Grain size": "颗粒大小",
+  "Film glare": "胶片眩光",
+  "CAT16 adaptation": "CAT16 色适应",
+
+  // ---- 网页端没有控件的扫描仪设置（与桌面端同名）--------------------------------------
+
+  "Neutral": "中性",
+  "Cyan key": "青色校色键",
+  "Magenta key": "品红色校色键",
+  "Yellow key": "黄色校色键",
+  "Density key": "密度键",
+  "Midtone contrast": "中间调对比度",
+  "HyperTone": "HyperTone",
+  "Auto balance": "自动平衡",
+  "Scanner gamma": "扫描仪伽马",
+  "Scanner shoulder": "扫描仪肩部",
+  "Scanner toe": "扫描仪趾部",
+  "Scanner saturation": "扫描仪饱和度",
+  "Vibrance damping": "鲜艳度抑制",
+  "Skin protection": "肤色保护",
+  "Blue protection": "蓝色保护",
+  "Shadow desat": "阴影降饱和",
+  "Highlight desat": "高光降饱和",
+  "Film-stage saturation": "胶片阶段饱和度",
+  "Shadow tint": "阴影色调",
+  "Midtone tint": "中间调色调",
+  "Highlight tint": "高光色调",
+  "Scanner white": "扫描仪白场",
+  "Scanner black": "扫描仪黑场",
+
+  // ---- 收到的预设：包含什么，照片保留什么 ----------------------------------------------
+
+  "keeps the photo’s film": "保留照片原有的胶片",
+  "keeps the photo’s paper": "保留照片原有的相纸",
+  "film and paper": "胶片与相纸",
+  "film": "胶片",
+  "paper": "相纸",
+  "white balance": "白平衡",
+  "vignette": "暗角",
+  "border": "边框",
+  "{names} only": "仅{names}",
+  "{group} without {names}": "{group}（不含{names}）",
+  ", ": "、",
   "Enter a name.": "输入名称",
   "Use at most {n} characters.": "最多使用 {n} 个字符。",
   "A name can’t contain / \\ : * ? \" < > or |.": "名称不能包含 / \\ : * ? \" < > 或 |。",
@@ -423,8 +493,8 @@ window.NEGS_I18N.dict = {
   "Keep a look you like": "留住你喜欢的风格",
   "Save your settings as a preset to reuse them on other photos. Export it to share the look, or send it as a link.":
     "把你的设置保存为预设，即可在其他照片上复用。可以导出分享，或生成链接发送。",
-  "Open ⋯ → Export preset. Presets include Lab settings, not your photo, Prep adjustments, crop or border.":
-    "打开 ⋯ → 导出预设。预设包含暗房设置，不含照片、预处理调整、裁剪或边框。",
+  "Open ⋯ → Export preset and tick what to save. Crop, image size and retouching always stay with each photo.":
+    "打开 ⋯ → 导出预设，勾选要保存的内容。裁剪、图像尺寸和修图始终保留在各张照片上。",
 
   // ---- 引导提示与状态 ----------------------------------------------------------------
 
@@ -484,6 +554,7 @@ window.NEGS_I18N.dict = {
   "{what}: {message}": "{what}：{message}",
   "{what}: {message}.{note}": "{what}：{message}。{note}",
   "The RAW white balance couldn't be applied": "无法应用 RAW 白平衡",
+  "The lens corrections couldn't be changed": "无法更改镜头校正",
   "No reliable brightness match with these settings.": "当前设置下无法可靠地匹配亮度。",
   "The camera preview couldn’t be read.": "无法读取相机预览。",
   "The photograph couldn’t be read for matching.": "无法读取该照片以进行亮度匹配。",
@@ -749,12 +820,12 @@ window.NEGS_I18N.dict = {
   // ---- 边框样式提示（border.js）----------------------------------------------------
 
   "A plain mat around the photograph.": "照片周围的一圈素色卡纸。",
-  "A scanned 120 film frame with an irregular black edge.": "扫描的 120 胶片框，边缘呈不规则的黑色。",
+  "A 120 film frame with an irregular black edge.": "120 胶片框，边缘呈不规则的黑色。",
   "A mat with a thin line around the photograph.": "卡纸装裱，照片四周有一圈细线。",
   "A 35mm negative strip with the film’s edge print. Needs a 3:2 or 3:4 photograph.":
     "带边缘印字的 35mm 负片条。需要 3:2 或 3:4 的照片。",
-  "Solid is a plain mat; Keyline adds a thin line around the photograph; Film is a scanned 120 film frame; 35mm a negative strip with the film’s edge print.":
-    "纯色是素色卡纸；细线框在照片四周加一圈细线；胶片框是扫描的 120 胶片框；35mm 是带边缘印字的底片条。",
+  "Solid is a plain mat; Keyline adds a thin line around the photograph; Film is a 120 film frame; 35mm a negative strip with the film’s edge print.":
+    "纯色是素色卡纸；细线框在照片四周加一圈细线；胶片框是 120 胶片框；35mm 是带边缘印字的底片条。",
   "Frames the photograph in a mat or a film frame. The preview always shows it; Include in export decides whether files get it.":
     "用卡纸或胶片框装裱照片。预览始终显示边框；“包含在导出中”决定文件是否带上它。",
   "The mat’s width, in percent of the photograph’s long edge.": "卡纸的宽度，按照片长边的百分比。",

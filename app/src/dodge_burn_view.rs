@@ -23,7 +23,7 @@ use crate::retouch_view::{DRAG, LEAST_RING, Lie, REACH, in_hand, outline, stroke
 use crate::theme_gpui::GpuiTheme;
 use crate::widgets::baseline::row_nudge;
 use crate::widgets::controls::{GUTTER, ROW_HEIGHT, render_tick_box, render_word_button};
-use crate::widgets::slider::{SliderCallbacks, render_ink_slider};
+use crate::widgets::slider::{SliderCallbacks, TrackDrag, render_ink_slider, value_to_fraction};
 use crate::widgets::text_input::{InlineTextState, TextInputOutcome, parse_number};
 
 /// The pane's stops (`Stop::Retouch`), after Heal's.
@@ -177,8 +177,8 @@ impl Slide {
 #[derive(Default)]
 pub struct DodgeBurnState {
     drag: Option<Drag>,
-    /// A slider being dragged, and its track.
-    sliding: Option<(Slide, f32, f32)>,
+    /// A slider being pressed or dragged, and its track.
+    sliding: Option<(Slide, TrackDrag)>,
     tracks: [(f32, f32); 3],
     hovered: Option<Slide>,
     typing: Option<(Slide, InlineTextState)>,
@@ -192,6 +192,11 @@ pub struct DodgeBurnState {
 }
 
 impl DodgeBurnState {
+    /// The value being typed.
+    pub fn value_field(&mut self) -> Option<&mut InlineTextState> {
+        self.typing.as_mut().map(|(_, value)| value)
+    }
+
     pub fn sliding(&self) -> bool {
         self.sliding.is_some()
     }
@@ -375,12 +380,17 @@ pub fn press(app: &mut NegsApp, event: &MouseDownEvent, cx: &mut Context<NegsApp
 /// A slider's drag, or the photograph's. True while either drags.
 pub fn drag_move(app: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<NegsApp>) -> bool {
     app.dodge_burn.erasing = event.modifiers.alt;
-    if let Some((slide, left, width)) = app.dodge_burn.sliding {
+    if let Some((slide, drag)) = app.dodge_burn.sliding.as_mut() {
+        let slide = *slide;
         if event.dragging() {
-            let fraction = f64::from(((f32::from(event.position.x) - left) / width.max(1.0)).clamp(0.0, 1.0));
-            slide.set(app, (fraction * slide.steps()).round());
-            app.after_model_update(cx);
-            cx.notify();
+            if let Some((started, frac)) = drag.move_to(f32::from(event.position.x)) {
+                if started {
+                    app.model.begin_interaction();
+                }
+                slide.set(app, (f64::from(frac) * slide.steps()).round());
+                app.after_model_update(cx);
+                cx.notify();
+            }
         } else {
             end(app, cx);
         }
@@ -493,13 +503,20 @@ fn gripped(lie: &Lie, from: &Shape, grip: Grip, pressed: Point, p: Point) -> Sha
 
 /// The button came up: a stroke goes into its adjustment, a drag stays.
 pub fn end(app: &mut NegsApp, cx: &mut Context<NegsApp>) -> bool {
-    if let Some((slide, ..)) = app.dodge_burn.sliding.take() {
-        app.model.end_interaction(match slide {
-            Slide::Strength => "Change Strength",
-            Slide::Size => "",
-            Slide::Softness => "Change Softness",
-        });
-        app.model.prefs.save();
+    if let Some((slide, drag)) = app.dodge_burn.sliding.take() {
+        if drag.moved {
+            app.model.end_interaction(match slide {
+                Slide::Strength => "Change Strength",
+                Slide::Size => "",
+                Slide::Softness => "Change Softness",
+            });
+            app.model.prefs.save();
+            app.after_model_update(cx);
+        } else {
+            app.inspector.focus.mark_keyboard();
+        }
+        cx.notify();
+        return true;
     } else {
         match app.dodge_burn.drag.take() {
             Some(Drag::Paint { mut points, tail, erase }) => {
@@ -567,7 +584,9 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, cx: &mut Context<NegsApp>) -
         "space" => {
             if !app.retouch.space {
                 app.retouch.space = true;
+                cx.notify();
             }
+            return true;
         }
         _ => match typed {
             "," => app.model.step_burn_brush(false),
@@ -644,6 +663,8 @@ fn mask_picture(model: &Model, lie: &Lie) -> Option<(String, Bounds<Pixels>, Box
             }
         };
         let most = map.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+        let burn_rgb = crate::color_display::srgb_to_surface_f32([MASK_BURN.r, MASK_BURN.g, MASK_BURN.b]);
+        let dodge_rgb = crate::color_display::srgb_to_surface_f32([MASK_DODGE.r, MASK_DODGE.g, MASK_DODGE.b]);
         let mut bgra = vec![0u8; (nx * ny * 4) as usize];
         for y in 0..ny {
             for x in 0..nx {
@@ -654,10 +675,10 @@ fn mask_picture(model: &Model, lie: &Lie) -> Option<(String, Bounds<Pixels>, Box
                     continue;
                 }
                 let s = map[(py_ as u32 * w + px_ as u32) as usize];
-                let ink = if s >= 0.0 { MASK_BURN } else { MASK_DODGE };
+                let ink = if s >= 0.0 { burn_rgb } else { dodge_rgb };
                 let alpha = 0.6 * (s.abs() / most).min(1.0);
                 let o = ((y * nx + x) * 4) as usize;
-                bgra[o..o + 4].copy_from_slice(&[(ink.b * 255.0) as u8, (ink.g * 255.0) as u8, (ink.r * 255.0) as u8, (alpha * 255.0) as u8]);
+                bgra[o..o + 4].copy_from_slice(&[(ink[2] * 255.0) as u8, (ink[1] * 255.0) as u8, (ink[0] * 255.0) as u8, (alpha * 255.0) as u8]);
             }
         }
         crate::color_display::bgra_to_render_image(bgra, nx, ny)
@@ -686,13 +707,15 @@ pub fn paint(app: &NegsApp, hovered: bool, window: &mut Window, hitbox: &gpui::H
     let ring = on_photo && brush && !dragging && !shared.space && over_label.is_none() && grip.is_none() && !moving;
     let cursor = if moving || dragging {
         Some(CursorStyle::ClosedHand)
+    } else if painting {
+        Some(CursorStyle::None)
     } else if shared.space {
         Some(CursorStyle::OpenHand)
     } else if over_label.is_some() {
         Some(CursorStyle::PointingHand)
     } else if grip.is_some() {
         Some(CursorStyle::OpenHand)
-    } else if ring || painting {
+    } else if ring {
         Some(CursorStyle::None)
     } else if on_photo {
         Some(CursorStyle::Crosshair)
@@ -700,7 +723,7 @@ pub fn paint(app: &NegsApp, hovered: bool, window: &mut Window, hitbox: &gpui::H
         Some(CursorStyle::Arrow).filter(|_| app.canvas.hot.is_none())
     };
     if let Some(cursor) = cursor {
-        crate::retouch_view::set_cursor(cursor, hovered, window, hitbox);
+        crate::retouch_view::set_cursor(cursor, window, hitbox);
     }
     // Old masks go when the next frame paints.
     for image in state.drops.borrow_mut().drain(..) {
@@ -724,7 +747,7 @@ pub fn paint(app: &NegsApp, hovered: bool, window: &mut Window, hitbox: &gpui::H
                 *cached = Some((key, make()));
             }
             if let Some((_, image)) = cached.as_ref() {
-                let _ = window.paint_image(bounds, Corners::default(), image.clone(), 0, false);
+                let _ = window.paint_image(bounds, bounds, Corners::default(), image.clone(), 0, false);
             }
         }
         let show = pointer.is_some() || shared.keyed || state.sliding.is_some() || model.shows_mask();
@@ -856,7 +879,7 @@ fn type_value(app: &mut NegsApp, slide: Slide, window: &mut Window, cx: &mut Con
     let text = slide.text(&app.model);
     let mut state = InlineTextState::new(cx.focus_handle(), text.clone());
     state.begin(text, true);
-    window.focus(&state.focus_handle);
+    window.focus(&state.focus_handle, cx);
     app.dodge_burn.typing = Some((slide, state));
     cx.notify();
 }
@@ -867,7 +890,7 @@ fn value_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &
     match state.handle_key_event(event, cx) {
         TextInputOutcome::Commit(text) => {
             app.dodge_burn.typing = None;
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
             if let Some(value) = parse_number(&text) {
                 slide.typed(app, value);
                 app.after_model_update(cx);
@@ -875,7 +898,7 @@ fn value_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &
         }
         TextInputOutcome::Cancel => {
             app.dodge_burn.typing = None;
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
         }
         TextInputOutcome::Changed | TextInputOutcome::Handled => {}
         TextInputOutcome::Ignored => return,
@@ -922,11 +945,11 @@ pub fn activate(app: &mut NegsApp, part: u8, window: &mut Window, cx: &mut Conte
 fn how(model: &Model) -> &'static str {
     let tool = model.burn_tool();
     match (model.selected_adjustment().is_some(), tool) {
-        (true, Tool::Brush) if cfg!(target_os = "macos") => "Paint to add to it. Hold ⌥ to rub out. N starts a new one.",
-        (true, Tool::Brush) => "Paint to add to it. Hold Alt to rub out. N starts a new one.",
+        (true, Tool::Brush) if cfg!(target_os = "macos") => "Paint to add to it. Hold ⌥ to rub out, Space to pan. N starts a new one.",
+        (true, Tool::Brush) => "Paint to add to it. Hold Alt to rub out, Space to pan. N starts a new one.",
         (true, Tool::Gradient) => "The solid line is full strength, the dashed one nothing. Drag either.",
         (true, Tool::Ellipse) => "Drag the oval, its edge, or the knob above to turn it.",
-        (false, Tool::Brush) => "Paint on the photograph.",
+        (false, Tool::Brush) => "Paint on the photograph. Hold Space to pan.",
         (false, Tool::Gradient) => "Drag across the photograph, from full strength to nothing.",
         (false, Tool::Ellipse) => "Drag out an oval on the photograph, from its middle.",
     }
@@ -1134,20 +1157,39 @@ fn slider(app: &NegsApp, slide: Slide, usable: bool, theme: &GpuiTheme, window: 
         window,
         cx,
         SliderCallbacks {
-            on_bounds: Box::new(move |this: &mut NegsApp, _, b: Bounds<Pixels>| this.dodge_burn.tracks[slide.index()] = (f32::from(b.origin.x), f32::from(b.size.width))),
-            on_track_down: Box::new(move |this, _, _, event, window, cx| {
-                this.inspector.focus.focus(Stop::Retouch(slide.part()), window);
+            on_bounds: Box::new(move |this: &mut NegsApp, _, b: Bounds<Pixels>| {
+                let (left, width) = (f32::from(b.origin.x), f32::from(b.size.width));
+                this.dodge_burn.tracks[slide.index()] = (left, width);
+                if let Some((active, drag)) = this.dodge_burn.sliding.as_mut()
+                    && *active == slide
+                {
+                    drag.set_track(left, width);
+                }
+            }),
+            on_select: Box::new(move |this, _, window, cx| {
+                this.dodge_burn.typing = None;
+                this.inspector.focus.keyboard_to(Stop::Retouch(slide.part()), window, cx);
+                cx.notify();
+            }),
+            on_track_down: Box::new(move |this, _, sv, event, window, cx| {
                 this.dodge_burn.typing = None;
                 if event.click_count >= 2 {
                     slide.set(this, slide.default_place());
+                    this.after_model_update(cx);
                 } else {
+                    this.inspector.focus.focus(Stop::Retouch(slide.part()), window, cx);
                     let (left, width) = this.dodge_burn.tracks[slide.index()];
-                    this.dodge_burn.sliding = Some((slide, left, width));
-                    this.model.begin_interaction();
-                    let fraction = f64::from(((f32::from(event.position.x) - left) / width.max(1.0)).clamp(0.0, 1.0));
-                    slide.set(this, (fraction * slide.steps()).round());
+                    let press_x = f32::from(event.position.x);
+                    let frac = value_to_fraction(sv.value, sv.low, sv.high);
+                    let drag = TrackDrag::press(left, width, frac, press_x);
+                    if drag.moved {
+                        this.model.begin_interaction();
+                        let fraction = f64::from(drag.fraction_for_x(press_x));
+                        slide.set(this, (fraction * slide.steps()).round());
+                        this.after_model_update(cx);
+                    }
+                    this.dodge_burn.sliding = Some((slide, drag));
                 }
-                this.after_model_update(cx);
                 cx.notify();
             }),
             on_action: Box::new(move |this, _, action, _, cx| {
@@ -1159,11 +1201,7 @@ fn slider(app: &NegsApp, slide: Slide, usable: bool, theme: &GpuiTheme, window: 
             }),
             on_begin_edit: Box::new(move |this, _, _, window, cx| type_value(this, slide, window, cx)),
             on_edit_key: Box::new(|this, _, event, window, cx| value_key(this, event, window, cx)),
-            on_edit_focus: Box::new(|this, window, _| {
-                if let Some((_, state)) = &this.dodge_burn.typing {
-                    window.focus(&state.focus_handle);
-                }
-            }),
+            edit_field: Box::new(|this| this.dodge_burn.value_field()),
             on_hover: Box::new(move |this, _, inside, cx| {
                 if inside {
                     this.dodge_burn.hovered = Some(slide);

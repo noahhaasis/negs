@@ -193,8 +193,8 @@ fn downsample(rgba: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
 
 /// Gives every clear texel the colour of the nearest texel that shows.
 /// Sampling, mipmaps and blending all work in straight alpha, so a clear
-/// texel's colour leaks into its neighbours: `film.png` is white where it's
-/// clear, and drawn small its black edge got a light rim.
+/// texel's colour leaks into its neighbours: a PNG with white clear pixels
+/// would otherwise give its dark edge a light rim when drawn small.
 fn bleed_into_clear(rgba: &mut [u8], width: u32, height: u32) {
     let (w, h) = (width as usize, height as usize);
     let clear = |rgba: &[u8], i: usize| rgba[i * 4 + 3] == 0;
@@ -215,9 +215,8 @@ fn bleed_into_clear(rgba: &mut [u8], width: u32, height: u32) {
     }
 }
 
-/// The film frame and 35mm strips, decoded once off the UI thread.
+/// The 35mm strip textures, decoded off the UI thread.
 pub struct BorderTextures {
-    pub film: Option<Picture>,
     pub strips: Mutex<Vec<(String, crate::border::FilmFormat, Picture)>>,
     pub data: std::path::PathBuf,
 }
@@ -225,16 +224,7 @@ pub struct BorderTextures {
 static BORDERS: OnceLock<BorderTextures> = OnceLock::new();
 
 pub fn load_border_textures(data: &Path) {
-    let data = data.to_path_buf();
-    std::thread::spawn(move || {
-        let film = image::open(data.join("borders").join("film.png")).ok().map(|image| {
-            let image = image.to_rgba8();
-            let (w, h) = image.dimensions();
-            Picture::new_rgba_alpha(image.into_raw(), w, h)
-        });
-        let _ = BORDERS.set(BorderTextures { film, strips: Mutex::new(vec![]), data });
-        host::post(|model| model.dirty |= crate::model::dirty::CANVAS);
-    });
+    let _ = BORDERS.set(BorderTextures { strips: Mutex::new(vec![]), data: data.to_path_buf() });
 }
 
 pub fn borders() -> Option<&'static BorderTextures> {
@@ -307,33 +297,35 @@ impl Picture {
 mod tests {
     use super::*;
 
-    /// The film frame's clear middle is white in the file; after the bleed
-    /// it's the frame's near-black, and nothing that shows has changed.
+    /// Clear texels with white RGB take the nearest visible texel's colour,
+    /// while visible pixels stay unchanged.
     #[test]
     fn clear_texels_take_the_nearest_visible_colour() {
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let path = [manifest.join("../../data/borders/film.png"), manifest.join("../data/borders/film.png")]
-            .into_iter()
-            .find(|p| p.exists())
-            .expect("data/borders/film.png");
-        let original = image::open(path).unwrap().to_rgba8();
-        let (w, h) = original.dimensions();
-        let mut bled = original.clone().into_raw();
+        let (w, h) = (32u32, 24u32);
+        let mut original = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize * 4;
+                if x < 2 || x + 2 >= w || y < 2 || y + 2 >= h {
+                    original[i..i + 4].copy_from_slice(&[8, 10, 12, 255]);
+                } else {
+                    original[i + 3] = 0;
+                }
+            }
+        }
+        let mut bled = original.clone();
         bleed_into_clear(&mut bled, w, h);
-        let raw = original.as_raw();
-        let (mut clear, mut sum) = (0u64, 0u64);
-        for (before, after) in raw.chunks_exact(4).zip(bled.chunks_exact(4)) {
+        let mut clear = 0u64;
+        for (before, after) in original.chunks_exact(4).zip(bled.chunks_exact(4)) {
             assert_eq!(before[3], after[3]);
             if before[3] > 0 {
                 assert_eq!(before, after);
             } else {
-                // Dust specks in the scan are grey; nothing clear stays white.
-                assert!(after[..3] != [255; 3], "a clear texel kept its white");
+                assert_eq!(&after[..3], &[8, 10, 12]);
                 clear += 1;
-                sum += after[..3].iter().map(|&v| v as u64).sum::<u64>();
             }
         }
-        assert!(clear > 0 && sum / (3 * clear) < 32, "clear texels average {}", sum / (3 * clear));
+        assert!(clear > 0);
         let mut tiny = vec![255, 255, 255, 0, 10, 20, 30, 255, 255, 255, 255, 0];
         bleed_into_clear(&mut tiny, 3, 1);
         assert_eq!(tiny, [10, 20, 30, 0, 10, 20, 30, 255, 10, 20, 30, 0]);

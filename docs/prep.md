@@ -5,7 +5,7 @@ rawler fallback come from yosoyelchris's fork of Negs (branch `prep-raw-scopes`,
 commit `d2a144d`, based on `d3f06c7`). The shared Rust engine accepts the Prep
 parameters on every platform; macOS, Windows, Linux and the web expose the
 controls. Product spec: ticket 26. Linux implementation and validation:
-[Linux port results](linux-prep-port.md).
+[Linux port results](https://github.com/noahhaasis/negs/blob/ee591be6e31679323bac24cd9bdafb98f24c8142/docs/linux-prep-port.md).
 
 - **Prep / Lab / Output:** Prep sits immediately before Lab. Tone has Highlights,
   Shadows, Contrast, Lift and Gain; Color has Color Boost and Saturation; Detail
@@ -74,8 +74,10 @@ reads, bit for bit: the Prep settings, both exposures before it, the input
 decoding and the frame size. Lab edits that change none of those (print
 exposure, filters, grain, …) skip Prep entirely.
 
-Prep values are saved with the photograph's session and undo history. Film/Lab
-presets preserve the photograph's existing Prep, just as they preserve Post.
+Prep values are saved with the photograph's session and undo history. A preset
+keeps the photograph's Prep unless it was saved with the tone and colour sliders;
+then it replaces those eight, never the exposure
+([presets](presets-design.md#what-a-preset-carries)).
 Film-look LUT export excludes Prep because it is image-specific and spatial.
 
 ## Highlights
@@ -376,7 +378,7 @@ on its build machine: [validation results](prep-validation-2026-11-01.md).
 
 ## Open
 
-- **Linux release.** Linux's native Prep port is implemented, unreleased; see [results](linux-prep-port.md).
+- **Linux release.** Linux's native Prep port is implemented, unreleased; see [results](https://github.com/noahhaasis/negs/blob/ee591be6e31679323bac24cd9bdafb98f24c8142/docs/linux-prep-port.md).
 - **Highlights centring.** The range is −180…100 (the recovered extended recovery travel), so 0
   sits at 64 % of the track. Options: a piecewise mapping that centres 0, −100…100, or leave it.
 - **macOS tab-switch lag.** Already on main before Prep (Lab → Output ≈ 180 ms, back ≈ 305 ms; → Prep

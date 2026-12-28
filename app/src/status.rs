@@ -86,7 +86,7 @@ pub fn render_status_bar(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<Any
         };
         let text = format!(
             "Cropping · {} · {} × {} px",
-            session.aspect.title(),
+            session.saved(&app.model.prefs.crop_ratios).map_or(session.aspect.title(), |i| app.model.prefs.crop_ratios[i].name.as_str()),
             sz.0.round() as i64,
             sz.1.round() as i64
         );
@@ -129,9 +129,16 @@ pub fn render_status_bar(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<Any
             .text_color(theme.dim)
             .truncate()
             .child(format!(
-                "{} × {}",
+                "{} × {}{}",
                 sz.width.round() as u64,
-                sz.height.round() as u64
+                sz.height.round() as u64,
+                // Without a film: a RAW's embedded preview, or the file as it is.
+                match &app.model.source {
+                    Some(path) if app.model.shows_camera_picture() => {
+                        if negs_app::model::is_raw(path) { " · camera preview" } else { " · no film yet" }
+                    }
+                    _ => "",
+                }
             ))
             .into_any_element()
     } else {
@@ -349,7 +356,7 @@ fn status_tools(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
                 .child(
                     div()
                         .id("status-sample-menu-btn")
-                        .tooltip(crate::tooltip::tip("Sampler format, patch size, and skin-tone indicator", theme))
+                        .tooltip(crate::tooltip::tip("Sampler format, patch size, skin-tone indicator, and zones", theme))
                         .w(px(12.0))
                         .h(px(18.0))
                         .flex()

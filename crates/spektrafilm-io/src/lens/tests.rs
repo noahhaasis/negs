@@ -26,7 +26,100 @@ fn warp_body(planes: &[[f64; 6]], centre: (f64, f64)) -> Vec<u8> {
 }
 
 fn dng_profile(bytes: &[u8]) -> Profile {
-    Profile { source: Source::Dng, model: Model::Dng(dng::parse(bytes).unwrap()) }
+    Profile { source: Source::Dng, model: Model::Dng(dng::parse(bytes).unwrap()), amounts: Amounts::ALL, chosen: false }
+}
+
+/// A DNG's: each plane its own warp, off centre, and vignetting.
+pub(crate) fn warp_and_vignette() -> Profile {
+    let planes = [
+        [0.99, -0.05, 0.01, 0.0, 0.001, 0.0],
+        [0.99, -0.04, 0.01, 0.0, 0.0, 0.002],
+        [0.99, -0.03, 0.01, 0.0, 0.0, 0.0],
+    ];
+    let vignette = doubles(&[0.3, 0.1, 0.0, 0.0, 0.0, 0.5, 0.5]);
+    dng_profile(&opcode_list(&[(3, vignette), (1, warp_body(&planes, (0.48, 0.53)))]))
+}
+
+/// The database's, for a zoom at its wide end.
+pub(crate) fn calibrated() -> Profile {
+    Profile { source: Source::Lensfun, model: Model::Calibrated(database::tests::wide_zoom()), amounts: Amounts::ALL, chosen: false }
+}
+
+/// Distortion and vignetting each in the amount asked for, colour fringing
+/// always; all of both is the profile as it was, to the bit.
+#[test]
+fn a_profile_is_applied_in_part() {
+    let (w, h) = (6000.0, 4000.0);
+    let whole = calibrated();
+    let with = |distortion, vignetting| {
+        let set = LensCorrection { distortion, vignetting, ..LensCorrection::ON };
+        Profile { amounts: Amounts::of(set), ..whole.clone() }
+    };
+    let (all, none, half) = (with(100.0, 100.0), with(0.0, 0.0), with(50.0, 50.0));
+    assert!(matches!(Prepared::new(&all, w, h, None), Prepared::Calibrated { .. }));
+    assert!(none.warps() && !none.vignettes(), "the fringes are still corrected");
+    assert!(!none.clone().monochrome().warps());
+    let [all, none, half] = [&all, &none, &half].map(|p| Prepared::new(p, w, h, None));
+    for (x, y) in [(3000.5, 2000.5), (10.0, 20.0), (4321.0, 1234.0), (5990.0, 60.0)] {
+        assert!((half.gain(x, y).log2() * 2.0 - all.gain(x, y).log2()).abs() < 1e-9);
+        let (a, n, p) = (all.sources(x, y), none.sources(x, y), half.sources(x, y));
+        assert!((n[1].0 - x).abs() < 1e-9 && (n[1].1 - y).abs() < 1e-9, "green stays");
+        assert!((p[1].0 - (x + a[1].0) / 2.0).abs() < 1e-9);
+        for plane in [0, 2] {
+            assert!((n[plane].0 - x - (a[plane].0 - a[1].0)).abs() < 1e-9);
+            assert_eq!(p[plane], half.source(plane, x, y));
+        }
+    }
+    // What a file can't mean.
+    assert_eq!(with(f32::NAN, 900.0).amounts, Amounts { distortion: 1.0, vignetting: 2.0 });
+}
+
+/// The table the GPU corrects with against the model it was made from, all
+/// over the picture.
+#[test]
+fn a_table_is_the_profile() {
+    let sony = Profile {
+        source: Source::Sony,
+        model: Model::Radial(Radial {
+            knots_dist: vec![0.0, 0.3, 0.7, 1.0],
+            cor: [vec![1.0, 1.002, 0.99, 0.97], vec![1.0, 1.001, 0.991, 0.972], vec![1.0, 1.0, 0.992, 0.974]],
+            knots_vig: vec![0.0, 0.5, 1.0],
+            vig: vec![1.0, 0.9, 0.5],
+        }),
+        amounts: Amounts::ALL,
+        chosen: false,
+    };
+    let round = [[0.99, -0.05, 0.01, 0.0, 0.0, 0.0], [0.99, -0.04, 0.01, 0.0, 0.0, 0.0], [0.99, -0.03, 0.01, 0.0, 0.0, 0.0]];
+    let dng = dng_profile(&opcode_list(&[(1, warp_body(&round, (0.48, 0.53)))]));
+    let (w, h) = (6000usize, 4000usize);
+    let half = Amounts { distortion: 0.5, vignetting: 1.5 };
+    let partly = [Profile { amounts: half, ..sony.clone() }, Profile { amounts: half, ..dng.clone() }, Profile { amounts: half, ..calibrated() }];
+    for profile in [sony, dng, calibrated()].into_iter().chain(partly) {
+        let table = profile.table((w, h), None).unwrap();
+        let lens = Prepared::new(&profile, w as f64, h as f64, None);
+        assert_eq!(table.zoom, fill_zoom(&lens, w as f64, h as f64, profile.least_zoom()));
+        let entry = |r: f64| {
+            let at = r / table.reach * (table.entries.len() - 1) as f64;
+            let (i, t) = (at as usize, at.fract());
+            assert!(i + 1 < table.entries.len(), "past the table at {r}");
+            std::array::from_fn::<f64, 4, _>(|k| table.entries[i][k] as f64 * (1.0 - t) + table.entries[i + 1][k] as f64 * t)
+        };
+        for y in (0..=h).step_by(200) {
+            for x in (0..=w).step_by(200) {
+                let (x, y) = (w as f64 / 2.0 + (x as f64 - w as f64 / 2.0) / table.zoom, h as f64 / 2.0 + (y as f64 - h as f64 / 2.0) / table.zoom);
+                let (dx, dy) = (x - table.centre.0, y - table.centre.1);
+                let scale = entry(dx.hypot(dy));
+                for (plane, (sx, sy)) in lens.sources(x, y).into_iter().enumerate() {
+                    assert_eq!((sx, sy), lens.source(plane, x, y));
+                    let off = (table.centre.0 + dx * scale[plane] - sx).hypot(table.centre.1 + dy * scale[plane] - sy);
+                    assert!(off < 0.01, "{:?} plane {plane} at {x},{y}: {off} px", profile.source);
+                }
+                let gain = lens.gain(x, y);
+                assert!((entry(dx.hypot(dy))[3] / gain - 1.0).abs() < 1e-3, "{:?} gain at {x},{y}", profile.source);
+            }
+        }
+    }
+    assert!(warp_and_vignette().table((w, h), None).is_none(), "not round");
 }
 
 #[test]
@@ -48,7 +141,7 @@ fn dng_opcodes_parse_and_skip_unknown_ones() {
     ]);
     let ops = dng::parse(&bytes).unwrap();
     assert_eq!(ops.warp.as_ref().unwrap().planes, vec![warp]);
-    assert_eq!(ops.vignette.as_ref().unwrap().centre, (0.4, 0.6));
+    assert_eq!(ops.vignettes[0].centre, (0.4, 0.6));
     // Identity warps and empty vignettes are not corrections.
     let identity = opcode_list(&[(1, warp_body(&[[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], (0.5, 0.5)))]);
     assert!(dng::parse(&identity).is_none());
@@ -95,6 +188,34 @@ fn dng_vignette_gain_at_the_corner_is_the_polynomial() {
     assert!((lens.gain(0.0, 0.0) - 1.4).abs() < 1e-12);
     assert_eq!(lens.gain(100.0, 50.0), 1.0);
     assert!(!p.warps());
+}
+
+/// A DNG's vignetting in `OpcodeList2`, `OpcodeList3` and both: the gains
+/// multiply, and a warp in list 2 is left alone.
+#[test]
+fn dng_vignetting_of_both_lists_is_corrected() {
+    let vignette = |k: f64| (3, doubles(&[k, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5]));
+    let warp = || (1, warp_body(&[[0.95, 0.0, 0.0, 0.0, 0.0, 0.0]], (0.5, 0.5)));
+    let early = || dng::early_vignette(dng::parse(&opcode_list(&[warp(), vignette(0.3)])).unwrap());
+    let late = |ops: &[(u32, Vec<u8>)]| Some(dng_profile(&opcode_list(ops)));
+    let corner = |p: &Profile| Prepared::new(p, 200.0, 100.0, None).gain(0.0, 0.0);
+    let unasked = || -> Option<Profile> { panic!("the file's own corrections go first") };
+
+    let list3 = choose(late(&[vignette(0.5), warp()]), None, unasked).unwrap();
+    assert!(list3.warps() && (corner(&list3) - 1.5).abs() < 1e-12);
+    let warp_and_list2 = choose(late(&[warp()]), early(), unasked).unwrap();
+    assert!(warp_and_list2.warps() && (corner(&warp_and_list2) - 1.3).abs() < 1e-12);
+    let both = choose(late(&[vignette(0.5)]), early(), unasked).unwrap();
+    assert!(!both.warps() && (corner(&both) - 1.95).abs() < 1e-12);
+    assert_eq!(both.table((200, 100), None).unwrap().centre, (100.0, 50.0));
+    assert!(both.after_apple().is_none(), "Apple corrects both");
+
+    let list2 = choose(None, early(), || None).unwrap();
+    assert_eq!((list2.source, list2.warps()), (Source::Dng, false));
+    assert!((corner(&list2) - 1.3).abs() < 1e-12);
+    // The database's may have the distortion too.
+    assert_eq!(choose(None, early(), || Some(calibrated())).unwrap().source, Source::Lensfun);
+    assert!(choose(None, None, || None).is_none());
 }
 
 fn constant(w: u32, h: u32, rgb: [f32; 3]) -> ImageBuf {

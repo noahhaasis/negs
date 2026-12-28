@@ -8,13 +8,13 @@ use std::time::Instant;
 
 use gpui::{
     AnyElement, Bounds, ContentMask, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
-    ScrollDelta, ScrollWheelEvent, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px, size,
+    ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px, size,
 };
 use negs_app::sheet_rules::{self as rules, StripLayout, ThumbSize};
 use negs_library::{Flag, Item};
 
 use crate::{
-    NegsApp, library_view,
+    NegsApp,
     marks_gpui::BoxInk,
     strip::{self, FramePaint, Inks},
 };
@@ -119,8 +119,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         film.built = Some(built);
         film.hover = None;
     }
-    let width = f32::from(window.viewport_size().width) as f64;
-    film.follow(index, &current, relaid, width - library_view::width(width), crate::motion::reduced());
+    film.follow(index, &current, relaid, grid.width(), crate::motion::reduced());
     if film.step(Instant::now()) {
         window.request_animation_frame();
     }
@@ -212,7 +211,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
                     }
                 }),
             )
-            .on_scroll_wheel(cx.listener(|app, e: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|app, e: &ScrollEvent, _, cx| {
                 let (dx, dy, notch) = match e.delta {
                     ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y), false),
                     ScrollDelta::Lines(l) => (l.x, l.y, true),

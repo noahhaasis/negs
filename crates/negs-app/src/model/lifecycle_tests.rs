@@ -559,6 +559,31 @@ lifecycle_test! {
 }
 
 lifecycle_test! {
+    /// A panic inside the brightness-match worker thread must not leave
+    /// `matching_brightness` stuck true or block the photograph from
+    /// developing (issue #62).
+    fn panic_in_brightness_solve_still_develops_the_photo() {
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        let photo = h.photo.clone();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::BRIGHTNESS_SOLVE_PANIC_ONCE.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset;
+        super::BRIGHTNESS_SOLVE_PANIC_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
+        h.edit(|m| m.open(&photo));
+        h.idle();
+        let m = h.model();
+        assert!(!m.matching_brightness, "matching_brightness must clear after a worker panic");
+        assert!(m.preview_current && m.image.is_some(), "photo must still develop and settle");
+        assert!(m.brightness_match_note().is_some(), "a failure note should explain the failed match");
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
     /// Matching turned off while the solve runs: the exposure stays where it
     /// was, and the edit renders once, at once; the superseded solve's
     /// answer, if it is still asked for, isn't applied. Nothing is held.
@@ -2846,7 +2871,7 @@ lifecycle_test! {
 
 lifecycle_test! {
     fn the_grid_sorts_and_searches_by_what_the_files_say() {
-        use negs_library::{Filter, Item, Library, Sort, SortBy};
+        use negs_library::{Filter, Item, Library, Order};
         let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
         let dir = crate::session::settings_dir().join("facts");
         std::fs::create_dir_all(&dir).unwrap();
@@ -2863,14 +2888,18 @@ lifecycle_test! {
         h.edit(|m| {
             m.open_imports(library);
             assert!(!m.reading_facts(), "nothing needs them yet");
-            m.set_library_sort(Sort { by: SortBy::Taken, descending: true });
-            assert!(m.reading_facts());
+            m.set_library_order(Order::NewestFirst);
         });
-        h.run_until("the facts", |m| !m.reading_facts());
+        let dated = |m: &crate::model::Model| m.shelf.library.as_ref().is_some_and(|l| l.undated().is_empty());
+        h.run_until("the dates", dated);
         let items = [&last, &first, &raw].map(Item::photo);
         assert_eq!(h.model().shown_items(), items);
         h.edit(|m| {
             m.set_library_filter(Filter { text: "nikon".into(), ..Default::default() });
+            assert!(m.reading_facts());
+        });
+        h.run_until("the facts", |m| !m.reading_facts());
+        h.edit(|m| {
             assert_eq!(m.shown_items(), [Item::photo(&raw)]);
             assert_eq!(m.rating_targets(), [Item::photo(&raw)]);
             // Turned from the grid, unopened, as one step to undo.
@@ -2889,11 +2918,58 @@ lifecycle_test! {
             assert_eq!(m.shelf.library.as_ref().unwrap().summary(&items[2]).turns, 0);
             m.set_library_filter(Default::default());
         });
-        // The next library opens in the same order, from what's kept.
+        // The next library opens in the same order.
         let library = Library::from_photos([&raw, &first].map(Clone::clone).into(), h.model().library_config().unwrap()).unwrap();
         h.edit(|m| m.open_imports(library));
-        h.run_until("the facts again", |m| !m.reading_facts());
+        h.run_until("the dates again", dated);
         assert_eq!(h.model().shown_items(), items[1..]);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+// MARK: Order
+
+lifecycle_test! {
+    /// By date the photographs' dates are read on a thread; the open and the
+    /// selected photograph stay. The order holds for the next folder.
+    fn an_order_by_date_reads_the_dates_and_holds_for_the_next_folder() {
+        use negs_library::Order;
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let small = image::open(&h.photo).unwrap().resize_exact(120, 80, image::imageops::FilterType::Triangle);
+        // Their files' dates, days apart, against their names.
+        let mut folder = |name: &str| -> Vec<std::path::PathBuf> {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            (0..3)
+                .map(|i| {
+                    let photo = dir.join(name).join(format!("{i}.png"));
+                    small.save(&photo).unwrap();
+                    let taken = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400 * (i + 1));
+                    std::fs::File::options().write(true).open(&photo).unwrap().set_modified(taken).unwrap();
+                    photo
+                })
+                .collect()
+        };
+        let (first, second) = (folder("first"), folder("second"));
+        let order = |photos: &[std::path::PathBuf], of: [usize; 3]| of.map(|i| negs_library::Item::photo(&photos[i])).to_vec();
+        h.model().shelf.enabled = true;
+        h.open(&first[1]);
+        h.idle();
+        assert_eq!(h.model().shown_items(), order(&first, [0, 1, 2]));
+
+        h.edit(|m| m.set_library_order(Order::OldestFirst));
+        h.run_until("the dates", |m| m.shelf.library.as_ref().is_some_and(|l| l.undated().is_empty()));
+        assert_eq!(h.model().shown_items(), order(&first, [2, 1, 0]));
+        assert_eq!(h.model().library_item(), Some(negs_library::Item::photo(&first[1])));
+
+        h.open(&second[0]);
+        h.idle();
+        assert_eq!(h.model().shown_items(), order(&second, [2, 1, 0]));
+        h.edit(|m| m.set_library_order(Order::Name));
+        assert_eq!(h.model().shown_items(), order(&second, [0, 1, 2]));
+        assert_eq!(h.model().prefs.library.library_order, None);
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(h.errors.is_empty(), "{:?}", h.errors);
     }
 }
@@ -2955,6 +3031,126 @@ lifecycle_test! {
         assert_eq!(h.model().shown_items(), vec![item(0)]);
         assert_eq!(h.model().library_item(), Some(item(0)));
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
+    /// Opening a different folder resets any active library filter to
+    /// Showing All (and clears it from preferences), while moving between
+    /// photographs in the same folder keeps the filter (issue #70).
+    fn opening_a_new_folder_resets_the_library_filter() {
+        use negs_library::{Filter, FlagFilter, Item};
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let root = std::env::temp_dir().join(format!("negs-harness-filter-folder-{}", std::process::id()));
+        let roll_a = root.join("roll-a");
+        let roll_b = root.join("roll-b");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&roll_a).unwrap();
+        std::fs::create_dir_all(&roll_b).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(120, 80, image::imageops::FilterType::Triangle);
+        let a: Vec<std::path::PathBuf> = ["a1", "a2", "a3"].iter().map(|n| roll_a.join(format!("{n}.png"))).collect();
+        let b: Vec<std::path::PathBuf> = ["b1", "b2", "b3"].iter().map(|n| roll_b.join(format!("{n}.png"))).collect();
+        for photo in a.iter().chain(&b) {
+            small.save(photo).unwrap();
+        }
+        // Only a2 is a pick; roll B has no picks.
+        let pick_sidecar = r#"{"negs": 1, "defaultsVersion": 1, "variants": [{"id": "v1", "flag": "pick", "edits": {"film": "kodak_portra_400", "paper": "kodak_portra_endura", "params": {}}}]}"#;
+        std::fs::write(negs_library::sidecar::sidecar_path(&a[1]), pick_sidecar).unwrap();
+
+        h.model().shelf.enabled = true;
+        assert!(h.edit(|m| m.open_folder(&roll_a)));
+        h.idle();
+
+        let mut picks = Filter::default();
+        picks.toggle_flag(FlagFilter::Pick);
+        h.edit(|m| m.set_library_filter(picks.clone()));
+        assert_eq!(h.model().library_filter(), picks);
+        assert_eq!(h.model().shown_items(), vec![Item::photo(&a[0]), Item::photo(&a[1])]);
+
+        // Opening another photograph in the same folder keeps the filter.
+        h.open(&a[1]);
+        assert_eq!(h.model().library_filter(), picks);
+        assert_eq!(h.model().shown_items(), vec![Item::photo(&a[1])]);
+
+        // Opening a new folder resets the filter to Showing All so every
+        // photograph in the new roll appears, not only its first image.
+        assert!(h.edit(|m| m.open_folder(&roll_b)));
+        h.idle();
+        assert_eq!(h.model().library_filter(), Filter::default());
+        assert_eq!(h.model().shown_items(), vec![Item::photo(&b[0]), Item::photo(&b[1]), Item::photo(&b[2])]);
+        assert_eq!(crate::session::Preferences::load().library.filter(), Filter::default());
+
+        // Switching folders from the grid (e.g. via the folder panel, which
+        // opens the new folder's first photograph directly) also resets it.
+        h.edit(|m| {
+            m.shelf.in_grid = true;
+            m.set_library_filter(picks.clone());
+        });
+        assert_eq!(h.model().library_filter(), picks);
+        h.open(&a[0]);
+        assert_eq!(h.model().library_filter(), Filter::default());
+        assert_eq!(h.model().shown_items(), vec![Item::photo(&a[0]), Item::photo(&a[1]), Item::photo(&a[2])]);
+        assert!(h.model().prefs.library.library_filter.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
+    /// Restoring the previous session at launch keeps its persisted filter,
+    /// while opening a folder explicitly at launch (CLI / Finder / welcome
+    /// screen) clears any filter left over from a previous roll.
+    fn session_restore_keeps_filter_but_explicit_open_resets_it() {
+        use negs_library::{Filter, FlagFilter, Item};
+        let mut picks = Filter::default();
+        picks.toggle_flag(FlagFilter::Pick);
+
+        let mut prefs = harness::prefs(false);
+        prefs.library.set_filter(&picks);
+        let Some(mut h) = Harness::start(prefs) else { return };
+        let root = std::env::temp_dir().join(format!("negs-harness-filter-restore-{}", std::process::id()));
+        let roll_a = root.join("roll-a");
+        let roll_b = root.join("roll-b");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&roll_a).unwrap();
+        std::fs::create_dir_all(&roll_b).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(120, 80, image::imageops::FilterType::Triangle);
+        let a: Vec<std::path::PathBuf> = ["a1", "a2"].iter().map(|n| roll_a.join(format!("{n}.png"))).collect();
+        let b: Vec<std::path::PathBuf> = ["b1", "b2"].iter().map(|n| roll_b.join(format!("{n}.png"))).collect();
+        for photo in a.iter().chain(&b) {
+            small.save(photo).unwrap();
+        }
+        let pick_sidecar = r#"{"negs": 1, "defaultsVersion": 1, "variants": [{"id": "v1", "flag": "pick", "edits": {"film": "kodak_portra_400", "paper": "kodak_portra_endura", "params": {}}}]}"#;
+        std::fs::write(negs_library::sidecar::sidecar_path(&a[0]), pick_sidecar).unwrap();
+
+        h.model().shelf.enabled = true;
+        let session = crate::session::EditorSession {
+            schema: crate::session::EditorSession::SCHEMA,
+            source: a[0].clone(),
+            state: h.model().state.clone(),
+            inspector_visible: true,
+            fit_image: true,
+            library: true,
+        };
+        h.edit(|m| m.restore(session).unwrap());
+        h.idle();
+        assert_eq!(h.model().library_filter(), picks, "session restore keeps the previous roll's filter");
+        assert_eq!(h.model().shown_items(), vec![Item::photo(&a[0])]);
+
+        // Simulate launching straight into a new folder with a stale filter in prefs.
+        h.edit(|m| {
+            m.library_close();
+            m.prefs.library.set_filter(&picks);
+        });
+        assert!(h.edit(|m| m.open_folder(&roll_b)));
+        h.idle();
+        assert_eq!(h.model().library_filter(), Filter::default(), "explicitly opening a folder clears the saved filter");
+        assert_eq!(h.model().shown_items(), vec![Item::photo(&b[0]), Item::photo(&b[1])]);
+        assert_eq!(crate::session::Preferences::load().library.filter(), Filter::default());
+
+        let _ = std::fs::remove_dir_all(&root);
         assert!(h.errors.is_empty(), "{:?}", h.errors);
     }
 }
@@ -3406,6 +3602,9 @@ lifecycle_test! {
         h.open(&b);
         h.run_until("the thumbnail filed", |_| crate::edited_store::thumbnails().contains(&key));
         h.idle();
+        // Its last develop would show instead.
+        h.model().forget_screens();
+        crate::edited_store::renders().remove_all();
         h.edit(|m| m.open(&a));
         let m = h.model();
         let stand_in = m.stand_in.as_ref().expect("the developed thumbnail stands in at once");
@@ -3754,5 +3953,743 @@ lifecycle_test! {
         assert_eq!(h.model().adjustments(), kept);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
+    /// Photographs dragged to another folder: the open one is left for the
+    /// next, edits arrive with them, ⌘Z and redo move them, the last one
+    /// leaving closes it, and a copy leaves the originals.
+    fn moving_and_copying_photographs_to_another_folder() {
+        use negs_library::transfer::Kind;
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let root = std::env::temp_dir().join(format!("negs-harness-transfer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to, copies) = (root.join("from"), root.join("to"), root.join("copies"));
+        for folder in [&from, &to, &copies] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let (a, b) = (from.join("a.png"), from.join("b.png"));
+        std::fs::copy(&h.photo, &a).unwrap();
+        std::fs::copy(&h.photo, &b).unwrap();
+        h.model().shelf.enabled = true;
+        // The first is in the Library too, and stays in it.
+        let imported = crate::imports::Imports { roots: [from.clone()].into(), photos: [a.clone()].into(), last: [a.clone()].into(), ..Default::default() };
+        imported.save(&crate::imports::Imports::path()).unwrap();
+        let in_library = || crate::imports::Imports::load(&crate::imports::Imports::path()).unwrap().photos;
+        h.open(&a);
+        h.edit(|m| m.library_key(super::library_map::LibraryKey::Rate(3)));
+        // An edit still waiting for its save goes along.
+        let shown = h.model().state.film.clone();
+        let film = h.model().films().iter().map(|s| s.id.clone()).find(|id| *id != shown).unwrap();
+        h.edit(|m| m.choose_film(&film));
+
+        h.edit(|m| m.transfer_photos(std::slice::from_ref(&a), to.clone(), Kind::Move));
+        assert!(h.model().source.as_deref() == Some(b.as_path()), "the next one opened");
+        h.drain_until("the move", |m| !m.moving());
+        h.idle();
+        let moved = to.join("a.png");
+        assert!(moved.exists() && !a.exists() && !negs_library::sidecar::sidecar_path(&a).exists());
+        let sidecar = std::fs::read(negs_library::sidecar::sidecar_path(&moved)).expect("rated and edited");
+        assert!(String::from_utf8_lossy(&sidecar).contains(&film));
+        assert_eq!(h.model().shown_items().len(), 1);
+        assert_eq!(h.model().undo_title(), Some("Move"));
+        assert_eq!(in_library(), [moved.clone()].into());
+
+        h.edit(|m| m.perform_undo());
+        h.drain_until("the undo", |m| !m.moving());
+        h.idle();
+        assert!(a.exists() && !moved.exists());
+        assert_eq!(std::fs::read(negs_library::sidecar::sidecar_path(&a)).unwrap(), sidecar);
+        assert_eq!(h.model().shown_items().len(), 2);
+        assert!(in_library() == imported.photos);
+        h.edit(|m| m.perform_redo());
+        h.drain_until("the redo", |m| !m.moving());
+        h.idle();
+        assert!(moved.exists() && !a.exists());
+
+        // The last one: nothing is open, and Undo still brings them back.
+        h.edit(|m| m.transfer_photos(std::slice::from_ref(&b), to.clone(), Kind::Move));
+        h.drain_until("the last move", |m| !m.moving());
+        h.idle();
+        assert!(h.model().source.is_none() && h.model().shown_items().is_empty());
+        h.edit(|m| m.perform_undo());
+        h.drain_until("its undo", |m| !m.moving());
+        h.idle();
+        assert_eq!(h.model().source.as_deref(), Some(b.as_path()));
+
+        // Back after another folder was the library.
+        h.open(&moved);
+        h.edit(|m| m.perform_undo());
+        h.drain_until("the first undo again", |m| !m.moving());
+        h.idle();
+        assert!(a.exists() && !moved.exists());
+
+        h.open(&a);
+        h.edit(|m| m.transfer_photos(&[a.clone(), b.clone()], copies.clone(), Kind::Copy));
+        h.drain_until("the copy", |m| !m.copying());
+        h.idle();
+        assert_eq!(h.model().source.as_deref(), Some(a.as_path()), "a copy changes nothing here");
+        assert!(a.exists() && b.exists() && copies.join("a.png").exists() && copies.join("b.png").exists());
+        assert_eq!(std::fs::read(negs_library::sidecar::sidecar_path(&copies.join("a.png"))).unwrap(), sidecar);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+lifecycle_test! {
+    /// An empty folder chosen in the folder panel: the grid is empty and
+    /// nothing of the folder behind it can be acted on. It is all there again
+    /// afterwards.
+    fn an_empty_folder_hides_the_library_from_every_command() {
+        use super::library_map::LibraryKey;
+        use negs_library::transfer::Kind;
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let root = std::env::temp_dir().join(format!("negs-harness-browse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, empty) = (root.join("from"), root.join("empty"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let (a, b) = (from.join("a.png"), from.join("b.png"));
+        std::fs::copy(&h.photo, &a).unwrap();
+        std::fs::copy(&h.photo, &b).unwrap();
+        h.model().shelf.enabled = true;
+        h.open(&a);
+        h.model().shelf.in_grid = true;
+        let open = h.model().library_item().unwrap();
+        h.model().shelf.selection.select(&open);
+        h.edit(|m| m.library_key(LibraryKey::Rate(3)));
+        h.edit(|m| m.copy_edits(None, None));
+        let shown = h.model().state.film.clone();
+        let film = h.model().films().iter().map(|s| s.id.clone()).find(|id| *id != shown).unwrap();
+        h.edit(|m| m.choose_film(&film));
+        h.idle();
+        let items = h.model().shown_items();
+        h.edit(|m| m.shelf.selection.select_all(&items));
+        assert_eq!(h.model().rating_targets().len(), 2);
+
+        h.edit(|m| m.browse(empty.clone(), 0));
+        h.idle();
+        let files = || {
+            let mut all: Vec<(std::path::PathBuf, Vec<u8>)> = std::fs::read_dir(&from).unwrap().map(|e| e.unwrap().path()).map(|p| (p.clone(), std::fs::read(&p).unwrap())).collect();
+            all.sort();
+            all
+        };
+        let before = (files(), h.model().state.clone());
+
+        let m = h.model();
+        assert!(m.shown_items().is_empty() && m.ordered_selection().is_empty());
+        assert!(m.rating_targets().is_empty() && m.edit_targets().is_empty() && m.delete_targets().is_empty());
+        assert!(m.export_targets().is_empty() && m.sheet_targets().is_empty() && m.rejected().is_empty());
+        assert!(m.copy_source().is_none() && m.delete_question(&m.delete_targets()).is_none());
+        assert!(!m.can_change_library() && !m.can_export() && !m.can_export_any() && !m.can_export_sheet() && !m.can_export_lut());
+        assert!(!m.can_save() && !m.can_paste_edits() && !m.can_copy_edits() && !m.can_toggle_compare() && !m.can_show_original() && !m.can_heal());
+
+        h.edit(|m| {
+            let shown = m.shown_items();
+            m.shelf.selection.select_all(&shown);
+            m.library_key(LibraryKey::Rate(5));
+            m.library_key(LibraryKey::Reject);
+            m.paste_edits();
+            m.paste_from_previous();
+            m.reset_photo_edits();
+            m.reset();
+            m.duplicate_photos();
+            m.choose_film(&shown_film(&before.1));
+            m.rotate();
+            m.flip();
+            m.begin_crop();
+            m.open_tray(false);
+            m.auto_print_negative();
+            m.toggle_compare(crate::compare::Origin::Grid);
+            // Neither the edit nor the rating made before is undone.
+            m.perform_undo();
+            m.perform_redo();
+            let all = m.shown_items().into_iter().map(|i| i.photo).collect::<Vec<_>>();
+            assert!(!m.transfer_photos(&all, root.join("empty"), Kind::Move));
+        });
+        h.fire_timers(std::time::Duration::from_secs(3));
+        h.idle();
+        assert!(!h.model().cropping() && h.model().comparison().is_none());
+        assert_eq!((files(), h.model().state.clone()), before);
+
+        h.edit(|m| m.stop_browsing());
+        assert_eq!(h.model().shown_items().len(), 2);
+        assert_eq!(h.model().library_item().map(|i| i.photo), Some(a.clone()));
+        assert_eq!(h.model().rating_targets().iter().map(|i| &i.photo).collect::<Vec<_>>(), [&a]);
+        // Opening a photograph ends it too.
+        h.edit(|m| m.browse(empty.clone(), 0));
+        h.open(&b);
+        assert!(!h.model().browsing());
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// A film other than the state's own.
+fn shown_film(state: &crate::state::EditState) -> String {
+    if state.film == "kodak_portra_400" { "kodak_gold_200".into() } else { "kodak_portra_400".into() }
+}
+
+lifecycle_test! {
+    /// The sheet saves the settings as they were at New, whatever changes
+    /// while it's open or before the helper answers, and the list knows that
+    /// the file carries Prep (the tile's tag).
+    fn a_new_preset_holds_the_settings_as_they_were_at_new() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        h.edit(|m| m.set("prep.highlights", serde_json::json!(-40)));
+        h.idle();
+        h.edit(|m| m.new_preset());
+        h.edit(|m| m.set("prep.highlights", serde_json::json!(80)));
+        h.idle();
+        h.edit(|m| m.preset_sheet.as_mut().unwrap().toggle(crate::preset_sheet::Section::Prep));
+        h.edit(|m| m.save_preset("Tone"));
+        h.edit(|m| m.set("prep.highlights", serde_json::json!(55)));
+        h.idle();
+        let tone = h.model().presets[0].clone();
+        let state: serde_json::Value = serde_json::from_slice(&std::fs::read(&tone.path).unwrap()).unwrap();
+        assert_eq!((tone.name().as_str(), state["prep"]["highlights"].as_f64()), ("Tone", Some(-40.0)));
+        assert!(matches!(h.model().preset_status.get(&tone), Some(crate::presets::Status::Valid { prep: true, .. })));
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
+    /// A Presets panel remembered from the last launch lists the folder,
+    /// which opening it would.
+    fn a_remembered_presets_panel_lists_the_folder_at_launch() {
+        let folder = crate::presets::Library::default().folder;
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Kept.json"), "{}").unwrap();
+        let mut prefs = harness::prefs(false);
+        prefs.inspector_pane = "Presets".into();
+        let Some(mut h) = Harness::start(prefs) else { return };
+        h.idle();
+        assert_eq!(h.model().presets.iter().map(|p| p.name()).collect::<Vec<_>>(), ["Kept"]);
+    }
+}
+
+// MARK: Stepping through photographs (issue #40)
+
+/// A folder of `count` photographs large enough for a screen frame (4200 ×
+/// 2800), with the library on and the stores ready. `name` keeps it apart.
+fn roll(h: &mut Harness, name: &str, count: usize) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
+    crate::edited_store::thumbnails().set_engine(Some("harness-engine".into()));
+    crate::edited_store::renders().set_engine(Some("harness-engine".into()));
+    let dir = std::env::temp_dir().join(format!("negs-harness-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let large = image::open(&h.photo).unwrap().resize_exact(4200, 2800, image::imageops::FilterType::Nearest).to_rgb8();
+    let paths: Vec<_> = (0..count).map(|n| dir.join(format!("p{n}.png"))).collect();
+    let file = std::io::BufWriter::new(std::fs::File::create(&paths[0]).unwrap());
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(file, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Sub);
+    image::ImageEncoder::write_image(encoder, large.as_raw(), 4200, 2800, image::ExtendedColorType::Rgb8).unwrap();
+    for path in &paths[1..] {
+        std::fs::copy(&paths[0], path).unwrap();
+    }
+    h.model().shelf.enabled = true;
+    (dir, paths)
+}
+
+/// The photographs a helper command was for, by name, in order.
+fn inputs(commands: &[serde_json::Value], command: &str) -> Vec<String> {
+    commands.iter().filter(|c| c["command"] == command).map(|c| super::file_name(std::path::Path::new(c["input"].as_str().unwrap_or_default()))).collect()
+}
+
+lifecycle_test! {
+    /// A request nobody wants by its turn never reaches the helper, and says so.
+    fn a_superseded_request_is_never_sent() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        h.clear_logs();
+        let engine = h.model().engine.clone().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for wanted in [false, true] {
+            let sender = sender.clone();
+            engine.request_while(serde_json::json!({"command": "catalog"}), std::time::Duration::from_secs(60), move || wanted, move |r| {
+                let _ = sender.send(r.map_err(|e| e.is::<crate::engine::Superseded>()));
+            });
+        }
+        assert!(matches!(receiver.recv().unwrap(), Err(true)));
+        assert!(receiver.recv().unwrap().is_ok());
+        h.idle();
+        assert_eq!(h.command_names(), ["catalog"]);
+    }
+}
+
+lifecycle_test! {
+    /// Issue #40: with the key held down, the photographs passed aren't
+    /// decoded, matched or developed; the one stopped at is.
+    fn photographs_passed_quickly_are_not_developed() {
+        for matched in [false, true] {
+            let Some(mut h) = Harness::start(harness::prefs(matched)) else { return };
+            let (dir, paths) = roll(&mut h, &format!("passed-{matched}"), 7);
+            h.open(&paths[0]);
+            h.clear_logs();
+            for _ in 0..6 {
+                h.edit(|m| m.step_photo(1));
+                // The posted tasks run between two key repeats.
+                while h.step() {}
+            }
+            assert_eq!(h.model().source.as_ref(), Some(&paths[6]));
+            assert_eq!(h.model().badge(), None, "nothing says Developing over what's only passed");
+            h.idle();
+            let m = h.model();
+            assert!(m.preview_current && m.image.is_some() && !m.brightness_match_pending());
+            let commands = h.commands();
+            let decoded = inputs(&commands, "thumbnail");
+            let developed = inputs(&commands, "render");
+            // The first step may start: it isn't known to be passed yet.
+            let expected = |names: &[String]| names.iter().all(|n| n == "p1.png" || n == "p6.png") && names.iter().filter(|n| *n == "p1.png").count() <= 1;
+            assert!(expected(&decoded) && expected(&developed), "matched {matched}: decoded {decoded:?}, developed {developed:?}");
+            assert_eq!(developed.iter().filter(|n| *n == "p6.png").count(), 2, "at screen size, then whole: {developed:?}");
+            assert!(h.errors.is_empty(), "{:?}", h.errors);
+            drop(h);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+lifecycle_test! {
+    /// A photograph opens on a develop at screen size, then the whole one,
+    /// the same as without it. Going back to one shows its develop at once,
+    /// with no tag, and develops it whole only once it's been looked at.
+    fn a_photograph_opens_at_screen_size_and_is_there_when_gone_back_to() {
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        let (dir, paths) = roll(&mut h, "screen", 2);
+        h.clear_logs();
+        h.open(&paths[0]);
+        let kinds: Vec<_> = h.renders().iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [FrameKind::Quick, FrameKind::Settled]);
+        let renders: Vec<_> = h.commands().into_iter().filter(|c| c["command"] == "render").collect();
+        assert_eq!((renders[0]["screen_side"].as_u64(), renders[1].get("screen_side")), (Some(2560), None));
+        let m = h.model();
+        assert_eq!(m.image.as_ref().map(|p| (p.width, p.height)), Some((4200, 2800)));
+        let whole = pixels(m);
+
+        // Straight back: nothing is read or developed for it to show.
+        h.open(&paths[1]);
+        h.clear_logs();
+        h.edit(|m| m.open(&paths[0]));
+        let m = h.model();
+        assert!(m.shows_exact_screen() && m.stand_in.is_none() && m.badge().is_none());
+        assert_eq!(m.placeholder_size, crate::crop::Size::new(4200.0, 2800.0));
+        while h.step() {}
+        assert!(h.command_names().is_empty(), "looked at first: {:?}", h.command_names());
+        h.idle();
+        assert_eq!(h.renders().iter().map(|r| r.kind).collect::<Vec<_>>(), [FrameKind::Settled], "whole at once");
+        assert!(pixels(h.model()) == whole, "the same develop");
+
+        // From disk, as in another session.
+        h.open(&paths[1]);
+        h.model().forget_screens();
+        h.edit(|m| m.open(&paths[0]));
+        assert!(!h.model().shows_exact_screen() && h.model().badge().is_none());
+        h.run_until("its kept develop", |m| m.shows_exact_screen());
+        // An edit doesn't wait, and what shows is no longer its develop.
+        // (On a busy machine the read can outlast the hold, and the develop
+        // under way since is then the edit's first frame.)
+        let held = h.model().develop_hold.is_some();
+        h.clear_logs();
+        h.edit(|m| m.set("camera.exposure_compensation_ev", serde_json::json!(0.5)));
+        let m = h.model();
+        assert!(m.develop_hold.is_none() && !m.shows_exact_screen());
+        h.idle();
+        assert!(h.model().preview_current);
+        if held {
+            assert_eq!(h.renders().iter().map(|r| r.kind).collect::<Vec<_>>(), [FrameKind::Quick, FrameKind::Settled]);
+        }
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// The next photographs are developed while one is looked at, in a
+    /// helper of their own, exactly as opening them would: each then shows
+    /// at once. One opened while it's under way is waited for, not
+    /// developed twice.
+    fn the_next_photographs_are_ready_when_stepped_to() {
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        let (dir, paths) = roll(&mut h, "ahead", 6);
+        // What opening p1 shows first, developed on its own.
+        h.open(&paths[1]);
+        let item = h.model().library_item().unwrap();
+        let (key, _) = h.model().kept_key(&item).unwrap();
+        h.model().forget_screens();
+        h.edit(|m| m.open(&paths[1]));
+        h.run_until("its first frame", |m| m.image.is_some() || m.shows_exact_screen());
+        h.idle();
+        crate::edited_store::renders().remove_all();
+        h.model().forget_screens();
+        h.model().kept = None;
+        h.edit(|m| m.open(&paths[1]));
+        h.run_until("its screen frame", |m| m.image.is_some());
+        let opened = pixels(h.model());
+        h.idle();
+
+        h.model().kept = None;
+        h.model().forget_screens();
+        crate::edited_store::renders().remove_all();
+        crate::edited_store::thumbnails().remove_all();
+        crate::host::testing::set_fixed_reach(Some(crate::host::Reach { ahead: 2, behind: 1, bytes: 0 }));
+        h.open(&paths[0]);
+        let commands = h.model().ahead.commands();
+        assert_eq!(inputs(&commands, "render"), ["p1.png", "p2.png"]);
+        let ready = h.model().ahead.screen(&key).expect("p1 is ready");
+        assert_eq!((ready.picture.width, ready.size), (2560, crate::crop::Size::new(4200.0, 2800.0)));
+        assert!(ready.picture.with_pixels(|p| p == opened).unwrap(), "the frame opening it shows");
+        let (thumbnail, _) = h.model().filed_key(crate::edited_store::thumbnails(), &item).unwrap();
+        h.run_until("its thumbnail filed", |_| crate::edited_store::thumbnails().contains(&thumbnail));
+        h.run_until("filed for another session", |_| crate::edited_store::renders().contains(&key));
+
+        h.clear_logs();
+        h.edit(|m| m.step_photo(1));
+        assert!(h.model().shows_exact_screen() && h.model().badge().is_none());
+        h.idle();
+        let m = h.model();
+        assert!(m.preview_current && !m.brightness_match_pending());
+        assert_eq!(h.command_names(), ["render"], "its match was solved ahead");
+        assert_eq!(inputs(&h.model().ahead.commands(), "render"), ["p1.png", "p2.png", "p3.png"]);
+
+        // Opened while it's being developed ahead.
+        h.edit(|m| m.step_photo(1));
+        h.run_until("p4 under way", |m| m.ahead.commands().iter().any(|c| c["input"].as_str().is_some_and(|i| i.ends_with("p4.png"))));
+        h.clear_logs();
+        h.edit(|m| m.open(&paths[4]));
+        assert!(h.model().develop_hold.is_some());
+        h.run_until("its develop ahead", |m| m.shows_exact_screen());
+        h.idle();
+        assert_eq!(inputs(&h.commands(), "render"), ["p4.png"], "only whole");
+        assert_eq!(inputs(&h.model().ahead.commands(), "render").iter().filter(|n| *n == "p4.png").count(), 1);
+
+        // One is decoded at a time: the next photograph while the open one's
+        // screen frame shows, then the open one whole.
+        let only = |h: &mut Harness, ready: usize| {
+            h.idle();
+            h.model().kept = None;
+            h.model().source = None;
+            let item = negs_library::Item::photo(paths[ready].clone());
+            let (key, _) = h.model().kept_key(&item).unwrap();
+            let screen = h.model().ahead.screen(&key).unwrap();
+            h.model().forget_screens();
+            crate::edited_store::renders().remove_all();
+            h.model().ahead.keep(key, screen);
+            h.model().ahead.commands().len()
+        };
+        let sent = only(&mut h, 3);
+        h.edit(|m| m.open(&paths[3]));
+        h.run_until("p3 whole", |m| m.image.is_some());
+        assert_eq!(inputs(&h.model().ahead.commands()[sent..], "render").len(), 1, "the next one first");
+        // Zoomed into, it doesn't wait.
+        let sent = only(&mut h, 3);
+        h.model().set_zoomed(true);
+        h.edit(|m| m.open(&paths[3]));
+        assert!(h.model().shows_exact_screen());
+        h.run_until("p3 whole", |m| m.image.is_some());
+        assert_eq!(inputs(&h.model().ahead.commands()[sent..], "render").len(), 0, "the open one first");
+        h.model().set_zoomed(false);
+        h.idle();
+        crate::host::testing::set_fixed_reach(None);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// Ticket 61: a RAW never developed opens on a quick view of its look,
+    /// which is kept nowhere; its match and develop are those it gets
+    /// without one. Set `NEGS_TEST_RAWS` to a folder with three RAWs that
+    /// Apple RAW 9 takes.
+    fn a_new_raw_opens_on_a_quick_view_of_its_look() {
+        let Some(folder) = std::env::var_os("NEGS_TEST_RAWS").map(std::path::PathBuf::from) else {
+            eprintln!("skipped: set NEGS_TEST_RAWS");
+            return;
+        };
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        if !h.model().has_first_view(std::path::Path::new("photo.nef")) {
+            eprintln!("skipped: no Apple RAW here");
+            return;
+        }
+        assert!(!h.model().has_first_view(std::path::Path::new("photo.png")));
+        crate::host::testing::set_fixed_reach(Some(crate::host::Reach::default()));
+        crate::edited_store::thumbnails().set_engine(Some("harness-engine".into()));
+        crate::edited_store::renders().set_engine(Some("harness-engine".into()));
+        let dir = std::env::temp_dir().join(format!("negs-harness-first-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut raws: Vec<_> = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()).filter(|p| super::is_raw(p)).collect();
+        raws.sort();
+        let paths: Vec<_> = raws.iter().take(3).map(|raw| {
+            let path = dir.join(raw.file_name().unwrap());
+            std::fs::copy(raw, &path).unwrap();
+            path
+        }).collect();
+        h.model().shelf.enabled = true;
+        let first_views = |commands: &[serde_json::Value]| commands.iter().filter(|c| c["first_view"] == true).map(|c| c["command"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+
+        // Shown before anything of the photograph itself is asked for.
+        h.clear_logs();
+        h.edit(|m| m.open(&paths[0]));
+        h.run_until("its first view", |m| m.first_view_shown);
+        assert_eq!(h.command_names(), ["thumbnail", "place_exposure", "render"]);
+        assert_eq!(first_views(&h.commands()).len(), 3);
+        let m = h.model();
+        let view = m.placeholder.clone().unwrap();
+        assert_eq!(view.width.max(view.height), 2560);
+        assert!(m.image.is_none() && !m.preview_current && !m.shows_exact_screen() && m.brightness_match_pending());
+        assert!(m.ahead.screen(&m.screen_key.clone().unwrap()).is_none(), "not its develop");
+        // Its own develop follows, from the photograph's own match.
+        h.idle();
+        assert_eq!(h.command_names()[3..], ["thumbnail", "place_exposure", "render", "render"]);
+        assert_eq!(first_views(&h.commands()).len(), 3);
+        assert_eq!(h.renders().iter().map(|r| r.kind).collect::<Vec<_>>(), [FrameKind::Quick, FrameKind::Settled]);
+        let m = h.model();
+        assert!(m.preview_current && !m.brightness_match_pending());
+        let (whole, solved) = (pixels(m), m.state.brightness_match.clone());
+
+        // As without one.
+        h.open(&paths[1]);
+        let item = negs_library::Item::photo(paths[0].clone());
+        let (key, _) = h.model().kept_key(&item).unwrap();
+        h.run_until("its develop filed", |_| crate::edited_store::renders().contains(&key));
+        crate::edited_store::renders().remove_all();
+        h.model().forget_screens();
+        // A stamp of its own: the match isn't read from the cache.
+        h.model().match_engine.as_mut().unwrap().2 = "another engine".into();
+        let capabilities = h.model().catalog["capabilities"].clone();
+        h.model().catalog["capabilities"]["first_view"] = serde_json::json!(false);
+        h.clear_logs();
+        h.open(&paths[0]);
+        assert!(first_views(&h.commands()).is_empty());
+        assert!(h.command_names().contains(&"place_exposure".to_owned()), "solved again");
+        assert_eq!(h.model().state.brightness_match, solved);
+        assert!(pixels(h.model()) == whole, "the same develop");
+        h.model().catalog["capabilities"] = capabilities;
+
+        // Gone back to, it shows its develop: no first view again.
+        h.open(&paths[1]);
+        h.clear_logs();
+        h.open(&paths[0]);
+        assert!(first_views(&h.commands()).is_empty());
+
+        // An edit ends it: what it would show is no longer the look.
+        h.clear_logs();
+        h.edit(|m| m.open(&paths[2]));
+        h.run_until("its first view starts", |m| m.making_first_view());
+        h.edit(|m| m.set("camera.exposure_compensation_ev", serde_json::json!(0.5)));
+        assert!(!h.model().making_first_view());
+        h.idle();
+        let m = h.model();
+        assert!(!m.first_view_shown && m.preview_current && !m.brightness_match_pending());
+        assert!(!first_views(&h.commands()).contains(&"render".to_owned()));
+
+        // Left, it never shows on the next one.
+        crate::edited_store::renders().remove_all();
+        h.model().forget_screens();
+        h.edit(|m| m.open(&paths[1]));
+        h.run_until("its first view starts", |m| m.making_first_view());
+        h.edit(|m| m.open(&paths[0]));
+        assert!(!h.model().making_first_view() && !h.model().first_view_shown);
+        h.idle();
+        assert!(h.model().preview_current && pixels(h.model()) == whole);
+
+        // Opened while it's being developed ahead, it doesn't wait for that
+        // to show; that one's its develop, and ends the view.
+        crate::edited_store::renders().remove_all();
+        h.model().forget_screens();
+        crate::host::testing::set_fixed_reach(Some(crate::host::Reach { ahead: 2, behind: 0, bytes: 0 }));
+        h.clear_logs();
+        h.edit(|m| m.open(&paths[1]));
+        h.run_until("p2 under way ahead", |m| m.ahead.commands().iter().any(|c| c["input"].as_str() == paths[2].to_str()));
+        let (key, _) = h.model().kept_key(&negs_library::Item::photo(paths[2].clone())).unwrap();
+        assert!(h.model().ahead.develops(&key));
+        // With nothing else being decoded, its own decode ran beside its view.
+        let beside = |commands: Vec<serde_json::Value>| commands.iter().filter(|c| c["whole_beside"] == true).count();
+        assert_eq!(beside(h.commands()), 1);
+        h.clear_logs();
+        h.edit(|m| m.open(&paths[2]));
+        h.run_until("its first view starts", |m| m.making_first_view());
+        assert!(h.model().develop_hold.is_some() && h.model().developing_ahead());
+        h.run_until("its develop ahead", |m| m.shows_exact_screen());
+        assert!(!h.model().making_first_view());
+        h.idle();
+        assert_eq!(beside(h.commands()), 0, "that would be a third decode at once");
+        assert_eq!(h.renders().iter().map(|r| r.kind).collect::<Vec<_>>(), [FrameKind::Settled], "only whole");
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        crate::host::testing::set_fixed_reach(None);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// MARK: Without a film
+
+/// Two photographs in a library whose new ones have no film; tiles on or off.
+fn without_film(name: &str, previews: bool) -> Option<(Harness, std::path::PathBuf, [std::path::PathBuf; 2])> {
+    let mut prefs = harness::prefs(true);
+    prefs.previews = previews;
+    prefs.library.new_photos_without_film = true;
+    let mut h = Harness::start(prefs)?;
+    crate::edited_store::thumbnails().set_engine(Some("harness-engine".into()));
+    crate::edited_store::renders().set_engine(Some("harness-engine".into()));
+    let dir = std::env::temp_dir().join(format!("negs-harness-no-film-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let small = image::open(&h.photo).unwrap().resize_exact(600, 400, image::imageops::FilterType::Triangle);
+    let paths = ["a.png", "b.png"].map(|n| dir.join(n));
+    for path in &paths {
+        small.save(path).unwrap();
+    }
+    h.model().shelf.enabled = true;
+    h.clear_logs();
+    Some((h, dir, paths))
+}
+
+lifecycle_test! {
+    /// Without a film a photograph shows the camera's picture: the helper is
+    /// asked nothing, only a film can be chosen, and nothing is saved. The
+    /// film develops it; Undo and Reset bring the camera's picture back.
+    fn a_photograph_without_a_film_waits_for_one() {
+        let Some((mut h, dir, [a, b])) = without_film("waits", false) else { return };
+        let sidecar = negs_library::sidecar::sidecar_path(&a);
+        h.open(&a);
+        h.fire_timers(std::time::Duration::from_secs(1));
+        h.idle();
+        assert_eq!(h.command_names(), [""; 0], "nothing decoded or developed");
+        let m = h.model();
+        assert!(m.shows_camera_picture() && m.image.is_none() && m.badge().is_none() && m.render_idle());
+        assert!(m.histogram.is_some(), "the camera picture's");
+        assert_eq!(m.placeholder_size, crate::crop::Size::new(600.0, 400.0));
+        assert_eq!((m.film_name().as_str(), m.can_export(), m.can_save(), m.can_open_tray(true)), ("No film", false, false, false));
+        let before = m.state.clone();
+        h.edit(|m| {
+            m.set("prep.contrast", serde_json::json!(0.4));
+            m.turn(true);
+            m.begin_crop();
+            m.choose_paper("kodak_ektacolor_edge");
+            m.set_border(|b| b.enabled = true, "Change Border");
+            m.balance_print();
+            m.reset();
+        });
+        assert!(h.model().state == before && !h.model().cropping() && h.model().undo_title().is_none(), "locked");
+        h.open(&b);
+        h.open(&a);
+        assert_eq!(h.command_names(), [""; 0]);
+        assert!(!sidecar.exists());
+
+        // The film the settings hold a place with is a choice like any other.
+        let film = h.model().state.film.clone();
+        h.edit(|m| m.choose_film(&film));
+        assert_eq!(h.model().badge(), Some("Developing"));
+        h.idle();
+        let m = h.model();
+        assert!(m.preview_current && m.image.is_some() && m.can_export() && !m.brightness_match_pending());
+        assert_eq!(m.undo_title(), Some("Change Film"));
+        h.edit(|m| m.library_save());
+        assert!(sidecar.exists());
+
+        h.clear_logs();
+        h.edit(|m| m.perform_undo());
+        assert!(h.model().shows_camera_picture(), "back at once");
+        h.idle();
+        assert_eq!(h.command_names(), [""; 0]);
+        h.edit(|m| m.library_save());
+        assert!(!sidecar.exists(), "no edits again");
+        h.edit(|m| m.perform_redo());
+        h.idle();
+        assert!(h.model().preview_current && h.model().image.is_some());
+        h.edit(|m| m.reset_photo_edits());
+        h.idle();
+        assert!(h.model().shows_camera_picture() && !sidecar.exists());
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// Its films' tiles: the photograph is decoded and matched once they're
+    /// looked at, not before. Esc goes back to no film; the one kept is one
+    /// undo step from none.
+    fn the_films_of_a_photograph_without_one_are_matched_when_looked_at() {
+        let Some((mut h, dir, [a, _])) = without_film("tiles", true) else { return };
+        h.open(&a);
+        assert_eq!(h.command_names(), [""; 0]);
+        h.edit(|m| m.open_tray(false));
+        assert_eq!(h.model().tray_current(false, false), "");
+        h.run_until("a tile", |m| m.previews.requests > 1);
+        let names = h.command_names();
+        assert_eq!(names.iter().filter(|n| *n == "place_exposure").count(), 1, "{names:?}");
+        assert!(!names.contains(&"render".to_owned()), "{names:?}");
+        let m = h.model();
+        assert!(m.state.undeveloped && m.state.brightness_match.as_ref().unwrap().ev.is_some());
+        assert!(m.shows_camera_picture());
+        h.edit(|m| m.step_tray(1));
+        assert!(!h.model().state.undeveloped);
+        assert_eq!(h.model().tray_before_name().as_deref(), Some("no film"));
+        h.run_until("its develop", |m| m.image.is_some());
+        h.edit(|m| m.end_tray(false));
+        assert!(h.model().shows_camera_picture() && h.model().undo_title().is_none());
+        h.edit(|m| m.open_tray(false));
+        h.edit(|m| m.try_stock(PORTRA));
+        h.edit(|m| m.end_tray(true));
+        let m = h.model();
+        assert_eq!((m.state.film.as_str(), m.undo_title()), (PORTRA, Some("Change Film")));
+        h.idle();
+        assert!(h.model().preview_current);
+        h.edit(|m| m.perform_undo());
+        assert!(h.model().shows_camera_picture());
+        h.idle();
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// Export, contact sheets and Lightroom take the photographs with a
+    /// film, and say how many have none. Settings' None and back is followed
+    /// by the open photograph.
+    fn photographs_without_a_film_are_left_out_of_exports() {
+        let Some((mut h, dir, [a, b])) = without_film("exports", false) else { return };
+        h.open(&a);
+        h.edit(|m| m.choose_film(PORTRA));
+        h.idle();
+        h.open(&b);
+        h.edit(|m| {
+            m.shelf.in_grid = true;
+            let shown = m.shown_items();
+            m.shelf.selection.select_all(&shown);
+        });
+        let m = h.model();
+        let only = [negs_library::Item::photo(a.clone())];
+        assert_eq!((m.export_targets().as_slice(), m.export_left_out()), (&only[..], 1));
+        assert_eq!((m.sheet_targets().as_slice(), m.sheet_left_out()), (&only[..], 1));
+        assert_eq!(m.export_title(), "Export Photograph…");
+        assert!(m.kept_key(&only[0]).is_some());
+        assert!(m.kept_key(&negs_library::Item::photo(b.clone())).is_none(), "nothing to develop ahead or file");
+        assert_eq!(m.compared_stocks(&negs_library::Item::photo(b.clone())), ("No film".into(), None));
+        h.edit(|m| m.shelf.in_grid = false);
+
+        // The film before None comes back with it.
+        let (film, _) = h.model().new_photo_stocks();
+        h.edit(|m| m.set_new_photos_without_film(false));
+        h.idle();
+        let m = h.model();
+        assert!(!m.state.undeveloped && m.state.film == film && m.preview_current);
+        assert_eq!(m.export_left_out(), 0);
+        h.edit(|m| m.set_new_photos_without_film(true));
+        h.idle();
+        assert!(h.model().shows_camera_picture());
+        h.edit(|m| m.set_new_photo_film(PORTRA));
+        h.idle();
+        let m = h.model();
+        assert!(!m.new_photos_without_film() && m.state.film == PORTRA && m.preview_current);
+        assert!(!negs_library::sidecar::sidecar_path(&b).exists());
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -28,6 +28,10 @@ export CXXSTDLIB_aarch64_linux_android=c++_static
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-lc++abi"
 
 cd "$root"
+# rust-toolchain.toml pins a toolchain that starts with the host target only.
+if command -v rustup >/dev/null; then
+  rustup target list --installed | grep -qx "$target" || rustup target add "$target"
+fi
 cargo build --release --target "$target" -p spektrafilm-native "$@"
 
 out="$root/android/app/src/main/jniLibs/arm64-v8a"

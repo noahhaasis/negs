@@ -79,6 +79,8 @@ import dev.negs.app.Editor
 import dev.negs.app.ExposureOffset
 import dev.negs.app.Group
 import dev.negs.app.HelpTexts
+import dev.negs.app.LENS_CORRECTION
+import dev.negs.app.LensSwitch
 import dev.negs.app.MatchNote
 import dev.negs.app.MatchSwitch
 import dev.negs.app.Section
@@ -107,14 +109,14 @@ object Inspector {
     }
 
     @Composable
-    fun Content(editor: Editor, tab: String, modifier: Modifier) {
+    fun Content(editor: Editor, tab: String, modifier: Modifier, newPreset: () -> Unit) {
         val catalog = editor.catalog
         if (catalog == null) {
             Box(modifier)
             return
         }
         if (tab == "Presets") {
-            PresetsPane(editor, modifier)
+            PresetsPane(editor, modifier, newPreset)
             return
         }
         val open = remember { mutableStateMapOf<String, Boolean>() }
@@ -183,6 +185,7 @@ object Inspector {
         is ColorFilters -> c.path
         is BorderControl -> c.field.name
         is Action -> c.action
+        is LensSwitch -> LENS_CORRECTION
         is MatchSwitch -> "match"
         is ExposureOffset -> "prep.exposure_ev"
         is MatchNote -> "match-note"
@@ -191,6 +194,7 @@ object Inspector {
     private fun modified(editor: Editor, c: Control): Boolean = when (c) {
         is Slider -> editor.isModified(c.path)
         is Toggle -> editor.isModified(c.path)
+        is LensSwitch -> editor.isModified(LENS_CORRECTION)
         is Choice -> editor.isModified(c.path)
         is ColorFilters -> editor.isModified(c.path)
         is StockLane -> editor.get(c.path) != null
@@ -209,6 +213,7 @@ object Inspector {
         if (c is Slider && c.colorOnly && editor.filmIsBW()) return false
         if (c is BorderControl && c.styles.isNotEmpty() && editor.border.style !in c.styles) return false
         if (c is MatchSwitch && !editor.raw) return false
+        if (c is LensSwitch && !editor.lensSupported) return false
         if (c is MatchNote) return editor.matchNote() != null
         // While matched the meter only sets where the highlight limit
         // starts: Auto exposure shows with matching off, or once changed.
@@ -313,6 +318,10 @@ object Inspector {
             }
             is ColorFilters -> ColorFilterRow(editor, c.path, enabled)
             is BorderControl -> BorderRow(editor, c, showHelp)
+            is LensSwitch -> {
+                val about = editor.databaseLens?.let { tr(c.databaseHelp, "lens" to it) } ?: help
+                SwitchRow(tr(c.label), editor.get(LENS_CORRECTION).bool() == true, enabled, about, showHelp, editor::setLensCorrection)
+            }
             is MatchSwitch -> SwitchRow(tr(c.label), editor.match != null, enabled, help, showHelp) { editor.setMatch(it) }
             is ExposureOffset -> SliderRow(
                 tr(c.label), editor.exposureOffset(), -3.0, 3.0, 0.05, enabled, modified(editor, c),

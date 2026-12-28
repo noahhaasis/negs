@@ -1,6 +1,6 @@
 # macOS installation, updates, and releases
 
-Negs is currently **0.22.1, build 27**, before the public 1.0 release. The
+Negs is currently **0.23.0, build 28**, before the public 1.0 release. The
 installer is a universal app for Apple silicon and Intel Macs on macOS 14+. The source repository
 and downloads will be public from the first release. No remote repository has
 been configured or release published by this implementation.
@@ -131,7 +131,7 @@ renames. Keep the installed feed URL working if hosting changes.
 - GitHub marks `0.x` releases as prereleases. The update feed still offers these
   versions to pre-1.0 users; it does not use GitHub's “latest release” shortcut.
 
-macOS builds on the explicit `macos-15` Apple Silicon runner with Rust 1.93.1,
+macOS builds on the explicit `macos-15` Apple Silicon runner with Rust 1.100.0,
 the committed Cargo lockfiles (`Cargo.lock` and `app/Cargo.lock`) and Sparkle
 2.10.0 fetched by `scripts/fetch_sparkle.sh` (pinned by SHA-256). Each
 architecture's engine and app build in parallel; the app's tests run on
@@ -176,7 +176,7 @@ cargo test --release --manifest-path app/Cargo.toml
 python3 -m unittest discover -s scripts -p 'test_macos_release.py'
 ```
 
-The local package is `dist/releases/Negs-0.22.1-macos-universal.dmg`; the folder
+The local package is `dist/releases/Negs-0.23.0-macos-universal.dmg`; the folder
 also includes the update ZIP, source archive, installation instructions, build
 information, and SHA-256 checksums. `scripts/verify_macos_package.py` audits an
 extracted ZIP independently of the build tree. No production key is necessary
