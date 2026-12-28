@@ -65,15 +65,19 @@ export default async ({ evaluate, openTab }) => {
     choose(gamut.querySelector("select"), "cam16ucs");
     const after = negs.state().params.io.output_gamut_compress;
     gamut.querySelector(".reset").click();
+    const cat = [...document.querySelectorAll(".ctl.row")].find((r) => r.querySelector("label span")?.textContent === "CAT16 adaptation");
+    const sw = cat?.querySelector("input"), catDefault = sw?.checked;
+    sw?.click(); const catOff = negs.state().params.settings.use_cat16;
+    cat?.querySelector(".reset").click(); const catReset = negs.state().params.settings.use_cat16;
     return { portra, options, set, reset, defaults, keptKnee: JSON.stringify(after.knee) === JSON.stringify(before.knee), algo: after.algorithm,
-      resetAlgo: negs.state().params.io.output_gamut_compress.algorithm, cat16: !!ctl("CAT16 adaptation"),
+      resetAlgo: negs.state().params.io.output_gamut_compress.algorithm, cat16: [catDefault, catOff, catReset],
       spectralOptions: [...spectral.querySelectorAll("option")].map((o) => o.value), paperRow: $("paper-time-row").hidden };`);
   check("development picker hidden for a single-time stock", controls.portra && controls.paperRow);
   check("development picker: Profile default and each time in minutes", JSON.stringify(controls.options) === JSON.stringify(["Profile default", "4 min", "5 min", "6.5 min", "9 min", "12 min"]), controls.options);
   check("development picker sets the time; a film change unsets it", controls.set === 6.5 && controls.reset === null, controls);
   check("Color Management choices with engine defaults", controls.defaults.every(Boolean) && controls.defaults[2] === "hanatos2025", controls.defaults);
   check("gamut algorithm change keeps the hidden knee; reset restores", controls.algo === "cam16ucs" && controls.keptKnee && controls.resetAlgo === controls.defaults[0], controls);
-  check("no CAT16 control; four spectral methods", !controls.cat16 && controls.spectralOptions.join() === "hanatos2025,arctic2026beta04,mallett2019,athanor2027", controls);
+  check("CAT16 is on, switches off and resets; four spectral methods", controls.cat16.join() === "true,false,true" && controls.spectralOptions.join() === "hanatos2025,arctic2026beta04,mallett2019,athanor2027", controls);
 
   // A preset file with stocks, hidden values, Infinity and a RAW WB.
   const PRESET = JSON.stringify({

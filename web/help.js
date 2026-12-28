@@ -164,6 +164,7 @@ export const PATHS = {
   "settings.rgb_to_raw_method": "How each colour is turned into the spectrum of light the film is exposed to. Hanatos 2025 covers every visible colour; Mallett 2019 only sRGB, clipping the rest; Arctic 2026 is a newer method in testing; Athanor 2027 is built from measured colour charts and skin.",
 
   // The web's own, from here.
+  "camera.diffusion_filter.core_size": "The core’s radius. 1 is the filter’s own.",
   // Print Diffusion (docs/print-diffusion-plan.md)
   "enlarger.diffusion_filter.filter_family": "The filter under the enlarger lens. Glimmerglass is the subtlest and tightest; Black Pro-Mist a concentrated, warm halo; Pro-Mist a wider glow; CineBloom the widest, warmest bloom. On a print the glow spreads from the dark areas, the negative’s brightest.",
   "enlarger.diffusion_filter.strength": "The filter’s grade, as sold: 1/8, 1/4, 1/2, 1 and 2. More spreads more light into the halo, which softens the print and lowers its contrast.",

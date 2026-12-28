@@ -195,15 +195,16 @@ export default async ({ evaluate }) => {
 
   // ---- Settings the page has no control for ----------------------------------------
 
-  const cat16 = JSON.stringify({ input_image: { use_cat16: false }, negs_includes: { scan: { only: ["settings.use_cat16"] } } });
-  const given = await apply(cat16, other, "CAT16");
+  const KNEE = "io.output_gamut_compress.knee";
+  const knee = JSON.stringify({ output_gamut_compress: { knee: [0.6, 1.2, 1.5] }, negs_includes: { scan: { only: [KNEE] } } });
+  const given = await apply(knee, other, "Knee");
   const listed = await ev(`await openExport(); tick([["all", true]]); openGroup("scan"); await prepared();
-    const found = !!entryBox("settings.use_cat16"), title = entryBox("settings.use_cat16")?.closest(".pg-row").textContent;
-    if (!found) return { found, use: negs.state().params.settings.use_cat16, rows: [...document.querySelectorAll("#preset-groups input[data-entry]")].map((i) => i.dataset.entry) };
-    entryBox("settings.use_cat16").click(); await prepared(); const file = await downloadPreset(); await closeExport();
+    const found = !!entryBox("${KNEE}"), title = entryBox("${KNEE}")?.closest(".pg-row").textContent;
+    if (!found) return { found, knee: negs.state().params.io.output_gamut_compress.knee, rows: [...document.querySelectorAll("#preset-groups input[data-entry]")].map((i) => i.dataset.entry) };
+    entryBox("${KNEE}").click(); await prepared(); const file = await downloadPreset(); await closeExport();
     return { found, title, scan: JSON.parse(file.text).negs_includes.scan };`);
-  check("a setting without a control is listed, and can be left out", has(given.after, { "params.settings.use_cat16": false })
-    && listed.found && listed.scan?.except?.join() === "settings.use_cat16", { ...listed, changed: given.changed });
+  check("a setting without a control is listed, and can be left out", has(given.after, { [`params.${KNEE}.0`]: 0.6, [`params.${KNEE}.2`]: 1.5 })
+    && listed.found && listed.scan?.except?.join() === KNEE, { ...listed, changed: given.changed });
 
   return { passed: log.filter((l) => l.ok).length, failed: failures.length, failures, log };
 };

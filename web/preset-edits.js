@@ -5,8 +5,8 @@
 // Node can test it. The groups and their params paths are the catalog's
 // (`preset_groups`, `preset_joined`, `preset_not_from_negative`).
 //
-// A setting with no control here (CAT16, a scanner's tints, anything else a
-// preset file set) is a row marked `hidden`, so that
+// A setting with no control here (a scanner's tints, anything else a preset
+// file set) is a row marked `hidden`, so that
 // "Everything else, at its default" never saves it unseen. One that does
 // nothing on this photograph has no row: the exporter saves its default.
 import { PREP_SECTIONS, SECTIONS, OUTPUT_SECTIONS, COLOR_FILTERS, formatValue, optionTitle } from "./controls.js";
@@ -139,7 +139,6 @@ function desktopTitle(path) {
     "film_render.grain.density_min": () => grain(tr("Minimum density")),
     "film_render.grain.uniformity": () => grain(tr("Uniformity")),
     "film_render.grain.particle_scale_sublayers": () => grain(tr("Grain size")),
-    "settings.use_cat16": () => `${tr("Color Management")} · ${tr("CAT16 adaptation")}`,
   }[path]?.();
 }
 

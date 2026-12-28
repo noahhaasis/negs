@@ -117,6 +117,7 @@ export const SECTIONS = [
       slider("Spatial scale", "camera.diffusion_filter.spatial_scale", 0.1, 3, 0.01),
       slider("Halo warmth", "camera.diffusion_filter.halo_warmth", -1.5, 1.5, 0.01),
       slider("Core intensity", "camera.diffusion_filter.core_intensity", 0, 2, 0.01),
+      slider("Core size", "camera.diffusion_filter.core_size", 0.1, 4, 0.05),
       slider("Halo intensity", "camera.diffusion_filter.halo_intensity", 0, 2, 0.01),
       slider("Bloom intensity", "camera.diffusion_filter.bloom_intensity", 0, 2, 0.01),
       slider("Halo size", "camera.diffusion_filter.halo_size", 0.1, 3, 0.01),
@@ -244,11 +245,12 @@ export const SECTIONS = [
       toggle("Black correction", "scanner.black_correction"),
       slider("Black level", "scanner.black_level", 0, 0.5, 0.01),
     ] },
-    // Desktop's Color Management, less CAT16 (a preset can still set it).
+    // Desktop's Color Management.
     // Only the algorithms: their other settings stay as they are.
     { title: "Color Management", controls: [
       choice("Output gamut", "io.output_gamut_compress.algorithm", ["off", "oklch", "oklrab", "cam16ucs", "aces_rgc"]),
       choice("Input gamut", "io.input_gamut_compress.algorithm", ["off", "xy"]),
+      toggle("CAT16 adaptation", "settings.use_cat16"),
       choice("Spectral upsampling", "settings.rgb_to_raw_method", ["hanatos2025", "arctic2026beta04", "mallett2019", "athanor2027"]),
     ] },
   ] },
