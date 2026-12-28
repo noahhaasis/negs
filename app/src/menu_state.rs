@@ -207,6 +207,19 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
         let title = if cropping { "Done &Cropping" } else { "&Crop" };
         return Some(State { enabled: cropping || model.image.is_some(), checked: false, title: Some(title.into()) });
     }
+    let guide = guides::Guide::from_key(&model.prefs.guides);
+    for (g, hit) in [
+        (guides::Guide::None, is!(GuideNone)),
+        (guides::Guide::Thirds, is!(GuideThirds)),
+        (guides::Guide::Golden, is!(GuideGolden)),
+        (guides::Guide::Centre, is!(GuideCentre)),
+        (guides::Guide::Diagonals, is!(GuideDiagonals)),
+        (guides::Guide::Squares, is!(GuideSquares)),
+    ] {
+        if hit {
+            return tick(true, guide == g);
+        }
+    }
     let theme = app.theme.name;
     for (name, hit) in [
         (ThemeName::Darkroom, is!(ThemeDarkroom)),

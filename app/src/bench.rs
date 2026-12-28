@@ -38,6 +38,9 @@
 //! border on a black sheet (the light table), cropping and straightening,
 //! Image Only and upside down.
 //!
+//! `NEGS_BENCH_TOUR=guides` shows each of View › Guides over the photograph,
+//! then one with a border, in Crop and in Compare.
+//!
 //! `NEGS_BENCH_TOUR=retouch` works the healing brush on the open photograph
 //! with events of its own (a speck, a drag, a source, the keys), and notes
 //! the repairs after each: `NEGS_BENCH_SPECKS` gives the specks as
@@ -114,6 +117,7 @@ enum Step {
     WaitDeveloped,
     /// The viewer sheet, by its stored key ("" for the theme's own).
     Sheet(&'static str),
+    Guide(&'static str),
     /// A black border, or none.
     BlackBorder(bool),
     /// Begin cropping, or end it (applying or not).
@@ -747,6 +751,22 @@ impl Bench {
             }
             return Some(Bench::with_steps(out, shots, steps));
         }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "guides") {
+            use negs_app::compare::Layout;
+            let mut steps = vec![WaitLoaded, WaitDeveloped, Hold(600)];
+            for (key, shot) in [("thirds", "guide-thirds"), ("golden", "guide-golden"), ("centre", "guide-centre"), ("diagonals", "guide-diagonals"), ("squares", "guide-squares")] {
+                steps.extend([Guide(key), Hold(300), Shot(shot)]);
+            }
+            steps.extend([Guide("diagonals"), ZoomActual(true), Hold(1500), Shot("guide-diagonals-100"), Guide("squares"), Hold(300), Shot("guide-squares-100"), ZoomActual(false), Hold(600)]);
+            steps.extend([Guide("golden"), BlackBorder(true), WaitDeveloped, Hold(600), Shot("guide-border"), BlackBorder(false), WaitDeveloped]);
+            steps.extend([Crop(None), Hold(800), Shot("guide-crop"), Straighten(4.5), Hold(800), Shot("guide-crop-turned"), Crop(Some(false)), WaitDeveloped]);
+            steps.extend([Compare(Some((false, Layout::SideBySide))), Hold(2500), Shot("guide-compare"), Compare(None), Compare(Some((false, Layout::Slider))), Hold(1500), Shot("guide-compare-slider"), Compare(None)]);
+            steps.extend([Guide(""), Hold(300), Shot("guide-none"), Write]);
+            if shots.is_none() {
+                steps.retain(|s| !matches!(s, Shot(_)));
+            }
+            return Some(Bench::with_steps(out, shots, steps));
+        }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "browse") {
             let mut steps = vec![WaitLoaded, WaitDeveloped, WaitThumbs(15.0), Trace("dwell")];
             for _ in 0..4 {
@@ -1126,6 +1146,11 @@ impl Bench {
             }
             Step::Sheet(key) => {
                 app.model.prefs.viewer_sheet = key.to_string();
+                app.model.dirty |= dirty::CANVAS;
+                self.next();
+            }
+            Step::Guide(key) => {
+                app.model.prefs.guides = key.to_string();
                 app.model.dirty |= dirty::CANVAS;
                 self.next();
             }

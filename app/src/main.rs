@@ -22,6 +22,7 @@ mod focus;
 mod drag;
 mod folders;
 mod grid;
+mod guides;
 mod host_gpui;
 mod inspector;
 mod library_menu;
@@ -207,6 +208,12 @@ actions!(
         SheetMiddleGrey,
         SheetLightGrey,
         SheetPaper,
+        GuideNone,
+        GuideThirds,
+        GuideGolden,
+        GuideCentre,
+        GuideDiagonals,
+        GuideSquares,
         ThemeDarkroom,
         ThemeContactSheet,
         ThemeLightTable,
@@ -860,6 +867,14 @@ impl NegsApp {
     /// View › Viewer Sheet: the sheet behind the photograph, remembered.
     pub fn choose_sheet(&mut self, sheet: sheet::ViewerSheet, cx: &mut Context<Self>) {
         self.model.prefs.viewer_sheet = sheet.key().into();
+        self.model.prefs.save();
+        self.model.dirty |= negs_app::model::dirty::CANVAS;
+        cx.notify();
+    }
+
+    /// View › Guides: the lines over the photograph, remembered.
+    pub fn choose_guide(&mut self, guide: guides::Guide, cx: &mut Context<Self>) {
+        self.model.prefs.guides = guide.key().into();
         self.model.prefs.save();
         self.model.dirty |= negs_app::model::dirty::CANVAS;
         cx.notify();
@@ -1886,6 +1901,12 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &SheetMiddleGrey, _window, cx| this.choose_sheet(sheet::ViewerSheet::MiddleGrey, cx)))
             .on_action(cx.listener(|this, _: &SheetLightGrey, _window, cx| this.choose_sheet(sheet::ViewerSheet::LightGrey, cx)))
             .on_action(cx.listener(|this, _: &SheetPaper, _window, cx| this.choose_sheet(sheet::ViewerSheet::Paper, cx)))
+            .on_action(cx.listener(|this, _: &GuideNone, _window, cx| this.choose_guide(guides::Guide::None, cx)))
+            .on_action(cx.listener(|this, _: &GuideThirds, _window, cx| this.choose_guide(guides::Guide::Thirds, cx)))
+            .on_action(cx.listener(|this, _: &GuideGolden, _window, cx| this.choose_guide(guides::Guide::Golden, cx)))
+            .on_action(cx.listener(|this, _: &GuideCentre, _window, cx| this.choose_guide(guides::Guide::Centre, cx)))
+            .on_action(cx.listener(|this, _: &GuideDiagonals, _window, cx| this.choose_guide(guides::Guide::Diagonals, cx)))
+            .on_action(cx.listener(|this, _: &GuideSquares, _window, cx| this.choose_guide(guides::Guide::Squares, cx)))
             .on_action(cx.listener(|this, _: &ThemeDarkroom, _window, cx| this.set_theme(ThemeName::Darkroom, cx)))
             .on_action(cx.listener(|this, _: &ThemeContactSheet, _window, cx| this.set_theme(ThemeName::ContactSheet, cx)))
             .on_action(cx.listener(|this, _: &ThemeLightTable, _window, cx| this.set_theme(ThemeName::LightTable, cx)))
@@ -2586,6 +2607,19 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::action("C&ompare", ToggleCompare),
             MenuItem::action("S&plit Before/After", ToggleSplit),
             MenuItem::action("Sample Co&lour", ToggleSample),
+            MenuItem::submenu(Menu {
+                name: "Gui&des".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("&None", GuideNone),
+                    MenuItem::separator(),
+                    MenuItem::action("Rule of &Thirds", GuideThirds),
+                    MenuItem::action("&Golden Ratio", GuideGolden),
+                    MenuItem::action("&Centre Lines", GuideCentre),
+                    MenuItem::action("&Diagonals", GuideDiagonals),
+                    MenuItem::action("&Square Grid", GuideSquares),
+                ],
+            }),
             MenuItem::action("Show A&ll Controls", ToggleAllControls),
             MenuItem::separator(),
             MenuItem::action("Fi&t Photograph", ZoomFit),
