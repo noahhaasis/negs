@@ -36,10 +36,12 @@ Apple runs at native size with draft mode off. Baseline exposure, exposure,
 shadow bias, global/local tone boosts, gamut mapping, noise reduction,
 sharpening, contrast, detail and moire adjustments are explicitly disabled
 where supported. Lens correction follows `RawDecodeOptions::lens_correction`
-(`io.lens_correction` in params; off unless set) where Apple supports the file.
-Where it does not, the decoder applies the corrections Negs reads itself
-(`crate::lens`, as on the rawler path) to Apple's unoriented image and then
-orients it, provided rawler develops the same frame. It reports support
+(`io.lens_correction` in params; off unless set). The corrections Negs reads
+itself (`crate::lens`, as on the rawler path; the file's own or the Lensfun
+database's) go first, as a Core Image kernel inside Apple's render, provided
+rawler develops the same frame. Apple's own is used for what they don't cover.
+Edits from before the database (`io.lens_correction.database` off) keep
+Apple's first, and Negs's on the CPU where Apple has none. It reports support
 either way; see
 [the lens corrections plan](lens-corrections-plan.md). Apple's highlight colour recovery remains enabled:
 it reconstructs clipped sensor channels and prevented a pink saturated sky in
@@ -96,7 +98,8 @@ probe statistics buffers and may omit GPU allocations. Failed HE★ decoding wit
 stock rawler is recorded as unsupported, not represented as a speed comparison.
 
 `--output DIR` stores private float32 linear-RGB data, a display preview and a
-JSON report for closer inspection. `--no-orient`, `--lens-correction`, `--wb`,
+JSON report for closer inspection. `--no-orient`, `--lens-correction`,
+`--old-lens-correction`, `--wb`,
 `--temperature` and `--tint` exercise development options. Do not publish personal photographs or
 their absolute paths when sharing reports.
 

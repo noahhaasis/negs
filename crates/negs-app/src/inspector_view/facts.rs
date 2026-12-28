@@ -298,6 +298,8 @@ pub struct InspectorFacts<'a> {
     pub is_raw: bool,
     /// The RAW's decode found corrections for its lens.
     pub lens_supported: bool,
+    /// The lens they are for, when they come from the lens database.
+    pub database_lens: Option<&'a str>,
     /// A photograph is open.
     pub has_source: bool,
     /// The shown photograph's size after cropping, before rotation; zero
@@ -326,14 +328,21 @@ pub struct InspectorFacts<'a> {
 }
 
 impl<'a> InspectorFacts<'a> {
+    /// An edit from before the lens database shows its lens corrections off:
+    /// its switch may stand on, but it is developed without them.
     pub fn value(&self, path: &str) -> &'a Value {
-        self.params.value(path)
+        static OFF: Value = Value::Bool(false);
+        if path == state::LENS_CORRECTION && !self.lens_corrected() { &OFF } else { self.params.value(path) }
     }
     pub fn default_value(&self, path: &str) -> &'a Value {
         self.params.default_value(path)
     }
     pub fn is_modified(&self, path: &str) -> bool {
-        self.params.is_modified(path)
+        self.params.is_modified(path) || path == state::LENS_CORRECTION && !json::same(self.value(path), self.default_value(path))
+    }
+    /// Whether lens corrections bend this photograph.
+    pub fn lens_corrected(&self) -> bool {
+        state::lens_corrected(self.params.state, self.database_lens.is_some())
     }
     pub fn state(&self) -> &'a EditState {
         self.params.state

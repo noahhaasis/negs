@@ -173,6 +173,10 @@ enum Commands {
         /// The keyline's colour, #rrggbb. Default: black.
         #[arg(long, requires = "border")]
         keyline_color: Option<spektrafilm_io::border::Rgb>,
+        /// Deterministic 32-bit seed for the procedural 120 film border.
+        /// Defaults to a hash of the input filename.
+        #[arg(long, requires = "border")]
+        border_seed: Option<u32>,
         /// Extend the border to Instagram's 3:4 portrait, with the mat's
         /// colour around a solid or keyline border and white around film.
         #[arg(long, requires = "border")]
@@ -273,12 +277,14 @@ fn main() -> Result<()> {
             border_color,
             keyline_width,
             keyline_color,
+            border_seed,
             instagram,
             long_edge,
             short_edge,
             iters,
             data_dir,
         } => {
+            spektrafilm_io::lens::database::use_data_folder(&data_dir);
             let border = border.as_deref().map(str::parse).transpose()?;
             let input_interpretation = input_colour
                 .as_deref()
@@ -293,6 +299,7 @@ fn main() -> Result<()> {
                 line: keyline_width.unwrap_or(defaults.line),
                 color: border_color.unwrap_or(defaults.color),
                 line_color: keyline_color.unwrap_or(defaults.line_color),
+                seed: border_seed.unwrap_or_else(|| spektrafilm_io::film120::seed_from_path(&input)),
             };
             cmd_process(
                 &input,

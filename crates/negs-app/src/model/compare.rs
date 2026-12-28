@@ -468,7 +468,7 @@ impl Model {
     /// photograph's (`comparedState`), and whether its match is to be
     /// solved: wanted, possible, and not solved for these edits. The same
     /// edits as opening it, so its solve is the one opening it looks up.
-    fn compared_state(&self, item: &Item) -> Option<(EditState, bool)> {
+    pub(super) fn compared_state(&self, item: &Item) -> Option<(EditState, bool)> {
         let library = self.shelf.library.as_ref()?;
         let limit = self.state.limit_preview;
         let raw = is_raw(&item.photo);

@@ -29,17 +29,19 @@ pub struct Finish {
     pub vignette: VignetteParams,
     pub border: Option<BorderSettings>,
     pub film: String,
+    pub film_seed: u32,
     pub data: Option<PathBuf>,
 }
 
 impl Finish {
-    pub fn of(state: &crate::state::EditState, data: Option<PathBuf>) -> Finish {
+    pub fn of(state: &crate::state::EditState, data: Option<PathBuf>, film_seed: u32) -> Finish {
         Finish {
             rotation: state.rotation(),
             flip: state.flip(),
             vignette: state.vignette(),
             border: state.border.enabled.then_some(state.border),
             film: state.film.clone(),
+            film_seed,
             data,
         }
     }
@@ -58,7 +60,13 @@ pub fn finish(image: RgbaImage, finish: &Finish) -> RgbaImage {
     let (Some(border), Some(data)) = (finish.border, finish.data.as_ref()) else { return image };
     let (w, h) = image.dimensions();
     let Some(border) = border.shown(w, h) else { return image };
-    let options = BorderOptions { width: border.style_width(), line: border.line, color: Rgb(border.color.0), line_color: Rgb(border.line_color.0) };
+    let options = BorderOptions {
+        width: border.style_width(),
+        line: border.line,
+        color: Rgb(border.color.0),
+        line_color: Rgb(border.line_color.0),
+        seed: finish.film_seed,
+    };
     let buffer = buffer(&image);
     let Ok(mut bordered) = add_border(&buffer, border.style, &options, &finish.film, true, data) else { return image };
     if border.instagram {
@@ -136,14 +144,14 @@ mod tests {
 
     #[test]
     fn a_thumbnail_turns_as_the_photograph_does() {
-        let finished = finish(grey(30, 20), &Finish { rotation: 1, flip: false, vignette: VignetteParams::default(), border: None, film: String::new(), data: None });
+        let finished = finish(grey(30, 20), &Finish { rotation: 1, flip: false, vignette: VignetteParams::default(), border: None, film: String::new(), film_seed: 0, data: None });
         assert_eq!(finished.dimensions(), (20, 30));
     }
 
     #[test]
     fn a_solid_border_goes_round_the_thumbnail_in_its_colour() {
         let border = BorderSettings { enabled: true, style: BorderStyle::Solid, color: crate::border::BorderColor([255, 0, 0]), ..Default::default() };
-        let finished = finish(grey(300, 200), &Finish { rotation: 0, flip: false, vignette: VignetteParams::default(), border: Some(border), film: String::new(), data: Some(PathBuf::from(".")) });
+        let finished = finish(grey(300, 200), &Finish { rotation: 0, flip: false, vignette: VignetteParams::default(), border: Some(border), film: String::new(), film_seed: 0, data: Some(PathBuf::from(".")) });
         // 3 % of the long edge on every side.
         assert_eq!(finished.dimensions(), (318, 218));
         assert_eq!(finished.get_pixel(0, 0).0, [255, 0, 0, 255]);
@@ -159,7 +167,7 @@ mod tests {
             }
         }
         let crop = CropSettings { rect: crate::crop::Rect::new(0.0, 0.0, 0.5, 1.0), ..Default::default() };
-        let plain = Finish { rotation: 0, flip: false, vignette: VignetteParams::default(), border: None, film: String::new(), data: None };
+        let plain = Finish { rotation: 0, flip: false, vignette: VignetteParams::default(), border: None, film: String::new(), film_seed: 0, data: None };
         let thumbnail = from_preview(image.as_raw(), 400, 200, false, &crop, &plain, 512).unwrap();
         assert_eq!(thumbnail.dimensions(), (200, 200));
         assert_eq!(thumbnail.get_pixel(100, 100).0, [10, 20, 30, 255]);
@@ -168,7 +176,7 @@ mod tests {
     #[test]
     fn a_wide_preview_is_brought_to_srgb() {
         let white = RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255]));
-        let plain = Finish { rotation: 0, flip: false, vignette: VignetteParams::default(), border: None, film: String::new(), data: None };
+        let plain = Finish { rotation: 0, flip: false, vignette: VignetteParams::default(), border: None, film: String::new(), film_seed: 0, data: None };
         let thumbnail = from_preview(white.as_raw(), 4, 4, true, &CropSettings::default(), &plain, 512).unwrap();
         // White stays white; a saturated Rec. 2020 green clips in sRGB.
         assert_eq!(thumbnail.get_pixel(0, 0).0, [255, 255, 255, 255]);

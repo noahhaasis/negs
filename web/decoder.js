@@ -5,6 +5,7 @@
 // memory back. The page starts it before it's needed, so a photograph
 // doesn't wait for the module to compile.
 
+import { lensDatabase } from "./lens-data.js";
 import { threadPool } from "./pool.js";
 
 // rayon's pool workers, ended with this one as web/worker.js ends them:
@@ -24,12 +25,13 @@ async function start(threads) {
   return wasm;
 }
 
-// `whiteBalance`: io.raw_white_balance as JSON, which a RAW develops at.
+// `whiteBalance`: io.raw_white_balance as JSON, which a RAW develops at;
+// `lensCorrection`: whether its lens is corrected.
 // With `reference` ({ width, height, raw }: the photograph as decoded), it
 // makes Prep › Match camera/original brightness's reference instead: the
 // embedded camera preview for a RAW, or the file's own pixels for a JPEG,
 // PNG or TIFF.
-onmessage = async ({ data: { dispose, threads, bytes, maxDim, maxPixels, rawDevelop, whiteBalance, reference } }) => {
+onmessage = async ({ data: { dispose, threads, bytes, maxDim, maxPixels, rawDevelop, whiteBalance, lensCorrection = false, reference } }) => {
   if (dispose) {
     pool.end(await wasm?.catch(() => null));
     return close();
@@ -49,14 +51,15 @@ onmessage = async ({ data: { dispose, threads, bytes, maxDim, maxPixels, rawDeve
     } else {
       // Use bounded banded Bayer develop automatically for >40 MP Bayer RAWs
       // unless ?rawDevelop=legacy is explicitly requested.
+      if (lensCorrection) await lensDatabase(module, bytes);
       const decoded = rawDevelop === "bounded" || rawDevelop === "force"
-        ? module.decodeBounded(bytes, maxDim, maxPixels, rawDevelop === "force", whiteBalance)
+        ? module.decodeBounded(bytes, maxDim, maxPixels, rawDevelop === "force", whiteBalance, lensCorrection)
         : rawDevelop === "legacy"
-          ? module.decode(bytes, maxDim, maxPixels, whiteBalance)
-          : module.decodeAuto(bytes, maxDim, maxPixels, whiteBalance);
+          ? module.decode(bytes, maxDim, maxPixels, whiteBalance, lensCorrection)
+          : module.decodeAuto(bytes, maxDim, maxPixels, whiteBalance, lensCorrection);
       const pixels = decoded.takePixels();
       message = [{ result: { pixels, width: decoded.width, height: decoded.height, fullWidth: decoded.fullWidth, fullHeight: decoded.fullHeight,
-        colour: decoded.colour, bounded: decoded.bounded, decodeMs: performance.now() - t, readyMs, memoryMiB: Math.round(module.memoryBytes() / 2 ** 20) } }, [pixels.buffer]];
+        colour: decoded.colour, lens: decoded.lens, bounded: decoded.bounded, decodeMs: performance.now() - t, readyMs, memoryMiB: Math.round(module.memoryBytes() / 2 ** 20) } }, [pixels.buffer]];
       decoded.free();
     }
   } catch (e) {

@@ -37,7 +37,7 @@ fn decode(bytes: &[u8], mode: &str) -> (ImageBuf, (u32, u32), bool, Option<(f64,
         };
         (small.oriented(rotation), size, false, None)
     } else {
-        let r = bounded::load_raw_bytes_kept(bytes, Default::default(), 0, 12e6,
+        let r = bounded::load_raw_bytes_kept(bytes, Default::default(), Default::default(), 0, 12e6,
             if mode == "force" { Mode::ForceBayer } else { Mode::LargeBayer }).unwrap();
         (r.image.oriented(r.orientation), r.full_size, r.bounded, Some((r.decode_ms, r.develop_ms)))
     }

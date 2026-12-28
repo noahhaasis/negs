@@ -26,7 +26,7 @@ export default async ({ evaluate }) => {
     globalThis.orig = async () => hash((await negs.readOriginal(256)).rgba);
     globalThis.frame = async () => hash((await negs.read(256)).rgba);
     globalThis.wb = () => negs.state().params.io.raw_white_balance;
-    globalThis.group = () => [...document.querySelectorAll("details")].find((d) => d.querySelector("summary span")?.textContent === "RAW White Balance");
+    globalThis.group = () => [...document.querySelectorAll("fieldset.section")].find((d) => d.querySelector("h2")?.textContent === "RAW White Balance");
     globalThis.row = (label) => [...group().querySelectorAll(".ctl")].find((r) => r.textContent.includes(label));
     globalThis.mode = (m) => { const s = group().querySelector("select"); s.value = m; s.dispatchEvent(new Event("change")); };
     globalThis.typeValue = (label, text, key = "Enter") => {
@@ -252,7 +252,7 @@ export default async ({ evaluate }) => {
     field.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     mode("as_shot"); await settle();
     return r;`);
-  check("RAW White Balance is in the Camera section/tab", layout.tab === "camera", layout);
+  check("RAW White Balance is in the Camera section/tab", layout.tab === "prep", layout);
   if (layout.coarse) check("phone: typed values are ≥16 px (no iOS focus zoom)", layout.font >= 16, layout);
   check("only the samples opened were downloaded", layout.samples.every((s) => ["DSC_6028.dng", "DSC_6008.dng"].includes(s)), layout.samples);
 

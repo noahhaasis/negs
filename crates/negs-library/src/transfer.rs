@@ -756,6 +756,16 @@ mod tests {
         refused == on
     }
 
+    /// Whether `folder` also refuses a file moved into it. Windows can let an
+    /// administrator (CI's runners) do that where creating one is refused.
+    fn refuses_moves(folder: &Path) -> bool {
+        let (outside, probe) = (folder.with_file_name(".outside"), folder.join(".probe"));
+        fs::write(&outside, "").unwrap();
+        let refused = rename_new(&outside, &probe).is_err();
+        let _ = fs::remove_file(if refused { outside } else { probe });
+        refused
+    }
+
     #[test]
     fn a_read_only_destination_takes_nothing() {
         let s = Scratch::new("readonly", &["IMG_1.jpg", "IMG_1.jpg.negs"]);
@@ -764,6 +774,10 @@ mod tests {
             if !read_only(&s.path("b"), true) {
                 read_only(&s.path("b"), false);
                 return;
+            }
+            if kind == Kind::Move && !refuses_moves(&s.path("b")) {
+                read_only(&s.path("b"), false);
+                continue;
             }
             let report = s.run(&[("IMG_1.jpg", None)], kind);
             read_only(&s.path("b"), false);

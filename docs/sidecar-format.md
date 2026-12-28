@@ -101,7 +101,10 @@ paper, which are always written.
    merge key by key, anything else replaces).
 3. Fill in the engine's current defaults for parameters the table doesn't
    have, and drop the ones the engine no longer has, as the app does with
-   any saved edit (`JSONValue.restoring` in `Parameters.swift`).
+   any saved edit (`EditDefaults::restored`). One is not filled in:
+   `io.lens_correction.database` is false for edits stored without it. They
+   were made before the lens database (table 6), when the corrections could
+   be on and do nothing.
 
 Check the result: crop rectangle within `[0, 1]` with positive size, angle
 within ±45°, `io.rotate_cw` a whole number 0–3, `io.flip` (if there) true or
@@ -111,7 +114,7 @@ false. A sidecar that fails is not applied and not written over.
 
 `data/sidecar-defaults/v<n>.json` holds `defaultsVersion`, `film`, `paper`,
 `params` (the engine catalog's defaults, with
-`io.lens_correction.enabled` on, as the app sets it for new edits),
+`io.lens_correction` on, as the app sets it for new edits),
 `border` and `crop`. A diff only means something against the defaults it was
 saved with, so this works like Lightroom's process versions:
 

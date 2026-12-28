@@ -472,14 +472,16 @@ impl EditGroup {
 pub const IMAGE_SIZE_PATH: &str = "io.photo_long_side_px";
 pub const IMAGE_SIZE_FACTOR_PATH: &str = "io.upscale_factor";
 pub const LENS_CORRECTION_PATH: &str = "io.lens_correction.enabled";
+/// Whether lens corrections may come from the lens database.
+pub const LENS_DATABASE_PATH: &str = "io.lens_correction.database";
 
 /// What working out a photograph's edits needs from the engine's catalog
 /// and the app's settings. Plain data: the front end fills it from the
 /// catalog once it has arrived (`for_table` stands in until then).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditDefaults {
-    /// The catalog's `defaults`, with `io.lens_correction.enabled` on, as
-    /// the app sets it for new edits.
+    /// The catalog's `defaults`, with `io.lens_correction` on, as the app
+    /// sets it for new edits.
     pub params: Json,
     /// The catalog's `nullable_paths`.
     pub nullable: Vec<String>,
@@ -547,7 +549,9 @@ impl EditDefaults {
         if !interpretation.is_null() {
             next.params.set_at("io.input_interpretation", interpretation);
         }
-        next.params.set_at(LENS_CORRECTION_PATH, self.params.at(LENS_CORRECTION_PATH).clone());
+        for path in [LENS_CORRECTION_PATH, LENS_DATABASE_PATH] {
+            next.params.set_at(path, self.params.at(path).clone());
+        }
         next.crop = self.crop.clone();
         next.brightness_match = if self.match_new_photos { Some(BrightnessMatch::default()) } else { None };
         next.roll = None;
@@ -570,6 +574,10 @@ impl EditDefaults {
         let factor = self.params.at(IMAGE_SIZE_FACTOR_PATH);
         if !factor.is_null() {
             restored.params.set_at(IMAGE_SIZE_FACTOR_PATH, factor.clone());
+        }
+        // Edits from before the lens database were developed without it.
+        if saved.params.at(LENS_DATABASE_PATH).is_null() && !self.params.at(LENS_DATABASE_PATH).is_null() {
+            restored.params.set_at(LENS_DATABASE_PATH, Json::Bool(false));
         }
         // The inspector no longer edits Post tone or colour.
         let post = self.params.get("post");

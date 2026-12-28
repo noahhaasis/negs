@@ -7,13 +7,13 @@ use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail, ensure};
-use image::{RgbaImage, imageops};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{Scalar, from_f32, srgb_decode, to_f32};
 
 use crate::encoding::Encoding;
+use crate::film120::Film120Frame;
 use crate::film35::{Renderer, Strip};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,7 +23,8 @@ pub enum BorderStyle {
     /// "white", its name before it took a colour.
     #[serde(rename = "white", alias = "solid")]
     Solid,
-    /// Scanned 120-film frame: black with an irregular edge.
+    /// Procedural 120-film filed negative carrier frame: black with an
+    /// irregular edge.
     Film,
     /// A mat with a thin line around the photograph.
     Keyline,
@@ -56,7 +57,7 @@ impl Rgb {
     pub const BLACK: Self = Self([0; 3]);
 
     /// The colour's values in an image with this encoding.
-    fn values(self, encoding: Encoding) -> [Scalar; 3] {
+    pub(crate) fn values(self, encoding: Encoding) -> [Scalar; 3] {
         let srgb = self.0.map(|v| {
             let v = from_f32(v as f32 / 255.0);
             to_f32(if encoding.encoded { v } else { srgb_decode(v) })
@@ -103,6 +104,9 @@ pub struct BorderOptions {
     /// The mat's colour. Extending for Instagram uses it too.
     pub color: Rgb,
     pub line_color: Rgb,
+    /// Deterministic seed for the procedural 120 film frame (normally hashed
+    /// from the photograph's filename).
+    pub seed: u32,
 }
 
 impl Default for BorderOptions {
@@ -112,6 +116,7 @@ impl Default for BorderOptions {
             line: 0.004,
             color: Rgb::WHITE,
             line_color: Rgb::BLACK,
+            seed: 0,
         }
     }
 }
@@ -234,14 +239,10 @@ pub fn add_border_rgb8_with(
             line_color,
         ),
         BorderStyle::Film => {
-            let mut texture = load(FILM_TEXTURE)?.to_rgba8();
-            if h > w {
-                texture = imageops::rotate270(&texture);
-            }
-            let (inset, pad) = film_geometry(w, h);
+            let (inset, _) = film_geometry(w, h);
             let black = Rgb::BLACK.0;
             let (mut out, mut ow, mut oh) = framed_rgb8(rgb, w, h, inset, 0, black, black);
-            overlay_nine_patch_rgb8(&mut out, ow, oh, texture, pad);
+            Film120Frame::new(ow, oh, options.seed).composite_rgb8(&mut out);
             let extra = margin(w, h, width);
             if extra > 0 {
                 let (cw, ch) = (ow + 2 * extra, oh + 2 * extra);
@@ -317,44 +318,6 @@ fn framed_rgb8(
     (data, cw as u32, ch as u32)
 }
 
-fn overlay_nine_patch_rgb8(out: &mut [u8], dw: u32, dh: u32, mut texture: RgbaImage, pad: u32) {
-    let scale = dw.min(dh) as f64 / texture.width().min(texture.height()) as f64;
-    if scale < 1.0 {
-        let size = |v: u32| ((v as f64 * scale).round() as u32).max(2 * pad + 1);
-        texture = imageops::resize(
-            &texture,
-            size(texture.width()),
-            size(texture.height()),
-            imageops::FilterType::Triangle,
-        );
-    }
-    let scale = dw.min(dh) as f64 / texture.width().min(texture.height()) as f64;
-    let xs = axis(dw, texture.width(), scale, pad);
-    let ys = axis(dh, texture.height(), scale, pad);
-    let (tw, texels) = (texture.width() as usize, texture.as_raw());
-    out.par_chunks_exact_mut(dw as usize * 3)
-        .zip(ys.par_iter())
-        .for_each(|(row, &(y0, y1, fy))| {
-            for (pixel, &(x0, x1, fx)) in row.chunks_exact_mut(3).zip(&xs) {
-                let taps = [
-                    ((y0 * tw + x0) * 4, (1.0 - fx) * (1.0 - fy)),
-                    ((y0 * tw + x1) * 4, fx * (1.0 - fy)),
-                    ((y1 * tw + x0) * 4, (1.0 - fx) * fy),
-                    ((y1 * tw + x1) * 4, fx * fy),
-                ];
-                let alpha: f32 = taps.iter().map(|&(i, k)| texels[i + 3] as f32 * k).sum::<f32>() / 255.0;
-                if alpha <= 0.0 {
-                    continue;
-                }
-                for c in 0..3 {
-                    let tex: f32 = taps.iter().map(|&(i, k)| texels[i + c] as f32 * k).sum::<f32>() / 255.0;
-                    let dst = pixel[c] as f32 / 255.0;
-                    pixel[c] = ((tex * alpha + dst * (1.0 - alpha)).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
-                }
-            }
-        });
-}
-
 fn overlay_strip_rgb8(out: &mut [u8], width: u32, _height: u32, renderer: &Renderer) {
     let encoding = Encoding::new("sRGB", true);
     let w = width as usize;
@@ -373,9 +336,6 @@ fn overlay_strip_rgb8(out: &mut [u8], width: u32, _height: u32, renderer: &Rende
         }
     });
 }
-
-/// The 120 film frame's texture, in the data directory.
-pub const FILM_TEXTURE: &str = "borders/film.png";
 
 /// The 35mm frame a photograph fills, chosen by its aspect ratio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,8 +384,8 @@ pub fn add_border(
 }
 
 /// [`add_border`] with its textures from `load`, which decodes one by its
-/// path in the data directory (`borders/film.png`), as the browser reads
-/// what the page registered.
+/// path in the data directory (`borders/35mm/material.png`), as the browser
+/// reads what the page registered.
 pub fn add_border_with(
     image: &ImageBuf,
     style: BorderStyle,
@@ -455,14 +415,10 @@ pub fn add_border_with(
             line_color,
         ),
         BorderStyle::Film => {
-            let mut texture = load(FILM_TEXTURE)?.to_rgba8();
-            if h > w {
-                texture = imageops::rotate270(&texture);
-            }
-            let (inset, pad) = film_geometry(w, h);
+            let (inset, _) = film_geometry(w, h);
             let black = Rgb::BLACK.values(encoding);
             let mut out = framed(image, inset, 0, black, black);
-            overlay_nine_patch(&mut out, texture, pad, encoding);
+            Film120Frame::new(out.width, out.height, options.seed).composite(&mut out, encoding);
             match margin(w, h, width) {
                 0 => out,
                 extra => centered(&out, out.width + 2 * extra, out.height + 2 * extra, black),
@@ -550,87 +506,6 @@ fn framed(
             }
         });
     ImageBuf::from_data(cw as u32, ch as u32, data)
-}
-
-/// Stretches `texture` over `out` as a nine-patch whose corners are `pad`
-/// pixels, like upstream's `Border::custom`, and composites it on top.
-/// With no `pad` it scales the whole texture.
-fn overlay_nine_patch(out: &mut ImageBuf, mut texture: RgbaImage, pad: u32, encoding: Encoding) {
-    let (dw, dh) = (out.width, out.height);
-    // Scale with the short side. Shrink once up front, so minification
-    // doesn't alias; bilinear sampling is enough for magnification.
-    let scale = dw.min(dh) as f64 / texture.width().min(texture.height()) as f64;
-    if scale < 1.0 {
-        let size = |v: u32| ((v as f64 * scale).round() as u32).max(2 * pad + 1);
-        texture = imageops::resize(
-            &texture,
-            size(texture.width()),
-            size(texture.height()),
-            imageops::FilterType::Triangle,
-        );
-    }
-    let scale = dw.min(dh) as f64 / texture.width().min(texture.height()) as f64;
-    let xs = axis(dw, texture.width(), scale, pad);
-    let ys = axis(dh, texture.height(), scale, pad);
-    let color: Vec<f32> = (0..=255u8)
-        .map(|v| {
-            let v = from_f32(v as f32 / 255.0);
-            to_f32(if encoding.encoded { v } else { srgb_decode(v) })
-        })
-        .collect();
-    let (tw, texels) = (texture.width() as usize, texture.as_raw());
-    out.data
-        .par_chunks_exact_mut(dw as usize * 3)
-        .zip(ys.par_iter())
-        .for_each(|(row, &(y0, y1, fy))| {
-            for (pixel, &(x0, x1, fx)) in row.chunks_exact_mut(3).zip(&xs) {
-                let taps = [
-                    ((y0 * tw + x0) * 4, (1.0 - fx) * (1.0 - fy)),
-                    ((y0 * tw + x1) * 4, fx * (1.0 - fy)),
-                    ((y1 * tw + x0) * 4, (1.0 - fx) * fy),
-                    ((y1 * tw + x1) * 4, fx * fy),
-                ];
-                let alpha: f32 = taps
-                    .iter()
-                    .map(|&(i, k)| texels[i + 3] as f32 * k)
-                    .sum::<f32>()
-                    / 255.0;
-                if alpha <= 0.0 {
-                    continue;
-                }
-                // Interpolated as sRGB values, as for an sRGB image, then
-                // converted to the image's space.
-                let tex = encoding.from_srgb([0, 1, 2].map(|c| {
-                    taps.iter().map(|&(i, k)| color[texels[i + c] as usize] * k).sum::<f32>()
-                }));
-                for (value, tex) in pixel.iter_mut().zip(tex) {
-                    *value = from_f32(tex * alpha + to_f32(*value) * (1.0 - alpha));
-                }
-            }
-        });
-}
-
-/// For each destination pixel along one axis: the two texels to blend and
-/// the weight of the second. The first and last `pad` pixels map 1:1 (at
-/// `scale`) to the texture's ends; the middle stretches.
-fn axis(dest: u32, tex: u32, scale: f64, pad: u32) -> Vec<(usize, usize, f32)> {
-    let (dest, tex, pad) = (dest as f64, tex as f64, pad as f64);
-    let tex_pad = pad / scale;
-    (0..dest as usize)
-        .map(|d| {
-            let c = d as f64 + 0.5;
-            let src = if c < pad {
-                c / scale
-            } else if c > dest - pad {
-                tex - (dest - c) / scale
-            } else {
-                tex_pad + (c - pad) * (tex - 2.0 * tex_pad) / (dest - 2.0 * pad).max(1.0)
-            };
-            let f = (src - 0.5).clamp(0.0, tex - 1.0);
-            let i0 = f.floor() as usize;
-            (i0, (i0 + 1).min(tex as usize - 1), (f - f.floor()) as f32)
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -831,6 +706,7 @@ mod tests {
             line: 0.02,
             color: Rgb::BLACK,
             line_color: Rgb::WHITE,
+            ..Default::default()
         };
         let out = add_border(
             &photo(1000, 500),
@@ -1143,5 +1019,30 @@ mod tests {
             assert!(out.get(out.width / 2, out.height - 1)[0] < from_f32(0.01));
             assert_eq!(out.get(out.width / 2, out.height / 2), [from_f32(0.5); 3]);
         }
+    }
+
+    #[test]
+    fn film_border_varies_with_seed_and_needs_no_texture_file() {
+        let no_files = |name: &str| bail!("unexpected texture load: {name}");
+        let a = add_border_with(
+            &photo(600, 400),
+            BorderStyle::Film,
+            &BorderOptions { seed: crate::film120::seed_from_str("DSC_0001.NEF"), ..Default::default() },
+            "",
+            true,
+            &no_files,
+        )
+        .unwrap();
+        let b = add_border_with(
+            &photo(600, 400),
+            BorderStyle::Film,
+            &BorderOptions { seed: crate::film120::seed_from_str("DSC_0002.NEF"), ..Default::default() },
+            "",
+            true,
+            &no_files,
+        )
+        .unwrap();
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        assert_ne!(a.data, b.data, "distinct seeds should draw distinct edges");
     }
 }
