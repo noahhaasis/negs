@@ -26,6 +26,7 @@ struct NativeImage {
     full_height: u32,
     major: i32,
     own_lens: u32,
+    vignettes: u32,
     declined: [c_char; 768],
     version: [c_char; 32],
     error: [c_char; 768],
@@ -59,6 +60,7 @@ unsafe extern "C" {
         own_lens_profile: i32,
         lens: *const NativeLens,
         first_view: i32,
+        radial_share: f64,
         output: *mut NativeImage,
     ) -> i32;
     fn sf_apple_raw_free(pixels: *mut f32);
@@ -183,7 +185,7 @@ fn decode_apple(major: i32, path: &Path, options: RawDecodeOptions, attempt: &mu
     // so a reduced read stays whole for a file Negs corrects itself.
     let database = options.lens_correction.database;
     let profile_read = database || options.lens_correction.enabled || options.max_long_side > 0;
-    let profile = if profile_read { crate::lens::read_profile_for_apple(path, database) } else { None };
+    let profile = if profile_read { crate::lens::read_profile_for_apple(path, options.lens_correction) } else { None };
     decode_with(major, path, options, attempt, profile_read, profile, first_view)
 }
 
@@ -198,6 +200,7 @@ pub(super) fn decode_with(
     first_view: bool,
 ) -> Result<RawImage> {
     let database = options.lens_correction.database;
+    let chosen = profile.as_ref().is_some_and(|p| p.chosen());
     let own_lens = profile.as_ref().is_some_and(|p| options.lens_correction.applies(p));
     // The database's corrections fit a reduced read as they do a whole one.
     let needs_whole = profile.as_ref().is_some_and(|p| p.source != crate::lens::Source::Lensfun);
@@ -232,6 +235,7 @@ pub(super) fn decode_with(
         full_height: 0,
         major: 0,
         own_lens: 0,
+        vignettes: 0,
         declined: [0; 768],
         version: [0; 32],
         error: [0; 768],
@@ -248,6 +252,7 @@ pub(super) fn decode_with(
             needs_whole.into(),
             native_lens.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
             first_view.into(),
+            crate::lens::Profile::apples_share(profile.as_ref(), options.lens_correction),
             &mut native,
         )
     };
@@ -282,9 +287,10 @@ pub(super) fn decode_with(
         .for_each(|(out, pixel)| out.copy_from_slice(&pixel[..3]));
     let (width, height, monochrome) = (native.width, native.height, native.monochrome != 0);
     let own_lens_done = native.own_lens != 0;
+    let vignettes = database && native.vignettes != 0;
     let mut lens_support = match &placed {
         Some((_, profile)) if own_lens_done => Support::of(Some(profile)),
-        _ if native.lens_correction_supported != 0 => Support::Recorded,
+        _ if native.lens_correction_supported != 0 => Support::Recorded(crate::lens::Parts::default()),
         _ => Support::None,
     };
     // Orientation still to apply: Apple left it to us (deferred) or the
@@ -304,7 +310,7 @@ pub(super) fn decode_with(
     // so WB cannot be deferred past it without changing pixels. The
     // database's goes before WB.
     let negs_lens = if !lens_support.any() {
-        let profile = if profile_read { profile } else { crate::lens::read_profile_for_apple(file, database) };
+        let profile = if profile_read { profile } else { crate::lens::read_profile_for_apple(file, options.lens_correction) };
         profile.and_then(|profile| {
             let (w, h) = (width as usize, height as usize);
             let size = if transposed { (h, w) } else { (w, h) };
@@ -348,6 +354,13 @@ pub(super) fn decode_with(
         {
             crate::white_balance::apply_image(&mut image, &matrix);
         }
+    }
+    // What Apple corrects unasked comes in the amount set too, beside any lens
+    // but one picked by hand.
+    if vignettes && !chosen
+        && let Support::Recorded(parts) | Support::Database(_, parts) = &mut lens_support
+    {
+        parts.vignetting = true;
     }
     Ok(RawImage {
         image: image.oriented(pending),

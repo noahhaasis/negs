@@ -30,7 +30,8 @@ use crate::widgets::color_filter::render_color_filter;
 use crate::widgets::controls::{
     BORDER_COLOR_PRESETS, GUTTER, border_color_hsla, render_actions_row,
     render_balance_print_row, render_border_styles_row, render_choice_row, render_color_row,
-    render_edit_dot, render_flat_field_row, render_group_header, render_longest_side_row,
+    render_edit_dot, render_flat_field_row, render_group_header, render_lens_row,
+    render_link_note_row, render_longest_side_row,
     render_more_row, render_note_row, render_photograph_row, render_section_header,
     render_toggle_row, render_word_button, word_button_nudge,
 };
@@ -241,6 +242,8 @@ pub fn apply_model_effect(model: &mut Model, effect: Effect) -> Option<Effect> {
         Effect::SetFilterLink(link) => model.set_filter_link(link),
         Effect::BalancePrint => model.balance_print(),
         Effect::ClearFlatField => model.clear_flat_field(),
+        Effect::ChooseLens => model.toggle_lens_list(),
+        Effect::LensOnlyHere(only) => model.set_lens_only_here(only),
         Effect::Negative(action) => match action {
             NegativeAction::FindAgain => model.redetect_negative_base(),
             NegativeAction::Pick(Pick::Base) => model.begin_negative_pick(Pick::Base),
@@ -635,12 +638,16 @@ fn focus_shape(row: &RowView) -> (bool, usize) {
             | Kind::SizeMode
             | Kind::FilterLink(_)
             | Kind::DevTime(_)
+            | Kind::LensAperture
+            | Kind::LensFocal
+            | Kind::Lens
             | Kind::More(_)
             | Kind::Color(_)
             | Kind::BalancePrint(..),
         ) => (row.enabled, 0),
         Some(Kind::Actions(buttons)) => (false, buttons.len()),
         Some(Kind::FlatField) => (false, 2),
+        Some(Kind::LensNote) => (false, usize::from(!row.title.is_empty())),
         Some(Kind::BorderStyles) => (false, options_for_row(row).len()),
         Some(Kind::ToneGraph) => (false, schema::TONE_CHANNEL_BUTTONS.len()),
         _ => (false, 0),
@@ -723,6 +730,19 @@ fn render_row_body(
         Kind::Section(_) => render_section_header(row, is_first_visible, theme, window),
 
         Kind::Footer(_) | Kind::Note(_) => render_note_row(row, theme).into_any_element(),
+
+        Kind::Lens => render_lens_row(
+            row,
+            app.model.lens_list().is_some(),
+            theme,
+            window,
+            cx,
+            move |this, window, cx| dispatch_row(this, row_id, RowAction::Press(0), window, cx),
+        )
+        .into_any_element(),
+
+        Kind::LensNote => render_link_note_row(row, theme, cx, move |this, window, cx| dispatch_row(this, row_id, RowAction::Press(0), window, cx), wrap)
+            .into_any_element(),
 
         Kind::Group { enable, .. } => render_group_header(
             row,
@@ -830,6 +850,8 @@ fn render_row_body(
         | Kind::PreviewSpace
         | Kind::SizeMode
         | Kind::FilterLink(_)
+        | Kind::LensAperture
+        | Kind::LensFocal
         | Kind::DevTime(_) => {
             let options = options_for_row(row);
             let menu_open = app
@@ -2614,6 +2636,10 @@ mod tests {
             Kind::ColorFilter => "ColorFilter",
             Kind::Actions(_) => "Actions",
             Kind::FlatField => "FlatField",
+            Kind::Lens => "Lens",
+            Kind::LensAperture => "LensAperture",
+            Kind::LensFocal => "LensFocal",
+            Kind::LensNote => "LensNote",
             Kind::LabKeypad => "LabKeypad",
             Kind::LabStepper(..) => "LabStepper",
         }

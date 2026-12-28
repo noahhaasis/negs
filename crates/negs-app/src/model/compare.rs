@@ -482,7 +482,7 @@ impl Model {
             Some(stored) => (stored.state, stored.match_solved),
             None => {
                 let previous = library.state().cloned().unwrap_or_else(negs_library::EditState::empty);
-                (library.defaults().new_photo_state(&previous), false)
+                (library.defaults().new_state_of(&item.photo, &previous), false)
             }
         };
         let mut state = library_map::from_library(&stored, limit).ok()?;
@@ -949,7 +949,7 @@ impl Model {
             )
         } else {
             let Some(library) = &self.shelf.library else { return Default::default() };
-            let (stored, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state(), false));
+            let (stored, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state_of(&item.photo), false));
             let Ok(state) = library_map::from_library(&stored, false) else { return Default::default() };
             let scanning = json::boolean(state.value("io.scan_film"));
             let lab_active = json::boolean(state.value("lab_scan.active"));
@@ -972,7 +972,7 @@ impl Model {
             return json::boolean(self.value("lab_scan.active"));
         }
         let Some(library) = &self.shelf.library else { return false };
-        let (stored, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state(), false));
+        let (stored, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state_of(&item.photo), false));
         library_map::from_library(&stored, false).is_ok_and(|s| json::boolean(s.value("lab_scan.active")))
     }
 

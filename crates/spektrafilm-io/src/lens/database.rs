@@ -111,12 +111,125 @@ pub fn use_bytes(json: &[u8]) -> anyhow::Result<()> {
 /// The corrections for the photograph in `src`, developed to the sensor's
 /// whole picture (or a smaller copy of it).
 pub(super) fn find(src: &RawSource) -> Option<Calibration> {
+    if baked_in(src) {
+        return None;
+    }
+    with(|database| database.find(&Shot::read(src)?))
+}
+
+fn with<T>(ask: impl FnOnce(&Database) -> Option<T>) -> Option<T> {
     let slot = DATA.read().unwrap_or_else(|e| e.into_inner()).clone()?;
     let database = slot.read.get_or_init(|| {
         let read = std::fs::read(&slot.path).map_err(anyhow::Error::from).and_then(|b| Database::parse(&b));
         read.map_err(|e| eprintln!("WARN lens database {} can't be read: {e:#}", slot.path.display())).ok()
     });
-    database.as_ref()?.find(&Shot::read(src)?)
+    ask(database.as_ref()?)
+}
+
+/// How a photograph was made, as far as its file doesn't say (0: not said
+/// either).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Set {
+    pub focal: f64,
+    pub aperture: f64,
+}
+
+/// The corrections of the lens called `name`, picked by hand for the
+/// photograph in `src`.
+pub(super) fn find_chosen(src: &RawSource, name: &str, set: Set) -> Option<Calibration> {
+    with(|database| database.find_chosen(&Shot::read(src)?.completed(set), name))
+}
+
+/// What a RAW says about its lens, and the database's lenses for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PhotoLens {
+    /// The lens as the file names it, or as its camera's owner did.
+    pub named: Option<String>,
+    /// The focal length in mm and the f-number, where the file has them.
+    pub focal: Option<f64>,
+    pub aperture: Option<f64>,
+}
+
+/// A lens to pick, with what correcting for it does to one photograph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub name: String,
+    /// As in [`Details`].
+    pub focal: [f64; 2],
+    pub widest: Option<f64>,
+    /// How far out of place the corners are, as a fraction of their distance
+    /// from the centre: below 0 barrel distortion, above it pincushion.
+    pub distortion: Option<f64>,
+    /// How many stops darker the corners are, at `at`.
+    pub vignetting: Option<f64>,
+    pub at: f64,
+    /// Smaller for a lens more like the photograph's.
+    pub unlike: f64,
+}
+
+impl Details {
+    fn of(lenses: &[&Lens]) -> Self {
+        let widest = lenses.iter().find_map(|l| l.models.iter().find_map(|m| Specification::parse(m).aperture).or(l.aperture).map(|a| a[0]));
+        let mut focals: Vec<f64> = lenses.iter().flat_map(|l| l.focals()).collect();
+        focals.sort_by(f64::total_cmp);
+        focals.dedup();
+        Self {
+            focal: lenses[0].range(),
+            widest,
+            focals,
+            distortion: lenses.iter().any(|l| l.distortion.is_some()),
+            vignetting: lenses.iter().any(|l| !l.vignetting.is_empty()),
+        }
+    }
+}
+
+impl Choice {
+    pub fn zoom(&self) -> bool {
+        self.focal[1] > self.focal[0]
+    }
+}
+
+/// What the RAW at `path` says about its lens: a few ms, no pixels.
+pub fn photo_lens(path: &Path) -> Option<PhotoLens> {
+    let src = RawSource::new(path).ok()?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Shot::read(&src))).ok().flatten().map(|shot| shot.lens())
+}
+
+/// What the database has of a lens, whatever the photograph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Details {
+    /// The shortest and longest focal length.
+    pub focal: [f64; 2],
+    /// The smallest f-number, where the name or the data says.
+    pub widest: Option<f64>,
+    /// The focal lengths it was measured at.
+    pub focals: Vec<f64>,
+    pub distortion: bool,
+    pub vignetting: bool,
+}
+
+impl Details {
+    pub fn zoom(&self) -> bool {
+        self.focal[1] > self.focal[0]
+    }
+}
+
+/// [`Details`] of the lens called `name`. The first call reads the database.
+pub fn details(name: &str) -> Option<Details> {
+    with(|database| {
+        let lenses = database.called(name);
+        (!lenses.is_empty()).then(|| Details::of(&lenses))
+    })
+}
+
+/// Every lens that can correct the RAW at `path`, by name. `focal` and
+/// `aperture` stand in where the file has none (0: not said).
+pub fn choices(path: &Path, focal: f64, aperture: f64) -> Vec<Choice> {
+    let Ok(src) = RawSource::new(path) else { return Vec::new() };
+    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with(|database| Some(database.choices(&Shot::read(&src)?.completed(Set { focal, aperture }))))
+    }));
+    found.ok().flatten().unwrap_or_default()
 }
 
 /// What a file says about the camera, the lens and how it was set.
@@ -132,6 +245,7 @@ pub(super) struct Shot {
     range: Option<[f64; 2]>,
     /// Its widest aperture at each.
     widest: Option<[f64; 2]>,
+    /// 0: not said, as by a lens without contacts.
     focal: f64,
     /// As a 35mm frame would need, from the camera (0: not said).
     focal_35mm: f64,
@@ -145,9 +259,6 @@ fn number(r: Rational) -> Option<f64> {
 
 impl Shot {
     fn read(src: &RawSource) -> Option<Self> {
-        if baked_in(src) {
-            return None;
-        }
         let container = crate::metadata::raw_container_metadata(src.buf()).unwrap_or_default();
         let raw = rawler::get_decoder(src).and_then(|d| d.raw_metadata(src, &RawDecodeParams::default())).ok();
         let mut cameras = Vec::new();
@@ -172,11 +283,23 @@ impl Shot {
             lenses,
             range: spec.and_then(|s| pair(s[0], s[1])),
             widest: spec.and_then(|s| pair(s[2], s[3])),
-            focal: exif.focal_length.and_then(number)?,
+            focal: exif.focal_length.and_then(number).unwrap_or(0.0),
             focal_35mm: extra(ExifTag::FocalLengthIn35mmFormat).unwrap_or(0.0),
             aperture: exif.fnumber.and_then(number),
             distance: exif.subject_distance.and_then(number),
         })
+    }
+
+    fn completed(mut self, set: Set) -> Self {
+        if self.focal <= 0.0 {
+            self.focal = set.focal;
+        }
+        self.aperture = self.aperture.or((set.aperture > 0.0).then_some(set.aperture));
+        self
+    }
+
+    fn lens(&self) -> PhotoLens {
+        PhotoLens { named: self.lenses.first().map(|(_, name)| name.clone()), focal: (self.focal > 0.0).then_some(self.focal), aperture: self.aperture }
     }
 }
 
@@ -233,6 +356,9 @@ impl Database {
     }
 
     pub(super) fn find(&self, shot: &Shot) -> Option<Calibration> {
+        if shot.focal <= 0.0 {
+            return None;
+        }
         let camera = self.camera(shot);
         let crop = photo_crop(camera.map(|c| c.crop), shot)?;
         let lenses = match camera {
@@ -242,6 +368,74 @@ impl Database {
         // Zooms are calibrated within their range, primes at their length:
         // another one means a converter or a wrong name.
         let lenses: Vec<&Lens> = lenses.into_iter().filter(|l| l.reaches(shot.focal)).collect();
+        let name = match camera {
+            Some(camera) if fixed(&camera.mount) => camera.models[0].clone(),
+            _ => lenses.first()?.display_name(),
+        };
+        self.calibration(name, &lenses, shot, camera, crop)
+    }
+
+    /// The entries of the lens [`Self::choices`] calls `name`.
+    fn called(&self, name: &str) -> Vec<&Lens> {
+        let all = || self.data.lenses.iter().filter(|l| !l.mounts.iter().all(|m| fixed(m)));
+        let exact: Vec<&Lens> = all().filter(|l| l.display_name() == name).collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        // Another version of the database may put another of its names first.
+        let wanted = squeezed(name);
+        all().filter(|l| l.models.iter().any(|m| squeezed(m) == wanted || l.makers.iter().any(|maker| squeezed(maker) + &squeezed(m) == wanted))).collect()
+    }
+
+    /// The corrections of the lens called `name`, whatever the file says. One
+    /// that doesn't reach the photograph's focal length stands in with the
+    /// nearest it has.
+    fn find_chosen(&self, shot: &Shot, name: &str) -> Option<Calibration> {
+        let lenses = self.called(name);
+        let [low, high] = lenses.first()?.range();
+        let camera = self.camera(shot);
+        let crop = photo_crop(camera.map(|c| c.crop), shot)?;
+        // A prime says itself what a file without a focal length doesn't.
+        let focal = if shot.focal > 0.0 { shot.focal.clamp(low, high) } else if low == high { low } else { return None };
+        self.calibration(lenses[0].display_name(), &lenses, &Shot { focal, ..shot.clone() }, camera, crop)
+    }
+
+    fn choices(&self, shot: &Shot) -> Vec<Choice> {
+        let camera = self.camera(shot);
+        let Some(crop) = photo_crop(camera.map(|c| c.crop), shot) else { return Vec::new() };
+        let mut entries: std::collections::BTreeMap<String, Vec<&Lens>> = Default::default();
+        for lens in self.data.lenses.iter().filter(|l| !l.mounts.iter().all(|m| fixed(m)) && crop >= l.crop * LARGER_SENSOR) {
+            entries.entry(lens.display_name()).or_default().push(lens);
+        }
+        let corner = FULL_FRAME / crop / 2.0;
+        let each = entries.into_iter().filter_map(|(name, lenses)| {
+            let Details { focal, widest, .. } = Details::of(&lenses);
+            let measured = || lenses.iter().flat_map(|l| l.vignetting.iter().map(|r| r[1])).min_by(f64::total_cmp);
+            let at = shot.aperture.or(widest).or_else(measured).unwrap_or(0.0);
+            // Without a focal length a zoom shows none of its measurements.
+            let known = shot.focal > 0.0 || focal[0] == focal[1];
+            let used = if shot.focal > 0.0 { shot.focal.clamp(focal[0], focal[1]) } else { focal[0] };
+            let set = Shot { focal: used, aperture: (at > 0.0).then_some(at), ..shot.clone() };
+            let found = self.calibration(name.clone(), &lenses, &set, camera, crop).filter(|_| known);
+            if known && found.is_none() {
+                return None;
+            }
+            let distortion = found.as_ref().and_then(|c| c.distortion).map(|d| d.scale(corner) - 1.0);
+            let vignetting = found.as_ref().and_then(|c| c.vignetting).map(|v| v.gain(corner).log2());
+            let reach = if shot.focal > 0.0 { (used / shot.focal).log2().abs() * 40.0 } else { 0.0 };
+            let speed = match (widest, shot.aperture) {
+                (Some(widest), Some(aperture)) => (widest / aperture).log2().abs() * 2.0,
+                _ => 0.0,
+            };
+            // Behind the lenses themselves: those with a converter on.
+            let converted = if lenses[0].models.iter().any(|m| m.contains(" + ")) { 20.0 } else { 0.0 };
+            let missing = if distortion.is_none() { 0.7 } else { 0.0 } + if vignetting.is_none() { 0.7 } else { 0.0 };
+            Some(Choice { name, focal, widest, distortion, vignetting, at, unlike: reach + speed + converted + missing })
+        });
+        each.collect()
+    }
+
+    fn calibration(&self, name: String, lenses: &[&Lens], shot: &Shot, camera: Option<&Camera>, crop: f64) -> Option<Calibration> {
         // Each correction from the calibration made on the sensor closest in
         // size that isn't smaller than the photograph's, as lensfun chooses.
         let nearest = |has: &dyn Fn(&Lens) -> bool| {
@@ -259,10 +453,6 @@ impl Database {
             let lens = nearest(&|l| !l.vignetting.is_empty())?;
             Some(Vignetting { terms: lens.vignetting_at(shot.focal, aperture, shot.distance.unwrap_or(FAR))?, radius: FULL_FRAME / lens.crop / 2.0 })
         });
-        let name = match camera {
-            Some(camera) if fixed(&camera.mount) => camera.models[0].clone(),
-            _ => lenses.first()?.display_name(),
-        };
         let aspect = match camera {
             Some(c) if fixed(&c.mount) => None,
             Some(c) if c.mount.contains("4/3") || c.crop < 0.9 => Some(4.0 / 3.0),

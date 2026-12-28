@@ -40,6 +40,7 @@ mod ahead;
 mod batch;
 mod camera_picture;
 mod first_view;
+pub mod lens;
 mod library;
 pub mod lightroom;
 pub mod library_map;
@@ -638,6 +639,7 @@ pub struct Model {
     /// The lens those corrections are for, when they come from the lens
     /// database rather than the camera or its decoder.
     pub database_lens: Option<String>,
+    pub lens: lens::LensState,
     /// The shown frame was rendered at canvas size while a slider moved;
     /// letting go renders the photograph at export size.
     showing_interactive_frame: bool,
@@ -873,6 +875,7 @@ impl Model {
             input_colour: Value::Null,
             lens_supported: false,
             database_lens: None,
+            lens: Default::default(),
             showing_interactive_frame: false,
             showing_cached_preview: false,
             preview_cache: RenderedPreviewCache::default(),
@@ -1163,6 +1166,7 @@ impl Model {
         }
         crate::picture::load_border_textures(&paths.data);
         self.engine = Some(engine);
+        spektrafilm_io::lens::database::use_data_folder(&paths.data);
         self.paths = Some(paths);
     }
 
@@ -1367,6 +1371,7 @@ impl Model {
                 }
                 Target::PreviewSpace => space = true,
                 Target::Border => next.border.enabled = false,
+                Target::Lens => self.restart_lens(&mut next),
                 Target::FilmFormat => {
                     self.custom_film_format = false;
                     let path = state::FILM_FORMAT.path();
@@ -1490,6 +1495,7 @@ impl Model {
         if start != self.state {
             self.register_undo(start, action);
         }
+        self.follow_lens();
         // The drag frames were canvas-size already: letting go settles,
         // without a quick frame.
         self.quick_step = Some((self.revision, self.source_generation));
@@ -1715,6 +1721,7 @@ impl Model {
         if negative {
             next = self.negative_state(&next);
         }
+        self.reset_lens(&mut next);
         self.custom_film_format = false;
         self.mark(dirty::STRUCTURE);
         let roll = self.kept_roll();
@@ -1741,6 +1748,7 @@ impl Model {
             self.register_undo(previous, action);
         }
         self.replace_state(next);
+        self.follow_lens();
     }
 
     /// A border, crop, or rotation change only redraws the canvas; anything
@@ -1818,6 +1826,7 @@ impl Model {
         if self.browsing() && !matches!(self.undo.undo.last(), Some((Step::Moved(_), _))) {
             return;
         }
+        self.end_lens_list(true);
         let Some((step, action)) = self.undo.undo.pop() else { return };
         let previous = match step {
             Step::Edit(previous) => previous,
@@ -1829,6 +1838,7 @@ impl Model {
             self.undo.redo.push((Step::Edit(self.state.clone()), action));
             self.negative.undoing = true;
             self.replace_state(previous);
+            self.follow_lens();
         }
         self.mark(dirty::CHROME | dirty::ZOOM);
         self.zoom_after_undo();
@@ -1838,6 +1848,7 @@ impl Model {
         if self.cropping() || (self.browsing() && !matches!(self.undo.redo.last(), Some((Step::Moved(_), _)))) {
             return;
         }
+        self.end_lens_list(true);
         let Some((step, action)) = self.undo.redo.pop() else { return };
         let next = match step {
             Step::Edit(next) => next,
@@ -1849,6 +1860,7 @@ impl Model {
             self.undo.undo.push((Step::Edit(self.state.clone()), action));
             self.negative.undoing = true;
             self.replace_state(next);
+            self.follow_lens();
         }
         self.mark(dirty::CHROME);
         self.zoom_after_undo();
@@ -2531,10 +2543,11 @@ impl Model {
             if !interpretation.is_null() {
                 json::set(&mut self.state.params, "io.input_interpretation", interpretation);
             }
-            // Lens corrections are per photograph: on for a new one.
-            for path in [state::LENS_CORRECTION, state::LENS_DATABASE] {
-                json::set(&mut self.state.params, path, json::get(&self.defaults, path).clone());
-            }
+            // Lens corrections are per photograph: on for a new one, for the
+            // lens picked for others made with the same.
+            let mut params = std::mem::take(&mut self.state.params);
+            self.start_lens(path, &mut params);
+            self.state.params = params;
             self.state.crop = CropSettings::default();
             self.state.crop_name = None;
             self.state.repairs.clear();
@@ -2548,6 +2561,7 @@ impl Model {
             self.state = self.with_preferences(self.state.clone());
         }
         self.is_raw = is_raw(path);
+        self.open_lens();
         // Changes to several photographs (Paste Edits, Duplicate) stay undoable.
         library_map::drop_editor_steps(&mut self.undo.undo);
         library_map::drop_editor_steps(&mut self.undo.redo);
@@ -2625,11 +2639,13 @@ impl Model {
                     let working = Size::new(frame.working_width, frame.working_height);
                     let scale = (frame.width as f64 / frame.working_width).min(1.0);
                     let (raw, lens_supported, database_lens) = (frame.raw, frame.lens_correction_supported, frame.lens_correction_lens);
+                    let parts = frame.lens_correction_parts;
                     let picture = Picture::new(frame.pixels, frame.width, frame.height).in_display_space(&frame.display_space);
                     host::post(move |model: &mut Model| {
                         if generation != model.source_generation || model.image.is_some() || model.closing { return; }
                         if model.render_state().rendered() != expected { std::thread::spawn(fallback); return; }
                         model.image = Some(picture); model.image_size = size; model.is_raw = raw; model.lens_supported = lens_supported; model.database_lens = database_lens;
+                        (model.lens.distortion, model.lens.vignetting) = parts;
                         model.source_size = source_size; model.working_size = working; model.preview_scale = scale;
                         model.showing_cached_preview = true; model.placeholder = None; model.stand_in = None; model.hide_activity();
                         model.shown_frame = Some(FrameTag { request: 0, revision: model.revision, generation, kind: FrameKind::Cached });
@@ -2697,7 +2713,7 @@ impl Model {
     /// syncs in-memory state and skips if unsaved edits are still pending.
     fn open_thumbnail(&mut self, save: bool) -> Option<OpenThumbnail> {
         let item = self.library_item()?;
-        let settled = self.preview_current && !self.showing_interactive_frame && self.crop_session.is_none() && !self.brightness_match_pending() && self.previews.tray.is_none();
+        let settled = self.preview_current && !self.showing_interactive_frame && self.crop_session.is_none() && !self.brightness_match_pending() && self.previews.tray.is_none() && self.lens.list.is_none();
         let kept = self.kept.as_ref().filter(|k| settled && k.revision == self.revision && k.generation == self.source_generation)?;
         let (pixels, width, height, wide) = (kept.pixels.clone(), kept.width, kept.height, crate::picture::is_wide(&kept.space));
         if self.library_blocked() {
@@ -2716,9 +2732,9 @@ impl Model {
         let look = match library.look(&item) {
             Some(look) => look,
             None if !library.open_edited()
-                && library.state().is_some_and(|s| Some(negs_library::thumbnail::unedited_look(s).as_str()) == library.unedited_look()) =>
+                && library.state().is_some_and(|s| Some(negs_library::thumbnail::unedited_look(s).as_str()) == library.unedited_look_of(&item.photo)) =>
             {
-                library.unedited_look()?
+                library.unedited_look_of(&item.photo)?
             }
             None => return None,
         };
@@ -2743,7 +2759,7 @@ impl Model {
         let library = self.shelf.library.as_ref()?;
         let file = library.file(item)?;
         // Without edits and without a film there's no develop to file.
-        let look = library.look(item).or(library.unedited_look())?;
+        let look = library.look(item).or(library.unedited_look_of(&item.photo))?;
         let key = store.key(file, item, look)?;
         Some((key, crate::edited_store::Store::loose_key(file, item, look)))
     }
@@ -3358,6 +3374,7 @@ impl Model {
                         raw: json::boolean(&result["raw"]), display_space: json::string(&result["display_color_space"]).to_string(),
                         lens_correction_supported: json::boolean(&result["lens_correction_supported"]),
                         lens_correction_lens: result["lens_correction_lens"].as_str().map(str::to_string),
+                        lens_correction_parts: (json::boolean(&result["lens_correction_distortion"]), json::boolean(&result["lens_correction_vignetting"])),
                         pixels: pixels.clone(),
                     }));
                     let live = (comparing && cached.is_none()).then(|| pixels.clone());
@@ -3548,6 +3565,8 @@ impl Model {
         }
         self.lens_supported = json::boolean(&result["lens_correction_supported"]);
         self.database_lens = result["lens_correction_lens"].as_str().map(str::to_string);
+        self.lens.distortion = json::boolean(&result["lens_correction_distortion"]);
+        self.lens.vignetting = json::boolean(&result["lens_correction_vignetting"]);
         self.note_flat_field(&result["flat_field"]);
         self.rendered_space = json::string(&result["output_color_space"]).to_string();
         if self.input_colour != result["input_colour"] {
@@ -4022,6 +4041,7 @@ impl Model {
             is_raw: self.is_raw,
             lens_supported: self.lens_supported,
             database_lens: self.database_lens.as_deref(),
+            lens: self.lens_facts(),
             has_source: self.source.is_some(),
             photo_size: self.photo_size(),
             source_size: self.source_size,

@@ -44,6 +44,10 @@
 //! `NEGS_BENCH_TOUR=order` puts the grid by date and back with its
 //! sentence's order menu, noting the photographs' order after each.
 //!
+//! `NEGS_BENCH_TOUR=lens` walks Prep › Lens on a folder of four RAWs: two made
+//! with a lens the database doesn't have, one that names none, and one it has.
+//! What the rows say and what is remembered goes to the notes.
+//!
 //! `NEGS_BENCH_TOUR=browse` steps through the photographs with the arrow keys:
 //! looked at for a while, quickly, back again, and with the key held down
 //! (issue #40). What each step showed and when is in the render trace
@@ -148,6 +152,10 @@ enum Step {
     StockMenu(bool),
     /// The film (false) or paper (true) tray opened, or closed (None).
     Tray(Option<bool>),
+    /// The lens list opened, or closed keeping (true) what is tried.
+    LensList(Option<bool>),
+    /// Notes the lens picked, those remembered, and what Prep › Lens says.
+    LensNote(&'static str),
     /// A lab scanner chosen (`Some`), or printing again on the paper before it.
     Scanner(Option<&'static str>),
     /// The inspector on this tab.
@@ -335,6 +343,15 @@ fn send(window: &mut Window, cx: &mut Context<NegsApp>, events: Vec<gpui::Platfo
             window.dispatch_event(event, cx);
         }
     });
+}
+
+fn is_lens_row(kind: negs_app::inspector_view::Kind) -> bool {
+    use negs_app::inspector_view::{Kind, schema::LENS_AMOUNTS};
+    match kind {
+        Kind::Lens | Kind::LensNote | Kind::LensAperture | Kind::LensFocal => true,
+        Kind::Slider(a) => LENS_AMOUNTS.iter().any(|l| l.path() == a.path()),
+        _ => false,
+    }
 }
 
 impl Bench {
@@ -590,6 +607,23 @@ impl Bench {
             if shots.is_none() {
                 steps.retain(|s| !matches!(s, Shot(_)));
             }
+            return Some(Bench::with_steps(out, shots, steps));
+        }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "lens") {
+            // Prep › Lens on the open RAW: its rows, the list, a lens tried
+            // with the keys, a search, one kept, and the next photograph's.
+            use negs_app::edits::Tab as T;
+            let mut steps = vec![WaitLoaded, WaitDeveloped, InspectorTab(T::Prep), Hold(500), LensNote("lens-rows"), Shot("lens-rows")];
+            steps.extend([LensList(None), Hold(1500), LensNote("lens-list"), Shot("lens-list")]);
+            steps.extend(["down", "down"].map(Press));
+            steps.extend([WaitDeveloped, Hold(400), LensNote("lens-tried"), Shot("lens-tried")]);
+            steps.extend(["a", "r", "t"].map(Press));
+            steps.extend([Hold(400), LensNote("lens-search"), Shot("lens-search")]);
+            steps.extend(["down", "enter"].map(Press));
+            steps.extend([WaitDeveloped, Hold(400), LensNote("lens-kept"), Shot("lens-kept"), Num(negs_app::model::lens::VIGNETTING, 50.0), WaitDeveloped, Hold(300), LensNote("lens-half"), Shot("lens-half"), SaveLibrary]);
+            steps.extend([OpenItem(1), WaitDeveloped, Hold(400), LensNote("lens-next"), Shot("lens-next")]);
+            // One without its lens's name, and one with a lens of its own.
+            steps.extend([OpenItem(2), WaitDeveloped, Hold(400), LensNote("lens-nameless"), Shot("lens-nameless"), OpenItem(3), WaitDeveloped, Hold(400), LensNote("lens-own"), Shot("lens-own"), Write]);
             return Some(Bench::with_steps(out, shots, steps));
         }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "settings") {
@@ -853,6 +887,10 @@ impl Bench {
             }
             Step::Shot(name) => {
                 let Some(dir) = self.shots.clone() else { return self.next() };
+                // Set aside by Stage Manager, the window is captured small.
+                if self.step_frames == 1 {
+                    cx.activate(true);
+                }
                 // A few frames on screen first.
                 if self.step_frames == 4 {
                     let _ = std::fs::write(dir.join(format!("{name}.ready")), b"");
@@ -1246,6 +1284,23 @@ impl Bench {
             }
             Step::ScrollRows(y) => {
                 app.inspector.scroll_handle.set_offset(gpui::point(gpui::px(0.0), gpui::px(-y)));
+                cx.notify();
+                self.next();
+            }
+            Step::LensNote(when) => {
+                let lens = &app.model.lens;
+                let view = crate::inspector::build_inspector_view(&app.model);
+                let rows: Vec<String> = view.rows.iter().filter(|r| r.visible && r.kind.is_some_and(is_lens_row)).map(|r| format!("{}={}{}", r.title, r.value, r.hint)).collect();
+                let list = lens.list.as_ref().map(|v| (v.at, v.query.clone(), app.model.lens_groups().iter().map(|g| (g.title.clone(), g.rows.len())).collect::<Vec<_>>()));
+                self.notes.push(format!("{when}: file {:?}, remembered {:?}, list {list:?}, rows {rows:?}", lens.file, app.model.prefs.lenses));
+                self.next();
+            }
+            Step::LensList(how) => {
+                match how {
+                    None => app.model.toggle_lens_list(),
+                    Some(keep) => app.model.end_lens_list(keep),
+                }
+                app.after_model_update(cx);
                 cx.notify();
                 self.next();
             }

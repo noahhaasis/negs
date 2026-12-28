@@ -112,6 +112,11 @@ photograph.
 A duplicate copies no file: it lives in the photograph's `.negs` file, so it
 shows the same photograph developed its own way.
 
+A new photograph also starts with the lens picked by hand for others whose
+files name the same one (Prep › Lens; see "Picking a lens" in
+`lens-corrections-plan.md`). Its thumbnail waits for its lens's name, read on a
+thread once a pick is remembered.
+
 ## Deleting
 
 | Action | Key | Menu |

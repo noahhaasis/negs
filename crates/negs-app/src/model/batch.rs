@@ -236,7 +236,7 @@ impl Model {
                     }
                 } else {
                     // Never edited: as opening it now would show it.
-                    let fresh = library.defaults().new_photo_state(&previous);
+                    let fresh = library.defaults().new_state_of(&target.photo, &previous);
                     if let Ok(state) = map::from_library(&fresh, limit) {
                         item.state = state;
                     }

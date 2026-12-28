@@ -129,6 +129,7 @@ pub fn edit_defaults(
         new_photo_paper: paper,
         without_film,
         match_new_photos,
+        lenses: Default::default(),
     }
 }
 

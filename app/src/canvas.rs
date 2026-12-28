@@ -1487,7 +1487,7 @@ pub fn render_canvas(
     app.canvas.cover = if app.canvas.image_only {
         None
     } else {
-        app.tray.cover_width(&app.model, canvas_w)
+        app.tray.cover_width(&app.model, canvas_w).or(app.lens_view.cover_width(&app.model, canvas_w))
     };
     app.canvas.step_cover(window, comparing);
     let cover_inset = app.canvas.cover_inset;
@@ -1881,7 +1881,7 @@ pub fn render_canvas(
                     this.canvas.cover = if this.canvas.image_only {
                         None
                     } else {
-                        this.tray.cover_width(&this.model, canvas_w)
+                        this.tray.cover_width(&this.model, canvas_w).or(this.lens_view.cover_width(&this.model, canvas_w))
                     };
                     if this.canvas.cover_tick.is_none() && (this.canvas.cover_inset_goal(false) - this.canvas.cover_inset).abs() > 0.01 {
                         window.request_animation_frame();
@@ -2786,7 +2786,7 @@ fn render_compare(app: &mut NegsApp, ink: SheetInk, cover_inset: f64, cx: &mut C
                 this.canvas.cover = if this.canvas.image_only {
                     None
                 } else {
-                    this.tray.cover_width(&this.model, canvas_w)
+                    this.tray.cover_width(&this.model, canvas_w).or(this.lens_view.cover_width(&this.model, canvas_w))
                 };
                 if this.canvas.cover_tick.is_none()
                     && (this.canvas.cover_inset_goal(true) - this.canvas.cover_inset).abs() > 0.01

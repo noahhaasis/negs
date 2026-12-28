@@ -308,7 +308,7 @@ impl Model {
 
     fn add_repair(&mut self, stroke: Stroke, source: [f64; 2], found: Vec<[f64; 2]>) {
         let mut next = self.state.clone();
-        let repair = Repair::new(stroke.points.clone(), stroke.radius, source, self.lens_corrected());
+        let repair = Repair::new(stroke.points.clone(), stroke.radius, source, self.lens_corrected() && (self.lens_supported || !self.is_raw));
         self.retouch.alternatives = Some(Alternatives { points: repair.points.clone(), radius: repair.radius, found });
         next.repairs.push(repair);
         let last = next.repairs.len() - 1;

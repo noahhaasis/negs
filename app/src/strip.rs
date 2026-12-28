@@ -308,12 +308,11 @@ pub fn cells(model: &Model, files: &[PathBuf]) -> Vec<Cell> {
     match &model.shelf.library {
         Some(library) => {
             let open = library.open_item().cloned();
-            let unedited = thumbs::unedited_look(model);
             model
                 .shown_items()
                 .into_iter()
                 .map(|item| Cell {
-                    want: thumbs::want(model, &item, unedited),
+                    want: thumbs::want(model, &item, thumbs::unedited_look(model, &item.photo)),
                     name: library.name(&item),
                     summary: library.summary(&item),
                     open: open.as_ref() == Some(&item),

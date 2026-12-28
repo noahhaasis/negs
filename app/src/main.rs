@@ -58,6 +58,7 @@ mod tile_cache;
 mod titlebar;
 mod tooltip;
 mod stock_cards;
+mod lens_view;
 mod tray;
 mod widgets;
 
@@ -301,6 +302,7 @@ pub struct NegsApp {
     pub presets: PresetsState,
     pub preset_sheet: preset_sheet_view::PresetSheetUi,
     pub tray: TrayState,
+    pub lens_view: lens_view::LensView,
     /// The strip's and grid's thumbnails, their frames, and the marks' sprites.
     pub thumbs: Thumbs,
     pub strip: StripState,
@@ -521,6 +523,7 @@ impl NegsApp {
         let inspector = InspectorState::new(initial_scope_height, cx);
         let presets = PresetsState::new(cx);
         let tray = TrayState::new(cx);
+        let lens_view = lens_view::LensView::new(cx);
         let appearance_dark = theme.tokens.dark;
         let mut app = Self {
             model,
@@ -534,6 +537,7 @@ impl NegsApp {
             presets,
             preset_sheet: Default::default(),
             tray,
+            lens_view,
             thumbs,
             strip: StripState::default(),
             grid: GridState::default(),
@@ -1496,6 +1500,7 @@ impl NegsApp {
             self.retouch.typing.as_mut(),
             self.dodge_burn.value_field(),
             Some(&mut self.tray.search),
+            Some(&mut self.lens_view.search),
         ]
         .into_iter()
         .flatten()
@@ -1523,6 +1528,9 @@ impl NegsApp {
             }
             if self.tray.is_search_focused(window) {
                 self.tray.search_changed(&mut self.model, window, cx);
+            }
+            if self.lens_view.is_search_focused(window) {
+                lens_view::search_changed(self, window, cx);
             }
         }
         true
@@ -1618,6 +1626,7 @@ impl gpui::Render for NegsApp {
         }
         // The film or paper list, over the canvas column beside its card.
         let list_el = if image_only { None } else { render_stock_list(self, window, cx) };
+        let lens_list_el = if image_only { None } else { lens_view::render_lens_list(self, window, cx) };
         let show_status = !image_only;
         let status_el = if show_status { render_status_bar(self, cx) } else { None };
         let strip_leader_el = strip::render_strip_leader(self, cx);
@@ -1697,7 +1706,9 @@ impl gpui::Render for NegsApp {
                     cx.stop_propagation();
                     return;
                 }
-                if this.tray.handle_key_down(event, &mut this.model, window, cx) {
+                if this.lens_view.handle_key_down(event, &mut this.model, window, cx)
+                    || this.tray.handle_key_down(event, &mut this.model, window, cx)
+                {
                     this.after_model_update(cx);
                     return;
                 }
@@ -2216,7 +2227,8 @@ impl gpui::Render for NegsApp {
                             .when_some(sample_card_el, |el, card| el.child(card))
                             .when_some(sample_menu_el, |el, menu| el.child(menu))
                             .when_some(original_menu_el, |el, menu| el.child(menu))
-                            .when_some(list_el, |el, list| el.child(list)),
+                            .when_some(list_el, |el, list| el.child(list))
+                            .when_some(lens_list_el, |el, list| el.child(list)),
                     )
                     .when_some(inspector_el, |el, col| {
                         el.child(

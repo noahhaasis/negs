@@ -35,6 +35,9 @@ pub struct Frame {
     /// The lens they are for, when they come from the lens database.
     #[serde(default)]
     pub lens_correction_lens: Option<String>,
+    /// Which of them come in the amounts set.
+    #[serde(default)]
+    pub lens_correction_parts: (bool, bool),
     #[serde(skip)]
     pub pixels: Vec<u8>,
 }
@@ -187,7 +190,7 @@ mod tests {
         let frame = Frame {
             width: 2, height: 1, photo_width: 4000.0, photo_height: 2000.0, source_width: 2000.0, source_height: 1000.0,
             working_width: 8000.0, working_height: 4000.0, raw: true,
-            display_space: crate::picture::WIDE_DISPLAY_SPACE.into(), lens_correction_supported: true, lens_correction_lens: Some("Nikkor Z 28mm f/2.8".into()), pixels: pixels.clone(),
+            display_space: crate::picture::WIDE_DISPLAY_SPACE.into(), lens_correction_supported: true, lens_correction_lens: Some("Nikkor Z 28mm f/2.8".into()), lens_correction_parts: (true, false), pixels: pixels.clone(),
         };
         let cache = RenderedPreviewCache::new(file.clone());
         cache.save("settings".into(), frame);
@@ -198,6 +201,7 @@ mod tests {
         assert_eq!((loaded.source_width, loaded.working_width), (2000.0, 8000.0));
         assert!(loaded.raw && loaded.lens_correction_supported);
         assert_eq!(loaded.lens_correction_lens.as_deref(), Some("Nikkor Z 28mm f/2.8"));
+        assert_eq!(loaded.lens_correction_parts, (true, false));
         assert_eq!(loaded.display_space, crate::picture::WIDE_DISPLAY_SPACE);
         assert!(read(&file, "other settings").is_err());
         let mut bytes = std::fs::read(&file).unwrap();

@@ -40,7 +40,7 @@ def main():
     params = json.loads(reply)["result"]["defaults"]
     # The engine leaves lens correction, and its database, off for params from
     # before them; the app corrects every new edit (`Model::apply_catalog`).
-    params["io"]["lens_correction"] = {"enabled": True, "database": True}
+    params["io"]["lens_correction"].update(enabled=True, database=True)
     table = {"defaultsVersion": args.version, "film": FILM, "paper": PAPER, "params": params, "border": BORDER, "crop": CROP}
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(table, indent=2, sort_keys=True) + "\n")

@@ -60,9 +60,17 @@ pub enum Support {
     #[default]
     None,
     /// The decoder's own corrections, or data the camera recorded.
-    Recorded,
+    Recorded(Parts),
     /// The database's, for the lens of this name.
-    Database(Arc<str>),
+    Database(Arc<str>, Parts),
+}
+
+/// Which corrections can be applied in part (`LensCorrection::distortion`,
+/// `vignetting`). A decoder's own can't.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Parts {
+    pub distortion: bool,
+    pub vignetting: bool,
 }
 
 impl Support {
@@ -73,7 +81,25 @@ impl Support {
     pub fn of(profile: Option<&Profile>) -> Self {
         match profile {
             None => Self::None,
-            Some(p) => p.lens_name().map_or(Self::Recorded, |name| Self::Database(name.into())),
+            Some(p) => {
+                let parts = Parts { distortion: p.has_distortion(), vignetting: p.has_vignetting() };
+                p.lens_name().map_or(Self::Recorded(parts), |name| Self::Database(name.into(), parts))
+            }
+        }
+    }
+
+    pub fn parts(&self) -> Parts {
+        match self {
+            Self::None => Parts::default(),
+            Self::Recorded(parts) | Self::Database(_, parts) => *parts,
+        }
+    }
+
+    /// The lens whose corrections come from the database, which the apps name.
+    pub fn database_lens(&self) -> Option<&str> {
+        match self {
+            Self::Database(lens, _) => Some(lens),
+            _ => None,
         }
     }
 }
@@ -83,6 +109,27 @@ impl Support {
 pub struct Profile {
     pub source: Source,
     model: Model,
+    amounts: Amounts,
+    /// The lens was picked by hand: it replaces every other correction.
+    chosen: bool,
+}
+
+/// How much of a profile is applied (1: as measured). Colour fringing isn't
+/// scaled: it follows the switch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Amounts {
+    distortion: f64,
+    /// Of the correction in stops.
+    vignetting: f64,
+}
+
+impl Amounts {
+    const ALL: Self = Self { distortion: 1.0, vignetting: 1.0 };
+
+    fn of(correction: LensCorrection) -> Self {
+        let part = |percent: f32| if percent.is_finite() { (percent as f64 / 100.0).clamp(0.0, 2.0) } else { 1.0 };
+        Self { distortion: part(correction.distortion), vignetting: part(correction.vignetting) }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +160,10 @@ impl Profile {
     /// Whether the profile corrects distortion or chromatic aberration (so the
     /// image is resampled) rather than only vignetting.
     pub fn warps(&self) -> bool {
+        self.has_warp() && (self.amounts.distortion != 0.0 || self.splits_planes())
+    }
+
+    fn has_warp(&self) -> bool {
         match &self.model {
             Model::Dng(o) => o.warp.is_some(),
             Model::Radial(r) => r.cor.iter().any(|c| c.iter().any(|&v| v != 1.0)),
@@ -120,7 +171,24 @@ impl Profile {
         }
     }
 
+    fn splits_planes(&self) -> bool {
+        Prepared::whole(self, 3.0, 2.0, None).splits_planes()
+    }
+
     fn vignettes(&self) -> bool {
+        self.amounts.vignetting != 0.0 && self.has_vignetting()
+    }
+
+    /// Whether there is distortion to correct, whatever the amount.
+    pub fn has_distortion(&self) -> bool {
+        match &self.model {
+            Model::Calibrated(c) => c.distortion.is_some(),
+            _ => self.has_warp(),
+        }
+    }
+
+    /// Whether there is vignetting to correct, whatever the amount.
+    pub fn has_vignetting(&self) -> bool {
         match &self.model {
             Model::Dng(o) => !o.vignettes.is_empty(),
             Model::Radial(r) => r.vig.iter().any(|&v| v != 1.0),
@@ -137,7 +205,7 @@ impl Profile {
 
     /// A profile that changes nothing is no profile.
     fn effective(self) -> Option<Self> {
-        (self.warps() || self.vignettes()).then_some(self)
+        (self.has_warp() || self.has_vignetting()).then_some(self)
     }
 
     /// For a sensor without colours, which has no fringes to undo. The
@@ -184,12 +252,15 @@ pub fn read_profile(path: &Path) -> Option<Profile> {
 /// `FixVignetteRadial` of either list itself. Edits from before the database
 /// (`database` off) keep `OpcodeList3`'s in the profile, as they always had.
 #[cfg(all(target_os = "macos", feature = "apple-raw"))]
-pub(crate) fn read_profile_for_apple(path: &Path, database: bool) -> Option<Profile> {
+pub(crate) fn read_profile_for_apple(path: &Path, correction: LensCorrection) -> Option<Profile> {
     let src = rawler::rawsource::RawSource::new(path).ok()?;
+    if let Some(profile) = read_chosen(&src, correction) {
+        return Some(profile);
+    }
     // Without `OpcodeList2`: a file with nothing else has nothing left to
     // correct.
-    let profile = read_profile_from(&src, false, LensCorrection { database: false, ..LensCorrection::ON })?;
-    if database { profile.after_apple() } else { Some(profile) }
+    let profile = read_profile_from(&src, false, LensCorrection { database: false, ..correction })?;
+    if correction.database { profile.after_apple() } else { Some(profile) }
 }
 
 /// `libraw`: whether LibRaw unpacked the sensor. The recorded corrections
@@ -199,6 +270,21 @@ pub(crate) fn read_profile_for_apple(path: &Path, database: bool) -> Option<Prof
 /// `correction`: the edit's settings. One from before the database was
 /// developed without a DNG's `OpcodeList2` vignetting, so it isn't read then.
 pub(crate) fn read_profile_from(src: &rawler::rawsource::RawSource, libraw: bool, correction: LensCorrection) -> Option<Profile> {
+    let mut profile = read_chosen(src, correction).or_else(|| read_own(src, libraw, correction))?;
+    profile.amounts = Amounts::of(correction);
+    Some(profile)
+}
+
+/// The corrections of the lens picked by hand, which go before any the file
+/// has. A name this database doesn't have leaves the file's own.
+fn read_chosen(src: &rawler::rawsource::RawSource, correction: LensCorrection) -> Option<Profile> {
+    let lens = correction.chosen()?;
+    let set = database::Set { focal: correction.focal.into(), aperture: correction.aperture.into() };
+    let lens = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| database::find_chosen(src, lens, set))).ok().flatten()?;
+    Some(Profile { source: Source::Lensfun, model: Model::Calibrated(lens), amounts: Amounts::of(correction), chosen: true })
+}
+
+fn read_own(src: &rawler::rawsource::RawSource, libraw: bool, correction: LensCorrection) -> Option<Profile> {
     let recorded = if libraw { None } else { read_recorded_from(src) };
     let early = if libraw || !correction.database || !crate::raw::is_dng(src.buf()) {
         None
@@ -209,7 +295,7 @@ pub(crate) fn read_profile_from(src: &rawler::rawsource::RawSource, libraw: bool
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| database::find(src)))
             .ok()
             .flatten()
-            .map(|lens| Profile { source: Source::Lensfun, model: Model::Calibrated(lens) })
+            .map(|lens| Profile { source: Source::Lensfun, model: Model::Calibrated(lens), amounts: Amounts::ALL, chosen: false })
     })
 }
 
@@ -225,7 +311,7 @@ fn choose(recorded: Option<Profile>, early: Option<dng::Vignette>, database: imp
     }
     database().or_else(|| {
         let opcodes = dng::Opcodes { warp: None, vignettes: vec![early?] };
-        Some(Profile { source: Source::Dng, model: Model::Dng(opcodes) })
+        Some(Profile { source: Source::Dng, model: Model::Dng(opcodes), amounts: Amounts::ALL, chosen: false })
     })
 }
 
@@ -245,7 +331,7 @@ fn read_recorded_from(src: &rawler::rawsource::RawSource) -> Option<Profile> {
             return vendor::olympus(src);
         }
         dng::read(src)
-            .map(|opcodes| Profile { source: Source::Dng, model: Model::Dng(opcodes) })
+            .map(|opcodes| Profile { source: Source::Dng, model: Model::Dng(opcodes), amounts: Amounts::ALL, chosen: false })
             .or_else(|| vendor::sony(src))
     }))
     .ok()
@@ -342,7 +428,7 @@ impl Profile {
         const ENTRIES: usize = 4096;
         let (w, h) = (size.0 as f64, size.1 as f64);
         let lens = Prepared::new(self, w, h, area);
-        let centre = match &lens {
+        let centre = match lens.unscaled() {
             Prepared::Dng(d) => d.round_about()?,
             _ => (w / 2.0, h / 2.0),
         };
@@ -377,13 +463,27 @@ impl Profile {
         self.effective()
     }
 
+    /// The lens was picked by hand.
+    #[cfg_attr(not(all(target_os = "macos", feature = "apple-raw")), allow(dead_code))]
+    pub(crate) fn chosen(&self) -> bool {
+        self.chosen
+    }
+
     /// Whether it can stand in for the decoder's own correction of the same
     /// file: a database entry may lack the distortion.
     #[cfg_attr(not(all(target_os = "macos", feature = "apple-raw")), allow(dead_code))]
     pub(crate) fn corrects_distortion(&self) -> bool {
-        match &self.model {
-            Model::Calibrated(c) => c.distortion.is_some(),
-            _ => true,
+        self.chosen || !matches!(&self.model, Model::Calibrated(c) if c.distortion.is_none())
+    }
+
+    /// How much of the vignetting Apple corrects unasked (what a DNG or a
+    /// Nikon Z recorded) is left to it: none beside a lens picked by hand.
+    #[cfg_attr(not(all(target_os = "macos", feature = "apple-raw")), allow(dead_code))]
+    pub(crate) fn apples_share(profile: Option<&Self>, correction: LensCorrection) -> f64 {
+        match profile {
+            _ if !correction.enabled || !correction.database => 1.0,
+            Some(profile) if profile.chosen => 0.0,
+            _ => Amounts::of(correction).vignetting,
         }
     }
 }
@@ -436,10 +536,24 @@ enum Prepared<'a> {
     Radial { radial: &'a Radial, cx: f64, cy: f64, norm: f64 },
     /// `pitch`: mm on the sensor per pixel.
     Calibrated { lens: &'a database::Calibration, cx: f64, cy: f64, pitch: f64 },
+    /// Another one, in other amounts than all of it.
+    Partly { of: Box<Prepared<'a>>, amounts: Amounts },
 }
 
 impl<'a> Prepared<'a> {
     fn new(profile: &'a Profile, w: f64, h: f64, area: Option<Area>) -> Self {
+        let whole = Self::whole(profile, w, h, area);
+        if profile.amounts == Amounts::ALL { whole } else { Self::Partly { of: Box::new(whole), amounts: profile.amounts } }
+    }
+
+    fn unscaled(&self) -> &Self {
+        match self {
+            Self::Partly { of, .. } => of,
+            _ => self,
+        }
+    }
+
+    fn whole(profile: &'a Profile, w: f64, h: f64, area: Option<Area>) -> Self {
         match &profile.model {
             Model::Dng(o) => Self::Dng(o.place(area.unwrap_or([0.0, 0.0, w, h]))),
             Model::Radial(radial) => Self::Radial {
@@ -462,6 +576,10 @@ impl<'a> Prepared<'a> {
                 1.0 / spline(&radial.knots_vig, &radial.vig, r).max(1e-4)
             }
             Self::Calibrated { lens, cx, cy, pitch } => lens.gain(((x - cx).powi(2) + (y - cy).powi(2)).sqrt() * pitch),
+            Self::Partly { of, amounts } => match amounts.vignetting {
+                1.0 => of.gain(x, y),
+                amount => of.gain(x, y).max(1e-4).powf(amount),
+            },
         }
     }
 
@@ -471,6 +589,7 @@ impl<'a> Prepared<'a> {
             Self::Dng(d) => d.splits_planes(),
             Self::Radial { radial, .. } => radial.cor[0] != radial.cor[1] || radial.cor[2] != radial.cor[1],
             Self::Calibrated { lens, .. } => lens.tca.is_some(),
+            Self::Partly { of, .. } => of.splits_planes(),
         }
     }
 
@@ -491,6 +610,10 @@ impl<'a> Prepared<'a> {
                 let (dx, dy) = (x - cx, y - cy);
                 lens.source_scales((dx * dx + dy * dy).sqrt() * pitch).map(|scale| (cx + scale * dx, cy + scale * dy))
             }
+            Self::Partly { of, amounts } => {
+                let sources = of.sources(x, y);
+                sources.map(|source| partly(amounts.distortion, (x, y), sources[1], source))
+            }
         }
     }
 
@@ -509,8 +632,16 @@ impl<'a> Prepared<'a> {
                 let scale = lens.source_scale(plane, (dx * dx + dy * dy).sqrt() * pitch);
                 (cx + scale * dx, cy + scale * dy)
             }
+            Self::Partly { of, amounts } => partly(amounts.distortion, (x, y), of.source(1, x, y), of.source(plane, x, y)),
         }
     }
+}
+
+/// Where a plane is taken from at `amount` of the distortion: green moves that
+/// much of its way, and the others keep their distance from it.
+#[inline(always)]
+fn partly(amount: f64, (x, y): (f64, f64), green: (f64, f64), plane: (f64, f64)) -> (f64, f64) {
+    (x + amount * (green.0 - x) + (plane.0 - green.0), y + amount * (green.1 - y) + (plane.1 - green.1))
 }
 
 /// darktable's `_interpolate_linear_spline`: linear between knots, constant

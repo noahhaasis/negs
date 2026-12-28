@@ -638,7 +638,7 @@ fn activate_row(app: &mut NegsApp, row_id: RowId, window: &mut Window, cx: &mut 
     let action = match kind {
         Kind::Group { .. } if row.skipped => return,
         Kind::Toggle(..) | Kind::MatchBrightness | Kind::BorderToggle(..) => RowAction::Check(!row.checked),
-        Kind::Choice(..) | Kind::FilmFormat | Kind::PreviewSpace | Kind::SizeMode | Kind::FilterLink(_) | Kind::DevTime(_) => {
+        Kind::Choice(..) | Kind::FilmFormat | Kind::PreviewSpace | Kind::SizeMode | Kind::FilterLink(_) | Kind::DevTime(_) | Kind::LensAperture | Kind::LensFocal => {
             let already = app.inspector.open_choice.as_ref().is_some_and(|c| c.row_id == row_id);
             app.inspector.close_popovers();
             if !already {

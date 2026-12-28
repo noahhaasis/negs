@@ -2488,7 +2488,9 @@ impl Session {
                         "raw": spektrafilm_io::is_raw(&input), "backend": used_backend,
                         "input_colour": input_colour,
                         "lens_correction_supported": lens_support.any(),
-                        "lens_correction_lens": database_lens(&lens_support),
+                        "lens_correction_lens": lens_support.database_lens(),
+                        "lens_correction_distortion": lens_support.parts().distortion,
+                        "lens_correction_vignetting": lens_support.parts().vignetting,
                         "flat_field": flat_answer,
                         "output_color_space": encoding.space.name,
                         "display_color_space": DisplaySpace::of(encoding).name(),
@@ -2527,7 +2529,9 @@ impl Session {
                     "raw": spektrafilm_io::is_raw(&input), "backend": used_backend,
                     "input_colour": input_colour,
                     "lens_correction_supported": lens_support.any(),
-                    "lens_correction_lens": database_lens(&lens_support),
+                    "lens_correction_lens": lens_support.database_lens(),
+                    "lens_correction_distortion": lens_support.parts().distortion,
+                    "lens_correction_vignetting": lens_support.parts().vignetting,
                     "flat_field": flat_answer,
                     "output_color_space": encoding.space.name,
                     "display_color_space": DisplaySpace::of(encoding).name(),
@@ -2714,15 +2718,6 @@ fn process_stats(backend: Option<&str>) -> Value {
         "rss_file_kib": rss_file_kib,
         "rss_shmem_kib": rss_shmem_kib,
     })
-}
-
-/// The lens whose corrections come from the lensfun database, which the app
-/// names; null when the camera's or none are used.
-fn database_lens(support: &spektrafilm_io::lens::Support) -> Option<&str> {
-    match support {
-        spektrafilm_io::lens::Support::Database(lens) => Some(lens),
-        _ => None,
-    }
 }
 
 fn main() -> Result<()> {

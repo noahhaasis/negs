@@ -65,26 +65,82 @@ impl FromStr for RawDecoderPreference {
 /// camera recorded in the RAW, else the lensfun database's for the lens, else
 /// Apple's where it decodes the file and has them. Off keeps the lens's own
 /// projection; see docs/lens-corrections-plan.md.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LensCorrection {
-    #[serde(default)]
     pub enabled: bool,
     /// Whether the database may be used, and Negs's corrections go before
     /// Apple's. Off for edits from before there was one: many are `enabled`
     /// for a photograph nothing could correct, or have Apple's correction, and
     /// must keep their look. For the same reason a DNG's `OpcodeList2`
     /// vignetting is read only with it on.
-    #[serde(default)]
     pub database: bool,
+    /// The database's lens to correct for instead of the one the file names,
+    /// by the name [`crate::lens::database::choices`] gives it; empty for the
+    /// file's own.
+    pub lens: LensName,
+    /// For a chosen lens, what the photograph was made at where the file
+    /// doesn't say (a lens without contacts): the focal length in mm, which
+    /// only a zoom needs, and the f-number, which vignetting needs. 0: not
+    /// said.
+    pub focal: f32,
+    pub aperture: f32,
+    /// How much of each correction, in percent of what was measured.
+    pub distortion: f32,
+    pub vignetting: f32,
+}
+
+impl Default for LensCorrection {
+    fn default() -> Self {
+        Self { enabled: false, database: false, ..Self::ON }
+    }
 }
 
 impl LensCorrection {
-    /// Every correction there is.
-    pub const ON: Self = Self { enabled: true, database: true };
+    /// Every correction there is, for the lens the file names.
+    pub const ON: Self =
+        Self { enabled: true, database: true, lens: LensName(""), focal: 0.0, aperture: 0.0, distortion: 100.0, vignetting: 100.0 };
+
+    /// The lens picked by hand. It needs the database.
+    pub fn chosen(&self) -> Option<&'static str> {
+        (self.database && !self.lens.0.is_empty()).then_some(self.lens.0)
+    }
 
     /// Whether these settings apply `profile`.
     pub fn applies(self, profile: &crate::lens::Profile) -> bool {
         self.enabled && (self.database || profile.source != crate::lens::Source::Lensfun)
+    }
+}
+
+/// A lens's name in [`LensCorrection`]. The settings are copied freely, so the
+/// few names a run meets are kept for good.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LensName(&'static str);
+
+impl From<&str> for LensName {
+    fn from(name: &str) -> Self {
+        static NAMES: std::sync::Mutex<std::collections::BTreeSet<&'static str>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        if name.is_empty() {
+            return Self("");
+        }
+        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        Self(names.get(name).copied().unwrap_or_else(|| {
+            let kept: &'static str = Box::leak(name.into());
+            names.insert(kept);
+            kept
+        }))
+    }
+}
+
+impl Serialize for LensName {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for LensName {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        Ok(Self::from(&*String::deserialize(from)?))
     }
 }
 
@@ -548,6 +604,61 @@ mod tests {
                 assert!(apart < 2e-3, "RAW 9 corrected the fringes twice: {apart}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn lens_settings_from_before_the_choice_read_as_they_were() {
+        let read = |json: &str| serde_json::from_str::<LensCorrection>(json).unwrap();
+        assert_eq!(read("{}"), LensCorrection::default());
+        assert_eq!(read(r#"{"enabled": true, "database": true}"#), LensCorrection::ON);
+        let old = read(r#"{"enabled": true}"#);
+        assert!(old.enabled && !old.database && old.distortion == 100.0 && old.vignetting == 100.0);
+        let chosen = LensCorrection { lens: "Some 28mm f/2".into(), aperture: 2.0, vignetting: 120.0, ..LensCorrection::ON };
+        assert_eq!(read(&serde_json::to_string(&chosen).unwrap()), chosen);
+        assert_eq!(chosen.chosen(), Some("Some 28mm f/2"));
+        assert_eq!(LensCorrection { database: false, ..chosen }.chosen(), None);
+    }
+
+    /// A lens picked by hand brightens the corners as much from Apple's
+    /// decoder as from rawler's, whatever vignetting Apple corrects unasked,
+    /// and a file read again with other amounts shows them.
+    #[cfg(all(target_os = "macos", feature = "apple-raw"))]
+    #[test]
+    #[ignore = "requires a full-frame RAW at a focal length around 28 mm or 85 mm: set SPEKTRAFILM_RAW_TEST_FILE"]
+    fn a_picked_lens_corrects_apple_raw() -> Result<()> {
+        let path = std::env::var_os("SPEKTRAFILM_RAW_TEST_FILE").context("SPEKTRAFILM_RAW_TEST_FILE is required")?;
+        let path = Path::new(&path);
+        crate::lens::database::use_data_folder(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"));
+        let mut lenses = crate::lens::database::choices(path, 0.0, 0.0);
+        lenses.retain(|l| l.vignetting.is_some() && l.distortion.is_some());
+        lenses.sort_by(|a, b| a.unlike.total_cmp(&b.unlike));
+        let lens = lenses.first().context("no lens")?;
+        let darker = lens.vignetting.unwrap();
+        // The corners' light against the middle's, in stops, for a decoder.
+        let corners = |correction: LensCorrection| -> Result<f64> {
+            let image = AppleRawDecoder.decode(path, RawDecodeOptions { lens_correction: correction, max_long_side: 1200, ..Default::default() })?.image;
+            let (w, h) = (image.width as usize, image.height as usize);
+            let mean = |x0: usize, y0: usize| {
+                let side = w.min(h) / 24;
+                (y0..y0 + side).flat_map(|y| (x0..x0 + side).map(move |x| (x, y))).map(|(x, y)| image.data[(y * w + x) * 3 + 1] as f64).sum::<f64>()
+            };
+            let side = w.min(h) / 24;
+            Ok([(0, 0), (w - side, 0), (0, h - side), (w - side, h - side)].map(|(x, y)| (mean(x, y) / mean((w - side) / 2, (h - side) / 2)).log2()).iter().sum::<f64>() / 4.0)
+        };
+        let picked = LensCorrection { lens: lens.name.as_str().into(), distortion: 0.0, ..LensCorrection::ON };
+        let bare = corners(LensCorrection { vignetting: 0.0, ..picked })?;
+        for (vignetting, times) in [(100.0, 1.0), (50.0, 0.5), (0.0, 0.0), (100.0, 1.0)] {
+            let lifted = corners(LensCorrection { vignetting, ..picked })? - bare;
+            eprintln!("{} at {vignetting}%: corners {lifted:.2} stops brighter, measured {darker:.2} at the very corner", lens.name);
+            assert!(lifted > darker * times * 0.8 - 0.05 && lifted < darker * times + 0.1);
+        }
+        // Back to the file's own, and what Apple does unasked by amount.
+        let own = corners(LensCorrection { vignetting: 0.0, ..LensCorrection::ON })?;
+        let shares = [50.0, 100.0, 200.0].map(|vignetting| corners(LensCorrection { vignetting, ..LensCorrection::ON }).unwrap() - own);
+        let off = corners(LensCorrection { enabled: false, ..LensCorrection::ON })? - own;
+        eprintln!("the file's own at 50, 100, 200%: {shares:.2?} stops; switched off {off:.2}");
+        assert!((shares[0] * 2.0 - shares[1]).abs() < 0.05 && (shares[2] - shares[1] * 2.0).abs() < 0.1);
         Ok(())
     }
 
