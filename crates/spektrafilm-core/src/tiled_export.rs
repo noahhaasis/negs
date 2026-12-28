@@ -548,16 +548,18 @@ impl TileGrid {
         target_pixels: u64,
         max_halo: u32,
     ) -> Self {
-        Self::plan_with_min_halo(full_w, full_h, pipeline, target_pixels, max_halo, 0)
+        Self::plan_with_extra_halo(full_w, full_h, pipeline, target_pixels, max_halo, 0)
     }
 
-    pub fn plan_with_min_halo(
+    /// [`Self::plan`] with `extra_halo` pixels past what the render needs, for
+    /// what reads the rendered tile beyond its interior.
+    pub fn plan_with_extra_halo(
         full_w: u32,
         full_h: u32,
         pipeline: &Pipeline,
         target_pixels: u64,
         max_halo: u32,
-        min_halo: u32,
+        extra_halo: u32,
     ) -> Self {
         if (full_w as u64) * (full_h as u64) <= target_pixels {
             return Self {
@@ -580,8 +582,8 @@ impl TileGrid {
         let raw_ph = ((target_pixels / raw_pw as u64) as u32).min(full_h).max(1);
         // Ensure the tile interior stays at least ~1/3 of the tile side so
         // huge halos don't blow up tile count into 10× redundant work.
-        let effective_max_halo = max_halo.min((raw_pw.min(raw_ph) / 3).max(min_halo));
-        let halo = required_halo(pipeline, full_w, full_h, effective_max_halo).max(min_halo);
+        let effective_max_halo = max_halo.min(raw_pw.min(raw_ph) / 3);
+        let halo = required_halo(pipeline, full_w, full_h, effective_max_halo) + extra_halo;
 
         let align_pad = |raw: u32, full: u32| -> (u32, u32) {
             if raw >= full {
@@ -986,7 +988,9 @@ pub fn export_tiled_rgb8(
             tpipe = tpipe.with_prep_applied();
         }
 
-        let gpu_rgba = if post_cpu.is_none()
+        // The GPU's bytes are for displays, encoded even from a linear scan.
+        let gpu_rgba = if encoding.encoded
+            && post_cpu.is_none()
             && backend.is_gpu()
             && backend.is_healthy()
             && tpipe.display_on_gpu(backend)
@@ -1141,35 +1145,32 @@ pub fn export_tiled_to_file_with_progress(
     params.io.apply_input_colour(&input_colour);
     let size = image_size::resolve(&params, (full_w, full_h), finish.crop.as_ref())?;
     image_size::clear(&mut params);
-    // If the user explicitly asked for a custom Image Size working resolution
-    // different from the source, resample once before tiling.
-    let source = if size.working != (full_w, full_h) {
-        let full = source.extract_rect(0, 0, full_w, full_h)?;
-        let resized = ExportSource::Full(spektrafilm_io::resize::catmull_rom(&full, size.working));
-        if repairs.is_empty() {
-            resized
-        } else {
-            let metering = Some(source.metering_preview()?);
-            ExportSource::Healed { source: Box::new(resized), patches: Default::default(), metering }
-        }
-    } else {
-        source
-    };
-    let (work_w, work_h) = source.full_size();
-
+    // Edges are found in the photograph at its own size, as the app does.
     let dodge_burn = match dodge_burn {
         Some(db) if db.needs_guide() && !db.has_prepared_edges() => {
             let guide = spektrafilm_math::edge_mask::EdgeGuide::from_bands(
-                work_w,
-                work_h,
+                full_w,
+                full_h,
                 &params.io.input_color_space,
                 params.io.input_cctf_decoding,
-                |y0, rows| source.extract_rect(0, y0, work_w, rows),
+                |y0, rows| source.extract_rect(0, y0, full_w, rows),
             )?;
             Some(db.with_edges(std::sync::Arc::new(guide), None))
         }
         other => other,
     };
+    // If the user explicitly asked for a custom Image Size working resolution
+    // different from the source, resample once before tiling.
+    let source = if size.working != (full_w, full_h) {
+        let full = source.extract_rect(0, 0, full_w, full_h)?;
+        let resized = ExportSource::Full(spektrafilm_io::resize::catmull_rom(&full, size.working));
+        // Auto exposure meters the photograph before any resize or repair.
+        let metering = Some(source.metering_preview()?);
+        ExportSource::Healed { source: Box::new(resized), patches: Default::default(), metering }
+    } else {
+        source
+    };
+    let (work_w, work_h) = source.full_size();
 
     let film = crate::profile::load_profile_by_name(data_dir, film_name)?;
     let paper = crate::profile::load_profile_by_name(data_dir, paper_name)?;
@@ -1208,13 +1209,14 @@ pub fn export_tiled_to_file_with_progress(
         .with_context(|| format!("Unknown colour space: {}", finish.save_options.color_space))?;
     let space_differs = target_space.name != encoding.space.name;
     let straightened = finish.crop.is_some_and(|c| c.angle != 0.0);
-    let min_halo = if straightened { 2 } else { 0 };
+    // Straightening reads between a tile's last pixel and the next one.
+    let extra_halo = u32::from(straightened);
 
     if is_cancelled() {
         return Err(anyhow::anyhow!("Export cancelled"));
     }
 
-    let grid = TileGrid::plan_with_min_halo(work_w, work_h, &pipeline, target_tile_pixels, max_halo, min_halo);
+    let grid = TileGrid::plan_with_extra_halo(work_w, work_h, &pipeline, target_tile_pixels, max_halo, extra_halo);
     let total_tiles = grid.total();
     let two_pass_usm = needs_grain_usm_pass(&pipeline, &grid);
     let total_steps = if two_pass_usm {
@@ -1250,12 +1252,15 @@ pub fn export_tiled_to_file_with_progress(
         .then(|| PostProcess::new(&finish.post, encoding.encoded, encoding.space.name));
     let mut used_backend = backend.name().to_owned();
 
-    // Fast compact 8-bit path: JPEG / 8-bit PNG / 8-bit TIFF in sRGB with no
-    // straightened crop, no fit resize, and no cross-space conversion.
+    // Fast compact 8-bit path: JPEG / 8-bit PNG / 8-bit TIFF with no
+    // straightened crop, no fit resize, and no cross-space conversion. It
+    // paints the 35mm strip as sRGB numbers, which other encodings can't take.
+    let srgb = encoding.encoded && encoding.space.name == "sRGB";
     let fast_rgb8 = depth == 8
         && !straightened
         && finish.fit.is_none()
         && !space_differs
+        && (srgb || finish.border != Some(BorderStyle::Film35))
         && (finish.crop_after_post || finish.post.is_identity());
 
     let metadata = if finish.save_options.copy_metadata {
@@ -1297,7 +1302,9 @@ pub fn export_tiled_to_file_with_progress(
                 tpipe = tpipe.with_prep_applied();
             }
 
-            let gpu_rgba = if post_cpu.is_none()
+            // The GPU's bytes are for displays, encoded even from a linear scan.
+            let gpu_rgba = if encoding.encoded
+                && post_cpu.is_none()
                 && !has_vignette
                 && backend.is_gpu()
                 && backend.is_healthy()
@@ -1368,18 +1375,19 @@ pub fn export_tiled_to_file_with_progress(
                 let path = data_dir.join(name);
                 image::open(&path).with_context(|| format!("loading border texture {}", path.display()))
             };
+            let border_options = finish.border_options.encoded(encoding);
             let (bordered, bw, bh) = add_border_rgb8_with(
                 &rgb,
                 w,
                 h,
                 style,
-                &finish.border_options,
+                &border_options,
                 film_name,
                 &load,
             )?;
             drop(rgb);
             if finish.instagram {
-                let (ig, iw, ih) = extend_for_instagram_rgb8(&bordered, bw, bh, style, &finish.border_options);
+                let (ig, iw, ih) = extend_for_instagram_rgb8(&bordered, bw, bh, style, &border_options);
                 drop(bordered);
                 rgb = ig;
                 w = iw;

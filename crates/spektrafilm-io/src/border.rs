@@ -122,6 +122,13 @@ impl Default for BorderOptions {
 }
 
 impl BorderOptions {
+    /// With the colours as an 8-bit image with this encoding holds them, for
+    /// the RGB8 borders, which copy their numbers.
+    pub fn encoded(&self, encoding: Encoding) -> Self {
+        let bytes = |c: Rgb| Rgb(c.values(encoding).map(|v| (to_f32(v).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8));
+        Self { color: bytes(self.color), line_color: bytes(self.line_color), ..*self }
+    }
+
     fn width(&self, style: BorderStyle) -> f64 {
         self.width.unwrap_or(match style {
             BorderStyle::Film => 0.0,

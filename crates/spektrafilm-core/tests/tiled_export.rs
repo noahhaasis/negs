@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use spektrafilm_core::{
+    dodge_burn::{Acts, Adjustment, DodgeBurn},
     params::RuntimeParams,
     pipeline::{Pipeline, clip_to_display},
     post::{PostParams, PostProcess},
@@ -12,13 +13,13 @@ use spektrafilm_core::{
     stages,
     tiled_export::{
         DEFAULT_MAX_TILE_HALO, ExportFinish, ExportSource, export_tiled_rgb8,
-        export_tiled_to_file, quantize_scalar_u8,
+        export_tiled_to_file, export_tiled_to_file_with_progress, quantize_scalar_u8,
     },
 };
 use spektrafilm_gpu::{ComputeBackend, cpu_backend::CpuBackend};
 use spektrafilm_io::{
     InputColour, RawWhiteBalance,
-    border::{BorderOptions, BorderStyle, add_border},
+    border::{BorderOptions, BorderStyle, Rgb, add_border},
     bounded::CompactRawSensor,
     crop::Crop,
     encoding::Encoding,
@@ -27,7 +28,9 @@ use spektrafilm_io::{
     save::{SaveOptions, save_image_with_options, save_rgb8_with_options, save_rgb16_with_options},
 };
 use spektrafilm_math::{
+    edge_mask::EdgeGuide,
     image::ImageBuf,
+    light_mask::{Shape, Stroke},
     precision::{from_f32, to_f32},
 };
 
@@ -584,4 +587,144 @@ fn tiled_slide_scan_falls_back_to_the_cpu_when_the_gpu_fails() {
     let (_, _, fallback, report) = export(&FailingGpu);
     assert_eq!(report.backend, CpuBackend.name());
     assert_eq!(max_diff(&cpu, &fallback), (0, 0));
+}
+
+/// The largest difference, of 255, between a whole render of a synthetic
+/// scene finished and saved the app's way and its tiled export.
+fn worst_against_whole(
+    name: &str,
+    change: impl Fn(&mut RuntimeParams),
+    dodge_burn: Option<DodgeBurn>,
+    finish: ExportFinish,
+    backend: &dyn ComputeBackend,
+) -> f64 {
+    let data = data_dir();
+    let tmp = std::env::temp_dir().join(format!("negs_tiled_{name}_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (input, whole, tiled) = (tmp.join("input.png"), tmp.join("whole.png"), tmp.join("tiled.png"));
+    // Noise, so that every pixel's neighbours count.
+    let mut scene = synthetic_scene(540, 360);
+    for (i, v) in scene.data.iter_mut().enumerate() {
+        *v *= from_f32(0.8 + 0.4 * ((i as u32).wrapping_mul(2_654_435_769) >> 24) as f32 / 255.0);
+    }
+    save_image_with_options(&scene, &input, None, &SaveOptions { bit_depth: Some(16), ..SaveOptions::default() }).unwrap();
+
+    let mut params = RuntimeParams::default();
+    params.film_render.halation.active = false;
+    params.film_render.dir_couplers.active = false;
+    params.film_render.grain.active = false;
+    params.film_render.glare.active = false;
+    params.print_render.glare.active = false;
+    change(&mut params);
+
+    let loaded = spektrafilm_io::load_image_colour(
+        &input, spektrafilm_io::Formats::Any, RawWhiteBalance::default(), LensCorrection::default(), &Default::default(),
+    )
+    .unwrap();
+    let mut p = params.clone();
+    p.io.apply_input_colour(&loaded.colour);
+    // The meter and the edge guide read the photograph before any resize.
+    let metering = stages::filming::metering_preview(&loaded.image);
+    let guided = dodge_burn.clone().map(|db| {
+        let guide = EdgeGuide::from_image(&loaded.image, &p.io.input_color_space, p.io.input_cctf_decoding);
+        db.with_edges(std::sync::Arc::new(guide), None)
+    });
+    let (image, _) = spektrafilm_core::image_size::prepare(loaded.image, &mut p, finish.crop.as_ref()).unwrap();
+    let film = profile::load_profile_by_name(&data, "kodak_portra_400").unwrap();
+    let paper = profile::load_profile_by_name(&data, "kodak_portra_endura").unwrap();
+    let encoding = Encoding::new(&p.io.output_color_space, p.io.output_cctf_encoding);
+    let mut scan = Pipeline::new_with_spectral(film, paper, p, &data)
+        .unwrap()
+        .with_metering_preview(metering)
+        .with_dodge_burn(guided)
+        .process_with_backend(image, backend)
+        .0;
+    clip_to_display(&mut scan, encoding.encoded);
+    if let Some(crop) = &finish.crop {
+        scan = crop.apply(&scan);
+    }
+    if let Some(style) = finish.border {
+        scan = add_border(&scan, style, &finish.border_options, "kodak_portra_400", encoding, &data).unwrap();
+    }
+    let save_options = SaveOptions { linear: !encoding.encoded, ..finish.save_options.clone() };
+    save_image_with_options(&scan, &whole, None, &save_options).unwrap();
+
+    let report = export_tiled_to_file_with_progress(
+        &input, &tiled, "kodak_portra_400", "kodak_portra_endura", params, &[], dodge_burn, finish, &data, backend,
+        60_000, DEFAULT_MAX_TILE_HALO, |_, _, _| {}, || false,
+    )
+    .unwrap();
+    assert!(report.total_tiles > 1);
+    let [a, b] = [&whole, &tiled].map(|path| image::open(path).unwrap().into_rgb16());
+    assert_eq!(a.dimensions(), b.dimensions());
+    let worst = a.as_raw().iter().zip(b.as_raw()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    f64::from(worst) / 257.0
+}
+
+fn saved_as(bit_depth: u8, color_space: &str) -> SaveOptions {
+    SaveOptions { bit_depth: Some(bit_depth), color_space: color_space.into(), copy_metadata: false, ..SaveOptions::default() }
+}
+
+/// An 8-bit export in a wide colour space painted the border's sRGB numbers
+/// into the file unconverted.
+#[test]
+fn a_border_has_the_same_colour_in_every_colour_space() {
+    for style in [BorderStyle::Keyline, BorderStyle::Film35] {
+        for space in ["sRGB", "Display P3", "Adobe RGB (1998)"] {
+            let finish = ExportFinish {
+                border: Some(style),
+                border_options: BorderOptions { color: Rgb([200, 40, 60]), line_color: Rgb([10, 90, 200]), ..Default::default() },
+                save_options: saved_as(8, space),
+                ..Default::default()
+            };
+            let worst = worst_against_whole("border", |p| p.io.output_color_space = space.into(), None, finish, &CpuBackend);
+            // The 35mm strip blends into 8-bit or finer values.
+            assert!(worst <= if style == BorderStyle::Film35 { 1.0 } else { 0.0 }, "{style:?} {space}: {worst}");
+        }
+    }
+}
+
+/// Straightening reads one pixel past each tile, which sharpening reaches
+/// beyond in turn. (Tiles at the edge of the photograph have room to spare.)
+#[test]
+fn a_straightened_export_has_no_seams() {
+    let finish = ExportFinish {
+        crop: Some(Crop { x: 0.02, y: 0.2, width: 0.96, height: 0.5, angle: 3.0 }),
+        save_options: saved_as(16, "sRGB"),
+        ..Default::default()
+    };
+    assert_eq!(worst_against_whole("seams", |_| {}, None, finish, &CpuBackend), 0.0);
+}
+
+/// Auto exposure and "Keep to edges" read the photograph before Image Size
+/// resizes it, as in the app.
+#[test]
+fn a_resized_export_meters_and_finds_edges_in_the_whole_photograph() {
+    let brush = Adjustment {
+        stops: 1.5,
+        on: true,
+        acts: Acts::Print,
+        edges: true,
+        shape: Shape::Brush { strokes: vec![Stroke { points: vec![[0.2, 0.3], [0.8, 0.6]], radius: 0.15, softness: 0.3, erase: false }] },
+    };
+    for (name, brush) in [("meter", None), ("edges", DodgeBurn::new(&[brush]))] {
+        let finish = ExportFinish { save_options: saved_as(16, "sRGB"), ..Default::default() };
+        let resize = |p: &mut RuntimeParams| {
+            p.io.photo_long_side_px = None;
+            p.io.upscale_factor = 0.8;
+        };
+        let worst = worst_against_whole(name, resize, brush, finish, &CpuBackend);
+        assert!(worst < 0.01, "{name}: {worst} of 255");
+    }
+}
+
+/// The GPU's 8-bit output is for displays: it encoded a linear export, whose
+/// profile says linear.
+#[test]
+fn an_8_bit_linear_export_stays_linear() {
+    let finish = ExportFinish { save_options: saved_as(8, "sRGB"), ..Default::default() };
+    let backend = spektrafilm_gpu::select_backend();
+    let worst = worst_against_whole("linear", |p| p.io.output_cctf_encoding = false, None, finish, backend.as_ref());
+    assert!(worst <= 1.0, "{worst} of 255");
 }
