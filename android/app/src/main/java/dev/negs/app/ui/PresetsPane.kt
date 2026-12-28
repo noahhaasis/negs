@@ -71,6 +71,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.negs.app.LabScan
 import dev.negs.app.CropSettings
 import dev.negs.app.Editor
 import dev.negs.app.PresetFile
@@ -271,16 +272,21 @@ private fun PresetTile(
                 valid?.paper?.takeIf { holds?.keeps() == null }?.let { paperId ->
                     Text(
                         buildAnnotatedString {
-                            if (valid.scan) {
+                            // The paper's or scanner's name upright, the words around it in italics.
+                            fun named(line: String, name: String) {
+                                val at = line.indexOf(name).takeIf { it >= 0 } ?: line.length
+                                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(line.substring(0, at)) }
+                                if (at < line.length) append(name)
+                                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(line.substring(minOf(line.length, at + name.length))) }
+                            }
+                            val scanner = valid.scanner?.let(LabScan::name)
+                            if (scanner != null) {
+                                named(tr("scanned on {scanner}", "scanner" to scanner), scanner)
+                            } else if (valid.scan) {
                                 withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(tr("scanned directly")) }
                             } else {
-                                // The paper's name upright, the words around it in italics.
                                 val paper = catalog?.stock(paperId)?.name ?: paperId
-                                val line = tr("printed on {paper}", "paper" to paper)
-                                val at = line.indexOf(paper).takeIf { it >= 0 } ?: line.length
-                                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(line.substring(0, at)) }
-                                if (at < line.length) append(paper)
-                                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(line.substring(minOf(line.length, at + paper.length))) }
+                                named(tr("printed on {paper}", "paper" to paper), paper)
                             }
                         },
                         color = Palette.faint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,

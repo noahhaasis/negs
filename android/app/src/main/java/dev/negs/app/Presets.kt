@@ -46,6 +46,8 @@ sealed interface PresetStatus {
         /** It carries Prep sliders. */
         val prep: Boolean = false,
         val border: BorderSettings? = null,
+        /** The lab scanner it shows the film on; says something only with a [paper]. */
+        val scanner: String? = null,
     ) : PresetStatus {
         companion object {
             /** From `preset_import` of [text] alone, where the engine stands in a film or paper the file leaves out. */
@@ -58,6 +60,8 @@ sealed interface PresetStatus {
                     film = film.takeIf { holds("film") },
                     paper = paper.takeIf { holds("paper") },
                     scan = result["params"].at("io.scan_film").bool() == true,
+                    scanner = result["params"].takeIf { it.at("lab_scan.active").bool() == true }
+                        ?.let { it.at("lab_scan.scanner").text() ?: "frontier" },
                     text = text,
                     includes = includes,
                     takes = (result["takes"] as? JsonArray).orEmpty().mapNotNull { it.text() }.toSet(),
