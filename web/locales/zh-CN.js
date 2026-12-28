@@ -30,8 +30,8 @@ window.NEGS_I18N.dict = {
   "Import preset…": "导入预设…",
   "Export preset…": "导出预设…",
   "Export LUT…": "导出 LUT…",
-  "A 33 × 33 × 33 CUBE file, sRGB in and out, with the current film and paper color settings. Excludes auto exposure, print filter shifts, preflash, grain, halation, glare, diffusion, blur, sharpening, RAW development and Post edits.":
-    "33 × 33 × 33 的 CUBE 文件，sRGB 输入输出，包含当前胶片与相纸的色彩设置。不包含自动曝光、放印滤镜偏移、预闪、颗粒、光晕、眩光、柔光、模糊、锐化、RAW 显影以及后期编辑",
+  "A 33 × 33 × 33 CUBE file, sRGB in and out, with the current film and paper color settings. Excludes auto exposure, print filter shifts, preflash, grain, halation, glare, diffusion, blur, sharpening, RAW development and Post edits. A lab scanner’s Auto balance and HyperTone are left out too.":
+    "33 × 33 × 33 的 CUBE 文件，sRGB 输入输出，包含当前胶片与相纸的色彩设置。不包含自动曝光、放印滤镜偏移、预闪、颗粒、光晕、眩光、柔光、模糊、锐化、RAW 显影以及后期编辑。冲印扫描仪的自动平衡和 HyperTone 也不包含在内。",
   "Cancel": "取消",
   "Done": "完成",
   "Crop": "裁剪",
