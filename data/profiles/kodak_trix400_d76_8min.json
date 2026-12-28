@@ -2,7 +2,7 @@
   "metadata": {
     "version": "bw-expansion-1",
     "created": "2026-10-18",
-    "copyright": "New preparation: spektrafilm-rs contributors (Codex-assisted), 2026. Manufacturer source rights retained.",
+    "copyright": "Copyright (c) 2026 Noah Haasis (Negs preparation). Spektrafilm schema and pipeline by Andrea Volpato. Measurement data (c) Eastman Kodak Company.",
     "license": "New preparation and profile: CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/ . Manufacturer graph excerpts retain their original rights.",
     "citation": "Spektrafilm by Andrea Volpato and contributors; https://github.com/andreavolpato/spektrafilm . New calibration, not an upstream stock profile.",
     "datasource": "Kodak F-4017, October 2021; https://kodakprofessional.com/sites/default/files/wysiwyg/film/f4017_trix_320400.pdf; SHA256 1d86b030cf7a8502e6f1414c630fa2cda30b68df53f49bccccce73c9c6562078. Reproduce with scripts/bw_expansion/prepare.py; source points, assumptions and conditions: data/profile-sources/bw-expansion/recipe.json. PCHIP of the labelled solid log-sensitivity trace; engine covers 380-780 nm. Truncate beyond 665 nm because the plot reaches its lower limit near 668 nm. This is an explicit unmeasured-tail approximation, not proof of zero red sensitivity."
