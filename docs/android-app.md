@@ -125,10 +125,10 @@ that scanner, from the catalog's `lab_scan`, and Reset returns them to
 `null`. The Print tab and Film Base show as skipped, and the scanner is named
 where the paper would be: the Stock header, presets and LUT file names.
 
-With Auto balance on Density only or Density + Colour, the scanner takes out
-much of what the exposure changes, so Match camera brightness can solve a
-large EV or give up outside ±3 EV; other stocks' tiles render with that EV
-until one is chosen. The helper and desktop do the same.
+With Auto balance on Density only or Density + Colour, the scanner sets the
+brightness, so Match camera brightness isn't solved: a match of 0 EV is applied
+(the Exposure offset stays, exports don't wait), and the note under Exposure
+says so. Turning Auto balance off or choosing a paper solves again.
 
 ## Presets
 

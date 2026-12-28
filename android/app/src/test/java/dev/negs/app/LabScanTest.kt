@@ -176,6 +176,17 @@ class LabScanTest {
     }
 
     @Test
+    fun aScannersAutoBalanceSetsTheBrightness() {
+        fun at(active: Boolean, auto: String) =
+            start().copy(params = start().params.with("lab_scan.active", active.json()).with("lab_scan.auto", auto.json())).autoBalanced
+        assertFalse("printed on paper", at(false, "color"))
+        assertFalse(at(true, "off"))
+        assertTrue(at(true, "density"))
+        assertTrue(at(true, "color"))
+        assertFalse(start().choosingScanner("frontier").autoBalanced)
+    }
+
+    @Test
     fun theKeysAreTheUsersOwnForTheBrightnessMatch() {
         assertTrue("lab_scan.keys" in Editor.MATCH_IGNORES)
         assertFalse(Editor.MATCH_IGNORES.any { it == "lab_scan" || it == "lab_scan.scanner" || it == "lab_scan.active" })

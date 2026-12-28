@@ -59,6 +59,12 @@ object LabScan {
 
 val Edit.labScanActive get() = params.at("lab_scan.active").bool() == true
 
+/**
+ * A scanner whose Auto balance sets the brightness. Match camera brightness
+ * rests then: solved on top of it, matches came out at −1.8 to −2.9 EV.
+ */
+val Edit.autoBalanced get() = labScanActive && (params.at("lab_scan.auto").text() ?: "off") != "off"
+
 val Edit.labScanner: String get() = params.at("lab_scan.scanner").text()?.takeIf { it in LabScan.SCANNERS } ?: "frontier"
 
 /** The film itself is scanned, without a lab scanner: a raw negative or a slide. */

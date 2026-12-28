@@ -159,6 +159,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 startupError = e.message ?: e.toString()
             }
             for (signal in dirty) {
+                // Nothing to solve under a scanner's Auto balance: 0 EV before the frame.
+                if (!dragging && cropSession == null && edit.autoBalanced) reconcileMatch()
                 render()
                 // A settled frame of this edit: the brightness match, if it's due.
                 if (!dragging && frame?.edit == edit && cropSession == null) reconcileMatch()
@@ -1062,7 +1064,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
         return listOf(edit.film, edit.paper, p).toString()
     }
 
-    private fun matchUnavailable() = matchFailure?.takeIf { it.generation == photo?.generation && it.inputs == null }?.message
+    private fun matchUnavailable() =
+        if (edit.autoBalanced) null else matchFailure?.takeIf { it.generation == photo?.generation && it.inputs == null }?.message
     private fun matchFailedHere() = matchFailure?.let { it.generation == photo?.generation && it.inputs != null && it.inputs == matchInputs() } ?: false
     /** On, possible, and not failed for these settings. */
     fun matchActive() = match != null && raw && matchUnavailable() == null && !matchFailedHere()
@@ -1074,6 +1077,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
     fun matchNote(): String? {
         val m = match ?: return null
         if (!raw) return null
+        if (edit.autoBalanced) return tr("The scanner’s Auto balance sets the brightness.")
         matchUnavailable()?.let { return it }
         if (matchFailedHere()) return matchFailure?.message
         if (matchPending() || matching) return tr("Matching…")
@@ -1111,10 +1115,16 @@ class Editor(app: Application) : AndroidViewModel(app) {
      * Solves the match when it's on and stale: the camera's own preview as
      * the reference (`brightness_reference`, once a photograph), then the
      * exposure that develops the RAW as bright (`place_exposure`). A result
-     * applies only if the inputs it was solved for are still current.
+     * applies only if the inputs it was solved for are still current. Under a
+     * scanner's Auto balance the match is 0 EV, without a reference or a solve.
      */
     private suspend fun reconcileMatch() {
-        if (matching || !matchPending()) return
+        if (!matchPending()) return
+        if (edit.autoBalanced) {
+            applyMatch(0.0, false, matchInputs())
+            return
+        }
+        if (matching) return
         val photo = photo ?: return
         val (w, h) = photoSize ?: return
         val inputs = matchInputs()
@@ -1182,8 +1192,9 @@ class Editor(app: Application) : AndroidViewModel(app) {
     /** Until a pending match is solved, for an export. */
     private suspend fun awaitMatch() {
         repeat(1200) {
-            if (!matchPending() && !matching) return
-            if (!matching) reconcileMatch() else delay(25)
+            // A solve still running under Auto balance is for settings since left.
+            if (!matchPending() && (!matching || edit.autoBalanced)) return
+            if (!matching || edit.autoBalanced) reconcileMatch() else delay(25)
         }
     }
 
