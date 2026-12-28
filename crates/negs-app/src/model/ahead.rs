@@ -245,7 +245,7 @@ impl Model {
             Some(engine) => Some(engine.clone()),
             None if on_disk => None,
             None => {
-                self.ahead.engine = EngineClient::start_background(paths).ok().map(Arc::new);
+                self.ahead.engine = EngineClient::start_ahead(paths).ok().map(Arc::new);
                 self.ahead.engine.clone()
             }
         };

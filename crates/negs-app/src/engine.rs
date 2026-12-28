@@ -234,20 +234,37 @@ pub struct EngineClient {
     pub commands: Arc<Mutex<Vec<Value>>>,
 }
 
+/// How a helper ranks against the open photograph's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Priority {
+    Open,
+    /// Below the open photograph's, but its work may soon be waited on.
+    Ahead,
+    /// Nobody waits: as little power as the system can do it with.
+    Thumbnails,
+}
+
 impl EngineClient {
     pub fn start(paths: EnginePaths) -> Result<Self> {
-        Self::start_at(paths, false)
+        Self::start_at(paths, Priority::Open)
     }
 
     /// A helper for work nobody waits on (the strip's and grid's
-    /// thumbnails), below the photograph's own on the CPU and the GPU, as
-    /// the Mac runs them at utility QoS: a flight's or a scroll's frames
-    /// aren't held behind its develop.
-    pub fn start_background(paths: EnginePaths) -> Result<Self> {
-        Self::start_at(paths, true)
+    /// thumbnails), below the photograph's own on the CPU and the GPU: a
+    /// flight's or a scroll's frames aren't held behind its develop. The Mac
+    /// runs it at utility QoS.
+    pub fn start_thumbnails(paths: EnginePaths) -> Result<Self> {
+        Self::start_at(paths, Priority::Thumbnails)
     }
 
-    fn start_at(paths: EnginePaths, background: bool) -> Result<Self> {
+    /// A helper for the photographs developed ahead: in the background too,
+    /// but not at the Mac's utility QoS, since the next one may be opened
+    /// while it develops.
+    pub fn start_ahead(paths: EnginePaths) -> Result<Self> {
+        Self::start_at(paths, Priority::Ahead)
+    }
+
+    fn start_at(paths: EnginePaths, priority: Priority) -> Result<Self> {
         let scratch = Arc::new(ScratchSpace::new()?);
         let (sender, receiver) = mpsc::channel::<Message>();
         let child = Arc::new(Mutex::new(None));
@@ -262,7 +279,7 @@ impl EngineClient {
             sequence: 0,
             pid: child.clone(),
             epoch: epoch.clone(),
-            background,
+            priority,
             lowered: 0,
             #[cfg(test)]
             commands: commands.clone(),
@@ -372,9 +389,9 @@ struct Worker {
     sequence: u64,
     pid: Arc<Mutex<Option<u32>>>,
     epoch: Arc<AtomicU64>,
-    /// `EngineClient::start_background`; the helper (by `epoch`) whose GPU
-    /// priority was lowered.
-    background: bool,
+    /// The helper's rank, and the helper (by `epoch`) whose GPU priority was
+    /// lowered.
+    priority: Priority,
     lowered: u64,
     #[cfg(test)]
     commands: Arc<Mutex<Vec<Value>>>,
@@ -394,7 +411,7 @@ impl Worker {
                     // Once the helper has the GPU open (before, Windows
                     // has no GPU process to set it on).
                     let epoch = self.epoch.load(Ordering::SeqCst);
-                    if self.background && result.is_ok() && self.lowered != epoch {
+                    if self.priority != Priority::Open && result.is_ok() && self.lowered != epoch {
                         self.lowered = epoch;
                         if let Some(helper) = &self.helper {
                             platform::lower_gpu_priority(&helper.child);
@@ -419,13 +436,16 @@ impl Worker {
             .append(true)
             .open(self.scratch.directory.join("engine.log"))
             .context("Could not create the engine log")?;
-        let mut cmd = Command::new(&self.paths.helper);
+        let background = self.priority != Priority::Open;
+        let utility = (self.priority == Priority::Thumbnails).then(|| platform::utility_command(&self.paths.helper)).flatten();
+        let at_utility = utility.is_some();
+        let mut cmd = utility.unwrap_or_else(|| Command::new(&self.paths.helper));
         cmd.arg("--data-dir")
             .arg(&self.paths.data)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(log));
-        if self.background {
+        if background {
             platform::configure_command_below_normal(&mut cmd);
             // Cap Rayon threads on background thumbnail helpers so developing
             // off-screen thumbnails doesn't spin up 4+ cores or ramp fans while
@@ -441,7 +461,7 @@ impl Worker {
             .spawn()
             .with_context(|| format!("Could not start the image engine ({})", self.paths.helper.display()))?;
         Job::get().assign(&child);
-        if self.background {
+        if background && !at_utility {
             platform::apply_background_qos(&child);
         }
         *self.pid.lock().unwrap() = Some(child.id());
@@ -782,6 +802,19 @@ mod tests {
         assert!(ExportEngine::ran_on_gpu("wgpu (Vulkan)") && !ExportEngine::ran_on_gpu("CPU (rayon)"));
         assert_eq!(ExportEngine::from_key("reference"), ExportEngine::Reference);
         assert_eq!(ExportEngine::from_key("anything"), ExportEngine::Fast);
+    }
+
+    /// Priority 20 is utility's; a program at the default runs at 31.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn thumbnail_helpers_run_at_utility_qos_as_their_own_process() {
+        let mut command = platform::utility_command(Path::new("/bin/sh")).unwrap();
+        let child = command.args(["-c", "echo $$; ps -o pri= -p $$"]).stdout(Stdio::piped()).spawn().unwrap();
+        let id = child.id();
+        let output = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+        let fields: Vec<u32> = output.split_whitespace().map(|f| f.parse().unwrap()).collect();
+        assert_eq!(fields[0], id, "stopping the child stops the helper");
+        assert!(fields[1] <= 20, "priority {}", fields[1]);
     }
 
     #[test]
