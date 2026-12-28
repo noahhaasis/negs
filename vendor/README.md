@@ -5,7 +5,7 @@
 [rawler](https://github.com/dnglab/dnglab) (LGPL-2.1, see `rawler/LICENSE`)
 from crates.io, patched in through `[patch.crates-io]` in the workspace
 `Cargo.toml`, `app/Cargo.toml` and `crates/negs-app/Cargo.toml` (the app's
-own workspaces build `spektrafilm-io` too). Seven changes:
+own workspaces build `spektrafilm-io` too). Eight changes:
 
 - `std::time::Instant` is `web_time::Instant` in
   `imgop/sensor/bayer/ppg.rs`, `imgop/sensor/xtrans/{bilinear,markesteijn}.rs`,
@@ -56,6 +56,10 @@ own workspaces build `spektrafilm-io` too). Seven changes:
   reject short or too-narrow streams instead of leaving black/sheared rows).
   `dynamic_image_from_ifd` decodes single-strip 8-bit lossy JPEG previews
   directly without widening to `u16` and copying back.
+
+- `TiffAscii::new_from_raw` (`formats/tiff/value.rs`) reads text that isn't
+  UTF-8 as Latin-1 instead of replacing it with `!!!INVALID UTF8!!!`, which
+  exports carried over as the photographer's name or copyright.
 
 Tests, benches and `data/testdata` are left out. Remove this directory and
 the patches once upstream rawler takes these changes.

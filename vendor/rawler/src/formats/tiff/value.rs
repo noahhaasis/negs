@@ -1047,8 +1047,10 @@ impl TiffAscii {
     // TODO: fixme multiple strings
     //while nul_range_end < raw.len() {
     nul_range_end = raw[nul_range_end..].iter().position(|&c| c == b'\0').unwrap_or(raw.len()); // default to length if no `\0` present
-    let s = ::std::str::from_utf8(&raw[0..nul_range_end]).unwrap_or("!!!INVALID UTF8!!!");
-    strings.push(String::from(s));
+    let raw_str = &raw[0..nul_range_end];
+    // Text that isn't UTF-8 is mostly Latin-1.
+    let s = ::std::str::from_utf8(raw_str).map_or_else(|_| raw_str.iter().map(|&b| char::from(b)).collect(), String::from);
+    strings.push(s);
     //nul_range_end += 1;
     // }
 

@@ -2285,7 +2285,8 @@ impl Session {
                 // The resolved size, not the crop: panning a crop, or any crop
                 // with the same working size, reuses the render.
                 let render_key = json!({
-                    "input": input, "source_generation": source_generation, "film": film,
+                    // Another light frame at the same path reads the source again.
+                    "input": input, "source_generation": source_generation, "source_loads": self.source_loads, "film": film,
                     "paper": paper, "params": params, "limit_preview": limit_preview,
                     "interactive_scale": interactive_scale, "working": size.working,
                     "dimensions": dimensions, "repairs": repairs, "dodge_burn": dodge_burn,
@@ -2374,10 +2375,11 @@ impl Session {
                     } else {
                         0.0
                     };
+                    // `key` and the settings say how the film reads colours.
                     let meter_key = format!(
-                        "lab|{}|{source_generation}|{}|{}|{}|{}|{}",
+                        "lab|{}|{source_generation}|{key}|{}|{}|{}|{}|{}",
                         input.display(),
-                        film,
+                        serde_json::to_string(&params.settings)?,
                         params.workflow.route,
                         serde_json::to_string(&params.prep)?,
                         serde_json::to_string(&params.camera)?,
@@ -3489,6 +3491,42 @@ mod tests {
         }
     }
 
+    /// The lab scanner's auto balance is metered through the spectral
+    /// upsampling, so another method has to meter again.
+    #[test]
+    fn a_lab_scan_meters_again_when_the_upsampling_changes() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let dir = std::env::temp_dir().join(format!("negs-lab-meter-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, preview) = (dir.join("input.png"), dir.join("preview.rgba"));
+        let (w, h) = (180u32, 120u32);
+        let pixels = (0..w * h)
+            .flat_map(|i| {
+                let light = 0.05 + 0.9 * f64::from(i % w) / f64::from(w);
+                [0.1 * light, 0.35 * light, 0.9 * light].map(|v| v as spektrafilm_math::Scalar)
+            })
+            .collect();
+        spektrafilm_io::save_image(&ImageBuf::from_data(w, h, pixels), &input, None).unwrap();
+        let shoot = |session: &mut Session, id: u64, method: &str| {
+            let mut command = render(&input, &preview, None, None, None);
+            if let Command::Render { params, .. } = &mut command {
+                params.film_render.grain.active = false;
+                params.lab_scan.active = true;
+                params.lab_scan.auto = LabAutoBalance::Color;
+                params.settings.rgb_to_raw_method = method.into();
+            }
+            session.handle(Request { id, first_view: false, whole_beside: false, command }, &data).unwrap();
+            std::fs::read(&preview).unwrap()
+        };
+        let mut session = Session::default();
+        shoot(&mut session, 1, "hanatos2025");
+        let changed = shoot(&mut session, 2, "mallett2019");
+        let fresh = shoot(&mut Session::default(), 1, "mallett2019");
+        let worst = changed.iter().zip(&fresh).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert_eq!(worst, 0, "of 255");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Repairs reach the preview, the drag frame, the thumbnail and both
     /// exports; they come off without a trace; and what reads the photograph
     /// itself (metering, the original, a negative's base) never sees them.
@@ -4412,6 +4450,9 @@ mod tests {
         spektrafilm_io::save::save_image_with_options(&ImageBuf::from_data(w, h, pixels), &light, None, &options).unwrap();
         request(&mut session, 5, render(&params));
         assert_eq!(session.source_loads, 2, "a new light frame is read again");
+        let shown = std::fs::read(&preview).unwrap();
+        request(&mut Session::default(), 1, render(&params));
+        assert!(shown == std::fs::read(&preview).unwrap(), "and the picture is divided by it");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

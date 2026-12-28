@@ -547,7 +547,8 @@ async fn render_next_tile(state: &RefCell<ExporterState>) -> Result<TileProgress
         let _ = mapped_tx.send(());
     });
     let post = || pipeline.display_post().map(std::sync::Arc::new);
-    let output = if pipeline.display_on_gpu(backend.as_ref()) {
+    // The GPU's bytes are for displays, encoded even from a linear scan.
+    let output = if encoded && pipeline.display_on_gpu(backend.as_ref()) {
         ChainOutput::Rgba8 { encoded, post: post() }
     } else {
         ChainOutput::Scan

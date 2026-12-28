@@ -358,3 +358,23 @@ fn parse_tiff_metadata<R: Read + Seek>(reader: &mut R) -> Option<ImageMetadata> 
         extra,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// EXIF text is meant to be ASCII, but older editors write an accent or
+    /// a © as one Latin-1 byte; exports held "!!!INVALID UTF8!!!" instead.
+    #[test]
+    fn latin_1_names_are_read_and_written() {
+        let mut source = ImageMetadata::default();
+        source.exif.artist = Some("J#rg".into());
+        let mut blob = source.to_exif_blob(1, 1).unwrap();
+        let at = blob.windows(4).position(|w| w == b"J#rg").unwrap();
+        blob[at + 1] = 0xf6;
+        let read = read_exif_blob(&blob).unwrap();
+        assert_eq!(read.exif.artist.as_deref(), Some("Jörg"));
+        let written = read_exif_blob(&read.to_exif_blob(1, 1).unwrap()).unwrap();
+        assert_eq!(written.exif.artist.as_deref(), Some("Jörg"));
+    }
+}
