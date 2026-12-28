@@ -28,7 +28,7 @@ fn tick(enabled: bool, checked: bool) -> Option<State> {
 
 /// The state the model gives `action`, or None for "enabled if some view
 /// handles it" (GPUI's `is_action_available`).
-pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> Option<State> {
+pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, cx: &App) -> Option<State> {
     let model = &app.model;
     let any = action.as_any();
     let photo = model.source.is_some();
@@ -65,7 +65,7 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
             return on(editing_text || model.can_copy_edits());
         }
         if is!(EditPaste) {
-            return on(editing_text || model.can_paste_edits());
+            return on(editing_text || model.can_paste_edits() || crate::presets::PresetsState::pastes_link(app, cx));
         }
         return on(editing_text);
     }
@@ -90,7 +90,7 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     if is!(OpenInLightroomClassic) {
         return on(model.can_open_in_lightroom(negs_app::lightroom::Kind::Classic));
     }
-    if is!(NewPreset) || is!(ImportPresets) {
+    if is!(NewPreset) || is!(ImportPresets) || is!(PastePresetLink) {
         return on(model.can_change_presets());
     }
     if is!(CheckForUpdates) {

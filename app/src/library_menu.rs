@@ -82,6 +82,7 @@ pub enum PresetAct {
     Apply,
     Rename,
     Export,
+    CopyLink,
     Delete,
 }
 
@@ -456,7 +457,7 @@ impl NegsApp {
         cx.notify();
     }
 
-    /// A preset's menu: Apply, Rename, Export…, Delete… (`PresetInspector`).
+    /// A preset's menu: Apply, Rename, Export…, Copy Link, Delete… (`PresetInspector`).
     pub fn open_preset_menu(&mut self, file: negs_app::presets::PresetFile, valid: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
         let can = self.model.can_change_presets();
         let item = |label: &str, act: PresetAct, enabled: bool| entry(label.to_string(), None, enabled, false, Command::Preset(act, file.clone()));
@@ -464,6 +465,7 @@ impl NegsApp {
             item("Apply", PresetAct::Apply, valid && can),
             entry("Rename".to_string(), hint("F2"), can, false, Command::Preset(PresetAct::Rename, file.clone())),
             item("Export…", PresetAct::Export, true),
+            item("Copy Link", PresetAct::CopyLink, valid),
             rule(),
             item("Delete…", PresetAct::Delete, can),
         ];
@@ -542,6 +544,7 @@ impl NegsApp {
                     PresetAct::Apply => self.model.apply_preset(&file),
                     PresetAct::Rename => self.presets.begin_rename(&file, window, cx),
                     PresetAct::Export => crate::presets::PresetsState::prompt_export_preset(file, window, cx),
+                    PresetAct::CopyLink => crate::presets::PresetsState::copy_link(self, &file, cx),
                     PresetAct::Delete => self.ask_delete_preset(file, window, cx),
                 }
                 self.after_model_update(cx);

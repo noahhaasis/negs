@@ -2268,7 +2268,7 @@ impl Model {
                 return self.import_next(PresetImport { sources: [source].into(), position: None, added: vec![], failures: vec![] });
             }
             Some(Err(error)) => ("No presets were imported.", format!("{error:#}")),
-            None => ("There’s no preset link on the clipboard.", "Copy a preset link, then paste it again.".to_string()),
+            None => ("There’s no preset link on the clipboard.", "Copy a preset link, then paste again.".to_string()),
         };
         self.notice = Some((lead.into(), why));
         self.mark(dirty::ERROR);

@@ -145,6 +145,7 @@ actions!(
         OpenInLightroomClassic,
         NewPreset,
         ImportPresets,
+        PastePresetLink,
         ShowPresetsFolder,
         ToggleFullScreen,
         Recent0,
@@ -2090,8 +2091,13 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &EditPaste, window, cx| {
                 if this.dispatch_text_edit(TextEditOp::Paste, window, cx) {
                     cx.notify();
-                } else if !window.context_stack().iter().any(|c| c.contains("TextInput")) && this.model.can_paste_edits() {
-                    this.run_command(library_menu::Command::PasteEdits, None, window, cx);
+                } else if !window.context_stack().iter().any(|c| c.contains("TextInput")) {
+                    // With the Presets pane up, a copied preset link is what Paste means.
+                    if presets::PresetsState::pastes_link(this, cx) {
+                        presets::PresetsState::paste_link(this, cx);
+                    } else if this.model.can_paste_edits() {
+                        this.run_command(library_menu::Command::PasteEdits, None, window, cx);
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &EditDelete, window, cx| {
@@ -2167,6 +2173,9 @@ impl gpui::Render for NegsApp {
             }))
             .on_action(cx.listener(|_this, _: &ImportPresets, window, cx| {
                 presets::PresetsState::prompt_import_presets(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PastePresetLink, _window, cx| {
+                presets::PresetsState::paste_link(this, cx);
             }))
             .on_action(cx.listener(|_this, _: &ShowPresetsFolder, _window, _cx| {
                 presets::PresetsState::show_presets_folder(None);
@@ -2491,7 +2500,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             negs_app::lightroom::Kind::Classic => MenuItem::action(title, OpenInLightroomClassic),
         });
     }
-    file.extend([MenuItem::separator(), MenuItem::action("&New Preset", NewPreset), MenuItem::action("&Import Presets…", ImportPresets), MenuItem::action("Show Presets &Folder", ShowPresetsFolder)]);
+    file.extend([MenuItem::separator(), MenuItem::action("&New Preset", NewPreset), MenuItem::action("&Import Presets…", ImportPresets), MenuItem::action("Paste Preset Lin&k", PastePresetLink), MenuItem::action("Show Presets &Folder", ShowPresetsFolder)]);
     if !mac {
         file.extend([MenuItem::separator(), MenuItem::action("Se&ttings…", OpenSettings), MenuItem::separator(), MenuItem::action("E&xit", QuitApp)]);
     }

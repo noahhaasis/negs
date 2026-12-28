@@ -1087,7 +1087,7 @@ fn render_row_body(
 /// Top header bar of the Inspector column (`PaneHeader`, `L14`):
 /// `42 px` tall, `pt: 13`, `px: 22`, NO bottom border; the pane's name in UI
 /// `12 pt` w500, right side italic Newsreader `14 pt` edit count +
-/// `WordButton`s (`Reset`, or `New` + `Import…`).
+/// `WordButton`s (`Reset`, or `New`, `Import…` and `Paste link`).
 fn render_pane_header(
     app: &NegsApp,
     view: &InspectorView,
@@ -1113,11 +1113,11 @@ fn render_pane_header(
     let ring = &app.inspector.focus;
     // Retouch's is `retouch_view::header`.
     let header_enabled = match pane {
-        Pane::Presets => [can_new_preset, can_presets],
-        Pane::Adjustments => [can_reset && has_photo, false],
-        Pane::Retouch => [false, false],
+        Pane::Presets => [can_new_preset, can_presets, can_presets],
+        Pane::Adjustments => [can_reset && has_photo, false, false],
+        Pane::Retouch => [false, false, false],
     };
-    let header_looks = [0u8, 1].map(|i| header_enabled[usize::from(i)].then(|| ring.look(Stop::Header(i), None, theme.paper, window, cx)));
+    let header_looks = [0u8, 1, 2].map(|i| header_enabled[usize::from(i)].then(|| ring.look(Stop::Header(i), None, theme.paper, window, cx)));
     let header = |i: usize, el: AnyElement| {
         div().relative().top(px(button_nudge)).child(match &header_looks[i] {
             Some(look) => look.wrap(el),
@@ -1144,7 +1144,7 @@ fn render_pane_header(
                 .text_color(theme.paper)
                 .child(crate::rail::pane_title(pane)),
         )
-        // Right: edit count + Reset (only when a photo is open), or New + Import…
+        // Right: edit count + Reset (only when a photo is open), or New, Import…, Paste link
         .child(if pane == Pane::Retouch {
             crate::retouch_view::header(app, theme, button_nudge, window, cx)
         } else if is_presets {
@@ -1186,6 +1186,21 @@ fn render_pane_header(
                     cx,
                     |_this, window, cx| {
                         crate::presets::PresetsState::prompt_import_presets(window, cx);
+                    },
+                ),
+                ))
+                .child(header(
+                    2,
+                    render_word_button(
+                    "pane-presets-paste",
+                    "Paste link",
+                    scale::WORD_BUTTON,
+                    can_presets,
+                    Some(SharedString::from(if cfg!(target_os = "macos") { "Add the preset in a copied link (⌘V)" } else { "Add the preset in a copied link (Ctrl+V)" })),
+                    theme,
+                    cx,
+                    |this, _window, cx| {
+                        crate::presets::PresetsState::paste_link(this, cx);
                     },
                 ),
                 ))
