@@ -39,7 +39,7 @@ pub fn encode(name: &str, text: &str) -> Result<String> {
     deflate.write_all(&json)?;
     let value = BASE64.encode(deflate.finish()?);
     if value.len() + KEY.len() + 2 > MAX_CHARS {
-        bail!("This preset is too large for a link. Download the preset to share it.");
+        bail!("This preset is too large for a link. Export the preset to share it.");
     }
     Ok(format!("{BASE}#{KEY}={value}"))
 }
@@ -161,6 +161,6 @@ mod tests {
                 format!("{x:016x}")
             })
             .collect();
-        assert_eq!(encode("a", &noise).unwrap_err().to_string(), "This preset is too large for a link. Download the preset to share it.");
+        assert_eq!(encode("a", &noise).unwrap_err().to_string(), "This preset is too large for a link. Export the preset to share it.");
     }
 }
