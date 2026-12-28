@@ -1083,6 +1083,7 @@ pub const ADJUSTMENT_GROUPS: &[AdjustmentGroup] = &[
             slider("Spatial scale", "camera.diffusion_filter.spatial_scale", 0.1, 3.0, 0.01),
             slider("Halo warmth", "camera.diffusion_filter.halo_warmth", -1.5, 1.5, 0.01),
             slider("Core intensity", "camera.diffusion_filter.core_intensity", 0.0, 2.0, 0.01),
+            slider("Core size", "camera.diffusion_filter.core_size", 0.1, 4.0, 0.05),
             slider("Halo intensity", "camera.diffusion_filter.halo_intensity", 0.0, 2.0, 0.01),
             slider("Bloom intensity", "camera.diffusion_filter.bloom_intensity", 0.0, 2.0, 0.01),
             slider("Halo size", "camera.diffusion_filter.halo_size", 0.1, 3.0, 0.01),

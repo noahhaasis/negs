@@ -60,6 +60,7 @@ const PATHS: &[(&str, &str)] = &[
     ("camera.diffusion_filter.spatial_scale", "How far the halo spreads from each highlight, without changing how much light it takes."),
     ("camera.diffusion_filter.halo_warmth", "Warms (right) or cools (left) the halo, on top of the filter’s own tint. 0 keeps the filter’s."),
     ("camera.diffusion_filter.core_intensity", "The share of diffused light kept close to each highlight. 1 is the filter’s own; the core, halo and bloom shares are balanced to add up."),
+    ("camera.diffusion_filter.core_size", "The core’s radius. 1 is the filter’s own."),
     ("camera.diffusion_filter.halo_intensity", "The share of diffused light in the mid-sized halo. 1 is the filter’s own."),
     ("camera.diffusion_filter.bloom_intensity", "The share of diffused light in the wide bloom. 1 is the filter’s own."),
     ("camera.diffusion_filter.halo_size", "The mid-sized halo’s radius. 1 is the filter’s own."),
