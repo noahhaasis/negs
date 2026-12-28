@@ -16,6 +16,9 @@ export const isScanEntry = (id) => id.startsWith(ENTRY);
 
 export const labScanning = (params) => !!params.lab_scan?.active;
 export const scannerId = (params) => (SCANNERS.includes(params.lab_scan?.scanner) ? params.lab_scan.scanner : "frontier");
+// A scanner whose Auto balance sets the brightness. Match camera brightness
+// rests then: solved on top of it, matches came out at −1.8 to −2.9 EV.
+export const autoBalanced = (params) => labScanning(params) && (params.lab_scan.auto ?? "off") !== "off";
 // Any of the scanner's own settings changed (desktop's `lab_tuning_modified`).
 export const tuned = (params) => Object.values(params.lab_scan?.tuning ?? {}).some((v) => v !== null && v !== undefined);
 // "Frontier", or "Frontier, tuned": the paper menu's and the heading's name.

@@ -2073,7 +2073,8 @@ function matchInputs() {
   for (const path of MATCH_IGNORES) set(path, null, p);
   return JSON.stringify({ film: state.film, paper: state.paper, params: p });
 }
-const matchUnavailable = () => matchFailure?.photo === photo && matchFailure.inputs === null ? matchFailure.message : null;
+const matchUnavailable = () => !LabScan.autoBalanced(state.params) && matchFailure?.photo === photo && matchFailure.inputs === null
+  ? matchFailure.message : null;
 const matchFailedHere = () => matchFailure?.photo === photo && matchFailure.inputs !== null && matchFailure.inputs === matchInputs();
 // On, possible, and not failed for the current settings.
 const matchActive = () => !!state.match && !!photo && !matchUnavailable() && !matchFailedHere();
@@ -2083,6 +2084,7 @@ const matchedEv = () => (matchActive() ? state.match.ev ?? 0 : 0);
 // The note under the Exposure slider.
 function matchNote() {
   if (!state.match || !photo) return null;
+  if (LabScan.autoBalanced(state.params)) return tr("The scanner’s Auto balance sets the brightness.");
   if (matchUnavailable()) return matchUnavailable();
   if (matchFailedHere()) return matchFailure.message;
   if (matchPending() || matching) return tr("Matching…");
@@ -2132,9 +2134,16 @@ function brightnessReference(target) {
 // Solves the match when it's on and stale, once the frame of the current
 // settings has shown (`force`: for an export, whatever shows). One solve at
 // a time; its end looks again, so edits made meanwhile coalesce. A result
-// applies only if the inputs it was solved for are still current.
+// applies only if the inputs it was solved for are still current. Under a
+// scanner's Auto balance there is nothing to solve: the match is 0 EV, at
+// once, except between a slider's frames.
 async function reconcileMatch({ force = false } = {}) {
-  if (matching || previewing || !matchPending() || !sourceCurrent() || !host || cropSession) return;
+  if (!matchPending() || cropSession) return;
+  if (LabScan.autoBalanced(state.params)) {
+    if (force || !renders.at(-1)?.interactive) applyMatch(0, false, matchInputs());
+    return;
+  }
+  if (matching || previewing || !sourceCurrent() || !host) return;
   if (!force && (running || wanted || exporting || !developed || renders.at(-1)?.interactive !== false)) return;
   const inputs = matchInputs(), target = photo, opening = opens, engine = host;
   const stale = () => photo !== target || opening !== opens || host !== engine;
@@ -2179,12 +2188,13 @@ async function reconcileMatch({ force = false } = {}) {
 }
 
 // Moves the total with the match, keeping the user's exposure above it. A
-// change under 0.05 EV keeps the values and only marks them current.
+// change under 0.05 EV keeps the values and only marks them current, but 0
+// (a scanner's Auto balance) is always reached.
 function applyMatch(ev, limited, inputs) {
   const match = state.match;
   if (!match || matchInputs() !== inputs) return;
   const offset = get("prep.exposure_ev") - (match.ev ?? 0);
-  if (match.ev === null || Math.abs(ev - match.ev) >= 0.05) {
+  if (match.ev === null || ev === 0 || Math.abs(ev - match.ev) >= 0.05) {
     match.ev = ev;
     set("prep.exposure_ev", Math.min(3, Math.max(-3, Math.abs(offset) < 1e-9 ? ev : ev + offset)));
   }

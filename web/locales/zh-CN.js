@@ -513,6 +513,7 @@ window.NEGS_I18N.dict = {
   "Exports here develop {width} × {height}; enable Full-resolution export in Settings to export all of them": "此处导出以 {width} × {height} 显影，可在设置中开启全分辨率导出以导出全部像素",
   "Exports develop all of them": "导出会显影全部像素",
   "Matching…": "匹配中…",
+  "The scanner’s Auto balance sets the brightness.": "亮度由扫描仪的自动平衡决定。",
   "Starts at {value} EV to match the camera.": "为匹配相机亮度，起始曝光为 {value} EV。",
   "Starts at {value} EV to match the camera, held back to protect highlights.": "为匹配相机亮度，起始曝光为 {value} EV（为保护高光有所收敛）。",
   "Starts at {value} EV to match the original.": "为匹配原图亮度，起始曝光为 {value} EV。",

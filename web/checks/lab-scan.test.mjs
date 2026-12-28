@@ -61,6 +61,14 @@ test("the heading says a tuned scanner is", () => {
   assert.equal(LabScan.tuned({ lab_scan: { keys: { c: 2 }, tuning: { gamma: null } } }), false);
 });
 
+test("a scanner's Auto balance, on, sets the brightness", () => {
+  const at = (active, auto) => LabScan.autoBalanced({ lab_scan: { active, auto } });
+  assert.equal(at(false, "color"), false, "printed on paper");
+  assert.equal(at(true, "off"), false);
+  assert.equal(at(true, "density"), true);
+  assert.equal(at(true, "color"), true);
+});
+
 test("an unset setting shows the chosen scanner's value for the film", () => {
   const at = (scanner) => ({ lab_scan: { active: true, scanner } });
   assert.equal(LabScan.lookDefault(NEGATIVE, at("frontier"), "hypertone"), 0.35);
