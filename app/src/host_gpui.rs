@@ -145,7 +145,7 @@ impl Host for GpuiHost {
         use negs_app::host::Reach;
         let large = machine::cores() >= 8 && machine::memory() >= 16 << 30;
         let bytes = if large { 320 << 20 } else { 128 << 20 };
-        match (machine::saves_power(), large) {
+        match (machine::low_power(), large) {
             (true, _) => Reach { bytes, ..Reach::default() },
             (false, true) => Reach { ahead: 2, behind: 1, bytes },
             (false, false) => Reach { ahead: 1, behind: 0, bytes },

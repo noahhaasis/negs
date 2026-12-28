@@ -228,7 +228,27 @@ pub fn configure_command_no_window(_command: &mut Command) {}
 
 pub fn configure_command_below_normal(_command: &mut Command) {}
 
-/// Lowers a background thumbnail helper's scheduling priority on Unix (macOS / Linux).
+/// `program`, to run at utility QoS with every thread it or a system
+/// framework starts: the Mac then favours its efficiency cores and lower
+/// clocks, which a nice value doesn't ask for. `taskpolicy` turns into
+/// `program`, so the child's process id is the program's own.
+#[cfg(target_os = "macos")]
+pub fn utility_command(program: &Path) -> Option<Command> {
+    const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
+    Path::new(TASKPOLICY).exists().then(|| {
+        let mut command = Command::new(TASKPOLICY);
+        command.args(["-c", "utility"]).arg(program);
+        command
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn utility_command(_program: &Path) -> Option<Command> {
+    None
+}
+
+/// Lowers a background helper's scheduling priority on Unix (Linux, and the
+/// Mac's helpers that aren't at utility QoS).
 pub fn apply_background_qos(child: &std::process::Child) {
     unsafe {
         let _ = libc::setpriority(libc::PRIO_PROCESS, child.id(), 10);

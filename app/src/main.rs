@@ -2789,6 +2789,9 @@ fn main() {
         bind_shortcuts(cx);
         install_menus(cx);
         cx.activate(true);
+        // The thumbnails left for later while it was on follow at once.
+        #[cfg(target_os = "macos")]
+        thumbs::machine::on_low_power_change(|| host::post(|model| model.dirty |= negs_app::model::dirty::STRIP));
 
         // Where it was last time, if that's still on a display.
         let saved = Preferences::load();

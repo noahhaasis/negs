@@ -1170,7 +1170,7 @@ impl Thumbs {
                 continue;
             };
             while self.helpers.len() < target {
-                match EngineClient::start_background(paths.clone()) {
+                match EngineClient::start_thumbnails(paths.clone()) {
                     Ok(engine) => self.helpers.push(Arc::new(engine)),
                     Err(_) => return,
                 }
@@ -1586,17 +1586,9 @@ pub mod machine {
         unsafe { GetSystemPowerStatus(&mut status) != 0 && status.SystemStatusFlag == 1 }
     }
 
-    /// macOS Low Power Mode needs `NSProcessInfo` (Phase 7b). Never Low
-    /// Power there for now.
+    /// Low Power Mode is on.
     #[cfg(target_os = "macos")]
     pub fn low_power() -> bool {
-        false
-    }
-
-    /// Whether photographs shouldn't be developed ahead of being opened to
-    /// save power. (`low_power` leaves the Mac's thumbnails as they are.)
-    #[cfg(target_os = "macos")]
-    pub fn saves_power() -> bool {
         use objc::runtime::{BOOL, NO, Object};
         use objc::{class, msg_send, sel, sel_impl};
         unsafe {
@@ -1606,9 +1598,35 @@ pub mod machine {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub fn saves_power() -> bool {
-        low_power()
+    /// Calls `changed`, on any thread, whenever Low Power Mode turns on or
+    /// off. Without it, thumbnails left for later would wait for the next
+    /// click after it's off (a Mac turns it off by itself once charged).
+    /// Call it once.
+    #[cfg(target_os = "macos")]
+    pub fn on_low_power_change(changed: fn()) {
+        use objc::declare::ClassDecl;
+        use objc::runtime::{Object, Sel};
+        use objc::{class, msg_send, sel, sel_impl};
+
+        static CHANGED: OnceLock<fn()> = OnceLock::new();
+        extern "C" fn power_state_changed(_: &Object, _: Sel, _notification: *mut Object) {
+            if let Some(changed) = CHANGED.get() {
+                changed();
+            }
+        }
+        if CHANGED.set(changed).is_err() {
+            return;
+        }
+        let Some(mut decl) = ClassDecl::new("NegsPowerObserver", class!(NSObject)) else { return };
+        unsafe {
+            decl.add_method(sel!(powerStateChanged:), power_state_changed as extern "C" fn(&Object, Sel, *mut Object));
+            // The centre doesn't keep its observers: this one is never released.
+            let observer: *mut Object = msg_send![decl.register(), new];
+            let name: *mut Object = msg_send![class!(NSString), stringWithUTF8String: c"NSProcessInfoPowerStateDidChangeNotification".as_ptr()];
+            let centre: *mut Object = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let nil: *mut Object = std::ptr::null_mut();
+            let _: () = msg_send![centre, addObserver: observer selector: sel!(powerStateChanged:) name: name object: nil];
+        }
     }
 
     /// The power saver profile (`powerprofilesctl`, a laptop's Fn key): the
@@ -1952,6 +1970,26 @@ mod tests {
     fn machine_reports_something_sane() {
         assert!(machine::cores() >= 1);
         assert!(machine::memory() >= 1 << 30);
+    }
+
+    /// Stands in for the system's notification, which only the setting posts.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn low_power_changes_are_heard() {
+        use objc::runtime::Object;
+        use objc::{class, msg_send, sel, sel_impl};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static HEARD: AtomicUsize = AtomicUsize::new(0);
+        machine::on_low_power_change(|| {
+            HEARD.fetch_add(1, Ordering::SeqCst);
+        });
+        unsafe {
+            let name: *mut Object = msg_send![class!(NSString), stringWithUTF8String: c"NSProcessInfoPowerStateDidChangeNotification".as_ptr()];
+            let centre: *mut Object = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let nil: *mut Object = std::ptr::null_mut();
+            let _: () = msg_send![centre, postNotificationName: name object: nil];
+        }
+        assert_eq!(HEARD.load(Ordering::SeqCst), 1);
     }
 
     #[test]
