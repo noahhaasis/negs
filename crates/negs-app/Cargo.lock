@@ -1326,6 +1326,8 @@ name = "negs-app"
 version = "0.23.0"
 dependencies = [
  "anyhow",
+ "base64",
+ "flate2",
  "icu_normalizer",
  "icu_properties",
  "image",

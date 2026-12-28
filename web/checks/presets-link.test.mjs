@@ -109,3 +109,12 @@ test("measured link sizes for shared-exporter presets stay well inside the budge
   }
   console.log(`preset link sizes (budget ${MAX_LINK_CHARS}):\n  ${sizes.join("\n  ")}`);
 });
+
+// `preset_link::encode` in crates/negs-app, the desktop's side of the same format.
+test("a link the desktop app made opens", async () => {
+  const value = "AUXMMQrCQBAF0KsMU0eJoE1u4AksHFkG3ciy7mzYnUZCKgv1Eh7Dys6b2OgxjERI9z__8VsUDhYrXHEK8LrcQG1WLLBJNlvth5YEgLB2h2Cyxq0nrPru4469aWLSxGZeloTFAPccAv_Meim1E6fHAiZjnE0Xm7-UqHY4ez7gc7q_r2dCko4Euy8";
+  assert.deepEqual(await decodeLink(value), {
+    name: "Warm ∞ test",
+    text: '{\n  "film_stock": "kodak_portra_400",\n  "gamma": [Infinity, -Infinity, 1.5],\n  "note": "ü 胶片"\n}\n',
+  });
+});
