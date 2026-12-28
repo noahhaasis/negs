@@ -325,6 +325,7 @@ object Controls {
             Group("Color Management", basic = 0, controls = listOf(
                 Choice("Output gamut", "io.output_gamut_compress.algorithm", listOf("off", "oklch", "oklrab", "cam16ucs", "aces_rgc")),
                 Choice("Input gamut", "io.input_gamut_compress.algorithm", listOf("off", "xy")),
+                Toggle("CAT16 adaptation", "settings.use_cat16"),
                 Choice("Spectral upsampling", "settings.rgb_to_raw_method", listOf("hanatos2025", "arctic2026beta04", "mallett2019", "athanor2027")),
             )),
         )),

@@ -141,7 +141,6 @@ private val SETTINGS: List<Setting> = buildList {
             group.controls.mapNotNullTo(this) { controlSetting(group.title.takeUnless { group.colorFilter }, it) }
         }
     }
-    add(Setting("settings.use_cat16", { "${tr("Color Management")} · ${tr("CAT16 adaptation")}" }))
 }
 
 /** Switched modules by their params prefix, to name what has no control. */
