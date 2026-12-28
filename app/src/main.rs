@@ -1688,7 +1688,9 @@ impl gpui::Render for NegsApp {
                 menu_bar::modifiers_changed(this, &event.modifiers, window, cx);
             }))
             // A touchpad pinch sizes the grid's rows, or zooms the photograph.
-            .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _window, cx| {
+            // Captured: `on_pinch` hears none over the grid, which occludes
+            // this element, nor after a key until the pointer moves.
+            .capture_pinch(cx.listener(|this, event: &gpui::PinchEvent, _window, cx| {
                 let pinch = pinch::Pinch::from_event(event);
                 if grid::pinch(this, pinch) | canvas::pinch(this, pinch) {
                     cx.notify();
