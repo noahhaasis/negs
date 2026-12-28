@@ -61,8 +61,11 @@ class PresetEditsTest {
     @Test
     fun everyControlShowsItsRowOnceChanged() {
         for (control in controls) {
-            val path = control.paramsPath ?: continue
+            // The scanner is chosen with the paper: the sheet's Paper row.
+            val path = control.paramsPath?.takeUnless { it in catalog.presets.groups["paper"].orEmpty() } ?: continue
             var changed = changedEdit(path)
+            // The scanner's settings count while one is on.
+            if (path.startsWith("lab_scan.")) changed = changed.copy(params = changed.params.with("lab_scan.active", true.json()))
             if (path.startsWith("vignette.")) changed = changed.copy(params = changed.params.with("vignette.amount", 20.0.json()))
             val entries = presetEdits(changed, catalog).map { it.entry }
             assertTrue("$path gives no row: $entries", entries.any { under(path, it) })

@@ -82,7 +82,10 @@ private fun developmentTime(path: String, title: () -> String) = Setting(path, t
     edit.params.at(path).number()?.let { tr("{n} min", "n" to Controls.format(it, 0.01)) } ?: tr("Profile default")
 }
 
-/** The lab scanner's settings, which the app has no controls for (desktop LAB_SCAN_EDITS). */
+/**
+ * The lab scanner's settings as the sheet names them (desktop LAB_SCAN_EDITS):
+ * its tunings by more than the inspector's one word.
+ */
 private val LAB_SCAN = listOf<Pair<String, () -> String>>(
     "keys.c" to { tr("Cyan key") },
     "keys.m" to { tr("Magenta key") },
@@ -119,7 +122,15 @@ private val SETTINGS: List<Setting> = buildList {
         when (section.title) {
             "Film" -> add(developmentTime("film_render.development_time") { tr("Film development") })
             "Print" -> add(developmentTime("print_render.development_time") { tr("Print development") })
-            "Scan & Color" -> LAB_SCAN.forEach { (key, title) -> add(Setting("lab_scan.$key", title)) }
+        }
+        if (section.lab) {
+            val controls = section.controls + section.groups.flatMap { it.controls }
+            for ((key, title) in LAB_SCAN) {
+                val path = "lab_scan.$key"
+                val value = controls.firstOrNull { it.paramsPath == path }?.let { controlSetting(null, it)?.value }
+                add(Setting(path, title, value))
+            }
+            continue
         }
         val module = section.title.takeIf { it == "Vignette" }
         section.controls.mapNotNullTo(this) { controlSetting(module, it) }

@@ -74,7 +74,7 @@
   "Development time": "显影时间",
   "Print development time": "相纸显影时间",
   "Search films and papers": "搜索胶片和相纸",
-  "Scanned directly: no paper.": "直接扫描：不用相纸。",
+  "scanned on {scanner}": "用 {scanner} 扫描",
 
   // ---- Crop -----------------------------------------------------------------------
 

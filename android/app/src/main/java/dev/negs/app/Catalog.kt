@@ -23,6 +23,8 @@ data class Stock(
     val json: JsonObject,
     val developmentTimes: List<Double> = emptyList(),
     val colorFilterStops: Map<String, Double> = emptyMap(),
+    /** What each lab scanner sets on this film where the params leave it unset, by scanner and setting. */
+    val labScan: Map<String, Map<String, Double>> = emptyMap(),
 )
 
 data class ColorFilterGlass(val key: String, val name: String, val glass: String, val colour: Long)
@@ -112,6 +114,9 @@ class Catalog(
                     json = p,
                     developmentTimes = p["development_times"].numbers(),
                     colorFilterStops = (p["color_filter_stops"] as? JsonObject)?.mapValues { it.value.number() ?: 0.0 } ?: emptyMap(),
+                    labScan = (p["lab_scan"] as? JsonObject)?.mapValues { (_, look) ->
+                        (look as? JsonObject).orEmpty().mapNotNull { (key, value) -> value.number()?.let { key to it } }.toMap()
+                    } ?: emptyMap(),
                 )
             }
             val filters = (result["color_filters"] as? JsonArray).orEmpty().map { element ->
