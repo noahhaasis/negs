@@ -24,14 +24,14 @@ impl Model {
         }
     }
 
-    /// The picker's averaging area, in pixels: 1, 2, 4 or 8.
+    /// The picker's averaging area, in pixels: Photoshop's eyedropper sizes.
     pub fn white_balance_pick_size(&self) -> u32 {
         self.prefs.white_balance_pick_size
     }
 
     /// The picker's averaging area, kept with the other preferences.
     pub fn set_white_balance_pick_size(&mut self, size: u32) {
-        if [1, 2, 4, 8].contains(&size) {
+        if [1, 3, 5, 11, 31, 51, 101].contains(&size) {
             self.prefs.white_balance_pick_size = size;
             self.prefs.save();
         }

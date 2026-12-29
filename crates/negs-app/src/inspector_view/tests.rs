@@ -276,7 +276,7 @@ fn prep_follows_the_file_and_the_brightness_match() {
     assert!(balance(&f).checked);
     f.picking_white_balance = false;
     assert_eq!(dispatch(&f.facts(), &f.ui(), balance(&f).id, RowAction::Press(0)), [Effect::PickWhiteBalance]);
-    assert_eq!(dispatch(&f.facts(), &f.ui(), balance(&f).id, RowAction::PickSize(4)), [Effect::SetWhiteBalancePickSize(4)]);
+    assert_eq!(dispatch(&f.facts(), &f.ui(), balance(&f).id, RowAction::PickSize(31)), [Effect::SetWhiteBalancePickSize(31)]);
     assert_eq!(dispatch(&f.facts(), &f.ui(), balance(&f).id, RowAction::Select(1)), [Effect::Set("io.raw_white_balance.mode", json!("daylight"))]);
     // The meter shows while not matching.
     let meter = |f: &Fixture| shows(f, |k| matches!(k, Kind::Toggle("Auto exposure", _)));

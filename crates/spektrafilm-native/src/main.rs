@@ -45,7 +45,7 @@ struct Request {
 }
 
 fn pick_size_default() -> u32 {
-    1
+    5
 }
 
 #[derive(Deserialize)]
@@ -312,7 +312,7 @@ enum Command {
         source_generation: u64,
         params: Box<RuntimeParams>,
         point: [f64; 2],
-        /// The square averaged, in pixels: 1, 2, 4 or 8.
+        /// The square averaged, in pixels: Photoshop's eyedropper sizes.
         #[serde(default = "pick_size_default")]
         size: u32,
     },
@@ -1658,7 +1658,7 @@ impl Session {
                 let started = Instant::now();
                 ensure!(point.iter().all(|v| (0.0..=1.0).contains(v)), "The point is outside the photograph");
                 ensure!(spektrafilm_io::is_raw(&input), "Only a RAW has a white balance to pick");
-                ensure!([1, 2, 4, 8].contains(&size), "The pick area is {size} × {size}");
+                ensure!([1, 3, 5, 11, 31, 51, 101].contains(&size), "The pick area is {size} × {size}");
                 params.io.raw_white_balance.validate()?;
                 // As Shot is the camera's own balance. Custom starts from the
                 // daylight development, so that one is read, and the render
@@ -4798,7 +4798,7 @@ mod tests {
             session.load_source(&photo, 0, wb, params.io.lens_correction, params.io.input_interpretation.clone(), 0, 0, &params).unwrap();
         };
         let pick = |session: &mut Session, wb| {
-            let command = Command::WhiteBalancePick { input: photo.clone(), source_generation: 0, params: Box::new(with(wb)), point, size: 8 };
+            let command = Command::WhiteBalancePick { input: photo.clone(), source_generation: 0, params: Box::new(with(wb)), point, size: 11 };
             let reply = session.handle(Request { id: 1, command }, &data).unwrap();
             RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: reply["temperature"].as_f64().unwrap(), tint: reply["tint"].as_f64().unwrap() }
         };
@@ -4821,16 +4821,16 @@ mod tests {
         let baked = pick(&mut healed, warm);
         assert!(close(baked, picked), "{baked:?}");
 
-        // Developed with the picked balance: the 8 × 8 square picked.
+        // Developed with the picked balance: the 11 × 11 square picked.
         let mut developed = Session::default();
         load(&mut developed, picked);
         let source = developed.source.as_mut().unwrap();
         source.bake_wb();
         let (width, height) = (source.image.width as usize, source.image.height as usize);
-        let reach = 4;
+        let half = 5;
         let mut sum = [0.0f64; 3];
-        for y in height / 2 - reach..height / 2 + reach {
-            for x in width / 2 - reach..width / 2 + reach {
+        for y in height / 2 - half..height / 2 + half + 1 {
+            for x in width / 2 - half..width / 2 + half + 1 {
                 for (total, value) in sum.iter_mut().zip(&source.image.data[(y * width + x) * 3..]) {
                     *total += f64::from(spektrafilm_math::precision::to_f32(*value));
                 }

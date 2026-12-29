@@ -217,7 +217,8 @@ pub struct Preferences {
     pub heal_radius: f64,
     /// Dodge & Burn's brush: its radius, as Heal's, and its softness.
     pub burn_radius: f64,
-    /// The white balance picker's averaging area, in pixels: 1, 2, 4 or 8.
+    /// The white balance picker's averaging area, in pixels: Photoshop's
+    /// eyedropper sizes, 5 × 5 by default.
     pub white_balance_pick_size: u32,
     pub burn_softness: f64,
     pub export_engine: String,
@@ -381,7 +382,7 @@ impl Default for Preferences {
             inspector_pane: "Adjustments".into(),
             heal_radius: crate::repair::DEFAULT_RADIUS,
             burn_radius: crate::dodge_burn::DEFAULT_RADIUS,
-            white_balance_pick_size: 1,
+            white_balance_pick_size: 5,
             burn_softness: crate::dodge_burn::DEFAULT_SOFTNESS,
             export_engine: "fast".into(),
             output_format: "png".into(),

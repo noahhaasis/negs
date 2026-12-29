@@ -43,7 +43,7 @@ pub enum RowAction {
     /// tone graph channel, a border style, a colour well, the white balance
     /// picker.
     Press(usize),
-    /// The white balance picker's averaging area: 1, 2, 4 or 8 pixels.
+    /// The white balance picker's averaging area, in pixels.
     PickSize(u32),
     /// Back to the default: the ↺, a double-click on the label, Reset to
     /// Default; `double_click` when a double-click's first click on a

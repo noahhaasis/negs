@@ -119,7 +119,7 @@ impl Fixture {
             cropping: false,
             negative: None,
             picking_white_balance: false,
-            white_balance_pick_size: 1,
+            white_balance_pick_size: 5,
             failure: None,
             generation: 0,
             matching: false,

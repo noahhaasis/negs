@@ -1916,7 +1916,7 @@ fn render_pick_size_popover(
     }
     let row_id = open.row_id;
     let current = app.model.white_balance_pick_size();
-    let top_y = choice_menu_top(&OpenChoice { row_id, anchor_y: open.anchor_y, lit: None }, 4, focus, window);
+    let top_y = choice_menu_top(&OpenChoice { row_id, anchor_y: open.anchor_y, lit: None }, 7, focus, window);
     let hover = theme.subtle_hover;
     Some(
         div()
@@ -1937,7 +1937,7 @@ fn render_pick_size_popover(
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .children([1u32, 2, 4, 8].into_iter().map(|size| {
+            .children([1u32, 3, 5, 11, 31, 51, 101].into_iter().map(|size| {
                 let is_current = current == size;
                 div()
                     .id(SharedString::from(format!("pick-size-{row_id}-{size}")))
