@@ -112,6 +112,7 @@ fun EditorScreen(editor: Editor) {
         uri?.let(editor::exportLut)
     }
     val exportLut = { saveLut.launch(editor.lutName()) }
+    var showSoftProof by remember { mutableStateOf(false) }
 
     // Kept here, not in the sheet or column, so turning the phone keeps them.
     val snap = rememberSaveable { mutableStateOf(Snap.Mid) }
@@ -139,7 +140,7 @@ fun EditorScreen(editor: Editor) {
             if (!sheet) {
                 val column = 360.dp
                 Row(Modifier.fillMaxSize()) {
-                    Stage(editor, openPhoto, browse, exportLut, Modifier.weight(1f).fillMaxHeight())
+                    Stage(editor, openPhoto, browse, exportLut, { showSoftProof = true }, Modifier.weight(1f).fillMaxHeight())
                     Surface(color = Palette.panel, modifier = Modifier.width(column).fillMaxHeight()) {
                         Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
                             InspectorBody(editor, tab, onTab = { tab.value = it }, newPreset)
@@ -148,12 +149,15 @@ fun EditorScreen(editor: Editor) {
                 }
             } else {
                 Column(Modifier.fillMaxSize()) {
-                    Stage(editor, openPhoto, browse, exportLut, Modifier.weight(1f).fillMaxWidth())
+                    Stage(editor, openPhoto, browse, exportLut, { showSoftProof = true }, Modifier.weight(1f).fillMaxWidth())
                     Sheet(editor, snap, tab, newPreset)
                 }
             }
         }
         NewPresetSheet(editor, presetSheet)
+        if (showSoftProof) {
+            SoftProofDialog(editor = editor, onDismiss = { showSoftProof = false })
+        }
     }
 }
 
@@ -164,6 +168,7 @@ private fun Stage(
     open: () -> Unit,
     browse: () -> Unit,
     exportLut: () -> Unit,
+    openSoftProof: () -> Unit,
     modifier: Modifier,
 ) {
     val context = LocalContext.current
@@ -198,7 +203,7 @@ private fun Stage(
             StraightenDial(session, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
             CropBar(editor, Modifier.align(Alignment.TopCenter).statusBarsPadding())
         } else {
-            TopBar(editor, open, browse, exportLut, Modifier.align(Alignment.TopCenter).statusBarsPadding())
+            TopBar(editor, open, browse, exportLut, openSoftProof, Modifier.align(Alignment.TopCenter).statusBarsPadding())
         }
         if (editor.showHistogram && editor.histogram != null && session == null && editor.photo != null && editor.message == null) {
             HistogramOverlay(
@@ -233,6 +238,7 @@ private fun TopBar(
     open: () -> Unit,
     browse: () -> Unit,
     exportLut: () -> Unit,
+    openSoftProof: () -> Unit,
     modifier: Modifier,
 ) {
     var menu by remember { mutableStateOf(false) }
@@ -293,6 +299,10 @@ private fun TopBar(
         Box {
             ToolButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, tr("More"), modifier = Modifier.size(20.dp)) }
             DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(
+                    text = { Text(tr("Soft-proof & calibrate…")) },
+                    onClick = { menu = false; openSoftProof() },
+                )
                 DropdownMenuItem(
                     text = { Text(tr("Browse files / RAW…")) },
                     onClick = { menu = false; browse() },
@@ -444,7 +454,16 @@ private fun MessageCard(
 @Composable
 private fun PhotoView(editor: Editor, modifier: Modifier) {
     val frame = editor.frame
-    val shownBitmap: Bitmap? = if (editor.showingOriginal) editor.original ?: frame?.bitmap else frame?.bitmap
+    LaunchedEffect(frame?.bitmap, editor.proofOptions) {
+        if (editor.proofOptions.enabled) editor.recomputeProof(frame?.bitmap)
+    }
+    val shownBitmap: Bitmap? = if (editor.showingOriginal) {
+        editor.original ?: frame?.bitmap
+    } else if (editor.proofOptions.enabled) {
+        editor.proofBitmap ?: frame?.bitmap
+    } else {
+        frame?.bitmap
+    }
     val session = editor.cropSession
     if (session != null && frame != null) {
         val top = with(LocalDensity.current) { androidx.compose.foundation.layout.WindowInsets.Companion.statusBars.getTop(this).toFloat() }
