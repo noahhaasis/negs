@@ -1047,7 +1047,7 @@ impl Model {
         (self.source_size.0 > 0).then(|| state::resolve_size(self.source_size, &session.start.params, &session.settings()))
     }
     /// The developed photograph as shown, uncropped, after rotation.
-    fn shown_image_size(&self) -> Size {
+    pub fn shown_size(&self) -> Size {
         if self.rotation() % 2 != 0 { self.image_size.swapped() } else { self.image_size }
     }
     pub fn undo_title(&self) -> Option<&str> {
@@ -1664,7 +1664,7 @@ impl Model {
         let old = std::mem::replace(&mut self.state, next);
         self.follow_repairs(&old);
         if rotation_changed {
-            let (shown, rotation, flip) = (self.shown_image_size(), self.rotation(), self.state.flip());
+            let (shown, rotation, flip) = (self.shown_size(), self.rotation(), self.state.flip());
             if let Some(session) = &mut self.crop_session {
                 session.update(shown, rotation, flip);
             }
@@ -2231,7 +2231,7 @@ impl Model {
         self.hold_original(false);
         // The straighten dial takes the label's place: a stock being tried is kept.
         self.end_tray(true);
-        self.crop_session = Some(CropSession::new(self.state.clone(), self.shown_image_size(), self.rotation(), self.state.flip()));
+        self.crop_session = Some(CropSession::new(self.state.clone(), self.shown_size(), self.rotation(), self.state.flip()));
         self.mark(dirty::CROP | dirty::CANVAS | dirty::CHROME | dirty::LAYOUT | dirty::STRIP);
     }
 
@@ -3288,7 +3288,7 @@ impl Model {
             self.film_histogram = film;
             self.mark(dirty::TONE_GRAPH);
         }
-        let (shown, rotation, flip) = (self.shown_image_size(), self.rotation(), self.state.flip());
+        let (shown, rotation, flip) = (self.shown_size(), self.rotation(), self.state.flip());
         if let Some(session) = &mut self.crop_session {
             session.update(shown, rotation, flip);
         }

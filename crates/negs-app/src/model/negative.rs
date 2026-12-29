@@ -462,8 +462,14 @@ impl Model {
     /// turns and the flip to the whole photograph
     /// (`PhotographView.photographFraction`).
     pub fn picked_shown_point(&mut self, shown: [f64; 2]) {
-        let point = crate::crop::unshown_point(self.state.orientation(), &self.shown_crop(), self.shown_image_size(), shown).map_or([-1.0, -1.0], |p| [p.x, p.y]);
+        let point = crate::crop::unshown_point(self.state.orientation(), &self.shown_crop(), self.shown_size(), shown).map_or([-1.0, -1.0], |p| [p.x, p.y]);
         self.picked_negative_point(point);
+    }
+
+    /// The whole-photograph fraction a shown fraction picks, for the
+    /// picker's box.
+    pub fn picked_shown_fraction(&self, shown: [f64; 2]) -> Option<[f64; 2]> {
+        crate::crop::unshown_point(self.state.orientation(), &self.shown_crop(), self.shown_size(), shown).map(|p| [p.x, p.y])
     }
 
     /// A click on the canvas while picking: `point` is a fraction of the

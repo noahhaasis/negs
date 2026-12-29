@@ -1951,6 +1951,10 @@ fn render_pick_size_popover(
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.inspector.open_pick_size = None;
                         dispatch_row(this, row_id, RowAction::PickSize(size), window, cx);
+                        // Choosing a size takes the picker in hand.
+                        this.model.activate_white_balance_pick();
+                        this.after_model_update(cx);
+                        cx.notify();
                     }))
                     .child(
                         div()

@@ -37,6 +37,15 @@ impl Model {
         }
     }
 
+    /// The picker's size menu: the picker taken in hand, if it can be.
+    pub fn activate_white_balance_pick(&mut self) {
+        if self.negative.pick != Some(Pick::WhiteBalance) && self.can_pick_white_balance() {
+            self.end_tray(true);
+            self.negative.pick = Some(Pick::WhiteBalance);
+            self.mark(dirty::CANVAS | dirty::INSPECTOR | dirty::STATUS);
+        }
+    }
+
     /// The picker's click at `point`, fractions of the whole photograph: the
     /// balance the helper reads there, as one undo step.
     pub(super) fn pick_white_balance(&mut self, point: [f64; 2]) {

@@ -4073,7 +4073,8 @@ lifecycle_test! {
         // picks a balance (a noisier pixel's differs a little).
         h.edit(|m| m.set_white_balance_pick_size(31));
         assert_eq!(h.model().white_balance_pick_size(), 31);
-        h.edit(|m| m.toggle_white_balance_pick());
+        h.edit(|m| m.activate_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), Some(Pick::WhiteBalance), "choosing a size takes the picker in hand");
         h.clear_logs();
         h.edit(|m| m.picked_negative_point([0.5, 0.5]));
         h.idle();
