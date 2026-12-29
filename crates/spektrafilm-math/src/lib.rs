@@ -3,6 +3,7 @@ pub mod colorspace;
 pub mod colorspace_data;
 pub mod edge_mask;
 pub mod fft_conv;
+pub mod full_spectrum;
 pub mod gaussian;
 pub mod image;
 pub mod interp;

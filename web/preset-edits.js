@@ -15,7 +15,20 @@ import { tr } from "./i18n.mjs";
 
 // Controls whose setting no preset carries. Every other setting with a control
 // has a group in the catalog.
-export const NEVER_OFFERED = ["prep.exposure_ev", "io.lens_correction.enabled"];
+export const NEVER_OFFERED = [
+  "prep.exposure_ev",
+  "io.lens_correction.enabled",
+  "camera.full_spectrum.active",
+  "camera.full_spectrum.source",
+  "camera.full_spectrum.filter",
+  "camera.full_spectrum.receiver",
+  "camera.full_spectrum.channel_swap",
+  "camera.full_spectrum.ir_white_balance",
+  "camera.full_spectrum.ir_focus_shift_um",
+  "camera.full_spectrum.wood_effect",
+  "camera.full_spectrum.sky_ir_darkening",
+  "camera.full_spectrum.uv_melanin_contrast",
+];
 
 export const GROUP_IDS = ["film", "lab", "scan", "white_balance", "prep", "vignette", "border"];
 

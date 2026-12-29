@@ -67,6 +67,59 @@ impl Default for DiffusionFilterParams {
     }
 }
 
+fn default_fs_source() -> String {
+    "estimated_rgb".into()
+}
+
+fn default_fs_filter() -> String {
+    "ir_720".into()
+}
+
+fn default_fs_receiver() -> String {
+    "silicon_cmos".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FullSpectrumParams {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default = "default_fs_source")]
+    pub source: String,
+    #[serde(default = "default_fs_filter")]
+    pub filter: String,
+    #[serde(default = "default_fs_receiver")]
+    pub receiver: String,
+    #[serde(default)]
+    pub channel_swap: bool,
+    #[serde(default = "default_true")]
+    pub ir_white_balance: bool,
+    #[serde(default)]
+    pub ir_focus_shift_um: f32,
+    #[serde(default = "default_one")]
+    pub wood_effect: f32,
+    #[serde(default = "default_one")]
+    pub sky_ir_darkening: f32,
+    #[serde(default = "default_one")]
+    pub uv_melanin_contrast: f32,
+}
+
+impl Default for FullSpectrumParams {
+    fn default() -> Self {
+        Self {
+            active: false,
+            source: default_fs_source(),
+            filter: default_fs_filter(),
+            receiver: default_fs_receiver(),
+            channel_swap: false,
+            ir_white_balance: true,
+            ir_focus_shift_um: 0.0,
+            wood_effect: 1.0,
+            sky_ir_darkening: 1.0,
+            uv_melanin_contrast: 1.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraParams {
     #[serde(default)]
@@ -87,6 +140,8 @@ pub struct CameraParams {
     pub color_filter: String,
     #[serde(default)]
     pub diffusion_filter: DiffusionFilterParams,
+    #[serde(default)]
+    pub full_spectrum: FullSpectrumParams,
 }
 
 impl Default for CameraParams {
@@ -99,6 +154,7 @@ impl Default for CameraParams {
             film_format_mm: 35.0,
             color_filter: default_no_color_filter(),
             diffusion_filter: DiffusionFilterParams::default(),
+            full_spectrum: FullSpectrumParams::default(),
         }
     }
 }
