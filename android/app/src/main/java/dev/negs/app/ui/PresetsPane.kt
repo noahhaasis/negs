@@ -73,6 +73,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.negs.app.CropSettings
 import dev.negs.app.Editor
+import dev.negs.app.HapticKind
+import dev.negs.app.rememberHaptics
 import dev.negs.app.PresetFile
 import dev.negs.app.PresetHolds
 import dev.negs.app.PresetName
@@ -89,6 +91,7 @@ import dev.negs.app.tr
 @Composable
 fun PresetsPane(editor: Editor, modifier: Modifier, onNewPreset: () -> Unit) {
     val context = LocalContext.current
+    val haptic = rememberHaptics()
     val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         editor.importPresets(uris)
     }
@@ -162,6 +165,7 @@ fun PresetsPane(editor: Editor, modifier: Modifier, onNewPreset: () -> Unit) {
             confirm = tr("Rename"),
             problem = { editor.presetNameProblem(it, preset) },
             onDone = { name ->
+                haptic(HapticKind.Confirm)
                 if (name != preset.name) editor.renamePreset(preset, name)
                 renaming = null
             },
@@ -173,7 +177,7 @@ fun PresetsPane(editor: Editor, modifier: Modifier, onNewPreset: () -> Unit) {
             onDismissRequest = { deleting = null },
             title = { Text(tr("Delete “{name}”?", "name" to preset.name)) },
             text = { Text(tr("The preset is removed from Negs. The photo you’re editing keeps its settings.")) },
-            confirmButton = { TextButton(onClick = { editor.deletePreset(preset); deleting = null }) { Text(tr("Delete"), color = Palette.danger) } },
+            confirmButton = { TextButton(onClick = { haptic(HapticKind.Detent); editor.deletePreset(preset); deleting = null }) { Text(tr("Delete"), color = Palette.danger) } },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text(tr("Cancel"), color = Palette.fg) } },
             containerColor = Palette.panel,
         )
@@ -208,12 +212,16 @@ private fun PresetTile(
     val textureKey = out?.takeIf { framed }?.let { (w, h) -> editor.textureKey(w, h, border, valid?.film ?: editor.edit.film) }
     val texture = textureKey?.let { editor.tileTextures[it] }
     LaunchedEffect(textureKey, texture == null) { if (texture == null) textureKey?.let(editor::wantTileTexture) }
+    val haptic = rememberHaptics()
 
     Column(
         modifier.combinedClickable(
             enabled = editor.canChangePresets,
-            onClick = { if (valid != null) editor.applyPreset(preset) else menu = true },
-            onLongClick = { menu = true },
+            onClick = {
+                haptic(HapticKind.Tick)
+                if (valid != null) editor.applyPreset(preset) else menu = true
+            },
+            onLongClick = { haptic(HapticKind.LongPress); menu = true },
         ),
     ) {
         Box(
