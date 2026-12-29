@@ -5261,6 +5261,8 @@ mod tests {
             .handle(
                 Request {
                     id: 1,
+                    first_view: false,
+                    whole_beside: false,
                     command: Command::GrainLoupe {
                         preview_path: preview.clone(),
                         width: w,
@@ -5292,6 +5294,8 @@ mod tests {
             .handle(
                 Request {
                     id: 2,
+                    first_view: false,
+                    whole_beside: false,
                     command: Command::GrainLoupe {
                         preview_path: preview,
                         width: w,
