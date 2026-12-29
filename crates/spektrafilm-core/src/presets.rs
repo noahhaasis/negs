@@ -1006,8 +1006,9 @@ mod tests {
 
     /// Negs values a preset sets to Negs's default: Python's GUI has no such
     /// setting and renders with the same default.
-    const NEGS_DEFAULTS: [&str; 8] = [
+    const NEGS_DEFAULTS: [&str; 9] = [
         "film_render.grain.monochrome",
+        "film_render.grain.crystal_grain",
         "film_render.glare",
         "enlarger.normalize_print_exposure",
         "enlarger.y_filter_neutral",

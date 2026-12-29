@@ -135,6 +135,32 @@ pub fn noise_gain(filters: &NoiseFilters, scale: f64) -> f64 {
     if export > 0.0 && frame > 0.0 { (export / frame).sqrt() } else { 1.0 }
 }
 
+/// What to multiply unit-variance spatially correlated noise (characterized by
+/// its 1-D axis autocorrelation `acf_1d`, `acf_1d[0] == 1`) by, before
+/// `filters`, so its variance after `filters` matches unit-variance white
+/// noise passed through the same `filters`.
+pub(crate) fn correlated_noise_gain(filters: &NoiseFilters, acf_1d: &[f64]) -> f64 {
+    if acf_1d.is_empty() {
+        return 1.0;
+    }
+    let power: Vec<f64> = (0..FREQUENCIES)
+        .map(|i| {
+            let w = 2.0 * PI * frequency(i);
+            let s = acf_1d[0]
+                + 2.0
+                    * acf_1d[1..]
+                        .iter()
+                        .enumerate()
+                        .map(|(t, c)| c * (w * (t + 1) as f64).cos())
+                        .sum::<f64>();
+            s.max(0.0)
+        })
+        .collect();
+    let white = variance(filters, 1.0, &[1.0; FREQUENCIES]);
+    let corr = variance(filters, 1.0, &power);
+    if white > 0.0 && corr > 0.0 { (white / corr).sqrt() } else { 1.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

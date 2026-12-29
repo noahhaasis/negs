@@ -136,6 +136,8 @@ object HelpTexts {
             "How wide the largest clumps of Clump variation reach, as a multiple of the grain blur. 4 is the default; higher looks looser and blotchier, lower stays tighter. Has no effect while Clump variation is 0.",
         "film_render.grain.sparkle" to
             "Shifts a share of the grain into sparse bright neutral specks while dimming the rest so overall grain strength stays steady. 0 is off.",
+        "film_render.grain.crystal_grain" to
+            "Replaces per-pixel independent grain draws with an anisotropic hexagonal crystal-cluster mosaic scaled to each stock’s granularity, while holding overall grain strength steady across densities.",
         "film_render.grain.rms_granularity" to
             "How coarse the grain is, from the film’s datasheet (RMS granularity). Fine films measure about 4, coarse ones 40.",
         "film_render.grain.uniformity" to

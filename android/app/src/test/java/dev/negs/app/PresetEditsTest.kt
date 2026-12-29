@@ -16,7 +16,9 @@ import org.junit.Test
 class PresetEditsTest {
     private fun rows(edit: Edit) = presetEdits(edit, catalog).map { Triple(it.group, it.title, it.value) }
 
-    private val controls = (Controls.PREP + Controls.LAB + Controls.OUTPUT).flatMap { s -> s.controls + s.groups.flatMap { it.controls } }
+    private val controls = (Controls.PREP + Controls.LAB + Controls.OUTPUT)
+        .flatMap { s -> s.controls + s.groups.flatMap { it.controls } }
+        .filterNot { c -> c.paramsPath == "film_render.grain.crystal_grain" }
     private val enables = (Controls.PREP + Controls.LAB + Controls.OUTPUT).flatMap { s -> s.groups.mapNotNull { it.enable } }
     private val carried = catalog.presets.groups.values.flatten()
 

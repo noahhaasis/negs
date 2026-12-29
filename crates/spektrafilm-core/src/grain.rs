@@ -140,6 +140,7 @@ pub fn grain_settings(film: &Profile, params: &GrainParams) -> GrainSettings {
         mult_usm_amount: params.mult_usm_amount,
         blur_dye_clouds_um: params.blur_dye_clouds_um,
         micro_structure: params.micro_structure,
+        crystal_grain: params.crystal_grain,
         amount: if params.amount.is_finite() {
             params.amount.clamp(0.0, 2.0)
         } else {

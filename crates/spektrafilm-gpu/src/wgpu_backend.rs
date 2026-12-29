@@ -670,6 +670,10 @@ fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffus
         mult_usm_sums_override,
         base_seed,
         monochrome,
+        crystal_grain,
+        pixel_size_um,
+        crystal_cell_um,
+        crystal_gain,
         amount,
         luma_grain,
         sparkle,
@@ -696,6 +700,12 @@ fn film_side_signature(p: &crate::FilmChainParams<'_>, image_name: &[u8], diffus
         s.f32s(&[*blur_px, *amount, *luma_grain, *sparkle, *sparkle_lam]);
         s.u64(*base_seed as u64);
         s.bool(*monochrome);
+        s.bool(*crystal_grain);
+        if *crystal_grain {
+            s.f32s(&[*pixel_size_um]);
+            s.f32s(crystal_cell_um.as_flattened());
+            s.f32s(crystal_gain.as_flattened());
+        }
         s.bool(clump.is_some());
         if let Some(c) = clump {
             s.f32s(&[c.medium_sigma_px, c.coarse_step_sigma_px]);
@@ -7437,7 +7447,11 @@ fn build_grain_state(
 
     // 1. Sub-layers.
     let draw_pipe = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/grain.wgsl"),
+        if gp.crystal_grain {
+            include_str!("../../spektrafilm-shaders/wgsl/grain_crystal.wgsl")
+        } else {
+            include_str!("../../spektrafilm-shaders/wgsl/grain.wgsl")
+        },
         &[uniform, storage(true), storage(true), storage(false)],
     );
     let mut curves: Vec<f32> = Vec::with_capacity(n_samples * (6 + 3 * n_layers));
@@ -7471,34 +7485,93 @@ fn build_grain_state(
         luma_grain: f32,
         _pad_luma: [u32; 3],
     }
+    #[repr(C)]
+    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+    struct CrystalDrawParams {
+        n_pixels: u32,
+        n_samples: u32,
+        n_layers: u32,
+        layer: u32,
+        base_seed: u32,
+        monochrome: u32,
+        accumulate: u32,
+        positive: u32,
+        density_min: [f32; 4],
+        density_max: [f32; 4],
+        n_particles_per_pixel: [f32; 4],
+        grain_uniformity: [f32; 4],
+        cell_um: [f32; 4],
+        gain: [f32; 4],
+        tile_width: u32,
+        tile_origin_x: u32,
+        tile_origin_y: u32,
+        full_width: u32,
+        luma_grain: f32,
+        pixel_size_um: f32,
+        _pad0: u32,
+        _pad1: u32,
+    }
     for l in 0..n_layers {
         let sigma = gp.dye_cloud_sigma_px[l];
         let blurred = sigma.iter().any(|&s| s > 0.0);
-        let params = DrawParams {
-            n_pixels,
-            n_samples: n_samples as u32,
-            n_layers: n_layers as u32,
-            layer: l as u32,
-            base_seed: gp.base_seed,
-            monochrome: gp.monochrome as u32,
-            accumulate: (!blurred && l > 0) as u32,
-            positive: gp.positive as u32,
-            density_min: vec4(gp.density_min_layers[l]),
-            density_max: vec4(gp.density_max_layers[l]),
-            n_particles_per_pixel: vec4(gp.n_particles_per_pixel[l]),
-            grain_uniformity: vec4(gp.grain_uniformity),
-            tile_width: width,
-            tile_origin_x,
-            tile_origin_y,
-            full_width,
-            luma_grain: gp.luma_grain,
-            _pad_luma: [0; 3],
-        };
         let out = if blurred { layer_buf } else { acc };
-        passes.push(GrainPass::Linear(
-            job(&draw_pipe, "grain_draw", bytemuck::bytes_of(&params), &[den, &curves_buf, out]),
-            n_pixels,
-        ));
+        if gp.crystal_grain {
+            let cell_um = vec4(gp.crystal_cell_um.get(l).copied().unwrap_or([8.0; 3]));
+            let gain = vec4(gp.crystal_gain.get(l).copied().unwrap_or([1.0; 3]));
+            let params = CrystalDrawParams {
+                n_pixels,
+                n_samples: n_samples as u32,
+                n_layers: n_layers as u32,
+                layer: l as u32,
+                base_seed: gp.base_seed,
+                monochrome: gp.monochrome as u32,
+                accumulate: (!blurred && l > 0) as u32,
+                positive: gp.positive as u32,
+                density_min: vec4(gp.density_min_layers[l]),
+                density_max: vec4(gp.density_max_layers[l]),
+                n_particles_per_pixel: vec4(gp.n_particles_per_pixel[l]),
+                grain_uniformity: vec4(gp.grain_uniformity),
+                cell_um,
+                gain,
+                tile_width: width,
+                tile_origin_x,
+                tile_origin_y,
+                full_width,
+                luma_grain: gp.luma_grain,
+                pixel_size_um: gp.pixel_size_um.max(0.01),
+                _pad0: 0,
+                _pad1: 0,
+            };
+            passes.push(GrainPass::Linear(
+                job(&draw_pipe, "grain_crystal_draw", bytemuck::bytes_of(&params), &[den, &curves_buf, out]),
+                n_pixels,
+            ));
+        } else {
+            let params = DrawParams {
+                n_pixels,
+                n_samples: n_samples as u32,
+                n_layers: n_layers as u32,
+                layer: l as u32,
+                base_seed: gp.base_seed,
+                monochrome: gp.monochrome as u32,
+                accumulate: (!blurred && l > 0) as u32,
+                positive: gp.positive as u32,
+                density_min: vec4(gp.density_min_layers[l]),
+                density_max: vec4(gp.density_max_layers[l]),
+                n_particles_per_pixel: vec4(gp.n_particles_per_pixel[l]),
+                grain_uniformity: vec4(gp.grain_uniformity),
+                tile_width: width,
+                tile_origin_x,
+                tile_origin_y,
+                full_width,
+                luma_grain: gp.luma_grain,
+                _pad_luma: [0; 3],
+            };
+            passes.push(GrainPass::Linear(
+                job(&draw_pipe, "grain_draw", bytemuck::bytes_of(&params), &[den, &curves_buf, out]),
+                n_pixels,
+            ));
+        }
         if blurred {
             passes.push(GrainPass::Blur(build_ref_blur(
                 device, backend, width, height, layer_buf, mid, acc, sigma, [1.0; 3], l > 0, "grain_dye",
@@ -8711,6 +8784,10 @@ mod grain_tests {
             mult_usm_sums_override: None,
             base_seed: 0,
             monochrome: false,
+            crystal_grain: false,
+            pixel_size_um: 6.0,
+            crystal_cell_um: vec![],
+            crystal_gain: vec![],
             amount: 1.0,
             luma_grain: 0.0,
             sparkle: 0.0,
@@ -8742,6 +8819,62 @@ mod grain_tests {
                 (var / expected_var - 1.0).abs() < 0.02,
                 "channel {c}: variance {var} vs expected {expected_var}"
             );
+        }
+    }
+
+    #[test]
+    fn wgpu_crystal_grain_runs_and_conserves_mean_density() {
+        let Some(backend) = WgpuBackend::new() else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let (width, height) = (128u32, 128u32);
+        let n = (width * height) as usize;
+        let density = [0.6f32, 1.2, 0.9];
+        let density_min = [0.03f32; 3];
+        let density_max = [2.53f32; 3];
+        for monochrome in [false, true] {
+            let gp = crate::GrainGpuParams {
+                interp_x: vec![[0.0; 3], [3.0; 3]],
+                positive: false,
+                interp_inv_dx: vec![[1.0 / 3.0; 3], [0.0; 3]],
+                curves_layers: vec![[0.0; 3], [3.0; 3]],
+                density_min_layers: vec![density_min],
+                density_max_layers: vec![density_max],
+                n_particles_per_pixel: vec![[12.0, 24.0, 36.0]],
+                dye_cloud_sigma_px: vec![[0.0; 3]],
+                grain_uniformity: [0.95; 3],
+                density_min,
+                micro_structure: None,
+                blur_px: 0.0,
+                mult_usm: None,
+                mult_usm_sums_override: None,
+                base_seed: 0,
+                monochrome,
+                crystal_grain: true,
+                pixel_size_um: 4.5,
+                crystal_cell_um: vec![[9.0, 7.5, 6.5]],
+                crystal_gain: vec![[1.0; 3]],
+                amount: 1.0,
+                luma_grain: 0.0,
+                sparkle: 0.0,
+                sparkle_lam: 0.1,
+                clump: None,
+            };
+            let data: Vec<f32> = (0..n).flat_map(|_| density).collect();
+            let out = backend.run_grain(&ImageBuf::from_data(width, height, f32_to_scalars(data)), &gp);
+            let out: Vec<f32> = out.data.iter().map(|&v| v as f32).collect();
+            for c in 0..3 {
+                let vals: Vec<f64> = out.iter().skip(c).step_by(3).map(|&v| v as f64).collect();
+                let mean = vals.iter().sum::<f64>() / n as f64;
+                let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64;
+                assert!(var > 1e-6, "monochrome={monochrome} ch {c}: expected non-zero crystal variance");
+                assert!(
+                    (mean - density[c] as f64).abs() < 0.08,
+                    "monochrome={monochrome} ch {c}: mean {mean} vs expected {}",
+                    density[c]
+                );
+            }
         }
     }
 }
@@ -8830,6 +8963,10 @@ mod film_cache_tests {
                 mult_usm_sums_override: None,
                 base_seed: 7,
                 monochrome: false,
+                crystal_grain: false,
+                pixel_size_um: 6.0,
+                crystal_cell_um: vec![],
+                crystal_gain: vec![],
                 amount: 1.0,
                 luma_grain: 0.0,
                 sparkle: 0.0,
@@ -8925,6 +9062,7 @@ mod film_cache_tests {
             ("grain micro-structure", |p| p.grain.as_mut().unwrap().micro_structure = None),
             ("grain unsharp", |p| p.grain.as_mut().unwrap().mult_usm = Some([1.0, 0.2])),
             ("grain monochrome", |p| p.grain.as_mut().unwrap().monochrome = true),
+            ("grain crystal", |p| p.grain.as_mut().unwrap().crystal_grain = true),
             ("grain uniformity", |p| p.grain.as_mut().unwrap().grain_uniformity[0] = 0.97),
             ("grain layers", |p| p.grain.as_mut().unwrap().curves_layers.push([0.5; 3])),
         ];
