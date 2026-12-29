@@ -8,8 +8,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, ClipboardItem, Context, DispatchPhase, Font, FocusHandle, HitboxBehavior, Hsla, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, TextRun, Window, canvas, div, prelude::*, px,
+    App, Bounds, ClipboardItem, Context, DispatchPhase, Font, FocusHandle, HitboxBehavior, Hsla, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, TextAlign, TextRun, Window, canvas, div, fill, point, prelude::*, px,
+    size,
 };
 
 use crate::theme_gpui::GpuiTheme;
@@ -236,6 +237,56 @@ impl TextBuffer {
         self.cursor = floor_char_boundary(&self.text, at);
     }
 
+    /// The start of the word before the cursor, as Ctrl+← (⌥← on the Mac).
+    fn word_left(&self) -> usize {
+        let mut before = self.text[..floor_char_boundary(&self.text, self.cursor)].char_indices().rev().peekable();
+        while before.next_if(|(_, c)| c.is_whitespace()).is_some() {}
+        let Some((mut start, c)) = before.next() else { return 0 };
+        while let Some((i, _)) = before.next_if(|(_, b)| char_kind(*b) == char_kind(c)) {
+            start = i;
+        }
+        start
+    }
+
+    /// The start of the next word, as Ctrl+→ on Windows and Linux, or with
+    /// `to_end` the end of this one, as ⌥→ on the Mac.
+    fn word_right(&self, to_end: bool) -> usize {
+        let at = floor_char_boundary(&self.text, self.cursor);
+        let mut after = self.text[at..].char_indices().peekable();
+        let skip_spaces = |after: &mut std::iter::Peekable<std::str::CharIndices>| while after.next_if(|(_, c)| c.is_whitespace()).is_some() {};
+        if to_end {
+            skip_spaces(&mut after);
+        }
+        if let Some(&(_, c)) = after.peek() {
+            while after.next_if(|(_, b)| char_kind(*b) == char_kind(c)).is_some() {}
+        }
+        if !to_end {
+            skip_spaces(&mut after);
+        }
+        after.peek().map_or(self.text.len(), |(i, _)| at + i)
+    }
+
+    /// The keys that go by words, or ⌘'s to either end of the text (`line`).
+    /// `None` for any other key.
+    pub fn handle_word_key(&mut self, key: &str, shift: bool, line: bool, mac: bool) -> Option<TextInputAction> {
+        let to = match key {
+            "left" | "backspace" if line => 0,
+            "right" | "delete" if line => self.text.len(),
+            "left" | "backspace" => self.word_left(),
+            "right" | "delete" => self.word_right(mac),
+            _ => return None,
+        };
+        if matches!(key, "left" | "right") {
+            self.anchor = if shift { Some(self.anchor.unwrap_or(self.cursor)) } else { None };
+            self.cursor = to;
+            return Some(TextInputAction::None);
+        }
+        if self.selection().is_none() {
+            self.anchor = Some(to);
+        }
+        Some(if self.delete_selection() { TextInputAction::Changed } else { TextInputAction::None })
+    }
+
     /// Cancels editing and restores the original baseline text.
     pub fn cancel(&mut self) -> String {
         self.text = self.original.clone();
@@ -355,6 +406,8 @@ pub struct InlineTextState {
     /// The pointer went down in the text and selects as it moves
     /// ([`text_pointer`]).
     selecting: Rc<Cell<bool>>,
+    /// How far text longer than its field is moved left, to show the cursor.
+    scroll: Rc<Cell<f32>>,
 }
 
 /// Menu-driven text edit operations (Edit › Cut / Copy / Paste / Delete / Select All).
@@ -373,6 +426,7 @@ impl InlineTextState {
             buffer: TextBuffer::new(initial),
             focus_handle,
             selecting: Rc::default(),
+            scroll: Rc::default(),
         }
     }
 
@@ -429,13 +483,14 @@ impl InlineTextState {
             None
         };
 
-        let action = self.buffer.handle_key(
-            &ks.key,
-            ks.key_char.as_deref(),
-            ks.modifiers.shift,
-            cmd_or_ctrl,
-            paste_text.as_deref(),
-        );
+        let mac = cfg!(target_os = "macos");
+        let m = &ks.modifiers;
+        let line = mac && m.platform && !m.alt && !m.control;
+        let word = if mac { m.alt && !m.platform && !m.control } else { m.control && !m.alt && !m.platform };
+        let by_word = if line || word { self.buffer.handle_word_key(&ks.key, m.shift, line, mac) } else { None };
+        let action = by_word.unwrap_or_else(|| {
+            self.buffer.handle_key(&ks.key, ks.key_char.as_deref(), m.shift, cmd_or_ctrl, paste_text.as_deref())
+        });
 
         match action {
             TextInputAction::None => {
@@ -565,12 +620,12 @@ pub fn render_text_input<V: 'static>(
             .child(style.placeholder.clone())
     } else if !focused {
         div()
-            .flex()
-            .items_center()
+            .flex_shrink_0()
+            .whitespace_nowrap()
             .text_color(text_color)
             .child(text.clone())
     } else {
-        edited_text(&state.buffer, theme.accent.opacity(0.32), px(2.0), caret_color, 1.5, eff_size + 1.0)
+        edited_text(state, style.align_right, theme.accent.opacity(0.32), px(2.0), caret_color, 1.5, eff_size + 1.0)
             .text_color(text_color)
     };
 
@@ -614,18 +669,64 @@ pub fn render_text_input<V: 'static>(
         .children(pointer)
 }
 
-/// The text of a focused field: its selection on `ground`, or a caret.
-pub fn edited_text(buffer: &TextBuffer, ground: Hsla, radius: gpui::Pixels, caret: Hsla, caret_width: f32, caret_height: f32) -> gpui::Div {
-    let text = &buffer.text;
-    let cursor = floor_char_boundary(text, buffer.cursor);
+/// The text of a focused field, as wide as it can be: its selection on
+/// `ground`, or a caret. The text is one line drawn whole, so neither moves
+/// it, and is `right`-aligned or scrolled to where the cursor is.
+pub fn edited_text(state: &InlineTextState, right: bool, ground: Hsla, radius: gpui::Pixels, caret: Hsla, caret_width: f32, caret_height: f32) -> gpui::Div {
+    let buffer = &state.buffer;
+    // A placeholder may follow.
+    if buffer.text.is_empty() {
+        return div().w(px(caret_width)).h(px(caret_height)).bg(caret);
+    }
+    let text = SharedString::from(buffer.text.clone());
+    let cursor = floor_char_boundary(&text, buffer.cursor);
     let selection = buffer.selection();
-    let (start, end) = selection.as_ref().map_or((cursor, cursor), |r| (r.start, r.end));
-    let part = |range: Range<usize>| (!range.is_empty()).then(|| div().child(text[range].to_string()));
-    let middle = match selection {
-        Some(range) => div().bg(ground).rounded(radius).child(text[range].to_string()),
-        None => div().w(px(caret_width)).h(px(caret_height)).bg(caret),
-    };
-    div().flex().items_center().children(part(0..start)).child(middle).children(part(end..text.len()))
+    let scroll = state.scroll.clone();
+    let line = canvas(
+        move |_, window, _cx| {
+            let style = window.text_style();
+            let size = style.font_size.to_pixels(window.rem_size());
+            window.text_system().shape_line(text.clone(), size, &[style.to_run(text.len())], None)
+        },
+        move |bounds, line, window, cx| {
+            let x = |i: usize| f32::from(line.x_for_index(i));
+            let (width, room) = (f32::from(line.width()), f32::from(bounds.size.width));
+            scroll.set(scrolled(scroll.get(), x(cursor), width, room, caret_width));
+            let left = text_left(bounds.left(), bounds.right(), line.width(), right) - px(scroll.get());
+            let line_height = window.line_height();
+            let top = bounds.center().y - line_height / 2.0;
+            if let Some(range) = &selection {
+                let part = Bounds::from_corners(point(left + px(x(range.start)), top), point(left + px(x(range.end)), top + line_height));
+                window.paint_quad(fill(part, ground).corner_radii(radius));
+            }
+            let _ = line.paint(point(left, top), line_height, TextAlign::Left, None, window, cx);
+            if selection.is_none() {
+                // At the end of a right-aligned field it stays inside.
+                let at = (left + px(x(cursor))).min(window.content_mask().bounds.right() - px(caret_width));
+                let place = point(at, bounds.center().y - px(caret_height / 2.0));
+                window.paint_quad(fill(Bounds::new(place, size(px(caret_width), px(caret_height))), caret));
+            }
+        },
+    );
+    // The space gives it a line's height, as the text has when it isn't edited.
+    div().relative().flex_1().min_w_0().child(" ").child(line.absolute().inset_0())
+}
+
+/// Where text `width` wide begins between `start` and `end`. Text too long
+/// for its field begins at the left whichever side it's on.
+fn text_left(start: gpui::Pixels, end: gpui::Pixels, width: gpui::Pixels, right: bool) -> gpui::Pixels {
+    // Whole pixels, as text that isn't edited is measured.
+    if right { (end - width.ceil()).max(start) } else { start }
+}
+
+/// `scroll` changed no more than it takes to show a cursor at `x`, in text
+/// `width` wide with `room` for it.
+fn scrolled(scroll: f32, x: f32, width: f32, room: f32, caret: f32) -> f32 {
+    if width <= room {
+        return 0.0;
+    }
+    let most = (width + caret - room).ceil();
+    scroll.max((x + caret - room).ceil()).min(x.floor()).clamp(0.0, most)
 }
 
 /// The space beside a boxed field's text.
@@ -650,7 +751,7 @@ pub fn text_pointer<V: 'static>(
     field: impl Fn(&mut V) -> Option<&mut InlineTextState> + 'static,
 ) -> gpui::Canvas<gpui::Hitbox> {
     let text = SharedString::from(state.buffer.text.clone());
-    let selecting = state.selecting.clone();
+    let (selecting, scroll, focus_handle) = (state.selecting.clone(), state.scroll.clone(), state.focus_handle.clone());
     let view = cx.entity().downgrade();
     let field = Rc::new(field);
     canvas(
@@ -658,7 +759,11 @@ pub fn text_pointer<V: 'static>(
         move |bounds, hitbox, window, _cx| {
             let run = TextRun { len: text.len(), font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
             let line = window.text_system().shape_line(text.clone(), px(size), &[run], None);
-            let left = if place.right { bounds.right() - px(place.pad) - line.width } else { bounds.left() + px(place.pad) };
+            let (start, end) = (bounds.left() + px(place.pad), bounds.right() - px(place.pad));
+            if !focus_handle.is_focused(window) {
+                scroll.set(0.0);
+            }
+            let left = text_left(start, end, line.width(), place.right) - px(scroll.get());
             let at = Rc::new(move |x: gpui::Pixels| nearest_boundary(&text, f32::from(x - left), |i| f32::from(line.x_for_index(i))));
             window.on_mouse_event({
                 let (at, view, field, selecting) = (at.clone(), view.clone(), field.clone(), selecting.clone());
@@ -734,13 +839,18 @@ fn nearest_boundary(text: &str, x: f32, x_at: impl Fn(usize) -> f32) -> usize {
     ends.min_by(|&a, &b| (x_at(a) - x).abs().total_cmp(&(x_at(b) - x).abs())).unwrap_or(0)
 }
 
+/// What a word is made of: letters and digits, spaces, or signs.
+fn char_kind(c: char) -> u8 {
+    if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 }
+}
+
 /// The word round byte `at` (a number whole, with its sign and decimals), or
 /// the run of spaces or signs there.
 fn word_at(text: &str, at: usize) -> Range<usize> {
     if parse_number(text).is_some() {
         return 0..text.len();
     }
-    let kind = |c: char| if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 };
+    let kind = char_kind;
     let Some(here) = text[at..].chars().next().or_else(|| text[..at].chars().next_back()).map(kind) else { return at..at };
     let start = text[..at].char_indices().rev().take_while(|(_, c)| kind(*c) == here).last().map_or(at, |(i, _)| i);
     let end = text[at..].char_indices().find(|(_, c)| kind(*c) != here).map_or(text.len(), |(i, _)| at + i);
@@ -892,6 +1002,55 @@ mod tests {
         let mut empty = TextBuffer::default();
         empty.press(4, 2, false);
         assert_eq!((empty.selection(), empty.cursor), (None, 0));
+    }
+
+    #[test]
+    fn ctrl_or_option_goes_by_words() {
+        let mut buf = TextBuffer::new("{date}--{hh} été 2024");
+        let mut stops = |key: &str, mac: bool| {
+            let mut stops = vec![];
+            loop {
+                let before = buf.cursor;
+                assert_eq!(buf.handle_word_key(key, false, false, mac), Some(TextInputAction::None));
+                if buf.cursor == before {
+                    return stops;
+                }
+                stops.push(buf.cursor);
+            }
+        };
+        let len = "{date}--{hh} été 2024".len();
+        assert_eq!(stops("left", false), [19, 13, 11, 9, 5, 1, 0]);
+        assert_eq!(stops("right", false), [1, 5, 9, 11, 13, 19, len]);
+        stops("left", true);
+        assert_eq!(stops("right", true), [1, 5, 9, 11, 12, 18, len]);
+
+        // ⇧ selects, and Backspace and Delete take a word.
+        let mut buf = TextBuffer::new("one two three");
+        buf.handle_word_key("left", true, false, false);
+        assert_eq!(buf.selected_text(), Some("three"));
+        assert_eq!(buf.handle_word_key("backspace", false, false, false), Some(TextInputAction::Changed));
+        assert_eq!(buf.text, "one two ");
+        buf.handle_word_key("backspace", false, false, false);
+        assert_eq!(buf.text, "one ");
+        assert_eq!(buf.handle_word_key("delete", false, false, false), Some(TextInputAction::None));
+        buf.handle_word_key("left", false, true, true);
+        assert_eq!((buf.cursor, buf.selection()), (0, None), "⌘←");
+        buf.handle_word_key("delete", false, false, false);
+        assert_eq!(buf.text, "");
+        assert_eq!(buf.handle_word_key("a", false, false, false), None);
+    }
+
+    #[test]
+    fn long_text_scrolls_only_to_keep_the_cursor_in_view() {
+        assert_eq!(scrolled(30.0, 40.0, 100.0, 120.0, 2.0), 0.0, "it fits");
+        assert_eq!(scrolled(0.0, 200.0, 200.0, 100.0, 2.0), 102.0, "at the end");
+        assert_eq!(scrolled(102.0, 150.0, 200.0, 100.0, 2.0), 102.0, "still in view");
+        assert_eq!(scrolled(102.0, 60.0, 200.0, 100.0, 2.0), 60.0, "before it");
+        assert_eq!(scrolled(60.0, 0.0, 200.0, 100.0, 2.0), 0.0);
+        let (start, end) = (px(10.0), px(60.0));
+        assert_eq!(text_left(start, end, px(19.5), true), px(40.0));
+        assert_eq!(text_left(start, end, px(80.0), true), start);
+        assert_eq!(text_left(start, end, px(19.5), false), start);
     }
 
     #[test]

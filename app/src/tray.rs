@@ -1089,7 +1089,7 @@ fn render_search_box(
     let f = theme.tokens.film;
     let (film_paper, film_dim, film_line) = (hex(f.paper), hex(f.dim), hex(f.line));
     let (font, size) = theme.serif_spec(15.0, 400.0, true);
-    let typed = edited_text(&app.tray.search.buffer, film_paper.opacity(0.22), px(0.0), film_paper, 1.0, size + 1.0);
+    let typed = edited_text(&app.tray.search, false, film_paper.opacity(0.22), px(0.0), film_paper, 1.0, size + 1.0);
     let pointer = text_pointer(&app.tray.search, TextPlace::default(), font.clone(), size, cx, |this: &mut NegsApp| Some(&mut this.tray.search));
     let placeholder = if paper { "Search papers" } else if read_as { "Search negatives" } else { "Search films" };
 
