@@ -134,6 +134,30 @@ private fun vignetteFallbackMask(w: Float, h: Float, vignette: FloatArray): Bitm
 }
 
 /**
+ * Rectangle (in canvas view pixels) occupied by the presented photograph
+ * inside a container of size ([canvasWidth], [canvasHeight]), matching the
+ * exact layout math of [drawPresented].
+ */
+fun presentedPhotoRect(
+    canvasWidth: Float,
+    canvasHeight: Float,
+    out: Pair<Int, Int>,
+    border: BorderSettings,
+    textureSize: Pair<Int, Int>?,
+): RectF {
+    val (w, h) = out
+    val layout = if (border.shown(w, h)) BorderLayout.of(border, w, h, textureSize) else null
+    val cw = layout?.width ?: w
+    val ch = layout?.height ?: h
+    val fit = min(canvasWidth / cw, canvasHeight / ch)
+    val left = (canvasWidth - cw * fit) / 2
+    val top = (canvasHeight - ch * fit) / 2
+    val x = layout?.x ?: 0
+    val y = layout?.y ?: 0
+    return RectF(left + x * fit, top + y * fit, left + (x + w) * fit, top + (y + h) * fit)
+}
+
+/**
  * The photograph as it exports (web/app.js showView, border.js paintUnder
  * and paintOver): the frame `bitmap` (the whole photograph, developed)
  * straightened, cropped and turned to the output's `out` size, inside its
@@ -160,7 +184,7 @@ fun DrawScope.drawPresented(
         layout.frame.let { canvas.drawRect(rect(it.x, it.y, it.width, it.height), fill(layout.mat)) }
         layout.line?.let { canvas.drawRect(rect(it.x, it.y, it.width, it.height), fill(layout.lineColor)) }
     }
-    val photo = rect(layout?.x ?: 0, layout?.y ?: 0, w, h)
+    val photo = presentedPhotoRect(size.width, size.height, out, border, texture?.let { it.width to it.height })
     val (shown, matrix) = Crop.displayMatrix(crop, rotation, bitmap.width, bitmap.height, editing = false, flip = flip)
     matrix.postScale(photo.width() / shown.first, photo.height() / shown.second)
     matrix.postTranslate(photo.left, photo.top)
