@@ -34,7 +34,7 @@ pub struct ImportCard {
     pub rename: bool,
     pub progress: Arc<Progress>,
     fields: Vec<InlineTextState>,
-    dates: HashMap<usize, String>,
+    dates: HashMap<usize, Option<negs_library::Taken>>,
     sequence: HashMap<PathBuf, (usize, PathBuf)>,
     scanning: bool,
     message: Option<String>,
@@ -323,9 +323,9 @@ fn request_preview(app: &mut NegsApp, i: usize, cx: &mut Context<NegsApp>) {
         }
         // Importing one that's only in the cloud mustn't download it yet.
         if negs_app::platform::is_cloud_placeholder(&path) {
-            return (None, String::new());
+            return (None, None);
         }
-        let date = transfer::info(&original).0;
+        let date = transfer::taken(&original);
         let thumb = negs_app::thumbnail::read(&path, 320).and_then(|(bgra, w, h)| crate::thumbs::make_thumb(bgra, w, h, false, display.as_deref()));
         (thumb, date)
     });

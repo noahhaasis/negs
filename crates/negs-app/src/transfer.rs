@@ -5,14 +5,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail, ensure};
-use negs_library::{folder, sidecar::sidecar_path};
+use negs_library::{Taken, folder, sidecar::sidecar_path};
 use serde::{Deserialize, Serialize};
 
 use crate::imports::{Imports, Signature};
-use crate::lightroom::{civil_from_days, exif_date};
+use crate::lightroom::civil_from_days;
+use crate::photo_date;
 use crate::photo_facts::PhotoFacts;
 use crate::platform;
 use crate::session::same_file;
@@ -65,18 +65,38 @@ pub struct Progress {
     pub completed: AtomicUsize,
 }
 
+/// The day a photograph was taken and its camera, spelled as in the editor's
+/// caption.
 pub fn info(path: &Path) -> (String, String) {
-    // Use the same EXIF reader and camera spelling as the editor caption.
     let metadata = spektrafilm_io::read_metadata(path);
-    let day = metadata.as_ref().and_then(|m| m.exif.date_time_original.as_deref()).and_then(exif_date);
     let camera = metadata.as_ref().and_then(|m| PhotoFacts::camera(m.make.as_deref(), m.model.as_deref())).unwrap_or_default();
-    let fallback = || {
-        let modified = path.metadata().ok()?.modified().ok()?;
-        let days = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() / 86400;
-        Some(civil_from_days(days as i64))
-    };
-    let date = day.or_else(fallback).map(|(y, m, d)| format!("{y:04}-{m:02}-{d:02}")).unwrap_or_default();
-    (date, camera)
+    (taken(path).map(day).unwrap_or_default(), camera)
+}
+
+/// When a photograph was taken by its camera's clock, else its file's date.
+pub fn taken(path: &Path) -> Option<Taken> {
+    photo_date::taken(path).or_else(|| Some(photo_date::local_ms(path.metadata().ok()?.modified().ok()?)))
+}
+
+fn day(taken: Taken) -> String {
+    let (y, m, d) = civil_from_days(taken.div_euclid(DAY_MS));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// What a template can say about when the photograph was taken.
+const DATE_TOKENS: [&str; 7] = ["{date}", "{YYYY}", "{MM}", "{DD}", "{hh}", "{mm}", "{ss}"];
+
+/// `DATE_TOKENS`' values, or an ellipsis each while the date isn't known.
+fn date_values(taken: Option<Taken>) -> [String; 7] {
+    let Some(taken) = taken else { return DATE_TOKENS.map(|_| "…".into()) };
+    let date = day(taken);
+    let seconds = taken.rem_euclid(DAY_MS) / 1000;
+    let two = |n: i64| format!("{n:02}");
+    let parts = [&date[..date.len() - 6], &date[date.len() - 5..date.len() - 3], &date[date.len() - 2..]].map(str::to_owned);
+    let [year, month, day] = parts;
+    [date, year, month, day, two(seconds / 3600), two(seconds / 60 % 60), two(seconds % 60)]
 }
 
 /// Do not guess when a timestamp or size cannot be read. A photograph that
@@ -123,20 +143,23 @@ impl Options {
     }
 
     /// The extension is always terminal, including in a custom template.
-    pub fn filename(&self, photo: &Path, date: &str, index: usize, suffix: usize, extension: &Path) -> Result<String> {
+    /// Without `taken`, an ellipsis stands for the date.
+    pub fn filename(&self, photo: &Path, taken: Option<Taken>, index: usize, suffix: usize, extension: &Path) -> Result<String> {
         let seq = format!("{:0width$}", self.start.saturating_add(index), width = self.digits.clamp(1, 9));
         let stem = photo.file_stem().and_then(|s| s.to_str()).context("The original name is not valid UTF-8.")?;
+        let dates = date_values(taken);
         let fill = |name: &str| {
-            let template = self.template.trim_end_matches(".{ext}");
+            let template = self.template.trim_end_matches(".{ext}").replace("{seq}", &seq);
+            let template = DATE_TOKENS.iter().zip(&dates).fold(template, |t, (token, value)| t.replace(token, value));
             // The name last: it may have braces of its own.
-            template.replace("{seq}", &seq).replace("{date}", date).replace("{text}", self.custom.trim()).replace("{name}", name)
+            template.replace("{text}", self.custom.trim()).replace("{name}", name)
         };
         // The original name is taken as it is. What the user types has to
         // work on every system: the files may go to a PC or a NAS later.
         let (mut base, typed) = (fill(stem), fill(""));
         ensure!(
             !base.trim().is_empty() && !base.starts_with('.') && !typed.contains(['{', '}']),
-            "Use a file name with {{name}}, {{date}}, {{seq}} or {{text}}."
+            "Use a file name with {{name}}, {{seq}}, {{text}}, {{date}}, {{YYYY}}, {{MM}}, {{DD}}, {{hh}}, {{mm}} or {{ss}}."
         );
         ensure!(
             !typed.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*']) && !typed.contains(char::is_control),
@@ -157,10 +180,11 @@ impl Options {
 
     fn plan(&self, files: &[PathBuf], index: usize, rename: bool) -> Result<Moves> {
         let photo = &files[0];
-        let date = if self.by_date || self.template.contains("{date}") { info(photo).0 } else { String::new() };
+        let dated = self.by_date || DATE_TOKENS.iter().any(|t| self.template.contains(t));
+        let taken = if dated { Some(taken(photo).with_context(|| format!("No date available for {}", photo.display()))?) } else { None };
         let mut dir = if rename { photo.parent().unwrap().to_owned() } else { self.destination.clone().context("Choose a destination.")? };
-        if !rename && self.by_date {
-            ensure!(!date.is_empty(), "No date available for {}", photo.display());
+        if let Some(taken) = taken.filter(|_| !rename && self.by_date) {
+            let date = day(taken);
             dir = dir.join(&date[..4]).join(&date);
         }
         if !rename {
@@ -169,7 +193,7 @@ impl Options {
         for suffix in 0..100_000 {
             let mut plan = Moves::new();
             for p in files {
-                let to = dir.join(self.filename(photo, &date, index, suffix, p)?);
+                let to = dir.join(self.filename(photo, taken, index, suffix, p)?);
                 if rename && p == &to {
                     continue;
                 }
@@ -184,7 +208,7 @@ impl Options {
                 }
                 plan.insert(p.clone(), to);
             }
-            if !plan.is_empty() || (rename && suffix == 0 && files.iter().all(|p| self.filename(photo, &date, index, 0, p).is_ok_and(|n| dir.join(n) == *p))) {
+            if !plan.is_empty() || (rename && suffix == 0 && files.iter().all(|p| self.filename(photo, taken, index, 0, p).is_ok_and(|n| dir.join(n) == *p))) {
                 return Ok(plan);
             }
         }
@@ -502,6 +526,7 @@ impl Apply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
 
     #[test]
     fn saved_templates_reuse_a_name_once() {
@@ -527,9 +552,9 @@ mod tests {
             by_date: true,
             ..Default::default()
         };
-        assert_eq!(options.filename(&first, "2024-09-17", 2, 0, &first).unwrap(), "2024-09-17-A-0003.JPG");
+        assert_eq!(options.filename(&first, at("2024:09:17 14:03:22"), 2, 0, &first).unwrap(), "2024-09-17-A-0003.JPG");
         let invalid = Options { template: "../{name}".into(), ..Default::default() };
-        assert!(invalid.filename(&first, "", 0, 0, &first).is_err());
+        assert!(invalid.filename(&first, None, 0, 0, &first).is_err());
         let files = Imports { photos: [first.clone(), gone].into(), ..Default::default() };
         let progress = Progress::default();
         let (complete, warning) = copy(&files, &options, &progress).unwrap();
@@ -545,17 +570,34 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn at(exif: &str) -> Option<Taken> {
+        Some(photo_date::parse(exif).unwrap())
+    }
+
+    #[test]
+    fn a_name_can_have_any_part_of_the_date() {
+        let photo = Path::new("R0001.DNG");
+        let name = |template: &str, taken| Options { template: template.into(), ..Default::default() }.filename(photo, taken, 0, 0, photo);
+        // MM is the month and mm the minutes.
+        assert_eq!(name("{YYYY}{MM}{DD}_{hh}{mm}{ss}-{name}", at("2024:09:07 04:03:02")).unwrap(), "20240907_040302-R0001.DNG");
+        assert_eq!(name("{date}--{hh}-{mm}-{ss}", at("2023:12:31 23:59:58")).unwrap(), "2023-12-31--23-59-58.DNG");
+        assert_eq!(name("{DD}.{MM}.{YYYY}", at("1969:12:31 23:00:00")).unwrap(), "31.12.1969.DNG");
+        // The import window's example, before the file was read.
+        assert_eq!(name("{YYYY}-{seq}", None).unwrap(), "…-0001.DNG");
+        assert!(name("{yyyy}", at("2024:09:07 04:03:02")).is_err());
+    }
+
     #[test]
     fn a_name_has_to_work_on_every_system() {
         let photo = Path::new("Is it?.jpg");
         let name = |template: &str, custom: &str| {
-            Options { template: template.into(), custom: custom.into(), ..Default::default() }.filename(photo, "2024-09-17", 0, 0, photo)
+            Options { template: template.into(), custom: custom.into(), ..Default::default() }.filename(photo, at("2024:09:17 14:03:22"), 0, 0, photo)
         };
         // An original keeps the name it has.
         assert_eq!(name("{name}", "").unwrap(), "Is it?.jpg");
         assert_eq!(name("{text}-{seq}", "Été 2024").unwrap(), "Été 2024-0001.jpg");
         let braces = Options { template: "{name}-{text}".into(), custom: "a".into(), ..Default::default() };
-        assert_eq!(braces.filename(Path::new("{text}.jpg"), "", 0, 0, photo).unwrap(), "{text}-a.jpg");
+        assert_eq!(braces.filename(Path::new("{text}.jpg"), None, 0, 0, photo).unwrap(), "{text}-a.jpg");
         for custom in ["Paris: day", "a/b", "a\\b", "why?", "<b>", "a|b", "\"a\"", "a*", "a\tb", "nul", "COM1", "Con.day", "lpt9 "] {
             assert!(name("{text}", custom).is_err(), "{custom:?}");
         }
@@ -781,7 +823,7 @@ mod tests {
         let stopped = Progress::default();
         stopped.cancel.store(true, Ordering::Relaxed);
         assert!(copy(&batch, &options, &stopped).is_err());
-        assert!(options.filename(&raw, "2024-01-01", 0, 0, &raw).is_ok());
+        assert!(options.filename(&raw, at("2024:01:01 00:00:00"), 0, 0, &raw).is_ok());
         fs::remove_dir_all(dir).unwrap();
     }
 }

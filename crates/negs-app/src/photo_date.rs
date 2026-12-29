@@ -163,7 +163,7 @@ fn fraction_ms(at: &mut impl At, e: Endian, count: u32, value: u32) -> Option<i6
 
 /// `2026:11:15 14:03:22`, or with other marks between; `None` for a clock
 /// never set ("0000:00:00 00:00:00").
-fn parse(text: &str) -> Option<Taken> {
+pub(crate) fn parse(text: &str) -> Option<Taken> {
     let mut parts = text.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).map(|p| p.parse::<i64>().ok());
     let mut next = || parts.next().flatten();
     let (year, month, day) = (next()?, next()?, next()?);

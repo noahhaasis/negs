@@ -89,6 +89,38 @@ fn field(card: &ImportCard, i: usize, width: f32, app: &NegsApp, window: &Window
     .into_any_element()
 }
 
+/// What a name's template can say.
+const TOKENS: &str = "{name}  original name
+{date}  2026-11-15
+{YYYY} {MM} {DD}  year, month, day
+{hh} {mm} {ss}  hour, minute, second
+{seq}  number, from Start
+{text}  what Text says";
+
+/// The side of the mark beside File Naming.
+const MARK: f32 = 14.;
+
+/// An "i" that lists the tokens under the pointer.
+fn tokens_mark(t: &crate::theme_gpui::GpuiTheme) -> impl IntoElement + use<> {
+    let (font, size) = t.serif_spec(scale::ROW_LABEL, 400., true);
+    div()
+        .id("name-tokens")
+        .size(px(MARK))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .border_color(t.dim)
+        .text_color(t.label)
+        .font(font)
+        .text_size(px(size))
+        .line_height(px(MARK))
+        .hover(|el| el.border_color(t.paper).text_color(t.paper))
+        .tooltip(crate::tooltip::tip(TOKENS, t))
+        .child("i")
+}
+
 pub(super) fn panel(app: &NegsApp, card: &ImportCard, window: &Window, cx: &mut Context<NegsApp>) -> impl IntoElement + use<> {
     let t = &app.theme;
     let opt = &card.options;
@@ -149,7 +181,7 @@ pub(super) fn panel(app: &NegsApp, card: &ImportCard, window: &Window, cx: &mut 
             Extension::Upper => "UPPER",
         };
         body = body
-            .child(row().child(section("File Naming")).child(render_word_button(
+            .child(row().child(div().flex().items_end().gap(px(GAP)).child(section("File Naming")).child(tokens_mark(t))).child(render_word_button(
                 "cycle-template",
                 "Next",
                 scale::WORD_BUTTON,
@@ -169,7 +201,6 @@ pub(super) fn panel(app: &NegsApp, card: &ImportCard, window: &Window, cx: &mut 
                 },
             )))
             .child(field(card, 0, width, app, window, cx))
-            .child(div().text_color(t.dim).child("{name}  {date}  {seq}  {text}"))
             .child(row().child("Text").child(field(card, 1, width * 0.72, app, window, cx)))
             .child(row().child("Start").child(field(card, 2, width * 0.29, app, window, cx)).child("Digits").child(field(
                 card,
@@ -192,7 +223,7 @@ pub(super) fn panel(app: &NegsApp, card: &ImportCard, window: &Window, cx: &mut 
         if let Some(p) = card.photos.get(card.cursor)
             && let Some((n, raw)) = card.sequence.get(&p.path)
         {
-            let date = card.dates.get(&card.cursor).map_or("…", String::as_str);
+            let date = card.dates.get(&card.cursor).copied().flatten();
             let name = opt.filename(raw, date, *n, 0, &p.path).unwrap_or_else(|e| e.to_string());
             body = body.child(div().id("name-preview").text_color(t.paper).tooltip(crate::tooltip::tip(name.clone(), t)).truncate().child(name));
         }
