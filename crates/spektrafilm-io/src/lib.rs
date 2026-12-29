@@ -227,7 +227,7 @@ fn load_image_colour_limited_inner(
             let (img, info) = heic::decode_path(path)?;
             let (image, colour) = colour::convert(img, &info, interpretation, false)?;
             let full_size = (image.width, image.height);
-            return Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size, wb_base: RawWbBase::Fixed });
+            return Ok(LoadedImage { image, colour, lens_support: Default::default(), full_size, wb_base: RawWbBase::Fixed });
         }
         #[cfg(not(all(feature = "heif", not(target_arch = "wasm32"))))]
         bail!("HEIC decoding is not enabled in this build");
