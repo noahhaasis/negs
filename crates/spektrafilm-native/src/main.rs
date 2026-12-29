@@ -44,6 +44,10 @@ struct Request {
     command: Command,
 }
 
+fn pick_size_default() -> u32 {
+    1
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum Command {
@@ -308,6 +312,9 @@ enum Command {
         source_generation: u64,
         params: Box<RuntimeParams>,
         point: [f64; 2],
+        /// The square averaged, in pixels: 1, 2, 4 or 8.
+        #[serde(default = "pick_size_default")]
+        size: u32,
     },
     /// Where a new repair could copy from, best first
     /// (`spektrafilm_core::heal::find_sources`): the app keeps one with the
@@ -1646,11 +1653,12 @@ impl Session {
                     "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                 }))
             }
-            Command::WhiteBalancePick { input, source_generation, params, point } => {
+            Command::WhiteBalancePick { input, source_generation, params, point, size } => {
                 use spektrafilm_io::{RawWbBase, RawWhiteBalance, RawWhiteBalanceMode};
                 let started = Instant::now();
                 ensure!(point.iter().all(|v| (0.0..=1.0).contains(v)), "The point is outside the photograph");
                 ensure!(spektrafilm_io::is_raw(&input), "Only a RAW has a white balance to pick");
+                ensure!([1, 2, 4, 8].contains(&size), "The pick area is {size} × {size}");
                 params.io.raw_white_balance.validate()?;
                 // As Shot is the camera's own balance. Custom starts from the
                 // daylight development, so that one is read, and the render
@@ -1662,7 +1670,7 @@ impl Session {
                 let source = self.source.as_ref().unwrap();
                 ensure!(source.wb_base != RawWbBase::Monochrome, "A monochrome RAW has no white balance");
                 let balanced = if source.wb_base == RawWbBase::D65Unadjusted { daylight } else { wb };
-                let picked = spektrafilm_io::neutral_white_balance_at(&source.image, point, balanced)?;
+                let picked = spektrafilm_io::neutral_white_balance_at(&source.image, point, balanced, size as usize)?;
                 Ok(json!({
                     "temperature": picked.temperature, "tint": picked.tint,
                     "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
@@ -4790,7 +4798,7 @@ mod tests {
             session.load_source(&photo, 0, wb, params.io.lens_correction, params.io.input_interpretation.clone(), 0, 0, &params).unwrap();
         };
         let pick = |session: &mut Session, wb| {
-            let command = Command::WhiteBalancePick { input: photo.clone(), source_generation: 0, params: Box::new(with(wb)), point };
+            let command = Command::WhiteBalancePick { input: photo.clone(), source_generation: 0, params: Box::new(with(wb)), point, size: 8 };
             let reply = session.handle(Request { id: 1, command }, &data).unwrap();
             RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: reply["temperature"].as_f64().unwrap(), tint: reply["tint"].as_f64().unwrap() }
         };
@@ -4813,16 +4821,16 @@ mod tests {
         let baked = pick(&mut healed, warm);
         assert!(close(baked, picked), "{baked:?}");
 
-        // Developed with the picked balance: the patch round the point.
+        // Developed with the picked balance: the 8 × 8 square picked.
         let mut developed = Session::default();
         load(&mut developed, picked);
         let source = developed.source.as_mut().unwrap();
         source.bake_wb();
         let (width, height) = (source.image.width as usize, source.image.height as usize);
-        let reach = width.max(height) / 400;
+        let reach = 4;
         let mut sum = [0.0f64; 3];
-        for y in height / 2 - reach..=height / 2 + reach {
-            for x in width / 2 - reach..=width / 2 + reach {
+        for y in height / 2 - reach..height / 2 + reach {
+            for x in width / 2 - reach..width / 2 + reach {
                 for (total, value) in sum.iter_mut().zip(&source.image.data[(y * width + x) * 3..]) {
                     *total += f64::from(spektrafilm_math::precision::to_f32(*value));
                 }

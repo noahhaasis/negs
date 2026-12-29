@@ -754,35 +754,67 @@ pub fn render_picker_button<V: 'static>(
     id: impl Into<SharedString>,
     in_hand: bool,
     enabled: bool,
+    size: u32,
     theme: &GpuiTheme,
     cx: &Context<V>,
     on_press: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    on_caret: impl Fn(&mut V, f32, &mut Window, &mut Context<V>) + 'static,
 ) -> AnyElement {
     let id: SharedString = id.into();
     let icon = |color: Hsla| {
         canvas(|_, _, _| {}, move |bounds: Bounds<Pixels>, (), window, _| paint_eyedropper(window, bounds, color)).size_full()
     };
+    let picker = div()
+        .id(SharedString::from(format!("{id}-picker")))
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(22.0))
+        .h_full()
+        .flex_shrink_0()
+        .tooltip(crate::tooltip::tip("White balance picker: click something in the photograph that should be grey. Esc puts it down.", theme))
+        .child(icon(if in_hand { theme.paper } else { theme.dim }))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .child(div().absolute().inset_0().invisible().group_hover(id.clone(), |s| s.visible()).child(icon(theme.paper)))
+                .active(|s| s.opacity(0.62))
+                .on_click(cx.listener(move |this, _, window, cx| on_press(this, window, cx)))
+        });
+    let caret = div()
+        .id(SharedString::from(format!("{id}-caret")))
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(14.0))
+        .h_full()
+        .flex_shrink_0()
+        .tooltip(crate::tooltip::tip(format!("Averaging area: {size} × {size}"), theme))
+        .child(render_caret(if in_hand { theme.paper } else { theme.dim }))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(theme.paper.opacity(0.08)))
+                .active(|s| s.opacity(0.62))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| on_caret(this, f32::from(event.position.y), window, cx)),
+                )
+        });
     div()
         .id(id.clone())
-        .group(id.clone())
-        // The same in hand or not: a tooltip stays as it was until the pointer moves.
-        .tooltip(crate::tooltip::tip("White balance picker: click something in the photograph that should be grey. Esc puts it down.", theme))
+        .group(id)
         .relative()
         .flex_shrink_0()
+        .flex()
         .ml(px(4.0))
-        .w(px(22.0))
         .h(px(22.0))
         .rounded(px(4.0))
         .when(in_hand, |el| el.bg(theme.paper.opacity(0.12)))
-        .child(icon(if in_hand { theme.paper } else { theme.dim }))
+        .child(picker)
+        .child(div().w(px(1.0)).my(px(4.0)).bg(theme.track).flex_shrink_0())
+        .child(caret)
         // The row opens its list on a press: not from here.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .when(enabled, |el| {
-            el.cursor_pointer()
-                .child(div().absolute().inset_0().invisible().group_hover(id, |s| s.visible()).child(icon(theme.paper)))
-                .active(|s| s.opacity(0.62))
-                .on_click(cx.listener(move |this, _, window, cx| on_press(this, window, cx)))
-        })
         .into_any_element()
 }
 

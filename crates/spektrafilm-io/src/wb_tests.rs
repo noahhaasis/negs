@@ -829,7 +829,7 @@ fn a_clipped_sensor_area_has_no_white_balance_to_pick() {
             let options = RawDecodeOptions { white_balance: wb, defer_wb_adjustment, ..Default::default() };
             let decoded = decode_raw(&clipped.0, options, RawDecoderPreference::Rawler).unwrap();
             let balanced = if decoded.wb_base == RawWbBase::D65Unadjusted { daylight } else { wb };
-            let said = |point| white_balance::neutral_at(&decoded.image, point, balanced).map_err(|e| e.to_string());
+            let said = |point| white_balance::neutral_at(&decoded.image, point, balanced, 1).map_err(|e| e.to_string());
             for inside in [[0.5, 0.5], [0.4, 0.35], [0.6, 0.65]] {
                 assert!(said(inside).is_err_and(|e| e.contains("blown out")), "{wb:?}, deferred {defer_wb_adjustment}, {inside:?}: {:?}", said(inside));
             }

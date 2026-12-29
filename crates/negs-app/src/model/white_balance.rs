@@ -24,13 +24,26 @@ impl Model {
         }
     }
 
+    /// The picker's averaging area, in pixels: 1, 2, 4 or 8.
+    pub fn white_balance_pick_size(&self) -> u32 {
+        self.prefs.white_balance_pick_size
+    }
+
+    /// The picker's averaging area, kept with the other preferences.
+    pub fn set_white_balance_pick_size(&mut self, size: u32) {
+        if [1, 2, 4, 8].contains(&size) {
+            self.prefs.white_balance_pick_size = size;
+            self.prefs.save();
+        }
+    }
+
     /// The picker's click at `point`, fractions of the whole photograph: the
     /// balance the helper reads there, as one undo step.
     pub(super) fn pick_white_balance(&mut self, point: [f64; 2]) {
         let (Some(engine), Some(source)) = (self.engine.clone(), self.source.clone()) else { return };
         let generation = self.source_generation;
         let asked = self.state.value("io.raw_white_balance").clone();
-        let command = json!({"command": "white_balance_pick", "input": source, "source_generation": generation, "params": self.state.params, "point": point});
+        let command = json!({"command": "white_balance_pick", "input": source, "source_generation": generation, "params": self.state.params, "point": point, "size": self.prefs.white_balance_pick_size});
         // The wait's words, until the render of the picked balance says its
         // own. A pick that changes nothing renders nothing: the words from
         // before come back.

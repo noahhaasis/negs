@@ -3767,6 +3767,7 @@ impl Model {
             cropping: self.cropping(),
             negative,
             picking_white_balance: self.negative_pick() == Some(crate::negative::Pick::WhiteBalance),
+            white_balance_pick_size: self.prefs.white_balance_pick_size,
             scan_tab: self.scan_tab,
         }
     }

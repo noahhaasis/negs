@@ -41,6 +41,7 @@ pub struct Fixture {
     pub cropping: bool,
     pub negative: Option<NegativeFacts>,
     pub picking_white_balance: bool,
+    pub white_balance_pick_size: u32,
     pub failure: Option<(u64, Option<Value>, String)>,
     pub generation: u64,
     pub matching: bool,
@@ -118,6 +119,7 @@ impl Fixture {
             cropping: false,
             negative: None,
             picking_white_balance: false,
+            white_balance_pick_size: 1,
             failure: None,
             generation: 0,
             matching: false,
@@ -162,6 +164,7 @@ impl Fixture {
             cropping: self.cropping,
             negative: self.negative.clone().filter(|_| crate::negative::is_negative(&self.state)),
             picking_white_balance: self.picking_white_balance,
+            white_balance_pick_size: self.white_balance_pick_size,
             scan_tab: self.scan_tab,
         }
     }

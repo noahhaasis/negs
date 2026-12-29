@@ -394,8 +394,9 @@ pub fn neutral_at(
     image: &spektrafilm_math::image::ImageBuf,
     point: [f64; 2],
     balanced: RawWhiteBalance,
+    size: usize,
 ) -> Result<RawWhiteBalance> {
-    let Some(developed) = patch_mean(image, point, adjustment_inverse(balanced)) else {
+    let Some(developed) = patch_mean(image, point, adjustment_inverse(balanced), size) else {
         bail!("That spot is blown out. Pick something grey that isn't pure white.");
     };
     ensure!(
@@ -430,24 +431,26 @@ pub fn neutral_at(
     Ok(RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature, tint })
 }
 
-/// The mean of the square round `point`, a 200th of the long side across,
-/// in the daylight development (`inverse` takes `image` there): one pixel
-/// alone is mostly noise. Blown pixels are left out. A highlight clipped in
-/// every colour is decoded exactly neutral in the balance it is decoded
-/// with, whatever the light was (`highlights`), so its three channels are
-/// equal and say nothing of the light. They are equal in `image`, or in the
-/// daylight development when the balance was applied to it afterwards (a
-/// source baked for a repair). None where at least half the patch is blown.
-fn patch_mean(image: &spektrafilm_math::image::ImageBuf, point: [f64; 2], inverse: Option<Matrix>) -> Option<[f64; 3]> {
+
+/// The mean of the `size` × `size` square round `point`, in the daylight
+/// development (`inverse` takes `image` there): one pixel alone is mostly
+/// noise, and the square stops at the photograph's edges. Blown pixels are
+/// left out. A highlight clipped in every colour is decoded exactly neutral
+/// in the balance it is decoded with, whatever the light was (`highlights`),
+/// so its three channels are equal and say nothing of the light. They are
+/// equal in `image`, or in the daylight development when the balance was
+/// applied to it afterwards (a source baked for a repair). None where at
+/// least half the square is blown.
+fn patch_mean(image: &spektrafilm_math::image::ImageBuf, point: [f64; 2], inverse: Option<Matrix>, size: usize) -> Option<[f64; 3]> {
     let blown = |pixel: [f64; 3]| {
         let (low, high) = (pixel[0].min(pixel[1]).min(pixel[2]), pixel[0].max(pixel[1]).max(pixel[2]));
         low > 0.0 && high - low <= 1e-4 * high
     };
     let (width, height) = (image.width as usize, image.height as usize);
-    let reach = width.max(height) / 400;
     let span = |at: f64, side: usize| {
         let centre = ((at * side as f64) as usize).min(side - 1);
-        centre.saturating_sub(reach)..(centre + reach).min(side - 1) + 1
+        let start = centre.saturating_sub(size / 2).min(side.saturating_sub(size.min(side)));
+        start..(start + size).min(side)
     };
     let (columns, rows) = (span(point[0], width), span(point[1], height));
     let (mut sum, mut read) = ([0.0; 3], 0usize);
@@ -564,7 +567,7 @@ mod tests {
             let card = mv(inverse(adjustment_matrix(temperature, tint)), [0.3; 3]);
             for balanced in [daylight, custom(3200.0, 1.2), RawWhiteBalance { mode: RawWhiteBalanceMode::Tungsten, ..Default::default() }] {
                 let shown = adjustment_matrix_for(balanced).map_or(card, |matrix| mv(matrix, card));
-                let picked = neutral_at(&filled(shown), [0.5, 0.5], balanced).unwrap();
+                let picked = neutral_at(&filled(shown), [0.5, 0.5], balanced, 1).unwrap();
                 assert_eq!(picked.mode, RawWhiteBalanceMode::Custom);
                 assert!((picked.temperature - temperature).abs() < 1.0 && (picked.tint - tint).abs() < 1e-3, "{temperature} K, {tint}: picked {picked:?}");
                 picked.validate().unwrap();
@@ -572,9 +575,9 @@ mod tests {
         }
         // Bluer than the range reaches: the highest temperature it has.
         let shade = mv(inverse(adjustment_matrix(25000.0, 1.0)), [0.25, 0.3, 0.3]);
-        assert!((neutral_at(&filled(shade), [0.5, 0.5], daylight).unwrap().temperature - 25000.0).abs() < 1.0);
+        assert!((neutral_at(&filled(shade), [0.5, 0.5], daylight, 1).unwrap().temperature - 25000.0).abs() < 1.0);
         // Black has no balance.
-        let black = neutral_at(&filled([0.2, 0.1, 0.0]), [0.5, 0.5], daylight).unwrap_err();
+        let black = neutral_at(&filled([0.2, 0.1, 0.0]), [0.5, 0.5], daylight, 1).unwrap_err();
         assert!(black.to_string().contains("too dark"), "{black}");
     }
 
@@ -583,45 +586,53 @@ mod tests {
         use spektrafilm_math::{image::ImageBuf, precision::from_f32};
         let daylight = RawWhiteBalance { mode: RawWhiteBalanceMode::Daylight, ..Default::default() };
         let warm = RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: 3000.0, tint: 0.85 };
-        // A grey card under a 3600 K light, with `blown` of every 8 columns
-        // a clipped highlight as the decoders leave one (a Nikon Z f's).
-        // 3200 wide: the patch reaches 8 pixels each way, 17 columns of it.
+        // A grey card under a 3600 K light, with the first `blown` pixels of
+        // the 2 × 2 square round (4, 4) a clipped highlight as the decoders
+        // leave one (a Nikon Z f's).
         let card = mv(inverse(adjustment_matrix(3600.0, 1.3)), [0.3; 3]);
-        let strip = |blown: usize| {
-            let pixels = (0..3200 * 6).flat_map(|i| if i % 8 < blown { [1.9483948, 1.9483953, 1.9483951] } else { card });
-            ImageBuf::from_data(3200, 6, pixels.map(|v| from_f32(v as f32)).collect())
+        let clipped = [1.9483948, 1.9483953, 1.9483951];
+        let square = |blown: usize| {
+            let mut pixels: Vec<[f64; 3]> = vec![card; 64];
+            for k in 0..blown {
+                pixels[(3 + k / 2) * 8 + 3 + k % 2] = clipped;
+            }
+            ImageBuf::from_data(8, 8, pixels.into_iter().flat_map(|p| p.map(|v| from_f32(v as f32))).collect())
         };
         for balanced in [daylight, warm] {
-            let error = neutral_at(&strip(8), [0.5, 0.5], balanced).unwrap_err();
+            let error = neutral_at(&square(4), [0.5, 0.5], balanced, 2).unwrap_err();
             assert!(error.to_string().contains("blown out"), "{error}");
-            assert!(neutral_at(&strip(4), [0.5, 0.5], balanced).is_err(), "9 columns of the 17");
+            assert!(neutral_at(&square(2), [0.5, 0.5], balanced, 2).is_err(), "half blown");
         }
+        // Under half: the blown pixels are left out of what's read.
+        let (clean, edge) = (neutral_at(&square(0), [0.5, 0.5], daylight, 2).unwrap(), neutral_at(&square(1), [0.5, 0.5], daylight, 2).unwrap());
+        assert!((edge.temperature - clean.temperature).abs() < 1e-6 && (edge.tint - clean.tint).abs() < 1e-9, "{edge:?} {clean:?}");
+        assert!((clean.temperature - 3600.0).abs() < 1.0, "{clean:?}");
+        // A single pixel, blown.
+        let all_clipped = ImageBuf::from_data(8, 8, clipped.map(|v| from_f32(v as f32)).repeat(64));
+        assert!(neutral_at(&all_clipped, [0.5, 0.5], daylight, 1).is_err());
         // A source baked for a repair: the balance was applied to the
         // daylight development, where the highlight is neutral.
         let baked = mv(adjustment_matrix(warm.temperature, warm.tint), [1.9483948; 3]).map(|v| from_f32(v as f32));
-        let error = neutral_at(&ImageBuf::from_data(8, 6, baked.repeat(48)), [0.5, 0.5], warm).unwrap_err();
+        let error = neutral_at(&ImageBuf::from_data(8, 6, baked.repeat(48)), [0.5, 0.5], warm, 1).unwrap_err();
         assert!(error.to_string().contains("blown out"), "{error}");
-        // Under half (7 columns): the blown pixels are left out of what's read.
-        let (clean, edge) = (neutral_at(&strip(0), [0.5, 0.5], daylight).unwrap(), neutral_at(&strip(3), [0.5, 0.5], daylight).unwrap());
-        assert!((edge.temperature - clean.temperature).abs() < 1e-6 && (edge.tint - clean.tint).abs() < 1e-9, "{edge:?} {clean:?}");
-        assert!((clean.temperature - 3600.0).abs() < 1.0, "{clean:?}");
     }
 
     #[test]
     fn a_pick_reads_the_patch_round_the_point() {
         use spektrafilm_math::{image::ImageBuf, precision::from_f32};
-        // 800 wide: the patch reaches 2 pixels each way. Red is only in the
-        // 5 × 5 pixels round (10, 3).
+        // Red is only in the 5 × 5 pixels round (10, 3).
         let mut image = ImageBuf::new(800, 600);
         for (i, pixel) in image.data.chunks_exact_mut(3).enumerate() {
             let (x, y) = (i % 800, i / 800);
             let inside = (8..=12).contains(&x) && (1..=5).contains(&y);
             pixel.copy_from_slice(&[if inside { 1.0 } else { 0.0 }, 0.5, 0.25].map(from_f32));
         }
-        assert_eq!(patch_mean(&image, [10.5 / 800.0, 3.5 / 600.0], None), Some([1.0, 0.5, 0.25]));
-        assert_eq!(patch_mean(&image, [11.5 / 800.0, 3.5 / 600.0], None), Some([0.8, 0.5, 0.25]));
-        // At a corner the patch stops at the edges.
-        assert_eq!(patch_mean(&image, [1.0, 1.0], None), Some([0.0, 0.5, 0.25]));
+        assert_eq!(patch_mean(&image, [10.5 / 800.0, 3.5 / 600.0], None, 5), Some([1.0, 0.5, 0.25]));
+        assert_eq!(patch_mean(&image, [11.5 / 800.0, 3.5 / 600.0], None, 5), Some([0.8, 0.5, 0.25]));
+        // At a corner the square stops at the edges.
+        assert_eq!(patch_mean(&image, [1.0, 1.0], None, 5), Some([0.0, 0.5, 0.25]));
+        // A 1 × 1 square reads one pixel.
+        assert_eq!(patch_mean(&image, [10.5 / 800.0, 3.5 / 600.0], None, 1), Some([1.0, 0.5, 0.25]));
     }
 
     #[test]

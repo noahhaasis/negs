@@ -321,6 +321,8 @@ pub struct InspectorFacts<'a> {
     pub negative: Option<NegativeFacts>,
     /// Prep's white balance picker is in hand: the canvas waits for its click.
     pub picking_white_balance: bool,
+    /// The picker's averaging area, in pixels: 1, 2, 4 or 8.
+    pub white_balance_pick_size: u32,
     /// The inspector has a Scan tab (the GPUI app): the lab scanner and
     /// Scan & Color leave the Lab, whose Print is struck while scanning,
     /// and the scanners are chosen with the papers.
