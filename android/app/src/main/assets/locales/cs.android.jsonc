@@ -87,7 +87,6 @@
   "New preset": "Nová předvolba",
   "Rename preset": "Přejmenovat předvolbu",
   "Import…": "Importovat…",
-  "Save": "Uložit",
   "Rename": "Přejmenovat",
   "Apply": "Použít",
   "Rename…": "Přejmenovat…",
@@ -97,8 +96,6 @@
   "Delete": "Smazat",
   "Delete…": "Smazat…",
   "More for {name}": "Další akce pro {name}",
-  "A preset keeps a film, a paper and the Lab settings, to use again on other photos. Save this look with New preset, or import presets made in Negs or spektrafilm.":
-    "Předvolba uchovává film, papír a nastavení Temné komory pro další fotografie. Aktuální vzhled uložíte přes Nová předvolba, případně naimportujete předvolby z Negs či spektrafilmu.",
   "tap to apply · hold for more": "klepnutím použijete · podržením otevřete další možnosti",
   "scanned directly": "skenováno přímo",
   "printed on {paper}": "zvětšeno na {paper}",
@@ -150,7 +147,17 @@
   "Default spectral upsampling by Johannes Hanatos (vkdt); Mallett 2019 by Ian Mallett and Cem Yuksel. RAW decoding via rawler (LGPL-2.1).":
     "Výchozí spektrální převod od Johannese Hanatose (vkdt); Mallett 2019 od Iana Malletta a Cema Yuksela. Dekódování RAW pomocí rawler (LGPL-2.1).",
   "Borders & fonts": "Rámečky a písma",
-  "120 border from film-borders by romnn (MIT). 35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1).":
-    "Rámeček 120 z film-borders od romnn (MIT). Proužky 35mm ze skenu Konica VX 10 od Dmitrije Makeeva (CC BY-SA 4.0). Okrajový tisk v písmu Barlow Condensed a logo v Instrument Serif (SIL OFL 1.1).",
   "All photo processing happens locally on your device.": "Veškeré zpracování fotografií probíhá lokálně ve vašem zařízení.",
+  "Rendered, but couldn’t save to Pictures/Negs: {message}": "Vyvoláno, ale nepodařilo se uložit do Pictures/Negs: {message}",
+  "Changed": "Změněno",
+  "{group} without {settings}": "{group} bez: {settings}",
+  "{ticked} of {all} changed": "{ticked} z {all} změněno",
+  "{all} changed": "{all} změněno",
+  "Lens corrections for cameras that record none come from the Lensfun database by its contributors (CC BY-SA 3.0).": "Korekce objektivů pro fotoaparáty, které je neukládají, pocházejí z databáze Lensfun od jejích přispěvatelů (CC BY-SA 3.0).",
+  "35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1).": "35mm pásy ze skenu Konica VX 10 od Dmitrije Makejeva (CC BY-SA 4.0). Okrajový potisk písmem Barlow Condensed a logo písmem Instrument Serif (SIL OFL 1.1).",
+  "Hide {group} settings": "Skrýt nastavení: {group}",
+  "Show {group} settings": "Zobrazit nastavení: {group}",
+  "Save this photograph’s look with New preset and choose what goes in it, or import presets made in Negs or spektrafilm.": "Uložte vzhled této fotografie přes Nový preset a vyberte, co má obsahovat, nebo importujte presety z Negs či spektrafilmu.",
+  "{name} only": "Pouze {name}",
+  "Saves {names}": "Uloží {names}",
 }
