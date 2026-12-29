@@ -37,7 +37,7 @@ In your browser, or as a native app on Mac, Windows and Linux. Pick a film, pick
 
 **Open and organise**
 - Opens RAW files from most cameras, including Nikon HE and HE★ and 60 MP medium format, plus JPEG, TIFF and PNG. Reads JPEG, PNG and TIFF colour profiles
-- **[Library](docs/library.md)** brings selected photos and folders together in a grid. Add files in place or copy them into dated folders. Browse the grid, check focus in Loupe, compare two photos, search and sort them, and filter a selection of folders by rating, flag, edits, camera or lens. Move photos between folders and rotate them from the grid. Ratings and edits are kept in a small file beside each photo, and exports carry the rating as `xmp:Rating` for Bridge and Photo Mechanic
+- **[Library](docs/library.md)** brings selected photos and folders together in a grid. Add files in place or copy them into dated folders. Browse the grid, check focus in Loupe, compare two photos, search and sort them, and filter a selection of folders by rating, flag, edits, camera or lens. Move photos between folders and rotate them from the grid. Ratings and edits are kept in a small file beside each photo, and exports carry the rating as `xmp:Rating` for Bridge and Photo Mechanic. Prefer one folder at a time? Turn the Library off in Settings
 - Batch export a rating, a filter or a selection in one go (Mac and Windows)
 
 **Develop**

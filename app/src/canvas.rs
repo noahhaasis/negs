@@ -2856,8 +2856,42 @@ fn render_compare(app: &mut NegsApp, ink: SheetInk, cover_inset: f64, cx: &mut C
         .child(view)
 }
 
-/// Library home uses the same sheet, trim marks and recent photographs as
-/// the original empty canvas. Recent files still open directly in the editor.
+/// What the empty canvas says: the line's word to click and the rest of it,
+/// the word's tooltip, a line about it and what can be dropped.
+struct EmptyWords {
+    word: &'static str,
+    rest: &'static str,
+    help: &'static str,
+    about: &'static str,
+    drop: &'static str,
+}
+
+const IMPORT_WORDS: EmptyWords = EmptyWords {
+    word: "Import",
+    rest: "\u{a0}photographs",
+    help: "Import photographs or folders",
+    about: "Choose a folder or a few photographs to add or copy.",
+    drop: "or drop RAW, TIFF, PNG or JPEG files here",
+};
+const OFFLINE_WORDS: EmptyWords = EmptyWords {
+    word: "Reload",
+    rest: "\u{a0}your library",
+    help: "Look for the original files again",
+    about: "Reconnect the drive with your originals.",
+    ..IMPORT_WORDS
+};
+/// Without the Library. Off the Mac the dialog picks a photograph or a
+/// folder, one or the other: the folder first.
+const OPEN_WORDS: EmptyWords = EmptyWords {
+    word: "Open",
+    rest: if cfg!(target_os = "macos") { "\u{a0}a photograph or a folder" } else { "\u{a0}a folder or a photograph" },
+    help: if cfg!(target_os = "macos") { "Open a photograph or a folder (⌘O)" } else { "Open a folder (Ctrl+O) or a photograph (Ctrl+Alt+O)" },
+    about: "Explore film stocks, shape the print, and make it your own.",
+    drop: "or drop a RAW, TIFF, PNG or JPEG file, or a folder of them, here",
+};
+
+/// The empty canvas: a sheet with trim marks where the print will go, what to
+/// do first, and the recent photographs, which open in the editor.
 fn render_empty_state(app: &NegsApp, ink: &SheetInk, window: &mut Window, cx: &mut Context<NegsApp>) -> impl IntoElement {
     let theme = &app.theme;
     let canvas = rect_of(app.canvas.last_canvas_bounds);
@@ -2874,7 +2908,7 @@ fn render_empty_state(app: &NegsApp, ink: &SheetInk, window: &mut Window, cx: &m
         .on_drag_move::<ExternalPaths>(cx.listener(track_drop))
         .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
             this.canvas.dropping = false;
-            if matches!(paths.paths(), [path] if negs_app::model::is_photo(path) && !path.is_dir()) {
+            if !this.model.prefs.use_library || matches!(paths.paths(), [path] if negs_app::model::is_photo(path) && !path.is_dir()) {
                 this.open_dropped_paths(paths.paths(), cx);
             } else {
                 crate::library_view::import(this, paths.paths().to_vec(), cx);
@@ -2888,7 +2922,7 @@ fn render_empty_state(app: &NegsApp, ink: &SheetInk, window: &mut Window, cx: &m
     let local = Rect::new(0.0, 0.0, canvas.width, canvas.height);
     let place = print::fit_rect(local, Some(1.5)).unwrap_or_default();
     if dropping {
-        return root.child(drop_target(place, ink, theme, "drop to import"));
+        return root.child(drop_target(place, ink, theme, if app.model.prefs.use_library { "drop to import" } else { "drop to open it" }));
     }
     if app.library_view.busy {
         return root.child(div().absolute().inset_0().flex().items_center().justify_center().child(develop_tag("Opening Library…", theme, window)));
@@ -2900,8 +2934,9 @@ fn render_empty_state(app: &NegsApp, ink: &SheetInk, window: &mut Window, cx: &m
     let (tag_font, tag_size) = theme.serif_spec(16.0, 400.0, true);
     let (drop_font, drop_size) = theme.serif_spec(14.0, 400.0, true);
     let (track, dim) = (hex(ink.track), hex(ink.dim));
+    let library = app.model.prefs.use_library;
     let offline = app.model.browsing_imports() && !app.library_view.missing.is_empty();
-    let open_help = if offline { "Look for the original files again" } else { "Import photographs or folders" };
+    let words = if offline { OFFLINE_WORDS } else if library { IMPORT_WORDS } else { OPEN_WORDS };
     // The words, centred on the whole canvas, 24 in from its sides.
     root = root.child(
         div()
@@ -2926,22 +2961,24 @@ fn render_empty_state(app: &NegsApp, ink: &SheetInk, window: &mut Window, cx: &m
                             .id("empty-open")
                             .relative()
                             .cursor_pointer()
-                            .tooltip(crate::tooltip::tip(open_help, theme))
+                            .tooltip(crate::tooltip::tip(words.help, theme))
                             .group("empty-open")
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 if offline {
                                     crate::library_view::reload(this, cx);
+                                } else if !library {
+                                    this.prompt_open(cfg!(target_os = "macos"), cx);
                                 } else {
                                     crate::library_view::prompt(this, cx);
                                 }
                             }))
                             .child(div().absolute().left_0().right_0().bottom(px(-1.0)).h(px(1.5)).bg(track).group_hover("empty-open", move |s| s.bg(dim)))
-                            .child(if offline { "Reload" } else { "Import" }),
+                            .child(words.word),
                     )
-                    .child(div().child(if offline { "\u{a0}your library" } else { "\u{a0}photographs" })),
+                    .child(div().child(words.rest)),
             )
-            .child(div().pt(px(10.0)).font(tag_font).text_size(px(tag_size)).text_color(hex(ink.label)).child(if offline { "Reconnect the drive with your originals." } else { "Choose a folder or a few photographs to add or copy." }))
-            .child(div().pt(px(16.0)).font(drop_font.clone()).text_size(px(drop_size)).text_color(dim).child("or drop RAW, TIFF, PNG or JPEG files here")),
+            .child(div().pt(px(10.0)).font(tag_font).text_size(px(tag_size)).text_color(hex(ink.label)).child(words.about))
+            .child(div().pt(px(16.0)).font(drop_font.clone()).text_size(px(drop_size)).text_color(dim).child(words.drop)),
     );
     // The recent photographs where the label goes: as many as fit whole.
     let recent: Vec<std::path::PathBuf> = app.model.prefs.recent_files.iter().take(5).cloned().collect();

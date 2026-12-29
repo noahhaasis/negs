@@ -464,6 +464,27 @@ impl Model {
         self.browse_folders(Default::default());
     }
 
+    /// The Library was turned off: the photograph open or selected in it
+    /// shows in its own folder instead. False if none could be; then nothing
+    /// is open. An edit that can't be saved keeps the Library open.
+    pub fn leave_imports(&mut self) -> Result<bool, String> {
+        self.library_save_now()?;
+        let item = self.library_item().or_else(|| self.shelf.selection.current().cloned()).filter(|i| i.photo.is_file());
+        self.library_close();
+        self.shelf.selection = Selection::default();
+        if let Some(item) = item {
+            self.open_item(item);
+        }
+        let open = self.shelf.library.is_some();
+        if !open {
+            self.close_photograph();
+            self.shelf.in_grid = false;
+            self.prefs.library.library_filter = None;
+        }
+        self.mark(dirty::STRIP | dirty::CHROME);
+        Ok(open)
+    }
+
     pub fn resume_editor(&mut self, item: Item, session: Option<EditorSession>) {
         self.shelf.in_grid = false;
         if let Some(session) = session.filter(|s| s.source == item.photo) {

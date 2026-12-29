@@ -387,10 +387,12 @@ pub fn render_titlebar(
         )
         // Right: bare italic Newsreader `Library · Photo · Compare` (only when a photo is open, `L10`).
         .when(has_photo, |d| {
-            let grid_tip = if comparing {
-                "Stop comparing and return to Library (G)".to_string()
-            } else {
-                "Library (G)".to_string()
+            let library = app.model.prefs.use_library;
+            let grid_tip = match (comparing, library) {
+                (true, true) => "Stop comparing and return to Library (G)".to_string(),
+                (true, false) => "Stop comparing and show all photographs (G)".to_string(),
+                (false, true) => "Library (G)".to_string(),
+                (false, false) => "All Photographs (G)".to_string(),
             };
             let photo_tip = if comparing {
                 "Stop comparing and edit the photograph".to_string()
@@ -412,7 +414,7 @@ pub fn render_titlebar(
                     .h_full()
                     .child(view_switch_word(
                         "tb-grid",
-                        "Library",
+                        if library { "Library" } else { "Grid" },
                         in_grid,
                         !can_grid,
                         grid_tip,

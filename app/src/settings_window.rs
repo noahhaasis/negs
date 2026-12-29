@@ -48,6 +48,7 @@ pub enum Tick {
     MatchNew,
     NegsBuilt,
     SeparateJpegs,
+    Library,
     Sidecars,
     Previews,
     LimitPreview,
@@ -84,6 +85,9 @@ pub enum Hint {
     NewPhotos,
     MatchNew,
     Pairing,
+    Library,
+    /// Why Use the Library waits, while it does.
+    LibraryBusy,
     Sidecars,
     Theme,
     Lightroom(Kind),
@@ -106,6 +110,8 @@ const PAIRED_JPEGS: &str = "A RAW and the camera’s JPEG of the same name, such
 const PAIRED_JPEGS_WINDOWS: &str = "A RAW and the camera’s JPEG of the same name, such as IMG_0412.CR3 and IMG_0412.JPG, are one photo: the RAW develops, the JPEG goes to the Recycle Bin with it, and Original can show it. A JPEG you’ve already rated or edited stays a photo of its own.";
 const SIDECARS_ON: &str = "Each photo remembers its own edits in a small file beside it, such as IMG_0412.CR3.negs, which travels with the folder. A photo you haven’t edited starts with the film and paper above, default Prep and Lab settings and no border; the Image Size and output colour stay.";
 const SIDECARS_OFF: &str = "Ratings and edits won’t be saved. Reopening a photo starts from the defaults.";
+const LIBRARY_ON: &str = "Import photographs from several folders and browse them together. Turn off to open one folder at a time.";
+const LIBRARY_OFF: &str = "Negs opens one folder at a time. The photographs you imported are remembered for when you turn this on again.";
 const LIGHTROOM_CLOUD: &str = "Open in Lightroom sends full-size 16-bit TIFFs. Each is deleted once Lightroom has copied it into its library, or after a week.";
 const LIGHTROOM_CLASSIC: &str = "Lightroom Classic adds the TIFFs in “Negs for Lightroom” in Pictures where they are, so Negs never deletes them. Delete them only once Classic no longer needs them.";
 
@@ -114,6 +120,10 @@ const LIGHTROOM_CLASSIC: &str = "Lightroom Classic adds the TIFFs in “Negs for
 pub fn rows(tab: Tab) -> Vec<Row> {
     match tab {
         Tab::Photographs => vec![
+            Row::Section("Library"),
+            Row::Tick("Use the Library", Tick::Library),
+            Row::Hint(Hint::LibraryBusy),
+            Row::Hint(Hint::Library),
             Row::Section("New photographs"),
             Row::List("Film", List::NewFilm),
             Row::List("Paper", List::NewPaper),
@@ -190,6 +200,7 @@ pub fn ticked(model: &negs_app::model::Model, tick: Tick) -> bool {
         Tick::MatchNew => prefs.match_new_photos,
         Tick::NegsBuilt => prefs.show_negs_built_films,
         Tick::SeparateJpegs => prefs.library.separate_camera_jpegs,
+        Tick::Library => prefs.use_library,
         Tick::Sidecars => prefs.library.sidecars(),
         Tick::Previews => prefs.previews,
         Tick::LimitPreview => prefs.limits_preview(),
@@ -198,8 +209,10 @@ pub fn ticked(model: &negs_app::model::Model, tick: Tick) -> bool {
     }
 }
 
-pub fn set_tick(model: &mut negs_app::model::Model, tick: Tick, on: bool) {
+fn set_tick(app: &mut NegsApp, tick: Tick, on: bool, cx: &mut Context<NegsApp>) {
+    let model = &mut app.model;
     match tick {
+        Tick::Library => crate::library_view::switch(app, on, cx),
         Tick::MatchNew => model.set_match_new_photos(on),
         Tick::NegsBuilt => model.set_show_negs_built_films(on),
         Tick::SeparateJpegs => model.set_separate_camera_jpegs(on),
@@ -225,12 +238,14 @@ pub fn hint_text(model: &negs_app::model::Model, theme: ThemeName, hint: Hint) -
         Hint::Pairing if model.prefs.library.separate_camera_jpegs => SEPARATE_JPEGS,
         Hint::Pairing if cfg!(target_os = "windows") => PAIRED_JPEGS_WINDOWS,
         Hint::Pairing => PAIRED_JPEGS,
+        Hint::Library if model.prefs.use_library => LIBRARY_ON,
+        Hint::Library => LIBRARY_OFF,
         Hint::Sidecars if model.prefs.library.sidecars() => SIDECARS_ON,
         Hint::Sidecars => SIDECARS_OFF,
         Hint::Theme => theme_hint(theme),
         Hint::Lightroom(Kind::Cloud) => LIGHTROOM_CLOUD,
         Hint::Lightroom(Kind::Classic) => LIGHTROOM_CLASSIC,
-        Hint::AppDataBusy | Hint::DisplayProfile => "",
+        Hint::AppDataBusy | Hint::LibraryBusy | Hint::DisplayProfile => "",
     }
 }
 
@@ -575,7 +590,7 @@ impl SettingsView {
             Stop::Setting(i, part) => match rows(tab).get(i).copied() {
                 Some(Row::Tick(_, tick)) => {
                     let on = ticked(&self.app.read(cx).model, tick);
-                    self.change(cx, move |app, _| set_tick(&mut app.model, tick, !on));
+                    self.change(cx, move |app, cx| set_tick(app, tick, !on, cx));
                 }
                 Some(Row::List(_, list)) => {
                     if self.open == Some(list) {
@@ -654,6 +669,7 @@ impl SettingsView {
         let (paper, label, dim, line) = (theme.paper, theme.label, theme.dim, theme.line);
         let (value_font, value_size) = theme.serif_spec(14.5, 400.0, false);
         let app_data_wait = app.app_data_busy().then_some("Wait for the current save or export to finish before removing app data.");
+        let library_wait = !crate::library_view::can_switch(app);
         let shown_kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| self.lightroom_shown(&kinds, *k)).collect();
         let mut page = div().relative().flex().flex_col().flex_none().w(px(WIDTH));
         let mut in_section = false;
@@ -661,6 +677,7 @@ impl SettingsView {
             let shown = match row {
                 Row::Section("Lightroom") => !shown_kinds.is_empty(),
                 Row::Hint(Hint::AppDataBusy) => app_data_wait.is_some(),
+                Row::Hint(Hint::LibraryBusy) => library_wait,
                 Row::Lightroom(k) | Row::Hint(Hint::Lightroom(k)) => shown_kinds.contains(&k),
                 _ => true,
             };
@@ -673,10 +690,11 @@ impl SettingsView {
                     in_section = true;
                     head
                 }
-                Row::Hint(Hint::AppDataBusy) => {
+                Row::Hint(h @ (Hint::AppDataBusy | Hint::LibraryBusy)) => {
                     // A reason, in `label` (`HintText(reason:)`).
                     let (font, size_) = theme.serif_spec(13.0, 400.0, true);
-                    div().w_full().px(px(GUTTER)).pb(px(7.0)).font(font).text_size(px(size_)).line_height(px(13.5)).text_color(label).child(app_data_wait.unwrap_or_default()).into_any_element()
+                    let reason = if h == Hint::LibraryBusy { "Finish the current import, move or crop first." } else { app_data_wait.unwrap_or_default() };
+                    div().w_full().px(px(GUTTER)).pb(px(7.0)).font(font).text_size(px(size_)).line_height(px(13.5)).text_color(label).child(reason).into_any_element()
                 }
                 Row::Hint(Hint::DisplayProfile) => {
                     let profile = &app.canvas.display_profile;
@@ -710,6 +728,16 @@ impl SettingsView {
                         ),
                     )
                 }
+                Row::Tick(title, Tick::Library) if library_wait => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(ROW_HEIGHT))
+                    .px(px(GUTTER))
+                    .opacity(negs_app::theme::DISABLED_OPACITY)
+                    .child(row_label(title, false, &theme).flex_1())
+                    .child(render_tick_box(format!("settings-box-{i}").into(), ticked(model, Tick::Library), false, &theme, cx, |_: &mut SettingsView, _, _, _| {}))
+                    .into_any_element(),
                 Row::Tick(title, tick) => {
                     let on = ticked(model, tick);
                     let group: SharedString = format!("settings-tick-{i}").into();
@@ -725,7 +753,7 @@ impl SettingsView {
                         .cursor_pointer()
                         .child(row_label(title, false, &theme).flex_1().group_hover(group, move |s| s.text_color(paper)))
                         .child(render_tick_box(format!("settings-box-{i}").into(), on, false, &theme, cx, |_: &mut SettingsView, _, _, _| {}))
-                        .on_click(cx.listener(move |view, _, _w, cx| view.change(cx, move |app, _| set_tick(&mut app.model, tick, !on)))))
+                        .on_click(cx.listener(move |view, _, _w, cx| view.change(cx, move |app, cx| set_tick(app, tick, !on, cx)))))
                 }
                 Row::List(title, List::NewPaper) if model.new_photos_without_film() => div()
                     .flex()
@@ -1291,7 +1319,7 @@ mod tests {
     #[test]
     fn the_pages_hold_the_windows_apps_sections() {
         let sections = |tab| rows(tab).into_iter().filter_map(|r| if let Row::Section(s) = r { Some(s) } else { None }).collect::<Vec<_>>();
-        assert_eq!(sections(Tab::Photographs), ["New photographs", "Films", "RAW + JPEG", "Edits"]);
+        assert_eq!(sections(Tab::Photographs), ["Library", "New photographs", "Films", "RAW + JPEG", "Edits"]);
         assert_eq!(sections(Tab::Speed), ["Previews", "Export"]);
         assert_eq!(sections(Tab::Upkeep), ["Updates", "Thumbnails", "Lightroom", "App data"]);
         assert_eq!(sections(Tab::Look), ["Theme", "Viewer"]);

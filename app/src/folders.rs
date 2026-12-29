@@ -433,7 +433,9 @@ pub fn text_width(window: &Window, text: &str, font: gpui::Font, size: f32) -> f
 }
 
 /// The panel's top: under the title bar and the column's tabs.
-const TOP: f64 = (crate::titlebar::TITLEBAR_HEIGHT + crate::library_view::TABS) as f64;
+fn top(app: &NegsApp) -> f64 {
+    (crate::titlebar::TITLEBAR_HEIGHT + crate::library_view::tabs_height(app)) as f64
+}
 
 /// The chevron: pointing right, or down when open.
 fn chevron(open: bool, color: gpui::Hsla) -> impl IntoElement {
@@ -565,7 +567,7 @@ fn pencil(plain: bool, accent: gpui::Hsla) -> impl IntoElement {
 pub fn bounds_at(app: &NegsApp, x: f64) -> Option<(f64, f64)> {
     let left = app.grid.left();
     let height = app.folders.viewport;
-    (showing(app) && app.grid.covers() && x >= 0.0 && x < left - 4.0).then(|| (TOP, TOP + height))
+    (showing(app) && app.grid.covers() && x >= 0.0 && x < left - 4.0).then(|| (top(app), top(app) + height))
 }
 
 /// The folder row at a point in the window.

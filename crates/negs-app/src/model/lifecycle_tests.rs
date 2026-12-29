@@ -2870,6 +2870,52 @@ lifecycle_test! {
 }
 
 lifecycle_test! {
+    /// Settings › Use the Library off: the selected photograph shows in its
+    /// own folder, with what the Library saved beside it.
+    fn leaving_the_library_opens_the_selected_photographs_folder() {
+        use negs_library::{Filter, Item, Library, RatingFilter};
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = crate::session::settings_dir().join("leaving");
+        std::fs::create_dir_all(dir.join("second")).unwrap();
+        let [a, b, beside] = ["a.png", "second/b.png", "second/c.png"].map(|n| dir.join(n));
+        let small = image::open(&h.photo).unwrap().resize_exact(120, 80, image::imageops::FilterType::Triangle);
+        for path in [&a, &b, &beside] {
+            small.save(path).unwrap();
+        }
+        let m = h.model();
+        m.shelf.enabled = true;
+        let photos: std::collections::BTreeSet<_> = [a.clone(), b.clone()].into();
+        let library = Library::from_photos(photos.clone(), m.library_config().unwrap()).unwrap();
+        h.edit(|m| {
+            m.open_imports(library);
+            m.shelf.selection.select(&Item::photo(&b));
+            m.library_key(super::library_map::LibraryKey::Rate(4));
+            m.set_library_filter(Filter { rating: RatingFilter::AtLeast(4), ..Default::default() });
+            assert_eq!(m.leave_imports(), Ok(true));
+            assert!(!m.browsing_imports() && m.shelf.in_grid);
+        });
+        h.idle();
+        let m = h.model();
+        assert_eq!(m.source.as_ref(), Some(&b));
+        assert_eq!(m.shown_items(), [Item::photo(&b), Item::photo(&beside)], "the whole folder, unfiltered");
+        assert_eq!(m.shelf.library.as_ref().unwrap().summary(&Item::photo(&b)).rating, 4);
+        // With its file gone there is nothing to show.
+        let library = Library::from_photos(photos, m.library_config().unwrap()).unwrap();
+        h.edit(|m| {
+            m.open_imports(library);
+            m.shelf.selection.select(&Item::photo(&a));
+        });
+        std::fs::remove_file(&a).unwrap();
+        h.edit(|m| {
+            assert_eq!(m.leave_imports(), Ok(false));
+            assert!(m.shelf.library.is_none() && m.source.is_none() && !m.shelf.in_grid);
+        });
+        h.idle();
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
     fn the_grid_sorts_and_searches_by_what_the_files_say() {
         use negs_library::{Filter, Item, Library, Order};
         let Some(mut h) = Harness::start(harness::prefs(false)) else { return };

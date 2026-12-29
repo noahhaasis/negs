@@ -321,6 +321,8 @@ pub struct Preferences {
     pub app_theme: String,
     pub import_options: crate::transfer::Options,
     pub library_resume: Option<LibraryResume>,
+    /// Settings › Use the Library. Off, Negs opens one folder at a time.
+    pub use_library: bool,
     /// The library's: its filter, Copy Edits…'s groups, Advance After
     /// Rating, New photographs' film and paper, under the Mac's keys.
     #[serde(flatten)]
@@ -439,6 +441,7 @@ impl Default for Preferences {
             app_theme: String::new(),
             import_options: Default::default(),
             library_resume: None,
+            use_library: true,
             library: Default::default(),
             fotufilm_films: "all".into(),
             show_negs_built_films: false,
@@ -853,6 +856,7 @@ mod tests {
         assert_eq!(back.import_options.template, "{date}-{seq}");
         assert!(back.import_options.copy);
         assert_eq!(back.library_resume.unwrap().folders.len(), 2);
+        assert!(serde_json::from_str::<Preferences>("{}").unwrap().use_library, "on until it's turned off");
     }
 
     #[test]

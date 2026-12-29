@@ -342,6 +342,7 @@ pub struct NegsApp {
     /// The Lightroom kinds File lists.
     menu_lightroom: Vec<negs_app::lightroom::Kind>,
     menu_recent: Vec<PathBuf>,
+    menu_library: bool,
     pub settings_window: Option<gpui::WindowHandle<settings_window::SettingsView>>,
     /// The library's context or filter menu, when open.
     pub menu: Option<MenuState>,
@@ -577,6 +578,7 @@ impl NegsApp {
             resume_offer: false,
             menu_lightroom: Vec::new(),
             menu_recent: Vec::new(),
+            menu_library: true,
             menu: None,
             alerts: alert::Alerts::default(),
             welcome: None,
@@ -705,8 +707,10 @@ impl NegsApp {
         // File's Lightroom items follow what's installed.
         // File's Lightroom items and Open Recent follow the model.
         let kinds = self.model.lightroom_kinds();
-        if kinds != self.menu_lightroom || self.model.prefs.recent_files != self.menu_recent {
-            cx.set_menus(menus(&kinds, &self.model.prefs.recent_files));
+        let library = self.model.prefs.use_library;
+        if kinds != self.menu_lightroom || self.model.prefs.recent_files != self.menu_recent || library != self.menu_library {
+            cx.set_menus(menus(&kinds, &self.model.prefs.recent_files, library));
+            self.menu_library = library;
             self.menu_lightroom = kinds;
             self.menu_recent = self.model.prefs.recent_files.clone();
         }
@@ -1629,7 +1633,7 @@ impl gpui::Render for NegsApp {
         // Under the open grid the photograph view isn't drawn (its size is
         // kept, so the strip under it stays laid out for the fold).
         let covered = self.grid.covers();
-        let home = self.model.source.is_none() && !covered;
+        let home = library_view::at_home(self);
         self.canvas.hide_photo = self.grid.flight.as_ref().is_some_and(|f| f.canvas_flyer.is_some());
         compare_view::sync(self);
         let canvas_el = if covered {
@@ -2520,12 +2524,12 @@ fn bind_shortcuts(cx: &mut App) {
 }
 
 fn install_menus(cx: &mut App) {
-    cx.set_menus(menus(&[], &[]));
+    cx.set_menus(menus(&[], &[], true));
 }
 
 /// The menus: the Mac's menu bar, and the in-window menu bar elsewhere
 /// (`menu_bar.rs`), in the Windows app's order (`build_menu`).
-fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Menu> {
+fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf], library: bool) -> Vec<Menu> {
     let mac = cfg!(target_os = "macos");
     let trash = if mac { "Move to Trash…" } else if cfg!(target_os = "windows") { "&Move to Recycle Bin…" } else { "&Move to Trash…" };
     let recent_actions: [Box<dyn gpui::Action>; 10] = [Box::new(Recent0), Box::new(Recent1), Box::new(Recent2), Box::new(Recent3), Box::new(Recent4), Box::new(Recent5), Box::new(Recent6), Box::new(Recent7), Box::new(Recent8), Box::new(Recent9)];
@@ -2670,7 +2674,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::action("I&nspector", ToggleInspector),
             MenuItem::action("&Image Only", ToggleImageOnly),
             MenuItem::action("F&ull Screen", ToggleFullScreen),
-            MenuItem::action("&Library", ToggleGrid),
+            MenuItem::action(if library { "&Library" } else { "&Grid" }, ToggleGrid),
             MenuItem::submenu(Menu {
                 name: "Sort &By".into(),
                 disabled: false,

@@ -1,5 +1,16 @@
 # Library, ratings and the grid
 
+## With or without the Library
+
+**Settings › Photographs › Use the Library** is on at first. Turned off, Negs
+opens one folder at a time: the empty screen opens a photograph or a folder,
+the column beside the grid lists only the disks' folders, and there is no
+import. The grid, Loupe, sorting, filters, ratings and flags work the same.
+
+Turning it off shows the selected photograph in its own folder. No file is
+moved, and Negs remembers what was imported for when it's turned on again.
+The setting waits for an import, a move or a crop to finish.
+
 ## Import photographs
 
 Choose **Import…** in the Library sidebar, then **Choose Folders…** or

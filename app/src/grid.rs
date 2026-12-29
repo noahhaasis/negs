@@ -1677,7 +1677,11 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
             .on_mouse_up_out(MouseButton::Left, cx.listener(mouse_up))
             .on_scroll(cx.listener(scroll_wheel))
             .on_drop(cx.listener(|app, paths: &gpui::ExternalPaths, _, cx| {
-                crate::library_view::import(app, paths.paths().to_vec(), cx);
+                if app.model.prefs.use_library {
+                    crate::library_view::import(app, paths.paths().to_vec(), cx);
+                } else {
+                    app.open_dropped_paths(paths.paths(), cx);
+                }
             }))
             .child(masked)
             .children(lifted)

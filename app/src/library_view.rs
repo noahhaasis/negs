@@ -53,10 +53,56 @@ pub enum Side {
 /// folder opened on its own has a column if one was asked for.
 pub fn side(app: &NegsApp) -> Option<Side> {
     match app.library_view.tab {
+        _ if !app.model.prefs.use_library => app.model.prefs.folders_shown.then_some(Side::Folders),
         None if app.model.browsing_library() => Some(Side::Library),
         None => app.model.prefs.folders_shown.then_some(Side::Folders),
         tab => tab,
     }
+}
+
+/// How tall the column's tabs are: without the Library there are none.
+pub fn tabs_height(app: &NegsApp) -> f32 {
+    if app.model.prefs.use_library { TABS } else { 0. }
+}
+
+/// Nothing is open: the Library's column stands beside the empty screen.
+pub fn at_home(app: &NegsApp) -> bool {
+    app.model.prefs.use_library && app.model.source.is_none() && !app.grid.covers()
+}
+
+/// Whether Settings › Use the Library can change now.
+pub fn can_switch(app: &NegsApp) -> bool {
+    let (view, model) = (&app.library_view, &app.model);
+    model.ready && !view.busy && view.card.is_none() && !model.shelf.moving_files && !model.moving() && !model.cropping()
+}
+
+/// Settings › Use the Library. Off, what's on screen shows in its own folder;
+/// the list of imports stays as it is for when it's turned on again.
+pub fn switch(app: &mut NegsApp, on: bool, cx: &mut Context<NegsApp>) {
+    if app.model.prefs.use_library == on || !can_switch(app) {
+        return;
+    }
+    if !on && app.model.browsing_imports() {
+        remember(app);
+        match app.model.leave_imports() {
+            Ok(true) => {}
+            Ok(false) => app.grid.shown = false,
+            Err(error) => return app.tell(Alert::error(&error), cx),
+        }
+        app.library_view.loupe = Default::default();
+    }
+    app.model.prefs.use_library = on;
+    app.model.prefs.save();
+    app.library_view.tab = on.then_some(Side::Library);
+    app.library_view.saved = Imports::path().exists();
+    app.grid.list_dirty = true;
+    crate::grid::relayout_and_request(app);
+    // Back where it was left, unless a photograph is being edited.
+    if on && app.library_view.saved && (app.model.source.is_none() || app.grid.covers()) {
+        let resume = app.model.prefs.library_resume.clone().filter(|r| r.folder.is_none()).unwrap_or_default();
+        load_view(app, Change::Read, LibraryResume { grid: true, ..resume }, cx);
+    }
+    cx.notify();
 }
 
 /// How wide the column stands in a window this wide.
@@ -111,7 +157,7 @@ impl LibraryView {
 
     pub fn new(home: bool, prefs: &Preferences, focus: gpui::FocusHandle) -> Self {
         let saved = Imports::path().exists();
-        let resume = if home {
+        let resume = if home && prefs.use_library {
             match &prefs.library_resume {
                 Some(r) if r.grid || r.folder.is_none() && saved => Some(r.clone()),
                 None if saved => Some(LibraryResume { grid: true, ..Default::default() }),
@@ -143,6 +189,9 @@ impl LibraryView {
 }
 
 pub fn remember(app: &mut NegsApp) {
+    if !app.model.prefs.use_library {
+        return;
+    }
     let Some(lib) = app.model.shelf.library.as_ref() else { return };
     let grid = app.model.shelf.in_grid || app.model.source.is_none();
     let current = if grid { app.model.shelf.selection.current() } else { lib.open_item() };
@@ -203,7 +252,7 @@ pub fn prompt(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
 }
 
 pub fn import(app: &mut NegsApp, paths: Vec<PathBuf>, cx: &mut Context<NegsApp>) {
-    if !app.library_view.busy && app.model.ready && !app.model.cropping() {
+    if app.model.prefs.use_library && !app.library_view.busy && app.model.ready && !app.model.cropping() {
         crate::import_card::open(app, paths, cx);
     }
 }
@@ -591,7 +640,7 @@ pub fn find(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
 }
 
 pub fn can_find(app: &NegsApp) -> bool {
-    app.grid.covers() && app.model.shelf.library.is_some()
+    app.model.prefs.use_library && app.grid.covers() && app.model.shelf.library.is_some()
 }
 
 fn locate(old: PathBuf, cx: &mut Context<NegsApp>) {
@@ -1109,7 +1158,7 @@ fn star(t: &GpuiTheme, i: u8, color: gpui::Hsla, active: bool) -> AnyElement {
 
 /// Without a photograph or a grid the column stands on its own.
 pub fn home(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
-    if app.model.source.is_some() || app.grid.shown {
+    if !app.model.prefs.use_library || app.model.source.is_some() || app.grid.shown {
         return None;
     }
     let size = window.viewport_size();
@@ -1124,6 +1173,7 @@ pub fn column(app: &mut NegsApp, width: f64, height: f64, window: &mut Window, c
     let shown = side(app).unwrap_or(app.library_view.drawn);
     app.library_view.drawn = shown;
     let t = &app.theme;
+    let tabs_height = tabs_height(app);
     let mut tabs = div().h(px(TABS)).flex_shrink_0().flex().items_center().px(px(GUTTER)).gap(px(GUTTER));
     for (id, label, tip, tab) in
         [("side-library", "Library", "The photographs you imported", Side::Library), ("side-folders", "Folders", "The folders on your disks", Side::Folders)]
@@ -1150,7 +1200,7 @@ pub fn column(app: &mut NegsApp, width: f64, height: f64, window: &mut Window, c
         );
     }
     let (ground, line) = (t.panel, t.line);
-    let height = (height - TABS as f64).max(0.);
+    let height = (height - tabs_height as f64).max(0.);
     let list = match shown {
         Side::Library => library_side(app, width as f32, window, cx).into_any_element(),
         Side::Folders => crate::folders::render(app, width, height, window, cx),
@@ -1159,10 +1209,10 @@ pub fn column(app: &mut NegsApp, width: f64, height: f64, window: &mut Window, c
         .id("library-sidebar")
         .relative()
         .w(px(width as f32))
-        .h(px(height as f32 + TABS))
+        .h(px(height as f32 + tabs_height))
         .bg(ground)
         .occlude()
-        .child(tabs)
+        .children((tabs_height > 0.).then_some(tabs))
         .child(div().h(px(height as f32)).child(list))
         .child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(line))
         .child(div().absolute().top_0().bottom_0().right_0().w(px(1.)).bg(line))
