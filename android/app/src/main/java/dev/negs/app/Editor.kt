@@ -98,6 +98,31 @@ class Editor(app: Application) : AndroidViewModel(app) {
         advanced = on
         prefs.edit().putBoolean("advanced", on).apply()
     }
+
+    /** Copy a user-selected `.dcp` profile into app cache so the native engine reads it by path. */
+    fun chooseDcpProfile(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val dir = File(context.cacheDir, "dcp").apply { mkdirs() }
+                val rawName = displayName(uri)?.takeIf { it.isNotBlank() } ?: "profile.dcp"
+                val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val dest = File(dir, safeName)
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    dest.outputStream().use { input.copyTo(it) }
+                } ?: error("Couldn't read DCP profile")
+                val label = rawName.removeSuffix(".dcp").removeSuffix(".DCP")
+                withContext(Dispatchers.Main) {
+                    set("io.raw_color_profile.dcp_path", dest.absolutePath.json())
+                    set("io.raw_color_profile.dcp_name", label.json())
+                    set("io.raw_color_profile.mode", "dcp".json())
+                }
+            }.onFailure { e ->
+                withContext(Dispatchers.Main) {
+                    message = Message(e.message ?: tr("Couldn’t open the DCP profile."), error = true)
+                }
+            }
+        }
+    }
     /** The Stock tab's search. */
     var stockQuery by mutableStateOf("")
     /** The photograph's size as decoded, once the engine has read it. */

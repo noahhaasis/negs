@@ -951,6 +951,8 @@ pub fn option_title(option: &str) -> String {
         "multi_zone" => "Multi-Zone",
         "highlight_weighted" => "Highlight-Weighted",
         "as_shot" => "As Shot",
+        "natural" => "Natural Colour",
+        "dcp" => "DCP profile",
         "auto" => "Automatic",
         "daylight" => "Daylight",
         "tungsten" => "Tungsten",
@@ -1273,11 +1275,19 @@ pub const ASSUMED_SPACES: &[&str] = &["sRGB", "Display P3", "Adobe RGB (1998)", 
 /// Manual: the pipeline's own input colour space, as Negs 0.8 used it.
 pub const MANUAL_SPACES: &[&str] = &["sRGB", "Display P3", "Adobe RGB (1998)", "ProPhoto RGB", "ITU-R BT.2020", "ACES2065-1", "ACEScg"];
 pub const WHITE_BALANCE: &[&str] = &["as_shot", "daylight", "tungsten", "custom"];
+pub const RAW_COLOR_PROFILES: &[&str] = &["default", "natural", "dcp"];
+pub const RAW_COLOR_PROFILE_MODE: &str = "io.raw_color_profile.mode";
+pub const DCP_PATH: &str = "io.raw_color_profile.dcp_path";
+pub const DCP_NAME: &str = "io.raw_color_profile.dcp_name";
+pub const DCP_LOOK_TABLE: &str = "io.raw_color_profile.apply_look_table";
+pub const DCP_TONE_CURVE: &str = "io.raw_color_profile.apply_tone_curve";
 
 pub const NEGATIVE_EXPOSURE: Adjustment = slider("Negative exposure (EV)", "camera.exposure_compensation_ev", -5.0, 5.0, 0.1);
 pub const LENS_BLUR: Adjustment = slider("Lens blur (µm)", "camera.lens_blur_um", 0.0, 100.0, 0.1);
 pub const WB_TEMPERATURE: Adjustment = slider("Temperature (K)", "io.raw_white_balance.temperature", 1667.0, 25000.0, 1.0);
 pub const WB_TINT: Adjustment = slider("Tint", "io.raw_white_balance.tint", 0.01, 4.0, 0.01);
+pub const NATURAL_STRENGTH: Adjustment = slider("Refinement", "io.raw_color_profile.natural_strength", 0.0, 1.0, 0.01);
+pub const NATURAL_ROLLOFF: Adjustment = slider("Highlight roll-off", "io.raw_color_profile.highlight_rolloff", 0.0, 1.0, 0.01);
 
 /// Prep's controls (`prepToneControls` and the rest in `Inspector.swift`),
 /// applied to the scene before the film. Highlights keeps the recovered

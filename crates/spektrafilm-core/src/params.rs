@@ -803,6 +803,9 @@ pub struct IoParams {
     /// Input RAW development only; independent of scanner white correction.
     #[serde(default)]
     pub raw_white_balance: spektrafilm_io::RawWhiteBalance,
+    /// Optional RAW input colour profile (`Default`, `Natural`, or `Dcp`).
+    #[serde(default)]
+    pub raw_color_profile: spektrafilm_io::RawColorProfile,
     /// The RAW's embedded lens corrections. Off unless set: params from before
     /// it keep their geometry, so their crops stay where they were.
     #[serde(default)]
@@ -864,6 +867,7 @@ impl Default for IoParams {
     fn default() -> Self {
         Self {
             raw_white_balance: spektrafilm_io::RawWhiteBalance::default(),
+            raw_color_profile: spektrafilm_io::RawColorProfile::default(),
             lens_correction: spektrafilm_io::LensCorrection::default(),
             input_interpretation: spektrafilm_io::InputInterpretation::default(),
             input_color_space: "ProPhoto RGB".into(),

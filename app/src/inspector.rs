@@ -244,6 +244,7 @@ pub fn apply_model_effect(model: &mut Model, effect: Effect) -> Option<Effect> {
         Effect::ClearFlatField => model.clear_flat_field(),
         Effect::ChooseLens => model.toggle_lens_list(),
         Effect::LensOnlyHere(only) => model.set_lens_only_here(only),
+        Effect::ClearDcpProfile => model.clear_dcp_profile(),
         Effect::Negative(action) => match action {
             NegativeAction::FindAgain => model.redetect_negative_base(),
             NegativeAction::Pick(Pick::Base) => model.begin_negative_pick(Pick::Base),
@@ -282,7 +283,7 @@ pub fn apply_model_effect(model: &mut Model, effect: Effect) -> Option<Effect> {
         Effect::ResetLabColorKeys => model.reset_lab_color_keys(),
         Effect::ResetLabDensity => model.reset_lab_density(),
         Effect::ResetLabAllKeys => model.reset_lab_all_keys(),
-        dialog @ (Effect::ChooseLightFrame | Effect::ChooseBorderColor { .. }) => {
+        dialog @ (Effect::ChooseLightFrame | Effect::ChooseDcpProfile | Effect::ChooseBorderColor { .. }) => {
             return Some(dialog);
         }
     }
@@ -314,6 +315,26 @@ pub fn apply_effects(
                         if let Some(light) = paths.into_iter().next() {
                             let _ = this.update(cx, |app, cx| {
                                 app.model.choose_flat_field(&light);
+                                app.after_model_update(cx);
+                                cx.notify();
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
+            Effect::ChooseDcpProfile => {
+                let receiver = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(SharedString::from("Choose DCP Profile")),
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = receiver.await {
+                        if let Some(dcp) = paths.into_iter().next() {
+                            let _ = this.update(cx, |app, cx| {
+                                app.model.choose_dcp_profile(&dcp);
                                 app.after_model_update(cx);
                                 cx.notify();
                             });
@@ -646,7 +667,7 @@ fn focus_shape(row: &RowView) -> (bool, usize) {
             | Kind::BalancePrint(..),
         ) => (row.enabled, 0),
         Some(Kind::Actions(buttons)) => (false, buttons.len()),
-        Some(Kind::FlatField) => (false, 2),
+        Some(Kind::FlatField) | Some(Kind::DcpProfile) => (false, 2),
         Some(Kind::LensNote) => (false, usize::from(!row.title.is_empty())),
         Some(Kind::BorderStyles) => (false, options_for_row(row).len()),
         Some(Kind::ToneGraph) => (false, schema::TONE_CHANNEL_BUTTONS.len()),
@@ -657,7 +678,7 @@ fn focus_shape(row: &RowView) -> (bool, usize) {
 /// Whether a row's button `i` takes input, as its widget draws it.
 fn part_enabled(row: &RowView, i: usize) -> bool {
     match row.kind {
-        Some(Kind::FlatField) if i > 0 => row.buttons.get(i).copied().unwrap_or(false),
+        Some(Kind::FlatField) | Some(Kind::DcpProfile) if i > 0 => row.buttons.get(i).copied().unwrap_or(false),
         Some(Kind::ToneGraph) => row.enabled,
         Some(Kind::BorderStyles) => row.enabled && row.buttons.get(i).copied().unwrap_or(row.enabled),
         _ => row.buttons.get(i).copied().unwrap_or(row.enabled),
@@ -965,7 +986,7 @@ fn render_row_body(
         )
         .into_any_element(),
 
-        Kind::FlatField => render_flat_field_row(
+        Kind::FlatField | Kind::DcpProfile => render_flat_field_row(
             row,
             theme,
             window,
@@ -2640,6 +2661,7 @@ mod tests {
             Kind::LensAperture => "LensAperture",
             Kind::LensFocal => "LensFocal",
             Kind::LensNote => "LensNote",
+            Kind::DcpProfile => "DcpProfile",
             Kind::LabKeypad => "LabKeypad",
             Kind::LabStepper(..) => "LabStepper",
         }

@@ -863,4 +863,27 @@ window.NEGS_I18N.dict = {
     "相对匹配亮度的增减，以挡为单位。随胶片、相纸或预设改变匹配时，它会保留。",
   "Brightens or darkens the scene before the film, in stops. Unlike Negative exposure, the print doesn’t make up for it.":
     "在胶片之前提亮或压暗场景，以挡为单位。与负片曝光不同，放印不会将其补偿回来。",
+  "Loading…": "正在加载…",
+  "RAW Colour Profile": "RAW 色彩配置",
+  "Colour profile": "色彩配置",
+  "Refinement": "色彩优化",
+  "Highlight roll-off": "高光滚降",
+  "Choose .dcp profile…": "选择 .dcp 配置…",
+  "Choose an Adobe DNG Camera Profile (.dcp) to apply its matrices, HueSatMap and optional LookTable/tone curve before the film.":
+    "选择 Adobe DNG 相机配置文件 (.dcp)，在胶片之前应用其矩阵、HueSatMap 以及可选的 LookTable/色调曲线。",
+  "Apply LookTable": "应用 LookTable",
+  "Apply tone curve": "应用色调曲线",
+  "Camera default": "相机默认",
+  "Natural Colour": "Natural Colour",
+  "DCP profile": "DCP 配置",
+  "Colour rendering applied to the camera RAW before the film. Default keeps the camera matrix; Natural Colour adds dual-illuminant interpolation and perceptual OkLab refinement; DCP profile loads an Adobe DNG Camera Profile (.dcp).":
+    "在胶片之前应用于相机 RAW 的色彩渲染。默认保留相机矩阵；Natural Colour 增加双光源插值与感知 OkLab 优化；DCP 配置可加载 Adobe DNG 相机配置文件 (.dcp)。",
+  "Blends the Natural Colour perceptual gamut knee and skin/foliage/sky hue stabilization. 0 is neutral matrix output.":
+    "混合 Natural Colour 的感知色域压缩以及肤色/植被/天空色相稳定。0 为纯矩阵输出。",
+  "Optional hue-preserving highlight shoulder above middle grey. Keep at 0 for strict scene-linear film input.":
+    "可选的中灰以上保色相高光肩部。如需严格场景线性胶片输入请保持为 0。",
+  "Applies the creative 3D LookTable inside the selected .dcp profile when present.":
+    "如果所选 .dcp 配置包含创意 3D LookTable，则将其应用。",
+  "Applies the .dcp profile’s tone curve before the film. Off by default to avoid double contrast.":
+    "在胶片之前应用 .dcp 配置的色调曲线。默认关闭以避免双重反差。",
 };

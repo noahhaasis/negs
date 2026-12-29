@@ -91,7 +91,7 @@ fn write_dng(raw: &RawImage, analog_balance: Option<[f64; 3]>) -> TempFile {
 fn unsupported_tiny_dng_falls_through_to_rawler_with_orientation_intact() {
     let file = write_fixture();
     let options = raw::RawDecodeOptions::default();
-    let automatic = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Auto).unwrap();
+    let automatic = raw::decode_raw(&file.0, options.clone(), raw::RawDecoderPreference::Auto).unwrap();
     let portable = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Rawler).unwrap();
     assert_eq!(automatic.decoder, "rawler");
     assert_eq!(automatic.decoder_version, None);
@@ -600,6 +600,7 @@ fn deferred_wb_and_filter_cache_real_raw_special_cases() {
                             lens_correction: lens,
                             max_long_side,
                             defer_wb_adjustment: false,
+                            color_profile: Default::default(),
                         };
                         match decode_raw(&path, opts, pref) {
                             Ok(d) => refs.push(d),
@@ -630,6 +631,7 @@ fn deferred_wb_and_filter_cache_real_raw_special_cases() {
                                 lens_correction: lens,
                                 max_long_side,
                                 defer_wb_adjustment: true,
+                                color_profile: Default::default(),
                             };
                             let d = decode_raw(&path, opts, pref).unwrap();
                             bases.push(d.wb_base);
@@ -730,7 +732,7 @@ impl Drop for RawlerDecodedHook {
 fn a_raw_rawler_decodes_but_cannot_develop_develops_with_libraw() {
     let file = write_bayer_dng_fixture(false);
     let options = raw::RawDecodeOptions::default();
-    assert_eq!(raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Rawler).unwrap().decoder, "rawler");
+    assert_eq!(raw::decode_raw(&file.0, options.clone(), raw::RawDecoderPreference::Rawler).unwrap().decoder, "rawler");
 
     // rawler alone: the develop rejects the crop (it used to panic).
     let src = rawler::rawsource::RawSource::new(&file.0).unwrap();
@@ -740,8 +742,8 @@ fn a_raw_rawler_decodes_but_cannot_develop_develops_with_libraw() {
     assert!(error.contains("lies outside the active area"), "{error}");
 
     let _hook = RawlerDecodedHook::set(crop_past_the_width);
-    let fallback = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Rawler).unwrap();
-    let libraw = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::LibRawOnly).unwrap();
+    let fallback = raw::decode_raw(&file.0, options.clone(), raw::RawDecoderPreference::Rawler).unwrap();
+    let libraw = raw::decode_raw(&file.0, options.clone(), raw::RawDecoderPreference::LibRawOnly).unwrap();
     assert_eq!(fallback.decoder, libraw::NAME);
     assert_eq!(fallback.decoder_version, libraw.decoder_version);
     assert!(fallback.decoder_version.as_deref().is_some_and(|v| v.starts_with(libraw::VERSION_PREFIX)));
@@ -782,8 +784,8 @@ fn a_raw_whose_develop_panics_develops_with_libraw() {
 
     let _hook = RawlerDecodedHook::set(panics_in_develop);
     let options = raw::RawDecodeOptions::default();
-    let fallback = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::Rawler).unwrap();
-    let libraw = raw::decode_raw(&file.0, options, raw::RawDecoderPreference::LibRawOnly).unwrap();
+    let fallback = raw::decode_raw(&file.0, options.clone(), raw::RawDecoderPreference::Rawler).unwrap();
+    let libraw = raw::decode_raw(&file.0, options.clone(), raw::RawDecoderPreference::LibRawOnly).unwrap();
     assert_eq!(fallback.decoder, libraw::NAME);
     assert!(fallback.image.data == libraw.image.data);
 }

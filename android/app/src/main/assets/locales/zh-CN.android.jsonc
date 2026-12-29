@@ -166,4 +166,5 @@
   "35mm strips from Dmitry Makeev’s Konica VX 10 scan (CC BY-SA 4.0). Edge print in Barlow Condensed and wordmark in Instrument Serif (SIL OFL 1.1).":
     "35mm 底片条基于 Dmitry Makeev 的 Konica VX 10 扫描件（CC BY-SA 4.0）。边缘印字使用 Barlow Condensed，标识字使用 Instrument Serif（SIL OFL 1.1）。",
   "All photo processing happens locally on your device.": "所有照片处理均在你的设备本地完成。",
+  "Couldn’t open the DCP profile.": "无法打开 DCP 配置文件。",
 }

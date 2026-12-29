@@ -79,7 +79,20 @@ pub(crate) fn load_raw_path_kept(
     max_pixels: f64,
     mode: Mode,
 ) -> Result<KeptRawPath> {
+    load_raw_path_kept_with_profile(path, wb, lens, max_dim, max_pixels, mode, &crate::RawColorProfile::default())
+}
+
+pub(crate) fn load_raw_path_kept_with_profile(
+    path: &std::path::Path,
+    wb: RawWhiteBalance,
+    lens: crate::LensCorrection,
+    max_dim: u32,
+    max_pixels: f64,
+    mode: Mode,
+    color_profile: &crate::RawColorProfile,
+) -> Result<KeptRawPath> {
     wb.validate()?;
+    color_profile.validate()?;
     ensure!(max_pixels.is_finite() && max_pixels > 0.0, "bounded RAW requires a positive pixel cap");
     let open = || {
         rawler::rawsource::RawSource::new(path).with_context(|| format!("opening RAW file: {}", path.display()))
@@ -88,7 +101,7 @@ pub(crate) fn load_raw_path_kept(
     let unpacked = crate::unpack_raw(&src, crate::Unpacker::Rawler)?;
     // A LibRaw retry opens the file again: the develop releases it first.
     crate::develop_or_retry_with_libraw(src, unpacked, open, |src, raw, libraw| {
-        develop_kept(src, raw, libraw, wb, lens, max_dim, max_pixels, mode)
+        develop_kept(src, raw, libraw, wb, lens, max_dim, max_pixels, mode, color_profile)
     })
 }
 
@@ -103,6 +116,7 @@ fn develop_kept(
     max_dim: u32,
     max_pixels: f64,
     mode: Mode,
+    color_profile: &crate::RawColorProfile,
 ) -> Result<KeptRawPath> {
     let params = rawler::decoders::RawDecodeParams::default();
     let profile = crate::lens::read_profile_from(&src, libraw.is_some(), lens);
@@ -134,7 +148,7 @@ fn develop_kept(
         let full = (crop.d.w as u32, crop.d.h as u32);
         let target = kept_size(full.0, full.1, max_dim, max_pixels);
         let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            develop_bands_cfa(raw, wb, target, OUTPUT_BAND_ROWS, is_xtrans, &gain_maps)
+            develop_bands_cfa(raw, wb, target, OUTPUT_BAND_ROWS, is_xtrans, &gain_maps, color_profile)
         }))
         .map_err(|p| anyhow::anyhow!("bounded RAW develop panicked: {}", crate::panic_message(&p)))??;
         (image, full)
@@ -143,7 +157,7 @@ fn develop_kept(
         let full = (crop.d.w as u32, crop.d.h as u32);
         let target = kept_size(full.0, full.1, max_dim, max_pixels);
         let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            develop_bands_linear_rgb(raw, wb, target, OUTPUT_BAND_ROWS, &gain_maps)
+            develop_bands_linear_rgb(raw, wb, target, OUTPUT_BAND_ROWS, &gain_maps, color_profile)
         }))
         .map_err(|p| anyhow::anyhow!("bounded LinearRaw develop panicked: {}", crate::panic_message(&p)))??;
         (image, full)
@@ -153,7 +167,7 @@ fn develop_kept(
         } else {
             crate::XTransDemosaic::Markesteijn
         };
-        let image = crate::develop_decoded_with(raw, wb, xtrans, &gain_maps)?;
+        let image = crate::develop_decoded_with_profile(raw, wb, xtrans, &gain_maps, color_profile)?;
         let full = (image.width, image.height);
         let target = kept_size(full.0, full.1, max_dim, max_pixels);
         let image = if target == full { image } else { downsample_reference(&image, target) };
@@ -211,7 +225,21 @@ pub fn load_raw_bytes_kept(
     max_pixels: f64,
     mode: Mode,
 ) -> Result<KeptRaw> {
+    load_raw_bytes_kept_with_profile(bytes, wb, lens, max_dim, max_pixels, mode, &crate::RawColorProfile::default())
+}
+
+/// [`load_raw_bytes_kept`] with an explicit [`crate::RawColorProfile`].
+pub fn load_raw_bytes_kept_with_profile(
+    bytes: &[u8],
+    wb: RawWhiteBalance,
+    lens: crate::LensCorrection,
+    max_dim: u32,
+    max_pixels: f64,
+    mode: Mode,
+    color_profile: &crate::RawColorProfile,
+) -> Result<KeptRaw> {
     wb.validate()?;
+    color_profile.validate()?;
     ensure!(max_pixels.is_finite() && max_pixels > 0.0, "bounded RAW requires a positive pixel cap");
     let open = || Ok(rawler::rawsource::RawSource::new_from_slice(bytes));
     let src = open()?;
@@ -219,7 +247,7 @@ pub fn load_raw_bytes_kept(
     let unpacked = crate::unpack_raw(&src, crate::Unpacker::Rawler)?;
     let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
     crate::develop_or_retry_with_libraw(src, unpacked, open, |src, raw, libraw| {
-        develop_kept_bytes(src, raw, libraw, wb, lens, max_dim, max_pixels, mode, decode_ms)
+        develop_kept_bytes(src, raw, libraw, wb, lens, max_dim, max_pixels, mode, decode_ms, color_profile)
     })
 }
 
@@ -235,6 +263,7 @@ fn develop_kept_bytes(
     max_pixels: f64,
     mode: Mode,
     decode_ms: f64,
+    color_profile: &crate::RawColorProfile,
 ) -> Result<KeptRaw> {
     let params = rawler::decoders::RawDecodeParams::default();
     let profile = crate::lens::read_profile_from(&src, libraw.is_some(), lens);
@@ -265,7 +294,7 @@ fn develop_kept_bytes(
         let full = (crop.d.w as u32, crop.d.h as u32);
         let target = kept_size(full.0, full.1, max_dim, max_pixels);
         let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            develop_bands_cfa(raw, wb, target, OUTPUT_BAND_ROWS, is_xtrans, &gain_maps)
+            develop_bands_cfa(raw, wb, target, OUTPUT_BAND_ROWS, is_xtrans, &gain_maps, color_profile)
         })).map_err(|p| anyhow::anyhow!("bounded RAW develop panicked: {}", crate::panic_message(&p)))??;
         (image, full)
     } else {
@@ -274,7 +303,7 @@ fn develop_kept_bytes(
         } else {
             crate::XTransDemosaic::Markesteijn
         };
-        let image = crate::develop_decoded_with(raw, wb, xtrans, &gain_maps)?;
+        let image = crate::develop_decoded_with_profile(raw, wb, xtrans, &gain_maps, color_profile)?;
         let full = (image.width, image.height);
         let target = kept_size(full.0, full.1, max_dim, max_pixels);
         let image = if target == full { image } else { downsample_reference(&image, target) };
@@ -358,6 +387,7 @@ fn develop_bands_linear_rgb(
     target: (u32, u32),
     band_rows: usize,
     gain_maps: &[crate::gain_map::GainMap],
+    color_profile: &crate::RawColorProfile,
 ) -> Result<ImageBuf> {
     let crop = linear_rgb_geometry(&raw)?;
     let active = crate::gain_map::active_rect(&raw);
@@ -403,8 +433,7 @@ fn develop_bands_linear_rgb(
         });
         let pixels: Vec<[f32; 3]> = flat.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
         drop(flat);
-        let mut rgb = crate::calibrate(&raw, Intermediate::ThreeColor(Color2D::new_with(pixels, bw, bh)));
-        white_balance::finish(&mut rgb, wb, false)?;
+        let rgb = crate::raw_profile::develop_color(&raw, Intermediate::ThreeColor(Color2D::new_with(pixels, bw, bh)), wb, false, color_profile)?;
         let image = crate::intermediate_to_image_buf(rgb);
         let shifted_rows: Spans = rows[first..end].iter().map(|(y, w)| (crop.p.y + y - start_y, w.clone())).collect();
         reduce_rows(&image, 0, 0, &columns, &shifted_rows, &mut output.data[first * target.0 as usize * 3..end * target.0 as usize * 3]);
@@ -494,7 +523,7 @@ pub(crate) fn downsample_reference(image: &ImageBuf, target: (u32, u32)) -> Imag
 
 #[cfg(test)]
 fn develop_bands(raw: RawImage, wb: RawWhiteBalance, target: (u32, u32), band_rows: usize) -> Result<ImageBuf> {
-    develop_bands_cfa(raw, wb, target, band_rows, false, &[])
+    develop_bands_cfa(raw, wb, target, band_rows, false, &[], &crate::RawColorProfile::default())
 }
 
 fn develop_bands_cfa(
@@ -504,6 +533,7 @@ fn develop_bands_cfa(
     band_rows: usize,
     allow_xtrans: bool,
     gain_maps: &[crate::gain_map::GainMap],
+    color_profile: &crate::RawColorProfile,
 ) -> Result<ImageBuf> {
     let (active, crop, is_xtrans) = if allow_xtrans {
         cfa_geometry(&raw)?
@@ -564,8 +594,7 @@ fn develop_bands_cfa(
         if !gain_maps.is_empty() {
             crate::gain_map::apply_cfa_post_demosaic(gain_maps, &mut rgb, active.p.x, start_y, active);
         }
-        let mut rgb = crate::calibrate(&raw, Intermediate::ThreeColor(rgb));
-        white_balance::finish(&mut rgb, wb, false)?;
+        let rgb = crate::raw_profile::develop_color(&raw, Intermediate::ThreeColor(rgb), wb, false, color_profile)?;
         let image = crate::intermediate_to_image_buf(rgb);
         // Coordinates below are relative to the cropped image's source rows.
         let shifted_rows: Spans = rows[first..end].iter().map(|(y, w)| (crop.p.y + y - start_y, w.clone())).collect();
@@ -614,6 +643,7 @@ pub struct BayerSensor {
     active: Rect,
     crop: Rect,
     wb: RawWhiteBalance,
+    color_profile: crate::RawColorProfile,
     black: [f32; 4],
     white: [f32; 4],
     orientation: u16,
@@ -628,19 +658,25 @@ impl BayerSensor {
     /// compact sensor, or `Ok(None)` when the caller should use the standard
     /// full-frame RAW decoder (e.g. linear DNG, monochrome, or smaller files).
     pub fn try_open(bytes: &[u8], wb: RawWhiteBalance, min_pixels: usize) -> Result<Option<Self>> {
+        Self::try_open_with_profile(bytes, wb, &crate::RawColorProfile::default(), min_pixels)
+    }
+
+    pub fn try_open_with_profile(bytes: &[u8], wb: RawWhiteBalance, color_profile: &crate::RawColorProfile, min_pixels: usize) -> Result<Option<Self>> {
         wb.validate()?;
+        color_profile.validate()?;
         let src = rawler::rawsource::RawSource::new_from_slice(bytes);
         let params = Default::default();
         let raw = rawler::decode(&src, &params).map_err(|e| anyhow::anyhow!("RAW decode failed: {e:?}"))?;
         let orientation = crate::raw_exif_orientation(&src, &params);
         let gain_maps = crate::gain_map::read_from(&src);
         drop(src);
-        compact_or_full_frame(|| Self::from_decoded(raw, wb, min_pixels, orientation, gain_maps))
+        compact_or_full_frame(|| Self::from_decoded(raw, wb, color_profile.clone(), min_pixels, orientation, gain_maps))
     }
 
     fn from_decoded(
         mut raw: RawImage,
         wb: RawWhiteBalance,
+        color_profile: crate::RawColorProfile,
         min_pixels: usize,
         orientation: u16,
         gain_maps: Vec<crate::gain_map::GainMap>,
@@ -664,7 +700,7 @@ impl BayerSensor {
         let black = raw.blacklevel.as_bayer_array();
         let white = raw.whitelevel.as_bayer_array();
         let highlights = crate::highlights::Highlights::new(&raw, wb, &gain_maps);
-        Ok(Some(Self { raw, active, crop, wb, black, white, orientation, is_xtrans, gain_maps, highlights }))
+        Ok(Some(Self { raw, active, crop, wb, color_profile, black, white, orientation, is_xtrans, gain_maps, highlights }))
     }
 
     pub fn is_xtrans(&self) -> bool {
@@ -743,8 +779,7 @@ impl BayerSensor {
         if !self.gain_maps.is_empty() {
             crate::gain_map::apply_cfa_post_demosaic(&self.gain_maps, &mut rgb, start_x, start_y, self.active);
         }
-        let mut rgb = crate::calibrate(&self.raw, Intermediate::ThreeColor(rgb));
-        white_balance::finish(&mut rgb, self.wb, false)?;
+        let rgb = crate::raw_profile::develop_color(&self.raw, Intermediate::ThreeColor(rgb), self.wb, false, &self.color_profile)?;
         let band = crate::intermediate_to_image_buf(rgb);
         let bw = band.width as usize;
 
@@ -830,8 +865,7 @@ impl BayerSensor {
             if !self.gain_maps.is_empty() {
                 crate::gain_map::apply_cfa_post_demosaic(&self.gain_maps, &mut rgb, self.active.p.x, start_y, self.active);
             }
-            let mut rgb = crate::calibrate(&self.raw, Intermediate::ThreeColor(rgb));
-            white_balance::finish(&mut rgb, self.wb, false)?;
+            let rgb = crate::raw_profile::develop_color(&self.raw, Intermediate::ThreeColor(rgb), self.wb, false, &self.color_profile)?;
             let image = crate::intermediate_to_image_buf(rgb);
             let shifted_rows: Spans = rows[first..end].iter().map(|(y, w)| (self.crop.p.y + y - start_y, w.clone())).collect();
             reduce_rows(
@@ -881,6 +915,7 @@ enum CompactRawKind {
         active: Rect,
         crop: Rect,
         wb: RawWhiteBalance,
+        color_profile: crate::RawColorProfile,
         black: Vec<f32>,
         white: Vec<f32>,
         orientation: u16,
@@ -897,9 +932,20 @@ impl CompactRawSensor {
         lens: crate::LensCorrection,
         min_pixels: usize,
     ) -> Result<Option<Self>> {
+        Self::try_open_bytes_with_profile(bytes, wb, lens, &crate::RawColorProfile::default(), min_pixels)
+    }
+
+    pub fn try_open_bytes_with_profile(
+        bytes: &[u8],
+        wb: RawWhiteBalance,
+        lens: crate::LensCorrection,
+        color_profile: &crate::RawColorProfile,
+        min_pixels: usize,
+    ) -> Result<Option<Self>> {
         wb.validate()?;
+        color_profile.validate()?;
         let src = rawler::rawsource::RawSource::new_from_slice(bytes);
-        Self::try_open_source(&src, wb, lens, min_pixels)
+        Self::try_open_source(&src, wb, color_profile, lens, min_pixels)
     }
 
     /// Open directly from a file path (native), avoiding an extra full-file
@@ -911,29 +957,43 @@ impl CompactRawSensor {
         lens: crate::LensCorrection,
         min_pixels: usize,
     ) -> Result<Option<Self>> {
+        Self::try_open_path_with_profile(path, wb, &crate::RawColorProfile::default(), lens, min_pixels)
+    }
+
+    pub fn try_open_path_with_profile(
+        path: &std::path::Path,
+        wb: RawWhiteBalance,
+        color_profile: &crate::RawColorProfile,
+        lens: crate::LensCorrection,
+        min_pixels: usize,
+    ) -> Result<Option<Self>> {
         wb.validate()?;
+        color_profile.validate()?;
         let src = rawler::rawsource::RawSource::new(path)
             .with_context(|| format!("opening RAW file: {}", path.display()))?;
-        Self::try_open_source(&src, wb, lens, min_pixels)
+        Self::try_open_source(&src, wb, color_profile, lens, min_pixels)
     }
 
     fn try_open_source(
         src: &rawler::rawsource::RawSource,
         wb: RawWhiteBalance,
+        color_profile: &crate::RawColorProfile,
         lens: crate::LensCorrection,
         min_pixels: usize,
     ) -> Result<Option<Self>> {
         let (raw, libraw) = crate::unpack_raw(src, crate::Unpacker::Rawler)?;
         // On a panic the caller develops the whole frame, which retries
         // with LibRaw where the metadata is suspect.
-        compact_or_full_frame(|| Self::from_unpacked(src, raw, libraw, wb, lens, min_pixels))
+        compact_or_full_frame(|| Self::from_unpacked(src, raw, libraw, wb, color_profile.clone(), lens, min_pixels))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_unpacked(
         src: &rawler::rawsource::RawSource,
         mut raw: RawImage,
         libraw: crate::LibRawUnpack,
         wb: RawWhiteBalance,
+        color_profile: crate::RawColorProfile,
         lens: crate::LensCorrection,
         min_pixels: usize,
     ) -> Result<Option<Self>> {
@@ -981,6 +1041,7 @@ impl CompactRawSensor {
                         active,
                         crop,
                         wb,
+                        color_profile,
                         black,
                         white,
                         orientation,
@@ -1003,7 +1064,7 @@ impl CompactRawSensor {
             let highlights = crate::highlights::Highlights::new(&raw, wb, &gain_maps);
             let (lens, orientation, wb) = place(crop, &highlights);
             return Ok(Some(Self {
-                inner: CompactRawKind::LinearRgb { raw, active, crop, wb, black, white, orientation, gain_maps, highlights },
+                inner: CompactRawKind::LinearRgb { raw, active, crop, wb, color_profile, black, white, orientation, gain_maps, highlights },
                 decoder,
                 lens_support,
                 lens,
@@ -1114,7 +1175,7 @@ impl CompactRawSensor {
     fn extract_sensor_rect(&self, ux0: u32, uy0: u32, w: u32, h: u32) -> Result<ImageBuf> {
         match &self.inner {
             CompactRawKind::Cfa(s) => s.demosaic_upright_rect(ux0, uy0, w, h),
-            CompactRawKind::LinearRgb { raw, active, crop, wb, black, white, orientation, gain_maps, highlights } => {
+            CompactRawKind::LinearRgb { raw, active, crop, wb, color_profile, black, white, orientation, gain_maps, highlights } => {
                 let (full_w, full_h) = self.sensor_size();
                 let (full_w, full_h) = (full_w as usize, full_h as usize);
                 let (cw, ch) = (crop.d.w, crop.d.h);
@@ -1170,8 +1231,7 @@ impl CompactRawSensor {
                 });
                 let pixels: Vec<[f32; 3]> = flat.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
                 drop(flat);
-                let mut rgb = crate::calibrate(raw, Intermediate::ThreeColor(Color2D::new_with(pixels, tw, th)));
-                white_balance::finish(&mut rgb, *wb, false)?;
+                let rgb = crate::raw_profile::develop_color(raw, Intermediate::ThreeColor(Color2D::new_with(pixels, tw, th)), *wb, false, color_profile)?;
                 Ok(crate::intermediate_to_image_buf(rgb))
             }
         }

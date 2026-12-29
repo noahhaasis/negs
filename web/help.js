@@ -12,6 +12,11 @@ export const PATHS = {
   "io.raw_white_balance.mode": "How the RAW’s colours are balanced before the film. As Shot uses the camera’s setting; Daylight and Tungsten balance for that light; Custom sets temperature and tint. Presets set it too, as they do in the Python app.",
   "io.raw_white_balance.temperature": "The colour of the light to balance for, in kelvin. Lower makes the photograph cooler, higher warmer; 6504 K is Daylight.",
   "io.raw_white_balance.tint": "1 is neutral. Higher is greener, lower more magenta.",
+  "io.raw_color_profile.mode": "Colour rendering applied to the camera RAW before the film. Default keeps the camera matrix; Natural Colour adds dual-illuminant interpolation and perceptual OkLab refinement; DCP profile loads an Adobe DNG Camera Profile (.dcp).",
+  "io.raw_color_profile.natural_strength": "Blends the Natural Colour perceptual gamut knee and skin/foliage/sky hue stabilization. 0 is neutral matrix output.",
+  "io.raw_color_profile.highlight_rolloff": "Optional hue-preserving highlight shoulder above middle grey. Keep at 0 for strict scene-linear film input.",
+  "io.raw_color_profile.apply_look_table": "Applies the creative 3D LookTable inside the selected .dcp profile when present.",
+  "io.raw_color_profile.apply_tone_curve": "Applies the .dcp profile’s tone curve before the film. Off by default to avoid double contrast.",
   "camera.auto_exposure_method": "Which part of the photograph the meter reads. Average and Median read the whole frame; Center-Weighted, Partial and Multi-Zone favour the centre; Matrix weighs a 5 × 5 grid; Highlight-Weighted favours bright areas, to keep them from clipping.",
 
   // Prep: tone, colour, detail. Applied to the scene before the film.

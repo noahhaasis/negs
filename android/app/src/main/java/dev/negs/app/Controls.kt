@@ -34,6 +34,7 @@ data class Toggle(
     override val label: String,
     val path: String,
     override val whenPath: String? = null,
+    override val whenValue: String? = null,
     override val help: String? = null,
 ) : Control
 
@@ -58,7 +59,13 @@ data class ExposureOffset(override val label: String) : Control
 data class MatchNote(override val label: String) : Control
 
 /** A command rather than a value: the editor runs [action]. */
-data class Action(override val label: String, val action: String, override val help: String? = null) : Control
+data class Action(
+    override val label: String,
+    val action: String,
+    override val whenPath: String? = null,
+    override val whenValue: String? = null,
+    override val help: String? = null,
+) : Control
 
 /**
  * One lane of a grain array that stays null until edited, so the film's
@@ -115,6 +122,7 @@ data class Section(
 object Controls {
     val METERING = listOf("average", "median", "center_weighted", "partial", "matrix", "multi_zone", "highlight_weighted")
     val RAW_WB_MODES = listOf("as_shot", "daylight", "tungsten", "custom")
+    val RAW_COLOR_PROFILES = listOf("default", "natural", "dcp")
     private val DIFFUSION_FILTERS = listOf("black_pro_mist", "glimmerglass", "pro_mist", "cinebloom")
 
     /** macOS ColorFilter.effect, under the catalog's names. */
@@ -147,6 +155,20 @@ object Controls {
             LensSwitch("Lens corrections",
                 help = "Corrects distortion, vignetting and colour fringing with the data the camera recorded for its lens.",
                 databaseHelp = "Corrects distortion, vignetting and colour fringing with the Lensfun database’s measurements of the {lens}."),
+        )),
+        Section("RAW Colour Profile", "Prep", raw = true, controls = listOf(
+            Choice("Colour profile", "io.raw_color_profile.mode", RAW_COLOR_PROFILES),
+            Slider("Refinement", "io.raw_color_profile.natural_strength", 0.0, 1.0, 0.01,
+                whenPath = "io.raw_color_profile.mode", whenValue = "natural"),
+            Slider("Highlight roll-off", "io.raw_color_profile.highlight_rolloff", 0.0, 1.0, 0.01,
+                whenPath = "io.raw_color_profile.mode", whenValue = "natural"),
+            Action("Choose .dcp profile…", "chooseDcp",
+                whenPath = "io.raw_color_profile.mode", whenValue = "dcp",
+                help = "Choose an Adobe DNG Camera Profile (.dcp) to apply its matrices, HueSatMap and optional LookTable/tone curve before the film."),
+            Toggle("Apply LookTable", "io.raw_color_profile.apply_look_table",
+                whenPath = "io.raw_color_profile.mode", whenValue = "dcp"),
+            Toggle("Apply tone curve", "io.raw_color_profile.apply_tone_curve",
+                whenPath = "io.raw_color_profile.mode", whenValue = "dcp"),
         )),
         Section("Brightness", "Prep", controls = listOf(
             MatchSwitch("Match camera brightness",
@@ -323,6 +345,7 @@ object Controls {
         "average" to "Average", "median" to "Median", "center_weighted" to "Center-Weighted", "partial" to "Partial",
         "matrix" to "Matrix", "multi_zone" to "Multi-Zone", "highlight_weighted" to "Highlight-Weighted",
         "as_shot" to "As Shot", "daylight" to "Daylight", "tungsten" to "Tungsten (2850 K)", "custom" to "Custom",
+        "default" to "Camera default", "natural" to "Natural Colour", "dcp" to "DCP profile",
         "black_pro_mist" to "Black Pro-Mist", "glimmerglass" to "Glimmerglass", "pro_mist" to "Pro-Mist", "cinebloom" to "CineBloom",
         "off" to "Off", "oklch" to "OKLCh", "oklrab" to "OKLrab", "cam16ucs" to "CAM16-UCS", "aces_rgc" to "ACES RGC", "xy" to "xy Chromaticity",
         "hanatos2025" to "Hanatos 2025", "arctic2026beta04" to "Arctic 2026 (Beta 04)", "mallett2019" to "Mallett 2019", "athanor2027" to "Athanor 2027",
