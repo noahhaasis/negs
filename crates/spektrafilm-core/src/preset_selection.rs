@@ -451,6 +451,7 @@ mod tests {
         let glare = "active blur percent roughness";
         // Grouped, but no file holds them.
         let unsaved = [
+            list("camera.full_spectrum", "active channel_swap filter ir_focus_shift_um ir_white_balance receiver"),
             list("enlarger", "c_filter_neutral lens_blur m_filter_neutral normalize_print_exposure y_filter_neutral"),
             list("film_render.glare", glare),
             list("film_render.grain", "monochrome"),

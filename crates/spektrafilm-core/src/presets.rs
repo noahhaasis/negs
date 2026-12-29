@@ -1006,7 +1006,8 @@ mod tests {
 
     /// Negs values a preset sets to Negs's default: Python's GUI has no such
     /// setting and renders with the same default.
-    const NEGS_DEFAULTS: [&str; 8] = [
+    const NEGS_DEFAULTS: [&str; 9] = [
+        "camera.full_spectrum",
         "film_render.grain.monochrome",
         "film_render.glare",
         "enlarger.normalize_print_exposure",
@@ -1941,6 +1942,8 @@ mod tests {
                 "io.raw_white_balance.mode" => "custom",
                 "camera.auto_exposure_method" => "matrix",
                 "camera.color_filter" => "hoya_y2",
+                "camera.full_spectrum.filter" => "ir_720",
+                "camera.full_spectrum.receiver" => "aerochrome_1443",
                 "camera.diffusion_filter.filter_family" | "enlarger.diffusion_filter.filter_family" => "cinebloom",
                 "enlarger.illuminant" => "D65",
                 "lab_scan.scanner" => "noritsu",
