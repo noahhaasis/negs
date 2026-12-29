@@ -1393,7 +1393,8 @@ impl NegsApp {
         if key == "escape"
             && (self.inspector.open_choice.is_some()
                 || self.inspector.open_tab_edits.is_some()
-                || self.inspector.open_color_picker.is_some())
+                || self.inspector.open_color_picker.is_some()
+                || self.inspector.open_pick_size.is_some())
         {
             self.inspector.close_popovers();
             cx.notify();
