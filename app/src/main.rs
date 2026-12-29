@@ -510,6 +510,7 @@ impl NegsApp {
             if !window.is_window_active() && this.close_menu() {
                 cx.notify();
             }
+            menu_bar::window_changed(this, window.is_window_active());
             // A key let go in another window never comes back: held keys end.
             if !window.is_window_active() {
                 if this.original_key.take().is_some() {
@@ -1755,6 +1756,8 @@ impl gpui::Render for NegsApp {
             // Any press hides the focus box; a control that had the keys gives them back.
             .capture_any_mouse_down(cx.listener(|this, _event: &gpui::MouseDownEvent, window, cx| {
                 let root = this.focus_handle.clone();
+                // Alt held for a click isn't for the menu bar.
+                this.alt.armed = false;
                 this.inspector.focus.mouse_down(&root, window, cx);
                 welcome::mouse_down(this, window, cx);
             }))
