@@ -16,10 +16,11 @@ enum class ExportFormat(val id: String, val label: String, val ext: String, val 
     }
 }
 
-enum class ExportColorSpace(val id: String, val label: String) {
+enum class ExportColorSpace(val id: String, val label: String, val requires16Bit: Boolean = false) {
     Srgb("sRGB", "sRGB"),
     DisplayP3("Display P3", "Display P3"),
-    AdobeRgb("Adobe RGB (1998)", "Adobe RGB");
+    AdobeRgb("Adobe RGB (1998)", "Adobe RGB"),
+    ProPhotoRgb("ProPhoto RGB", "ProPhoto", requires16Bit = true);
 
     companion object {
         fun of(id: String?): ExportColorSpace = entries.firstOrNull { it.id == id } ?: Srgb
@@ -34,10 +35,15 @@ data class ExportOptions(
     val colorSpace: ExportColorSpace = ExportColorSpace.Srgb,
     val copyMetadata: Boolean = true,
 ) {
-    fun effectiveBitDepth(): Int = when (format) {
-        ExportFormat.Jpeg -> 8
-        ExportFormat.Png, ExportFormat.Tiff -> if (bitDepth == 16) 16 else 8
+    fun effectiveBitDepth(): Int = when {
+        format == ExportFormat.Jpeg -> 8
+        colorSpace.requires16Bit -> 16
+        bitDepth == 16 -> 16
+        else -> 8
     }
+
+    fun effectiveColorSpace(): ExportColorSpace =
+        if (format == ExportFormat.Jpeg && colorSpace.requires16Bit) ExportColorSpace.DisplayP3 else colorSpace
 
     /**
      * Output dimensions after fitting the long edge to [longEdgePx], matching
@@ -61,7 +67,7 @@ data class ExportOptions(
     fun saveOptionsJson(): JsonObject = buildJsonObject {
         put("jpeg_quality", jpegQuality.coerceIn(1, 100))
         put("copy_metadata", copyMetadata)
-        put("color_space", colorSpace.id)
+        put("color_space", effectiveColorSpace().id)
         if (format != ExportFormat.Jpeg) put("bit_depth", effectiveBitDepth())
     }
 }

@@ -17,6 +17,7 @@ import dev.negs.app.CropRect
 import dev.negs.app.Crop
 import dev.negs.app.CropSession
 import dev.negs.app.CropSettings
+import dev.negs.app.PresentedBounds
 import dev.negs.app.Pt
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -150,9 +151,19 @@ fun DrawScope.drawPresented(
     val layout = if (border.shown(w, h)) BorderLayout.of(border, w, h, texture?.let { it.width to it.height }) else null
     val cw = layout?.width ?: w
     val ch = layout?.height ?: h
-    val fit = min(size.width / cw, size.height / ch)
-    val left = (size.width - cw * fit) / 2
-    val top = (size.height - ch * fit) / 2
+    val bounds = PresentedBounds.compute(
+        viewW = size.width.toDouble(),
+        viewH = size.height.toDouble(),
+        photoW = w.toDouble(),
+        photoH = h.toDouble(),
+        borderW = cw.toDouble(),
+        borderH = ch.toDouble(),
+        borderX = (layout?.x ?: 0).toDouble(),
+        borderY = (layout?.y ?: 0).toDouble(),
+    )
+    val fit = bounds.fit.toFloat()
+    val left = bounds.canvasLeft.toFloat()
+    val top = bounds.canvasTop.toFloat()
     val canvas = drawContext.canvas.nativeCanvas
     fun rect(x: Int, y: Int, rw: Int, rh: Int) = RectF(left + x * fit, top + y * fit, left + (x + rw) * fit, top + (y + rh) * fit)
     if (layout != null) {
@@ -160,7 +171,12 @@ fun DrawScope.drawPresented(
         layout.frame.let { canvas.drawRect(rect(it.x, it.y, it.width, it.height), fill(layout.mat)) }
         layout.line?.let { canvas.drawRect(rect(it.x, it.y, it.width, it.height), fill(layout.lineColor)) }
     }
-    val photo = rect(layout?.x ?: 0, layout?.y ?: 0, w, h)
+    val photo = RectF(
+        bounds.left.toFloat(),
+        bounds.top.toFloat(),
+        (bounds.left + bounds.width).toFloat(),
+        (bounds.top + bounds.height).toFloat(),
+    )
     val (shown, matrix) = Crop.displayMatrix(crop, rotation, bitmap.width, bitmap.height, editing = false, flip = flip)
     matrix.postScale(photo.width() / shown.first, photo.height() / shown.second)
     matrix.postTranslate(photo.left, photo.top)

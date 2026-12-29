@@ -10,6 +10,7 @@ import android.graphics.Matrix
 import android.net.Uri
 import android.os.Environment
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
@@ -25,6 +26,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -91,6 +93,54 @@ class Editor(app: Application) : AndroidViewModel(app) {
     var canRedo by mutableStateOf(false); private set
     var showHistogram by mutableStateOf(prefs.getBoolean("histogram", false)); private set
     var histogram by mutableStateOf<RgbHistogram?>(null); private set
+    var waveform by mutableStateOf<LumaWaveform?>(null); private set
+    var scopeMode by mutableStateOf(ScopeMode.Histogram); private set
+    var toneCurve by mutableStateOf<ToneCurveData?>(null); private set
+    var splitCompare by mutableStateOf(false); private set
+    var splitFraction by mutableStateOf(0.5f)
+    var undoLabel by mutableStateOf<String?>(null); private set
+    var redoLabel by mutableStateOf<String?>(null); private set
+    var engineStatsText by mutableStateOf<String?>(null); private set
+
+    // ---- Retouch (Heal + Dodge & Burn) -------------------------------------
+    var repairs by mutableStateOf<List<Repair>>(emptyList()); private set
+    var dodgeBurn by mutableStateOf<List<DodgeBurnAdjustment>>(emptyList()); private set
+    var retouchTool by mutableStateOf(RetouchTool.Heal)
+    var selectedRepairIndex by mutableStateOf<Int?>(null)
+    var selectedDbIndex by mutableStateOf<Int?>(null)
+    var healRadius by mutableStateOf(0.012)
+    var dbLight by mutableStateOf(DodgeBurnLight.Burn)
+    var dbKind by mutableStateOf(DodgeBurnKind.Brush)
+    var dbStops by mutableStateOf(0.5)
+    var dbRadius by mutableStateOf(0.06)
+    var dbSoftness by mutableStateOf(0.85)
+    var dbKeepEdges by mutableStateOf(false)
+    var dbErase by mutableStateOf(false)
+    var showDbMask by mutableStateOf(false); private set
+    var dbMaskBitmap by mutableStateOf<Bitmap?>(null); private set
+
+    // ---- Negative Scan -----------------------------------------------------
+    enum class NegativePickMode { Base, Neutral }
+    var negativeDetected by mutableStateOf<Boolean?>(null); private set
+    var negativePickMode by mutableStateOf<NegativePickMode?>(null)
+    var negativeCastStatus by mutableStateOf<String?>(null); private set
+    var detectedNegativeFrame by mutableStateOf<CropSettings?>(null); private set
+
+    // ---- Folder Library & Film Strip ---------------------------------------
+    val libraryDir: File = File(app.filesDir, "library").apply { mkdirs() }
+    var showLibrary by mutableStateOf(false)
+    var showCamera by mutableStateOf(false)
+    var cameraLastFile by mutableStateOf<File?>(null); private set
+    var cameraSessionShots by mutableStateOf(0); private set
+    var showFilmStrip by mutableStateOf(prefs.getBoolean("filmStrip", false)); private set
+    var libraryEntries by mutableStateOf<List<LibraryEntry>>(emptyList()); private set
+    var librarySort by mutableStateOf(LibrarySort.Name)
+    var libraryFilter by mutableStateOf(LibraryFilter())
+    var selectedLibraryKeys by mutableStateOf<Set<String>>(emptySet()); private set
+    var copiedEdits by mutableStateOf<CopiedEdits?>(null); private set
+    val libraryThumbnails = mutableStateMapOf<String, Bitmap>()
+    var recentPhotos by mutableStateOf<List<String>>(loadRecentPhotos()); private set
+    var importing by mutableStateOf(false); private set
     /** ⋮ › Show advanced controls, remembered across launches (web `advanced`). */
     var advanced by mutableStateOf(prefs.getBoolean("advanced", false)); private set
 
@@ -118,6 +168,13 @@ class Editor(app: Application) : AndroidViewModel(app) {
     private var openedExplicitly = false
     private var exportCancelFile: File? = null
     private var histogramJob: Job? = null
+    private var toneCurveJob: Job? = null
+    private var dbMaskJob: Job? = null
+    private var libraryThumbJob: Job? = null
+    private var importJob: Job? = null
+    private var originalLoadJob: Job? = null
+    private var originalRequestToken = 0L
+    private val libraryMutex = Mutex()
 
     private var generation = 0L
     private var dragging = false
@@ -154,6 +211,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
                     restoreSession(loaded)
                 }
                 launch { reloadPresets() }
+                launch { refreshLibrary() }
             } catch (e: Exception) {
                 Log.e(Engine.TAG, "startup failed", e)
                 startupError = e.message ?: e.toString()
@@ -168,11 +226,14 @@ class Editor(app: Application) : AndroidViewModel(app) {
 
     // ---- Undo / Redo & Session Persistence --------------------------------
 
-    private fun currentSnapshot() = EditSnapshot(edit, crop, rotation, flip, border, match)
+    private fun currentSnapshot(label: String? = null) =
+        EditSnapshot(edit, crop, rotation, flip, border, match, repairs, dodgeBurn, label)
 
     private fun syncUndoState() {
         canUndo = undoStack.canUndo
         canRedo = undoStack.canRedo
+        undoLabel = undoStack.undoLabel
+        redoLabel = undoStack.redoLabel
     }
 
     private fun commitDrag() {
@@ -185,11 +246,11 @@ class Editor(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private inline fun withUndo(mutate: () -> Unit) {
+    private inline fun withUndo(label: String? = null, mutate: () -> Unit) {
         commitDrag()
-        val before = currentSnapshot()
+        val before = currentSnapshot(label)
         mutate()
-        if (currentSnapshot() != before) {
+        if (currentSnapshot(label) != before) {
             undoStack.record(before)
             syncUndoState()
         }
@@ -213,16 +274,20 @@ class Editor(app: Application) : AndroidViewModel(app) {
         val editChanged = edit != snapshot.edit
         val cropChanged = crop != snapshot.crop
         val matchChanged = match != snapshot.match
+        val retouchChanged = repairs != snapshot.repairs || dodgeBurn != snapshot.dodgeBurn
         match = snapshot.match
         edit = snapshot.edit
         crop = snapshot.crop
         rotation = snapshot.rotation
         flip = snapshot.flip
         border = snapshot.border
+        repairs = snapshot.repairs
+        dodgeBurn = snapshot.dodgeBurn
         syncUndoState()
         // A restored match may be stale: the render loop solves it again.
-        if (editChanged || matchChanged) {
+        if (editChanged || matchChanged || retouchChanged) {
             changed()
+            if (showDbMask) refreshDbMask()
         } else {
             scheduleSaveSession()
             if (cropChanged) scheduleHistogram()
@@ -244,6 +309,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
             border = border,
             matchEnabled = match != null,
             matchOffset = exposureOffset(),
+            repairs = repairs,
+            dodgeBurn = dodgeBurn,
         )
     }
 
@@ -257,6 +324,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 runCatching { sessionStore.save(saved) }
                     .onFailure { Log.w(Engine.TAG, "session save: ${it.message}") }
             }
+            saveActiveSidecar()
         }
     }
 
@@ -298,6 +366,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
         rotation = Crop.turns(saved.rotation)
         flip = saved.flip
         border = saved.border
+        repairs = saved.repairs
+        dodgeBurn = saved.dodgeBurn
         match = if (saved.matchEnabled && saved.raw) Match() else null
         matchFailure = null
         referenceFor = null
@@ -332,12 +402,13 @@ class Editor(app: Application) : AndroidViewModel(app) {
         changed()
     }
 
-    fun set(path: String, value: JsonElement, interactive: Boolean = false) {
+    fun set(path: String, value: JsonElement, interactive: Boolean = false, label: String? = null) {
+        val actionLabel = label ?: path.substringAfterLast('.').replace('_', ' ').replaceFirstChar { it.uppercase() }
         if (interactive) {
-            if (dragBase == null) dragBase = currentSnapshot()
+            if (dragBase == null) dragBase = currentSnapshot(actionLabel)
             edit = edit.copy(params = edit.params.with(path, value))
         } else {
-            withUndo {
+            withUndo(actionLabel) {
                 edit = edit.copy(params = edit.params.with(path, value))
             }
         }
@@ -408,7 +479,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
             memory.initialViewportLongSide.toDouble()
         }
         val maxByPixels = floor(sqrt(memory.maxPreviewSourcePixels.toDouble() * long / short))
-        val cap = min(long, min(maxByPixels, memory.previewLongSide.toDouble()))
+        val previewCap = if (performanceMode) min(memory.previewLongSide, 1080).toDouble() else memory.previewLongSide.toDouble()
+        val cap = min(long, min(maxByPixels, previewCap))
         return fittedLong.roundToInt().coerceIn(min(MIN_INTERACTIVE_SIDE, cap.toInt().coerceAtLeast(1)), cap.toInt().coerceAtLeast(1))
     }
 
@@ -418,7 +490,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
      * EditorModel.chooseFilm).
      */
     fun chooseFilm(id: String) {
-        withUndo { edit = filmEdit(edit, id) }
+        withUndo(tr("Film stock")) { edit = filmEdit(edit, id) }
         changed()
     }
 
@@ -437,7 +509,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
     }
 
     fun choosePaper(id: String) {
-        withUndo { edit = paperEdit(edit, id) }
+        withUndo(tr("Paper")) { edit = paperEdit(edit, id) }
         changed()
     }
 
@@ -469,9 +541,14 @@ class Editor(app: Application) : AndroidViewModel(app) {
     fun resetAdjustments() {
         val catalog = catalog ?: return
         val scan = catalog.stock(edit.film)?.positive ?: false
-        withUndo {
+        withUndo(tr("Reset adjustments")) {
             edit = edit.copy(params = catalog.defaults.with("io.scan_film", scan.json()))
             match = newMatch()
+            repairs = emptyList()
+            dodgeBurn = emptyList()
+            selectedRepairIndex = null
+            selectedDbIndex = null
+            dbMaskBitmap = null
         }
         changed()
     }
@@ -481,7 +558,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
         if (session != null) {
             session.rotate(quarterTurns)
         } else {
-            withUndo { rotation = Crop.turns(rotation + quarterTurns) }
+            withUndo(tr("Rotate")) { rotation = Crop.turns(rotation + quarterTurns) }
             scheduleSaveSession()
         }
     }
@@ -491,7 +568,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
         if (session != null) {
             session.toggleFlip()
         } else {
-            withUndo { flip = !flip }
+            withUndo(tr("Flip")) { flip = !flip }
             scheduleSaveSession()
         }
     }
@@ -515,7 +592,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
     fun endCrop(apply: Boolean) {
         val session = cropSession ?: return
         if (apply) {
-            withUndo {
+            withUndo(tr("Crop")) {
                 crop = session.committed()
                 rotation = session.rotation
                 flip = session.flip
@@ -530,10 +607,10 @@ class Editor(app: Application) : AndroidViewModel(app) {
 
     fun updateBorder(interactive: Boolean = false, change: (BorderSettings) -> BorderSettings) {
         if (interactive) {
-            if (dragBase == null) dragBase = currentSnapshot()
+            if (dragBase == null) dragBase = currentSnapshot(tr("Border"))
             border = change(border)
         } else {
-            withUndo { border = change(border) }
+            withUndo(tr("Border")) { border = change(border) }
         }
         scheduleSaveSession()
     }
@@ -647,6 +724,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
         put("limit_preview", true)
         put("preview_path", previewPath.path)
         if (scale != null && scale < 1.0) put("interactive_scale", scale)
+        if (repairs.isNotEmpty()) put("repairs", repairs.toEngineJsonArray())
+        if (dodgeBurn.isNotEmpty()) put("dodge_burn", dodgeBurn.toEngineJsonArray())
     }
 
     /**
@@ -669,7 +748,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
             }
             (targetSide.toDouble() / photoLong).coerceAtMost(1.0)
         } ?: 0.25
-        val key = listOf(photo.generation, edit, (scale * 1000.0).roundToInt()).toString()
+        val key = listOf(photo.generation, edit, repairs.hashCode(), dodgeBurn.hashCode(), (scale * 1000.0).roundToInt()).toString()
         if (key == lastKey) return
         busy = true
         val preview = File(context.cacheDir, "preview-${photo.generation % 2}.rgba")
@@ -759,10 +838,12 @@ class Editor(app: Application) : AndroidViewModel(app) {
 
     /** Show Original: the photograph before any film, while held. */
     fun holdOriginal(hold: Boolean) {
+        originalLoadJob?.cancel()
+        val token = ++originalRequestToken
         showingOriginal = hold
         if (!hold || original != null) return
         val photo = photo ?: return
-        viewModelScope.launch {
+        originalLoadJob = viewModelScope.launch {
             val file = File(context.cacheDir, "original.rgba")
             try {
                 val result = engine.call("original", buildJsonObject {
@@ -774,9 +855,16 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 val w = result["width"].number()!!.toInt()
                 val h = result["height"].number()!!.toInt()
                 val bitmap = withContext(Dispatchers.IO) { readRgba(file, w, h) }
-                if (photo.generation == this@Editor.photo?.generation) original = bitmap
+                if (token == originalRequestToken && photo.generation == this@Editor.photo?.generation) {
+                    original = bitmap
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                message = Message(e.message ?: tr("Couldn’t show the original"), error = true)
+                if (token == originalRequestToken) {
+                    showingOriginal = false
+                    message = Message(e.message ?: tr("Couldn’t show the original"), error = true)
+                }
             }
         }
     }
@@ -842,7 +930,7 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 })
                 val m = r["m_filter_shift"].number() ?: 0.0
                 val y = r["y_filter_shift"].number() ?: 0.0
-                withUndo {
+                withUndo(tr("Balance Print")) {
                     edit = edit.copy(params = edit.params.with("enlarger.m_filter_shift", m.json()).with("enlarger.y_filter_shift", y.json()))
                 }
                 changed()
@@ -962,6 +1050,8 @@ class Editor(app: Application) : AndroidViewModel(app) {
                             put("max_halo", memory.exportMaxHalo)
                             put("progress", true)
                             put("cancel_path", cancelFile.path)
+                            if (repairs.isNotEmpty()) put("repairs", repairs.toEngineJsonArray())
+                            if (dodgeBurn.isNotEmpty()) put("dodge_burn", dodgeBurn.toEngineJsonArray())
                         },
                         onProgress = { prog ->
                             val stage = prog["stage"].text() ?: ""
@@ -1370,19 +1460,77 @@ class Editor(app: Application) : AndroidViewModel(app) {
         histogramJob?.cancel()
         if (!showHistogram) {
             histogram = null
+            waveform = null
             return
         }
         val bmp = frame?.bitmap ?: run {
             histogram = null
+            waveform = null
             return
         }
         val cut = crop
+        val mode = scopeMode
         histogramJob = viewModelScope.launch {
-            val computed = withContext(Dispatchers.Default) {
-                runCatching { HistogramCalculator.compute(bmp, cut) }.getOrNull()
+            val pair = withContext(Dispatchers.Default) {
+                if (mode == ScopeMode.Histogram) {
+                    runCatching { HistogramCalculator.compute(bmp, cut) }.getOrNull() to null
+                } else {
+                    null to runCatching { LumaWaveform.compute(bmp) }.getOrNull()
+                }
             }
-            if (showHistogram && frame?.bitmap === bmp && crop == cut) {
-                histogram = computed
+            if (showHistogram && frame?.bitmap === bmp && crop == cut && scopeMode == mode) {
+                histogram = pair.first
+                waveform = pair.second
+            }
+        }
+    }
+
+    fun cycleScopeMode() {
+        scopeMode = scopeMode.next()
+        scheduleHistogram()
+    }
+
+    fun toggleSplitCompare() {
+        val next = !splitCompare
+        splitCompare = next
+        if (next) {
+            if (original == null) {
+                holdOriginal(true)
+            } else {
+                showingOriginal = false
+            }
+        } else {
+            originalLoadJob?.cancel()
+            originalRequestToken++
+            showingOriginal = false
+        }
+    }
+
+    fun toggleFilmStrip(on: Boolean) {
+        showFilmStrip = on
+        prefs.edit().putBoolean("filmStrip", on).apply()
+    }
+
+    /** Compute the characteristic film → paper → output tone curve via `tone_curve`. */
+    fun refreshToneCurve() {
+        val asked = edit
+        if (!::engine.isInitialized || catalog == null) return
+        toneCurveJob?.cancel()
+        toneCurveJob = viewModelScope.launch {
+            runCatching {
+                val res = engine.call(
+                    "tone_curve",
+                    buildJsonObject {
+                        put("film", asked.film)
+                        put("paper", asked.paper)
+                        put("params", asked.params)
+                        put("count", 128)
+                    },
+                    urgent = false,
+                )
+                ToneCurveData.parse(res)
+            }.onSuccess { curve ->
+                if (edit == asked && curve != null) toneCurve = curve
             }
         }
     }
@@ -1478,6 +1626,15 @@ class Editor(app: Application) : AndroidViewModel(app) {
                 Log.w(Engine.TAG, "release_thumbnails: ${e.message}")
             }
         }
+    }
+
+    /** Settings › Performance mode: lower preview resolution for faster interactive edits. */
+    var performanceMode by mutableStateOf(prefs.getBoolean("performanceMode", false)); private set
+
+    fun choosePerformanceMode(on: Boolean) {
+        performanceMode = on
+        prefs.edit().putBoolean("performanceMode", on).apply()
+        viewModelScope.launch { render() }
     }
 
     // ---- Presets -------------------------------------------------------------------
@@ -1869,6 +2026,1099 @@ class Editor(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 Log.w(Engine.TAG, "preset thumbnail ${preset.name}: ${e.message}")
             }
+        }
+    }
+
+    // ---- Retouch (Heal + Dodge & Burn) -------------------------------------
+
+    fun addHealStroke(points: List<Pair<Double, Double>>) {
+        val current = photo ?: return
+        if (points.isEmpty()) return
+        val lensNow = get("io.lens_correction.enabled").bool() == true
+        val radius = healRadius.coerceIn(Repair.MIN_RADIUS, Repair.MAX_RADIUS)
+        val prior = repairs
+        viewModelScope.launch {
+            try {
+                val res = engine.call(
+                    "heal_sources",
+                    buildJsonObject {
+                        put("input", current.file.path)
+                        put("source_generation", current.generation)
+                        put("params", edit.params)
+                        put("repairs", prior.toEngineJsonArray())
+                        put("points", Repair(points, radius, 0.0, 0.0).toEngineJson()["points"]!!)
+                        put("radius", radius)
+                    },
+                )
+                val candidates = Repair.parseCandidates(res)
+                val best = candidates.firstOrNull() ?: HealCandidate(0.03, 0.0, 0.0)
+                withUndo(tr(if (points.size <= 1) "Heal spot" else "Heal stroke")) {
+                    repairs = repairs + Repair(points, radius, best.dx, best.dy, candidates, 0, lensNow)
+                    selectedRepairIndex = repairs.lastIndex
+                }
+                changed()
+            } catch (e: Exception) {
+                message = Message(tr("Heal failed: {message}", "message" to e.message), error = true)
+            }
+        }
+    }
+
+    fun cycleHealSource(index: Int) {
+        val r = repairs.getOrNull(index) ?: return
+        if (r.candidates.size < 2) return
+        withUndo(tr("Another source")) {
+            repairs = repairs.toMutableList().also { it[index] = r.cycleSource() }
+        }
+        changed()
+    }
+
+    fun removeRepair(index: Int) {
+        if (index !in repairs.indices) return
+        withUndo(tr("Remove repair")) {
+            repairs = repairs.toMutableList().also { it.removeAt(index) }
+            selectedRepairIndex = null
+        }
+        changed()
+    }
+
+    fun clearRepairs() {
+        if (repairs.isEmpty()) return
+        withUndo(tr("Clear repairs")) {
+            repairs = emptyList()
+            selectedRepairIndex = null
+        }
+        changed()
+    }
+
+    fun selectedDbBrushAvailable(): Boolean {
+        val idx = selectedDbIndex ?: return false
+        return dodgeBurn.getOrNull(idx)?.shape is DodgeBurnShape.Brush
+    }
+
+    fun addDodgeBurnBrush(points: List<Pair<Double, Double>>) {
+        if (points.isEmpty()) return
+        val selectedIdx = selectedDbIndex
+        val existingAdj = selectedIdx?.let { dodgeBurn.getOrNull(it) }
+        val existingBrush = existingAdj?.shape as? DodgeBurnShape.Brush
+        if (dbErase && selectedIdx != null && existingBrush != null) {
+            val eraseStroke = BrushStroke(points, dbRadius.coerceIn(BrushStroke.MIN_RADIUS, BrushStroke.MAX_RADIUS), dbSoftness, erase = true)
+            withUndo(tr("Erase mask")) {
+                dodgeBurn = dodgeBurn.toMutableList().also {
+                    it[selectedIdx] = existingAdj.copy(shape = existingBrush.copy(strokes = existingBrush.strokes + eraseStroke))
+                }
+            }
+            changed()
+            if (showDbMask) refreshDbMask()
+            return
+        }
+        val stroke = BrushStroke(points, dbRadius.coerceIn(BrushStroke.MIN_RADIUS, BrushStroke.MAX_RADIUS), dbSoftness, erase = false)
+        val adj = DodgeBurnAdjustment(
+            stops = dbStops.coerceIn(DodgeBurnAdjustment.MIN_STOPS, DodgeBurnAdjustment.MAX_STOPS),
+            edges = dbKeepEdges,
+            shape = DodgeBurnShape.Brush(listOf(stroke)),
+        )
+        withUndo(tr("Dodge & Burn")) {
+            dodgeBurn = dodgeBurn + adj
+            selectedDbIndex = dodgeBurn.lastIndex
+        }
+        changed()
+        if (showDbMask) refreshDbMask()
+    }
+
+    fun addDodgeBurnGradient(full: Pair<Double, Double>, none: Pair<Double, Double>) {
+        val adj = DodgeBurnAdjustment(
+            stops = dbStops.coerceIn(DodgeBurnAdjustment.MIN_STOPS, DodgeBurnAdjustment.MAX_STOPS),
+            shape = DodgeBurnShape.Gradient(full, none),
+        )
+        withUndo(tr("Dodge & Burn")) {
+            dodgeBurn = dodgeBurn + adj
+            selectedDbIndex = dodgeBurn.lastIndex
+        }
+        changed()
+        if (showDbMask) refreshDbMask()
+    }
+
+    fun addDodgeBurnEllipse(centre: Pair<Double, Double>, radii: Pair<Double, Double>) {
+        val adj = DodgeBurnAdjustment(
+            stops = dbStops.coerceIn(DodgeBurnAdjustment.MIN_STOPS, DodgeBurnAdjustment.MAX_STOPS),
+            shape = DodgeBurnShape.Ellipse(centre, radii),
+        )
+        withUndo(tr("Dodge & Burn")) {
+            dodgeBurn = dodgeBurn + adj
+            selectedDbIndex = dodgeBurn.lastIndex
+        }
+        changed()
+        if (showDbMask) refreshDbMask()
+    }
+
+    fun selectDb(index: Int) {
+        val adj = dodgeBurn.getOrNull(index) ?: return
+        selectedDbIndex = index
+        dbStops = adj.stops
+        dbLight = if (adj.stops < 0.0) DodgeBurnLight.Dodge else DodgeBurnLight.Burn
+        dbKeepEdges = adj.edges
+    }
+
+    fun setDbStops(stops: Double, interactive: Boolean = false) {
+        val clamped = stops.coerceIn(DodgeBurnAdjustment.MIN_STOPS, DodgeBurnAdjustment.MAX_STOPS)
+        dbStops = clamped
+        val idx = selectedDbIndex ?: return
+        if (idx !in dodgeBurn.indices) return
+        if (interactive) {
+            if (dragBase == null) dragBase = currentSnapshot(tr("Dodge & Burn"))
+            dragging = true
+            dodgeBurn = dodgeBurn.toMutableList().also { it[idx] = it[idx].copy(stops = clamped) }
+        } else {
+            withUndo(tr("Dodge & Burn")) {
+                dodgeBurn = dodgeBurn.toMutableList().also { it[idx] = it[idx].copy(stops = clamped) }
+            }
+        }
+        changed()
+        if (showDbMask) refreshDbMask()
+    }
+
+    fun toggleDbEnabled(index: Int, on: Boolean) {
+        if (index !in dodgeBurn.indices) return
+        withUndo(tr("Dodge & Burn")) { dodgeBurn = dodgeBurn.toMutableList().also { it[index] = it[index].copy(on = on) } }
+        changed()
+        if (showDbMask) refreshDbMask()
+    }
+
+    fun removeDodgeBurn(index: Int) {
+        if (index !in dodgeBurn.indices) return
+        withUndo(tr("Remove adjustment")) {
+            dodgeBurn = dodgeBurn.toMutableList().also { it.removeAt(index) }
+            selectedDbIndex = null
+        }
+        changed()
+        if (showDbMask) refreshDbMask()
+    }
+
+    fun clearDodgeBurn() {
+        if (dodgeBurn.isEmpty()) return
+        withUndo(tr("Clear adjustments")) {
+            dodgeBurn = emptyList()
+            selectedDbIndex = null
+            dbMaskBitmap = null
+        }
+        changed()
+    }
+
+    fun toggleDbMask(on: Boolean) {
+        showDbMask = on
+        if (on) refreshDbMask() else dbMaskBitmap = null
+    }
+
+    private fun refreshDbMask() {
+        val current = photo ?: return
+        if (dodgeBurn.isEmpty()) {
+            dbMaskBitmap = null
+            return
+        }
+        dbMaskJob?.cancel()
+        val askedDb = dodgeBurn
+        val askedRepairs = repairs
+        val out = File(context.cacheDir, "db-mask.f32")
+        dbMaskJob = viewModelScope.launch {
+            runCatching {
+                val res = engine.call(
+                    "dodge_burn_mask",
+                    buildJsonObject {
+                        put("input", current.file.path)
+                        put("source_generation", current.generation)
+                        put("params", edit.params)
+                        if (askedRepairs.isNotEmpty()) put("repairs", askedRepairs.toEngineJsonArray())
+                        put("dodge_burn", askedDb.toEngineJsonArray())
+                        put("long_side", 384)
+                        put("output_path", out.path)
+                    },
+                    urgent = false,
+                )
+                val w = res["width"].number()?.toInt() ?: return@runCatching null
+                val h = res["height"].number()?.toInt() ?: return@runCatching null
+                withContext(Dispatchers.IO) {
+                    val bytes = out.readBytes()
+                    val argb = RetouchMath.stopsMaskToArgb(bytes, w, h)
+                    Bitmap.createBitmap(argb, w, h, Bitmap.Config.ARGB_8888)
+                }
+            }.onSuccess { bmp ->
+                if (showDbMask && bmp != null) dbMaskBitmap = bmp
+            }
+        }
+    }
+
+    // ---- Negative Scan -----------------------------------------------------
+
+    fun detectNegative() {
+        val current = photo ?: return
+        viewModelScope.launch {
+            runCatching {
+                engine.call("negative_check", buildJsonObject {
+                    put("input", current.file.path)
+                    put("source_generation", current.generation)
+                    put("film", edit.film)
+                    put("params", edit.params)
+                })
+            }.onSuccess { res ->
+                negativeDetected = res["looks_negative"].bool()
+                message = Message(tr(if (negativeDetected == true) "Looks like a colour negative scan." else "Does not look like a colour negative scan."))
+            }.onFailure { e ->
+                message = Message(tr("Negative check failed: {message}", "message" to e.message), error = true)
+            }
+        }
+    }
+
+    fun negativeBase(point: Pair<Double, Double>?) {
+        val current = photo ?: return
+        negativePickMode = null
+        viewModelScope.launch {
+            runCatching {
+                engine.call("negative_base", buildJsonObject {
+                    put("input", current.file.path)
+                    put("source_generation", current.generation)
+                    put("film", edit.film)
+                    put("paper", edit.paper)
+                    put("params", edit.params)
+                    if (point != null) {
+                        put("point", kotlinx.serialization.json.buildJsonArray {
+                            add(kotlinx.serialization.json.JsonPrimitive(point.first))
+                            add(kotlinx.serialization.json.JsonPrimitive(point.second))
+                        })
+                    }
+                })
+            }.onSuccess { res ->
+                applyNegativePrint(res, tr("Film base"))
+                detectedNegativeFrame = parseNegativePicture(res["picture"] as? JsonObject)
+                message = Message(tr("Film base read"))
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                message = Message(tr("Negative base failed: {message}", "message" to e.message), error = true)
+            }
+        }
+    }
+
+    fun applyDetectedNegativeFrame() {
+        val detected = detectedNegativeFrame ?: return
+        withUndo(tr("Auto-crop negative")) {
+            crop = detected
+        }
+        detectedNegativeFrame = null
+        scheduleSaveSession()
+        scheduleHistogram()
+        dirty.trySend(Unit)
+        message = Message(tr("Detected frame applied"))
+    }
+
+    fun negativeAuto() {
+        val current = photo ?: return
+        viewModelScope.launch {
+            runCatching {
+                engine.call("negative_auto", buildJsonObject {
+                    put("input", current.file.path)
+                    put("source_generation", current.generation)
+                    put("film", edit.film)
+                    put("paper", edit.paper)
+                    put("params", edit.params)
+                })
+            }.onSuccess { res ->
+                applyNegativePrint(res, tr("Auto print"))
+                message = Message(tr("Auto print applied"))
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                message = Message(tr("Auto print failed: {message}", "message" to e.message), error = true)
+            }
+        }
+    }
+
+    fun negativeMeter() {
+        val current = photo ?: return
+        viewModelScope.launch {
+            runCatching {
+                engine.call("negative_meter", buildJsonObject {
+                    put("input", current.file.path)
+                    put("source_generation", current.generation)
+                    put("film", edit.film)
+                    put("paper", edit.paper)
+                    put("params", edit.params)
+                })
+            }.onSuccess { res ->
+                val exp = res["print_exposure"].number()
+                if (exp != null) {
+                    withUndo(tr("Meter exposure")) { edit = edit.copy(params = edit.params.with("enlarger.print_exposure", exp.json())) }
+                    changed()
+                }
+                message = Message(tr("Print exposure metered"))
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                message = Message(tr("Meter failed: {message}", "message" to e.message), error = true)
+            }
+        }
+    }
+
+    fun negativeCast() {
+        val current = photo ?: return
+        viewModelScope.launch {
+            runCatching {
+                engine.call("negative_cast", buildJsonObject {
+                    put("input", current.file.path)
+                    put("source_generation", current.generation)
+                    put("film", edit.film)
+                    put("paper", edit.paper)
+                    put("params", edit.params)
+                })
+            }.onSuccess { res ->
+                val fit = res["cast_fit"]
+                if (fit != null && fit !is JsonNull) {
+                    withUndo(tr("Crossover cast")) {
+                        edit = edit.copy(params = edit.params.with("film_render.convert.cast_fit", fit))
+                    }
+                    changed()
+                    val conf = (fit as? JsonObject)?.get("confidence")?.number()
+                    negativeCastStatus = if (conf != null && conf > 0.0) {
+                        tr("Crossover cast correction applied (confidence {p}%).", "p" to (conf * 100.0).roundToInt())
+                    } else {
+                        tr("No strong crossover cast detected.")
+                    }
+                } else {
+                    negativeCastStatus = tr("No strong crossover cast detected.")
+                }
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                negativeCastStatus = tr("Cast check failed: {message}", "message" to e.message)
+                message = Message(negativeCastStatus!!, error = true)
+            }
+        }
+    }
+
+    fun negativeNeutral(point: Pair<Double, Double>) {
+        val current = photo ?: return
+        negativePickMode = null
+        viewModelScope.launch {
+            runCatching {
+                engine.call("negative_neutral", buildJsonObject {
+                    put("input", current.file.path)
+                    put("source_generation", current.generation)
+                    put("film", edit.film)
+                    put("paper", edit.paper)
+                    put("params", edit.params)
+                    put("point", kotlinx.serialization.json.buildJsonArray {
+                        add(kotlinx.serialization.json.JsonPrimitive(point.first))
+                        add(kotlinx.serialization.json.JsonPrimitive(point.second))
+                    })
+                })
+            }.onSuccess { res ->
+                applyNegativePrint(res, tr("Neutral point"))
+                message = Message(tr("Neutral point balanced"))
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                message = Message(tr("Neutral pick failed: {message}", "message" to e.message), error = true)
+            }
+        }
+    }
+
+    private fun applyNegativePrint(res: JsonObject, undoActionLabel: String) {
+        var params = edit.params
+        res["m_filter_shift"].number()?.let { params = params.with("enlarger.m_filter_shift", it.json()) }
+        res["y_filter_shift"].number()?.let { params = params.with("enlarger.y_filter_shift", it.json()) }
+        res["print_exposure"].number()?.let { params = params.with("enlarger.print_exposure", it.json()) }
+        res["cast_fit"]?.takeIf { it !is JsonNull }?.let { params = params.with("film_render.convert.cast_fit", it) }
+        res["looks_negative"].bool()?.let { negativeDetected = it }
+        withUndo(undoActionLabel) { edit = edit.copy(params = params) }
+        changed()
+    }
+
+    private fun parseNegativePicture(obj: JsonObject?): CropSettings? {
+        if (obj == null) return null
+        val x0 = obj["x0"].number()?.coerceIn(0.0, 1.0) ?: return null
+        val y0 = obj["y0"].number()?.coerceIn(0.0, 1.0) ?: return null
+        val x1 = obj["x1"].number()?.coerceIn(0.0, 1.0) ?: return null
+        val y1 = obj["y1"].number()?.coerceIn(0.0, 1.0) ?: return null
+        val w = x1 - x0
+        val h = y1 - y0
+        if (w <= 0.05 || h <= 0.05) return null
+        val angle = obj["angle_deg"].number()?.coerceIn(-45.0, 45.0) ?: 0.0
+        return CropSettings(x = x0, y = y0, width = w, height = h, angle = angle, aspect = "freeform")
+    }
+
+    // ---- Folder Library, Sidecars & Batch Export ---------------------------
+
+    private fun loadRecentPhotos(): List<String> =
+        prefs.getString("recent", "").orEmpty()
+            .split("\n")
+            .filter { it.isNotBlank() && File(it).isFile }
+            .take(5)
+
+    private fun recordRecentPhoto(path: String) {
+        val next = (listOf(path) + recentPhotos.filter { it != path && File(it).isFile }).take(5)
+        recentPhotos = next
+        prefs.edit().putString("recent", next.joinToString("\n")).apply()
+    }
+
+    fun isActivePhotoInLibrary(): Boolean {
+        val current = photo ?: return false
+        return current.file.canonicalPath.startsWith(libraryDir.canonicalPath)
+    }
+
+    fun addActivePhotoToLibrary() {
+        val current = photo ?: return
+        if (isActivePhotoInLibrary()) return
+        viewModelScope.launch {
+            val added = libraryMutex.withLock {
+                withContext(Dispatchers.IO) {
+                    libraryDir.mkdirs()
+                    val existing = libraryDir.list()?.toMutableSet() ?: mutableSetOf()
+                    val unique = Library.uniqueName(current.name.replace('/', '_').replace('\\', '_'), existing)
+                    val target = File(libraryDir, unique)
+                    val tmp = File(libraryDir, ".$unique.tmp")
+                    current.file.inputStream().use { input ->
+                        tmp.outputStream().use { input.copyTo(it, 1 shl 16) }
+                    }
+                    if (!tmp.renameTo(target)) {
+                        tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                    }
+                    val edits = Sidecar.encodeEdits(edit, crop, rotation, flip, border, repairs, dodgeBurn, match)
+                    runCatching { Library.updateSidecar(target, edits = edits) }
+                    target
+                }
+            }
+            photo = current.copy(name = added.name, file = added)
+            recordRecentPhoto(added.absolutePath)
+            refreshLibrary()
+            message = Message(tr("Added to library"))
+        }
+    }
+
+    /** Registers a Camera2 capture into the library with its pre-selected stock or preset sidecar. */
+    fun recordCameraCapture(target: File, filmId: String?, paperId: String?, preset: PresetFile?) {
+        viewModelScope.launch {
+            runCatching {
+                val baseEdit = Edit(
+                    film = filmId?.takeIf { it.isNotBlank() } ?: edit.film,
+                    paper = paperId?.takeIf { it.isNotBlank() } ?: edit.paper,
+                    params = edit.params,
+                )
+                val status = preset?.let { presetStatus[it] as? PresetStatus.Valid }
+                val finalEditAndBorder = if (status != null) {
+                    val r = engine.call("preset_import", buildJsonObject {
+                        put("text", status.text)
+                        put("params", baseEdit.params)
+                        put("film", baseEdit.film)
+                        put("paper", baseEdit.paper)
+                    })
+                    val snap = status.applied(
+                        EditSnapshot(baseEdit, CropSettings.Full, 0, false, border, null, emptyList(), emptyList(), null),
+                        r,
+                    )
+                    snap.edit to snap.border
+                } else {
+                    baseEdit to border
+                }
+                val editsJson = Sidecar.encodeEdits(
+                    finalEditAndBorder.first,
+                    CropSettings.Full,
+                    0,
+                    false,
+                    finalEditAndBorder.second,
+                    emptyList(),
+                    emptyList(),
+                    null,
+                )
+                withContext(Dispatchers.IO) {
+                    Library.updateSidecar(target, edits = editsJson)
+                }
+            }
+            cameraLastFile = target
+            cameraSessionShots += 1
+            refreshLibrary()
+        }
+    }
+
+    fun visibleLibraryEntries(): List<LibraryEntry> =
+        Library.sortAndFilter(libraryEntries, librarySort, libraryFilter)
+
+    fun refreshLibrary() {
+        viewModelScope.launch {
+            val entries = withContext(Dispatchers.IO) { Library.scan(libraryDir) }
+            libraryEntries = entries
+            loadLibraryThumbnails(entries)
+        }
+    }
+
+    private fun loadLibraryThumbnails(entries: List<LibraryEntry>) {
+        libraryThumbJob?.cancel()
+        libraryThumbJob = viewModelScope.launch {
+            // Pass 1: instant local thumbnails (cached JPEG or fast downsampled decode).
+            for (entry in entries) {
+                if (libraryThumbnails.containsKey(entry.key)) continue
+                val fastFile = File(context.cacheDir, "thumbnails/fast-${Integer.toHexString(entry.key.hashCode())}.jpg").apply { parentFile?.mkdirs() }
+                val fastBmp = withContext(Dispatchers.IO) {
+                    if (fastFile.exists() && fastFile.lastModified() >= entry.file.lastModified()) {
+                        runCatching { android.graphics.BitmapFactory.decodeFile(fastFile.path) }.getOrNull()
+                    } else if (entry.file.extension.lowercase() in setOf("jpg", "jpeg", "png", "webp")) {
+                        runCatching {
+                            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            android.graphics.BitmapFactory.decodeFile(entry.file.path, bounds)
+                            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                            var sample = 1
+                            while (maxDim / sample > 480) sample *= 2
+                            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                            val decoded = android.graphics.BitmapFactory.decodeFile(entry.file.path, opts)
+                            if (decoded != null) {
+                                fastFile.outputStream().use { decoded.compress(Bitmap.CompressFormat.JPEG, 78, it) }
+                            }
+                            decoded
+                        }.getOrNull()
+                    } else null
+                }
+                if (fastBmp != null) libraryThumbnails[entry.key] = fastBmp
+            }
+            // Pass 2: film-rendered thumbnails from the engine in the background.
+            if (!::engine.isInitialized || catalog == null) return@launch
+            val defaultFilm = edit.film.ifEmpty { "kodak_portra_400" }
+            val defaultPaper = edit.paper.ifEmpty { "kodak_portra_endura" }
+            val defaultParams = catalog?.defaults ?: edit.params
+            for (entry in entries) {
+                val out = File(context.cacheDir, "thumbnails/lib-${Integer.toHexString(entry.key.hashCode())}.rgba").apply { parentFile?.mkdirs() }
+                if (out.exists() && out.lastModified() >= entry.file.lastModified() && out.length() > 0L) {
+                    continue
+                }
+                runCatching {
+                    val res = engine.call(
+                        "thumbnail",
+                        buildJsonObject {
+                            put("input", entry.file.path)
+                            put("source_generation", entry.file.hashCode().toLong())
+                            put("film", entry.film ?: defaultFilm)
+                            put("paper", entry.paper ?: defaultPaper)
+                            put("params", defaultParams)
+                            put("long_side", 240)
+                            put("preview_path", out.path)
+                        },
+                        urgent = false,
+                    )
+                    val w = res["width"].number()?.toInt() ?: return@runCatching null
+                    val h = res["height"].number()?.toInt() ?: return@runCatching null
+                    withContext(Dispatchers.IO) { readRgba(out, w, h) }
+                }.onSuccess { bmp -> if (bmp != null) libraryThumbnails[entry.key] = bmp }
+            }
+        }
+    }
+
+    fun cancelImport() {
+        importJob?.cancel()
+    }
+
+    fun importToLibrary(uris: List<Uri>) {
+        if (uris.isEmpty() || importing) return
+        importing = true
+        importJob = viewModelScope.launch {
+            var imported = 0
+            var skipped = 0
+            var failed = 0
+            try {
+                libraryDir.mkdirs()
+                val existing = withContext(Dispatchers.IO) { libraryDir.list()?.toMutableSet() ?: mutableSetOf() }
+                for ((idx, uri) in uris.withIndex()) {
+                    coroutineContext.ensureActive()
+                    message = Message(tr("Importing {done}/{total}…", "done" to (idx + 1), "total" to uris.size))
+                    val outcome = withContext(Dispatchers.IO) {
+                        val rawName = displayName(uri) ?: "photo_${System.currentTimeMillis()}.jpg"
+                        if (!Library.isSupportedName(rawName)) {
+                            "skip"
+                        } else {
+                            try {
+                                val unique = Library.uniqueName(rawName.replace('/', '_').replace('\\', '_'), existing)
+                                val target = File(libraryDir, unique)
+                                val tmp = File(libraryDir, ".$unique.tmp")
+                                val stream = context.contentResolver.openInputStream(uri) ?: error("Unable to open input stream")
+                                stream.use { input ->
+                                    tmp.outputStream().use { out -> input.copyTo(out, 1 shl 16) }
+                                }
+                                if (!tmp.renameTo(target)) {
+                                    tmp.copyTo(target, overwrite = true)
+                                    tmp.delete()
+                                }
+                                existing.add(unique)
+                                "ok"
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(Engine.TAG, "import $rawName: ${e.message}")
+                                "fail"
+                            }
+                        }
+                    }
+                    when (outcome) {
+                        "ok" -> imported++
+                        "skip" -> skipped++
+                        else -> failed++
+                    }
+                }
+                message = formatImportSummary(imported, skipped, failed)
+                refreshLibrary()
+            } catch (e: CancellationException) {
+                message = Message(tr("Import cancelled"))
+                refreshLibrary()
+                throw e
+            } finally {
+                importing = false
+                importJob = null
+            }
+        }
+    }
+
+    /** Multi-file folder import via Android SAF `OpenDocumentTree` (no `MANAGE_EXTERNAL_STORAGE`). */
+    fun importFolderTree(treeUri: Uri) {
+        if (importing) return
+        importing = true
+        importJob = viewModelScope.launch {
+            var imported = 0
+            var skipped = 0
+            var failed = 0
+            try {
+                message = Message(tr("Scanning folder…"))
+                val files = withContext(Dispatchers.IO) {
+                    val discovered = mutableListOf<Pair<Uri, String>>()
+                    val queue = ArrayDeque<String>()
+                    val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+                    queue.addLast(rootId)
+                    while (queue.isNotEmpty()) {
+                        coroutineContext.ensureActive()
+                        val parentDocId = queue.removeFirst()
+                        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+                        val projection = arrayOf(
+                            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                            DocumentsContract.Document.COLUMN_MIME_TYPE,
+                        )
+                        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                            val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                            val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                            val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                            while (cursor.moveToNext()) {
+                                val docId = if (idCol >= 0) cursor.getString(idCol) else continue
+                                val name = if (nameCol >= 0) cursor.getString(nameCol) ?: continue else continue
+                                val mime = if (mimeCol >= 0) cursor.getString(mimeCol) ?: "" else ""
+                                if (name.startsWith(".")) continue
+                                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                                    queue.addLast(docId)
+                                } else if (Library.isSupportedName(name)) {
+                                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                    discovered.add(docUri to name)
+                                } else {
+                                    skipped++
+                                }
+                            }
+                        }
+                    }
+                    discovered
+                }
+                if (files.isEmpty()) {
+                    message = if (skipped > 0) {
+                        Message(tr("No supported photos found ({skipped} skipped).", "skipped" to skipped))
+                    } else {
+                        Message(tr("No supported photos found in that folder."))
+                    }
+                    return@launch
+                }
+                libraryDir.mkdirs()
+                val existing = withContext(Dispatchers.IO) { libraryDir.list()?.toMutableSet() ?: mutableSetOf() }
+                for ((idx, pair) in files.withIndex()) {
+                    coroutineContext.ensureActive()
+                    val (docUri, rawName) = pair
+                    message = Message(tr("Importing {done}/{total}…", "done" to (idx + 1), "total" to files.size))
+                    val ok = withContext(Dispatchers.IO) {
+                        val unique = Library.uniqueName(rawName.replace('/', '_').replace('\\', '_'), existing)
+                        val target = File(libraryDir, unique)
+                        val tmp = File(libraryDir, ".$unique.tmp")
+                        try {
+                            val stream = context.contentResolver.openInputStream(docUri) ?: error("Unable to open file")
+                            stream.use { input ->
+                                tmp.outputStream().use { out -> input.copyTo(out, 1 shl 16) }
+                            }
+                            if (!tmp.renameTo(target)) {
+                                tmp.copyTo(target, overwrite = true)
+                                tmp.delete()
+                            }
+                            existing.add(unique)
+                            true
+                        } catch (e: CancellationException) {
+                            tmp.delete()
+                            throw e
+                        } catch (e: Exception) {
+                            tmp.delete()
+                            Log.w(Engine.TAG, "folder import $rawName: ${e.message}")
+                            false
+                        }
+                    }
+                    if (ok) imported++ else failed++
+                }
+                message = formatImportSummary(imported, skipped, failed)
+                showLibrary = true
+                refreshLibrary()
+            } catch (e: CancellationException) {
+                message = Message(tr("Import cancelled"))
+                refreshLibrary()
+                throw e
+            } catch (e: Exception) {
+                message = Message(tr("Folder import failed: {message}", "message" to e.message), error = true)
+            } finally {
+                importing = false
+                importJob = null
+            }
+        }
+    }
+
+    private fun formatImportSummary(imported: Int, skipped: Int, failed: Int): Message = when {
+        failed > 0 -> Message(tr("Imported {ok}, {failed} failed", "ok" to imported, "failed" to failed), error = true)
+        skipped > 0 -> Message(tr("Imported {ok}, {skipped} skipped", "ok" to imported, "skipped" to skipped))
+        else -> Message(tr("Imported {n} photos", "n" to imported))
+    }
+
+    fun openLibraryPhoto(entry: LibraryEntry) {
+        saveActiveSidecar()
+        showLibrary = false
+        viewModelScope.launch {
+            busy = true
+            try {
+                started.await()
+                val loaded = catalog ?: return@launch
+                val sidecar = withContext(Dispatchers.IO) { runCatching { Sidecar.read(entry.file) }.getOrNull() }
+                val ed = sidecar?.primary?.edits
+                val film = ed?.get("film").text()?.takeIf { loaded.stock(it) != null } ?: edit.film
+                val paper = ed?.get("paper").text()?.takeIf { loaded.stock(it) != null } ?: edit.paper
+                val params = (ed?.get("params") as? JsonObject)?.let { restoredParams(loaded.defaults, it) } ?: loaded.defaults
+                val restoredCrop = Sidecar.decodeCrop(ed?.get("crop") as? JsonObject)
+                val restoredBorder = Sidecar.decodeBorder(ed?.get("border") as? JsonObject)
+                val restoredMatch = Sidecar.decodeBrightnessMatch(ed?.get("brightnessMatch") as? JsonObject)
+                generation += 1
+                photo = Photo(entry.name, entry.file, generation)
+                raw = entry.file.extension.lowercase() !in setOf("jpg", "jpeg", "png", "tif", "tiff")
+                edit = Edit(film, paper, params)
+                crop = restoredCrop
+                border = restoredBorder
+                match = restoredMatch
+                matchFailure = null
+                referenceFor = null
+                rotation = Crop.turns(params.at("io.rotate_cw").number()?.toInt() ?: 0)
+                flip = params.at("io.flip").bool() ?: false
+                repairs = ed?.get("repairs").toRepairs()
+                dodgeBurn = ed?.get("dodgeBurn").toDodgeBurn()
+                detectedNegativeFrame = null
+                negativeCastStatus = null
+                frame = null
+                original = null
+                originalLoadJob?.cancel()
+                originalRequestToken++
+                showingOriginal = false
+                lastKey = null
+                dimensions = null
+                photoSize = null
+                recordRecentPhoto(entry.file.absolutePath)
+                undoStack.reset(currentSnapshot())
+                syncUndoState()
+                changed()
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun saveActiveSidecar() {
+        val current = photo ?: return
+        if (!current.file.canonicalPath.startsWith(libraryDir.canonicalPath)) return
+        val edits = Sidecar.encodeEdits(edit, crop, rotation, flip, border, repairs, dodgeBurn, match)
+        viewModelScope.launch {
+            libraryMutex.withLock {
+                withContext(Dispatchers.IO) {
+                    if (current.file.isFile) {
+                        runCatching { Library.updateSidecar(current.file, edits = edits) }
+                            .onFailure { Log.w(Engine.TAG, "sidecar save ${current.name}: ${it.message}") }
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleLibrarySelection(key: String) {
+        selectedLibraryKeys = if (key in selectedLibraryKeys) selectedLibraryKeys - key else selectedLibraryKeys + key
+    }
+
+    fun clearLibrarySelection() {
+        selectedLibraryKeys = emptySet()
+    }
+
+    fun setSelectionRating(stars: Int) {
+        val targets = libraryEntries.filter { it.key in selectedLibraryKeys }
+        if (targets.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            targets.forEach { runCatching { Library.updateSidecar(it.file, rating = stars) } }
+            withContext(Dispatchers.Main) { refreshLibrary() }
+        }
+    }
+
+    fun setSelectionFlag(flag: PhotoFlag) {
+        val targets = libraryEntries.filter { it.key in selectedLibraryKeys }
+        if (targets.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            targets.forEach { runCatching { Library.updateSidecar(it.file, flag = flag) } }
+            withContext(Dispatchers.Main) { refreshLibrary() }
+        }
+    }
+
+    fun copyEditsFromSelection() {
+        copiedEdits = CopiedEdits(edit, border, dodgeBurn.isNotEmpty(), dodgeBurn)
+        message = Message(tr("Edits copied"))
+    }
+
+    fun pasteEditsToSelection() {
+        val clip = copiedEdits ?: return
+        val targets = libraryEntries.filter { it.key in selectedLibraryKeys }
+        if (targets.isEmpty()) return
+        BackgroundNotifier.notifyProgress(context, BackgroundNotifier.ID_BATCH, "Applying edits", "0/${targets.size} photos", 0, targets.size)
+        viewModelScope.launch(Dispatchers.IO) {
+            val encoded = Sidecar.encodeEdits(clip.edit, CropSettings.Full, 0, false, clip.border, emptyList(), if (clip.includeDodgeBurn) clip.dodgeBurn else emptyList())
+            targets.forEachIndexed { idx, entry ->
+                runCatching { Library.updateSidecar(entry.file, edits = encoded) }
+                BackgroundNotifier.notifyProgress(context, BackgroundNotifier.ID_BATCH, "Applying edits", "${idx + 1}/${targets.size} photos", idx + 1, targets.size)
+            }
+            BackgroundNotifier.notifyComplete(context, BackgroundNotifier.ID_BATCH, "Edits applied", "Updated ${targets.size} photos")
+            withContext(Dispatchers.Main) {
+                targets.forEach { libraryThumbnails.remove(it.key) }
+                refreshLibrary()
+                message = Message(tr("Pasted edits to {n} photos", "n" to targets.size))
+            }
+        }
+    }
+
+    fun deleteSelectedLibraryPhotos() {
+        val targets = libraryEntries.filter { it.key in selectedLibraryKeys }
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            libraryMutex.withLock {
+                withContext(Dispatchers.IO) {
+                    targets.forEach {
+                        it.file.delete()
+                        Sidecar.sidecarFile(it.file).delete()
+                    }
+                }
+            }
+            if (photo?.file?.absolutePath in targets.map { it.key }.toSet()) {
+                photo = null
+                frame = null
+                original = null
+            }
+            recentPhotos = loadRecentPhotos()
+            selectedLibraryKeys = emptySet()
+            refreshLibrary()
+            message = Message(tr("Removed {n} photos", "n" to targets.size))
+        }
+    }
+
+    private data class ExistingMediaRow(val uri: Uri, val ownedByUs: Boolean)
+
+    private fun queryExistingMediaStoreExports(): Map<String, ExistingMediaRow> {
+        val out = mutableMapOf<String, ExistingMediaRow>()
+        val relPath = "${Environment.DIRECTORY_PICTURES}/Negs/"
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DISPLAY_NAME,
+            MediaStore.Images.Media.OWNER_PACKAGE_NAME,
+        )
+        val selection = "${MediaStore.Images.Media.RELATIVE_PATH} = ? OR ${MediaStore.Images.Media.RELATIVE_PATH} = ?"
+        val args = arrayOf(relPath, "${Environment.DIRECTORY_PICTURES}/Negs")
+        runCatching {
+            context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                args,
+                null,
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+                val nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                val ownerCol = cursor.getColumnIndex(MediaStore.Images.Media.OWNER_PACKAGE_NAME)
+                while (cursor.moveToNext()) {
+                    val id = if (idCol >= 0) cursor.getLong(idCol) else continue
+                    val name = if (nameCol >= 0) cursor.getString(nameCol) ?: continue else continue
+                    val owner = if (ownerCol >= 0) cursor.getString(ownerCol) else null
+                    val uri = android.content.ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    out[name] = ExistingMediaRow(uri, ownedByUs = owner == context.packageName)
+                }
+            }
+        }
+        return out
+    }
+
+    fun batchExportSelected(naming: BatchNaming, conflict: ExportConflict) {
+        val targets = libraryEntries.filter { it.key in selectedLibraryKeys }
+        if (targets.isEmpty() || exporting) return
+        exporting = true
+        val options = exportOptions
+        val defaultFilm = edit.film
+        val defaultPaper = edit.paper
+        val defaultParams = catalog?.defaults ?: edit.params
+        viewModelScope.launch {
+            var ok = 0
+            var skipped = 0
+            var failed = 0
+            val outDir = File(context.cacheDir, "batch-export").apply { deleteRecursively(); mkdirs() }
+            val cancelFile = File(outDir, "cancel.flag")
+            exportCancelFile = cancelFile
+            val mediaRows = withContext(Dispatchers.IO) { queryExistingMediaStoreExports() }.toMutableMap()
+            val usedNames = mediaRows.keys.toMutableSet()
+            try {
+                for ((idx, entry) in targets.withIndex()) {
+                    if (cancelFile.exists()) break
+                    coroutineContext.ensureActive()
+                    message = Message(tr("Exporting {done}/{total}…", "done" to (idx + 1), "total" to targets.size))
+                    BackgroundNotifier.notifyProgress(context, BackgroundNotifier.ID_EXPORT, "Exporting photos", "${idx + 1}/${targets.size}", idx + 1, targets.size)
+                    val sidecar = withContext(Dispatchers.IO) { runCatching { Sidecar.read(entry.file) }.getOrNull() }
+                    val ed = sidecar?.primary?.edits
+                    val film = ed?.get("film").text() ?: defaultFilm
+                    val paper = ed?.get("paper").text() ?: defaultPaper
+                    val params = (ed?.get("params") as? JsonObject)?.let { restoredParams(defaultParams, it) } ?: defaultParams
+                    val itemCrop = Sidecar.decodeCrop(ed?.get("crop") as? JsonObject)
+                    val itemBorder = Sidecar.decodeBorder(ed?.get("border") as? JsonObject)
+                    val itemTurns = Crop.turns(params.at("io.rotate_cw").number()?.toInt() ?: 0)
+                    val itemFlip = params.at("io.flip").bool() ?: false
+                    val itemRepairs = ed?.get("repairs").toRepairs()
+                    val itemDb = ed?.get("dodgeBurn").toDodgeBurn()
+                    val desired = Library.formatBatchName(entry.name, film, naming.template, options.format.ext)
+                    val resolution = Library.resolveExportName(
+                        desired = desired,
+                        existing = usedNames,
+                        conflict = conflict,
+                        ownedByUs = { name -> mediaRows[name]?.ownedByUs == true },
+                    )
+                    when (resolution) {
+                        ExportResolution.Skip -> {
+                            skipped++
+                            continue
+                        }
+                        is ExportResolution.ConflictUnowned -> {
+                            failed++
+                            continue
+                        }
+                        is ExportResolution.Write -> {
+                            val name = resolution.filename
+                            val target = File(outDir, name)
+                            val exportParams = params.with("io.output_color_space", options.colorSpace.id.json())
+                            try {
+                                engine.call(
+                                    "export_tiled",
+                                    buildJsonObject {
+                                        put("input", entry.file.path)
+                                        put("film", film)
+                                        put("paper", paper)
+                                        put("params", exportParams)
+                                        put("output", target.path)
+                                        put("save_options", options.saveOptionsJson())
+                                        put("crop_after_post", true)
+                                        if (!itemCrop.isFull) put("crop", itemCrop.json())
+                                        put("rotate_cw", itemTurns)
+                                        put("flip", itemFlip)
+                                        if (itemBorder.enabled && itemBorder.export) {
+                                            put("border", itemBorder.style.id)
+                                            put("border_options", itemBorder.options())
+                                            put("instagram", itemBorder.instagram)
+                                        }
+                                        if (itemRepairs.isNotEmpty()) put("repairs", itemRepairs.toEngineJsonArray())
+                                        if (itemDb.isNotEmpty()) put("dodge_burn", itemDb.toEngineJsonArray())
+                                        options.fitJson()?.let { put("fit", it) }
+                                        put("target_tile_pixels", memory.exportTilePixels)
+                                        put("max_halo", memory.exportMaxHalo)
+                                        put("cancel_path", cancelFile.path)
+                                    },
+                                )
+                                if (cancelFile.exists()) {
+                                    target.delete()
+                                    break
+                                }
+                                withContext(Dispatchers.IO) {
+                                    if (resolution.replaceExisting) {
+                                        mediaRows[name]?.uri?.let { existingUri ->
+                                            runCatching { context.contentResolver.delete(existingUri, null, null) }
+                                        }
+                                    }
+                                    publish(target, options.format.mime)
+                                }
+                                target.delete()
+                                usedNames.add(name)
+                                ok++
+                            } catch (e: CancellationException) {
+                                target.delete()
+                                throw e
+                            } catch (e: Exception) {
+                                target.delete()
+                                if (cancelFile.exists() || e.message?.contains("cancel", ignoreCase = true) == true) break
+                                Log.w(Engine.TAG, "batch export ${entry.name}: ${e.message}")
+                                failed++
+                            }
+                        }
+                    }
+                }
+                val summaryText = when {
+                    cancelFile.exists() -> tr("Export cancelled")
+                    failed > 0 -> tr("Exported {ok}, {failed} failed", "ok" to ok, "failed" to failed)
+                    skipped > 0 -> tr("Exported {ok}, {skipped} skipped", "ok" to ok, "skipped" to skipped)
+                    else -> tr("Exported {n} photos", "n" to ok)
+                }
+                message = Message(summaryText, error = failed > 0 && !cancelFile.exists())
+                BackgroundNotifier.notifyComplete(context, BackgroundNotifier.ID_EXPORT, "Export finished", summaryText)
+            } finally {
+                exporting = false
+                exportCancelFile = null
+                cancelFile.delete()
+                selectedLibraryKeys = emptySet()
+            }
+        }
+    }
+
+    // ---- Engine Diagnostics & Save Preview ---------------------------------
+
+    fun savePreview(uri: Uri) {
+        val bmp = frame?.bitmap ?: return
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri, "w")!!.use { out ->
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                    }
+                }
+            }.onSuccess {
+                message = Message(tr("Preview saved"))
+            }.onFailure { e ->
+                message = Message(tr("Save failed: {message}", "message" to e.message), error = true)
+            }
+        }
+    }
+
+    fun refreshEngineStats() {
+        if (!::engine.isInitialized) return
+        viewModelScope.launch {
+            runCatching { engine.call("process_stats", urgent = false) }.onSuccess { res ->
+                val rssMb = res["vm_rss_kib"].number()?.let { (it / 1024.0).roundToInt() }
+                val hwmMb = res["vm_hwm_kib"].number()?.let { (it / 1024.0).roundToInt() }
+                val backend = res["backend"].text() ?: "unknown"
+                engineStatsText = if (rssMb != null) "$backend · ${rssMb} MB RSS" + (if (hwmMb != null) " (peak ${hwmMb} MB)" else "") else backend
+            }
+        }
+    }
+
+    fun clearEngineCaches() {
+        if (!::engine.isInitialized) return
+        thumbnails.clear()
+        presetThumbnails.clear()
+        libraryThumbnails.clear()
+        viewModelScope.launch {
+            runCatching {
+                engine.call("release_thumbnails", urgent = false)
+                engine.call("release_film_cache", urgent = false)
+            }
+            refreshEngineStats()
+            message = Message(tr("Caches cleared"))
         }
     }
 

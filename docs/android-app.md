@@ -149,11 +149,73 @@ string the app shows has a translation and every app-own entry is used.
 
 ## Not done yet
 
-- Presets: drag to sort; negative scans' preset rules (the app has no
-  negative scan).
-- The crop isn't kept per photo (the web app doesn't either).
+- Presets: drag to sort; negative scans' preset rules.
 - Thumbnails run at the interactive slot; a settled `preview_long_side` in
   the helper would keep the preview's resample identical to the web's.
 - Remaining APK size: 21 MB LUTs (the 50 MB pre-rendered 35mm border PNGs
   have been replaced by on-demand `border_preview` rendering).
 - Comparing Android exports with the Linux/Windows Vulkan goldens.
+
+## Desktop-parity overhaul (PR #1, awaiting device review)
+
+Added on top of the existing Compose + `spektrafilm-native` architecture
+(unit-tested on host; physical Android device verification pending):
+
+- **Streamlined darkroom UI (`ui/Components.kt`):** thin 2.5 dp hairline
+  sliders (`NegsSlider`) with surface-centred ring thumb and neutral detent,
+  outlined chips without emoji clutter, photo-dominant sheet proportions
+  (`Mid = 0.46`, `High = 0.84`), draggable before/after split wipe, and a
+  floating scope overlay that cycles **RGB Histogram ↔ Luminance Waveform**.
+- **Tone curve (`ToneCurve.kt`):** live film → paper → output response graph
+  from the engine's `tone_curve` command on the Film tab.
+- **Folder library, `.negs` sidecars & batch export (`Library.kt`,
+  `Sidecar.kt`, `ui/LibraryScreen.kt`, `ui/FilmStrip.kt`,
+  `ui/BatchExportDialog.kt`):** responsive 2/3/4-column grid, developed
+  thumbnails, natural/date sorting, star/flag/edited filter chips, multi-select
+  copy/paste edits, delete, horizontal film strip, `.negs` schema-1 sidecars
+  (sorted keys, atomic rename, unknown-key preservation, newer-schema refusal),
+  and batch export with `{name}_{film}` / `{name}` naming and collision modes.
+- **Retouch (`Retouch.kt`, `ui/RetouchOverlay.kt`, `ui/RetouchPane.kt`):**
+  Heal (dust/spots/hairs via `heal_sources`, candidate cycling, lens-correction
+  mismatch warning) and Dodge & Burn (brush with `Keep to edges`, gradient,
+  ellipse, live `dodge_burn_mask` overlay), sent to both `render` and
+  `export_tiled` and persisted in `SessionStore` and `.negs` sidecars.
+- **Negative scan (`ui/NegativePane.kt`):** wired to `negative_check`,
+  `negative_base` (auto or tap-to-pick), `negative_auto`, `negative_meter`,
+  `negative_cast`, and `negative_neutral`.
+- **Additional desktop controls:** `io.lens_correction.enabled`,
+  `io.input_interpretation.{mode,color_space,linear}`,
+  `io.photo_long_side_px` (Image Size before film), **ProPhoto RGB**
+  (16-bit enforced on PNG/TIFF), **Save preview…**, undo/redo action labels,
+  `OpenDocumentTree` folder import staged into app-private `filesDir/library/`
+  (no `MANAGE_EXTERNAL_STORAGE`), standalone **Add to library**, full `.negs`
+  `crop`/`border`/`brightnessMatch` restoration, MediaStore-aware batch export
+  conflict resolution (`Number`, `Skip`, owned `Replace`), Dodge & Burn brush
+  erase strokes, and Settings engine memory/cache controls (`process_stats`,
+  `release_thumbnails`, `release_film_cache`). Note: creating/switching
+  duplicate `.negs` variants remains desktop-only for now; Android preserves
+  all extra variants losslessly on read/write. Existing Dodge & Burn shape
+  vertex drag-editing is not yet implemented on touch.
+
+
+## v8 Darkroom UI & live Camera2 shooter
+
+Host-verified in the working tree; physical-device install pending:
+
+- **Warm Darkroom palette:** aligned with desktop Negs (`#0C0B0A` well,
+  `#161513` panel, `#2B2925` rule, `#F2EBDD` cream ink, `#FF5A36` halation)
+  for crisp italic serif headings on OLED.
+- **Typography:** Newsreader italic headings (bold italic optical cut) and
+  large italic wordmark, with Barlow Condensed reserved for numeric and
+  edge-print readouts. The reviewed font families are preserved.
+- **Negs silhouette:** `[Library] Negs · [Camera] [Export] [⋮]` top bar,
+  one-handed Darkroom Tool Strip (`Undo · Redo · Crop · Compare` and scope),
+  and the six-tab dock (`Presets`, `Stock`, `Prep`, `Lab`, `Retouch`,
+  `Output`) with sliding segmented rails and haptics.
+- **Live camera (`ui/CameraScreen.kt`, `AndroidManifest.xml` CAMERA):**
+  Camera2 viewfinder with RAW DNG (`DngCreator`, when supported) or JPG,
+  `Stock | Preset` film/preset selector, Auto | Manual EV/ISO/shutter
+  exposure drawer, tap-to-focus, rule-of-thirds grid, 0/3/10 s timer, flash
+  cycle, lens switch, frame counter, and haptic double-ring shutter. Captures
+  are saved into the app library with a `.negs` sidecar for the selected film
+  or preset.

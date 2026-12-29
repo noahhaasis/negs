@@ -1829,20 +1829,39 @@ pub fn copy_rgba_interior_to_rgb8(
     out_rgb: &mut [u8],
 ) {
     let copy_w = tile.copy_w as usize;
+    let copy_h = tile.copy_h as usize;
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
     let src_dx = tile.src_dx as usize;
     let src_dy = tile.src_dy as usize;
-    for row in 0..tile.copy_h as usize {
-        let sy = src_dy + row;
-        let dy = tile.iy0 as usize + row;
-        let src_start = (sy * tile_w + src_dx) * 4;
-        let dst_start = (dy * full_w + tile.ix0 as usize) * 3;
+    let dst_x = tile.ix0 as usize * 3;
+    let dst_row_start = tile.iy0 as usize * full_w * 3;
+    let dst_rows = &mut out_rgb[dst_row_start..dst_row_start + copy_h * full_w * 3];
+
+    let copy_row = |row: usize, dst_row: &mut [u8]| {
+        let src_start = ((src_dy + row) * tile_w + src_dx) * 4;
+        let dst = &mut dst_row[dst_x..dst_x + copy_w * 3];
         for (s, d) in rgba[src_start..src_start + copy_w * 4]
             .chunks_exact(4)
-            .zip(out_rgb[dst_start..dst_start + copy_w * 3].chunks_exact_mut(3))
+            .zip(dst.chunks_exact_mut(3))
         {
             d[0] = s[0];
             d[1] = s[1];
             d[2] = s[2];
+        }
+    };
+
+    // Rows are independent destination slices; tiny copies keep the serial
+    // path so Rayon's fork/join overhead cannot outweigh the copy.
+    if copy_h > 1 && copy_w * copy_h >= 65_536 {
+        dst_rows
+            .par_chunks_exact_mut(full_w * 3)
+            .enumerate()
+            .for_each(|(row, dst_row)| copy_row(row, dst_row));
+    } else {
+        for (row, dst_row) in dst_rows.chunks_exact_mut(full_w * 3).enumerate() {
+            copy_row(row, dst_row);
         }
     }
 }
@@ -1855,18 +1874,32 @@ pub fn copy_scan_interior_to_rgb8(
 ) {
     let tile_w = scan.width as usize;
     let copy_w = tile.copy_w as usize;
+    let copy_h = tile.copy_h as usize;
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
     let src_dx = tile.src_dx as usize;
     let src_dy = tile.src_dy as usize;
-    for row in 0..tile.copy_h as usize {
-        let sy = src_dy + row;
-        let dy = tile.iy0 as usize + row;
-        let src_start = (sy * tile_w + src_dx) * 3;
-        let dst_start = (dy * full_w + tile.ix0 as usize) * 3;
-        for (&s, d) in scan.data[src_start..src_start + copy_w * 3]
-            .iter()
-            .zip(&mut out_rgb[dst_start..dst_start + copy_w * 3])
-        {
+    let dst_x = tile.ix0 as usize * 3;
+    let dst_row_start = tile.iy0 as usize * full_w * 3;
+    let dst_rows = &mut out_rgb[dst_row_start..dst_row_start + copy_h * full_w * 3];
+
+    let copy_row = |row: usize, dst_row: &mut [u8]| {
+        let src_start = ((src_dy + row) * tile_w + src_dx) * 3;
+        let dst = &mut dst_row[dst_x..dst_x + copy_w * 3];
+        for (&s, d) in scan.data[src_start..src_start + copy_w * 3].iter().zip(dst) {
             *d = quantize_scalar_u8(s);
+        }
+    };
+
+    if copy_h > 1 && copy_w * copy_h >= 65_536 {
+        dst_rows
+            .par_chunks_exact_mut(full_w * 3)
+            .enumerate()
+            .for_each(|(row, dst_row)| copy_row(row, dst_row));
+    } else {
+        for (row, dst_row) in dst_rows.chunks_exact_mut(full_w * 3).enumerate() {
+            copy_row(row, dst_row);
         }
     }
 }
@@ -1879,18 +1912,32 @@ fn copy_scan_interior_to_rgb16(
 ) {
     let tile_w = scan.width as usize;
     let copy_w = tile.copy_w as usize;
+    let copy_h = tile.copy_h as usize;
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
     let src_dx = tile.src_dx as usize;
     let src_dy = tile.src_dy as usize;
-    for row in 0..tile.copy_h as usize {
-        let sy = src_dy + row;
-        let dy = tile.iy0 as usize + row;
-        let src_start = (sy * tile_w + src_dx) * 3;
-        let dst_start = (dy * full_w + tile.ix0 as usize) * 3;
-        for (&s, d) in scan.data[src_start..src_start + copy_w * 3]
-            .iter()
-            .zip(&mut out_rgb16[dst_start..dst_start + copy_w * 3])
-        {
+    let dst_x = tile.ix0 as usize * 3;
+    let dst_row_start = tile.iy0 as usize * full_w * 3;
+    let dst_rows = &mut out_rgb16[dst_row_start..dst_row_start + copy_h * full_w * 3];
+
+    let copy_row = |row: usize, dst_row: &mut [u16]| {
+        let src_start = ((src_dy + row) * tile_w + src_dx) * 3;
+        let dst = &mut dst_row[dst_x..dst_x + copy_w * 3];
+        for (&s, d) in scan.data[src_start..src_start + copy_w * 3].iter().zip(dst) {
             *d = quantize_scalar_u16(s);
+        }
+    };
+
+    if copy_h > 1 && copy_w * copy_h >= 65_536 {
+        dst_rows
+            .par_chunks_exact_mut(full_w * 3)
+            .enumerate()
+            .for_each(|(row, dst_row)| copy_row(row, dst_row));
+    } else {
+        for (row, dst_row) in dst_rows.chunks_exact_mut(full_w * 3).enumerate() {
+            copy_row(row, dst_row);
         }
     }
 }

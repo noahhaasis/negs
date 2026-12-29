@@ -28,6 +28,15 @@ private const val NEGATIVE_ROUTE = "input > convert-film > print > scan"
 
 val Edit.isNegative get() = params.at("workflow.route").text() == NEGATIVE_ROUTE
 
+/** Params kept with the photograph rather than carried in presets (spektrafilm_core presets::KEPT). */
+internal val KEPT_WITH_PHOTO = setOf(
+    "io.lens_correction.enabled",
+    "io.input_interpretation.mode",
+    "io.input_interpretation.color_space",
+    "io.input_interpretation.linear",
+    "io.photo_long_side_px",
+)
+
 /** The params path a control sets; null for one that sets none a preset could carry. */
 val Control.paramsPath: String?
     get() = when (this) {
@@ -36,10 +45,10 @@ val Control.paramsPath: String?
         is Choice -> path
         is StockLane -> path
         is ColorFilters -> path
-        // The border is the sheet's own group; lens corrections, the match and
-        // the exposure above it are never saved; a note and a command hold nothing.
-        is BorderControl, is LensSwitch, is MatchSwitch, is ExposureOffset, is MatchNote, is Action -> null
-    }
+        // The border is the sheet's own group; lens corrections, image size,
+        // the match and the exposure above it are never saved; a note and a command hold nothing.
+        is BorderControl, is ImageSizeControl, is LensSwitch, is MatchSwitch, is ExposureOffset, is MatchNote, is Action -> null
+    }?.takeUnless { it in KEPT_WITH_PHOTO }
 
 private class Setting(
     val path: String,

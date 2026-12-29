@@ -11,8 +11,8 @@ use spektrafilm_core::{
     profile,
     stages,
     tiled_export::{
-        DEFAULT_MAX_TILE_HALO, ExportFinish, ExportSource, export_tiled_rgb8,
-        export_tiled_to_file, quantize_scalar_u8,
+        DEFAULT_MAX_TILE_HALO, ExportFinish, ExportSource, TileSpec, copy_rgba_interior_to_rgb8,
+        copy_scan_interior_to_rgb8, export_tiled_rgb8, export_tiled_to_file, quantize_scalar_u8,
     },
 };
 use spektrafilm_gpu::{ComputeBackend, cpu_backend::CpuBackend};
@@ -491,6 +491,110 @@ fn export_source_open_path_matches_load_image_colour_on_bundled_dng() {
                         oy as usize + ly
                     );
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn interior_copy_helpers_match_serial_and_parallel_paths() {
+    let full_w = 400usize;
+    let full_h = 300usize;
+    let tile_w = 304usize;
+    let tile_h = 224usize;
+    let tile = TileSpec {
+        index: 0,
+        tx: 0,
+        ty: 0,
+        ix0: 50,
+        iy0: 40,
+        ix1: 350,
+        iy1: 260,
+        ox: 48,
+        oy: 38,
+        src_dx: 2,
+        src_dy: 2,
+        copy_w: 300,
+        copy_h: 220,
+        padded_w: 304,
+        padded_h: 224,
+    };
+
+    let mut rgba = vec![0u8; tile_w * tile_h * 4];
+    let mut scan_data = Vec::with_capacity(tile_w * tile_h * 3);
+    for y in 0..tile_h {
+        for x in 0..tile_w {
+            let i = (y * tile_w + x) * 4;
+            rgba[i] = (x as u8).wrapping_mul(3).wrapping_add(y as u8);
+            rgba[i + 1] = (y as u8).wrapping_mul(5).wrapping_add(7);
+            rgba[i + 2] = (x as u8) ^ (y as u8);
+            rgba[i + 3] = 0xAA;
+            for c in 0..3 {
+                scan_data.push(from_f32(
+                    ((x * (7 + c) + y * (13 + c * 2) + c * 101) % 1024) as f32 / 1023.0,
+                ));
+            }
+        }
+    }
+    let scan = ImageBuf::from_data(tile_w as u32, tile_h as u32, scan_data);
+
+    let mut rgba_out = vec![0xEEu8; full_w * full_h * 3];
+    let mut scan_out = vec![0xEEu8; full_w * full_h * 3];
+    copy_rgba_interior_to_rgb8(&rgba, tile_w, &tile, full_w, &mut rgba_out);
+    copy_scan_interior_to_rgb8(&scan, &tile, full_w, &mut scan_out);
+
+    for y in 0..full_h {
+        for x in 0..full_w {
+            let oi = (y * full_w + x) * 3;
+            let inside = x >= 50 && x < 350 && y >= 40 && y < 260;
+            if inside {
+                let si = ((y - 40 + 2) * tile_w + (x - 50 + 2)) * 4;
+                assert_eq!(&rgba_out[oi..oi + 3], &rgba[si..si + 3], "rgba ({x},{y})");
+                let scan_i = ((y - 40 + 2) * tile_w + (x - 50 + 2)) * 3;
+                for c in 0..3 {
+                    assert_eq!(
+                        scan_out[oi + c],
+                        quantize_scalar_u8(scan.data[scan_i + c]),
+                        "scan ({x},{y},ch={c})"
+                    );
+                }
+            } else {
+                assert_eq!(&rgba_out[oi..oi + 3], &[0xEE; 3], "rgba outside ({x},{y})");
+                assert_eq!(&scan_out[oi..oi + 3], &[0xEE; 3], "scan outside ({x},{y})");
+            }
+        }
+    }
+
+    // Small tiles use the serial branch and must keep the same placement.
+    let small = TileSpec {
+        index: 0,
+        tx: 0,
+        ty: 0,
+        ix0: 10,
+        iy0: 5,
+        ix1: 26,
+        iy1: 21,
+        ox: 9,
+        oy: 4,
+        src_dx: 1,
+        src_dy: 1,
+        copy_w: 16,
+        copy_h: 16,
+        padded_w: 18,
+        padded_h: 18,
+    };
+    let mut small_out = vec![0u8; full_w * full_h * 3];
+    copy_scan_interior_to_rgb8(&scan, &small, full_w, &mut small_out);
+    for y in 5..21 {
+        for x in 10..26 {
+            let oi = (y * full_w + x) * 3;
+            let si = ((y - 5 + 1) * tile_w + (x - 10 + 1)) * 3;
+            for c in 0..3 {
+                assert_eq!(
+                    small_out[oi + c],
+                    quantize_scalar_u8(scan.data[si + c]),
+                    "small scan ({x},{y},ch={c})"
+                );
             }
         }
     }

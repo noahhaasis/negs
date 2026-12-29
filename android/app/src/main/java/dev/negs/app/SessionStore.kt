@@ -24,6 +24,8 @@ data class SavedSession(
     val border: BorderSettings,
     val matchEnabled: Boolean,
     val matchOffset: Double,
+    val repairs: List<Repair> = emptyList(),
+    val dodgeBurn: List<DodgeBurnAdjustment> = emptyList(),
 )
 
 class SessionStore(private val dir: File) {
@@ -90,6 +92,12 @@ class SessionStore(private val dir: File) {
             })
             put("matchEnabled", s.matchEnabled)
             put("matchOffset", s.matchOffset)
+            if (s.repairs.isNotEmpty()) {
+                put("repairs", s.repairs.toEngineJsonArray())
+            }
+            if (s.dodgeBurn.isNotEmpty()) {
+                put("dodgeBurn", s.dodgeBurn.toEngineJsonArray())
+            }
         }
 
         fun fromJson(obj: JsonObject): SavedSession? {
@@ -146,6 +154,8 @@ class SessionStore(private val dir: File) {
                 border = border,
                 matchEnabled = obj["matchEnabled"].bool() ?: false,
                 matchOffset = obj["matchOffset"].number() ?: 0.0,
+                repairs = obj["repairs"].toRepairs(),
+                dodgeBurn = obj["dodgeBurn"].toDodgeBurn(),
             )
         }
     }

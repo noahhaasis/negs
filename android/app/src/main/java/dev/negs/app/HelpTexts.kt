@@ -340,6 +340,7 @@ object HelpTexts {
         is StockLane -> control.help ?: PATHS[control.path]
         is ColorFilters -> control.help ?: PATHS[control.path]
         is BorderControl -> control.help
+        is ImageSizeControl -> control.help
         is Action -> control.help ?: PATHS[control.action]
         is LensSwitch -> control.help
         is MatchSwitch -> control.help ?: PATHS["match"]

@@ -155,7 +155,7 @@ fun NewPresetSheet(editor: Editor, state: MutableState<PresetSheet?>) {
         ) {
             Column(
                 Modifier.widthIn(max = 640.dp).fillMaxSize()
-                    .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
                     .background(Palette.panel)
                     .semantics { paneTitle = tr("New preset") }
                     .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars).only(WindowInsetsSides.Bottom)),
@@ -163,7 +163,8 @@ fun NewPresetSheet(editor: Editor, state: MutableState<PresetSheet?>) {
                 val name = @Composable { inset: Dp -> NameField(sheet, problem != null, inset) { name -> change { it.rename(name) } } }
                 val title = @Composable { inset: Dp ->
                     Text(
-                        tr("New preset"), fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                        tr("New preset"), style = NegsType.sectionTitle.copy(fontSize = 21.sp, lineHeight = 26.sp),
+                        color = Palette.fg,
                         modifier = Modifier.padding(start = inset, end = inset, bottom = if (land) 6.dp else 10.dp).semantics { heading() },
                     )
                 }
@@ -321,9 +322,9 @@ private fun ComplaintText(text: String) {
 @Composable
 private fun Footer(padding: PaddingValues) {
     Text(
-        tr("Crop, image size and retouching always stay with each photo."),
+        tr("Per-photo: crop, size, retouch"),
         color = Palette.faint, textAlign = TextAlign.Center,
-        style = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, lineBreak = LineBreak.Heading),
+        style = TextStyle(fontSize = 11.sp, lineHeight = 15.sp, lineBreak = LineBreak.Heading),
         modifier = Modifier.fillMaxWidth().padding(padding),
     )
 }

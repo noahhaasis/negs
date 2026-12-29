@@ -15,24 +15,26 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -184,14 +187,26 @@ fun StraightenDial(session: CropSession, modifier: Modifier) {
 @Composable
 fun CropInspector(editor: Editor, session: CropSession, modifier: Modifier) {
     val s = session.settings
-    LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(Space.lg), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("Aspect ratio"), color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
                 var open by remember { mutableStateOf(false) }
                 Box {
-                    OutlinedButton(onClick = { open = true }) { Text(tr(Crop.ASPECTS.first { it.first == s.aspect }.second), color = Palette.fg) }
-                    DropdownMenu(open, onDismissRequest = { open = false }) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Palette.field)
+                            .border(0.8.dp, Palette.hairline, RoundedCornerShape(10.dp))
+                            .clickable { open = true }
+                            .padding(start = 12.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(tr(Crop.ASPECTS.first { it.first == s.aspect }.second), color = Palette.fg, fontSize = 12.sp)
+                        Spacer(Modifier.width(4.dp))
+                        Icon(Icons.Default.ExpandMore, contentDescription = null, tint = Palette.muted, modifier = Modifier.size(16.dp))
+                    }
+                    DropdownMenu(open, onDismissRequest = { open = false }, containerColor = Palette.panel) {
                         Crop.ASPECTS.forEach { (id, title) ->
                             DropdownMenuItem(text = { Text(tr(title)) }, onClick = { session.choose(id); open = false })
                         }
@@ -225,8 +240,7 @@ fun CropInspector(editor: Editor, session: CropSession, modifier: Modifier) {
                 Row(Modifier.height(28.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(tr("Straighten"), color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
                     Text(
-                        "%.1f°".format(s.angle), color = Palette.muted, fontSize = 12.sp,
-                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                        "%.1f°".format(s.angle), style = NegsType.numeric, color = Palette.muted,
                     )
                     val modified = s.angle != 0.0
                     Text(
@@ -236,12 +250,13 @@ fun CropInspector(editor: Editor, session: CropSession, modifier: Modifier) {
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                     )
                 }
-                Slider(
-                    value = s.angle.toFloat(), valueRange = -45f..45f,
+                NegsSlider(
+                    value = s.angle.toFloat(),
+                    valueRange = -45f..45f,
                     onValueChange = { session.straighten(it.toDouble()) },
                     onValueChangeFinished = { session.endStraighten() },
-                    colors = SliderDefaults.colors(thumbColor = Palette.fg, activeTrackColor = Palette.accent, inactiveTrackColor = Palette.field),
-                    modifier = Modifier.height(32.dp),
+                    neutralValue = 0f,
+                    valueLabel = "%.1f°".format(s.angle),
                 )
             }
         }
@@ -249,14 +264,14 @@ fun CropInspector(editor: Editor, session: CropSession, modifier: Modifier) {
             val size = editor.sourceSize()?.let { (w, h) -> Crop.outputSize(s, session.rotation, w, h) }
             Row {
                 Text(tr("Size"), color = Palette.muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                Text(size?.let { "${it.first} × ${it.second} px" } ?: "", color = Palette.fg, fontSize = 13.sp)
+                Text(size?.let { "${it.first} × ${it.second} px" } ?: "", style = NegsType.numeric, color = Palette.fg)
             }
         }
         item { OutlinedButton(onClick = session::reset, modifier = Modifier.fillMaxWidth()) { Text(tr("Reset Crop"), color = Palette.fg) } }
         item {
             Text(
-                tr("Drag corners or edges to resize, or drag inside to move. Drag the dial below the photograph to level it. Borders are added after cropping."),
-                color = Palette.faint, fontSize = 12.sp,
+                tr("Borders apply after crop."),
+                color = Palette.faint, fontSize = 11.sp,
             )
         }
     }
