@@ -453,7 +453,7 @@ mod tests {
         let unsaved = [
             list("enlarger", "c_filter_neutral lens_blur m_filter_neutral normalize_print_exposure y_filter_neutral"),
             list("film_render.glare", glare),
-            list("film_render.grain", "monochrome"),
+            list("film_render.grain", "crystal_grain monochrome"),
             list("io.input_gamut_compress", "center"),
         ];
         let expected = [

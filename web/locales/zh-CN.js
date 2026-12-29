@@ -864,4 +864,6 @@ window.NEGS_I18N.dict = {
     "相对匹配亮度的增减，以挡为单位。随胶片、相纸或预设改变匹配时，它会保留。",
   "Brightens or darkens the scene before the film, in stops. Unlike Negative exposure, the print doesn’t make up for it.":
     "在胶片之前提亮或压暗场景，以挡为单位。与负片曝光不同，放印不会将其补偿回来。",
+  "Replaces per-pixel independent grain draws with an anisotropic hexagonal crystal-cluster mosaic scaled to each stock’s granularity, while holding overall grain strength steady across densities.":
+    "使用按各胶片颗粒度缩放的各向异性六边形晶体簇镶嵌替代逐像素独立颗粒采样，同时在各密度下保持整体颗粒强度稳定。",
 };
