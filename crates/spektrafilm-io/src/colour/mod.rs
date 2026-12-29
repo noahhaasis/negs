@@ -102,6 +102,7 @@ pub enum InputSource {
     PngSrgb,
     PngGamma,
     Exif,
+    HeifNclx,
     Untagged,
     Override,
     Manual,
@@ -143,11 +144,47 @@ impl InputColour {
     }
 }
 
-/// A transfer function: a colour space's, or an ICC curve.
+/// A transfer function: a colour space's, an ICC curve, or SMPTE ST 2084 PQ.
 #[derive(Clone, Debug, PartialEq)]
 enum Trc {
     Cctf(Cctf),
     Icc(icc::Curve),
+    /// SMPTE ST 2084 PQ (CICP transfer 16), normalized by BT.2408 diffuse
+    /// white (203 cd/m²) so SDR diffuse white lands at linear 1.0.
+    Pq,
+}
+
+const PQ_M1: f64 = 2610.0 / 16384.0;
+const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
+const PQ_C1: f64 = 3424.0 / 4096.0;
+const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
+const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
+const HDR_DIFFUSE_WHITE_NITS: f64 = 203.0;
+
+fn pq_decode(x: f64) -> f64 {
+    let p = x.clamp(0.0, 1.0).powf(1.0 / PQ_M2);
+    let num = (p - PQ_C1).max(0.0);
+    let den = (PQ_C2 - PQ_C3 * p).max(1e-12);
+    (num / den).powf(1.0 / PQ_M1) * (10000.0 / HDR_DIFFUSE_WHITE_NITS)
+}
+
+const HLG_A: f64 = 0.17883277;
+const HLG_B: f64 = 1.0 - 4.0 * HLG_A;
+const HLG_C: f64 = 0.55991073; // 0.5 - a * ln(4a)
+
+fn hlg_inv_oetf(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.5 {
+        x * x / 3.0
+    } else {
+        (((x - HLG_C) / HLG_A).exp() + HLG_B) / 12.0
+    }
+}
+
+/// BT.2100 HLG OOTF reference white at signal 0.75 (203 cd/m² on a 1000-nit
+/// reference display with γ = 1.2).
+fn hlg_diffuse_white() -> f64 {
+    hlg_inv_oetf(0.75).powf(1.2)
 }
 
 impl Trc {
@@ -158,12 +195,14 @@ impl Trc {
                 if x < 0.0 { -c.decode(-x) } else { c.decode(x) }
             }
             Trc::Icc(c) => c.decode(x),
+            Trc::Pq => pq_decode(x),
         }
     }
     fn is_identity(&self) -> bool {
         match self {
             Trc::Cctf(c) => *c == Cctf::Linear,
             Trc::Icc(c) => c.is_identity(),
+            Trc::Pq => false,
         }
     }
 }
@@ -175,6 +214,10 @@ enum Decode {
     Passthrough,
     /// Per-channel tone curves, then a matrix to linear sRGB (`None`: none needed).
     Rgb { curves: [Trc; 3], matrix: Option<[[f64; 3]; 3]> },
+    /// ITU-R BT.2100 HLG (CICP transfer 18): inverse OETF, coupled-luminance
+    /// OOTF (`γ = 1.2`, normalized so signal 0.75 = linear 1.0), then matrix
+    /// to linear sRGB.
+    Hlg { luma: [f64; 3], matrix: Option<[[f64; 3]; 3]> },
     /// A grey tone curve into all three channels (a neutral).
     Gray(Trc),
     /// A lookup-table profile to PCS XYZ, then to linear sRGB.
@@ -217,6 +260,8 @@ pub struct FileColour {
     pub icc: Option<Vec<u8>>,
     pub exif: Option<Vec<u8>>,
     pub png: Option<tags::PngChunks>,
+    /// HEIF `nclx` CICP `[primaries, transfer, matrix, full_range]`.
+    pub heif_nclx: Option<[u8; 4]>,
     /// CMYK pixel data (which `image` would convert naively).
     pub cmyk: bool,
     /// Floating-point samples.
@@ -309,6 +354,58 @@ fn embedded(data: &[u8], gray: bool) -> Result<(Decode, String), String> {
     Ok((decode, name))
 }
 
+/// HEIF `nclx` CICP code: supports SDR and HDR (PQ transfer 16, HLG transfer
+/// 18). Unlike PNG `cICP`, `matrix` and `full_range` are ignored because
+/// libheif has already applied them during YCbCr→RGB decoding.
+fn heif_nclx_decode(code: [u8; 4]) -> Option<(Decode, String, bool)> {
+    let [primaries_code, transfer, _, _] = code;
+    let primaries = match primaries_code {
+        1 => space("sRGB"),
+        11 => space("DCI-P3"),
+        12 => space("Display P3"),
+        9 => space("ITU-R BT.2020"),
+        _ => return None,
+    };
+    let Decode::Rgb { matrix, .. } = Decode::named(primaries, false) else { unreachable!() };
+    let base_name = display_name(primaries, false);
+    match transfer {
+        16 => {
+            let t = Trc::Pq;
+            Some((Decode::Rgb { curves: [t.clone(), t.clone(), t], matrix }, format!("{base_name} PQ (HDR)"), true))
+        }
+        18 => {
+            let luma = match primaries.name {
+                "ITU-R BT.2020" => [0.2627, 0.6780, 0.0593],
+                "Display P3" | "DCI-P3" => [0.22897, 0.69174, 0.07929],
+                _ => [0.2126, 0.7152, 0.0722],
+            };
+            Some((Decode::Hlg { luma, matrix }, format!("{base_name} HLG (HDR)"), true))
+        }
+        13 => {
+            let t = Trc::Cctf(Cctf::Srgb);
+            let name = if matches!(primaries.name, "sRGB" | "Display P3") {
+                base_name
+            } else {
+                format!("{base_name}, sRGB curve")
+            };
+            Some((Decode::Rgb { curves: [t.clone(), t.clone(), t], matrix }, name, false))
+        }
+        8 => {
+            let t = Trc::Cctf(Cctf::Linear);
+            Some((Decode::Rgb { curves: [t.clone(), t.clone(), t], matrix }, display_name(primaries, true), false))
+        }
+        1 | 6 | 14 | 15 => {
+            let t = Trc::Cctf(Cctf::Bt2020);
+            Some((Decode::Rgb { curves: [t.clone(), t.clone(), t], matrix }, format!("{base_name}, BT.709 curve"), false))
+        }
+        4 => {
+            let t = Trc::Icc(icc::Curve::Gamma(2.2));
+            Some((Decode::Rgb { curves: [t.clone(), t.clone(), t], matrix }, format!("{base_name}, gamma 2.2"), false))
+        }
+        _ => None,
+    }
+}
+
 fn automatic(info: &FileColour) -> Result<Decision> {
     let mut warning = None;
     if let Some(code) = info.png.as_ref().and_then(|p| p.cicp) {
@@ -318,10 +415,20 @@ fn automatic(info: &FileColour) -> Result<Decision> {
             Err(e) => bail!("This PNG can't be read correctly: {e}."),
         }
     }
+    if let Some(code) = info.heif_nclx {
+        if let Some((decode, encoding, true)) = heif_nclx_decode(code) {
+            return Ok(Decision { decode, source: InputSource::HeifNclx, encoding, warning });
+        }
+    }
     if let Some(data) = &info.icc {
         match embedded(data, info.gray) {
             Ok((decode, encoding)) => return Ok(Decision { decode, source: InputSource::EmbeddedProfile, encoding, warning }),
             Err(e) => warning = Some(format!("Ignored the embedded colour profile: {e}.")),
+        }
+    }
+    if let Some(code) = info.heif_nclx {
+        if let Some((decode, encoding, false)) = heif_nclx_decode(code) {
+            return Ok(Decision { decode, source: InputSource::HeifNclx, encoding, warning });
         }
     }
     if let Some(png) = &info.png {
@@ -367,6 +474,7 @@ fn summary(source: InputSource, encoding: &str) -> String {
         InputSource::PngSrgb => format!("{encoding} (PNG sRGB chunk)"),
         InputSource::PngGamma => format!("{encoding} (PNG gAMA/cHRM)"),
         InputSource::Exif => format!("{encoding} (EXIF)"),
+        InputSource::HeifNclx => format!("{encoding} (HEIF NCLX)"),
         InputSource::Untagged => format!("{encoding} (untagged, assumed)"),
         InputSource::Override => format!("{encoding} (override)"),
         InputSource::Manual => format!("{encoding} (manual)"),
@@ -473,6 +581,27 @@ fn apply(image: image::DynamicImage, decode: &Decode) -> Result<ImageBuf> {
             let mut out: Vec<Scalar> = vec![from_f64(0.0); rgb.len()];
             out.par_chunks_exact_mut(3).zip(rgb.par_chunks_exact(3)).for_each(|(o, p)| {
                 let lin = [f[0](p[0]), f[1](p[1]), f[2](p[2])];
+                let v = matrix.as_ref().map_or(lin, |m| colorspace::mat3_vec_f64(m, lin));
+                o.copy_from_slice(&v.map(from_f64));
+            });
+            out
+        }
+        Decode::Hlg { luma, matrix } => {
+            let rgb = image.to_rgb32f().into_raw();
+            drop(image);
+            let inv_white = 1.0 / hlg_diffuse_white();
+            let oetf_table: Option<Vec<f64>> = max.map(|m| (0..=m).map(|i| hlg_inv_oetf(i as f64 / m as f64)).collect());
+            let scale = max.unwrap_or(1) as f32;
+            let eval = |v: f32| match &oetf_table {
+                Some(tbl) => tbl[((v * scale).round() as usize).min(tbl.len() - 1)],
+                None => hlg_inv_oetf(f64::from(v)),
+            };
+            let mut out: Vec<Scalar> = vec![from_f64(0.0); rgb.len()];
+            out.par_chunks_exact_mut(3).zip(rgb.par_chunks_exact(3)).for_each(|(o, p)| {
+                let e = [eval(p[0]), eval(p[1]), eval(p[2])];
+                let ys = (luma[0] * e[0] + luma[1] * e[1] + luma[2] * e[2]).max(0.0);
+                let gain = if ys > 0.0 { ys.powf(0.2) * inv_white } else { 0.0 };
+                let lin = [e[0] * gain, e[1] * gain, e[2] * gain];
                 let v = matrix.as_ref().map_or(lin, |m| colorspace::mat3_vec_f64(m, lin));
                 o.copy_from_slice(&v.map(from_f64));
             });

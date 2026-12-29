@@ -15,9 +15,8 @@ pub const RAW_EXTENSIONS: [&str; 30] = [
     "dcr", "drf", "erf", "fff", "k25", "kdc", "mef", "mos", "mrw", "rwl",
 ];
 /// Other photographs Negs develops.
-pub const IMAGE_EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "png", "tif", "tiff"];
-/// The camera's own picture beside a RAW of the same name. HEIF is only
-/// ever a camera picture: Negs doesn't develop it.
+pub const IMAGE_EXTENSIONS: [&str; 8] = ["jpg", "jpeg", "png", "tif", "tiff", "heic", "heif", "hif"];
+/// The camera's own picture beside a RAW of the same name.
 pub const CAMERA_PICTURE_EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "heic", "heif", "hif"];
 
 fn extension(path: &Path) -> String {
@@ -105,7 +104,6 @@ pub fn listing(directory: &Path, pairing: bool) -> io::Result<Listing> {
 /// or a camera picture, by its name.
 fn read(directory: &Path, pairing: bool, mut other: impl FnMut(&str, &std::fs::DirEntry)) -> io::Result<Listing> {
     let mut listing = Listing::default();
-    let mut heifs: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(directory)? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -124,10 +122,6 @@ fn read(directory: &Path, pairing: bool, mut other: impl FnMut(&str, &std::fs::D
             other(&name, &entry);
             continue;
         }
-        if heif {
-            heifs.push(path);
-            continue;
-        }
         let file = PhotoFile::new(path, Some(&metadata));
         if is_sidecar {
             let key = file.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -138,7 +132,7 @@ fn read(directory: &Path, pairing: bool, mut other: impl FnMut(&str, &std::fs::D
     }
     listing.photos.sort_by(|a, b| standard_compare(&a.name, &b.name));
     if pairing {
-        pair(&mut listing, heifs);
+        pair(&mut listing);
     }
     Ok(listing)
 }
@@ -222,7 +216,7 @@ fn stem(path: &Path) -> String {
 /// Takes each RAW's camera picture out of the photographs: the first in
 /// name order with the RAW's name, unless it has a sidecar (ratings or
 /// edits of its own), which keeps it a photograph.
-fn pair(listing: &mut Listing, mut heifs: Vec<PathBuf>) {
+fn pair(listing: &mut Listing) {
     let mut raws: HashMap<String, PathBuf> = HashMap::new();
     for photo in &listing.photos {
         if is_raw(&photo.path) {
@@ -232,8 +226,7 @@ fn pair(listing: &mut Listing, mut heifs: Vec<PathBuf>) {
     if raws.is_empty() {
         return;
     }
-    heifs.sort_by(|a, b| standard_compare(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy()));
-    let pictures: Vec<PathBuf> = listing.photos.iter().map(|p| p.path.clone()).filter(|p| is_camera_picture(p)).chain(heifs).collect();
+    let pictures: Vec<PathBuf> = listing.photos.iter().map(|p| p.path.clone()).filter(|p| is_camera_picture(p)).collect();
     let mut taken: Vec<PathBuf> = Vec::new();
     for picture in pictures {
         let Some(raw) = raws.get(&stem(&picture)) else { continue };
@@ -442,8 +435,8 @@ mod tests {
         let paired = listing(&dir, true).unwrap();
         assert_eq!(
             paired.photos.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-            ["DSCF1.RAF", "dscf2.raf", "DSCF3.JPG", "DSCF4.CR3", "DSCF5.JPG", "DSCF5.NEF", "DSCF6.dng", "DSCF6.png"],
-            "a JPEG without a RAW, a rated one and a PNG stay; HEIF is never a photograph"
+            ["DSCF1.RAF", "dscf2.raf", "DSCF3.JPG", "DSCF4.CR3", "DSCF5.JPG", "DSCF5.NEF", "DSCF6.dng", "DSCF6.png", "DSCF7.heic"],
+            "a JPEG or HEIC without a RAW, a rated one and a PNG stay"
         );
         let companions: HashMap<String, String> = paired
             .companions
@@ -455,7 +448,7 @@ mod tests {
             HashMap::from([("DSCF1.RAF".into(), "DSCF1.JPG".into()), ("dscf2.raf".into(), "DSCF2.jpeg".into()), ("DSCF4.CR3".into(), "DSCF4.HIF".into())])
         );
         let separate = listing(&dir, false).unwrap();
-        assert_eq!(separate.photos.len(), 10, "HEIF is not listed when not paired");
+        assert_eq!(separate.photos.len(), 12, "all photos including standalone and unpaired HEIC/HIF are listed when not paired");
         assert!(separate.companions.is_empty());
         assert_eq!(paired_raw(&dir.join("DSCF1.JPG")), Some(dir.join("DSCF1.RAF")));
         assert_eq!(paired_raw(&dir.join("DSCF3.JPG")), None);

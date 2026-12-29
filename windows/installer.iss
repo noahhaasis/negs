@@ -58,6 +58,12 @@ Root: HKCU; Subkey: "Software\Classes\.tif\OpenWithProgids"; ValueName: "Negs.Ph
 Root: HKCU; Subkey: "Software\Negs\Capabilities\FileAssociations"; ValueName: ".tif"; ValueType: string; ValueData: "Negs.Photograph"
 Root: HKCU; Subkey: "Software\Classes\.tiff\OpenWithProgids"; ValueName: "Negs.Photograph"; ValueType: string; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Negs\Capabilities\FileAssociations"; ValueName: ".tiff"; ValueType: string; ValueData: "Negs.Photograph"
+Root: HKCU; Subkey: "Software\Classes\.heic\OpenWithProgids"; ValueName: "Negs.Photograph"; ValueType: string; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Negs\Capabilities\FileAssociations"; ValueName: ".heic"; ValueType: string; ValueData: "Negs.Photograph"
+Root: HKCU; Subkey: "Software\Classes\.heif\OpenWithProgids"; ValueName: "Negs.Photograph"; ValueType: string; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Negs\Capabilities\FileAssociations"; ValueName: ".heif"; ValueType: string; ValueData: "Negs.Photograph"
+Root: HKCU; Subkey: "Software\Classes\.hif\OpenWithProgids"; ValueName: "Negs.Photograph"; ValueType: string; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Negs\Capabilities\FileAssociations"; ValueName: ".hif"; ValueType: string; ValueData: "Negs.Photograph"
 Root: HKCU; Subkey: "Software\Classes\.dng\OpenWithProgids"; ValueName: "Negs.Photograph"; ValueType: string; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Negs\Capabilities\FileAssociations"; ValueName: ".dng"; ValueType: string; ValueData: "Negs.Photograph"
 Root: HKCU; Subkey: "Software\Classes\.cr2\OpenWithProgids"; ValueName: "Negs.Photograph"; ValueType: string; ValueData: ""; Flags: uninsdeletevalue

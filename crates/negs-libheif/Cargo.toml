@@ -1,0 +1,13 @@
+[package]
+name = "negs-libheif"
+version.workspace = true
+edition.workspace = true
+# libde265 and libheif are LGPL-3.0; x265 is GPL-2.0+ (all compatible with
+# Negs' GPL-3.0-only). See vendor/README.md.
+license.workspace = true
+links = "negs_libheif"
+
+[dependencies]
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
