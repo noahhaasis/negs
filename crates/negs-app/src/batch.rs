@@ -28,11 +28,11 @@ pub enum Naming {
 impl Naming {
     pub const ALL: [Naming; 3] = [Naming::NameFilm, Naming::Name, Naming::Custom];
     pub fn title(self) -> &'static str {
-        match self {
+        crate::i18n::tr_static(match self {
             Naming::NameFilm => "Name_Film",
             Naming::Name => "Name",
             Naming::Custom => "Custom",
-        }
+        })
     }
     /// As the Mac stores it (`batchNaming`).
     pub fn key(self) -> &'static str {
@@ -60,11 +60,11 @@ pub enum Existing {
 impl Existing {
     pub const ALL: [Existing; 3] = [Existing::Number, Existing::Replace, Existing::Skip];
     pub fn title(self) -> &'static str {
-        match self {
+        crate::i18n::tr_static(match self {
             Existing::Number => "Add a Number",
             Existing::Replace => "Replace",
             Existing::Skip => "Skip",
-        }
+        })
     }
     pub fn key(self) -> &'static str {
         match self {

@@ -476,3 +476,22 @@ pub fn file_uri(path: &Path) -> String {
     }
     out
 }
+
+/// Returns the process locale tag from `LC_ALL`, `LC_MESSAGES`, `LANG`, or
+/// `LANGUAGE` (skipping empty, `"C"`, and `"POSIX"`).
+pub fn system_locale() -> Option<String> {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
+        let Ok(raw) = std::env::var(var) else { continue };
+        let candidate = if var == "LANGUAGE" {
+            raw.split(':').next().unwrap_or("")
+        } else {
+            raw.as_str()
+        };
+        let trimmed = candidate.trim();
+        let base = trimmed.split(['.', '@']).next().unwrap_or("");
+        if !base.is_empty() && !base.eq_ignore_ascii_case("C") && !base.eq_ignore_ascii_case("POSIX") {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}

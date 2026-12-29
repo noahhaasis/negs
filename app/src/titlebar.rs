@@ -447,7 +447,7 @@ pub fn render_titlebar(
                     ))
                     .child(view_switch_word(
                         "tb-compare",
-                        "Compare",
+                        negs_app::i18n::tr_static("Compare"),
                         comparing,
                         !can_compare,
                         compare_tip,

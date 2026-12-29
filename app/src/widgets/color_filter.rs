@@ -31,21 +31,24 @@ pub fn render_color_filter<V: 'static>(
 ) -> impl IntoElement {
     let enabled = row.enabled;
     let chosen_filter = filters.iter().find(|f| f.key == chosen_key);
-    let chosen_title = chosen_filter.map_or("None", |f| f.name.as_str());
+    let chosen_title = chosen_filter.map_or_else(
+        || negs_app::i18n::tr_static("None"),
+        |f| negs_app::i18n::tr_ref(f.name.as_str()),
+    );
     let chosen_glass = chosen_filter.map(|f| f.glass.clone());
     let none_selected = chosen_key == ColorFilter::NONE || chosen_filter.is_none();
 
     let mut items: Vec<(String, String, Option<u32>, bool)> = Vec::with_capacity(filters.len() + 1);
     items.push((
         ColorFilter::NONE.to_string(),
-        "None".to_string(),
+        negs_app::i18n::tr_static("None").to_string(),
         None,
         none_selected,
     ));
     for f in filters {
         items.push((
             f.key.clone(),
-            f.name.clone(),
+            negs_app::i18n::tr_str(&f.name).into_owned(),
             Some(f.colour),
             f.key == chosen_key,
         ));

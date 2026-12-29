@@ -146,7 +146,7 @@ impl CropAspect {
     ];
 
     pub fn title(self) -> &'static str {
-        match self {
+        crate::i18n::tr_static(match self {
             Self::Original => "Original",
             Self::Freeform => "Freeform",
             Self::Square => "Square",
@@ -156,7 +156,7 @@ impl CropAspect {
             Self::FiveFour => "5:4",
             Self::SevenFive => "7:5",
             Self::Custom => "Custom",
-        }
+        })
     }
 
     /// The film or print format with that shape.

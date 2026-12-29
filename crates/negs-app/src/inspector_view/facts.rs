@@ -137,7 +137,7 @@ impl Brightness<'_> {
             return Some(message.clone());
         }
         if !self.is_raw && json::string(self.params.value("io.input_interpretation.mode")) != "auto" {
-            return Some("Matching reads the file’s own colour tags. Set Input Colour to Automatic to use it.".into());
+            return Some(crate::i18n::tr("Matching reads the file’s own colour tags. Set Input Colour to Automatic to use it.").into_owned());
         }
         None
     }
@@ -176,16 +176,16 @@ impl Brightness<'_> {
             return Some(message.clone());
         }
         if self.pending() || self.matching {
-            return Some("Matching…".into());
+            return Some(crate::i18n::tr("Matching…").into_owned());
         }
         let m = self.params.state.brightness_match.as_ref()?;
         let ev = m.ev?;
         let value = format!("{}{:.2}", if ev >= 0.0 { "+" } else { "−" }, ev.abs());
-        let reference = if self.is_raw { "the camera" } else { "the original" };
+        let reference = crate::i18n::tr(if self.is_raw { "the camera" } else { "the original" });
         Some(if m.highlight_limited {
-            format!("Starts at {value} EV to match {reference}, held back to protect highlights.")
+            crate::i18n::trf("Starts at {value} EV to match {reference}, held back to protect highlights.", &[("value", &value), ("reference", reference.as_ref())])
         } else {
-            format!("Starts at {value} EV to match {reference}.")
+            crate::i18n::trf("Starts at {value} EV to match {reference}.", &[("value", &value), ("reference", reference.as_ref())])
         })
     }
 

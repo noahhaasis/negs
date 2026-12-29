@@ -1185,7 +1185,7 @@ fn render_empty_state(
                 .font(title_font)
                 .text_size(px(title_size))
                 .text_color(theme.paper)
-                .child("No presets yet"),
+                .child(negs_app::i18n::tr_static("No presets yet")),
         )
         .child(
             // Italic but for "New", the word of the button it names.
@@ -1204,9 +1204,9 @@ fn render_empty_state(
         )
         .child(div().mt(px(6.0)).child(crate::widgets::controls::render_outlined_button(
             "presets-empty-import",
-            "Import Presets…",
+            negs_app::i18n::tr_static("Import Presets…"),
             enabled,
-            Some(format!("Import presets ({shortcut})").into()),
+            Some(negs_app::i18n::trf("Import presets ({shortcut})", &[("shortcut", shortcut)]).into()),
             theme,
             cx,
             |_this, window, cx| PresetsState::prompt_import_presets(window, cx),

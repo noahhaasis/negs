@@ -6,6 +6,7 @@
   <project_license>GPL-3.0-only AND CC-BY-SA-4.0 AND OFL-1.1</project_license>
   <name>Negs</name>
   <summary>Develop photographs with a physical simulation of film</summary>
+  <summary xml:lang="cs">Vyvolávejte fotografie pomocí fyzikální simulace filmu</summary>
   <developer id="io.github.noahhaasis">
     <name>Noah Haasis</name>
   </developer>
@@ -30,11 +31,32 @@
       <li>Fast GPU exports, with a 64-bit reference render for the most exact result</li>
       <li>Export the current film and paper as a .cube LUT</li>
     </ul>
+    <p xml:lang="cs">
+      Negs prožene vaše snímky fyzikální simulací filmu: barvivy, fotopapírem,
+      zářením kolem světel i zrnem. Výsledek vypadá jako skutečně nafocený na
+      film, ne jako pouhý filtr.
+    </p>
+    <p xml:lang="cs">
+      Staví na spektrálním modelu filmu spektrafilm a jeho GPU portu
+      spektrafilm-rs. Každý posuvník mění náhled v reálném čase a to, co vidíte,
+      přesně odpovídá exportu.
+    </p>
+    <ul xml:lang="cs">
+      <li>Otevírá soubory RAW z většiny fotoaparátů i JPEG, TIFF a PNG včetně barevných profilů</li>
+      <li>Desítky barevných a černobílých filmů i fotopapírů</li>
+      <li>Ořez, narovnání a rámečky se skutečným okrajovým potiskem jednotlivých filmů</li>
+      <li>Velikost obrazu mění rozměry před simulací filmu, takže zrno vzniká ve velikosti tisku</li>
+      <li>Ukládání, používání, import a export předvoleb filmů i Temné komory</li>
+      <li>Export do PNG, TIFF nebo JPEG (8/16 bitů) s EXIF a vloženým ICC profilem</li>
+      <li>Rychlý export na GPU i 64bitové referenční vykreslování na CPU</li>
+      <li>Export aktuálního filmu a papíru jako .cube LUT</li>
+    </ul>
   </description>
   <launchable type="desktop-id">io.github.noahhaasis.negs.desktop</launchable>
   <screenshots>
     <screenshot type="default">
       <caption>Developing a photograph with the film, camera and print controls</caption>
+      <caption xml:lang="cs">Vyvolávání fotografie s ovládáním filmu, fotoaparátu a zvětšeniny</caption>
       <image>https://raw.githubusercontent.com/noahhaasis/negs/v0.11.0/docs/readme/linux-window.png</image>
     </screenshot>
   </screenshots>

@@ -14,21 +14,21 @@ use spektrafilm_io::film35::Strip;
 pub const STYLES: [BorderStyle; 4] = [BorderStyle::Solid, BorderStyle::Film, BorderStyle::Keyline, BorderStyle::Film35];
 
 pub fn title(style: BorderStyle) -> &'static str {
-    match style {
+    crate::i18n::tr_static(match style {
         BorderStyle::Solid => "Solid",
         BorderStyle::Film => "Film",
         BorderStyle::Keyline => "Keyline",
         BorderStyle::Film35 => "35mm",
-    }
+    })
 }
 
 pub fn help(style: BorderStyle) -> &'static str {
-    match style {
+    crate::i18n::tr_static(match style {
         BorderStyle::Solid => "A plain mat around the photograph.",
         BorderStyle::Film => "A 120 film frame with an irregular black edge.",
         BorderStyle::Keyline => "A mat with a thin line around the photograph.",
         BorderStyle::Film35 => "A 35mm negative strip with the film’s edge print. Needs a 3:2 or 3:4 photograph.",
-    }
+    })
 }
 
 pub fn raw_value(style: BorderStyle) -> &'static str {

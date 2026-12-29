@@ -36,26 +36,26 @@ impl ThemeName {
     }
 
     pub fn title(self) -> &'static str {
-        match self {
+        crate::i18n::tr_static(match self {
             Self::Darkroom => "Darkroom",
             Self::ContactSheet => "Contact sheet",
             Self::LightTable => "Light table",
             Self::Daylight => "Daylight",
             Self::Plain => "Plain",
             Self::PlainDark => "Plain dark",
-        }
+        })
     }
 
     /// The line under the swatches in Settings › Look.
     pub fn hint(self) -> &'static str {
-        match self {
+        crate::i18n::tr_static(match self {
             Self::Darkroom => "Warm black, cream ink and the yellow pencil.",
             Self::ContactSheet => "Ivory paper and the red grease pencil; the strip stays black film.",
             Self::LightTable => "Lit white, graphite type and a yellow highlighter.",
             Self::Daylight => "Soft grey with an amber pencil, the calmest of the light ones.",
             Self::Plain => "Black on light grey in the system font, with plain blue marks. The easiest to read. The default when Windows is light.",
             Self::PlainDark => "Plain in dark greys: light words in the system font, blue marks. The default when Windows is dark.",
-        }
+        })
     }
 
     pub fn tokens(self) -> &'static Tokens {

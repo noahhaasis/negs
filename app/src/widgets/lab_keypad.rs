@@ -90,10 +90,10 @@ pub fn render_lab_keypad<V: 'static>(
 
     // Top live readout bar (double-click any channel to reset).
     let channels: [(&str, &'static str, f64, &str); 4] = [
-        ("C", "lab_scan.keys.c", values.c, "Cyan / Red balance (double-click to reset)"),
-        ("M", "lab_scan.keys.m", values.m, "Magenta / Green balance (double-click to reset)"),
-        ("Y", "lab_scan.keys.y", values.y, "Yellow / Blue balance (double-click to reset)"),
-        ("D", "lab_scan.keys.d", values.d, "Density / Brightness (double-click to reset)"),
+        ("C", "lab_scan.keys.c", values.c, negs_app::i18n::tr_static("Cyan / Red balance (double-click to reset)")),
+        ("M", "lab_scan.keys.m", values.m, negs_app::i18n::tr_static("Magenta / Green balance (double-click to reset)")),
+        ("Y", "lab_scan.keys.y", values.y, negs_app::i18n::tr_static("Yellow / Blue balance (double-click to reset)")),
+        ("D", "lab_scan.keys.d", values.d, negs_app::i18n::tr_static("Density / Brightness (double-click to reset)")),
     ];
 
     let mut readout = div()
@@ -152,11 +152,11 @@ pub fn render_lab_keypad<V: 'static>(
                 .text_size(px(11.0))
                 .text_color(theme.dim)
                 .hover(move |s| s.text_color(hover_paper).bg(cap_hover))
-                .tooltip(crate::tooltip::tip("Reset C, M, Y and D keys to 0", theme))
+                .tooltip(crate::tooltip::tip(negs_app::i18n::tr_static("Reset C, M, Y and D keys to 0"), theme))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     on_reset(this, window, cx);
                 }))
-                .child("Reset"),
+                .child(negs_app::i18n::tr_static("Reset")),
         );
     }
 
@@ -249,35 +249,35 @@ pub fn render_lab_keypad<V: 'static>(
         .flex()
         .gap(px(5.0))
         .w_full()
-        .child(make_color_key(0, 12, "−C", chip_red, light_ink, "Less cyan (more red). Shift-click for −3."))
-        .child(make_color_key(1, 13, "−M", chip_green, light_ink, "Less magenta (more green). Shift-click for −3."))
-        .child(make_color_key(2, 14, "−Y", chip_blue, light_ink, "Less yellow (more blue). Shift-click for −3."));
+        .child(make_color_key(0, 12, "−C", chip_red, light_ink, negs_app::i18n::tr_static("Less cyan (more red). Shift-click for −3.")))
+        .child(make_color_key(1, 13, "−M", chip_green, light_ink, negs_app::i18n::tr_static("Less magenta (more green). Shift-click for −3.")))
+        .child(make_color_key(2, 14, "−Y", chip_blue, light_ink, negs_app::i18n::tr_static("Less yellow (more blue). Shift-click for −3.")));
 
     let row_plus = div()
         .flex()
         .gap(px(5.0))
         .w_full()
-        .child(make_color_key(3, 15, "+C", chip_cyan, dark_ink, "More cyan. Shift-click for +3."))
-        .child(make_color_key(4, 16, "+M", chip_magenta, light_ink, "More magenta. Shift-click for +3."))
-        .child(make_color_key(5, 17, "+Y", chip_yellow, dark_ink, "More yellow. Shift-click for +3."));
+        .child(make_color_key(3, 15, "+C", chip_cyan, dark_ink, negs_app::i18n::tr_static("More cyan. Shift-click for +3.")))
+        .child(make_color_key(4, 16, "+M", chip_magenta, light_ink, negs_app::i18n::tr_static("More magenta. Shift-click for +3.")))
+        .child(make_color_key(5, 17, "+Y", chip_yellow, dark_ink, negs_app::i18n::tr_static("More yellow. Shift-click for +3.")));
 
     let row_density = div()
         .flex()
         .gap(px(5.0))
         .w_full()
-        .child(make_plain_key(6, "−3D", "Three clicks lighter (−½ stop)", false, false))
-        .child(make_plain_key(7, "−D", "One click lighter (−⅙ stop)", false, false))
-        .child(make_plain_key(8, "N", "Normal: reset density key to 0", values.d.abs() > 1e-4, false))
-        .child(make_plain_key(9, "+D", "One click darker (+⅙ stop)", false, false))
-        .child(make_plain_key(10, "+3D", "Three clicks darker (+½ stop)", false, false));
+        .child(make_plain_key(6, "−3D", negs_app::i18n::tr_static("Three clicks lighter (−½ stop)"), false, false))
+        .child(make_plain_key(7, "−D", negs_app::i18n::tr_static("One click lighter (−⅙ stop)"), false, false))
+        .child(make_plain_key(8, "N", negs_app::i18n::tr_static("Normal: reset density key to 0"), values.d.abs() > 1e-4, false))
+        .child(make_plain_key(9, "+D", negs_app::i18n::tr_static("One click darker (+⅙ stop)"), false, false))
+        .child(make_plain_key(10, "+3D", negs_app::i18n::tr_static("Three clicks darker (+½ stop)"), false, false));
 
     let row_cancel = div()
         .flex()
         .w_full()
         .child(make_plain_key(
             11,
-            "COLOR KEY CANCEL",
-            "Reset C, M and Y colour keys to 0 (keeps density)",
+            negs_app::i18n::tr_static("COLOR KEY CANCEL"),
+            negs_app::i18n::tr_static("Reset C, M and Y colour keys to 0 (keeps density)"),
             values.any_color(),
             true,
         ));
@@ -410,16 +410,16 @@ pub fn render_lab_stepper<V: 'static>(
                 .gap(px(5.0))
                 // The slider track's own inset, so both end at the same x.
                 .px(px(5.0))
-                .child(end_word("Soft"))
+                .child(end_word(negs_app::i18n::tr_static("Soft")))
                 .child(step_button(0, "−"))
                 .child(step_button(1, "+"))
-                .child(end_word("Hard")),
+                .child(end_word(negs_app::i18n::tr_static("Hard"))),
         )
         .child(value)
         .when(resets, |el| {
             el.child(render_gutter_reset(
                 SharedString::from(format!("lab-step-reset-{row_id}")),
-                Some("Reset to 0".into()),
+                Some(negs_app::i18n::tr("Reset to 0").into_owned().into()),
                 theme,
                 cx,
                 on_reset,

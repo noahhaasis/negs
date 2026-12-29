@@ -36,6 +36,10 @@ impl Tab {
         }
     }
 
+    pub fn display_title(self) -> &'static str {
+        crate::i18n::tr_static(self.title())
+    }
+
     /// The tabs shown, in order: with Scan where `scan_tab`.
     pub fn shown(scan_tab: bool) -> &'static [Tab] {
         if scan_tab { &Tab::WITH_SCAN } else { &Tab::ALL }
@@ -333,7 +337,7 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
     let f = Format { decimal };
     let path = |out: &mut Vec<Edit>, title: &str, path: &'static str, unit: &str| {
         if facts.is_modified(path) {
-            out.push(Edit { title: title.into(), value: f.display(facts.value(path)) + unit, target: Target::Param(path) });
+            out.push(Edit { title: crate::i18n::tr_str(title).into_owned(), value: f.display(facts.value(path)) + unit, target: Target::Param(path) });
         }
     };
     match tab {
@@ -345,10 +349,10 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
                 path(&mut out, "Cast removal", crate::negative::CAST_REMOVAL.path(), "");
             }
             if facts.matches_brightness() != facts.prefs.match_new_photos {
-                out.push(Edit { title: "Match camera brightness".into(), value: on_off(facts.matches_brightness()), target: Target::MatchBrightness });
+                out.push(Edit { title: crate::i18n::tr("Match camera brightness").into_owned(), value: on_off(facts.matches_brightness()), target: Target::MatchBrightness });
             }
             if facts.exposure_offset_modified() {
-                out.push(Edit { title: "Exposure".into(), value: f.signed(facts.exposure_offset()), target: Target::Exposure });
+                out.push(Edit { title: crate::i18n::tr("Exposure").into_owned(), value: f.signed(facts.exposure_offset()), target: Target::Exposure });
             }
             path(&mut out, loose("camera.auto_exposure"), "camera.auto_exposure", "");
             path(&mut out, loose("camera.auto_exposure_method"), "camera.auto_exposure_method", "");
@@ -359,7 +363,8 @@ pub fn edits(tab: Tab, facts: &InspectorFacts, decimal: char) -> Vec<Edit> {
                 out.extend(lens_edits(facts));
             } else {
                 for input in INPUT_PATHS {
-                    path(&mut out, &format!("Input {}", words(input)), input, "");
+                    let lbl = crate::i18n::tr_str(&format!("Input {}", words(input))).into_owned();
+                    path(&mut out, &lbl, input, "");
                 }
             }
         }
@@ -469,7 +474,7 @@ fn append(out: &mut Vec<Edit>, control: &Adjustment, group: Option<&str>, facts:
 }
 
 fn on_off(on: bool) -> String {
-    if on { "On" } else { "Off" }.into()
+    crate::i18n::tr(if on { "On" } else { "Off" }).into_owned()
 }
 
 /// "as_shot" as "As shot"; a path's last part likewise.
@@ -500,8 +505,8 @@ impl Format {
         match value {
             Value::Number(n) => self.number(n.as_f64().unwrap_or(0.0)),
             Value::Bool(b) => on_off(*b),
-            Value::String(s) => words(s),
-            _ => "Changed".into(),
+            Value::String(s) => state::option_title(s),
+            _ => crate::i18n::tr("Changed").into_owned(),
         }
     }
 }
@@ -571,16 +576,21 @@ pub fn module_more(facts: &InspectorFacts, index: usize) -> Option<(String, More
     }
     let drawn: Vec<usize> = (0..group.controls.len()).filter(|&i| drawn(facts, &group.controls[i])).collect();
     let shown = drawn.iter().filter(|&&i| control_shows(facts, index, i)).count();
-    let plural = |n: usize| if n == 1 { "" } else { "s" };
     let more = drawn.len() - shown;
     if more > 0 {
-        return Some((format!("{more} more control{}…", plural(more)), MoreAction::Reveal(group.title.into())));
+        return Some((
+            crate::i18n::tr_plural(more, "{n} more control…", "{n} more controls…", "{n} more controls[few]"),
+            MoreAction::Reveal(group.title.into()),
+        ));
     }
     if facts.prefs.lab_all_controls || !facts.prefs.revealed(group.title) {
         return None;
     }
     let fewer = drawn.iter().filter(|&&i| i >= group.basic && !control_modified(&group.controls[i], facts)).count();
-    (fewer > 0).then(|| (format!("Hide {fewer} control{}", plural(fewer)), MoreAction::Conceal(group.title.into())))
+    (fewer > 0).then(|| (
+        crate::i18n::tr_plural(fewer, "Hide {n} control", "Hide {n} controls", "Hide {n} controls[few]"),
+        MoreAction::Conceal(group.title.into()),
+    ))
 }
 
 /// A section's "2 more: Scanner, Color Management…" for the modules and
@@ -602,14 +612,20 @@ pub fn section_more(facts: &InspectorFacts, section: Section) -> Option<(String,
     let groups = || ADJUSTMENT_GROUPS.iter().enumerate().filter(|(_, g)| g.section == section);
     let key = section_key(section);
     if !shows_section(facts, section) {
-        let hidden: Vec<&str> = groups().filter(|(i, _)| !group_shows(facts, *i)).map(|(_, g)| g.title).chain(loose.iter().copied()).collect();
-        return (!hidden.is_empty()).then(|| (format!("{} more: {}…", hidden.len(), hidden.join(", ")), MoreAction::Reveal(key)));
+        let hidden: Vec<&str> = groups().filter(|(i, _)| !group_shows(facts, *i)).map(|(_, g)| crate::i18n::tr_static(g.title)).chain(loose.iter().map(|s| crate::i18n::tr_static(s))).collect();
+        return (!hidden.is_empty()).then(|| {
+            let names = hidden.join(", ");
+            (crate::i18n::trf("{n} more: {names}…", &[("n", &hidden.len().to_string()), ("names", &names)]), MoreAction::Reveal(key))
+        });
     }
     if facts.prefs.lab_all_controls || !facts.prefs.revealed(&key) {
         return None;
     }
-    let foldable: Vec<&str> = groups().filter(|(i, g)| g.basic == 0 && group_count(*i, facts) == 0).map(|(_, g)| g.title).chain(loose.iter().copied()).collect();
-    (!foldable.is_empty()).then(|| (format!("Hide {}", foldable.join(", ")), MoreAction::Conceal(key)))
+    let foldable: Vec<&str> = groups().filter(|(i, g)| g.basic == 0 && group_count(*i, facts) == 0).map(|(_, g)| crate::i18n::tr_static(g.title)).chain(loose.iter().map(|s| crate::i18n::tr_static(s))).collect();
+    (!foldable.is_empty()).then(|| {
+        let names = foldable.join(", ");
+        (crate::i18n::trf("Hide {names}", &[("names", &names)]), MoreAction::Conceal(key))
+    })
 }
 
 #[cfg(test)]

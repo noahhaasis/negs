@@ -74,11 +74,11 @@ impl Tool {
     pub const ALL: [Tool; 3] = [Tool::Brush, Tool::Gradient, Tool::Ellipse];
 
     pub fn word(self) -> &'static str {
-        match self {
+        crate::i18n::tr_static(match self {
             Tool::Brush => "Brush",
             Tool::Gradient => "Gradient",
             Tool::Ellipse => "Ellipse",
-        }
+        })
     }
 
     pub fn of(shape: &Shape) -> Self {

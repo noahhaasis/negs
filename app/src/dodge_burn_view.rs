@@ -1028,7 +1028,7 @@ pub fn rows(app: &NegsApp, print_exposure: Option<AnyElement>, theme: &GpuiTheme
     };
     let new_look = look(NEW, chosen.is_some(), window, cx);
     let new = chosen.map(|_| {
-        let button = render_word_button("burn-new", "New", 14.0, usable, Some("Leave this one and start another (N)".into()), theme, cx, |this, window, cx| activate(this, NEW, window, cx));
+        let button = render_word_button("burn-new", negs_app::i18n::tr_static("New"), 14.0, usable, Some(negs_app::i18n::tr_static("Leave this one and start another (N)").into()), theme, cx, |this, window, cx| activate(this, NEW, window, cx));
         wrap(new_look, button)
     });
     out.push(ink_rule(theme).into_any_element());
@@ -1059,14 +1059,14 @@ pub fn rows(app: &NegsApp, print_exposure: Option<AnyElement>, theme: &GpuiTheme
         let row = div()
             .id("burn-edges")
             .group("burn-edges")
-            .tooltip(crate::tooltip::tip("Keeps brush strokes to edges in the photograph: a sky along a roofline or trees", theme))
+            .tooltip(crate::tooltip::tip(negs_app::i18n::tr_static("Keeps brush strokes to edges in the photograph: a sky along a roofline or trees"), theme))
             .flex()
             .items_center()
             .h(px(ROW_HEIGHT))
             .px(px(GUTTER))
             .when(!usable, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
             .when(usable, |d| d.cursor_pointer().on_click(cx.listener(|this, _, window, cx| activate(this, EDGES, window, cx))))
-            .child(row_label("Keep to edges", edges, theme).flex_1().group_hover("burn-edges", move |s| s.text_color(paper)))
+            .child(row_label(negs_app::i18n::tr_static("Keep to edges"), edges, theme).flex_1().group_hover("burn-edges", move |s| s.text_color(paper)))
             .child(render_tick_box("burn-edges-box".into(), edges, usable, theme, cx, |this: &mut NegsApp, _, window, cx| activate(this, EDGES, window, cx)))
             .into_any_element();
         out.push(wrap(look(EDGES, true, window, cx), row));
@@ -1076,21 +1076,21 @@ pub fn rows(app: &NegsApp, print_exposure: Option<AnyElement>, theme: &GpuiTheme
         let row = div()
             .id("burn-outside")
             .group("burn-outside")
-            .tooltip(crate::tooltip::tip("Works on everything outside the oval instead: burned-in corners", theme))
+            .tooltip(crate::tooltip::tip(negs_app::i18n::tr_static("Works on everything outside the oval instead: burned-in corners"), theme))
             .flex()
             .items_center()
             .h(px(ROW_HEIGHT))
             .px(px(GUTTER))
             .when(!usable, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
             .when(usable, |d| d.cursor_pointer().on_click(cx.listener(|this, _, window, cx| activate(this, OUTSIDE, window, cx))))
-            .child(row_label("Outside the oval", outside, theme).flex_1().group_hover("burn-outside", move |s| s.text_color(paper)))
+            .child(row_label(negs_app::i18n::tr_static("Outside the oval"), outside, theme).flex_1().group_hover("burn-outside", move |s| s.text_color(paper)))
             .child(render_tick_box("burn-outside-box".into(), outside, usable, theme, cx, |this: &mut NegsApp, _, window, cx| activate(this, OUTSIDE, window, cx)))
             .into_any_element();
         out.push(wrap(look(OUTSIDE, true, window, cx), row));
     }
 
     // This print: its exposure, the adjustments and the mask.
-    out.push(section("This print", false, theme, window));
+    out.push(section(negs_app::i18n::tr_static("This print"), false, theme, window));
     if let Some(row) = print_exposure {
         out.push(row);
     }
@@ -1100,21 +1100,21 @@ pub fn rows(app: &NegsApp, print_exposure: Option<AnyElement>, theme: &GpuiTheme
     }
     let model = &app.model;
     if count == 0 {
-        out.push(hint("Nothing dodged or burned yet.", false, theme));
+        out.push(hint(negs_app::i18n::tr_static("Nothing dodged or burned yet."), false, theme));
     } else {
         let mask = model.shows_mask();
         let paper = theme.paper;
         let row = div()
             .id("burn-mask")
             .group("burn-mask")
-            .tooltip(crate::tooltip::tip("Tints the part being changed (M): burning red, dodging blue. Only a way of looking.", theme))
+            .tooltip(crate::tooltip::tip(negs_app::i18n::tr_static("Tints the part being changed (M): burning red, dodging blue. Only a way of looking."), theme))
             .flex()
             .items_center()
             .h(px(ROW_HEIGHT))
             .px(px(GUTTER))
             .when(!usable, |d| d.opacity(negs_app::theme::DISABLED_OPACITY))
             .when(usable, |d| d.cursor_pointer().on_click(cx.listener(|this, _, window, cx| activate(this, MASK, window, cx))))
-            .child(row_label("Show mask", mask, theme).flex_1().group_hover("burn-mask", move |s| s.text_color(paper)))
+            .child(row_label(negs_app::i18n::tr_static("Show mask"), mask, theme).flex_1().group_hover("burn-mask", move |s| s.text_color(paper)))
             .child(render_tick_box("burn-mask-box".into(), mask, usable, theme, cx, |this: &mut NegsApp, _, window, cx| activate(this, MASK, window, cx)))
             .into_any_element();
         out.push(wrap(look(MASK, true, window, cx), row));

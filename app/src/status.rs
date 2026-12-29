@@ -111,7 +111,7 @@ pub fn render_status_bar(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<Any
                 div()
                     .font(ui_semi)
                     .text_color(theme.paper)
-                    .child("Couldn\u{2019}t develop"),
+                    .child(negs_app::i18n::tr_static("Couldn\u{2019}t develop")),
             )
             .child(div().text_color(theme.label).truncate().child(name))
             .into_any_element()
@@ -199,7 +199,7 @@ pub fn render_status_bar(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<Any
                                     this.model.error = None;
                                     cx.notify();
                                 }))
-                                .child("Dismiss"),
+                                .child(negs_app::i18n::tr_static("Dismiss")),
                         ),
                 )
             })
@@ -350,13 +350,13 @@ fn status_tools(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
                                 .when(can_sample && !sample_on, |d| {
                                     d.hover(move |s| s.text_color(label))
                                 })
-                                .child("Sample"),
+                                .child(negs_app::i18n::tr_static("Sample")),
                         ),
                 )
                 .child(
                     div()
                         .id("status-sample-menu-btn")
-                        .tooltip(crate::tooltip::tip("Sampler format, patch size, skin-tone indicator, and zones", theme))
+                        .tooltip(crate::tooltip::tip(negs_app::i18n::tr_static("Sampler format, patch size, skin-tone indicator, and zones"), theme))
                         .w(px(12.0))
                         .h(px(18.0))
                         .flex()
@@ -472,7 +472,7 @@ fn status_tools(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
                 .child(
                     div()
                         .id("status-original-menu-btn")
-                        .tooltip(crate::tooltip::tip("Choose what Original does", theme))
+                        .tooltip(crate::tooltip::tip(negs_app::i18n::tr_static("Choose what Original does"), theme))
                         .w(px(12.0))
                         .h(px(18.0))
                         .flex()
@@ -520,7 +520,7 @@ fn status_tools(app: &NegsApp, cx: &mut Context<NegsApp>) -> impl IntoElement {
                                     this.set_zoom_fit(true, cx);
                                 }))
                         })
-                        .child("Fit"),
+                        .child(negs_app::i18n::tr_static("Fit")),
                 )
                 .child(
                     div()
@@ -711,14 +711,14 @@ fn compare_tools(app: &NegsApp, slider: bool, cx: &mut Context<NegsApp>) -> impl
         .items_center()
         .gap(px(12.0))
         .flex_shrink_0()
-        .child(word("cmp-side", "Side by side", !slider).on_click(cx.listener(
+        .child(word("cmp-side", negs_app::i18n::tr_static("Side by side"), !slider).on_click(cx.listener(
             |this, _, _w, cx| {
                 this.model.set_compare_layout(Layout::SideBySide);
                 this.after_model_update(cx);
                 cx.notify();
             },
         )))
-        .child(word("cmp-slider", "Slider", slider).on_click(cx.listener(
+        .child(word("cmp-slider", negs_app::i18n::tr_static("Slider"), slider).on_click(cx.listener(
             |this, _, _w, cx| {
                 this.model.set_compare_layout(Layout::Slider);
                 this.after_model_update(cx);
@@ -727,13 +727,13 @@ fn compare_tools(app: &NegsApp, slider: bool, cx: &mut Context<NegsApp>) -> impl
         )))
         .child(cap("S"))
         .child(rule())
-        .child(word("cmp-swap", "Swap", false).on_click(cx.listener(|this, _, _w, cx| {
+        .child(word("cmp-swap", negs_app::i18n::tr_static("Swap"), false).on_click(cx.listener(|this, _, _w, cx| {
             this.model.swap_compared();
             this.after_model_update(cx);
             cx.notify();
         })))
         .child(rule())
-        .child(word("cmp-fit", "Fit", fitting).on_click(cx.listener(|this, _, _w, cx| {
+        .child(word("cmp-fit", negs_app::i18n::tr_static("Fit"), fitting).on_click(cx.listener(|this, _, _w, cx| {
             this.model.zoom(true);
             this.after_model_update(cx);
             cx.notify();
@@ -746,7 +746,7 @@ fn compare_tools(app: &NegsApp, slider: bool, cx: &mut Context<NegsApp>) -> impl
             },
         )))
         .child(rule())
-        .child(word("cmp-done", "Done", false).on_click(cx.listener(|this, _, _w, cx| {
+        .child(word("cmp-done", negs_app::i18n::tr_static("Done"), false).on_click(cx.listener(|this, _, _w, cx| {
             crate::compare_view::leave(this);
             this.after_model_update(cx);
             cx.notify();

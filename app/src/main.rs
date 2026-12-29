@@ -333,6 +333,7 @@ pub struct NegsApp {
     /// The Lightroom kinds File lists.
     menu_lightroom: Vec<negs_app::lightroom::Kind>,
     menu_recent: Vec<PathBuf>,
+    menu_lang: negs_app::i18n::Lang,
     pub settings_window: Option<gpui::WindowHandle<settings_window::SettingsView>>,
     /// The library's context or filter menu, when open.
     pub menu: Option<MenuState>,
@@ -559,6 +560,7 @@ impl NegsApp {
             resume_offer: false,
             menu_lightroom: Vec::new(),
             menu_recent: Vec::new(),
+            menu_lang: negs_app::i18n::current(),
             menu: None,
             alerts: alert::Alerts::default(),
             welcome: None,
@@ -686,10 +688,12 @@ impl NegsApp {
         // File's Lightroom items follow what's installed.
         // File's Lightroom items and Open Recent follow the model.
         let kinds = self.model.lightroom_kinds();
-        if kinds != self.menu_lightroom || self.model.prefs.recent_files != self.menu_recent {
+        let lang = negs_app::i18n::current();
+        if kinds != self.menu_lightroom || self.model.prefs.recent_files != self.menu_recent || lang != self.menu_lang {
             cx.set_menus(menus(&kinds, &self.model.prefs.recent_files));
             self.menu_lightroom = kinds;
             self.menu_recent = self.model.prefs.recent_files.clone();
+            self.menu_lang = lang;
         }
         if self.model.zoom_command != self.last_zoom_command {
             self.last_zoom_command = self.model.zoom_command;
@@ -848,6 +852,21 @@ impl NegsApp {
         };
         let summary = library.summary(&item);
         (name, summary.rating, summary.flag)
+    }
+
+    /// Settings › Look › Language: switches the desktop interface immediately.
+    pub fn choose_language(&mut self, code: &str, cx: &mut Context<Self>) {
+        self.model.prefs.language = code.to_string();
+        self.model.prefs.save();
+        let sys = system_locale();
+        let lang = negs_app::i18n::init(code, sys.as_deref());
+        let kinds = self.model.lightroom_kinds();
+        cx.set_menus(menus(&kinds, &self.model.prefs.recent_files));
+        self.menu_lightroom = kinds;
+        self.menu_recent = self.model.prefs.recent_files.clone();
+        self.menu_lang = lang;
+        cx.notify();
+        cx.refresh_windows();
     }
 
     /// Settings › Look › Viewer › Display profile. The main window's
@@ -1076,9 +1095,9 @@ impl NegsApp {
 
     /// Help › About Negs: the version, the credits and the licence.
     pub fn about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let detail = format!(
-            "Version {}\n\nNegs is built on Andrea Volpato's spektrafilm, the spectral film simulation behind every stock, and turbasvin's spektrafilm-rs, the Rust port that runs it on the GPU. Lens corrections for cameras that record none come from the Lensfun database by its contributors (CC BY-SA 3.0).\n\nLicensed under the GNU General Public License, version 3.",
-            env!("CARGO_PKG_VERSION")
+        let detail = negs_app::i18n::trf(
+            "Version {version}\n\nNegs is built on Andrea Volpato's spektrafilm, the spectral film simulation behind every stock, and turbasvin's spektrafilm-rs, the Rust port that runs it on the GPU. Lens corrections for cameras that record none come from the Lensfun database by its contributors (CC BY-SA 3.0).\n\nLicensed under the GNU General Public License, version 3.",
+            &[("version", env!("CARGO_PKG_VERSION"))],
         );
         let _ = window;
         self.tell(alert::Alert::note("Negs", Some(&detail)), cx);
@@ -1093,7 +1112,7 @@ impl NegsApp {
 
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.model.saving && !self.model.exporting {
-            self.model.status = "Negs quits once the preview is saved.".into();
+            self.model.status = negs_app::i18n::tr("Negs quits once the preview is saved.").into_owned();
             cx.notify();
             return;
         }
@@ -1103,17 +1122,40 @@ impl NegsApp {
             return;
         }
         let (message, detail) = if self.model.copying() {
-            ("Photographs are still being copied.", "Quitting stops the copy. The originals are not touched.")
+            (
+                negs_app::i18n::tr_static("Photographs are still being copied."),
+                negs_app::i18n::tr_static("Quitting stops the copy. The originals are not touched."),
+            )
         } else if self.model.batch_running() {
-            ("A batch export is still in progress.", "Quitting stops it. Negs offers to finish it when you open it again.")
+            (
+                negs_app::i18n::tr_static("A batch export is still in progress."),
+                negs_app::i18n::tr_static("Quitting stops it. Negs offers to finish it when you open it again."),
+            )
         } else {
-            ("An export is still in progress.", "Quitting cancels it. Any existing file at the destination is left unchanged.")
+            (
+                negs_app::i18n::tr_static("An export is still in progress."),
+                negs_app::i18n::tr_static("Quitting cancels it. Any existing file at the destination is left unchanged."),
+            )
         };
         let _ = window;
         if self.alerts.showing() {
             return;
         }
-        let answer = self.ask(alert::Alert::new(message, Some(detail), vec![alert::Button::cancel(if self.model.copying() { "Continue Copying" } else { "Continue Exporting" }), alert::Button::new("Quit")]), cx);
+        let answer = self.ask(
+            alert::Alert::new(
+                message,
+                Some(detail),
+                vec![
+                    alert::Button::cancel(negs_app::i18n::tr_static(if self.model.copying() {
+                        "Continue Copying"
+                    } else {
+                        "Continue Exporting"
+                    })),
+                    alert::Button::new(negs_app::i18n::tr_static("Quit")),
+                ],
+            ),
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             if answer.recv().await.is_ok_and(|a| a.button == 1) {
                 let _ = this.update(cx, |app, cx| {
@@ -2428,18 +2470,30 @@ fn install_menus(cx: &mut App) {
     cx.set_menus(menus(&[], &[]));
 }
 
+fn system_locale() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_defaults::preferred_language().or_else(negs_app::platform::system_locale)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        negs_app::platform::system_locale()
+    }
+}
+
 /// The menus: the Mac's menu bar, and the in-window menu bar elsewhere
 /// (`menu_bar.rs`), in the Windows app's order (`build_menu`).
 fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Menu> {
+    use negs_app::i18n::{tr_static as tr, trf};
     let mac = cfg!(target_os = "macos");
-    let trash = if mac { "Move to Trash…" } else if cfg!(target_os = "windows") { "&Move to Recycle Bin…" } else { "&Move to Trash…" };
+    let trash = if mac { tr("Move to Trash…") } else if cfg!(target_os = "windows") { tr("&Move to Recycle Bin…") } else { tr("&Move to Trash…") };
     let recent_actions: [Box<dyn gpui::Action>; 10] = [Box::new(Recent0), Box::new(Recent1), Box::new(Recent2), Box::new(Recent3), Box::new(Recent4), Box::new(Recent5), Box::new(Recent6), Box::new(Recent7), Box::new(Recent8), Box::new(Recent9)];
     // Windows' open dialog and the portal's file chooser pick files or
     // folders, not either: the folder first, as Negs works on rolls.
     let mut file = if mac {
-        vec![MenuItem::action("Open…", OpenPhoto)]
+        vec![MenuItem::action(tr("Open…"), OpenPhoto)]
     } else {
-        vec![MenuItem::action("&Open Folder…", OpenFolder), MenuItem::action("Open &Photograph…", OpenPhoto)]
+        vec![MenuItem::action(tr("&Open Folder…"), OpenFolder), MenuItem::action(tr("Open &Photograph…"), OpenPhoto)]
     };
     if !recent.is_empty() {
         let items = recent
@@ -2451,26 +2505,26 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
                 MenuItem::Action { name: name.into(), action, os_action: None, checked: false, disabled: false }
             })
             .collect();
-        file.push(MenuItem::submenu(Menu { name: "Open &Recent".into(), disabled: false, items }));
+        file.push(MenuItem::submenu(Menu { name: tr("Open &Recent").into(), disabled: false, items }));
     }
     file.push(MenuItem::separator());
     file.extend([
-        MenuItem::action("&Save Preview…", SavePreview),
-        MenuItem::action("&Export Photograph…", ExportPhoto),
-        MenuItem::action("Export &Contact Sheet…", ExportContactSheet),
-        MenuItem::action("Export &LUT…", ExportLut),
+        MenuItem::action(tr("&Save Preview…"), SavePreview),
+        MenuItem::action(tr("&Export Photograph…"), ExportPhoto),
+        MenuItem::action(tr("Export &Contact Sheet…"), ExportContactSheet),
+        MenuItem::action(tr("Export &LUT…"), ExportLut),
     ]);
     // Open in Lightroom, Open in Lightroom Classic: only those installed.
     for kind in lightroom {
-        let title = format!("Open in {}", kind.title());
+        let title = trf("Open in {kind}", &[("kind", kind.title())]);
         file.push(match kind {
             negs_app::lightroom::Kind::Cloud => MenuItem::action(title, OpenInLightroom),
             negs_app::lightroom::Kind::Classic => MenuItem::action(title, OpenInLightroomClassic),
         });
     }
-    file.extend([MenuItem::separator(), MenuItem::action("&New Preset", NewPreset), MenuItem::action("&Import Presets…", ImportPresets), MenuItem::action("Show Presets &Folder", ShowPresetsFolder)]);
+    file.extend([MenuItem::separator(), MenuItem::action(tr("&New Preset"), NewPreset), MenuItem::action(tr("&Import Presets…"), ImportPresets), MenuItem::action(tr("Show Presets &Folder"), ShowPresetsFolder)]);
     if !mac {
-        file.extend([MenuItem::separator(), MenuItem::action("Se&ttings…", OpenSettings), MenuItem::separator(), MenuItem::action("E&xit", QuitApp)]);
+        file.extend([MenuItem::separator(), MenuItem::action(tr("Se&ttings…"), OpenSettings), MenuItem::separator(), MenuItem::action(tr("E&xit"), QuitApp)]);
     }
     let mut out = Vec::new();
     if mac {
@@ -2478,53 +2532,53 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             name: "Negs".into(),
             disabled: false,
             items: vec![
-                MenuItem::action("About Negs", AboutNegs),
-                MenuItem::action("Check for Updates…", CheckForUpdates),
+                MenuItem::action(tr("About Negs"), AboutNegs),
+                MenuItem::action(tr("Check for Updates…"), CheckForUpdates),
                 MenuItem::separator(),
-                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action(tr("Settings…"), OpenSettings),
                 MenuItem::separator(),
-                MenuItem::action("Quit Negs", QuitApp),
+                MenuItem::action(tr("Quit Negs"), QuitApp),
             ],
         });
     }
-    out.push(Menu { name: "&File".into(), disabled: false, items: file });
+    out.push(Menu { name: tr("&File").into(), disabled: false, items: file });
     let edit_items = if mac {
         vec![
-            MenuItem::os_action("Undo", UndoAction, gpui::OsAction::Undo),
-            MenuItem::os_action("Redo", RedoAction, gpui::OsAction::Redo),
+            MenuItem::os_action(tr("Undo"), UndoAction, gpui::OsAction::Undo),
+            MenuItem::os_action(tr("Redo"), RedoAction, gpui::OsAction::Redo),
             MenuItem::separator(),
-            MenuItem::os_action("Cut", EditCut, gpui::OsAction::Cut),
-            MenuItem::os_action("Copy", EditCopy, gpui::OsAction::Copy),
-            MenuItem::os_action("Paste", EditPaste, gpui::OsAction::Paste),
-            MenuItem::action("Delete", EditDelete),
-            MenuItem::os_action("Select All", EditSelectAll, gpui::OsAction::SelectAll),
-            MenuItem::action("Deselect All", DeselectAll),
+            MenuItem::os_action(tr("Cut"), EditCut, gpui::OsAction::Cut),
+            MenuItem::os_action(tr("Copy"), EditCopy, gpui::OsAction::Copy),
+            MenuItem::os_action(tr("Paste"), EditPaste, gpui::OsAction::Paste),
+            MenuItem::action(tr("Delete"), EditDelete),
+            MenuItem::os_action(tr("Select All"), EditSelectAll, gpui::OsAction::SelectAll),
+            MenuItem::action(tr("Deselect All"), DeselectAll),
         ]
     } else {
         vec![
-            MenuItem::action("&Undo", UndoAction),
-            MenuItem::action("&Redo", RedoAction),
+            MenuItem::action(tr("&Undo"), UndoAction),
+            MenuItem::action(tr("&Redo"), RedoAction),
             MenuItem::separator(),
-            MenuItem::action("Cu&t", EditCut),
-            MenuItem::action("&Copy", EditCopy),
-            MenuItem::action("&Paste", EditPaste),
-            MenuItem::action("De&lete", EditDelete),
+            MenuItem::action(tr("Cu&t"), EditCut),
+            MenuItem::action(tr("&Copy"), EditCopy),
+            MenuItem::action(tr("&Paste"), EditPaste),
+            MenuItem::action(tr("De&lete"), EditDelete),
             MenuItem::separator(),
-            MenuItem::action("Select &All", EditSelectAll),
+            MenuItem::action(tr("Select &All"), EditSelectAll),
         ]
     };
-    out.push(Menu { name: "&Edit".into(), disabled: false, items: edit_items });
+    out.push(Menu { name: tr("&Edit").into(), disabled: false, items: edit_items });
     let photo_menu = Menu {
-        name: "&Photo".into(),
+        name: tr("&Photo").into(),
         disabled: false,
         items: vec![
-            MenuItem::action("Show &Original", ToggleOriginal),
+            MenuItem::action(tr("Show &Original"), ToggleOriginal),
             MenuItem::separator(),
             MenuItem::submenu(Menu {
-                name: "R&ating".into(),
+                name: tr("R&ating").into(),
                 disabled: false,
                 items: vec![
-                    MenuItem::action("&None", Rate0),
+                    MenuItem::action(tr("&None"), Rate0),
                     MenuItem::separator(),
                     MenuItem::action("★", Rate1),
                     MenuItem::action("★★", Rate2),
@@ -2532,94 +2586,94 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
                     MenuItem::action("★★★★", Rate4),
                     MenuItem::action("★★★★★", Rate5),
                     MenuItem::separator(),
-                    MenuItem::action("&Raise Rating", RaiseRating),
-                    MenuItem::action("&Lower Rating", LowerRating),
+                    MenuItem::action(tr("&Raise Rating"), RaiseRating),
+                    MenuItem::action(tr("&Lower Rating"), LowerRating),
                 ],
             }),
             MenuItem::submenu(Menu {
-                name: "&Flag".into(),
+                name: tr("&Flag").into(),
                 disabled: false,
-                items: vec![MenuItem::action("&Pick", FlagPick), MenuItem::action("&Reject", FlagReject), MenuItem::action("&Unflagged", FlagUnflag)],
+                items: vec![MenuItem::action(tr("&Pick"), FlagPick), MenuItem::action(tr("&Reject"), FlagReject), MenuItem::action(tr("&Unflagged"), FlagUnflag)],
             }),
             MenuItem::separator(),
-            MenuItem::action("&Copy Edits", CopyEdits),
-            MenuItem::action("Copy &Edits…", CopyEditsChoosing),
-            MenuItem::action("&Paste Edits", PasteEdits),
-            MenuItem::action("Paste from Pre&vious", PastePrevious),
+            MenuItem::action(tr("&Copy Edits"), CopyEdits),
+            MenuItem::action(tr("Copy &Edits…"), CopyEditsChoosing),
+            MenuItem::action(tr("&Paste Edits"), PasteEdits),
+            MenuItem::action(tr("Paste from Pre&vious"), PastePrevious),
             MenuItem::separator(),
-            MenuItem::action("&Duplicate", DuplicatePhoto),
-            MenuItem::action("&Reset Edits", ResetEdits),
+            MenuItem::action(tr("&Duplicate"), DuplicatePhoto),
+            MenuItem::action(tr("&Reset Edits"), ResetEdits),
             MenuItem::separator(),
             MenuItem::action(trash, TrashPhoto),
-            MenuItem::action("Delete Re&jected Photographs…", TrashRejected),
+            MenuItem::action(tr("Delete Re&jected Photographs…"), TrashRejected),
             MenuItem::separator(),
-            MenuItem::action("Advance After Ra&ting", ToggleAdvance),
+            MenuItem::action(tr("Advance After Ra&ting"), ToggleAdvance),
             MenuItem::separator(),
-            MenuItem::submenu(Menu { name: menu_bar::FILTER.into(), disabled: false, items: vec![] }),
-            MenuItem::action("C&lear Filter", ClearFilter),
+            MenuItem::submenu(Menu { name: tr(menu_bar::FILTER).into(), disabled: false, items: vec![] }),
+            MenuItem::action(tr("C&lear Filter"), ClearFilter),
         ],
     };
     let mut view_menu = Menu {
-        name: "&View".into(),
+        name: tr("&View").into(),
         disabled: false,
         items: vec![
-            MenuItem::action("&Film Strip", ToggleFilmstrip),
-            MenuItem::action("F&olders", ToggleFolders),
-            MenuItem::action("&Adjustments", ShowAdjustments),
-            MenuItem::action("&Presets", ShowPresets),
-            MenuItem::action("R&etouch", ShowRetouch),
-            MenuItem::action("I&nspector", ToggleInspector),
-            MenuItem::action("&Image Only", ToggleImageOnly),
-            MenuItem::action("F&ull Screen", ToggleFullScreen),
-            MenuItem::action("&Grid", ToggleGrid),
+            MenuItem::action(tr("&Film Strip"), ToggleFilmstrip),
+            MenuItem::action(tr("F&olders"), ToggleFolders),
+            MenuItem::action(tr("&Adjustments"), ShowAdjustments),
+            MenuItem::action(tr("&Presets"), ShowPresets),
+            MenuItem::action(tr("R&etouch"), ShowRetouch),
+            MenuItem::action(tr("I&nspector"), ToggleInspector),
+            MenuItem::action(tr("&Image Only"), ToggleImageOnly),
+            MenuItem::action(tr("F&ull Screen"), ToggleFullScreen),
+            MenuItem::action(tr("&Grid"), ToggleGrid),
             MenuItem::submenu(Menu {
-                name: "Sort &By".into(),
+                name: tr("Sort &By").into(),
                 disabled: false,
                 items: vec![
-                    MenuItem::action("&Name", OrderByName),
-                    MenuItem::action("Date Taken, &Oldest First", OrderOldestFirst),
-                    MenuItem::action("Date Taken, Ne&west First", OrderNewestFirst),
+                    MenuItem::action(tr("&Name"), OrderByName),
+                    MenuItem::action(tr("Date Taken, &Oldest First"), OrderOldestFirst),
+                    MenuItem::action(tr("Date Taken, Ne&west First"), OrderNewestFirst),
                 ],
             }),
-            MenuItem::action("C&ompare", ToggleCompare),
-            MenuItem::action("S&plit Before/After", ToggleSplit),
-            MenuItem::action("Sample Co&lour", ToggleSample),
-            MenuItem::action("Show A&ll Controls", ToggleAllControls),
+            MenuItem::action(tr("C&ompare"), ToggleCompare),
+            MenuItem::action(tr("S&plit Before/After"), ToggleSplit),
+            MenuItem::action(tr("Sample Co&lour"), ToggleSample),
+            MenuItem::action(tr("Show A&ll Controls"), ToggleAllControls),
             MenuItem::separator(),
-            MenuItem::action("Fi&t Photograph", ZoomFit),
-            MenuItem::action("Actual &Size", ZoomActual),
-            MenuItem::action("Toggle Fit / 100%", ToggleZoomFit),
-            MenuItem::action("Zoom &In", ZoomIn),
-            MenuItem::action("Zoom &Out", ZoomOut),
+            MenuItem::action(tr("Fi&t Photograph"), ZoomFit),
+            MenuItem::action(tr("Actual &Size"), ZoomActual),
+            MenuItem::action(tr("Toggle Fit / 100%"), ToggleZoomFit),
+            MenuItem::action(tr("Zoom &In"), ZoomIn),
+            MenuItem::action(tr("Zoom &Out"), ZoomOut),
             MenuItem::separator(),
-            MenuItem::action("&Rotate Clockwise", RotatePhoto),
-            MenuItem::action("Flip &Horizontal", FlipPhoto),
-            MenuItem::action("&Crop", ToggleCrop),
+            MenuItem::action(tr("&Rotate Clockwise"), RotatePhoto),
+            MenuItem::action(tr("Flip &Horizontal"), FlipPhoto),
+            MenuItem::action(tr("&Crop"), ToggleCrop),
             MenuItem::separator(),
             MenuItem::submenu(Menu {
-                name: "T&heme".into(),
+                name: tr("T&heme").into(),
                 disabled: false,
                 items: vec![
-                    MenuItem::action("&Darkroom", ThemeDarkroom),
-                    MenuItem::action("&Contact Sheet", ThemeContactSheet),
-                    MenuItem::action("&Light Table", ThemeLightTable),
-                    MenuItem::action("Da&ylight", ThemeDaylight),
-                    MenuItem::action("&Plain", ThemePlain),
-                    MenuItem::action("Plain Dar&k", ThemePlainDark),
+                    MenuItem::action(tr("&Darkroom"), ThemeDarkroom),
+                    MenuItem::action(tr("&Contact Sheet"), ThemeContactSheet),
+                    MenuItem::action(tr("&Light Table"), ThemeLightTable),
+                    MenuItem::action(tr("Da&ylight"), ThemeDaylight),
+                    MenuItem::action(tr("&Plain"), ThemePlain),
+                    MenuItem::action(tr("Plain Dar&k"), ThemePlainDark),
                 ],
             }),
             MenuItem::submenu(Menu {
-                name: "&Viewer Sheet".into(),
+                name: tr("&Viewer Sheet").into(),
                 disabled: false,
                 items: vec![
-                    MenuItem::action("&Theme’s Own", SheetTheme),
-                    MenuItem::action("&Darkroom", SheetDarkroom),
-                    MenuItem::action("&Black", SheetBlack),
-                    MenuItem::action("C&harcoal", SheetCharcoal),
-                    MenuItem::action("&22% Grey", SheetGrey22),
-                    MenuItem::action("&Middle Grey", SheetMiddleGrey),
-                    MenuItem::action("&Light Grey", SheetLightGrey),
-                    MenuItem::action("&Paper", SheetPaper),
+                    MenuItem::action(tr("&Theme’s Own"), SheetTheme),
+                    MenuItem::action(tr("&Darkroom"), SheetDarkroom),
+                    MenuItem::action(tr("&Black"), SheetBlack),
+                    MenuItem::action(tr("C&harcoal"), SheetCharcoal),
+                    MenuItem::action(tr("&22% Grey"), SheetGrey22),
+                    MenuItem::action(tr("&Middle Grey"), SheetMiddleGrey),
+                    MenuItem::action(tr("&Light Grey"), SheetLightGrey),
+                    MenuItem::action(tr("&Paper"), SheetPaper),
                 ],
             }),
         ],
@@ -2628,7 +2682,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
     if mac {
         let clockwise = view_menu.items.iter().position(|i| matches!(i, MenuItem::Action { action, .. } if action.as_any().is::<RotatePhoto>()));
         if let Some(at) = clockwise {
-            view_menu.items.insert(at + 1, MenuItem::action("Rotate Counterclockwise", RotateCounterclockwise));
+            view_menu.items.insert(at + 1, MenuItem::action(tr("Rotate Counterclockwise"), RotateCounterclockwise));
         }
     }
     // Platform menu bar order (`L12`): View before Photo on macOS (SwiftUI),
@@ -2637,28 +2691,28 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
         out.push(view_menu);
         out.push(photo_menu);
         out.push(Menu {
-            name: "Window".into(),
+            name: tr("Window").into(),
             disabled: false,
             items: vec![
-                MenuItem::action("Minimize", WindowMinimize),
-                MenuItem::action("Zoom", WindowZoom),
+                MenuItem::action(tr("Minimize"), WindowMinimize),
+                MenuItem::action(tr("Zoom"), WindowZoom),
             ],
         });
         out.push(Menu {
-            name: "Help".into(),
+            name: tr("Help").into(),
             disabled: false,
-            items: vec![MenuItem::action("About Negs", AboutNegs)],
+            items: vec![MenuItem::action(tr("About Negs"), AboutNegs)],
         });
     } else {
         out.push(photo_menu);
         out.push(view_menu);
         // Linux updates come with the distribution's packages.
         let items = if cfg!(windows) {
-            vec![MenuItem::action("Check for &Updates…", CheckForUpdates), MenuItem::separator(), MenuItem::action("&About Negs", AboutNegs)]
+            vec![MenuItem::action(tr("Check for &Updates…"), CheckForUpdates), MenuItem::separator(), MenuItem::action(tr("&About Negs"), AboutNegs)]
         } else {
-            vec![MenuItem::action("&About Negs", AboutNegs)]
+            vec![MenuItem::action(tr("&About Negs"), AboutNegs)]
         };
-        out.push(Menu { name: "&Help".into(), disabled: false, items });
+        out.push(Menu { name: tr("&Help").into(), disabled: false, items });
     }
     if mac {
         // The Mac's menus have no access keys.
@@ -2782,12 +2836,13 @@ fn main() {
         // (and fontconfig), whose coloured edges tint the words around the
         // photograph.
         cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
+        // Where it was last time, if that's still on a display.
+        let saved = Preferences::load();
+        let sys_locale = system_locale();
+        negs_app::i18n::init(&saved.language, sys_locale.as_deref());
         bind_shortcuts(cx);
         install_menus(cx);
         cx.activate(true);
-
-        // Where it was last time, if that's still on a display.
-        let saved = Preferences::load();
         let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
         // Inside the screen less the menu bar and the Dock (macOS): a window
         // reaching under the Dock hides the tray's foot (its index, Search).

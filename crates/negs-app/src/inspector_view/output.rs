@@ -37,11 +37,11 @@ impl OutputFormat {
         }
     }
     pub fn title(self) -> &'static str {
-        match self {
+        crate::i18n::tr_static(match self {
             Self::Png => "PNG (lossless)",
             Self::Jpeg => "JPEG (smaller)",
             Self::Tiff => "TIFF (lossless)",
-        }
+        })
     }
     pub fn pattern(self) -> &'static str {
         match self {

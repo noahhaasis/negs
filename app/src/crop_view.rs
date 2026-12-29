@@ -855,7 +855,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                     .text_size(px(12.0))
                     .text_color(theme.dim)
                     .when(modified, |d| {
-                        d.tooltip(crate::tooltip::tip("Reset to 0°", &theme)).cursor_pointer().child("↺").on_click(cx.listener(|this, _, _w, cx| {
+                        d.tooltip(crate::tooltip::tip(negs_app::i18n::tr_static("Reset to 0°"), &theme)).cursor_pointer().child("↺").on_click(cx.listener(|this, _, _w, cx| {
                             if let Some(s) = this.model.crop_session.as_mut() {
                                 s.begin_straightening();
                                 s.straighten(0.0);
@@ -871,11 +871,11 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
     // Flip left to right (a TickRow): the edit's, kept with the crop on Done.
     let paper = theme.paper;
     let flip_look = ring.look(Stop::CropFlip, None, ink, window, cx);
-    rows = rows.child(section("Flip", false, &theme, window)).child(flip_look.wrap(
+    rows = rows.child(section(negs_app::i18n::tr_static("Flip"), false, &theme, window)).child(flip_look.wrap(
         div()
             .id("crop-flip")
             .group("crop-flip")
-            .tooltip(crate::tooltip::tip("Mirrors the photograph, as a negative photographed from its base side needs. With a half turn it mirrors top to bottom.", &theme))
+            .tooltip(crate::tooltip::tip(negs_app::i18n::tr_static("Mirrors the photograph, as a negative photographed from its base side needs. With a half turn it mirrors top to bottom."), &theme))
             .flex()
             .items_center()
             .h(px(ROW_HEIGHT))
@@ -888,7 +888,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 this.after_model_update(cx);
                 cx.notify();
             }))
-            .child(row_label("Flip left to right", session.flip, &theme).flex_1().group_hover("crop-flip", move |s| s.text_color(paper)))
+            .child(row_label(negs_app::i18n::tr_static("Flip left to right"), session.flip, &theme).flex_1().group_hover("crop-flip", move |s| s.text_color(paper)))
             .child(render_tick_box("crop-flip-box".into(), session.flip, false, &theme, cx, |_: &mut NegsApp, _, _, _| {})),
     ));
     let readout_font = theme.serif_spec(14.5, 400.0, false);
@@ -901,12 +901,12 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 .min_h(px(ROW_HEIGHT))
                 .px(px(GUTTER))
                 .gap(px(8.0))
-                .child(row_label("Size", false, &theme).flex_1())
+                .child(row_label(negs_app::i18n::tr_static("Size"), false, &theme).flex_1())
                 .child(render_row_value(size_text, readout_font, theme.paper, false, &theme, window)),
         )
-        .child(hint("The exported photograph’s size, before the border.", false, &theme))
+        .child(hint(negs_app::i18n::tr_static("The exported photograph’s size, before the border."), false, &theme))
         .when(!note.is_empty(), |d| d.child(hint(note, warn, &theme)))
-        .child(hint("Drag the corners or edges to crop, or inside to move it. Drag the dial under the photograph to straighten it; the arrows at its ends turn it a quarter. The border is added after cropping.", false, &theme))
+        .child(hint(negs_app::i18n::tr_static("Drag the corners or edges to crop, or inside to move it. Drag the dial under the photograph to straighten it; the arrows at its ends turn it a quarter. The border is added after cropping."), false, &theme))
         .child(ink_rule(&theme));
 
     // As the inspector's own header, so the words don't move on cropping.
@@ -921,14 +921,14 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
         .h(px(crate::inspector::PANE_HEADER_HEIGHT))
         .border_b_1()
         .border_color(theme.line)
-        .child(div().flex().items_center().h(px(crate::inspector::HEADER_LINE)).font(word_font).text_size(px(12.0)).text_color(theme.paper).child("Crop"))
+        .child(div().flex().items_center().h(px(crate::inspector::HEADER_LINE)).font(word_font).text_size(px(12.0)).text_color(theme.paper).child(negs_app::i18n::tr_static("Crop")))
         .child({
             let button = render_word_button(
             "crop-reset",
-            "Reset Crop",
+            negs_app::i18n::tr_static("Reset Crop"),
             14.0,
             session.modified(),
-            Some("Show the whole, unturned photograph again.".into()),
+            Some(negs_app::i18n::tr_static("Show the whole, unturned photograph again.").into()),
             &theme,
             cx,
             |this: &mut NegsApp, _w, cx| {
@@ -962,7 +962,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
         .pb(px(16.0))
         .border_t_1()
         .border_color(theme.line)
-        .child(div().font(hint_font).text_size(px(hint_size)).text_color(theme.label).whitespace_nowrap().child("return applies · esc cancels"))
+        .child(div().font(hint_font).text_size(px(hint_size)).text_color(theme.label).whitespace_nowrap().child(negs_app::i18n::tr_static("return applies · esc cancels")))
         .child(
             div()
                 .flex()
@@ -971,7 +971,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                 .child(
                     div()
                         .id("crop-cancel")
-                        .tooltip(crate::tooltip::tip("Discard the crop (Esc)", &theme))
+                        .tooltip(crate::tooltip::tip(negs_app::i18n::tr_static("Discard the crop (Esc)"), &theme))
                         .w(px(third))
                         .h_full()
                         .flex()
@@ -991,12 +991,12 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                             this.after_model_update(cx);
                             cx.notify();
                         }))
-                        .child(div().relative().top(px(cancel_nudge)).child("Cancel")),
+                        .child(div().relative().top(px(cancel_nudge)).child(negs_app::i18n::tr_static("Cancel"))),
                 )
                 .child(
                     div()
                         .id("crop-done")
-                        .tooltip(crate::tooltip::tip("Apply the crop (Return)", &theme))
+                        .tooltip(crate::tooltip::tip(negs_app::i18n::tr_static("Apply the crop (Return)"), &theme))
                         .w(px(third * 2.0))
                         .h_full()
                         .flex()
@@ -1015,7 +1015,7 @@ pub fn render_panel(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                             this.after_model_update(cx);
                             cx.notify();
                         }))
-                        .child(div().relative().top(px(done_nudge)).child("Done")),
+                        .child(div().relative().top(px(done_nudge)).child(negs_app::i18n::tr_static("Done"))),
                 ),
         );
     Some(

@@ -73,10 +73,10 @@ impl Roll {
     /// Prep's word for a frame of this roll with its own filtration: why,
     /// when it's on another paper.
     pub fn own_filtration(&self, state: &EditState) -> &'static str {
-        match &self.paper {
+        crate::i18n::tr_static(match &self.paper {
             Some(paper) if *paper != state.paper => "On another paper than its roll, so it has its own filtration.",
             _ => "This frame has its own filtration.",
-        }
+        })
     }
 }
 
@@ -361,35 +361,43 @@ impl ColorFilter {
 
     /// What each filter does to a black-and-white photograph.
     pub fn effect(key: &str) -> &'static str {
-        match key {
+        crate::i18n::tr_static(match key {
             "hoya_x1" => "Lightens foliage; darkens red lips and skin a little, for a tanned look.",
             "hoya_x0" => "Lightens foliage and darkens the sky a little. Kind to skin outdoors.",
             "hoya_y2" => "Darkens blue sky a touch so clouds stand out. The everyday filter.",
             "hoya_ya3" => "Darker sky, stronger clouds, less haze. Hides freckles and blemishes.",
             "hoya_r1" => "Near-black blue sky, bright red and brick, pale skin and lips. Cuts haze hard.",
             _ => "No glass in front of the lens.",
-        }
+        })
     }
 
     /// What the filter does, then what it costs the film
     /// (`ColorFilterPicker.hint`): "… Takes 1,3 stops on Ilford HP5 Plus;
     /// auto exposure gives it." `decimal` is the locale's separator.
     pub fn hint(filter: Option<&ColorFilter>, stops: Option<f64>, film: &str, metered: bool, decimal: char) -> String {
-        let Some(filter) = filter else { return Self::effect(Self::NONE).into() };
-        let mut text = Self::effect(&filter.key).to_string();
+        let Some(filter) = filter else { return crate::i18n::tr_static(Self::effect(Self::NONE)).into() };
+        let mut text = crate::i18n::tr_static(Self::effect(&filter.key)).to_string();
         if let Some(stops) = stops {
             let rounded = (stops * 10.0).round() / 10.0;
             let number = if rounded.fract() == 0.0 { format!("{rounded:.0}") } else { format!("{rounded:.1}").replace('.', &decimal.to_string()) };
-            let plural = if (stops - 1.0).abs() < 0.05 { "" } else { "s" };
-            text += &format!(" Takes {number} stop{plural} on {film}");
-            text += if metered { "; auto exposure gives it." } else { "." };
+            let key = if (stops - 1.0).abs() < 0.05 {
+                if metered { " Takes {number} stop on {film}; auto exposure gives it." } else { " Takes {number} stop on {film}." }
+            } else if metered {
+                " Takes {number} stops on {film}; auto exposure gives it."
+            } else {
+                " Takes {number} stops on {film}."
+            };
+            text += &crate::i18n::trf(key, &[("number", &number), ("film", film)]);
         }
         text
     }
 
     /// The disc's tooltip.
     pub fn help(filter: Option<&ColorFilter>) -> String {
-        filter.map_or_else(|| "No filter in front of the lens.".into(), |f| format!("{} · {}. {}", f.name, f.glass, Self::effect(&f.key)))
+        filter.map_or_else(
+            || crate::i18n::tr("No filter in front of the lens.").into_owned(),
+            |f| format!("{} · {}. {}", crate::i18n::tr_str(&f.name), f.glass, crate::i18n::tr_static(Self::effect(&f.key))),
+        )
     }
 }
 
@@ -429,11 +437,11 @@ impl FilterLink {
     }
 
     pub fn title(self) -> &'static str {
-        match self {
+        crate::i18n::tr_static(match self {
             Self::Separate => "Separately",
             Self::Together => "Together",
             Self::Opposite => "Opposite ways",
-        }
+        })
     }
 
     pub fn links(path: &str) -> bool {
@@ -503,11 +511,11 @@ impl FotufilmFilms {
     }
 
     pub fn title(self) -> &'static str {
-        match self {
+        crate::i18n::tr_static(match self {
             Self::All => "All",
             Self::Datasheets => "From datasheets",
             Self::Off => "None",
-        }
+        })
     }
 
     pub fn lists(self, stock: &Stock) -> bool {
@@ -988,7 +996,7 @@ pub fn option_title(option: &str) -> String {
                 .join(" ");
         }
     };
-    title.into()
+    crate::i18n::tr_static(title).into()
 }
 
 /// Sliders move in steps; the engine expects the stepped value (integer

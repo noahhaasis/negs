@@ -102,7 +102,12 @@ pub fn words(model: &negs_app::model::Model) -> Option<Words> {
     }
     if model.exporting {
         let name = model.source.as_deref().map(negs_app::model::file_name).unwrap_or_default();
-        return Some(Words { text: format!("Exporting {name}"), dim: Some(format!("· {} s", model.export_started.elapsed().as_secs())), cancel_export: true, ..Default::default() });
+        return Some(Words {
+            text: negs_app::i18n::trf("Exporting {name}", &[("name", &name)]),
+            dim: Some(format!("· {} s", model.export_started.elapsed().as_secs())),
+            cancel_export: true,
+            ..Default::default()
+        });
     }
     None
 }
@@ -133,7 +138,7 @@ pub fn render_words(app: &NegsApp, words: Words, cx: &mut Context<NegsApp>) -> A
                     .border_color(track)
                     .text_color(dim)
                     .hover(move |s| s.text_color(label))
-                    .child("Show")
+                    .child(negs_app::i18n::tr_static("Show"))
                     .on_click(cx.listener(|this, _, _w, cx| {
                         toggle(this);
                         cx.notify();
@@ -141,7 +146,7 @@ pub fn render_words(app: &NegsApp, words: Words, cx: &mut Context<NegsApp>) -> A
             )
         })
         .when(words.cancel_export, |el| {
-            el.child(div().id("export-cancel-status").cursor_pointer().px(px(6.0)).rounded(px(3.0)).border_1().border_color(theme.track).text_color(theme.label).hover(move |s| s.text_color(paper)).child("Cancel").on_click(cx.listener(|this, _, _w, cx| {
+            el.child(div().id("export-cancel-status").cursor_pointer().px(px(6.0)).rounded(px(3.0)).border_1().border_color(theme.track).text_color(theme.label).hover(move |s| s.text_color(paper)).child(negs_app::i18n::tr_static("Cancel")).on_click(cx.listener(|this, _, _w, cx| {
                 this.model.cancel_export();
                 this.after_model_update(cx);
                 cx.notify();
@@ -159,12 +164,12 @@ pub fn offer_resume(app: &mut NegsApp, window: &mut gpui::Window, cx: &mut Conte
     let answer = app.ask(
         crate::alert::Alert::new(
             title,
-            Some(if journal.options.sheet.is_some() {
+            Some(negs_app::i18n::tr_static(if journal.options.sheet.is_some() {
                 "Negs quit before the contact sheet was made. Each photograph is developed with its edits as they were when you chose Export Contact Sheet."
             } else {
                 "Negs quit before the export finished. Each photograph exports with its edits as they were when you chose Export."
-            }),
-            vec![crate::alert::Button::new("Resume"), crate::alert::Button::new("Discard")],
+            })),
+            vec![crate::alert::Button::new(negs_app::i18n::tr_static("Resume")), crate::alert::Button::new(negs_app::i18n::tr_static("Discard"))],
         ),
         cx,
     );

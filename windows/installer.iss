@@ -1,4 +1,4 @@
-; Compile with Inno Setup 6 through package.ps1 -Iscc PATH.
+﻿; Compile with Inno Setup 6 through package.ps1 -Iscc PATH.
 ; File associations are alternate Open With entries, never defaults.
 #ifndef StageDir
   #error StageDir is required
@@ -119,8 +119,28 @@ Root: HKCU; Subkey: "Software\Negs\Capabilities\FileAssociations"; ValueName: ".
 Root: HKCU; Subkey: "Software\Classes\.rwl\OpenWithProgids"; ValueName: "Negs.Photograph"; ValueType: string; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Negs\Capabilities\FileAssociations"; ValueName: ".rwl"; ValueType: string; ValueData: "Negs.Photograph"
 
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "czech"; MessagesFile: "compiler:Languages\Czech.isl"
+
+[CustomMessages]
+english.LaunchNegs=Launch Negs
+czech.LaunchNegs=Spustit Negs
+english.UninstallKeepTitle=Choose what to keep after uninstalling Negs
+czech.UninstallKeepTitle=Vyberte, co ponechat po odinstalování Negs
+english.UninstallKeepBody=Caches, logs, and temporary files will be removed either way. Original photographs and exported images are kept.
+czech.UninstallKeepBody=Mezipaměť, protokoly a dočasné soubory budou odstraněny v každém případě. Původní fotografie i exportované snímky zůstanou zachovány.
+english.UninstallRemoveAll=Remove all app data
+czech.UninstallRemoveAll=Odstranit všechna data aplikace
+english.UninstallKeepSettings=Keep settings, presets and editing session
+czech.UninstallKeepSettings=Ponechat nastavení, předvolby a rozpracovanou relaci
+english.UninstallCancel=Cancel
+czech.UninstallCancel=Zrušit
+english.UninstallCleanupFailed=Negs was uninstalled, but some app data could not be removed. Close any other running copy and remove these items manually:
+czech.UninstallCleanupFailed=Aplikace Negs byla odinstalována, ale některá data se nepodařilo odstranit. Zavřete případnou běžící instanci a odstraňte tyto položky ručně:
+
 [Run]
-Filename: "{app}\Negs.exe"; Description: "Launch Negs"; Flags: nowait; Check: ShouldLaunch
+Filename: "{app}\Negs.exe"; Description: "{cm:LaunchNegs}"; Flags: nowait; Check: ShouldLaunch
 
 [Code]
 var
@@ -211,7 +231,7 @@ begin
   RemoveDir(LocalData);
   RemoveDir(RoamingData);
   if CleanupFailures <> '' then
-    SuppressibleMsgBox('Negs was uninstalled, but some app data could not be removed. Close any other running copy and remove these items manually:' + #13#10#13#10 + CleanupFailures,
+    SuppressibleMsgBox(CustomMessage('UninstallCleanupFailed') + #13#10#13#10 + CleanupFailures,
       mbError, MB_OK, IDOK);
 end;
 
@@ -223,9 +243,9 @@ begin
   begin
     if (not UninstallSilent) and (SettingsChoice = 'ask') then
     begin
-      Choice := TaskDialogMsgBox('Choose what to keep after uninstalling Negs',
-        'Caches, logs, and temporary files will be removed either way. Original photographs and exported images are kept.',
-        mbConfirmation, MB_YESNOCANCEL, ['Remove all app data', 'Keep settings, presets and editing session', 'Cancel'], 0);
+      Choice := TaskDialogMsgBox(CustomMessage('UninstallKeepTitle'),
+        CustomMessage('UninstallKeepBody'),
+        mbConfirmation, MB_YESNOCANCEL, [CustomMessage('UninstallRemoveAll'), CustomMessage('UninstallKeepSettings'), CustomMessage('UninstallCancel')], 0);
       if (Choice <> IDYES) and (Choice <> IDNO) then Abort;
       KeepSettings := Choice = IDNO;
     end;

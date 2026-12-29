@@ -55,14 +55,14 @@ pub enum Source {
 
 impl Source {
     fn phrase(self) -> &'static str {
-        match self {
+        crate::i18n::tr_static(match self {
             Source::MacOs => "from macOS",
             Source::Windows => "from Windows",
             Source::XrandrOutput => "from XRandR",
             Source::XRoot => "from the X root window",
             Source::Colord => "from colord",
             Source::Compositor => "from the compositor",
-        }
+        })
     }
 }
 
@@ -132,20 +132,25 @@ pub const COMPOSITOR_CONVERTS_NOTE: &str = "The compositor converts the window f
 /// asked only when the choice needs it.
 pub fn resolve(choice: &Choice, downstream: Downstream, automatic: impl FnOnce() -> Automatic) -> Resolved {
     match choice {
-        Choice::Srgb => Resolved { transform: None, line: "sRGB: the canvas isn’t converted".into(), note: None },
+        Choice::Srgb => Resolved { transform: None, line: crate::i18n::tr("sRGB: the canvas isn’t converted").into_owned(), note: None },
         Choice::File(path) => match std::fs::read(path) {
             Ok(bytes) => {
-                let (transform, line) = describe(&bytes, path, &format!("from {}", file_name(path)));
+                let name = file_name(path);
+                let (transform, line) = describe(&bytes, path, &crate::i18n::trf("from {name}", &[("name", &name)]));
                 let note = match downstream {
                     Downstream::Nothing => None,
-                    Downstream::MayConvert => Some(DOUBLE_CORRECTION_NOTE),
-                    Downstream::Converts => Some(COMPOSITOR_CONVERTS_NOTE),
+                    Downstream::MayConvert => Some(crate::i18n::tr_static(DOUBLE_CORRECTION_NOTE)),
+                    Downstream::Converts => Some(crate::i18n::tr_static(COMPOSITOR_CONVERTS_NOTE)),
                 };
                 Resolved { transform, line, note }
             }
             Err(_) => {
                 let fallback = resolve_automatic(automatic());
-                Resolved { line: format!("{} is gone, so Automatic: {}", file_name(path), fallback.line), ..fallback }
+                let name = file_name(path);
+                Resolved {
+                    line: crate::i18n::trf("{name} is gone, so Automatic: {fallback}", &[("name", &name), ("fallback", &fallback.line)]),
+                    ..fallback
+                }
             }
         },
         Choice::Automatic => resolve_automatic(automatic()),
@@ -155,9 +160,9 @@ pub fn resolve(choice: &Choice, downstream: Downstream, automatic: impl FnOnce()
 fn resolve_automatic(automatic: Automatic) -> Resolved {
     let (transform, line) = match automatic {
         Automatic::Found(found) => describe(&found.bytes, &found.path, found.source.phrase()),
-        Automatic::Nothing => (None, "sRGB: no display profile found".into()),
-        Automatic::Desktop(Desktop::Wayland) => (None, "sRGB: on Wayland the monitor’s profile is the desktop’s to apply".into()),
-        Automatic::Desktop(Desktop::XWayland) => (None, "sRGB: under XWayland the monitor’s profile is the desktop’s to apply".into()),
+        Automatic::Nothing => (None, crate::i18n::tr("sRGB: no display profile found").into_owned()),
+        Automatic::Desktop(Desktop::Wayland) => (None, crate::i18n::tr("sRGB: on Wayland the monitor’s profile is the desktop’s to apply").into_owned()),
+        Automatic::Desktop(Desktop::XWayland) => (None, crate::i18n::tr("sRGB: under XWayland the monitor’s profile is the desktop’s to apply").into_owned()),
         Automatic::Compositor(preferred) => (None, describe_preferred(&preferred)),
         Automatic::MacOs(display) => {
             let line = match display.filter(|n| !n.is_empty()) {

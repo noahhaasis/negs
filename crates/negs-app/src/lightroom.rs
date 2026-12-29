@@ -74,7 +74,17 @@ pub const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// "Open in Lightroom", or "Open 12 Photographs in Lightroom Classic".
 pub fn menu_title(kind: Kind, count: usize) -> String {
-    if count > 1 { format!("Open {count} Photographs in {}", kind.title()) } else { format!("Open in {}", kind.title()) }
+    if count > 1 {
+        crate::i18n::tr_plural_args(
+            count,
+            "Open in {kind}",
+            "Open {n} Photographs in {kind}",
+            "Open {n} Photographs in {kind}[few]",
+            &[("kind", kind.title())],
+        )
+    } else {
+        crate::i18n::trf("Open in {kind}", &[("kind", kind.title())])
+    }
 }
 
 /// The user's Pictures folder.

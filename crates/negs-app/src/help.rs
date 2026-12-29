@@ -10,14 +10,14 @@ pub const SCAN_ILLUMINANT: &str = "The light behind the negative while it was ph
 
 pub fn text(path: &str) -> Option<&'static str> {
     if path == crate::negative::SCAN_ILLUMINANT {
-        return Some(SCAN_ILLUMINANT);
+        return Some(crate::i18n::tr_static(SCAN_ILLUMINANT));
     }
-    let lookup = |p: &str| PATHS.iter().find(|(key, _)| *key == p).map(|(_, text)| *text);
+    let lookup = |p: &str| PATHS.iter().find(|(key, _)| *key == p).map(|(_, text)| crate::i18n::tr_static(*text));
     lookup(path).or_else(|| crate::state::grain_lane(path).and_then(|(field, _)| lookup(&format!("film_render.grain.{field}"))))
 }
 
 pub fn group(title: &str) -> Option<&'static str> {
-    GROUPS.iter().find(|(key, _)| *key == title).map(|(_, text)| *text)
+    GROUPS.iter().find(|(key, _)| *key == title).map(|(_, text)| crate::i18n::tr_static(*text))
 }
 
 pub const FILM: &str = "The film the photograph is shot on: its colour response, contrast, grain and halation, from the stock’s measured data.";
@@ -238,5 +238,5 @@ pub const SHEET: &[(&str, &str)] = &[
 
 /// A contact sheet card's row or word's tooltip.
 pub fn sheet(id: &str) -> Option<&'static str> {
-    SHEET.iter().find(|(key, _)| *key == id).map(|(_, text)| *text)
+    SHEET.iter().find(|(key, _)| *key == id).map(|(_, text)| crate::i18n::tr_static(*text))
 }
