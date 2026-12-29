@@ -1584,7 +1584,8 @@ impl Pipeline {
     /// shifted. `autoexposure_ev` is the EV metered before Prep. On the CPU.
     pub fn metering_film_raw_prepared(&self, preview: &ImageBuf, autoexposure_ev: f64) -> Result<ImageBuf, String> {
         static CPU: spektrafilm_gpu::cpu_backend::CpuBackend = spektrafilm_gpu::cpu_backend::CpuBackend;
-        let rgb = stages::filming::prepare_input(preview.clone(), &self.params, autoexposure_ev)?;
+        let mut rgb = stages::filming::prepare_input(preview.clone(), &self.params, autoexposure_ev)?;
+        stages::filming::apply_full_spectrum_image(&mut rgb, &self.params.camera.full_spectrum);
         Ok(stages::filming::rgb_to_film_raw(
             &rgb,
             &self.params,
@@ -2157,8 +2158,19 @@ impl Pipeline {
             None
         };
 
-        let camera_lens_blur_px = if film_effects && self.params.camera.lens_blur_um > 0.0 {
-            Some(self.params.camera.lens_blur_um / pix_um)
+        let camera_lens_blur_um = stages::filming::effective_camera_lens_blur_um(&self.params.camera);
+        let camera_lens_blur_px = if film_effects && camera_lens_blur_um > 0.0 {
+            Some(camera_lens_blur_um / pix_um)
+        } else {
+            None
+        };
+
+        let full_spectrum = if film_effects {
+            stages::filming::full_spectrum_optics(&self.params.camera.full_spectrum).map(|optics| {
+                spektrafilm_gpu::FullSpectrumGpuParams {
+                    mat3x3: optics.mat3x3,
+                }
+            })
         } else {
             None
         };
@@ -2243,6 +2255,7 @@ impl Pipeline {
             chroma_denoise: stages::scanning::chroma_denoise_params(&self.params, phys_w, phys_h),
             camera_lens_blur_px,
             scanner_lens_blur_px,
+            full_spectrum,
             highlight_boost,
             diffusion,
             enlarger_diffusion,

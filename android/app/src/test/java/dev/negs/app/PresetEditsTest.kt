@@ -16,8 +16,12 @@ import org.junit.Test
 class PresetEditsTest {
     private fun rows(edit: Edit) = presetEdits(edit, catalog).map { Triple(it.group, it.title, it.value) }
 
-    private val controls = (Controls.PREP + Controls.LAB + Controls.OUTPUT).flatMap { s -> s.controls + s.groups.flatMap { it.controls } }
-    private val enables = (Controls.PREP + Controls.LAB + Controls.OUTPUT).flatMap { s -> s.groups.mapNotNull { it.enable } }
+    private val controls = (Controls.PREP + Controls.LAB + Controls.OUTPUT)
+        .flatMap { s -> s.controls + s.groups.flatMap { it.controls } }
+        .filterNot { c -> c.paramsPath?.let { under(it, "camera.full_spectrum") } == true }
+    private val enables = (Controls.PREP + Controls.LAB + Controls.OUTPUT)
+        .flatMap { s -> s.groups.mapNotNull { it.enable } }
+        .filterNot { under(it, "camera.full_spectrum") }
     private val carried = catalog.presets.groups.values.flatten()
 
     private fun under(path: String, prefix: String) = path == prefix || path.startsWith("$prefix.")
