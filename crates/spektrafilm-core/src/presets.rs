@@ -1942,6 +1942,7 @@ mod tests {
                 "io.raw_white_balance.mode" => "custom",
                 "camera.auto_exposure_method" => "matrix",
                 "camera.color_filter" => "hoya_y2",
+                "camera.full_spectrum.source" => "full_spectrum_raw",
                 "camera.full_spectrum.filter" => "ir_720",
                 "camera.full_spectrum.receiver" => "aerochrome_1443",
                 "camera.diffusion_filter.filter_family" | "enlarger.diffusion_filter.filter_family" => "cinebloom",
