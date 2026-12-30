@@ -15,7 +15,7 @@ use negs_app::imports::{self, Change, Folder, Imports};
 use negs_app::model::LibraryKey;
 use negs_app::session::{LibraryResume, Preferences, SessionStore};
 use negs_app::transfer::{self, Moves, Progress, Rename};
-use negs_library::{EditsFilter, Filter, Flag, FlagFilter, RatingFilter};
+use negs_library::{EditsFilter, Filter, Flag, FlagFilter, RatingFilter, Version};
 
 use crate::NegsApp;
 use crate::alert::Alert;
@@ -35,7 +35,19 @@ const RATING_HEIGHT: f32 = 24.;
 const NAV_MARGIN: f32 = 10.;
 const SECTION_TOP: f32 = 15.;
 /// The stars and flags at the end of the grid's sentence.
-pub const RATING_BAR: f32 = GUTTER + 7. * RATING_WIDTH + 1. + 3. * ROW_GAP;
+const RATING_BAR: f32 = GUTTER + 7. * RATING_WIDTH + 1. + 3. * ROW_GAP;
+/// Before them, which of a RAW and its camera JPEG is kept.
+const VERSIONS: [(&str, &str, Version, f32); 3] = [
+    ("RAW", "Keep the RAW, developed", Version::Raw, 34.),
+    ("JPEG", "Keep the camera’s JPEG", Version::Jpeg, 38.),
+    ("Both", "Keep both", Version::Both, 36.),
+];
+
+/// The versions show only while a selected photograph has both.
+pub fn rating_bar_width(model: &negs_app::model::Model) -> f32 {
+    let versions = if model.chosen_version().is_some() { VERSIONS.iter().map(|v| v.3).sum::<f32>() + 1. + 2. * ROW_GAP } else { 0. };
+    RATING_BAR + versions
+}
 
 /// The tabs at the top of the column.
 pub const TABS: f32 = 46.;
@@ -911,7 +923,7 @@ pub fn rating_bar(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement
     let marks = Marks::of(shelf.selection.selected().iter().map(|item| lib.summary(item)));
     let enabled = marks.count > 0 && !app.library_view.busy;
     let mut bar = div().absolute().top(px(crate::titlebar::TITLEBAR_HEIGHT)).right_0()
-        .w(px(RATING_BAR)).h(px(negs_app::sheet_rules::SENTENCE as f32))
+        .w(px(rating_bar_width(&app.model))).h(px(negs_app::sheet_rules::SENTENCE as f32))
         .bg(t.grid).occlude().flex().items_center().pr(px(GUTTER)).pl(px(ROW_GAP))
         .when(!enabled, |d| d.opacity(negs_app::theme::DISABLED_OPACITY as f32));
     let button = |mixed: bool| {
@@ -920,6 +932,22 @@ pub fn rating_bar(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement
             .when(mixed, |d| d.border_b_1().border_color(t.paper))
             .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(t.subtle_hover)))
     };
+    if let Some(kept) = app.model.chosen_version() {
+        for (word, tip, version, width) in VERSIONS {
+            let active = kept == Some(version);
+            let tip = if version == Version::Both { tip.to_owned() } else { format!("{tip} (J)") };
+            bar = bar.child(button(false).w(px(width)).id(word).tooltip(crate::tooltip::tip(tip, t))
+                .text_size(px(scale::STATUS)).text_color(if active { t.paper } else { t.dim })
+                .when(active, |d| d.bg(t.subtle_active))
+                .child(word)
+                .when(enabled && !active, |d| d.on_click(cx.listener(move |app, _, _, cx| {
+                    app.model.set_version(version);
+                    app.after_model_update(cx);
+                    cx.notify();
+                }))));
+        }
+        bar = bar.child(rule(t).mx(px(ROW_GAP)));
+    }
     for i in 1..=5 {
         let active = i <= marks.min;
         let mixed = i > marks.min && i <= marks.max;

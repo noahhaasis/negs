@@ -32,6 +32,7 @@ fn a_folder_with_the_readonly_attribute_is_writable() {
             app: "test".into(),
             bin: Box::new(FolderBin::new(root.join("bin"))),
             pairing: true,
+            jpeg_until_edited: true,
             sidecars: true,
             id_seed: Some(7),
         },

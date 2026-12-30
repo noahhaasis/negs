@@ -51,7 +51,7 @@ const SLIDERS: [&str; 3] = ["prep.contrast", "prep.highlights", "prep.shadows"];
 fn library(folder: &Path, bin: &Path, seed: u64, film: &str) -> Library {
     let mut library = Library::new(
         folder,
-        Config { data: data(), app: "test".into(), bin: Box::new(FolderBin::new(bin)), pairing: true, sidecars: true, id_seed: Some(seed) },
+        Config { data: data(), app: "test".into(), bin: Box::new(FolderBin::new(bin)), pairing: true, jpeg_until_edited: true, sidecars: true, id_seed: Some(seed) },
     )
     .unwrap();
     let mut defaults = library.defaults().clone();

@@ -2,7 +2,7 @@
 //! (`Library.swift`: the `#variant=` URLs, `LibrarySummary`).
 
 use crate::json::Json;
-use crate::sidecar::{Flag, Sidecar, Variant};
+use crate::sidecar::{Flag, Sidecar, Variant, Version};
 use std::path::{Path, PathBuf};
 
 /// One thing the strip shows: a photograph (`variant: None`, its sidecar's
@@ -42,6 +42,8 @@ pub(crate) fn file_name(path: &Path) -> String {
 pub struct Summary {
     pub rating: u8,
     pub flag: Option<Flag>,
+    /// The version chosen of a RAW and its JPEG, if one was.
+    pub version: Option<Version>,
     pub edited: bool,
     /// Its edits mirror it, then turn it this many quarters clockwise: for
     /// showing the camera's picture until it's developed.
@@ -58,6 +60,7 @@ impl Summary {
         Summary {
             rating: variant.rating,
             flag: variant.flag,
+            version: variant.version,
             edited: variant.edits.is_some(),
             flip: io("params.io.flip") == &Json::Bool(true),
             turns: io("params.io.rotate_cw").as_integer().map_or(0, |n| n.rem_euclid(4) as u8),
@@ -93,5 +96,14 @@ pub fn flag_text(flag: Option<Flag>) -> &'static str {
         Some(Flag::Pick) => "Pick",
         Some(Flag::Reject) => "Rejected",
         None => "Unflagged",
+    }
+}
+
+/// What choosing a version says.
+pub fn version_text(version: Version) -> &'static str {
+    match version {
+        Version::Raw => "RAW",
+        Version::Jpeg => "Camera JPEG",
+        Version::Both => "RAW and JPEG",
     }
 }

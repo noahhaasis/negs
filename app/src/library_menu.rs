@@ -13,7 +13,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use negs_app::model::LibraryKey;
-use negs_library::{EditsFilter, Facts, Filter, Flag, FlagFilter, Item, Order, RatingFilter};
+use negs_library::{EditsFilter, Facts, Filter, Flag, FlagFilter, Item, Order, RatingFilter, Version};
 
 use crate::NegsApp;
 
@@ -29,6 +29,10 @@ pub enum Command {
     Pick,
     Reject,
     Unflag,
+    /// Which is kept of a RAW and its camera JPEG.
+    Version(Version),
+    /// The two side by side, in Loupe.
+    CompareVersions,
     CopyEdits,
     PasteEdits,
     PastePrevious,
@@ -292,6 +296,20 @@ pub fn context_entries(app: &NegsApp, targets: &[Item], in_grid: bool, offer: &n
         entry("Unflagged", hint("U"), can, all(&|s| s.flag.is_none()), Command::Unflag),
     ];
     out.push(sub("Flag", can, flag));
+    let versions: Vec<_> = targets.iter().filter_map(|i| model.version(i)).collect();
+    if !versions.is_empty() {
+        let kept = |v| versions.iter().all(|&other| other == v);
+        let mut words = vec![
+            entry("RAW", hint("J"), can, kept(Version::Raw), Command::Version(Version::Raw)),
+            entry("Camera JPEG", hint("J"), can, kept(Version::Jpeg), Command::Version(Version::Jpeg)),
+            entry("Both", None, can, kept(Version::Both), Command::Version(Version::Both)),
+        ];
+        if in_grid && count == 1 {
+            words.push(rule());
+            words.push(entry("Compare RAW and JPEG", hint("C"), true, false, Command::CompareVersions));
+        }
+        out.push(sub("RAW + JPEG", can, words));
+    }
     out.push(rule());
     if in_grid {
         out.push(entry("Rotate Clockwise", hint(&format!("{m}R")), can && count > 0, false, Command::Rotate { clockwise: true }));
@@ -667,9 +685,17 @@ impl NegsApp {
             cx.notify();
             return;
         }
+        if command == Command::CompareVersions {
+            if let Some(item) = self.model.rating_targets().into_iter().next() {
+                crate::loupe::compare_versions(self, &item);
+            }
+            self.after_model_update(cx);
+            cx.notify();
+            return;
+        }
         let model = &mut self.model;
         match command {
-            Command::CompareOffer | Command::Edit | Command::Reveal | Command::Preset(..) | Command::PinFolder(..) | Command::RevealFolder(..) | Command::Ratio(..) => {}
+            Command::CompareVersions | Command::CompareOffer | Command::Edit | Command::Reveal | Command::Preset(..) | Command::PinFolder(..) | Command::RevealFolder(..) | Command::Ratio(..) => {}
             Command::RevealFolders(paths) => return reveal(paths),
             Command::FindNew(paths) => return crate::library_view::import(self, paths, cx),
             Command::LocateFolder(path) => return crate::library_view::locate_folder(path, cx),
@@ -706,6 +732,7 @@ impl NegsApp {
             Command::Pick => model.library_key(LibraryKey::Pick),
             Command::Reject => model.library_key(LibraryKey::Reject),
             Command::Unflag => model.library_key(LibraryKey::Unflag),
+            Command::Version(version) => model.set_version(version),
             Command::CopyEdits => model.copy_edits(from, None),
             Command::PasteEdits => model.paste_edits(),
             Command::PastePrevious => model.paste_from_previous(),

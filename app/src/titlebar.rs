@@ -303,7 +303,7 @@ pub fn render_titlebar(
     let can_grid = app.model.shelf.library.is_some() && has_photo && !app.model.cropping();
     let comparing = app.model.comparison().is_some() || app.library_view.loupe.comparing();
     let compare_word = (!comparing && has_photo).then(|| app.model.compare_word());
-    let can_compare = comparing || (in_grid && app.model.shelf.selection.selected().len() == 2) || compare_word.as_ref().is_some_and(|(can, _)| *can);
+    let can_compare = comparing || (in_grid && crate::loupe::can_compare(app)) || compare_word.as_ref().is_some_and(|(can, _)| *can);
     let in_grid = in_grid && !comparing;
 
     let left_pad = if is_mac {
@@ -400,7 +400,7 @@ pub fn render_titlebar(
                 "Edit Photograph (Enter)".to_string()
             };
             let compare_tip = if comparing {
-                "Comparing two photographs (C to leave)".to_string()
+                if app.library_view.loupe.comparing_versions() { "Comparing the RAW and its JPEG (C to leave)" } else { "Comparing two photographs (C to leave)" }.to_string()
             } else {
                 compare_word.map_or_else(String::new, |(_, tip)| tip)
             };

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use negs_library::{selection, Config, EditGroup, Filter, Flag, Item, Library, Note, Order, Outcome, Selection};
+use negs_library::{selection, Config, EditGroup, Filter, Flag, Item, Library, Note, Order, Outcome, Selection, Version};
 
 use super::library_map::{self as map, LibraryKey, Step};
 use super::{Model, dirty, file_name};
@@ -407,6 +407,7 @@ impl Model {
             // Settings › Show camera JPEGs separately and Save ratings and
             // edits next to photos.
             pairing: !self.prefs.library.separate_camera_jpegs,
+            jpeg_until_edited: self.prefs.library.jpeg_until_edited(),
             sidecars: self.prefs.library.sidecars(),
             id_seed: None,
         })
@@ -821,6 +822,49 @@ impl Model {
             self.read_dates();
             self.prune_selection();
             self.mark(dirty::STRIP | dirty::CHROME);
+        }
+    }
+
+    /// Settings › RAW + JPEG › Use the JPEG until a photo is edited.
+    pub fn set_jpeg_until_edited(&mut self, on: bool) {
+        self.prefs.library.jpeg_until_edited = Some(on);
+        self.prefs.save();
+        if let Some(library) = self.shelf.library.as_mut() {
+            library.set_jpeg_until_edited(on);
+            self.mark(dirty::STRIP | dirty::CHROME);
+        }
+    }
+
+    /// Which of a RAW and its camera JPEG is kept of `item`; `None` if it
+    /// isn't such a pair.
+    pub fn version(&self, item: &Item) -> Option<Version> {
+        self.shelf.library.as_ref()?.version(item)
+    }
+
+    /// The version kept of what the rating keys act on: `None` without a
+    /// pair among them, `Some(None)` if they differ.
+    pub fn chosen_version(&self) -> Option<Option<Version>> {
+        let mut versions = self.rating_targets().into_iter().filter_map(|i| self.version(&i));
+        let first = versions.next()?;
+        Some(versions.all(|v| v == first).then_some(first))
+    }
+
+    /// Keeps `version` of what the rating keys act on, until they're edited.
+    pub fn set_version(&mut self, version: Version) {
+        let targets = self.rating_targets();
+        if self.chosen_version().is_some() {
+            self.library_action(|library| library.set_version(&targets, version), None);
+        }
+    }
+
+    /// J: from the RAW to the JPEG and back.
+    pub fn toggle_version(&mut self) {
+        // An edit just made counts.
+        self.library_save();
+        match self.chosen_version() {
+            Some(Some(Version::Jpeg)) => self.set_version(Version::Raw),
+            Some(_) => self.set_version(Version::Jpeg),
+            None => {}
         }
     }
 

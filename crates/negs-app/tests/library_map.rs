@@ -305,7 +305,7 @@ fn opening_and_leaving_writes_nothing() {
     std::fs::write(dir.join("photos").join("Plain.png"), b"png").unwrap();
     let mut library = Library::new(
         dir.join("photos"),
-        Config { data: data(), app: "windows-test".into(), bin: Box::new(FolderBin::new(dir.join("bin"))), pairing: true, sidecars: true, id_seed: Some(3) },
+        Config { data: data(), app: "windows-test".into(), bin: Box::new(FolderBin::new(dir.join("bin"))), pairing: true, jpeg_until_edited: true, sidecars: true, id_seed: Some(3) },
     )
     .unwrap();
     library.set_defaults(defaults());
@@ -343,7 +343,7 @@ fn a_flip_goes_through_the_sidecar_and_back() {
     std::fs::create_dir_all(dir.join("photos")).unwrap();
     let photo = dir.join("photos").join("F.png");
     std::fs::write(&photo, b"png").unwrap();
-    let config = || Config { data: data(), app: "windows-test".into(), bin: Box::new(FolderBin::new(dir.join("bin"))), pairing: true, sidecars: true, id_seed: Some(5) };
+    let config = || Config { data: data(), app: "windows-test".into(), bin: Box::new(FolderBin::new(dir.join("bin"))), pairing: true, jpeg_until_edited: true, sidecars: true, id_seed: Some(5) };
     let mut library = Library::new(dir.join("photos"), config()).unwrap();
     library.set_defaults(defaults());
     let item = library.items()[0].clone();

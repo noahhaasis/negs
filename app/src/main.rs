@@ -81,7 +81,7 @@ use negs_app::model::{LibraryKey, Model, Pane};
 use negs_app::platform;
 use negs_app::session::{Preferences, SessionStore};
 use negs_app::theme::ThemeName;
-use negs_library::Flag;
+use negs_library::{Flag, Version};
 
 use crate::canvas::{CanvasState, render_canvas};
 use crate::color_display::active_display_profile;
@@ -189,6 +189,10 @@ actions!(
         FlagPick,
         FlagReject,
         FlagUnflag,
+        ToggleVersion,
+        KeepRaw,
+        KeepJpeg,
+        KeepBoth,
         CycleTheme,
         ToggleInspector,
         ShowAdjustments,
@@ -1352,6 +1356,12 @@ impl NegsApp {
     }
 
     /// A rating or flag key: the photograph, or the grid's selection.
+    fn keep_version(&mut self, version: Version, cx: &mut Context<Self>) {
+        self.model.set_version(version);
+        self.after_model_update(cx);
+        cx.notify();
+    }
+
     fn library_key(&mut self, key: LibraryKey, cx: &mut Context<Self>) {
         self.model.library_key(key);
         self.after_model_update(cx);
@@ -2089,6 +2099,14 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &FlagUnflag, _window, cx| {
                 this.library_key(LibraryKey::Unflag, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleVersion, _window, cx| {
+                this.model.toggle_version();
+                this.after_model_update(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &KeepRaw, _window, cx| this.keep_version(Version::Raw, cx)))
+            .on_action(cx.listener(|this, _: &KeepJpeg, _window, cx| this.keep_version(Version::Jpeg, cx)))
+            .on_action(cx.listener(|this, _: &KeepBoth, _window, cx| this.keep_version(Version::Both, cx)))
             .on_action(cx.listener(|this, _: &CycleTheme, _window, cx| {
                 this.cycle_theme(cx);
             }))
@@ -2475,6 +2493,7 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("p", FlagPick, non_text),
         KeyBinding::new("x", FlagReject, non_text),
         KeyBinding::new("u", FlagUnflag, non_text),
+        KeyBinding::new("j", ToggleVersion, non_text),
         KeyBinding::new(keys(format!("{modifier}-k")), ToggleCrop, non_modal),
         KeyBinding::new(keys(format!("{modifier}-r")), RotatePhoto, non_modal),
         KeyBinding::new(keys(format!("{modifier}-f")), FindPhotos, non_modal),
@@ -2646,6 +2665,17 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf], library: b
                 name: "&Flag".into(),
                 disabled: false,
                 items: vec![MenuItem::action("&Pick", FlagPick), MenuItem::action("&Reject", FlagReject), MenuItem::action("&Unflagged", FlagUnflag)],
+            }),
+            MenuItem::submenu(Menu {
+                name: "RAW + &JPEG".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("&RAW", KeepRaw),
+                    MenuItem::action("&Camera JPEG", KeepJpeg),
+                    MenuItem::action("&Both", KeepBoth),
+                    MenuItem::separator(),
+                    MenuItem::action("&Switch RAW and JPEG", ToggleVersion),
+                ],
             }),
             MenuItem::separator(),
             MenuItem::action("&Copy Edits", CopyEdits),

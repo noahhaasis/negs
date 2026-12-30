@@ -24,4 +24,4 @@ pub use json::Json;
 pub use library::{Config, CopiedEdits, ExportEdits, Library, Note, Opened, Outcome, Source};
 pub use order::{Order, Taken};
 pub use selection::Selection;
-pub use sidecar::{DefaultsTable, Flag, Patch, Problem, Sidecar, Tables};
+pub use sidecar::{DefaultsTable, Flag, Patch, Problem, Sidecar, Tables, Version};

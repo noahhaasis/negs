@@ -230,6 +230,9 @@ impl Options {
     }
 }
 
+/// What `{film}` stands for in the name of a camera's JPEG.
+pub const CAMERA: &str = "camera";
+
 /// How a photograph of a batch went.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -272,12 +275,31 @@ pub struct Item {
     /// Where it was written.
     #[serde(default)]
     pub written: Option<PathBuf>,
+    /// The camera's JPEG is what's exported, not the RAW developed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_jpeg: Option<PathBuf>,
     /// On a contact sheet: its film's name and its marks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marks: Option<SheetMarks>,
 }
 
 impl Item {
+    /// The file it's made from.
+    pub fn source(&self) -> &Path {
+        self.camera_jpeg.as_deref().unwrap_or(&self.photo)
+    }
+
+    /// `path` is one of the photograph's own files, which no export replaces.
+    pub fn is_own_file(&self, path: &Path) -> bool {
+        std::iter::once(&self.photo).chain(&self.camera_jpeg).any(|own| crate::platform::same_file(path, own))
+    }
+
+    /// The `{name}` and `{film}` it's named with.
+    pub fn names(&self) -> (String, String) {
+        let film = if self.camera_jpeg.is_some() { CAMERA.into() } else { self.state.film.clone() };
+        (batch_name(self.source(), &self.title), film)
+    }
+
     pub fn library_item(&self) -> negs_library::Item {
         match &self.variant {
             Some(id) => negs_library::Item::duplicate(&self.photo, id.clone()),
@@ -567,9 +589,24 @@ pub fn exporting(finished: usize, total: usize, lightroom: Option<&str>) -> Stri
 }
 
 /// The dialog's message: what the batch does, what the engine does, then
-/// the size and colour.
-pub fn message(count: usize, engine: ExportEngine, size: ExportSize, save: SaveSettings, preview_space: &str) -> String {
-    let what = if count == 1 {
+/// the size and colour. It develops `count` photographs, and writes the
+/// camera's JPEG of `jpegs`: as it is, unless its size or format change.
+pub fn message(count: usize, jpegs: usize, engine: ExportEngine, format: OutputFormat, size: ExportSize, save: SaveSettings, preview_space: &str) -> String {
+    let fits = size.summary().map(|s| format!(" {s}.")).unwrap_or_default();
+    let copied = format == OutputFormat::Jpeg && size.edge == Edge::Full;
+    let cameras = match (jpegs, copied) {
+        (1, true) => "1 camera JPEG copied as it is".to_string(),
+        (n, true) => format!("{n} camera JPEGs copied as they are"),
+        (1, false) => "1 camera JPEG without film".to_string(),
+        (n, false) => format!("{n} camera JPEGs without film"),
+    };
+    if count == 0 && jpegs > 0 {
+        return format!("{cameras}.{fits}");
+    }
+    let what = if jpegs > 0 {
+        let raws = if count == 1 { "1 RAW developed with its own edits".to_string() } else { format!("{count} RAWs, each developed with its own edits") };
+        format!("{raws}, and {cameras}.")
+    } else if count == 1 {
         "With its own edits, crop and border.".to_string()
     } else {
         format!("Each of the {count} photographs with its own edits, crop and border, one after another.")
@@ -578,14 +615,23 @@ pub fn message(count: usize, engine: ExportEngine, size: ExportSize, save: SaveS
         ExportEngine::Fast => "Fast looks the same as Reference, in a fraction of the time.",
         ExportEngine::Reference => "Reference is the most precise; about half a minute for each large photo.",
     };
-    let size = size.summary().map(|s| format!(" {s}.")).unwrap_or_default();
     let space = save.summary(true, preview_space).map(|s| format!(" {s}.")).unwrap_or_default();
-    format!("{what} {lead}{size}{space}")
+    format!("{what} {lead}{fits}{space}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_message_says_how_many_raws_and_jpegs() {
+        let words = |raws, jpegs, format, size| message(raws, jpegs, ExportEngine::Fast, format, size, Options::default().save(), "sRGB");
+        let small = ExportSize { edge: Edge::Long, pixels: 2048 };
+        assert_eq!(words(0, 1, OutputFormat::Jpeg, ExportSize::FULL), "1 camera JPEG copied as it is.");
+        assert_eq!(words(0, 3, OutputFormat::Jpeg, small), "3 camera JPEGs without film. Fits 2048 px on the long edge.");
+        assert!(words(2, 3, OutputFormat::Jpeg, ExportSize::FULL).starts_with("2 RAWs, each developed with its own edits, and 3 camera JPEGs copied as they are. Fast"));
+        assert!(words(2, 0, OutputFormat::Tiff, ExportSize::FULL).starts_with("Each of the 2 photographs with its own edits"));
+    }
 
     #[test]
     fn names() {
@@ -627,6 +673,7 @@ mod tests {
             status,
             reason: None,
             written: None,
+            camera_jpeg: None,
             marks: None,
         }
     }

@@ -50,7 +50,7 @@ impl Model {
 
     /// Whether `targets` can go to Lightroom now: as a batch export could start.
     pub fn can_open_in_lightroom(&self, kind: Kind) -> bool {
-        self.lightroom.apps.app(kind).is_some() && !self.export_targets().is_empty() && self.can_start_batch()
+        self.lightroom.apps.app(kind).is_some() && !self.develop_targets().is_empty() && self.can_start_batch()
     }
 
     /// Develops what Export acts on to full-size 16-bit TIFFs in the export
@@ -66,8 +66,8 @@ impl Model {
             self.mark(dirty::ERROR);
             return;
         }
-        let targets = self.export_targets();
-        self.lightroom.left_out = self.export_left_out();
+        let targets = self.develop_targets();
+        self.lightroom.left_out = self.develop_left_out();
         let options = self.lightroom_options(kind);
         self.export_batch(targets, folder, options, None);
     }

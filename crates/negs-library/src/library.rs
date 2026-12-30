@@ -15,10 +15,10 @@ use crate::edits::{decode_edits, encode_edits, EditDefaults, EditGroup, EditStat
 use crate::facts::Facts;
 use crate::filter::Filter;
 use crate::folder::{self, PhotoFile};
-use crate::item::{file_name, flag_text, items_of, rating_text, Item, Summary};
+use crate::item::{file_name, flag_text, items_of, rating_text, version_text, Item, Summary};
 use crate::json::Json;
 use crate::order::{Order, Taken};
-use crate::sidecar::{self, removing_variant, Flag, Patch, Sidecar, Tables, LATEST_DEFAULTS, SCHEMA};
+use crate::sidecar::{self, removing_variant, Flag, Patch, Sidecar, Tables, Version, LATEST_DEFAULTS, SCHEMA};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +34,8 @@ pub struct Config {
     /// Settings › Show camera JPEGs separately, off: a RAW's camera JPEG
     /// goes with it.
     pub pairing: bool,
+    /// Settings › Use the JPEG until a photo is edited (`Library::version`).
+    pub jpeg_until_edited: bool,
     /// Settings › Save ratings and edits next to photos.
     pub sidecars: bool,
     /// Seeds the ids of new variants; random when `None`.
@@ -128,6 +130,7 @@ struct Restore {
     defaults_version: i64,
     rating: u8,
     flag: Option<Flag>,
+    version: Option<Version>,
     edits: Option<SavedEdits>,
     problem: Option<String>,
 }
@@ -288,6 +291,7 @@ pub struct Library {
     app: String,
     bin: Box<dyn Bin + Send>,
     pairing: bool,
+    jpeg_until_edited: bool,
     sidecars: bool,
     filter: Filter,
     /// In `order`.
@@ -352,6 +356,7 @@ impl Library {
             app: config.app,
             bin: config.bin,
             pairing: config.pairing,
+            jpeg_until_edited: config.jpeg_until_edited,
             sidecars: config.sidecars,
             filter: Filter::default(),
             order,
@@ -713,6 +718,32 @@ impl Library {
     /// A RAW's camera JPEG, which goes with it.
     pub fn companion(&self, photo: &Path) -> Option<&Path> {
         self.companions.get(photo).map(PathBuf::as_path)
+    }
+
+    /// A RAW's camera picture, if it's one an export can write: a JPEG.
+    pub fn camera_jpeg(&self, photo: &Path) -> Option<&Path> {
+        let jpeg = |p: &&Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+        self.companion(photo).filter(jpeg)
+    }
+
+    /// Which of a RAW and its camera JPEG the grid shows and an export
+    /// writes: the one chosen, else the JPEG until the photograph is edited.
+    /// `None` for a photograph that isn't such a pair.
+    pub fn version(&self, item: &Item) -> Option<Version> {
+        self.camera_jpeg(&item.photo)?;
+        let summary = self.summaries.get(item);
+        // Edits not saved yet count too, over a JPEG chosen before them.
+        let (edited, retouched) = match self.open.as_ref().filter(|o| o.item == *item) {
+            Some(open) => (self.open_edited(), self.sidecars && open.blocked.is_none() && matches!(self.edits_to_send(open), Some(Some(_)))),
+            None => (summary.is_some_and(|s| s.edited), false),
+        };
+        let chosen = summary.and_then(|s| s.version).filter(|v| !(retouched && *v == Version::Jpeg));
+        Some(chosen.unwrap_or(if self.jpeg_until_edited && !edited { Version::Jpeg } else { Version::Raw }))
+    }
+
+    /// Settings › Use the JPEG until a photo is edited.
+    pub fn set_jpeg_until_edited(&mut self, on: bool) {
+        self.jpeg_until_edited = on;
     }
 
     /// Ratings and edits can't be saved in the folder.
@@ -1098,6 +1129,7 @@ impl Library {
         let patch = Patch {
             primary: open.variant_is_new || open.item.variant.is_none(),
             edits: Some(edits.clone()),
+            retouches: edits.is_some(),
             known: table.known(Some(&self.defaults.params)),
             ..Patch::new(&open.variant, open.defaults_version, &self.app)
         };
@@ -1149,6 +1181,7 @@ impl Library {
             defaults_version: LATEST_DEFAULTS,
             rating: 0,
             flag: None,
+            version: None,
             edits: None,
             problem: None,
         };
@@ -1171,6 +1204,7 @@ impl Library {
         restore.new_variant = false;
         restore.rating = chosen.rating;
         restore.flag = chosen.flag;
+        restore.version = chosen.version;
         if let Some(edits) = &chosen.edits {
             let decoded = self.tables.get(found.defaults_version).map_err(crate::sidecar::Problem::Unreadable).and_then(|t| decode_edits(edits, &t));
             match decoded {
@@ -1225,6 +1259,7 @@ impl Library {
         self.summaries.entry(item.clone()).or_insert(Summary {
             rating: restore.rating,
             flag: restore.flag,
+            version: restore.version,
             edited: restore.edits.is_some(),
             problem: restore.problem.clone(),
             ..Summary::default()
@@ -1339,6 +1374,19 @@ impl Library {
         self.change_summaries("Flag", None, items, |s| s.flag = flag, |s| flag_text(s.flag).to_string())
     }
 
+    /// Chooses the version kept of each of `items` that is a RAW with its
+    /// camera JPEG; the others are left alone.
+    pub fn set_version(&mut self, items: &[Item], version: Version) -> Outcome {
+        // Edits made before the choice don't undo it when they're saved.
+        let saved = self.save();
+        let pairs: Vec<Item> = items.iter().filter(|i| self.camera_jpeg(&i.photo).is_some()).cloned().collect();
+        let mut outcome = self.change_summaries("Version", None, &pairs, |s| s.version = Some(version), |_| version_text(version).to_string());
+        if let Err(error) = saved {
+            outcome.error.get_or_insert(error);
+        }
+        outcome
+    }
+
     /// `many` is the note for several photographs, when the note would
     /// differ between them (`changeLibrary`).
     fn change_summaries(
@@ -1409,6 +1457,7 @@ impl Library {
         }
         let rating = (after.rating != before.rating).then_some(after.rating as i64);
         let flag = (after.flag != before.flag).then_some(after.flag);
+        let version = (after.version != before.version).then_some(after.version);
         let photo = item.photo.clone();
         let patch = if let Some(open) = self.open.as_ref().filter(|o| o.item == *item) {
             if open.blocked.is_some() {
@@ -1417,7 +1466,7 @@ impl Library {
             if self.read_only_photo(&photo) {
                 return Err("Not saved: the folder is read-only".into());
             }
-            Patch { primary: open.variant_is_new || open.item.variant.is_none(), rating, flag, ..Patch::new(&open.variant, open.defaults_version, &self.app) }
+            Patch { primary: open.variant_is_new || open.item.variant.is_none(), rating, flag, version, ..Patch::new(&open.variant, open.defaults_version, &self.app) }
         } else {
             if before.problem.is_some() {
                 return Err("Not saved: its .negs file can’t be changed".into());
@@ -1426,7 +1475,7 @@ impl Library {
                 return Err("Not saved: the folder is read-only".into());
             }
             let variant = item.variant.clone().unwrap_or_else(|| self.ids.next());
-            Patch { primary: item.variant.is_none(), rating, flag, ..Patch::new(variant, LATEST_DEFAULTS, &self.app) }
+            Patch { primary: item.variant.is_none(), rating, flag, version, ..Patch::new(variant, LATEST_DEFAULTS, &self.app) }
         };
         if let Err(reason) = self.write(&photo, &patch) {
             self.failed_write(&photo, reason, outcome);
@@ -1676,6 +1725,7 @@ impl Library {
             let id = variant.as_ref().map(|v| v.id.clone()).unwrap_or_else(|| self.ids.next());
             let patch = Patch {
                 primary: item.variant.is_none(),
+                retouches: edits.is_some(),
                 edits: Some(edits),
                 known: table.known(Some(&self.defaults.params)),
                 ..Patch::new(id, version, &self.app)
@@ -1751,8 +1801,8 @@ impl Library {
                 id = self.ids.next();
             }
             let mut copy = BTreeMap::from([("id".to_string(), Json::string(&id))]);
-            // Edits, rating and flag, as Lightroom's virtual copies; from here on its own.
-            for key in ["edits", "rating", "flag"] {
+            // Edits, rating, flag and version, as Lightroom's virtual copies; from here on its own.
+            for key in ["edits", "rating", "flag", "version"] {
                 if let Some(value) = variants[original].as_object().and_then(|o| o.get(key)) {
                     copy.insert(key.into(), value.clone());
                 }
@@ -1941,6 +1991,9 @@ impl Library {
                     }
                     if was.flag != became.flag {
                         after.flag = was.flag;
+                    }
+                    if was.version != became.version {
+                        after.version = was.version;
                     }
                     befores.push((item.clone(), before.clone(), after.clone()));
                     if restored.contains(&item.photo) || after == before {

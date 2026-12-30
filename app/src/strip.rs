@@ -27,7 +27,7 @@ use gpui::{
 };
 use negs_app::model::{Model, dirty, is_photo};
 use negs_app::sheet_rules::{self as rules, StripLayout, ThumbSize};
-use negs_library::{Flag, Item, Selection, Summary};
+use negs_library::{Flag, Item, Selection, Summary, Version};
 
 use crate::NegsApp;
 use crate::marks_gpui::{BoxInk, paint_box, paint_cross, paint_dot, paint_highlighter, paint_pencil, paint_star};
@@ -53,8 +53,10 @@ pub struct Cell {
     pub summary: Summary,
     /// The open photograph.
     pub open: bool,
-    /// A RAW with its camera JPEG: the "+J" badge.
+    /// A RAW with its camera's file: the "+J" badge.
     pub pair: bool,
+    /// Which is kept of a RAW and its camera JPEG: the badge says so.
+    pub version: Option<Version>,
 }
 
 enum Glide {
@@ -317,6 +319,7 @@ pub fn cells(model: &Model, files: &[PathBuf]) -> Vec<Cell> {
                     summary: library.summary(&item),
                     open: open.as_ref() == Some(&item),
                     pair: library.companion(&item.photo).is_some(),
+                    version: library.version(&item),
                 })
                 .collect()
         }
@@ -328,6 +331,7 @@ pub fn cells(model: &Model, files: &[PathBuf]) -> Vec<Cell> {
                 summary: Summary::default(),
                 open: model.source.as_ref().is_some_and(|s| negs_app::session::same_path(s, path)),
                 pair: false,
+                version: None,
             })
             .collect(),
     }
@@ -473,6 +477,7 @@ fn relist(app: &mut NegsApp) {
     if strip.glide.is_none() {
         strip.clamp();
     }
+    app.thumbs.follow_jpegs(&app.model, strip.cells.iter().map(|c| &c.want.item.photo));
     app.thumbs.reset_pump();
 }
 
@@ -738,6 +743,7 @@ pub struct FramePaint {
     pub flag: Option<Flag>,
     pub edited: bool,
     pub pair: bool,
+    pub version: Option<Version>,
     pub open: bool,
     pub selected: bool,
     pub sprites: FrameSprites,
@@ -753,6 +759,7 @@ impl FramePaint {
             flag: cell.summary.flag,
             edited: cell.summary.edited,
             pair: cell.pair,
+            version: cell.version,
             open: cell.open,
             selected,
             sprites: FrameSprites::default(),
@@ -838,7 +845,14 @@ pub fn paint_marks(window: &mut Window, cx: &mut App, f: &FramePaint, r: Bounds<
         paint_dot(window, point(px(x + w - 11.0 - 3.5), px(y + 11.0 + 3.5)), 3.5, inks.accent);
     }
     if f.pair {
-        let word: SharedString = if in_strip { "+J".into() } else { "+JPG".into() };
+        let word = SharedString::from(match f.version {
+            Some(Version::Raw) => "RAW",
+            Some(Version::Jpeg) => "JPG",
+            Some(Version::Both) if in_strip => "R+J",
+            Some(Version::Both) => "RAW+JPG",
+            None if in_strip => "+J",
+            None => "+JPG",
+        });
         let run = TextRun {
             len: word.len(),
             font: Font { weight: FontWeight::SEMIBOLD, ..font(ui.clone()) },
@@ -1391,6 +1405,7 @@ mod tests {
                 summary: Summary::default(),
                 open: i == 5,
                 pair: false,
+                version: None,
             })
             .collect();
         strip.layout = StripLayout::new(vec![180.0; 10]);
@@ -1426,6 +1441,7 @@ mod tests {
             app: "test".into(),
             bin: Box::new(negs_library::FolderBin::new(dir.join("bin"))),
             pairing: true,
+            jpeg_until_edited: true,
             sidecars: true,
             id_seed: Some(11),
         };

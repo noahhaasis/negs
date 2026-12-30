@@ -212,7 +212,8 @@ Native Android app (arm64-v8a, Android 10 / Vulkan 1.1 or later) on the same fil
 | Show the Library | G | G |
 | Loupe, then zoom at the pointer | Space | Space |
 | Search the Library | ⌘F | Ctrl+F |
-| Compare two selected photos | C | C |
+| Compare two selected photos, or a RAW and its JPEG | C | C |
+| Switch between a RAW and its JPEG | J | J |
 | Remove from Library | ⇧Delete | Shift+Delete |
 | Rename selected originals | F2 | F2 |
 | Edit the selected photo | Return | Enter |

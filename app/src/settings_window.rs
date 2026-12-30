@@ -48,6 +48,7 @@ pub enum Tick {
     MatchNew,
     NegsBuilt,
     SeparateJpegs,
+    JpegUntilEdited,
     Library,
     Sidecars,
     Previews,
@@ -85,6 +86,7 @@ pub enum Hint {
     NewPhotos,
     MatchNew,
     Pairing,
+    JpegUntilEdited,
     Library,
     /// Why Use the Library waits, while it does.
     LibraryBusy,
@@ -106,8 +108,10 @@ const MATCH_NEW: &str = "New photographs start with Prep › Match camera bright
 const MATCH_NEW_NO_FILM: &str = "A photograph that gets a film starts with Prep › Match camera brightness on, so it stays about as bright as the preview.";
 const NEW_PHOTOS: &str = "A photo you haven’t edited opens with this film and paper, and its thumbnail shows them. Photos you’ve edited keep their own.";
 const SEPARATE_JPEGS: &str = "A RAW and the camera’s JPEG of the same name, such as IMG_0412.CR3 and IMG_0412.JPG, are two photos.";
-const PAIRED_JPEGS: &str = "A RAW and the camera’s JPEG of the same name, such as IMG_0412.CR3 and IMG_0412.JPG, are one photo: the RAW develops, the JPEG goes to the Trash with it, and Original can show it. A JPEG you’ve already rated or edited stays a photo of its own.";
-const PAIRED_JPEGS_WINDOWS: &str = "A RAW and the camera’s JPEG of the same name, such as IMG_0412.CR3 and IMG_0412.JPG, are one photo: the RAW develops, the JPEG goes to the Recycle Bin with it, and Original can show it. A JPEG you’ve already rated or edited stays a photo of its own.";
+const PAIRED_JPEGS: &str = "A RAW and the camera’s JPEG of the same name, such as IMG_0412.CR3 and IMG_0412.JPG, are one photo: you choose which to keep, the JPEG goes to the Trash with it, and Original can show it. A JPEG you’ve already rated or edited stays a photo of its own.";
+const PAIRED_JPEGS_WINDOWS: &str = "A RAW and the camera’s JPEG of the same name, such as IMG_0412.CR3 and IMG_0412.JPG, are one photo: you choose which to keep, the JPEG goes to the Recycle Bin with it, and Original can show it. A JPEG you’ve already rated or edited stays a photo of its own.";
+const JPEG_UNTIL_EDITED: &str = "The grid shows the camera’s JPEG and an export copies it. Edit the photo and it’s the RAW, developed. Choose RAW, JPEG or Both yourself above the grid, or with J.";
+const RAW_UNLESS_CHOSEN: &str = "An export develops the RAW. Choose RAW, JPEG or Both yourself above the grid, or with J.";
 const SIDECARS_ON: &str = "Each photo remembers its own edits in a small file beside it, such as IMG_0412.CR3.negs, which travels with the folder. A photo you haven’t edited starts with the film and paper above, default Prep and Lab settings and no border; the Image Size and output colour stay.";
 const SIDECARS_OFF: &str = "Ratings and edits won’t be saved. Reopening a photo starts from the defaults.";
 const LIBRARY_ON: &str = "Import photographs from several folders and browse them together. Turn off to open one folder at a time.";
@@ -138,6 +142,8 @@ pub fn rows(tab: Tab) -> Vec<Row> {
             Row::Section("RAW + JPEG"),
             Row::Tick("Show camera JPEGs separately", Tick::SeparateJpegs),
             Row::Hint(Hint::Pairing),
+            Row::Tick("Use the JPEG until a photo is edited", Tick::JpegUntilEdited),
+            Row::Hint(Hint::JpegUntilEdited),
             Row::Section("Edits"),
             Row::Tick("Save ratings and edits next to photos", Tick::Sidecars),
             Row::Hint(Hint::Sidecars),
@@ -200,6 +206,7 @@ pub fn ticked(model: &negs_app::model::Model, tick: Tick) -> bool {
         Tick::MatchNew => prefs.match_new_photos,
         Tick::NegsBuilt => prefs.show_negs_built_films,
         Tick::SeparateJpegs => prefs.library.separate_camera_jpegs,
+        Tick::JpegUntilEdited => prefs.library.jpeg_until_edited(),
         Tick::Library => prefs.use_library,
         Tick::Sidecars => prefs.library.sidecars(),
         Tick::Previews => prefs.previews,
@@ -216,6 +223,7 @@ fn set_tick(app: &mut NegsApp, tick: Tick, on: bool, cx: &mut Context<NegsApp>) 
         Tick::MatchNew => model.set_match_new_photos(on),
         Tick::NegsBuilt => model.set_show_negs_built_films(on),
         Tick::SeparateJpegs => model.set_separate_camera_jpegs(on),
+        Tick::JpegUntilEdited => model.set_jpeg_until_edited(on),
         Tick::Sidecars => model.set_sidecars(on),
         Tick::Previews => model.set_previews(on),
         Tick::LimitPreview => model.set_limit_preview(on),
@@ -238,6 +246,8 @@ pub fn hint_text(model: &negs_app::model::Model, theme: ThemeName, hint: Hint) -
         Hint::Pairing if model.prefs.library.separate_camera_jpegs => SEPARATE_JPEGS,
         Hint::Pairing if cfg!(target_os = "windows") => PAIRED_JPEGS_WINDOWS,
         Hint::Pairing => PAIRED_JPEGS,
+        Hint::JpegUntilEdited if model.prefs.library.jpeg_until_edited() => JPEG_UNTIL_EDITED,
+        Hint::JpegUntilEdited => RAW_UNLESS_CHOSEN,
         Hint::Library if model.prefs.use_library => LIBRARY_ON,
         Hint::Library => LIBRARY_OFF,
         Hint::Sidecars if model.prefs.library.sidecars() => SIDECARS_ON,

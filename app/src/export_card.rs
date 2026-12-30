@@ -26,8 +26,10 @@ pub enum Job {
     /// The open photograph at full resolution.
     Export,
     /// The grid's selection, each with its own edits, into a folder. `first`
-    /// is the first photograph's `{name}` and `{film}`, for the example.
-    Batch { targets: Vec<negs_library::Item>, first: (String, String) },
+    /// is the first photograph's `{name}` and `{film}`, for the example;
+    /// `counts`, how many are developed and how many camera JPEGs go
+    /// (`Model::export_counts`).
+    Batch { targets: Vec<negs_library::Item>, first: (String, String), counts: (usize, usize) },
     /// A contact sheet of these (ticket 37); `rejects` of them are rejected.
     Sheet { targets: Vec<negs_library::Item>, rejects: usize },
 }
@@ -159,8 +161,8 @@ impl Choices {
     /// The words under the choices: what the engine does, what the save
     /// adds (`extras`, from `Model::save_extras`), then the size and colour.
     pub fn message(&self, job: &Job, extras: &str, preview_space: &str) -> String {
-        if let Job::Batch { targets, .. } = job {
-            return batch::message(targets.len(), self.engine, self.size(), self.settings(), preview_space);
+        if let Job::Batch { counts: (raws, jpegs), .. } = job {
+            return batch::message(*raws, *jpegs, self.engine, self.format, self.size(), self.settings(), preview_space);
         }
         if let Job::Sheet { targets, rejects } = job {
             let count = if self.sheet.rejects { targets.len() } else { targets.len() - rejects };
@@ -518,6 +520,8 @@ pub fn open(app: &mut NegsApp, export: bool, cx: &mut Context<NegsApp>) {
     if app.export_card.is_some() {
         return;
     }
+    // An edit just made decides the version of its photograph.
+    app.model.library_save();
     let model = &app.model;
     let job = if !export {
         if model.source.is_none() || model.cropping() || !model.can_save() {
@@ -535,8 +539,9 @@ pub fn open(app: &mut NegsApp, export: bool, cx: &mut Context<NegsApp>) {
             return;
         }
         let first = model.batch_items(&targets[..1], &batch::Options::default()).into_iter().next();
-        let first = first.map(|i| (batch::batch_name(&i.photo, &i.title), i.state.film)).unwrap_or_default();
-        Job::Batch { targets, first }
+        let first = first.map(|i| i.names()).unwrap_or_default();
+        let counts = model.export_counts(&targets);
+        Job::Batch { targets, first, counts }
     };
     let choices = Choices::from_prefs(&model.prefs);
     let extras = if matches!(job, Job::Batch { .. }) { String::new() } else { model.save_extras() };
@@ -643,7 +648,7 @@ pub fn confirm(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
             let Ok(Ok(Some(paths))) = receiver.await else { return };
             let Some(folder) = paths.into_iter().next() else { return };
             let _ = this.update(cx, |app, cx| {
-                let job = Job::Batch { targets: targets.clone(), first: Default::default() };
+                let job = Job::Batch { targets: targets.clone(), first: Default::default(), counts: Default::default() };
                 choices.store(&mut app.model.prefs, &job, Some(folder.clone()));
                 app.model.prefs.save();
                 let options = choices.batch_options(app.model.prefs.low_memory_export);
@@ -1029,7 +1034,7 @@ mod tests {
         c.store(&mut p, &Job::Preview, None);
         assert_eq!(p.export_engine, before);
         assert_ne!(p.batch_naming, "custom");
-        c.store(&mut p, &Job::Batch { targets: vec![], first: Default::default() }, None);
+        c.store(&mut p, &Job::Batch { targets: vec![], first: Default::default(), counts: (0, 0) }, None);
         assert_eq!(p.batch_naming, "custom");
     }
 
@@ -1068,7 +1073,7 @@ mod tests {
         c.edge = Edge::Long;
         c.pixels = 2048;
         assert!(c.message(&Job::Export, "", "sRGB").ends_with(" Fits 2048 px on the long edge."));
-        let batch = Job::Batch { targets: vec![], first: ("DSC_1".into(), "kodak_gold_200".into()) };
+        let batch = Job::Batch { targets: vec![], first: ("DSC_1".into(), "kodak_gold_200".into()), counts: (0, 0) };
         assert!(c.message(&batch, "", "sRGB").starts_with("Each of the 0 photographs"));
         assert_eq!(batch.title(), "Export 0 Photographs");
     }
@@ -1230,7 +1235,7 @@ mod tests {
         assert!(tiff.ends_with("). This one will be named DSC_1_x 3.tif."), "{tiff}");
 
         // Batch and contact-sheet jobs don't show the single-file notice.
-        let batch = Job::Batch { targets: vec![], first: Default::default() };
+        let batch = Job::Batch { targets: vec![], first: Default::default(), counts: (0, 0) };
         let sheet = Job::Sheet { targets: vec![], rejects: 0 };
         assert_eq!(existing_notice(&batch, &dir, &default(OutputFormat::Jpeg), now), None);
         assert_eq!(existing_notice(&sheet, &dir, &default(OutputFormat::Jpeg), now), None);

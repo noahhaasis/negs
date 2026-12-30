@@ -3428,6 +3428,80 @@ lifecycle_test! {
     }
 }
 
+lifecycle_test! {
+    /// A photograph with its camera's JPEG exports that JPEG until it's
+    /// edited, then its develop; both when both are kept.
+    fn a_batch_exports_the_version_kept_of_each_pair() {
+        use crate::batch::{Naming, Options};
+        use negs_library::{Item, Version};
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-versions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (photos, out) = (dir.join("photos"), dir.join("out"));
+        for folder in [&photos, &out] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/sample/DSC_2498.dng");
+        let small = image::open(&h.photo).unwrap().resize_exact(480, 320, image::imageops::FilterType::Triangle).into_rgb8();
+        for name in ["a", "b"] {
+            std::fs::copy(&sample, photos.join(format!("{name}.dng"))).unwrap();
+            small.save(photos.join(format!("{name}.jpg"))).unwrap();
+        }
+        let camera = std::fs::read(photos.join("a.jpg")).unwrap();
+        let [a, b] = ["a.dng", "b.dng"].map(|n| Item::photo(photos.join(n)));
+        h.model().batch_journal = dir.join("journal").join("active-export.json");
+        h.model().shelf.enabled = true;
+        h.open(&b.photo);
+        h.idle();
+        h.edit(|m| {
+            m.shelf.in_grid = true;
+            let shown = m.shown_items();
+            m.shelf.selection.select_all(&shown);
+        });
+        assert_eq!(h.model().export_targets(), [a.clone(), b.clone()]);
+        assert_eq!(h.model().chosen_version(), Some(Some(Version::Jpeg)));
+        assert_eq!(h.model().export_counts(&[a.clone(), b.clone()]), (0, 2));
+
+        // b is kept as both.
+        h.edit(|m| m.shelf.selection.select(&b));
+        assert!(!h.model().exports_single(), "the open photograph's JPEG goes through the batch");
+        h.edit(|m| m.set_version(Version::Both));
+        h.idle();
+        let targets = vec![a.clone(), b.clone()];
+        assert_eq!(h.model().export_counts(&targets), (1, 2));
+        let options = Options { naming: Naming::Name, ..Options::default() };
+        let names: Vec<_> = h.model().batch_items(&targets, &options).into_iter().map(|i| i.file_name).collect();
+        assert_eq!(names, ["a.jpg", "b.jpg", "b_camera.jpg"]);
+        h.edit(|m| m.export_batch(targets.clone(), out.clone(), options.clone(), None));
+        h.run_until("the batch", |m| !m.batch_running());
+        h.idle();
+        assert_eq!(std::fs::read(out.join("a.jpg")).unwrap(), camera, "byte for byte");
+        assert_eq!(std::fs::read(out.join("b_camera.jpg")).unwrap(), camera);
+        assert_ne!(std::fs::read(out.join("b.jpg")).unwrap(), camera, "developed");
+        // Into the photographs' own folder it never replaces them.
+        h.edit(|m| m.export_batch(vec![a.clone()], photos.clone(), Options { existing: crate::batch::Existing::Replace, ..options }, None));
+        h.idle();
+        assert_eq!(std::fs::read(photos.join("a.jpg")).unwrap(), camera);
+
+        // Editing a makes it the RAW.
+        h.edit(|m| m.shelf.in_grid = false);
+        h.open(&a.photo);
+        h.idle();
+        let film = other(&h.model().state.film);
+        h.edit(|m| m.choose_film(film));
+        // At once, before the edit's own save: J brings the JPEG back.
+        h.edit(|m| m.toggle_version());
+        assert_eq!(h.model().version(&a), Some(Version::Jpeg));
+        h.edit(|m| m.toggle_version());
+        assert_eq!(h.model().version(&a), Some(Version::Raw));
+        // A sheet and Lightroom are always developed.
+        let developed = h.model().batch_items(&targets, &Options { lightroom: Some("classic".into()), ..Options::default() });
+        assert!(developed.len() == 2 && developed.iter().all(|i| i.camera_jpeg.is_none()));
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 // MARK: Contact sheet
 
 lifecycle_test! {

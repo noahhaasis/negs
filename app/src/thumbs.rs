@@ -47,7 +47,7 @@ use negs_app::model::{Model, dirty};
 use negs_app::sheet_rules::{self as rules, Lru, ThumbSize};
 use negs_app::thumbnail::Small;
 use negs_app::{json as js, state};
-use negs_library::Item;
+use negs_library::{Item, Version};
 use serde_json::{Value, json};
 
 use crate::color_display::bgra_to_render_image;
@@ -361,7 +361,17 @@ pub struct Want {
 
 /// The key and loose key of `item`'s developed thumbnail with its stored
 /// edits, else its unedited look (`unedited`).
+///
+/// A RAW kept as its camera's JPEG shows the camera's picture instead.
 pub fn want(model: &Model, item: &Item, unedited: Option<&str>) -> Want {
+    if model.version(item) == Some(Version::Jpeg) {
+        return Want { item: item.clone(), key: None, loose: None };
+    }
+    developed_want(model, item, unedited)
+}
+
+/// `want`, developed whichever version is kept.
+pub fn developed_want(model: &Model, item: &Item, unedited: Option<&str>) -> Want {
     let none = Want { item: item.clone(), key: None, loose: None };
     let Some(library) = &model.shelf.library else { return none };
     let Some(file) = library.file(item) else { return none };
@@ -417,6 +427,8 @@ pub fn unedited_look<'a>(model: &'a Model, photo: &Path) -> Option<&'a str> {
 
 struct Job {
     item: Item,
+    /// What its picture is read from: a RAW's camera JPEG, if it has one.
+    file: PathBuf,
     size: ThumbSize,
     /// Only the developed thumbnail on disk: the embedded one's shown.
     edited_only: bool,
@@ -430,7 +442,8 @@ struct Queue {
     ready: Condvar,
     /// Photographs whose previews are made ahead, while there are no jobs.
     /// Locked after `jobs`.
-    ahead: Mutex<VecDeque<PathBuf>>,
+    /// Each with the file to read, as a `Job`.
+    ahead: Mutex<VecDeque<(PathBuf, PathBuf)>>,
 }
 
 /// A photograph whose header is to be read.
@@ -536,6 +549,8 @@ pub struct Thumbs {
     stand_ins: Lru<PathBuf, StandIn>,
     /// Those being drawn, and whether since `age_stand_ins`.
     drawn_stand_ins: RefCell<HashMap<PathBuf, (Arc<Thumb>, bool)>>,
+    /// The camera JPEGs beside RAWs (`follow_jpegs`).
+    jpegs: HashMap<PathBuf, PathBuf>,
     /// Whose previews were asked for ahead (`keep_previews`).
     previews_asked: HashSet<PathBuf>,
     /// Remembered aspect ratios of developed thumbnails by key and by item,
@@ -592,6 +607,7 @@ impl Default for Thumbs {
             ratios: HashMap::new(),
             header_ratios: HashMap::new(),
             headers_asked: HashSet::new(),
+            jpegs: HashMap::new(),
             previews_asked: HashSet::new(),
             stand_ins: Lru::new(rules::STAND_INS_BYTES, usize::MAX),
             drawn_stand_ins: RefCell::default(),
@@ -1196,9 +1212,30 @@ impl Thumbs {
             if let Some(key) = &want.key {
                 self.looked_up.insert(key.clone());
             }
-            queued.push(Job { item: want.item.clone(), size, edited_only, key: want.key.clone(), loose: want.loose.clone() });
+            let file = self.jpegs.get(path).unwrap_or(path).clone();
+            queued.push(Job { item: want.item.clone(), file, size, edited_only, key: want.key.clone(), loose: want.loose.clone() });
         }
         queue.ready.notify_all();
+    }
+
+    /// A RAW with its camera JPEG shows that file, not the RAW's own preview:
+    /// the two can differ.
+    pub fn follow_jpegs<'a>(&mut self, model: &Model, photos: impl Iterator<Item = &'a PathBuf>) {
+        let Some(library) = &model.shelf.library else { return };
+        for photo in photos {
+            let jpeg = library.camera_jpeg(photo);
+            if self.jpegs.get(photo).map(PathBuf::as_path) == jpeg {
+                continue;
+            }
+            match jpeg {
+                Some(jpeg) => self.jpegs.insert(photo.clone(), jpeg.to_owned()),
+                None => self.jpegs.remove(photo),
+            };
+            for lru in &mut self.embedded {
+                lru.remove(photo);
+            }
+            self.previews_asked.remove(photo);
+        }
     }
 
     /// Keeps a preview of each of `photos` on disk, and a stand-in in memory,
@@ -1214,7 +1251,10 @@ impl Thumbs {
         self.previews_asked.extend(new.iter().cloned());
         let queue = self.queue.get_or_insert_with(start_readers);
         let _jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        queue.ahead.lock().unwrap_or_else(|e| e.into_inner()).extend(new);
+        queue.ahead.lock().unwrap_or_else(|e| e.into_inner()).extend(new.into_iter().map(|p| {
+            let file = self.jpegs.get(&p).unwrap_or(&p).clone();
+            (p, file)
+        }));
         queue.ready.notify_all();
     }
 
@@ -1345,6 +1385,42 @@ impl Thumbs {
         }
     }
 
+    /// Develops `item` as it is now, `long_side` large, for Loupe: to be run
+    /// on a thread of its own. It files the thumbnail too. None while there's
+    /// no engine, or without a film.
+    pub fn develop_large(&mut self, model: &Model, item: &Item, long_side: u32) -> Option<impl FnOnce() -> Option<Arc<Thumb>> + Send + use<>> {
+        let paths = model.engine_paths()?.clone();
+        let want = developed_want(model, item, unedited_look(model, &item.photo));
+        if want.key.is_none() {
+            edited_store::read_stamp(paths.clone(), |model| model.dirty |= dirty::STRIP);
+        }
+        let mut job = develop_job(model, &want, want.key.clone().unwrap_or_default())?;
+        job.command["long_side"] = json!(long_side);
+        if self.helpers.is_empty() {
+            self.helpers.push(Arc::new(EngineClient::start_background(paths).ok()?));
+        }
+        let engine = self.helpers[0].clone();
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1_000_000;
+        Some(move || {
+            if negs_app::platform::is_cloud_placeholder(&job.source) {
+                return None;
+            }
+            let image = develop(&engine, &mut job, generation).ok()?;
+            let (w, h) = image.dimensions();
+            if !job.key.is_empty()
+                && !edited_store::thumbnails().contains(&job.key)
+                && let Some(jpeg) = edited_store::jpeg(image.as_raw(), w, h, rules::EDITED_LONG_SIDE)
+                && edited_store::thumbnails().save(&jpeg, &job.key, job.loose.as_deref()).is_ok()
+                && let Some((bgra, w, h)) = edited_store::decode(&jpeg)
+            {
+                filed_from_host(job.item, job.key, bgra, w, h);
+            }
+            let mut bgra = image.into_raw();
+            bgra.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            make_thumb(bgra, w, h, false, display().1.as_deref())
+        })
+    }
+
     /// Stops the developing helpers (at quit).
     pub fn shutdown(&mut self) {
         for helper in self.helpers.drain(..) {
@@ -1410,6 +1486,25 @@ fn run_develop(engine: Arc<EngineClient>, mut job: DevelopJob, generation: u64) 
     if negs_app::platform::is_cloud_placeholder(&job.source) {
         return deliver(Arrived::CloudSkipped { path: job.source, key: job.key });
     }
+    let developed = develop(&engine, &mut job, generation).and_then(|image| {
+        let (w, h) = image.dimensions();
+        let jpeg = edited_store::jpeg(image.as_raw(), w, h, rules::EDITED_LONG_SIDE).ok_or_else(|| anyhow::anyhow!("encode"))?;
+        let _ = store.save(&jpeg, &job.key, job.loose.as_deref());
+        let (bgra, w, h) = edited_store::decode(&jpeg).ok_or_else(|| anyhow::anyhow!("decode"))?;
+        make_thumb(bgra, w, h, false, cm.as_deref()).ok_or_else(|| anyhow::anyhow!("empty"))
+    });
+    negs_app::trace::event("thumbnail_developed", || match &developed {
+        Ok(t) => json!({"key": job.key, "width": t.width, "height": t.height}),
+        Err(error) => json!({"key": job.key, "error": format!("{error:#}")}),
+    });
+    match developed {
+        Ok(thumb) => finish(Some(thumb), false),
+        Err(_) => finish(None, false),
+    }
+}
+
+/// Develops `job`, solving its brightness match first if it needs one.
+fn develop(engine: &EngineClient, job: &mut DevelopJob, generation: u64) -> anyhow::Result<image::RgbaImage> {
     job.command["source_generation"] = json!(generation);
     // Every request names it, the decode and the solve's too.
     let buffer = engine.directory().join(format!("thumbnail-{generation}.rgba"));
@@ -1422,55 +1517,40 @@ fn run_develop(engine: Arc<EngineClient>, mut job: DevelopJob, generation: u64) 
         });
         rx.recv()?
     };
-    let developed = (|| -> anyhow::Result<Arc<Thumb>> {
-        if let Some(offset) = job.solve {
-            // As opening solves it: the decoded source, the camera's preview
-            // (or the file) as the reference, then the exposure.
-            let mut decode = job.command.clone();
-            decode["decode_only"] = json!(true);
-            let (decoded, preview) = std::thread::scope(|scope| {
-                let preview = job.raw.then(|| scope.spawn(|| negs_app::brightness::read_camera_preview(&job.source)));
-                let decoded = ask(decode);
-                (decoded, preview.map(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("The camera preview couldn’t be read.")))))
-            });
-            let decoded = decoded?;
-            let size = (js::number(&decoded["source_width"]) as u32, js::number(&decoded["source_height"]) as u32);
-            if let Ok(png) = negs_app::brightness::reference(&job.source, job.raw, preview, size) {
-                let reference = engine.directory().join(format!("thumbnail-reference-{generation}.png"));
-                std::fs::write(&reference, png)?;
-                let mut place = job.command.clone();
-                place["command"] = json!("place_exposure");
-                place["reference_path"] = json!(reference);
-                js::set(&mut place["params"], state::PREP_EXPOSURE, json!(0.0));
-                let placed = ask(place);
-                let _ = std::fs::remove_file(&reference);
-                if let Some(ev) = placed.ok().and_then(|r| r["exposure_ev"].as_f64()).filter(|ev| ev.is_finite()) {
-                    let (low, high) = state::PREP_EXPOSURE_RANGE;
-                    js::set(&mut job.command["params"], state::PREP_EXPOSURE, json!((ev + offset).clamp(low, high)));
-                }
+    if let Some(offset) = job.solve {
+        // As opening solves it: the decoded source, the camera's preview
+        // (or the file) as the reference, then the exposure.
+        let mut decode = job.command.clone();
+        decode["decode_only"] = json!(true);
+        let (decoded, preview) = std::thread::scope(|scope| {
+            let preview = job.raw.then(|| scope.spawn(|| negs_app::brightness::read_camera_preview(&job.source)));
+            let decoded = ask(decode);
+            (decoded, preview.map(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("The camera preview couldn’t be read.")))))
+        });
+        let decoded = decoded?;
+        let size = (js::number(&decoded["source_width"]) as u32, js::number(&decoded["source_height"]) as u32);
+        if let Ok(png) = negs_app::brightness::reference(&job.source, job.raw, preview, size) {
+            let reference = engine.directory().join(format!("thumbnail-reference-{generation}.png"));
+            std::fs::write(&reference, png)?;
+            let mut place = job.command.clone();
+            place["command"] = json!("place_exposure");
+            place["reference_path"] = json!(reference);
+            js::set(&mut place["params"], state::PREP_EXPOSURE, json!(0.0));
+            let placed = ask(place);
+            let _ = std::fs::remove_file(&reference);
+            if let Some(ev) = placed.ok().and_then(|r| r["exposure_ev"].as_f64()).filter(|ev| ev.is_finite()) {
+                let (low, high) = state::PREP_EXPOSURE_RANGE;
+                js::set(&mut job.command["params"], state::PREP_EXPOSURE, json!((ev + offset).clamp(low, high)));
             }
         }
-        let result = ask(job.command.clone());
-        let rgba = std::fs::read(&buffer);
-        let _ = std::fs::remove_file(&buffer);
-        let result = result?;
-        let (w, h) = (js::number(&result["width"]) as u32, js::number(&result["height"]) as u32);
-        let image = image::RgbaImage::from_raw(w, h, rgba?).ok_or_else(|| anyhow::anyhow!("short buffer"))?;
-        let image = negs_app::thumb_compose::finish(image, &job.finish);
-        let (w, h) = image.dimensions();
-        let jpeg = edited_store::jpeg(image.as_raw(), w, h, rules::EDITED_LONG_SIDE).ok_or_else(|| anyhow::anyhow!("encode"))?;
-        let _ = store.save(&jpeg, &job.key, job.loose.as_deref());
-        let (bgra, w, h) = edited_store::decode(&jpeg).ok_or_else(|| anyhow::anyhow!("decode"))?;
-        make_thumb(bgra, w, h, false, cm.as_deref()).ok_or_else(|| anyhow::anyhow!("empty"))
-    })();
-    negs_app::trace::event("thumbnail_developed", || match &developed {
-        Ok(t) => json!({"key": job.key, "width": t.width, "height": t.height}),
-        Err(error) => json!({"key": job.key, "error": format!("{error:#}")}),
-    });
-    match developed {
-        Ok(thumb) => finish(Some(thumb), false),
-        Err(_) => finish(None, false),
     }
+    let result = ask(job.command.clone());
+    let rgba = std::fs::read(&buffer);
+    let _ = std::fs::remove_file(&buffer);
+    let result = result?;
+    let (w, h) = (js::number(&result["width"]) as u32, js::number(&result["height"]) as u32);
+    let image = image::RgbaImage::from_raw(w, h, rgba?).ok_or_else(|| anyhow::anyhow!("short buffer"))?;
+    Ok(negs_app::thumb_compose::finish(image, &job.finish))
 }
 
 // MARK: Reading
@@ -1491,20 +1571,20 @@ fn start_readers() -> Arc<Queue> {
                         // One reader: the others stay free for what's asked.
                         if n == 0
                             && !machine::low_power()
-                            && let Some(path) = queue.ahead.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+                            && let Some(ahead) = queue.ahead.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
                         {
-                            break Err(path);
+                            break Err(ahead);
                         }
                         jobs = queue.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
                     }
                 };
                 let job = match job {
                     Ok(job) => job,
-                    Err(path) => {
-                        if !negs_app::platform::is_cloud_placeholder(&path) {
-                            edited_store::keep_preview(&path);
+                    Err((path, file)) => {
+                        if !negs_app::platform::is_cloud_placeholder(&file) {
+                            edited_store::keep_preview(&file);
                             let (_, cm) = display();
-                            let tiny = edited_store::preview(&path, rules::STAND_IN_LONG_SIDE);
+                            let tiny = edited_store::preview(&file, rules::STAND_IN_LONG_SIDE);
                             if let Some((mut bgra, width, height)) = tiny {
                                 manage(&mut bgra, cm.as_deref());
                                 deliver(Arrived::StandIn { path, picture: StandIn { bgra, width, height } });
@@ -1568,10 +1648,10 @@ fn read_one(job: Job) -> Arrived {
     if job.edited_only {
         return Arrived::Missed { path, size: job.size };
     }
-    if negs_app::platform::is_cloud_placeholder(&path) {
+    if negs_app::platform::is_cloud_placeholder(&job.file) {
         return Arrived::Embedded { path, size: job.size, thumb: None, epoch };
     }
-    let thumb = edited_store::preview(&path, job.size.pixels()).and_then(|(bgra, w, h)| make_thumb(bgra, w, h, false, cm.as_deref()));
+    let thumb = edited_store::preview(&job.file, job.size.pixels()).and_then(|(bgra, w, h)| make_thumb(bgra, w, h, false, cm.as_deref()));
     Arrived::Embedded { path, size: job.size, thumb, epoch }
 }
 
@@ -1835,6 +1915,7 @@ mod tests {
                 app: "test".into(),
                 bin: Box::new(negs_library::FolderBin::new(self.0.join("bin"))),
                 pairing: true,
+                jpeg_until_edited: true,
                 sidecars: true,
                 id_seed: Some(7),
             };
@@ -1848,6 +1929,60 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A RAW beside a JPEG of another shape, so it shows which was read.
+    #[test]
+    fn a_pair_shows_its_jpeg_and_develops_as_large_as_loupe() {
+        let _serial = serial();
+        negs_app::host::register(Arc::new(FilingTestHost));
+        let folder = Folder::new("pair", 0);
+        let photos = folder.0.join("photos");
+        let raw = photos.join("DSC_2498.dng");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/sample/DSC_2498.dng"), &raw).unwrap();
+        image::RgbImage::from_pixel(1200, 400, image::Rgb([200, 40, 40])).save(photos.join("DSC_2498.JPG")).unwrap();
+        let mut model = folder.model();
+        let want = Want { item: Item::photo(&raw), key: None, loose: None };
+        let mut thumbs = Thumbs::default();
+        thumbs.follow_jpegs(&model, std::iter::once(&raw));
+        thumbs.read(&[&want], ThumbSize::Medium);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while thumbs.outstanding() > 0 && std::time::Instant::now() < deadline {
+            thumbs.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let shown = thumbs.shown(&want, ThumbSize::Medium).expect("read");
+        assert!(shown.width > 2 * shown.height, "{} × {}", shown.width, shown.height);
+
+        // Larger than any thumbnail of the grid's.
+        model.shelf.enabled = true;
+        model.launch();
+        if model.engine_paths().is_none() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !model.has_catalog() && std::time::Instant::now() < deadline {
+            if !negs_app::host::testing::run_posted(&mut model) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // Reading the engine's own stamp would turn the store of renders on
+        // for the tests after this one.
+        let store = edited_store::thumbnails();
+        let old_engine = store.engine();
+        store.set_engine(Some(format!("pair-test-{}", std::process::id())));
+        let key = developed_want(&model, &want.item, unedited_look(&model, &raw)).key.expect("a key");
+        let develop = thumbs.develop_large(&model, &want.item, 1600).expect("a film");
+        let large = develop().expect("developed");
+        // Its thumbnail was filed too: taken here, not by the next test.
+        thumbs.drain();
+        assert_eq!(thumbs.stats.filed, 1);
+        let _ = std::fs::remove_file(store.path(&key));
+        store.set_engine(old_engine);
+        assert_eq!(large.width.max(large.height), 1600);
+        thumbs.shutdown();
+        model.shutdown();
+        while negs_app::host::testing::run_posted(&mut model) {}
     }
 
     /// Issue #24: every strip and grid sync asks every cell's keys. A large
@@ -2797,6 +2932,7 @@ mod tests {
             summary: negs_library::Summary { edited: true, ..Default::default() },
             open: false,
             pair: false,
+            version: None,
         };
 
         let mut thumbs = Thumbs::default();

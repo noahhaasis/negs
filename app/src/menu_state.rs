@@ -6,7 +6,7 @@
 
 use gpui::{Action, App, Window};
 use negs_app::model::Pane;
-use negs_library::{Flag, Order};
+use negs_library::{Flag, Order, Version};
 
 use crate::*;
 
@@ -120,6 +120,15 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, _cx: &App) -> 
     }
     if is!(FlagUnflag) {
         return tick(has_rating, summary.is_some() && flag.is_none());
+    }
+    for (hit, version) in [(is!(KeepRaw), Version::Raw), (is!(KeepJpeg), Version::Jpeg), (is!(KeepBoth), Version::Both)] {
+        if hit {
+            let kept = model.chosen_version();
+            return tick(can && kept.is_some(), kept == Some(Some(version)));
+        }
+    }
+    if is!(ToggleVersion) {
+        return on(can && model.chosen_version().is_some());
     }
     if is!(RaiseRating) || is!(LowerRating) {
         return on(has_rating);

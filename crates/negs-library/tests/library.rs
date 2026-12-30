@@ -42,6 +42,7 @@ impl Folder {
             app: "test".into(),
             bin: Box::new(FolderBin::new(self.0.join("bin"))),
             pairing: true,
+            jpeg_until_edited: true,
             sidecars: true,
             id_seed: Some(7),
         }
@@ -942,4 +943,53 @@ fn trash_and_undo_update_imports_and_preserve_offline_paths() {
     assert_eq!(lib.undo().unwrap().restored, [f.photo("a.jpg")]);
     assert_eq!(lib.items().len(), 1);
     assert_eq!(lib.redo().unwrap().removed, [f.photo("a.jpg")]);
+}
+
+#[test]
+fn a_pair_is_its_jpeg_until_edited_or_chosen_otherwise() {
+    use negs_library::Version;
+    let f = Folder::new("versions", &["a.dng", "a.jpg", "b.dng", "b.heic", "c.jpg"]);
+    let mut lib = f.library();
+    let [a, b, c] = ["a.dng", "b.dng", "c.jpg"].map(|n| Item::photo(f.photo(n)));
+    assert_eq!([&a, &b, &c].map(|i| lib.version(i)), [Some(Version::Jpeg), None, None], "only a RAW with its JPEG has versions");
+    let edit = |lib: &mut Library, contrast: f64| {
+        lib.open(&a);
+        let state = lib.state().unwrap().clone();
+        lib.edit(with_contrast(&state, contrast));
+    };
+
+    // Editing makes it the RAW, before the edits are saved and after.
+    edit(&mut lib, 0.25);
+    assert_eq!(lib.version(&a), Some(Version::Raw));
+    lib.save().unwrap();
+    assert_eq!(lib.version(&a), Some(Version::Raw));
+
+    // The JPEG again, edits kept, until they change.
+    lib.set_version(&[a.clone(), b.clone(), c.clone()], Version::Jpeg);
+    assert_eq!(lib.version(&a), Some(Version::Jpeg));
+    assert!(lib.summary(&a).edited && f.sidecar("b.dng").is_none() && f.sidecar("c.jpg").is_none());
+    assert_eq!(f.library().version(&a), Some(Version::Jpeg), "kept with the photograph");
+    edit(&mut lib, 0.5);
+    assert_eq!(lib.version(&a), Some(Version::Raw));
+    lib.save().unwrap();
+    assert_eq!(f.library().version(&a), Some(Version::Raw));
+
+    // Both stays through an edit. Undo puts back what was chosen.
+    lib.set_version(&[a.clone()], Version::Both);
+    edit(&mut lib, 0.75);
+    lib.save().unwrap();
+    assert_eq!((lib.version(&a), f.library().version(&a)), (Some(Version::Both), Some(Version::Both)));
+    lib.set_version(&[a.clone()], Version::Jpeg);
+    lib.undo().unwrap();
+    assert_eq!(lib.version(&a), Some(Version::Both));
+
+    // The setting off: the RAW unless the JPEG is chosen.
+    let mut plain = Library::new(f.photos(), Config { jpeg_until_edited: false, ..f.config() }).unwrap();
+    std::fs::write(f.photo("d.dng"), b"x").unwrap();
+    std::fs::write(f.photo("d.jpg"), b"x").unwrap();
+    plain.refresh(false);
+    let d = Item::photo(f.photo("d.dng"));
+    assert_eq!(plain.version(&d), Some(Version::Raw));
+    plain.set_version(&[d.clone()], Version::Jpeg);
+    assert_eq!(plain.version(&d), Some(Version::Jpeg));
 }

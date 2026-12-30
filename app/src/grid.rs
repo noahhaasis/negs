@@ -539,6 +539,7 @@ fn sync_cells_and_layout(app: &mut NegsApp) {
     app.grid.list_dirty = false;
     app.grid.list_revision += 1;
     app.thumbs.reset_pump();
+    app.thumbs.follow_jpegs(&app.model, app.grid.cells.iter().map(|c| &c.want.item.photo));
     // A folder's photographs are developed instead (`pump`).
     if app.model.browsing_imports() {
         app.thumbs.keep_previews(app.grid.cells.iter().map(|c| &c.want.item.photo));
@@ -1200,6 +1201,8 @@ struct SheetPaint {
     /// Pictures just out of view, handed over before they're scrolled to.
     ahead: Vec<Arc<Thumb>>,
     parts: Vec<Part>,
+    /// What the stars, flags and versions beside the sentence take.
+    marks: f32,
     /// What a folder without photographs says, in their place.
     empty: Option<(String, Option<String>)>,
     panel: Hsla,
@@ -1303,7 +1306,7 @@ impl SheetPaint {
         // filtered, each with its ⌄; the × to clear.
         let baseline = oy + 29.0;
         let mut x = ox + 22.0;
-        let room = (w - GUTTER - crate::library_view::RATING_BAR) as f64;
+        let room = (w - GUTTER - self.marks) as f64;
         let parts = rules::fit_sentence(self.parts, room, |part| {
             f32::from(match part {
                 Part::Words(words) => shape_font(window, words, &self.italic, self.dim).width,
@@ -1542,6 +1545,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
             (None, None, Some(folder)) if total == 0 => Some(rules::empty_folder(&negs_app::folder_tree::folder_name(folder), folders.held(folder))),
             _ => None,
         },
+        marks: crate::library_view::rating_bar_width(model),
         parts: rules::sentence(&filter, model.library_order(), grid.cells.len(), total, folder_name.as_deref()),
         panel: theme.panel,
         line: theme.line,
@@ -1901,7 +1905,7 @@ mod tests {
         let items: Vec<Item> = (0..n).map(|i| Item::photo(format!("/roll/DSC_{i:04}.NEF"))).collect();
         let cells = items
             .iter()
-            .map(|item| Cell { want: Want { item: item.clone(), key: None, loose: None }, name: String::new(), summary: Default::default(), open: false, pair: false })
+            .map(|item| Cell { want: Want { item: item.clone(), key: None, loose: None }, name: String::new(), summary: Default::default(), open: false, pair: false, version: None })
             .collect();
         (items, cells)
     }

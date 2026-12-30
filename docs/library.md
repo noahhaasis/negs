@@ -298,6 +298,37 @@ Every export, single or batch, carries the photograph's rating as `xmp:Rating`
 Mechanic, digiKam and Windows Explorer read. An unrated photograph's file gets
 none. Picks have no standard field. Adding it never changes the pixels.
 
+## RAW or camera JPEG
+
+A RAW and the JPEG the camera wrote beside it are one photograph in the grid.
+It exports as one of them, or as both:
+
+| Kept | Thumbnail | Exports |
+| --- | --- | --- |
+| RAW | RAW | The RAW, developed |
+| JPEG | JPG | The camera's JPEG, without a film |
+| Both | RAW+JPG | Both |
+
+Until you choose, a pair is its JPEG, and its RAW once you edit it. Turn off
+Settings › Photographs › *Use the JPEG until a photo is edited* to keep the RAW
+from the start. Choose with RAW · JPEG · Both over the grid or in Loupe, for the
+whole selection, or in the Photo menu; J switches between the two. Editing a
+photograph kept as its JPEG makes it the RAW again. The choice is kept in its
+`.negs` file, and ⌘Z takes it back.
+
+C, with a pair selected, shows its RAW and JPEG side by side in Loupe, at the
+same zoom; C again or Esc ends it. The RAW is developed for this, which takes a
+moment.
+
+In file names the `{film}` of a camera JPEG is `camera`
+(`IMG_0412_camera.jpeg`). Named without the film, its name ends in `_camera`
+only beside its RAW's.
+
+At full size, in JPEG, the camera's file is copied as it is, with the rating
+added and any turn applied. Another size or format is made from it. Crops and
+other edits are the RAW's alone. Contact sheets and Lightroom always get the
+RAW, and Export in the editor writes the photograph as it is shown there.
+
 ## Filtering
 
 The Filter button in the toolbar shows only some photographs, in the film strip
@@ -334,7 +365,8 @@ the editor. The shortcuts below are for macOS.
 | Look around while zoomed in | Drag, or scroll |
 | Search | ⌘F |
 | Rotate the selected photographs | ⌘R, ⌥⌘R counterclockwise |
-| Compare two selected photographs | C |
+| Compare two selected photographs, or a RAW and its JPEG | C |
+| Switch between the RAW and its JPEG | J |
 | Return to the grid from Loupe | G or Esc |
 | Edit the current photograph | Return or **Photo** |
 | Larger / smaller thumbnails | ⌘+ / ⌘−, or the Size slider |

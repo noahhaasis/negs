@@ -47,6 +47,39 @@ impl Flag {
     }
 }
 
+/// Which version of a RAW and its camera JPEG the user keeps: what the grid
+/// shows and an export writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Version {
+    /// The RAW, developed with its edits.
+    Raw,
+    /// The camera's JPEG as it is.
+    Jpeg,
+    Both,
+}
+
+impl Version {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Version::Raw => "raw",
+            Version::Jpeg => "jpeg",
+            Version::Both => "both",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Version> {
+        [Version::Raw, Version::Jpeg, Version::Both].into_iter().find(|v| v.as_str() == text)
+    }
+
+    pub fn raw(self) -> bool {
+        self != Version::Jpeg
+    }
+
+    pub fn jpeg(self) -> bool {
+        self != Version::Raw
+    }
+}
+
 /// Why a sidecar isn't used. It is then never written over either.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Problem {
@@ -92,6 +125,9 @@ pub struct Variant {
     /// 0 (unrated) to 5 stars.
     pub rating: u8,
     pub flag: Option<Flag>,
+    /// The version chosen of a RAW and its JPEG; `None` leaves it to Negs
+    /// (`Library::version`), as does one this version doesn't know.
+    pub version: Option<Version>,
     /// The stored edits, as in the file; `None` when there are none.
     pub edits: Option<Json>,
 }
@@ -140,11 +176,12 @@ impl Sidecar {
                 Json::String(name) => Some(Flag::parse(name).ok_or_else(|| unreadable(format!("flag “{name}”")))?),
                 _ => None,
             };
+            let version = entry.get("version").as_str().and_then(Version::parse);
             let edits = entry.as_object().and_then(|o| o.get("edits")).cloned();
             if edits.as_ref().is_some_and(|e| e.as_object().is_none()) {
                 return Err(unreadable("edits that aren’t an object".into()));
             }
-            variants.push(Variant { id, rating: rating as u8, flag, edits });
+            variants.push(Variant { id, rating: rating as u8, flag, version, edits });
         }
         Ok(Sidecar { raw, defaults_version: version, variants })
     }
@@ -248,6 +285,11 @@ pub struct Patch {
     pub rating: Option<i64>,
     /// The new flag (`Some(None)` unflags).
     pub flag: Option<Option<Flag>>,
+    /// The new version (`Some(None)` leaves it to Negs again).
+    pub version: Option<Option<Version>>,
+    /// `edits` are the user's: a JPEG chosen before them no longer shows
+    /// the photograph, so that choice goes.
+    pub retouches: bool,
     /// What the writer knows of each stored group (`params`, `crop`,
     /// `border`): stored values outside them are a newer version's and stay.
     pub known: BTreeMap<String, Vec<Json>>,
@@ -268,6 +310,8 @@ impl Patch {
             edits: None,
             rating: None,
             flag: None,
+            version: None,
+            retouches: false,
             known: BTreeMap::new(),
             replacement: None,
             only_if_edits: None,
@@ -278,12 +322,12 @@ impl Patch {
 
     /// Whether the change gives a variant something to hold.
     fn adds(&self) -> bool {
-        matches!(self.edits, Some(Some(_))) || self.rating.unwrap_or(0) > 0 || matches!(self.flag, Some(Some(_)))
+        matches!(self.edits, Some(Some(_))) || self.rating.unwrap_or(0) > 0 || matches!(self.flag, Some(Some(_))) || matches!(self.version, Some(Some(_)))
     }
 
     /// The file after this change, or `None` to remove it: a single variant
     /// with nothing in it and nothing else in the file means the photograph
-    /// has no rating, flag or edits left. A newer or unreadable file is
+    /// has no rating, flag, version or edits left. A newer or unreadable file is
     /// never changed.
     pub fn applied(&self, raw: Option<&Json>) -> Result<Option<Json>, Problem> {
         if let Some(replacement) = &self.replacement {
@@ -363,6 +407,19 @@ impl Patch {
                 Some(flag) => fields.insert("flag".into(), Json::string(flag.as_str())),
                 None => fields.remove("flag"),
             };
+        }
+        let outdated = self.retouches && fields.get("version").and_then(Json::as_str) == Some(Version::Jpeg.as_str());
+        match self.version {
+            Some(Some(version)) => {
+                fields.insert("version".into(), Json::string(version.as_str()));
+            }
+            Some(None) => {
+                fields.remove("version");
+            }
+            None if outdated => {
+                fields.remove("version");
+            }
+            None => {}
         }
         let only_id = fields.len() == 1 && fields.contains_key("id");
         variants[index] = Json::Object(fields);

@@ -177,6 +177,10 @@ pub struct LibraryPreferences {
     /// camera JPEG of the same name goes with it as one photograph.
     #[serde(rename = "separateCameraJPEGs")]
     pub separate_camera_jpegs: bool,
+    /// Settings › RAW + JPEG › Use the JPEG until a photo is edited; on
+    /// until turned off.
+    #[serde(rename = "jpegUntilEdited", skip_serializing_if = "Option::is_none")]
+    pub jpeg_until_edited: Option<bool>,
     /// Settings › Edits › Save ratings and edits next to photos; on until
     /// turned off.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -184,6 +188,10 @@ pub struct LibraryPreferences {
 }
 
 impl LibraryPreferences {
+    pub fn jpeg_until_edited(&self) -> bool {
+        self.jpeg_until_edited.unwrap_or(true)
+    }
+
     pub fn sidecars(&self) -> bool {
         self.sidecars.unwrap_or(true)
     }
