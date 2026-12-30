@@ -4094,6 +4094,14 @@ lifecycle_test! {
         h.edit(|m| m.toggle_white_balance_pick());
         assert!(h.model().negative_pick().is_none());
         h.idle();
+        // While cropping, neither the button nor the size menu takes the
+        // picker in hand: the next press belongs to the crop handle.
+        h.edit(|m| m.begin_crop());
+        assert!(h.model().cropping());
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), None);
+        h.edit(|m| m.activate_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), None);
     }
 }
 

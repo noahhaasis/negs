@@ -388,7 +388,7 @@ impl Default for Preferences {
             inspector_pane: "Adjustments".into(),
             heal_radius: crate::repair::DEFAULT_RADIUS,
             burn_radius: crate::dodge_burn::DEFAULT_RADIUS,
-            white_balance_pick_size: 5,
+            white_balance_pick_size: spektrafilm_io::WB_PICK_SIZE_DEFAULT,
             burn_softness: crate::dodge_burn::DEFAULT_SOFTNESS,
             export_engine: "fast".into(),
             output_format: "png".into(),

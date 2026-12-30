@@ -6,6 +6,12 @@ use rawler::{RawImage, imgop::develop::Intermediate};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+/// The white balance picker's averaging areas, in pixels: Photoshop's
+/// eyedropper sizes.
+pub const PICK_SIZES: [u32; 7] = [1, 3, 5, 11, 31, 51, 101];
+/// The averaging area a fresh pick starts with.
+pub const PICK_SIZE_DEFAULT: u32 = 5;
+
 /// Whether a decoded image can be re-balanced for another [`RawWhiteBalance`]
 /// by multiplying its pixels with [`adjustment_matrix_for`] without decoding
 /// the RAW file again — bit-identical to a fresh decode.

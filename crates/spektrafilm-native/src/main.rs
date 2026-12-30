@@ -1753,7 +1753,7 @@ impl Session {
                 let started = Instant::now();
                 ensure!(point.iter().all(|v| (0.0..=1.0).contains(v)), "The point is outside the photograph");
                 ensure!(spektrafilm_io::is_raw(&input), "Only a RAW has a white balance to pick");
-                ensure!([1, 3, 5, 11, 31, 51, 101].contains(&size), "The pick area is {size} × {size}");
+                ensure!(spektrafilm_io::WB_PICK_SIZES.contains(&size), "The pick area is {size} × {size}");
                 params.io.raw_white_balance.validate()?;
                 // As Shot is the camera's own balance. Custom starts from the
                 // daylight development, so that one is read, and the render

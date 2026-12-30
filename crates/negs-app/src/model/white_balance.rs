@@ -7,9 +7,10 @@ use crate::negative::Pick;
 
 impl Model {
     /// The picker is for a RAW developed as a scene. A negative's colour is
-    /// balanced in its print, with Pick neutral.
+    /// balanced in its print, with Pick neutral. While cropping, a picker in
+    /// hand would take the next press before the crop handle.
     fn can_pick_white_balance(&self) -> bool {
-        self.is_raw && self.source.is_some() && !self.is_negative()
+        self.is_raw && self.source.is_some() && !self.is_negative() && !self.cropping()
     }
 
     /// The picker's button: the canvas takes the next click as something
@@ -17,32 +18,34 @@ impl Model {
     pub fn toggle_white_balance_pick(&mut self) {
         if self.negative.pick == Some(Pick::WhiteBalance) {
             self.cancel_negative_pick();
-        } else if self.can_pick_white_balance() {
+        } else {
+            self.take_in_hand();
+        }
+    }
+
+    /// The picker's size menu: the picker taken in hand, if it can be.
+    pub fn activate_white_balance_pick(&mut self) {
+        self.take_in_hand();
+    }
+
+    fn take_in_hand(&mut self) {
+        if self.negative.pick != Some(Pick::WhiteBalance) && self.can_pick_white_balance() {
             self.end_tray(true);
             self.negative.pick = Some(Pick::WhiteBalance);
             self.mark(dirty::CANVAS | dirty::INSPECTOR | dirty::STATUS);
         }
     }
 
-    /// The picker's averaging area, in pixels: Photoshop's eyedropper sizes.
+    /// The picker's averaging area, in pixels.
     pub fn white_balance_pick_size(&self) -> u32 {
         self.prefs.white_balance_pick_size
     }
 
     /// The picker's averaging area, kept with the other preferences.
     pub fn set_white_balance_pick_size(&mut self, size: u32) {
-        if [1, 3, 5, 11, 31, 51, 101].contains(&size) {
+        if spektrafilm_io::WB_PICK_SIZES.contains(&size) {
             self.prefs.white_balance_pick_size = size;
             self.prefs.save();
-        }
-    }
-
-    /// The picker's size menu: the picker taken in hand, if it can be.
-    pub fn activate_white_balance_pick(&mut self) {
-        if self.negative.pick != Some(Pick::WhiteBalance) && self.can_pick_white_balance() {
-            self.end_tray(true);
-            self.negative.pick = Some(Pick::WhiteBalance);
-            self.mark(dirty::CANVAS | dirty::INSPECTOR | dirty::STATUS);
         }
     }
 
