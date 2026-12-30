@@ -119,20 +119,16 @@ pub(crate) fn prepare(raw: &mut RawImage, settings: RawWhiteBalance) -> Result<(
     if settings.mode == RawWhiteBalanceMode::AsShot || is_monochrome(raw) {
         return Ok(());
     }
+    if let Some(matrix) = crate::camera_matrix::daylight_matrix(raw) {
+        let tag = u16::from(rawler::tags::DngTag::AnalogBalance);
+        let balance = analog_balance(raw.dng_tags.get(&tag), matrix.len() / 3);
+        raw.wb_coeffs = daylight_coefficients(&matrix, balance)?;
+        return Ok(());
+    }
     use rawler::imgop::{chromatic_adaption::adapt_bradford, xyz::Illuminant};
     // Match RawDevelop's matrix preference and illuminant adaptation exactly.
     let (illuminant, mut matrix) = raw
-        .color_matrix_find_first([
-            Illuminant::D65,
-            Illuminant::A,
-            Illuminant::B,
-            Illuminant::C,
-            Illuminant::D50,
-            Illuminant::D55,
-            Illuminant::D75,
-            Illuminant::Daylight,
-            Illuminant::Flash,
-        ])
+        .color_matrix_find_first(crate::camera_matrix::DAYLIGHT_ILLUMINANTS)
         .ok_or_else(|| {
             anyhow::anyhow!("RAW has no usable camera matrix for daylight white balance")
         })?;
@@ -160,7 +156,7 @@ pub(crate) fn prepare(raw: &mut RawImage, settings: RawWhiteBalance) -> Result<(
 /// magenta. All ones without the tag, and for a malformed one: a value per
 /// colour plane of the matrix (`channels`), each finite and positive. A
 /// 3-plane camera's fourth (second green) entry follows green.
-fn analog_balance(tag: Option<&rawler::formats::tiff::Value>, channels: usize) -> [f64; 4] {
+pub(crate) fn analog_balance(tag: Option<&rawler::formats::tiff::Value>, channels: usize) -> [f64; 4] {
     let ones = [1.0; 4];
     let Some(value) = tag else {
         return ones;
@@ -250,7 +246,7 @@ fn mm(a: Matrix, b: Matrix) -> Matrix {
     std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
 }
 
-fn inverse(m: Matrix) -> Matrix {
+pub(crate) fn try_inverse(m: Matrix) -> Option<Matrix> {
     let c: Matrix = std::array::from_fn(|i| {
         std::array::from_fn(|j| {
             m[(i + 1) % 3][(j + 1) % 3] * m[(i + 2) % 3][(j + 2) % 3]
@@ -258,7 +254,12 @@ fn inverse(m: Matrix) -> Matrix {
         })
     });
     let det: f64 = (0..3).map(|j| m[0][j] * c[0][j]).sum();
-    std::array::from_fn(|i| std::array::from_fn(|j| c[j][i] / det))
+    (det.is_finite() && det.abs() > 1e-12)
+        .then(|| std::array::from_fn(|i| std::array::from_fn(|j| c[j][i] / det)))
+}
+
+fn inverse(m: Matrix) -> Matrix {
+    try_inverse(m).unwrap_or(IDENTITY)
 }
 
 /// CIE daylight locus >=4000 K; Kang 2002 Planckian locus below, as upstream.
@@ -282,17 +283,23 @@ fn whitepoint(t: f64) -> [f64; 3] {
     [x / y, 1.0, (1.0 - x - y) / y]
 }
 
-fn adaptation(source: [f64; 3], target: [f64; 3]) -> Matrix {
+pub(crate) fn von_kries(cone: Matrix, source: [f64; 3], target: [f64; 3]) -> Option<Matrix> {
     if source == target {
-        return IDENTITY;
+        return Some(IDENTITY);
     }
-    let s = mv(CAT02, source);
-    let t = mv(CAT02, target);
+    let (s, t) = (mv(cone, source), mv(cone, target));
+    if s.iter().any(|v| v.abs() <= 1e-12) || t.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
     let mut scale = IDENTITY;
     for i in 0..3 {
         scale[i][i] = t[i] / s[i];
     }
-    mm(inverse(CAT02), mm(scale, CAT02))
+    Some(mm(try_inverse(cone)?, mm(scale, cone)))
+}
+
+fn adaptation(source: [f64; 3], target: [f64; 3]) -> Matrix {
+    von_kries(CAT02, source, target).unwrap_or(IDENTITY)
 }
 
 fn adjustment_matrix(temperature: f64, tint: f64) -> Matrix {

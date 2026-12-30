@@ -16,6 +16,7 @@
 pub mod border;
 pub mod brightness;
 pub mod bounded;
+mod camera_matrix;
 pub mod colour;
 pub mod crop;
 pub mod encoding;
@@ -848,11 +849,14 @@ fn calibrate(raw: &rawler::RawImage, intermediate: rawler::imgop::develop::Inter
 /// The camera's matrices: linear sRGB → camera RGB, rows normalised so
 /// white maps to white, and its pseudo-inverse.
 pub(crate) fn camera_matrices(raw: &rawler::RawImage) -> ([[f32; 3]; 4], [[f32; 4]; 3]) {
+    if let Some(pair) = camera_matrix::dual_illuminant(raw) {
+        return pair;
+    }
     use rawler::imgop::matrix::{multiply, normalize, pseudo_inverse};
     use rawler::imgop::xyz::{Illuminant, SRGB_TO_XYZ_D65};
-    use rawler::imgop::{chromatic_adaption::adapt_bradford, xyz::Illuminant as I};
+    use rawler::imgop::chromatic_adaption::adapt_bradford;
     let (illuminant, matrix) = raw
-        .color_matrix_find_first([I::D65, I::A, I::B, I::C, I::D50, I::D55, I::D75, I::Daylight, I::Flash])
+        .color_matrix_find_first(camera_matrix::DAYLIGHT_ILLUMINANTS)
         .unwrap_or((Illuminant::D65, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]));
     let matrix = if illuminant == Illuminant::D65 || matrix.len() != 9 {
         matrix

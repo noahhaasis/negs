@@ -232,6 +232,42 @@ fn daylight_undoes_analog_balance() {
     }
 }
 
+/// Dual-illuminant DNGs (A + D65) interpolate their calibration matrix for
+/// As-shot tungsten WB rather than always calibrating with D65, while keeping
+/// non-AsShot deferred-WB parity bit-identical.
+#[test]
+fn dual_illuminant_dng_interpolates_for_tungsten_as_shot() {
+    let mat_a = vec![1.20, -0.65, 0.05, -0.40, 1.20, 0.22, -0.02, 0.08, 0.70];
+    let mat_d65 = vec![0.95, -0.35, -0.08, -0.40, 1.20, 0.22, -0.02, 0.12, 0.56];
+    let decode = |path: &std::path::Path, wb, defer| {
+        let opts = raw::RawDecodeOptions { white_balance: wb, defer_wb_adjustment: defer, ..Default::default() };
+        raw::decode_raw(path, opts, raw::RawDecoderPreference::Rawler).unwrap()
+    };
+
+    let mut d65_only = raw_fixture();
+    d65_only.camera.color_matrix.clear();
+    d65_only.camera.color_matrix.insert(Illuminant::D65, mat_d65);
+    d65_only.color_matrix = d65_only.camera.color_matrix.clone();
+    d65_only.wb_coeffs = [1.3, 1.0, 2.7, 1.0];
+
+    let mut dual = d65_only.clone();
+    dual.camera.color_matrix.insert(Illuminant::A, mat_a.clone());
+    dual.color_matrix.insert(Illuminant::A, mat_a);
+
+    let (d65_file, dual_file) = (write_dng(&d65_only, None), write_dng(&dual, None));
+    assert_ne!(
+        decode(&dual_file.0, RawWhiteBalance::default(), false).image.data,
+        decode(&d65_file.0, RawWhiteBalance::default(), false).image.data,
+        "dual-illuminant tungsten As-shot must not ignore Illuminant::A"
+    );
+
+    let wb = RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: 3200.0, tint: 0.9 };
+    let direct = decode(&dual_file.0, wb, false);
+    let deferred = decode(&dual_file.0, wb, true);
+    assert_eq!(deferred.wb_base, RawWbBase::D65Unadjusted);
+    assert_eq!(applied_wb_image(&deferred.image, &wb_adjustment_matrix(wb).unwrap()).data, direct.image.data);
+}
+
 #[test]
 fn as_shot_keeps_coefficients_and_missing_metadata_fallback() {
     let mut raw = raw_fixture();
