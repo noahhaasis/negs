@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, Font, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels,
-    ScrollDelta, ScrollWheelEvent, SharedString, Styled, TextRun, Window, canvas, div, fill, font, point, px, size,
+    ScrollDelta, ScrollEvent, SharedString, Styled, TextRun, Window, canvas, div, fill, font, point, px, size,
 };
 use negs_app::model::dirty;
 use negs_app::sheet_rules::{self as rules, Part, Rect, SheetLayout, ThumbSize};
@@ -241,6 +241,13 @@ pub struct GridState {
     pub list_dirty: bool,
     /// `Thumbs::ratio_revision` when `layout` was last built.
     pub ratio_synced: u64,
+    /// Where the grid was scrolled at the last request, which way it had
+    /// moved (1 down, -1 up), and when it last did.
+    requested_at: f64,
+    way: i32,
+    moved_at: Option<Instant>,
+    /// Developing waits for the scroll to end.
+    pump_waits: bool,
     /// `Thumbs::request_revision` when `request` last ran.
     pub request_synced: u64,
     /// `Thumbs::folder_generation` for which `read_headers` has already checked `cells`.
@@ -255,7 +262,6 @@ pub struct GridState {
     /// moved.
     pinch: Option<Pinching>,
     /// The pinch under way began over the folder panel: none of it sizes rows.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pinch_elsewhere: bool,
 }
 
@@ -284,6 +290,10 @@ impl Default for GridState {
             flight: None,
             list_dirty: true,
             ratio_synced: u64::MAX,
+            requested_at: 0.0,
+            way: 0,
+            moved_at: None,
+            pump_waits: false,
             request_synced: u64::MAX,
             headers_asked_gen: None,
             needs_centre: false,
@@ -294,7 +304,6 @@ impl Default for GridState {
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy)]
 struct Pinching {
     start: f64,
@@ -346,6 +355,18 @@ impl GridState {
 
     pub fn flying(&self) -> bool {
         self.flight.is_some()
+    }
+
+    /// Which way the grid is scrolling at this request: 1 down, -1 up, 0
+    /// once it has been still for `SCROLLING`.
+    fn scrolling_way(&mut self, now: Instant) -> i32 {
+        let moved = self.scroll - self.requested_at;
+        self.requested_at = self.scroll;
+        if moved.abs() > 0.5 {
+            self.way = if moved > 0.0 { 1 } else { -1 };
+            self.moved_at = Some(now);
+        }
+        if self.moved_at.is_some_and(|at| now.saturating_duration_since(at) < SCROLLING) { self.way } else { 0 }
     }
 
     /// Scrolls to `y` at once (the bench's sweeps).
@@ -557,7 +578,7 @@ pub fn slide_panel(app: &mut NegsApp, from: f64) {
 
 /// Kicks the background thumbnail pump for the grid without rebuilding cells or layout.
 pub fn pump_now(app: &mut NegsApp) {
-    if !app.grid.shown || app.grid.layout.frames.len() != app.grid.cells.len() {
+    if !app.grid.shown || app.grid.layout.frames.len() != app.grid.cells.len() || app.grid.pump_waits {
         return;
     }
     let range = app.grid.on_screen();
@@ -588,8 +609,14 @@ pub fn request_now(app: &mut NegsApp) {
     request(app);
 }
 
-/// The rows in view, then ±32 around them; the pump develops what's missing.
+/// A scroll still counts as one this long after it last moved.
+const SCROLLING: Duration = Duration::from_millis(250);
+
+/// The rows in view, then on the way the grid scrolls; the pump develops
+/// what's missing once it's still: each develop reads its whole RAW, and
+/// from a card that kept the previews waiting.
 fn request(app: &mut NegsApp) {
+    let way = app.grid.scrolling_way(Instant::now());
     let grid = &app.grid;
     if grid.layout.frames.len() != grid.cells.len() {
         return;
@@ -597,16 +624,26 @@ fn request(app: &mut NegsApp) {
     let range = grid.on_screen();
     let shown: Vec<usize> = range.clone().collect();
     let open = grid.cells.iter().position(|c| c.open);
-    let ahead = rules::prefetch_order(grid.cells.len(), &shown, open);
-    let wants: Vec<&Want> = shown.iter().chain(&ahead).map(|&i| &grid.cells[i].want).collect();
     let size = ThumbSize::for_rows(app.model.prefs.grid_size, grid.scale.max(1.0));
-    app.thumbs.read(&wants, size);
+    let order = if shown.is_empty() { rules::prefetch_order(grid.cells.len(), &shown, open) } else { rules::read_order(grid.cells.len(), range.clone(), way, size.screens().0) };
+    let wants: Vec<&Want> = order.iter().map(|&i| &grid.cells[i].want).collect();
+    app.thumbs.make_room(size, shown.len());
+    let middle = rules::thumbnail_centre(&shown, open);
+    // A screen on, where the scroll will be once they're read.
+    let coming = middle.saturating_add_signed(way as isize * shown.len() as isize);
+    app.thumbs.headers_from(coming);
+    let wants = if way != 0 && app.thumbs.headers_first() { &wants[..0] } else { &wants[..] };
+    app.thumbs.read(wants, size);
     if !grid.cells.is_empty() && grid.headers_asked_gen != Some(app.thumbs.folder_generation) {
         let centre = rules::thumbnail_centre(&shown, open);
         app.thumbs.read_headers(&grid.cells, centre);
         app.grid.headers_asked_gen = Some(app.thumbs.folder_generation);
     }
-    app.thumbs.pump(&mut app.model, &app.grid.cells, range, open);
+    app.thumbs.read_small(&app.grid.cells, coming);
+    app.grid.pump_waits = way != 0;
+    if way == 0 {
+        app.thumbs.pump(&mut app.model, &app.grid.cells, range, open);
+    }
     app.grid.request_synced = app.thumbs.request_revision;
 }
 
@@ -876,7 +913,6 @@ fn set_size_live(app: &mut NegsApp, size: f64) -> bool {
 /// A touchpad pinch over the open grid sizes its rows, as the foot's Size
 /// does, keeping the photograph under the fingers where it was. True if
 /// it changed anything.
-#[cfg(target_os = "macos")]
 pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
     let over_panel = event.at.0 < app.grid.left();
     let elsewhere = pinch_elsewhere(&mut app.grid.pinch_elsewhere, &event, over_panel);
@@ -902,7 +938,6 @@ pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
 
 /// Whether this event belongs to a pinch that began over the panel: the
 /// whole gesture does, wherever the pointer then goes.
-#[cfg(target_os = "macos")]
 fn pinch_elsewhere(state: &mut bool, event: &crate::pinch::Pinch, over_panel: bool) -> bool {
     if event.began {
         *state = over_panel;
@@ -983,6 +1018,14 @@ fn step_scroll(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>
                 request(app);
             }
             window.request_animation_frame();
+        }
+    }
+    if app.grid.pump_waits {
+        if app.grid.moved_at.is_some_and(|at| now - at < SCROLLING) {
+            window.request_animation_frame();
+        } else {
+            // Still: what's around it now, and developing again.
+            request(app);
         }
     }
     let grid = &mut app.grid;
@@ -1159,7 +1202,7 @@ fn shape_font(window: &mut Window, text: &str, (font, size_): &(Font, f32), colo
 /// Paints `line` with its baseline at `baseline`.
 fn paint_text(window: &mut Window, cx: &mut App, line: &gpui::ShapedLine, x: f32, baseline: f32) {
     let (ascent, descent) = (f32::from(line.ascent), f32::from(line.descent));
-    let _ = line.paint(point(px(x), px(baseline - ascent)), px(ascent + descent), window, cx);
+    let _ = line.paint(point(px(x), px(baseline - ascent)), px(ascent + descent), gpui::TextAlign::Left, None, window, cx);
 }
 
 fn stroke_line(window: &mut Window, a: (f32, f32), b: (f32, f32), width: f32, color: Hsla) {
@@ -1400,6 +1443,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
     } else {
         0..0
     };
+    let painted = range.clone();
     let cells: Vec<CellPaint> = range
         .map(|i| {
             let f = grid.layout.frames[i];
@@ -1419,6 +1463,10 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
             }
         })
         .collect();
+    if crate::bench::counting() {
+        let on_screen = grid.on_screen();
+        crate::bench::note_pictures(painted.zip(&cells).filter(|(i, _)| on_screen.contains(i)).map(|(i, c)| (i, c.frame.thumb.as_ref().map(|t| t.width.max(t.height)))));
+    }
     let paint = SheetPaint {
         cells,
         width: beside,
@@ -1512,7 +1560,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
                             |_, _, _| {},
                             move |b, _, window, _| {
                                 window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
-                                    let _ = window.paint_image(cover_bounds(b, thumb.width, thumb.height), Default::default(), thumb.image().clone(), 0, false);
+                                    let _ = window.paint_image(cover_bounds(b, thumb.width, thumb.height), cover_bounds(b, thumb.width, thumb.height), Default::default(), thumb.image().clone(), 0, false);
                                 });
                             },
                         )
@@ -1539,7 +1587,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
                     |_, _, _| {},
                     move |b, _, window, _| {
                         window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
-                            let _ = window.paint_image(cover_bounds(b, thumb.width, thumb.height), Default::default(), thumb.image().clone(), 0, false);
+                            let _ = window.paint_image(cover_bounds(b, thumb.width, thumb.height), cover_bounds(b, thumb.width, thumb.height), Default::default(), thumb.image().clone(), 0, false);
                         });
                     },
                 )
@@ -1562,7 +1610,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
             .on_mouse_move(cx.listener(mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(mouse_up))
-            .on_scroll_wheel(cx.listener(scroll_wheel))
+            .on_scroll(cx.listener(scroll_wheel))
             .child(masked)
             .children(lifted)
             .into_any_element(),
@@ -1577,7 +1625,7 @@ fn xy(p: gpui::Point<Pixels>) -> (f64, f64) {
 
 fn mouse_down(app: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<NegsApp>) {
     app.close_menu();
-    window.focus(&app.focus_handle.clone());
+    window.focus(&app.focus_handle.clone(), cx);
     if app.grid.flight.is_some() {
         return;
     }
@@ -1717,7 +1765,7 @@ fn mouse_up(app: &mut NegsApp, event: &MouseUpEvent, _window: &mut Window, cx: &
     }
 }
 
-fn scroll_wheel(app: &mut NegsApp, event: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<NegsApp>) {
+fn scroll_wheel(app: &mut NegsApp, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<NegsApp>) {
     if app.grid.flight.is_some() {
         return;
     }
@@ -1883,6 +1931,20 @@ mod tests {
         assert_eq!(f.cell_alpha(0, 0.0).0, 0.0);
         assert!(f.cell_alpha(0, 0.0).1 > 0.99);
         assert!(f.done(DURATION));
+    }
+
+    #[test]
+    fn a_scroll_has_a_direction_until_it_has_been_still_a_while() {
+        let mut grid = GridState::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(grid.scrolling_way(at(0)), 0, "opened, not scrolled");
+        grid.scroll = 400.0;
+        assert_eq!(grid.scrolling_way(at(10)), 1);
+        grid.scroll = 300.0;
+        assert_eq!(grid.scrolling_way(at(20)), -1);
+        assert_eq!(grid.scrolling_way(at(100)), -1, "thumbnails arriving mid-scroll keep it");
+        assert_eq!(grid.scrolling_way(at(400)), 0);
     }
 
     #[test]

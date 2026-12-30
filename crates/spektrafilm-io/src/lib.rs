@@ -19,6 +19,7 @@ pub mod bounded;
 pub mod colour;
 pub mod crop;
 pub mod encoding;
+pub mod film120;
 pub mod film35;
 mod gain_map;
 mod highlights;
@@ -127,8 +128,8 @@ pub fn load_image_with_wb(path: &Path, formats: Formats, wb: RawWhiteBalance) ->
 pub struct LoadedImage {
     pub image: ImageBuf,
     pub colour: InputColour,
-    /// A RAW whose decoder can apply [`LensCorrection`]; false for other files.
-    pub lens_correction_supported: bool,
+    /// What [`LensCorrection`] can use for a RAW; none for other files.
+    pub lens_support: lens::Support,
     /// The size of the whole photograph: `image`'s, unless a reduced read
     /// ([`load_image_colour_limited`]) returned less.
     pub full_size: (u32, u32),
@@ -166,6 +167,32 @@ pub fn load_image_colour_limited(
     load_image_colour_limited_inner(path, formats, wb, lens, interpretation, max_long_side, false)
 }
 
+/// A RAW's quick first view, whole ([`raw::decode_first_view`]), as
+/// [`load_image_colour_bounded_deferred_wb`] would load its develop.
+pub fn load_first_view(path: &Path, wb: RawWhiteBalance, lens: LensCorrection, defer_wb_adjustment: bool) -> Result<LoadedImage> {
+    if !is_raw(path) {
+        bail!("Only a RAW has a quicker first view");
+    }
+    let options = raw::RawDecodeOptions {
+        white_balance: wb,
+        lens_correction: lens,
+        defer_wb_adjustment,
+        ..Default::default()
+    };
+    Ok(loaded_raw(raw::decode_first_view(path, options)?))
+}
+
+fn loaded_raw(decoded: raw::DecodedRaw) -> LoadedImage {
+    let full_size = decoded.reduced_from.unwrap_or((decoded.image.width, decoded.image.height));
+    LoadedImage {
+        image: decoded.image,
+        colour: InputColour::raw(decoded.decoder),
+        lens_support: decoded.lens_support,
+        full_size,
+        wb_base: decoded.wb_base,
+    }
+}
+
 fn load_image_colour_limited_inner(
     path: &Path,
     formats: Formats,
@@ -188,14 +215,7 @@ fn load_image_colour_limited_inner(
             },
             raw::RawDecoderPreference::Auto,
         )?;
-        let full_size = decoded.reduced_from.unwrap_or((decoded.image.width, decoded.image.height));
-        return Ok(LoadedImage {
-            image: decoded.image,
-            colour: InputColour::raw(decoded.decoder),
-            lens_correction_supported: decoded.lens_correction_supported,
-            full_size,
-            wb_base: decoded.wb_base,
-        });
+        return Ok(loaded_raw(decoded));
     }
     if formats == Formats::TiffPngRaw && !matches!(ext.as_str(), "tif" | "tiff" | "png") {
         bail!("unsupported image format: .{ext} (supported: tiff, png, raw)");
@@ -203,7 +223,7 @@ fn load_image_colour_limited_inner(
     let (img, info, format) = decode_no_limits(path)?;
     let (image, colour) = colour::convert(img, &info, interpretation, format == image::ImageFormat::Png)?;
     let full_size = (image.width, image.height);
-    Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size, wb_base: RawWbBase::Fixed })
+    Ok(LoadedImage { image, colour, lens_support: lens::Support::None, full_size, wb_base: RawWbBase::Fixed })
 }
 
 /// As [`load_image_colour_limited`], optionally bounding the kept working copy
@@ -264,7 +284,7 @@ pub fn load_image_colour_bounded_deferred_wb(
         return Ok(LoadedImage {
             image: kept.image,
             colour: InputColour::raw(kept.decoder),
-            lens_correction_supported: kept.lens_correction_supported,
+            lens_support: kept.lens_support,
             full_size: kept.full_size,
             wb_base: RawWbBase::Fixed,
         });
@@ -281,7 +301,7 @@ pub fn load_image_colour_bounded_deferred_wb(
     } else {
         bounded::downsample_reference(&image, target)
     };
-    Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size, wb_base: RawWbBase::Fixed })
+    Ok(LoadedImage { image, colour, lens_support: lens::Support::None, full_size, wb_base: RawWbBase::Fixed })
 }
 
 /// Decode with the `image` crate's memory limits disabled and apply the
@@ -360,7 +380,7 @@ fn load_raw_impl(path: &Path, orient: bool, wb: RawWhiteBalance) -> Result<Image
 /// A RAW developed by rawler, and the lens corrections it carries.
 pub(crate) struct RawlerImage {
     pub image: ImageBuf,
-    pub lens: Option<lens::Source>,
+    pub lens: lens::Support,
     /// LibRaw's version when it unpacked the sensor because rawler couldn't.
     pub libraw: Option<String>,
     /// The EXIF orientation (1 to 8), applied or not.
@@ -410,21 +430,24 @@ pub fn load_raw_bytes(bytes: &[u8], wb: RawWhiteBalance) -> Result<ImageBuf> {
 /// orientation (1 to 8) that would: for a caller that shrinks it first,
 /// which then turns a smaller copy.
 pub fn load_raw_bytes_unoriented(bytes: &[u8], wb: RawWhiteBalance) -> Result<(ImageBuf, u16)> {
-    load_raw_bytes_unoriented_with(bytes, wb, |_| XTransDemosaic::default())
+    let (image, orientation, _) = load_raw_bytes_unoriented_with(bytes, wb, LensCorrection::default(), |_| XTransDemosaic::default())?;
+    Ok((image, orientation))
 }
 
 /// [`load_raw_bytes_unoriented`], demosaicing a Fuji X-Trans sensor as
 /// `xtrans` says for its pixel count (the whole sensor's, before any crop).
-/// Every other sensor ignores it.
+/// Every other sensor ignores it. `lens` corrects its lens; what can comes
+/// last.
 pub fn load_raw_bytes_unoriented_with(
     bytes: &[u8],
     wb: RawWhiteBalance,
+    lens: LensCorrection,
     xtrans: impl FnOnce(usize) -> XTransDemosaic,
-) -> Result<(ImageBuf, u16)> {
+) -> Result<(ImageBuf, u16, lens::Support)> {
     wb.validate()?;
     let src = rawler::rawsource::RawSource::new_from_slice(bytes);
-    let developed = develop_rawler(&src, false, wb, LensCorrection::default(), xtrans)?;
-    Ok((developed.image, developed.orientation))
+    let developed = develop_rawler(&src, false, wb, lens, xtrans)?;
+    Ok((developed.image, developed.orientation, developed.lens))
 }
 
 fn develop_rawler(
@@ -561,15 +584,25 @@ fn develop_unpacked(
     let gain_maps = if libraw.is_none() { gain_map::read_from(src) } else { Vec::new() };
     let area = lens_area(&raw);
     // Lens corrections are defined in sensor coordinates: before orientation.
-    // Read profile beforehand so we know whether `lens::apply` will run after WB.
-    let profile = if libraw.is_none() { lens::read_profile_from(src) } else { None };
-    let will_apply_lens = lens_correction.enabled && profile.is_some();
-    let (mut img, wb_base) = develop_decoded_with_deferred(raw, wb, xtrans, &gain_maps, defer_wb && !will_apply_lens)?;
-    if will_apply_lens && let Some(profile) = &profile {
+    // Read profile beforehand so we know whether `lens::apply` runs before or
+    // after WB.
+    let profile = lens::read_profile_from(src, libraw.is_some(), lens_correction);
+    let lens = lens::Support::of(profile.as_ref());
+    let profile = profile.filter(|p| lens_correction.applies(p));
+    let early = profile.as_ref().is_some_and(|p| p.precedes_white_balance());
+    let late = profile.is_some() && !early;
+    let (mut img, mut wb_base) = develop_decoded_with_deferred(raw, wb, xtrans, &gain_maps, early || (defer_wb && !late))?;
+    if let Some(profile) = profile {
+        let profile = if wb_base == RawWbBase::Monochrome { profile.monochrome() } else { profile };
         let area = area.filter(|a| a.developed == (img.width as usize, img.height as usize)).map(|a| a.area);
-        lens::apply(&mut img, profile, area);
+        lens::apply(&mut img, &profile, area);
     }
-    let lens = profile.map(|p| p.source);
+    if wb_base == RawWbBase::D65Unadjusted && !defer_wb {
+        if let Some(matrix) = wb_adjustment_matrix(wb) {
+            white_balance::apply_image(&mut img, &matrix);
+        }
+        wb_base = RawWbBase::Fixed;
+    }
     // rawler still sets RawImage::orientation to Normal: read EXIF ourselves.
     let (libraw, orientation) = match libraw {
         Some((version, Some(orientation))) => (Some(version), orientation),
@@ -695,24 +728,48 @@ fn without_data(raw: &mut rawler::RawImage) -> rawler::RawImage {
 /// (Apple's), `size` pixels: `Some(None)` about the image itself (vendor
 /// profiles), `Some(Some(area))` for a DNG frame. `None` when rawler would
 /// develop a different frame, so the profile cannot be placed with confidence.
-/// Reads metadata only.
+/// The database's corrections need only the same picture, at any size. Reads
+/// metadata only.
 #[cfg(all(target_os = "macos", feature = "apple-raw"))]
 pub(crate) fn lens_placement(path: &Path, profile: &lens::Profile, size: (usize, usize)) -> Option<Option<lens::Area>> {
-    let src = rawler::rawsource::RawSource::new(path).ok()?;
-    let params = rawler::decoders::RawDecodeParams::default();
-    // A dummy decode reads the geometry without the sensor data; rawler
-    // panics on some malformed files.
-    let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rawler::get_decoder(&src).and_then(|d| d.raw_image(&src, &params, true)).ok()
-    }))
-    .ok()
-    .flatten()?;
+    let from_database = profile.source == lens::Source::Lensfun;
+    let Some(raw) = raw_geometry(path) else { return from_database.then_some(None) };
     if profile.source == lens::Source::Dng {
         let area = lens_area(&raw)?;
         return (area.developed == size).then_some(Some(area.area));
     }
     let developed = raw.crop_area.or(raw.active_area).map(|r| r.d).unwrap_or_else(|| raw.dim());
+    if from_database {
+        let shape = |w: usize, h: usize| w as f64 / h as f64;
+        return ((shape(developed.w, developed.h) / shape(size.0, size.1) - 1.0).abs() < 0.02).then_some(None);
+    }
     ((developed.w, developed.h) == size).then_some(None)
+}
+
+/// The size of the picture rawler develops from `path`, unoriented, and where
+/// `profile`'s area lies in it.
+#[cfg(all(target_os = "macos", feature = "apple-raw"))]
+pub(crate) fn lens_frame(path: &Path, profile: &lens::Profile) -> Option<((usize, usize), Option<lens::Area>)> {
+    let raw = raw_geometry(path)?;
+    if profile.source == lens::Source::Dng {
+        let area = lens_area(&raw)?;
+        return Some((area.developed, Some(area.area)));
+    }
+    let developed = raw.crop_area.or(raw.active_area).map(|r| r.d).unwrap_or_else(|| raw.dim());
+    Some(((developed.w, developed.h), None))
+}
+
+/// A dummy decode: the geometry without the sensor data. rawler panics on
+/// some malformed files.
+#[cfg(all(target_os = "macos", feature = "apple-raw"))]
+fn raw_geometry(path: &Path) -> Option<rawler::RawImage> {
+    let src = rawler::rawsource::RawSource::new(path).ok()?;
+    let params = rawler::decoders::RawDecodeParams::default();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rawler::get_decoder(&src).and_then(|d| d.raw_image(&src, &params, true)).ok()
+    }))
+    .ok()
+    .flatten()
 }
 
 /// Text of a caught panic payload (`panic!` with a literal or a format).

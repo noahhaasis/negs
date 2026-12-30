@@ -2,7 +2,7 @@
   "metadata": {
     "version": "bw-expansion-1",
     "created": "2026-10-18",
-    "copyright": "New preparation: spektrafilm-rs contributors (Codex-assisted), 2026. Manufacturer source rights retained.",
+    "copyright": "Copyright (c) 2026 Noah Haasis (Negs preparation). Spektrafilm schema and pipeline by Andrea Volpato. Measurement data (c) HARMAN technology Limited.",
     "license": "New preparation and profile: CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/ . Manufacturer graph excerpts retain their original rights.",
     "citation": "Spektrafilm by Andrea Volpato and contributors; https://github.com/andreavolpato/spektrafilm . New calibration, not an upstream stock profile.",
     "datasource": "HARMAN/ILFORD MULTIGRADE RC PAPERS, October 2020; https://www.ilfordphoto.com/wp/wp-content/uploads/2021/01/MULTIGRADE-RC-Papers-J20.pdf; SHA256 62c93069b0ae5dc340444651dbbe8e1b17102f7e25f12449297504a8e1d391e1. Reproduce with scripts/bw_expansion/prepare.py; source points, assumptions and conditions: data/profile-sources/bw-expansion/recipe.json. Unit sensitivity on 380-550 nm, zero elsewhere: a neutral-negative integration weight, NOT a digitisation of the unscaled Ilford spectral plot. Cancels algebraically for spectrally neutral negatives under normalized print exposure. No calibrated colour-negative printing, absolute paper speed, spectral filtration, or continuously variable contrast claim."

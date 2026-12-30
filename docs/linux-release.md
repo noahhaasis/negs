@@ -76,7 +76,7 @@ Release publication requires Linux, macOS and Windows to succeed.
 
 The Linux job uses an Arch base-devel container, installs declared build/runtime
 dependencies, and runs `makepkg` as an unprivileged user. `prepare()` fetches
-the pinned Rust 1.93.1 toolchain and locked dependencies; compilation and tests
+the pinned Rust 1.100.0 toolchain and locked dependencies; compilation and tests
 then run offline. The helper/Fast f32 build and Reference f64 build remain
 separate. Tests cover the native helper and GTK workspace, including the real
 helper's compatibility with the Linux control bindings. The extracted

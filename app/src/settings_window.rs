@@ -82,6 +82,7 @@ pub enum Row {
 pub enum Hint {
     Text(&'static str),
     NewPhotos,
+    MatchNew,
     Pairing,
     Sidecars,
     Theme,
@@ -93,6 +94,12 @@ pub enum Hint {
     DisplayProfile,
 }
 
+/// Film's first choice: new photographs have none.
+const NO_FILM: &str = "none";
+
+const NEW_PHOTOS_NO_FILM: &str = "A photo you haven’t edited shows the camera’s own preview until you choose a film. Folders are ready at once; crop and adjustments wait for the film. Photos you’ve edited keep theirs.";
+const MATCH_NEW: &str = "New photographs start with Prep › Match camera brightness on: a RAW develops about as bright as the camera's own preview, a JPEG or TIFF as the file itself.";
+const MATCH_NEW_NO_FILM: &str = "A photograph that gets a film starts with Prep › Match camera brightness on, so it stays about as bright as the preview.";
 const NEW_PHOTOS: &str = "A photo you haven’t edited opens with this film and paper, and its thumbnail shows them. Photos you’ve edited keep their own.";
 const SEPARATE_JPEGS: &str = "A RAW and the camera’s JPEG of the same name, such as IMG_0412.CR3 and IMG_0412.JPG, are two photos.";
 const PAIRED_JPEGS: &str = "A RAW and the camera’s JPEG of the same name, such as IMG_0412.CR3 and IMG_0412.JPG, are one photo: the RAW develops, the JPEG goes to the Trash with it, and Original can show it. A JPEG you’ve already rated or edited stays a photo of its own.";
@@ -112,7 +119,7 @@ pub fn rows(tab: Tab) -> Vec<Row> {
             Row::List("Paper", List::NewPaper),
             Row::Hint(Hint::NewPhotos),
             Row::Tick("Match to camera brightness", Tick::MatchNew),
-            Row::Hint(Hint::Text("New photographs start with Prep › Match camera brightness on: a RAW develops about as bright as the camera's own preview, a JPEG or TIFF as the file itself.")),
+            Row::Hint(Hint::MatchNew),
             Row::Section("Films"),
             Row::List("Fotufilm films", List::Fotufilm),
             Row::Hint(Hint::Text("Films ported from Fotufilm. From datasheets hides the eight it models from sample photographs rather than the manufacturer’s data. Photos already using a hidden film keep it.")),
@@ -211,7 +218,10 @@ pub fn set_tick(model: &mut negs_app::model::Model, tick: Tick, on: bool) {
 pub fn hint_text(model: &negs_app::model::Model, theme: ThemeName, hint: Hint) -> &'static str {
     match hint {
         Hint::Text(text) => text,
+        Hint::NewPhotos if model.new_photos_without_film() => NEW_PHOTOS_NO_FILM,
         Hint::NewPhotos => NEW_PHOTOS,
+        Hint::MatchNew if model.new_photos_without_film() => MATCH_NEW_NO_FILM,
+        Hint::MatchNew => MATCH_NEW,
         Hint::Pairing if model.prefs.library.separate_camera_jpegs => SEPARATE_JPEGS,
         Hint::Pairing if cfg!(target_os = "windows") => PAIRED_JPEGS_WINDOWS,
         Hint::Pairing => PAIRED_JPEGS,
@@ -354,6 +364,7 @@ impl SettingsView {
             let _ = this.update(cx, |view, cx| {
                 view.change(cx, |app, _| {
                     app.thumbs.emptied();
+                    app.model.forget_screens();
                     app.model.dirty |= negs_app::model::dirty::STRIP;
                 });
                 view.emptying = false;
@@ -383,6 +394,7 @@ impl SettingsView {
         self.lit = None;
         let picked = id.clone();
         self.change(cx, move |app, cx| match list {
+            List::NewFilm if id == NO_FILM => app.model.set_new_photos_without_film(true),
             List::NewFilm => app.model.set_new_photo_film(&id),
             List::NewPaper => app.model.set_new_photo_paper(&id),
             List::Fotufilm => app.model.set_fotufilm_films(FotufilmFilms::from_key(&id)),
@@ -714,6 +726,15 @@ impl SettingsView {
                         .child(render_tick_box(format!("settings-box-{i}").into(), on, false, &theme, cx, |_: &mut SettingsView, _, _, _| {}))
                         .on_click(cx.listener(move |view, _, _w, cx| view.change(cx, move |app, _| set_tick(&mut app.model, tick, !on)))))
                 }
+                Row::List(title, List::NewPaper) if model.new_photos_without_film() => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(ROW_HEIGHT))
+                    .px(px(GUTTER))
+                    .child(row_label(title, false, &theme).flex_1())
+                    .child(div().font(value_font.clone()).text_size(px(value_size)).text_color(dim).child("Comes with the film"))
+                    .into_any_element(),
                 Row::List(title, List::NewPaper) if model.new_photo_film_is_slide() => {
                     // A slide is scanned, without a paper: struck through.
                     let name = model.new_photo_paper_choices().into_iter().find(|(id, _)| *id == model.new_photo_stocks().1).map(|(_, n)| n).unwrap_or_default();
@@ -816,9 +837,12 @@ impl SettingsView {
                         for (j, (id, name)) in choices.into_iter().enumerate() {
                             let on = id == chosen;
                             let lit = live && self.lit == Some(j);
+                            // None stands apart from the films.
+                            let apart = list == List::NewFilm && id == NO_FILM;
                             options = options.child(
                                 div()
                                     .id(("settings-option", j))
+                                    .when(apart, |d| d.border_b_1().border_color(line))
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
@@ -945,9 +969,11 @@ fn list_title(tab: Tab, list: List) -> &'static str {
 fn list_choices(model: &negs_app::model::Model, list: List) -> (Vec<(String, String)>, String, bool) {
     match list {
         List::NewFilm => {
-            let films = model.new_photo_film_choices();
+            let mut films = model.new_photo_film_choices();
             let any = !films.is_empty();
-            (films, model.new_photo_stocks().0, any)
+            films.insert(0, (NO_FILM.to_string(), "None".to_string()));
+            let chosen = if model.new_photos_without_film() { NO_FILM.to_string() } else { model.new_photo_stocks().0 };
+            (films, chosen, any)
         }
         List::NewPaper => {
             let papers = model.new_photo_paper_choices();
@@ -1174,15 +1200,15 @@ impl Render for SettingsView {
         );
 
         // A focused control not drawn now (another page) gives the keys back.
-        self.ring.settle(&self.focus, window);
+        self.ring.settle(&self.focus, window, cx);
         div()
             .id("settings-root")
             .track_focus(&self.focus)
             .key_context("Settings")
             .on_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| view.key(e, window, cx)))
             // Any press hides the focus box; a control that had the keys gives them back.
-            .capture_any_mouse_down(cx.listener(|view, _: &gpui::MouseDownEvent, window, _cx| {
-                view.ring.mouse_down(&view.focus, window);
+            .capture_any_mouse_down(cx.listener(|view, _: &gpui::MouseDownEvent, window, cx| {
+                view.ring.mouse_down(&view.focus, window, cx);
             }))
             .size_full()
             .flex()
@@ -1200,12 +1226,22 @@ impl Render for SettingsView {
     }
 }
 
+thread_local! {
+    /// Between asking GPUI for the window and getting it: a second press then
+    /// would open a second Settings.
+    static OPENING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Opens Settings, or brings it to the front. The window opens after this
-/// update: `open_window` draws it at once, and its view reads the app.
+/// update (GPUI opens windows on a later turn of the loop), and its view reads
+/// the app.
 pub fn open(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     if let Some(handle) = app.settings_window
         && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
     {
+        return;
+    }
+    if OPENING.replace(true) {
         return;
     }
     let entity = cx.entity();
@@ -1230,17 +1266,20 @@ pub fn open(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
             ..Default::default()
         };
         let app_entity = entity.clone();
-        let handle: Option<WindowHandle<SettingsView>> = cx
-            .open_window(options, move |window, cx| {
-                // GPUI on Linux doesn't pass the options' title on: without
-                // this GNOME's Overview and Alt+Tab show it untitled.
-                window.set_window_title("Settings");
-                let view = cx.new(|cx| SettingsView::new(app_entity, cx));
-                window.focus(&view.read(cx).focus.clone());
-                view
-            })
-            .ok();
-        entity.update(cx, |app, _| app.settings_window = handle);
+        let opening = cx.open_window(options, move |window, cx| {
+            // GPUI on Linux doesn't pass the options' title on: without
+            // this GNOME's Overview and Alt+Tab show it untitled.
+            window.set_window_title("Settings");
+            let view = cx.new(|cx| SettingsView::new(app_entity, cx));
+            window.focus(&view.read(cx).focus.clone(), cx);
+            view
+        });
+        cx.spawn(async move |cx| {
+            let handle: Option<WindowHandle<SettingsView>> = opening.await.ok();
+            OPENING.set(false);
+            entity.update(cx, |app, _| app.settings_window = handle);
+        })
+        .detach();
     });
 }
 
@@ -1271,6 +1310,35 @@ mod tests {
         assert!(ticked(&model, Tick::MatchNew));
         assert!(!ticked(&model, Tick::LowMemory));
         assert!(ticked(&model, Tick::NegsBuilt));
+    }
+
+    #[test]
+    fn new_photographs_film_starts_with_none() {
+        let stock = |id: &str, name: &str, paper| negs_app::state::Stock {
+            id: id.into(),
+            name: name.into(),
+            paper,
+            positive: false,
+            bw: false,
+            target: String::new(),
+            times: vec![],
+            grain: serde_json::Value::Null,
+            fotufilm: false,
+            manufacturer_data: false,
+            negs_built: false,
+            cine_print: false,
+        };
+        let mut prefs = negs_app::session::Preferences::default();
+        prefs.library.new_photo_film = Some("gold".into());
+        let mut model = negs_app::model::Model::new(prefs);
+        model.stocks = vec![stock("gold", "Kodak Gold 200", false), stock("endura", "Kodak Endura", true)];
+        let (choices, chosen, enabled) = list_choices(&model, List::NewFilm);
+        assert_eq!((choices[0].1.as_str(), choices[1].0.as_str(), chosen.as_str(), enabled), ("None", "gold", "gold", true));
+        assert_eq!(hint_text(&model, ThemeName::Darkroom, Hint::NewPhotos), NEW_PHOTOS);
+        model.prefs.library.new_photos_without_film = true;
+        assert_eq!(list_choices(&model, List::NewFilm).1, NO_FILM);
+        assert_eq!(hint_text(&model, ThemeName::Darkroom, Hint::NewPhotos), NEW_PHOTOS_NO_FILM);
+        assert_eq!(hint_text(&model, ThemeName::Darkroom, Hint::MatchNew), MATCH_NEW_NO_FILM);
     }
 
     #[test]

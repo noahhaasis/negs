@@ -489,7 +489,7 @@ fn changed_rows(facts: &InspectorFacts, catalog: &Value) -> Vec<(Section, Row)> 
             Target::ScanFilm => "io.scan_film",
             Target::FilmFormat => state::FILM_FORMAT.path(),
             // Never saved: the photograph's brightness match and the preview.
-            Target::MatchBrightness | Target::Exposure | Target::PreviewSpace | Target::Border => continue,
+            Target::MatchBrightness | Target::Exposure | Target::PreviewSpace | Target::Lens | Target::Border => continue,
         };
         // The list has the stock's own development time once it's written out.
         if [edits::FILM_DEVELOPMENT, edits::PRINT_DEVELOPMENT].contains(&path) && !changed(facts, catalog, path) {

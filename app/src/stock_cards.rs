@@ -34,9 +34,15 @@ pub struct CardWords {
     pub output: String,
     /// True when the film is scanned rather than printed on paper.
     pub scanned: bool,
+    /// The photograph has no film yet: the first card asks for one, and the
+    /// paper waits for it.
+    pub no_film: bool,
 }
 
 pub fn card_words(model: &Model) -> CardWords {
+    if model.state.undeveloped {
+        return CardWords { film: "Choose a film".into(), output_title: "Paper", output: "Comes with the film".into(), no_film: true, ..CardWords::default() };
+    }
     let negative = model.is_negative();
     let (output_title, output, scanned) = if model.lab_scan_active() {
         ("Lab Scanner", model.lab_scanner_label(), true)
@@ -52,6 +58,7 @@ pub fn card_words(model: &Model) -> CardWords {
         output_title,
         output,
         scanned,
+        no_film: false,
     }
 }
 
@@ -111,7 +118,7 @@ pub fn render(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Contex
     // As much over the capitals as under the last line's baseline, which
     // Newsreader has higher in its line box than the system font.
     let top_pad = if theme.tokens.plain { 8.5 } else { 10.0 };
-    let card = |id: &'static str, open: bool| {
+    let card = |id: &'static str, open: bool, enabled: bool| {
         div()
             .id(id)
             .relative()
@@ -130,12 +137,20 @@ pub fn render(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Contex
             .when(enabled, |d| d.cursor_pointer().hover(|s| s.border_color(if open { theme.accent } else { theme.dim })))
     };
 
+    // Without a film, what the cards say in the serif's italic.
+    let waiting = |text: &str, size: f32, color: gpui::Hsla| {
+        let (font, size) = theme.serif_spec(size, 400.0, true);
+        div().flex().items_center().gap(px(7.0)).max_w_full().min_w_0().child(
+            div().font(font).text_size(px(size)).line_height(px((size * 1.22).round())).text_color(color).whitespace_nowrap().child(text.to_string()),
+        )
+    };
+
     // The film, and for a negative the film it's read as, which opens the colour negatives.
-    let film = card("stock-card-film", film_open)
+    let film = card("stock-card-film", film_open, enabled)
         .tooltip(crate::tooltip::tip("Choose the film", theme))
         .child(tracker(app.tray.card_places[0].clone()))
         .child(tracked_section_title("Film".into(), false, theme, window))
-        .child(name(&words.film, 22.0, theme.paper))
+        .child(if words.no_film { waiting(&words.film, 22.0, theme.paper).child(caret(theme.dim)) } else { name(&words.film, 22.0, theme.paper) })
         .when_some(words.read_as.clone(), |d, film| {
             d.child(
                 div()
@@ -178,15 +193,17 @@ pub fn render(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Contex
         });
 
     // The paper, or the active scanner / film-scan route when not printing.
-    let paper = card("stock-card-paper", paper_open)
+    let prints = enabled && !words.no_film;
+    let paper = card("stock-card-paper", paper_open, prints)
         .tooltip(crate::tooltip::tip(
-            if words.scanned { "Choose a paper to print the film, or another scanner" } else { "Choose the paper, or a scanner to scan the film instead" },
+            if words.no_film { "Choose a film first; its paper comes with it" } else if words.scanned { "Choose a paper to print the film, or another scanner" } else { "Choose the paper, or a scanner to scan the film instead" },
             theme,
         ))
         .child(tracker(app.tray.card_places[1].clone()))
         .child(tracked_section_title(words.output_title.into(), false, theme, window))
-        .child(name(&words.output, 19.0, theme.paper))
-        .when(enabled, |d| {
+        .child(if words.no_film { waiting(&words.output, 16.0, theme.dim) } else { name(&words.output, 19.0, theme.paper) })
+        .when(words.no_film, |d| d.opacity(0.5))
+        .when(prints, |d| {
             d.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _window, cx| {
@@ -253,6 +270,12 @@ mod tests {
             (words.film.as_str(), words.output_title, words.output.as_str(), words.scanned, words.read_as.clone()),
             ("Kodak Portra 400", "Paper", "Kodak Endura", false, None)
         );
+
+        // Without a film the placeholders aren't named.
+        model.state.undeveloped = true;
+        let words = card_words(&model);
+        assert_eq!((words.film.as_str(), words.output_title, words.output.as_str(), words.no_film), ("Choose a film", "Paper", "Comes with the film", true));
+        model.state.undeveloped = false;
 
         negs_app::json::set(&mut model.state.params, "lab_scan.active", json!(true));
         negs_app::json::set(&mut model.state.params, "lab_scan.scanner", json!("noritsu"));

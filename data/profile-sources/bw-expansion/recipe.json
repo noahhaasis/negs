@@ -261,5 +261,5 @@
     },
     "film_runtime_min_note": "Runtime subtracts the minimum sampled film net density (about 0.0008 D) before development. This small offset is reported and included in source tolerance; base density is added once. The original source curve does not measure a shoulder."
   },
-  "authorship": "New source extraction, preparation recipes and profiles prepared with Codex for this repository, 2026-10-18. No donor stock curves copied. Spektrafilm schema and pipeline by Andrea Volpato and contributors; see repository attribution. New profile preparation and profile data released under CC BY-SA 4.0; source-document rights remain with their respective holders."
+  "authorship": "New source extraction, preparation recipes and profiles prepared by Noah Haasis for Negs, 2026-10-18. No donor stock curves copied. Spektrafilm schema and pipeline by Andrea Volpato and contributors; see repository attribution. New profile preparation and profile data released under CC BY-SA 4.0; source-document rights remain with their respective holders."
 }

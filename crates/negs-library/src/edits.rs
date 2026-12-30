@@ -54,6 +54,11 @@ pub struct EditState {
     /// photograph's own and never in a preset; copied only when Copy Edits
     /// Choosing… is asked to.
     pub dodge_burn: Vec<Json>,
+    /// Without a film, as Settings › New photographs › Film: None opens a
+    /// photograph: it shows the camera's own picture, and `film` and `paper`
+    /// only hold a place. Never stored: a photograph is edited by choosing
+    /// its film, and one without a film has no edits.
+    pub undeveloped: bool,
 }
 
 impl EditState {
@@ -69,6 +74,7 @@ impl EditState {
             roll: None,
             repairs: Vec::new(),
             dodge_burn: Vec::new(),
+            undeveloped: false,
         }
     }
 
@@ -85,6 +91,7 @@ impl EditState {
             roll: None,
             repairs: Vec::new(),
             dodge_burn: Vec::new(),
+            undeveloped: false,
         }
     }
 
@@ -330,7 +337,7 @@ pub fn decode_edits(edits: &Json, table: &DefaultsTable) -> Result<SavedEdits, P
         Some(Json::Array(items)) if items.iter().all(is_adjustment) => items.clone(),
         Some(_) => return Err(unreadable("dodging and burning")),
     };
-    let state = EditState { film, paper, params, crop, border, brightness_match, roll, repairs, dodge_burn };
+    let state = EditState { film, paper, params, crop, border, brightness_match, roll, repairs, dodge_burn, undeveloped: false };
     if !validate(&state) {
         return Err(unreadable("edits out of range"));
     }
@@ -433,6 +440,7 @@ impl EditGroup {
             merged.film = source.film.clone();
             merged.paper = source.paper.clone();
             merged.roll = source.roll.clone();
+            merged.undeveloped = source.undeveloped;
         }
         if groups.contains(&EditGroup::Border) {
             merged.border = source.border.clone();
@@ -471,15 +479,18 @@ impl EditGroup {
 
 pub const IMAGE_SIZE_PATH: &str = "io.photo_long_side_px";
 pub const IMAGE_SIZE_FACTOR_PATH: &str = "io.upscale_factor";
+pub const LENS_PATH: &str = "io.lens_correction";
 pub const LENS_CORRECTION_PATH: &str = "io.lens_correction.enabled";
+/// Whether lens corrections may come from the lens database.
+pub const LENS_DATABASE_PATH: &str = "io.lens_correction.database";
 
 /// What working out a photograph's edits needs from the engine's catalog
 /// and the app's settings. Plain data: the front end fills it from the
 /// catalog once it has arrived (`for_table` stands in until then).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditDefaults {
-    /// The catalog's `defaults`, with `io.lens_correction.enabled` on, as
-    /// the app sets it for new edits.
+    /// The catalog's `defaults`, with `io.lens_correction` on, as the app
+    /// sets it for new edits.
     pub params: Json,
     /// The catalog's `nullable_paths`.
     pub nullable: Vec<String>,
@@ -497,8 +508,58 @@ pub struct EditDefaults {
     /// Settings › New photographs.
     pub new_photo_film: String,
     pub new_photo_paper: String,
+    /// Its film is None: a new photograph has none until one is chosen.
+    pub without_film: bool,
     /// Settings › Match camera brightness for new photographs.
     pub match_new_photos: bool,
+    /// The lenses picked by hand, which a new photograph made with one
+    /// starts with.
+    pub lenses: RememberedLenses,
+}
+
+/// The lenses picked by hand, by the name their files give the one they were
+/// made with.
+#[derive(Clone, Debug, Default)]
+pub struct RememberedLenses {
+    /// What `io.lens_correction` starts with, key by key.
+    pub by_name: BTreeMap<String, Json>,
+    /// Reads the name; without it nothing is remembered.
+    pub names: Option<LensNames>,
+}
+
+/// How the library learns the lens a photograph was made with: this crate
+/// reads no RAW files itself.
+#[derive(Clone, Copy, Debug)]
+pub struct LensNames {
+    /// Reads it now, a few ms the first time.
+    pub read: fn(&std::path::Path) -> Option<String>,
+    /// What an earlier read found; None before one.
+    pub known: fn(&std::path::Path) -> Option<Option<String>>,
+}
+
+impl PartialEq for RememberedLenses {
+    fn eq(&self, other: &Self) -> bool {
+        self.by_name == other.by_name && self.names.is_some() == other.names.is_some()
+    }
+}
+
+impl RememberedLenses {
+    pub fn is_empty(&self) -> bool {
+        self.by_name.is_empty() || self.names.is_none()
+    }
+
+    /// The one for `photo`, whose file is read unless there is nothing to find.
+    pub fn of(&self, photo: &std::path::Path) -> Option<&Json> {
+        let names = self.names.filter(|_| !self.by_name.is_empty())?;
+        self.by_name.get(&(names.read)(photo)?)
+    }
+
+    /// Puts one into a photograph's params.
+    pub fn put(lens: &Json, params: &mut Json) {
+        for (key, value) in lens.as_object().into_iter().flatten() {
+            params.set_at(&format!("{LENS_PATH}.{key}"), value.clone());
+        }
+    }
 }
 
 impl EditDefaults {
@@ -516,7 +577,9 @@ impl EditDefaults {
             table_paper: table.paper.clone(),
             new_photo_film: table.film.clone(),
             new_photo_paper: table.paper.clone(),
+            without_film: false,
             match_new_photos: false,
+            lenses: RememberedLenses::default(),
         }
     }
 
@@ -547,18 +610,34 @@ impl EditDefaults {
         if !interpretation.is_null() {
             next.params.set_at("io.input_interpretation", interpretation);
         }
-        next.params.set_at(LENS_CORRECTION_PATH, self.params.at(LENS_CORRECTION_PATH).clone());
+        next.params.set_at(LENS_PATH, self.params.at(LENS_PATH).clone());
         next.crop = self.crop.clone();
         next.brightness_match = if self.match_new_photos { Some(BrightnessMatch::default()) } else { None };
         next.roll = None;
         next.repairs = Vec::new();
         next.dodge_burn = Vec::new();
+        next.undeveloped = self.without_film;
+        next
+    }
+
+    /// [`Self::new_photo_state`] of `photo`, with the lens picked for the one
+    /// it was made with.
+    pub fn new_state_of(&self, photo: &std::path::Path, previous: &EditState) -> EditState {
+        let mut next = self.new_photo_state(previous);
+        if let Some(lens) = self.lenses.of(photo) {
+            RememberedLenses::put(lens, &mut next.params);
+        }
         next
     }
 
     /// A photograph without edits, not following any other (`plainState`).
     pub fn plain_state(&self) -> EditState {
         self.new_photo_state(&EditState::empty())
+    }
+
+    /// `photo` without edits.
+    pub fn plain_state_of(&self, photo: &std::path::Path) -> EditState {
+        self.new_state_of(photo, &EditState::empty())
     }
 
     /// Saved edits under the engine's current defaults
@@ -570,6 +649,10 @@ impl EditDefaults {
         let factor = self.params.at(IMAGE_SIZE_FACTOR_PATH);
         if !factor.is_null() {
             restored.params.set_at(IMAGE_SIZE_FACTOR_PATH, factor.clone());
+        }
+        // Edits from before the lens database were developed without it.
+        if saved.params.at(LENS_DATABASE_PATH).is_null() && !self.params.at(LENS_DATABASE_PATH).is_null() {
+            restored.params.set_at(LENS_DATABASE_PATH, Json::Bool(false));
         }
         // The inspector no longer edits Post tone or colour.
         let post = self.params.get("post");
@@ -593,12 +676,13 @@ impl EditDefaults {
     /// After pasting `groups` from a photograph without edits: `pasted` has
     /// none either when everything else is as a photograph without edits
     /// has it. The film and paper must be among `groups`, since a film kept
-    /// in a sidecar is an edit, whichever it is (`holdsNoEdits`).
-    pub fn holds_no_edits(&self, pasted: &EditState, groups: &BTreeSet<EditGroup>) -> bool {
-        if !groups.contains(&EditGroup::FilmAndPaper) {
+    /// in a sidecar is an edit, whichever it is (`holdsNoEdits`). While new
+    /// photographs have no film, any film is one.
+    pub fn holds_no_edits(&self, photo: &std::path::Path, pasted: &EditState, groups: &BTreeSet<EditGroup>) -> bool {
+        if self.without_film || !groups.contains(&EditGroup::FilmAndPaper) {
             return false;
         }
-        pasted.user_edits() == EditGroup::merge(groups, pasted, &self.plain_state()).user_edits()
+        pasted.user_edits() == EditGroup::merge(groups, pasted, &self.plain_state_of(photo)).user_edits()
     }
 }
 

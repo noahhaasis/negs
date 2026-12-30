@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender};
 use gpui::{
     AnyElement, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, PathBuilder, Pixels, ScrollDelta, ScrollWheelEvent, StatefulInteractiveElement, Styled, Window,
+    ParentElement, PathBuilder, Pixels, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, Window,
     canvas, div, fill, point, prelude::FluentBuilder, px, size,
 };
 use negs_app::folder_tree::{self, Cursor, Folder, Key, Opening, Row, Section, Tree, Volume};
@@ -298,7 +298,7 @@ pub fn toggle(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         app.folders.note = None;
         app.folders.resizing = None;
         if app.folders.focus.is_focused(window) {
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
         }
     }
     crate::grid::slide_panel(app, from);
@@ -599,7 +599,7 @@ pub fn render(app: &mut NegsApp, width: f64, height: f64, window: &mut Window, c
         .font(app.theme.ui_font(FontWeight::NORMAL))
         .track_focus(&app.folders.focus)
         .on_key_down(cx.listener(key_down))
-        .on_scroll_wheel(cx.listener(|app, event: &ScrollWheelEvent, _, cx| {
+        .on_scroll(cx.listener(|app, event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
             let dy = match event.delta {
                 ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
@@ -615,7 +615,7 @@ pub fn render(app: &mut NegsApp, width: f64, height: f64, window: &mut Window, c
             cx.listener(|app, _, window, cx| {
                 cx.stop_propagation();
                 app.close_menu();
-                window.focus(&app.folders.focus);
+                window.focus(&app.folders.focus, cx);
                 cx.notify();
             }),
         )
@@ -664,7 +664,7 @@ fn key_down(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &m
         "right" => Key::Right,
         "enter" => Key::Enter,
         "escape" => {
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
             cx.stop_propagation();
             return cx.notify();
         }

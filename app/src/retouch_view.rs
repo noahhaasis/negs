@@ -513,96 +513,11 @@ pub(crate) fn stroke(window: &mut Window, pieces: &[Vec<(f64, f64)>], width: f32
 /// A repair or stroke too small to see still gets a ring this size.
 pub(crate) const LEAST_RING: f64 = 3.0;
 
-/// Sets the overlay's cursor style, keeping the system pointer invisible across
-/// mouse moves on macOS while a brush ring stands in for it.
-///
-/// GPUI's macOS backend implements `CursorStyle::None` via
-/// `[NSCursor setHiddenUntilMouseMoves:YES]`, which leaves `currentCursor`
-/// untouched (often a hand cursor) and unhides it on every mouse move until the
-/// next frame re-hides it. Installing a 1×1 transparent `NSCursor` prevents
-/// flashing while letting GPUI restore any real `CursorStyle` automatically.
-pub(crate) fn set_cursor(cursor: CursorStyle, hovered: bool, window: &mut Window, hitbox: &gpui::Hitbox) {
+/// Sets the overlay's cursor style. `CursorStyle::None` hides the pointer
+/// while a brush ring stands in for it (a patch in the vendored GPUI platform
+/// crates, vendor/README.md).
+pub(crate) fn set_cursor(cursor: CursorStyle, window: &mut Window, hitbox: &gpui::Hitbox) {
     window.set_cursor_style(cursor, hitbox);
-    #[cfg(target_os = "macos")]
-    if hovered {
-        if cursor == CursorStyle::None {
-            mac_cursor::set_blank();
-        } else {
-            mac_cursor::restore_visibility();
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = hovered;
-}
-
-#[cfg(target_os = "macos")]
-mod mac_cursor {
-    use std::ffi::c_void;
-    use std::sync::OnceLock;
-
-    use objc::runtime::{NO, Object};
-    use objc::{class, msg_send, sel, sel_impl};
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSPoint {
-        x: f64,
-        y: f64,
-    }
-
-    /// Valid 1×1 transparent RGBA PNG (IHDR + IDAT + IEND).
-    pub(super) const TRANSPARENT_1X1_PNG: &[u8] = &[
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
-        0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00,
-        0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0x7a, 0x5e, 0xab, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
-
-    pub(super) fn blank() -> *mut Object {
-        static CURSOR: OnceLock<usize> = OnceLock::new();
-        *CURSOR.get_or_init(|| unsafe {
-            let data: *mut Object = msg_send![class!(NSData), alloc];
-            let data: *mut Object = msg_send![data, initWithBytes: TRANSPARENT_1X1_PNG.as_ptr() as *const c_void length: TRANSPARENT_1X1_PNG.len()];
-            if data.is_null() {
-                return 0;
-            }
-            let image: *mut Object = msg_send![class!(NSImage), alloc];
-            let image: *mut Object = msg_send![image, initWithData: data];
-            let _: () = msg_send![data, release];
-            if image.is_null() {
-                return 0;
-            }
-            let cursor: *mut Object = msg_send![class!(NSCursor), alloc];
-            let cursor: *mut Object = msg_send![cursor, initWithImage: image hotSpot: NSPoint { x: 0.0, y: 0.0 }];
-            let _: () = msg_send![image, release];
-            cursor as usize
-        }) as *mut Object
-    }
-
-    pub(super) fn set_blank() {
-        let blank = blank();
-        if blank.is_null() {
-            return;
-        }
-        unsafe {
-            let current: *mut Object = msg_send![class!(NSCursor), currentCursor];
-            if current != blank {
-                let _: () = msg_send![blank, set];
-            }
-        }
-    }
-
-    pub(super) fn restore_visibility() {
-        let blank = blank();
-        if blank.is_null() {
-            return;
-        }
-        unsafe {
-            let current: *mut Object = msg_send![class!(NSCursor), currentCursor];
-            if current == blank {
-                let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves: NO];
-            }
-        }
-    }
 }
 
 /// The marks over the photograph, and the brush's ring in place of the
@@ -624,7 +539,7 @@ pub fn overlay(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
                     if let Some(band) = band {
                         window.with_content_mask(Some(gpui::ContentMask { bounds: band }), |window| {
                             for (line, at) in words {
-                                let _ = line.paint(at, px(13.0), window, cx);
+                                let _ = line.paint(at, px(13.0), gpui::TextAlign::Left, None, window, cx);
                             }
                         });
                     }
@@ -658,7 +573,7 @@ pub fn overlay(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
                     Some(CursorStyle::Arrow).filter(|_| app.canvas.hot.is_none())
                 };
                 if let Some(cursor) = cursor {
-                    set_cursor(cursor, hovered, window, &hitbox);
+                    set_cursor(cursor, window, &hitbox);
                 }
                 if pointer.is_none() && !state.keyed && state.sizing.is_none() || app.canvas.before_after {
                     return;
@@ -734,7 +649,7 @@ pub fn type_size(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsAp
     let text = format!("{}", size_value(app.model.brush_radius()));
     let mut state = InlineTextState::new(cx.focus_handle(), text.clone());
     state.begin(text, true);
-    window.focus(&state.focus_handle);
+    window.focus(&state.focus_handle, cx);
     app.retouch.typing = Some(state);
     cx.notify();
 }
@@ -744,7 +659,7 @@ fn size_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &m
     match state.handle_key_event(event, cx) {
         TextInputOutcome::Commit(text) => {
             app.retouch.typing = None;
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
             if let Some(value) = parse_number(&text) {
                 app.model.set_brush_radius(repair::size_at(value / STEPS));
                 app.after_model_update(cx);
@@ -752,7 +667,7 @@ fn size_key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &m
         }
         TextInputOutcome::Cancel => {
             app.retouch.typing = None;
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
         }
         TextInputOutcome::Changed | TextInputOutcome::Handled => {}
         TextInputOutcome::Ignored => return,
@@ -892,7 +807,7 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
     let usable = model.healing();
     let (count, selected) = (model.repairs().len(), model.selected_repair().is_some() && usable);
     let dust = model.shows_dust();
-    let unfitting = if model.unfitting_repairs() > 0 { repair::unfitting_words(&model.state) } else { String::new() };
+    let unfitting = if model.unfitting_repairs() > 0 { repair::unfitting_words(&model.state, model.lens_corrected()) } else { String::new() };
     let comparing = model.comparison().is_some();
     let ring = &app.inspector.focus;
     let ink = theme.paper;
@@ -951,7 +866,7 @@ fn heal_rows(app: &mut NegsApp, theme: &GpuiTheme, window: &mut Window, cx: &mut
                     this.model.set_brush_radius(repair::DEFAULT_RADIUS);
                     this.after_model_update(cx);
                 } else {
-                    this.inspector.focus.focus(Stop::Retouch(SIZE), window);
+                    this.inspector.focus.focus(Stop::Retouch(SIZE), window, cx);
                     let (left, width) = this.retouch.track;
                     let press_x = f32::from(event.position.x);
                     let frac = value_to_fraction(sv.value, sv.low, sv.high);
@@ -1137,14 +1052,5 @@ mod tests {
         assert!(lie.on_photo((400.0, 300.0)));
         assert!(!lie.on_photo((400.0, 30.0)), "the caption above");
         assert!(!lie.on_photo((400.0, 590.0)), "the label below");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn mac_blank_cursor_is_a_valid_transparent_pixel() {
-        let img = image::load_from_memory(mac_cursor::TRANSPARENT_1X1_PNG).expect("valid 1x1 png").to_rgba8();
-        assert_eq!(img.dimensions(), (1, 1));
-        assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 0]);
-        assert!(!mac_cursor::blank().is_null(), "NSCursor built from 1x1 transparent PNG");
     }
 }

@@ -85,7 +85,7 @@ fn unsupported_sensors_and_invalid_crops_are_rejected() {
     raw.photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new(&CFA::new("RGBE"), &PlaneColor::new("RGBE")));
     assert!(geometry(&raw).is_err());
     for cap in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert!(load_raw_bytes_kept(&[], Default::default(), 0, cap, Mode::LargeBayer).is_err());
+        assert!(load_raw_bytes_kept(&[], Default::default(), Default::default(), 0, cap, Mode::LargeBayer).is_err());
     }
 }
 
@@ -472,7 +472,8 @@ fn gain_map_linear_rgb_bit_exact_parity_across_full_banded_and_compact_paths() {
                 highlights: crate::highlights::Highlights::new(&prepared, wb, &gain_maps),
             },
             decoder: "rawler",
-            lens_correction_supported: false,
+            lens_support: crate::lens::Support::None,
+            lens: None,
         };
         let (fw, fh) = sensor.full_size();
         assert_eq!((fw, fh), (expected.width, expected.height));
@@ -506,4 +507,87 @@ fn a_panic_opening_a_compact_sensor_means_the_full_frame_develop() {
     assert!(opened.unwrap().is_none());
     let failed: Result<Option<()>> = compact_or_full_frame(|| anyhow::bail!("invalid white balance"));
     assert!(failed.is_err());
+}
+
+/// Lens corrections made piece by piece for a tiled export are the whole
+/// picture's, bit for bit, whichever way up it is and wherever they come
+/// from: a DNG's warp and vignetting (which follow the white balance) and
+/// the database's (which precede its matrix).
+#[test]
+fn lens_corrections_by_the_piece_match_the_whole_picture() {
+    let active = Rect::new(Point::new(2, 2), Dim2::new(252, 176));
+    let crop = Rect::new(Point::new(6, 4), Dim2::new(240, 160));
+    let size = (crop.d.w, crop.d.h);
+    let mut raw = fixture(256, 180, "RGGB");
+    raw.active_area = Some(active);
+    raw.crop_area = Some(crop);
+    let area = crate::lens_area(&raw).map(|a| a.area);
+    let custom = RawWhiteBalance { mode: crate::RawWhiteBalanceMode::Custom, temperature: 4200.0, tint: 1.1 };
+    for profile in [crate::lens::tests::warp_and_vignette(), crate::lens::tests::calibrated()] {
+        for wb in [RawWhiteBalance::default(), custom] {
+            let mut prepared = raw.clone();
+            white_balance::prepare(&mut prepared, wb).unwrap();
+            let highlights = crate::highlights::Highlights::new(&prepared, wb, &[]);
+            let early = profile.precedes_white_balance() && !highlights.has_reconstruction();
+            let matrix = if early { crate::wb_adjustment_matrix(wb) } else { None };
+            let developed_at = if matrix.is_some() { RawWhiteBalance::default() } else { wb };
+
+            let mut whole = {
+                let bare = BayerSensor {
+                    raw: prepared.clone(),
+                    active,
+                    crop,
+                    wb: developed_at,
+                    black: prepared.blacklevel.as_bayer_array(),
+                    white: prepared.whitelevel.as_bayer_array(),
+                    orientation: 1,
+                    is_xtrans: false,
+                    gain_maps: Vec::new(),
+                    highlights: crate::highlights::Highlights::new(&prepared, wb, &[]),
+                };
+                bare.demosaic_upright_rect(0, 0, size.0 as u32, size.1 as u32).unwrap()
+            };
+            let bare = whole.clone();
+            crate::lens::apply(&mut whole, &profile, area);
+            assert_ne!(bare.data, whole.data);
+            if let Some(matrix) = &matrix {
+                white_balance::apply_image(&mut whole, matrix);
+            }
+            for orientation in 1..=8 {
+                let expected = whole.clone().oriented(orientation);
+                let sensor = CompactRawSensor {
+                    inner: CompactRawKind::Cfa(BayerSensor {
+                        raw: prepared.clone(),
+                        active,
+                        crop,
+                        wb: developed_at,
+                        black: prepared.blacklevel.as_bayer_array(),
+                        white: prepared.whitelevel.as_bayer_array(),
+                        orientation: 1,
+                        is_xtrans: false,
+                        gain_maps: Vec::new(),
+                        highlights: crate::highlights::Highlights::new(&prepared, wb, &[]),
+                    }),
+                    decoder: "rawler",
+                    lens_support: crate::lens::Support::of(Some(&profile)),
+                    lens: Some(PieceLens { lens: crate::lens::Piecewise::new(profile.clone(), size, area), orientation, matrix, last: Default::default() }),
+                };
+                let (fw, fh) = sensor.full_size();
+                assert_eq!((fw, fh), (expected.width, expected.height));
+                for y in (0..fh).step_by(37) {
+                    for x in (0..fw).step_by(41) {
+                        // The last ones reach past the edges.
+                        let tile = sensor.extract_upright_rect(x, y, 45, 40).unwrap();
+                        assert_eq!((tile.width, tile.height), (45, 40));
+                        for ly in 0..tile.height {
+                            for lx in 0..tile.width {
+                                let at = ((x + lx).min(fw - 1), (y + ly).min(fh - 1));
+                                assert_eq!(tile.get(lx, ly), expected.get(at.0, at.1), "{:?} orientation {orientation} at {at:?}", profile.source);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

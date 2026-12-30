@@ -44,6 +44,34 @@ private fun set(node: JsonElement?, keys: List<String>, value: JsonElement): Jso
     }
 }
 
+/** Lens corrections for a RAW: on for each newly opened photograph and after Reset. */
+const val LENS_CORRECTION = "io.lens_correction.enabled"
+/** Whether they may come from the lens database, where the camera recorded none. */
+const val LENS_DATABASE = "io.lens_correction.database"
+
+fun JsonObject.withLensCorrection(on: Boolean): JsonObject {
+    val params = with(LENS_CORRECTION, on.json())
+    return if (on) params.with(LENS_DATABASE, true.json()) else params
+}
+
+/**
+ * A saved edit's params, with the defaults for what it lacks. One from before
+ * lens corrections was developed without them, so they stay off.
+ */
+fun restoredParams(defaults: JsonObject, saved: JsonObject): JsonObject {
+    val params = merged(defaults, saved)
+    return if (saved.at(LENS_DATABASE) == null) params.withLensCorrection(false) else params
+}
+
+private fun merged(defaults: JsonObject, saved: JsonObject): JsonObject {
+    val merged = defaults.toMutableMap()
+    for ((k, v) in saved) {
+        val def = defaults[k]
+        merged[k] = if (def is JsonObject && v is JsonObject) merged(def, v) else v
+    }
+    return JsonObject(merged)
+}
+
 fun JsonElement?.number(): Double? = (this as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull
 fun JsonElement?.bool(): Boolean? = (this as? JsonPrimitive)?.booleanOrNull
 fun JsonElement?.text(): String? = (this as? JsonPrimitive)?.takeIf { it.isString }?.content

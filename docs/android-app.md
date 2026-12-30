@@ -63,7 +63,8 @@ android/smoke-engine.sh [photo]          # the engine alone over adb: catalog, r
 ```
 
 Toolchain: `sdkmanager "ndk;28.2.13676358" "platforms;android-35"
-"build-tools;35.0.0" emulator`, `rustup target add aarch64-linux-android`.
+"build-tools;35.0.0" emulator`. `build-engine.sh` adds the Rust target,
+`aarch64-linux-android`, to the toolchain in `rust-toolchain.toml`.
 The emulator must be 35.x or newer for the API 35 image (31.2 boot-looped).
 
 ## Tested on the emulator (Pixel 4, API 35, arm64, 4 GB)

@@ -31,8 +31,9 @@ for (const file of readdirSync(join(web, "sample")).filter((f) => /\.(dng|json|m
   copy(`web/sample/${file}`, `sample/${file}`);
 }
 // Border textures, fetched when a border style needs one, with their
-// licences and attribution (data/borders/README.md).
-for (const dir of ["profiles", "filters", "borders"]) copy(`data/${dir}`);
+// licences and attribution (data/borders/README.md); the lens database with
+// its own (data/lensfun/README.md).
+for (const dir of ["profiles", "filters", "lensfun", "borders"]) copy(`data/${dir}`);
 const luts = "data/luts/spectral_upsampling";
 mkdirSync(join(output, luts), { recursive: true });
 for (const file of readdirSync(join(root, luts)).filter((f) => /\.(npy|toml)$/.test(f))) copy(`${luts}/${file}`);

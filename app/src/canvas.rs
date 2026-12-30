@@ -14,8 +14,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     BoxShadow, Bounds, ContentMask, Context, Corners, CursorStyle, DragMoveEvent, ExternalPaths, HitboxBehavior, MouseButton, MouseDownEvent,
-    AnyElement,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent,
+    AnyElement, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent,
     Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use negs_app::border::{BorderSettings, BorderStyle};
@@ -233,13 +232,14 @@ struct FrameKey {
     instagram: bool,
     film_width_bits: u64,
     film: String,
+    film_seed: u32,
     photo: (u32, u32),
     icc_label: String,
     display_key: u64,
 }
 
 impl FrameKey {
-    fn new(b: BorderSettings, film: &str, photo: (u32, u32), profile: &DisplayColorProfile) -> Option<Self> {
+    fn new(b: BorderSettings, film: &str, film_seed: u32, photo: (u32, u32), profile: &DisplayColorProfile) -> Option<Self> {
         let style = match b.style {
             BorderStyle::Film => 1,
             BorderStyle::Film35 => 2,
@@ -251,6 +251,8 @@ impl FrameKey {
             film_width_bits: b.film_width.to_bits(),
             // Only the 35mm strip prints the film's name.
             film: if b.style == BorderStyle::Film35 { film.to_string() } else { String::new() },
+            // Only the procedural 120 frame varies with the photo's seed.
+            film_seed: if b.style == BorderStyle::Film { film_seed } else { 0 },
             photo,
             icc_label: profile.label.clone(),
             display_key: profile.display_key,
@@ -298,6 +300,7 @@ fn resolve_frame(
     canvas: &mut CanvasState,
     border: BorderSettings,
     film: &str,
+    film_seed: u32,
     oriented: (u32, u32),
     target: (u32, u32),
     data: Option<std::path::PathBuf>,
@@ -305,7 +308,7 @@ fn resolve_frame(
     profile: &DisplayColorProfile,
     cx: &mut Context<NegsApp>,
 ) -> Option<CachedFrame> {
-    let key = FrameKey::new(border, film, oriented, profile)?;
+    let key = FrameKey::new(border, film, film_seed, oriented, profile)?;
     let slot = &mut canvas.frame;
     if slot.cached.as_ref().is_some_and(|c| c.key != key) {
         if let Some(old) = slot.cached.take() {
@@ -335,7 +338,7 @@ fn resolve_frame(
         let film = film.to_string();
         let transform = profile.transform.clone();
         let bg = cx.background_executor().spawn(async move {
-            prepare_film_frame_overlay(border, &film, oriented.0, oriented.1, wanted.0, wanted.1, &data, transform.as_deref())
+            prepare_film_frame_overlay(border, &film, film_seed, oriented.0, oriented.1, wanted.0, wanted.1, &data, transform.as_deref())
         });
         cx.spawn(async move |this, cx| {
             let built = bg.await;
@@ -1383,7 +1386,6 @@ pub fn is_zoomed(fit: bool, zoom: f64, fit_zoom: f64) -> bool {
 /// A touchpad pinch over the photograph zooms it about the fingers, as the
 /// Swift app's canvas did. Not over the grid, Compare or crop. True if it
 /// changed anything.
-#[cfg(target_os = "macos")]
 pub fn pinch(app: &mut NegsApp, event: crate::pinch::Pinch) -> bool {
     if event.ended {
         if app.canvas.pinching {
@@ -1583,7 +1585,7 @@ pub fn render_canvas(
     app.canvas.cover = if app.canvas.image_only {
         None
     } else {
-        app.tray.cover_width(&app.model, canvas_w)
+        app.tray.cover_width(&app.model, canvas_w).or(app.lens_view.cover_width(&app.model, canvas_w))
     };
     app.canvas.step_cover(window, comparing);
     let cover_inset = app.canvas.cover_inset;
@@ -1978,7 +1980,7 @@ pub fn render_canvas(
                     this.canvas.cover = if this.canvas.image_only {
                         None
                     } else {
-                        this.tray.cover_width(&this.model, canvas_w)
+                        this.tray.cover_width(&this.model, canvas_w).or(this.lens_view.cover_width(&this.model, canvas_w))
                     };
                     if this.canvas.cover_tick.is_none() && (this.canvas.cover_inset_goal(false) - this.canvas.cover_inset).abs() > 0.01 {
                         window.request_animation_frame();
@@ -2045,12 +2047,13 @@ pub fn render_canvas(
                     } else {
                         (None, None)
                     };
+                    let film_seed = this.model.source.as_deref().map(spektrafilm_io::film120::seed_from_path).unwrap_or(0);
                     let frame = frame_border.and_then(|b| {
                         let target = (
                             ((doc_w as f64 * effective_zoom).round() as u32).max(1),
                             ((doc_h as f64 * effective_zoom).round() as u32).max(1),
                         );
-                        resolve_frame(&mut this.canvas, b, &film, (oriented_w, oriented_h), target, data_dir.clone(), in_motion, &profile, cx)
+                        resolve_frame(&mut this.canvas, b, &film, film_seed, (oriented_w, oriented_h), target, data_dir.clone(), in_motion, &profile, cx)
                     });
                     if frame_border.is_none() && (this.canvas.frame.cached.is_some() || this.canvas.frame.in_flight.is_some()) {
                         let mut drops = std::mem::take(&mut this.canvas.pending_drops);
@@ -2071,10 +2074,10 @@ pub fn render_canvas(
                     && let Some(light) = sheet::light_table::light(scene.ink.sheet, light_edge)
                 {
                     use sheet::light_table::{BLUR, CORNER_RADIUS, SPREAD};
-                    window.paint_shadows(
+                    window.paint_drop_shadows(
                         print::bounds(print),
                         Corners::all(px(CORNER_RADIUS as f32)),
-                        &[BoxShadow { color: hex(light), offset: point(px(0.0), px(0.0)), blur_radius: px(BLUR as f32), spread_radius: px(SPREAD as f32) }],
+                        &[BoxShadow { color: hex(light), offset: point(px(0.0), px(0.0)), blur_radius: px(BLUR as f32), spread_radius: px(SPREAD as f32), inset: false }],
                     );
                 }
 
@@ -2123,6 +2126,7 @@ pub fn render_canvas(
                                     );
                                     let _ = window.paint_image(
                                         b,
+                                        b,
                                         Corners::default(),
                                         d.image.clone(),
                                         0,
@@ -2153,6 +2157,7 @@ pub fn render_canvas(
                                     );
                                     let _ = window.paint_image(
                                         b,
+                                        b,
                                         Corners::default(),
                                         d.image.clone(),
                                         0,
@@ -2173,6 +2178,7 @@ pub fn render_canvas(
                                                 sf_f64,
                                             );
                                             let _ = window.paint_image(
+                                                wb,
                                                 wb,
                                                 Corners::default(),
                                                 w.image.clone(),
@@ -2196,6 +2202,7 @@ pub fn render_canvas(
                                     );
                                     let _ = window.paint_image(
                                         b,
+                                        b,
                                         Corners::default(),
                                         d.image.clone(),
                                         0,
@@ -2216,6 +2223,7 @@ pub fn render_canvas(
                                 sf_f64,
                             );
                             let _ = window.paint_image(
+                                b,
                                 b,
                                 Corners::default(),
                                 w.image.clone(),
@@ -2294,7 +2302,7 @@ pub fn render_canvas(
                             Some(frame.size),
                             sf_f64,
                         );
-                        let _ = window.paint_image(b, Corners::default(), frame.image.clone(), 0, false);
+                        let _ = window.paint_image(b, b, Corners::default(), frame.image.clone(), 0, false);
                     }
                     // Couldn't develop: the last develop all but gone under
                     // the sheet (SwiftUI greys it at 0.12).
@@ -2349,7 +2357,7 @@ pub fn render_canvas(
             this.canvas.dropping = false;
             this.open_dropped_paths(paths.paths(), cx);
         }))
-        .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
             if this.model.cropping() {
                 return;
             }
@@ -2548,7 +2556,7 @@ fn develop_tag(title: impl Into<gpui::SharedString>, theme: &crate::theme_gpui::
         .bg(hex_alpha(theme.tokens.hex.bg, 0.78))
         .border_1()
         .border_color(theme.paper.opacity(0.08))
-        .shadow(vec![BoxShadow { color: gpui::black().opacity(0.4 * theme.tokens.shadow_strength()), offset: point(px(0.0), px(4.0)), blur_radius: px(8.0), spread_radius: px(0.0) }])
+        .shadow(vec![BoxShadow { color: gpui::black().opacity(0.4 * theme.tokens.shadow_strength()), offset: point(px(0.0), px(4.0)), blur_radius: px(8.0), spread_radius: px(0.0), inset: false }])
         .child(div().font(font).text_size(px(size_)).text_color(theme.paper).whitespace_nowrap().child(title.into()))
         .child(line)
 }
@@ -2888,7 +2896,7 @@ fn render_compare(app: &mut NegsApp, ink: SheetInk, cover_inset: f64, cx: &mut C
                 this.canvas.cover = if this.canvas.image_only {
                     None
                 } else {
-                    this.tray.cover_width(&this.model, canvas_w)
+                    this.tray.cover_width(&this.model, canvas_w).or(this.lens_view.cover_width(&this.model, canvas_w))
                 };
                 if this.canvas.cover_tick.is_none()
                     && (this.canvas.cover_inset_goal(true) - this.canvas.cover_inset).abs() > 0.01

@@ -15,8 +15,10 @@ The same spectral integration the original Python project does (RGB → film dye
 
 ## Build
 
-Requires Rust stable (≥ 1.89) and the standard system toolchain. macOS packaging
-also requires Python 3.11+; set `PYTHON=/path/to/python3` if needed.
+Requires Rust 1.100.0, which `rustup` takes from `rust-toolchain.toml` (without
+rustup: the app needs 1.100, the engine alone 1.89), and the standard system
+toolchain. macOS packaging also requires Python 3.11+; set
+`PYTHON=/path/to/python3` if needed.
 
 ```bash
 git clone <this-repo> && cd negs
@@ -56,14 +58,17 @@ that needs to inspect local variables.
 With builds stopped, preview or remove disposable outputs in the current checkout:
 
 ```bash
-python3 scripts/cleanup_storage.py                 # dry run
-python3 scripts/cleanup_storage.py --apply         # incremental cache, old study TIFFs, packaging scratch
-python3 scripts/cleanup_storage.py --debug --apply # also remove the complete development build
+python3 scripts/cleanup_storage.py                                  # dry run
+python3 scripts/cleanup_storage.py --apply                          # incremental caches (all workspaces), old study TIFFs, packaging scratch
+python3 scripts/cleanup_storage.py --apply --sweep 7 --worktrees    # also sweep stale Cargo artifacts and remove clean merged .claude/worktrees/*
+python3 scripts/cleanup_storage.py --debug --apply                  # also remove complete development builds
 ```
 
-The cleanup keeps RAW inputs, source snapshots, scripts, logs, measurement JSON,
-release packages, and all other worktrees. It does not delete the whole `target/`
-directory: that also contains experiment inputs and handoff material. macOS
+The cleanup covers all Cargo workspaces (`target/`, `app/target/`,
+`crates/negs-app/target/`, `crates/negs-sheet/target/`) and keeps RAW inputs,
+source snapshots, scripts, logs, measurement JSON, release packages, and dirty
+or unmerged worktrees. It does not delete whole `target/` directories: root
+`target/` also contains experiment inputs and handoff material. macOS
 packaging removes its temporary app copies on exit and saves the audit report in
 `dist/negs-macos/package-report.json` (or the configured `DIST_DIR`).
 

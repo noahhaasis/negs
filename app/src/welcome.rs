@@ -1,12 +1,13 @@
 //! The first-run welcome card (ticket 56, canvas R32 artboard A): theme,
-//! sheet and the two optional film families, shown once to everyone, new
+//! sheet, whether new photographs start with a film (round 42, option B)
+//! and the two optional film families, shown once to everyone, new
 //! users and people updating alike (`Preferences::welcome_seen`). Each
 //! control applies at once through the setters Settings uses, so the window
 //! behind the card is the preview and closing has nothing left to commit.
 //! Closing it any way (Start developing, Return, Esc, quitting) marks it seen.
 //!
 //! It lies over the window below the title band, which dims, 620 wide; on a
-//! short window its three sections scroll between the fixed header and
+//! short window its four sections scroll between the fixed header and
 //! footer. Alerts asked meanwhile wait until it closes.
 //!
 //! "See all N ›" under each film family opens the film list (artboard A2):
@@ -36,6 +37,8 @@ enum Group {
     Themes,
     /// The eight sheets: one stop, ← →.
     Sheets,
+    /// New photographs on a film or without: one stop, ← →.
+    NewPhotos,
     NegsBuilt,
     /// "See all N ›" under the Negs-built films.
     NegsList,
@@ -51,9 +54,10 @@ enum Group {
 }
 
 impl Group {
-    const ALL: [Group; 10] = [
+    const ALL: [Group; 11] = [
         Group::Themes,
         Group::Sheets,
+        Group::NewPhotos,
         Group::NegsBuilt,
         Group::NegsList,
         Group::Fotufilm,
@@ -144,7 +148,7 @@ pub fn close(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) 
         return;
     }
     app.model.welcome_closed();
-    window.focus(&app.focus_handle);
+    window.focus(&app.focus_handle, cx);
     cx.notify();
 }
 
@@ -181,9 +185,9 @@ pub fn close_on_quit(app: &mut NegsApp) {
 
 /// Any press: the focus box goes, and a control that had the keys gives
 /// them back to the card.
-pub fn mouse_down(app: &NegsApp, window: &mut Window) {
+pub fn mouse_down(app: &NegsApp, window: &mut Window, cx: &mut gpui::App) {
     if let Some(w) = &app.welcome {
-        w.ring.mouse_down(&w.focus, window);
+        w.ring.mouse_down(&w.focus, window, cx);
     }
 }
 
@@ -210,7 +214,7 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
         ("up" | "down", Some(Group::ListBody)) => {
             w.ring.mark_keyboard();
             let offset = w.list_scroll.offset();
-            let max = f32::from(w.list_scroll.max_offset().height);
+            let max = f32::from(w.list_scroll.max_offset().y);
             let y = (f32::from(offset.y) + if k == "down" { -LIST_STEP } else { LIST_STEP }).clamp(-max, 0.0);
             w.list_scroll.set_offset(gpui::point(offset.x, px(y)));
         }
@@ -263,6 +267,7 @@ fn step(app: &mut NegsApp, group: Group, by: isize, window: &mut Window, cx: &mu
                 app.choose_sheet(to, cx);
             }
         }
+        Group::NewPhotos => set_without_film(app, by > 0, cx),
         Group::Fotufilm => {
             let current = app.model.fotufilm_films();
             let at = FotufilmFilms::ALL.iter().position(|f| *f == current).unwrap_or(0);
@@ -286,6 +291,14 @@ fn set_negs_built(app: &mut NegsApp, on: bool, cx: &mut Context<NegsApp>) {
     cx.notify();
 }
 
+fn set_without_film(app: &mut NegsApp, without: bool, cx: &mut Context<NegsApp>) {
+    if app.model.new_photos_without_film() != without {
+        app.model.set_new_photos_without_film(without);
+        app.after_model_update(cx);
+        cx.notify();
+    }
+}
+
 fn set_fotufilm(app: &mut NegsApp, films: FotufilmFilms, cx: &mut Context<NegsApp>) {
     app.model.set_fotufilm_films(films);
     app.after_model_update(cx);
@@ -301,7 +314,7 @@ fn first_sentence(text: &str) -> &str {
 pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
     let w = app.welcome.as_mut()?;
     if std::mem::take(&mut w.focus_pending) {
-        window.focus(&w.focus);
+        window.focus(&w.focus, cx);
     }
     let w = app.welcome.as_ref()?;
     w.ring.begin_frame();
@@ -325,7 +338,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
                 .text_size(px(sub_size))
                 .line_height(px(sub_size * 1.35))
                 .text_color(theme.dim)
-                .child("Three choices before you start. Each one lives in Settings afterwards."),
+                .child("Four choices before you start. Each one lives in Settings afterwards."),
         );
 
     let middle = div()
@@ -338,6 +351,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         .flex_col()
         .child(themes_section(app, &w.ring, window, cx))
         .child(sheets_section(app, &w.ring, window, cx))
+        .child(new_photos_section(app, &w.ring, window, cx))
         .child(films_section(app, &w.ring, window, cx));
 
     // The list beside the card when both fit, else in its place.
@@ -375,8 +389,8 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         .flex()
         .rounded(corner)
         .shadow(vec![
-            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.7 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(18.0)), blur_radius: px(50.0), spread_radius: px(0.0) },
-            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.5 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(3.0)), blur_radius: px(10.0), spread_radius: px(0.0) },
+            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.7 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(18.0)), blur_radius: px(50.0), spread_radius: px(0.0), inset: false },
+            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.5 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(3.0)), blur_radius: px(10.0), spread_radius: px(0.0), inset: false },
         ])
         .text_color(theme.label)
         .font_family(theme.ui_family.clone())
@@ -388,7 +402,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
     });
 
     // A focused control not drawn now gives the keys back to the card.
-    w.ring.settle(&w.focus, window);
+    w.ring.settle(&w.focus, window, cx);
     Some(
         div()
             .id("welcome-cover")
@@ -408,7 +422,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
             // It takes the clicks meant for what's under it.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(pair)
             .into_any_element(),
     )
@@ -537,6 +551,51 @@ fn sheets_section(app: &NegsApp, ring: &Ring, window: &Window, cx: &mut Context<
     section(section_head("Sheet", "The colour behind your photograph. A grey is fairer for judging.", theme, window), row).into_any_element()
 }
 
+/// One of a segmented control's choices.
+fn segment(id: SharedString, title: impl Into<SharedString>, on: bool, theme: &GpuiTheme) -> gpui::Stateful<gpui::Div> {
+    let hover = theme.subtle_hover;
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(5.0))
+        .font(theme.ui_font(gpui::FontWeight::NORMAL))
+        .text_size(px(12.0))
+        .line_height(px(15.0))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .when(on, |d| d.bg(theme.fill).text_color(theme.on_fill))
+        .when(!on, |d| d.text_color(theme.label).hover(move |s| s.bg(hover)))
+        .child(title.into())
+}
+
+fn segments(theme: &GpuiTheme) -> gpui::Div {
+    div().flex().rounded(px(6.0)).border_1().border_color(theme.track).overflow_hidden()
+}
+
+/// What the choice for new photographs means, in a line or two.
+fn new_photos_text(without: bool) -> &'static str {
+    if without {
+        "The camera’s own picture. Folders are ready at once; crop and sliders wait for a film."
+    } else {
+        "A print straight away. A big folder develops in the background for a few minutes."
+    }
+}
+
+/// On the new-photograph film, or without one until it's chosen.
+fn new_photos_section(app: &NegsApp, ring: &Ring, window: &Window, cx: &mut Context<NegsApp>) -> AnyElement {
+    let theme = &app.theme;
+    let without = app.model.new_photos_without_film();
+    let film = app.model.new_photo_stocks().0;
+    // Before the catalog arrives the film has no name yet.
+    let on_film = app.model.stocks.iter().find(|s| !s.paper && s.id == film).map_or_else(|| "On a film".to_string(), |s| format!("On {}", s.name));
+    let control = segments(theme)
+        .child(segment("welcome-new-on-film".into(), on_film, !without, theme).on_click(cx.listener(|app, _, _w, cx| set_without_film(app, false, cx))))
+        .child(segment("welcome-new-without".into(), "Without a film", without, theme).on_click(cx.listener(|app, _, _w, cx| set_without_film(app, true, cx))));
+    let control = ring.look(Group::NewPhotos.stop(), None, theme.paper, window, cx).wrap(control);
+    let row = div().pt(px(12.0)).child(film_row("Open them", new_photos_text(without).into(), None, control, theme));
+    section(section_head("New photographs", "You can change the film and paper later in Settings.", theme, window), row).into_any_element()
+}
+
 /// A film family's row: its title, description and the link to its list,
 /// the control at the right.
 fn film_row(title: &'static str, text: String, link: Option<AnyElement>, control: AnyElement, theme: &GpuiTheme) -> gpui::Div {
@@ -573,23 +632,10 @@ fn films_section(app: &NegsApp, ring: &Ring, window: &Window, cx: &mut Context<N
     // Stops go in the order they're drawn: each link after its family's control.
     let negs_link = list_link(app, ring, FilmFamily::NegsBuilt, window, cx);
     let chosen = app.model.fotufilm_films();
-    let mut segments = div().flex().rounded(px(6.0)).border_1().border_color(theme.track).overflow_hidden();
+    let mut segments = segments(theme);
     for films in FotufilmFilms::ALL {
-        let on = films == chosen;
-        let hover = theme.subtle_hover;
         segments = segments.child(
-            div()
-                .id(SharedString::from(format!("welcome-fotufilm-{}", films.key())))
-                .px(px(10.0))
-                .py(px(5.0))
-                .font(theme.ui_font(gpui::FontWeight::NORMAL))
-                .text_size(px(12.0))
-                .line_height(px(15.0))
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .when(on, |d| d.bg(theme.fill).text_color(theme.on_fill))
-                .when(!on, |d| d.text_color(theme.label).hover(move |s| s.bg(hover)))
-                .child(films.title())
+            segment(format!("welcome-fotufilm-{}", films.key()).into(), films.title(), films == chosen, theme)
                 .on_click(cx.listener(move |app, _, _w, cx| set_fotufilm(app, films, cx))),
         );
     }
@@ -747,7 +793,7 @@ fn list_drawer(app: &NegsApp, w: &Welcome, family: FilmFamily, alone: bool, wind
         // Beside the card, no height of its own: the card sets the list's,
         // and this takes what's left. Alone, as tall as the window lets it.
         .when(!alone, |d| d.h(px(0.0)))
-        .flex_grow()
+        .flex_grow(1.0)
         .min_h_0()
         .when(body_boxed, |d| d.child(crate::focus::focus_box(theme.paper, -4.0, -4.0)));
 
@@ -822,7 +868,7 @@ fn render_switch(on: bool, theme: &GpuiTheme) -> gpui::Div {
                 .h(px(18.0))
                 .rounded_full()
                 .bg(knob)
-                .shadow(vec![gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.35), offset: gpui::point(px(0.0), px(1.0)), blur_radius: px(2.0), spread_radius: px(0.0) }]),
+                .shadow(vec![gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.35), offset: gpui::point(px(0.0), px(1.0)), blur_radius: px(2.0), spread_radius: px(0.0), inset: false }]),
         )
 }
 

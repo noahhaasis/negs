@@ -416,7 +416,7 @@ pub(crate) fn tracked_caps(
                     &[run],
                     None,
                 );
-                let _ = shaped.paint(point(px(x), y), px(height), window, cx);
+                let _ = shaped.paint(point(px(x), y), px(height), gpui::TextAlign::Left, None, window, cx);
                 x += widths[i] + tracking;
             }
             if skipped {
@@ -970,6 +970,86 @@ pub fn render_note_row(row: &RowView, theme: &GpuiTheme) -> impl IntoElement {
         .line_height(px(16.5))
         .text_color(color)
         .child(row.hint.clone())
+}
+
+/// Prep › Lens's row (`Kind::Lens`): the lens's name, or the words that ask
+/// for it. All of it opens the list.
+pub fn render_lens_row<V: 'static>(
+    row: &RowView,
+    open: bool,
+    theme: &GpuiTheme,
+    window: &Window,
+    cx: &mut Context<V>,
+    on_press: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    let named = !row.value.is_empty();
+    let font = theme.serif_spec(scale::VALUE, 400.0, !named);
+    let value = if named { row.value.clone() } else { "Choose\u{2026}".into() };
+    let label = theme.label;
+    let color = if !row.enabled { theme.dim } else if open || row.changed { theme.paper } else { theme.label };
+    div()
+        .id(SharedString::from(format!("lens-row-{}", row.id)))
+        .w_full()
+        .h(px(ROW_HEIGHT + 4.0))
+        .px(px(GUTTER))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(14.0))
+        .when_some(row.help.clone(), |el, help| el.tooltip(crate::tooltip::tip(help.to_string(), theme)))
+        .when(row.enabled, |el| el.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| on_press(this, window, cx))))
+        .child(
+            div()
+                .flex_shrink_0()
+                .font(theme.ui_font(FontWeight::NORMAL))
+                .text_size(px(scale::ROW_LABEL))
+                .text_color(if row.changed { theme.paper } else { label })
+                .child(SharedString::from(row.title.clone())),
+        )
+        .child(render_row_value(value, font, color, row.changed, theme, window))
+}
+
+/// A note that ends in words that do something (`Kind::LensNote`).
+pub fn render_link_note_row<V: 'static>(
+    row: &RowView,
+    theme: &GpuiTheme,
+    cx: &mut Context<V>,
+    on_press: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    wrap: crate::focus::WrapPart<'_>,
+) -> impl IntoElement {
+    let (font, size) = theme.serif_spec(scale::HINT, 400.0, true);
+    let paper = theme.paper;
+    let link = (!row.title.is_empty()).then(|| {
+        wrap(
+            0,
+            div()
+                .id(SharedString::from(format!("note-link-{}", row.id)))
+                .cursor_pointer()
+                .text_color(theme.label)
+                .underline()
+                .hover(move |s| s.text_color(paper))
+                .on_click(cx.listener(move |this, _, window, cx| on_press(this, window, cx)))
+                .child(SharedString::from(row.title.clone()))
+                .into_any_element(),
+        )
+    });
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .px(px(GUTTER))
+        .pt(px(2.0))
+        .pb(px(7.0))
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(2.0))
+        .font(font)
+        .text_size(px(size))
+        .line_height(px(16.5))
+        .text_color(theme.dim)
+        .child(div().w_full().child(row.hint.clone()))
+        .children(link)
 }
 
 /// Renders a right-aligned row of negative/prep capsule action buttons (`Kind::Actions`, `L24`).

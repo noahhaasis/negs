@@ -411,6 +411,7 @@ impl Model {
         library.set_order(self.prefs.library.order());
         library.set_defaults(self.library_defaults(&library));
         self.shelf.library = Some(library);
+        self.read_lens_names();
         self.shelf.selection = Selection::default();
         self.shelf.generation += 1;
         // The last folder's library steps went with it.
@@ -432,21 +433,23 @@ impl Model {
 
     /// What the library measures edits from: the catalog's defaults, films
     /// and papers, and Settings › New photographs.
-    fn library_defaults(&self, library: &Library) -> negs_library::EditDefaults {
+    pub(super) fn library_defaults(&self, library: &Library) -> negs_library::EditDefaults {
         let library_prefs = &self.prefs.library;
         let base = negs_library::EditDefaults {
             table_film: library.defaults().table_film.clone(),
             table_paper: library.defaults().table_paper.clone(),
             ..library.defaults().clone()
         };
-        map::edit_defaults(
+        let defaults = map::edit_defaults(
             &base,
             &self.defaults,
             &self.nullable_paths,
             &self.stocks,
             (library_prefs.new_photo_film.as_deref(), library_prefs.new_photo_paper.as_deref()),
+            library_prefs.new_photos_without_film,
             self.prefs.match_new_photos,
-        )
+        );
+        negs_library::EditDefaults { lenses: super::lens::for_library(&self.prefs.lenses), ..defaults }
     }
 
     /// The catalog changed (it arrived, or the helper's differed from the
@@ -509,6 +512,7 @@ impl Model {
         self.brightness_failure = None;
         self.custom_film_format = false;
         self.replace_state(next);
+        self.compare_lens_with_remembered();
         map::drop_editor_steps(&mut self.undo.undo);
         map::drop_editor_steps(&mut self.undo.redo);
         self.mark(dirty::CHROME | dirty::STRUCTURE | dirty::INSPECTOR);
@@ -529,7 +533,9 @@ impl Model {
         }
         // While the tray is open the stocks tried aren't edits yet: the
         // sidecar keeps the edit from before it until one is kept (`end_tray`).
-        let mut state = self.previews.tray.as_ref().map_or_else(|| self.state.clone(), |t| t.before.clone());
+        // So are the lenses tried.
+        let before = self.previews.tray.as_ref().map(|t| &t.before).or(self.lens.list.as_ref().map(|l| &l.before));
+        let mut state = before.unwrap_or(&self.state).clone();
         if let Some(session) = &self.crop_session {
             session.put(&mut state);
         }
@@ -623,6 +629,7 @@ impl Model {
         let library = self.shelf.library.as_mut().expect("library");
         let (_, outcome) = library.refresh(interacting);
         self.read_dates();
+        self.read_lens_names();
         self.library_outcome(outcome, None);
         self.prune_selection();
         self.mark(dirty::STRIP);
@@ -716,6 +723,7 @@ impl Model {
         self.source = None;
         self.image = None;
         self.placeholder = None;
+        self.camera_picture = None;
         self.original = None;
         self.original_cache = None;
         self.original_loading = false;
@@ -727,7 +735,11 @@ impl Model {
         self.interaction_start = None;
         self.render_failed = false;
         self.develop_error = None;
-        self.source_generation += 1;
+        self.next_generation();
+        self.placeholder_exact = false;
+        self.screen_key = None;
+        self.develop_hold = None;
+        self.late_placeholder = None;
         map::drop_editor_steps(&mut self.undo.undo);
         map::drop_editor_steps(&mut self.undo.redo);
         self.status.clear();
@@ -837,6 +849,7 @@ impl Model {
         if next >= 0 && (next as usize) < order.len() {
             let item = order[next as usize].clone();
             self.shelf.selection.select(&item);
+            self.ahead.direction = by.signum();
             self.open_item(item);
         }
     }
@@ -1115,23 +1128,46 @@ impl Model {
         let (old_film, old_paper) = self.new_photo_stocks();
         let choice = crate::state::EditState { film: old_film, paper: old_paper, ..Default::default() };
         let chosen = crate::state::choosing(&choice, film, false, self.prefs.keep_paper, &self.stocks);
-        self.set_new_photo_stocks(chosen.film, chosen.paper);
+        self.set_new_photo_stocks(chosen.film, chosen.paper, false);
     }
 
     pub fn set_new_photo_paper(&mut self, paper: &str) {
         let (film, _) = self.new_photo_stocks();
-        self.set_new_photo_stocks(film, paper.to_string());
+        self.set_new_photo_stocks(film, paper.to_string(), self.new_photos_without_film());
+    }
+
+    /// Settings › New photographs › Film is None: a photograph has no film
+    /// until one is chosen.
+    pub fn new_photos_without_film(&self) -> bool {
+        self.prefs.library.new_photos_without_film
+    }
+
+    /// Film: None, or back to the film it was before.
+    pub fn set_new_photos_without_film(&mut self, without: bool) {
+        let (film, paper) = self.new_photo_stocks();
+        self.set_new_photo_stocks(film, paper, without);
+    }
+
+    /// `item` has a film: chosen, or a new photograph's. One without is
+    /// neither developed nor exported.
+    pub fn has_film(&self, item: &Item) -> bool {
+        if self.library_item().as_ref() == Some(item) {
+            return !self.state.undeveloped;
+        }
+        !self.new_photos_without_film() || self.shelf.library.as_ref().is_some_and(|l| l.look(item).is_some())
     }
 
     /// Keeps the choice under the Mac's keys. The library measures from it,
     /// and an open photograph without edits of its own follows it, without
     /// an undo step and without writing anything (`followNewPhotoStocks`).
-    fn set_new_photo_stocks(&mut self, film: String, paper: String) {
-        if self.new_photo_stocks() == (film.clone(), paper.clone()) && self.prefs.library.new_photo_film.is_some() {
+    fn set_new_photo_stocks(&mut self, film: String, paper: String, without: bool) {
+        let same = self.new_photo_stocks() == (film.clone(), paper.clone()) && without == self.new_photos_without_film();
+        if same && self.prefs.library.new_photo_film.is_some() {
             return;
         }
         self.prefs.library.new_photo_film = Some(film);
         self.prefs.library.new_photo_paper = Some(paper);
+        self.prefs.library.new_photos_without_film = without;
         self.prefs.save();
         if self.shelf.library.is_none() {
             return;

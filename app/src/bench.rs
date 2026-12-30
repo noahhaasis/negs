@@ -24,6 +24,15 @@
 //! numbers: long syncs and a busy idle UI thread are what made the window
 //! sluggish and the CPU busy when nothing happened.
 //!
+//! `NEGS_BENCH_TOUR=scroll` opens the grid at the photograph given and
+//! scrolls up from it and back down, slowly, fast and flung. Per phase it
+//! counts the frames with a photograph on screen that had no picture yet
+//! (`blank_frames`), the most at once, and the pictures that went again
+//! after they'd been shown (`lost`): a folder on a slow card showed whole
+//! rows of blanks. Nothing is marked or edited. `scroll-long` goes up and
+//! down the whole folder four times; `scroll-early` starts as soon as the
+//! folder's open.
+//!
 //! `NEGS_BENCH_TOUR=print` instead walks the photograph view for its
 //! pictures (no timings): the print on its sheet in three themes, a black
 //! border on a black sheet (the light table), cropping and straightening,
@@ -43,6 +52,15 @@
 //!
 //! `NEGS_BENCH_TOUR=order` puts the grid by date and back with its
 //! sentence's order menu, noting the photographs' order after each.
+//!
+//! `NEGS_BENCH_TOUR=lens` walks Prep › Lens on a folder of four RAWs: two made
+//! with a lens the database doesn't have, one that names none, and one it has.
+//! What the rows say and what is remembered goes to the notes.
+//!
+//! `NEGS_BENCH_TOUR=browse` steps through the photographs with the arrow keys:
+//! looked at for a while, quickly, back again, and with the key held down
+//! (issue #40). What each step showed and when is in the render trace
+//! (`NEGS_RENDER_TRACE`; `scripts/browse_bench.py` runs and reads it).
 //!
 //! `NEGS_BENCH_SHOTS=<dir>`: at named moments (the strip, the grid with
 //! its marks and selection, filtered, halfway through an opening and a
@@ -86,6 +104,8 @@ enum Step {
     Theme(ThemeName),
     /// Flings the open grid for `secs`, measured as `phase`.
     GridFling(f64, &'static str),
+    /// Scrolls the open grid by DIP/s (up is negative) for `secs`, as `phase`.
+    GridScroll(f64, f64, &'static str),
     /// No frames asked for `secs`: the UI thread's own work, as `phase`.
     Idle(f64, &'static str),
     /// Frames measured as `phase` from here (None stops).
@@ -143,6 +163,10 @@ enum Step {
     StockMenu(bool),
     /// The film (false) or paper (true) tray opened, or closed (None).
     Tray(Option<bool>),
+    /// The lens list opened, or closed keeping (true) what is tried.
+    LensList(Option<bool>),
+    /// Notes the lens picked, those remembered, and what Prep › Lens says.
+    LensNote(&'static str),
     /// A lab scanner chosen (`Some`), or printing again on the paper before it.
     Scanner(Option<&'static str>),
     /// The inspector on this tab.
@@ -186,6 +210,8 @@ enum Step {
     Negative,
     /// The status bar's Original, pressed or let go.
     HoldOriginal(bool),
+    /// Marks a phase in the render trace.
+    Trace(&'static str),
     Write,
 }
 
@@ -226,6 +252,8 @@ pub struct Bench {
     window: Option<(&'static str, Instant, Option<f64>)>,
     /// Per phase: seconds, the UI thread's CPU seconds, syncs.
     windows: BTreeMap<&'static str, (f64, Option<f64>, Vec<Sync>)>,
+    /// Per phase: what the grid's frames showed.
+    blanks: BTreeMap<&'static str, Blanks>,
     /// The load average as the bench began.
     load_before: Option<f64>,
 }
@@ -256,6 +284,49 @@ pub fn note_sync(wall: f64, cpu: f64) {
         if let Some(syncs) = s.borrow_mut().as_mut() {
             syncs.push(Sync { wall, cpu });
         }
+    });
+}
+
+/// What the grid's frames showed while a phase was counted.
+#[derive(Default)]
+struct Blanks {
+    frames: u64,
+    blank_frames: u64,
+    cells: u64,
+    blank_cells: u64,
+    /// Those showing the camera's small thumbnail meanwhile.
+    small_cells: u64,
+    most: usize,
+    lost: u64,
+    /// The photographs on screen last frame that had a picture.
+    pictured: std::collections::HashSet<usize>,
+}
+
+thread_local! {
+    static BLANKS: std::cell::RefCell<Option<Blanks>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A grid frame: each photograph on screen and its picture's long side, if it has one.
+pub fn note_pictures(cells: impl Iterator<Item = (usize, Option<u32>)>) {
+    BLANKS.with(|b| {
+        let mut b = b.borrow_mut();
+        let Some(b) = b.as_mut() else { return };
+        let (mut blank, mut pictured) = (0, std::collections::HashSet::new());
+        for (index, has) in cells {
+            b.cells += 1;
+            if let Some(pixels) = has {
+                b.small_cells += u64::from(pixels <= 320);
+                pictured.insert(index);
+            } else {
+                blank += 1;
+                b.lost += u64::from(b.pictured.contains(&index));
+            }
+        }
+        b.frames += 1;
+        b.blank_frames += u64::from(blank > 0);
+        b.blank_cells += blank as u64;
+        b.most = b.most.max(blank);
+        b.pictured = pictured;
     });
 }
 
@@ -328,6 +399,15 @@ fn send(window: &mut Window, cx: &mut Context<NegsApp>, events: Vec<gpui::Platfo
             window.dispatch_event(event, cx);
         }
     });
+}
+
+fn is_lens_row(kind: negs_app::inspector_view::Kind) -> bool {
+    use negs_app::inspector_view::{Kind, schema::LENS_AMOUNTS};
+    match kind {
+        Kind::Lens | Kind::LensNote | Kind::LensAperture | Kind::LensFocal => true,
+        Kind::Slider(a) => LENS_AMOUNTS.iter().any(|l| l.path() == a.path()),
+        _ => false,
+    }
 }
 
 impl Bench {
@@ -585,6 +665,23 @@ impl Bench {
             }
             return Some(Bench::with_steps(out, shots, steps));
         }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "lens") {
+            // Prep › Lens on the open RAW: its rows, the list, a lens tried
+            // with the keys, a search, one kept, and the next photograph's.
+            use negs_app::edits::Tab as T;
+            let mut steps = vec![WaitLoaded, WaitDeveloped, InspectorTab(T::Prep), Hold(500), LensNote("lens-rows"), Shot("lens-rows")];
+            steps.extend([LensList(None), Hold(1500), LensNote("lens-list"), Shot("lens-list")]);
+            steps.extend(["down", "down"].map(Press));
+            steps.extend([WaitDeveloped, Hold(400), LensNote("lens-tried"), Shot("lens-tried")]);
+            steps.extend(["a", "r", "t"].map(Press));
+            steps.extend([Hold(400), LensNote("lens-search"), Shot("lens-search")]);
+            steps.extend(["down", "enter"].map(Press));
+            steps.extend([WaitDeveloped, Hold(400), LensNote("lens-kept"), Shot("lens-kept"), Num(negs_app::model::lens::VIGNETTING, 50.0), WaitDeveloped, Hold(300), LensNote("lens-half"), Shot("lens-half"), SaveLibrary]);
+            steps.extend([OpenItem(1), WaitDeveloped, Hold(400), LensNote("lens-next"), Shot("lens-next")]);
+            // One without its lens's name, and one with a lens of its own.
+            steps.extend([OpenItem(2), WaitDeveloped, Hold(400), LensNote("lens-nameless"), Shot("lens-nameless"), OpenItem(3), WaitDeveloped, Hold(400), LensNote("lens-own"), Shot("lens-own"), Write]);
+            return Some(Bench::with_steps(out, shots, steps));
+        }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "settings") {
             // Settings' four pages, two themes on Look, and (off the Mac)
             // the in-window menu bar's Photo › Rating open.
@@ -650,6 +747,27 @@ impl Bench {
             }
             return Some(Bench::with_steps(out, shots, steps));
         }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "browse") {
+            let mut steps = vec![WaitLoaded, WaitDeveloped, WaitThumbs(15.0), Trace("dwell")];
+            for _ in 0..4 {
+                steps.extend([Press("right"), Hold(5000)]);
+            }
+            // Over those just looked at, then on past them.
+            steps.push(Trace("back"));
+            for _ in 0..4 {
+                steps.extend([Press("left"), Hold(700)]);
+            }
+            steps.push(Trace("quick"));
+            for _ in 0..8 {
+                steps.extend([Press("right"), Hold(700)]);
+            }
+            steps.extend([WaitDeveloped, Hold(1500), Trace("held")]);
+            for _ in 0..16 {
+                steps.extend([Press("right"), Hold(40)]);
+            }
+            steps.extend([WaitDeveloped, Hold(2500), Trace("end"), Write]);
+            return Some(Bench::with_steps(out, shots, steps));
+        }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "large") {
             // Nothing waits for thumbnails: the point is how the window does
             // while they're coming. Nothing is marked either.
@@ -663,6 +781,39 @@ impl Bench {
                 steps.extend([OpenItem(n), WaitDeveloped]);
             }
             steps.extend([Measure(None), Idle(10.0, "large_idle_after"), Write]);
+            return Some(Bench::with_steps(out, shots, steps));
+        }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "scroll-early") {
+            // At once, while the folder's headers are still being read.
+            let mut steps = vec![WaitLoaded, OpenGrid(None), WaitFlight];
+            for (speed, secs, phase) in [(-3000.0, 2.0, "early_up"), (-6000.0, 1.0, "early_fling"), (6000.0, 1.5, "early_down")] {
+                steps.extend([GridScroll(speed, secs, phase), Hold(300)]);
+            }
+            steps.extend([Measure(Some("early_still")), Hold(3000), Measure(None), Write]);
+            return Some(Bench::with_steps(out, shots, steps));
+        }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "scroll-long") {
+            // Up and down the whole folder, for its memory from outside.
+            let mut steps = vec![WaitLoaded, WaitDeveloped, OpenGrid(None), WaitFlight, Hold(2000)];
+            for (speed, phase) in [(-5000.0, "long_1"), (5000.0, "long_2"), (-5000.0, "long_3"), (5000.0, "long_4")] {
+                steps.extend([GridScroll(speed, 8.0, phase), Hold(1500)]);
+            }
+            steps.push(Write);
+            return Some(Bench::with_steps(out, shots, steps));
+        }
+        if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "scroll") {
+            let mut steps = vec![WaitLoaded, WaitDeveloped, OpenGrid(None), WaitFlight, Hold(3000)];
+            for (speed, secs, phase) in [
+                (-600.0, 5.0, "up_slow"),
+                (-2000.0, 4.0, "up_fast"),
+                (-6000.0, 1.0, "up_fling"),
+                (2000.0, 4.0, "down_again"),
+                (6000.0, 1.0, "down_fling"),
+                (-2000.0, 4.0, "up_again"),
+            ] {
+                steps.extend([GridScroll(speed, secs, phase), Hold(1500)]);
+            }
+            steps.extend([Measure(Some("still")), Hold(3000), Measure(None), WaitThumbs(6.0), Write]);
             return Some(Bench::with_steps(out, shots, steps));
         }
         let mut steps = vec![WaitLoaded, WaitThumbs(150.0), Mark, Hold(400), Shot("strip"), StripFling(4.0, "strip"), CentreStrip, Hold(300)];
@@ -705,6 +856,7 @@ impl Bench {
             origin: 0.0,
             window: None,
             windows: BTreeMap::new(),
+            blanks: BTreeMap::new(),
             load_before: load_average(),
         }
     }
@@ -735,6 +887,7 @@ impl Bench {
     /// Ends the counted phase, if one is, and begins `phase`'s.
     fn count(&mut self, phase: Option<&'static str>) {
         let syncs = SYNCS.with(|s| s.borrow_mut().take()).unwrap_or_default();
+        let blanks = BLANKS.with(|b| b.borrow_mut().take()).unwrap_or_default();
         if let Some((name, since, cpu)) = self.window.take() {
             let entry = self.windows.entry(name).or_insert((0.0, Some(0.0), vec![]));
             entry.0 += since.elapsed().as_secs_f64();
@@ -743,9 +896,13 @@ impl Bench {
                 _ => None,
             };
             entry.2.extend(syncs);
+            if blanks.frames > 0 {
+                self.blanks.insert(name, blanks);
+            }
         }
         if let Some(name) = phase {
             SYNCS.with(|s| *s.borrow_mut() = Some(vec![]));
+            BLANKS.with(|b| *b.borrow_mut() = Some(Blanks::default()));
             self.window = Some((name, Instant::now(), thread_cpu()));
         }
     }
@@ -825,6 +982,10 @@ impl Bench {
             }
             Step::Shot(name) => {
                 let Some(dir) = self.shots.clone() else { return self.next() };
+                // Set aside by Stage Manager, the window is captured small.
+                if self.step_frames == 1 {
+                    cx.activate(true);
+                }
                 // A few frames on screen first.
                 if self.step_frames == 4 {
                     let _ = std::fs::write(dir.join(format!("{name}.ready")), b"");
@@ -939,6 +1100,19 @@ impl Bench {
                 let t = in_step.as_secs_f64();
                 let max = (app.grid.layout.height - app.grid.viewport()).max(0.0);
                 app.grid.set_scroll(flung(t, max));
+                grid::request_now(app);
+                if t >= secs {
+                    self.measure(None);
+                    self.next();
+                }
+            }
+            Step::GridScroll(speed, secs, phase) => {
+                if self.step_frames == 1 {
+                    self.origin = app.grid.scroll;
+                    self.measure(Some(phase));
+                }
+                let t = in_step.as_secs_f64();
+                app.grid.set_scroll(self.origin + speed * t);
                 grid::request_now(app);
                 if t >= secs {
                     self.measure(None);
@@ -1100,6 +1274,10 @@ impl Bench {
                     self.next();
                 }
             }
+            Step::Trace(phase) => {
+                negs_app::trace::event("bench_phase", || serde_json::json!({"phase": phase}));
+                self.next();
+            }
             Step::OpenItem(n) => {
                 if let Some(item) = app.model.shown_items().get(n).cloned() {
                     app.model.open_item(item);
@@ -1217,6 +1395,23 @@ impl Bench {
                 cx.notify();
                 self.next();
             }
+            Step::LensNote(when) => {
+                let lens = &app.model.lens;
+                let view = crate::inspector::build_inspector_view(&app.model);
+                let rows: Vec<String> = view.rows.iter().filter(|r| r.visible && r.kind.is_some_and(is_lens_row)).map(|r| format!("{}={}{}", r.title, r.value, r.hint)).collect();
+                let list = lens.list.as_ref().map(|v| (v.at, v.query.clone(), app.model.lens_groups().iter().map(|g| (g.title.clone(), g.rows.len())).collect::<Vec<_>>()));
+                self.notes.push(format!("{when}: file {:?}, remembered {:?}, list {list:?}, rows {rows:?}", lens.file, app.model.prefs.lenses));
+                self.next();
+            }
+            Step::LensList(how) => {
+                match how {
+                    None => app.model.toggle_lens_list(),
+                    Some(keep) => app.model.end_lens_list(keep),
+                }
+                app.after_model_update(cx);
+                cx.notify();
+                self.next();
+            }
             Step::Tray(how) => {
                 match how {
                     Some(paper) => {
@@ -1303,7 +1498,7 @@ impl Bench {
                 let position = gpui::point(gpui::px(rect.mid_x() as f32), gpui::px(rect.mid_y() as f32));
                 let modifiers = gpui::Modifiers { alt: true, ..Default::default() };
                 let delta = gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy)));
-                send(window, cx, vec![gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent { position, delta, modifiers, ..Default::default() })]);
+                send(window, cx, vec![gpui::PlatformInput::Scroll(gpui::ScrollEvent { position, delta, modifiers, ..Default::default() })]);
                 self.next();
             }
             Step::Press(key) | Step::Down(key) | Step::Up(key) => {
@@ -1311,7 +1506,7 @@ impl Bench {
                     let keystroke = keystroke.with_simulated_ime();
                     let mut events = vec![];
                     if !matches!(step, Step::Up(_)) {
-                        events.push(gpui::PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: false }));
+                        events.push(gpui::PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false }));
                     }
                     if !matches!(step, Step::Down(_)) {
                         events.push(gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
@@ -1417,6 +1612,21 @@ impl Bench {
                 "syncs_per_s": syncs.len() as f64 / secs.max(1e-9),
                 "sync_ms": summary(&mut wall),
                 "sync_cpu_ms": summary(&mut on_cpu),
+            });
+            let entry = phases.entry(phase.to_string()).or_insert_with(|| serde_json::json!({}));
+            if let (Some(entry), serde_json::Value::Object(counted)) = (entry.as_object_mut(), counted) {
+                entry.extend(counted);
+            }
+        }
+        for (phase, b) in &self.blanks {
+            let counted = serde_json::json!({
+                "grid_frames": b.frames,
+                "blank_frames": b.blank_frames,
+                "blank_cells_percent": 100.0 * b.blank_cells as f64 / b.cells.max(1) as f64,
+                "small_cells_percent": 100.0 * b.small_cells as f64 / b.cells.max(1) as f64,
+                "cells_on_screen": b.cells as f64 / b.frames as f64,
+                "most_blank": b.most,
+                "lost": b.lost,
             });
             let entry = phases.entry(phase.to_string()).or_insert_with(|| serde_json::json!({}));
             if let (Some(entry), serde_json::Value::Object(counted)) = (entry.as_object_mut(), counted) {

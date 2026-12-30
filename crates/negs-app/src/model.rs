@@ -36,12 +36,17 @@ use crate::inspector_view::output::PROPHOTO_FALLBACK;
 static BRIGHTNESS_SOLVE_PANIC_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // The library: sidecars, ratings, flags and per-photograph edits.
+mod ahead;
 mod batch;
+mod camera_picture;
+mod first_view;
+pub mod lens;
 mod library;
 pub mod lightroom;
 pub mod library_map;
 mod recycle_bin;
 mod transfer;
+pub use camera_picture::NO_FILM;
 pub use library::Shelf;
 pub use library_map::{LibraryKey, LibraryPreferences, Step};
 
@@ -431,10 +436,21 @@ impl KeptDevelop {
     /// Writes it, 2560 px on its long side at most (off the UI thread),
     /// and points `loose` at it, so it still stands in after an update.
     fn save(self, key: &str, loose: Option<&str>) {
-        let store = crate::edited_store::renders();
-        if let Some(jpeg) = crate::edited_store::jpeg(&self.pixels, self.width, self.height, crate::sheet_rules::RENDER_LONG_SIDE) {
-            let _ = store.save(&crate::edited_store::render_file(jpeg, self.photo, &self.space), key, loose);
-        }
+        let _ = self.file(key, loose);
+    }
+
+    /// `save`, giving the JPEG as filed.
+    fn file(&self, key: &str, loose: Option<&str>) -> Option<Vec<u8>> {
+        let jpeg = crate::edited_store::jpeg(&self.pixels, self.width, self.height, crate::sheet_rules::RENDER_LONG_SIDE)?;
+        let file = crate::edited_store::render_file(jpeg, self.photo, &self.space);
+        let _ = crate::edited_store::renders().save(&file, key, loose);
+        Some(file)
+    }
+
+    /// It as the canvas shows it when its photograph opens.
+    fn screen(&self) -> ahead::Screen {
+        let picture = Picture::new(self.pixels.to_vec(), self.width, self.height).in_display_space(&self.space);
+        ahead::Screen { picture, size: Size::new(self.photo.0, self.photo.1) }
     }
 
     /// The kept develop filed as `key`, else the last one kept for the same
@@ -451,12 +467,18 @@ impl KeptDevelop {
         let key = if store.contains(key) { key.to_string() } else { store.previous(loose?)? };
         let key = key.as_str();
         let file = std::fs::read(store.path(key)).ok()?;
-        let ((w, h), space) = crate::edited_store::render_trailer(&file)?;
-        let (mut rgba, pw, ph) = crate::edited_store::decode(&file)?;
+        let pixels = Self::read(&file)?;
+        store.touch(key);
+        Some(pixels)
+    }
+
+    /// The pixels of a kept develop's file.
+    fn read(file: &[u8]) -> Option<(Vec<u8>, u32, u32, String, Size)> {
+        let ((w, h), space) = crate::edited_store::render_trailer(file)?;
+        let (mut rgba, pw, ph) = crate::edited_store::decode(file)?;
         for p in rgba.chunks_exact_mut(4) {
             p.swap(0, 2);
         }
-        store.touch(key);
         Some((rgba, pw, ph, space, Size::new(w, h)))
     }
 }
@@ -496,10 +518,46 @@ pub struct Model {
     pub image: Option<Picture>,
     /// The unprocessed photograph, shown while the first render develops.
     pub placeholder: Option<Picture>,
+    /// The camera's picture a photograph without a film showed, and the size
+    /// it's laid out at: back at once when its film is taken back.
+    camera_picture: Option<(Picture, Size)>,
+    /// The photograph whose camera picture was read whole (`source_generation`).
+    sharpened: Option<u64>,
+    /// The photograph the helper decoded last for its films' tiles.
+    decoded: Option<u64>,
     /// The photograph's developed thumbnail, shown as it opens until the
     /// kept develop or the camera's preview is read (`standIn`): cropped,
     /// turned and bordered already.
     pub stand_in: Option<Picture>,
+    /// `placeholder` is the photograph's develop at screen size, for the
+    /// edits it opened with (`model/ahead.rs`).
+    placeholder_exact: bool,
+    /// Nothing changed the photograph's edits since it opened; the match
+    /// solved for it doesn't count.
+    as_opened: bool,
+    /// When the photograph opened.
+    opened: Option<Instant>,
+    /// `edited_store::renders`' key for the open photograph as it opened.
+    screen_key: Option<String>,
+    /// The open photograph isn't developed yet: it's being passed, or its
+    /// screen frame is looked at (`hold_develop`). The hold's number, and
+    /// when it may end; and the last one's number.
+    develop_hold: Option<(u64, Instant)>,
+    hold_request: u64,
+    /// Reads the camera's preview of a photograph being passed on its
+    /// developed thumbnail, once it's stayed on.
+    late_placeholder: Option<Box<dyn FnOnce() + Send>>,
+    /// The open photograph's quick view from RAW 8 (`model/first_view.rs`):
+    /// to be made before anything else of it is, being made, and shown; and
+    /// how many were.
+    first_view_due: bool,
+    first_view: Option<first_view::FirstView>,
+    first_view_shown: bool,
+    first_view_count: u64,
+    /// The Developing tag may show (`ahead::TAG_AFTER`).
+    develop_tag: bool,
+    /// The photographs next to the open one, developed ahead.
+    pub ahead: ahead::Ahead,
     /// The last settled develop's pixels, kept as the photograph is left
     /// (`edited_store::renders`), so it opens on them next time.
     kept: Option<KeptDevelop>,
@@ -562,6 +620,9 @@ pub struct Model {
     export: Option<ExportHandle>,
     revision: u64,
     source_generation: u64,
+    /// `source_generation` for the engine's thread and the readers', which
+    /// skip what a photograph already left was waiting for.
+    open_generation: Arc<std::sync::atomic::AtomicU64>,
     render_id: u64,
     /// The last render is at export size: saving it gives the same file as a
     /// Fast export, byte for byte.
@@ -575,6 +636,10 @@ pub struct Model {
     /// The last render's RAW carries lens corrections the decoder can apply
     /// (`lens_correction_supported`), which shows the Lens corrections switch.
     pub lens_supported: bool,
+    /// The lens those corrections are for, when they come from the lens
+    /// database rather than the camera or its decoder.
+    pub database_lens: Option<String>,
+    pub lens: lens::LensState,
     /// The shown frame was rendered at canvas size while a slider moved;
     /// letting go renders the photograph at export size.
     showing_interactive_frame: bool,
@@ -745,7 +810,23 @@ impl Model {
             source: None,
             image: None,
             placeholder: None,
+            camera_picture: None,
+            sharpened: None,
+            decoded: None,
             stand_in: None,
+            placeholder_exact: false,
+            as_opened: false,
+            opened: None,
+            screen_key: None,
+            develop_hold: None,
+            hold_request: 0,
+            late_placeholder: None,
+            first_view_due: false,
+            first_view: None,
+            first_view_shown: false,
+            first_view_count: 0,
+            develop_tag: false,
+            ahead: Default::default(),
             kept: None,
             original: None,
             histogram: None,
@@ -786,12 +867,15 @@ impl Model {
             export: None,
             revision: 0,
             source_generation: 0,
+            open_generation: Arc::default(),
             render_id: 0,
             render_at_export_size: false,
             render_on_gpu: false,
             rendered_space: String::new(),
             input_colour: Value::Null,
             lens_supported: false,
+            database_lens: None,
+            lens: Default::default(),
             showing_interactive_frame: false,
             showing_cached_preview: false,
             preview_cache: RenderedPreviewCache::default(),
@@ -998,6 +1082,9 @@ impl Model {
             .collect()
     }
     pub fn film_name(&self) -> String {
+        if self.state.undeveloped {
+            return NO_FILM.into();
+        }
         self.stocks.iter().find(|s| !s.paper && s.id == self.state.film).map_or_else(|| self.state.film.clone(), |s| s.name.clone())
     }
     pub fn paper_name(&self) -> String {
@@ -1010,13 +1097,13 @@ impl Model {
         self.preview_current && self.image.is_some() && !self.rendering && !self.saving && !self.cropping() && !self.browsing()
     }
     pub fn can_export(&self) -> bool {
-        self.source.is_some() && self.ready && !self.exporting && !self.saving && !self.cropping() && !self.moving() && !self.browsing()
+        self.source.is_some() && !self.state.undeveloped && self.ready && !self.exporting && !self.saving && !self.cropping() && !self.moving() && !self.browsing()
     }
     pub fn can_export_lut(&self) -> bool {
-        self.has_catalog() && self.engine.is_some() && !self.saving && !self.exporting && !self.cropping() && !self.moving() && !self.browsing()
+        self.has_catalog() && self.engine.is_some() && !self.state.undeveloped && !self.saving && !self.exporting && !self.cropping() && !self.moving() && !self.browsing()
     }
     pub fn can_balance_print(&self) -> bool {
-        self.has_catalog() && self.engine.is_some() && !self.balancing_print && !self.cropping() && !self.browsing() && !(self.is_negative() && self.negative_busy()) && !json::boolean(self.value("io.scan_film"))
+        self.has_catalog() && self.engine.is_some() && !self.state.undeveloped && !self.balancing_print && !self.cropping() && !self.browsing() && !(self.is_negative() && self.negative_busy()) && !json::boolean(self.value("io.scan_film"))
     }
     pub fn can_show_original(&self) -> bool {
         self.image.is_some() && !self.cropping() && !self.browsing()
@@ -1079,6 +1166,7 @@ impl Model {
         }
         crate::picture::load_border_textures(&paths.data);
         self.engine = Some(engine);
+        spektrafilm_io::lens::database::use_data_folder(&paths.data);
         self.paths = Some(paths);
     }
 
@@ -1155,6 +1243,7 @@ impl Model {
         // The engine leaves lens corrections off for params from before them,
         // so their crops keep their place; the app corrects every new edit.
         json::set(&mut self.defaults, state::LENS_CORRECTION, Value::Bool(true));
+        json::set(&mut self.defaults, state::LENS_DATABASE, Value::Bool(true));
         self.nullable_paths = catalog["nullable_paths"]
             .as_array()
             .map(|paths| paths.iter().filter_map(|p| p.as_str().map(str::to_owned)).collect())
@@ -1236,6 +1325,8 @@ impl Model {
                 && lanes.iter().zip(&preset).all(|(a, b)| (a - b).abs() <= 1e-6 * b.abs().max(1.0));
             let new = if at_preset { Value::Null } else { Value::Array(lanes.into_iter().map(json::num).collect()) };
             json::set(&mut next.params, &array, new);
+        } else if path == state::LENS_CORRECTION {
+            state::set_lens_correction(next, json::boolean(&value), self.database_lens.is_some());
         } else {
             json::set(&mut next.params, path, value);
         }
@@ -1280,6 +1371,7 @@ impl Model {
                 }
                 Target::PreviewSpace => space = true,
                 Target::Border => next.border.enabled = false,
+                Target::Lens => self.restart_lens(&mut next),
                 Target::FilmFormat => {
                     self.custom_film_format = false;
                     let path = state::FILM_FORMAT.path();
@@ -1403,6 +1495,7 @@ impl Model {
         if start != self.state {
             self.register_undo(start, action);
         }
+        self.follow_lens();
         // The drag frames were canvas-size already: letting go settles,
         // without a quick frame.
         self.quick_step = Some((self.revision, self.source_generation));
@@ -1628,6 +1721,7 @@ impl Model {
         if negative {
             next = self.negative_state(&next);
         }
+        self.reset_lens(&mut next);
         self.custom_film_format = false;
         self.mark(dirty::STRUCTURE);
         let roll = self.kept_roll();
@@ -1642,6 +1736,10 @@ impl Model {
         if next == self.state || self.browsing() {
             return;
         }
+        // Without a film, only a film can be chosen.
+        if self.state.undeveloped && next.undeveloped {
+            return;
+        }
         // Any other edit keeps the stock being tried and closes the tray, so
         // the visit stays one undo step before it.
         self.end_tray(true);
@@ -1650,6 +1748,7 @@ impl Model {
             self.register_undo(previous, action);
         }
         self.replace_state(next);
+        self.follow_lens();
     }
 
     /// A border, crop, or rotation change only redraws the canvas; anything
@@ -1676,8 +1775,14 @@ impl Model {
             }
         }
         self.mark(dirty::INSPECTOR | dirty::CANVAS | dirty::CHROME | if structure { dirty::STRUCTURE } else { 0 });
+        if self.state.undeveloped && !old.undeveloped {
+            self.drop_develop();
+        }
         if render {
             self.changed();
+        }
+        if old.undeveloped && !self.state.undeveloped {
+            self.first_film();
         }
         self.reconcile_brightness_match();
         self.release_held();
@@ -1721,6 +1826,7 @@ impl Model {
         if self.browsing() && !matches!(self.undo.undo.last(), Some((Step::Moved(_), _))) {
             return;
         }
+        self.end_lens_list(true);
         let Some((step, action)) = self.undo.undo.pop() else { return };
         let previous = match step {
             Step::Edit(previous) => previous,
@@ -1732,6 +1838,7 @@ impl Model {
             self.undo.redo.push((Step::Edit(self.state.clone()), action));
             self.negative.undoing = true;
             self.replace_state(previous);
+            self.follow_lens();
         }
         self.mark(dirty::CHROME | dirty::ZOOM);
         self.zoom_after_undo();
@@ -1741,6 +1848,7 @@ impl Model {
         if self.cropping() || (self.browsing() && !matches!(self.undo.redo.last(), Some((Step::Moved(_), _)))) {
             return;
         }
+        self.end_lens_list(true);
         let Some((step, action)) = self.undo.redo.pop() else { return };
         let next = match step {
             Step::Edit(next) => next,
@@ -1752,6 +1860,7 @@ impl Model {
             self.undo.undo.push((Step::Edit(self.state.clone()), action));
             self.negative.undoing = true;
             self.replace_state(next);
+            self.follow_lens();
         }
         self.mark(dirty::CHROME);
         self.zoom_after_undo();
@@ -1833,7 +1942,10 @@ impl Model {
     // MARK: Presets
 
     pub fn pane(&self) -> Pane {
-        [Pane::Presets, Pane::Retouch].into_iter().find(|p| self.prefs.inspector_pane == p.key()).unwrap_or(Pane::Adjustments)
+        let pane = [Pane::Presets, Pane::Retouch].into_iter().find(|p| self.prefs.inspector_pane == p.key()).unwrap_or(Pane::Adjustments);
+        // Retouching waits for a film; its panel is back with the next
+        // photograph that has one.
+        if pane == Pane::Retouch && self.state.undeveloped { Pane::Adjustments } else { pane }
     }
 
     /// The toolbar's Adjustments and Presets buttons: show that panel, or
@@ -1861,6 +1973,9 @@ impl Model {
     /// Shows a panel, remembered across launches. Opening Presets lists the
     /// folder again, so files copied in by hand appear.
     pub fn show_pane(&mut self, pane: Pane) {
+        if pane == Pane::Retouch && self.state.undeveloped {
+            return;
+        }
         let opening = !self.inspector_visible || self.pane() != pane;
         self.inspector_visible = true;
         if self.pane() != pane {
@@ -2006,6 +2121,7 @@ impl Model {
         let mut next = self.state.clone();
         next.film = film;
         next.paper = paper;
+        next.undeveloped = false;
         next.params = result["params"].clone();
         if let Ok(border) = serde_json::from_value(result["border"].clone()) {
             next.border = border;
@@ -2023,7 +2139,7 @@ impl Model {
     /// Opens the sheet that saves the settings as they are now as a preset,
     /// with a name suggested after the film.
     pub fn new_preset(&mut self) {
-        if !self.can_change_presets() || self.preset_sheet.is_some() {
+        if !self.can_change_presets() || self.state.undeveloped || self.preset_sheet.is_some() {
             return;
         }
         self.show_pane(Pane::Presets);
@@ -2306,7 +2422,16 @@ impl Model {
         // come from its sidecar, as a restored session's do.
         let (path, session) = self.library_opening(path, session);
         if let (Some(kept), Some((key, loose))) = (kept, left.and_then(|item| self.kept_key(&item))) {
-            std::thread::spawn(move || kept.save(&key, loose.as_deref()));
+            // In memory as it is until it's been made smaller: going straight
+            // back shows it at once.
+            if let Some(picture) = self.image.clone().filter(|p| p.id == kept.picture) {
+                self.ahead.keep(key.clone(), ahead::Screen { picture, size: Size::new(kept.photo.0, kept.photo.1) });
+            }
+            std::thread::spawn(move || {
+                let Some((rgba, w, h, space, size)) = kept.file(&key, loose.as_deref()).and_then(|file| KeptDevelop::read(&file)) else { return };
+                let picture = Picture::new(rgba, w, h).in_display_space(&space);
+                host::post(move |model: &mut Model| model.ahead.keep(key, ahead::Screen { picture, size }));
+            });
         }
         if let Some(thumbnail) = thumbnail {
             thumbnail.file();
@@ -2318,12 +2443,26 @@ impl Model {
         // than an empty canvas. A restored session tries its saved frame
         // first, then reads it off the UI thread.
         let stand_in_key = self.library_item().and_then(|item| self.filed_key(crate::edited_store::thumbnails(), &item));
+        // For exactly its edits, in memory or on disk, it shows at once and
+        // without a tag; it's developed whole once it's been looked at.
+        let screen = kept_key.as_ref().filter(|_| !at_launch).and_then(|(key, _)| self.ahead.screen(key));
+        let screen_on_disk = screen.is_none() && !at_launch && kept_key.as_ref().is_some_and(|(key, _)| crate::edited_store::renders().contains(key));
+        // Developed before by an older engine, it opens on that.
+        let kept_before = || kept_key.as_ref().and_then(|(_, loose)| loose.as_ref()).is_some_and(|loose| crate::edited_store::renders().previous(loose).is_some());
+        let without_film = session.as_ref().map_or(self.new_photos_without_film(), |s| s.state.undeveloped);
+        let first_view = !at_launch && !without_film && screen.is_none() && !screen_on_disk && self.has_first_view(&path) && !kept_before();
+        self.first_view_shown = false;
+        let flipping = !at_launch && self.opened.replace(Instant::now()).is_some_and(|last| last.elapsed() < ahead::FLIP);
+        self.ahead.paused = false;
+        self.late_placeholder = None;
+        self.placeholder_exact = false;
         self.stand_in = None;
         let path = path.as_path();
         self.source = Some(path.to_path_buf());
         self.image = None;
         self.shown_frame = None;
         self.placeholder = None;
+        self.camera_picture = None;
         self.source_size = (0, 0);
         self.working_size = Size::ZERO;
         self.preview_scale = 1.0;
@@ -2332,7 +2471,9 @@ impl Model {
         self.showing_cached_preview = false;
         self.render_failed = false;
         self.develop_error = None;
-        self.update_histogram();
+        if screen.is_none() {
+            self.update_histogram();
+        }
         if self.film_histogram.take().is_some() {
             self.mark(dirty::TONE_GRAPH);
         }
@@ -2346,13 +2487,15 @@ impl Model {
         self.cancel_brightness_match();
         self.drop_held("open");
         self.brightness_failure = None;
-        self.source_generation += 1;
+        self.next_generation();
         self.forget_negative();
         self.forget_retouch();
         let generation = self.source_generation;
+        crate::trace::event("open", || json!({"generation": generation, "name": file_name(path)}));
         let restoring = session.is_some();
         let fit = session.as_ref().map_or(true, |s| s.fit_image);
         let stand_in_key = match stand_in_key {
+            Some(_) if screen.is_some() => None,
             Some((key, loose)) if !at_launch => {
                 self.stand_in = stand_in(&key, loose.as_deref());
                 crate::trace::event("stand_in", || json!({"shown": self.stand_in.is_some()}));
@@ -2400,13 +2543,17 @@ impl Model {
             if !interpretation.is_null() {
                 json::set(&mut self.state.params, "io.input_interpretation", interpretation);
             }
-            // Lens corrections are per photograph: on for a new one.
-            json::set(&mut self.state.params, state::LENS_CORRECTION, json::get(&self.defaults, state::LENS_CORRECTION).clone());
+            // Lens corrections are per photograph: on for a new one, for the
+            // lens picked for others made with the same.
+            let mut params = std::mem::take(&mut self.state.params);
+            self.start_lens(path, &mut params);
+            self.state.params = params;
             self.state.crop = CropSettings::default();
             self.state.crop_name = None;
             self.state.repairs.clear();
             self.state.dodge_burn.clear();
             self.state.brightness_match = self.new_match();
+            self.state.undeveloped = self.new_photos_without_film();
             if !self.prefs.fresh_edits {
                 let (low, high) = state::PREP_EXPOSURE_RANGE;
                 json::set(&mut self.state.params, state::PREP_EXPOSURE, json::num(previous_offset.clamp(low, high)));
@@ -2414,6 +2561,7 @@ impl Model {
             self.state = self.with_preferences(self.state.clone());
         }
         self.is_raw = is_raw(path);
+        self.open_lens();
         // Changes to several photographs (Paste Edits, Duplicate) stay undoable.
         library_map::drop_editor_steps(&mut self.undo.undo);
         library_map::drop_editor_steps(&mut self.undo.redo);
@@ -2428,19 +2576,61 @@ impl Model {
         let state = self.render_state();
         self.input_colour = Value::Null;
         self.lens_supported = false;
+        self.database_lens = None;
+        // Passed quickly on its developed thumbnail, it isn't swapped for the
+        // camera's preview, which looks different, until it stays.
+        let current = self.open_generation.clone();
+        let left = move || current.load(std::sync::atomic::Ordering::Relaxed) != generation;
+        let screen_key = kept_key.as_ref().map(|(key, _)| key.clone());
+        let late = flipping && self.stand_in.is_some();
+        if late && !screen_on_disk {
+            #[cfg(test)]
+            let background = host::testing::background();
+            let (path, left) = (path.clone(), left.clone());
+            self.late_placeholder = Some(Box::new(move || {
+                #[cfg(test)]
+                let _background = background;
+                if !left() && let Some((picture, size)) = crate::thumbnail::placeholder(&path) {
+                    host::post(move |model: &mut Model| model.show_placeholder(picture, size, generation));
+                }
+            }));
+        }
+        let shown = screen.is_some();
         #[cfg(test)]
         let background = host::testing::background();
         let fallback = move || {
+            if shown || left() {
+                return;
+            }
             #[cfg(test)]
             let _background = background;
             if let Some(picture) = stand_in_key.and_then(|(key, loose)| stand_in(&key, loose.as_deref())) {
                 host::post(move |model: &mut Model| model.show_stand_in(picture, generation));
             }
-            if let Some((picture, size)) = kept_key.and_then(|(key, loose)| KeptDevelop::load(&key, loose.as_deref())).or_else(|| crate::thumbnail::placeholder(&path)) {
+            let exact = kept_key.as_ref().filter(|(key, _)| crate::edited_store::renders().contains(key));
+            if let Some((key, _)) = exact
+                && let Some((picture, size)) = KeptDevelop::load(key, None)
+            {
+                let (key, screen) = (key.clone(), ahead::Screen { picture, size });
+                return host::post(move |model: &mut Model| {
+                    model.ahead.keep(key, screen.clone());
+                    if generation == model.source_generation && model.image.is_none() {
+                        model.show_exact_screen(screen);
+                    }
+                });
+            }
+            let kept = kept_key.and_then(|(key, loose)| KeptDevelop::load(&key, loose.as_deref()));
+            let developed = kept.is_some();
+            if let Some((picture, size)) = kept.or_else(|| (!late).then(|| crate::thumbnail::placeholder(&path)).flatten()) {
+                crate::trace::event("placeholder", || json!({"generation": generation, "developed": developed}));
                 host::post(move |model: &mut Model| model.show_placeholder(picture, size, generation));
             }
         };
-        if restoring && let Some(paths) = self.paths.clone() {
+        // Only the photograph a launch restores can be in it; reading it for
+        // another would wait behind the last one's save.
+        if self.state.undeveloped {
+            self.load_camera_picture(camera_picture::PIXELS);
+        } else if at_launch && let Some(paths) = self.paths.clone() {
             let expected = state.rendered();
             self.preview_cache.load(self.source.clone().unwrap(), state, paths, move |frame| {
                 if let Some(frame) = frame {
@@ -2448,12 +2638,14 @@ impl Model {
                     let source_size = (frame.source_width as u32, frame.source_height as u32);
                     let working = Size::new(frame.working_width, frame.working_height);
                     let scale = (frame.width as f64 / frame.working_width).min(1.0);
-                    let (raw, lens_supported) = (frame.raw, frame.lens_correction_supported);
+                    let (raw, lens_supported, database_lens) = (frame.raw, frame.lens_correction_supported, frame.lens_correction_lens);
+                    let parts = frame.lens_correction_parts;
                     let picture = Picture::new(frame.pixels, frame.width, frame.height).in_display_space(&frame.display_space);
                     host::post(move |model: &mut Model| {
                         if generation != model.source_generation || model.image.is_some() || model.closing { return; }
                         if model.render_state().rendered() != expected { std::thread::spawn(fallback); return; }
-                        model.image = Some(picture); model.image_size = size; model.is_raw = raw; model.lens_supported = lens_supported;
+                        model.image = Some(picture); model.image_size = size; model.is_raw = raw; model.lens_supported = lens_supported; model.database_lens = database_lens;
+                        (model.lens.distortion, model.lens.vignetting) = parts;
                         model.source_size = source_size; model.working_size = working; model.preview_scale = scale;
                         model.showing_cached_preview = true; model.placeholder = None; model.stand_in = None; model.hide_activity();
                         model.shown_frame = Some(FrameTag { request: 0, revision: model.revision, generation, kind: FrameKind::Cached });
@@ -2468,6 +2660,28 @@ impl Model {
             std::thread::spawn(fallback);
         }
         self.changed_with_cache(!restoring);
+        self.as_opened = true;
+        self.first_view_due = first_view;
+        self.screen_key = screen_key;
+        self.develop_tag = false;
+        host::after(ahead::TAG_AFTER, move |model: &mut Model| {
+            if generation == model.source_generation {
+                model.develop_tag = true;
+                model.mark(dirty::CANVAS);
+            }
+        });
+        if let Some(screen) = screen {
+            self.show_exact_screen(screen);
+        }
+        self.hold_opened(shown || screen_on_disk, flipping);
+    }
+
+    /// Another photograph, or none, is open: what was asked for the last one
+    /// is no longer wanted.
+    fn next_generation(&mut self) {
+        self.drop_first_view();
+        self.source_generation += 1;
+        self.open_generation.store(self.source_generation, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Files the open photograph's thumbnail from its preview, as the grid
@@ -2499,7 +2713,7 @@ impl Model {
     /// syncs in-memory state and skips if unsaved edits are still pending.
     fn open_thumbnail(&mut self, save: bool) -> Option<OpenThumbnail> {
         let item = self.library_item()?;
-        let settled = self.preview_current && !self.showing_interactive_frame && self.crop_session.is_none() && !self.brightness_match_pending() && self.previews.tray.is_none();
+        let settled = self.preview_current && !self.showing_interactive_frame && self.crop_session.is_none() && !self.brightness_match_pending() && self.previews.tray.is_none() && self.lens.list.is_none();
         let kept = self.kept.as_ref().filter(|k| settled && k.revision == self.revision && k.generation == self.source_generation)?;
         let (pixels, width, height, wide) = (kept.pixels.clone(), kept.width, kept.height, crate::picture::is_wide(&kept.space));
         if self.library_blocked() {
@@ -2518,15 +2732,19 @@ impl Model {
         let look = match library.look(&item) {
             Some(look) => look,
             None if !library.open_edited()
-                && library.state().is_some_and(|s| negs_library::thumbnail::unedited_look(s) == library.unedited_look()) =>
+                && library.state().is_some_and(|s| Some(negs_library::thumbnail::unedited_look(s).as_str()) == library.unedited_look_of(&item.photo)) =>
             {
-                library.unedited_look()
+                library.unedited_look_of(&item.photo)?
             }
             None => return None,
         };
         let key = crate::edited_store::thumbnails().key(file, &item, look)?;
         let loose = crate::edited_store::Store::loose_key(file, &item, look);
-        let finish = crate::thumb_compose::Finish::of(&self.state, self.engine_paths().map(|p| p.data.clone()));
+        let finish = crate::thumb_compose::Finish::of(
+            &self.state,
+            self.engine_paths().map(|p| p.data.clone()),
+            spektrafilm_io::film120::seed_from_path(&item.photo),
+        );
         Some(OpenThumbnail { item, pixels, width, height, wide, crop: self.state.crop, finish, key, loose })
     }
 
@@ -2540,14 +2758,8 @@ impl Model {
     fn filed_key(&self, store: &crate::edited_store::Store, item: &negs_library::Item) -> Option<(String, Option<String>)> {
         let library = self.shelf.library.as_ref()?;
         let file = library.file(item)?;
-        let unedited;
-        let look = match library.look(item) {
-            Some(look) => look,
-            None => {
-                unedited = negs_library::thumbnail::unedited_look(&library.unedited_state());
-                &unedited
-            }
-        };
+        // Without edits and without a film there's no develop to file.
+        let look = library.look(item).or(library.unedited_look_of(&item.photo))?;
         let key = store.key(file, item, look)?;
         Some((key, crate::edited_store::Store::loose_key(file, item, look)))
     }
@@ -2561,13 +2773,21 @@ impl Model {
     }
 
     fn show_placeholder(&mut self, picture: Picture, size: Size, generation: u64) {
-        if generation != self.source_generation || self.image.is_some() {
+        // The camera's preview can come in after its first view.
+        if generation != self.source_generation || self.image.is_some() || self.first_view_shown {
             return;
         }
         self.stand_in = None;
         self.placeholder_size = size;
+        if self.state.undeveloped {
+            self.camera_picture = Some((picture.clone(), size));
+        }
         self.placeholder = Some(picture);
-        self.mark(dirty::CANVAS | dirty::INSPECTOR);
+        self.mark(dirty::CANVAS | dirty::INSPECTOR | dirty::STATUS);
+        if self.state.undeveloped {
+            self.update_histogram();
+            self.pump_ahead();
+        }
     }
 
     // MARK: Original
@@ -2748,6 +2968,9 @@ impl Model {
 
     /// The main preview has nothing to do: thumbnails may use the engine.
     fn previews_may_render(&self) -> bool {
+        if self.state.undeveloped {
+            return self.ready && !self.closing && !self.rendering && self.matched_for_films();
+        }
         self.ready
             && !self.closing
             && !self.rendering
@@ -2859,6 +3082,10 @@ impl Model {
         if !self.prefs.previews {
             return false;
         }
+        // The films shown are matched to the camera's brightness first.
+        if self.state.undeveloped {
+            self.reconcile_brightness_match();
+        }
         let mut changed = false;
         let mut next = None;
         for (target, key, command) in self.wanted_previews() {
@@ -2901,7 +3128,10 @@ impl Model {
         // The photograph or display profile changed meanwhile: drop it, the next pump asks again.
         if key.generation == self.source_generation && color_epoch == self.previews.color_epoch {
             let bitmap = match bitmap {
-                Ok(bitmap) => Some(Arc::new(bitmap)),
+                Ok(bitmap) => {
+                    self.decoded = Some(key.generation);
+                    Some(Arc::new(bitmap))
+                }
                 // Leave the placeholder; a later edit retries. Don't spin on a failure.
                 Err(error) => {
                     eprintln!("thumbnail {target:?}: {error:#}");
@@ -2971,6 +3201,9 @@ impl Model {
         // Every edit, undo, redo and new photograph comes here: a held frame
         // is of an older state, and the render scheduled below replaces it.
         self.drop_held("edit");
+        self.drop_first_view();
+        self.as_opened = false;
+        self.develop_hold = None;
         self.schedule_tone_curve();
         if invalidate {
             self.preview_cache.invalidate();
@@ -2985,7 +3218,7 @@ impl Model {
             self.mark(dirty::CANVAS);
         }
         self.mark(dirty::CHROME | dirty::STATUS);
-        if !self.ready || self.source.is_none() || self.closing {
+        if !self.ready || self.source.is_none() || self.closing || self.state.undeveloped {
             return;
         }
         self.schedule_render();
@@ -3005,7 +3238,14 @@ impl Model {
     }
 
     fn render(&mut self) {
-        if self.rendering || self.closing {
+        // Without a film there's nothing to develop.
+        if self.state.undeveloped {
+            return;
+        }
+        if self.develop_hold.is_none() {
+            self.start_first_view();
+        }
+        if self.rendering || self.closing || self.develop_hold.is_some() || self.making_first_view() {
             return;
         }
         let (Some(source), Some(engine)) = (self.source.clone(), self.engine.clone()) else { return };
@@ -3065,7 +3305,26 @@ impl Model {
             self.quick_step == Some(frame),
             reuses_output,
         );
-        let (kind, interactive_scale) = (step.kind(), step.interactive_scale());
+        // A photograph's first develop is one at screen size, unless that
+        // shows already: the helper says if it was small enough to develop
+        // whole at once.
+        let screen = step == RenderStep::Settled
+            && self.image.is_none()
+            && !self.shows_exact_screen()
+            && !self.interacting()
+            && self.quick_step != Some(frame);
+        if step == RenderStep::Settled
+            && !self.interacting()
+            && self.as_opened
+            && self.quick_frame == Some(frame)
+            && let Some(rest) = self.opened.and_then(|at| ahead::DWELL.checked_sub(at.elapsed()))
+        {
+            return self.hold_develop(rest);
+        }
+        let (kind, interactive_scale) = (if screen { FrameKind::Quick } else { step.kind() }, step.interactive_scale());
+        if screen {
+            command["screen_side"] = json!(crate::sheet_rules::RENDER_LONG_SIDE);
+        }
         if let Some(scale) = interactive_scale {
             command["interactive_scale"] = json!(scale);
         }
@@ -3081,13 +3340,17 @@ impl Model {
         let started = Instant::now();
         let paths = self.paths.clone();
         let comparing = self.comparison().is_some();
+        let current = self.open_generation.clone();
+        let wanted = move || current.load(std::sync::atomic::Ordering::Relaxed) == generation;
         std::thread::spawn(move || {
             // The rendered-preview cache's name stats the helper and its
             // data files: worked out while the helper renders (ticket 39).
             let cache_key = interactive_scale.is_none().then(|| std::thread::spawn(move || paths.and_then(|paths| rendered_preview::key(&source, &state, &paths))));
             let client = engine.clone();
-            engine.request(command, engine::timeout_for("render"), move |result| {
-                let cache_key = cache_key.and_then(|key| key.join().ok().flatten());
+            engine.request_while(command, engine::timeout_for("render"), wanted, move |result| {
+                let whole = screen && result.as_ref().is_ok_and(|(_, r)| !json::boolean(&r["screen_frame"]));
+                let kind = if whole { FrameKind::Settled } else { kind };
+                let cache_key = cache_key.filter(|_| kind != FrameKind::Quick).and_then(|key| key.join().ok().flatten());
                 // The worker sends nothing between this request and its
                 // reply, so this is the epoch of the helper that kept it.
                 let kept = (kind == FrameKind::Settled && result.is_ok()).then(|| (client.helper_epoch(), key));
@@ -3110,6 +3373,8 @@ impl Model {
                         working_width: json::number(&result["working_width"]), working_height: json::number(&result["working_height"]),
                         raw: json::boolean(&result["raw"]), display_space: json::string(&result["display_color_space"]).to_string(),
                         lens_correction_supported: json::boolean(&result["lens_correction_supported"]),
+                        lens_correction_lens: result["lens_correction_lens"].as_str().map(str::to_string),
+                        lens_correction_parts: (json::boolean(&result["lens_correction_distortion"]), json::boolean(&result["lens_correction_vignetting"])),
                         pixels: pixels.clone(),
                     }));
                     let live = (comparing && cached.is_none()).then(|| pixels.clone());
@@ -3121,12 +3386,16 @@ impl Model {
                     {
                         return Err(anyhow!("The graphics driver reset while developing the photograph, so this preview was discarded. Edit again to retry."));
                     }
-                    Ok(Rendered { id, revision, generation, interactive: interactive_scale.is_some(), result, picture, cached, live })
+                    Ok(Rendered { id, revision, generation, interactive: interactive_scale.is_some() || kind == FrameKind::Quick, result, picture, cached, live })
                 });
                 host::post(move |model: &mut Model| {
                     // Renders run one at a time: nothing replaced it since.
                     if kept.is_some() {
                         model.helper_output = kept;
+                    }
+                    #[cfg(test)]
+                    if whole && let Some(request) = model.render_log.last_mut() {
+                        request.kind = FrameKind::Settled;
                     }
                     model.render_finished(rendered, revision, generation, kind);
                 });
@@ -3220,6 +3489,8 @@ impl Model {
         self.release_held();
         self.settle_quick_frame();
         self.settle_outputs();
+        // The helper may be free of the last photograph's.
+        self.pump_ahead();
     }
 
     /// After a quick frame of the current edit, renders it at its settled
@@ -3293,6 +3564,9 @@ impl Model {
             session.update(shown, rotation, flip);
         }
         self.lens_supported = json::boolean(&result["lens_correction_supported"]);
+        self.database_lens = result["lens_correction_lens"].as_str().map(str::to_string);
+        self.lens.distortion = json::boolean(&result["lens_correction_distortion"]);
+        self.lens.vignetting = json::boolean(&result["lens_correction_vignetting"]);
         self.note_flat_field(&result["flat_field"]);
         self.rendered_space = json::string(&result["output_color_space"]).to_string();
         if self.input_colour != result["input_colour"] {
@@ -3346,6 +3620,14 @@ impl Model {
             format!("{} × {}{shown} · {time}{backend}", photograph.width as u64, photograph.height as u64)
         };
         self.mark(dirty::CANVAS | dirty::STATUS | dirty::INSPECTOR | dirty::CROP);
+        // A photograph's first frame is ready to come back to.
+        if kind == FrameKind::Quick
+            && self.as_opened
+            && let (Some(key), Some(picture)) = (self.screen_key.clone(), self.image.clone())
+        {
+            self.ahead.keep(key, ahead::Screen { picture, size: self.image_size });
+        }
+        self.pump_ahead();
         // Between a quick frame and its settled render the helper has nothing
         // else to do (ticket 28): the presets are checked after the latter.
         if kind != FrameKind::Quick {
@@ -3402,7 +3684,7 @@ impl Model {
     /// preview, crop or turn supersedes a count still running.
     fn update_histogram(&mut self) {
         self.histogram_request += 1;
-        let Some(image) = self.image.clone() else {
+        let Some(image) = self.image.clone().or_else(|| self.placeholder.clone().filter(|_| self.placeholder_exact || self.state.undeveloped)) else {
             self.histogram = None;
             self.waveform = None;
             self.mark(dirty::HISTOGRAM);
@@ -3456,7 +3738,7 @@ impl Model {
     /// Asks the helper for the current settings' curve, one request at a
     /// time; edits made meanwhile ask again once it answers.
     fn schedule_tone_curve(&mut self) {
-        if !self.tone_graph_shown || !self.has_catalog() || self.closing || !json::boolean(&self.catalog["capabilities"]["tone_curve"]) {
+        if !self.tone_graph_shown || self.state.undeveloped || !self.has_catalog() || self.closing || !json::boolean(&self.catalog["capabilities"]["tone_curve"]) {
             return;
         }
         let Some(engine) = self.engine.clone() else { return };
@@ -3540,16 +3822,19 @@ impl Model {
     /// tag's running line says something is on its way, and the caption
     /// under the print already says Original.
     pub fn badge(&self) -> Option<&'static str> {
-        if self.source.is_none() || self.render_failed {
+        if self.source.is_none() || self.render_failed || self.state.undeveloped {
             return None;
         }
         if self.image.is_none() {
-            return Some("Developing");
+            // Not while its own develop shows, nor on one only passed.
+            return (self.develop_tag && !self.shows_exact_screen()).then_some("Developing");
         }
         if self.holding_original && self.original.is_none() {
             return Some(self.loading_original_title());
         }
-        self.shows_activity.then_some("Updating")
+        // An opening photograph's first frame has its look already.
+        let opening = self.as_opened && self.quick_frame == Some((self.revision, self.source_generation));
+        (self.shows_activity && !opening).then_some("Updating")
     }
 
     // MARK: Saving
@@ -3600,8 +3885,9 @@ impl Model {
         }
         let photo = self.photo_size();
         if let Some(border) = self.state.border.exported(photo.width as u32, photo.height as u32) {
+            let film_seed = self.source.as_deref().map(spektrafilm_io::film120::seed_from_path).unwrap_or(0);
             command["border"] = json!(crate::border::raw_value(border.style));
-            command["border_options"] = border.options();
+            command["border_options"] = border.options_for(film_seed);
             command["instagram"] = json!(border.instagram);
         }
         if let Some(fit) = size.json() {
@@ -3754,6 +4040,8 @@ impl Model {
             prefs: self.inspector_prefs(),
             is_raw: self.is_raw,
             lens_supported: self.lens_supported,
+            database_lens: self.database_lens.as_deref(),
+            lens: self.lens_facts(),
             has_source: self.source.is_some(),
             photo_size: self.photo_size(),
             source_size: self.source_size,
@@ -3793,12 +4081,17 @@ impl Model {
     fn reconcile_brightness_match(&mut self) {
         // Cheap checks first: this runs on every edit, drag frames included.
         if self.matching_brightness
+            || self.develop_hold.is_some()
+            || self.first_view_due
+            || self.making_first_view()
             || self.interacting()
             || self.rendering
             || !self.ready
             || self.cropping()
             || self.closing
             || self.state.brightness_match.is_none()
+            // Until its films are looked at, a photograph without one isn't decoded.
+            || (self.state.undeveloped && !self.previews_on_screen())
             || self.match_decode_failed == Some((self.revision, self.source_generation))
             || !self.brightness_match_pending()
         {
@@ -3881,7 +4174,11 @@ impl Model {
         // pipeline the solve and the render use; the camera preview is
         // read meanwhile, once a photograph.
         let (sender, receiver) = std::sync::mpsc::channel();
-        engine.request(decode, engine::timeout_for("thumbnail"), move |result| {
+        let wanted = {
+            let current = current.clone();
+            move || current.load(std::sync::atomic::Ordering::Relaxed) == id
+        };
+        engine.request_while(decode, engine::timeout_for("thumbnail"), wanted.clone(), move |result| {
             let _ = sender.send(result);
         });
         let preview = (named_raw && made.is_none()).then(|| crate::brightness::read_camera_preview(&source));
@@ -3928,7 +4225,7 @@ impl Model {
             "command": "place_exposure", "input": source, "source_generation": generation,
             "film": request.film, "paper": request.paper, "params": request.params, "reference_path": reference,
         });
-        engine.request(command, engine::timeout_for("place_exposure"), move |result| {
+        engine.request_while(command, engine::timeout_for("place_exposure"), wanted, move |result| {
             let _ = std::fs::remove_file(&reference);
             let result = result.map(|(_, r)| r);
             // Kept unless the file changed while it was solved.
@@ -3958,6 +4255,7 @@ impl Model {
         if generation == self.source_generation && !self.closing && size.0 > 0 && size.1 > 0 {
             self.source_size = size;
             self.is_raw = raw;
+            self.decoded = Some(generation);
         }
     }
 
@@ -3987,6 +4285,7 @@ impl Model {
         if !self.ready
             || self.source.is_none()
             || self.closing
+            || self.state.undeveloped
             || self.preview_current
             || self.render_failed
             || self.rendering
@@ -4046,6 +4345,9 @@ impl Model {
     /// solve running or due, and the shown preview is the current edit's (or
     /// it failed). The render benchmark (`crate::trace`) waits for this.
     pub fn render_idle(&self) -> bool {
+        if self.state.undeveloped {
+            return !self.rendering && !self.matching_brightness;
+        }
         !self.rendering
             && !self.pending_render
             && !self.matching_brightness
@@ -4061,7 +4363,10 @@ impl Model {
         }
         // As a batch applies it to a photograph it exports.
         let Some(next) = crate::batch::matched(&self.state, ev, limited, inputs) else { return };
+        // The photograph's own develop was matched too: it's still the one.
+        let as_opened = self.as_opened;
         self.replace_state(next);
+        self.as_opened = as_opened;
     }
 
     /// Save and Export wait for a pending match and its preview, and for the
@@ -4080,6 +4385,8 @@ impl Model {
     fn outputs_progressing(&self) -> bool {
         self.rendering
             || self.pending_render
+            || self.develop_hold.is_some()
+            || self.making_first_view()
             || self.matching_brightness
             || self.held.is_some()
             || self.interacting()
@@ -4098,6 +4405,10 @@ impl Model {
             return action(self);
         }
         self.waiting_output = Some((Instant::now(), output, Box::new(action)));
+        // It doesn't wait for the photographs developed ahead as well.
+        if self.develop_hold.is_some() {
+            self.release_develop();
+        }
         self.status = if self.quick_frame_unsettled() && !self.brightness_match_pending() && !self.matching_brightness {
             "Developing the preview…".into()
         } else {
@@ -4371,6 +4682,7 @@ impl Model {
         self.waiting_output = None;
         self.cancel_export();
         self.stop_batch_for_quit();
+        self.close_ahead();
         if let Some(engine) = &self.engine {
             engine.stop();
         }
@@ -4381,6 +4693,9 @@ impl Model {
     /// Lets the helper free the film side it keeps between renders
     /// (ticket 41): the grid opened over the photograph, or memory is low.
     pub fn release_film_cache(&mut self, reason: crate::film_cache_release::Reason) {
+        if reason == crate::film_cache_release::Reason::MemoryPressure {
+            self.release_ahead();
+        }
         if let Some(engine) = &self.engine
             && !self.closing
         {

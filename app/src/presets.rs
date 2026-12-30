@@ -129,6 +129,7 @@ struct Framed {
     bitmap: Arc<Bitmap>,
     border: BorderSettings,
     film: String,
+    film_seed: u32,
     image: Option<(Arc<gpui::RenderImage>, u32, u32, bool)>,
     busy: bool,
 }
@@ -168,18 +169,23 @@ fn framed_picture(
         let [b, g, r, _] = color_manage_srgb_to_bgra(color.0, transform.as_deref());
         color.0 = [r, g, b];
     }
+    let film_seed = app.model.source.as_deref().map(spektrafilm_io::film120::seed_from_path).unwrap_or(0);
     let entry = app.presets.framed.entry(path.to_path_buf()).or_insert_with(|| Framed {
         bitmap: bitmap.clone(),
         border,
         film: String::new(),
+        film_seed: 0,
         image: None,
         busy: false,
     });
-    let current = Arc::ptr_eq(&entry.bitmap, bitmap) && entry.border == border && entry.film == film;
+    let current = Arc::ptr_eq(&entry.bitmap, bitmap)
+        && entry.border == border
+        && entry.film == film
+        && (border.style != BorderStyle::Film || entry.film_seed == film_seed);
     // A new entry's film is empty, so it isn't current yet.
     if !entry.busy && !current {
-        (entry.bitmap, entry.border, entry.film, entry.busy) = (bitmap.clone(), border, film.clone(), true);
-        let finish = thumb_compose::Finish { rotation: 0, flip: false, vignette: Default::default(), border: Some(border), film, data: Some(data) };
+        (entry.bitmap, entry.border, entry.film, entry.film_seed, entry.busy) = (bitmap.clone(), border, film.clone(), film_seed, true);
+        let finish = thumb_compose::Finish { rotation: 0, flip: false, vignette: Default::default(), border: Some(border), film, film_seed, data: Some(data) };
         let source = bitmap.clone();
         let job = cx.background_executor().spawn(async move {
             let (mut picture, whole) = bordered_thumbnail(&source.bgra, source.width, source.height, &finish)?;
@@ -342,7 +348,7 @@ impl PresetsState {
         self.drag = None;
         self.press = None;
         self.renaming = Some(InlineRename::new(file.clone(), self.rename_focus.clone()));
-        window.focus(&self.rename_focus);
+        window.focus(&self.rename_focus, cx);
         cx.notify();
     }
 
@@ -365,7 +371,7 @@ impl PresetsState {
         }
         let trimmed = draft.field.text().trim().to_owned();
         model.rename_preset(&draft.file, &trimmed);
-        window.blur();
+        window.blur(cx);
         cx.notify();
     }
 
@@ -374,7 +380,7 @@ impl PresetsState {
         if self.renaming.take().is_none() {
             return;
         }
-        window.blur();
+        window.blur(cx);
         cx.notify();
     }
 
@@ -389,7 +395,7 @@ impl PresetsState {
         if let Some(rename) = self.renaming.as_mut() {
             if rename.needs_focus {
                 rename.needs_focus = false;
-                window.focus(&self.rename_focus);
+                window.focus(&self.rename_focus, cx);
             }
         }
         if let Some(sel) = self.selected_index {
@@ -817,6 +823,7 @@ fn render_preset_tile(
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         let draw_bounds = if whole { contain_bounds(bounds, img_w, img_h) } else { cover_bounds(bounds, img_w, img_h) };
                         let _ = window.paint_image(
+                            draw_bounds,
                             draw_bounds,
                             Corners::default(),
                             render_img.clone(),
@@ -1360,7 +1367,7 @@ mod tests {
     #[test]
     fn a_tile_picture_wears_its_border() {
         let photo = vec![128; 300 * 200 * 4];
-        let finish = |border: BorderSettings| thumb_compose::Finish { rotation: 0, flip: false, vignette: Default::default(), border: Some(border), film: String::new(), data: Some(".".into()) };
+        let finish = |border: BorderSettings| thumb_compose::Finish { rotation: 0, flip: false, vignette: Default::default(), border: Some(border), film: String::new(), film_seed: 0, data: Some(".".into()) };
         let mat = BorderSettings { enabled: true, color: negs_app::border::BorderColor([255, 0, 0]), ..Default::default() };
         let (picture, whole) = bordered_thumbnail(&photo, 300, 200, &finish(mat)).unwrap();
         // 3 % of the long edge round the 3:2 photograph, which fills the tile.

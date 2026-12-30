@@ -17,7 +17,7 @@ LICENSE_NAMES = ('license', 'licence', 'copying', 'notice', 'copyright', 'unlice
 
 
 def cargo():
-    toolchain = os.environ.get('NEGS_TOOLCHAIN', '+1.93.1')
+    toolchain = os.environ.get('NEGS_TOOLCHAIN', '+1.100.0')
     return ['cargo', *shlex.split(toolchain)]
 
 

@@ -93,6 +93,9 @@ window.NEGS_I18N.dict = {
   "White balance": "白平衡",
   "Temperature (K)": "色温 (K)",
   "Tint": "色调",
+  "Lens corrections": "镜头校正",
+  "Corrects distortion, vignetting and colour fringing with the data the camera recorded for its lens.": "使用相机为镜头记录的数据，校正畸变、暗角和色边。",
+  "Corrects distortion, vignetting and colour fringing with the Lensfun database’s measurements of the {lens}.": "使用 Lensfun 数据库对 {lens} 的测量数据，校正畸变、暗角和色边。",
   "Brightness": "亮度",
   "Match camera brightness": "匹配相机亮度",
   "Match original brightness": "匹配原图亮度",
@@ -551,6 +554,7 @@ window.NEGS_I18N.dict = {
   "{what}: {message}": "{what}：{message}",
   "{what}: {message}.{note}": "{what}：{message}。{note}",
   "The RAW white balance couldn't be applied": "无法应用 RAW 白平衡",
+  "The lens corrections couldn't be changed": "无法更改镜头校正",
   "No reliable brightness match with these settings.": "当前设置下无法可靠地匹配亮度。",
   "The camera preview couldn’t be read.": "无法读取相机预览。",
   "The photograph couldn’t be read for matching.": "无法读取该照片以进行亮度匹配。",
@@ -816,12 +820,12 @@ window.NEGS_I18N.dict = {
   // ---- 边框样式提示（border.js）----------------------------------------------------
 
   "A plain mat around the photograph.": "照片周围的一圈素色卡纸。",
-  "A scanned 120 film frame with an irregular black edge.": "扫描的 120 胶片框，边缘呈不规则的黑色。",
+  "A 120 film frame with an irregular black edge.": "120 胶片框，边缘呈不规则的黑色。",
   "A mat with a thin line around the photograph.": "卡纸装裱，照片四周有一圈细线。",
   "A 35mm negative strip with the film’s edge print. Needs a 3:2 or 3:4 photograph.":
     "带边缘印字的 35mm 负片条。需要 3:2 或 3:4 的照片。",
-  "Solid is a plain mat; Keyline adds a thin line around the photograph; Film is a scanned 120 film frame; 35mm a negative strip with the film’s edge print.":
-    "纯色是素色卡纸；细线框在照片四周加一圈细线；胶片框是扫描的 120 胶片框；35mm 是带边缘印字的底片条。",
+  "Solid is a plain mat; Keyline adds a thin line around the photograph; Film is a 120 film frame; 35mm a negative strip with the film’s edge print.":
+    "纯色是素色卡纸；细线框在照片四周加一圈细线；胶片框是 120 胶片框；35mm 是带边缘印字的底片条。",
   "Frames the photograph in a mat or a film frame. The preview always shows it; Include in export decides whether files get it.":
     "用卡纸或胶片框装裱照片。预览始终显示边框；“包含在导出中”决定文件是否带上它。",
   "The mat’s width, in percent of the photograph’s long edge.": "卡纸的宽度，按照片长边的百分比。",

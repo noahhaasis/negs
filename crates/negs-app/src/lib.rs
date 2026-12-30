@@ -25,6 +25,7 @@ pub mod host;
 pub mod icc;
 pub mod inspector_view;
 pub mod json;
+pub mod lens_list;
 pub mod lightroom;
 pub mod mac_import;
 pub mod gtk_import;

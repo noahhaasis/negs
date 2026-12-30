@@ -443,6 +443,29 @@ pub fn existing_notice(job: &Job, folder: &Path, default: &str, now_local_secs: 
     Some(existing_notice_words(default, &folder_name, &next, modified, now_local_secs))
 }
 
+/// "10 of the 12 have no film yet and stay out.": a batch's or contact
+/// sheet's photographs that aren't developed. None when all of them are.
+fn left_out_words(left_out: usize, taken: usize) -> Option<String> {
+    let all = left_out + taken;
+    match left_out {
+        0 => None,
+        1 => Some(format!("1 of the {all} has no film yet and stays out.")),
+        n => Some(format!("{n} of the {all} have no film yet and stay out.")),
+    }
+}
+
+/// The card's quiet line for `job`: the photographs that stay out, else a
+/// name that's taken.
+fn card_notice(job: &Job, model: &Model, format: OutputFormat) -> Option<String> {
+    match job {
+        Job::Batch { targets, .. } => left_out_words(model.export_left_out(), targets.len()),
+        Job::Sheet { targets, .. } => left_out_words(model.sheet_left_out(), targets.len()),
+        // The one photograph of a selection that has a film.
+        Job::Export if model.shelf.in_grid && model.export_left_out() > 0 => left_out_words(model.export_left_out(), 1),
+        _ => single_notice(job, model, format),
+    }
+}
+
 fn single_notice(job: &Job, model: &Model, format: OutputFormat) -> Option<String> {
     if !matches!(job, Job::Preview | Job::Export) {
         return None;
@@ -517,7 +540,7 @@ pub fn open(app: &mut NegsApp, export: bool, cx: &mut Context<NegsApp>) {
     };
     let choices = Choices::from_prefs(&model.prefs);
     let extras = if matches!(job, Job::Batch { .. }) { String::new() } else { model.save_extras() };
-    let notice = single_notice(&job, model, choices.format);
+    let notice = card_notice(&job, model, choices.format);
     app.export_card = Some(ExportCard {
         pixels: InlineTextState::new(cx.focus_handle(), choices.pixels.to_string()),
         quality: InlineTextState::new(cx.focus_handle(), choices.quality.to_string()),
@@ -542,14 +565,16 @@ pub fn open_sheet(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     let targets = model.sheet_targets();
     let rejects = model.shelf.library.as_ref().map_or(0, |l| targets.iter().filter(|t| l.summary(t).flag == Some(negs_library::Flag::Reject)).count());
     let choices = Choices::from_prefs(&model.prefs);
+    let job = Job::Sheet { targets, rejects };
+    let notice = card_notice(&job, model, choices.format);
     app.export_card = Some(ExportCard {
         pixels: InlineTextState::new(cx.focus_handle(), choices.pixels.to_string()),
         quality: InlineTextState::new(cx.focus_handle(), choices.quality.to_string()),
         custom: InlineTextState::new(cx.focus_handle(), choices.custom.clone()),
         preview_space: model.preview_space().to_string(),
         extras: String::new(),
-        notice: None,
-        job: Job::Sheet { targets, rejects },
+        notice,
+        job,
         choices,
         focus: None,
     });
@@ -585,7 +610,7 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
                 let format = card.choices.format;
                 (word.pick)(&mut card.choices);
                 if card.choices.format != format {
-                    card.notice = single_notice(&card.job, &app.model, card.choices.format);
+                    card.notice = card_notice(&card.job, &app.model, card.choices.format);
                 }
                 if !row.ticks {
                     card.focus = Some((r, target.unwrap_or(w)));
@@ -608,7 +633,7 @@ pub fn close(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
 pub fn confirm(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
     let Some(mut card) = app.export_card.take() else { return };
     card.take_fields();
-    window.focus(&app.focus_handle.clone());
+    window.focus(&app.focus_handle.clone(), cx);
     let folder = save_folder(&app.model);
     let ExportCard { job, choices, .. } = card;
     cx.notify();
@@ -729,14 +754,14 @@ fn field_key(app: &mut NegsApp, event: &KeyDownEvent, which: u8, window: &mut Wi
             card.take_fields();
             card.pixels.sync_external(card.choices.pixels.to_string());
             card.quality.sync_external(card.choices.quality.to_string());
-            window.focus(&app.focus_handle.clone());
+            window.focus(&app.focus_handle.clone(), cx);
         }
         TextInputOutcome::Changed => card.take_fields(),
         TextInputOutcome::Cancel => {
             card.pixels.sync_external(card.choices.pixels.to_string());
             card.quality.sync_external(card.choices.quality.to_string());
             card.custom.sync_external(card.choices.custom.clone());
-            window.focus(&app.focus_handle.clone());
+            window.focus(&app.focus_handle.clone(), cx);
         }
         _ => {}
     }
@@ -897,7 +922,7 @@ fn render_row(row: Row, extra: Option<AnyElement>, focused: Option<usize>, theme
                     let format = card.choices.format;
                     pick(&mut card.choices);
                     if card.choices.format != format {
-                        card.notice = single_notice(&card.job, &this.model, card.choices.format);
+                        card.notice = card_notice(&card.job, &this.model, card.choices.format);
                     }
                     card.focus = None;
                 }
@@ -1169,6 +1194,13 @@ mod tests {
         );
         // Across midnight: ten minutes apart, still yesterday by local calendar day.
         assert_eq!(when_words(DEC_25 - 5 * 60, DEC_25 + 5 * 60).as_deref(), Some("yesterday, 23:55"));
+    }
+
+    #[test]
+    fn photographs_without_a_film_are_counted_out() {
+        assert_eq!(left_out_words(0, 12), None);
+        assert_eq!(left_out_words(1, 2).unwrap(), "1 of the 3 has no film yet and stays out.");
+        assert_eq!(left_out_words(10, 2).unwrap(), "10 of the 12 have no film yet and stay out.");
     }
 
     #[test]

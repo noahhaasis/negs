@@ -113,6 +113,93 @@ class StorageCleanupTests(unittest.TestCase):
             self.cleanup("--apply", "--sweep")
             run.assert_not_called()
 
+    def test_cleans_app_and_crate_workspace_incrementals_and_sweeps_each(self):
+        self.write("target/release/incremental/session/cache")
+        self.write("app/target/debug/incremental/session/cache")
+        self.write("app/target/release/incremental/session/cache")
+        self.write("app/target/release/Negs")
+        self.write("crates/negs-app/target/release/incremental/session/cache")
+        self.write("crates/negs-app/target/release/deps/lib.rlib")
+        with patch.object(cleanup_storage, "has_cargo_sweep", return_value=True), \
+                patch.object(cleanup_storage.subprocess, "run") as run:
+            self.cleanup("--apply", "--sweep", "7")
+        self.assertFalse((self.root / "target/release/incremental").exists())
+        self.assertFalse((self.root / "app/target/debug/incremental").exists())
+        self.assertFalse((self.root / "app/target/release/incremental").exists())
+        self.assertFalse((self.root / "crates/negs-app/target/release/incremental").exists())
+        self.assertTrue((self.root / "app/target/release/Negs").is_file())
+        self.assertTrue((self.root / "crates/negs-app/target/release/deps/lib.rlib").is_file())
+        swept = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(swept, [
+            ["cargo", "sweep", "--time", "7", str(self.root)],
+            ["cargo", "sweep", "--time", "7", str(self.root / "app")],
+            ["cargo", "sweep", "--time", "7", str(self.root / "crates/negs-app")],
+        ])
+
+    def test_worktrees_removes_only_clean_merged_claude_worktrees(self):
+        merged = self.root / ".claude/worktrees/merged-done"
+        dirty = self.root / ".claude/worktrees/dirty-wip"
+        unmerged = self.root / ".claude/worktrees/unmerged-branch"
+        outside = self.root.parent / "manual-wt"
+        for d in (merged, dirty, unmerged, outside):
+            d.mkdir(parents=True)
+            (d / "file").write_bytes(b"x")
+        porcelain = "\n".join([
+            f"worktree {self.root}",
+            "HEAD 11111111",
+            "branch refs/heads/main",
+            "",
+            f"worktree {merged}",
+            "HEAD 22222222",
+            "detached",
+            "",
+            f"worktree {dirty}",
+            "HEAD 33333333",
+            "detached",
+            "",
+            f"worktree {unmerged}",
+            "HEAD 44444444",
+            "branch refs/heads/unmerged-branch",
+            "",
+            f"worktree {outside}",
+            "HEAD 22222222",
+            "detached",
+        ])
+
+        class Result:
+            def __init__(self, returncode=0, stdout=""):
+                self.returncode = returncode
+                self.stdout = stdout
+
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if "--git-common-dir" in cmd:
+                return Result(0, str(self.root / ".git") + "\n")
+            if cmd[3:5] == ["worktree", "list"]:
+                return Result(0, porcelain)
+            if cmd[3:5] == ["status", "--porcelain"]:
+                return Result(0, " M foo.rs\n" if Path(cmd[2]) == dirty.resolve() else "")
+            if cmd[3:5] == ["merge-base", "--is-ancestor"]:
+                return Result(0 if cmd[5] == "22222222" else 1)
+            return Result(0)
+
+        with patch.object(cleanup_storage.subprocess, "run", side_effect=fake_run):
+            self.cleanup("--worktrees")
+            self.assertFalse(any(cmd[3:5] == ["worktree", "remove"] for cmd in calls))
+            calls.clear()
+            self.cleanup("--apply", "--worktrees")
+
+        remove_calls = [cmd for cmd in calls if cmd[3:5] == ["worktree", "remove"]]
+        prune_calls = [cmd for cmd in calls if cmd[3:5] == ["worktree", "prune"]]
+        self.assertEqual(remove_calls, [
+            ["git", "-C", str(self.root.resolve()), "worktree", "remove", str(merged.resolve())]
+        ])
+        self.assertEqual(prune_calls, [
+            ["git", "-C", str(self.root.resolve()), "worktree", "prune"]
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

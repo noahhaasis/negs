@@ -336,6 +336,12 @@ pub struct Preferences {
     pub sample_zones: bool,
     /// The crop panel's saved ratios, in its order.
     pub crop_ratios: Vec<crate::crop::SavedRatio>,
+    /// The lenses picked by hand, by the name files give the one they were
+    /// made with, and the ones picked last.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lenses: std::collections::BTreeMap<String, crate::model::lens::Picked>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_lenses: Vec<String>,
     /// The Settings tab last shown (the Mac's `settingsTab`).
     pub settings_tab: String,
     /// The batch dialog's File Name, its Custom text and If a File Exists,
@@ -432,6 +438,8 @@ impl Default for Preferences {
             sample_skin_indicator: true,
             sample_zones: false,
             crop_ratios: vec![],
+            lenses: Default::default(),
+            recent_lenses: vec![],
             batch_naming: "nameFilm".into(),
             batch_custom_name: "{name}_{film}".into(),
             batch_existing: "number".into(),

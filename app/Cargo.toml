@@ -17,8 +17,10 @@ path = "src/main.rs"
 
 [dependencies]
 # GPUI's own Windows manifest (windows-manifest) lacks longPathAware and the
-# supported-OS entry: app/build.rs embeds negs.manifest instead.
-gpui = { version = "0.2.2", default-features = false, features = ["runtime_shaders", "font-kit", "wayland", "x11"] }
+# supported-OS entry: app/build.rs embeds negs.manifest instead. That is also
+# why the platform crates are named here rather than through gpui_platform,
+# which turns windows-manifest on (src/gpui_os.rs picks the platform).
+gpui = { version = "0.3.0", default-features = false }
 negs-app = { path = "../crates/negs-app" }
 negs-marks = { path = "../crates/negs-marks" }
 negs-sheet = { path = "../crates/negs-sheet" }
@@ -52,17 +54,30 @@ windows = { version = "0.58", features = [
 
 # CLOCK_MONOTONIC for NEGS_LAUNCH_MONOTONIC_US (main.rs); Wayland colour
 # management on GPUI's connection (src/wayland_cm.rs). All already in the lock.
+[target.'cfg(target_os = "macos")'.dependencies.gpui_platform_macos]
+version = "0.3.0"
+default-features = false
+features = ["runtime_shaders", "font-kit"]
+
+[target.'cfg(target_os = "windows")'.dependencies.gpui_platform_windows]
+version = "0.3.0"
+default-features = false
+features = ["d3d11"]
+
+[target.'cfg(target_os = "linux")'.dependencies.gpui_platform_linux]
+version = "0.3.0"
+default-features = false
+features = ["wayland", "x11"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 
-# A touchpad pinch (src/pinch.rs): GPUI drops AppKit's magnify events. Both
-# already come in with GPUI.
+# AppKit calls (updates.rs, place.rs, mac_defaults.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"
-block = "0.1"
 
 # objc 0.2's msg_send! checks `cfg(feature = "cargo-clippy")`.
 [lints.rust]
@@ -85,10 +100,14 @@ opt-level = 3
 
 [patch.crates-io]
 rawler = { path = "../vendor/rawler" }
-# GPUI's http client's tar reader: xattr 0.2.3 names libc::ENOATTR, which
-# libc 0.2.187+ no longer has on Linux (vendor/xattr/src/sys/mod.rs).
-xattr = { path = "../vendor/xattr" }
-# GNOME (Wayland): a window un-tiled without a size from the compositor goes
-# back to its floating size (vendor/gpui/src/platform/linux/wayland/window.rs,
-# vendor/README.md).
+# GPUI 0.3.0 with Negs patches, each marked `Negs:` (vendor/README.md):
+# Window::paint_glyph_sideways for the inspector's side tabs, CursorStyle::None
+# for the brush ring on every platform, and on GNOME (Wayland) a window
+# un-tiled without a size goes back to its floating size. On Windows
+# a press on the top edge always resizes. On macOS the window
+# is Display P3, with GPUI's own colours converted to it.
 gpui = { path = "../vendor/gpui" }
+gpui_platform_apple = { path = "../vendor/gpui_platform_apple" }
+gpui_platform_macos = { path = "../vendor/gpui_platform_macos" }
+gpui_platform_windows = { path = "../vendor/gpui_platform_windows" }
+gpui_platform_linux = { path = "../vendor/gpui_platform_linux" }

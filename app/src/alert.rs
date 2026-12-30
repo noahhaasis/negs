@@ -278,8 +278,8 @@ pub(crate) fn sheet_card(theme: &GpuiTheme, id: impl Into<ElementId>) -> Statefu
         .border_color(theme.line)
         .rounded(px(10.0))
         .shadow(vec![
-            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.7 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(18.0)), blur_radius: px(50.0), spread_radius: px(0.0) },
-            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.5 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(3.0)), blur_radius: px(10.0), spread_radius: px(0.0) },
+            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.7 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(18.0)), blur_radius: px(50.0), spread_radius: px(0.0), inset: false },
+            gpui::BoxShadow { color: gpui::hsla(0.0, 0.0, 0.0, 0.5 * theme.tokens.shadow_strength()), offset: gpui::point(px(0.0), px(3.0)), blur_radius: px(10.0), spread_radius: px(0.0), inset: false },
         ])
         .pt(px(22.0))
         .pb(px(20.0))
@@ -318,7 +318,7 @@ pub(crate) fn sheet_cover(theme: &GpuiTheme, id: &'static str) -> Stateful<Div> 
         // It takes the clicks meant for what's under it.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
 }
 
 fn default_button(app: &NegsApp, i: usize, title: &str, cx: &mut Context<NegsApp>) -> AnyElement {

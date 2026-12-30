@@ -5,7 +5,7 @@
 //! Return saves (or presses a focused button or ▸), Esc cancels.
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, ScrollHandle, SharedString,
+    AnyElement, App, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px,
 };
 use negs_app::preset_sheet::{Group, Part, PresetSheet, Tick};
@@ -62,24 +62,24 @@ pub fn sync(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) {
         (Some(sheet), None) => {
             let mut name = InlineTextState::new(cx.focus_handle(), "");
             name.buffer.begin(sheet.suggested.clone(), true);
-            window.focus(&name.focus_handle);
+            window.focus(&name.focus_handle, cx);
             app.preset_sheet.serial += 1;
             app.preset_sheet.view = Some(View { name, focus: Part::Name, boxed: false, scroll: ScrollHandle::new() });
         }
         (None, Some(_)) => {
             app.preset_sheet.view = None;
-            window.focus(&app.focus_handle);
+            window.focus(&app.focus_handle, cx);
         }
         _ => {}
     }
 }
 
-fn focus(app: &mut NegsApp, part: Part, boxed: bool, window: &mut Window) {
+fn focus(app: &mut NegsApp, part: Part, boxed: bool, window: &mut Window, cx: &mut App) {
     let root = app.focus_handle.clone();
     let Some(view) = app.preset_sheet.view.as_mut() else { return };
     view.focus = part;
     view.boxed = boxed;
-    window.focus(if part == Part::Name { &view.name.focus_handle } else { &root });
+    window.focus(if part == Part::Name { &view.name.focus_handle } else { &root }, cx);
     // The list follows the keys.
     let Some((top, height)) = app.model.preset_sheet.as_ref().and_then(|s| row_of(s, part)).filter(|_| boxed) else { return };
     let offset = view.scroll.offset();
@@ -149,7 +149,7 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
         "tab" | "up" | "down" if key == "tab" || at != Part::Name => {
             if let Some(sheet) = &app.model.preset_sheet {
                 let to = sheet.step(at, if key == "tab" { !shift } else { key == "down" });
-                focus(app, to, true, window);
+                focus(app, to, true, window, cx);
             }
             cx.notify();
         }
@@ -165,7 +165,7 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
             if let Some(section) = sheet.groups.get(g).map(|group| group.section) {
                 sheet.set_open(section, open);
             }
-            focus(app, to, true, window);
+            focus(app, to, true, window, cx);
             cx.notify();
         }
         _ if at == Part::Name => {
@@ -254,7 +254,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         .id("preset-sheet-list")
         .h(px(LIST_HEIGHT))
         .min_h(px(GROUP_ROW * 2.0))
-        .flex_shrink()
+        .flex_shrink_1()
         .overflow_y_scroll()
         .track_scroll(&view.scroll)
         .mt(px(4.0))
@@ -289,7 +289,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         // A press anywhere leaves the keys with the name, as a click on a
         // Mac's checkbox does.
         .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
-            focus(this, Part::Name, false, window);
+            focus(this, Part::Name, false, window, cx);
             cx.notify();
         }))
         .child(
@@ -305,7 +305,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
         .child(
             div()
                 .flex_shrink_0()
-                .capture_any_mouse_down(cx.listener(|this, _, window, _| focus(this, Part::Name, false, window)))
+                .capture_any_mouse_down(cx.listener(|this, _, window, cx| focus(this, Part::Name, false, window, cx)))
                 .child(name),
         )
         .child(

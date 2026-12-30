@@ -129,9 +129,16 @@ pub fn render_status_bar(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<Any
             .text_color(theme.dim)
             .truncate()
             .child(format!(
-                "{} × {}",
+                "{} × {}{}",
                 sz.width.round() as u64,
-                sz.height.round() as u64
+                sz.height.round() as u64,
+                // Without a film: a RAW's embedded preview, or the file as it is.
+                match &app.model.source {
+                    Some(path) if app.model.shows_camera_picture() => {
+                        if negs_app::model::is_raw(path) { " · camera preview" } else { " · no film yet" }
+                    }
+                    _ => "",
+                }
             ))
             .into_any_element()
     } else {

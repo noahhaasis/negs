@@ -3,7 +3,7 @@
 // batch of full-size photos goes when it's done.
 import init, * as wasm from "./pkg/negs_borders_wasm.js";
 
-const MATERIAL = ["borders/film.png", "borders/35mm/material.png"];
+const MATERIAL = ["borders/35mm/material.png"];
 
 const ready = (async () => {
   await init();

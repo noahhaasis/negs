@@ -54,6 +54,21 @@ folder of 1,000 takes about 50 MB. Past the limit the cache is cut to three
 quarters, about 16,000. After a new default film the old unedited thumbnails are
 never shown again, so they're the first to go.
 
+### Without a film
+
+Settings › New photographs › Film › None (also on the first-run card, as Without
+a film) leaves photographs you haven't edited undeveloped: they show the camera's
+own preview, large and in the strip and grid. Nothing is decoded or developed for
+them and no thumbnail is kept, so a folder is ready at once. Crop, retouching and
+the adjustments wait until the photograph has a film. The first film brings its
+paper, and a preset or Your negative develops the photograph too. Opening the
+film list decodes the photograph once, to show it on each film. Undo and Reset
+Edits go back to the camera's preview.
+
+A photograph without a film has no edits, so no sidecar is written for it. Export,
+contact sheets and Open in Lightroom leave it out and say how many they left out.
+The film and paper chosen before None are kept for when you choose a film again.
+
 ## Edits per photograph
 
 Opening a photograph shows its own edits. One you have never edited starts from
@@ -96,6 +111,11 @@ photograph.
 
 A duplicate copies no file: it lives in the photograph's `.negs` file, so it
 shows the same photograph developed its own way.
+
+A new photograph also starts with the lens picked by hand for others whose
+files name the same one (Prep › Lens; see "Picking a lens" in
+`lens-corrections-plan.md`). Its thumbnail waits for its lens's name, read on a
+thread once a pick is remembered.
 
 ## Deleting
 

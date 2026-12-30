@@ -460,6 +460,11 @@ impl Model {
         if kept.is_none() {
             self.load_compared_stand_in(&item, &state, StandInFor::Other(request));
         }
+        // Without a film the camera's picture is what there is of it.
+        if state.undeveloped {
+            self.compare.waiting = None;
+            return;
+        }
         self.compare.waiting = Some(Waiting { item, state, needs_match, request });
         self.pump_compared();
     }
@@ -468,7 +473,7 @@ impl Model {
     /// photograph's (`comparedState`), and whether its match is to be
     /// solved: wanted, possible, and not solved for these edits. The same
     /// edits as opening it, so its solve is the one opening it looks up.
-    fn compared_state(&self, item: &Item) -> Option<(EditState, bool)> {
+    pub(super) fn compared_state(&self, item: &Item) -> Option<(EditState, bool)> {
         let library = self.shelf.library.as_ref()?;
         let limit = self.state.limit_preview;
         let raw = is_raw(&item.photo);
@@ -477,7 +482,7 @@ impl Model {
             Some(stored) => (stored.state, stored.match_solved),
             None => {
                 let previous = library.state().cloned().unwrap_or_else(negs_library::EditState::empty);
-                (library.defaults().new_photo_state(&previous), false)
+                (library.defaults().new_state_of(&item.photo, &previous), false)
             }
         };
         let mut state = library_map::from_library(&stored, limit).ok()?;
@@ -595,7 +600,7 @@ impl Model {
             let generation = 2_000_000_000 + request;
             // Unmatched if the solve fails, as the photograph would open.
             let state = if needs_match {
-                super::batch::solve_match(&engine, &item.photo, &state, true, &solving, generation, "compare").map_or(state, |(solved, _)| solved)
+                super::batch::solve_match(&engine, &item.photo, &state, true, &solving, generation, "compare", None).map_or(state, |(solved, _)| solved)
             } else {
                 state
             };
@@ -930,6 +935,9 @@ impl Model {
     /// "Kodak Professional Portra Endura" or "Frontier"), from its sidecar
     /// unless it's open; no paper when the raw film is scanned.
     pub fn compared_stocks(&self, item: &Item) -> (String, Option<String>) {
+        if !self.has_film(item) {
+            return (NO_FILM.into(), None);
+        }
         let name = |id: &str, paper: bool| self.stocks.iter().find(|s| s.paper == paper && s.id == id).map_or_else(|| id.to_string(), |s| s.name.clone());
         let (film, paper, scanning, lab_active, lab_scanner) = if self.library_item().as_ref() == Some(item) {
             (
@@ -941,7 +949,7 @@ impl Model {
             )
         } else {
             let Some(library) = &self.shelf.library else { return Default::default() };
-            let (stored, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state(), false));
+            let (stored, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state_of(&item.photo), false));
             let Ok(state) = library_map::from_library(&stored, false) else { return Default::default() };
             let scanning = json::boolean(state.value("io.scan_film"));
             let lab_active = json::boolean(state.value("lab_scan.active"));
@@ -964,7 +972,7 @@ impl Model {
             return json::boolean(self.value("lab_scan.active"));
         }
         let Some(library) = &self.shelf.library else { return false };
-        let (stored, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state(), false));
+        let (stored, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state_of(&item.photo), false));
         library_map::from_library(&stored, false).is_ok_and(|s| json::boolean(s.value("lab_scan.active")))
     }
 

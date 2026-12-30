@@ -67,6 +67,7 @@ pub fn to_library(win: &EditState) -> negs_library::EditState {
         roll,
         repairs: win.repairs.iter().map(|r| to_json(&serde_json::to_value(r).unwrap_or(Value::Null))).collect(),
         dodge_burn: win.dodge_burn.iter().map(|a| to_json(&serde_json::to_value(a).unwrap_or(Value::Null))).collect(),
+        undeveloped: win.undeveloped,
     }
 }
 
@@ -89,6 +90,7 @@ pub fn from_library(edits: &negs_library::EditState, limit_preview: bool) -> Res
         roll: edits.roll.as_ref().map(|r| state::Roll { id: r.id.clone(), magenta: r.magenta, yellow: r.yellow, paper: r.paper.clone() }),
         repairs,
         dodge_burn,
+        undeveloped: edits.undeveloped,
     };
     if let Some(found) = &edits.brightness_match {
         let inputs = (found.solved && found.ev.is_some()).then(|| state::match_inputs(&win));
@@ -108,6 +110,7 @@ pub fn edit_defaults(
     nullable: &[String],
     stocks: &[Stock],
     new_photo: (Option<&str>, Option<&str>),
+    without_film: bool,
     match_new_photos: bool,
 ) -> EditDefaults {
     let films: BTreeMap<String, bool> = stocks.iter().filter(|s| !s.paper).map(|s| (s.id.clone(), s.positive)).collect();
@@ -124,7 +127,9 @@ pub fn edit_defaults(
         table_paper: table.table_paper.clone(),
         new_photo_film: film,
         new_photo_paper: paper,
+        without_film,
         match_new_photos,
+        lenses: Default::default(),
     }
 }
 
@@ -163,6 +168,10 @@ pub struct LibraryPreferences {
     /// Settings › New photographs › Film and Paper; the table's until chosen.
     pub new_photo_film: Option<String>,
     pub new_photo_paper: Option<String>,
+    /// Its Film is None: photographs show the camera's picture until a film
+    /// is chosen. The film and paper above are kept for when it isn't.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub new_photos_without_film: bool,
     /// Settings › RAW + JPEG › Show camera JPEGs separately: off, a RAW's
     /// camera JPEG of the same name goes with it as one photograph.
     #[serde(rename = "separateCameraJPEGs")]

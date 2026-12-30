@@ -130,7 +130,10 @@ class Catalog(
                 joined = strings(result["preset_joined"]),
                 notFromNegative = strings(result["preset_not_from_negative"]),
             )
-            return Catalog(stocks, result["defaults"]!!.jsonObject, filters, presets)
+            // The engine leaves lens corrections off for params from before
+            // them; every new edit has them on, as on desktop.
+            val defaults = result["defaults"]!!.jsonObject.withLensCorrection(true)
+            return Catalog(stocks, defaults, filters, presets)
         }
     }
 }

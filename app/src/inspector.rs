@@ -29,9 +29,10 @@ use crate::widgets::color_filter::render_color_filter;
 use crate::widgets::controls::{
     BORDER_COLOR_PRESETS, GUTTER, border_color_hsla, render_actions_row,
     render_balance_print_row, render_border_styles_row, render_choice_row, render_color_row,
-    render_edit_dot, render_flat_field_row, render_group_header, render_longest_side_row,
-    render_more_row, render_note_row, render_photograph_row, render_picker_button,
-    render_section_header, render_toggle_row, render_word_button, word_button_nudge,
+    render_edit_dot, render_flat_field_row, render_group_header, render_lens_row,
+    render_link_note_row, render_longest_side_row, render_more_row, render_note_row,
+    render_photograph_row, render_picker_button, render_section_header, render_toggle_row,
+    render_word_button, word_button_nudge,
 };
 use crate::widgets::scopes::{
     ScopeHeightDrag, ScopesCache, render_scopes, scopes_total_height,
@@ -202,7 +203,20 @@ pub fn inspector_ui(model: &Model) -> InspectorUi<'_> {
 pub fn build_inspector_view(model: &Model) -> InspectorView {
     let facts = model.inspector_facts();
     let ui = inspector_ui(model);
-    inspector_view::build(&facts, &ui)
+    let mut view = inspector_view::build(&facts, &ui);
+    if model.state.undeveloped {
+        // Nothing here applies until the photograph has a film (`Model::apply`).
+        for row in &mut view.rows {
+            row.enabled = false;
+            row.switch_enabled = false;
+            row.buttons.fill(false);
+            // Nothing is matched or read before the film.
+            if matches!(row.kind, Some(Kind::Note(_))) {
+                row.visible = false;
+            }
+        }
+    }
+    view
 }
 
 /// One row's full view whether or not its tab is open (Dodge & Burn borrows
@@ -236,6 +250,8 @@ pub fn apply_model_effect(model: &mut Model, effect: Effect) -> Option<Effect> {
         Effect::SetFilterLink(link) => model.set_filter_link(link),
         Effect::BalancePrint => model.balance_print(),
         Effect::ClearFlatField => model.clear_flat_field(),
+        Effect::ChooseLens => model.toggle_lens_list(),
+        Effect::LensOnlyHere(only) => model.set_lens_only_here(only),
         Effect::Negative(action) => match action {
             NegativeAction::FindAgain => model.redetect_negative_base(),
             NegativeAction::Pick(pick) => model.begin_negative_pick(pick),
@@ -326,7 +342,7 @@ pub fn apply_effects(
                     hex_input,
                     hex_error: false,
                 });
-                window.focus(&focus);
+                window.focus(&focus, cx);
             }
             _ => {}
         }
@@ -503,7 +519,7 @@ fn begin_slider_edit(
     state.begin(initial, true);
     let focus = state.focus_handle.clone();
     app.inspector.editing_slider = Some((row_id, state));
-    window.focus(&focus);
+    window.focus(&focus, cx);
     cx.notify();
 }
 
@@ -524,7 +540,7 @@ fn handle_slider_edit_key(
     match outcome {
         TextInputOutcome::Commit(text) => {
             app.inspector.editing_slider = None;
-            window.focus(&app.focus_handle(cx));
+            window.focus(&app.focus_handle(cx), cx);
             if let Some(value) = parse_number(&text) {
                 dispatch_row(app, row_id, RowAction::Set(value), window, cx);
             } else {
@@ -533,7 +549,7 @@ fn handle_slider_edit_key(
         }
         TextInputOutcome::Cancel => {
             app.inspector.editing_slider = None;
-            window.focus(&app.focus_handle(cx));
+            window.focus(&app.focus_handle(cx), cx);
             cx.notify();
         }
         TextInputOutcome::Changed | TextInputOutcome::Handled => {
@@ -592,7 +608,7 @@ fn handle_slider_track_down(
     };
     // As on the Mac: a clicked slider has the keys (← → nudge it), without the box
     // while dragging; a stationary tap on the knob shows the box on release.
-    app.inspector.focus.focus(Stop::Row(row_id), window);
+    app.inspector.focus.focus(Stop::Row(row_id), window, cx);
     if drag.track.moved {
         let pos = drag.position_for_x(press_x);
         drag.last_position = Some(pos);
@@ -630,6 +646,9 @@ fn focus_shape(row: &RowView) -> (bool, usize) {
             | Kind::SizeMode
             | Kind::FilterLink(_)
             | Kind::DevTime(_)
+            | Kind::LensAperture
+            | Kind::LensFocal
+            | Kind::Lens
             | Kind::More(_)
             | Kind::Color(_)
             | Kind::BalancePrint(..),
@@ -638,6 +657,7 @@ fn focus_shape(row: &RowView) -> (bool, usize) {
         Some(Kind::Choice(..)) => (row.enabled, row.buttons.len()),
         Some(Kind::Actions(buttons)) => (false, buttons.len()),
         Some(Kind::FlatField) => (false, 2),
+        Some(Kind::LensNote) => (false, usize::from(!row.title.is_empty())),
         Some(Kind::BorderStyles) => (false, options_for_row(row).len()),
         Some(Kind::ToneGraph) => (false, schema::TONE_CHANNEL_BUTTONS.len()),
         _ => (false, 0),
@@ -720,6 +740,19 @@ fn render_row_body(
         Kind::Section(_) => render_section_header(row, is_first_visible, theme, window),
 
         Kind::Footer(_) | Kind::Note(_) => render_note_row(row, theme).into_any_element(),
+
+        Kind::Lens => render_lens_row(
+            row,
+            app.model.lens_list().is_some(),
+            theme,
+            window,
+            cx,
+            move |this, window, cx| dispatch_row(this, row_id, RowAction::Press(0), window, cx),
+        )
+        .into_any_element(),
+
+        Kind::LensNote => render_link_note_row(row, theme, cx, move |this, window, cx| dispatch_row(this, row_id, RowAction::Press(0), window, cx), wrap)
+            .into_any_element(),
 
         Kind::Group { enable, .. } => render_group_header(
             row,
@@ -827,6 +860,8 @@ fn render_row_body(
         | Kind::PreviewSpace
         | Kind::SizeMode
         | Kind::FilterLink(_)
+        | Kind::LensAperture
+        | Kind::LensFocal
         | Kind::DevTime(_) => {
             let options = options_for_row(row);
             let menu_open = app
@@ -1066,7 +1101,7 @@ fn render_row_body(
                 match outcome {
                     TextInputOutcome::Commit(_) => {
                         commit_longest_side(this, cx);
-                        window.focus(&this.focus_handle(cx));
+                        window.focus(&this.focus_handle(cx), cx);
                     }
                     TextInputOutcome::Cancel => {
                         this.model.size_error = None;
@@ -1074,7 +1109,7 @@ fn render_row_body(
                             .map_or_else(String::new, |v| v.to_string());
                         this.inspector.longest_side_input.sync_external(current.clone());
                         this.inspector.longest_side_synced = current;
-                        window.focus(&this.focus_handle(cx));
+                        window.focus(&this.focus_handle(cx), cx);
                         cx.notify();
                     }
                     TextInputOutcome::Changed | TextInputOutcome::Handled => cx.notify(),
@@ -1103,8 +1138,9 @@ fn render_pane_header(
     let pane = app.model.pane();
     let is_presets = pane == Pane::Presets;
     let has_photo = app.model.source.is_some();
-    let can_reset = has_photo && !app.model.stocks.is_empty() && !app.model.cropping();
+    let can_reset = has_photo && !app.model.stocks.is_empty() && !app.model.cropping() && !app.model.state.undeveloped;
     let can_presets = app.model.can_change_presets();
+    let can_new_preset = can_presets && !app.model.state.undeveloped;
     let word_font = theme.ui_font(FontWeight::MEDIUM);
     let (count_num_font, count_size) = theme.serif_spec(scale::EDIT_COUNT, 700.0, true);
     let (count_word_font, _) = theme.serif_spec(scale::EDIT_COUNT, 400.0, true);
@@ -1117,7 +1153,7 @@ fn render_pane_header(
     let ring = &app.inspector.focus;
     // Retouch's is `retouch_view::header`.
     let header_enabled = match pane {
-        Pane::Presets => [can_presets, can_presets],
+        Pane::Presets => [can_new_preset, can_presets],
         Pane::Adjustments => [can_reset && has_photo, false],
         Pane::Retouch => [false, false],
     };
@@ -1163,7 +1199,7 @@ fn render_pane_header(
                     "pane-presets-new",
                     "New",
                     scale::WORD_BUTTON,
-                    can_presets,
+                    can_new_preset,
                     Some(SharedString::from(if cfg!(target_os = "macos") {
                         "Save a preset and choose what goes in it (⇧⌘S)"
                     } else {
@@ -1349,7 +1385,7 @@ pub(crate) fn render_tab_word(
                         &[run],
                         None,
                     );
-                    let _ = shaped.paint(point(px(x), bounds.origin.y), px(text_h), window, cx);
+                    let _ = shaped.paint(point(px(x), bounds.origin.y), px(text_h), gpui::TextAlign::Left, None, window, cx);
                     x += char_widths[i] + track;
                 }
             } else {
@@ -1367,7 +1403,7 @@ pub(crate) fn render_tab_word(
                     &[run],
                     None,
                 );
-                let _ = shaped.paint(bounds.origin, px(text_h), window, cx);
+                let _ = shaped.paint(bounds.origin, px(text_h), gpui::TextAlign::Left, None, window, cx);
             }
 
             if chosen && !highlighter {
@@ -1400,7 +1436,9 @@ fn render_tab_bar(
 ) -> AnyElement {
     let active_tab = view.tab;
     let count_font = theme.ui_font(FontWeight::SEMIBOLD);
-    let tab_looks = [0u8, 1, 2, 3].map(|i| app.inspector.focus.look(Stop::Tab(i), None, theme.paper, window, cx));
+    // Without a film the tabs wait with their rows.
+    let live = !app.model.state.undeveloped;
+    let tab_looks = [0u8, 1, 2, 3].map(|i| live.then(|| app.inspector.focus.look(Stop::Tab(i), None, theme.paper, window, cx)));
     let place = app.inspector.tab_bar_place.clone();
 
     div()
@@ -1416,20 +1454,27 @@ fn render_tab_bar(
         .border_t_1()
         .border_b_1()
         .border_color(theme.line)
+        .when(!live, |d| d.opacity(DISABLED_OPACITY as f32))
         .children(Tab::WITH_SCAN.into_iter().enumerate().map(|(i, tab)| {
             let active = tab == active_tab;
             let count = view.count(tab);
             div()
                 .flex()
                 .items_start()
-                .child(tab_looks[i].wrap(
-                    div()
+                .child({
+                    let word = div()
                         .id(SharedString::from(format!("insp-tab-{}", tab.title())))
-                        .cursor_pointer()
-                        .active(|s| s.opacity(0.62))
-                        .on_click(cx.listener(move |this, _, _window, cx| choose_tab(this, tab, cx)))
-                        .child(render_tab_word(tab.title(), active, theme, window)),
-                ))
+                        .when(live, |d| {
+                            d.cursor_pointer()
+                                .active(|s| s.opacity(0.62))
+                                .on_click(cx.listener(move |this, _, _window, cx| choose_tab(this, tab, cx)))
+                        })
+                        .child(render_tab_word(tab.title(), active, theme, window));
+                    match &tab_looks[i] {
+                        Some(look) => look.wrap(word),
+                        None => word.into_any_element(),
+                    }
+                })
                 .when(count > 0, |el| {
                     el.child(
                         div()
@@ -1480,6 +1525,22 @@ fn render_tab_bar(
                     )
                 })
         }))
+        .into_any_element()
+}
+
+/// Over the dimmed rows of a photograph without a film.
+fn no_film_note(theme: &GpuiTheme) -> AnyElement {
+    let (font, size) = theme.serif_spec(14.0, 400.0, true);
+    div()
+        .w_full()
+        .px(px(GUTTER))
+        .pt(px(12.0))
+        .pb(px(2.0))
+        .font(font)
+        .text_size(px(size))
+        .line_height(px(18.0))
+        .text_color(theme.dim)
+        .child("Crop, retouching and adjustments open once there’s a film.")
         .into_any_element()
 }
 
@@ -2110,7 +2171,7 @@ fn render_color_picker_popover(
                                     let l = p.line;
                                     this.model.set_border_color(l, color);
                                     this.inspector.open_color_picker = None;
-                                    window.focus(&this.focus_handle(cx));
+                                    window.focus(&this.focus_handle(cx), cx);
                                     this.after_model_update(cx);
                                 } else {
                                     p.hex_error = true;
@@ -2119,7 +2180,7 @@ fn render_color_picker_popover(
                             }
                             TextInputOutcome::Cancel => {
                                 this.inspector.open_color_picker = None;
-                                window.focus(&this.focus_handle(cx));
+                                window.focus(&this.focus_handle(cx), cx);
                                 cx.notify();
                             }
                             TextInputOutcome::Changed => {
@@ -2149,7 +2210,7 @@ fn render_color_picker_popover(
                                     let l = p.line;
                                     this.model.set_border_color(l, color);
                                     this.inspector.open_color_picker = None;
-                                    window.focus(&this.focus_handle(cx));
+                                    window.focus(&this.focus_handle(cx), cx);
                                     this.after_model_update(cx);
                                 } else {
                                     p.hex_error = true;
@@ -2281,6 +2342,7 @@ pub fn render_inspector_column(
         }
         let cards = crate::stock_cards::render(app, &theme, window, cx);
         let tab_bar = render_tab_bar(app, &view, &theme, window, cx);
+        let no_film = app.model.state.undeveloped;
 
         // Render visible rows, grouping consecutive revealed sub-rows into `RevealedRows` (`L21`).
         let mut visible_elements: Vec<AnyElement> = Vec::new();
@@ -2314,6 +2376,13 @@ pub fn render_inspector_column(
 
         for (idx, row) in view.rows.iter().filter(|r| r.visible).enumerate() {
             let el = render_row(app, row, idx == 0, prev_visible_kind, &theme, window, cx);
+            // Heads and small text don't dim themselves.
+            let el = match row.kind {
+                Some(Kind::Section(_) | Kind::Footer(_) | Kind::Group { .. } | Kind::More(_) | Kind::Photograph) if no_film => {
+                    div().w_full().opacity(DISABLED_OPACITY as f32).child(el).into_any_element()
+                }
+                _ => el,
+            };
             prev_visible_kind = row.kind;
             let help = match row.kind {
                 Some(Kind::MatchBrightness) => row.help.clone().map(SharedString::from),
@@ -2357,6 +2426,7 @@ pub fn render_inspector_column(
             .pb(px(16.0))
             .flex()
             .flex_col()
+            .when(no_film, |d| d.child(no_film_note(&theme)))
             .children(visible_elements);
 
         let output_foot =
@@ -2682,6 +2752,10 @@ mod tests {
             Kind::ColorFilter => "ColorFilter",
             Kind::Actions(_) => "Actions",
             Kind::FlatField => "FlatField",
+            Kind::Lens => "Lens",
+            Kind::LensAperture => "LensAperture",
+            Kind::LensFocal => "LensFocal",
+            Kind::LensNote => "LensNote",
             Kind::LabKeypad => "LabKeypad",
             Kind::LabStepper(..) => "LabStepper",
         }

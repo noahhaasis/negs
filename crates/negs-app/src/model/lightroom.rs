@@ -29,6 +29,8 @@ pub struct State {
     pub words: Option<String>,
     /// Cloud TIFFs being renamed before they're handed over.
     handing_over: bool,
+    /// Photographs of the last send without a film, which stayed out.
+    left_out: usize,
     /// The running cleanup schedule's number; another one replaces it.
     cleanup: u64,
 }
@@ -65,6 +67,7 @@ impl Model {
             return;
         }
         let targets = self.export_targets();
+        self.lightroom.left_out = self.export_left_out();
         let options = self.lightroom_options(kind);
         self.export_batch(targets, folder, options, None);
     }
@@ -93,7 +96,13 @@ impl Model {
     /// The batch has ended: what it wrote goes to Lightroom in one launch.
     pub(super) fn lightroom_batch_finished(&mut self, kind: Kind, written: Vec<PathBuf>, failed: usize, cancelled: bool) {
         let photographs = if written.len() == 1 { "1 photograph".to_string() } else { format!("{} photographs", written.len()) };
-        let failures = if failed > 0 { format!("; {failed} failed") } else { String::new() };
+        let mut failures = if failed > 0 { format!("; {failed} failed") } else { String::new() };
+        // Those without a film weren't sent.
+        match std::mem::take(&mut self.lightroom.left_out) {
+            0 => {}
+            1 => failures += "; 1 has no film yet",
+            n => failures += &format!("; {n} have no film yet"),
+        }
         if written.is_empty() || cancelled {
             self.lightroom.words = None;
             self.status = if cancelled { format!("Sending to {} cancelled", kind.title()) } else { format!("Nothing sent to {}{failures}", kind.title()) };
