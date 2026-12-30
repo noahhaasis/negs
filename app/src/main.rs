@@ -2048,9 +2048,11 @@ impl gpui::Render for NegsApp {
                 this.retouch_tool(negs_app::model::retouch::RetouchTab::DodgeBurn, cx);
             }))
             .on_action(cx.listener(|this, _: &WhiteBalancePick, _window, cx| {
-                this.model.toggle_white_balance_pick();
-                this.after_model_update(cx);
-                cx.notify();
+                if !this.model.cropping() && !this.grid.covers() {
+                    this.model.toggle_white_balance_pick();
+                    this.after_model_update(cx);
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleGrid, window, cx| {
                 this.toggle_grid(window, cx);
