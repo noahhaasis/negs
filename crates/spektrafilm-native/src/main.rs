@@ -5135,7 +5135,7 @@ mod tests {
         };
         let pick = |session: &mut Session, wb| {
             let command = Command::WhiteBalancePick { input: photo.clone(), source_generation: 0, params: Box::new(with(wb)), point, size: 11 };
-            let reply = session.handle(Request { id: 1, command }, &data).unwrap();
+            let reply = session.handle(Request { id: 1, first_view: false, whole_beside: false, command }, &data).unwrap();
             RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: reply["temperature"].as_f64().unwrap(), tint: reply["tint"].as_f64().unwrap() }
         };
         let close = |a: RawWhiteBalance, b: RawWhiteBalance| (a.temperature - b.temperature).abs() < 1.0 && (a.tint - b.tint).abs() < 1e-3;
