@@ -99,13 +99,28 @@ pub fn save_rgb8_with_options(
     metadata: Option<&ImageMetadata>,
     options: &SaveOptions,
 ) -> Result<()> {
+    let space = options.plan(path)?.2;
+    let icc = crate::icc::profile(space, options.linear);
+    save_rgb8_with_profile(rgb, width, height, path, metadata, options, icc)
+}
+
+/// [`save_rgb8_with_options`] for pixels in a colour space of their own,
+/// described by `icc`; the options' colour space isn't used.
+pub fn save_rgb8_with_profile(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    path: &Path,
+    metadata: Option<&ImageMetadata>,
+    options: &SaveOptions,
+    icc: Vec<u8>,
+) -> Result<()> {
     ensure!(
         rgb.len() == (width as usize) * (height as usize) * 3,
         "RGB8 buffer size mismatch for {width}x{height}"
     );
-    let (format, depth, space) = options.plan(path)?;
-    ensure!(depth == 8, "save_rgb8_with_options requires 8-bit output, got {depth}-bit");
-    let icc = crate::icc::profile(space, options.linear);
+    let (format, depth, _) = options.plan(path)?;
+    ensure!(depth == 8, "saving 8-bit pixels requires 8-bit output, got {depth}-bit");
     let metadata = if options.copy_metadata { metadata } else { None };
     match format {
         Format::Tiff => {

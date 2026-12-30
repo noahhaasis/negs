@@ -597,8 +597,11 @@ struct WbSource {
 /// Places `heal_sources` offers, enough to step through for a better one.
 const HEAL_SOURCES: usize = 8;
 
-/// The longest frame developed for a cropped thumbnail.
+/// The longest frame developed for a cropped thumbnail, unless a longer one
+/// is asked for (the app's Loupe).
 const THUMBNAIL_FRAME_MAX: u32 = 1280;
+/// The largest thumbnail: Loupe's, zoomed in (`FULL` in the app).
+const THUMBNAIL_LONG_SIDE_MAX: u32 = 8192;
 /// White balances kept for preset thumbnails (few presets differ).
 const THUMBNAIL_WB_SOURCES: usize = 4;
 
@@ -607,7 +610,7 @@ const THUMBNAIL_WB_SOURCES: usize = 4;
 /// shorter fraction bounds how much larger than `long_side` the frame can be.
 fn reduced_read_side(long_side: u32, crop: Option<&Crop>) -> u32 {
     let fraction = crop.map_or(1.0, |c| c.width.min(c.height)).max(1e-6);
-    ((long_side as f64 / fraction).ceil().min(THUMBNAIL_FRAME_MAX as f64) as u32).max(long_side)
+    ((long_side as f64 / fraction).ceil().min(THUMBNAIL_FRAME_MAX.max(long_side) as f64) as u32).max(long_side)
 }
 
 /// `dimensions` within `image`: a reduced read can round a pixel under the
@@ -621,7 +624,7 @@ fn within((width, height): (u32, u32), image: &ImageBuf) -> (u32, u32) {
 fn thumbnail_dimensions((width, height): (u32, u32), long_side: u32, crop: Option<&Crop>) -> (u32, u32) {
     let (fraction_w, fraction_h) = crop.map_or((1.0, 1.0), |c| (c.width, c.height));
     let cropped_long = (width as f64 * fraction_w).max(height as f64 * fraction_h).max(1.0);
-    let frame_long = (width.max(height) as f64 * long_side as f64 / cropped_long).min(THUMBNAIL_FRAME_MAX as f64);
+    let frame_long = (width.max(height) as f64 * long_side as f64 / cropped_long).min(THUMBNAIL_FRAME_MAX.max(long_side) as f64);
     let scale = frame_long / width.max(height) as f64;
     if scale >= 1.0 {
         (width, height)
@@ -1162,7 +1165,7 @@ impl Session {
         data: &Path,
     ) -> Result<Value> {
         let started = Instant::now();
-        ensure!((16..=1024).contains(&long_side), "Invalid thumbnail size");
+        ensure!((16..=THUMBNAIL_LONG_SIDE_MAX).contains(&long_side), "Invalid thumbnail size");
         spektrafilm_core::dodge_burn::validate(dodge_burn).map_err(anyhow::Error::msg)?;
         let preset_applied = preset.is_some();
         let auto_bounds = auto_negative.as_ref().and_then(|auto| auto.bounds);
@@ -3038,11 +3041,11 @@ mod tests {
         for full in [(6048, 4024), (4024, 6048), (8000, 2000), (1000, 1000), (300, 200)] {
             for crop in [None, Some((0.5, 0.5)), Some((0.9, 0.2)), Some((0.15, 0.8)), Some((0.01, 0.01))] {
                 let crop = crop.map(|(width, height)| Crop { x: 0.0, y: 0.0, width, height, angle: 0.0 });
-                for long_side in [16, 512, 1024] {
+                for long_side in [16, 512, 1024, 4096] {
                     let read = reduced_read_side(long_side, crop.as_ref());
                     let (w, h) = thumbnail_dimensions(full, long_side, crop.as_ref());
                     assert!(read >= w.max(h) || read >= full.0.max(full.1), "{full:?} {crop:?} {long_side}: {read}");
-                    assert!(read <= THUMBNAIL_FRAME_MAX);
+                    assert!(read <= THUMBNAIL_FRAME_MAX.max(long_side));
                     if crop.is_none() && full.0.max(full.1) >= long_side {
                         assert_eq!(read, w.max(h));
                     }
