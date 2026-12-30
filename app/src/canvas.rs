@@ -1505,14 +1505,16 @@ fn pick_box(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
                 };
                 let band = app.canvas.print_band();
                 window.with_content_mask(Some(ContentMask { bounds: print::bounds(band) }), |window| {
-                    let mut path = PathBuilder::stroke(px(1.15));
-                    path.move_to(point(px(points[0].0 as f32), px(points[0].1 as f32)));
-                    for p in &points[1..] {
-                        path.line_to(point(px(p.0 as f32), px(p.1 as f32)));
-                    }
-                    path.close();
-                    if let Ok(path) = path.build() {
-                        window.paint_path(path, gpui::black().opacity(0.45));
+                    for (width, color) in [(3.15, gpui::black().opacity(0.45)), (1.15, gpui::white().opacity(0.45))] {
+                        let mut path = PathBuilder::stroke(px(width));
+                        path.move_to(point(px(points[0].0 as f32), px(points[0].1 as f32)));
+                        for p in &points[1..] {
+                            path.line_to(point(px(p.0 as f32), px(p.1 as f32)));
+                        }
+                        path.close();
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, color);
+                        }
                     }
                 });
             },
