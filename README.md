@@ -215,6 +215,7 @@ Native Android app (arm64-v8a, Android 10 / Vulkan 1.1 or later) on the same fil
 | Fit / actual size | ⌘0 / ⌘1 | Ctrl+0 / Ctrl+1 |
 | Show or hide adjustments | ⌥⌘I | F7 |
 | Show the original while held | \ | O or \ |
+| White balance picker | W | W |
 
 Pinch or scroll to zoom, drag to pan (hold Space while retouching or sampling), double-click to fit.
 

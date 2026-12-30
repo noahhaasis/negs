@@ -187,6 +187,7 @@ actions!(
         ShowPresets,
         ShowRetouch,
         HealTool,
+        WhiteBalancePick,
         BurnTool,
         ToggleGrid,
         ToggleFolders,
@@ -2046,6 +2047,11 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &BurnTool, _window, cx| {
                 this.retouch_tool(negs_app::model::retouch::RetouchTab::DodgeBurn, cx);
             }))
+            .on_action(cx.listener(|this, _: &WhiteBalancePick, _window, cx| {
+                this.model.toggle_white_balance_pick();
+                this.after_model_update(cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleGrid, window, cx| {
                 this.toggle_grid(window, cx);
             }))
@@ -2389,6 +2395,7 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("g", ToggleGrid, non_text),
         KeyBinding::new("shift-f", ToggleFolders, non_text),
         KeyBinding::new("h", HealTool, non_text),
+        KeyBinding::new("w", WhiteBalancePick, non_text),
         KeyBinding::new("b", BurnTool, non_text),
         KeyBinding::new("f9", ShowRetouch, non_modal),
         KeyBinding::new("f7", ShowAdjustments, non_modal),
