@@ -442,7 +442,7 @@ pub fn neutral_at(
 /// development (`inverse` takes `image` there): one pixel alone is mostly
 /// noise, and the square stops at the photograph's edges. Blown pixels are
 /// left out. A highlight clipped in every colour is decoded exactly neutral
-/// and bright (high &gt; 1.0) in the balance it is decoded with, whatever the light was (`highlights`),
+/// and bright (high > 1.0) in the balance it is decoded with, whatever the light was (`highlights`),
 /// so its three channels are equal and say nothing of the light. They are
 /// equal in `image`, or in the daylight development when the balance was
 /// applied to it afterwards (a source baked for a repair). None where at
