@@ -463,8 +463,14 @@ impl Model {
     /// turns and the flip to the whole photograph
     /// (`PhotographView.photographFraction`).
     pub fn picked_shown_point(&mut self, shown: [f64; 2]) {
-        let point = crate::crop::unshown_point(self.state.orientation(), &self.shown_crop(), self.shown_image_size(), shown).map_or([-1.0, -1.0], |p| [p.x, p.y]);
+        let point = crate::crop::unshown_point(self.state.orientation(), &self.shown_crop(), self.shown_size(), shown).map_or([-1.0, -1.0], |p| [p.x, p.y]);
         self.picked_negative_point(point);
+    }
+
+    /// The whole-photograph fraction a shown fraction picks, for the
+    /// picker's box.
+    pub fn picked_shown_fraction(&self, shown: [f64; 2]) -> Option<[f64; 2]> {
+        crate::crop::unshown_point(self.state.orientation(), &self.shown_crop(), self.shown_size(), shown).map(|p| [p.x, p.y])
     }
 
     /// A click on the canvas while picking: `point` is a fraction of the
@@ -478,6 +484,7 @@ impl Model {
         match pick {
             Pick::Base => self.detect_negative_base(Some(point), true, false, self.kept_roll()),
             Pick::Neutral => self.negative_print("negative_neutral", Some(point), "Balancing on the grey…", "Pick Neutral"),
+            Pick::WhiteBalance => self.pick_white_balance(point),
         }
     }
 
@@ -715,6 +722,10 @@ impl Model {
             }
             return;
         };
+        // A negative has no white balance picker (`toggle_white_balance_pick`).
+        if self.negative.pick == Some(Pick::WhiteBalance) {
+            self.negative.pick = None;
+        }
         if undoing {
             return self.restore_negative_answer();
         }

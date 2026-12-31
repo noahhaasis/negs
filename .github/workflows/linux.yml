@@ -39,7 +39,7 @@ jobs:
         id: arch-env
         run: |
           # The PKGBUILD's depends; lavapipe stands in for a GPU's Vulkan driver.
-          pacman -Syu --noconfirm --needed git python rustup pkgconf wayland libxkbcommon libxkbcommon-x11 libxcb fontconfig openblas vulkan-icd-loader vulkan-swrast xdg-desktop-portal hicolor-icon-theme desktop-file-utils
+          pacman -Syu --noconfirm --needed git python rustup pkgconf wayland libxkbcommon libxkbcommon-x11 libxcb fontconfig openblas vulkan-icd-loader vulkan-swrast xdg-desktop-portal hicolor-icon-theme desktop-file-utils gcc-libs
           useradd --create-home builder
           echo "sys=$(pacman -Q gcc glibc openblas | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4

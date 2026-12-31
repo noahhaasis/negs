@@ -747,11 +747,110 @@ pub fn render_caret(color: gpui::Hsla) -> impl IntoElement {
     .flex_shrink_0()
 }
 
+/// A white balance picker's button, 22 × 22, beside its choice
+/// (`RowView::buttons`): an eyedropper in `dim`, in `paper` under the
+/// pointer, and in `paper` on a faint ground while the picker is in hand.
+pub fn render_picker_button<V: 'static>(
+    id: impl Into<SharedString>,
+    in_hand: bool,
+    enabled: bool,
+    size: u32,
+    theme: &GpuiTheme,
+    cx: &Context<V>,
+    on_press: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    on_caret: impl Fn(&mut V, f32, &mut Window, &mut Context<V>) + 'static,
+) -> AnyElement {
+    let id: SharedString = id.into();
+    let icon = |color: Hsla| {
+        canvas(|_, _, _| {}, move |bounds: Bounds<Pixels>, (), window, _| paint_eyedropper(window, bounds, color)).size_full()
+    };
+    let picker = div()
+        .id(SharedString::from(format!("{id}-picker")))
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(22.0))
+        .h_full()
+        .flex_shrink_0()
+        .tooltip(crate::tooltip::tip("White balance picker: click something in the photograph that should be grey. Esc puts it down.", theme))
+        .child(icon(if in_hand { theme.paper } else { theme.dim }))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .child(div().absolute().inset_0().invisible().group_hover(id.clone(), |s| s.visible()).child(icon(theme.paper)))
+                .active(|s| s.opacity(0.62))
+                .on_click(cx.listener(move |this, _, window, cx| on_press(this, window, cx)))
+        });
+    let caret = div()
+        .id(SharedString::from(format!("{id}-caret")))
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(14.0))
+        .h_full()
+        .flex_shrink_0()
+        .tooltip(crate::tooltip::tip(format!("Averaging area: {size} × {size}"), theme))
+        .child(render_caret(if in_hand { theme.paper } else { theme.dim }))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(theme.paper.opacity(0.08)))
+                .active(|s| s.opacity(0.62))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| on_caret(this, f32::from(event.position.y), window, cx)),
+                )
+        });
+    div()
+        .id(id.clone())
+        .group(id)
+        .relative()
+        .flex_shrink_0()
+        .flex()
+        .ml(px(4.0))
+        .h(px(22.0))
+        .rounded(px(4.0))
+        .when(in_hand, |el| el.bg(theme.paper.opacity(0.12)))
+        .child(picker)
+        .child(div().w(px(1.0)).my(px(4.0)).bg(theme.track).flex_shrink_0())
+        .child(caret)
+        // The row opens its list on a press: not from here.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .into_any_element()
+}
+
+/// A 14 px eyedropper in the middle of `bounds`, its tip at the lower left.
+fn paint_eyedropper(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla) {
+    let x = f32::from(bounds.origin.x) + (f32::from(bounds.size.width) - 14.0) / 2.0;
+    let y = f32::from(bounds.origin.y) + (f32::from(bounds.size.height) - 14.0) / 2.0;
+    // `along` the dropper from its tip, and `across` it.
+    let at = |along: f32, across: f32| {
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        point(px(x + 1.5 + d * (along + across)), px(y + 12.5 - d * (along - across)))
+    };
+    // The glass with its pointed tip, the collar, and the bulb on its neck.
+    let mut glass = PathBuilder::stroke(px(1.2));
+    glass.add_polygon(&[at(0.3, 0.0), at(2.0, -1.5), at(8.5, -1.5), at(8.5, 1.5), at(2.0, 1.5)], true);
+    let mut collar = PathBuilder::stroke(px(1.6));
+    collar.move_to(at(8.5, -3.2));
+    collar.line_to(at(8.5, 3.2));
+    let mut neck = PathBuilder::stroke(px(3.0));
+    neck.move_to(at(8.5, 0.0));
+    neck.line_to(at(11.0, 0.0));
+    for path in [glass, collar, neck] {
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    }
+    paint_dot(window, at(11.4, 0.0), 2.3, color);
+}
+
 /// Renders a borderless inline choice row (`Kind::Choice`, `FilmFormat`,
 /// `PreviewSpace`, `SizeMode`, `FilterLink`, `DevTime`, `L20`):
 /// `29 px` tall, `22 px` gutter, UI `12 pt` label on left, borderless
 /// Newsreader `14.5 pt` (`700` + `PencilStroke`/highlighter when changed, else
-/// `400`) + `6 px` gap + crisp vector `⌄` caret on the right.
+/// `400`) + `6 px` gap + crisp vector `⌄` caret on the right, then `picker`
+/// ([`render_picker_button`]) where the choice has one.
+#[allow(clippy::too_many_arguments)]
 pub fn render_choice_row<V: 'static>(
     row: &RowView,
     options: &[String],
@@ -761,6 +860,7 @@ pub fn render_choice_row<V: 'static>(
     cx: &mut Context<V>,
     on_toggle_menu: impl Fn(&mut V, f32, &mut Window, &mut Context<V>) + 'static,
     on_reset: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    picker: Option<AnyElement>,
 ) -> impl IntoElement {
     let row_id = row.id;
     let enabled = row.enabled;
@@ -816,7 +916,8 @@ pub fn render_choice_row<V: 'static>(
                 .gap(px(6.0))
                 .flex_shrink_0()
                 .child(render_row_value(current, val_font, theme.paper, changed, theme, window).flex_shrink_0())
-                .child(caret_canvas),
+                .child(caret_canvas)
+                .children(picker),
         )
 }
 

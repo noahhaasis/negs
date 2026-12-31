@@ -16,7 +16,6 @@ use negs_app::inspector_view::{
     RowAction, RowId, RowView, SliderValue, Track, When, schema,
 };
 use negs_app::model::{Model, Pane, dirty};
-use negs_app::negative::Pick;
 use negs_app::session::SCOPE_HEIGHTS;
 use negs_app::state;
 use negs_app::theme::DISABLED_OPACITY;
@@ -31,9 +30,9 @@ use crate::widgets::controls::{
     BORDER_COLOR_PRESETS, GUTTER, border_color_hsla, render_actions_row,
     render_balance_print_row, render_border_styles_row, render_choice_row, render_color_row,
     render_edit_dot, render_flat_field_row, render_group_header, render_lens_row,
-    render_link_note_row, render_longest_side_row,
-    render_more_row, render_note_row, render_photograph_row, render_section_header,
-    render_toggle_row, render_word_button, word_button_nudge,
+    render_link_note_row, render_longest_side_row, render_more_row, render_note_row,
+    render_photograph_row, render_picker_button, render_section_header, render_toggle_row,
+    render_word_button, word_button_nudge,
 };
 use crate::widgets::scopes::{
     ScopeHeightDrag, ScopesCache, render_scopes, scopes_total_height,
@@ -104,6 +103,12 @@ pub struct OpenChoice {
     pub lit: Option<usize>,
 }
 
+/// The picker's averaging-area menu, open under its button.
+pub struct PickSizeMenu {
+    pub row_id: RowId,
+    pub anchor_y: f32,
+}
+
 pub struct OpenColorPicker {
     pub line: bool,
     pub current: BorderColor,
@@ -128,6 +133,7 @@ pub struct InspectorState {
     pub longest_side_input: InlineTextState,
     pub longest_side_synced: String,
     pub open_choice: Option<OpenChoice>,
+    pub open_pick_size: Option<PickSizeMenu>,
     pub open_tab_edits: Option<Tab>,
     pub open_color_picker: Option<OpenColorPicker>,
     /// Keyboard focus among the controls (`focus.rs`).
@@ -153,6 +159,7 @@ impl InspectorState {
             longest_side_input: InlineTextState::new(cx.focus_handle(), ""),
             longest_side_synced: String::new(),
             open_choice: None,
+            open_pick_size: None,
             open_tab_edits: None,
             open_color_picker: None,
             focus: crate::focus::Ring::default(),
@@ -170,6 +177,7 @@ impl InspectorState {
         self.open_choice = None;
         self.open_tab_edits = None;
         self.open_color_picker = None;
+        self.open_pick_size = None;
     }
 
     pub fn set_track_bounds(&mut self, row_id: RowId, bounds: Bounds<Pixels>) {
@@ -246,13 +254,14 @@ pub fn apply_model_effect(model: &mut Model, effect: Effect) -> Option<Effect> {
         Effect::LensOnlyHere(only) => model.set_lens_only_here(only),
         Effect::Negative(action) => match action {
             NegativeAction::FindAgain => model.redetect_negative_base(),
-            NegativeAction::Pick(Pick::Base) => model.begin_negative_pick(Pick::Base),
+            NegativeAction::Pick(pick) => model.begin_negative_pick(pick),
             NegativeAction::CropToPicture => model.crop_to_picture(),
             NegativeAction::AutoPrint => model.auto_print_negative(),
-            NegativeAction::Pick(Pick::Neutral) => model.begin_negative_pick(Pick::Neutral),
             NegativeAction::UseForRoll => model.use_negative_for_roll(),
             NegativeAction::RollFiltration => model.use_roll_filtration(),
         },
+        Effect::PickWhiteBalance => model.toggle_white_balance_pick(),
+        Effect::SetWhiteBalancePickSize(size) => model.set_white_balance_pick_size(size),
         Effect::ToneGraphChannel(channel) => {
             model.prefs.tone_graph_channel = channel.into();
             model.prefs.save();
@@ -298,7 +307,12 @@ pub fn apply_effects(
     cx: &mut Context<NegsApp>,
 ) {
     for effect in effects {
+        let taking_pick = matches!(effect, Effect::PickWhiteBalance);
         let Some(dialog) = apply_model_effect(&mut app.model, effect) else {
+            // Taking the picker in hand puts Sample down.
+            if taking_pick && app.model.negative_pick() == Some(negs_app::negative::Pick::WhiteBalance) {
+                app.sampler.deactivate();
+            }
             continue;
         };
         match dialog {
@@ -632,7 +646,6 @@ fn focus_shape(row: &RowView) -> (bool, usize) {
             | Kind::Toggle(..)
             | Kind::MatchBrightness
             | Kind::BorderToggle(..)
-            | Kind::Choice(..)
             | Kind::FilmFormat
             | Kind::PreviewSpace
             | Kind::SizeMode
@@ -645,6 +658,8 @@ fn focus_shape(row: &RowView) -> (bool, usize) {
             | Kind::Color(_)
             | Kind::BalancePrint(..),
         ) => (row.enabled, 0),
+        // A choice, and its picker where it has one (white balance).
+        Some(Kind::Choice(..)) => (row.enabled, row.buttons.len()),
         Some(Kind::Actions(buttons)) => (false, buttons.len()),
         Some(Kind::FlatField) => (false, 2),
         Some(Kind::LensNote) => (false, usize::from(!row.title.is_empty())),
@@ -859,6 +874,35 @@ fn render_row_body(
                 .open_choice
                 .as_ref()
                 .is_some_and(|c| c.row_id == row_id);
+            let picker = row.buttons.first().map(|&enabled| {
+                wrap(
+                    0,
+                    render_picker_button(
+                        format!("choice-picker-{row_id}"),
+                        row.checked,
+                        enabled,
+                        app.model.white_balance_pick_size(),
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.inspector.close_popovers();
+                            dispatch_row(this, row_id, RowAction::Press(0), window, cx);
+                        },
+                        move |this, anchor_y, window, cx| {
+                            let already = this
+                                .inspector
+                                .open_pick_size
+                                .as_ref()
+                                .is_some_and(|m| m.row_id == row_id);
+                            this.inspector.close_popovers();
+                            if !already {
+                                this.inspector.open_pick_size = Some(PickSizeMenu { row_id, anchor_y });
+                            }
+                            cx.notify();
+                        },
+                    ),
+                )
+            });
             render_choice_row(
                 row,
                 &options,
@@ -889,6 +933,7 @@ fn render_row_body(
                         );
                     }
                 },
+                picker,
             )
             .into_any_element()
         }
@@ -1921,6 +1966,79 @@ fn render_choice_popover(
     )
 }
 
+/// The picker's averaging-area menu: Photoshop's eyedropper sizes, under its button.
+fn render_pick_size_popover(
+    app: &NegsApp,
+    open: &PickSizeMenu,
+    view: &InspectorView,
+    focus: &crate::focus::Ring,
+    theme: &GpuiTheme,
+    window: &Window,
+    cx: &mut Context<NegsApp>,
+) -> Option<AnyElement> {
+    let row = view.rows.get(open.row_id)?;
+    if !row.visible {
+        return None;
+    }
+    let row_id = open.row_id;
+    let current = app.model.white_balance_pick_size();
+    let top_y = choice_menu_top(&OpenChoice { row_id, anchor_y: open.anchor_y, lit: None }, spektrafilm_io::WB_PICK_SIZES.len(), focus, window);
+    let hover = theme.subtle_hover;
+    Some(
+        div()
+            .id("pick-size-popover")
+            .absolute()
+            .top(px(top_y))
+            .right(px(16.0))
+            .w(px(160.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(theme.panel)
+            .border_1()
+            .border_color(theme.track)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .children(spektrafilm_io::WB_PICK_SIZES.into_iter().map(|size| {
+                let is_current = current == size;
+                div()
+                    .id(SharedString::from(format!("pick-size-{row_id}-{size}")))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.inspector.open_pick_size = None;
+                        dispatch_row(this, row_id, RowAction::PickSize(size), window, cx);
+                        // Choosing a size takes the picker in hand.
+                        this.model.activate_white_balance_pick();
+                        if this.model.negative_pick() == Some(negs_app::negative::Pick::WhiteBalance) {
+                            this.sampler.deactivate();
+                        }
+                        this.after_model_update(cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(if is_current { theme.paper } else { theme.label })
+                            .child(format!("{size} × {size}")),
+                    )
+                    .when(is_current, |el| {
+                        el.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme.accent))
+                    })
+            }))
+            .into_any_element(),
+    )
+}
+
 /// Inline popover for picking border mat or keyline color (4 presets + custom hex).
 fn render_color_picker_popover(
     app: &NegsApp,
@@ -2351,8 +2469,12 @@ pub fn render_inspector_column(
         .open_color_picker
         .as_ref()
         .map(|picker| render_color_picker_popover(app, picker, &theme, window, cx));
-    let any_popover =
-        tab_edits_popover.is_some() || choice_popover.is_some() || color_popover.is_some();
+    let pick_size_popover = app
+        .inspector
+        .open_pick_size
+        .as_ref()
+        .and_then(|open| render_pick_size_popover(app, open, &view, &app.inspector.focus, &theme, window, cx));
+    let any_popover = tab_edits_popover.is_some() || choice_popover.is_some() || color_popover.is_some() || pick_size_popover.is_some();
 
     Some(
         div()
@@ -2374,6 +2496,7 @@ pub fn render_inspector_column(
                     if this.inspector.open_choice.is_some()
                         || this.inspector.open_tab_edits.is_some()
                         || this.inspector.open_color_picker.is_some()
+                        || this.inspector.open_pick_size.is_some()
                     {
                         this.inspector.close_popovers();
                         cx.notify();
@@ -2404,6 +2527,7 @@ pub fn render_inspector_column(
             .when_some(tab_edits_popover, |el, pop| el.child(pop))
             .when_some(choice_popover, |el, pop| el.child(pop))
             .when_some(color_popover, |el, pop| el.child(pop))
+            .when_some(pick_size_popover, |el, pop| el.child(pop))
             .into_any_element(),
     )
 }

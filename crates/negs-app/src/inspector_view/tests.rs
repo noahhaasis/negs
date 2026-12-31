@@ -274,6 +274,15 @@ fn prep_follows_the_file_and_the_brightness_match() {
     f.set("io.raw_white_balance.mode", json!("custom"));
     f.lens_supported = true;
     assert!(shows(&f, slider("io.raw_white_balance.temperature")) && shows(&f, |k| matches!(k, Kind::Toggle("Lens corrections", _))));
+    // The white balance has its picker: its button, lit while it's in hand.
+    let balance = |f: &Fixture| row_of(&f.view(), |k| matches!(k, Kind::Choice("White balance", ..)));
+    assert_eq!((balance(&f).buttons, balance(&f).checked), (vec![true], false));
+    f.picking_white_balance = true;
+    assert!(balance(&f).checked);
+    f.picking_white_balance = false;
+    assert_eq!(dispatch(&f.facts(), &f.ui(), balance(&f).id, RowAction::Press(0)), [Effect::PickWhiteBalance]);
+    assert_eq!(dispatch(&f.facts(), &f.ui(), balance(&f).id, RowAction::PickSize(31)), [Effect::SetWhiteBalancePickSize(31)]);
+    assert_eq!(dispatch(&f.facts(), &f.ui(), balance(&f).id, RowAction::Select(1)), [Effect::Set("io.raw_white_balance.mode", json!("daylight"))]);
     // The meter shows while not matching.
     let meter = |f: &Fixture| shows(f, |k| matches!(k, Kind::Toggle("Auto exposure", _)));
     assert!(meter(&f) && shows(&f, |k| matches!(k, Kind::Choice("Metering", ..))));
@@ -322,6 +331,7 @@ fn negative_rows_and_notes() {
     assert_eq!(note(&view, Note::NegativeWarning).as_deref(), Some("Not a negative?"));
     assert!(note(&view, Note::NegativeGuess).is_some_and(|t| t.ends_with("this guess can tint the print.")));
     assert!(note(&view, Note::NegativeDaylight).is_some(), "As shot white balance");
+    assert!(row_of(&view, |k| matches!(k, Kind::Choice("White balance", ..))).buttons.is_empty(), "no white balance picker: Pick neutral balances a negative");
     assert_eq!(note(&view, Note::Roll), None);
     assert!(row_of(&view, |k| matches!(k, Kind::Actions(b) if b[0].0 == "Find again")).buttons.iter().all(|&on| on));
     let flat = row_of(&view, |k| *k == Kind::FlatField);

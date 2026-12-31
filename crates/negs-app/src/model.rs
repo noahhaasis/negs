@@ -1134,7 +1134,7 @@ impl Model {
         (self.source_size.0 > 0).then(|| state::resolve_size(self.source_size, &session.start.params, &session.settings()))
     }
     /// The developed photograph as shown, uncropped, after rotation.
-    fn shown_image_size(&self) -> Size {
+    pub fn shown_size(&self) -> Size {
         if self.rotation() % 2 != 0 { self.image_size.swapped() } else { self.image_size }
     }
     pub fn undo_title(&self) -> Option<&str> {
@@ -1763,7 +1763,7 @@ impl Model {
         let old = std::mem::replace(&mut self.state, next);
         self.follow_repairs(&old);
         if rotation_changed {
-            let (shown, rotation, flip) = (self.shown_image_size(), self.rotation(), self.state.flip());
+            let (shown, rotation, flip) = (self.shown_size(), self.rotation(), self.state.flip());
             if let Some(session) = &mut self.crop_session {
                 session.update(shown, rotation, flip);
             }
@@ -2345,10 +2345,12 @@ impl Model {
             return;
         }
         self.hold_original(false);
+        // A picker in hand would take the next press before the crop handle.
+        self.negative.pick = None;
         // The straighten dial takes the label's place: a stock being tried is kept.
         self.end_tray(true);
-        self.crop_session = Some(CropSession::new(self.state.clone(), self.shown_image_size(), self.rotation(), self.state.flip()));
-        self.mark(dirty::CROP | dirty::CANVAS | dirty::CHROME | dirty::LAYOUT | dirty::STRIP);
+        self.crop_session = Some(CropSession::new(self.state.clone(), self.shown_size(), self.rotation(), self.state.flip()));
+        self.mark(dirty::CROP | dirty::CANVAS | dirty::CHROME | dirty::LAYOUT | dirty::STRIP | dirty::INSPECTOR | dirty::STATUS);
     }
 
     /// Done applies the crop, and any rotation while cropping, as one undo
@@ -2404,6 +2406,8 @@ impl Model {
     fn open_restoring(&mut self, path: &Path, session: Option<EditorSession>) {
         // A stock being tried is kept, as by a click outside the tray.
         self.end_tray(true);
+        // A picker in hand belongs to the photograph being left.
+        self.negative.pick = None;
         if std::fs::File::open(path).is_err() {
             self.prefs.recent_files.retain(|p| !crate::session::same_path(p, path));
             self.prefs.save();
@@ -3559,7 +3563,7 @@ impl Model {
             self.film_histogram = film;
             self.mark(dirty::TONE_GRAPH);
         }
-        let (shown, rotation, flip) = (self.shown_image_size(), self.rotation(), self.state.flip());
+        let (shown, rotation, flip) = (self.shown_size(), self.rotation(), self.state.flip());
         if let Some(session) = &mut self.crop_session {
             session.update(shown, rotation, flip);
         }
@@ -4054,6 +4058,8 @@ impl Model {
             can_export: self.can_export(),
             cropping: self.cropping(),
             negative,
+            picking_white_balance: self.negative_pick() == Some(crate::negative::Pick::WhiteBalance),
+            white_balance_pick_size: self.prefs.white_balance_pick_size,
             scan_tab: self.scan_tab,
         }
     }
@@ -5589,6 +5595,9 @@ mod tray;
 
 // Your negative: the base, the balance, the pickers.
 pub mod negative;
+
+// Prep's white balance picker.
+mod white_balance;
 
 // Compare and Original ⌄.
 pub mod compare;

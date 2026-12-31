@@ -151,6 +151,8 @@ pub fn toggle(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
         app.sampler.deactivate();
     } else {
         app.canvas.image_only = false;
+        // A picker in hand would take the next press before the pin.
+        app.model.negative.pick = None;
         app.sampler.active = true;
     }
     cx.notify();

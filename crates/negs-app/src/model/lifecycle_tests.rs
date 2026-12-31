@@ -4033,6 +4033,103 @@ lifecycle_test! {
     }
 }
 
+lifecycle_test! {
+    /// Prep's white balance picker on a RAW: the button takes the picker in
+    /// hand and puts it down; a click reads the spot and sets Custom with
+    /// its temperature and tint, as one undo step that renders once.
+    fn a_picked_white_balance_is_one_undo_step() {
+        use crate::negative::Pick;
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let photo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/sample/DSC_6028.dng");
+        h.open(&photo);
+        let balance = |m: &super::Model| m.value("io.raw_white_balance").clone();
+        let as_shot = balance(h.model());
+        assert!(h.model().is_raw && as_shot["mode"] == "as_shot", "{as_shot}");
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), Some(Pick::WhiteBalance));
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), None, "pressed again, it's put down");
+
+        h.edit(|m| m.toggle_white_balance_pick());
+        h.clear_logs();
+        h.edit(|m| m.picked_negative_point([0.5, 0.5]));
+        assert_eq!(h.model().negative_pick(), None, "one click, and the picker is down");
+        h.idle();
+        let picked = balance(h.model());
+        let (temperature, tint) = (picked["temperature"].as_f64().unwrap(), picked["tint"].as_f64().unwrap());
+        assert_eq!(picked["mode"], "custom");
+        assert!((1667.0..=25000.0).contains(&temperature) && temperature.fract() == 0.0, "a whole kelvin on the slider: {temperature}");
+        assert!((0.01..=4.0).contains(&tint) && ((tint * 100.0).round() - tint * 100.0).abs() < 1e-9, "a hundredth on the slider: {tint}");
+        assert_eq!(h.command_names(), ["white_balance_pick", "render"]);
+        assert_eq!(h.model().undo_title(), Some("Pick White Balance"));
+        // The same grey picked again changes nothing, so nothing renders:
+        // the status bar gets back what it said.
+        let (status, revision) = (h.model().status.clone(), h.model().revision);
+        h.edit(|m| m.toggle_white_balance_pick());
+        h.edit(|m| m.picked_negative_point([0.5, 0.5]));
+        assert_ne!(h.model().status, status, "it says it's reading");
+        h.idle();
+        assert_eq!((h.model().status.clone(), h.model().revision, balance(h.model())), (status, revision, picked.clone()));
+        h.edit(|m| m.perform_undo());
+        assert_eq!(balance(h.model()), as_shot, "one undo step");
+        // The averaging area goes with the pick, and a bigger one still
+        // picks a balance (a noisier pixel's differs a little).
+        h.edit(|m| m.set_white_balance_pick_size(31));
+        assert_eq!(h.model().white_balance_pick_size(), 31);
+        h.edit(|m| m.activate_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), Some(Pick::WhiteBalance), "choosing a size takes the picker in hand");
+        h.clear_logs();
+        h.edit(|m| m.picked_negative_point([0.5, 0.5]));
+        h.idle();
+        assert_eq!(h.commands().first().map(|c| c["size"].as_u64()), Some(Some(31)));
+        assert_eq!(balance(h.model())["mode"], "custom");
+        h.idle();
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+
+
+        // Starting a crop puts the picker down: its click would take the
+        // press before the crop handle.
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), Some(Pick::WhiteBalance));
+        h.edit(|m| m.begin_crop());
+        assert_eq!(h.model().negative_pick(), None);
+        // Not on a negative, whose colour Pick neutral balances in the
+        // print: a picker in hand is put down, and the button takes none.
+        h.edit(|m| m.toggle_white_balance_pick());
+        h.edit(|m| m.set(crate::negative::ROUTE_PATH, serde_json::json!(crate::negative::ROUTE)));
+        assert!(h.model().is_negative() && h.model().negative_pick().is_none());
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert!(h.model().negative_pick().is_none());
+        h.idle();
+        // While cropping, neither the button nor the size menu takes the
+        // picker in hand: the next press belongs to the crop handle.
+        h.edit(|m| m.begin_crop());
+        assert!(h.model().cropping());
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), None);
+        h.edit(|m| m.activate_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), None);
+    }
+}
+
+lifecycle_test! {
+    /// Opening a photograph puts the picker down: it belongs to the one
+    /// being left.
+    fn opening_a_photograph_puts_the_picker_down() {
+        use crate::negative::Pick;
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let photo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/sample/DSC_6028.dng");
+        h.open(&photo);
+        h.idle();
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), Some(Pick::WhiteBalance));
+        h.open(&photo);
+        assert_eq!(h.model().negative_pick(), None);
+        h.idle();
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
 // MARK: Stepping through photographs (issue #40)
 
 /// A folder of `count` photographs large enough for a screen frame (4200 ×

@@ -814,3 +814,29 @@ fn bounded_loaders_develop_with_libraw_when_rawler_cannot() {
         assert!(bounded::CompactRawSensor::try_open_path(&file.0, wb, LensCorrection::default(), 1).unwrap().is_none());
     }
 }
+
+/// The white balance picker refuses a blown highlight: a clipped sensor
+/// area decodes exactly neutral in the balance it's decoded with, so it
+/// says nothing of the light. Around it the picker still reads.
+#[test]
+fn a_clipped_sensor_area_has_no_white_balance_to_pick() {
+    use crate::raw::{RawDecodeOptions, RawDecoderPreference, decode_raw};
+    // 96 × 64, clipped from (32, 16) to (64, 48): the patch is one pixel.
+    let clipped = write_bayer_dng_fixture(true);
+    let daylight = RawWhiteBalance { mode: RawWhiteBalanceMode::Daylight, ..Default::default() };
+    let custom = RawWhiteBalance { mode: RawWhiteBalanceMode::Custom, temperature: 2500.0, tint: 0.72 };
+    for wb in [daylight, custom] {
+        for defer_wb_adjustment in [false, true] {
+            let options = RawDecodeOptions { white_balance: wb, defer_wb_adjustment, ..Default::default() };
+            let decoded = decode_raw(&clipped.0, options, RawDecoderPreference::Rawler).unwrap();
+            let balanced = if decoded.wb_base == RawWbBase::D65Unadjusted { daylight } else { wb };
+            let said = |point| white_balance::neutral_at(&decoded.image, point, balanced, 1).map_err(|e| e.to_string());
+            for inside in [[0.5, 0.5], [0.4, 0.35], [0.6, 0.65]] {
+                assert!(said(inside).is_err_and(|e| e.contains("blown out")), "{wb:?}, deferred {defer_wb_adjustment}, {inside:?}: {:?}", said(inside));
+            }
+            for outside in [[0.1, 0.1], [0.9, 0.5], [0.5, 0.95]] {
+                assert!(!said(outside).is_err_and(|e| e.contains("blown out")), "{wb:?}, deferred {defer_wb_adjustment}, {outside:?}");
+            }
+        }
+    }
+}

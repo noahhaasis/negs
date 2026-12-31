@@ -41,8 +41,11 @@ pub enum RowAction {
     Select(isize),
     /// The row's button `n`: a module's header, a "N more" line, Balance
     /// Print, a negative's buttons, Choose… (0) or Off (1) on Flat field, a
-    /// tone graph channel, a border style, a colour well.
+    /// tone graph channel, a border style, a colour well, the white balance
+    /// picker.
     Press(usize),
+    /// The white balance picker's averaging area, in pixels.
+    PickSize(u32),
     /// Back to the default: the ↺, a double-click on the label, Reset to
     /// Default; `double_click` when a double-click's first click on a
     /// shift's track moved it.
@@ -115,6 +118,10 @@ pub enum Effect {
     EndInteraction(&'static str),
     SetMatchesBrightness(bool),
     SwitchColorFilter(bool),
+    /// `Model::toggle_white_balance_pick`: the picker taken in hand, or put down.
+    PickWhiteBalance,
+    /// `Model::set_white_balance_pick_size`: the picker's averaging area.
+    SetWhiteBalancePickSize(u32),
     ChooseFilmFormat(Option<usize>),
     ChoosePreviewSpace(&'static str),
     ChooseImageSize(SizeMode),
@@ -251,6 +258,8 @@ pub fn dispatch(facts: &InspectorFacts, ui: &InspectorUi, id: RowId, action: Row
             };
             vec![Effect::Border(change, CHANGE_BORDER)]
         }
+        (Kind::Choice("White balance", ..), RowAction::Press(_)) => vec![Effect::PickWhiteBalance],
+        (Kind::Choice("White balance", ..), RowAction::PickSize(size)) => vec![Effect::SetWhiteBalancePickSize(size)],
         (Kind::FilterLink(_), RowAction::Select(index)) => FilterLink::ALL.get(index as usize).map(|&link| Effect::SetFilterLink(link)).into_iter().collect(),
         (Kind::Choice(_, path, options), RowAction::Select(index)) => options.get(index as usize).map(|option| Effect::Set(path, Value::String(option.to_string()))).into_iter().collect(),
         (Kind::LabStepper(_, path, low, high), RowAction::Press(n)) => {

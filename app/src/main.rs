@@ -188,6 +188,7 @@ actions!(
         ShowPresets,
         ShowRetouch,
         HealTool,
+        WhiteBalancePick,
         BurnTool,
         ToggleGrid,
         ToggleFolders,
@@ -899,6 +900,7 @@ impl NegsApp {
         if !self.model.can_heal() || self.model.state.undeveloped || self.model.cropping() || self.grid.covers() {
             return;
         }
+        self.model.negative.pick = None;
         let held = retouch_view::in_hand(self) && self.model.retouch_tab() == tab;
         if !held {
             self.sampler.deactivate();
@@ -1367,7 +1369,8 @@ impl NegsApp {
         if key == "escape"
             && (self.inspector.open_choice.is_some()
                 || self.inspector.open_tab_edits.is_some()
-                || self.inspector.open_color_picker.is_some())
+                || self.inspector.open_color_picker.is_some()
+                || self.inspector.open_pick_size.is_some())
         {
             self.inspector.close_popovers();
             cx.notify();
@@ -1411,12 +1414,16 @@ impl NegsApp {
             cx.notify();
             return true;
         }
-        // Space held while Sample is active lets the pointer pan when zoomed in.
-        if key == "space" && plain && self.sampler.active && !self.grid.covers() {
-            if !self.sampler.space {
+        // Space held while Sample is active, or while picking white
+        // balance, lets the pointer pan when zoomed in.
+        if key == "space" && plain && (self.sampler.active || self.model.negative_pick().is_some()) && !self.grid.covers() {
+            if self.sampler.active && !self.sampler.space {
                 self.sampler.space = true;
-                cx.notify();
             }
+            if self.model.negative_pick().is_some() && !self.canvas.pick_space {
+                self.canvas.pick_space = true;
+            }
+            cx.notify();
             return true;
         }
         // \ (by the character typed, so ⌥⇧7 on a German Mac and AltGr on
@@ -1730,6 +1737,10 @@ impl gpui::Render for NegsApp {
                         this.retouch.space = false;
                         changed = true;
                     }
+                    if this.canvas.pick_space {
+                        this.canvas.pick_space = false;
+                        changed = true;
+                    }
                     if this.sampler.space {
                         this.sampler.space = false;
                         changed = true;
@@ -2033,6 +2044,16 @@ impl gpui::Render for NegsApp {
             }))
             .on_action(cx.listener(|this, _: &BurnTool, _window, cx| {
                 this.retouch_tool(negs_app::model::retouch::RetouchTab::DodgeBurn, cx);
+            }))
+            .on_action(cx.listener(|this, _: &WhiteBalancePick, _window, cx| {
+                if !this.model.cropping() && !this.grid.covers() {
+                    this.model.toggle_white_balance_pick();
+                    if this.model.negative_pick() == Some(negs_app::negative::Pick::WhiteBalance) {
+                        this.sampler.deactivate();
+                    }
+                    this.after_model_update(cx);
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleGrid, window, cx| {
                 this.toggle_grid(window, cx);
@@ -2384,6 +2405,7 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("g", ToggleGrid, non_text),
         KeyBinding::new("shift-f", ToggleFolders, non_text),
         KeyBinding::new("h", HealTool, non_text),
+        KeyBinding::new("w", WhiteBalancePick, non_text),
         KeyBinding::new("b", BurnTool, non_text),
         KeyBinding::new("f9", ShowRetouch, non_modal),
         KeyBinding::new("f7", ShowAdjustments, non_modal),

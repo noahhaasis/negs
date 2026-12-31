@@ -656,6 +656,8 @@ pub fn open(app: &mut NegsApp) {
         return;
     }
     app.close_menu();
+    // Esc won't cancel a picker in hand while the grid covers the photo.
+    app.model.negative.pick = None;
     // The grid shows the open photograph as edited.
     if let Some(key) = app.model.file_open_thumbnail() {
         app.thumbs.note_filing(key);

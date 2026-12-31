@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     BoxShadow, Bounds, ContentMask, Context, Corners, CursorStyle, DragMoveEvent, ExternalPaths, HitboxBehavior, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent,
+    AnyElement, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent,
     Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use negs_app::border::{BorderSettings, BorderStyle};
-use negs_app::crop::{CropSession, CropSettings, Orientation, Rect};
+use negs_app::crop::{CropSession, CropSettings, Orientation, Rect, Size};
 use negs_app::picture::Picture;
 use spektrafilm_io::vignette::VignetteParams;
 
@@ -395,6 +395,10 @@ pub struct CanvasState {
     pub last_photo_bounds: Bounds<Pixels>,
     /// The photograph alone on screen (no border), for Prep's pickers.
     pub last_image_rect: Rect,
+    /// The shown fraction under the pointer while picking white balance.
+    pub pick_pointer: Option<[f64; 2]>,
+    /// Space held while picking white balance: drag pans, it doesn't pick.
+    pub pick_space: bool,
     /// Last window scale factor.
     pub scale_factor: f32,
     /// The photograph isn't drawn: it's flying to or from the grid.
@@ -467,6 +471,8 @@ impl Default for CanvasState {
             last_canvas_bounds: Bounds::default(),
             last_photo_bounds: Bounds::default(),
             last_image_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            pick_pointer: None,
+            pick_space: false,
             scale_factor: 1.0,
             hide_photo: false,
             display_profile: DisplayColorProfile::default(),
@@ -1429,6 +1435,101 @@ pub fn shown_fraction(photo: Rect, p: (f64, f64), upside_down: bool) -> Option<[
     Some(if upside_down { [1.0 - f[0], 1.0 - f[1]] } else { f })
 }
 
+/// The picker's box on screen: the square the pick will average, round
+/// `whole`, never smaller than `LEAST_BOX` points a side. Corners outside
+/// the crop still map, so the box shows at a cropped edge; the paint clips
+/// it to the print band.
+fn pick_box_points(
+    rect: Rect,
+    orientation: Orientation,
+    crop: &CropSettings,
+    turned: Size,
+    whole: [f64; 2],
+    size: f64,
+    source: (u32, u32),
+    upside_down: bool,
+) -> Option<Vec<(f64, f64)>> {
+    const LEAST_BOX: f64 = 8.0;
+    let (width, height) = (source.0 as f64, source.1 as f64);
+    if width <= 0.0 || height <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return None;
+    }
+    let half = (size / 2.0, size / 2.0);
+    let corners = [
+        [whole[0] - half.0 / width, whole[1] - half.1 / height],
+        [whole[0] + half.0 / width, whole[1] - half.1 / height],
+        [whole[0] + half.0 / width, whole[1] + half.1 / height],
+        [whole[0] - half.0 / width, whole[1] + half.1 / height],
+    ];
+    let mut points: Vec<(f64, f64)> = corners
+        .iter()
+        .map(|corner| {
+            let [mut u, mut v] = negs_app::crop::shown_point(orientation, crop, turned, negs_app::crop::Point { x: corner[0], y: corner[1] });
+            if upside_down {
+                (u, v) = (1.0 - u, 1.0 - v);
+            }
+            (rect.x + u * rect.width, rect.y + v * rect.height)
+        })
+        .collect();
+    let (min_x, max_x) = points.iter().map(|p| p.0).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+    let (min_y, max_y) = points.iter().map(|p| p.1).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)));
+    let (cx, cy) = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
+    let (fx, fy) = (LEAST_BOX / (max_x - min_x).max(f64::MIN_POSITIVE), LEAST_BOX / (max_y - min_y).max(f64::MIN_POSITIVE));
+    for p in &mut points {
+        p.0 = cx + (p.0 - cx) * fx.max(1.0);
+        p.1 = cy + (p.1 - cy) * fy.max(1.0);
+    }
+    Some(points)
+}
+
+/// The white balance picker's faint outline: the square the pick will
+/// average, round the pointer.
+fn pick_box(app: &NegsApp, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
+    if app.model.negative_pick() != Some(negs_app::negative::Pick::WhiteBalance) {
+        return None;
+    }
+    let entity = cx.entity().clone();
+    Some(
+        canvas(
+            |_, _, _| {},
+            move |_: Bounds<Pixels>, (), window: &mut Window, cx| {
+                let app = entity.read(cx);
+                let Some(shown) = app.canvas.pick_pointer else { return };
+                let Some(whole) = app.model.picked_shown_fraction(shown) else { return };
+                let Some(points) = pick_box_points(
+                    app.canvas.last_image_rect,
+                    app.model.state.orientation(),
+                    &app.model.shown_crop(),
+                    app.model.shown_size(),
+                    whole,
+                    app.model.white_balance_pick_size() as f64,
+                    app.model.source_size,
+                    app.canvas.upside_down,
+                ) else {
+                    return;
+                };
+                let band = app.canvas.print_band();
+                window.with_content_mask(Some(ContentMask { bounds: print::bounds(band) }), |window| {
+                    for (width, color) in [(3.15, gpui::black().opacity(0.45)), (1.15, gpui::white().opacity(0.45))] {
+                        let mut path = PathBuilder::stroke(px(width));
+                        path.move_to(point(px(points[0].0 as f32), px(points[0].1 as f32)));
+                        for p in &points[1..] {
+                            path.line_to(point(px(p.0 as f32), px(p.1 as f32)));
+                        }
+                        path.close();
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, color);
+                        }
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element(),
+    )
+}
+
 /// The caption's and the label's words for the open photograph.
 pub fn print_words(app: &NegsApp) -> PrintWords {
     let model = &app.model;
@@ -1553,6 +1654,7 @@ pub fn render_canvas(
 
     let retouch_marks = crate::retouch_view::overlay(app, cx);
     let sampler_marks = crate::sampler_view::overlay(app, cx);
+    let pick_marks = pick_box(app, cx);
     let photo_canvas = canvas(
         {
             let entity = entity.clone();
@@ -2343,6 +2445,9 @@ pub fn render_canvas(
             if !*hovered {
                 crate::retouch_view::hover(this, None, cx);
                 crate::sampler_view::hover_leave(this, cx);
+                if this.canvas.pick_pointer.take().is_some() {
+                    cx.notify();
+                }
             }
             if !*hovered && (this.canvas.hot.is_some() || this.canvas.over_print) {
                 this.canvas.hot = None;
@@ -2353,6 +2458,7 @@ pub fn render_canvas(
         .child(photo_canvas)
         .children(retouch_marks)
         .children(sampler_marks)
+        .children(pick_marks)
         // Couldn't develop: said where the photograph would be.
         .when_some(failure.filter(|_| !dropping), |el, reason| el.child(develop_failure(&photo_name, reason, &ink, &theme, cx)))
         // Files over the canvas: the photograph gives way to where it'd go.
@@ -2548,8 +2654,13 @@ fn double_click_action(
 fn mouse_down(this: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<NegsApp>) {
     let (x, y) = xy(event.position);
     let p = negs_app::crop::Point { x, y };
-    // Prep's pickers: the click reads the negative there.
     if this.model.negative_pick().is_some() {
+        // Space held pans, as while retouching or sampling.
+        if this.canvas.pick_space && !this.canvas.fit {
+            this.canvas.dragging_pan = Some((event.position, this.canvas.pan));
+            cx.notify();
+            return;
+        }
         match shown_fraction(this.canvas.last_image_rect, (x, y), this.canvas.upside_down) {
             Some(shown) => this.model.picked_shown_point(shown),
             None => {
@@ -2665,6 +2776,13 @@ fn hover(this: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<NegsApp>) 
         (Some(session), None) => crop_view::target_at(rect_of(this.canvas.last_canvas_bounds), session, p),
         _ => this.canvas.crop_hover,
     };
+    let pick_pointer = (this.model.negative_pick() == Some(negs_app::negative::Pick::WhiteBalance))
+        .then(|| shown_fraction(this.canvas.last_image_rect, (x, y), this.canvas.upside_down))
+        .flatten();
+    if pick_pointer != this.canvas.pick_pointer {
+        this.canvas.pick_pointer = pick_pointer;
+        cx.notify();
+    }
     if (hot, over, crop_hover) != (this.canvas.hot, this.canvas.over_print, this.canvas.crop_hover) {
         this.canvas.hot = hot;
         this.canvas.over_print = over;
@@ -3281,5 +3399,27 @@ mod tests {
         open_tray_from_label(&mut model, &mut image_only, true, false);
         assert!(!image_only);
         assert_eq!(model.tray_shown(), Some(true));
+    }
+
+    #[test]
+    fn the_pick_box_never_shrinks_below_eight_points() {
+        // A 5 × 5 pick on an 8192 px photo fitted to about 1100 points.
+        let rect = Rect::new(0.0, 0.0, 1100.0, 733.0);
+        let points = pick_box_points(rect, Orientation::new(0, false), &CropSettings::default(), Size::new(8192.0, 5461.0), [0.5, 0.5], 5.0, (8192, 5461), false).unwrap();
+        assert_eq!(points.len(), 4);
+        let (min_x, max_x) = points.iter().map(|p| p.0).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        let (min_y, max_y) = points.iter().map(|p| p.1).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)));
+        assert!((max_x - min_x - 8.0).abs() < 1e-9 && (max_y - min_y - 8.0).abs() < 1e-9, "{points:?}");
+        assert!((min_x + max_x) / 2.0 == 550.0 && (min_y + max_y) / 2.0 == 366.5, "round the pointer: {points:?}");
+    }
+
+    #[test]
+    fn the_pick_box_shows_at_a_cropped_edge() {
+        // The left quarter is cropped off; a corner of the box falls in it.
+        let rect = Rect::new(0.0, 0.0, 1100.0, 733.0);
+        let crop = CropSettings { rect: Rect::new(0.25, 0.0, 0.75, 1.0), ..Default::default() };
+        let points = pick_box_points(rect, Orientation::new(0, false), &crop, Size::new(8192.0, 5461.0), [0.2502, 0.5], 5.0, (8192, 5461), false).unwrap();
+        assert_eq!(points.len(), 4);
+        assert!(points.iter().any(|p| p.0 < 0.0), "a corner past the crop's edge: {points:?}");
     }
 }

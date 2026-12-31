@@ -344,13 +344,15 @@ pub enum Pick {
     Base,
     /// A click on something grey balances the print on it.
     Neutral,
+    /// A click on something grey in a RAW sets its white balance from it.
+    WhiteBalance,
 }
 
 impl Pick {
     pub fn prompt(self) -> &'static str {
         match self {
             Pick::Base => "Click the clear film between frames or along the edge. Esc cancels.",
-            Pick::Neutral => "Click something that should be grey. Esc cancels.",
+            Pick::Neutral | Pick::WhiteBalance => "Click something that should be grey. Esc cancels.",
         }
     }
 }
