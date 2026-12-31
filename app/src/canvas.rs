@@ -397,6 +397,8 @@ pub struct CanvasState {
     pub last_image_rect: Rect,
     /// The shown fraction under the pointer while picking white balance.
     pub pick_pointer: Option<[f64; 2]>,
+    /// Space held while picking white balance: drag pans, it doesn't pick.
+    pub pick_space: bool,
     /// Last window scale factor.
     pub scale_factor: f32,
     /// The photograph isn't drawn: it's flying to or from the grid.
@@ -470,6 +472,7 @@ impl Default for CanvasState {
             last_photo_bounds: Bounds::default(),
             last_image_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
             pick_pointer: None,
+            pick_space: false,
             scale_factor: 1.0,
             hide_photo: false,
             display_profile: DisplayColorProfile::default(),
@@ -2651,8 +2654,13 @@ fn double_click_action(
 fn mouse_down(this: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<NegsApp>) {
     let (x, y) = xy(event.position);
     let p = negs_app::crop::Point { x, y };
-    // Prep's pickers: the click reads the negative there.
     if this.model.negative_pick().is_some() {
+        // Space held pans, as while retouching or sampling.
+        if this.canvas.pick_space && !this.canvas.fit {
+            this.canvas.dragging_pan = Some((event.position, this.canvas.pan));
+            cx.notify();
+            return;
+        }
         match shown_fraction(this.canvas.last_image_rect, (x, y), this.canvas.upside_down) {
             Some(shown) => this.model.picked_shown_point(shown),
             None => {

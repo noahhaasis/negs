@@ -900,6 +900,7 @@ impl NegsApp {
         if !self.model.can_heal() || self.model.state.undeveloped || self.model.cropping() || self.grid.covers() {
             return;
         }
+        self.model.negative.pick = None;
         let held = retouch_view::in_hand(self) && self.model.retouch_tab() == tab;
         if !held {
             self.sampler.deactivate();
@@ -1415,12 +1416,16 @@ impl NegsApp {
             cx.notify();
             return true;
         }
-        // Space held while Sample is active lets the pointer pan when zoomed in.
-        if key == "space" && plain && self.sampler.active && !self.grid.covers() {
-            if !self.sampler.space {
+        // Space held while Sample is active, or while picking white
+        // balance, lets the pointer pan when zoomed in.
+        if key == "space" && plain && (self.sampler.active || self.model.negative_pick().is_some()) && !self.grid.covers() {
+            if self.sampler.active && !self.sampler.space {
                 self.sampler.space = true;
-                cx.notify();
             }
+            if self.model.negative_pick().is_some() && !self.canvas.pick_space {
+                self.canvas.pick_space = true;
+            }
+            cx.notify();
             return true;
         }
         // \ (by the character typed, so ⌥⇧7 on a German Mac and AltGr on
@@ -1732,6 +1737,10 @@ impl gpui::Render for NegsApp {
                     let mut changed = false;
                     if this.retouch.space {
                         this.retouch.space = false;
+                        changed = true;
+                    }
+                    if this.canvas.pick_space {
+                        this.canvas.pick_space = false;
                         changed = true;
                     }
                     if this.sampler.space {
