@@ -1961,7 +1961,7 @@ fn render_choice_popover(
     )
 }
 
-/// The picker's averaging-area menu: 1 × 1 to 8 × 8, under its button.
+/// The picker's averaging-area menu: Photoshop's eyedropper sizes, under its button.
 fn render_pick_size_popover(
     app: &NegsApp,
     open: &PickSizeMenu,
@@ -1977,7 +1977,7 @@ fn render_pick_size_popover(
     }
     let row_id = open.row_id;
     let current = app.model.white_balance_pick_size();
-    let top_y = choice_menu_top(&OpenChoice { row_id, anchor_y: open.anchor_y, lit: None }, 7, focus, window);
+    let top_y = choice_menu_top(&OpenChoice { row_id, anchor_y: open.anchor_y, lit: None }, spektrafilm_io::WB_PICK_SIZES.len(), focus, window);
     let hover = theme.subtle_hover;
     Some(
         div()

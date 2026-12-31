@@ -56,7 +56,7 @@ struct Request {
 }
 
 fn pick_size_default() -> u32 {
-    5
+    spektrafilm_io::WB_PICK_SIZE_DEFAULT
 }
 
 #[derive(Deserialize)]
