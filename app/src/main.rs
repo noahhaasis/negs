@@ -1287,8 +1287,6 @@ impl NegsApp {
 
     pub fn toggle_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         grid::toggle(self, window);
-        // Esc won't cancel it while the grid covers the photo.
-        self.model.negative.pick = None;
         window.focus(&self.focus_handle.clone(), cx);
         self.after_model_update(cx);
         cx.notify();
@@ -2050,6 +2048,9 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &WhiteBalancePick, _window, cx| {
                 if !this.model.cropping() && !this.grid.covers() {
                     this.model.toggle_white_balance_pick();
+                    if this.model.negative_pick() == Some(negs_app::negative::Pick::WhiteBalance) {
+                        this.sampler.deactivate();
+                    }
                     this.after_model_update(cx);
                     cx.notify();
                 }

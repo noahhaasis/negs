@@ -307,7 +307,12 @@ pub fn apply_effects(
     cx: &mut Context<NegsApp>,
 ) {
     for effect in effects {
+        let taking_pick = matches!(effect, Effect::PickWhiteBalance);
         let Some(dialog) = apply_model_effect(&mut app.model, effect) else {
+            // Taking the picker in hand puts Sample down.
+            if taking_pick && app.model.negative_pick() == Some(negs_app::negative::Pick::WhiteBalance) {
+                app.sampler.deactivate();
+            }
             continue;
         };
         match dialog {
@@ -2014,6 +2019,9 @@ fn render_pick_size_popover(
                         dispatch_row(this, row_id, RowAction::PickSize(size), window, cx);
                         // Choosing a size takes the picker in hand.
                         this.model.activate_white_balance_pick();
+                        if this.model.negative_pick() == Some(negs_app::negative::Pick::WhiteBalance) {
+                            this.sampler.deactivate();
+                        }
                         this.after_model_update(cx);
                         cx.notify();
                     }))
