@@ -4086,6 +4086,13 @@ lifecycle_test! {
         h.idle();
         assert!(h.errors.is_empty(), "{:?}", h.errors);
 
+
+        // Starting a crop puts the picker down: its click would take the
+        // press before the crop handle.
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), Some(Pick::WhiteBalance));
+        h.edit(|m| m.begin_crop());
+        assert_eq!(h.model().negative_pick(), None);
         // Not on a negative, whose colour Pick neutral balances in the
         // print: a picker in hand is put down, and the button takes none.
         h.edit(|m| m.toggle_white_balance_pick());
@@ -4102,6 +4109,24 @@ lifecycle_test! {
         assert_eq!(h.model().negative_pick(), None);
         h.edit(|m| m.activate_white_balance_pick());
         assert_eq!(h.model().negative_pick(), None);
+    }
+}
+
+lifecycle_test! {
+    /// Opening a photograph puts the picker down: it belongs to the one
+    /// being left.
+    fn opening_a_photograph_puts_the_picker_down() {
+        use crate::negative::Pick;
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let photo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/sample/DSC_6028.dng");
+        h.open(&photo);
+        h.idle();
+        h.edit(|m| m.toggle_white_balance_pick());
+        assert_eq!(h.model().negative_pick(), Some(Pick::WhiteBalance));
+        h.open(&photo);
+        assert_eq!(h.model().negative_pick(), None);
+        h.idle();
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
     }
 }
 

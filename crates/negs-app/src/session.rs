@@ -467,7 +467,16 @@ impl Preferences {
     }
 
     pub fn load() -> Self {
-        std::fs::read(Self::path()).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
+        let mut prefs: Self = std::fs::read(Self::path()).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default();
+        prefs.validate_pick_size();
+        prefs
+    }
+
+    /// A hand-edited size the picker has no row for would fail every pick.
+    fn validate_pick_size(&mut self) {
+        if !spektrafilm_io::WB_PICK_SIZES.contains(&self.white_balance_pick_size) {
+            self.white_balance_pick_size = spektrafilm_io::WB_PICK_SIZE_DEFAULT;
+        }
     }
 
     pub fn save(&self) {
@@ -623,6 +632,18 @@ mod tests {
     fn a_settings_file_without_a_pick_size_uses_the_default() {
         let prefs: Preferences = serde_json::from_str("{}").unwrap();
         assert_eq!(prefs.white_balance_pick_size, spektrafilm_io::WB_PICK_SIZE_DEFAULT);
+    }
+
+    #[test]
+    fn a_hand_edited_pick_size_falls_back_to_the_default() {
+        for size in [0, 7, 102] {
+            let mut prefs: Preferences = serde_json::from_str(&format!(r#"{{"whiteBalancePickSize":{size}}}"#)).unwrap();
+            prefs.validate_pick_size();
+            assert_eq!(prefs.white_balance_pick_size, spektrafilm_io::WB_PICK_SIZE_DEFAULT);
+        }
+        let mut prefs: Preferences = serde_json::from_str(r#"{"whiteBalancePickSize":31}"#).unwrap();
+        prefs.validate_pick_size();
+        assert_eq!(prefs.white_balance_pick_size, 31);
     }
 
     #[test]

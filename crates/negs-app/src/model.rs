@@ -2345,10 +2345,12 @@ impl Model {
             return;
         }
         self.hold_original(false);
+        // A picker in hand would take the next press before the crop handle.
+        self.negative.pick = None;
         // The straighten dial takes the label's place: a stock being tried is kept.
         self.end_tray(true);
         self.crop_session = Some(CropSession::new(self.state.clone(), self.shown_size(), self.rotation(), self.state.flip()));
-        self.mark(dirty::CROP | dirty::CANVAS | dirty::CHROME | dirty::LAYOUT | dirty::STRIP);
+        self.mark(dirty::CROP | dirty::CANVAS | dirty::CHROME | dirty::LAYOUT | dirty::STRIP | dirty::INSPECTOR | dirty::STATUS);
     }
 
     /// Done applies the crop, and any rotation while cropping, as one undo
@@ -2404,6 +2406,8 @@ impl Model {
     fn open_restoring(&mut self, path: &Path, session: Option<EditorSession>) {
         // A stock being tried is kept, as by a click outside the tray.
         self.end_tray(true);
+        // A picker in hand belongs to the photograph being left.
+        self.negative.pick = None;
         if std::fs::File::open(path).is_err() {
             self.prefs.recent_files.retain(|p| !crate::session::same_path(p, path));
             self.prefs.save();
