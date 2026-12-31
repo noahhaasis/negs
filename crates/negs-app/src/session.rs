@@ -117,6 +117,10 @@ fn yes() -> bool {
     true
 }
 
+fn default_white_balance_pick_size() -> u32 {
+    spektrafilm_io::WB_PICK_SIZE_DEFAULT
+}
+
 impl EditorSession {
     /// 2: the DIR gammas and halation baseline are null unless set, and a set
     /// value beats the film's preset. Schema 1 stored values for them that the
@@ -219,6 +223,7 @@ pub struct Preferences {
     pub burn_radius: f64,
     /// The white balance picker's averaging area, in pixels: Photoshop's
     /// eyedropper sizes, 5 × 5 by default.
+    #[serde(default = "default_white_balance_pick_size")]
     pub white_balance_pick_size: u32,
     pub burn_softness: f64,
     pub export_engine: String,
@@ -613,6 +618,12 @@ mod tests {
     use super::*;
     use crate::crop::Rect;
     use serde_json::json;
+
+    #[test]
+    fn a_settings_file_without_a_pick_size_uses_the_default() {
+        let prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.white_balance_pick_size, spektrafilm_io::WB_PICK_SIZE_DEFAULT);
+    }
 
     #[test]
     fn removing_app_data_takes_both_folders_and_nothing_beside_them() {
