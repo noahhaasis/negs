@@ -450,7 +450,7 @@ pub fn neutral_at(
 fn patch_mean(image: &spektrafilm_math::image::ImageBuf, point: [f64; 2], inverse: Option<Matrix>, size: usize) -> Option<[f64; 3]> {
     let blown = |pixel: [f64; 3]| {
         let (low, high) = (pixel[0].min(pixel[1]).min(pixel[2]), pixel[0].max(pixel[1]).max(pixel[2]));
-        low > 0.0 && high - low <= 1e-4 * high
+        low > 0.0 && high > 1.0 && high - low <= 1e-4 * high
     };
     let (width, height) = (image.width as usize, image.height as usize);
     let span = |at: f64, side: usize| {
@@ -579,6 +579,12 @@ mod tests {
                 picked.validate().unwrap();
             }
         }
+
+        // Already neutral under the current balance: not blown out, and
+        // the balance that made it so is the one picked.
+        let neutral = custom(6504.0, 1.0);
+        let picked = neutral_at(&filled([0.3; 3]), [0.5, 0.5], neutral, 1).unwrap();
+        assert!((picked.temperature - 6504.0).abs() < 1.0 && (picked.tint - 1.0).abs() < 1e-3, "{picked:?}");
         // Bluer than the range reaches: the highest temperature it has.
         let shade = mv(inverse(adjustment_matrix(25000.0, 1.0)), [0.25, 0.3, 0.3]);
         assert!((neutral_at(&filled(shade), [0.5, 0.5], daylight, 1).unwrap().temperature - 25000.0).abs() < 1.0);
