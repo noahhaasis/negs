@@ -1,0 +1,130 @@
+/// Commands of the filming part: checks against the frozen references and timings.
+namespace spektra.filming
+
+priv fn line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn same(a: f64, b: f64) -> str {
+    if a.to_bits() == b.to_bits() { "identical" } else { "DIFFERS" }
+}
+
+/// `check-filming DIR...`: every stage against Rust's tap.
+pub fn check_dir(dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let input = r.image("in")?
+    let p = Params.of(r)?
+    let ev = p.meter(input)
+    let want_ev = spektra.Ref.num(r, "autoexposure.ev")
+    line("$dir")?
+    line("  autoexposure.ev: $ev (Rust $want_ev) ${same(ev, want_ev)}")?
+    let got = film_raw(p, input)
+    line("  film_raw: ${spektra.Diff.of(got.data, r.image("film_raw")?.data).show()}")?
+    let copy = r.image("in")?
+    let logs = expose(p, move copy, want_ev)
+    line("  film_log_raw: ${spektra.Diff.of(logs.data, r.image("film_log_raw")?.data).show()}")?
+}
+
+/// `time-optics DIR N`: the steps of `expose` apart.
+pub fn time_optics(dir: str, n: u64) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let input = r.image("in")?
+    let p = Params.of(r)?
+    let ev = p.meter(input)
+    let raw = film_raw(p, input)
+    let a = "planes"
+    let b = "halation"
+    let c = "log+interleave"
+    for _ in 0..n {
+        let t = std.perf.now_ns()
+        let planes = spektra.optics.Planes.of(raw)
+        a.push(" ${ms(t)}")
+        let t1 = std.perf.now_ns()
+        planes.halation(p.pixel_um(raw.w, raw.h), p.halation)
+        b.push(" ${ms(t1)}")
+        let t2 = std.perf.now_ns()
+        let out = spektra.Image.new(raw.w, raw.h)
+        finish(planes, mut out, false, 1.0)
+        c.push(" ${ms(t2)}")
+    }
+    line(a)?
+    line(b)?
+    line(c)?
+}
+
+/// `time-meter DIR N`: the steps of the metering apart.
+pub fn time_meter(dir: str, n: u64) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let input = r.image("in")?
+    let p = Params.of(r)?
+    let a = "preview"
+    let b = "upsample"
+    let c = "measure"
+    for _ in 0..n {
+        let t = std.perf.now_ns()
+        let pv = spektra.meter.preview(input)
+        a.push(" ${ms(t)}")
+        let t1 = std.perf.now_ns()
+        let raw = p.up.rgb_to_raw(pv, p.decoding)
+        b.push(" ${ms(t1)}")
+        let t2 = std.perf.now_ns()
+        let ev = spektra.meter.raw_ev(raw, p.method, 1.0)
+        c.push(" ${ms(t2)}")
+        assert std.f64.is_finite(ev)
+    }
+    line(a)?
+    line(b)?
+    line(c)?
+}
+
+/// `time-iir W H`: the two passes of one recursive blur, apart.
+pub fn time_iir(w: u64, h: u64) needs { std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError } {
+    let src: Vec<f32> = Vec.filled(w * h, 0.5)
+    for i in 0..src.len() { src[i] = (i % 977).to_f32() / 977.0 }
+    let c = spektra.Iir.of(12.0)
+    let tmp: Vec<f32> = Vec.filled(w * h, 0.0)
+    let out: Vec<f32> = Vec.filled(w * h, 0.0)
+    let a = "rows"
+    let b = "cols"
+    for _ in 0..7 {
+        let t = std.perf.now_ns()
+        spektra.iir_rows(src, mut tmp, w, c)
+        a.push(" ${ms(t)}")
+        let t1 = std.perf.now_ns()
+        spektra.iir_cols(tmp, mut out, w, h, c)
+        b.push(" ${ms(t1)}")
+    }
+    line(a)?
+    line(b)?
+}
+
+/// `time-filming DIR N`: film_raw and film_raw+optics, `n` times each.
+pub fn time_dir(dir: str, n: u64) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let input = r.image("in")?
+    let p = Params.of(r)?
+    let ev = p.meter(input)
+    let raw = "film_raw"
+    let logs = "film_raw+optics"
+    let meter = "meter"
+    for _ in 0..n {
+        let t = std.perf.now_ns()
+        let out = film_raw(p, input)
+        raw.push(" ${ms(t)}")
+        assert out.data.len() == input.data.len()
+        let copy = spektra.Image { w: input.w, h: input.h, data: input.data.clone() }
+        let t1 = std.perf.now_ns()
+        let out2 = expose(p, move copy, ev)
+        logs.push(" ${ms(t1)}")
+        assert out2.data.len() == input.data.len()
+        let t2 = std.perf.now_ns()
+        let e = p.meter(input)
+        meter.push(" ${ms(t2)}")
+        assert e == ev
+    }
+    line(raw)?
+    line(logs)?
+    line(meter)?
+}
+
+priv fn ms(t0: u64) -> f64 { (std.perf.now_ns() - t0).to_f64() / 1000000.0 }

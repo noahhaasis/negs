@@ -1,0 +1,319 @@
+/// The whole CPU render, input image to finished scan, on nothing but what
+/// `spektra.calib` computes: `Pipeline::new` + `Pipeline::process`.
+namespace spektra.render
+
+/// What happens to the picture around the film simulation: the white-balance
+/// matrix, Image Size and Prep before it, Post after it.
+pub struct Around {
+    matrix: Option<[f64; 9]>
+    upscale: f32
+    long_side: Option<u64>
+    prep: spektra.prep.Params
+    input_space: str
+    post: spektra.post.Params
+    output_encoded: bool
+    output_space: str
+    /// The adjustments that change something, and what "keep to edges" reads
+    /// the picture with: the input space's Y row and decoding.
+    dodge: Vec<spektra.dodge.Adjustment>
+    luma: [f32; 3]
+    cctf: spektra.upsample.Cctf
+}
+
+/// `params.txt` spells a colour space's spaces as `_`; some aliases have their
+/// own `_`.
+priv fn space_name(word: str) -> str {
+    if spektra.calib.data.space_index(std.text.ascii_lower_str(word)) < 10 { return word.clone() }
+    word.replace("_", " ")
+}
+
+/// Every key is optional: a reference without them is neutral.
+pub fn Around.of(r: spektra.Ref) -> Around {
+    let matrix: Option<[f64; 9]> = if r.has("input_matrix") {
+        let v = r.nums("input_matrix")
+        let m: [f64; 9] = [0.0; 9]
+        for i in 0..9 { m[i] = v[i] }
+        .Some(m)
+    } else {
+        .None
+    }
+    let luma: [f32; 3] = [0.0; 3]
+    if r.has("input.rgb_to_xyz") {
+        let m = r.mat3("input.rgb_to_xyz")
+        for i in 0..3 { luma[i] = m[3 + i].to_f32() }
+    }
+    Around {
+        dodge: if r.has("dodge.values") { spektra.dodge.parse(r.nums("dodge.values").view_of()) } else { [] },
+        luma,
+        cctf: if r.flag("input_cctf_decoding") { spektra.upsample.Cctf.of(r.word("input_color_space")) } else { .Linear },
+        matrix,
+        upscale: if r.has("size.upscale_factor") { r.f32("size.upscale_factor") } else { 1.0f32 },
+        long_side: if r.has("size.long_side") { .Some(r.num("size.long_side").to_u64()) } else { .None },
+        prep: if r.has("prep.values") { spektra.prep.Params.of(r.nums("prep.values")) } else { spektra.prep.Params {} },
+        input_space: space_name(r.word("input_color_space")),
+        post: if r.has("post.values") { spektra.post.Params.of(r.nums("post.values")) } else { spektra.post.Params {} },
+        output_encoded: r.flag("output_cctf_encoding"),
+        // Without the key the word is empty, which reads as sRGB.
+        output_space: space_name(r.word("output_color_space")),
+    }
+}
+
+/// Every stage's settings and tables, ready for images of one size.
+pub struct Pipeline {
+    around: Around
+    filming: spektra.filming.Params
+    develop: spektra.develop.Params
+    grain: spektra.grain.Params
+    printing: Option<spektra.printing.Params>
+    scanning: spektra.scanning.Params
+    lab: Option<Lab>
+    /// A scanned negative's converter, instead of the film stages.
+    convert: Option<spektra.convert.Converter>
+}
+
+/// The lab scanner with the developer its metering preview needs, whose
+/// pixels are larger than the frame's.
+priv struct Lab {
+    scan: spektra.lab.scan.Params
+    preview: spektra.develop.Params
+}
+
+priv fn lab_of(r: spektra.Ref) -> Lab needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError } {
+    let preview = spektra.develop.Params.of(r)?
+    let size = r.nums("size")
+    // The meter reads the frame after Image Size.
+    let around = Around.of(r)
+    let working = spektra.resize.resolve(size[0].to_u64(), size[1].to_u64(), around.upscale, around.long_side) ?? (size[0].to_u64(), size[1].to_u64())
+    let long = std.num.min(std.num.max(working.0, working.1), 256)
+    let pixel_um = (r.f32("film_format_mm") * 1000.0f32 / std.num.max(long, 1).to_f32()).to_f64()
+    let diffusion = r.vec3("dir.diffusion")
+    preview.size_px = (diffusion[0] / pixel_um).to_f32()
+    preview.tail_px = (diffusion[1] / pixel_um).to_f32()
+    Lab { scan: spektra.lab.scan.Params.of(r)?, preview }
+}
+
+pub fn Pipeline.of(r: spektra.Ref) -> Pipeline needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError } {
+    let lab: Option<Lab> = if spektra.lab.active(r) { .Some(lab_of(r)?) } else { .None }
+    let paper = !r.flag("scan_film") && lab.is_none()
+    let convert: Option<spektra.convert.Converter> = if r.has("convert.active") && r.flag("convert.active") {
+        .Some(spektra.convert.Converter.of(r)?)
+    } else {
+        .None
+    }
+    Pipeline {
+        around: Around.of(r),
+        convert,
+        filming: spektra.filming.Params.of(r)?,
+        develop: spektra.develop.Params.of(r)?,
+        grain: spektra.grain.Params.of(r)?,
+        printing: if paper { .Some(spektra.printing.Params.of(r)?) } else { .None },
+        scanning: spektra.scanning.Params.of(r)?,
+        lab,
+    }
+}
+
+/// The size the film is developed at; `.None` where Rust refuses the request.
+pub fn Pipeline.working_size(p: Pipeline, w: u64, h: u64) -> Option<(u64, u64)> {
+    spektra.resize.resolve(w, h, p.around.upscale, p.around.long_side)
+}
+
+/// `Pipeline::process`: meters, exposes, develops, prints and scans `img`, with
+/// whatever is set around that. `laps` gets the time after each stage. Traps
+/// where Rust panics (bad Prep settings or pixels) or returns a size error
+/// (`working_size` says so beforehand).
+pub fn Pipeline.process(p: Pipeline, move img: spektra.Image, mut laps: Vec<u64>) -> spektra.Image needs { spektra.Cpu } {
+    laps.push(std.perf.now_ns())
+    let input = img
+    if p.around.matrix is .Some(m) { spektra.prep.white_balance(mut input, m) }
+    // The meter reads the frame before Image Size and Prep; a converted
+    // negative has no camera to meter for.
+    let ev = if p.convert.is_none() { p.filming.meter(input) } else { 0.0 }
+    let size = p.working_size(input.w, input.h)
+    assert size.is_some()
+    let working = size ?? (input.w, input.h)
+    if working.0 != input.w || working.1 != input.h { input = spektra.resize.catmull_rom(input, working.0, working.1) }
+    if p.convert.is_none() { laps.push(std.perf.now_ns()) }
+    let metered: Option<spektra.lab.meter.Meter> = .None
+    if p.lab is .Some(lab) {
+        metered = .Some(lab_meter(p, lab, input, ev))
+        laps.push(std.perf.now_ns())
+    }
+    // Dodging and burning is laid out on the picture before Prep.
+    let light = p.dodge_light(input)
+    if p.convert is .Some(cv) {
+        // `process_convert`: convert the scan, then print or lab scan it.
+        let x = cv.convert(move input)
+        laps.push(std.perf.now_ns())
+        return finish(p, move x, move metered, light.view_of(), mut laps)
+    }
+    let x = expose(p, move input, ev)
+    laps.push(std.perf.now_ns())
+    x = spektra.develop.pre_grain(p.develop, move x)
+    laps.push(std.perf.now_ns())
+    x = spektra.grain.apply(p.grain, move x)
+    laps.push(std.perf.now_ns())
+    finish(p, move x, move metered, light.view_of(), mut laps)
+}
+
+/// Film density to the picture: print and scan, or the lab scanner.
+priv fn finish(
+    p: Pipeline,
+    move density: spektra.Image,
+    move metered: Option<spektra.lab.meter.Meter>,
+    light: [f32],
+    mut laps: Vec<u64>,
+) -> spektra.Image needs { spektra.Cpu } {
+    let x = density
+    if p.printing is .Some(pr) {
+        x = spektra.printing.expose_lit(pr, move x, light)
+        laps.push(std.perf.now_ns())
+        x = spektra.printing.develop(pr, move x)
+        laps.push(std.perf.now_ns())
+    }
+    // With no paper the adjustments act on the scan's light.
+    let scan_light: [f32] = if p.printing.is_some() { [] } else { light }
+    if p.lab is .Some(lab) {
+        // As `process_convert`: a converted film's densities go to the scanner
+        // as they are, slide film's too (its metering scans them first).
+        if p.convert.is_none() { x = lab.scan.input(move x) }
+        let m = metered ?? spektra.lab.meter.Meter.identity()
+        x = lab.scan.process(move x, m, scan_light, .None)
+    } else {
+        x = spektra.scanning.scan_lit(p.scanning, move x, scan_light)
+    }
+    spektra.post.apply(mut x, p.around.post, p.around.output_encoded, p.around.output_space)
+    laps.push(std.perf.now_ns())
+    x
+}
+
+/// One factor per pixel of the working image `img`; empty where the
+/// adjustments change nothing.
+pub fn Pipeline.dodge_light(p: Pipeline, img: spektra.Image) -> Vec<f32> needs { spektra.Cpu } {
+    let a = p.around
+    if a.dodge.len() == 0 { return [] }
+    let edges = spektra.edge.prepare(a.dodge.view_of(), img.data.view_of(), img.w, img.h, a.luma, a.cctf)
+    let grid = spektra.dodge.Grid.whole(img.w, img.h)
+    spektra.dodge.light(a.dodge.view_of(), grid, p.printing.is_some(), edges, img.data.view_of())
+}
+
+priv fn expose(p: Pipeline, move img: spektra.Image, ev: f64) -> spektra.Image needs { spektra.Cpu } {
+    if p.around.prep.is_identity() { return spektra.filming.expose(p.filming, move img, ev) }
+    let x = img
+    let problem = spektra.prep.prepare_input(mut x, p.filming.scales(ev), .None, p.around.prep, p.around.input_space)
+    // Rust panics: "Invalid Prep settings or pixels".
+    assert problem.is_none()
+    spektra.filming.expose_prepared(p.filming, move x)
+}
+
+/// The lab scanner's metering of `img`, as a render of it would take it.
+pub fn meter_of(p: Pipeline, img: spektra.Image) -> spektra.lab.meter.Meter needs { spektra.Cpu } {
+    if p.lab is .Some(lab) {
+        return lab_meter(p, lab, img, if p.convert.is_none() { p.filming.meter(img) } else { 0.0 })
+    }
+    spektra.lab.meter.Meter.identity()
+}
+
+/// `frame_lab_meter`: the frame's metering from a 256-pixel preview.
+priv fn lab_meter(p: Pipeline, lab: Lab, img: spektra.Image, ev: f64) -> spektra.lab.meter.Meter needs { spektra.Cpu } {
+    let small = spektra.meter.preview(img)
+    let filmed = match p.convert {
+        .Some(cv) => cv.convert(move small),
+        .None => {
+            let x = expose(p, move small, ev)
+            spektra.develop.pre_grain(lab.preview, move x)
+        },
+    }
+    // A scanned negative's holder, rebate and light aren't picture.
+    let bare: Vec<u8> = []
+    let range: Option<[f64; 3]> = match p.convert {
+        .Some(cv) => if lab.scan.kind.positive { .None } else { .Some(cv.density_range()) },
+        .None => .None,
+    }
+    if range is .Some(top) {
+        for i in 0..filmed.data.len() / 3 {
+            let cmy: [f64; 3] = [filmed.data[3 * i].to_f64(), filmed.data[3 * i + 1].to_f64(), filmed.data[3 * i + 2].to_f64()]
+            bare.push(if spektra.convert.picture_density(cmy, top) { 0u8 } else { 1u8 })
+        }
+    }
+    let input = lab.scan.input(move filmed)
+    let stops = lab.scan.stops(move input)
+    let nan = std.f32.NAN
+    for i in 0..bare.len() {
+        if bare[i] != 0u8 {
+            stops.data[3 * i] = nan
+            stops.data[3 * i + 1] = nan
+            stops.data[3 * i + 2] = nan
+        }
+    }
+    spektra.lab.meter.from_stops(stops, lab.scan.kind.bw)
+}
+
+/// Case name of a reference directory: its last part, without `big-`.
+priv fn case_of(dir: str) -> str {
+    let parts = dir.split("/")
+    let last = parts[parts.len() - 1]
+    if last.starts_with("big-") { last[4..last.len()].clone() } else { last.clone() }
+}
+
+/// Renders `dir`'s input twice, on Blood's calibration and on Rust's, against
+/// Rust's final image. Only the input is read for the first.
+pub fn check(data: str, dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let frozen = spektra.Ref.open(dir)?
+    let img = frozen.image("in")?
+    let want = frozen.image("out")?
+    let own = spektra.calib.calibrate(spektra.calib.Setup.case(case_of(dir)), data, img.w, img.h)?
+    let laps: Vec<u64> = []
+    let a = Pipeline.of(own)?.process(frozen.image("in")?, mut laps)
+    std.sys.Stdio.write_out("$dir own calibration:  ${spektra.Diff.of(a.data, want.data).show()}\n")?
+    let b = Pipeline.of(frozen)?.process(move img, mut laps)
+    std.sys.Stdio.write_out("$dir Rust calibration: ${spektra.Diff.of(b.data, want.data).show()}\n")?
+}
+
+priv fn ms(a: u64, z: u64) -> f64 { (z - a).to_f64() / 1000000.0 }
+
+/// One line per stage of `reps` renders. `total` is what `Pipeline::process`
+/// covers, with building the stages' tables; the input copy is outside it.
+pub fn time(data: str, dir: str, reps: u64) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let frozen = spektra.Ref.open(dir)?
+    let img = frozen.image("in")?
+    let converting = frozen.has("convert.active") && frozen.flag("convert.active")
+    let names: Vec<str> = []
+    if !converting { names.push("meter") }
+    if spektra.lab.active(frozen) { names.push("lab_meter") }
+    if converting {
+        names.push("convert")
+    } else {
+        names.push("film_raw+optics")
+        names.push("develop")
+        names.push("grain")
+    }
+    if !frozen.flag("scan_film") && !spektra.lab.active(frozen) {
+        names.push("print_expose")
+        names.push("print_develop")
+    }
+    names.push("scan")
+    let rows: Vec<str> = []
+    for n in names { rows.push(n.clone()) }
+    let cal = "calibrate"
+    let tab = "tables"
+    let total = "total"
+    for _ in 0..reps {
+        let t0 = std.perf.now_ns()
+        let own = spektra.calib.calibrate(spektra.calib.Setup.case(case_of(dir)), data, img.w, img.h)?
+        cal.push(" ${ms(t0, std.perf.now_ns())}")
+        let copy = spektra.Image { w: img.w, h: img.h, data: img.data.clone() }
+        let laps: Vec<u64> = []
+        let t0 = std.perf.now_ns()
+        let p = Pipeline.of(own)?
+        let t1 = std.perf.now_ns()
+        let out = p.process(move copy, mut laps)
+        let t2 = std.perf.now_ns()
+        assert out.data.len() > 0
+        tab.push(" ${ms(t0, t1)}")
+        total.push(" ${ms(t0, t2)}")
+        for i in 0..names.len() { rows[i].push(" ${ms(laps[i], laps[i + 1])}") }
+    }
+    std.sys.Stdio.write_out("$cal\n$tab\n")?
+    for r in rows { std.sys.Stdio.write_out("$r\n")? }
+    std.sys.Stdio.write_out("$total\n")?
+}

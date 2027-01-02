@@ -1,0 +1,140 @@
+/// The exposure table (`lab_scan/lut.rs`): a negative's dye densities to
+/// Status M net density and back through the film's grey axis to stops.
+namespace spektra.lab.lut
+
+pub const LUT_STEPS: u64 = 33
+priv const AXIS_MIN_STOP: f64 = -6.0
+priv const AXIS_STEP: f64 = 0.25
+/// Points of each channel's grey axis, -6..6 stops.
+priv const POINTS: u64 = 49
+/// Nodes one task builds.
+priv const NODES: u64 = 1089
+
+/// `invert_monotone_axis`: the stop of a net density, extrapolating outside.
+priv fn invert(net: f64, axis: [f64]) -> f64 {
+    let n = axis.len()
+    if !spektra.calib.libm.is_finite(net) { return net }
+    if net <= axis[0] {
+        let slope = 0.0
+        for j in 1..n {
+            if axis[j] > axis[0] + 1e-4 {
+                slope = (axis[j] - axis[0]) / (j.to_f64() * AXIS_STEP)
+                break
+            }
+        }
+        if slope > 1e-4 { return spektra.calib.libm.fmax(AXIS_MIN_STOP + (net - axis[0]) / slope, -12.0) }
+        return AXIS_MIN_STOP
+    }
+    let last = n - 1
+    let max_stop = AXIS_MIN_STOP + last.to_f64() * AXIS_STEP
+    if net >= axis[last] {
+        let slope = 0.0
+        let j = last
+        while j > 0 {
+            j -= 1
+            if axis[last] > axis[j] + 1e-4 {
+                slope = (axis[last] - axis[j]) / ((last - j).to_f64() * AXIS_STEP)
+                break
+            }
+        }
+        if slope > 1e-4 { return spektra.calib.libm.fmin(max_stop + (net - axis[last]) / slope, 14.0) }
+        return max_stop
+    }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if axis[mid] < net { lo = mid + 1 } else { hi = mid }
+    }
+    let i = std.num.min(std.num.max(lo, 1), last)
+    let v0 = axis[i - 1]
+    let v1 = axis[i]
+    let t = if v1 > v0 { (net - v0) / (v1 - v0) } else { 0.0 }
+    AXIS_MIN_STOP + (i.to_f64() - 1.0 + t) * AXIS_STEP
+}
+
+/// The nodes from `first` on.
+priv fn build_span(
+    first: u64,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    status: [f64],
+    channels: [f64],
+    base: [f64],
+    bare: [f64; 3],
+    axes: [f64],
+    mut out: [f64],
+) needs { spektra.Cpu } {
+    let step_inv = (LUT_STEPS - 1).to_f64()
+    for n in 0..out.len() / 3 {
+        let idx = first + n
+        let k = idx % LUT_STEPS
+        let j = (idx / LUT_STEPS) % LUT_STEPS
+        let i = idx / (LUT_STEPS * LUT_STEPS)
+        let cmy: [f64; 3] = [
+            lo[0] + (hi[0] - lo[0]) * i.to_f64() / step_inv,
+            lo[1] + (hi[1] - lo[1]) * j.to_f64() / step_inv,
+            lo[2] + (hi[2] - lo[2]) * k.to_f64() / step_inv,
+        ]
+        let d = spektra.lab.status.density(status, cmy, channels, base)
+        for c in 0..3 {
+            out[3 * n + c] = invert(d[c] - bare[c], axes[c * POINTS..(c + 1) * POINTS])
+        }
+    }
+}
+
+/// `LabExposureLut::build` from the render's tables.
+pub fn build(r: spektra.Ref) -> spektra.spectral.Lut needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError } {
+    let status = r.table("lab.status_m")?
+    let channels = r.table("film.channel_density")?
+    let base = r.table("film.base_density")?
+    let curves = r.table("film.density_curves")?
+    let axis = spektra.negative.NeutralAxis.of(r.table("axis.density")?)
+    let bare = spektra.lab.status.density(status, [0.0, 0.0, 0.0], channels, base)
+
+    let axes: Vec<f64> = Vec.filled(3 * POINTS, 0.0)
+    for i in 0..POINTS {
+        let stop = AXIS_MIN_STOP + i.to_f64() * AXIS_STEP
+        let cmy = axis.density([stop, stop, stop])
+        let d = spektra.lab.status.density(status, cmy, channels, base)
+        for c in 0..3 {
+            let net = spektra.calib.libm.fmax(d[c] - bare[c], 0.0)
+            let prev = if i == 0 { 0.0 } else { axes[c * POINTS + i - 1] }
+            axes[c * POINTS + i] = spektra.calib.libm.fmax(net, prev)
+        }
+    }
+
+    let dmax: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    for i in 0..curves.len() / 3 {
+        for c in 0..3 {
+            let v = curves[3 * i + c]
+            if spektra.calib.libm.is_finite(v) && v > dmax[c] { dmax[c] = v }
+        }
+    }
+    let gmin = r.vec3("grain.density_min")
+    let lo: [f64; 3] = [0.0, 0.0, 0.0]
+    let hi: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        lo[c] = spektra.calib.libm.fmin(-gmin[c] - 0.05, -0.05)
+        let mx = if spektra.calib.libm.is_finite(dmax[c]) { dmax[c] } else { 3.0 }
+        hi[c] = spektra.calib.libm.fmax(mx + 0.25, lo[c] + 1.0)
+    }
+
+    let table: Vec<f64> = Vec.filled(LUT_STEPS * LUT_STEPS * LUT_STEPS * 3, 0.0)
+    let s: [f64] = status
+    let ch: [f64] = channels
+    let b: [f64] = base
+    let ax: [f64] = axes
+    std.tasks.par_for_chunks_mut(mut table, NODES * 3) { n, mut d =>
+        build_span(n * NODES, lo, hi, s, ch, b, bare, ax, mut d)
+    }
+    let lut = spektra.spectral.Lut.of(LUT_STEPS, lo, hi, move table)
+
+    // Pin mid-grey to zero stops.
+    let mid = axis.density([0.0, 0.0, 0.0])
+    let residual = lut.at(mid[0], mid[1], mid[2])
+    if spektra.calib.libm.is_finite(residual[0]) && spektra.calib.libm.is_finite(residual[1]) && spektra.calib.libm.is_finite(residual[2]) {
+        for i in 0..lut.table.len() { lut.table[i] -= residual[i % 3] }
+    }
+    lut
+}

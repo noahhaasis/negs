@@ -231,6 +231,25 @@ impl OutputGamutCompress {
         }
     }
 
+    /// The compressor's constants and `C_max` table, for `crate::blood_ref`.
+    pub(crate) fn export(&self, mut num: impl FnMut(&str, &[f64]), table: impl FnOnce(&[f64])) {
+        let mode = match self.kind {
+            Kind::Off => -1.0,
+            Kind::AcesRgc => 0.0,
+            Kind::Perceptual(Space::Oklch) => 1.0,
+            Kind::Perceptual(Space::Oklrab) => 2.0,
+            Kind::Perceptual(Space::Cam16ucs) => 3.0,
+        };
+        num("gamut.mode", &[mode]);
+        num("gamut.knee", &[self.knee.0, self.knee.1, self.knee.2]);
+        if let Some((t, l, p)) = self.lightness {
+            num("gamut.lightness", &[t, l, p]);
+        }
+        num("gamut.l_range", &[self.l_white, self.l_min, self.l_max]);
+        num("gamut.table_size", &[N_L as f64, N_H as f64]);
+        table(&self.cmax);
+    }
+
     pub fn is_active(&self) -> bool {
         self.kind != Kind::Off
     }

@@ -1,0 +1,286 @@
+/// Port of `develop_pre_grain_tiled` (`stages/filming.rs`, without tiling):
+/// the density curves and the DIR couplers (`spektrafilm-model/src/couplers.rs`).
+///
+/// Rust writes the density, the silver and the inhibitor each to the whole
+/// image before the next step. Here one pass takes a pixel from `log_raw` to
+/// its inhibitor, and after the diffusion one more takes it to its density.
+namespace spektra.develop
+
+/// Pixels a parallel task takes at once.
+priv const SPAN: u64 = 2048
+
+/// Amplitude-matched Langmuir saturation per channel, at pixel precision.
+@derive(Copy)
+struct Saturation {
+    on: [bool; 3]
+    k: [f32; 3]
+    x_ref: [f32; 3]
+}
+
+@inline
+priv fn Saturation.apply(s: Saturation, c: u64, x: f32) -> f32 {
+    if s.on[c] { x * (s.k[c] + s.x_ref[c]) / (s.k[c] + x) } else { x }
+}
+
+priv fn Saturation.of(r: spektra.Ref, key: str) -> Saturation {
+    let s = Saturation { on: [false; 3], k: [0.0; 3], x_ref: [0.0; 3] }
+    if r.has("$key.k") {
+        let k = r.vec3("$key.k")
+        let x = r.vec3("$key.x_ref")
+        for c in 0..3 {
+            s.on[c] = std.f64.abs(k[c]) < std.f64.INFINITY
+            s.k[c] = k[c].to_f32()
+            s.x_ref[c] = x[c].to_f32()
+        }
+    }
+    s
+}
+
+/// The couplers' per-pixel constants.
+@derive(Copy)
+struct Couplers {
+    positive: bool
+    dmax: [f32; 3]
+    /// Row = donor layer, column = receiver layer.
+    matrix: [f32; 9]
+    donor: Saturation
+    receiver: Saturation
+}
+
+pub struct Params {
+    /// The normalized curves, before couplers.
+    curves: spektra.curves.Table
+    /// The curves before couplers acted on them (`dir.curves_0`).
+    curves_0: spektra.curves.Table
+    active: bool
+    couplers: Couplers
+    size_px: f32
+    tail_px: f32
+    tail_weight: f32
+}
+
+pub fn Params.of(r: spektra.Ref) -> Params needs { std.sys.Fs } fails { std.sys.IoError } {
+    let le = r.table("film.log_exposure")?
+    let norm = r.table("film.norm_curves")?
+    let curves = spektra.curves.Table.of(le, norm)
+    let curves_0 = spektra.curves.Table.of(le, r.table("dir.curves_0")?)
+    let m = r.mat3("dir.matrix")
+    let matrix: [f32; 9] = [0.0; 9]
+    for i in 0..9 { matrix[i] = m[i].to_f32() }
+    let d = r.vec3("dir.density_max")
+    let couplers = Couplers {
+        positive: r.flag("film.positive"),
+        dmax: [d[0].to_f32(), d[1].to_f32(), d[2].to_f32()],
+        matrix,
+        donor: Saturation.of(r, "dir.donor"),
+        receiver: Saturation.of(r, "dir.receiver"),
+    }
+    let diffusion = r.vec3("dir.diffusion")
+    // Rust's `pix_um` is an `f32`, which the reference widens exactly.
+    let pixel_um = r.num("pixel_um")
+    Params {
+        curves,
+        curves_0,
+        active: r.flag("dir.active"),
+        couplers,
+        size_px: (diffusion[0] / pixel_um).to_f32(),
+        tail_px: (diffusion[1] / pixel_um).to_f32(),
+        tail_weight: diffusion[2].to_f32(),
+    }
+}
+
+/// One pixel's density through the couplers matrix: the inhibitor it releases.
+@inline
+priv fn inhibitor(c: Couplers, density: [f32; 3], mut out: [f32], at: u64) {
+    let s: [f32; 3] = [0.0; 3]
+    for i in 0..3 {
+        let silver = if c.positive { c.dmax[i] - density[i] } else { density[i] }
+        s[i] = c.donor.apply(i, silver)
+    }
+    for m in 0..3 {
+        out[at + m] = s[0] * c.matrix[m] + s[1] * c.matrix[3 + m] + s[2] * c.matrix[6 + m]
+    }
+}
+
+priv fn inhibitor_span(t: spektra.curves.Table, c: Couplers, log_raw: [f32], mut out: [f32]) {
+    let xa: [f32] = t.xa
+    let ya: [f32] = t.ya
+    let inv: [f32] = t.inv
+    for p in 0..out.len() / 3 {
+        let d: [f32; 3] = [0.0; 3]
+        for i in 0..3 {
+            d[i] = spektra.curves.lookup(xa, ya, inv, t.sorted, t.scale, log_raw[p * 3 + i], i)
+        }
+        inhibitor(c, d, mut out, p * 3)
+    }
+}
+
+/// `log_raw - saturated inhibitor`, then through `curves_0`, in place.
+priv fn corrected_span(t: spektra.curves.Table, receiver: Saturation, inh: [f32], mut px: [f32]) {
+    let xa: [f32] = t.xa
+    let ya: [f32] = t.ya
+    let inv: [f32] = t.inv
+    for p in 0..px.len() / 3 {
+        for i in 0..3 {
+            let x = px[p * 3 + i] - receiver.apply(i, inh[p * 3 + i])
+            px[p * 3 + i] = spektra.curves.lookup(xa, ya, inv, t.sorted, t.scale, x, i)
+        }
+    }
+}
+
+/// The forward and backward recursion of one row, as `iir_filter_row`.
+priv fn recursive_row(s: [f32], mut d: [f32], c: spektra.Iir) {
+    let n = s.len()
+    if n == 0 { return }
+    let w1 = s[0].to_f64()
+    let w2 = w1
+    let w3 = w1
+    for j in 0..n {
+        let v = c.a * s[j].to_f64() + c.b1 * w1 + c.b2 * w2 + c.b3 * w3
+        d[j] = v.to_f32()
+        w3 = w2
+        w2 = w1
+        w1 = v
+    }
+    w1 = d[n - 1].to_f64()
+    w2 = w1
+    w3 = w1
+    for i in 0..n {
+        let j = n - 1 - i
+        let v = c.a * d[j].to_f64() + c.b1 * w1 + c.b2 * w2 + c.b3 * w3
+        d[j] = v.to_f32()
+        w3 = w2
+        w2 = w1
+        w1 = v
+    }
+}
+
+/// Four rows in step: the same recursion, but the four wait on their own
+/// results side by side instead of one after another.
+priv fn recursive_rows4(s: [f32], mut d: [f32], w: u64, c: spektra.Iir) {
+    let s0 = s[0..w]
+    let s1 = s[w..2 * w]
+    let s2 = s[2 * w..3 * w]
+    let s3 = s[3 * w..4 * w]
+    let w1: [f64; 4] = [s0[0].to_f64(), s1[0].to_f64(), s2[0].to_f64(), s3[0].to_f64()]
+    let w2: [f64; 4] = w1
+    let w3: [f64; 4] = w1
+    for j in 0..w {
+        let x: [f64; 4] = [s0[j].to_f64(), s1[j].to_f64(), s2[j].to_f64(), s3[j].to_f64()]
+        for r in 0..4 {
+            let v = c.a * x[r] + c.b1 * w1[r] + c.b2 * w2[r] + c.b3 * w3[r]
+            d[r * w + j] = v.to_f32()
+            w3[r] = w2[r]
+            w2[r] = w1[r]
+            w1[r] = v
+        }
+    }
+    for r in 0..4 { w1[r] = d[r * w + w - 1].to_f64() }
+    w2 = w1
+    w3 = w1
+    for i in 0..w {
+        let j = w - 1 - i
+        for r in 0..4 {
+            let v = c.a * d[r * w + j].to_f64() + c.b1 * w1[r] + c.b2 * w2[r] + c.b3 * w3[r]
+            d[r * w + j] = v.to_f32()
+            w3[r] = w2[r]
+            w2[r] = w1[r]
+            w1[r] = v
+        }
+    }
+}
+
+/// `gaussian_blur_channel` into buffers the caller keeps.
+priv fn blur_into(src: [f32], mut tmp: [f32], mut out: [f32], w: u64, h: u64, sigma: f32) needs { spektra.Cpu } {
+    if sigma <= 0.0 {
+        let _ = std.slice.copy_from(mut out, src)
+    } else if sigma < 3.0 {
+        spektra.fir_rows(src, mut tmp, w, sigma)
+        // `fir_cols` adds into its destination.
+        for i in 0..out.len() { out[i] = 0.0 }
+        spektra.fir_cols(tmp, mut out, w, h, sigma)
+    } else {
+        let c = spektra.Iir.of(sigma.to_f64())
+        std.tasks.par_for_chunks_mut(mut tmp, w * 16) { n, mut t =>
+            let rows = t.len() / w
+            let from = n * 16 * w
+            let r: u64 = 0
+            while r + 4 <= rows {
+                recursive_rows4(src[from + r * w..from + (r + 4) * w], mut t[r * w..(r + 4) * w], w, c)
+                r += 4
+            }
+            while r < rows {
+                recursive_row(src[from + r * w..from + (r + 1) * w], mut t[r * w..(r + 1) * w], c)
+                r += 1
+            }
+        }
+        spektra.iir_cols(tmp, mut out, w, h, c)
+    }
+}
+
+/// `(1 - weight) · gaussian + weight · exponential tail` on each channel of
+/// the inhibitor. The tail is upstream's 3-Gaussian fit.
+priv fn diffuse(mut inh: Vec<f32>, w: u64, h: u64, p: Params) needs { spektra.Cpu } {
+    let n = w * h
+    let plane: Vec<f32> = Vec.filled(n, 0.0)
+    let tmp: Vec<f32> = Vec.filled(n, 0.0)
+    let blurred: Vec<f32> = Vec.filled(n, 0.0)
+    let tail: Vec<f32> = Vec.filled(n, 0.0)
+    let fit: [(f64, f64); 3] = [(0.1633, 0.5360), (0.6496, 1.5236), (0.1870, 2.7684)]
+    let weight = p.tail_weight
+    for c in 0..3 {
+        let src: [f32] = inh
+        std.tasks.par_for_chunks_mut(mut plane, SPAN) { k, mut dst =>
+            for i in 0..dst.len() { dst[i] = src[(k * SPAN + i) * 3 + c] }
+        }
+        for i in 0..n { tail[i] = 0.0 }
+        for g in 0..3 {
+            blur_into(plane, mut tmp, mut blurred, w, h, (fit[g].1 * p.tail_px.to_f64()).to_f32())
+            let amp = fit[g].0.to_f32()
+            let part: [f32] = blurred
+            std.tasks.par_for_chunks_mut(mut tail, SPAN) { k, mut dst =>
+                let from = part[k * SPAN..k * SPAN + dst.len()]
+                for i in 0..dst.len() { dst[i] += amp * from[i] }
+            }
+        }
+        blur_into(plane, mut tmp, mut blurred, w, h, p.size_px)
+        let gs: [f32] = blurred
+        let ts: [f32] = tail
+        std.tasks.par_for_chunks_mut(mut inh, SPAN * 3) { k, mut dst =>
+            for i in 0..dst.len() / 3 {
+                let at = k * SPAN + i
+                dst[i * 3 + c] = (1.0 - weight) * gs[at] + weight * ts[at]
+            }
+        }
+    }
+}
+
+/// `log_raw` to the density before grain.
+pub fn pre_grain(p: Params, move log_raw: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    let out = log_raw
+    let curves = p.curves
+    if !p.active {
+        std.tasks.par_for_chunks_mut(mut out.data, SPAN * 3) { _, mut px =>
+            spektra.curves.apply(curves, mut px)
+        }
+        return out
+    }
+    let w = out.w
+    let h = out.h
+    let couplers = p.couplers
+    let inh: Vec<f32> = Vec.filled(w * h * 3, 0.0)
+    let src: [f32] = out.data
+    std.tasks.par_for_chunks_mut(mut inh, SPAN * 3) { k, mut dst =>
+        let from = k * SPAN * 3
+        inhibitor_span(curves, couplers, src[from..from + dst.len()], mut dst)
+    }
+    if p.size_px > 0.0 { diffuse(mut inh, w, h, p) }
+    let after = p.curves_0
+    let receiver = couplers.receiver
+    let released: [f32] = inh
+    std.tasks.par_for_chunks_mut(mut out.data, SPAN * 3) { k, mut px =>
+        let from = k * SPAN * 3
+        corrected_span(after, receiver, released[from..from + px.len()], mut px)
+    }
+    out
+}

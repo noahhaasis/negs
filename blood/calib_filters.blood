@@ -1,0 +1,144 @@
+/// `neutral_filters.rs` and `color_filters.rs`: the enlarger's neutral filter
+/// database and the camera's coloured filters.
+namespace spektra.calib.filters
+
+priv struct Row {
+    wl: f64
+    t: f64
+}
+
+priv fn member(j: spektra.calib.json.Json, key: str) -> Option<spektra.calib.json.Json> {
+    if j is .Obj(m) {
+        let at = spektra.calib.json.Json.get(j, key)
+        if at is .Some(i) { return .Some(m[i].value.clone()) }
+    }
+    .None
+}
+
+/// `[c, m, y]` for the print, lamp and film; `[0, 50, 50]` when the database
+/// has no entry or doesn't read.
+pub fn neutral(data_dir: str, print_stock: str, illuminant: str, film_stock: str) -> [f64; 3] needs { std.sys.Fs } {
+    let fallback: [f64; 3] = [0.0, 50.0, 50.0]
+    try {
+        let bytes = std.sys.Fs.read(std.path.join(data_dir, "filters/neutral_print_filters.json"))?
+        let root = spektra.calib.json.parse(bytes)?
+        let .Some(by_print) = member(root, print_stock) else { return fallback }
+        let .Some(by_lamp) = member(by_print, illuminant) else { return fallback }
+        let .Some(cmy) = member(by_lamp, film_stock) else { return fallback }
+        let v = spektra.calib.profile.numbers(cmy, std.f64.NAN)?
+        if v.len() != 3 { return fallback }
+        [v[0], v[1], v[2]]
+    } catch {
+        std.sys.IoError { .. } => fallback,
+        std.Malformed { .. } => fallback,
+    }
+}
+
+/// scipy's `Akima1DInterpolator` at the 81 wavelengths.
+priv fn akima(x: [f64], y: [f64], xq: [f64]) -> Vec<f64> {
+    let n = x.len()
+    let dx: Vec<f64> = []
+    for i in 0..n - 1 { dx.push(x[i + 1] - x[i]) }
+    let t: Vec<f64> = []
+    if n == 2 {
+        let m = (y[1] - y[0]) / dx[0]
+        t.push(m)
+        t.push(m)
+    } else {
+        let m: Vec<f64> = Vec.filled(n + 3, 0.0)
+        for i in 0..n - 1 { m[i + 2] = (y[i + 1] - y[i]) / dx[i] }
+        m[1] = 2.0 * m[2] - m[3]
+        m[0] = 2.0 * m[1] - m[2]
+        m[n + 1] = 2.0 * m[n] - m[n - 1]
+        m[n + 2] = 2.0 * m[n + 1] - m[n]
+        let dm: Vec<f64> = []
+        for i in 0..n + 2 { dm.push(spektra.calib.libm.fabs(m[i + 1] - m[i])) }
+        let f12: Vec<f64> = []
+        for i in 0..n { f12.push(dm[i + 2] + dm[i]) }
+        let max = std.f64.NEG_INFINITY
+        for i in 0..n { max = spektra.calib.libm.fmax(max, f12[i]) }
+        for i in 0..n {
+            if f12[i] > 1e-9 * max {
+                t.push(m[i + 1] + (dm[i] / f12[i]) * (m[i + 2] - m[i + 1]))
+            } else {
+                t.push(0.5 * (m[i + 3] + m[i]))
+            }
+        }
+    }
+    let out: Vec<f64> = []
+    for q in 0..xq.len() {
+        let v = xq[q]
+        if !(v >= x[0] && v <= x[n - 1]) {
+            out.push(std.f64.NAN)
+            continue
+        }
+        let at: u64 = 0
+        for k in 0..n {
+            if x[k] <= v { at = k + 1 }
+        }
+        let i = std.num.max(std.num.min(at, n - 1), 1) - 1
+        let slope = (y[i + 1] - y[i]) / dx[i]
+        let tt = (t[i] + t[i + 1] - 2.0 * slope) / dx[i]
+        let c: [f64; 4] = [tt / dx[i], (slope - t[i]) / dx[i] - tt, t[i], y[i]]
+        let s = v - x[i]
+        let z: f64 = 1.0
+        let res: f64 = 0.0
+        for k in 0..4 {
+            res += c[3 - k] * z
+            z *= s
+        }
+        out.push(res)
+    }
+    out
+}
+
+/// The filter's transmittance at the 81 wavelengths; `None` for `"none"`.
+pub fn transmittance(data_dir: str, key: str) -> Option<Vec<f64>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if key == "none" { return .None }
+    let file = match key {
+        "hoya_x0" => "x0",
+        "hoya_x1" => "x1",
+        "hoya_y2" => "y2",
+        "hoya_ya3" => "ya3",
+        "hoya_r1" => "r1",
+        _ => fail std.Malformed { at: 30 },
+    }
+    let text = std.sys.Fs.read_text(std.path.join(data_dir, "filters/colored/hoya/$file.csv"))?
+    let rows: Vec<Row> = []
+    for line in text.lines() {
+        if std.text.trim(line).len() == 0 { continue }
+        let fields = line.split(",")
+        if fields.len() < 2 { fail std.Malformed { at: 31 } }
+        let wl = std.num.parse_f64(std.text.trim(fields[0]))?
+        let t = std.num.parse_f64(std.text.trim(fields[1]))?
+        // Sorted by wavelength, stably; the first of equal ones stays.
+        rows.push(Row { wl, t })
+    }
+    let order: Vec<u64> = []
+    for i in 0..rows.len() {
+        let at = order.len()
+        for k in 0..order.len() {
+            if rows[i].wl < rows[order[k]].wl {
+                at = k
+                break
+            }
+        }
+        try { order.insert(at, i)? } catch { std.NotFound { .. } => order.push(i) }
+    }
+    let x: Vec<f64> = []
+    let y: Vec<f64> = []
+    for k in 0..order.len() {
+        let row = order[k]
+        if x.len() > 0 && x[x.len() - 1] == rows[row].wl { continue }
+        x.push(rows[row].wl)
+        y.push(rows[row].t)
+    }
+    if x.len() < 2 { fail std.Malformed { at: 32 } }
+    let grid: Vec<f64> = []
+    for i in 0..81 { grid.push(380.0 + 5.0 * i.to_f64()) }
+    let values = akima(x, y, grid)
+    for i in 0..values.len() {
+        if !spektra.calib.libm.is_finite(values[i]) { fail std.Malformed { at: 33 } }
+    }
+    .Some(values)
+}

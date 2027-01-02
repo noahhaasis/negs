@@ -78,7 +78,7 @@ fn enlarger_lut(
 /// Bounds for the enlarger LUT: `data_min = -grain.density_min` and
 /// `data_max = nanmax(film.density_curves, axis=0)` per channel.
 /// Mirrors Python `PrintingStage.expose`.
-fn enlarger_lut_bounds(film: &Profile, params: &RuntimeParams) -> ([f64; 3], [f64; 3]) {
+pub(crate) fn enlarger_lut_bounds(film: &Profile, params: &RuntimeParams) -> ([f64; 3], [f64; 3]) {
     let gmin = crate::grain::density_min(film, params);
     let data_min = [-gmin[0], -gmin[1], -gmin[2]];
     let mut data_max = [f64::NEG_INFINITY; 3];
@@ -362,6 +362,19 @@ fn floored_log_body<M: Madd>(px: &mut [Scalar]) {
     }
 }
 simd_kernel!(fn floored_log_span(px: &mut [Scalar]) = floored_log_body);
+
+/// The curves [`develop`] interpolates.
+pub(crate) fn develop_curves(print: &Profile, params: &RuntimeParams) -> Vec<[f64; 3]> {
+    let morph = &params.print_render.density_curves_morph;
+    print
+        .data
+        .density_curves_model
+        .as_ref()
+        .and_then(|m| {
+            crate::print_morph::morph_density_curves(&print.log_exposure_f64(), m, morph, print.is_positive()).ok()
+        })
+        .unwrap_or_else(|| print.density_curves_f64())
+}
 
 pub fn develop(
     log_raw_print: &ImageBuf,

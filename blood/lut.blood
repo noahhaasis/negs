@@ -1,0 +1,51 @@
+/// Port of `lut_export.rs`: the per-pixel render of a CUBE grid. The `.cube`
+/// text itself is file encoding and isn't written here.
+namespace spektra.lut
+
+/// `per_pixel_params`: colour and tone controls kept, everything that depends
+/// on the image's size, other pixels or noise off, per-negative trims neutral.
+pub fn params(move setup: spektra.calib.Setup) -> spektra.calib.Setup {
+    let s = spektra.tone.params(move setup)
+    s.white_correction = false
+    s.black_correction = false
+    s.y_filter_shift = 0.0f32
+    s.m_filter_shift = 0.0f32
+    s.preflash_exposure = 0.0f32
+    s.preflash_y_filter_shift = 0.0f32
+    s.preflash_m_filter_shift = 0.0f32
+    // Exact spectral compute: no acceleration LUTs.
+    s.use_enlarger_lut = false
+    s.use_scanner_lut = false
+    s
+}
+
+/// The sRGB-decoded grid in CUBE order (red fastest), `size` x `size²`.
+pub fn grid(size: u64) -> spektra.Image needs { spektra.Cpu } {
+    let n = size * size * size
+    let data: Vec<f32> = Vec.with_capacity(n * 3)
+    let step = (size - 1).to_f64()
+    for i in 0..n {
+        let rgb: [u64; 3] = [i % size, i / size % size, i / (size * size)]
+        for c in 0..3 {
+            let x = (rgb[c].to_f64() / step).to_f32()
+            data.push(if x <= 0.04045f32 { x / 12.92f32 } else { spektra.Libm.powf((x + 0.055f32) / 1.055f32, 2.4f32) })
+        }
+    }
+    spektra.Image { w: size, h: size * size, data }
+}
+
+/// The table's values in CUBE order, clipped to `[0, 1]`; the message where
+/// Rust returns an error.
+pub fn cube(move setup: spektra.calib.Setup, data_dir: str, size: u64) -> (Vec<f32>, str) needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if size < 2 || size > 129 { return ([], "LUT size must be between 2 and 129") }
+    let own = spektra.calib.calibrate(params(move setup), data_dir, size, size * size)?
+    let p = spektra.render.Pipeline.of(own)?
+    let laps: Vec<u64> = []
+    let out = p.process(grid(size), mut laps)
+    let values: Vec<f32> = Vec.with_capacity(out.data.len())
+    for v in out.data {
+        if !std.f32.is_finite(v) { return ([], "The selected settings produced non-finite LUT values") }
+        values.push(if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v })
+    }
+    (values, "")
+}

@@ -1,0 +1,309 @@
+/// Port of `spektrafilm-model/src/diffusion.rs`: highlight boost, lens blur,
+/// halation and the unsharp mask. Pixel values are `f32`, coefficients `f64`
+/// where Rust has them.
+namespace spektra.optics
+
+/// Values one task of a per-value loop takes.
+priv const STEP: u64 = 49152
+
+/// Three planes of one image.
+pub struct Planes {
+    w: u64
+    h: u64
+    ch: Vec<Vec<f32>>
+}
+
+/// Splits interleaved RGB into planes.
+pub fn Planes.of(img: spektra.Image) -> Planes needs { spektra.Cpu } {
+    let ch: Vec<Vec<f32>> = []
+    for c in 0u64..3u64 { ch.push(spektra.Image.channel(img, c)) }
+    Planes { w: img.w, h: img.h, ch }
+}
+
+pub fn Planes.to_image(p: Planes) -> spektra.Image needs { spektra.Cpu } {
+    spektra.Image.from_channels(p.w, p.h, p.ch[0], p.ch[1], p.ch[2])
+}
+
+priv fn max_of(d: [f32]) -> f64 {
+    let m = std.f64.NEG_INFINITY
+    for i in 0..d.len() { m = std.f64.max(m, d[i].to_f64()) }
+    m
+}
+
+/// The largest value, NaN ignored.
+priv fn max_value(data: [f32]) -> f64 needs { spektra.Cpu } {
+    let parts: Vec<f64> = Vec.filled((data.len() + STEP - 1) / STEP, std.f64.NEG_INFINITY)
+    std.tasks.par_for_chunks_mut(mut parts, 1) { n, mut p =>
+        let from = n * STEP
+        p[0] = max_of(data[from..std.num.min(from + STEP, data.len())])
+    }
+    let m = std.f64.NEG_INFINITY
+    for v in parts { m = std.f64.max(m, v) }
+    m
+}
+
+/// The tone curve of `boost_highlights` for one call.
+@derive(Copy)
+pub struct Boost {
+    x0: f64
+    a: f64
+    inv_max: f64
+    scale: f64
+}
+
+/// What `boost_highlights` does with an image whose largest value is `max`:
+/// 0 keeps it, 1 zeroes it, 2 applies the curve.
+@derive(Copy)
+pub struct Plan {
+    kind: u8
+    curve: Boost
+}
+
+pub fn Boost.plan(max: f64, boost_ev: f64, boost_range: f64, protect_ev: f64) -> Plan needs { spektra.Cpu } {
+    let none = Boost { x0: 0.0, a: 0.0, inv_max: 0.0, scale: 0.0 }
+    if max == 0.0 { return Plan { kind: 1, curve: none } }
+    // Rust's `clamp` panics here for a negative or all-NaN maximum.
+    assert max >= 0.0
+    let lifted = 0.184 * spektra.Libm.exp2(protect_ev)
+    let raw_x0 = if lifted < 0.0 { 0.0 } else if lifted > max { max } else { lifted }
+    if raw_x0 == max { return Plan { kind: 0, curve: none } }
+    let a = spektra.Libm.pow(28.0, 1.0 - boost_range)
+    let x0 = raw_x0 / max
+    let denom = spektra.Libm.exp(a * (1.0 - x0)) - a * (1.0 - x0) - 1.0
+    if denom <= 0.0 { return Plan { kind: 0, curve: none } }
+    let k = (spektra.Libm.exp2(boost_ev) - 1.0) / denom
+    Plan { kind: 2, curve: Boost { x0: raw_x0, a, inv_max: 1.0 / max, scale: k * max } }
+}
+
+priv fn boost_values(mut d: [f32], c: Boost) needs { spektra.Cpu } {
+    for i in 0..d.len() {
+        let x = d[i].to_f64()
+        if !(x <= c.x0) {
+            let dx = (x - c.x0) * c.inv_max
+            d[i] = (x + c.scale * (spektra.Libm.exp(c.a * dx) - c.a * dx - 1.0)).to_f32()
+        }
+    }
+}
+
+priv fn apply_plan(mut data: [f32], plan: Plan) needs { spektra.Cpu } {
+    if plan.kind == 1 {
+        std.slice.fill(mut data, 0.0f32)
+    } else if plan.kind == 2 {
+        let c = plan.curve
+        std.tasks.par_for_chunks_mut(mut data, STEP) { _, mut d => boost_values(mut d, c) }
+    }
+}
+
+/// `boost_highlights`; a `boost_ev` of 0 keeps the image.
+pub fn boost_highlights(move img: spektra.Image, boost_ev: f64, boost_range: f64, protect_ev: f64) -> spektra.Image needs { spektra.Cpu } {
+    if boost_ev == 0.0 { return img }
+    let plan = Boost.plan(max_value(img.data), boost_ev, boost_range, protect_ev)
+    apply_plan(mut img.data, plan)
+    img
+}
+
+/// `boost_highlights` on planes: the maximum is the image's, over all three.
+pub fn Planes.boost(mut p: Planes, boost_ev: f64, boost_range: f64, protect_ev: f64) needs { spektra.Cpu } {
+    if boost_ev == 0.0 { return }
+    let max = std.f64.NEG_INFINITY
+    for c in 0u64..3u64 { max = std.f64.max(max, max_value(p.ch[c])) }
+    let plan = Boost.plan(max, boost_ev, boost_range, protect_ev)
+    for c in 0u64..3u64 { apply_plan(mut p.ch[c], plan) }
+}
+
+/// `apply_gaussian_blur_um`: the same σ on every channel.
+pub fn gaussian_blur_um(move img: spektra.Image, sigma_um: f32, pixel_um: f32) -> spektra.Image needs { spektra.Cpu } {
+    let sigma = sigma_um / pixel_um
+    if sigma > 0.0 {
+        let data = spektra.gaussian_blur_rgb(img.data, img.w, img.h, sigma)
+        spektra.Image { w: img.w, h: img.h, data }
+    } else {
+        img
+    }
+}
+
+pub fn Planes.gaussian_blur(mut p: Planes, sigma: f32) needs { spektra.Cpu } {
+    for c in 0u64..3u64 { p.ch[c] = spektra.gaussian_blur_channel(p.ch[c], p.w, p.h, sigma) }
+}
+
+/// `apply_halation_um`'s settings.
+@derive(Copy)
+pub struct Halation {
+    scatter_amount: f64
+    scatter_scale: f64
+    core_um: [f64; 3]
+    tail_um: [f64; 3]
+    tail_weight: [f64; 3]
+    amount: f64
+    scale: f64
+    strength: [f64; 3]
+    first_sigma_um: [f64; 3]
+    bounces: u64
+    decay: f64
+    renormalize: bool
+}
+
+pub fn Halation.of(r: spektra.Ref) -> Halation {
+    let scatter = spektra.Ref.nums(r, "halation.scatter")
+    let hal = spektra.Ref.nums(r, "halation.halation")
+    let bounces = spektra.Ref.nums(r, "halation.bounces")
+    Halation {
+        scatter_amount: scatter[0],
+        scatter_scale: scatter[1],
+        core_um: spektra.Ref.vec3(r, "halation.scatter_core_um"),
+        tail_um: spektra.Ref.vec3(r, "halation.scatter_tail_um"),
+        tail_weight: spektra.Ref.vec3(r, "halation.scatter_tail_weight"),
+        amount: hal[0],
+        scale: hal[1],
+        strength: spektra.Ref.vec3(r, "halation.strength"),
+        first_sigma_um: spektra.Ref.vec3(r, "halation.first_sigma_um"),
+        bounces: bounces[0].to_u64(),
+        decay: bounces[1],
+        renormalize: spektra.Ref.flag(r, "halation.renormalize"),
+    }
+}
+
+/// `f64::powi`, as compiler-rt computes it.
+priv fn powi(x: f64, n: u64) -> f64 {
+    let a = x
+    let b = n
+    let r: f64 = 1.0
+    loop (k: u64 = 0) {
+        if b % 2 == 1 { r *= a }
+        b /= 2
+        if b == 0 { break }
+        a *= a
+        continue(k + 1)
+    }
+    r
+}
+
+/// `d = (1 - sa)·d + sa·((1 - wt)·core + wt·tail)`.
+priv fn scatter_mix(mut d: [f32], core: [f32], tail: [f32], wt: f32, sa: f32) {
+    let one: f32 = 1.0
+    for i in 0..d.len() {
+        let scattered = (one - wt) * core[i] + wt * tail[i]
+        d[i] = (one - sa) * d[i] + sa * scattered
+    }
+}
+
+/// The in-emulsion scatter of one plane: a Gaussian core and an exponential tail.
+priv fn scatter(mut p: Planes, hal: Halation, c: u64, pixel_um: f64) needs { spektra.Cpu } {
+    let core_px = hal.core_um[c] * hal.scatter_scale / pixel_um
+    let tail_px = hal.tail_um[c] * hal.scatter_scale / pixel_um
+    if core_px <= 0.0 && tail_px <= 0.0 { return }
+    let core_s = std.f64.max(core_px, 1e-6).to_f32()
+    let tail_s = std.f64.max(tail_px, 1e-6).to_f32()
+    let w = p.w
+    let h = p.h
+    let wt = hal.tail_weight[c].to_f32()
+    let sa = hal.scatter_amount.to_f32()
+    let t = spektra.exponential_sigmas(tail_s)
+    if core_s < 3.0 && t[0] > 0.0 && t[2] < 3.0 {
+        // All four blurs are small: one pass over the plane for all of them.
+        let out: Vec<f32> = Vec.filled(w * h, 0.0)
+        let amp = spektra.exponential_amps()
+        spektra.fir_bank(p.ch[c], mut out, w, h, 1, [core_s, t[0], t[1], t[2]], .Scatter { amp, wt, sa })
+        p.ch[c] = move out
+        return
+    }
+    let core = spektra.gaussian_blur_channel(p.ch[c], w, h, core_s)
+    let tail = spektra.exponential_filter_channel(p.ch[c], w, h, tail_s)
+    let co: [f32] = core
+    let ta: [f32] = tail
+    std.tasks.par_for_chunks_mut(mut p.ch[c], STEP) { n, mut d =>
+        let from = n * STEP
+        scatter_mix(mut d, co[from..from + d.len()], ta[from..from + d.len()], wt, sa)
+    }
+}
+
+priv fn divide(mut d: [f32], by: f32) {
+    for i in 0..d.len() { d[i] /= by }
+}
+
+/// The bounce weights `decay^k`, normalised to sum 1.
+pub fn bounce_weights(n: u64, decay: f64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity(n)
+    let sum: f64 = -0.0
+    for k in 0..n {
+        let d = powi(decay, k)
+        v.push(d)
+        sum += d
+    }
+    for i in 0..v.len() { v[i] /= sum }
+    v
+}
+
+/// Back-reflection: the multi-bounce sum of Gaussians added to one plane,
+/// which is then divided by `denom`. `tmp` holds one row-filtered plane.
+priv fn bounce(mut p: Planes, mut tmp: [f32], hal: Halation, decay: [f64], c: u64, amount: f32, denom: f32, pixel_um: f64) needs { spektra.Cpu } {
+    let w = p.w
+    let h = p.h
+    let first = hal.first_sigma_um[c] * hal.scale / pixel_um
+    if first <= 0.0 {
+        if denom != 1.0 {
+            std.tasks.par_for_chunks_mut(mut p.ch[c], STEP) { _, mut d => divide(mut d, denom) }
+        }
+        return
+    }
+    // The sum, in the column pass's blocks.
+    let sum: Vec<f32> = Vec.filled(spektra.blocked_len(w, h), 0.0)
+    for k in 0..decay.len() {
+        let sigma = std.f64.max(first * std.f64.sqrt(k.to_f64() + 1.0), 1e-6).to_f32()
+        let wk = decay[k].to_f32()
+        if sigma >= 3.0 {
+            spektra.iir_rows(p.ch[c], mut tmp, w, spektra.Iir.of(sigma.to_f64()))
+            spektra.iir_cols_add(tmp, mut sum, w, h, spektra.Iir.of(sigma.to_f64()), wk)
+        } else {
+            let blurred = spektra.gaussian_blur_channel(p.ch[c], w, h, sigma)
+            spektra.add_rows_to_blocks(blurred, mut sum, w, h, wk)
+        }
+    }
+    spektra.add_blocks(mut p.ch[c], sum, w, h, amount, denom)
+}
+
+/// `apply_halation_um` on planes, scatter then halation.
+pub fn Planes.halation(mut p: Planes, pixel_um: f32, hal: Halation) needs { spektra.Cpu } {
+    let px = pixel_um.to_f64()
+    if p.w * p.h == 0 { return }
+    if hal.scatter_amount > 0.0 {
+        for c in 0u64..3u64 { scatter(mut p, hal, c, px) }
+    }
+    let total: [f64; 3] = [hal.strength[0] * hal.amount, hal.strength[1] * hal.amount, hal.strength[2] * hal.amount]
+    if hal.bounces >= 1 && (total[0] > 0.0 || total[1] > 0.0 || total[2] > 0.0) {
+        let decay = bounce_weights(hal.bounces, hal.decay)
+        let tmp: Vec<f32> = Vec.filled(p.w * p.h, 0.0)
+        for c in 0u64..3u64 {
+            let denom: f32 = if hal.renormalize { 1.0f32 + total[c].to_f32() } else { 1.0f32 }
+            if total[c] == 0.0 {
+                if denom != 1.0 {
+                    std.tasks.par_for_chunks_mut(mut p.ch[c], STEP) { _, mut d => divide(mut d, denom) }
+                }
+                continue
+            }
+            bounce(mut p, mut tmp, hal, decay, c, total[c].to_f32(), denom, px)
+        }
+    }
+}
+
+/// `apply_halation_um` on interleaved RGB.
+pub fn halation_um(move img: spektra.Image, pixel_um: f32, hal: Halation) -> spektra.Image needs { spektra.Cpu } {
+    let p = Planes.of(img)
+    p.halation(pixel_um, hal)
+    p.to_image()
+}
+
+/// `o + amount·(o - blurred)`.
+priv fn sharpen(mut d: [f32], blurred: [f32], amount: f32) {
+    for i in 0..d.len() { d[i] = d[i] + amount * (d[i] - blurred[i]) }
+}
+
+pub fn unsharp_mask(move img: spektra.Image, sigma: f32, amount: f32) -> spektra.Image needs { spektra.Cpu } {
+    if sigma <= 0.0 || amount <= 0.0 { return img }
+    let blurred = spektra.gaussian_blur_rgb(img.data, img.w, img.h, sigma)
+    let b: [f32] = blurred
+    std.tasks.par_for_chunks_mut(mut img.data, STEP) { n, mut d =>
+        sharpen(mut d, b[n * STEP..n * STEP + d.len()], amount)
+    }
+    img
+}

@@ -1,0 +1,270 @@
+/// `color_reference.rs`, the scan's normalisation and output adaptation, and
+/// the chroma denoise parameters.
+namespace spektra.calib.print
+
+pub struct ColorReference {
+    remap: Option<[f64; 2]>
+    filming: f64
+    printing: f64
+}
+
+pub fn identity() -> ColorReference { ColorReference { remap: .None, filming: 1.0, printing: 1.0 } }
+
+/// The white and black corrections' levels.
+pub struct Levels {
+    white_correction: bool
+    black_correction: bool
+    white_level: f32
+    black_level: f32
+}
+
+/// `sum(illuminant * ȳ)` over the shared wavelengths.
+pub fn normalization(illuminant: [f64], channels: [[f64; 3]]) -> f64 {
+    let n = std.num.min(std.num.min(illuminant.len(), channels.len()), 81)
+    let sum: f64 = -0.0
+    for i in 0..n { sum += illuminant[i] * spektra.calib.data.CMF_Y_F64[i] }
+    sum
+}
+
+/// The luminance of one density through `scan_log_xyz_cpu`: the same two
+/// Accelerate products and `vvpow`.
+pub fn scan_y(cmy: [f64; 3], channels: [[f64; 3]], base: [f64], illuminant: [f64], norm: f64) -> f64 needs { spektra.Libm, spektra.calib.libm.Am } {
+    let n = std.num.min(std.num.min(channels.len(), illuminant.len()), 81)
+    let has_base = base.len() > 0 && base.len() >= n
+    let density: Vec<f64> = [cmy[0].to_f32().to_f64(), cmy[1].to_f32().to_f64(), cmy[2].to_f32().to_f64()]
+    let cd: Vec<f64> = []
+    for i in 0..n {
+        for c in 0..3 { cd.push(channels[i][c]) }
+    }
+    let cmf: Vec<f64> = []
+    for i in 0..n {
+        cmf.push(spektra.calib.data.CMF_X_F64[i])
+        cmf.push(spektra.calib.data.CMF_Y_F64[i])
+        cmf.push(spektra.calib.data.CMF_Z_F64[i])
+    }
+    let spec: Vec<f64> = Vec.filled(n, 0.0)
+    spektra.calib.libm.Am.dgemm(101, 111, 112, 1, n.to_i32(), 3, 1.0, density, 3, cd, 3, 0.0, mut spec, n.to_i32())
+    for i in 0..n {
+        spec[i] = spektra.calib.libm.fneg(if has_base { spec[i] + base[i] } else { spec[i] })
+    }
+    let tens: Vec<f64> = Vec.filled(n, 10.0)
+    let lit: Vec<f64> = Vec.filled(n, 0.0)
+    let len: i32 = n.to_i32()
+    spektra.Libm.vvpow(mut lit, spec, tens, mut len)
+    for i in 0..n {
+        let t = lit[i] * illuminant[i]
+        lit[i] = if std.f64.is_nan(t) { 0.0 } else { t }
+    }
+    let xyz: Vec<f64> = Vec.filled(3, 0.0)
+    spektra.calib.libm.Am.dgemm(101, 111, 111, 1, 3, n.to_i32(), 1.0, lit, n.to_i32(), cmf, 3, 0.0, mut xyz, 3)
+    let inv = 1.0 / norm
+    let v = spektra.Libm.log10(spektra.calib.libm.fmax(xyz[1] * inv, 0.0) + 1e-10)
+    spektra.calib.libm.Am.exp10(v)
+}
+
+priv struct Remap {
+    m: f64
+    q: f64
+    midgray: f64
+}
+
+priv fn srgb_linear(v: f64) -> f64 needs { spektra.Libm } {
+    let eotf = if v <= 0.04045 { v / 12.92 } else { spektra.Libm.pow((v + 0.055) / 1.055, 2.4) }
+    1.0000282666666667 * eotf
+}
+
+priv fn remap(y_white: f64, y_black: f64, l: Levels) -> Remap needs { spektra.Libm } {
+    let white = srgb_linear(l.white_level.to_f64())
+    let black = srgb_linear(l.black_level.to_f64())
+    if l.black_correction && !l.white_correction { white = y_white }
+    if l.white_correction && !l.black_correction { black = y_black }
+    let m = (white - black) / (y_white - y_black + 1e-10)
+    let q = black - m * y_black
+    Remap { m, q, midgray: (0.184 - q) / m }
+}
+
+pub fn nanmax(curves: [[f64; 3]]) -> [f64; 3] {
+    let m: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    for i in 0..curves.len() {
+        for c in 0..3 {
+            if !std.f64.is_nan(curves[i][c]) && curves[i][c] > m[c] { m[c] = curves[i][c] }
+        }
+    }
+    m
+}
+
+priv fn step_means(curves: [[f64; 3]]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..curves.len() {
+        let s: f64 = 0.0
+        let n: f64 = 0.0
+        for c in 0..3 {
+            if !std.f64.is_nan(curves[i][c]) {
+                s += curves[i][c]
+                n += 1.0
+            }
+        }
+        out.push(if n > 0.0 { s / n } else { std.f64.NAN })
+    }
+    out
+}
+
+priv fn nanmean(xs: [f64]) -> f64 {
+    let s: f64 = 0.0
+    let n: f64 = 0.0
+    for i in 0..xs.len() {
+        if !std.f64.is_nan(xs[i]) {
+            s += xs[i]
+            n += 1.0
+        }
+    }
+    if n > 0.0 { s / n } else { 0.0 }
+}
+
+priv fn interp(x: f64, xp: [f64], fp: [f64]) -> f64 {
+    let n = xp.len()
+    if x <= xp[0] { return fp[0] }
+    if x >= xp[n - 1] { return fp[n - 1] }
+    for i in 1..n {
+        if x <= xp[i] {
+            let t = (x - xp[i - 1]) / (xp[i] - xp[i - 1])
+            return fp[i - 1] + t * (fp[i] - fp[i - 1])
+        }
+    }
+    fp[n - 1]
+}
+
+/// The white and black of a scanned positive film.
+pub fn slide(
+    curves: [[f64; 3]],
+    channels: [[f64; 3]],
+    base: [f64],
+    profile_base: [f64],
+    illuminant: [f64],
+    log_exposure: [f64],
+    levels: Levels,
+) -> ColorReference needs { spektra.Libm, spektra.calib.libm.Am } {
+    let norm = normalization(illuminant, channels)
+    let y_white = scan_y([0.0, 0.0, 0.0], channels, base, illuminant, norm)
+    let y_black = scan_y(nanmax(curves), channels, base, illuminant, norm)
+    let r = remap(y_white, y_black, levels)
+    let midgray = spektra.calib.libm.fneg(spektra.Libm.log10(0.184))
+    let corrected = spektra.calib.libm.fneg(spektra.Libm.log10(r.midgray))
+    let average = step_means(curves)
+    let min_average = nanmean(profile_base)
+    let negated: Vec<f64> = []
+    for i in 0..average.len() { negated.push(spektra.calib.libm.fneg(average[i])) }
+    let le_corrected = spektra.calib.libm.fneg(interp(spektra.calib.libm.fneg(corrected - min_average), negated, log_exposure))
+    let le_midgray = spektra.calib.libm.fneg(interp(spektra.calib.libm.fneg(midgray - min_average), negated, log_exposure))
+    let correction = spektra.calib.libm.Am.exp10(le_corrected - le_midgray)
+    ColorReference { remap: .Some([r.m, r.q]), filming: 1.0 / correction, printing: 1.0 }
+}
+
+/// `develop_single`: one density through the curves, all in `f32`.
+priv fn develop_one(log_raw: [f64; 3], log_exposure: [f64], curves: [[f64; 3]]) -> [f64; 3] {
+    let k = log_exposure.len()
+    let xa: Vec<f32> = []
+    for i in 0..k { xa.push(log_exposure[i].to_f32()) }
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let x = log_raw[c].to_f32()
+        if x <= xa[0] {
+            out[c] = curves[0][c].to_f32().to_f64()
+        } else if x >= xa[k - 1] {
+            out[c] = curves[k - 1][c].to_f32().to_f64()
+        } else {
+            let lo: u64 = 0
+            let hi: u64 = k
+            loop () {
+                if lo >= hi { break }
+                let mid = lo + (hi - lo) / 2
+                if xa[mid] <= x { lo = mid + 1 } else { hi = mid }
+                continue()
+            }
+            let low = if lo > 0 { lo - 1 } else { 0 }
+            let dx = xa[low + 1] - xa[low]
+            let inv: f32 = if dx != 0.0 { 1.0f32 / dx } else { 0.0f32 }
+            let t = (x - xa[low]) * inv
+            let a = curves[low][c].to_f32()
+            let b = curves[low + 1][c].to_f32()
+            out[c] = (a + t * (b - a)).to_f64()
+        }
+    }
+    out
+}
+
+pub struct FilmSide {
+    channels: Vec<[f64; 3]>
+    base: Vec<f64>
+    density_min: [f64; 3]
+    curves: Vec<[f64; 3]>
+}
+
+pub struct PrintSide {
+    channels: Vec<[f64; 3]>
+    /// The tuned base and the profile's own.
+    base: Vec<f64>
+    profile_base: Vec<f64>
+    sensitivity: Vec<[f64; 3]>
+    curves: Vec<[f64; 3]>
+    log_exposure: Vec<f64>
+    viewing: Vec<f64>
+}
+
+/// The white and black of a print of the film's clear base and densest black.
+pub fn printed(
+    film: FilmSide,
+    print: PrintSide,
+    illuminant: [f64],
+    factor: f64,
+    preflash: [f64; 3],
+    levels: Levels,
+) -> ColorReference needs { spektra.Libm, spektra.calib.libm.Am } {
+    let black_cmy: [f64; 3] = [
+        spektra.calib.libm.fneg(film.density_min[0]),
+        spektra.calib.libm.fneg(film.density_min[1]),
+        spektra.calib.libm.fneg(film.density_min[2]),
+    ]
+    let white_cmy = nanmax(film.curves)
+    let n = std.num.min(std.num.min(std.num.min(illuminant.len(), film.channels.len()), print.sensitivity.len()), 81)
+    let has_base = film.base.len() > 0 && film.base.len() >= n
+    let cmys: [[f64; 3]; 2] = [black_cmy, white_cmy]
+    let developed: [[f64; 3]; 2] = [black_cmy, white_cmy]
+    for side in 0..2 {
+        let cmy = cmys[side]
+        let raw: [f64; 3] = [0.0, 0.0, 0.0]
+        for wl in 0..n {
+            let d = cmy[0] * film.channels[wl][0] + cmy[1] * film.channels[wl][1] + cmy[2] * film.channels[wl][2]
+            if has_base && wl < film.base.len() { d += film.base[wl] }
+            let light = spektra.calib.enlarger.transmitted(d, illuminant[wl])
+            for c in 0..3 { raw[c] += light * print.sensitivity[wl][c] }
+        }
+        let log_raw: [f64; 3] = [0.0, 0.0, 0.0]
+        for c in 0..3 {
+            log_raw[c] = spektra.Libm.log10(spektra.calib.libm.fmax(raw[c] * factor + preflash[c], 0.0) + 1e-10)
+        }
+        developed[side] = develop_one(log_raw, print.log_exposure, print.curves)
+    }
+    let norm = normalization(print.viewing, print.channels)
+    let y_black = scan_y(developed[0], print.channels, print.base, print.viewing, norm)
+    let y_white = scan_y(developed[1], print.channels, print.base, print.viewing, norm)
+    let r = remap(y_white, y_black, levels)
+    let midgray = spektra.calib.libm.fneg(spektra.Libm.log10(0.184))
+    let corrected = spektra.calib.libm.fneg(spektra.Libm.log10(r.midgray))
+    let average = step_means(print.curves)
+    let min_average = nanmean(print.profile_base)
+    let le_corrected = interp(corrected - min_average, average, print.log_exposure)
+    let le_midgray = interp(midgray - min_average, average, print.log_exposure)
+    let correction = spektra.calib.libm.Am.exp10(le_corrected - le_midgray)
+    ColorReference { remap: .Some([r.m, r.q]), filming: 1.0, printing: correction }
+}
+
+/// `output_adaptation`.
+pub fn output_adaptation(white: [f64; 3], output: u64, direct: bool) -> [f64; 9] {
+    let d65 = spektra.calib.color.whitepoint_xyz(0)
+    let target = spektra.calib.color.whitepoint_xyz(output)
+    let is_d65 = spektra.calib.libm.fabs(target[0] - d65[0]) < 1e-9 && spektra.calib.libm.fabs(target[1] - d65[1]) < 1e-9
+        && spektra.calib.libm.fabs(target[2] - d65[2]) < 1e-9
+    if direct || is_d65 { return spektra.calib.color.adapt_cat02(white, target) }
+    spektra.calib.color.mat_mul(spektra.calib.color.bradford(d65, target), spektra.calib.color.adapt_cat02(white, d65))
+}

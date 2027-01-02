@@ -1,0 +1,321 @@
+/// The film-specific parameters: halation and coupler presets
+/// (`apply_film_specific_params`), the DIR coupler model and grain.
+namespace spektra.calib.film
+
+/// `HalationParams`.
+pub struct Halation {
+    active: bool = true
+    scatter_amount: f64 = 1.0
+    scatter_spatial_scale: f64 = 1.0
+    halation_amount: f64 = 1.0
+    halation_spatial_scale: f64 = 1.0
+    scatter_core_um: [f64; 3] = [2.2, 2.0, 1.6]
+    scatter_tail_um: [f64; 3] = [9.3, 9.7, 9.1]
+    scatter_tail_weight: [f64; 3] = [0.78, 0.65, 0.67]
+    boost_ev: f32 = 0.0f32
+    boost_range: f32 = 0.3f32
+    protect_ev: f32 = 4.0f32
+    strength: Option<[f64; 3]> = .None
+    first_sigma_um: Option<[f64; 3]> = .None
+    n_bounces: u32 = 3u32
+    bounce_decay: f64 = 0.5
+    renormalize: bool = true
+}
+
+/// `DirCouplersParams`.
+pub struct Dir {
+    active: bool = true
+    amount: f64 = 1.0
+    inhibition_samelayer: f64 = 1.0
+    inhibition_interlayer: f64 = 1.0
+    gamma_samelayer_rgb: Option<[f64; 3]> = .None
+    gamma_r_to_gb: Option<[f64; 2]> = .None
+    gamma_g_to_rb: Option<[f64; 2]> = .None
+    gamma_b_to_rg: Option<[f64; 2]> = .None
+    langmuir_donor_k_rgb: [f64; 3] = [1.0, 1.0, 1.0]
+    langmuir_receiver_k_rgb: [f64; 3] = [1.0, 1.0, 1.0]
+    diffusion_size_um: f64 = 20.0
+    diffusion_tail_um: f64 = 200.0
+    diffusion_tail_weight: f64 = 0.03
+}
+
+/// `GrainParams`.
+pub struct Grain {
+    active: bool = true
+    rms_granularity: Option<[f64; 3]> = .None
+    density_min: Option<[f64; 3]> = .None
+    uniformity: Option<[f64; 3]> = .None
+    particle_scale_sublayers: Option<[f64; 3]> = .None
+    blur: f64 = 0.89
+    mult_usm_sigma: f64 = 0.7
+    mult_usm_amount: f64 = 1.5
+    blur_dye_clouds_um: f64 = 2.0
+    micro_structure: [f64; 2] = [0.2, 30.0]
+    amount: f64 = 1.0
+    luma_grain: f64 = 0.0
+    clumping: f64 = 0.0
+    clump_range: f64 = 4.0
+    sparkle: f64 = 0.0
+}
+
+pub fn strength(h: Halation) -> [f64; 3] { h.strength ?? [0.05, 0.015, 0.0] }
+pub fn first_sigma(h: Halation) -> [f64; 3] { h.first_sigma_um ?? [65.0, 65.0, 65.0] }
+
+pub fn halation_preset(mut h: Halation, profile: spektra.calib.profile.Profile) {
+    if !(profile.support == "film") { return }
+    let sigma: Option<[f64; 3]> = match profile.usage {
+        "still" => .Some([65.0, 65.0, 65.0]),
+        "cine" => .Some([50.0, 50.0, 50.0]),
+        _ => .None,
+    }
+    let amount: Option<[f64; 3]> = match profile.antihalation {
+        "strong" => .Some([0.015, 0.005, 0.0]),
+        "weak" => .Some([0.08, 0.02, 0.0]),
+        "no" => .Some([0.3, 0.1, 0.015]),
+        _ => .None,
+    }
+    let .Some(s) = sigma else { return }
+    let .Some(a) = amount else { return }
+    if h.first_sigma_um is .None { h.first_sigma_um = .Some(s) }
+    if h.strength is .None { h.strength = .Some(a) }
+}
+
+/// The value of one gamma field after merging the class defaults, the cine
+/// branch and the stock's table, each overriding the last.
+priv fn preset_value(presets: spektra.calib.presets.Presets, profile: spektra.calib.profile.Profile, key: str) -> Option<Vec<f64>> {
+    let model = if profile.channel_model == "bw" { "bw" } else { "color" }
+    let polarity = if profile.film_type == "positive" { "positive" } else { "negative" }
+    let out = spektra.calib.presets.Presets.get(presets, "defaults.$model.$polarity", key)
+    if model == "color" && polarity == "negative" && profile.usage == "cine" {
+        let first = profile.reference_illuminant
+        let tungsten = std.text.starts_with(first, "T") || std.text.starts_with(first, "t")
+        let branch = if tungsten { "tungsten" } else { "daylight" }
+        let cine = spektra.calib.presets.Presets.get(presets, "defaults.$model.$polarity.cine.$branch", key)
+        if cine is .Some(v) { out = .Some(v.clone()) }
+    }
+    let own = spektra.calib.presets.Presets.get(presets, profile.stock, key)
+    if own is .Some(v) { out = .Some(v.clone()) }
+    out
+}
+
+priv fn three(v: Option<Vec<f64>>) -> Option<[f64; 3]> fails { std.Malformed } {
+    let .Some(x) = v else { return .None }
+    if x.len() != 3 { fail std.Malformed { at: 40 } }
+    .Some([x[0], x[1], x[2]])
+}
+
+priv fn two(v: Option<Vec<f64>>) -> Option<[f64; 2]> fails { std.Malformed } {
+    let .Some(x) = v else { return .None }
+    if x.len() != 2 { fail std.Malformed { at: 41 } }
+    .Some([x[0], x[1]])
+}
+
+/// `apply_couplers_preset`: fills the unset gammas.
+pub fn couplers_preset(mut d: Dir, profile: spektra.calib.profile.Profile, presets: spektra.calib.presets.Presets) fails { std.Malformed } {
+    if d.gamma_samelayer_rgb is .None {
+        d.gamma_samelayer_rgb = three(preset_value(presets, profile, "gamma_samelayer_rgb"))?
+    }
+    if d.gamma_r_to_gb is .None {
+        d.gamma_r_to_gb = two(preset_value(presets, profile, "gamma_interlayer_r_to_gb"))?
+    }
+    if d.gamma_g_to_rb is .None {
+        d.gamma_g_to_rb = two(preset_value(presets, profile, "gamma_interlayer_g_to_rb"))?
+    }
+    if d.gamma_b_to_rg is .None {
+        d.gamma_b_to_rg = two(preset_value(presets, profile, "gamma_interlayer_b_to_rg"))?
+    }
+}
+
+/// `apply_film_specific_params`.
+pub fn film_specific(mut h: Halation, mut d: Dir, profile: spektra.calib.profile.Profile, presets: spektra.calib.presets.Presets) fails { std.Malformed } {
+    couplers_preset(mut d, profile, presets)?
+    halation_preset(mut h, profile)
+    if !(profile.channel_model == "bw") { return }
+    let same = (d.gamma_samelayer_rgb ?? [0.341, 0.324, 0.273])[0]
+    d.gamma_samelayer_rgb = .Some([same, same, same])
+    d.gamma_r_to_gb = .Some([0.0, 0.0])
+    d.gamma_g_to_rb = .Some([0.0, 0.0])
+    d.gamma_b_to_rg = .Some([0.0, 0.0])
+    let donor = d.langmuir_donor_k_rgb[0]
+    let receiver = d.langmuir_receiver_k_rgb[0]
+    d.langmuir_donor_k_rgb = [donor, donor, donor]
+    d.langmuir_receiver_k_rgb = [receiver, receiver, receiver]
+    let s = strength(h)[0]
+    h.strength = .Some([s, s, s])
+    h.scatter_core_um = [h.scatter_core_um[0], h.scatter_core_um[0], h.scatter_core_um[0]]
+    h.scatter_tail_um = [h.scatter_tail_um[0], h.scatter_tail_um[0], h.scatter_tail_um[0]]
+    h.scatter_tail_weight = [h.scatter_tail_weight[0], h.scatter_tail_weight[0], h.scatter_tail_weight[0]]
+    let f = first_sigma(h)[0]
+    h.first_sigma_um = .Some([f, f, f])
+}
+
+/// Each channel less its finite minimum.
+pub fn normalize(curves: [[f64; 3]]) -> Vec<[f64; 3]> {
+    let min: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    for i in 0..curves.len() {
+        for c in 0..3 {
+            if spektra.calib.libm.is_finite(curves[i][c]) && curves[i][c] < min[c] { min[c] = curves[i][c] }
+        }
+    }
+    let out: Vec<[f64; 3]> = []
+    for i in 0..curves.len() {
+        out.push([curves[i][0] - min[0], curves[i][1] - min[1], curves[i][2] - min[2]])
+    }
+    out
+}
+
+priv fn max_density(curves: [[f64; 3]]) -> [f64; 3] {
+    let max: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    for i in 0..curves.len() {
+        for c in 0..3 {
+            if spektra.calib.libm.is_finite(curves[i][c]) && curves[i][c] > max[c] { max[c] = curves[i][c] }
+        }
+    }
+    max
+}
+
+pub struct Langmuir {
+    k: [f64; 3]
+    x_ref: [f64; 3]
+}
+
+priv fn saturated(l: Langmuir, c: u64, x: f64) -> f64 {
+    if spektra.calib.libm.is_finite(l.k[c]) { x * (l.k[c] + l.x_ref[c]) / (l.k[c] + x) } else { x }
+}
+
+pub struct DirModel {
+    matrix: [f64; 9]
+    donor: Option<Langmuir>
+    receiver: Option<Langmuir>
+    density_max: [f64; 3]
+    curves_0: Vec<[f64; 3]>
+}
+
+/// `DirCouplersModel::new` on the normalized curves.
+pub fn dir_model(d: Dir, curves: [[f64; 3]], log_exposure: [f64], positive: bool) -> DirModel {
+    let same = d.gamma_samelayer_rgb ?? [0.341, 0.324, 0.273]
+    let rgb = d.gamma_r_to_gb ?? [0.355, 0.305]
+    let grb = d.gamma_g_to_rb ?? [0.154, 0.358]
+    let brg = d.gamma_b_to_rg ?? [0.171, 0.225]
+    let s = d.inhibition_samelayer
+    let x = d.inhibition_interlayer
+    let unit: [f64; 9] = [
+        same[0] * s, rgb[0] * x, rgb[1] * x,
+        grb[0] * x, same[1] * s, grb[1] * x,
+        brg[0] * x, brg[1] * x, same[2] * s,
+    ]
+    let d_max = max_density(curves)
+    let donor_x: [f64; 3] = [0.5 * d_max[0], 0.5 * d_max[1], 0.5 * d_max[2]]
+    let donor: Option<Langmuir> = .None
+    let receiver: Option<Langmuir> = .None
+    if positive {
+        let c_ref: [f64; 3] = [0.0, 0.0, 0.0]
+        for m in 0..3 { c_ref[m] = donor_x[0] * unit[m] + donor_x[1] * unit[3 + m] + donor_x[2] * unit[6 + m] }
+        let k: [f64; 3] = [0.0, 0.0, 0.0]
+        for m in 0..3 { k[m] = d.langmuir_receiver_k_rgb[m] * (2.0 * c_ref[m]) }
+        receiver = .Some(Langmuir { k, x_ref: c_ref })
+    } else {
+        let k: [f64; 3] = [
+            d.langmuir_donor_k_rgb[0] * d_max[0],
+            d.langmuir_donor_k_rgb[1] * d_max[1],
+            d.langmuir_donor_k_rgb[2] * d_max[2],
+        ]
+        donor = .Some(Langmuir { k, x_ref: donor_x })
+    }
+    let matrix: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..9 { matrix[i] = unit[i] * d.amount }
+
+    let n = curves.len()
+    let silver: Vec<[f64; 3]> = []
+    for i in 0..n {
+        let row = curves[i]
+        if positive {
+            row = [d_max[0] - row[0], d_max[1] - row[1], d_max[2] - row[2]]
+        }
+        if donor is .Some(l) {
+            for c in 0..3 { row[c] = saturated(l, c, row[c]) }
+        }
+        silver.push(row)
+    }
+    let arrived: Vec<[f64; 3]> = []
+    for j in 0..n {
+        let out: [f64; 3] = [0.0, 0.0, 0.0]
+        for m in 0..3 {
+            out[m] = silver[j][0] * matrix[m] + silver[j][1] * matrix[3 + m] + silver[j][2] * matrix[6 + m]
+            if receiver is .Some(l) { out[m] = saturated(l, m, out[m]) }
+        }
+        arrived.push(out)
+    }
+    let corrected: Vec<[f64; 3]> = Vec.filled(n, [0.0, 0.0, 0.0])
+    for c in 0..3 {
+        let shifted: Vec<f64> = []
+        for j in 0..n { shifted.push(log_exposure[j] - arrived[j][c]) }
+        let column: Vec<f64> = []
+        for j in 0..n {
+            column.push(if positive { spektra.calib.libm.fneg(curves[j][c]) } else { curves[j][c] })
+        }
+        let values = spektra.calib.interp.np_interp(log_exposure, shifted, column)
+        for j in 0..n { corrected[j][c] = if positive { spektra.calib.libm.fneg(values[j]) } else { values[j] } }
+    }
+    DirModel { matrix, donor, receiver, density_max: d_max, curves_0: corrected }
+}
+
+/// `GrainSettings`, without the scan's sharpening and blur.
+pub struct GrainSettings {
+    rms_granularity: [f64; 3]
+    density_min: [f64; 3]
+    uniformity: [f64; 3]
+    particle_scale_sublayers: [f64; 3]
+    amount: f64
+    luma_grain: f64
+    clump_spread: f64
+    clump_range: f64
+    sparkle: f64
+}
+
+priv fn preset_three(presets: spektra.calib.presets.Presets, profile: spektra.calib.profile.Profile, key: str) -> Option<[f64; 3]> {
+    if !spektra.calib.presets.Presets.has(presets, profile.stock) { return .None }
+    let model = if profile.channel_model == "bw" { "bw" } else { "color" }
+    let polarity = if profile.film_type == "positive" { "positive" } else { "negative" }
+    let own = filled(spektra.calib.presets.Presets.get(presets, profile.stock, key))
+    if own is .Some(v) { return .Some(v) }
+    filled(spektra.calib.presets.Presets.get(presets, "defaults.$model.$polarity", key))
+}
+
+/// A short list repeats its last value.
+priv fn filled(v: Option<Vec<f64>>) -> Option<[f64; 3]> {
+    let .Some(x) = v else { return .None }
+    if x.len() == 0 { return .None }
+    let last = x[x.len() - 1]
+    let out: [f64; 3] = [last, last, last]
+    for i in 0..std.num.min(x.len(), 3) { out[i] = x[i] }
+    .Some(out)
+}
+
+priv fn percent(v: f64, otherwise: f64) -> f64 {
+    if spektra.calib.libm.is_finite(v) { spektra.calib.libm.clamp(v / 100.0, 0.0, 1.0) } else { otherwise }
+}
+
+pub fn grain_settings(profile: spektra.calib.profile.Profile, g: Grain, presets: spektra.calib.presets.Presets) -> GrainSettings {
+    let rms = g.rms_granularity ?? preset_three(presets, profile, "rms_granularity") ?? [6.0, 8.0, 10.0]
+    let dmin = g.density_min ?? preset_three(presets, profile, "density_min") ?? [0.03, 0.03, 0.03]
+    let uniformity = g.uniformity ?? preset_three(presets, profile, "uniformity") ?? [0.97, 0.97, 0.97]
+    let scale = g.particle_scale_sublayers ?? preset_three(presets, profile, "particle_scale_sublayers") ?? [1.0, 0.5, 0.25]
+    let bw = profile.channel_model == "bw"
+    if bw {
+        rms = [rms[0], rms[0], rms[0]]
+        dmin = [dmin[0], dmin[0], dmin[0]]
+        uniformity = [uniformity[0], uniformity[0], uniformity[0]]
+    }
+    GrainSettings {
+        rms_granularity: rms,
+        density_min: dmin,
+        uniformity,
+        particle_scale_sublayers: scale,
+        amount: if spektra.calib.libm.is_finite(g.amount) { spektra.calib.libm.clamp(g.amount, 0.0, 2.0) } else { 1.0 },
+        luma_grain: if bw { 0.0 } else { percent(g.luma_grain, 0.0) },
+        clump_spread: percent(g.clumping, 0.0),
+        clump_range: if spektra.calib.libm.is_finite(g.clump_range) { spektra.calib.libm.clamp(g.clump_range, 1.5, 16.0) } else { 4.0 },
+        sparkle: percent(g.sparkle, 0.0),
+    }
+}

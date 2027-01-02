@@ -1,0 +1,896 @@
+/// Port of `film_edge.rs`: the clear film round the picture on a scan of a
+/// negative, and the picture's rectangle inside it.
+namespace spektra.film_edge
+
+/// The long side the finder works at.
+const GRID_SIDE: u64 = 1024
+/// Places read along each edge.
+const PLACES: u64 = 64
+/// How far in from each edge a band is looked for, as a fraction of the frame.
+const DEPTH: f64 = 0.3
+const MIN_RUN: u64 = 6
+const FLAT: f64 = 0.035
+const STEP: f64 = 0.04
+const LEVEL_TOL: f64 = 0.08
+const EDGE_TOL: f64 = 3.0
+const SUPPORT: f64 = 0.5
+const BOUND_SUPPORT: f64 = 0.25
+const MAX_SLOPE: f64 = 0.05
+const BARE_STEP: f64 = 0.2
+const BARE_ORANGE: f64 = 0.15
+const THINNER_SHARE: f64 = 0.02
+const THINNER: f64 = 0.1
+const SIDES_AGREE: f64 = 0.12
+const BOUND_TOL: f64 = 0.15
+const HOLDER_STEP: f64 = 1.5
+const HOLDER_MIN: u64 = 8
+const HOLDER_GAP: u64 = 5
+const SLIVER: u64 = 24
+pub const INSET: f64 = 0.006
+const LEVEL_MIN: f64 = 0.05
+
+pub const LEFT: u64 = 0
+pub const RIGHT: u64 = 1
+pub const TOP: u64 = 2
+pub const BOTTOM: u64 = 3
+
+/// The clear film the finder measured.
+pub struct ClearFilm {
+    /// Its mean linear RGB.
+    rgb: [f64; 3]
+    /// The edges it was measured on.
+    edges: Vec<u64>
+}
+
+/// The picture's rectangle as fractions of the frame, after turning the frame
+/// `angle_deg` degrees clockwise about its centre.
+pub struct Picture {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+    angle_deg: f64
+    edges: Vec<u64>
+}
+
+pub struct FilmEdges {
+    clear_film: Option<ClearFilm>
+    picture: Option<Picture>
+}
+
+/// One flat run along a strip, in from the frame's edge.
+@derive(Copy)
+struct Run {
+    place: u64
+    start: u64
+    end: u64
+    level: [f64; 3]
+    edge: f64
+}
+
+/// A level that many places along an edge share, ending on a line.
+struct Band {
+    level: [f64; 3]
+    runs: Vec<Run>
+    slope: f64
+    intercept: f64
+    picture_like: bool
+}
+
+priv fn Band.duplicate(b: Band) -> Band {
+    let runs: Vec<Run> = []
+    for r in b.runs { runs.push(r) }
+    Band { level: b.level, runs, slope: b.slope, intercept: b.intercept, picture_like: b.picture_like }
+}
+
+/// A band with the edge it lies along.
+struct Side {
+    edge: u64
+    band: Band
+}
+
+priv fn Side.duplicate(s: Side) -> Side { Side { edge: s.edge, band: s.band.duplicate() } }
+
+struct Frame {
+    w: u64
+    h: u64
+    linear: Vec<[f64; 3]>
+    log: Vec<[f64; 3]>
+}
+
+/// Per output column or row: the first source index it covers and the covered
+/// fraction of each source pixel from there.
+struct Spans {
+    first: Vec<u64>
+    from: Vec<u64>
+    weights: Vec<f32>
+}
+
+priv fn spans(src: u64, dst: u64) -> Spans {
+    let scale = src.to_f64() / dst.to_f64()
+    let first: Vec<u64> = []
+    let from: Vec<u64> = [0]
+    let weights: Vec<f32> = []
+    for i in 0..dst {
+        let a = i.to_f64() * scale
+        let b = spektra.calib.libm.fmin((i + 1).to_f64() * scale, src.to_f64())
+        let start = std.f64.floor(a).to_u64()
+        for j in start..std.num.min(std.f64.ceil(b).to_u64(), src) {
+            weights.push(((spektra.calib.libm.fmin(b, j.to_f64() + 1.0) - spektra.calib.libm.fmax(a, j.to_f64())) / scale).to_f32())
+        }
+        first.push(start)
+        from.push(weights.len())
+    }
+    Spans { first, from, weights }
+}
+
+priv fn down_line(src: [f32], sw: u64, rows_first: u64, rows_w: [f32], cfirst: [u64], cfrom: [u64], cweights: [f32], mut line: [f32]) {
+    let sum: Vec<f32> = Vec.filled(sw * 3, 0.0f32)
+    for k in 0..rows_w.len() {
+        let w = rows_w[k]
+        let at = (rows_first + k) * sw * 3
+        for i in 0..sw * 3 { sum[i] += w * src[at + i] }
+    }
+    for x in 0..cfirst.len() {
+        let px: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let x0 = cfirst[x]
+        for k in 0..cfrom[x + 1] - cfrom[x] {
+            let w = cweights[cfrom[x] + k]
+            for c in 0..3 { px[c] += w * sum[(x0 + k) * 3 + c] }
+        }
+        for c in 0..3 { line[x * 3 + c] = px[c] }
+    }
+}
+
+/// `preview::downsample_area`.
+pub fn downsample_area(img: spektra.Image, w: u64, h: u64) -> spektra.Image needs { spektra.Cpu } {
+    assert w >= 1 && h >= 1 && w <= img.w && h <= img.h
+    let columns = spans(img.w, w)
+    let rows = spans(img.h, h)
+    let data: Vec<f32> = Vec.filled(w * h * 3, 0.0f32)
+    let src: [f32] = img.data
+    let sw = img.w
+    let rfirst: [u64] = rows.first
+    let rfrom: [u64] = rows.from
+    let rweights: [f32] = rows.weights
+    let cfirst: [u64] = columns.first
+    let cfrom: [u64] = columns.from
+    let cweights: [f32] = columns.weights
+    std.tasks.par_for_chunks_mut(mut data, w * 3) { y, mut line =>
+        down_line(src, sw, rfirst[y], rweights[rfrom[y]..rfrom[y + 1]], cfirst, cfrom, cweights, mut line)
+    }
+    spektra.Image { w, h, data }
+}
+
+priv fn log_of(v: f64) -> f64 needs { spektra.Cpu } {
+    if std.f64.is_finite(v) { spektra.Libm.log10(spektra.calib.libm.fmax(v, 1e-5)) } else { -5.0 }
+}
+
+priv fn side_of(v: u64, scale: f64) -> u64 { std.num.max(std.f64.round(v.to_f64() * scale).to_u64(), 1u64) }
+
+priv fn Frame.of(img: spektra.Image) -> Frame needs { spektra.Cpu } {
+    let long = std.num.max(img.w, img.h).to_f64()
+    let scale = GRID_SIDE.to_f64() / long
+    let w = side_of(img.w, scale)
+    let h = side_of(img.h, scale)
+    let linear: Vec<[f64; 3]> = Vec.filled(w * h, [0.0, 0.0, 0.0])
+    if w == img.w && h == img.h {
+        for i in 0..w * h {
+            linear[i] = [img.data[3 * i].to_f64(), img.data[3 * i + 1].to_f64(), img.data[3 * i + 2].to_f64()]
+        }
+    } else if w < img.w {
+        let small = downsample_area(img, w, h)
+        for i in 0..w * h {
+            linear[i] = [small.data[3 * i].to_f64(), small.data[3 * i + 1].to_f64(), small.data[3 * i + 2].to_f64()]
+        }
+    } else {
+        // Enlarged by nearest neighbour: a step stays a step.
+        let sx = img.w.to_f64() / w.to_f64()
+        let sy = img.h.to_f64() / h.to_f64()
+        for y in 0..h {
+            for x in 0..w {
+                let at_x = std.num.min(((x.to_f64() + 0.5) * sx).to_u64(), img.w - 1)
+                let at_y = std.num.min(((y.to_f64() + 0.5) * sy).to_u64(), img.h - 1)
+                let i = (at_y * img.w + at_x) * 3
+                linear[y * w + x] = [img.data[i].to_f64(), img.data[i + 1].to_f64(), img.data[i + 2].to_f64()]
+            }
+        }
+    }
+    let log: Vec<[f64; 3]> = Vec.filled(w * h, [0.0, 0.0, 0.0])
+    for i in 0..w * h {
+        let p = linear[i]
+        log[i] = [log_of(p[0]), log_of(p[1]), log_of(p[2])]
+    }
+    Frame { w, h, linear, log }
+}
+
+priv fn mean_of(v: [f64; 3]) -> f64 { (v[0] + v[1] + v[2]) / 3.0 }
+
+priv fn max_diff(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let out = 0.0
+    for c in 0..3 { out = spektra.calib.libm.fmax(out, std.f64.abs(a[c] - b[c])) }
+    out
+}
+
+/// Rust's `iter().sum()` starts at -0.0.
+priv fn mean3(set: [[f64; 3]]) -> [f64; 3] {
+    let n = std.num.max(set.len(), 1u64).to_f64()
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let sum = -0.0
+        for p in set { sum += p[c] }
+        out[c] = sum / n
+    }
+    out
+}
+
+/// The middle value in `total_cmp` order, NaN of nothing.
+priv fn median(values: [f64]) -> f64 {
+    if values.len() == 0 { return std.f64.NAN }
+    let keys: Vec<u64> = Vec.with_capacity(values.len())
+    for v in values { keys.push(spektra.heal.key_of(v)) }
+    std.Vec.sort_u64(mut keys)
+    spektra.heal.value_of(keys[keys.len() / 2])
+}
+
+priv fn median_level(runs: [Run]) -> [f64; 3] {
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let v: Vec<f64> = []
+        for r in runs { v.push(r.level[c]) }
+        out[c] = median(v.view_of())
+    }
+    out
+}
+
+priv fn Frame.along_len(g: Frame, edge: u64) -> u64 { if edge <= RIGHT { g.h } else { g.w } }
+priv fn Frame.across_len(g: Frame, edge: u64) -> u64 { if edge <= RIGHT { g.w } else { g.h } }
+
+/// The pixel `depth` in from `edge`, `along` it.
+@inline
+priv fn Frame.index(g: Frame, edge: u64, along: u64, depth: u64) -> u64 {
+    if edge == LEFT { along * g.w + depth }
+    else if edge == RIGHT { along * g.w + (g.w - 1 - depth) }
+    else if edge == TOP { depth * g.w + along }
+    else { (g.h - 1 - depth) * g.w + along }
+}
+
+/// The pixels of the strip at `place`, along.
+priv fn Frame.strip(g: Frame, edge: u64, place: u64) -> (u64, u64) {
+    let len = g.along_len(edge)
+    let a = place * len / PLACES
+    let b = std.num.min(std.num.max((place + 1) * len / PLACES, a + 1), len)
+    (a, b)
+}
+
+priv fn Frame.centre(g: Frame, edge: u64, place: u64) -> f64 {
+    let s = g.strip(edge, place)
+    (s.0 + s.1).to_f64() / 2.0
+}
+
+/// The median log10 RGB across the strip at each depth.
+priv fn Frame.profile(g: Frame, edge: u64, place: u64, depth: u64) -> Vec<[f64; 3]> {
+    let s = g.strip(edge, place)
+    let a = s.0
+    let b = s.1
+    let values: Vec<f64> = Vec.filled(b - a, 0.0)
+    let out: Vec<[f64; 3]> = Vec.with_capacity(depth)
+    for t in 0..depth {
+        let m: [f64; 3] = [0.0, 0.0, 0.0]
+        for c in 0..3 {
+            // Finite values: insertion sort is `total_cmp` order.
+            for i in 0..b - a {
+                let v = g.log[g.index(edge, a + i, t)][c]
+                let j = i
+                while j > 0 && values[j - 1] > v {
+                    values[j] = values[j - 1]
+                    j -= 1
+                }
+                values[j] = v
+            }
+            m[c] = if values.len() == 0 { std.f64.NAN } else { values[values.len() / 2] }
+        }
+        out.push(m)
+    }
+    out
+}
+
+/// The channel mean of the log10 RGB over the frame's middle half, sorted.
+priv fn Frame.middle_levels(g: Frame) -> Vec<f64> {
+    let keys: Vec<u64> = []
+    for y in g.h / 4..g.h - g.h / 4 {
+        for x in g.w / 4..g.w - g.w / 4 { keys.push(spektra.heal.key_of(mean_of(g.log[y * g.w + x]))) }
+    }
+    std.Vec.sort_u64(mut keys)
+    let out: Vec<f64> = Vec.with_capacity(keys.len())
+    for k in keys { out.push(spektra.heal.value_of(k)) }
+    out
+}
+
+/// The flat runs ending in a step along `edge`, at every place.
+priv fn Frame.runs_along(g: Frame, edge: u64) -> Vec<Run> needs { spektra.Cpu } {
+    let depth = std.num.min(std.f64.round(g.across_len(edge).to_f64() * DEPTH).to_u64(), g.across_len(edge))
+    let places: Vec<u64> = []
+    for p in 0..PLACES { places.push(p) }
+    let found = std.tasks.par_map(places) { place => runs(place, g.profile(edge, place, depth).view_of()) }
+    let out: Vec<Run> = []
+    for list in found {
+        for r in list { out.push(r) }
+    }
+    out
+}
+
+/// The flat runs along a profile that end in a step up in density.
+priv fn runs(place: u64, p: [[f64; 3]]) -> Vec<Run> {
+    let n = p.len()
+    let found: Vec<Run> = []
+    let t: u64 = 0
+    while t < n {
+        let sum = p[t]
+        let e = t + 1
+        while e < n {
+            let len = (e - t).to_f64()
+            let off = false
+            for c in 0..3 { if std.f64.abs(p[e][c] - sum[c] / len) > FLAT { off = true } }
+            if off { break }
+            for c in 0..3 { sum[c] += p[e][c] }
+            e += 1
+        }
+        let len = e - t
+        if len >= MIN_RUN {
+            let level: [f64; 3] = [sum[0] / len.to_f64(), sum[1] / len.to_f64(), sum[2] / len.to_f64()]
+            // A run broken by a slow drift goes on as one.
+            let joined = false
+            if found.len() > 0 {
+                let last = found[found.len() - 1]
+                if t - last.end <= 2 && max_diff(last.level, level) <= FLAT {
+                    let l0 = (last.end - last.start).to_f64()
+                    let l1 = len.to_f64()
+                    for c in 0..3 { last.level[c] = (last.level[c] * l0 + level[c] * l1) / (l0 + l1) }
+                    last.end = e
+                    found[found.len() - 1] = last
+                    joined = true
+                }
+            }
+            if !joined { found.push(Run { place, start: t, end: e, level, edge: 0.0 }) }
+            t = e
+        } else {
+            t += 1
+        }
+    }
+    let out: Vec<Run> = []
+    for run in found {
+        let start = run.start
+        let end = run.end
+        // What follows, past the step's blur.
+        if end + 10 > n { continue }
+        let total = -0.0
+        for i in end + 3..end + 10 { total += mean_of(p[i]) }
+        let after = total / 7.0
+        let here = mean_of(run.level)
+        if here - after < STEP { continue }
+        // Where it crosses halfway, between pixel centres.
+        let mid = (here + after) / 2.0
+        let lo = std.num.max(if end >= 2 { end - 2 } else { 0 }, start + 1)
+        let crossing: Option<u64> = .None
+        for i in lo..end + 10 {
+            if mean_of(p[i]) < mid {
+                crossing = .Some(i)
+                break
+            }
+        }
+        if crossing is .Some(x) {
+            let a = mean_of(p[x - 1])
+            let b = mean_of(p[x])
+            let f = if a > b { spektra.calib.libm.clamp((a - mid) / (a - b), 0.0, 1.0) } else { 0.5 }
+            out.push(Run { place, start, end, level: run.level, edge: x.to_f64() - 0.5 + f })
+        }
+    }
+    out
+}
+
+/// For each place, the run nearest `level` within `LEVEL_TOL`.
+priv fn places_near(pool: [Run], level: [f64; 3]) -> Vec<Run> {
+    let best: Vec<Run> = []
+    let at: [u64; 64] = [0; 64]
+    for run in pool {
+        if !(max_diff(run.level, level) <= LEVEL_TOL) { continue }
+        let slot = at[run.place]
+        if slot == 0 {
+            best.push(run)
+            at[run.place] = best.len()
+        } else if !(max_diff(best[slot - 1].level, level) <= max_diff(run.level, level)) {
+            best[slot - 1] = run
+        }
+    }
+    best
+}
+
+/// The line through two of the `(place, along, depth)` points of `runs`, no
+/// steeper than `MAX_SLOPE`, within `EDGE_TOL` of a point at the most places.
+priv fn consensus_line(g: Frame, edge: u64, runs: [Run]) -> Option<(f64, f64)> {
+    let n = runs.len()
+    let xs: Vec<f64> = Vec.with_capacity(n)
+    for r in runs { xs.push(g.centre(edge, r.place)) }
+    let have = false
+    let best_count: u64 = 0
+    let best_spread = 0.0
+    let best_slope = 0.0
+    let best_intercept = 0.0
+    for i in 0..n {
+        for j in i + 1..n {
+            if runs[j].place == runs[i].place { continue }
+            let slope = (runs[j].edge - runs[i].edge) / (xs[j] - xs[i])
+            if !(std.f64.abs(slope) <= MAX_SLOPE) { continue }
+            let intercept = runs[i].edge - slope * xs[i]
+            let seen = 0u64
+            let count: u64 = 0
+            let spread = 0.0
+            for k in 0..n {
+                let off = std.f64.abs(runs[k].edge - (slope * xs[k] + intercept))
+                let bit = 1u64 << runs[k].place
+                if off <= EDGE_TOL && seen & bit == 0 {
+                    seen = seen | bit
+                    count += 1
+                    spread += off
+                }
+            }
+            if !have || count > best_count || (count == best_count && spread < best_spread) {
+                have = true
+                best_count = count
+                best_spread = spread
+                best_slope = slope
+                best_intercept = intercept
+            }
+        }
+    }
+    if have { .Some((best_slope, best_intercept)) } else { .None }
+}
+
+priv fn least_squares(g: Frame, edge: u64, runs: [Run]) -> (f64, f64) {
+    let n = runs.len().to_f64()
+    let sx = -0.0
+    let sy = -0.0
+    for r in runs {
+        sx += g.centre(edge, r.place)
+        sy += r.edge
+    }
+    let mx = sx / n
+    let my = sy / n
+    let sxx = -0.0
+    let sxy = -0.0
+    for r in runs {
+        let dx = g.centre(edge, r.place) - mx
+        sxx += dx * dx
+        sxy += dx * (r.edge - my)
+    }
+    let slope = if sxx > 0.0 { sxy / sxx } else { 0.0 }
+    (slope, my - slope * mx)
+}
+
+/// The runs at `level` whose inner ends lie on one straight line, in at least
+/// `need` places.
+priv fn band_at(g: Frame, edge: u64, pool: [Run], level: [f64; 3], need: u64, middle: [f64]) -> Option<Band> {
+    let near: Vec<Run> = []
+    for r in pool { if max_diff(r.level, level) <= LEVEL_TOL { near.push(r) } }
+    let found = consensus_line(g, edge, near.view_of())
+    if found.is_none() { return .None }
+    let line = found ?? (0.0, 0.0)
+    let slope = line.0
+    let intercept = line.1
+    // Each place's run nearest the line.
+    let on_line: Vec<Run> = []
+    let at: [u64; 64] = [0; 64]
+    for run in near {
+        let off = std.f64.abs(run.edge - (slope * g.centre(edge, run.place) + intercept))
+        if off > EDGE_TOL { continue }
+        let slot = at[run.place]
+        if slot == 0 {
+            on_line.push(run)
+            at[run.place] = on_line.len()
+        } else {
+            let c = on_line[slot - 1]
+            if !(std.f64.abs(c.edge - (slope * g.centre(edge, c.place) + intercept)) <= off) { on_line[slot - 1] = run }
+        }
+    }
+    if on_line.len() < need { return .None }
+    let fit = least_squares(g, edge, on_line.view_of())
+    let shared = median_level(on_line.view_of())
+    // `partition_point(|v| v <= limit)` of the sorted levels.
+    let limit = mean_of(shared) + THINNER
+    let lo: u64 = 0
+    let hi = middle.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if middle[mid] <= limit { lo = mid + 1 } else { hi = mid }
+    }
+    let thinner = middle.len() - lo
+    let picture_like = thinner.to_f64() > THINNER_SHARE * middle.len().to_f64()
+    .Some(Band { level: shared, runs: on_line, slope: fit.0, intercept: fit.1, picture_like })
+}
+
+/// The bands along `edge`, brightest first.
+priv fn bands(g: Frame, edge: u64, middle: [f64]) -> Vec<Band> needs { spektra.Cpu } {
+    let pool = g.runs_along(edge)
+    let need = std.f64.ceil(SUPPORT * PLACES.to_f64()).to_u64()
+    let out: Vec<Band> = []
+    while pool.len() > 0 {
+        // The level most places share; the last of equals.
+        let n: u64 = 0
+        let seed: [f64; 3] = [0.0, 0.0, 0.0]
+        let have = false
+        for r in pool {
+            let support = places_near(pool.view_of(), r.level).len()
+            if !have || support > n || (support == n && mean_of(r.level) >= mean_of(seed)) {
+                have = true
+                n = support
+                seed = r.level
+            }
+        }
+        if n < need { break }
+        let level = median_level(places_near(pool.view_of(), seed).view_of())
+        let band = band_at(g, edge, pool.view_of(), level, need, middle)
+        let kept: Vec<Run> = []
+        for r in pool { if max_diff(r.level, level) > LEVEL_TOL { kept.push(r) } }
+        pool = kept
+        if band is .Some(b) {
+            // A stable insertion by mean, brightest first.
+            let next: Vec<Band> = []
+            let placed = false
+            for o in out {
+                if !placed && mean_of(o.level) < mean_of(b.level) {
+                    next.push(b.duplicate())
+                    placed = true
+                }
+                next.push(o.duplicate())
+            }
+            if !placed { next.push(b.duplicate()) }
+            out = next
+        }
+    }
+    out
+}
+
+/// The picture's edge beside the holder.
+priv fn holder_edge(g: Frame, edge: u64, base: [f64; 3]) -> Option<Band> {
+    let depth = std.f64.round(g.across_len(edge).to_f64() * DEPTH).to_u64()
+    let black = mean_of(base) - HOLDER_STEP
+    let found: Vec<Run> = []
+    for place in 0..PLACES {
+        let p = g.profile(edge, place, depth)
+        let end: u64 = 0
+        for t in 0..p.len() {
+            if mean_of(p[t]) < black { end = t + 1 }
+            else if t >= end + HOLDER_GAP { break }
+        }
+        if end < HOLDER_MIN || end + SLIVER >= depth { continue }
+        // The sliver's inner side.
+        let inner = end
+        for k in 0..SLIVER {
+            let t = end + SLIVER - 1 - k
+            if mean_of(p[t]) > mean_of(base) - BOUND_TOL {
+                inner = t + 1
+                break
+            }
+        }
+        if inner >= end + SLIVER { inner = end }
+        found.push(Run { place, start: 0, end, level: p[0], edge: inner.to_f64() })
+    }
+    let line = consensus_line(g, edge, found.view_of())
+    if line.is_none() { return .None }
+    let l = line ?? (0.0, 0.0)
+    let on_line: Vec<Run> = []
+    for r in found {
+        if std.f64.abs(r.edge - (l.0 * g.centre(edge, r.place) + l.1)) <= EDGE_TOL { on_line.push(r) }
+    }
+    if on_line.len().to_f64() < SUPPORT * PLACES.to_f64() { return .None }
+    let fit = least_squares(g, edge, on_line.view_of())
+    .Some(Band { level: base, runs: on_line, slope: fit.0, intercept: fit.1, picture_like: false })
+}
+
+/// The mean linear RGB of the clear film in the middle of the bands' runs.
+priv fn measure(g: Frame, sides: [Side]) -> [f64; 3] needs { spektra.Cpu } {
+    let rgbs: Vec<[f64; 3]> = []
+    let logs: Vec<[f64; 3]> = []
+    for s in 0..sides.len() {
+        let edge = sides[s].edge
+        for run in sides[s].band.runs {
+            let span = g.strip(edge, run.place)
+            let len = run.end - run.start
+            let d0 = run.start + len / 4
+            let d1 = std.num.max(run.end - len / 4, run.start + len / 4 + 1)
+            let sum: [f64; 3] = [0.0, 0.0, 0.0]
+            let n: f64 = 0.0
+            for i in span.0..span.1 {
+                for t in d0..d1 {
+                    let p = g.linear[g.index(edge, i, t)]
+                    if std.f64.is_finite(p[0]) && std.f64.is_finite(p[1]) && std.f64.is_finite(p[2]) {
+                        for c in 0..3 { sum[c] += p[c] }
+                        n += 1.0
+                    }
+                }
+            }
+            if n > 0.0 {
+                let rgb: [f64; 3] = [sum[0] / n, sum[1] / n, sum[2] / n]
+                rgbs.push(rgb)
+                logs.push([
+                    spektra.Libm.log10(spektra.calib.libm.fmax(rgb[0], 1e-5)),
+                    spektra.Libm.log10(spektra.calib.libm.fmax(rgb[1], 1e-5)),
+                    spektra.Libm.log10(spektra.calib.libm.fmax(rgb[2], 1e-5)),
+                ])
+            }
+        }
+    }
+    let centre: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let v: Vec<f64> = []
+        for p in logs { v.push(p[c]) }
+        centre[c] = median(v.view_of())
+    }
+    let kept: Vec<[f64; 3]> = []
+    for i in 0..rgbs.len() { if max_diff(logs[i], centre) <= 0.03 { kept.push(rgbs[i]) } }
+    if kept.len() == 0 { mean3(rgbs.view_of()) } else { mean3(kept.view_of()) }
+}
+
+priv fn inside(v: f64, size: f64) -> bool { v >= -1e-9 && v <= size + 1e-9 }
+
+/// The levelled rectangle `[left, right, top, bottom]` brought inside the
+/// frame turned by `a` radians.
+priv fn on_the_frame(found: [bool; 4], rect: [f64; 4], a: f64, w: f64, h: f64) -> [f64; 4] needs { spektra.Cpu } {
+    let x0 = if found[0] { rect[0] } else { 0.0 }
+    let x1 = if found[1] { rect[1] } else { w }
+    let y0 = if found[2] { rect[2] } else { 0.0 }
+    let y1 = if found[3] { rect[3] } else { h }
+    // Unturned: the caller clamps it to the frame.
+    if a == 0.0 { return [x0, x1, y0, y1] }
+    let t = spektra.calib.libm.Am.sincos(a)
+    let sin = t.sin
+    let cos = t.cos
+    let cx = w / 2.0
+    let cy = h / 2.0
+    // A tenth of a pixel at a time: in the first pass only the sides not found.
+    let step_px = 0.1
+    for pass in 0..2 {
+        let any = pass == 1
+        for _ in 0..20000 {
+            let xs: [f64; 4] = [x0, x1, x0, x1]
+            let ys: [f64; 4] = [y0, y0, y1, y1]
+            let moved = false
+            for k in 0..4 {
+                let x = xs[k]
+                let y = ys[k]
+                let side_x: u64 = k % 2
+                let side_y: u64 = 2 + k / 2
+                // The corner back on the scan.
+                let sx = cx + (x - cx) * cos + (y - cy) * sin
+                let sy = cy - (x - cx) * sin + (y - cy) * cos
+                if inside(sx, w) && inside(sy, h) && (!any || (inside(x, w) && inside(y, h))) { continue }
+                let past_x = !inside(x, w)
+                let past_y = !inside(y, h)
+                let beyond = any && (past_x || past_y)
+                let take_x = !(beyond && !past_x && past_y)
+                let take_y = !(beyond && past_x && !past_y)
+                for axis in 0..2 {
+                    if axis == 0 && !take_x { continue }
+                    if axis == 1 && !take_y { continue }
+                    let side = if axis == 0 { side_x } else { side_y }
+                    if any || !found[side] {
+                        if side == 0 { x0 += step_px }
+                        else if side == 1 { x1 -= step_px }
+                        else if side == 2 { y0 += step_px }
+                        else { y1 -= step_px }
+                        moved = true
+                    }
+                }
+            }
+            if !moved || x1 - x0 < 1.0 || y1 - y0 < 1.0 { break }
+        }
+    }
+    [x0, x1, y0, y1]
+}
+
+/// The picture's rectangle from the bands that bound it.
+priv fn picture(g: Frame, bounds: [Side]) -> Option<Picture> needs { spektra.Cpu } {
+    if bounds.len() == 0 { return .None }
+    let w = g.w.to_f64()
+    let h = g.h.to_f64()
+    let long_a = if g.w >= g.h { TOP } else { LEFT }
+    let long_b = if g.w >= g.h { BOTTOM } else { RIGHT }
+    let any_long = false
+    for s in 0..bounds.len() { if bounds[s].edge == long_a || bounds[s].edge == long_b { any_long = true } }
+    let weight = -0.0
+    let tilted = -0.0
+    for s in 0..bounds.len() {
+        let e = bounds[s].edge
+        if any_long && e != long_a && e != long_b { continue }
+        let turn = spektra.calib.libm.Am.atan(bounds[s].band.slope)
+        let tilt = if e == TOP || e == RIGHT { turn } else { -turn }
+        let n = bounds[s].band.runs.len().to_f64()
+        weight += n
+        tilted += tilt * n
+    }
+    let theta = tilted / weight
+    let angle_deg = -(theta * (180.0 / spektra.calib.libm.PI))
+    if std.f64.abs(angle_deg) < LEVEL_MIN { angle_deg = 0.0 }
+    let a = angle_deg * (spektra.calib.libm.PI / 180.0)
+    let t = spektra.calib.libm.Am.sincos(a)
+    let sin = t.sin
+    let cos = t.cos
+    let cx = w / 2.0
+    let cy = h / 2.0
+    let found: [bool; 4] = [false, false, false, false]
+    let rect: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let edges: Vec<u64> = []
+    for s in 0..bounds.len() {
+        let edge = bounds[s].edge
+        let slope = bounds[s].band.slope
+        let intercept = bounds[s].band.intercept
+        let values: Vec<f64> = []
+        for r in bounds[s].band.runs {
+            let along = g.centre(edge, r.place)
+            let depth = slope * along + intercept
+            let x = if edge == LEFT { depth } else if edge == RIGHT { w - depth } else { along }
+            let y = if edge == TOP { depth } else if edge == BOTTOM { h - depth } else { along }
+            // Turned to level, as the crop turns the photograph.
+            values.push(if edge <= RIGHT { cx + (x - cx) * cos - (y - cy) * sin } else { cy + (x - cx) * sin + (y - cy) * cos })
+        }
+        let v = median(values.view_of())
+        found[edge] = true
+        rect[edge] = if edge == LEFT { v + INSET * w } else if edge == RIGHT { v - INSET * w } else if edge == TOP { v + INSET * h } else { v - INSET * h }
+        edges.push(edge)
+    }
+    let fit = on_the_frame(found, rect, a, w, h)
+    // The frame's own edges are cut inside too.
+    let x0 = if found[0] { fit[0] } else { fit[0] + INSET * w }
+    let x1 = if found[1] { fit[1] } else { fit[1] + -INSET * w }
+    let y0 = if found[2] { fit[2] } else { fit[2] + INSET * h }
+    let y1 = if found[3] { fit[3] } else { fit[3] + -INSET * h }
+    let x0 = spektra.calib.libm.fmax(x0 / w, 0.0)
+    let x1 = spektra.calib.libm.fmin(x1 / w, 1.0)
+    let y0 = spektra.calib.libm.fmax(y0 / h, 0.0)
+    let y1 = spektra.calib.libm.fmin(y1 / h, 1.0)
+    // A picture this small is something else.
+    if !(x1 - x0 > 0.3 && y1 - y0 > 0.3) { return .None }
+    .Some(Picture { x0, y0, x1, y1, angle_deg, edges })
+}
+
+priv fn median_edge(band: Band) -> f64 {
+    let e: Vec<f64> = []
+    for r in band.runs { e.push(r.edge) }
+    median(e.view_of())
+}
+
+/// The clear film along one edge: its brightest band that isn't picture,
+/// unless that is bare light outside the film.
+priv fn side_base(list: [Band]) -> Option<Band> {
+    let film: Vec<u64> = []
+    for i in 0..list.len() { if !list[i].picture_like { film.push(i) } }
+    if film.len() == 0 { return .None }
+    let first = film[0]
+    if film.len() > 1 {
+        let next = film[1]
+        let step: [f64; 3] = [
+            list[first].level[0] - list[next].level[0],
+            list[first].level[1] - list[next].level[1],
+            list[first].level[2] - list[next].level[2],
+        ]
+        let outside = median_edge(list[first]) < median_edge(list[next])
+        if outside && mean_of(step) >= BARE_STEP && step[2] - step[0] >= BARE_ORANGE { return .Some(list[next].duplicate()) }
+    }
+    .Some(list[first].duplicate())
+}
+
+/// The sides of `chosen` (long ones, or not) agreeing with their leading one:
+/// the last of the thinnest, or the first of the densest.
+priv fn pick(chosen: [Side], long_a: u64, long_b: u64, long: bool) -> Vec<Side> {
+    let set: Vec<u64> = []
+    for i in 0..chosen.len() {
+        let e = chosen[i].edge
+        if (e == long_a || e == long_b) == long { set.push(i) }
+    }
+    let out: Vec<Side> = []
+    if set.len() == 0 { return out }
+    let lead = set[0]
+    for i in set {
+        let a = mean_of(chosen[lead].band.level)
+        let b = mean_of(chosen[i].band.level)
+        if long { if b >= a { lead = i } } else { if b < a { lead = i } }
+    }
+    let level = chosen[lead].band.level
+    for i in set { if max_diff(chosen[i].band.level, level) <= SIDES_AGREE { out.push(chosen[i].duplicate()) } }
+    out
+}
+
+/// The edges the base is measured on; empty when none.
+priv fn choose_base(g: Frame, chosen: [Side]) -> Vec<Side> {
+    let long_a = if g.w >= g.h { TOP } else { LEFT }
+    let long_b = if g.w >= g.h { BOTTOM } else { RIGHT }
+    let l = pick(chosen, long_a, long_b, true)
+    let s = pick(chosen, long_a, long_b, false)
+    if l.len() == 0 { return s }
+    if s.len() == 0 { return l }
+    // Both ends sharing a thinner level than the long edges show: a flat
+    // stretch of picture passed for rebate.
+    let shared = s.len() == 2 && max_diff(s[0].band.level, s[1].band.level) <= SIDES_AGREE
+    let thinner = mean_of(s[0].band.level) - mean_of(l[0].band.level) > SIDES_AGREE
+    if shared && thinner { s } else { l }
+}
+
+/// Finds the clear film round the picture and the picture's rectangle in
+/// `img`, a scan of a negative in linear RGB.
+pub fn find(img: spektra.Image) -> FilmEdges needs { spektra.Cpu } {
+    if img.w < 8 || img.h < 8 { return FilmEdges { clear_film: .None, picture: .None } }
+    let g = Frame.of(img)
+    let middle = g.middle_levels()
+    let all: Vec<Vec<Band>> = []
+    for edge in 0..4 { all.push(bands(g, edge, middle.view_of())) }
+    let chosen: Vec<Side> = []
+    for edge in 0..4 {
+        if side_base(all[edge].view_of()) is .Some(band) { chosen.push(Side { edge, band: move band }) }
+    }
+    let base_sides = choose_base(g, chosen.view_of())
+    if base_sides.len() == 0 { return FilmEdges { clear_film: .None, picture: .None } }
+    let rgb = measure(g, base_sides.view_of())
+    let levels: Vec<[f64; 3]> = []
+    let base_edges: Vec<u64> = []
+    for s in 0..base_sides.len() {
+        levels.push(base_sides[s].band.level)
+        base_edges.push(base_sides[s].edge)
+    }
+    let base_level = mean3(levels.view_of())
+    // Every edge with a band at the base's level bounds the picture.
+    let bounds: Vec<Side> = []
+    let need = std.f64.ceil(BOUND_SUPPORT * PLACES.to_f64()).to_u64()
+    for edge in 0..4 {
+        let at: Option<u64> = .None
+        let nearest = 0.0
+        for i in 0..all[edge].len() {
+            if all[edge][i].picture_like { continue }
+            let d = max_diff(all[edge][i].level, base_level)
+            if !(d <= BOUND_TOL) { continue }
+            if at.is_none() || d < nearest {
+                at = .Some(i)
+                nearest = d
+            }
+        }
+        if at is .Some(i) {
+            bounds.push(Side { edge, band: all[edge][i].duplicate() })
+        } else if band_at(g, edge, g.runs_along(edge).view_of(), base_level, need, middle.view_of()) is .Some(b) {
+            if !b.picture_like { bounds.push(Side { edge, band: move b }) }
+        }
+    }
+    let have: [bool; 4] = [false, false, false, false]
+    for s in 0..bounds.len() { have[bounds[s].edge] = true }
+    for edge in 0..4 {
+        if have[edge] { continue }
+        if holder_edge(g, edge, base_level) is .Some(band) { bounds.push(Side { edge, band: move band }) }
+    }
+    let shown = picture(g, bounds.view_of())
+    FilmEdges { clear_film: .Some(ClearFilm { rgb, edges: base_edges }), picture: move shown }
+}
+
+/// What `examples/blood_tiles edges` writes, as numbers.
+pub fn flatten(f: FilmEdges) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if f.clear_film is .Some(c) {
+        out.push(1.0)
+        for v in c.rgb { out.push(v) }
+        out.push(c.edges.len().to_f64())
+        for e in c.edges { out.push(e.to_f64()) }
+    } else {
+        out.push(0.0)
+    }
+    if f.picture is .Some(p) {
+        out.push(1.0)
+        out.push(p.x0)
+        out.push(p.y0)
+        out.push(p.x1)
+        out.push(p.y1)
+        out.push(p.angle_deg)
+        out.push(p.edges.len().to_f64())
+        for e in p.edges { out.push(e.to_f64()) }
+    } else {
+        out.push(0.0)
+    }
+    out
+}

@@ -1,0 +1,838 @@
+/// The automatic balance of a scanned negative (Rust's `negative.rs`):
+/// metering the frame, solving the print that shows its grey neutral, and the
+/// shadow cast fit. The film base comes from `Setup.convert.calibration`;
+/// finding it in the picture (`detect_base`, `film_edge.rs`) isn't ported.
+namespace spektra.negative.auto
+
+priv const MIDGRAY: f64 = 0.184
+/// Side of a neutral point, of the frame's long side.
+priv const POINT_SIZE: f64 = 0.015
+/// Least density above the base that is picture, not clear film.
+priv const CLEAR_DENSITY: f64 = 0.06
+priv const OPAQUE_MARGIN: f64 = 0.02
+priv const ZONES_LONG_SIDE: u64 = 24
+priv const COLOUR_SPREAD: f64 = 0.6
+priv const COLOUR_CORRECTION: f64 = 0.75
+priv const DENSITY_CORRECTION: f64 = 0.75
+priv const KEY_RANGE: f64 = 2.0
+priv const SOLVED: f64 = 1e-2
+priv const ANALYSIS_SIDE: u64 = 1024
+
+@derive(Copy)
+pub struct PrintSettings {
+    m_filter_shift: f64
+    y_filter_shift: f64
+    print_exposure: f64
+}
+
+/// The part of the frame that is picture, as fractions of its sides.
+@derive(Copy)
+pub struct PictureBounds {
+    left: f64
+    top: f64
+    right: f64
+    bottom: f64
+}
+
+/// Rust's default: a tenth off each side.
+pub fn PictureBounds.inner() -> PictureBounds { PictureBounds { left: 0.1, top: 0.1, right: 1.0 - 0.1, bottom: 1.0 - 0.1 } }
+
+pub enum Failure {
+    /// Clear film or black all over.
+    NoPicture
+    NoNeutral
+    /// The picked point lets no light through.
+    NoLight
+}
+
+pub fn Failure.message(f: Failure) -> str {
+    match f {
+        .NoPicture => "There's no picture to meter: the frame is clear film or black.",
+        .NoNeutral => "No filtration prints this film's grey neutral on this paper.",
+        .NoLight => "No light came through the film there: pick something grey in the picture.",
+    }
+}
+
+/// The frame the balance reads: at most 1024 pixels on its long side.
+pub fn analysis_frame(img: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    let long = std.num.max(img.w, img.h)
+    if long <= ANALYSIS_SIDE { return spektra.Image { w: img.w, h: img.h, data: img.data.clone() } }
+    let scale = ANALYSIS_SIDE.to_f64() / long.to_f64()
+    let w = std.num.max(std.f64.round(img.w.to_f64() * scale).to_u64(), 1)
+    let h = std.num.max(std.f64.round(img.h.to_f64() * scale).to_u64(), 1)
+    spektra.convert.flat.downsample_area(img, w, h)
+}
+
+/// The print side of `balance_pipeline`, on a setup calibrated for a plain
+/// print: no grain, glare, LUTs, output curve or gamut compression.
+priv struct Printer {
+    r: spektra.Ref
+    e: spektra.balance.Enlarger
+}
+
+priv fn plain(mut s: spektra.calib.Setup) {
+    s.convert.active = true
+    s.neutral_axis = true
+    s.scan_film = false
+    s.lab = spektra.lab.Settings {}
+    s.use_enlarger_lut = false
+    s.use_scanner_lut = false
+    s.output_cctf_encoding = false
+    s.output_gamut = "off"
+    s.output_lightness = .None
+    s.grain.active = false
+    s.film_glare.active = false
+    s.print_glare.active = false
+}
+
+priv fn printer(s: spektra.calib.Setup, data_dir: str) -> Printer needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let r = spektra.calib.calibrate(s, data_dir, 2, 2)?
+    let e = spektra.balance.Enlarger.of(s, r, data_dir)?
+    Printer { r, e }
+}
+
+/// A frame read once: the film's grey axis and the frame's dye densities.
+pub struct Reading {
+    axis: spektra.negative.NeutralAxis
+    density: spektra.Image
+    range: [f64; 3]
+}
+
+/// `FrameReading::new`.
+pub fn Reading.of(move s: spektra.calib.Setup, data_dir: str, frame: spektra.Image) -> Reading
+    needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    plain(mut s)
+    let fit = s.convert.cast_fit
+    s.convert.cast_fit = .None
+    let r = spektra.calib.calibrate(s, data_dir, 2, 2)?
+    s.convert.cast_fit = fit
+    let converter = spektra.convert.Converter.of(r)?
+    let range = converter.density_range()
+    let axis = spektra.negative.NeutralAxis.of(r.table("axis.density")?)
+    let copy = spektra.Image { w: frame.w, h: frame.h, data: frame.data.clone() }
+    let density = converter.convert(move copy)
+    Reading { axis, density, range }
+}
+
+priv fn picture_density(cmy: [f64; 3], range: [f64; 3]) -> bool {
+    for c in 0..3 { if !std.f64.is_finite(cmy[c]) { return false } }
+    if !(cmy[0] > CLEAR_DENSITY || cmy[1] > CLEAR_DENSITY || cmy[2] > CLEAR_DENSITY) { return false }
+    cmy[0] < range[0] - OPAQUE_MARGIN && cmy[1] < range[1] - OPAQUE_MARGIN && cmy[2] < range[2] - OPAQUE_MARGIN
+}
+
+/// Pixels `[from, to)` of the bounds along a side of `n`.
+priv struct Span {
+    from: u64
+    to: u64
+}
+
+priv fn span(lo: f64, hi: f64, n: u64) -> Span {
+    let last = if n > 0 { n - 1 } else { 0 }
+    let a = std.num.min(std.f64.round(lo * n.to_f64()).to_u64(), last)
+    let b = std.f64.round(hi * n.to_f64()).to_u64()
+    let top = std.num.max(n, a + 1)
+    Span { from: a, to: std.num.min(std.num.max(b, a + 1), top) }
+}
+
+/// A key whose integer order is `f64::total_cmp`'s.
+priv fn key(x: f64) -> i64 {
+    let b = x.to_bits()
+    let flipped = if (b >> 63) == 1 { b ^ 0x7fff_ffff_ffff_ffff } else { b }
+    if (flipped >> 63) == 1 {
+        0 - (0xffff_ffff_ffff_ffff - flipped).to_i64() - 1
+    } else {
+        flipped.to_i64()
+    }
+}
+
+/// The value at `at` of `v` in total order; 0 of none.
+priv fn ranked(v: [f64], at: u64) -> f64 {
+    if v.len() == 0 { return 0.0 }
+    let sorted: Vec<f64> = v.to_vec()
+    sorted.sort_by { a, b => key(a).cmp(key(b)) }
+    sorted[at]
+}
+
+priv fn median_of(v: [f64]) -> f64 { ranked(v, v.len() / 2) }
+
+priv fn luminance(r: f64, g: f64, b: f64) -> f64 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+
+priv fn tone(s: [f64; 3]) -> f64 needs { spektra.Cpu } {
+    spektra.Libm.log2(luminance(spektra.Libm.exp2(s[0]), spektra.Libm.exp2(s[1]), spektra.Libm.exp2(s[2])))
+}
+
+@derive(Copy)
+priv struct Zone {
+    light: [f64; 3]
+    n: u64
+    all: u64
+}
+
+/// The frame's key and colour, in stops.
+pub struct Metered {
+    key: f64
+    colour: [f64; 3]
+    zones: u64
+}
+
+/// `meter`, over `density` (the reading's, with the cast already removed).
+priv fn meter(a: Reading, density: spektra.Image, b: PictureBounds) -> Metered needs { spektra.Cpu } fails { Failure } {
+    let w = density.w
+    let xs = span(b.left, b.right, w)
+    let ys = span(b.top, b.bottom, density.h)
+    let side = std.num.max(std.num.max(xs.to - xs.from, ys.to - ys.from) / ZONES_LONG_SIDE, 1)
+    let nx = (xs.to - xs.from + side - 1) / side
+    let ny = (ys.to - ys.from + side - 1) / side
+    let light: Vec<Zone> = Vec.filled(nx * ny, Zone { light: [0.0, 0.0, 0.0], n: 0, all: 0 })
+    let y = ys.from
+    while y < ys.to {
+        let x = xs.from
+        while x < xs.to {
+            let i = (y * w + x) * 3
+            let cmy: [f64; 3] = [density.data[i].to_f64(), density.data[i + 1].to_f64(), density.data[i + 2].to_f64()]
+            let at = ((y - ys.from) / side) * nx + (x - xs.from) / side
+            let zone = light[at]
+            zone.all += 1
+            if picture_density(cmy, a.range) {
+                for c in 0..3 { zone.light[c] += spektra.Libm.pow(10.0, -cmy[c]) }
+                zone.n += 1
+            }
+            light[at] = zone
+            x += 1
+        }
+        y += 1
+    }
+    let zones: Vec<[f64; 3]> = []
+    for z in light {
+        if z.n > 0 && 2 * z.n >= z.all {
+            let mean: [f64; 3] = [0.0, 0.0, 0.0]
+            for c in 0..3 { mean[c] = -spektra.Libm.log10(z.light[c] / z.n.to_f64()) }
+            zones.push(a.axis.stops(mean))
+        }
+    }
+    if zones.len() == 0 { fail .NoPicture }
+    let tones: Vec<f64> = []
+    for s in zones { tones.push(tone(s)) }
+    let mid = tones.len() / 2
+    let middle = ranked(tones, mid)
+    let sum = 0.0
+    for s in zones { sum += spektra.calib.libm.clamp(tone(s), middle - KEY_RANGE, middle + KEY_RANGE) }
+    let level = sum / zones.len().to_f64()
+    let colour: [f64; 3] = [0.0, 0.0, 0.0]
+    let weight = 0.0
+    for s in zones {
+        let grey = (s[0] + s[1] + s[2]) / 3.0
+        let off: [f64; 3] = [s[0] - grey, s[1] - grey, s[2] - grey]
+        let distance = std.f64.sqrt(off[0] * off[0] + off[1] * off[1] + off[2] * off[2])
+        let q = distance / COLOUR_SPREAD
+        let wz = spektra.Libm.exp(-0.5 * (q * q))
+        for c in 0..3 { colour[c] += wz * off[c] }
+        weight += wz
+    }
+    for c in 0..3 { colour[c] = if weight > 0.0 { colour[c] / weight } else { 0.0 } }
+    Metered { key: level, colour, zones: zones.len() }
+}
+
+priv fn printed_grey(axis: spektra.negative.NeutralAxis, m: Metered, colour: bool) -> [f64; 3] {
+    let k = if colour { COLOUR_CORRECTION } else { 0.0 }
+    let at: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 { at[c] = DENSITY_CORRECTION * m.key + k * m.colour[c] }
+    axis.density(at)
+}
+
+priv fn patch(cmy: [f64; 3]) -> spektra.Image {
+    let img = spektra.Image.new(2, 2)
+    for i in 0..4 { for c in 0..3 { img.data[i * 3 + c] = cmy[c].to_f32() } }
+    img
+}
+
+/// `print_film_density(target)`'s mean with `print.exposure` as it stands.
+priv fn printed(p: Printer, target: spektra.Image) -> [f64; 3] needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError } {
+    let printing = spektra.printing.Params.of(p.r)?
+    let scanning = spektra.scanning.Params.of(p.r)?
+    let copy = spektra.Image { w: target.w, h: target.h, data: target.data.clone() }
+    let x = spektra.printing.expose(printing, move copy)
+    x = spektra.printing.develop(printing, move x)
+    x = spektra.scanning.scan(scanning, move x)
+    spektra.negative.mean_rgb(x)
+}
+
+priv fn set_exposure(mut p: Printer, stops: f64) needs { spektra.Cpu } {
+    p.r.nums.insert("print.exposure".clone(), [spektra.Libm.exp2(stops).to_f32().to_f64()])
+}
+
+priv fn grey_exposure(mut p: Printer, target: spektra.Image) -> f64 needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError } {
+    let lo: f64 = -10.0
+    let hi: f64 = 10.0
+    while hi - lo > 0.125 {
+        let mid = 0.5 * (lo + hi)
+        set_exposure(mut p, mid)
+        let v = printed(p, target)?
+        if luminance(v[0], v[1], v[2]) > MIDGRAY { lo = mid } else { hi = mid }
+    }
+    0.5 * (lo + hi)
+}
+
+/// What the solver drives to zero.
+@derive(Copy)
+priv enum Want {
+    /// Three unknowns: the two filter shifts and the exposure in stops.
+    Neutral
+    /// One: the exposure in stops.
+    Exposure
+}
+
+@derive(Copy)
+priv struct V3 {
+    v: [f64; 3]
+}
+
+priv fn off(mut p: Printer, want: Want, target: spektra.Image, x: V3) -> V3 needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    match want {
+        .Neutral => {
+            p.e.shift(mut p.r, x.v[0], x.v[1])?
+            set_exposure(mut p, x.v[2])
+            let v = printed(p, target)?
+            let g = spektra.calib.libm.fmax(v[1], 1e-6)
+            V3 { v: [(v[0] - g) / g, (v[2] - g) / g, spektra.Libm.log2(g / MIDGRAY)] }
+        },
+        .Exposure => {
+            set_exposure(mut p, x.v[0])
+            let v = printed(p, target)?
+            V3 { v: [spektra.Libm.log2(spektra.calib.libm.fmax(luminance(v[0], v[1], v[2]) / MIDGRAY, 1e-9)), 0.0, 0.0] }
+        },
+    }
+}
+
+priv fn cost(r: V3, m: u64) -> f64 {
+    let s = 0.0
+    for i in 0..m { s += r.v[i] * r.v[i] }
+    s
+}
+
+/// Gaussian elimination with partial pivoting (the later of equal pivots).
+priv fn solve(a: [f64; 9], b: [f64; 3], n: u64) -> Option<V3> {
+    let m: [f64; 9] = a
+    let v: [f64; 3] = b
+    for col in 0..n {
+        let pivot = col
+        for i in col + 1..n {
+            if key(std.f64.abs(m[i * 3 + col])) >= key(std.f64.abs(m[pivot * 3 + col])) { pivot = i }
+        }
+        if std.f64.abs(m[pivot * 3 + col]) < 1e-300 { return .None }
+        if pivot != col {
+            for k in 0..3 {
+                let t = m[col * 3 + k]
+                m[col * 3 + k] = m[pivot * 3 + k]
+                m[pivot * 3 + k] = t
+            }
+            let t = v[col]
+            v[col] = v[pivot]
+            v[pivot] = t
+        }
+        for row in col + 1..n {
+            let factor = m[row * 3 + col] / m[col * 3 + col]
+            for k in col..n { m[row * 3 + k] -= factor * m[col * 3 + k] }
+            v[row] -= factor * v[col]
+        }
+    }
+    let x: [f64; 3] = [0.0, 0.0, 0.0]
+    let row = n
+    while row > 0 {
+        row -= 1
+        let s = 0.0
+        for k in row + 1..n { s += m[row * 3 + k] * x[k] }
+        x[row] = (v[row] - s) / m[row * 3 + row]
+    }
+    for i in 0..n { if !std.f64.is_finite(x[i]) { return .None } }
+    .Some(V3 { v: x })
+}
+
+/// `levenberg_marquardt_with_step` with central differences of 0.05, `n`
+/// unknowns and as many residuals.
+priv fn fit(mut p: Printer, want: Want, target: spektra.Image, start: V3, n: u64) -> V3 needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let step = 0.05
+    let tol = 1e-6
+    let x = start
+    let r = off(mut p, want, target, x)?
+    let c = cost(r, n)
+    let lambda: f64 = 1e-3
+    for _ in 0..50 {
+        let jac: [f64; 9] = [0.0; 9]
+        for k in 0..n {
+            let up = x
+            let down = x
+            up.v[k] += step
+            down.v[k] -= step
+            let rh = off(mut p, want, target, up)?
+            let rl = off(mut p, want, target, down)?
+            for i in 0..n { jac[i * 3 + k] = (rh.v[i] - rl.v[i]) / (2.0 * step) }
+        }
+        let a: [f64; 9] = [0.0; 9]
+        let g: [f64; 3] = [0.0, 0.0, 0.0]
+        for i in 0..n {
+            for k in 0..n {
+                let s = 0.0
+                for row in 0..n { s += jac[row * 3 + i] * jac[row * 3 + k] }
+                a[i * 3 + k] = s
+            }
+            let s = 0.0
+            for row in 0..n { s += jac[row * 3 + i] * r.v[row] }
+            g[i] = s
+        }
+        let improved = false
+        while lambda < 1e12 {
+            let damped: [f64; 9] = a
+            for i in 0..n { damped[i * 3 + i] += lambda * spektra.calib.libm.fmax(a[i * 3 + i], 1e-12) }
+            let negated: [f64; 3] = [-g[0], -g[1], -g[2]]
+            let solved = solve(damped, negated, n)
+            if solved is .Some(delta) {
+                let candidate = x
+                for i in 0..n { candidate.v[i] += delta.v[i] }
+                let rc = off(mut p, want, target, candidate)?
+                let cc = cost(rc, n)
+                if std.f64.is_finite(cc) && cc < c {
+                    let dd = 0.0
+                    let xx = 0.0
+                    for i in 0..n {
+                        dd += delta.v[i] * delta.v[i]
+                        xx += x.v[i] * x.v[i]
+                    }
+                    let moved = std.f64.sqrt(dd)
+                    let size = std.f64.sqrt(xx)
+                    x = candidate
+                    r = rc
+                    let relative = (c - cc) / spektra.calib.libm.fmax(c, 1e-300)
+                    c = cc
+                    lambda = spektra.calib.libm.fmax(lambda / 10.0, 1e-12)
+                    improved = true
+                    if moved <= tol * (size + tol) || relative < 1e-15 { return x }
+                    break
+                }
+            }
+            lambda *= 10.0
+        }
+        if !improved || c < 1e-30 { break }
+    }
+    x
+}
+
+priv fn print_grey(mut p: Printer, target: spektra.Image) -> PrintSettings needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed, Failure } {
+    p.e.shift(mut p.r, 0.0, 0.0)?
+    let start = V3 { v: [0.0, 0.0, grey_exposure(mut p, target)?] }
+    let x = fit(mut p, .Neutral, target, start, 3)?
+    let last = off(mut p, .Neutral, target, x)?
+    let left = std.f64.sqrt(cost(last, 3))
+    if std.f64.is_nan(left) || left > SOLVED { fail .NoNeutral }
+    PrintSettings { m_filter_shift: x.v[0], y_filter_shift: x.v[1], print_exposure: spektra.Libm.exp2(x.v[2]) }
+}
+
+/// The reading's densities with the cast `s` removes taken out.
+priv fn cast_removed(a: Reading, c: spektra.convert.Converter) -> spektra.Image needs { spektra.Cpu } {
+    let img = spektra.Image { w: a.density.w, h: a.density.h, data: a.density.data.clone() }
+    if !c.removes_cast() { return img }
+    for i in 0..img.data.len() / 3 {
+        let cmy = c.apply_cast([img.data[3 * i].to_f64(), img.data[3 * i + 1].to_f64(), img.data[3 * i + 2].to_f64()])
+        for k in 0..3 { img.data[3 * i + k] = cmy[k].to_f32() }
+    }
+    img
+}
+
+/// `auto_print`: the filtration and exposure that print the frame's metered
+/// grey. `s` must be the setup `Reading.of` was given.
+pub fn Reading.auto_print(a: Reading, move s: spektra.calib.Setup, data_dir: str, b: PictureBounds) -> PrintSettings
+    needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow, Failure } {
+    plain(mut s)
+    let p = printer(s, data_dir)?
+    let converter = spektra.convert.Converter.of(p.r)?
+    let metered = meter(a, cast_removed(a, converter), b)?
+    let target = patch(printed_grey(a.axis, metered, true))
+    print_grey(mut p, target)?
+}
+
+/// `meter_print_exposure`: the exposure alone, keeping the filtration.
+pub fn Reading.print_exposure(a: Reading, move s: spektra.calib.Setup, data_dir: str, b: PictureBounds) -> f64
+    needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow, Failure } {
+    plain(mut s)
+    let p = printer(s, data_dir)?
+    let converter = spektra.convert.Converter.of(p.r)?
+    let metered = meter(a, cast_removed(a, converter), b)?
+    let target = patch(printed_grey(a.axis, metered, false))
+    let start = V3 { v: [grey_exposure(mut p, target)?, 0.0, 0.0] }
+    let x = fit(mut p, .Exposure, target, start, 1)?
+    spektra.Libm.exp2(x.v[0])
+}
+
+/// `neutral_balance`: the print of the film's own mid-grey.
+pub fn neutral_balance(move s: spektra.calib.Setup, data_dir: str) -> PrintSettings
+    needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow, Failure } {
+    plain(mut s)
+    let p = printer(s, data_dir)?
+    let axis = spektra.negative.NeutralAxis.of(p.r.table("axis.density")?)
+    let target = patch(axis.density([0.0, 0.0, 0.0]))
+    print_grey(mut p, target)?
+}
+
+/// `sample_point_rgb`: the mean of the finite pixels around `(x, y)`.
+priv fn sample_point(img: spektra.Image, x: f64, y: f64) -> [f64; 3] {
+    let w = img.w.to_f64()
+    let h = img.h.to_f64()
+    let half = std.f64.max(POINT_SIZE * std.f64.max(w, h) / 2.0, 1.0)
+    let cx = spektra.calib.libm.clamp(x, 0.0, 1.0) * w
+    let cy = spektra.calib.libm.clamp(y, 0.0, 1.0) * h
+    let x0 = std.num.min(std.f64.max(std.f64.floor(cx - half), 0.0).to_u64(), img.w - 1)
+    let x1 = std.num.max(std.f64.min(std.f64.ceil(cx + half), w).to_u64(), x0 + 1)
+    let y0 = std.num.min(std.f64.max(std.f64.floor(cy - half), 0.0).to_u64(), img.h - 1)
+    let y1 = std.num.max(std.f64.min(std.f64.ceil(cy + half), h).to_u64(), y0 + 1)
+    let sum: [f64; 3] = [0.0, 0.0, 0.0]
+    let n: u64 = 0
+    let yy = y0
+    while yy < y1 {
+        let xx = x0
+        while xx < x1 {
+            let i = (yy * img.w + xx) * 3
+            let q: [f64; 3] = [img.data[i].to_f64(), img.data[i + 1].to_f64(), img.data[i + 2].to_f64()]
+            if std.f64.is_finite(q[0]) && std.f64.is_finite(q[1]) && std.f64.is_finite(q[2]) {
+                for c in 0..3 { sum[c] += q[c] }
+                n += 1
+            }
+            xx += 1
+        }
+        yy += 1
+    }
+    let count = std.num.max(n, 1).to_f64()
+    [sum[0] / count, sum[1] / count, sum[2] / count]
+}
+
+/// `neutral_print`: the filtration that prints the picked point neutral.
+pub fn neutral_print(move s: spektra.calib.Setup, data_dir: str, frame: spektra.Image, x: f64, y: f64) -> PrintSettings
+    needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow, Failure } {
+    plain(mut s)
+    let exposure = s.print_exposure.to_f64()
+    let p = printer(s, data_dir)?
+    let converter = spektra.convert.Converter.of(p.r)?
+    let range = converter.density_range()
+    let copy = spektra.Image { w: frame.w, h: frame.h, data: frame.data.clone() }
+    let density = converter.convert(move copy)
+    let picked = sample_point(density, x, y)
+    for c in 0..3 { if !(picked[c] < range[c] - OPAQUE_MARGIN) { fail .NoLight } }
+    let neutral = print_grey(mut p, patch(picked))?
+    PrintSettings { m_filter_shift: neutral.m_filter_shift, y_filter_shift: neutral.y_filter_shift, print_exposure: exposure }
+}
+
+// The shadow cast fit (`fit_cast`): per channel, how far the near-neutral
+// blocks of a shadow, mid and highlight band sit from the film's grey axis.
+
+priv const CAST_GRID_LONG: u64 = 64
+priv const CAST_MIN_BAND_BLOCKS: u64 = 12
+priv const CAST_CHROMA_QUANTILE: f64 = 0.20
+priv const CAST_PASS1_CHROMA_CAP: f64 = 1.15
+priv const CAST_PASS2_CHROMA_CAP: f64 = 0.28
+priv const CAST_MAX_RESIDUAL: f64 = 0.35
+priv const CAST_MIN_SLOPE: f64 = 0.45
+priv const CAST_MAX_SLOPE: f64 = 1.80
+
+@derive(Copy)
+priv struct Block {
+    cmy: [f64; 3]
+    stops: [f64; 3]
+    luma: f64
+}
+
+priv struct Band {
+    indices: Vec<u64>
+    median_chroma: f64
+}
+
+priv fn rms_chroma(r: f64, g: f64, b: f64) -> f64 {
+    let rg = r - g
+    let gb = g - b
+    let rb = r - b
+    std.f64.sqrt((rg * rg + gb * gb + rb * rb) / 3.0)
+}
+
+priv fn quantile(v: [f64], q: f64) -> f64 {
+    let n = v.len()
+    if n == 0 { return 0.0 }
+    let at = std.f64.round(spektra.calib.libm.clamp(q, 0.0, 1.0) * (n - 1).to_f64()).to_u64()
+    ranked(v, std.num.min(at, n - 1))
+}
+
+priv struct Pair {
+    chroma: f64
+    at: u64
+}
+
+priv fn select_band(u: [f64], chroma: [f64], lo: f64, hi: f64, cap: f64) -> Option<Band> {
+    let pairs: Vec<Pair> = []
+    for i in 0..u.len() {
+        if u[i] >= lo && u[i] <= hi { pairs.push(Pair { chroma: chroma[i], at: i }) }
+    }
+    if pairs.len() < CAST_MIN_BAND_BLOCKS { return .None }
+    let quota = std.f64.ceil(pairs.len().to_f64() * CAST_CHROMA_QUANTILE).to_u64()
+    let count = std.num.min(std.num.max(quota, CAST_MIN_BAND_BLOCKS), pairs.len())
+    pairs.sort_by { a, b => key(a.chroma).cmp(key(b.chroma)) }
+    let indices: Vec<u64> = []
+    let chosen: Vec<f64> = []
+    for i in 0..count {
+        indices.push(pairs[i].at)
+        chosen.push(pairs[i].chroma)
+    }
+    let median = median_of(chosen)
+    if median > cap { return .None }
+    .Some(Band { indices, median_chroma: median })
+}
+
+priv fn band_stops(blocks: [Block], indices: [u64]) -> [f64; 3] {
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let v: Vec<f64> = []
+        for i in indices { v.push(blocks[i].stops[c]) }
+        out[c] = median_of(v)
+    }
+    out
+}
+
+/// The band's median density in `channel` and median distance from the axis.
+priv struct DensityError {
+    density: f64
+    error: f64
+}
+
+priv fn band_error(blocks: [Block], indices: [u64], axis: spektra.negative.NeutralAxis, channel: u64) -> DensityError {
+    let ds: Vec<f64> = []
+    let errors: Vec<f64> = []
+    for i in indices {
+        let b = blocks[i]
+        let ideal = axis.density([b.stops[1], b.stops[1], b.stops[1]])[channel]
+        ds.push(b.cmy[channel])
+        errors.push(ideal - b.cmy[channel])
+    }
+    DensityError { density: median_of(ds), error: median_of(errors) }
+}
+
+/// How much of the correction `a u + b u²` keeps the curve's slope usable.
+priv fn max_safe_scale(a: f64, b: f64, d_mid: f64, u_lo: f64, u_hi: f64) -> f64 {
+    let d_lo = spektra.calib.libm.fmax(d_mid + u_lo, 1e-4)
+    let k_lo = a + 2.0 * b * u_lo
+    let k_hi = a + 2.0 * b * u_hi
+    let k_m0 = 2.0 * (a * u_lo + b * u_lo * u_lo) / d_lo - k_lo
+    let alpha = 1.0
+    for k in [k_lo, k_hi] {
+        if !std.f64.is_finite(k) { return 0.0 }
+        if k < -1e-9 {
+            alpha = spektra.calib.libm.fmin(alpha, (1.0 - CAST_MIN_SLOPE) / (-k))
+        } else if k > 1e-9 {
+            alpha = spektra.calib.libm.fmin(alpha, (CAST_MAX_SLOPE - 1.0) / k)
+        }
+    }
+    if !std.f64.is_finite(k_m0) { return 0.0 }
+    if k_m0 < -1e-9 {
+        alpha = spektra.calib.libm.fmin(alpha, (1.0 - 0.35) / (-k_m0))
+    } else if k_m0 > 1e-9 {
+        alpha = spektra.calib.libm.fmin(alpha, (2.50 - 1.0) / k_m0)
+    }
+    spektra.calib.libm.clamp(alpha, 0.0, 1.0)
+}
+
+priv struct ChannelFit {
+    channel: spektra.convert.CastChannel
+    baseline: f64
+}
+
+priv fn fit_channel(blocks: [Block], sh: Band, mid: Band, hl: Option<Band>, axis: spektra.negative.NeutralAxis, c: u64) -> Option<ChannelFit> {
+    let m = band_error(blocks, mid.indices, axis, c)
+    let d_mid = m.density
+    if !(d_mid > 0.08) || !std.f64.is_finite(d_mid) { return .None }
+    let low = band_error(blocks, sh.indices, axis, c)
+    let u_sh = low.density - d_mid
+    if !(u_sh <= -0.05) { return .None }
+    let err_sh = spektra.calib.libm.clamp(low.error - m.error, -CAST_MAX_RESIDUAL, CAST_MAX_RESIDUAL)
+    // The highlights, if their band says anything.
+    let has_hl = false
+    let u_hl = 0.0
+    let err_hl = 0.0
+    if hl is .Some(sel) {
+        let high = band_error(blocks, sel.indices, axis, c)
+        let u = high.density - d_mid
+        if u >= 0.05 {
+            has_hl = true
+            u_hl = u
+            err_hl = spektra.calib.libm.clamp(high.error - m.error, -CAST_MAX_RESIDUAL, CAST_MAX_RESIDUAL)
+        }
+    }
+    let u_lo = spektra.calib.libm.fmin(spektra.calib.libm.fmax(u_sh, 0.05 - d_mid), -0.05)
+    let a = 0.0
+    let b = 0.0
+    let u_hi = 0.0
+    if has_hl {
+        let det = u_sh * u_hl * (u_hl - u_sh)
+        u_hi = spektra.calib.libm.fmax(u_hl, 0.05)
+        if u_sh <= -0.09 && u_hl >= 0.09 && std.f64.abs(det) > 1e-9 {
+            let b_raw = (err_hl * u_sh - err_sh * u_hl) / det
+            b = spektra.calib.libm.clamp(b_raw, -0.65, 0.65)
+            a = if std.f64.abs(b - b_raw) < 1e-12 {
+                (err_sh * u_hl * u_hl - err_hl * u_sh * u_sh) / det
+            } else {
+                (u_sh * (err_sh - b * u_sh * u_sh) + u_hl * (err_hl - b * u_hl * u_hl)) / (u_sh * u_sh + u_hl * u_hl)
+            }
+        } else {
+            a = (err_hl - err_sh) / (u_hl - u_sh)
+        }
+    } else {
+        a = err_sh / u_sh
+        u_hi = spektra.calib.libm.fmax(-u_lo, 0.15)
+    }
+    let alpha = max_safe_scale(a, b, d_mid, u_lo, u_hi)
+    if b != 0.0 && alpha < 0.5 {
+        let linear = if has_hl { (err_hl - err_sh) / (u_hl - u_sh) } else { err_sh / u_sh }
+        let b_half = 0.5 * b
+        let alpha_half = max_safe_scale(a, b_half, d_mid, u_lo, u_hi)
+        if alpha_half >= 0.5 {
+            b = b_half
+            alpha = alpha_half
+        } else {
+            a = linear
+            b = 0.0
+            alpha = max_safe_scale(a, b, d_mid, u_lo, u_hi)
+        }
+    }
+    a *= alpha
+    b *= alpha
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) { return .None }
+    .Some(ChannelFit { channel: spektra.convert.CastChannel { d_mid, a, b, u_lo, u_hi }, baseline: -u_sh })
+}
+
+priv fn cast_blocks(a: Reading, bounds: PictureBounds) -> Vec<Block> {
+    let w = a.density.w
+    let xs = span(bounds.left, bounds.right, w)
+    let ys = span(bounds.top, bounds.bottom, a.density.h)
+    let pw = xs.to - xs.from
+    let ph = ys.to - ys.from
+    let block = std.num.max(std.num.max(pw, ph) / CAST_GRID_LONG, 1)
+    let gx = (pw + block - 1) / block
+    let gy = (ph + block - 1) / block
+    let blocks: Vec<Block> = Vec.with_capacity(gx * gy)
+    for by in 0..gy {
+        let y0 = ys.from + by * block
+        let y1 = std.num.min(y0 + block, ys.to)
+        for bx in 0..gx {
+            let x0 = xs.from + bx * block
+            let x1 = std.num.min(x0 + block, xs.to)
+            let bw = x1 - x0
+            let bh = y1 - y0
+            let sx_n = std.num.min(bw, 5)
+            let sy_n = std.num.min(bh, 5)
+            let total: u64 = 0
+            let c0: Vec<f64> = []
+            let c1: Vec<f64> = []
+            let c2: Vec<f64> = []
+            for sy in 0..sy_n {
+                let py = y0 + (sy * bh) / sy_n
+                for sx in 0..sx_n {
+                    let px = x0 + (sx * bw) / sx_n
+                    let i = (py * w + px) * 3
+                    let cmy: [f64; 3] = [a.density.data[i].to_f64(), a.density.data[i + 1].to_f64(), a.density.data[i + 2].to_f64()]
+                    total += 1
+                    if picture_density(cmy, a.range) {
+                        c0.push(cmy[0])
+                        c1.push(cmy[1])
+                        c2.push(cmy[2])
+                    }
+                }
+            }
+            if c0.len() == 0 || 2 * c0.len() < total { continue }
+            let cmy: [f64; 3] = [median_of(c0), median_of(c1), median_of(c2)]
+            let stops = a.axis.stops(cmy)
+            let clipped = false
+            for c in 0..3 {
+                if stops[c] <= spektra.negative.STOPS_LO + 0.05 || stops[c] >= spektra.negative.STOPS_HI - 0.05 { clipped = true }
+            }
+            if clipped { continue }
+            let luma = 0.2126 * stops[0] + 0.7152 * stops[1] + 0.0722 * stops[2]
+            blocks.push(Block { cmy, stops, luma })
+        }
+    }
+    blocks
+}
+
+/// Slope and offset that bring red and blue onto green between two bands.
+priv struct Line {
+    slope: [f64; 3]
+    offset: [f64; 3]
+}
+
+priv fn align(sh: [f64; 3], mid: [f64; 3], lo: f64, hi: f64) -> Line {
+    let l = Line { slope: [1.0, 1.0, 1.0], offset: [0.0, 0.0, 0.0] }
+    for ch in [0u64, 2u64] {
+        let du = mid[ch] - sh[ch]
+        let s = if std.f64.abs(du) >= 0.35 { spektra.calib.libm.clamp((mid[1] - sh[1]) / du, lo, hi) } else { 1.0 }
+        l.slope[ch] = s
+        l.offset[ch] = mid[1] - s * mid[ch]
+    }
+    l
+}
+
+priv fn aligned_chroma(l: Line, b: Block) -> f64 {
+    rms_chroma(l.slope[0] * b.stops[0] + l.offset[0], b.stops[1], l.slope[2] * b.stops[2] + l.offset[2])
+}
+
+priv fn residual_chroma(l: Line, blocks: [Block], indices: [u64]) -> f64 {
+    let v: Vec<f64> = []
+    for i in indices { v.push(aligned_chroma(l, blocks[i])) }
+    median_of(v)
+}
+
+/// `measure_cast`: the frame's shadow cast, `CastFit.none()` when the frame
+/// shows too little grey to say.
+pub fn Reading.cast(a: Reading, bounds: PictureBounds) -> spektra.convert.CastFit {
+    let none = spektra.convert.CastFit.none()
+    let blocks = cast_blocks(a, bounds)
+    if blocks.len() < 48 { return none }
+    let lumas: Vec<f64> = []
+    for b in blocks { lumas.push(b.luma) }
+    let p2 = quantile(lumas, 0.02)
+    let p98 = quantile(lumas, 0.98)
+    let width = p98 - p2
+    if !(width >= 0.8) { return none }
+    let u: Vec<f64> = []
+    let chroma1: Vec<f64> = []
+    for b in blocks {
+        u.push((b.luma - p2) / width)
+        chroma1.push(rms_chroma(b.stops[0], b.stops[1], b.stops[2]))
+    }
+    let .Some(sh1) = select_band(u, chroma1, 0.10, 0.30, CAST_PASS1_CHROMA_CAP) else { return none }
+    let .Some(mid1) = select_band(u, chroma1, 0.40, 0.60, CAST_PASS1_CHROMA_CAP) else { return none }
+    let first = align(band_stops(blocks, sh1.indices), band_stops(blocks, mid1.indices), 0.70, 1.45)
+    let chroma2: Vec<f64> = []
+    for b in blocks { chroma2.push(aligned_chroma(first, b)) }
+    let .Some(sh2) = select_band(u, chroma2, 0.10, 0.30, CAST_PASS2_CHROMA_CAP) else { return none }
+    let .Some(mid2) = select_band(u, chroma2, 0.40, 0.60, CAST_PASS2_CHROMA_CAP) else { return none }
+    let hl2 = select_band(u, chroma2, 0.70, 0.90, CAST_PASS2_CHROMA_CAP)
+    let second = align(band_stops(blocks, sh2.indices), band_stops(blocks, mid2.indices), 0.60, 1.65)
+    let worst = spektra.calib.libm.fmax(residual_chroma(second, blocks, sh2.indices), residual_chroma(second, blocks, mid2.indices))
+    let tight = spektra.calib.libm.clamp(1.0 - spektra.calib.libm.fmax(worst - 0.06, 0.0) / (CAST_PASS2_CHROMA_CAP - 0.06), 0.0, 1.0)
+    let min_n = std.num.min(sh2.indices.len(), mid2.indices.len()).to_f64()
+    let support = min_n / (min_n + 12.0)
+    let min_c1 = spektra.calib.libm.fmin(sh1.median_chroma, mid1.median_chroma)
+    let sanity = 1.0 - 0.50 * spektra.calib.libm.clamp((min_c1 - 0.70) / 0.45, 0.0, 1.0)
+    let spread = 0.0
+    for c in [0u64, 2u64] {
+        let e_sh = band_error(blocks, sh2.indices, a.axis, c).error
+        let e_mid = band_error(blocks, mid2.indices, a.axis, c).error
+        spread = spektra.calib.libm.fmax(spread, std.f64.abs(e_mid - e_sh))
+    }
+    let agree = 1.0 - spektra.calib.libm.clamp((spread - 0.25) / 0.30, 0.0, 1.0)
+    let highlights: f64 = if hl2 is .Some(sel) {
+        let n = sel.indices.len().to_f64()
+        0.75 + 0.25 * (n / (n + 8.0))
+    } else {
+        0.75
+    }
+    let .Some(red) = fit_channel(blocks, sh2, mid2, hl2, a.axis, 0) else { return none }
+    let .Some(blue) = fit_channel(blocks, sh2, mid2, hl2, a.axis, 2) else { return none }
+    let baseline = spektra.calib.libm.clamp((spektra.calib.libm.fmin(red.baseline, blue.baseline) - 0.04) / 0.06, 0.0, 1.0)
+    let confidence = spektra.calib.libm.clamp(tight * support * sanity * agree * baseline * highlights, 0.0, 1.0)
+    if !(confidence > 1e-4) { return none }
+    spektra.convert.CastFit { confidence, r: red.channel, b: blue.channel }
+}

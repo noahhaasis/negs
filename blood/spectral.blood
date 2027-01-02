@@ -1,0 +1,307 @@
+/// The 81-wavelength integration behind printing and scanning: per pixel,
+/// `Σ_wl 10^(-(density·channel_density + base)) · illuminant · projection`.
+///
+/// Rust stores a `pixels × 81` table and runs two `dgemm`s and `vvpow` over
+/// it. Here nothing is stored: sixteen pixels run side by side in SIMD lanes,
+/// and base density and illuminant are folded into one weight per wavelength
+/// and output channel (`10^-base · illuminant · projection`).
+namespace spektra.spectral
+
+
+const EXP_SHIFT: f64 = 6755399441055744.0
+const LOG2_10: f64 = 3.321928094887362
+/// The largest power of two the kernel forms; beyond it the literal path runs.
+const EXP_LIMIT: f64 = 1000.0
+
+/// `2^x` for `|x| <= 1000`, to about 1 ulp. `x = k + r` with `|r| <= 1/2`
+/// (the split is exact), a degree-11 fit of `2^r`, `k` added to the exponent.
+@inline(always) @overflow(wrap)
+pub fn exp2_near(x: f64) -> f64 {
+    let shifted = x + EXP_SHIFT
+    let r = x - (shifted - EXP_SHIFT)
+    let p = std.f64.fma(r, 4.4558179083360645e-10, 7.074194297288521e-9)
+    p = std.f64.fma(p, r, 1.0178057087733941e-7)
+    p = std.f64.fma(p, r, 0.0000013215432535912375)
+    p = std.f64.fma(p, r, 0.000015252733841556773)
+    p = std.f64.fma(p, r, 0.00015403530463724353)
+    p = std.f64.fma(p, r, 0.001333355814640647)
+    p = std.f64.fma(p, r, 0.009618129107587256)
+    p = std.f64.fma(p, r, 0.05550410866482163)
+    p = std.f64.fma(p, r, 0.24022650695910158)
+    p = std.f64.fma(p, r, 0.6931471805599453)
+    p = std.f64.fma(p, r, 1.0)
+    std.f64.from_bits(p.to_bits() + (shifted.to_bits() << 52))
+}
+
+/// One integration's per-wavelength constants.
+pub struct Spectral {
+    n_wl: u64
+    /// Six per wavelength: `-log2(10) · channel_density` (3) and the weights (3).
+    coef: Vec<f64>
+    /// The fast kernel's largest `|density|`; negative: always the literal path.
+    limit: f64
+    /// What the literal path reads, three per wavelength where there are three.
+    cd: Vec<f64>
+    base: Vec<f64>
+    illuminant: Vec<f64>
+    proj: Vec<f64>
+}
+
+/// `channel_density` and `proj` hold three values per wavelength. `n_wl` is
+/// the shortest of the inputs' wavelength counts, at most 81; a `base_density`
+/// shorter than that is ignored, as in Rust.
+pub fn Spectral.new(channel_density: [f64], base_density: [f64], illuminant: [f64], proj: [f64]) -> Spectral needs { spektra.Cpu } {
+    let n_wl = std.num.min(std.num.min(channel_density.len() / 3, illuminant.len()), std.num.min(proj.len() / 3, 81))
+    let has_base = base_density.len() > 0 && base_density.len() >= n_wl
+    let coef: Vec<f64> = Vec.filled(n_wl * 6, 0.0)
+    let base: Vec<f64> = []
+    if has_base {
+        for w in 0..n_wl { base.push(base_density[w]) }
+    }
+    let widest = 0.0
+    let literal = false
+    for w in 0..n_wl {
+        let c0 = channel_density[w * 3]
+        let c1 = channel_density[w * 3 + 1]
+        let c2 = channel_density[w * 3 + 2]
+        let b = if has_base { base_density[w] } else { 0.0 }
+        let il = illuminant[w]
+        // A NaN here makes Rust's light NaN, which it turns into 0 for every
+        // pixel: the wavelength then keeps zero coefficients.
+        if std.f64.is_nan(c0) || std.f64.is_nan(c1) || std.f64.is_nan(c2) || std.f64.is_nan(b) || std.f64.is_nan(il) { continue }
+        let t = spektra.Libm.pow(10.0, -b) * il
+        coef[w * 6] = -(c0 * LOG2_10)
+        coef[w * 6 + 1] = -(c1 * LOG2_10)
+        coef[w * 6 + 2] = -(c2 * LOG2_10)
+        for k in 0..3 {
+            coef[w * 6 + 3 + k] = t * proj[w * 3 + k]
+            if !std.f64.is_finite(coef[w * 6 + 3 + k]) { literal = true }
+        }
+        let span = std.f64.abs(coef[w * 6]) + std.f64.abs(coef[w * 6 + 1]) + std.f64.abs(coef[w * 6 + 2])
+        if !std.f64.is_finite(span) { literal = true }
+        widest = std.f64.max(widest, span)
+    }
+    let limit = if literal {
+        -1.0
+    } else if widest > 1e-290 {
+        EXP_LIMIT / widest
+    } else {
+        1e290
+    }
+    let il: Vec<f64> = []
+    for w in 0..n_wl { il.push(illuminant[w]) }
+    Spectral {
+        n_wl,
+        coef,
+        limit,
+        cd: channel_density[0..n_wl * 3].to_vec(),
+        base,
+        illuminant: il,
+        proj: proj[0..n_wl * 3].to_vec(),
+    }
+}
+
+/// Sixteen pixels' three densities, or three integrals, channel by channel.
+@derive(Copy)
+pub struct Block {
+    a: [f64; 16]
+    b: [f64; 16]
+    c: [f64; 16]
+}
+
+pub fn Block.zero() -> Block { Block { a: [0.0; 16], b: [0.0; 16], c: [0.0; 16] } }
+
+/// Up to sixteen interleaved pixels; the lanes past the last one stay 0.
+@inline(always)
+pub fn Block.load(px: [f32]) -> Block {
+    let d = Block.zero()
+    let n = std.num.min(px.len() / 3, 16)
+    for i in 0..n {
+        d.a[i] = px[i * 3].to_f64()
+        d.b[i] = px[i * 3 + 1].to_f64()
+        d.c[i] = px[i * 3 + 2].to_f64()
+    }
+    d
+}
+
+/// Room for `integrate`'s intermediate, one per task.
+pub fn Spectral.scratch(s: Spectral) -> Vec<f64> { Vec.filled(s.n_wl * 16, 0.0) }
+
+/// The three integrals of sixteen pixels. `t` comes from `scratch`.
+@inline
+pub fn Spectral.integrate(s: Spectral, d: Block, mut t: [f64]) -> Block needs { spektra.Cpu } {
+    let fits = true
+    let limit = s.limit
+    for i in 0..16 {
+        // NaN fails each comparison.
+        fits = fits && std.f64.abs(d.a[i]) <= limit && std.f64.abs(d.b[i]) <= limit && std.f64.abs(d.c[i]) <= limit
+    }
+    if fits { integrate_fast(s.coef, d, mut t) } else { integrate_literal(s, d) }
+}
+
+/// First `2^(-density · channel_density · log2 10)` for every wavelength and
+/// pixel, then the three weighted sums. Two loops because one that does both
+/// runs out of vector registers.
+priv fn integrate_fast(coef: [f64], d: Block, mut t: [f64]) -> Block {
+    let n = coef.len() / 6
+    for w in 0..n {
+        let k0 = coef[w * 6]
+        let k1 = coef[w * 6 + 1]
+        let k2 = coef[w * 6 + 2]
+        for i in 0..16 {
+            t[w * 16 + i] = exp2_near(std.f64.fma(d.c[i], k2, std.f64.fma(d.b[i], k1, d.a[i] * k0)))
+        }
+    }
+    let out = Block.zero()
+    for h in 0..2 {
+        let x0 = std.simd.f64x4.splat(0.0)
+        let x1 = std.simd.f64x4.splat(0.0)
+        let y0 = std.simd.f64x4.splat(0.0)
+        let y1 = std.simd.f64x4.splat(0.0)
+        let z0 = std.simd.f64x4.splat(0.0)
+        let z1 = std.simd.f64x4.splat(0.0)
+        for w in 0..n {
+            let wx = std.simd.f64x4.splat(coef[w * 6 + 3])
+            let wy = std.simd.f64x4.splat(coef[w * 6 + 4])
+            let wz = std.simd.f64x4.splat(coef[w * 6 + 5])
+            let at = w * 16 + h * 8
+            let v0 = std.simd.f64x4.load_slice(t, at)
+            let v1 = std.simd.f64x4.load_slice(t, at + 4)
+            x0 = std.simd.f64x4.fma(v0, wx, x0)
+            x1 = std.simd.f64x4.fma(v1, wx, x1)
+            y0 = std.simd.f64x4.fma(v0, wy, y0)
+            y1 = std.simd.f64x4.fma(v1, wy, y1)
+            z0 = std.simd.f64x4.fma(v0, wz, z0)
+            z1 = std.simd.f64x4.fma(v1, wz, z1)
+        }
+        std.simd.f64x4.store_slice(x0, mut out.a, h * 8)
+        std.simd.f64x4.store_slice(x1, mut out.a, h * 8 + 4)
+        std.simd.f64x4.store_slice(y0, mut out.b, h * 8)
+        std.simd.f64x4.store_slice(y1, mut out.b, h * 8 + 4)
+        std.simd.f64x4.store_slice(z0, mut out.c, h * 8)
+        std.simd.f64x4.store_slice(z1, mut out.c, h * 8 + 4)
+    }
+    out
+}
+
+/// Rust's arithmetic wavelength by wavelength, for pixels the fast kernel
+/// doesn't take (NaN, infinite, or far out of range).
+@cold
+priv fn integrate_literal(s: Spectral, d: Block) -> Block needs { spektra.Cpu } {
+    let out = Block.zero()
+    let has_base = s.base.len() > 0
+    for i in 0..16 {
+        let x = 0.0
+        let y = 0.0
+        let z = 0.0
+        for w in 0..s.n_wl {
+            let v = d.a[i] * s.cd[w * 3] + d.b[i] * s.cd[w * 3 + 1] + d.c[i] * s.cd[w * 3 + 2]
+            let e = if has_base { -(v + s.base[w]) } else { -v }
+            let light = spektra.Libm.pow(10.0, e) * s.illuminant[w]
+            let t = if std.f64.is_nan(light) { 0.0 } else { light }
+            x += t * s.proj[w * 3]
+            y += t * s.proj[w * 3 + 1]
+            z += t * s.proj[w * 3 + 2]
+        }
+        out.a[i] = x
+        out.b[i] = y
+        out.c[i] = z
+    }
+    out
+}
+
+/// The `steps × steps² × 3` cmy grid a LUT is evaluated on (Rust's
+/// `build_lut_grid`), narrowed to `f32` like any image.
+pub fn lut_grid(steps: u64, lo: [f64; 3], hi: [f64; 3]) -> spektra.Image {
+    let img = spektra.Image.new(steps, steps * steps)
+    let inv = (steps - 1).to_f64()
+    for i in 0..steps {
+        let r = lo[0] + (hi[0] - lo[0]) * i.to_f64() / inv
+        for j in 0..steps {
+            let g = lo[1] + (hi[1] - lo[1]) * j.to_f64() / inv
+            for k in 0..steps {
+                let b = lo[2] + (hi[2] - lo[2]) * k.to_f64() / inv
+                let at = ((i * steps + j) * steps + k) * 3
+                img.data[at] = r.to_f32()
+                img.data[at + 1] = g.to_f32()
+                img.data[at + 2] = b.to_f32()
+            }
+        }
+    }
+    img
+}
+
+/// A `steps³ × 3` table over a box of cmy values, interpolated tetrahedrally
+/// (`tetra3d.rs`).
+pub struct Lut {
+    steps: u64
+    lo: [f64; 3]
+    /// LUT cells per unit of density.
+    inv: [f64; 3]
+    table: Vec<f64>
+}
+
+pub fn Lut.of(steps: u64, lo: [f64; 3], hi: [f64; 3], move table: Vec<f64>) -> Lut {
+    assert steps >= 2
+    assert table.len() == steps * steps * steps * 3
+    let scale = (steps - 1).to_f64()
+    let inv: [f64; 3] = [scale / (hi[0] - lo[0]), scale / (hi[1] - lo[1]), scale / (hi[2] - lo[2])]
+    Lut { steps, lo, inv, table }
+}
+
+/// Base index and fraction of a LUT coordinate, clamped; NaN gives `(0, NaN)`.
+@inline
+priv fn base_fraction(coord: f64, size: u64) -> (u64, f64) {
+    let upper = (size - 1).to_f64()
+    let c = if coord <= 0.0 { 0.0 } else if coord >= upper { upper } else { coord }
+    if c >= upper { return (size - 2, 1.0) }
+    let base = if c == c { std.f64.floor(c).to_u64() } else { 0u64 }
+    (base, c - base.to_f64())
+}
+
+/// The table at the densities `(c, m, y)`.
+@inline
+pub fn Lut.at(lut: Lut, c: f64, m: f64, y: f64) -> [f64; 3] {
+    let size = lut.steps
+    let (i, fr) = base_fraction((c - lut.lo[0]) * lut.inv[0], size)
+    let (j, fg) = base_fraction((m - lut.lo[1]) * lut.inv[1], size)
+    let (k, fb) = base_fraction((y - lut.lo[2]) * lut.inv[2], size)
+    let t: [f64] = lut.table
+    let di = size * size * 3
+    let dj = size * 3
+    let c000 = ((i * size + j) * size + k) * 3
+    let c111 = c000 + di + dj + 3
+    let out: [f64; 3] = [0.0; 3]
+    for ch in 0..3 {
+        let v000 = t[c000 + ch]
+        let v111 = t[c111 + ch]
+        out[ch] = if fr > fg {
+            if fg > fb {
+                let v100 = t[c000 + di + ch]
+                let v110 = t[c000 + di + dj + ch]
+                v000 + fr * (v100 - v000) + fg * (v110 - v100) + fb * (v111 - v110)
+            } else if fr > fb {
+                let v100 = t[c000 + di + ch]
+                let v101 = t[c000 + di + 3 + ch]
+                v000 + fr * (v100 - v000) + fb * (v101 - v100) + fg * (v111 - v101)
+            } else {
+                let v001 = t[c000 + 3 + ch]
+                let v101 = t[c000 + di + 3 + ch]
+                v000 + fb * (v001 - v000) + fr * (v101 - v001) + fg * (v111 - v101)
+            }
+        } else if fb > fg {
+            let v001 = t[c000 + 3 + ch]
+            let v011 = t[c000 + dj + 3 + ch]
+            v000 + fb * (v001 - v000) + fg * (v011 - v001) + fr * (v111 - v011)
+        } else if fb > fr {
+            let v010 = t[c000 + dj + ch]
+            let v011 = t[c000 + dj + 3 + ch]
+            v000 + fg * (v010 - v000) + fb * (v011 - v010) + fr * (v111 - v011)
+        } else {
+            let v010 = t[c000 + dj + ch]
+            let v110 = t[c000 + di + dj + ch]
+            v000 + fg * (v010 - v000) + fr * (v110 - v010) + fb * (v111 - v110)
+        }
+    }
+    out
+}

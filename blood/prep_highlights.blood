@@ -1,0 +1,350 @@
+/// Highlights (`prep/highlights.rs`): a shoulder or a lift in stops above mid
+/// grey, read off a bilateral grid of the frame's brightness and applied as
+/// one gain on all three channels. All of the grid in `f64` as in Rust.
+namespace spektra.prep.highlights
+
+const MID_GREY: f64 = 0.184
+const FLOOR: f32 = -12.0f32
+const CEILING: f32 = 24.0f32
+const RANGE_STEP: f32 = 0.25f32
+/// Brightness steps: `((CEILING - FLOOR) / RANGE_STEP) as usize + 2`.
+pub const BINS: u64 = 146
+const CELLS_ACROSS: f64 = 64.0
+const PRIOR: f64 = 0.01
+const PRIOR_HOLD: f64 = 0.001
+const RISE_FLOOR: f64 = 0.5
+const KNEE: f64 = 0.0
+const SOFTNESS: f64 = 1.0
+
+/// The curve of one non-zero Highlights value.
+@derive(Copy)
+pub enum Shoulder {
+    Compress(f64)
+    Lift(f64)
+}
+
+pub fn Shoulder.of(highlights: f32) -> Option<Shoulder> {
+    if highlights < 0.0f32 {
+        .Some(.Compress(0.85 * spektra.calib.libm.fmin((-highlights).to_f64() / 180.0, 1.0)))
+    } else if highlights > 0.0f32 {
+        .Some(.Lift(1.5 * spektra.calib.libm.fmin(highlights.to_f64() / 100.0, 1.0)))
+    } else {
+        .None
+    }
+}
+
+priv fn Shoulder.least_slope(s: Shoulder) -> f64 {
+    match s {
+        .Compress(c) => 1.0 - c,
+        .Lift(_) => 1.0,
+    }
+}
+
+/// The stops to add to a region reading `g` stops over mid grey.
+priv fn Shoulder.stops(s: Shoulder, g: f64) -> f64 needs { spektra.Cpu } {
+    let u = g - KNEE
+    if u <= 0.0 { return 0.0 }
+    let t = u / SOFTNESS
+    match s {
+        .Compress(c) => {
+            let ramp = u + SOFTNESS * spektra.calib.libm.Am.expm1(-t)
+            -c * ramp
+        },
+        .Lift(lift) => {
+            let e = spektra.Libm.exp(-t)
+            lift * (-spektra.calib.libm.Am.expm1(-t) - t * e)
+        },
+    }
+}
+
+/// Converts input RGB to Rec. 709 to read a pixel's brightness.
+@derive(Copy)
+pub struct Reader {
+    to709: [f64; 9]
+    same: bool
+}
+
+/// `log2` of the Rec. 709 RGB power norm in stops over mid grey, floored; NaN
+/// for a non-finite pixel.
+@inline
+pub fn Reader.reading(r: Reader, r0: f32, g0: f32, b0: f32) -> f32 needs { spektra.Cpu } {
+    if !spektra.prep.libm.finite(r0) || !spektra.prep.libm.finite(g0) || !spektra.prep.libm.finite(b0) { return std.f32.NAN }
+    let x = r0.to_f64()
+    let y = g0.to_f64()
+    let z = b0.to_f64()
+    let m = r.to709
+    if !r.same {
+        let nx = m[0] * x + m[1] * y + m[2] * z
+        let ny = m[3] * x + m[4] * y + m[5] * z
+        let nz = m[6] * x + m[7] * y + m[8] * z
+        x = nx
+        y = ny
+        z = nz
+    }
+    let red = spektra.calib.libm.fmax(x, 0.0)
+    let green = spektra.calib.libm.fmax(y, 0.0)
+    let blue = spektra.calib.libm.fmax(z, 0.0)
+    let top = spektra.calib.libm.fmax(spektra.calib.libm.fmax(red, green), blue)
+    if !(top > 0.0) { return FLOOR }
+    let norm = if top > 1e100 || top < 1e-100 {
+        let rn = red / top
+        let gn = green / top
+        let bn = blue / top
+        top * (rn * rn * rn + gn * gn * gn + bn * bn * bn) / (rn * rn + gn * gn + bn * bn)
+    } else {
+        (red * red * red + green * green * green + blue * blue * blue) / (red * red + green * green + blue * blue)
+    }
+    spektra.prep.libm.fmax(spektra.calib.libm.Am.log2(norm / MID_GREY).to_f32(), FLOOR)
+}
+
+/// Cells across and down, and cells per pixel.
+@derive(Copy)
+pub struct Grid {
+    gw: u64
+    gh: u64
+    per_pixel: f64
+}
+
+priv fn cells_of(n: u64, per_pixel: f64) -> u64 {
+    std.num.max(std.f64.ceil(n.to_f64() * per_pixel).to_u64(), 1u64)
+}
+
+pub fn Grid.of(w: u64, h: u64) -> Grid {
+    let per_pixel = CELLS_ACROSS / std.num.max(w, h).to_f64()
+    Grid { gw: cells_of(w, per_pixel), gh: cells_of(h, per_pixel), per_pixel }
+}
+
+/// A pixel's cell along one axis.
+@inline
+priv fn cell(i: u64, per_pixel: f64, cells: u64) -> u64 {
+    std.num.min(((i.to_f64() + 0.5) * per_pixel).to_u64(), cells - 1)
+}
+
+/// A reading's place along the brightness axis; NaN stays.
+@inline
+priv fn bin(reading: f32) -> f32 {
+    (spektra.prep.libm.clamp(reading, FLOOR, CEILING) - FLOOR) / RANGE_STEP
+}
+
+/// One row of readings into its cells: `[sum, weight]` per cell and step.
+priv fn add_row(mut cells: [[f64; 2]], readings: [f32], per_pixel: f64, gw: u64) {
+    for x in 0..readings.len() {
+        let r0 = readings[x]
+        let r = if spektra.prep.libm.finite(r0) { spektra.prep.libm.clamp(r0, FLOOR, CEILING) } else { r0 }
+        let at = bin(r)
+        let lo = spektra.prep.libm.index_of(at)
+        let t = (at - lo.to_f32()).to_f64()
+        let i = cell(x, per_pixel, gw) * BINS + lo
+        let a = cells[i]
+        cells[i] = [a[0] + (1.0 - t) * r.to_f64(), a[1] + (1.0 - t)]
+        let b = cells[i + 1]
+        cells[i + 1] = [b[0] + t * r.to_f64(), b[1] + t]
+    }
+}
+
+/// The bilateral grid of a frame's readings.
+pub fn gather(readings: [f32], w: u64, h: u64) -> Vec<[f64; 2]> needs { spektra.Cpu } {
+    let g = Grid.of(w, h)
+    let sums: Vec<[f64; 2]> = Vec.filled(g.gw * g.gh * BINS, [0.0, 0.0])
+    let per = g.per_pixel
+    let gw = g.gw
+    let gh = g.gh
+    std.tasks.par_for_chunks_mut(mut sums, g.gw * BINS) { gy, mut cells =>
+        for y in 0..h {
+            if cell(y, per, gh) == gy { add_row(mut cells, readings[y * w..(y + 1) * w], per, gw) }
+        }
+    }
+    sums
+}
+
+/// One pass of `[1 4 6 4 1]/16` along an axis of `len` cells `stride` apart.
+priv fn blur_run(src: [[f64; 2]], from: u64, mut out: [[f64; 2]], stride: u64, len: u64) {
+    for k in 0..out.len() {
+        let i = from + k
+        let pos = (i / stride) % len
+        let sum0 = 0.0
+        let sum1 = 0.0
+        if pos >= 2 && pos + 2 < len {
+            let m2 = src[i - 2 * stride]
+            let m1 = src[i - stride]
+            let c = src[i]
+            let p1 = src[i + stride]
+            let p2 = src[i + 2 * stride]
+            sum0 = 0.0 + 0.0625 * m2[0] + 0.25 * m1[0] + 0.375 * c[0] + 0.25 * p1[0] + 0.0625 * p2[0]
+            sum1 = 0.0 + 0.0625 * m2[1] + 0.25 * m1[1] + 0.375 * c[1] + 0.25 * p1[1] + 0.0625 * p2[1]
+        } else {
+            let taps: [f64; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+            for t in 0u64..5u64 {
+                if pos + t >= 2 && pos + t - 2 < len {
+                    let v = src[i + t * stride - 2 * stride]
+                    sum0 += taps[t] * v[0]
+                    sum1 += taps[t] * v[1]
+                }
+            }
+        }
+        out[k] = [sum0, sum1]
+    }
+}
+
+priv const RUN: u64 = 4096
+
+priv fn blur(src: [[f64; 2]], stride: u64, len: u64) -> Vec<[f64; 2]> needs { spektra.Cpu } {
+    let out: Vec<[f64; 2]> = Vec.filled(src.len(), [0.0, 0.0])
+    std.tasks.par_for_chunks_mut(mut out, RUN) { n, mut d => blur_run(src, n * RUN, mut d, stride, len) }
+    out
+}
+
+/// The shoulder worked out at each node of the blurred grid.
+pub struct Guide {
+    grid: Grid
+    stops: Vec<f32>
+}
+
+/// The nearest non-decreasing sequence to `values`, weighted by `weights`
+/// (pool adjacent violators), in place.
+priv fn rising(mut values: [f64], weights: [f64]) {
+    let mean: [f64; 146] = [0.0; 146]
+    let weight: [f64; 146] = [0.0; 146]
+    let count: [u64; 146] = [0; 146]
+    let n: u64 = 0
+    for i in 0..values.len() {
+        mean[n] = values[i]
+        weight[n] = weights[i]
+        count[n] = 1
+        n += 1
+        while n > 1 && mean[n - 2] > mean[n - 1] {
+            let v1 = mean[n - 1]
+            let w1 = weight[n - 1]
+            let v0 = mean[n - 2]
+            let w0 = weight[n - 2]
+            mean[n - 2] = (v0 * w0 + v1 * w1) / (w0 + w1)
+            weight[n - 2] = w0 + w1
+            count[n - 2] = count[n - 2] + count[n - 1]
+            n -= 1
+        }
+    }
+    let at: u64 = 0
+    for b in 0..n {
+        for _ in 0..count[b] {
+            values[at] = mean[b]
+            at += 1
+        }
+    }
+}
+
+/// The reading at brightness step `k`.
+priv fn node_reading(k: u64) -> f64 { FLOOR.to_f64() + k.to_f64() * RANGE_STEP.to_f64() }
+
+priv fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = spektra.calib.libm.clamp((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// One place's curve from its narrow and wide columns.
+priv fn column(shoulder: Shoulder, keep: f64, per_cell: f64, narrow: [[f64; 2]], wide: [[f64; 2]], mut stops: [f32]) needs { spektra.Cpu } {
+    let values: [f64; 146] = [0.0; 146]
+    let weights: [f64; 146] = [0.0; 146]
+    for k in 0..BINS {
+        let ns = narrow[k][0]
+        let nw0 = narrow[k][1]
+        let ws = wide[k][0]
+        let ww0 = wide[k][1]
+        let r = node_reading(k)
+        let nw = nw0 * per_cell
+        let ww = ww0 * per_cell
+        let near = shoulder.stops((ns * per_cell + PRIOR * r) / (nw + PRIOR))
+        let far = shoulder.stops((ws * per_cell + PRIOR * r) / (ww + PRIOR))
+        let share = if ww > 0.0 { smoothstep(0.6, 1.2, nw / ww) } else { 0.0 }
+        values[k] = r + near + (far - near) * share - keep * r
+        weights[k] = nw + PRIOR_HOLD
+    }
+    rising(mut values[0..146], weights[0..146])
+    for k in 0..BINS {
+        let r = node_reading(k)
+        stops[k] = (values[k] + keep * r - r).to_f32()
+    }
+}
+
+priv fn all_finite(sums: [[f64; 2]]) -> bool {
+    for i in 0..sums.len() {
+        if !spektra.calib.libm.is_finite(sums[i][0]) { return false }
+    }
+    true
+}
+
+/// The guide the frame's cells make, `.None` on a non-finite input.
+pub fn guide(move cells: Vec<[f64; 2]>, w: u64, h: u64, shoulder: Shoulder) -> Option<Guide> needs { spektra.Cpu } {
+    let g = Grid.of(w, h)
+    if !all_finite(cells) { return .None }
+    let narrow = blur(cells, BINS, g.gw)
+    narrow = blur(narrow, BINS * g.gw, g.gh)
+    let wide = blur(narrow, 1, BINS)
+    for _ in 0..4 { wide = blur(wide, 1, BINS) }
+    let per_cell = g.per_pixel * g.per_pixel
+    let keep = shoulder.least_slope() * RISE_FLOOR
+    let stops: Vec<f32> = Vec.filled(narrow.len(), 0.0f32)
+    let ns: [[f64; 2]] = narrow
+    let ws: [[f64; 2]] = wide
+    std.tasks.par_for_chunks_mut(mut stops, BINS) { n, mut s =>
+        column(shoulder, keep, per_cell, ns[n * BINS..(n + 1) * BINS], ws[n * BINS..(n + 1) * BINS], mut s)
+    }
+    .Some(Guide { grid: g, stops })
+}
+
+/// The two cells around pixel `i` along an axis and the second's share.
+@derive(Copy)
+struct At {
+    lo: u64
+    hi: u64
+    t: f32
+}
+
+priv fn At.of(i: u64, per_pixel: f64, cells: u64) -> At {
+    let c = spektra.calib.libm.clamp((i.to_f64() + 0.5) * per_pixel - 0.5, 0.0, (cells - 1).to_f64())
+    let lo = c.to_u64()
+    At { lo, hi: std.num.min(lo + 1, cells - 1), t: (c - lo.to_f64()).to_f32() }
+}
+
+/// A row's gains: pixel `x` of row `y`, whose own reading is `own[x]`, times
+/// its region's gain.
+priv fn row_gains(stops: [f32], grid: Grid, x0: u64, y: u64, own: [f32], mut px: [f32]) needs { spektra.Cpu } {
+    let ya = At.of(y, grid.per_pixel, grid.gh)
+    for x in 0..own.len() {
+        let xa = At.of(x0 + x, grid.per_pixel, grid.gw)
+        let at = spektra.prep.libm.fmin(bin(own[x]), (BINS - 1).to_f32())
+        let r0 = spektra.prep.libm.index_of(at)
+        let r1 = std.num.min(r0 + 1, BINS - 1)
+        let tr = at - r0.to_f32()
+        let total = 0.0f32
+        let top = ya.lo * grid.gw
+        let bottom = ya.hi * grid.gw
+        let wy0 = 1.0f32 - ya.t
+        let wx0 = 1.0f32 - xa.t
+        let n0 = (top + xa.lo) * BINS
+        total += wy0 * wx0 * ((1.0f32 - tr) * stops[n0 + r0] + tr * stops[n0 + r1])
+        let n1 = (top + xa.hi) * BINS
+        total += wy0 * xa.t * ((1.0f32 - tr) * stops[n1 + r0] + tr * stops[n1 + r1])
+        let n2 = (bottom + xa.lo) * BINS
+        total += ya.t * wx0 * ((1.0f32 - tr) * stops[n2 + r0] + tr * stops[n2 + r1])
+        let n3 = (bottom + xa.hi) * BINS
+        total += ya.t * xa.t * ((1.0f32 - tr) * stops[n3 + r0] + tr * stops[n3 + r1])
+        let gain = spektra.calib.libm.Am.exp2(total.to_f64())
+        for c in 0..3 { px[3 * x + c] = (px[3 * x + c].to_f64() * gain).to_f32() }
+    }
+}
+
+/// Applies the guide to the whole frame from its readings; the caller checks
+/// the result for non-finite values.
+pub fn Guide.apply(g: Guide, readings: [f32], mut data: [f32], w: u64) needs { spektra.Cpu } {
+    let grid = g.grid
+    let stops: [f32] = g.stops
+    std.tasks.par_for_chunks_mut(mut data, w * 3) { y, mut row =>
+        row_gains(stops, grid, 0, y, readings[y * w..(y + 1) * w], mut row)
+    }
+}
+
+/// Applies the guide to pixels `x0..` of the frame's row `y`, from their readings.
+pub fn Guide.apply_row(g: Guide, x0: u64, y: u64, own: [f32], mut px: [f32]) needs { spektra.Cpu } {
+    let stops: [f32] = g.stops
+    row_gains(stops, g.grid, x0, y, own, mut px)
+}

@@ -1,0 +1,708 @@
+/// Heal: `spektrafilm-core/src/heal.rs`. Dust and small distractions covered
+/// with a patch from elsewhere in the photograph, its light matched by ratio
+/// to the new surroundings. All in `f64` on the `f32` pixels, as in Rust.
+namespace spektra.heal
+
+/// Blocks are this many pixels on a side.
+pub const BLOCK: u64 = 512
+/// Cells within about a twentieth of a stop of the rest always count.
+priv const TOLERANCE: f64 = 0.035
+/// Side of the squares of cells a band is looked up in.
+priv const SQUARE: f64 = 8.0
+
+pub struct Repair {
+    /// x, y pairs as fractions of the photograph.
+    points: Vec<f64>
+    radius: f64
+    /// From the repair to its source, as fractions of width and height.
+    source: [f64; 2]
+}
+
+/// The count, then per repair `radius source_x source_y n x y...`.
+pub fn parse(v: [f64]) -> Vec<Repair> {
+    let out: Vec<Repair> = []
+    if v.len() == 0 { return out }
+    let at: u64 = 1
+    for _ in 0..v[0].to_u64() {
+        let radius = v[at]
+        let source: [f64; 2] = [v[at + 1], v[at + 2]]
+        let n = v[at + 3].to_u64()
+        at += 4
+        let points: Vec<f64> = Vec.with_capacity(2 * n)
+        for i in 0..2 * n { points.push(v[at + i]) }
+        at += 2 * n
+        out.push(Repair { points, radius, source })
+    }
+    out
+}
+
+/// A repair in the pixels of a `width` × `height` photograph.
+pub struct Shape {
+    points: Vec<f64>
+    /// Whole pixels from the repair to its source.
+    ox: i64
+    oy: i64
+    /// The patch covers fully up to here from the path, ...
+    radius: f64
+    /// ... fades out to here, ...
+    outer: f64
+    /// ... and the band its light is matched in ends here.
+    rim: f64
+    cell: u64
+}
+
+pub fn Shape.new(r: Repair, width: u64, height: u64) -> Shape {
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let radius = r.radius * spektra.calib.libm.fmax(w, h)
+    let outer = radius + spektra.calib.libm.fmax(0.12 * radius, 1.0)
+    let points: Vec<f64> = Vec.with_capacity(r.points.len())
+    for i in 0..r.points.len() / 2 {
+        points.push(r.points[2 * i] * w)
+        points.push(r.points[2 * i + 1] * h)
+    }
+    Shape {
+        points,
+        ox: std.f64.round(r.source[0] * w).to_i64(),
+        oy: std.f64.round(r.source[1] * h).to_i64(),
+        radius,
+        outer,
+        rim: outer + spektra.calib.libm.fmax(0.5 * radius, 3.0),
+        cell: std.num.max(std.f64.round(radius / 4.0).to_i64(), 1).to_u64(),
+    }
+}
+
+/// x0, y0, x1, y1 in pixels, the latter two past the end.
+@derive(Copy)
+pub struct Area {
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+}
+
+/// The pixels within `reach` of the path.
+pub fn Shape.bounds(s: Shape, reach: f64, width: u64, height: u64) -> Option<Area> {
+    let inf: f64 = 1.0 / 0.0
+    let lx = inf
+    let ly = inf
+    let hx = -inf
+    let hy = -inf
+    for i in 0..s.points.len() / 2 {
+        lx = spektra.calib.libm.fmin(lx, s.points[2 * i] - reach)
+        hx = spektra.calib.libm.fmax(hx, s.points[2 * i] + reach)
+        ly = spektra.calib.libm.fmin(ly, s.points[2 * i + 1] - reach)
+        hy = spektra.calib.libm.fmax(hy, s.points[2 * i + 1] + reach)
+    }
+    let x0 = std.num.max(std.f64.floor(lx).to_i64(), 0)
+    let y0 = std.num.max(std.f64.floor(ly).to_i64(), 0)
+    let x1 = std.num.min(std.f64.ceil(hx).to_i64(), width.to_i64())
+    let y1 = std.num.min(std.f64.ceil(hy).to_i64(), height.to_i64())
+    if x0 < x1 && y0 < y1 { .Some(Area { x0: x0.to_u64(), y0: y0.to_u64(), x1: x1.to_u64(), y1: y1.to_u64() }) } else { .None }
+}
+
+/// The path's pieces that come within `reach` of a block, four values each.
+pub fn Shape.near(s: Shape, b: Area, reach: f64) -> Vec<f64> {
+    let n = s.points.len() / 2
+    let pieces = std.num.max(n, 2) - 1
+    let out: Vec<f64> = []
+    for i in 0..pieces {
+        let j = std.num.min(i + 1, n - 1)
+        let ax = s.points[2 * i]
+        let ay = s.points[2 * i + 1]
+        let bx = s.points[2 * j]
+        let by = s.points[2 * j + 1]
+        if spektra.calib.libm.fmin(ax, bx) - reach < b.x1.to_f64() && spektra.calib.libm.fmax(ax, bx) + reach > b.x0.to_f64() && spektra.calib.libm.fmin(ay, by) - reach < b.y1.to_f64() && spektra.calib.libm.fmax(ay, by) + reach > b.y0.to_f64() {
+            out.push(ax)
+            out.push(ay)
+            out.push(bx)
+            out.push(by)
+        }
+    }
+    out
+}
+
+/// How much of the patch shows at this distance from the path.
+pub fn Shape.cover(s: Shape, distance: f64) -> f64 {
+    let t = spektra.calib.libm.clamp((s.outer - distance) / (s.outer - s.radius), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The distance from a point to the nearest of the pieces.
+pub fn distance(pieces: [f64], x: f64, y: f64) -> f64 {
+    let best: f64 = 1.0 / 0.0
+    let k: u64 = 0
+    while k < pieces.len() {
+        let ax = pieces[k]
+        let ay = pieces[k + 1]
+        let dx = pieces[k + 2] - ax
+        let dy = pieces[k + 3] - ay
+        let length = dx * dx + dy * dy
+        let t = if length > 0.0 { spektra.calib.libm.clamp(((x - ax) * dx + (y - ay) * dy) / length, 0.0, 1.0) } else { 0.0 }
+        let ex = x - ax - t * dx
+        let ey = y - ay - t * dy
+        let d = ex * ex + ey * ey
+        if d < best { best = d }
+        k += 4
+    }
+    std.f64.sqrt(best)
+}
+
+/// `v` mirrored back inside `0..size`.
+pub fn mirrored(v: i64, size: u64) -> u64 {
+    let period = 2 * size.to_i64()
+    let m = v % period
+    if m < 0 { m += period }
+    if m < size.to_i64() { m.to_u64() } else { (period - 1 - m).to_u64() }
+}
+
+/// Linear sRGB to linear ProPhoto RGB.
+pub fn to_matching() -> [f64; 9] {
+    [0.52923177, 0.33015302, 0.14061521, 0.09830887, 0.87346071, 0.02823042, 0.01687275, 0.11766316, 0.86546409]
+}
+
+priv fn minor(m: [f64; 9], r: u64, c: u64) -> f64 {
+    let a = (r + 1) % 3
+    let b = (r + 2) % 3
+    let d = (c + 1) % 3
+    let e = (c + 2) % 3
+    m[3 * a + d] * m[3 * b + e] - m[3 * a + e] * m[3 * b + d]
+}
+
+pub fn inverse(m: [f64; 9]) -> [f64; 9] {
+    let det = m[0] * minor(m, 0, 0) + m[1] * minor(m, 0, 1) + m[2] * minor(m, 0, 2)
+    let out: [f64; 9] = [0.0; 9]
+    for r in 0..3u64 {
+        for c in 0..3u64 { out[3 * r + c] = minor(m, c, r) / det }
+    }
+    out
+}
+
+@inline
+pub fn mix(m: [f64; 9], p0: f64, p1: f64, p2: f64) -> (f64, f64, f64) {
+    (m[0] * p0 + m[1] * p1 + m[2] * p2, m[3] * p0 + m[4] * p1 + m[5] * p2, m[6] * p0 + m[7] * p1 + m[8] * p2)
+}
+
+priv fn div(a: u64, b: u64) -> u64 { a / b }
+
+/// The pixels a repair changed: runs of a row (row, first column, length,
+/// where its values start), and their values.
+pub struct Patch {
+    runs: Vec<u64>
+    data: Vec<f32>
+}
+
+/// Writes the patch over `tile`, the `tw` × `th` part of the photograph from
+/// `(ox, oy)`.
+pub fn Patch.write(p: Patch, mut tile: Vec<f32>, tw: u64, th: u64, ox: u64, oy: u64) {
+    let k: u64 = 0
+    while k < p.runs.len() {
+        let y = p.runs[k]
+        let x = p.runs[k + 1]
+        let len = p.runs[k + 2]
+        let at = p.runs[k + 3]
+        k += 4
+        if y < oy || y >= oy + th { continue }
+        let from = std.num.max(x, ox)
+        let to = std.num.min(x + len, ox + tw)
+        if from >= to { continue }
+        let n = (to - from) * 3
+        let src = at + (from - x) * 3
+        let dst = ((y - oy) * tw + (from - ox)) * 3
+        for i in 0..n { tile[dst + i] = p.data[src + i] }
+    }
+}
+
+/// The blocks of the photograph a repair's band touches.
+pub fn blocks(s: Shape, reach: f64, width: u64, height: u64) -> Vec<Area> {
+    let out: Vec<Area> = []
+    let .Some(a) = s.bounds(reach, width, height) else { return out }
+    for by in a.y0 / BLOCK..(a.y1 - 1) / BLOCK + 1 {
+        for bx in a.x0 / BLOCK..(a.x1 - 1) / BLOCK + 1 {
+            let block = Area {
+                x0: std.num.max(bx * BLOCK, a.x0),
+                y0: std.num.max(by * BLOCK, a.y0),
+                x1: std.num.min((bx + 1) * BLOCK, a.x1),
+                y1: std.num.min((by + 1) * BLOCK, a.y1),
+            }
+            if s.near(block, reach).len() > 0 { out.push(block) }
+        }
+    }
+    out
+}
+
+/// One row's cell sums: `here`, `there` and the count, 7 per cell of the row.
+priv fn measure_row(s: Shape, pieces: [f64], img: [f32], width: u64, height: u64, b: Area, cx0: u64, y: u64, mut sums: [f64]) {
+    let m = to_matching()
+    let sy = mirrored(y.to_i64() + s.oy, height)
+    for x in b.x0..b.x1 {
+        let d = distance(pieces, x.to_f64() + 0.5, y.to_f64() + 0.5)
+        if d < s.outer || d >= s.rim { continue }
+        let h = (y * width + x) * 3
+        let a = mix(m, img[h].to_f64(), img[h + 1].to_f64(), img[h + 2].to_f64())
+        let t = (sy * width + mirrored(x.to_i64() + s.ox, width)) * 3
+        let c = mix(m, img[t].to_f64(), img[t + 1].to_f64(), img[t + 2].to_f64())
+        if !(std.f64.is_finite(a.0) && std.f64.is_finite(a.1) && std.f64.is_finite(a.2) && std.f64.is_finite(c.0) && std.f64.is_finite(c.1) && std.f64.is_finite(c.2)) { continue }
+        let at = (x / s.cell - cx0) * 7
+        sums[at] += a.0
+        sums[at + 1] += a.1
+        sums[at + 2] += a.2
+        sums[at + 3] += c.0
+        sums[at + 4] += c.1
+        sums[at + 5] += c.2
+        sums[at + 6] += 1.0
+    }
+}
+
+/// The band's samples: x, y (in cells), three ratios and a weight each.
+priv struct Samples {
+    v: Vec<f64>
+}
+
+/// The band's cells, read from the photograph.
+priv fn measure(s: Shape, img: [f32], width: u64, height: u64) -> Samples needs { spektra.Cpu } {
+    // Per block, its non-empty cells in (y, x) order; then merged in block
+    // order, as Rust's `BTreeMap`s are.
+    let keys: Vec<u64> = []
+    let vals: Vec<f64> = []
+    let list = blocks(s, s.rim, width, height)
+    for b in list {
+        let pieces = s.near(b, s.rim)
+        let cx0 = b.x0 / s.cell
+        let across = (b.x1 - 1) / s.cell + 1 - cx0
+        let cy0 = b.y0 / s.cell
+        let down = (b.y1 - 1) / s.cell + 1 - cy0
+        // One row of cells per task, its pixel rows in order.
+        let grid: Vec<f64> = Vec.filled(across * down * 7, 0.0)
+        let pv: [f64] = pieces
+        let cell = s.cell
+        std.tasks.par_for_chunks_mut(mut grid, across * 7) { j, mut sums =>
+            let cy = cy0 + j
+            let from = std.num.max(cy * cell, b.y0)
+            let to = std.num.min((cy + 1) * cell, b.y1)
+            for y in from..to { measure_row(s, pv, img, width, height, b, cx0, y, mut sums) }
+        }
+        for j in 0..down {
+            for i in 0..across {
+                let at = (j * across + i) * 7
+                if grid[at + 6] > 0.0 {
+                    // Sorted by cell and, within a cell, by block order.
+                    keys.push(((cy0 + j) << 48) | ((cx0 + i) << 32) | (vals.len() / 7))
+                    for c in 0..7u64 { vals.push(grid[at + c]) }
+                }
+            }
+        }
+    }
+    std.Vec.sort_u64(mut keys)
+    let cells: Vec<u64> = []
+    let merged: Vec<f64> = []
+    let last = 0xffff_ffff_ffff_ffff
+    for k in keys {
+        let cell = k >> 32
+        let at = (k & 0xffff_ffff) * 7
+        if cell != last {
+            last = cell
+            cells.push(cell)
+            for c in 0..7u64 { merged.push(vals[at + c]) }
+        } else {
+            let into = merged.len() - 7
+            for c in 0..7u64 { merged[into + c] += vals[at + c] }
+        }
+    }
+    let total = 0.0
+    let count = 0.0
+    for n in 0..cells.len() {
+        let inner = 0.0
+        for c in 0..6u64 { inner += spektra.calib.libm.fmax(merged[n * 7 + c], 0.0) }
+        total += inner
+    }
+    for n in 0..cells.len() { count += merged[n * 7 + 6] }
+    let floor = spektra.calib.libm.fmax(total / (6.0 * spektra.calib.libm.fmax(count, 1.0)) * 0.01, 0.0000001)
+    let out: Vec<f64> = Vec.with_capacity(cells.len() * 6)
+    let per = (s.cell * s.cell).to_f64()
+    for n in 0..cells.len() {
+        let k = n * 7
+        let got = merged[k + 6]
+        out.push((cells[n] & 0xffff).to_f64() + 0.5)
+        out.push((cells[n] >> 16).to_f64() + 0.5)
+        for c in 0..3u64 {
+            let here = spektra.Libm.log(spektra.calib.libm.fmax(merged[k + c] / got, 0.0) + floor)
+            let there = spektra.Libm.log(spektra.calib.libm.fmax(merged[k + 3 + c] / got, 0.0) + floor)
+            out.push(here - there)
+        }
+        out.push(got / per)
+    }
+    Samples { v: out }
+}
+
+/// The samples in squares of `SQUARE` cells, for quick lookup.
+priv struct Band {
+    v: Vec<f64>
+    /// The squares' bounds, and per square where its samples start in `order`.
+    bx0: u64
+    by0: u64
+    bx1: u64
+    by1: u64
+    start: Vec<u32>
+    order: Vec<u32>
+    /// The brush's radius in cells.
+    radius: f64
+}
+
+priv fn square(v: f64) -> i64 { std.f64.floor(v / SQUARE).to_i64() }
+
+priv fn band_of(move s: Samples, radius: f64) -> Band {
+    let v = s.v
+    let n = v.len() / 6
+    let bx0: u64 = 0xffff_ffff
+    let by0: u64 = 0xffff_ffff
+    let bx1: u64 = 0
+    let by1: u64 = 0
+    for i in 0..n {
+        let kx = square(v[6 * i]).to_u64()
+        let ky = square(v[6 * i + 1]).to_u64()
+        bx0 = std.num.min(bx0, kx)
+        by0 = std.num.min(by0, ky)
+        bx1 = std.num.max(bx1, kx)
+        by1 = std.num.max(by1, ky)
+    }
+    let across = bx1 + 1 - bx0
+    let squares = across * (by1 + 1 - by0)
+    let start: Vec<u32> = Vec.filled(squares + 1, 0u32)
+    for i in 0..n {
+        let k = (square(v[6 * i + 1]).to_u64() - by0) * across + square(v[6 * i]).to_u64() - bx0
+        start[k + 1] += 1
+    }
+    for k in 0..squares { start[k + 1] += start[k] }
+    let fill: Vec<u32> = start.clone()
+    let order: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0..n {
+        let k = (square(v[6 * i + 1]).to_u64() - by0) * across + square(v[6 * i]).to_u64() - bx0
+        order[fill[k].to_u64()] = i.to_u32()
+        fill[k] += 1
+    }
+    Band { v, bx0, by0, bx1, by1, start, order, radius }
+}
+
+/// The samples within `reach` of a point, with their squared distances.
+priv fn within(b: Band, x: f64, y: f64, reach: f64, mut at: Vec<u32>, mut d2s: Vec<f64>) {
+    at.clear()
+    d2s.clear()
+    let across = b.bx1 + 1 - b.bx0
+    let lo_x = std.num.max(square(x - reach), b.bx0.to_i64())
+    let lo_y = std.num.max(square(y - reach), b.by0.to_i64())
+    let hi_x = std.num.min(square(x + reach), b.bx1.to_i64())
+    let hi_y = std.num.min(square(y + reach), b.by1.to_i64())
+    let limit = reach * reach
+    let sy = lo_y
+    while sy <= hi_y {
+        let sx = lo_x
+        while sx <= hi_x {
+            let k = (sy.to_u64() - b.by0) * across + sx.to_u64() - b.bx0
+            for j in b.start[k].to_u64()..b.start[k + 1].to_u64() {
+                let i = b.order[j].to_u64()
+                let dx = b.v[6 * i] - x
+                let dy = b.v[6 * i + 1] - y
+                let d2 = dx * dx + dy * dy
+                if d2 <= limit {
+                    at.push(b.order[j])
+                    d2s.push(d2)
+                }
+            }
+            sx += 1
+        }
+        sy += 1
+    }
+}
+
+/// `total_cmp`'s order as an unsigned key.
+pub fn key_of(v: f64) -> u64 {
+    let b = v.to_bits()
+    if b >= 0x8000_0000_0000_0000 { 0xffff_ffff_ffff_ffff - b } else { b + 0x8000_0000_0000_0000 }
+}
+
+pub fn value_of(k: u64) -> f64 {
+    std.f64.from_bits(if k >= 0x8000_0000_0000_0000 { k - 0x8000_0000_0000_0000 } else { 0xffff_ffff_ffff_ffff - k })
+}
+
+priv struct Pair {
+    key: u64
+    weight: f64
+}
+
+/// The value at half the weight.
+priv fn weighted_median(values: [f64], weights: [f64]) -> f64 {
+    let pairs: Vec<Pair> = Vec.with_capacity(values.len())
+    for i in 0..values.len() { pairs.push(Pair { key: key_of(values[i]), weight: weights[i] }) }
+    std.Vec.sort_by_key(mut pairs) { p => p.key }
+    let total = 0.0
+    for p in pairs { total += p.weight }
+    let half = total / 2.0
+    let sum = 0.0
+    for p in pairs {
+        sum += p.weight
+        if sum >= half { return value_of(p.key) }
+    }
+    0.0
+}
+
+/// The same with every weight one: the middle value.
+pub fn median(mut keys: Vec<u64>) -> f64 {
+    if keys.len() == 0 { return 0.0 }
+    std.Vec.sort_u64(mut keys)
+    value_of(keys[(keys.len() + 1) / 2 - 1])
+}
+
+/// Weighted least squares for `a + b·dx + c·dy` about `(x, y)`, per channel.
+priv fn fit(b: Band, at: [u32], weights: [f64], x: f64, y: f64, mut plane: [f64; 9]) {
+    let m: [f64; 9] = [0.0; 9]
+    let v: [f64; 9] = [0.0; 9]
+    for n in 0..at.len() {
+        let i = at[n].to_u64()
+        let w = weights[n]
+        let a: [f64; 3] = [1.0, b.v[6 * i] - x, b.v[6 * i + 1] - y]
+        for r in 0..3u64 {
+            for c in 0..3u64 {
+                m[3 * r + c] += w * a[r] * a[c]
+                v[3 * c + r] += w * a[r] * b.v[6 * i + 2 + c]
+            }
+        }
+    }
+    let wide = spektra.calib.libm.fmax(b.radius, 1.0)
+    let hold = 0.02 * m[0] * (wide * wide)
+    m[4] += hold
+    m[8] += hold
+    let inv = inverse(m)
+    for c in 0..3u64 {
+        let r = mix(inv, v[3 * c], v[3 * c + 1], v[3 * c + 2])
+        plane[3 * c] = r.0
+        plane[3 * c + 1] = r.1
+        plane[3 * c + 2] = r.2
+    }
+}
+
+priv fn weights_of(b: Band, at: [u32], d2s: [f64], soft: f64) -> Vec<f64> needs { spektra.Cpu } {
+    let s = soft * b.radius
+    let soft2 = s * s + 1.0
+    let out: Vec<f64> = Vec.with_capacity(at.len())
+    for n in 0..at.len() {
+        let i = at[n].to_u64()
+        let far = 0.0
+        for c in 0..3u64 { far = spektra.calib.libm.fmax(far, std.f64.abs(b.v[6 * i + 2 + c])) }
+        out.push(b.v[6 * i + 5] / spektra.Libm.pow(d2s[n] + soft2, 1.5) / (1.0 + far * far))
+    }
+    out
+}
+
+@inline
+priv fn residual(b: Band, plane: [f64; 9], i: u64, c: u64, x: f64, y: f64) -> f64 {
+    b.v[6 * i + 2 + c] - plane[3 * c] - plane[3 * c + 1] * (b.v[6 * i] - x) - plane[3 * c + 2] * (b.v[6 * i + 1] - y)
+}
+
+/// The natural log of the light here over the light at the source, at a point
+/// inside the repair.
+priv fn ratio(b: Band, x: f64, y: f64) -> [f64; 3] needs { spektra.Cpu } {
+    let reach = 3.0 * b.radius + 4.0
+    let at: Vec<u32> = []
+    let d2s: Vec<f64> = []
+    let inf: f64 = 1.0 / 0.0
+    loop (go: bool = true) {
+        if !go { break }
+        within(b, x, y, reach, mut at, mut d2s)
+        let low = inf
+        for d in d2s { low = spektra.calib.libm.fmin(low, d) }
+        let nearest = std.f64.sqrt(low)
+        if 2.0 * nearest + b.radius <= reach { continue(false) }
+        reach = if std.f64.is_finite(nearest) { 2.0 * nearest + b.radius + 0.000001 } else { 2.0 * reach }
+        continue(true)
+    }
+    let n = at.len()
+    let wide = weights_of(b, at, d2s, 1.5)
+    let plane: [f64; 9] = [0.0; 9]
+    let values: Vec<f64> = Vec.filled(n, 0.0)
+    for c in 0..3u64 {
+        for k in 0..n { values[k] = b.v[6 * at[k].to_u64() + 2 + c] }
+        plane[3 * c] = weighted_median(values, wide)
+    }
+    let trust: Vec<f64> = Vec.filled(n, 1.0)
+    let spread = 0.0
+    let trusted: Vec<f64> = Vec.filled(n, 0.0)
+    let slacks: [f64; 5] = [3.0, 2.0, 1.5, 1.5, 1.5]
+    for slack in slacks {
+        for k in 0..n {
+            let i = at[k].to_u64()
+            let m = 0.0
+            for c in 0..3u64 { m = spektra.calib.libm.fmax(m, std.f64.abs(residual(b, plane, i, c, x, y))) }
+            values[k] = m
+        }
+        spread = weighted_median(values, wide)
+        let scale = spektra.calib.libm.fmax(slack * spread, TOLERANCE)
+        for k in 0..n {
+            let q = values[k] / scale
+            let d = 1.0 + q * q
+            trust[k] = 1.0 / (d * d)
+        }
+        for k in 0..n { trusted[k] = wide[k] * trust[k] }
+        fit(b, at, trusted, x, y, mut plane)
+    }
+    let close = weights_of(b, at, d2s, 0.35)
+    for k in 0..n { close[k] *= trust[k] }
+    fit(b, at, close, x, y, mut plane)
+
+    let most = 0.0
+    for t in trust { most = spektra.calib.libm.fmax(most, t) }
+    let q = spread / (2.0 * TOLERANCE)
+    let hold = 0.01 + 0.2 * (q * q)
+    let out: [f64; 3] = [0.0; 3]
+    for c in 0..3u64 {
+        let lo = inf
+        let hi = -inf
+        let sum = 0.0
+        let all = hold
+        for k in 0..n {
+            let i = at[k].to_u64()
+            if trust[k] > 0.25 * most {
+                lo = spektra.calib.libm.fmin(lo, b.v[6 * i + 2 + c])
+                hi = spektra.calib.libm.fmax(hi, b.v[6 * i + 2 + c])
+            }
+            let d = d2s[k] + 1.0
+            let w = b.v[6 * i + 5] * trust[k] / (d * d)
+            sum += w * residual(b, plane, i, c, x, y)
+            all += w
+        }
+        // Rust's `f64::clamp` panics on these bounds.
+        assert lo <= hi
+        out[c] = spektra.calib.libm.clamp(plane[3 * c], lo, hi) + sum / all
+    }
+    out
+}
+
+/// What the nodes of one block need.
+@derive(Copy)
+priv struct NodeGrid {
+    first_x: i64
+    first_y: i64
+    across: u64
+    cell: f64
+    limit: f64
+}
+
+priv fn node(band: Option<Band>, pieces: [f64], g: NodeGrid, i: u64) -> [f64; 3] needs { spektra.Cpu } {
+    let x = (g.first_x + (i % g.across).to_i64()).to_f64() + 0.5
+    let y = (g.first_y + (i / g.across).to_i64()).to_f64() + 0.5
+    if band is .Some(b) {
+        if distance(pieces, x * g.cell, y * g.cell) < g.limit { return ratio(b, x, y) }
+    }
+    [0.0; 3]
+}
+
+/// What one row of pixels of a block needs.
+@derive(Copy)
+priv struct RowJob {
+    x0: u64
+    x1: u64
+    width: u64
+    height: u64
+    first_x: f64
+    first_y: f64
+    across: u64
+    cell: f64
+}
+
+/// One row of a block: four values per pixel of `out`, its new colour and
+/// whether it changed.
+priv fn solve_row(s: Shape, j: RowJob, pieces: [f64], nodes: [[f64; 3]], img: [f32], y: u64, mut out: [f32]) needs { spektra.Cpu } {
+    let to = to_matching()
+    let from = inverse(to)
+    let sy = mirrored(y.to_i64() + s.oy, j.height)
+    for x in j.x0..j.x1 {
+        let cover = s.cover(distance(pieces, x.to_f64() + 0.5, y.to_f64() + 0.5))
+        if cover <= 0.0 { continue }
+        let lx = x - j.x0
+        let gx = (x.to_f64() + 0.5) / j.cell - 0.5 - j.first_x
+        let gy = (y.to_f64() + 0.5) / j.cell - 0.5 - j.first_y
+        let ix = gx.to_u64()
+        let iy = gy.to_u64()
+        let fx = gx - ix.to_f64()
+        let fy = gy - iy.to_f64()
+        let at = iy * j.across + ix
+        let light: [f64; 3] = [0.0; 3]
+        for c in 0..3u64 {
+            let top = nodes[at][c] * (1.0 - fx) + nodes[at + 1][c] * fx
+            let bottom = nodes[at + j.across][c] * (1.0 - fx) + nodes[at + j.across + 1][c] * fx
+            light[c] = spektra.Libm.exp(top * (1.0 - fy) + bottom * fy)
+        }
+        let t = (sy * j.width + mirrored(x.to_i64() + s.ox, j.width)) * 3
+        let source = mix(to, img[t].to_f64(), img[t + 1].to_f64(), img[t + 2].to_f64())
+        let clean = mix(from, source.0 * light[0], source.1 * light[1], source.2 * light[2])
+        let h = (y * j.width + x) * 3
+        let old0 = img[h].to_f64()
+        let old1 = img[h + 1].to_f64()
+        let old2 = img[h + 2].to_f64()
+        out[4 * lx] = (old0 + (clean.0 - old0) * cover).to_f32()
+        out[4 * lx + 1] = (old1 + (clean.1 - old1) * cover).to_f32()
+        out[4 * lx + 2] = (old2 + (clean.2 - old2) * cover).to_f32()
+        out[4 * lx + 3] = 1.0
+    }
+}
+
+/// What `repair` changes in the `width` × `height` photograph `img`.
+pub fn solve(repair: Repair, img: [f32], width: u64, height: u64) -> Patch needs { spektra.Cpu } {
+    let s = Shape.new(repair, width, height)
+    let cell = s.cell.to_f64()
+    // No band at all only when the repair covers the whole photograph: the
+    // source is then copied as it is.
+    let samples = measure(s, img, width, height)
+    let band: Option<Band> = if samples.v.len() == 0 { .None } else { .Some(band_of(move samples, s.radius / cell)) }
+    let patch = Patch { runs: [], data: [] }
+    let list = blocks(s, s.outer, width, height)
+    for b in list {
+        let pieces = s.near(b, s.outer + 2.0 * cell)
+        // The ratio at the middle of every cell this block reads between.
+        let first_x = (b.x0 / s.cell).to_i64() - 1
+        let first_y = (b.y0 / s.cell).to_i64() - 1
+        let across = (((b.x1 - 1) / s.cell).to_i64() + 2 - first_x).to_u64()
+        let down = (((b.y1 - 1) / s.cell).to_i64() + 2 - first_y).to_u64()
+        let g = NodeGrid { first_x, first_y, across, cell, limit: s.outer + 1.5 * cell }
+        let nodes: Vec<[f64; 3]> = Vec.filled(across * down, [0.0; 3])
+        let pv: [f64] = pieces
+        std.tasks.par_for_chunks_mut(mut nodes, 1) { i, mut out => out[0] = node(band, pv, g, i) }
+        let w = b.x1 - b.x0
+        let h = b.y1 - b.y0
+        let new: Vec<f32> = Vec.filled(w * h * 4, 0.0)
+        let job = RowJob { x0: b.x0, x1: b.x1, width, height, first_x: first_x.to_f64(), first_y: first_y.to_f64(), across, cell }
+        let nv: [[f64; 3]] = nodes
+        std.tasks.par_for_chunks_mut(mut new, w * 4) { j, mut out => solve_row(s, job, pv, nv, img, b.y0 + j, mut out) }
+        for j in 0..h {
+            let run = false
+            for i in 0..w {
+                if new[(j * w + i) * 4 + 3] == 0.0f32 {
+                    run = false
+                    continue
+                }
+                if !run {
+                    patch.runs.push(b.y0 + j)
+                    patch.runs.push(b.x0 + i)
+                    patch.runs.push(0)
+                    patch.runs.push(patch.data.len())
+                    run = true
+                }
+                patch.runs[patch.runs.len() - 2] += 1
+                for c in 0..3u64 { patch.data.push(new[(j * w + i) * 4 + c]) }
+            }
+        }
+    }
+    patch
+}
+
+/// Repairs the photograph in place, each over the ones before it
+/// (`heal::apply`). Returns the patches, to lay over tiles of it.
+pub fn apply(mut img: spektra.Image, repairs: [Repair]) -> Vec<Patch> needs { spektra.Cpu } {
+    let done: Vec<Patch> = []
+    for k in 0..repairs.len() {
+        let patch = solve(repairs[k], img.data.view_of(), img.w, img.h)
+        patch.write(mut img.data, img.w, img.h, 0, 0)
+        done.push(move patch)
+    }
+    done
+}

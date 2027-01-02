@@ -1,0 +1,265 @@
+/// The neutral print balance (`print_balance.rs`): the magenta and yellow
+/// enlarger filtrations that print an 18.4% grey without a cast.
+namespace spektra.balance
+
+pub const MIDGRAY: f64 = 0.184
+
+/// What of a calibration depends on the enlarger's filtration, ready to be
+/// redone for another one (`Pipeline::set_print_filter_shifts`).
+pub struct Enlarger {
+    illuminant: str
+    /// The neutral filtration, cyan, magenta, yellow.
+    neutral: [f64; 3]
+    midgray: [f64; 3]
+    /// The mid-grey exposure at the camera's compensation, if it counts.
+    compensated: Option<[f64; 3]>
+    scale: f64
+    normalize: bool
+    compensate: bool
+    log_exposure: Vec<f64>
+    curves: Vec<[f64; 3]>
+    channels: Vec<[f64; 3]>
+    base: Vec<f64>
+    sensitivity: Vec<[f64; 3]>
+    preflash: [f64; 3]
+    /// The white and black correction of a print, if it's on.
+    reference: Option<Sides>
+}
+
+priv struct Sides {
+    film: spektra.calib.print.FilmSide
+    print: spektra.calib.print.PrintSide
+    levels: spektra.calib.print.Levels
+}
+
+priv fn rows(v: [f64]) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = Vec.with_capacity(v.len() / 3)
+    for i in 0..v.len() / 3 { out.push([v[3 * i], v[3 * i + 1], v[3 * i + 2]]) }
+    out
+}
+
+/// The enlarger side of `r`, the calibration of `s`.
+pub fn Enlarger.of(s: spektra.calib.Setup, r: spektra.Ref, data_dir: str) -> Enlarger needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let film = spektra.calib.profile.load(data_dir, s.film)?
+    let paper = spektra.calib.profile.load(data_dir, s.paper)?
+    spektra.calib.profile.resolve_for_render(mut film, s.film_development_time)
+    spektra.calib.profile.resolve_for_render(mut paper, s.print_development_time)
+    let film_stock = if film.stock == "?" { "" } else { film.stock.clone() }
+    let print_stock = if paper.stock == "?" { "" } else { paper.stock.clone() }
+    let neutral: [f64; 3] = if s.neutral_print_filters_from_database {
+        spektra.calib.filters.neutral(data_dir, print_stock, s.illuminant, film_stock)
+    } else {
+        [s.c_filter_neutral.to_f64(), s.m_filter_neutral.to_f64(), s.y_filter_neutral.to_f64()]
+    }
+    let reflectance = match s.rgb_to_raw_method {
+        "hanatos2025" => false,
+        _ => true,
+    }
+    let front = if reflectance { "D65" } else { film.reference_illuminant.clone() }
+    let tc_lut = r.table("tc_lut")?
+    let size = r.num("tc_lut.size").to_u64()
+    let midgray = spektra.calib.enlarger.midgray_raw(tc_lut, size, front, s.use_cat16, 1.0)?
+    let scale: f64 = if s.auto_exposure {
+        let field = (midgray[0] + midgray[1] + midgray[2]) / 3.0
+        spektra.calib.libm.Am.exp2(spektra.calib.enlarger.grey_card_ev(field, s.auto_exposure_method))
+    } else {
+        1.0
+    }
+    let compensated: Option<[f64; 3]> = if s.print_exposure_compensation && !(s.exposure_compensation_ev == 0.0) {
+        let e = spektra.calib.libm.Am.exp2(s.exposure_compensation_ev.to_f64())
+        .Some(spektra.calib.enlarger.midgray_raw(tc_lut, size, front, s.use_cat16, e)?)
+    } else {
+        .None
+    }
+    let curves = rows(r.table("film.density_curves")?)
+    let channels = rows(r.table("film.channel_density")?)
+    let base = r.table("film.base_density")?
+    let sensitivity = rows(r.table("print.sensitivity")?)
+    let reference: Option<Sides> = .None
+    if (s.white_correction || s.black_correction) && !s.scan_film && !s.lab.active && paper.film_type == "negative" {
+        reference = .Some(Sides {
+            film: spektra.calib.print.FilmSide {
+                channels: channels.clone(),
+                base: base.clone(),
+                density_min: r.vec3("grain.density_min"),
+                curves: curves.clone(),
+            },
+            print: spektra.calib.print.PrintSide {
+                channels: spektra.calib.profile.rows3(paper.channel_density),
+                base: spektra.calib.bases.tuned_print_base(paper.base_density, s.print_base),
+                profile_base: paper.base_density.clone(),
+                sensitivity: sensitivity.clone(),
+                curves: spektra.calib.profile.rows3(paper.density_curves),
+                log_exposure: paper.log_exposure.clone(),
+                viewing: spektra.calib.color.illuminant(paper.viewing_illuminant)?,
+            },
+            levels: spektra.calib.print.Levels {
+                white_correction: s.white_correction,
+                black_correction: s.black_correction,
+                white_level: s.white_level,
+                black_level: s.black_level,
+            },
+        })
+    }
+    Enlarger {
+        illuminant: s.illuminant.clone(),
+        neutral,
+        midgray,
+        compensated,
+        scale,
+        normalize: s.normalize_print_exposure,
+        compensate: s.print_exposure_compensation,
+        log_exposure: r.table("film.log_exposure")?,
+        curves,
+        channels,
+        base,
+        sensitivity,
+        preflash: r.vec3("print.preflash"),
+        reference,
+    }
+}
+
+priv fn factor(e: Enlarger, raw: [f64; 3], light: [f64]) -> f64 needs { spektra.Cpu } {
+    let scaled: [f64; 3] = [raw[0] * e.scale, raw[1] * e.scale, raw[2] * e.scale]
+    let density = spektra.calib.enlarger.midgray_density(scaled, e.log_exposure, e.curves, e.channels, e.base)
+    spektra.calib.enlarger.exposure_factor(density, light, e.sensitivity)
+}
+
+/// Sets the filtration shifts of `r`: the print light, its exposure factor and
+/// the colour reference.
+pub fn Enlarger.shift(e: Enlarger, mut r: spektra.Ref, m: f64, y: f64) needs { spektra.Cpu } fails { std.Malformed } {
+    let light = spektra.calib.enlarger.filtered_illuminant(e.illuminant, e.neutral[0], e.neutral[1] + m, e.neutral[2] + y)?
+    let plain = factor(e, e.midgray, light)
+    let compensated: f64 = if !e.compensate {
+        1.0
+    } else if e.compensated is .Some(raw) {
+        factor(e, raw, light)
+    } else {
+        plain
+    }
+    let exposure: f64 = match (e.normalize, e.compensate) {
+        (true, true) => compensated,
+        (true, false) => plain,
+        (false, true) => compensated / plain,
+        (false, false) => 1.0,
+    }
+    if e.reference is .Some(s) {
+        let c = spektra.calib.print.printed(s.film, s.print, light, exposure, e.preflash, s.levels)
+        r.nums.insert("color_ref.filming".clone(), [c.filming])
+        r.nums.insert("color_ref.printing".clone(), [c.printing])
+        if c.remap is .Some(q) { r.nums.insert("color_ref.remap".clone(), q.to_vec()) }
+    }
+    r.tables.insert("print.illuminant".clone(), light)
+    r.nums.insert("print.exposure_factor".clone(), [exposure])
+}
+
+/// `settings` as `solve_neutral_filter_shifts` renders them: a plain print,
+/// with nothing that would colour or spread the grey.
+pub fn plain_print(mut s: spektra.calib.Setup) {
+    s.convert = spektra.convert.Settings {}
+    s.scan_film = false
+    s.lab = spektra.lab.Settings {}
+    s.use_enlarger_lut = false
+    s.use_scanner_lut = false
+    s.output_cctf_encoding = false
+    s.output_gamut = "off"
+    s.output_lightness = .None
+    s.grain.active = false
+    s.chroma_noise_reduction = 0.0f32
+    s.film_glare.active = false
+    s.print_glare.active = false
+}
+
+priv struct Mean {
+    r: f64
+    g: f64
+    b: f64
+}
+
+/// Prints and scans film density `cmy` with `r`; the mean of the picture.
+priv fn print_mean(r: spektra.Ref, cmy: spektra.Image) -> Mean needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError } {
+    let printing = spektra.printing.Params.of(r)?
+    let scanning = spektra.scanning.Params.of(r)?
+    let copy = spektra.Image { w: cmy.w, h: cmy.h, data: cmy.data.clone() }
+    let x = spektra.printing.expose(printing, move copy)
+    x = spektra.printing.develop(printing, move x)
+    x = spektra.scanning.scan(scanning, move x)
+    let m = spektra.negative.mean_rgb(x)
+    Mean { r: m[0], g: m[1], b: m[2] }
+}
+
+priv struct Residual {
+    a: f64
+    b: f64
+}
+
+priv fn norm2(r: Residual) -> f64 { r.a * r.a + r.b * r.b }
+
+priv fn residual(e: Enlarger, mut r: spektra.Ref, film: spektra.Image, m: f64, y: f64) -> Residual needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    e.shift(mut r, m, y)?
+    let v = print_mean(r, film)?
+    let gd = spektra.calib.libm.fmax(v.g, 1e-6)
+    Residual { a: (v.r - v.g) / gd, b: (v.b - v.g) / gd }
+}
+
+/// `solve_neutral_filter_shifts`: the `[m, y]` shifts that print grey neutral,
+/// starting from the settings' own. `midgray` is the grey (0.184).
+pub fn solve_neutral_filter_shifts(move s: spektra.calib.Setup, data_dir: str, midgray: f64) -> [f64; 2] needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    plain_print(mut s)
+    let r = spektra.calib.calibrate(s, data_dir, 2, 2)?
+    let e = Enlarger.of(s, r, data_dir)?
+    let filming = spektra.filming.Params.of(r)?
+    let develop = spektra.develop.Params.of(r)?
+    // The film doesn't depend on the filtration: film the grey once.
+    let grey = spektra.Image { w: 2, h: 2, data: Vec.filled(12, midgray.to_f32()) }
+    let ev = filming.meter(grey)
+    let film = spektra.filming.expose(filming, move grey, ev)
+    film = spektra.develop.pre_grain(develop, move film)
+
+    let x: [f64; 2] = [s.m_filter_shift.to_f64(), s.y_filter_shift.to_f64()]
+    let now = residual(e, mut r, film, x[0], x[1])?
+    let lambda: f64 = 1e-3
+    let h = 0.05
+    for _ in 0..50 {
+        if norm2(now) < 1e-28 { break }
+        let hm = residual(e, mut r, film, x[0] + h, x[1])?
+        let lm = residual(e, mut r, film, x[0] - h, x[1])?
+        let hy = residual(e, mut r, film, x[0], x[1] + h)?
+        let ly = residual(e, mut r, film, x[0], x[1] - h)?
+        let j00 = (hm.a - lm.a) / (2.0 * h)
+        let j10 = (hm.b - lm.b) / (2.0 * h)
+        let j01 = (hy.a - ly.a) / (2.0 * h)
+        let j11 = (hy.b - ly.b) / (2.0 * h)
+        let a00 = j00 * j00 + j10 * j10
+        let a01 = j00 * j01 + j10 * j11
+        let a10 = j01 * j00 + j11 * j10
+        let a11 = j01 * j01 + j11 * j11
+        let g0 = j00 * now.a + j10 * now.b
+        let g1 = j01 * now.a + j11 * now.b
+        let improved = false
+        while lambda < 1e12 {
+            let m00 = a00 * (1.0 + lambda)
+            let m11 = a11 * (1.0 + lambda)
+            let det = m00 * m11 - a01 * a10
+            if det == 0.0 || !spektra.calib.libm.is_finite(det) {
+                lambda *= 10.0
+                continue
+            }
+            let s0 = -(m11 * g0 - a01 * g1) / det
+            let s1 = -(m00 * g1 - a10 * g0) / det
+            let trial = residual(e, mut r, film, x[0] + s0, x[1] + s1)?
+            if norm2(trial) < norm2(now) {
+                let tiny = spektra.calib.libm.fmax(std.f64.abs(s0), std.f64.abs(s1)) < 1e-10
+                x[0] += s0
+                x[1] += s1
+                now = trial
+                lambda = spektra.calib.libm.fmax(lambda / 10.0, 1e-12)
+                improved = !tiny
+                break
+            }
+            lambda *= 10.0
+        }
+        if !improved { break }
+    }
+    x
+}

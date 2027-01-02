@@ -1,0 +1,135 @@
+/// Port of `Cctf` (`spektrafilm-math/src/colorspace.rs`): the transfer curves
+/// of every colour space, encode and decode, in `f64` with libm as Rust.
+namespace spektra.cctf
+
+const BT2020_ALPHA: f64 = 1.099
+const BT2020_BETA: f64 = 0.018
+const BT2020_DECODE_CUT: f64 = 0.08124794403514049
+const SRGB_DECODE_CUT: f64 = 0.040449936
+const ROMM_I_MAX: f64 = 255.0
+const ROMM_E_T: f64 = 0.001953125
+const VLOG_CUT1: f64 = 0.01
+const VLOG_CUT2: f64 = 0.181
+const VLOG_B: f64 = 0.00873
+const VLOG_C: f64 = 0.241514
+const VLOG_D: f64 = 0.598206
+const DI_A: f64 = 0.0075
+const DI_B: f64 = 7.0
+const DI_C: f64 = 0.07329248
+const DI_M: f64 = 10.44426855
+const DI_LIN_CUT: f64 = 0.00262409
+const DI_LOG_CUT: f64 = 0.02740668
+
+@derive(Copy)
+pub enum Cctf {
+    Linear
+    Srgb
+    /// `gamma_function` with these exponents (encode, decode).
+    Gamma(f64, f64)
+    Bt2020
+    Romm
+    VLog
+    DaVinciIntermediate
+}
+
+/// The curve as `params.txt` spells Rust's `{:?}` of it, `Srgb` or
+/// `Gamma___encode:_0.38__decode:_2.6__`; anything else is sRGB.
+pub fn Cctf.parse(word: str) -> Cctf {
+    if word.starts_with("Gamma") {
+        let encode = 1.0
+        let decode = 1.0
+        let next: u64 = 0
+        for part in word.split("_") {
+            if part == "encode:" {
+                next = 1
+            } else if part == "decode:" {
+                next = 2
+            } else if part.len() > 0 && next != 0 {
+                let v = std.num.parse_f64(part) ?? 1.0
+                if next == 1 { encode = v } else { decode = v }
+                next = 0
+            }
+        }
+        return .Gamma(encode, decode)
+    }
+    match word {
+        "Linear" => .Linear,
+        "Bt2020" => .Bt2020,
+        "Romm" => .Romm,
+        "VLog" => .VLog,
+        "DaVinciIntermediate" => .DaVinciIntermediate,
+        _ => .Srgb,
+    }
+}
+
+/// The curve of the colour space `name` or one of its aliases, any case,
+/// spaces or `_`. `fallback` for unknown names (Rust: sRGB for an output,
+/// ProPhoto's ROMM for an input).
+pub fn Cctf.of_space(name: str, fallback: Cctf) -> Cctf {
+    let n = std.text.ascii_lower_str(name).replace(" ", "_")
+    match n {
+        "srgb" | "display_p3" => .Srgb,
+        "dci-p3" => .Gamma(0.3846153846153846, 2.6),
+        "adobe_rgb_(1998)" | "adobe1998" => .Gamma(0.4547069271758437, 2.19921875),
+        "itu-r_bt.2020" | "rec._2020" | "rec2020" => .Bt2020,
+        "prophoto_rgb" | "prophoto" => .Romm,
+        "aces2065-1" | "aces" | "lin_ap0_scene" | "acescg" | "lin_ap1_scene" => .Linear,
+        "davinci_wide_gamut" => .DaVinciIntermediate,
+        "v-gamut" => .VLog,
+        _ => fallback,
+    }
+}
+
+/// colour's `spow`: `sign(a) * |a| ** p`.
+priv fn spow(a: f64, p: f64) -> f64 needs { spektra.Cpu } {
+    let s = if a > 0.0 {
+        1.0
+    } else if a < 0.0 {
+        -1.0
+    } else if a == 0.0 {
+        0.0
+    } else {
+        std.f64.NAN
+    }
+    s * spektra.Libm.pow(std.f64.abs(a), p)
+}
+
+/// Linear to encoded (`cs.cctf_encoding`).
+pub fn Cctf.encode(c: Cctf, x: f64) -> f64 needs { spektra.Cpu } {
+    match c {
+        .Linear => x,
+        .Srgb => if x <= 0.0031308 { x * 12.92 } else { 1.055 * spow(x, 1.0 / 2.4) - 0.055 },
+        .Gamma(e, _) => spektra.Libm.pow(x, e),
+        .Bt2020 => if BT2020_BETA > x { x * 4.5 } else { BT2020_ALPHA * spow(x, 0.45) - (BT2020_ALPHA - 1.0) },
+        .Romm => {
+            let x_p = if ROMM_E_T > x { x * 16.0 * ROMM_I_MAX } else { spow(x, 1.0 / 1.8) * ROMM_I_MAX }
+            x_p / ROMM_I_MAX
+        },
+        .VLog => if x < VLOG_CUT1 { 5.6 * x + 0.125 } else { VLOG_C * spektra.Libm.log10(x + VLOG_B) + VLOG_D },
+        .DaVinciIntermediate => if x <= DI_LIN_CUT { x * DI_M } else { DI_C * (spektra.Libm.log2(x + DI_A) + DI_B) },
+    }
+}
+
+/// Encoded to linear (`cs.cctf_decoding`).
+pub fn Cctf.decode(c: Cctf, x: f64) -> f64 needs { spektra.Cpu } {
+    match c {
+        .Linear => x,
+        .Srgb => if SRGB_DECODE_CUT >= x { x / 12.92 } else { spow((x + 0.055) / 1.055, 2.4) },
+        .Gamma(_, d) => spektra.Libm.pow(x, d),
+        .Bt2020 => if x < BT2020_DECODE_CUT {
+            x / 4.5
+        } else {
+            spow((x + (BT2020_ALPHA - 1.0)) / BT2020_ALPHA, 1.0 / 0.45)
+        },
+        .Romm => {
+            let x_p = x * ROMM_I_MAX
+            if x_p < 16.0 * ROMM_E_T * ROMM_I_MAX { x_p / (16.0 * ROMM_I_MAX) } else { spow(x_p / ROMM_I_MAX, 1.8) }
+        },
+        .VLog => if x < VLOG_CUT2 {
+            (x - 0.125) / 5.6
+        } else {
+            spektra.Libm.exp10((x - VLOG_D) / VLOG_C) - VLOG_B
+        },
+        .DaVinciIntermediate => if x <= DI_LOG_CUT { x / DI_M } else { spektra.Libm.exp2(x / DI_C - DI_B) - DI_A },
+    }
+}

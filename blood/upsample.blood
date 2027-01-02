@@ -1,0 +1,410 @@
+/// Port of `hanatos2025_rgb_to_raw_prepared` (`spektrafilm-math/src/spectral.rs`)
+/// and of the input preparation in front of it (`stages/filming.rs`
+/// `prepare_input`): input CCTF decode, both exposure scales, RGB to XYZ,
+/// chromatic adaptation, the guarded tc coordinates and the Mitchell bicubic
+/// lookup. All of it in `f64` but the scales, as in Rust.
+namespace spektra.upsample
+
+/// An input colourspace's decoding curve (`Cctf::decode`).
+@derive(Copy)
+pub enum Cctf {
+    Linear
+    Srgb
+    Gamma(f64)
+    Bt2020
+    Romm
+    VLog
+    DaVinci
+}
+
+/// The curve of a colourspace by name, as the params file spells it (spaces
+/// written `_`); unknown names are ProPhoto's.
+pub fn Cctf.of(name: str) -> Cctf {
+    let n = std.text.ascii_lower_str(name).replace(" ", "_")
+    match n {
+        "srgb" | "display_p3" => .Srgb,
+        "dci-p3" => .Gamma(2.6),
+        "adobe_rgb_(1998)" | "adobe1998" => .Gamma(2.19921875),
+        "itu-r_bt.2020" | "rec._2020" | "rec2020" => .Bt2020,
+        "aces2065-1" | "aces" | "lin_ap0_scene" | "acescg" | "lin_ap1_scene" => .Linear,
+        "davinci_wide_gamut" => .DaVinci,
+        "v-gamut" => .VLog,
+        _ => .Romm,
+    }
+}
+
+/// colour's `spow`: `sign(a) * |a| ** p`.
+priv fn spow(a: f64, p: f64) -> f64 needs { spektra.Cpu } {
+    let s = if a > 0.0 {
+        1.0
+    } else if a < 0.0 {
+        -1.0
+    } else if a == 0.0 {
+        0.0
+    } else {
+        std.f64.NAN
+    }
+    s * spektra.Libm.pow(std.f64.abs(a), p)
+}
+
+pub fn Cctf.decode(c: Cctf, x: f64) -> f64 needs { spektra.Cpu } {
+    match c {
+        .Linear => x,
+        .Srgb => if 0.040449936 >= x { x / 12.92 } else { spow((x + 0.055) / 1.055, 2.4) },
+        .Gamma(g) => spektra.Libm.pow(x, g),
+        .Bt2020 => {
+            let a: f64 = 1.099
+            if x < 0.08124794403514049 { x / 4.5 } else { spow((x + (a - 1.0)) / a, 1.0 / 0.45) }
+        },
+        .Romm => {
+            let i_max: f64 = 255.0
+            let e_t: f64 = 0.001953125
+            let x_p = x * i_max
+            if x_p < 16.0 * e_t * i_max { x_p / (16.0 * i_max) } else { spow(x_p / i_max, 1.8) }
+        },
+        .VLog => if x < 0.181 {
+            (x - 0.125) / 5.6
+        } else {
+            spektra.Libm.exp10((x - 0.598206) / 0.241514) - 0.00873
+        },
+        .DaVinci => if x <= 0.02740668 {
+            x / 10.44426855
+        } else {
+            spektra.Libm.exp2(x / 0.07329248 - 7.0) - 0.0075
+        },
+    }
+}
+
+/// The exposure scaling of `prepare_input`: each value is decoded, then
+/// multiplied by the auto-exposure scale (if any), then by the compensation.
+@derive(Copy)
+pub struct Scales {
+    decode: bool
+    cctf: Cctf
+    meter: bool
+    scale: f32
+    comp: f32
+}
+
+/// No decoding, no scaling.
+pub fn Scales.none() -> Scales {
+    Scales { decode: false, cctf: .Linear, meter: false, scale: 1.0, comp: 1.0 }
+}
+
+/// Only the input decoding, as the metering frame gets it.
+pub fn Scales.decoding(r: spektra.Ref) -> Scales {
+    let c = Cctf.of(spektra.Ref.word(r, "input_color_space"))
+    let linear = match c {
+        .Linear => true,
+        _ => false,
+    }
+    Scales { decode: spektra.Ref.flag(r, "input_cctf_decoding") && !linear, cctf: c, meter: false, scale: 1.0, comp: 1.0 }
+}
+
+/// Decoding, the auto-exposure scale `2^ev` and the compensation `2^x`.
+pub fn Scales.of(r: spektra.Ref, ev: f64) -> Scales needs { spektra.Cpu } {
+    let d = Scales.decoding(r)
+    let comp = spektra.Libm.exp2(spektra.Ref.f32(r, "exposure_compensation_ev").to_f64()).to_f32()
+    let meter = ev != 0.0
+    let scale = if meter { spektra.Libm.exp2(ev).to_f32() } else { 1.0f32 }
+    Scales { decode: d.decode, cctf: d.cctf, meter, scale, comp }
+}
+
+/// What the lookup needs besides the pixel.
+pub struct Upsampler {
+    lut: Vec<f64>
+    size: u64
+    m: [f64; 9]
+    adapt: [f64; 9]
+    white: [f64; 3]
+    guard: bool
+}
+
+pub fn Upsampler.of(r: spektra.Ref) -> Upsampler needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError } {
+    let m = spektra.Ref.mat3(r, "input.rgb_to_xyz")
+    let adapt = spektra.Ref.mat3(r, "input.adapt")
+    Upsampler.new(spektra.Ref.table(r, "tc_lut")?, spektra.Ref.num(r, "tc_lut.size").to_u64(), m, adapt, spektra.Ref.flag(r, "input.guard"))
+}
+
+/// `lut` is `size × size` RGB triples.
+pub fn Upsampler.new(move lut: Vec<f64>, size: u64, m: [f64; 9], adapt: [f64; 9], guard: bool) -> Upsampler {
+    assert size >= 2 && lut.len() == size * size * 3
+    // The adapted white: the matrix applied to RGB (1, 1, 1), then adapted.
+    let w0 = m[0] + m[1] + m[2]
+    let w1 = m[3] + m[4] + m[5]
+    let w2 = m[6] + m[7] + m[8]
+    let white: [f64; 3] = [
+        adapt[0] * w0 + adapt[1] * w1 + adapt[2] * w2,
+        adapt[3] * w0 + adapt[4] * w1 + adapt[5] * w2,
+        adapt[6] * w0 + adapt[7] * w1 + adapt[8] * w2,
+    ]
+    Upsampler { lut, size, m, adapt, white, guard }
+}
+
+/// The matrices and switches without the table, so a pixel loop holds them by value.
+@derive(Copy)
+pub struct Front {
+    size: u64
+    m: [f64; 9]
+    adapt: [f64; 9]
+    white: [f64; 3]
+    guard: bool
+}
+
+pub fn Upsampler.front(u: Upsampler) -> Front {
+    Front { size: u.size, m: u.m, adapt: u.adapt, white: u.white, guard: u.guard }
+}
+
+@derive(Copy)
+pub struct Tc {
+    x: f64
+    y: f64
+    b: f64
+}
+
+/// CIE xy to the triangular coordinates of the table, `_tri2quad`.
+@inline
+priv fn xy_to_tc(x: f64, y: f64, b: f64) -> Tc {
+    let tx = (1.0 - x) * (1.0 - x)
+    let d = if 1.0 - x > 1e-10 { 1.0 - x } else { 1e-10 }
+    let ty = y / d
+    Tc { x: unit(tx), y: unit(ty), b }
+}
+
+/// Rust's `clamp(0, 1)`: NaN stays.
+@inline
+priv fn unit(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+/// `adapted_xyz_to_tc_b`.
+@inline
+pub fn adapted_xyz_to_tc_b(x: f64, y: f64, z: f64, white: [f64; 3], guard: bool) -> Tc {
+    let b = x + y + z
+    // Physical light: the guard's conditions below all hold or all don't.
+    if guard && x >= 0.0 && y >= 0.0 && z >= 0.0 && b > 0.0 && b <= std.f64.MAX {
+        let d = if b > 1e-10 { b } else { 1e-10 }
+        return xy_to_tc(x / d, y / d, b)
+    }
+    if !guard {
+        let d = if b > 1e-10 { b } else { 1e-10 }
+        return xy_to_tc(x / d, y / d, b)
+    }
+    if !std.f64.is_finite(b) || !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) || b <= 0.0 {
+        let ws = white[0] + white[1] + white[2]
+        return xy_to_tc(white[0] / ws, white[1] / ws, 0.0)
+    }
+    if x >= 0.0 && y >= 0.0 && z >= 0.0 {
+        let d = if b > 1e-10 { b } else { 1e-10 }
+        return xy_to_tc(x / d, y / d, b)
+    }
+    outside(x, y, z, b, white)
+}
+
+/// A chromaticity outside the xy triangle, moved toward the white onto it.
+priv fn outside(x: f64, y: f64, z: f64, b: f64, white: [f64; 3]) -> Tc {
+    let ws = white[0] + white[1] + white[2]
+    let w: [f64; 3] = [white[0] / ws, white[1] / ws, white[2] / ws]
+    let c: [f64; 3] = [x / b, y / b, z / b]
+    let t: f64 = 1.0
+    for i in 0..3 {
+        if c[i] < 0.0 {
+            let v = w[i] / (w[i] - c[i])
+            if v < t || std.f64.is_nan(t) { t = v }
+        }
+    }
+    let px = w[0] + t * (c[0] - w[0])
+    let py = w[1] + t * (c[1] - w[1])
+    xy_to_tc(px, py, b)
+}
+
+const B: f64 = 1.0 / 3.0
+const C: f64 = 1.0 / 3.0
+
+/// Mitchell-Netravali, B = C = 1/3.
+@inline
+priv fn mitchell(t: f64) -> f64 {
+    let x = std.f64.abs(t)
+    if x < 1.0 {
+        (1.0 / 6.0) * ((12.0 - 9.0 * B - 6.0 * C) * x * x * x + (-18.0 + 12.0 * B + 6.0 * C) * x * x + (6.0 - 2.0 * B))
+    } else if x < 2.0 {
+        (1.0 / 6.0) * ((-B - 6.0 * C) * x * x * x + (6.0 * B + 30.0 * C) * x * x + (-12.0 * B - 48.0 * C) * x + (8.0 * B + 24.0 * C))
+    } else {
+        0.0
+    }
+}
+
+/// `mitchell` of two arguments below 2, with the outer piece.
+@inline(always)
+priv fn outer2(x: simd<f64, 2>) -> simd<f64, 2> {
+    let x3 = std.simd.f64x2.mul(std.simd.f64x2.mul(std.simd.f64x2.mul(std.simd.f64x2.splat(-B - 6.0 * C), x), x), x)
+    let x2 = std.simd.f64x2.mul(std.simd.f64x2.mul(std.simd.f64x2.splat(6.0 * B + 30.0 * C), x), x)
+    let x1 = std.simd.f64x2.mul(std.simd.f64x2.splat(-12.0 * B - 48.0 * C), x)
+    let sum = std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.add(x3, x2), x1), std.simd.f64x2.splat(8.0 * B + 24.0 * C))
+    std.simd.f64x2.mul(std.simd.f64x2.splat(1.0 / 6.0), sum)
+}
+
+/// The inner piece of two arguments below 1.
+@inline(always)
+priv fn inner2(x: simd<f64, 2>) -> simd<f64, 2> {
+    let x3 = std.simd.f64x2.mul(std.simd.f64x2.mul(std.simd.f64x2.mul(std.simd.f64x2.splat(12.0 - 9.0 * B - 6.0 * C), x), x), x)
+    let x2 = std.simd.f64x2.mul(std.simd.f64x2.mul(std.simd.f64x2.splat(-18.0 + 12.0 * B + 6.0 * C), x), x)
+    let sum = std.simd.f64x2.add(std.simd.f64x2.add(x3, x2), std.simd.f64x2.splat(6.0 - 2.0 * B))
+    std.simd.f64x2.mul(std.simd.f64x2.splat(1.0 / 6.0), sum)
+}
+
+/// `mitchell(f + 1), mitchell(f), mitchell(f - 1), mitchell(f - 2)` for a
+/// fraction `f` in [0, 1] or NaN.
+@inline(always)
+priv fn weights(f: f64) -> [f64; 4] {
+    // Strictly inside the cell every weight's piece is known.
+    if f > 0.0 && f < 1.0 {
+        let far = outer2(std.simd.f64x2.from_array([f + 1.0, 2.0 - f]))
+        let near = inner2(std.simd.f64x2.from_array([f, 1.0 - f]))
+        return [std.simd.f64x2.lane(far, 0), std.simd.f64x2.lane(near, 0), std.simd.f64x2.lane(near, 1), std.simd.f64x2.lane(far, 1)]
+    }
+    end_weights(f)
+}
+
+/// On a grid point, and for NaN: the general rule.
+priv fn end_weights(f: f64) -> [f64; 4] {
+    [mitchell(f + 1.0), mitchell(f), mitchell(f - 1.0), mitchell(f - 2.0)]
+}
+
+/// The four indices around cell `i`, mirrored without repeating the edge.
+@inline
+priv fn around(i: u64, n: u64) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    let m = n.to_i64()
+    for k in 0..4 {
+        let idx = i.to_i64() + k.to_i64() - 1
+        let r = if idx < 0 { 0 - idx } else if idx >= m { 2 * (m - 1) - idx } else { idx }
+        out[k] = r.to_u64()
+    }
+    out
+}
+
+/// The raw exposure of one prepared RGB pixel.
+@derive(Copy)
+pub struct Rgb {
+    r: f32
+    g: f32
+    b: f32
+}
+
+/// The accumulators of the 4×4 stencil.
+@derive(Copy)
+struct Acc {
+    c01: simd<f64, 2>
+    c2: f64
+    sum: f64
+}
+
+@inline(always)
+priv fn tap(mut a: Acc, w: f64, t: simd<f64, 2>, t2: f64) {
+    a.sum += w
+    a.c01 = std.simd.f64x2.add(a.c01, std.simd.f64x2.mul(std.simd.f64x2.splat(w), t))
+    a.c2 += w * t2
+}
+
+/// One first-axis row of the stencil when its four texels are consecutive.
+@inline(always)
+priv fn four_taps(mut a: Acc, s: [f64], wxi: f64, wy: [f64; 4]) {
+    assert s.len() == 12
+    tap(mut a, wxi * wy[0], std.simd.f64x2.load_slice(s, 0), s[2])
+    tap(mut a, wxi * wy[1], std.simd.f64x2.load_slice(s, 3), s[5])
+    tap(mut a, wxi * wy[2], std.simd.f64x2.load_slice(s, 6), s[8])
+    tap(mut a, wxi * wy[3], std.simd.f64x2.load_slice(s, 9), s[11])
+}
+
+/// The stencil where an index mirrors at the table's edge.
+priv fn edge_taps(mut a: Acc, lut: [f64], size: u64, xi: u64, yi: u64, wx: [f64; 4], wy: [f64; 4]) {
+    let ix = around(xi, size)
+    let iy = around(yi, size)
+    for i in 0..4 {
+        let row = ix[i] * size
+        let wxi = wx[i]
+        for j in 0..4 {
+            let base = (row + iy[j]) * 3
+            tap(mut a, wxi * wy[j], std.simd.f64x2.load_slice(lut, base), lut[base + 2])
+        }
+    }
+}
+
+/// Bicubic table lookup at the tc coordinates of the pixel, times its brightness.
+@inline(always)
+pub fn pixel(lut: [f64], f: Front, pr: f32, pg: f32, pb: f32) -> Rgb {
+    let r = pr.to_f64()
+    let g = pg.to_f64()
+    let bin = pb.to_f64()
+    let nx = f.m[0] * r + f.m[1] * g + f.m[2] * bin
+    let ny = f.m[3] * r + f.m[4] * g + f.m[5] * bin
+    let nz = f.m[6] * r + f.m[7] * g + f.m[8] * bin
+    let x = f.adapt[0] * nx + f.adapt[1] * ny + f.adapt[2] * nz
+    let y = f.adapt[3] * nx + f.adapt[4] * ny + f.adapt[5] * nz
+    let z = f.adapt[6] * nx + f.adapt[7] * ny + f.adapt[8] * nz
+    let tc = adapted_xyz_to_tc_b(x, y, z, f.white, f.guard)
+    let size = f.size
+    let max = (size - 1).to_f64()
+    let lx = tc.x * max
+    let ly = tc.y * max
+    let xf = if lx < 0.0 { 0.0 } else if lx > max { max } else { lx }
+    let yf = if ly < 0.0 { 0.0 } else if ly > max { max } else { ly }
+    let xi = if xf >= max { size - 2 } else { xf.to_u64() }
+    let yi = if yf >= max { size - 2 } else { yf.to_u64() }
+    let wx = weights(xf - xi.to_f64())
+    let wy = weights(yf - yi.to_f64())
+    let a = Acc { c01: std.simd.f64x2.splat(0.0), c2: 0.0, sum: 0.0 }
+    if xi >= 1 && yi >= 1 && xi + 2 < size && yi + 2 < size {
+        let base = ((xi - 1) * size + yi - 1) * 3
+        let step = size * 3
+        four_taps(mut a, lut[base..base + 12], wx[0], wy)
+        four_taps(mut a, lut[base + step..base + step + 12], wx[1], wy)
+        four_taps(mut a, lut[base + 2 * step..base + 2 * step + 12], wx[2], wy)
+        four_taps(mut a, lut[base + 3 * step..base + 3 * step + 12], wx[3], wy)
+    } else {
+        edge_taps(mut a, lut, size, xi, yi, wx, wy)
+    }
+    let c0 = std.simd.f64x2.lane(a.c01, 0)
+    let c1 = std.simd.f64x2.lane(a.c01, 1)
+    let c2 = a.c2
+    if a.sum != 0.0 {
+        c0 /= a.sum
+        c1 /= a.sum
+        c2 /= a.sum
+    }
+    Rgb { r: (c0 * tc.b).to_f32(), g: (c1 * tc.b).to_f32(), b: (c2 * tc.b).to_f32() }
+}
+
+/// `prepare_input`'s scaling of one value.
+@inline(always)
+priv fn scaled(v: f32, s: Scales) -> f32 needs { spektra.Cpu } {
+    let x = v
+    if s.decode { x = Cctf.decode(s.cctf, x.to_f64()).to_f32() }
+    if s.meter { x *= s.scale }
+    x * s.comp
+}
+
+/// Prepares and looks up the pixels of `src` into `dst` (both interleaved RGB).
+priv fn run(lut: [f64], f: Front, s: Scales, src: [f32], mut dst: [f32]) needs { spektra.Cpu } {
+    for i in 0..dst.len() / 3 {
+        let v = pixel(lut, f, scaled(src[3 * i], s), scaled(src[3 * i + 1], s), scaled(src[3 * i + 2], s))
+        dst[3 * i] = v.r
+        dst[3 * i + 1] = v.g
+        dst[3 * i + 2] = v.b
+    }
+}
+
+/// `prepare_input` followed by the lookup, in one pass over the image.
+pub fn Upsampler.rgb_to_raw(u: Upsampler, img: spektra.Image, s: Scales) -> spektra.Image needs { spektra.Cpu } {
+    let out = spektra.Image.new(img.w, img.h)
+    if img.w * img.h == 0 { return out }
+    let lut: [f64] = u.lut
+    let f = u.front()
+    let src: [f32] = img.data
+    let chunk = img.w * spektra.ROWS * 3
+    std.tasks.par_for_chunks_mut(mut out.data, chunk) { n, mut dst =>
+        run(lut, f, s, src[n * chunk..n * chunk + dst.len()], mut dst)
+    }
+    out
+}

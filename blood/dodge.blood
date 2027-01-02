@@ -1,0 +1,421 @@
+/// Dodge and burn: `spektrafilm-core/src/dodge_burn.rs` and
+/// `spektrafilm-math/src/light_mask.rs`. Shapes and strengths to one light
+/// factor per pixel; `edges` brushes are in `edge.blood`.
+namespace spektra.dodge
+
+pub const BRUSH: u64 = 0
+pub const GRADIENT: u64 = 1
+pub const ELLIPSE: u64 = 2
+
+pub struct Stroke {
+    /// x, y pairs as fractions of the photograph.
+    pts: Vec<f64>
+    radius: f64
+    softness: f64
+    erase: bool
+}
+
+/// `Shape`: `kind` says which fields count.
+pub struct Shape {
+    kind: u64
+    strokes: Vec<Stroke>
+    /// Gradient: full x, y, none x, y. Ellipse: centre x, y, radii x, y.
+    v: [f64; 4]
+    angle: f64
+    softness: f64
+    outside: bool
+}
+
+pub struct Adjustment {
+    stops: f64
+    on: bool
+    /// Acts on the paper's exposure (not a later version's `Unknown`).
+    print: bool
+    edges: bool
+    shape: Shape
+}
+
+/// Reads the flat list the Rust writer makes of a validated list: the count,
+/// then per adjustment `stops on acts_print edges kind` and the shape. Keeps
+/// those that change something (`DodgeBurn::new`).
+pub fn parse(v: [f64]) -> Vec<Adjustment> {
+    let out: Vec<Adjustment> = []
+    if v.len() == 0 { return out }
+    let at: u64 = 1
+    for _ in 0..v[0].to_u64() {
+        let stops = v[at]
+        let on = v[at + 1] != 0.0
+        let print = v[at + 2] != 0.0
+        let edges = v[at + 3] != 0.0
+        let kind = v[at + 4].to_u64()
+        at += 5
+        let shape = Shape { kind, strokes: [], v: [0.0; 4], angle: 0.0, softness: 0.0, outside: false }
+        if kind == BRUSH {
+            let strokes = v[at].to_u64()
+            at += 1
+            for _ in 0..strokes {
+                let radius = v[at]
+                let softness = v[at + 1]
+                let erase = v[at + 2] != 0.0
+                let n = v[at + 3].to_u64()
+                at += 4
+                let pts: Vec<f64> = Vec.with_capacity(n * 2)
+                for i in 0..n * 2 { pts.push(v[at + i]) }
+                at += n * 2
+                shape.strokes.push(Stroke { pts, radius, softness, erase })
+            }
+        } else if kind == GRADIENT {
+            for i in 0..4 { shape.v[i] = v[at + i] }
+            at += 4
+        } else {
+            for i in 0..4 { shape.v[i] = v[at + i] }
+            shape.angle = v[at + 4]
+            shape.softness = v[at + 5]
+            shape.outside = v[at + 6] != 0.0
+            at += 7
+        }
+        let painted = false
+        for s in shape.strokes { if !s.erase { painted = true } }
+        let empty = kind == BRUSH && !painted
+        if on && stops != 0.0 && print && !empty { out.push(Adjustment { stops, on, print, edges, shape: move shape }) }
+    }
+    out
+}
+
+pub fn Adjustment.uses_edges(a: Adjustment) -> bool { a.edges && a.shape.kind == BRUSH }
+
+/// The pixels to evaluate: a `w` × `h` part at (`ox`, `oy`) of an `fw` × `fh`
+/// photograph.
+@derive(Copy)
+pub struct Grid {
+    fw: u64
+    fh: u64
+    ox: u64
+    oy: u64
+    w: u64
+    h: u64
+}
+
+pub fn Grid.whole(w: u64, h: u64) -> Grid { Grid { fw: w, fh: h, ox: 0, oy: 0, w, h } }
+
+pub fn Grid.tile(fw: u64, fh: u64, ox: u64, oy: u64, w: u64, h: u64) -> Grid { Grid { fw, fh, ox, oy, w, h } }
+
+pub fn Grid.long(g: Grid) -> f64 { std.num.max(g.fw, g.fh).to_f64() }
+
+/// A rectangle of a grid, in the grid's own coordinates.
+@derive(Copy)
+pub struct Rect {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+}
+
+pub struct Coverage {
+    rect: Rect
+    values: Vec<f32>
+}
+
+priv fn local(v: f64, origin: u64, size: u64) -> u64 {
+    let n = std.f64.floor(v).to_i64()
+    let o = origin.to_i64()
+    // Saturating: a far-off value must not overflow.
+    if n <= o { return 0 }
+    let d = n - o
+    if d >= size.to_i64() { size } else { d.to_u64() }
+}
+
+/// The pixels whose centres may lie within the bounds.
+pub fn Grid.rect(g: Grid, x0: f64, y0: f64, x1: f64, y1: f64) -> Option<Rect> {
+    let lx0 = local(x0, g.ox, g.w)
+    let lx1 = local(std.f64.ceil(x1) + 1.0, g.ox, g.w)
+    let ly0 = local(y0, g.oy, g.h)
+    let ly1 = local(std.f64.ceil(y1) + 1.0, g.oy, g.h)
+    if lx0 < lx1 && ly0 < ly1 { .Some(Rect { x: lx0, y: ly0, w: lx1 - lx0, h: ly1 - ly0 }) } else { .None }
+}
+
+pub fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = std.num.max(a.x, b.x)
+    let y0 = std.num.max(a.y, b.y)
+    let x1 = std.num.min(a.x + a.w, b.x + b.w)
+    let y1 = std.num.min(a.y + a.h, b.y + b.h)
+    if x0 < x1 && y0 < y1 { .Some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }) } else { .None }
+}
+
+@inline
+pub fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = spektra.calib.libm.clamp((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn gradient_row(mut row: [f32], x0: f64, y: f64, a: (f64, f64), d: (f64, f64), length: f64) {
+    for i in 0..row.len() {
+        let x = x0 + i.to_f64() + 0.5
+        let t = ((x - a.0) * d.0 + (y - a.1) * d.1) / length
+        row[i] = (1.0 - smoothstep(0.0, 1.0, t)).to_f32()
+    }
+}
+
+@derive(Copy)
+priv struct Ell {
+    cx: f64
+    cy: f64
+    rx: f64
+    ry: f64
+    sin: f64
+    cos: f64
+    inner: f64
+    outer: f64
+    outside: bool
+}
+
+priv fn ellipse_row(mut row: [f32], x0: f64, y: f64, e: Ell) {
+    for i in 0..row.len() {
+        let x = x0 + i.to_f64() + 0.5
+        let dx = x - e.cx
+        let dy = y - e.cy
+        let u = (e.cos * dx + e.sin * dy) / e.rx
+        let v = (-e.sin * dx + e.cos * dy) / e.ry
+        let inside = 1.0 - smoothstep(e.inner, e.outer, std.f64.sqrt(u * u + v * v))
+        row[i] = (if e.outside { 1.0 - inside } else { inside }).to_f32()
+    }
+}
+
+/// `Shape::coverage`, clipped to the grid; `.None` where nothing is covered.
+pub fn coverage(s: Shape, g: Grid) -> Option<Coverage> needs { spektra.Cpu } {
+    if s.kind == BRUSH { return brush(s.strokes, g) }
+    let ax = s.v[0] * g.fw.to_f64()
+    let ay = s.v[1] * g.fh.to_f64()
+    if s.kind == GRADIENT {
+        let dx = s.v[2] * g.fw.to_f64() - ax
+        let dy = s.v[3] * g.fh.to_f64() - ay
+        let length = spektra.calib.libm.fmax(dx * dx + dy * dy, 1.0)
+        let values: Vec<f32> = Vec.filled(g.w * g.h, 0.0)
+        std.tasks.par_for_chunks_mut(mut values, g.w) { j, mut row =>
+            gradient_row(mut row, g.ox.to_f64(), (g.oy + j).to_f64() + 0.5, (ax, ay), (dx, dy), length)
+        }
+        return .Some(Coverage { rect: Rect { x: 0, y: 0, w: g.w, h: g.h }, values })
+    }
+    let rx = s.v[2] * g.long()
+    let ry = s.v[3] * g.long()
+    let sc = spektra.calib.libm.Am.sincos(s.angle * (spektra.calib.libm.PI / 180.0))
+    let e = Ell {
+        cx: ax,
+        cy: ay,
+        rx,
+        ry,
+        sin: sc.sin,
+        cos: sc.cos,
+        inner: 1.0 - spektra.calib.libm.fmin(s.softness, 0.985),
+        outer: 1.0 + 0.15 * s.softness,
+        outside: s.outside,
+    }
+    let rect = if s.outside {
+        Rect { x: 0, y: 0, w: g.w, h: g.h }
+    } else {
+        let reach = spektra.calib.libm.fmax(rx, ry) * e.outer + 1.0
+        let .Some(r) = g.rect(ax - reach, ay - reach, ax + reach, ay + reach) else { return .None }
+        r
+    }
+    let values: Vec<f32> = Vec.filled(rect.w * rect.h, 0.0)
+    std.tasks.par_for_chunks_mut(mut values, rect.w) { j, mut row =>
+        ellipse_row(mut row, (g.ox + rect.x).to_f64(), (g.oy + rect.y + j).to_f64() + 0.5, e)
+    }
+    .Some(Coverage { rect, values })
+}
+
+/// One stroke in full-photograph pixels.
+priv struct Path {
+    /// x, y pairs.
+    points: Vec<f64>
+    radius: f64
+    /// Full strength up to here, then a ramp of at least one pixel.
+    inner: f64
+}
+
+priv fn path_of(s: Stroke, g: Grid) -> Path {
+    let radius = s.radius * g.long()
+    let points: Vec<f64> = Vec.with_capacity(s.pts.len())
+    for i in 0..s.pts.len() / 2 {
+        points.push(s.pts[2 * i] * g.fw.to_f64())
+        points.push(s.pts[2 * i + 1] * g.fh.to_f64())
+    }
+    Path { points, radius, inner: spektra.calib.libm.fmin(radius * (1.0 - s.softness), radius - 1.0) }
+}
+
+/// x0, y0, x1, y1 of everything the stroke may touch.
+priv fn bounds(p: Path) -> [f64; 4] {
+    let r = p.radius
+    let inf: f64 = 1.0 / 0.0
+    let b: [f64; 4] = [inf, inf, -inf, -inf]
+    for i in 0..p.points.len() / 2 {
+        b[0] = spektra.calib.libm.fmin(b[0], p.points[2 * i] - r)
+        b[1] = spektra.calib.libm.fmin(b[1], p.points[2 * i + 1] - r)
+        b[2] = spektra.calib.libm.fmax(b[2], p.points[2 * i] + r)
+        b[3] = spektra.calib.libm.fmax(b[3], p.points[2 * i + 1] + r)
+    }
+    b
+}
+
+/// Six values per segment: a, b; and four of its bounds.
+priv fn segments_of(p: Path) -> Vec<f64> {
+    let n = p.points.len() / 2
+    let count = if n == 1 { 1 } else { n - 1 }
+    let out: Vec<f64> = Vec.with_capacity(count * 8)
+    let r = p.radius
+    for i in 0..count {
+        let j = if n == 1 { 0 } else { i + 1 }
+        let ax = p.points[2 * i]
+        let ay = p.points[2 * i + 1]
+        let bx = p.points[2 * j]
+        let by = p.points[2 * j + 1]
+        out.push(ax)
+        out.push(ay)
+        out.push(bx)
+        out.push(by)
+        out.push(spektra.calib.libm.fmin(ax, bx) - r)
+        out.push(spektra.calib.libm.fmin(ay, by) - r)
+        out.push(spektra.calib.libm.fmax(ax, bx) + r)
+        out.push(spektra.calib.libm.fmax(ay, by) + r)
+    }
+    out
+}
+
+priv fn draw_row(mut row: [f32], segs: [f64], x0: f64, y: f64, r: f64, inner: f64) needs { spektra.Cpu } {
+    let rw = row.len()
+    for k in 0..segs.len() / 8 {
+        let s = segs[k * 8..k * 8 + 8]
+        if y < s[5] || y > s[7] { continue }
+        let f = spektra.calib.libm.fmax(std.f64.floor(s[4] - x0 - 0.5), 0.0).to_u64()
+        let first = std.num.min(f, rw)
+        let l = spektra.calib.libm.fmax(std.f64.ceil(s[6] - x0 + 0.5), 0.0).to_u64()
+        let last = std.num.min(l, rw)
+        let ax = s[0]
+        let ay = s[1]
+        let dx = s[2] - ax
+        let dy = s[3] - ay
+        let length = dx * dx + dy * dy
+        let i = first
+        while i < last {
+            let x = x0 + i.to_f64() + 0.5
+            let px = x - ax
+            let py = y - ay
+            let t = if length > 0.000001 { spektra.calib.libm.clamp((px * dx + py * dy) / length, 0.0, 1.0) } else { 0.0 }
+            let q = spektra.calib.libm.Am.hypot(px - dx * t, py - dy * t)
+            if q < r {
+                let c = (1.0 - smoothstep(inner, r, q)).to_f32()
+                if c > row[i] { row[i] = c }
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn draw(p: Path, g: Grid, rect: Rect) -> Vec<f32> needs { spektra.Cpu } {
+    let segs = segments_of(p)
+    let values: Vec<f32> = Vec.filled(rect.w * rect.h, 0.0)
+    let view: [f64] = segs
+    let r = p.radius
+    let inner = p.inner
+    std.tasks.par_for_chunks_mut(mut values, rect.w) { j, mut row =>
+        draw_row(mut row, view, (g.ox + rect.x).to_f64(), (g.oy + rect.y + j).to_f64() + 0.5, r, inner)
+    }
+    values
+}
+
+/// Draws `p` within `out`'s rectangle and combines: the larger value, or with
+/// `erase` taking away.
+priv fn stamp(p: Path, g: Grid, mut out: Coverage, erase: bool) needs { spektra.Cpu } {
+    let b = bounds(p)
+    let .Some(r) = g.rect(b[0], b[1], b[2], b[3]) else { return }
+    let .Some(drawn) = intersect(r, out.rect) else { return }
+    let stroke = draw(p, g, drawn)
+    for j in 0..drawn.h {
+        let start = (drawn.y - out.rect.y + j) * out.rect.w + (drawn.x - out.rect.x)
+        for i in 0..drawn.w {
+            let s = stroke[j * drawn.w + i]
+            let o = out.values[start + i]
+            out.values[start + i] = if erase { o * (1.0f32 - s) } else { spektra.prep.libm.fmax(o, s) }
+        }
+    }
+}
+
+/// The empty coverage over everything the painting strokes may touch.
+priv fn painted_rect(strokes: [Stroke], idx: [u64], g: Grid) -> Option<Coverage> {
+    let inf: f64 = 1.0 / 0.0
+    let u: [f64; 4] = [inf, inf, -inf, -inf]
+    let any = false
+    for k in idx {
+        if strokes[k].erase { continue }
+        let b = bounds(path_of(strokes[k], g))
+        u[0] = spektra.calib.libm.fmin(u[0], b[0])
+        u[1] = spektra.calib.libm.fmin(u[1], b[1])
+        u[2] = spektra.calib.libm.fmax(u[2], b[2])
+        u[3] = spektra.calib.libm.fmax(u[3], b[3])
+        any = true
+    }
+    if !any { return .None }
+    let .Some(rect) = g.rect(u[0], u[1], u[2], u[3]) else { return .None }
+    .Some(Coverage { rect, values: Vec.filled(rect.w * rect.h, 0.0) })
+}
+
+/// `paint_coverage`: the painting strokes among `idx`, erases left out.
+pub fn paint_coverage(strokes: [Stroke], idx: [u64], g: Grid) -> Option<Coverage> needs { spektra.Cpu } {
+    let .Some(out) = painted_rect(strokes, idx, g) else { return .None }
+    for k in idx {
+        if !strokes[k].erase { stamp(path_of(strokes[k], g), g, mut out, false) }
+    }
+    .Some(move out)
+}
+
+/// `apply_erases`
+pub fn apply_erases(mut out: Coverage, strokes: [Stroke], idx: [u64], g: Grid) needs { spektra.Cpu } {
+    for k in idx { stamp(path_of(strokes[k], g), g, mut out, true) }
+}
+
+priv fn brush(strokes: [Stroke], g: Grid) -> Option<Coverage> needs { spektra.Cpu } {
+    let idx: Vec<u64> = []
+    for i in 0..strokes.len() { idx.push(i) }
+    let .Some(out) = painted_rect(strokes, idx.view_of(), g) else { return .None }
+    for k in idx { stamp(path_of(strokes[k], g), g, mut out, strokes[k].erase) }
+    .Some(move out)
+}
+
+/// `total += strength * coverage`.
+pub fn accumulate(mut total: Vec<f32>, width: u64, c: Coverage, stops: f64) {
+    let strength = stops.to_f32()
+    for j in 0..c.rect.h {
+        let start = (c.rect.y + j) * width + c.rect.x
+        for i in 0..c.rect.w { total[start + i] += strength * c.values[j * c.rect.w + i] }
+    }
+}
+
+priv fn to_light(mut d: [f32], sign: f64) needs { spektra.Cpu } {
+    for i in 0..d.len() { d[i] = spektra.calib.libm.Am.exp2(sign * d[i].to_f64()).to_f32() }
+}
+
+/// The stops of every pixel of `g`; empty where none gets any. `edges` holds
+/// the edge-following brushes (`spektra.edge.prepare`); `pre_prep` is the
+/// picture before Prep at the grid's size, read only by those.
+pub fn stops(adj: [Adjustment], g: Grid, edges: Option<spektra.edge.Edges>, pre_prep: [f32]) -> Vec<f32> needs { spektra.Cpu } {
+    let total: Vec<f32> = []
+    for k in 0..adj.len() {
+        let c = spektra.edge.coverage_of(adj, k, g, edges, pre_prep)
+        if c is .Some(cov) {
+            if total.len() == 0 { total = Vec.filled(g.w * g.h, 0.0) }
+            accumulate(mut total, g.w, cov, adj[k].stops)
+        }
+    }
+    for v in total { if v != 0.0f32 { return total } }
+    []
+}
+
+/// What each pixel's light is multiplied by: `2^stops` on the paper's
+/// exposure, `2^−stops` on a scan with no paper. Empty where nothing changes.
+pub fn light(adj: [Adjustment], g: Grid, print: bool, edges: Option<spektra.edge.Edges>, pre_prep: [f32]) -> Vec<f32> needs { spektra.Cpu } {
+    let s = stops(adj, g, edges, pre_prep)
+    if s.len() == 0 { return s }
+    let sign = if print { 1.0 } else { -1.0 }
+    std.tasks.par_for_chunks_mut(mut s, 16384) { _, mut d => to_light(mut d, sign) }
+    s
+}

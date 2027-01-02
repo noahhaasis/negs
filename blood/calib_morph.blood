@@ -1,0 +1,247 @@
+/// `print_morph.rs`: the sum-of-CDFs density curves and their morph.
+namespace spektra.calib.morph
+
+/// `CurvesMorphParams`.
+pub struct Morph {
+    active: bool = false
+    gamma_factor: f64 = 1.0
+    gamma_factor_fast: f64 = 1.0
+    gamma_factor_slow: f64 = 1.0
+    gamma_factor_red: f64 = 1.0
+    gamma_factor_green: f64 = 1.0
+    gamma_factor_blue: f64 = 1.0
+    developer_exhaustion: f64 = 0.0
+}
+
+priv const SIGMA_FLOOR: f64 = 0.05
+priv const EPSILON: f64 = 2.220446049250313e-16
+
+pub fn norm_cdf(a: f64) -> f64 {
+    let x = a * spektra.calib.libm.FRAC_1_SQRT_2
+    let z = spektra.calib.libm.fabs(x)
+    if z < spektra.calib.libm.FRAC_1_SQRT_2 {
+        0.5 + 0.5 * spektra.calib.libm.erf(x)
+    } else {
+        let y = 0.5 * spektra.calib.libm.erfc(z)
+        if x > 0.0 { 1.0 - y } else { y }
+    }
+}
+
+priv fn gumbel_matched_cdf(z: f64) -> f64 needs { spektra.Libm, spektra.calib.libm.Am } {
+    let location = spektra.calib.libm.fneg(spektra.calib.libm.Am.ln(spektra.calib.libm.Am.ln(2.0)))
+    let width = 0.5 * spektra.calib.libm.Am.ln(2.0) * std.f64.sqrt(2.0 * spektra.calib.libm.PI)
+    let inner = spektra.Libm.exp(spektra.calib.libm.fneg(z / width + location))
+    spektra.Libm.exp(spektra.calib.libm.fneg(inner))
+}
+
+priv fn layer_cdf(z: f64, positive: bool, mix: f64) -> f64 needs { spektra.Libm, spektra.calib.libm.Am } {
+    let sz = if positive { spektra.calib.libm.fneg(z) } else { z }
+    let cdf = norm_cdf(sz)
+    if mix > 0.0 { (1.0 - mix) * cdf + mix * gumbel_matched_cdf(sz) } else { cdf }
+}
+
+/// One channel's density at `x = 0`, its centres shifted by `offset`.
+priv struct At0 {
+    centers: Vec<f64>
+    amplitudes: Vec<f64>
+    sigmas: Vec<f64>
+    positive: bool
+    mix: f64
+}
+
+priv fn At0.density(c: At0, offset: f64, mix: f64) -> f64 needs { spektra.Libm, spektra.calib.libm.Am } {
+    let out: f64 = 0.0
+    for i in 0..c.centers.len() {
+        out += c.amplitudes[i] * layer_cdf((0.0 - (c.centers[i] + offset)) / c.sigmas[i], c.positive, mix)
+    }
+    out
+}
+
+priv fn At0.residual(c: At0, offset: f64, target: f64) -> f64 needs { spektra.Libm, spektra.calib.libm.Am } {
+    At0.density(c, offset, c.mix) - target
+}
+
+priv fn brentq(c: At0, target: f64, xa: f64, xb: f64, xtol: f64) -> f64 needs { spektra.Libm, spektra.calib.libm.Am } {
+    let rtol: f64 = 4.0 * EPSILON
+    let xpre = xa
+    let xcur = xb
+    let xblk: f64 = 0.0
+    let fpre = At0.residual(c, xpre, target)
+    let fcur = At0.residual(c, xcur, target)
+    let fblk: f64 = 0.0
+    let spre: f64 = 0.0
+    let scur: f64 = 0.0
+    if fpre * fcur > 0.0 { return 0.0 }
+    if fpre == 0.0 { return xpre }
+    if fcur == 0.0 { return xcur }
+    for _ in 0..100 {
+        if fpre * fcur < 0.0 {
+            xblk = xpre
+            fblk = fpre
+            spre = xcur - xpre
+            scur = xcur - xpre
+        }
+        if spektra.calib.libm.fabs(fblk) < spektra.calib.libm.fabs(fcur) {
+            xpre = xcur
+            xcur = xblk
+            xblk = xpre
+            fpre = fcur
+            fcur = fblk
+            fblk = fpre
+        }
+        let delta = (xtol + rtol * spektra.calib.libm.fabs(xcur)) / 2.0
+        let sbis = (xblk - xcur) / 2.0
+        if fcur == 0.0 || spektra.calib.libm.fabs(sbis) < delta { return xcur }
+        if spektra.calib.libm.fabs(spre) > delta && spektra.calib.libm.fabs(fcur) < spektra.calib.libm.fabs(fpre) {
+            let stry: f64 = 0.0
+            if xpre == xblk {
+                stry = spektra.calib.libm.fneg(fcur) * (xcur - xpre) / (fcur - fpre)
+            } else {
+                let dpre = (fpre - fcur) / (xpre - xcur)
+                let dblk = (fblk - fcur) / (xblk - xcur)
+                stry = spektra.calib.libm.fneg(fcur) * (fblk * dblk - fpre * dpre) / (dblk * dpre * (fblk - fpre))
+            }
+            let limit = spektra.calib.libm.fmin(spektra.calib.libm.fabs(spre), 3.0 * spektra.calib.libm.fabs(sbis) - delta)
+            if 2.0 * spektra.calib.libm.fabs(stry) < limit {
+                spre = scur
+                scur = stry
+            } else {
+                spre = sbis
+                scur = sbis
+            }
+        } else {
+            spre = sbis
+            scur = sbis
+        }
+        xpre = xcur
+        fpre = fcur
+        if spektra.calib.libm.fabs(scur) > delta {
+            xcur += scur
+        } else {
+            xcur += if sbis > 0.0 { delta } else { spektra.calib.libm.fneg(delta) }
+        }
+        fcur = At0.residual(c, xcur, target)
+    }
+    xcur
+}
+
+priv fn exhaustion_center_offset(c: At0) -> f64 needs { spektra.Libm, spektra.calib.libm.Am } {
+    if spektra.calib.libm.fabs(c.mix) <= 1e-8 { return 0.0 }
+    let target = At0.density(c, 0.0, 0.0)
+    if spektra.calib.libm.fabs(At0.residual(c, 0.0, target)) <= 1e-12 { return 0.0 }
+    let lo: f64 = -0.25
+    let hi: f64 = 0.25
+    let r_lo = At0.residual(c, lo, target)
+    let r_hi = At0.residual(c, hi, target)
+    for _ in 0..12 {
+        if r_lo == 0.0 { return lo }
+        if r_hi == 0.0 { return hi }
+        if r_lo * r_hi < 0.0 { return brentq(c, target, lo, hi, 1e-10) }
+        lo *= 2.0
+        hi *= 2.0
+        r_lo = At0.residual(c, lo, target)
+        r_hi = At0.residual(c, hi, target)
+    }
+    0.0
+}
+
+/// Total curves `[n_le]` and sub-layer curves `[n_le][n_layers]`, three channels.
+pub struct Curves {
+    total: Vec<[f64; 3]>
+    /// `[n_le * n_layers]` rows.
+    layers: Vec<[f64; 3]>
+    n_layers: u64
+}
+
+/// `f64::total_cmp`'s order as a signed key.
+priv fn order_key(x: f64) -> i64 {
+    let b = x.to_bits()
+    let flipped = if (b >> 63) == 1 { b ^ 0x7fff_ffff_ffff_ffff } else { b }
+    if (flipped >> 63) == 1 {
+        0 - (0xffff_ffff_ffff_ffff - flipped).to_i64() - 1
+    } else {
+        flipped.to_i64()
+    }
+}
+
+/// Whether the profile's model can be morphed (`morph_density_curves_with_layers`' checks).
+pub fn usable(p: spektra.calib.profile.Profile) -> bool {
+    if p.model_type != "cdfs" && p.model_type != "norm_cdfs" { return false }
+    if p.centers.len() != 3 || p.amplitudes.len() != 3 || p.sigmas.len() != 3 { return false }
+    let n = p.centers[0].len()
+    if n == 0 { return false }
+    for c in 0..3 {
+        if p.centers[c].len() != n || p.amplitudes[c].len() != n || p.sigmas[c].len() != n { return false }
+    }
+    true
+}
+
+priv fn valid(m: Morph) -> bool {
+    !(m.gamma_factor <= 0.0 || m.gamma_factor_fast <= 0.0 || m.gamma_factor_slow <= 0.0
+        || m.gamma_factor_red <= 0.0 || m.gamma_factor_green <= 0.0 || m.gamma_factor_blue <= 0.0)
+        && (m.developer_exhaustion >= 0.0 && m.developer_exhaustion <= 1.0)
+}
+
+/// An invalid active morph falls back to the fitted curves, as the callers do.
+pub fn morph(p: spektra.calib.profile.Profile, m: Morph) -> Curves needs { spektra.Libm, spektra.calib.libm.Am } {
+    let le: [f64] = p.log_exposure
+    let n_layers = p.centers[0].len()
+    let positive = p.film_type == "positive"
+    let active = m.active && valid(m)
+    let total: Vec<[f64; 3]> = Vec.filled(le.len(), [0.0, 0.0, 0.0])
+    let layers: Vec<[f64; 3]> = Vec.filled(le.len() * n_layers, [0.0, 0.0, 0.0])
+    for channel in 0..3 {
+        let centers = p.centers[channel].clone()
+        let amplitudes = p.amplitudes[channel].clone()
+        let sigmas = p.sigmas[channel].clone()
+        let mix: f64 = 0.0
+        if active {
+            // The fast, middle and slow layers by centre; a stable order.
+            let order: Vec<u64> = []
+            for i in 0..n_layers {
+                let at = order.len()
+                for k in 0..order.len() {
+                    if order_key(centers[i]) < order_key(centers[order[k]]) {
+                        at = k
+                        break
+                    }
+                }
+                try { order.insert(at, i)? } catch { std.NotFound { .. } => order.push(i) }
+            }
+            let fast = order[0]
+            let mid = order[n_layers / 2]
+            let slow = order[n_layers - 1]
+            let factor = if channel == 0 { m.gamma_factor_red } else if channel == 1 { m.gamma_factor_green } else { m.gamma_factor_blue }
+            let base = m.gamma_factor * factor
+            let g_fast = base * m.gamma_factor_fast
+            let g_mid = base * m.gamma_factor_slow
+            let g_slow = base * m.gamma_factor_slow
+            sigmas[fast] = spektra.calib.libm.fmax(sigmas[fast] / g_fast, SIGMA_FLOOR)
+            centers[fast] /= g_fast
+            sigmas[mid] = spektra.calib.libm.fmax(sigmas[mid] / g_mid, SIGMA_FLOOR)
+            centers[mid] /= g_mid
+            sigmas[slow] = spektra.calib.libm.fmax(sigmas[slow] / g_slow, SIGMA_FLOOR)
+            centers[slow] /= g_slow
+            mix = m.developer_exhaustion
+            let offset = exhaustion_center_offset(At0 {
+                centers: centers.clone(),
+                amplitudes: amplitudes.clone(),
+                sigmas: sigmas.clone(),
+                positive,
+                mix,
+            })
+            for i in 0..centers.len() { centers[i] += offset }
+        }
+        for i in 0..le.len() {
+            let x = le[i]
+            let sum: f64 = 0.0
+            for l in 0..n_layers {
+                let d = amplitudes[l] * layer_cdf((x - centers[l]) / sigmas[l], positive, mix)
+                layers[i * n_layers + l][channel] = d
+                sum += d
+            }
+            total[i][channel] = sum
+        }
+    }
+    Curves { total, layers, n_layers }
+}

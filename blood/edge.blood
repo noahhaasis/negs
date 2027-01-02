@@ -1,0 +1,861 @@
+/// "Keep to edges": `spektrafilm-math/src/edge_mask.rs`, a guided filter on a
+/// reduced copy of the photograph. Only `EdgeParams::default()`, the one set
+/// the engine uses (colour guide).
+namespace spektra.edge
+
+priv const TARGET_PIXELS: f64 = 699392.0
+priv const MAX_SIDE: u64 = 2048
+priv const RADIUS_FRAC: f64 = 0.014
+priv const EPS: f64 = 0.06
+priv const TONE_LO: f32 = 0.5
+priv const TONE_HI: f32 = 1.5
+priv const CHROMA: f32 = 0.4
+priv const STRIP: u64 = 64
+
+pub struct Guide {
+    w: u64
+    h: u64
+    luma: [f32; 3]
+    cctf: spektra.upsample.Cctf
+    floors: [f32; 4]
+    r: Vec<f32>
+    g: Vec<f32>
+    b: Vec<f32>
+    y: Vec<f32>
+}
+
+pub fn dimensions(width: u64, height: u64) -> (u64, u64) {
+    let w = std.num.max(width, 1)
+    let h = std.num.max(height, 1)
+    let area = w.to_f64() * h.to_f64()
+    let side = std.num.max(w, h)
+    if area <= TARGET_PIXELS && side <= MAX_SIDE { return (w, h) }
+    let by_area = std.f64.sqrt(TARGET_PIXELS / area)
+    let by_side = MAX_SIDE.to_f64() / side.to_f64()
+    let scale = spektra.calib.libm.fmin(by_area, by_side)
+    let gw = spektra.calib.libm.fmax(std.f64.round(w.to_f64() * scale), 1.0).to_u64()
+    let gh = spektra.calib.libm.fmax(std.f64.round(h.to_f64() * scale), 1.0).to_u64()
+    (gw, gh)
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64
+    end: u64
+    first_w: f64
+    last_w: f64
+    inv_len: f64
+}
+
+priv fn box_spans(src: u64, dst: u64) -> Vec<Span> {
+    let scale = src.to_f64() / dst.to_f64()
+    let out: Vec<Span> = Vec.with_capacity(dst)
+    for i in 0..dst {
+        let lo = i.to_f64() * scale
+        let hi = (i + 1).to_f64() * scale
+        let start = std.num.min(std.f64.floor(lo).to_u64(), src - 1)
+        let end = std.num.clamp(std.f64.ceil(hi).to_u64(), start + 1, src)
+        let first_w = spektra.calib.libm.fmin((start + 1).to_f64(), hi) - lo
+        let last_w = if end == start + 1 { first_w } else { hi - (end - 1).to_f64() }
+        out.push(Span { start, end, first_w, last_w, inv_len: 1.0 / (hi - lo) })
+    }
+    out
+}
+
+/// A decoded value: finite ones at least 0, others 0.
+@inline
+priv fn settled(x: f64) -> f32 {
+    if std.f64.is_finite(x) { spektra.calib.libm.fmax(x, 0.0).to_f32() } else { 0.0 }
+}
+
+priv fn decode(c: spektra.upsample.Cctf, linear: bool, v: f32) -> f32 needs { spektra.Cpu } {
+    let x = v.to_f64()
+    settled(if linear { x } else { spektra.upsample.Cctf.decode(c, x) })
+}
+
+priv fn is_linear(c: spektra.upsample.Cctf) -> bool {
+    match c {
+        .Linear => true,
+        _ => false,
+    }
+}
+
+/// Box-averages one guide row: `out` is its r, g, b and y values.
+priv fn downsample_row(src: [f32], src_w: u64, ys: Span, xs: [Span], cctf: spektra.upsample.Cctf, luma: [f32; 3], mut out: [f32]) needs { spektra.Cpu } {
+    let gw = xs.len()
+    let linear = is_linear(cctf)
+    let ar: Vec<f64> = Vec.filled(gw, 0.0)
+    let ag: Vec<f64> = Vec.filled(gw, 0.0)
+    let ab: Vec<f64> = Vec.filled(gw, 0.0)
+    let sy = ys.start
+    while sy < ys.end {
+        let wy = if sy == ys.start { ys.first_w } else if sy + 1 == ys.end { ys.last_w } else { 1.0 }
+        let row = src[sy * src_w * 3..(sy + 1) * src_w * 3]
+        for gx in 0..gw {
+            let s = xs[gx]
+            let sr = 0.0
+            let sg = 0.0
+            let sb = 0.0
+            let sx = s.start
+            while sx < s.end {
+                let wx = if sx == s.start { s.first_w } else if sx + 1 == s.end { s.last_w } else { 1.0 }
+                sr += decode(cctf, linear, row[sx * 3]).to_f64() * wx
+                sg += decode(cctf, linear, row[sx * 3 + 1]).to_f64() * wx
+                sb += decode(cctf, linear, row[sx * 3 + 2]).to_f64() * wx
+                sx += 1
+            }
+            let scale = wy * s.inv_len * ys.inv_len
+            ar[gx] += sr * scale
+            ag[gx] += sg * scale
+            ab[gx] += sb * scale
+        }
+        sy += 1
+    }
+    for gx in 0..gw {
+        let r = ar[gx].to_f32()
+        let g = ag[gx].to_f32()
+        let b = ab[gx].to_f32()
+        out[gx] = r
+        out[gw + gx] = g
+        out[2 * gw + gx] = b
+        out[3 * gw + gx] = spektra.prep.libm.fmax(luma[0] * r + luma[1] * g + luma[2] * b, 0.0)
+    }
+}
+
+priv fn median_floor(v: [f32]) -> f32 {
+    if v.len() == 0 { return 0.001 }
+    let step = std.num.max(v.len() / 16384, 1)
+    let sample: Vec<u64> = []
+    let i: u64 = 0
+    while i < v.len() {
+        // Positive finite values order as their bits.
+        if spektra.prep.libm.finite(v[i]) && v[i] > 0.0f32 { sample.push(v[i].to_bits().to_u64()) }
+        i += step
+    }
+    if sample.len() == 0 { return 0.001 }
+    std.Vec.sort_u64(mut sample)
+    let med = std.f32.from_bits(sample[sample.len() / 2].to_u32())
+    spektra.prep.libm.clamp(med * 0.005f32, 0.00001, 0.01)
+}
+
+/// `EdgeGuide::from_image`. `luma` is the input space's Y row, `cctf` its
+/// decoding (`Linear` when the input is linear light).
+pub fn Guide.of(img: [f32], width: u64, height: u64, luma: [f32; 3], cctf: spektra.upsample.Cctf) -> Guide needs { spektra.Cpu } {
+    let d = dimensions(width, height)
+    let gw = d.0
+    let gh = d.1
+    let xs = box_spans(width, gw)
+    let ys = box_spans(height, gh)
+    let rows: Vec<f32> = Vec.filled(gw * gh * 4, 0.0)
+    let xv: [Span] = xs
+    let yv: [Span] = ys
+    std.tasks.par_for_chunks_mut(mut rows, gw * 4) { gy, mut out =>
+        downsample_row(img, width, yv[gy], xv, cctf, luma, mut out)
+    }
+    let r: Vec<f32> = Vec.with_capacity(gw * gh)
+    let g: Vec<f32> = Vec.with_capacity(gw * gh)
+    let b: Vec<f32> = Vec.with_capacity(gw * gh)
+    let y: Vec<f32> = Vec.with_capacity(gw * gh)
+    for gy in 0..gh {
+        let at = gy * gw * 4
+        for x in 0..gw { r.push(rows[at + x]) }
+        for x in 0..gw { g.push(rows[at + gw + x]) }
+        for x in 0..gw { b.push(rows[at + 2 * gw + x]) }
+        for x in 0..gw { y.push(rows[at + 3 * gw + x]) }
+    }
+    let floors: [f32; 4] = [median_floor(r), median_floor(g), median_floor(b), median_floor(y)]
+    Guide { w: gw, h: gh, luma, cctf, floors, r, g, b, y }
+}
+
+/// What features need of a guide.
+@derive(Copy)
+priv struct Floors {
+    f0: f32
+    f2: f32
+    f3: f32
+}
+
+priv fn floors_of(g: Guide) -> Floors { Floors { f0: g.floors[0], f2: g.floors[2], f3: g.floors[3] } }
+
+priv fn feature(f: Floors, r: f32, b: f32, y: f32) -> (f32, f32, f32) needs { spektra.Cpu } {
+    let l = spektra.Libm.log2f(y + f.f3)
+    let inv_fy = 1.0f32 / spektra.prep.libm.fmax(f.f3, 0.000001)
+    let cy = spektra.prep.libm.fmax(f.f3, 0.06f32 * y)
+    let cr = spektra.prep.libm.fmax(f.f0, 0.06f32 * y * (f.f0 * inv_fy))
+    let cb = spektra.prep.libm.fmax(f.f2, 0.06f32 * y * (f.f2 * inv_fy))
+    let ly = spektra.Libm.log2f(y + cy)
+    let lr = spektra.Libm.log2f(r + cr) - ly
+    let lb = spektra.Libm.log2f(b + cb) - ly
+    (l, CHROMA * lr, CHROMA * lb)
+}
+
+priv fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = spektra.prep.libm.clamp((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv struct GStroke {
+    /// x, y pairs in guide pixels.
+    samples: Vec<f64>
+    /// Three per sample.
+    cores: Vec<f32>
+    radius: f64
+    inner: f64
+    bounds: [f64; 4]
+}
+
+/// `total_cmp`'s order as an unsigned key.
+priv fn key_of(v: f32) -> u64 {
+    let b = v.to_bits().to_u64()
+    if b >= 0x8000_0000 { 0xffff_ffff - b } else { b + 0x8000_0000 }
+}
+
+priv fn median_of(mut keys: Vec<u64>) -> f32 {
+    std.Vec.sort_u64(mut keys)
+    let k = keys[keys.len() / 2]
+    let b = if k >= 0x8000_0000 { k - 0x8000_0000 } else { 0xffff_ffff - k }
+    std.f32.from_bits(b.to_u32())
+}
+
+priv fn clamp_index(v: i64, hi: i64) -> i64 { if v < 0 { 0 } else if v > hi { hi } else { v } }
+
+priv fn core_median(g: Guide, px: f64, py: f64, r_core: f64, mut out: Vec<f32>) needs { spektra.Cpu } {
+    let gw = g.w.to_i64()
+    let gh = g.h.to_i64()
+    let cx = spektra.calib.libm.clamp(px, 0.5, gw.to_f64() - 0.5)
+    let cy = spektra.calib.libm.clamp(py, 0.5, gh.to_f64() - 0.5)
+    let ri = std.f64.ceil(r_core).to_i64()
+    let r2 = r_core * r_core
+    let x0 = clamp_index(std.f64.floor(cx - 0.5).to_i64() - ri, gw - 1)
+    let x1 = clamp_index(std.f64.ceil(cx - 0.5).to_i64() + ri, gw - 1)
+    let y0 = clamp_index(std.f64.floor(cy - 0.5).to_i64() - ri, gh - 1)
+    let y1 = clamp_index(std.f64.ceil(cy - 0.5).to_i64() + ri, gh - 1)
+    let fl = floors_of(g)
+    let v0: Vec<u64> = Vec.with_capacity(64)
+    let v1: Vec<u64> = Vec.with_capacity(64)
+    let v2: Vec<u64> = Vec.with_capacity(64)
+    let y = y0
+    while y <= y1 {
+        let dy = y.to_f64() + 0.5 - cy
+        let x = x0
+        while x <= x1 {
+            let dx = x.to_f64() + 0.5 - cx
+            if dx * dx + dy * dy <= r2 {
+                let i = (y * gw + x).to_u64()
+                let f = feature(fl, g.r[i], g.b[i], g.y[i])
+                v0.push(key_of(f.0))
+                v1.push(key_of(f.1))
+                v2.push(key_of(f.2))
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if v0.len() == 0 {
+        let x = spektra.calib.libm.clamp(std.f64.round(cx - 0.5), 0.0, (gw - 1).to_f64()).to_u64()
+        let yy = spektra.calib.libm.clamp(std.f64.round(cy - 0.5), 0.0, (gh - 1).to_f64()).to_u64()
+        let i = yy * g.w + x
+        let f = feature(fl, g.r[i], g.b[i], g.y[i])
+        out.push(f.0)
+        out.push(f.1)
+        out.push(f.2)
+        return
+    }
+    out.push(median_of(mut v0))
+    out.push(median_of(mut v1))
+    out.push(median_of(mut v2))
+}
+
+priv fn feat_dist(v: [f32], i: u64, j: u64) -> f32 {
+    let d0 = v[3 * i] - v[3 * j]
+    let d1 = v[3 * i + 1] - v[3 * j + 1]
+    let d2 = v[3 * i + 2] - v[3 * j + 2]
+    std.f32.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+}
+
+/// Drops the samples that strayed onto something else and smooths the rest.
+priv fn filter_cores(move raw: Vec<f32>) -> Vec<f32> {
+    let k = raw.len() / 3
+    if k <= 1 { return raw }
+    let stride = std.num.max(k / 256, 1)
+    let best: u64 = 0
+    let best_score = std.f32.INFINITY
+    let i: u64 = 0
+    while i < k {
+        let score = 0.0f32
+        let j: u64 = 0
+        while j < k {
+            score += spektra.prep.libm.fmin(feat_dist(raw, i, j), 1.0)
+            j += stride
+        }
+        if score < best_score {
+            best_score = score
+            best = i
+        }
+        i += stride
+    }
+    let valid: Vec<bool> = Vec.filled(k, false)
+    for i in 0..k { if feat_dist(raw, i, best) <= 0.65 { valid[i] = true } }
+    valid[best] = true
+    let max_step = 0.25f32
+    let max_drift = 1.8f32
+    for i in 1..k {
+        if !valid[i] && valid[i - 1] && feat_dist(raw, i, i - 1) <= max_step && feat_dist(raw, i, best) <= max_drift { valid[i] = true }
+    }
+    let i = k - 1
+    while i > 0 {
+        i -= 1
+        if !valid[i] && valid[i + 1] && feat_dist(raw, i, i + 1) <= max_step && feat_dist(raw, i, best) <= max_drift { valid[i] = true }
+    }
+    // The nearest valid sample on each side.
+    let left: Vec<u64> = Vec.filled(k, k)
+    let right: Vec<u64> = Vec.filled(k, k)
+    let last = k
+    for i in 0..k {
+        left[i] = last
+        if valid[i] { last = i }
+    }
+    last = k
+    let i = k
+    while i > 0 {
+        i -= 1
+        right[i] = last
+        if valid[i] { last = i }
+    }
+    let out: Vec<f32> = raw.clone()
+    for i in 0..k {
+        if valid[i] { continue }
+        let l = left[i]
+        let r = right[i]
+        for c in 0..3u64 {
+            out[3 * i + c] = if l < k && r < k {
+                let t = (i - l).to_f32() / (r - l).to_f32()
+                raw[3 * l + c] + (raw[3 * r + c] - raw[3 * l + c]) * t
+            } else if l < k {
+                raw[3 * l + c]
+            } else if r < k {
+                raw[3 * r + c]
+            } else {
+                raw[3 * best + c]
+            }
+        }
+    }
+    let tmp: Vec<f32> = out.clone()
+    for _ in 0..2 {
+        for i in 0..k {
+            let l = if i == 0 { 0 } else { i - 1 }
+            let r = std.num.min(i + 1, k - 1)
+            for c in 0..3u64 { tmp[3 * i + c] = 0.25f32 * out[3 * l + c] + 0.5f32 * out[3 * i + c] + 0.25f32 * out[3 * r + c] }
+        }
+        std.mem.swap(mut out, mut tmp)
+    }
+    out
+}
+
+priv fn gstroke(s: spektra.dodge.Stroke, g: Guide) -> GStroke needs { spektra.Cpu } {
+    let gw = g.w.to_f64()
+    let gh = g.h.to_f64()
+    let long = spektra.calib.libm.fmax(gw, gh)
+    let radius = s.radius * long
+    let inner = spektra.calib.libm.fmin(radius * (1.0 - s.softness), radius - 1.0)
+    let n = s.pts.len() / 2
+    let step = spektra.calib.libm.clamp(radius * 0.4, 6.0, 24.0)
+    let samples: Vec<f64> = []
+    if n > 0 {
+        samples.push(s.pts[0] * gw)
+        samples.push(s.pts[1] * gh)
+    }
+    for i in 1..std.num.max(n, 1) {
+        let ax = s.pts[2 * i - 2] * gw
+        let ay = s.pts[2 * i - 1] * gh
+        let bx = s.pts[2 * i] * gw
+        let by = s.pts[2 * i + 1] * gh
+        let len = spektra.calib.libm.Am.hypot(bx - ax, by - ay)
+        let steps = spektra.calib.libm.fmax(std.f64.ceil(len / step), 1.0).to_u64()
+        for k in 1..steps + 1 {
+            let t = k.to_f64() / steps.to_f64()
+            samples.push(ax + (bx - ax) * t)
+            samples.push(ay + (by - ay) * t)
+        }
+    }
+    let r_core = spektra.calib.libm.clamp(radius * 0.15, 1.5, 6.0)
+    let raw: Vec<f32> = Vec.with_capacity(samples.len() / 2 * 3)
+    for i in 0..samples.len() / 2 { core_median(g, samples[2 * i], samples[2 * i + 1], r_core, mut raw) }
+    let cores = filter_cores(move raw)
+    let inf: f64 = 1.0 / 0.0
+    let bounds: [f64; 4] = [inf, inf, -inf, -inf]
+    for i in 0..n {
+        let x = s.pts[2 * i] * gw
+        let y = s.pts[2 * i + 1] * gh
+        bounds[0] = spektra.calib.libm.fmin(bounds[0], x - radius)
+        bounds[1] = spektra.calib.libm.fmin(bounds[1], y - radius)
+        bounds[2] = spektra.calib.libm.fmax(bounds[2], x + radius)
+        bounds[3] = spektra.calib.libm.fmax(bounds[3], y + radius)
+    }
+    GStroke { samples, cores, radius, inner, bounds }
+}
+
+@derive(Copy)
+priv struct Near {
+    dist: f64
+    cov: f32
+    c0: f32
+    c1: f32
+    c2: f32
+}
+
+priv fn cover(s: GStroke, dist: f64) -> f32 {
+    if dist < s.radius { (1.0 - spektra.dodge.smoothstep(s.inner, s.radius, dist)).to_f32() } else { 0.0 }
+}
+
+priv fn nearest(s: GStroke, x: f64, y: f64) -> Near needs { spektra.Cpu } {
+    let n = s.samples.len() / 2
+    if n == 1 {
+        let dist = spektra.calib.libm.Am.hypot(x - s.samples[0], y - s.samples[1])
+        return Near { dist, cov: cover(s, dist), c0: s.cores[0], c1: s.cores[1], c2: s.cores[2] }
+    }
+    let inf: f64 = 1.0 / 0.0
+    let best_d2 = inf
+    let best: u64 = 0
+    let best_t = 0.0
+    for i in 0..n - 1 {
+        let ax = s.samples[2 * i]
+        let ay = s.samples[2 * i + 1]
+        let bx = s.samples[2 * i + 2]
+        let by = s.samples[2 * i + 3]
+        let ex = spektra.calib.libm.fmax(spektra.calib.libm.fmax(spektra.calib.libm.fmin(ax, bx) - x, x - spektra.calib.libm.fmax(ax, bx)), 0.0)
+        let ey = spektra.calib.libm.fmax(spektra.calib.libm.fmax(spektra.calib.libm.fmin(ay, by) - y, y - spektra.calib.libm.fmax(ay, by)), 0.0)
+        if ex * ex + ey * ey >= best_d2 { continue }
+        let dx = bx - ax
+        let dy = by - ay
+        let len2 = dx * dx + dy * dy
+        let px = x - ax
+        let py = y - ay
+        let t = if len2 > 0.000000001 { spektra.calib.libm.clamp((px * dx + py * dy) / len2, 0.0, 1.0) } else { 0.0 }
+        let qx = px - dx * t
+        let qy = py - dy * t
+        let d2 = qx * qx + qy * qy
+        if d2 < best_d2 {
+            best_d2 = d2
+            best = i
+            best_t = t
+        }
+    }
+    let dist = std.f64.sqrt(best_d2)
+    let tf = best_t.to_f32()
+    let a = 3 * best
+    let c0 = s.cores[a] + (s.cores[a + 3] - s.cores[a]) * tf
+    let c1 = s.cores[a + 1] + (s.cores[a + 4] - s.cores[a + 1]) * tf
+    let c2 = s.cores[a + 2] + (s.cores[a + 5] - s.cores[a + 2]) * tf
+    Near { dist, cov: cover(s, dist), c0, c1, c2 }
+}
+
+/// A run of painting strokes with the erases after it, and its filter's
+/// coefficient maps over a rectangle of the guide.
+pub struct Run {
+    paint: Vec<u64>
+    erase: Vec<u64>
+    cx: u64
+    cy: u64
+    cw: u64
+    ch: u64
+    a0: Vec<f32>
+    a1: Vec<f32>
+    a2: Vec<f32>
+    b: Vec<f32>
+}
+
+/// `PreparedEdgeBrush`
+pub struct Brush {
+    runs: Vec<Run>
+}
+
+/// The guide and, per adjustment, its brush (`.None` for those that don't
+/// follow edges).
+pub struct Edges {
+    guide: Guide
+    brushes: Vec<Option<Brush>>
+}
+
+/// The four values of one row of a run: the three features and the matte.
+priv fn matte_row(g: Guide, strokes: [GStroke], gx0: u64, gy: u64, mut out: [f32]) needs { spektra.Cpu } {
+    let rw = out.len() / 4
+    let y = gy.to_f64() + 0.5
+    let fl = floors_of(g)
+    let hi = spektra.prep.libm.fmax(TONE_HI, TONE_LO + 0.0001f32)
+    let inf: f64 = 1.0 / 0.0
+    for lx in 0..rw {
+        let gx = gx0 + lx
+        let x = gx.to_f64() + 0.5
+        let i = gy * g.w + gx
+        let f = feature(fl, g.r[i], g.b[i], g.y[i])
+        out[lx] = f.0
+        out[rw + lx] = f.1
+        out[2 * rw + lx] = f.2
+        let max_m = 0.0f32
+        let max_mt = 0.0f32
+        let best_margin = inf
+        let halo_t = 0.0f32
+        for s in strokes {
+            let margin_box = spektra.calib.libm.fmax(spektra.calib.libm.fmax(spektra.calib.libm.fmax(s.bounds[0] - x, x - s.bounds[2]), s.bounds[1] - y), y - s.bounds[3])
+            if margin_box > best_margin && max_m > 0.0f32 { continue }
+            let near = nearest(s, x, y)
+            let d0 = f.0 - near.c0
+            let d1 = f.1 - near.c1
+            let d2 = f.2 - near.c2
+            let d = std.f32.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+            let ts = 1.0f32 - smoothstep_f32(TONE_LO, hi, d)
+            if near.cov > 0.0f32 {
+                max_m = spektra.prep.libm.fmax(max_m, near.cov)
+                max_mt = spektra.prep.libm.fmax(max_mt, near.cov * ts)
+            }
+            let margin = near.dist - s.radius
+            if margin < best_margin {
+                best_margin = margin
+                halo_t = ts
+            }
+        }
+        out[3 * rw + lx] = if max_m > 0.0f32 { max_mt / max_m } else { halo_t }
+    }
+}
+
+priv fn box_row(row: [f32], r: u64, divisor: f64, mut out: [f32]) {
+    let w = row.len()
+    let sum = row[0].to_f64() * (r + 1).to_f64()
+    let s = -0.0
+    for x in 1..std.num.min(r, w - 1) + 1 { s += row[x].to_f64() }
+    sum += s
+    sum += row[w - 1].to_f64() * (if r > w - 1 { r - (w - 1) } else { 0 }).to_f64()
+    for x in 0..w {
+        out[x] = (sum / divisor).to_f32()
+        sum += row[std.num.min(x + r + 1, w - 1)].to_f64() - row[if x > r { x - r } else { 0 }].to_f64()
+    }
+}
+
+/// The vertical pass over the columns from `x0`: `out` is `sw × h`.
+priv fn box_strip(src: [f32], w: u64, h: u64, r: u64, divisor: f64, x0: u64, mut out: [f32]) {
+    let sw = out.len() / h
+    let sums: Vec<f64> = Vec.with_capacity(sw)
+    let sat = if r > h - 1 { r - (h - 1) } else { 0 }
+    for i in 0..sw {
+        let x = x0 + i
+        sums.push(src[x].to_f64() * (r + 1).to_f64() + src[(h - 1) * w + x].to_f64() * sat.to_f64())
+    }
+    for y in 1..std.num.min(r, h - 1) + 1 {
+        for i in 0..sw { sums[i] += src[y * w + x0 + i].to_f64() }
+    }
+    for y in 0..h {
+        let incoming = std.num.min(y + r + 1, h - 1) * w + x0
+        let outgoing = (if y > r { y - r } else { 0 }) * w + x0
+        for i in 0..sw {
+            out[y * sw + i] = (sums[i] / divisor).to_f32()
+            sums[i] += src[incoming + i].to_f64() - src[outgoing + i].to_f64()
+        }
+    }
+}
+
+priv fn box_mean(src: [f32], w: u64, h: u64, r: u64) -> Vec<f32> needs { spektra.Cpu } {
+    let divisor = (2 * r + 1).to_f64()
+    let horiz: Vec<f32> = Vec.filled(w * h, 0.0)
+    std.tasks.par_for_chunks_mut(mut horiz, w) { y, mut out => box_row(src[y * w..(y + 1) * w], r, divisor, mut out) }
+    let strips: Vec<f32> = Vec.filled(w * h, 0.0)
+    let hv: [f32] = horiz
+    std.tasks.par_for_chunks_mut(mut strips, STRIP * h) { n, mut out => box_strip(hv, w, h, r, divisor, n * STRIP, mut out) }
+    let out: Vec<f32> = Vec.filled(w * h, 0.0)
+    let sv: [f32] = strips
+    std.tasks.par_for_chunks_mut(mut out, w) { y, mut row =>
+        for x in 0..w {
+            let x0 = x / STRIP * STRIP
+            let sw = std.num.min(STRIP, w - x0)
+            row[x] = sv[x0 * h + y * sw + (x - x0)]
+        }
+    }
+    out
+}
+
+priv fn product(a: [f32], b: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(a.len())
+    for i in 0..a.len() { out.push(a[i] * b[i]) }
+    out
+}
+
+/// The thirteen box means the colour filter needs: of I₀, I₁, I₂, p, the six
+/// products of the guide's channels and the three with p.
+priv fn means(planes: [Vec<f32>], w: u64, h: u64, r: u64) -> Vec<Vec<f32>> needs { spektra.Cpu } {
+    let which: Vec<u64> = []
+    for n in 0..13u64 { which.push(n) }
+    let pairs: [u64; 26] = [0, 4, 1, 4, 2, 4, 3, 4, 0, 0, 0, 1, 0, 2, 1, 1, 1, 2, 2, 2, 0, 3, 1, 3, 2, 3]
+    let out: Vec<Vec<f32>> = Vec.filled(13, [])
+    std.tasks.par_for_chunks_mut(mut out, 1) { n, mut o =>
+        let a = pairs[2 * n]
+        let b = pairs[2 * n + 1]
+        o[0] = if b == 4 {
+            box_mean(planes[a].view_of(), w, h, r)
+        } else {
+            let p = product(planes[a].view_of(), planes[b].view_of())
+            box_mean(p.view_of(), w, h, r)
+        }
+    }
+    out
+}
+
+/// The filter's four coefficients of the pixels from `first` on.
+priv fn solve(m: [Vec<f32>], first: u64, mut out: [f32]) {
+    for n in 0..out.len() / 4 {
+        let k = first + n
+        let u0 = m[0][k].to_f64()
+        let u1 = m[1][k].to_f64()
+        let u2 = m[2][k].to_f64()
+        let up = m[3][k].to_f64()
+        let s00 = spektra.calib.libm.fmax(m[4][k].to_f64() - u0 * u0, 0.0) + EPS
+        let s01 = m[5][k].to_f64() - u0 * u1
+        let s02 = m[6][k].to_f64() - u0 * u2
+        let s11 = spektra.calib.libm.fmax(m[7][k].to_f64() - u1 * u1, 0.0) + EPS
+        let s12 = m[8][k].to_f64() - u1 * u2
+        let s22 = spektra.calib.libm.fmax(m[9][k].to_f64() - u2 * u2, 0.0) + EPS
+        let c0 = m[10][k].to_f64() - u0 * up
+        let c1 = m[11][k].to_f64() - u1 * up
+        let c2 = m[12][k].to_f64() - u2 * up
+        let k00 = s11 * s22 - s12 * s12
+        let k01 = s02 * s12 - s01 * s22
+        let k02 = s01 * s12 - s02 * s11
+        let k11 = s00 * s22 - s02 * s02
+        let k12 = s01 * s02 - s00 * s12
+        let k22 = s00 * s11 - s01 * s01
+        let det = s00 * k00 + s01 * k01 + s02 * k02
+        let inv = if det > 1.0e-24 { 1.0 / det } else { 0.0 }
+        let v0 = (k00 * c0 + k01 * c1 + k02 * c2) * inv
+        let v1 = (k01 * c0 + k11 * c1 + k12 * c2) * inv
+        let v2 = (k02 * c0 + k12 * c1 + k22 * c2) * inv
+        out[4 * n] = v0.to_f32()
+        out[4 * n + 1] = v1.to_f32()
+        out[4 * n + 2] = v2.to_f32()
+        out[4 * n + 3] = (up - (v0 * u0 + v1 * u1 + v2 * u2)).to_f32()
+    }
+}
+
+priv fn plane(v: [f32], c: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(v.len() / 4)
+    for i in 0..v.len() / 4 { out.push(v[4 * i + c]) }
+    out
+}
+
+priv fn build_run(strokes: [spektra.dodge.Stroke], move paint: Vec<u64>, move erase: Vec<u64>, g: Guide, radius: u64) -> Option<Run> needs { spektra.Cpu } {
+    let gs: Vec<GStroke> = []
+    for k in paint { gs.push(gstroke(strokes[k], g)) }
+    let inf: f64 = 1.0 / 0.0
+    let u: [f64; 4] = [inf, inf, -inf, -inf]
+    for s in gs {
+        u[0] = spektra.calib.libm.fmin(u[0], s.bounds[0])
+        u[1] = spektra.calib.libm.fmin(u[1], s.bounds[1])
+        u[2] = spektra.calib.libm.fmax(u[2], s.bounds[2])
+        u[3] = spektra.calib.libm.fmax(u[3], s.bounds[3])
+    }
+    let pad = (2 * radius + 2).to_f64()
+    let gw = g.w.to_f64()
+    let gh = g.h.to_f64()
+    let gx0 = spektra.calib.libm.clamp(std.f64.floor(u[0] - pad), 0.0, gw).to_u64()
+    let gy0 = spektra.calib.libm.clamp(std.f64.floor(u[1] - pad), 0.0, gh).to_u64()
+    let gx1 = spektra.calib.libm.clamp(std.f64.ceil(u[2] + pad), 0.0, gw).to_u64()
+    let gy1 = spektra.calib.libm.clamp(std.f64.ceil(u[3] + pad), 0.0, gh).to_u64()
+    if gx0 >= gx1 || gy0 >= gy1 { return .None }
+    let rw = gx1 - gx0
+    let rh = gy1 - gy0
+    let n = rw * rh
+    let rows: Vec<f32> = Vec.filled(n * 4, 0.0)
+    let sv: [GStroke] = gs
+    std.tasks.par_for_chunks_mut(mut rows, rw * 4) { ly, mut out => matte_row(g, sv, gx0, gy0 + ly, mut out) }
+    let i0: Vec<f32> = Vec.with_capacity(n)
+    let i1: Vec<f32> = Vec.with_capacity(n)
+    let i2: Vec<f32> = Vec.with_capacity(n)
+    let t: Vec<f32> = Vec.with_capacity(n)
+    for ly in 0..rh {
+        let at = ly * rw * 4
+        for x in 0..rw { i0.push(rows[at + x]) }
+        for x in 0..rw { i1.push(rows[at + rw + x]) }
+        for x in 0..rw { i2.push(rows[at + 2 * rw + x]) }
+        for x in 0..rw { t.push(rows[at + 3 * rw + x]) }
+    }
+    let planes: Vec<Vec<f32>> = [move i0, move i1, move i2, move t]
+    let m = means(planes.view_of(), rw, rh, radius)
+    let mv: [Vec<f32>] = m
+    let coeffs: Vec<f32> = Vec.filled(n * 4, 0.0)
+    std.tasks.par_for_chunks_mut(mut coeffs, 16384) { c, mut out => solve(mv, c * 4096, mut out) }
+    let done: Vec<Vec<f32>> = Vec.filled(4, [])
+    let cv: [f32] = coeffs
+    std.tasks.par_for_chunks_mut(mut done, 1) { c, mut o => o[0] = box_mean(plane(cv, c).view_of(), rw, rh, radius) }
+    let a0 = done[0].clone()
+    let a1 = done[1].clone()
+    let a2 = done[2].clone()
+    let b = done[3].clone()
+    .Some(Run { paint, erase, cx: gx0, cy: gy0, cw: rw, ch: rh, a0, a1, a2, b })
+}
+
+/// `PreparedEdgeBrush::build`: erases go with the run of paint before them.
+priv fn build(strokes: [spektra.dodge.Stroke], g: Guide) -> Option<Brush> needs { spektra.Cpu } {
+    let paints: Vec<Vec<u64>> = []
+    let erases: Vec<Vec<u64>> = []
+    for i in 0..strokes.len() {
+        let n = paints.len()
+        if strokes[i].erase {
+            if n > 0 { erases[n - 1].push(i) }
+        } else if n > 0 && erases[n - 1].len() == 0 {
+            paints[n - 1].push(i)
+        } else {
+            paints.push([i])
+            erases.push([])
+        }
+    }
+    if paints.len() == 0 { return .None }
+    let area_side = std.f64.sqrt(g.w.to_f64() * g.h.to_f64())
+    let radius = spektra.calib.libm.fmax(std.f64.round(RADIUS_FRAC * area_side), 1.0).to_u64()
+    let runs: Vec<Run> = []
+    for r in 0..paints.len() {
+        if build_run(strokes, paints[r].clone(), erases[r].clone(), g, radius) is .Some(run) { runs.push(run.copy_run()) }
+    }
+    if runs.len() == 0 { return .None }
+    .Some(Brush { runs })
+}
+
+priv fn Run.copy_run(r: Run) -> Run {
+    Run { paint: r.paint.clone(), erase: r.erase.clone(), cx: r.cx, cy: r.cy, cw: r.cw, ch: r.ch, a0: r.a0.clone(), a1: r.a1.clone(), a2: r.a2.clone(), b: r.b.clone() }
+}
+
+/// `with_edges`: builds what the edge-following adjustments of `adj` need from
+/// `img`, the whole photograph before Prep. `.None` where none follows edges.
+pub fn prepare(adj: [spektra.dodge.Adjustment], img: [f32], w: u64, h: u64, luma: [f32; 3], cctf: spektra.upsample.Cctf) -> Option<Edges> needs { spektra.Cpu } {
+    let needs_guide = false
+    for i in 0..adj.len() { if adj[i].uses_edges() { needs_guide = true } }
+    if !needs_guide { return .None }
+    let guide = Guide.of(img, w, h, luma, cctf)
+    let brushes: Vec<Option<Brush>> = []
+    for i in 0..adj.len() {
+        if adj[i].uses_edges() {
+            brushes.push(build(adj[i].shape.strokes.view_of(), guide))
+        } else {
+            brushes.push(.None)
+        }
+    }
+    .Some(Edges { guide, brushes })
+}
+
+/// The photograph's decoded values, weighed by the maps; `row` is one row of
+/// the coverage, `px` the same row of the photograph.
+priv fn matte_apply(run: Run, fl: Floors, luma: [f32; 3], cctf: spektra.upsample.Cctf, gr: (f64, f64), grid: spektra.dodge.Grid, rect: spektra.dodge.Rect, j: u64, px: [f32], mut row: [f32]) needs { spektra.Cpu } {
+    let cwu = run.cw
+    let cxf = run.cx.to_f64()
+    let cyf = run.cy.to_f64()
+    let max_x = (if run.cw > 0 { run.cw - 1 } else { 0 }).to_f64()
+    let max_y = (if run.ch > 0 { run.ch - 1 } else { 0 }).to_f64()
+    let linear = is_linear(cctf)
+    let ly = rect.y + j
+    let v = (grid.oy.to_f64() + ly.to_f64() + 0.5) / grid.fh.to_f64()
+    let gy = spektra.calib.libm.clamp(v * gr.1 - 0.5 - cyf, 0.0, max_y)
+    let y0 = std.f64.floor(gy).to_u64()
+    let y1 = std.num.min(y0 + 1, run.ch - 1)
+    let ty = (gy - y0.to_f64()).to_f32()
+    for i in 0..row.len() {
+        if row[i] <= 0.0f32 { continue }
+        let lx = rect.x + i
+        let u = (grid.ox.to_f64() + lx.to_f64() + 0.5) / grid.fw.to_f64()
+        let gx = spektra.calib.libm.clamp(u * gr.0 - 0.5 - cxf, 0.0, max_x)
+        let x0 = std.f64.floor(gx).to_u64()
+        let x1 = std.num.min(x0 + 1, cwu - 1)
+        let tx = (gx - x0.to_f64()).to_f32()
+        let k00 = y0 * cwu + x0
+        let k10 = y0 * cwu + x1
+        let k01 = y1 * cwu + x0
+        let k11 = y1 * cwu + x1
+        let r = decode(cctf, linear, px[lx * 3])
+        let g = decode(cctf, linear, px[lx * 3 + 1])
+        let b = decode(cctf, linear, px[lx * 3 + 2])
+        let y = spektra.prep.libm.fmax(luma[0] * r + luma[1] * g + luma[2] * b, 0.0)
+        let f = feature(fl, r, b, y)
+        let s0 = sample(run.a0, k00, k10, k01, k11, tx, ty)
+        let s1 = sample(run.a1, k00, k10, k01, k11, tx, ty)
+        let s2 = sample(run.a2, k00, k10, k01, k11, tx, ty)
+        let s3 = sample(run.b, k00, k10, k01, k11, tx, ty)
+        let s = s0 * f.0 + s1 * f.1 + s2 * f.2 + s3
+        row[i] *= spektra.prep.libm.clamp(s, 0.0, 1.0)
+    }
+}
+
+@inline
+priv fn sample(buf: [f32], k00: u64, k10: u64, k01: u64, k11: u64, tx: f32, ty: f32) -> f32 {
+    let top = buf[k00] + (buf[k10] - buf[k00]) * tx
+    let bot = buf[k01] + (buf[k11] - buf[k01]) * tx
+    top + (bot - top) * ty
+}
+
+priv fn merge_max(a: spektra.dodge.Coverage, b: spektra.dodge.Coverage) -> spektra.dodge.Coverage {
+    let x0 = std.num.min(a.rect.x, b.rect.x)
+    let y0 = std.num.min(a.rect.y, b.rect.y)
+    let x1 = std.num.max(a.rect.x + a.rect.w, b.rect.x + b.rect.w)
+    let y1 = std.num.max(a.rect.y + a.rect.h, b.rect.y + b.rect.h)
+    let rw = x1 - x0
+    let rh = y1 - y0
+    let values: Vec<f32> = Vec.filled(rw * rh, 0.0)
+    lay(mut values, rw, x0, y0, a)
+    lay(mut values, rw, x0, y0, b)
+    spektra.dodge.Coverage { rect: spektra.dodge.Rect { x: x0, y: y0, w: rw, h: rh }, values }
+}
+
+priv fn lay(mut values: Vec<f32>, rw: u64, x0: u64, y0: u64, c: spektra.dodge.Coverage) {
+    for j in 0..c.rect.h {
+        let start = (c.rect.y - y0 + j) * rw + (c.rect.x - x0)
+        for i in 0..c.rect.w {
+            let s = c.values[j * c.rect.w + i]
+            if s > values[start + i] { values[start + i] = s }
+        }
+    }
+}
+
+/// `PreparedEdgeBrush::coverage`
+priv fn brush_coverage(brush: Brush, strokes: [spektra.dodge.Stroke], g: spektra.dodge.Grid, pre_prep: [f32], guide: Guide) -> Option<spektra.dodge.Coverage> needs { spektra.Cpu } {
+    let fl = floors_of(guide)
+    let gr = (guide.w.to_f64(), guide.h.to_f64())
+    // No or one coverage, in a `Vec` so it can be changed where it is.
+    let combined: Vec<spektra.dodge.Coverage> = []
+    for n in 0..brush.runs.len() {
+        let painted = spektra.dodge.paint_coverage(strokes, brush.runs[n].paint.view_of(), g)
+        if painted is .Some(c) {
+            let geom: Vec<spektra.dodge.Coverage> = [spektra.dodge.Coverage { rect: c.rect, values: [] }]
+            let rect = c.rect
+            let values = matted(brush.runs[n], fl, guide, gr, g, rect, c.values.view_of(), pre_prep)
+            geom[0].values = values
+            if combined.len() == 0 {
+                combined = geom
+            } else {
+                combined[0] = merge_max(combined[0], geom[0])
+            }
+        }
+        if combined.len() > 0 { spektra.dodge.apply_erases(mut combined[0], strokes, brush.runs[n].erase.view_of(), g) }
+    }
+    if combined.len() == 0 { return .None }
+    let last = try combined.pop()
+    last.ok()
+}
+
+/// `apply_guided_matte` over a copy of the painted coverage.
+priv fn matted(run: Run, fl: Floors, guide: Guide, gr: (f64, f64), g: spektra.dodge.Grid, rect: spektra.dodge.Rect, painted: [f32], pre_prep: [f32]) -> Vec<f32> needs { spektra.Cpu } {
+    let values: Vec<f32> = painted.to_vec()
+    let luma = guide.luma
+    let cctf = guide.cctf
+    let tile_w = g.w
+    std.tasks.par_for_chunks_mut(mut values, rect.w) { j, mut row =>
+        let ly = rect.y + j
+        let px = pre_prep[ly * tile_w * 3..(ly + 1) * tile_w * 3]
+        matte_apply(run, fl, luma, cctf, gr, g, rect, j, px, mut row)
+    }
+    values
+}
+
+/// The coverage of adjustment `k`: along edges if it has a brush there.
+pub fn coverage_of(adj: [spektra.dodge.Adjustment], k: u64, g: spektra.dodge.Grid, edges: Option<Edges>, pre_prep: [f32]) -> Option<spektra.dodge.Coverage> needs { spektra.Cpu } {
+    if edges is .Some(e) {
+        if e.brushes[k] is .Some(b) {
+            return brush_coverage(b, adj[k].shape.strokes.view_of(), g, pre_prep, e.guide)
+        }
+    }
+    spektra.dodge.coverage(adj[k].shape, g)
+}

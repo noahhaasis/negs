@@ -1,0 +1,46 @@
+namespace spektra
+
+/// Interleaved RGB pixels, row by row (Rust's `ImageBuf`, `f32` build).
+pub struct Image {
+    w: u64
+    h: u64
+    data: Vec<f32>
+}
+
+pub fn Image.new(w: u64, h: u64) -> Image {
+    Image { w, h, data: Vec.filled(w * h * 3, 0.0) }
+}
+
+/// Rows of an image a parallel task takes at once.
+pub const ROWS: u64 = 16
+
+/// One channel as its own plane.
+pub fn Image.channel(img: Image, c: u64) -> Vec<f32> needs { Cpu } {
+    let w = img.w
+    let out: Vec<f32> = Vec.filled(w * img.h, 0.0)
+    let src: [f32] = img.data
+    std.tasks.par_for_chunks_mut(mut out, w * ROWS) { n, mut dst =>
+        let from = n * w * ROWS * 3
+        let px = src[from..from + dst.len() * 3]
+        for i in 0..dst.len() { dst[i] = px[i * 3 + c] }
+    }
+    out
+}
+
+/// Interleaves three planes.
+pub fn Image.from_channels(w: u64, h: u64, r: [f32], g: [f32], b: [f32]) -> Image needs { Cpu } {
+    let img = Image.new(w, h)
+    std.tasks.par_for_chunks_mut(mut img.data, w * ROWS * 3) { n, mut dst =>
+        let from = n * w * ROWS
+        let len = dst.len() / 3
+        let rr = r[from..from + len]
+        let gg = g[from..from + len]
+        let bb = b[from..from + len]
+        for i in 0..len {
+            dst[i * 3] = rr[i]
+            dst[i * 3 + 1] = gg[i]
+            dst[i * 3 + 2] = bb[i]
+        }
+    }
+    img
+}

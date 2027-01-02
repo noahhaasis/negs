@@ -1,0 +1,132 @@
+namespace spektra
+
+priv fn ms_since(t0: u64) -> f64 { (std.perf.now_ns() - t0).to_f64() / 1000000.0 }
+
+priv fn noise(n: u64) -> Vec<f32> {
+    let s: u64 = 88172645463325252
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        v.push((s >> 40).to_f32() / 16777216.0)
+    }
+    v
+}
+
+fn check_gauss(dir: str) needs { std.sys.Fs, std.sys.Stdio, Cpu } fails { std.sys.IoError } {
+    let src = read_f32s("$dir/src.f32")?
+    for s in ["0.02", "0.7", "0.89", "1.5", "2.9", "3", "7.25", "60", "400"] {
+        let sigma = (std.num.parse_f64(s) ?? 0.0).to_f32()
+        let got = gaussian_blur_channel(src, 333, 217, sigma)
+        std.sys.Stdio.write_out("g$s: ${Diff.of(got, read_f32s("$dir/g$s.f32")?).show()}\n")?
+    }
+    let got = exponential_filter_channel(src, 333, 217, 2.4)
+    std.sys.Stdio.write_out("e2.4: ${Diff.of(got, read_f32s("$dir/e2.4.f32")?).show()}\n")?
+}
+
+fn time_gauss(w: u64, h: u64) needs { std.sys.Stdio, Cpu } fails { std.sys.IoError } {
+    let src = noise(w * h)
+    for sigma in [0.7f32, 2.5, 12.0] {
+        let line = "sigma $sigma"
+        for _ in 0..7 {
+            let t = std.perf.now_ns()
+            let out = gaussian_blur_channel(src, w, h, sigma)
+            let ms = ms_since(t)
+            assert out.len() == w * h
+            line.push(" ${ms}")
+        }
+        std.sys.Stdio.write_out("$line\n")?
+    }
+}
+
+fn check_calib(data: str, refs: str, cases: [str]) needs { std.sys.Fs, std.sys.Stdio, Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    for case in cases {
+        let dir = std.path.join(refs, case)
+        let size = Ref.nums(Ref.open(dir)?, "size")
+        let got = spektra.calib.calibrate(spektra.calib.Setup.case(case), data, size[0].to_u64(), size[1].to_u64())?
+        let report: str = ""
+        let t = spektra.calib.check.against(got, dir, case, mut report)?
+        std.sys.Stdio.write_out("$report")?
+        std.sys.Stdio.write_out("TOTAL $case: ${t.keys} keys and tables, ${t.values} values, ${t.differ} differ, worst rel ${t.worst}, ${t.problems} problems\n")?
+    }
+}
+
+fn time_calib(data: str, case: str, reps: u64) needs { std.sys.Fs, std.sys.Stdio, Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let line = "$case"
+    for _ in 0..reps {
+        let t = std.perf.now_ns()
+        let got = spektra.calib.calibrate(spektra.calib.Setup.case(case), data, 420, 280)?
+        let ms = ms_since(t)
+        assert got.nums.len() > 0
+        line.push(" ${ms}")
+    }
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    provide { Cpu } {
+        if args.len() > 3 && args[0] == "check-calib" { check_calib(args[1], args[2], args[3..args.len()])? }
+        if args.len() > 3 && args[0] == "time-calib" {
+            time_calib(args[1], args[2], std.num.parse_u64(args[3]) ?? 1)?
+        }
+        if args.len() > 3 && args[0] == "sweep-calib" { spektra.calib.sweep.run(args[1], args[2], args[3])? }
+        if args.len() > 1 && args[0] == "check-flat" {
+            for i in 1..args.len() { spektra.convert.flat.check(args[i])? }
+        }
+        if args.len() > 1 && args[0] == "check-filming" {
+            for i in 1..args.len() { spektra.filming.check_dir(args[i])? }
+        }
+        if args.len() > 2 && args[0] == "check-edge" { spektra.filming.check_edge(args[1], args[2])? }
+        if args.len() > 2 && args[0] == "time-filming" {
+            spektra.filming.time_dir(args[1], std.num.parse_u64(args[2]) ?? 5)?
+        }
+        if args.len() > 1 && args[0] == "check-dev" {
+            for i in 1..args.len() { spektra.develop.check(args[i])? }
+        }
+        if args.len() > 1 && args[0] == "check-grain" {
+            for i in 1..args.len() { spektra.grain.check(args[i])? }
+        }
+        if args.len() > 0 && args[0] == "check-math" { spektra.scancheck.check_math(20000000)? }
+        if args.len() > 1 && args[0] == "check-print-scan" {
+            for i in 1..args.len() { spektra.scancheck.check_all(args[i])? }
+        }
+        if args.len() > 6 && args[0] == "time-prep" {
+            let w = std.num.parse_u64(args[3]) ?? 0
+            let h = std.num.parse_u64(args[4]) ?? 0
+            spektra.prep.check.time(args[1], args[2], w, h, std.num.parse_u64(args[5]) ?? 5, args[6..args.len()])?
+        }
+        if args.len() > 3 && args[0] == "tone-prep" { spektra.prep.check.tones(args[1], args[2], args[3])? }
+        if args.len() > 2 && args[0] == "check-prep" { spektra.prep.check.stages(args[1], args[2])? }
+        if args.len() > 3 && args[0] == "sweep-tiled" { spektra.tiles.check.tiled(args[1], args[2], args[3], 0)? }
+        if args.len() > 4 && args[0] == "time-tiled" { spektra.tiles.check.tiled(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 1)? }
+        if args.len() > 2 && args[0] == "sweep-edges" { spektra.tiles.check.edges(args[1], args[2], 0)? }
+        if args.len() > 3 && args[0] == "time-edges" { spektra.tiles.check.edges(args[1], args[2], std.num.parse_u64(args[3]) ?? 1)? }
+        if args.len() > 3 && args[0] == "sweep-lut" { spektra.tiles.check.lut(args[1], args[2], args[3], 0)? }
+        if args.len() > 4 && args[0] == "time-lut" { spektra.tiles.check.lut(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 1)? }
+        if args.len() > 2 && args[0] == "sweep-heal" { spektra.tiles.check.heal(args[1], args[2], 0)? }
+        if args.len() > 3 && args[0] == "time-heal" { spektra.tiles.check.heal(args[1], args[2], std.num.parse_u64(args[3]) ?? 1)? }
+        if args.len() > 2 && args[0] == "time-tiles" { spektra.tiles.check.time(args[1], std.num.parse_u64(args[2]) ?? 1)? }
+        if args.len() > 5 && args[0] == "photo" { spektra.tiles.check.photo(args[1..args.len()])? }
+        if args.len() > 3 && args[0] == "sweep-prep" { spektra.prep.check.renders(args[1], args[2], args[3])? }
+        if args.len() > 2 && args[0] == "check-render" {
+            for i in 2..args.len() { spektra.render.check(args[1], args[i])? }
+        }
+        if args.len() > 3 && args[0] == "time-render" {
+            spektra.render.time(args[1], args[2], std.num.parse_u64(args[3]) ?? 5)?
+        }
+        if args.len() > 1 && args[0] == "check-lab" {
+            for i in 1..args.len() { spektra.lab.check.check(args[i])? }
+        }
+        if args.len() > 4 && args[0] == "time-lab" {
+            spektra.lab.check.time(args[1], args[2], std.sys.Fs.read_text(args[3])?, std.num.parse_u64(args[4]) ?? 5)?
+        }
+        if args.len() > 3 && args[0] == "check-auto" { spektra.lab.check.auto(args[1], args[2], args[3])? }
+        if args.len() > 0 && args[0] == "probe-pow" { probe_pow()? }
+        if args.len() > 1 && args[0] == "check-gauss" { check_gauss(args[1])? }
+        if args.len() > 2 && args[0] == "time-gauss" {
+            time_gauss(std.num.parse_u64(args[1]) ?? 0, std.num.parse_u64(args[2]) ?? 0)?
+        }
+    }
+}

@@ -1,0 +1,150 @@
+/// The tiled export's render (`export_tiled_to_file_with_progress` without its
+/// files): Image Size on the whole frame, then meter, dodge guide and Prep
+/// guides from it, then every tile through the pipeline and into its place.
+namespace spektra.render
+
+/// A rectangle of `img`.
+priv fn extract(img: spektra.Image, x: u64, y: u64, w: u64, h: u64) -> spektra.Image needs { spektra.Cpu } {
+    let data: Vec<f32> = Vec.filled(w * h * 3, 0.0f32)
+    let src: [f32] = img.data
+    let from = img.w
+    std.tasks.par_for_chunks_mut(mut data, w * 3) { row, mut d =>
+        let at = ((y + row) * from + x) * 3
+        for i in 0..d.len() { d[i] = src[at + i] }
+    }
+    spektra.Image { w, h, data }
+}
+
+/// Where Rust's tiled export is in a frame.
+struct Frame {
+    grid: spektra.tiles.Grid
+    ev: f64
+    prep: Option<spektra.prep.Tiled>
+    metered: Option<spektra.lab.meter.Meter>
+    edges: Option<spektra.edge.Edges>
+}
+
+priv fn origin(f: Frame, t: spektra.tiles.Tile) -> spektra.grain.Origin {
+    spektra.grain.Origin { ox: t.ox.to_u32(), oy: t.oy.to_u32(), full_w: f.grid.full_w.to_u32() }
+}
+
+/// A tile's exposure and development up to the grain. Traps where Rust panics.
+priv fn tile_pre_grain(p: Pipeline, f: Frame, move tile: spektra.Image, t: spektra.tiles.Tile) -> spektra.Image needs { spektra.Cpu } {
+    let full = (f.grid.full_w, f.grid.full_h)
+    let x = tile
+    if f.prep is .Some(prep) {
+        let ok = prep.apply_tile(mut x, t.ox, t.oy)
+        assert ok
+        x = spektra.filming.expose_prepared_tile(p.filming, move x, full)
+    } else if p.around.prep.is_identity() {
+        x = spektra.filming.expose_tile(p.filming, move x, f.ev, full)
+    } else {
+        let problem = spektra.prep.prepare_input(mut x, p.filming.scales(f.ev), .None, p.around.prep, p.around.input_space)
+        assert problem.is_none()
+        x = spektra.filming.expose_prepared_tile(p.filming, move x, full)
+    }
+    spektra.develop.pre_grain(p.develop, move x)
+}
+
+/// One tile, exposure to the scan's post adjustments.
+priv fn tile_render(p: Pipeline, f: Frame, move tile: spektra.Image, t: spektra.tiles.Tile, sums: Option<[f32; 6]>) -> spektra.Image needs { spektra.Cpu } {
+    // Dodging and burning reads the tile before Prep.
+    let a = p.around
+    let light: Vec<f32> = if a.dodge.len() == 0 {
+        []
+    } else {
+        let grid = spektra.dodge.Grid.tile(f.grid.full_w, f.grid.full_h, t.ox, t.oy, tile.w, tile.h)
+        spektra.dodge.light(a.dodge.view_of(), grid, p.printing.is_some(), f.edges, tile.data.view_of())
+    }
+    let o = origin(f, t)
+    let x = match p.convert {
+        .Some(cv) => cv.convert(move tile),
+        .None => {
+            let film = tile_pre_grain(p, f, move tile, t)
+            spektra.grain.apply_tiled(p.grain, move film, o, sums)
+        },
+    }
+    if p.printing is .Some(pr) {
+        x = spektra.printing.expose_lit(pr, move x, light.view_of())
+        x = spektra.printing.develop(pr, move x)
+    }
+    let scan_light: [f32] = if p.printing.is_some() { [] } else { light.view_of() }
+    if p.lab is .Some(lab) {
+        if p.convert.is_none() { x = lab.scan.input(move x) }
+        let m = f.metered ?? spektra.lab.meter.Meter.identity()
+        let place = spektra.lab.scan.Place { ox: t.ox, oy: t.oy, full_w: f.grid.full_w, full_h: f.grid.full_h }
+        x = lab.scan.process(move x, m, scan_light, .Some(place))
+    } else {
+        x = spektra.scanning.scan_at(p.scanning, move x, scan_light, .Some(o))
+    }
+    spektra.post.clip_to_display(mut x, a.output_encoded)
+    spektra.post.apply(mut x, a.post, a.output_encoded, a.output_space)
+    x
+}
+
+/// `TileGrid::plan` for a `w x h` working frame.
+pub fn Pipeline.tile_grid(p: Pipeline, reach: spektra.tiles.Reach, w: u64, h: u64, target_pixels: u64, max_halo: u64) -> spektra.tiles.Grid needs { spektra.Cpu } {
+    spektra.tiles.Grid.plan(reach, p.grain, w, h, target_pixels, max_halo, 0)
+}
+
+/// The frame at the working size, rendered tile by tile of about
+/// `target_pixels` with at most `max_halo` pixels of overlap. `reach` is
+/// `spektra.tiles.Reach.of` the reference `p` was built from.
+pub fn Pipeline.render_tiled(p: Pipeline, reach: spektra.tiles.Reach, move img: spektra.Image, target_pixels: u64, max_halo: u64) -> spektra.Image needs { spektra.Cpu } {
+    let input = img
+    if p.around.matrix is .Some(m) { spektra.prep.white_balance(mut input, m) }
+    let size = p.working_size(input.w, input.h)
+    assert size.is_some()
+    let working = size ?? (input.w, input.h)
+    if working.0 != input.w || working.1 != input.h { input = spektra.resize.catmull_rom(input, working.0, working.1) }
+    let w = input.w
+    let h = input.h
+    let a = p.around
+    let edges: Option<spektra.edge.Edges> = if a.dodge.len() == 0 {
+        .None
+    } else {
+        spektra.edge.prepare(a.dodge.view_of(), input.data.view_of(), w, h, a.luma, a.cctf)
+    }
+    // Unlike `process`, the export meters the frame after Image Size.
+    let converting = p.convert.is_some()
+    let ev = if converting { 0.0 } else { p.filming.meter(input) }
+    let metered: Option<spektra.lab.meter.Meter> = .None
+    if p.lab is .Some(lab) { metered = .Some(lab_meter(p, lab, input, ev)) }
+    let prep: Option<spektra.prep.Tiled> = if converting || a.prep.is_identity() || a.prep.is_exposure_only() {
+        .None
+    } else {
+        let built = spektra.prep.Tiled.build(input, a.prep, a.input_space, p.filming.scales(ev))
+        // Rust fails the export: non-finite Prep input.
+        assert built.0.is_some()
+        built.0
+    }
+    let grid = p.tile_grid(reach, w, h, target_pixels, max_halo)
+    let f = Frame { grid, ev, prep: move prep, metered: move metered, edges: move edges }
+    let total = grid.total()
+    let sums: Option<[f32; 6]> = if total > 1 && !converting && p.grain.wants_sums() {
+        let totals: [u64; 6] = [0, 0, 0, 0, 0, 0]
+        for n in 0..total {
+            let t = grid.tile(n)
+            let tile = extract(input, t.ox, t.oy, grid.padded_w, grid.padded_h)
+            let o = origin(f, t)
+            let density = tile_pre_grain(p, f, move tile, t)
+            let s = spektra.grain.usm_sums_tiled(p.grain, density, o, t.src_dx, t.src_dy, t.copy_w, t.copy_h)
+            for c in 0..6 { totals[c] = totals[c].wrapping_add(s[c]) }
+        }
+        .Some(spektra.tiles.usm_totals(totals))
+    } else {
+        .None
+    }
+    let out: Vec<f32> = Vec.filled(w * h * 3, 0.0f32)
+    for n in 0..total {
+        let t = grid.tile(n)
+        let tile = extract(input, t.ox, t.oy, grid.padded_w, grid.padded_h)
+        let done = tile_render(p, f, move tile, t, sums)
+        for y in 0..t.copy_h {
+            let from = ((t.src_dy + y) * done.w + t.src_dx) * 3
+            let to = ((t.iy0 + y) * w + t.ix0) * 3
+            for i in 0..t.copy_w * 3 { out[to + i] = done.data[from + i] }
+        }
+    }
+    spektra.Image { w, h, data: out }
+}

@@ -1,0 +1,367 @@
+/// Port of `stages/scanning.rs` (`scan_tiled`, without tiling, dodging or
+/// preview scaling): density to output RGB.
+namespace spektra.scanning
+
+/// Values a parallel task takes at once; a whole number of 16-pixel blocks.
+priv const SPAN: u64 = 12288
+const INF: f64 = 1.0 / 0.0
+const GLARE_SEED: u64 = 42
+
+pub struct Params {
+    channel_density: Vec<f64>
+    base_density: Vec<f64>
+    illuminant: Vec<f64>
+    cmf: Vec<f64>
+    normalization: f64
+    /// The viewing illuminant's white to the output's.
+    adapt: [f64; 9]
+    xyz_to_rgb: [f64; 9]
+    /// `matrix_RGB_to_RGB(cs, cs)`, applied before the encoding.
+    rgb_to_rgb_self: [f64; 9]
+    cctf: spektra.cctf.Cctf
+    encode: bool
+    /// The B&W and slide luminance remap `(m, q)`.
+    remap: bool
+    remap_m: f64
+    remap_q: f64
+    use_lut: bool
+    lut_steps: u64
+    lut_min: [f64; 3]
+    lut_max: [f64; 3]
+    glare_active: bool
+    glare_percent: f32
+    glare_roughness: f32
+    glare_blur: f32
+    gamut: spektra.gamut.Compress
+    lens_blur: f32
+    unsharp_sigma: f32
+    /// The frame's size over the export's.
+    pixel_scale: f64
+    unsharp_amount: f32
+    chroma: Option<spektra.chroma.Params>
+}
+
+pub fn Params.of(r: spektra.Ref) -> Params needs { std.sys.Fs } fails { std.sys.IoError } {
+    let remap = r.has("color_ref.remap")
+    let q = if remap { r.nums("color_ref.remap") } else { Vec.filled(2, 0.0) }
+    let glare = r.nums("glare.values")
+    let unsharp = r.nums("scanner.unsharp")
+    Params {
+        channel_density: r.table("scan.channel_density")?,
+        base_density: r.table("scan.base_density")?,
+        illuminant: r.table("scan.illuminant")?,
+        cmf: r.table("scan.cmf")?,
+        normalization: r.num("scan.normalization"),
+        adapt: r.mat3("scan.adapt"),
+        xyz_to_rgb: r.mat3("scan.xyz_to_rgb"),
+        rgb_to_rgb_self: r.mat3("scan.rgb_to_rgb_self"),
+        cctf: spektra.cctf.Cctf.parse(r.word("scan.cctf")),
+        encode: r.flag("output_cctf_encoding"),
+        remap,
+        remap_m: q[0],
+        remap_q: q[1],
+        use_lut: r.flag("use_scanner_lut"),
+        lut_steps: r.num("lut_resolution").to_u64(),
+        lut_min: r.vec3("scanner_lut.min"),
+        lut_max: r.vec3("scanner_lut.max"),
+        glare_active: r.flag("glare.active"),
+        glare_percent: glare[0].to_f32(),
+        glare_roughness: glare[1].to_f32(),
+        glare_blur: glare[2].to_f32(),
+        gamut: spektra.gamut.Compress.of(r, r.table("gamut.cmax")?),
+        lens_blur: r.f32("scanner.lens_blur"),
+        unsharp_sigma: unsharp[0].to_f32(),
+        unsharp_amount: unsharp[1].to_f32(),
+        pixel_scale: if r.has("pixel_scale") { r.num("pixel_scale") } else { 1.0 },
+        chroma: spektra.chroma.Params.of(r),
+    }
+}
+
+/// The glare's colour per unit of amount, in output RGB: the illuminant's XYZ
+/// through the scan's two matrices.
+priv fn glare_offset(p: Params, n_wl: u64) -> [f32; 3] {
+    let illu: [f64; 3] = [0.0; 3]
+    for i in 0..n_wl {
+        for c in 0..3 { illu[c] += p.illuminant[i] * p.cmf[i * 3 + c] }
+    }
+    for c in 0..3 { illu[c] /= p.normalization }
+    let m = p.adapt
+    let a: [f64; 3] = [
+        m[0] * illu[0] + m[1] * illu[1] + m[2] * illu[2],
+        m[3] * illu[0] + m[4] * illu[1] + m[5] * illu[2],
+        m[6] * illu[0] + m[7] * illu[1] + m[8] * illu[2],
+    ]
+    let k = p.xyz_to_rgb
+    [
+        (k[0] * a[0] + k[1] * a[1] + k[2] * a[2]).to_f32(),
+        (k[3] * a[0] + k[4] * a[1] + k[5] * a[2]).to_f32(),
+        (k[6] * a[0] + k[7] * a[1] + k[8] * a[2]).to_f32(),
+    ]
+}
+
+/// `max(v, 0) + 1e-10`, NaN as 0. Rust stores `log10` of this and raises 10
+/// to it again, which is the same number to the last bit or two.
+@inline(always)
+priv fn floored(v: f64) -> f64 { (if v > 0.0 { v } else { 0.0 }) + 1e-10 }
+
+@inline(always)
+priv fn exp10_any(x: f64) -> f64 {
+    let v = spektra.exp10(x)
+    if x == INF { INF } else { v }
+}
+
+/// XYZ integrals of the LUT grid as `log10` (`cmy_to_log_xyz`).
+priv fn scan_lut(p: Params, s: spektra.spectral.Spectral) -> spektra.spectral.Lut needs { spektra.Cpu } {
+    let grid = spektra.spectral.lut_grid(p.lut_steps, p.lut_min, p.lut_max)
+    let px: [f32] = grid.data
+    let table: Vec<f64> = Vec.with_capacity(px.len())
+    let inv = 1.0 / p.normalization
+    let t = s.scratch()
+    let at: u64 = 0
+    while at < px.len() {
+        let end = std.num.min(at + 48, px.len())
+        let d = s.integrate(spektra.spectral.Block.load(px[at..end]), mut t)
+        for i in 0..(end - at) / 3 {
+            table.push(spektra.Libm.log10(floored(d.a[i] * inv)))
+            table.push(spektra.Libm.log10(floored(d.b[i] * inv)))
+            table.push(spektra.Libm.log10(floored(d.c[i] * inv)))
+        }
+        at = end
+    }
+    spektra.spectral.Lut.of(p.lut_steps, p.lut_min, p.lut_max, move table)
+}
+
+/// The luminance remap, then both matrices: XYZ of sixteen pixels to output
+/// RGB in place.
+priv fn to_output(p: Params, mut d: spektra.spectral.Block) {
+    if p.remap {
+        for i in 0..16 {
+            let y = d.b[i]
+            let v = p.remap_m * y + p.remap_q
+            let clamped = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+            let scale = clamped / (y + 1e-10)
+            if scale != 1.0 {
+                d.a[i] *= scale
+                d.b[i] *= scale
+                d.c[i] *= scale
+            }
+        }
+    }
+    let m = p.adapt
+    let k = p.xyz_to_rgb
+    for i in 0..16 {
+        let x = d.a[i]
+        let y = d.b[i]
+        let z = d.c[i]
+        let xa = m[0] * x + m[1] * y + m[2] * z
+        let ya = m[3] * x + m[4] * y + m[5] * z
+        let za = m[6] * x + m[7] * y + m[8] * z
+        d.a[i] = k[0] * xa + k[1] * ya + k[2] * za
+        d.b[i] = k[3] * xa + k[4] * ya + k[5] * za
+        d.c[i] = k[6] * xa + k[7] * ya + k[8] * za
+    }
+}
+
+/// Stores sixteen RGB pixels as `f32`, dodged and burned by `light` (empty:
+/// not), with their glare, then compresses the gamut.
+priv fn finish_block(p: Params, d: spektra.spectral.Block, light: [f32], glare: [f32], offset: [f32; 3], mut px: [f32]) needs { spektra.Cpu } {
+    let n = px.len() / 3
+    for i in 0..n {
+        px[i * 3] = d.a[i].to_f32()
+        px[i * 3 + 1] = d.b[i].to_f32()
+        px[i * 3 + 2] = d.c[i].to_f32()
+    }
+    if light.len() > 0 {
+        for i in 0..n {
+            let m = light[i].to_f64()
+            px[i * 3] = (px[i * 3].to_f64() * m).to_f32()
+            px[i * 3 + 1] = (px[i * 3 + 1].to_f64() * m).to_f32()
+            px[i * 3 + 2] = (px[i * 3 + 2].to_f64() * m).to_f32()
+        }
+    }
+    if glare.len() > 0 {
+        for i in 0..n {
+            px[i * 3] += glare[i] * offset[0]
+            px[i * 3 + 1] += glare[i] * offset[1]
+            px[i * 3 + 2] += glare[i] * offset[2]
+        }
+    }
+    if p.gamut.is_active() {
+        let c = spektra.spectral.Block.zero()
+        for i in 0..n {
+            c.a[i] = px[i * 3].to_f64()
+            c.b[i] = px[i * 3 + 1].to_f64()
+            c.c[i] = px[i * 3 + 2].to_f64()
+        }
+        p.gamut.apply_block(mut c)
+        for i in 0..n {
+            px[i * 3] = c.a[i].to_f32()
+            px[i * 3 + 1] = c.b[i].to_f32()
+            px[i * 3 + 2] = c.c[i].to_f32()
+        }
+    }
+}
+
+/// One chunk of pixels: density to compressed linear RGB with glare.
+priv fn scan_span(p: Params, s: spektra.spectral.Spectral, light: [f32], glare: [f32], offset: [f32; 3], mut px: [f32]) needs { spektra.Cpu } {
+    let t = s.scratch()
+    let inv = 1.0 / p.normalization
+    let at: u64 = 0
+    while at < px.len() {
+        let end = std.num.min(at + 48, px.len())
+        let d = s.integrate(spektra.spectral.Block.load(px[at..end]), mut t)
+        for i in 0..16 { d.a[i] = floored(d.a[i] * inv) }
+        for i in 0..16 { d.b[i] = floored(d.b[i] * inv) }
+        for i in 0..16 { d.c[i] = floored(d.c[i] * inv) }
+        to_output(p, mut d)
+        let g = if glare.len() > 0 { glare[at / 3..end / 3] } else { glare }
+        let l = if light.len() > 0 { light[at / 3..end / 3] } else { light }
+        finish_block(p, d, l, g, offset, mut px[at..end])
+        at = end
+    }
+}
+
+priv fn lut_scan_span(p: Params, lut: spektra.spectral.Lut, light: [f32], glare: [f32], offset: [f32; 3], mut px: [f32]) needs { spektra.Cpu } {
+    let at: u64 = 0
+    while at < px.len() {
+        let end = std.num.min(at + 48, px.len())
+        let d = spektra.spectral.Block.zero()
+        for i in 0..(end - at) / 3 {
+            let v = lut.at(px[at + i * 3].to_f64(), px[at + i * 3 + 1].to_f64(), px[at + i * 3 + 2].to_f64())
+            d.a[i] = v[0]
+            d.b[i] = v[1]
+            d.c[i] = v[2]
+        }
+        for i in 0..16 { d.a[i] = exp10_any(d.a[i]) }
+        for i in 0..16 { d.b[i] = exp10_any(d.b[i]) }
+        for i in 0..16 { d.c[i] = exp10_any(d.c[i]) }
+        to_output(p, mut d)
+        let g = if glare.len() > 0 { glare[at / 3..end / 3] } else { glare }
+        let l = if light.len() > 0 { light[at / 3..end / 3] } else { light }
+        finish_block(p, d, l, g, offset, mut px[at..end])
+        at = end
+    }
+}
+
+/// The sRGB curve over 48 values, `x^(1/2.4)` as `cbrt(x · x^(1/4))`; anything
+/// not finite or huge takes the literal path.
+priv fn encode_srgb(mut v: [f64; 48]) -> bool {
+    let odd = false
+    for i in 0..48 { odd = odd || !(std.f64.abs(v[i]) < 1e100) }
+    if odd { return false }
+    for i in 0..48 {
+        let x = v[i]
+        let c = if x > 0.0031308 { x } else { 0.0031308 }
+        let curve = 1.055 * spektra.cbrt_pos(c * std.f64.sqrt(std.f64.sqrt(c))) - 0.055
+        v[i] = if x <= 0.0031308 { x * 12.92 } else { curve }
+    }
+    true
+}
+
+/// `encode_output`: the space's own RGB-to-RGB matrix, then its curve, both
+/// through an `f32` as in Rust.
+pub fn encode_span(m: [f64; 9], cctf: spektra.cctf.Cctf, mut px: [f32]) needs { spektra.Cpu } {
+    let srgb = match cctf {
+        .Srgb => true,
+        _ => false,
+    }
+    let at: u64 = 0
+    while at < px.len() {
+        let end = std.num.min(at + 48, px.len())
+        let v: [f64; 48] = [0.0; 48]
+        for i in 0..(end - at) / 3 {
+            let r = px[at + i * 3].to_f64()
+            let g = px[at + i * 3 + 1].to_f64()
+            let b = px[at + i * 3 + 2].to_f64()
+            v[i * 3] = (m[0] * r + m[1] * g + m[2] * b).to_f32().to_f64()
+            v[i * 3 + 1] = (m[3] * r + m[4] * g + m[5] * b).to_f32().to_f64()
+            v[i * 3 + 2] = (m[6] * r + m[7] * g + m[8] * b).to_f32().to_f64()
+        }
+        if !(srgb && encode_srgb(mut v)) {
+            for i in 0..end - at { v[i] = cctf.encode(v[i]) }
+        }
+        for i in 0..end - at { px[at + i] = v[i].to_f32() }
+        at = end
+    }
+}
+
+/// A pixel length of the export in this frame.
+pub fn sigma_px(pixel_scale: f64, sigma: f32) -> f32 {
+    if pixel_scale >= 1.0 { sigma } else { spektra.resize.preview.sigma(sigma.to_f64(), pixel_scale).to_f32() }
+}
+
+/// The glare's roughness and blur in this frame (`glare_px`). Its unevenness
+/// is drawn per pixel, so a reduced frame's is weakened to what averaging
+/// leaves of it.
+priv fn glare_px(p: Params) -> (f32, f32) needs { spektra.Cpu } {
+    if p.pixel_scale >= 1.0 { return (p.glare_roughness, p.glare_blur) }
+    let blurs: Vec<f64> = [spektra.prep.libm.fmax(p.glare_blur, 0.0f32).to_f64(), spektra.prep.libm.fmax(p.lens_blur, 0.0f32).to_f64()]
+    let unsharp: Vec<[f64; 2]> = []
+    if p.unsharp_sigma > 0.0 && p.unsharp_amount > 0.0 { unsharp.push([p.unsharp_sigma.to_f64(), p.unsharp_amount.to_f64()]) }
+    let filters = spektra.resize.preview.Filters { blurs, unsharp, bands: [] }
+    let spread = p.pixel_scale * spektra.resize.preview.noise_gain(filters, p.pixel_scale)
+    ((p.glare_roughness.to_f64() * spread).to_f32(), sigma_px(p.pixel_scale, p.glare_blur))
+}
+
+/// Print or film density to output RGB (`scan`).
+pub fn scan(p: Params, move density: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    scan_lit(p, move density, [])
+}
+
+/// `scan` of a picture with no paper, dodged and burned: `light` multiplies
+/// each pixel's linear light; empty changes nothing.
+pub fn scan_lit(p: Params, move density: spektra.Image, light: [f32]) -> spektra.Image needs { spektra.Cpu } {
+    scan_at(p, move density, light, .None)
+}
+
+/// `scan_lit` of a tile: the glare is drawn by the pixel's place in the frame.
+pub fn scan_at(p: Params, move density: spektra.Image, light: [f32], tile: Option<spektra.grain.Origin>) -> spektra.Image needs { spektra.Cpu } {
+    assert light.len() == 0 || light.len() * 3 == density.data.len()
+    let w = density.w
+    let h = density.h
+    let s = spektra.spectral.Spectral.new(p.channel_density, p.base_density, p.illuminant, p.cmf)
+    let glaring = p.glare_active && p.glare_percent > 0.0
+    let glare: Vec<f32> = if glaring {
+        let px = glare_px(p)
+        match tile {
+            .Some(o) => spektra.glare.amount_tiled(w, h, p.glare_percent, px.0, px.1, 42u32, o),
+            .None => spektra.glare.amount(w, h, p.glare_percent, px.0, px.1, GLARE_SEED),
+        }
+    } else {
+        []
+    }
+    let n_wl = std.num.min(std.num.min(p.illuminant.len(), p.channel_density.len() / 3), 81)
+    let offset = glare_offset(p, n_wl)
+    let img = density
+    let g: [f32] = glare
+    // With nothing spatial left to do, the encoding joins the pixel loop.
+    let sharpen = p.unsharp_sigma > 0.0 && p.unsharp_amount > 0.0
+    let fused = !sharpen && !(p.lens_blur > 0.0) && p.chroma.is_none()
+    let encode_now = p.encode && fused
+    if p.use_lut {
+        let lut = scan_lut(p, s)
+        std.tasks.par_for_chunks_mut(mut img.data, SPAN) { n, mut px =>
+            let gl = if g.len() > 0 { g[n * SPAN / 3..n * SPAN / 3 + px.len() / 3] } else { g }
+            let l = if light.len() > 0 { light[n * SPAN / 3..n * SPAN / 3 + px.len() / 3] } else { light }
+            lut_scan_span(p, lut, l, gl, offset, mut px)
+            if encode_now { encode_span(p.rgb_to_rgb_self, p.cctf, mut px) }
+        }
+    } else {
+        std.tasks.par_for_chunks_mut(mut img.data, SPAN) { n, mut px =>
+            let gl = if g.len() > 0 { g[n * SPAN / 3..n * SPAN / 3 + px.len() / 3] } else { g }
+            let l = if light.len() > 0 { light[n * SPAN / 3..n * SPAN / 3 + px.len() / 3] } else { light }
+            scan_span(p, s, l, gl, offset, mut px)
+            if encode_now { encode_span(p.rgb_to_rgb_self, p.cctf, mut px) }
+        }
+    }
+    if p.lens_blur > 0.0 {
+        let data = spektra.gaussian_blur_rgb(img.data, w, h, sigma_px(p.pixel_scale, p.lens_blur))
+        img = spektra.Image { w, h, data }
+    }
+    if p.chroma is .Some(c) { img = spektra.chroma.apply(move img, c) }
+    if sharpen { img = spektra.optics.unsharp_mask(move img, sigma_px(p.pixel_scale, p.unsharp_sigma), p.unsharp_amount) }
+    if p.encode && !fused {
+        std.tasks.par_for_chunks_mut(mut img.data, SPAN) { _, mut px => encode_span(p.rgb_to_rgb_self, p.cctf, mut px) }
+    }
+    img
+}

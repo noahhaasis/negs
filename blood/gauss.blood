@@ -1,0 +1,609 @@
+/// Port of `spektrafilm-math/src/gaussian.rs`: the separable FIR blur below
+/// σ = 3 and the Young-van Vliet recursive blur from there on. The arithmetic
+/// and its order are Rust's; pixels and columns that don't depend on each
+/// other run side by side in SIMD lanes.
+namespace spektra
+
+/// Columns one task of the vertical recursive pass filters.
+priv const COLS: u64 = 64
+
+/// Edge sample repeated (`d c b a | a b c d | d c b a`), folding as often as needed.
+pub fn reflect(i: i64, n: u64) -> u64 {
+    let m = n.to_i64()
+    if i >= 0 && i < m { return i.to_u64() }
+    let r = i % (2 * m)
+    let k = if r < 0 { r + 2 * m } else { r }
+    (if k < m { k } else { 2 * m - 1 - k }).to_u64()
+}
+
+/// The normalised kernel, computed and summed in `f32` as Rust's `Scalar` build does.
+pub fn gaussian_kernel(sigma: f32, radius: u64) -> Vec<f32> needs { Cpu } {
+    let k: Vec<f32> = Vec.with_capacity(2 * radius + 1)
+    let s2: f32 = 2.0 * sigma * sigma
+    let sum: f32 = 0.0
+    for i in 0..2 * radius + 1 {
+        let x: f32 = i.to_f32() - radius.to_f32()
+        let v = Libm.expf(-x * x / s2)
+        k.push(v)
+        sum += v
+    }
+    for i in 0..k.len() { k[i] /= sum }
+    k
+}
+
+/// `σ <= 0` copies.
+pub fn gaussian_blur_channel(src: [f32], w: u64, h: u64, sigma: f32) -> Vec<f32> needs { Cpu } {
+    assert src.len() == w * h
+    if sigma <= 0.0 { return src.to_vec() }
+    let out: Vec<f32> = Vec.filled(w * h, 0.0)
+    let small = sigma < 3.0
+    let tmp: Vec<f32> = Vec.filled(if small { 0u64 } else { w * h }, 0.0)
+    let blocks: Vec<f32> = Vec.filled(if small { 0u64 } else { blocked_len(w, h) }, 0.0)
+    gaussian_blur_into(src, mut out, mut tmp, mut blocks, w, h, sigma)
+    out
+}
+
+/// [`gaussian_blur_channel`] into buffers the caller keeps, so a caller that
+/// blurs many planes doesn't fault in fresh pages each time. `dst` is
+/// overwritten. From σ = 3 on `tmp` holds `w·h` values and `blocks`
+/// [`blocked_len`]; below it neither is touched.
+pub fn gaussian_blur_into(src: [f32], mut dst: [f32], mut tmp: [f32], mut blocks: [f32], w: u64, h: u64, sigma: f32) needs { Cpu } {
+    assert src.len() == w * h && dst.len() == w * h
+    if sigma <= 0.0 {
+        let _ = std.slice.copy_from(mut dst, src)
+        return
+    }
+    if w * h == 0 { return }
+    if sigma < 3.0 {
+        fir_bank(src, mut dst, w, h, 1, [sigma], .One)
+    } else {
+        assert tmp.len() == w * h
+        let c = Iir.of(sigma.to_f64())
+        iir_rows(src, mut tmp, w, c)
+        iir_cols_into(tmp, mut blocks, mut dst, w, h, c)
+    }
+}
+
+/// Rows of output one task of [`fir_bank`] produces.
+priv const BAND: u64 = 64
+
+/// Taps of the widest FIR kernel (`σ < 3`).
+priv const TAPS: u64 = 21
+
+/// One kernel of a bank.
+struct Kernel {
+    radius: u64
+    taps: Vec<f32>
+}
+
+/// What [`fir_bank`] makes of a row's blurred versions.
+@derive(Copy)
+pub enum Mix {
+    /// The one blur.
+    One
+    /// `0 + a·p0 + b·p1 + c·p2`.
+    Sum([f32; 3])
+    /// Halation's scatter: `p0` the core, the tail `Sum` of `p1..p3`, then
+    /// `(1 - sa)·src + sa·((1 - wt)·core + wt·tail)`.
+    Scatter { amp: [f32; 3], wt: f32, sa: f32 }
+}
+
+priv fn combine(mix: Mix, mut d: [f32], src: [f32], p: [f32]) {
+    let n = d.len()
+    match mix {
+        .One => {
+            let _ = std.slice.copy_from(mut d, p)
+        },
+        .Sum(amp) => {
+            for x in 0..n { d[x] = 0.0f32 + amp[0] * p[x] + amp[1] * p[n + x] + amp[2] * p[2 * n + x] }
+        },
+        .Scatter { amp, wt, sa } => {
+            let one: f32 = 1.0
+            for x in 0..n {
+                let core = p[x]
+                let tail = 0.0f32 + amp[0] * p[n + x] + amp[1] * p[2 * n + x] + amp[2] * p[3 * n + x]
+                let scattered = (one - wt) * core + wt * tail
+                d[x] = (one - sa) * src[x] + sa * scattered
+            }
+        },
+    }
+}
+
+/// Several FIR blurs (each `0 < σ < 3`) of the same rows in one pass over
+/// them: the row filter and the column filter share a ring of filtered lines,
+/// and `mix` combines the results. `src` is `h` rows of `w` pixels of `channels`
+/// interleaved values.
+pub fn fir_bank(src: [f32], mut dst: [f32], w: u64, h: u64, channels: u64, sigmas: [f32], mix: Mix) needs { Cpu } {
+    let line = w * channels
+    assert src.len() == line * h && dst.len() == src.len()
+    if src.len() == 0 { return }
+    let bank: Vec<Kernel> = []
+    for sigma in sigmas {
+        let radius = (3.0 * sigma + 0.5).to_u64()
+        assert 2 * radius + 1 <= TAPS
+        bank.push(Kernel { radius, taps: gaussian_kernel(sigma, radius) })
+    }
+    std.tasks.par_for_chunks_mut(mut dst, line * BAND) { n, mut out =>
+        band(src, mut out, w, h, channels, n * BAND, bank, mix)
+    }
+}
+
+priv fn band(src: [f32], mut out: [f32], w: u64, h: u64, channels: u64, y0: u64, bank: Vec<Kernel>, mix: Mix) {
+    let line = w * channels
+    let kn = bank.len()
+    let at: Vec<u64> = []
+    let total: u64 = 0
+    for k in 0..kn {
+        at.push(total)
+        total += 2 * bank[k].radius + 1
+    }
+    // Kernel `k` keeps rows `v - radius` in slot `v mod (2·radius + 1)`.
+    let ring: Vec<f32> = Vec.filled(total * line, 0.0)
+    let blurred: Vec<f32> = Vec.filled(kn * line, 0.0)
+    for k in 0..kn {
+        let r = bank[k].radius
+        for v in y0..y0 + 2 * r {
+            let row = reflect(v.to_i64() - r.to_i64(), h)
+            let slot = at[k] + v % (2 * r + 1)
+            fir_row(src[row * line..(row + 1) * line], mut ring[slot * line..(slot + 1) * line], bank[k].taps, r, channels)
+        }
+    }
+    for j in 0..out.len() / line {
+        let y = y0 + j
+        for k in 0..kn {
+            let r = bank[k].radius
+            let len = 2 * r + 1
+            let row = reflect((y + r).to_i64(), h)
+            let slot = at[k] + (y + 2 * r) % len
+            fir_row(src[row * line..(row + 1) * line], mut ring[slot * line..(slot + 1) * line], bank[k].taps, r, channels)
+            let slots: [u64; 21] = [0; 21]
+            for i in 0..len { slots[i] = (at[k] + (y + i) % len) * line }
+            fir_sum(ring, slots, bank[k].taps, mut blurred[k * line..(k + 1) * line])
+        }
+        combine(mix, mut out[j * line..(j + 1) * line], src[y * line..(y + 1) * line], blurred)
+    }
+}
+
+/// `d[x] = 0 + Σ k[i] · ring[slots[i] + x]`, in tap order.
+priv fn fir_sum(ring: [f32], slots: [u64; 21], k: [f32], mut d: [f32]) {
+    let n = d.len()
+    std.slice.fill(mut d, 0.0f32)
+    let i: u64 = 0
+    while i + 4 <= k.len() {
+        add4(mut d, ring[slots[i]..slots[i] + n], ring[slots[i + 1]..slots[i + 1] + n], ring[slots[i + 2]..slots[i + 2] + n], ring[slots[i + 3]..slots[i + 3] + n], k[i], k[i + 1], k[i + 2], k[i + 3])
+        i += 4
+    }
+    while i < k.len() {
+        add_scaled(mut d, ring[slots[i]..slots[i] + n], k[i])
+        i += 1
+    }
+}
+
+/// `d += a·ka + b·kb + c·kc + e·ke`, one term after the other.
+priv fn add4(mut d: [f32], a: [f32], b: [f32], c: [f32], e: [f32], ka: f32, kb: f32, kc: f32, ke: f32) {
+    let n = d.len()
+    let x: u64 = 0
+    while x + 8 <= n {
+        let v = std.simd.f32x8.load_slice(d, x)
+        let va = std.simd.f32x8.add(v, std.simd.f32x8.mul(std.simd.f32x8.load_slice(a, x), std.simd.f32x8.splat(ka)))
+        let vb = std.simd.f32x8.add(va, std.simd.f32x8.mul(std.simd.f32x8.load_slice(b, x), std.simd.f32x8.splat(kb)))
+        let vc = std.simd.f32x8.add(vb, std.simd.f32x8.mul(std.simd.f32x8.load_slice(c, x), std.simd.f32x8.splat(kc)))
+        let ve = std.simd.f32x8.add(vc, std.simd.f32x8.mul(std.simd.f32x8.load_slice(e, x), std.simd.f32x8.splat(ke)))
+        std.simd.f32x8.store_slice(ve, mut d, x)
+        x += 8
+    }
+    while x < n {
+        d[x] = d[x] + a[x] * ka + b[x] * kb + c[x] * kc + e[x] * ke
+        x += 1
+    }
+}
+
+/// The FIR passes, along rows.
+pub fn fir_rows(src: [f32], mut dst: [f32], w: u64, sigma: f32) needs { Cpu } {
+    let radius = (3.0 * sigma + 0.5).to_u64()
+    let kernel = gaussian_kernel(sigma, radius)
+    let k: [f32] = kernel
+    std.tasks.par_for_chunks_mut(mut dst, w * ROWS) { n, mut out =>
+        for r in 0..out.len() / w {
+            let y = n * ROWS + r
+            fir_row(src[y * w..(y + 1) * w], mut out[r * w..(r + 1) * w], k, radius, 1)
+        }
+    }
+}
+
+priv fn fir_edge(s: [f32], k: [f32], x: u64, radius: u64, channels: u64) -> f32 {
+    let w = s.len() / channels
+    let px = x / channels
+    let c = x % channels
+    let sum: f32 = 0.0
+    for i in 0..k.len() {
+        sum += s[reflect(px.to_i64() + i.to_i64() - radius.to_i64(), w) * channels + c] * k[i]
+    }
+    sum
+}
+
+/// One row of `channels` interleaved values through the kernel `k`.
+priv fn fir_row(s: [f32], mut d: [f32], k: [f32], radius: u64, channels: u64) {
+    let n = s.len()
+    let reach = radius * channels
+    let lo = std.num.min(reach, n)
+    let hi = if n > 2 * reach { n - reach } else { lo }
+    for x in 0..lo { d[x] = fir_edge(s, k, x, radius, channels) }
+    for x in hi..n { d[x] = fir_edge(s, k, x, radius, channels) }
+    if hi <= lo { return }
+    fir_inner(s, mut d[lo..hi], k, channels)
+}
+
+/// The samples all of whose taps are inside the row: `d[x] = 0 + Σ s[x + i·channels]·k[i]`.
+priv fn fir_inner(s: [f32], mut d: [f32], k: [f32], channels: u64) {
+    let n = d.len()
+    std.slice.fill(mut d, 0.0f32)
+    let i: u64 = 0
+    while i + 4 <= k.len() {
+        let a = i * channels
+        add4(mut d, s[a..a + n], s[a + channels..a + channels + n], s[a + 2 * channels..a + 2 * channels + n], s[a + 3 * channels..a + 3 * channels + n], k[i], k[i + 1], k[i + 2], k[i + 3])
+        i += 4
+    }
+    while i < k.len() {
+        add_scaled(mut d, s[i * channels..i * channels + n], k[i])
+        i += 1
+    }
+}
+
+/// The FIR passes, along columns. `dst` is overwritten.
+pub fn fir_cols(src: [f32], mut dst: [f32], w: u64, h: u64, sigma: f32) needs { Cpu } {
+    let radius = (3.0 * sigma + 0.5).to_u64()
+    let kernel = gaussian_kernel(sigma, radius)
+    let k: [f32] = kernel
+    std.tasks.par_for_chunks_mut(mut dst, w * ROWS) { n, mut out =>
+        for r in 0..out.len() / w {
+            let y = n * ROWS + r
+            for i in 0..k.len() {
+                let row = reflect(y.to_i64() + i.to_i64() - radius.to_i64(), h)
+                if i == 0 {
+                    set_scaled(mut out[r * w..(r + 1) * w], src[row * w..(row + 1) * w], k[i])
+                } else {
+                    add_scaled(mut out[r * w..(r + 1) * w], src[row * w..(row + 1) * w], k[i])
+                }
+            }
+        }
+    }
+}
+
+/// `d = 0 + s · k`: the first term of a sum that starts at zero.
+priv fn set_scaled(mut d: [f32], s: [f32], k: f32) {
+    let n = std.num.min(d.len(), s.len())
+    for x in 0..n { d[x] = 0.0f32 + s[x] * k }
+}
+
+/// `d += s · k`.
+pub fn add_scaled(mut d: [f32], s: [f32], k: f32) {
+    let n = std.num.min(d.len(), s.len())
+    for x in 0..n { d[x] += s[x] * k }
+}
+
+/// Young-van Vliet coefficients, in `f64` (the poles near 1 need it).
+@derive(Copy)
+pub struct Iir {
+    a: f64
+    b1: f64
+    b2: f64
+    b3: f64
+}
+
+pub fn Iir.of(sigma: f64) -> Iir {
+    let q = if sigma >= 2.5 {
+        0.98711 * sigma - 0.96330
+    } else {
+        3.97156 - 4.14554 * std.f64.sqrt(1.0 - 0.26891 * sigma)
+    }
+    let q2 = q * q
+    let q3 = q2 * q
+    let b0 = 1.57825 + 2.44413 * q + 1.4281 * q2 + 0.422205 * q3
+    let b1 = (2.44413 * q + 2.85619 * q2 + 1.26661 * q3) / b0
+    let b2 = -(1.4281 * q2 + 1.26661 * q3) / b0
+    let b3 = (0.422205 * q3) / b0
+    Iir { a: 1.0 - b1 - b2 - b3, b1, b2, b3 }
+}
+
+priv fn iir_row(s: [f32], mut d: [f32], c: Iir) {
+    let n = s.len()
+    if n == 0 { return }
+    let w1 = s[0].to_f64()
+    let w2 = w1
+    let w3 = w1
+    for j in 0..n {
+        let v = c.a * s[j].to_f64() + c.b1 * w1 + c.b2 * w2 + c.b3 * w3
+        d[j] = v.to_f32()
+        w3 = w2
+        w2 = w1
+        w1 = v
+    }
+    w1 = d[n - 1].to_f64()
+    w2 = w1
+    w3 = w1
+    for i in 0..n {
+        let j = n - 1 - i
+        let v = c.a * d[j].to_f64() + c.b1 * w1 + c.b2 * w2 + c.b3 * w3
+        d[j] = v.to_f32()
+        w3 = w2
+        w2 = w1
+        w1 = v
+    }
+}
+
+pub fn iir_rows(src: [f32], mut dst: [f32], w: u64, c: Iir) needs { Cpu } {
+    std.tasks.par_for_chunks_mut(mut dst, w * ROWS) { n, mut out =>
+        let rows = out.len() / w
+        let y0 = n * ROWS
+        let r: u64 = 0
+        while r + 8 <= rows {
+            iir_rows8(src[(y0 + r) * w..(y0 + r + 8) * w], mut out[r * w..(r + 8) * w], w, c)
+            r += 8
+        }
+        while r < rows {
+            let y = y0 + r
+            iir_row(src[y * w..(y + 1) * w], mut out[r * w..(r + 1) * w], c)
+            r += 1
+        }
+    }
+}
+
+/// The running state of eight independent recursions.
+@derive(Copy)
+struct Eight {
+    a1: simd<f64, 4>
+    a2: simd<f64, 4>
+    a3: simd<f64, 4>
+    b1: simd<f64, 4>
+    b2: simd<f64, 4>
+    b3: simd<f64, 4>
+}
+
+/// Sample `j` of the four rows from `at` on.
+@inline(always)
+priv fn across(s: [f32], at: u64, w: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([s[at].to_f64(), s[at + w].to_f64(), s[at + 2 * w].to_f64(), s[at + 3 * w].to_f64()])
+}
+
+/// `a·x + b1·w1 + b2·w2 + b3·w3`, summed left to right.
+@inline(always)
+priv fn recur4(c: Iir, x: simd<f64, 4>, w1: simd<f64, 4>, w2: simd<f64, 4>, w3: simd<f64, 4>) -> simd<f64, 4> {
+    let s = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.splat(c.a), x), std.simd.f64x4.mul(std.simd.f64x4.splat(c.b1), w1))
+    let t = std.simd.f64x4.add(s, std.simd.f64x4.mul(std.simd.f64x4.splat(c.b2), w2))
+    std.simd.f64x4.add(t, std.simd.f64x4.mul(std.simd.f64x4.splat(c.b3), w3))
+}
+
+@inline(always)
+priv fn scatter4(v: simd<f64, 4>, mut d: [f32], at: u64, w: u64) {
+    d[at] = std.simd.f64x4.lane(v, 0).to_f32()
+    d[at + w] = std.simd.f64x4.lane(v, 1).to_f32()
+    d[at + 2 * w] = std.simd.f64x4.lane(v, 2).to_f32()
+    d[at + 3 * w] = std.simd.f64x4.lane(v, 3).to_f32()
+}
+
+/// Eight rows side by side: each the arithmetic of `iir_row`.
+priv fn iir_rows8(s: [f32], mut d: [f32], w: u64, c: Iir) {
+    if w == 0 { return }
+    let a = across(s, 0, w)
+    let b = across(s, 4 * w, w)
+    let st = Eight { a1: a, a2: a, a3: a, b1: b, b2: b, b3: b }
+    for j in 0..w {
+        let va = recur4(c, across(s, j, w), st.a1, st.a2, st.a3)
+        let vb = recur4(c, across(s, 4 * w + j, w), st.b1, st.b2, st.b3)
+        scatter4(va, mut d, j, w)
+        scatter4(vb, mut d, 4 * w + j, w)
+        st = Eight { a1: va, a2: st.a1, a3: st.a2, b1: vb, b2: st.b1, b3: st.b2 }
+    }
+    let last = w - 1
+    let x: [f32; 8] = [d[last], d[w + last], d[2 * w + last], d[3 * w + last], d[4 * w + last], d[5 * w + last], d[6 * w + last], d[7 * w + last]]
+    let ea = std.simd.f64x4.from_array([x[0].to_f64(), x[1].to_f64(), x[2].to_f64(), x[3].to_f64()])
+    let eb = std.simd.f64x4.from_array([x[4].to_f64(), x[5].to_f64(), x[6].to_f64(), x[7].to_f64()])
+    st = Eight { a1: ea, a2: ea, a3: ea, b1: eb, b2: eb, b3: eb }
+    for i in 0..w {
+        let j = last - i
+        let fa = std.simd.f64x4.from_array([d[j].to_f64(), d[w + j].to_f64(), d[2 * w + j].to_f64(), d[3 * w + j].to_f64()])
+        let fb = std.simd.f64x4.from_array([d[4 * w + j].to_f64(), d[5 * w + j].to_f64(), d[6 * w + j].to_f64(), d[7 * w + j].to_f64()])
+        let va = recur4(c, fa, st.a1, st.a2, st.a3)
+        let vb = recur4(c, fb, st.b1, st.b2, st.b3)
+        scatter4(va, mut d, j, w)
+        scatter4(vb, mut d, 4 * w + j, w)
+        st = Eight { a1: va, a2: st.a1, a3: st.a2, b1: vb, b2: st.b1, b3: st.b2 }
+    }
+}
+
+/// `COLS` columns at once, in a block that is `COLS` wide (the last block's
+/// unused lanes repeat its last column), then copied back into rows.
+pub fn iir_cols(src: [f32], mut dst: [f32], w: u64, h: u64, c: Iir) needs { Cpu } {
+    let scratch: Vec<f32> = Vec.filled(blocked_len(w, h), 0.0)
+    iir_cols_into(src, mut scratch, mut dst, w, h, c)
+}
+
+/// [`iir_cols`] with the caller's scratch of [`blocked_len`] values.
+pub fn iir_cols_into(src: [f32], mut scratch: [f32], mut dst: [f32], w: u64, h: u64, c: Iir) needs { Cpu } {
+    assert scratch.len() == blocked_len(w, h)
+    if w * h == 0 { return }
+    let blocks = (w + COLS - 1) / COLS
+    std.tasks.par_for_chunks_mut(mut scratch, COLS * h) { b, mut out =>
+        iir_block(src, mut out, w, h, b * COLS, c)
+    }
+    let sc: [f32] = scratch
+    std.tasks.par_for_chunks_mut(mut dst, w * ROWS) { n, mut out =>
+        for b in 0..blocks {
+            let x0 = b * COLS
+            let len = std.num.min(COLS, w - x0)
+            for r in 0..out.len() / w {
+                let at = b * COLS * h + (n * ROWS + r) * COLS
+                std.slice.copy_from(mut out[r * w + x0..r * w + x0 + len], sc[at..at + len])
+            }
+        }
+    }
+}
+
+/// Three past outputs of each of the block's columns, in fours.
+@derive(Copy)
+struct Lanes {
+    w1: [simd<f64, 4>; 16]
+    w2: [simd<f64, 4>; 16]
+    w3: [simd<f64, 4>; 16]
+}
+
+/// One row of the block through the recursion, `x` and `d` `COLS` wide.
+priv fn iir_step(x: [f32], mut d: [f32], mut s: Lanes, c: Iir) {
+    assert x.len() == 64 && d.len() == 64
+    for g in 0..16 {
+        let at = 4 * g
+        let q = std.simd.f32x4.load_slice(x, at).to_array()
+        let v = recur4(c, std.simd.f64x4.from_array([q[0].to_f64(), q[1].to_f64(), q[2].to_f64(), q[3].to_f64()]), s.w1[g], s.w2[g], s.w3[g])
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array([std.simd.f64x4.lane(v, 0).to_f32(), std.simd.f64x4.lane(v, 1).to_f32(), std.simd.f64x4.lane(v, 2).to_f32(), std.simd.f64x4.lane(v, 3).to_f32()]), mut d, at)
+        s.w3[g] = s.w2[g]
+        s.w2[g] = s.w1[g]
+        s.w1[g] = v
+    }
+}
+
+/// `iir_step` in place.
+priv fn iir_step_in(mut d: [f32], mut s: Lanes, c: Iir) {
+    assert d.len() == 64
+    for g in 0..16 {
+        let at = 4 * g
+        let q = std.simd.f32x4.load_slice(d, at).to_array()
+        let v = recur4(c, std.simd.f64x4.from_array([q[0].to_f64(), q[1].to_f64(), q[2].to_f64(), q[3].to_f64()]), s.w1[g], s.w2[g], s.w3[g])
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array([std.simd.f64x4.lane(v, 0).to_f32(), std.simd.f64x4.lane(v, 1).to_f32(), std.simd.f64x4.lane(v, 2).to_f32(), std.simd.f64x4.lane(v, 3).to_f32()]), mut d, at)
+        s.w3[g] = s.w2[g]
+        s.w2[g] = s.w1[g]
+        s.w1[g] = v
+    }
+}
+
+priv fn seeded(line: [f32]) -> Lanes {
+    let w: [simd<f64, 4>; 16] = [std.simd.f64x4.splat(0.0); 16]
+    for g in 0..16 {
+        let at = 4 * g
+        w[g] = std.simd.f64x4.from_array([line[at].to_f64(), line[at + 1].to_f64(), line[at + 2].to_f64(), line[at + 3].to_f64()])
+    }
+    Lanes { w1: w, w2: w, w3: w }
+}
+
+/// A row of the image padded to `COLS` with its last value.
+priv fn padded(s: [f32], mut d: [f32]) {
+    let n = s.len()
+    for i in 0..d.len() { d[i] = s[std.num.min(i, n - 1)] }
+}
+
+priv fn iir_block(src: [f32], mut out: [f32], w: u64, h: u64, x0: u64, c: Iir) {
+    if h == 0 { return }
+    let len = std.num.min(COLS, w - x0)
+    let full = len == COLS
+    let first: [f32; 64] = [0.0; 64]
+    padded(src[x0..x0 + len], mut first)
+    let s = seeded(first)
+    for y in 0..h {
+        let at = y * w + x0
+        if full {
+            iir_step(src[at..at + 64], mut out[y * COLS..(y + 1) * COLS], mut s, c)
+        } else {
+            let line: [f32; 64] = [0.0; 64]
+            padded(src[at..at + len], mut line)
+            iir_step(line, mut out[y * COLS..(y + 1) * COLS], mut s, c)
+        }
+    }
+    let end: [f32; 64] = [0.0; 64]
+    let _ = std.slice.copy_from(mut end, out[(h - 1) * COLS..h * COLS])
+    s = seeded(end)
+    for j in 0..h {
+        let y = h - 1 - j
+        iir_step_in(mut out[y * COLS..(y + 1) * COLS], mut s, c)
+    }
+}
+
+/// Values of a plane stored as the column blocks of the recursive pass.
+pub fn blocked_len(w: u64, h: u64) -> u64 { (w + COLS - 1) / COLS * COLS * h }
+
+/// The column pass of the recursive filter on row-filtered `src`, its result
+/// times `weight` added to `acc`, which is in column blocks.
+pub fn iir_cols_add(src: [f32], mut acc: [f32], w: u64, h: u64, c: Iir, weight: f32) needs { Cpu } {
+    assert acc.len() == blocked_len(w, h)
+    std.tasks.par_for_chunks_mut(mut acc, COLS * h) { b, mut out =>
+        let block: Vec<f32> = Vec.filled(COLS * h, 0.0)
+        iir_block(src, mut block, w, h, b * COLS, c)
+        add_scaled(mut out, block, weight)
+    }
+}
+
+/// `blocks += weight·plane`, the plane row by row.
+pub fn add_rows_to_blocks(plane: [f32], mut blocks: [f32], w: u64, h: u64, weight: f32) needs { Cpu } {
+    assert plane.len() == w * h && blocks.len() == blocked_len(w, h)
+    std.tasks.par_for_chunks_mut(mut blocks, COLS * h) { b, mut out =>
+        let x0 = b * COLS
+        let len = std.num.min(COLS, w - x0)
+        for y in 0..h { add_scaled(mut out[y * COLS..y * COLS + len], plane[y * w + x0..y * w + x0 + len], weight) }
+    }
+}
+
+/// `plane[y][x] = (plane[y][x] + amount·blocks[..]) / denom`.
+pub fn add_blocks(mut plane: [f32], blocks: [f32], w: u64, h: u64, amount: f32, denom: f32) needs { Cpu } {
+    assert plane.len() == w * h && blocks.len() == blocked_len(w, h)
+    std.tasks.par_for_chunks_mut(mut plane, w * ROWS) { n, mut out =>
+        for r in 0..out.len() / w {
+            let y = n * ROWS + r
+            for b in 0..(w + COLS - 1) / COLS {
+                let x0 = b * COLS
+                let len = std.num.min(COLS, w - x0)
+                let at = b * COLS * h + y * COLS
+                add_divide(mut out[r * w + x0..r * w + x0 + len], blocks[at..at + len], amount, denom)
+            }
+        }
+    }
+}
+
+priv fn add_divide(mut d: [f32], s: [f32], amount: f32, denom: f32) {
+    for x in 0..d.len() { d[x] = (d[x] + amount * s[x]) / denom }
+}
+
+/// Upstream's 3-Gaussian fit of an exponential PSF.
+pub fn exponential_filter_channel(src: [f32], w: u64, h: u64, decay: f32) -> Vec<f32> needs { Cpu } {
+    let out: Vec<f32> = Vec.filled(src.len(), 0.0)
+    let sigmas = exponential_sigmas(decay)
+    let amps = exponential_amps()
+    let small = sigmas[0] > 0.0 && sigmas[1] > 0.0 && sigmas[2] > 0.0 && sigmas[0] < 3.0 && sigmas[1] < 3.0 && sigmas[2] < 3.0
+    if small {
+        fir_bank(src, mut out, w, h, 1, sigmas, .Sum(amps))
+        return out
+    }
+    for i in 0..3 {
+        let part = gaussian_blur_channel(src, w, h, sigmas[i])
+        let amp = amps[i]
+        let p: [f32] = part
+        std.tasks.par_for_chunks_mut(mut out, w * ROWS) { n, mut d =>
+            add_scaled(mut d, p[n * w * ROWS..n * w * ROWS + d.len()], amp)
+        }
+    }
+    out
+}
+
+/// The sigmas of the fit's three Gaussians for a decay length.
+pub fn exponential_sigmas(decay: f32) -> [f32; 3] {
+    let d = decay.to_f64()
+    [(0.5360 * d).to_f32(), (1.5236 * d).to_f32(), (2.7684 * d).to_f32()]
+}
+
+/// Their amplitudes.
+pub fn exponential_amps() -> [f32; 3] {
+    [0.1633f64.to_f32(), 0.6496f64.to_f32(), 0.1870f64.to_f32()]
+}
+
+/// Rust's `gaussian_blur` of an interleaved RGB image: every channel with `sigma`.
+pub fn gaussian_blur_rgb(src: [f32], w: u64, h: u64, sigma: f32) -> Vec<f32> needs { Cpu } {
+    assert src.len() == w * h * 3
+    if sigma <= 0.0 { return src.to_vec() }
+    if sigma < 3.0 {
+        let out: Vec<f32> = Vec.filled(src.len(), 0.0)
+        fir_bank(src, mut out, w, h, 3, [sigma], .One)
+        return out
+    }
+    let img = Image { w, h, data: src.to_vec() }
+    let planes: Vec<Vec<f32>> = []
+    for c in 0u64..3u64 { planes.push(gaussian_blur_channel(Image.channel(img, c), w, h, sigma)) }
+    Image.from_channels(w, h, planes[0], planes[1], planes[2]).data
+}

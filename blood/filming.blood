@@ -1,0 +1,175 @@
+/// The exposure half of filming, `in -> film_raw -> film_log_raw`
+/// (`stages/filming.rs` `prepare_input`, `rgb_to_film_raw`, `expose_tiled`
+/// without tiling). With Prep on, `prep.blood` prepares the input first and
+/// `expose_prepared` takes it from there.
+namespace spektra.filming
+
+/// Pixels one task of the last pass takes.
+priv const STEP: u64 = 6720
+
+pub struct Params {
+    up: spektra.upsample.Upsampler
+    /// Input decoding alone, for the metering frame.
+    decoding: spektra.upsample.Scales
+    /// `2^exposure_compensation_ev`.
+    comp: f32
+    /// The reference's auto-exposure EV, if it wrote one.
+    known_ev: Option<f64>
+    auto_exposure: bool
+    method: str
+    film_format_mm: f32
+    lens_blur_um: f32
+    diffusion_active: bool
+    family: str
+    knobs: spektra.diffusion.Knobs
+    boost_ev: f64
+    boost_range: f64
+    protect_ev: f64
+    halation_active: bool
+    halation: spektra.optics.Halation
+    bw_correction: f64
+}
+
+priv fn nine(v: [f64]) -> [f64; 9] {
+    let out: [f64; 9] = [0.0; 9]
+    for i in 0..9 { out[i] = v[i] }
+    out
+}
+
+pub fn Params.of(r: spektra.Ref) -> Params needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError } {
+    let up = spektra.upsample.Upsampler.of(r)?
+    let scales = spektra.upsample.Scales.of(r, 0.0)
+    let known_ev: Option<f64> = if spektra.Ref.has(r, "autoexposure.ev") { .Some(spektra.Ref.num(r, "autoexposure.ev")) } else { .None }
+    let boost = spektra.Ref.nums(r, "halation.boost")
+    Params {
+        up,
+        decoding: spektra.upsample.Scales.decoding(r),
+        comp: scales.comp,
+        known_ev,
+        auto_exposure: spektra.Ref.flag(r, "autoexposure.active"),
+        method: spektra.Ref.word(r, "autoexposure.method"),
+        film_format_mm: spektra.Ref.f32(r, "film_format_mm"),
+        lens_blur_um: spektra.Ref.f32(r, "lens_blur_um"),
+        diffusion_active: spektra.Ref.flag(r, "camera_diffusion.active"),
+        family: spektra.Ref.word(r, "camera_diffusion.family"),
+        knobs: spektra.diffusion.Knobs.of(nine(spektra.Ref.nums(r, "camera_diffusion.values"))),
+        boost_ev: boost[0],
+        boost_range: boost[1],
+        protect_ev: boost[2],
+        halation_active: spektra.Ref.flag(r, "halation.active"),
+        halation: spektra.optics.Halation.of(r),
+        bw_correction: spektra.Ref.num(r, "color_ref.filming"),
+    }
+}
+
+/// The preparation with the auto-exposure compensation `ev`.
+pub fn Params.scales(p: Params, ev: f64) -> spektra.upsample.Scales needs { spektra.Cpu } {
+    let d = p.decoding
+    let meter = ev != 0.0
+    let scale = if meter { spektra.Libm.exp2(ev).to_f32() } else { 1.0f32 }
+    spektra.upsample.Scales { decode: d.decode, cctf: d.cctf, meter, scale, comp: p.comp }
+}
+
+/// The auto-exposure compensation `img` gets.
+pub fn Params.meter(p: Params, img: spektra.Image) -> f64 needs { spektra.Cpu } {
+    if !p.auto_exposure { return 0.0 }
+    spektra.meter.ev(img, p.up, p.decoding, p.method)
+}
+
+/// Pixel pitch on the film, µm.
+pub fn Params.pixel_um(p: Params, w: u64, h: u64) -> f32 {
+    p.film_format_mm * 1000.0 / std.num.max(w, h).to_u32().to_f32()
+}
+
+/// Film raw exposure of the input, before any optics.
+pub fn film_raw(p: Params, img: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    let ev = match p.known_ev {
+        .Some(v) => v,
+        .None => p.meter(img),
+    }
+    p.up.rgb_to_raw(img, p.scales(ev))
+}
+
+/// `log10(max(v, 0) + 1e-10)` after the B&W / slide correction.
+@inline
+priv fn log_value(v: f32, correct: bool, f: f32) -> f32 needs { spektra.Cpu } {
+    let x = v
+    if correct { x *= f }
+    let floored = if x > 0.0 { x } else { 0.0 }
+    spektra.Libm.log10f(floored + 1e-10)
+}
+
+priv fn log_planes(r: [f32], g: [f32], b: [f32], mut out: [f32], correct: bool, f: f32) needs { spektra.Cpu } {
+    for i in 0..out.len() / 3 {
+        out[3 * i] = log_value(r[i], correct, f)
+        out[3 * i + 1] = log_value(g[i], correct, f)
+        out[3 * i + 2] = log_value(b[i], correct, f)
+    }
+}
+
+priv fn log_values(mut d: [f32], correct: bool, f: f32) needs { spektra.Cpu } {
+    for i in 0..d.len() { d[i] = log_value(d[i], correct, f) }
+}
+
+/// Boost, diffusion, lens blur and halation, on planes.
+priv fn optics(p: Params, mut planes: spektra.optics.Planes, full: Option<(u64, u64)>) needs { spektra.Cpu } {
+    // A tile's pixel pitch is the whole frame's.
+    let size = full ?? (planes.w, planes.h)
+    let pix = p.pixel_um(size.0, size.1)
+    if p.boost_ev != 0.0 { planes.boost(p.boost_ev, p.boost_range, p.protect_ev) }
+    if p.diffusion_active {
+        spektra.diffusion.filter_planes(mut planes.ch, planes.w, planes.h, p.family, p.knobs, pix.to_f64())
+    }
+    if p.lens_blur_um > 0.0 {
+        let sigma = p.lens_blur_um / pix
+        if sigma > 0.0 { planes.gaussian_blur(sigma) }
+    }
+    if p.halation_active { planes.halation(pix, p.halation) }
+}
+
+/// `expose_tiled`: the log raw exposure of the input, metered to `ev`.
+pub fn expose(p: Params, move img: spektra.Image, ev: f64) -> spektra.Image needs { spektra.Cpu } {
+    after_lookup(p, p.up.rgb_to_raw(img, p.scales(ev)), .None)
+}
+
+/// `expose` of a tile of a `full` frame.
+pub fn expose_tile(p: Params, move img: spektra.Image, ev: f64, full: (u64, u64)) -> spektra.Image needs { spektra.Cpu } {
+    after_lookup(p, p.up.rgb_to_raw(img, p.scales(ev)), .Some(full))
+}
+
+/// The same for an input already decoded, exposed and prepared.
+pub fn expose_prepared(p: Params, move img: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    after_lookup(p, p.up.rgb_to_raw(img, spektra.upsample.Scales.none()), .None)
+}
+
+/// `expose_prepared` of a tile of a `full` frame.
+pub fn expose_prepared_tile(p: Params, move img: spektra.Image, full: (u64, u64)) -> spektra.Image needs { spektra.Cpu } {
+    after_lookup(p, p.up.rgb_to_raw(img, spektra.upsample.Scales.none()), .Some(full))
+}
+
+priv fn after_lookup(p: Params, move raw_exposure: spektra.Image, full: Option<(u64, u64)>) -> spektra.Image needs { spektra.Cpu } {
+    let raw = raw_exposure
+    let correct = p.bw_correction != 1.0
+    let f = p.bw_correction.to_f32()
+    if raw.w * raw.h == 0 { return raw }
+    if p.boost_ev == 0.0 && !p.diffusion_active && !(p.lens_blur_um > 0.0) && !p.halation_active {
+        std.tasks.par_for_chunks_mut(mut raw.data, STEP * 3) { _, mut d => log_values(mut d, correct, f) }
+        return raw
+    }
+    let planes = spektra.optics.Planes.of(raw)
+    optics(p, mut planes, full)
+    finish(planes, mut raw, correct, f)
+    raw
+}
+
+/// The log of the planes, interleaved into `out`.
+priv fn finish(planes: spektra.optics.Planes, mut out: spektra.Image, correct: bool, f: f32) needs { spektra.Cpu } {
+    let r: [f32] = planes.ch[0]
+    let g: [f32] = planes.ch[1]
+    let b: [f32] = planes.ch[2]
+    std.tasks.par_for_chunks_mut(mut out.data, STEP * 3) { n, mut d =>
+        let from = n * STEP
+        let len = d.len() / 3
+        log_planes(r[from..from + len], g[from..from + len], b[from..from + len], mut d, correct, f)
+    }
+}

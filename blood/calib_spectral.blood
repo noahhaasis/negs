@@ -1,0 +1,233 @@
+/// `spectral_service.rs`: the spectra LUTs and the `tc → raw` table built
+/// from them.
+namespace spektra.calib.spectral
+
+/// `[size][size][n_wl]` spectra.
+pub struct SpectraLut {
+    size: u64
+    n_wl: u64
+    data: Vec<f32>
+}
+
+priv fn half_to_f32(h: u32) -> f32 {
+    let sign = (h >> 15) << 31
+    let exp = (h >> 10) & 0x1f
+    let man = h & 0x3ff
+    if exp == 0x1f { return std.f32.from_bits(sign | 0x7f80_0000 | (man << 13)) }
+    if exp == 0 {
+        // Subnormal halves are exact multiples of 2^-24.
+        let v = std.f32.from_bits((man.to_f32() * 5.9604644775390625e-8f32).to_bits() | sign)
+        return v
+    }
+    std.f32.from_bits(sign | ((exp + 112) << 23) | (man << 13))
+}
+
+/// A float16 `.npy` of shape `(N, N, 81)`.
+pub fn load(path: str) -> SpectraLut needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let b = std.sys.Fs.read(path)?
+    if b.len() < 12 || b[0] != 0x93 || b[1] != 'N' { fail std.Malformed { at: 20 } }
+    let header_len: u64 = if b[6] == 1 {
+        b[8].to_u64() | (b[9].to_u64() << 8)
+    } else {
+        b[8].to_u64() | (b[9].to_u64() << 8) | (b[10].to_u64() << 16) | (b[11].to_u64() << 24)
+    }
+    let start: u64 = if b[6] == 1 { 10 } else { 12 }
+    let header = std.text.from_utf8_slice(b[start..start + header_len])?
+    if header.split("'<f2'").len() != 2 { fail std.Malformed { at: 21 } }
+    let after = header.split("'shape': (")
+    if after.len() != 2 { fail std.Malformed { at: 22 } }
+    let inside = after[1].split(")")
+    let dims: Vec<u64> = []
+    for d in inside[0].split(",") {
+        let t = std.text.trim(d)
+        if t.len() > 0 { dims.push(std.num.parse_u64(t)?) }
+    }
+    if dims.len() != 3 || dims[0] != dims[1] || dims[2] != 81 { fail std.Malformed { at: 23 } }
+    let total = dims[0] * dims[1] * dims[2]
+    let at = start + header_len
+    if at + total * 2 > b.len() { fail std.Malformed { at: 24 } }
+    let data: Vec<f32> = Vec.with_capacity(total)
+    for i in 0..total {
+        data.push(half_to_f32(b[at + 2 * i].to_u32() | (b[at + 2 * i + 1].to_u32() << 8)))
+    }
+    SpectraLut { size: dims[0], n_wl: dims[2], data }
+}
+
+priv fn mitchell(t: f64) -> f64 {
+    let b: f64 = 1.0 / 3.0
+    let c: f64 = 1.0 / 3.0
+    let x = spektra.calib.libm.fabs(t)
+    // Rust multiplies left to right: ((k·x)·x)·x, not k·x³.
+    if x < 1.0 {
+        (1.0 / 6.0) * ((12.0 - 9.0 * b - 6.0 * c) * x * x * x + (-18.0 + 12.0 * b + 6.0 * c) * x * x + (6.0 - 2.0 * b))
+    } else if x < 2.0 {
+        (1.0 / 6.0) * ((-b - 6.0 * c) * x * x * x + (6.0 * b + 30.0 * c) * x * x + (-12.0 * b - 48.0 * c) * x + (8.0 * b + 24.0 * c))
+    } else {
+        0.0
+    }
+}
+
+priv fn reflect(idx: i64, len: i64) -> u64 {
+    if idx < 0 { return (0 - idx).to_u64() }
+    if idx >= len { return (2 * (len - 1) - idx).to_u64() }
+    idx.to_u64()
+}
+
+/// The spectrum at `(x, y)` in grid coordinates, Mitchell bicubic.
+pub fn bicubic(lut: SpectraLut, x: f64, y: f64) -> Vec<f64> {
+    let channels = lut.n_wl
+    let dim = lut.size
+    let max = (dim - 1).to_f64()
+    let xf = spektra.calib.libm.clamp(x, 0.0, max)
+    let yf = spektra.calib.libm.clamp(y, 0.0, max)
+    let xi = if xf >= max { dim - 2 } else { xf.to_u64() }
+    let yi = if yf >= max { dim - 2 } else { yf.to_u64() }
+    let fx = xf - xi.to_f64()
+    let fy = yf - yi.to_f64()
+    let wx: [f64; 4] = [mitchell(fx + 1.0), mitchell(fx), mitchell(fx - 1.0), mitchell(fx - 2.0)]
+    let wy: [f64; 4] = [mitchell(fy + 1.0), mitchell(fy), mitchell(fy - 1.0), mitchell(fy - 2.0)]
+    let out: Vec<f64> = Vec.filled(channels, 0.0)
+    let weight_sum: f64 = 0.0
+    for i in 0..4 {
+        let xs = reflect(xi.to_i64() + i.to_i64() - 1, dim.to_i64())
+        for j in 0..4 {
+            let ys = reflect(yi.to_i64() + j.to_i64() - 1, dim.to_i64())
+            let weight = wx[i] * wy[j]
+            weight_sum += weight
+            let base = (xs * dim + ys) * channels
+            for c in 0..channels { out[c] += weight * lut.data[base + c].to_f64() }
+        }
+    }
+    if weight_sum != 0.0 {
+        for c in 0..channels { out[c] /= weight_sum }
+    }
+    out
+}
+
+pub fn neutral_spectrum(lut: SpectraLut, xy: spektra.calib.color.Xy) -> Vec<f64> {
+    let t = spektra.calib.color.xy_to_tc(xy.x, xy.y)
+    let scale = (lut.size - 1).to_f64()
+    bicubic(lut, t.x * scale, t.y * scale)
+}
+
+/// Recursive halving, as `np.add.reduce` sums short runs.
+pub fn pairwise_sum(xs: [f64]) -> f64 {
+    let n = xs.len()
+    if n == 0 { return 0.0 }
+    if n == 1 { return xs[0] }
+    if n == 2 { return xs[0] + xs[1] }
+    let mid = n / 2
+    pairwise_sum(xs[..mid]) + pairwise_sum(xs[mid..])
+}
+
+/// `a(m×k) · b(k×3)`, row-major, through Accelerate.
+priv fn dgemm3(a: [f64], b: [f64], m: u64, k: u64) -> Vec<f64> needs { spektra.calib.libm.Am } {
+    assert a.len() == m * k && b.len() == k * 3
+    let c: Vec<f64> = Vec.filled(m * 3, 0.0)
+    spektra.calib.libm.Am.dgemm(101, 111, 111, m.to_i32(), 3, k.to_i32(), 1.0, a, k.to_i32(), b, 3, 0.0, mut c, 3)
+    c
+}
+
+/// The LUT without the adaptation window: `raw = spectrum · sensitivity`.
+pub fn tc_lut_plain(lut: SpectraLut, sens: [[f64; 3]]) -> Vec<f64> needs { spektra.Cpu } {
+    let n_wl = std.num.min(lut.n_wl, sens.len())
+    let cells = lut.size * lut.size
+    let stride = lut.n_wl
+    let out: Vec<f64> = Vec.filled(cells * 3, 0.0)
+    let data: [f32] = lut.data
+    std.tasks.par_for_chunks_mut(mut out, lut.size * 3) { row, mut chunk =>
+        for j in 0..chunk.len() / 3 {
+            let cell = row * (chunk.len() / 3) + j
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            for wl in 0..n_wl {
+                let s = data[cell * stride + wl].to_f64()
+                r += s * sens[wl][0]
+                g += s * sens[wl][1]
+                b += s * sens[wl][2]
+            }
+            chunk[j * 3] = r
+            chunk[j * 3 + 1] = g
+            chunk[j * 3 + 2] = b
+        }
+    }
+    out
+}
+
+/// The erf4 bandpass over 380–780 nm; the same for the three channels.
+priv fn window(params: [f64]) -> Vec<f64> {
+    let c_uv = params[0]
+    let sigma_uv = params[1]
+    let c_ir = params[2]
+    let sigma_ir = params[3]
+    let out: Vec<f64> = Vec.with_capacity(81)
+    for i in 0..81 {
+        let wl = 380.0 + i.to_f64() * 5.0
+        let edge_uv = 0.5 * (1.0 + spektra.calib.libm.erf((wl - c_uv) / (sigma_uv * spektra.calib.libm.SQRT_2)))
+        let edge_ir = 0.5 * (1.0 - spektra.calib.libm.erf((wl - c_ir) / (sigma_ir * spektra.calib.libm.SQRT_2)))
+        out.push(edge_uv * edge_ir)
+    }
+    out
+}
+
+pub fn tc_lut_windowed(lut: SpectraLut, sens: [[f64; 3]], params: [f64], neutral: [f64]) -> Vec<f64> needs { spektra.calib.libm.Am } {
+    let n_wl = std.num.min(std.num.min(lut.n_wl, sens.len()), 81)
+    let w = window(params)
+    let norm: [f64; 3] = [1.0, 1.0, 1.0]
+    let applies: [bool; 3] = [false, false, false]
+    for c in 0..3 {
+        let num: Vec<f64> = Vec.with_capacity(n_wl)
+        let den: Vec<f64> = Vec.with_capacity(n_wl)
+        for wl in 0..n_wl {
+            let si = sens[wl][c] * neutral[wl]
+            num.push(si * w[wl])
+            den.push(si)
+        }
+        let num_c = pairwise_sum(num)
+        let den_c = pairwise_sum(den)
+        if num_c > 1e-10 && den_c > 1e-10 {
+            norm[c] = num_c / den_c
+            applies[c] = true
+        }
+    }
+    let cells = lut.size * lut.size
+    let spectra: Vec<f64> = Vec.with_capacity(cells * n_wl)
+    for i in 0..cells {
+        for wl in 0..n_wl { spectra.push(lut.data[i * lut.n_wl + wl].to_f64()) }
+    }
+    let weighted: Vec<f64> = Vec.with_capacity(n_wl * 3)
+    for wl in 0..n_wl {
+        for c in 0..3 {
+            let value = if applies[c] { w[wl] / norm[c] } else { w[wl] }
+            weighted.push(sens[wl][c] * value)
+        }
+    }
+    dgemm3(spectra, weighted, cells, n_wl)
+}
+
+/// The reflectance methods: each spectrum relit by the film's illuminant and
+/// scaled so the scene white's reflectance reads one.
+pub fn tc_lut_reflectance(lut: SpectraLut, sens: [[f64; 3]], illuminant: [f64], scene: spektra.calib.color.Xy) -> Vec<f64> needs { spektra.calib.libm.Am } {
+    let n_wl = std.num.min(std.num.min(lut.n_wl, sens.len()), illuminant.len())
+    let cells = lut.size * lut.size
+    let relit: Vec<f64> = Vec.with_capacity(cells * n_wl)
+    for i in 0..cells {
+        for wl in 0..n_wl { relit.push(lut.data[i * lut.n_wl + wl].to_f64() * illuminant[wl]) }
+    }
+    let flat: Vec<f64> = Vec.with_capacity(n_wl * 3)
+    for wl in 0..n_wl {
+        for c in 0..3 { flat.push(sens[wl][c]) }
+    }
+    let data = dgemm3(relit, flat, cells, n_wl)
+    let neutral = neutral_spectrum(lut, scene)
+    let raw: [f64; 3] = [0.0, 0.0, 0.0]
+    for wl in 0..n_wl {
+        let lit = neutral[wl] * illuminant[wl]
+        for c in 0..3 { raw[c] += lit * sens[wl][c] }
+    }
+    for i in 0..cells {
+        for c in 0..3 { data[i * 3 + c] /= raw[c] }
+    }
+    data
+}

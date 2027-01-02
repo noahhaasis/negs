@@ -1,0 +1,56 @@
+/// Micro-measurements behind the choice of maths functions.
+namespace spektra
+
+fn probe_pow() needs { Cpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 65536
+    let xs: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { xs.push(0.0 - 3.5 * (i.to_f64() / n.to_f64())) }
+    let tens: Vec<f64> = Vec.filled(n, 10.0)
+    let c: Vec<f64> = Vec.filled(n, 0.0)
+    let v: Vec<f64> = Vec.filled(n, 0.0)
+    let b: Vec<f64> = Vec.filled(n, 0.0)
+    let e: Vec<f64> = Vec.filled(n, 0.0)
+    let f: Vec<f64> = Vec.filled(n, 0.0)
+    let g: Vec<f64> = Vec.filled(n, 0.0)
+    for round in 0..3 {
+        let t0 = std.perf.now_ns()
+        for i in 0..n { c[i] = Libm.pow(10.0, xs[i]) }
+        let t1 = std.perf.now_ns()
+        let len: i32 = n.to_i32()
+        Libm.vvpow(mut v, xs, tens, mut len)
+        let t2 = std.perf.now_ns()
+        for i in 0..n { b[i] = std.f64.pow(10.0, xs[i]) }
+        let t3 = std.perf.now_ns()
+        for i in 0..n { e[i] = std.f64.log10(b[i]) }
+        let t4 = std.perf.now_ns()
+        for i in 0..n { f[i] = xs[i] }
+        let t5 = std.perf.now_ns()
+        exp10_slice(mut f)
+        let t6 = std.perf.now_ns()
+        for i in 0..n { g[i] = f[i] }
+        let t7 = std.perf.now_ns()
+        log10_slice(mut g)
+        let t8 = std.perf.now_ns()
+        std.sys.Stdio.write_out("round $round ns/value: libm pow ${per65536(t0, t1)}, vvpow ${per65536(t1, t2)}, blood pow ${per65536(t2, t3)}, blood log10 ${per65536(t3, t4)}, exp10_slice ${per65536(t5, t6)}, log10_slice ${per65536(t7, t8)}\n")?
+    }
+    let dv: u64 = 0
+    let db: u64 = 0
+    let dl: u64 = 0
+    let ue: u64 = 0
+    let ul: u64 = 0
+    for i in 0..n {
+        ue = std.num.max(ue, ulps(f[i], c[i]))
+        ul = std.num.max(ul, ulps(g[i], Libm.log10(f[i])))
+        if v[i].to_bits() != c[i].to_bits() { dv += 1 }
+        if b[i].to_bits() != c[i].to_bits() { db += 1 }
+        if e[i].to_bits() != Libm.log10(b[i]).to_bits() { dl += 1 }
+    }
+    std.sys.Stdio.write_out("differ from libm of $n: vvpow $dv, blood pow $db, blood log10 $dl; max ulp exp10 $ue, log10_pos $ul\n")?
+}
+
+priv fn per65536(a: u64, z: u64) -> f64 { (z - a).to_f64() / 65536.0 }
+
+priv fn ulps(a: f64, b: f64) -> u64 {
+    let d = a.to_bits().to_i64() - b.to_bits().to_i64()
+    (if d < 0 { 0 - d } else { d }).to_u64()
+}

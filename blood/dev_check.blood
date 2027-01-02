@@ -1,0 +1,35 @@
+/// Checks and timings of this stage against the reference directories.
+namespace spektra.develop
+
+pub fn check(dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let p = Params.of(r)?
+    let got = pre_grain(p, r.image("film_log_raw")?)
+    let want = r.image("film_pre_grain")?
+    std.sys.Stdio.write_out("pre_grain $dir: ${spektra.Diff.of(got.data, want.data).show()}\n")?
+}
+
+pub fn time(dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let p = Params.of(r)?
+    let input = r.image("film_log_raw")?
+    let line = "develop ms"
+    for _ in 0..7 {
+        let copy = input.data.clone()
+        let image = spektra.Image { w: input.w, h: input.h, data: copy }
+        let t0 = std.perf.now_ns()
+        let out = pre_grain(p, image)
+        let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        assert out.w == input.w
+        line.push(" ${ms}")
+    }
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+/// `interp_image` alone: the print's development is that and nothing else.
+pub fn check_print(dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let got = spektra.curves.interp_image(r.image("print_log_raw")?, r.table("print.log_exposure")?, r.table("print.develop_curves")?)
+    let want = r.image("print_density")?
+    std.sys.Stdio.write_out("print_density $dir: ${spektra.Diff.of(got.data, want.data).show()}\n")?
+}

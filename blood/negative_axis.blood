@@ -1,0 +1,95 @@
+/// A film's grey axis (`negative.rs` `NeutralAxis`): the dye densities of
+/// greys from 8 stops under mid-grey to 8 over, as the film is filmed and
+/// developed.
+namespace spektra.negative
+
+pub const STOPS_LO: f64 = -8.0
+pub const STOPS_HI: f64 = 8.0
+pub const AXIS_STEP: f64 = 0.125
+/// `(STOPS_HI - STOPS_LO) / AXIS_STEP + 1`.
+pub const AXIS_LEN: u64 = 129
+
+pub struct NeutralAxis {
+    /// Three densities a step.
+    d: Vec<f64>
+}
+
+pub fn NeutralAxis.of(d: [f64]) -> NeutralAxis {
+    assert d.len() == AXIS_LEN * 3
+    NeutralAxis { d: d.to_vec() }
+}
+
+/// Mean of each channel, summed in `f64` (`mean_rgb`).
+pub fn mean_rgb(img: spektra.Image) -> [f64; 3] {
+    let sum: [f64; 3] = [0.0, 0.0, 0.0]
+    let n = img.data.len() / 3
+    for i in 0..n {
+        for c in 0..3 { sum[c] += img.data[3 * i + c].to_f64() }
+    }
+    let count = std.num.max(n, 1).to_f64()
+    [sum[0] / count, sum[1] / count, sum[2] / count]
+}
+
+/// Films each grey as its own 2×2 patch with `film` and `dev`, which must be
+/// set up as `NeutralAxis::new` does (no camera, the film's own couplers and
+/// halation, no grain). Returns the 129 × 3 densities.
+pub fn axis_densities(film: spektra.filming.Params, dev: spektra.develop.Params) -> Vec<f64> needs { spektra.Cpu } {
+    let out: Vec<f64> = Vec.with_capacity(AXIS_LEN * 3)
+    for i in 0..AXIS_LEN {
+        let grey = (0.184 * spektra.Libm.exp2(STOPS_LO + i.to_f64() * AXIS_STEP)).to_f32()
+        let patch = spektra.Image { w: 2, h: 2, data: Vec.filled(12, grey) }
+        let x = spektra.filming.expose(film, move patch, 0.0)
+        x = spektra.develop.pre_grain(dev, move x)
+        let m = mean_rgb(x)
+        for c in 0..3 { out.push(m[c]) }
+    }
+    // Never thinner for more light, so it inverts.
+    for i in 1..AXIS_LEN {
+        for c in 0..3 { out[3 * i + c] = spektra.calib.libm.fmax(out[3 * i + c], out[3 * (i - 1) + c]) }
+    }
+    out
+}
+
+/// The exposure, in stops, that gives each dye density `cmy` on a grey.
+pub fn NeutralAxis.stops(a: NeutralAxis, cmy: [f64; 3]) -> [f64; 3] {
+    let last = AXIS_LEN - 1
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let d = cmy[c]
+        if !(d > a.d[c]) {
+            out[c] = STOPS_LO
+            continue
+        }
+        if d >= a.d[3 * last + c] {
+            out[c] = STOPS_HI
+            continue
+        }
+        // `partition_point(row < d).max(1)`
+        let lo: u64 = 0
+        let hi = AXIS_LEN
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if a.d[3 * mid + c] < d { lo = mid + 1 } else { hi = mid }
+        }
+        let i = std.num.max(lo, 1)
+        let d0 = a.d[3 * (i - 1) + c]
+        let d1 = a.d[3 * i + c]
+        let t = if d1 > d0 { (d - d0) / (d1 - d0) } else { 0.0 }
+        out[c] = STOPS_LO + (i.to_f64() - 1.0 + t) * AXIS_STEP
+    }
+    out
+}
+
+/// Each dye's density on a grey exposed `stops` (per layer) over mid-grey.
+pub fn NeutralAxis.density(a: NeutralAxis, stops: [f64; 3]) -> [f64; 3] {
+    let last = AXIS_LEN - 1
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let x = spektra.calib.libm.clamp((stops[c] - STOPS_LO) / AXIS_STEP, 0.0, last.to_f64())
+        // Rust's `NaN as usize` is 0.
+        let i = if x == x { std.num.min(std.f64.floor(x).to_u64(), last - 1) } else { 0u64 }
+        let t = x - i.to_f64()
+        out[c] = a.d[3 * i + c] * (1.0 - t) + a.d[3 * (i + 1) + c] * t
+    }
+    out
+}

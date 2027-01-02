@@ -1,0 +1,217 @@
+/// Port of `gpu/src/chroma_denoise.rs`: a joint bilateral filter of the
+/// chroma on a grid of block means, luma as the guide, all in `f32`.
+namespace spektra.chroma
+
+const LOG_OFFSET: f32 = 1.0 / 1024.0
+
+/// The prepared filter for one image (`ChromaDenoiseParams`).
+@derive(Copy)
+pub struct Params {
+    /// How far each pixel's chroma moves to the filtered chroma, 0..1.
+    strength: f32
+    /// Grid cell size in pixels.
+    factor: u64
+    /// The radius on the grid, in cells, and the window it needs.
+    radius_cells: f32
+    radius: u64
+    range_k: f32
+    upsample_k: f32
+    /// The output space's luminance weights.
+    luma: [f32; 3]
+}
+
+/// From `chroma` and `chroma.luma`, absent when the filter is off.
+pub fn Params.of(r: spektra.Ref) -> Option<Params> {
+    if !r.has("chroma") { return .None }
+    let v = r.nums("chroma")
+    let w = r.vec3("chroma.luma")
+    .Some(Params {
+        strength: v[0].to_f32(),
+        factor: v[1].to_u64(),
+        radius_cells: v[2].to_f32(),
+        radius: v[3].to_u64(),
+        range_k: v[4].to_f32(),
+        upsample_k: v[5].to_f32(),
+        luma: [w[0].to_f32(), w[1].to_f32(), w[2].to_f32()],
+    })
+}
+
+/// Rust's `f32::max(v, 0.0)`: 0 for NaN.
+@inline
+priv fn positive(v: f32) -> f32 { if v > 0.0 { v } else { 0.0 } }
+
+/// Log luma and the red and blue chroma of a linear pixel.
+@inline
+priv fn log_lcc(r: f32, g: f32, b: f32, w: [f32; 3]) -> (f32, f32, f32) needs { spektra.Cpu } {
+    let f0 = spektra.Libm.log2f(positive(r) + LOG_OFFSET)
+    let f1 = spektra.Libm.log2f(positive(g) + LOG_OFFSET)
+    let f2 = spektra.Libm.log2f(positive(b) + LOG_OFFSET)
+    let l = w[0] * f0 + w[1] * f1 + w[2] * f2
+    (l, f0 - l, f2 - l)
+}
+
+/// Block means of (L, cr, cb) on the grid.
+priv fn block_means(px: [f32], w: u64, h: u64, gw: u64, gh: u64, p: Params) -> Vec<f32> needs { spektra.Cpu } {
+    let k = p.factor
+    let grid: Vec<f32> = Vec.filled(gw * gh * 3, 0.0)
+    std.tasks.par_for_chunks_mut(mut grid, gw * 3) { gy, mut row =>
+        let y0 = gy * k
+        let y1 = std.num.min((gy + 1) * k, h)
+        for gx in 0..gw {
+            let x0 = gx * k
+            let x1 = std.num.min((gx + 1) * k, w)
+            let s0: f32 = 0.0
+            let s1: f32 = 0.0
+            let s2: f32 = 0.0
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * w + x) * 3
+                    let (l, cr, cb) = log_lcc(px[i], px[i + 1], px[i + 2], p.luma)
+                    s0 += l
+                    s1 += cr
+                    s2 += cb
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)).to_f32()
+            row[gx * 3] = s0 / n
+            row[gx * 3 + 1] = s1 / n
+            row[gx * 3 + 2] = s2 / n
+        }
+    }
+    grid
+}
+
+/// The joint bilateral filter on the grid: each cell's chroma becomes the
+/// weighted mean of its window's, the cell's own luma kept.
+priv fn bilateral(grid: [f32], gw: u64, gh: u64, p: Params) -> Vec<f32> needs { spektra.Cpu } {
+    let r = p.radius.to_i64()
+    let side = 2 * p.radius + 1
+    // The spatial weight of each cell of the window: a disc falling off in d².
+    let spatial: Vec<f32> = Vec.with_capacity(side * side)
+    for dy in 0..side {
+        for dx in 0..side {
+            let ox = dx.to_i64() - r
+            let oy = dy.to_i64() - r
+            let d2 = (ox * ox + oy * oy).to_f32()
+            spatial.push(positive(1.0 - d2 / (p.radius_cells * p.radius_cells)))
+        }
+    }
+    let sp: [f32] = spatial
+    let out: Vec<f32> = Vec.filled(grid.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut out, gw * 3) { y, mut row =>
+        for x in 0..gw {
+            let i = (y * gw + x) * 3
+            let l = grid[i]
+            let sw: f32 = 0.0
+            let sr: f32 = 0.0
+            let sb: f32 = 0.0
+            for dy in 0..side {
+                let ny = y.to_i64() + dy.to_i64() - r
+                if ny < 0 || ny >= gh.to_i64() { continue }
+                for dx in 0..side {
+                    let nx = x.to_i64() + dx.to_i64() - r
+                    if nx < 0 || nx >= gw.to_i64() { continue }
+                    let ws = sp[dy * side + dx]
+                    if ws <= 0.0 { continue }
+                    let j = (ny.to_u64() * gw + nx.to_u64()) * 3
+                    let dl = grid[j] - l
+                    let wt = ws * spektra.Libm.expf(-dl * dl * p.range_k)
+                    sw += wt
+                    sr += wt * grid[j + 1]
+                    sb += wt * grid[j + 2]
+                }
+            }
+            row[x * 3] = l
+            row[x * 3 + 1] = sr / sw
+            row[x * 3 + 2] = sb / sw
+        }
+    }
+    out
+}
+
+/// A pixel's position on the grid in cells and the nearest cell.
+@inline
+priv fn grid_position(x: u64, factor: u64) -> (f32, i64) {
+    let u = (x.to_f32() + 0.5) / factor.to_f32() - 0.5
+    (u, std.f32.round(u).to_i64())
+}
+
+@inline
+priv fn tent(d: f32) -> f32 { positive(1.0 - std.f32.abs(d) / 1.5) }
+
+priv fn upsample_row(y: u64, mut row: [f32], grid: [f32], gw: u64, gh: u64, p: Params) needs { spektra.Cpu } {
+    let w = row.len() / 3
+    let (v, cy) = grid_position(y, p.factor)
+    let lw = p.luma
+    for x in 0..w {
+        let (u, cx) = grid_position(x, p.factor)
+        let i = x * 3
+        let r = row[i]
+        let g = row[i + 1]
+        let b = row[i + 2]
+        let (l, cr, cb) = log_lcc(r, g, b, lw)
+        // Joint bilateral upsampling over the 3 × 3 cells around the nearest.
+        let sw: f32 = 0.0
+        let sr: f32 = 0.0
+        let sb: f32 = 0.0
+        let fw: f32 = 0.0
+        let fr: f32 = 0.0
+        let fb: f32 = 0.0
+        for oy in 0..3 {
+            let gy = cy + oy.to_i64() - 1
+            if gy < 0 || gy >= gh.to_i64() { continue }
+            let wy = tent(gy.to_f32() - v)
+            for ox in 0..3 {
+                let gx = cx + ox.to_i64() - 1
+                if gx < 0 || gx >= gw.to_i64() { continue }
+                let ws = wy * tent(gx.to_f32() - u)
+                let j = (gy.to_u64() * gw + gx.to_u64()) * 3
+                let dl = grid[j] - l
+                let wt = ws * spektra.Libm.expf(-dl * dl * p.upsample_k)
+                sw += wt
+                sr += wt * grid[j + 1]
+                sb += wt * grid[j + 2]
+                fw += ws
+                fr += ws * grid[j + 1]
+                fb += ws * grid[j + 2]
+            }
+        }
+        // Far from all nine cells' luma (a lone speck): spatial weights only.
+        let near = sw > 1e-20
+        let tr = if near { sr / sw } else { fr / fw }
+        let tb = if near { sb / sw } else { fb / fw }
+        // Move the chroma toward the target at the pixel's own luminance.
+        let dr = p.strength * (tr - cr)
+        let db = p.strength * (tb - cb)
+        let dg = -(lw[0] * dr + lw[2] * db) / lw[1]
+        let o0 = r + (positive(r) + LOG_OFFSET) * (spektra.Libm.exp2f(dr) - 1.0)
+        let o1 = g + (positive(g) + LOG_OFFSET) * (spektra.Libm.exp2f(dg) - 1.0)
+        let o2 = b + (positive(b) + LOG_OFFSET) * (spektra.Libm.exp2f(db) - 1.0)
+        let y_in = lw[0] * r + lw[1] * g + lw[2] * b
+        let y_out = lw[0] * o0 + lw[1] * o1 + lw[2] * o2
+        if y_in > 0.0 && y_out > 1e-8 {
+            let k = y_in / y_out
+            row[i] = o0 * k
+            row[i + 1] = o1 * k
+            row[i + 2] = o2 * k
+        } else {
+            row[i] = o0
+            row[i + 1] = o1
+            row[i + 2] = o2
+        }
+    }
+}
+
+/// Filters in place.
+pub fn apply(move img: spektra.Image, p: Params) -> spektra.Image needs { spektra.Cpu } {
+    let w = img.w
+    let h = img.h
+    if w == 0 || h == 0 { return img }
+    let gw = (w + p.factor - 1) / p.factor
+    let gh = (h + p.factor - 1) / p.factor
+    let means = block_means(img.data, w, h, gw, gh, p)
+    let grid = bilateral(means, gw, gh, p)
+    let gr: [f32] = grid
+    std.tasks.par_for_chunks_mut(mut img.data, w * 3) { y, mut row => upsample_row(y, mut row, gr, gw, gh, p) }
+    img
+}

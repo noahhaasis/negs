@@ -1,0 +1,124 @@
+/// Stage checks and timings for printing and scanning.
+namespace spektra.scancheck
+
+pub fn check_print(dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    if r.flag("scan_film") { return }
+    let p = spektra.printing.Params.of(r)?
+    let got = spektra.printing.expose(p, r.image("film_density")?)
+    let want = r.image("print_log_raw")?
+    std.sys.Stdio.write_out("print_expose: ${spektra.Diff.of(got.data, want.data).show()}\n")?
+    let got = spektra.printing.develop(p, r.image("print_log_raw")?)
+    let want = r.image("print_density")?
+    std.sys.Stdio.write_out("print_develop: ${spektra.Diff.of(got.data, want.data).show()}\n")?
+}
+
+pub fn check_scan(dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let p = spektra.scanning.Params.of(r)?
+    let input = if r.flag("scan_film") { "film_density" } else { "print_density" }
+    let got = spektra.scanning.scan(p, r.image(input)?)
+    let want = r.image("out")?
+    std.sys.Stdio.write_out("scan: ${spektra.Diff.of(got.data, want.data).show()}\n")?
+}
+
+priv fn ms(a: u64, z: u64) -> f64 { (z - a).to_f64() / 1000000.0 }
+
+/// `reps` runs of the three stages over the reference's inputs; each timed
+/// part includes a copy of its input, which becomes the output.
+pub fn time_stages(dir: str, reps: u64) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let printing = !r.flag("scan_film")
+    let pp = spektra.printing.Params.of(r)?
+    let sp = spektra.scanning.Params.of(r)?
+    let density = r.image("film_density")?
+    let log_raw = if printing { r.image("print_log_raw")? } else { spektra.Image.new(1, 1) }
+    let print_density = if printing { r.image("print_density")? } else { r.image("film_density")? }
+    let e = "print_expose"
+    let d = "print_develop"
+    let s = "scan"
+    for _ in 0..reps {
+        if printing {
+            let t0 = std.perf.now_ns()
+            let a = spektra.printing.expose(pp, spektra.Image { w: density.w, h: density.h, data: density.data.clone() })
+            let t1 = std.perf.now_ns()
+            let b = spektra.printing.develop(pp, spektra.Image { w: log_raw.w, h: log_raw.h, data: log_raw.data.clone() })
+            let t2 = std.perf.now_ns()
+            assert a.data.len() == b.data.len()
+            e.push(" ${ms(t0, t1)}")
+            d.push(" ${ms(t1, t2)}")
+        }
+        let t0 = std.perf.now_ns()
+        let c = spektra.scanning.scan(sp, spektra.Image { w: print_density.w, h: print_density.h, data: print_density.data.clone() })
+        let t1 = std.perf.now_ns()
+        assert c.data.len() > 0
+        s.push(" ${ms(t0, t1)}")
+    }
+    std.sys.Stdio.write_out("$e\n$d\n$s\n")?
+}
+
+priv fn ulps(a: f64, b: f64) -> u64 {
+    let d = a.to_bits().to_i64() - b.to_bits().to_i64()
+    (if d < 0 { 0 - d } else { d }).to_u64()
+}
+
+/// `cbrt_pos`, the sRGB power through it and `atan2_finite` against libm over
+/// pseudorandom arguments of many magnitudes.
+pub fn check_math(n: u64) needs { std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError } {
+    let s: u64 = 88172645463325252
+    let uc: u64 = 0
+    let up: u64 = 0
+    let ua: u64 = 0
+    let ue: u64 = 0
+    let ul: u64 = 0
+    for i in 0..n {
+        let u: [f64; 4] = [0.0; 4]
+        for k in 0..4 {
+            s = s ^ (s << 13)
+            s = s ^ (s >> 7)
+            s = s ^ (s << 17)
+            u[k] = (s >> 11).to_f64() / 9007199254740992.0
+        }
+        let wide = spektra.Libm.pow(10.0, u[0] * 400.0 - 200.0)
+        let z = if i % 2 == 0 { wide } else { u[0] * 8.0 + 1e-6 }
+        let t = if i % 2 == 0 { u[1] * 600.0 - 300.0 } else { u[1] * 16.0 - 12.0 }
+        ue = std.num.max(ue, ulps(spektra.exp10(t), spektra.Libm.exp10(t)))
+        ul = std.num.max(ul, ulps(spektra.log10_pos(z), spektra.Libm.log10(z)))
+        uc = std.num.max(uc, ulps(spektra.cbrt_pos(z), spektra.Libm.cbrt(z)))
+        let x = 0.0031308 + u[1] * u[1] * 4.0
+        let p = spektra.cbrt_pos(x * std.f64.sqrt(std.f64.sqrt(x)))
+        up = std.num.max(up, ulps(p, spektra.Libm.pow(x, 1.0 / 2.4)))
+        let mag = if i % 4 == 0 { wide } else { 1.0 }
+        let y0 = (u[2] - 0.5) * mag
+        let x0 = (u[3] - 0.5) * (if i % 8 == 0 { 1.0 } else { mag })
+        ua = std.num.max(ua, ulps(spektra.atan2_finite(y0, x0), spektra.Libm.atan2(y0, x0)))
+    }
+    let zeros: [f64; 6] = [0.0, -0.0, 1.0, -1.0, 1e-300, -1e-300]
+    let uz: u64 = 0
+    for y in zeros {
+        for x in zeros {
+            uz = std.num.max(uz, ulps(spektra.atan2_finite(y, x), spektra.Libm.atan2(y, x)))
+        }
+    }
+    std.sys.Stdio.write_out("max ulp of $n: exp10 $ue, log10_pos $ul, cbrt $uc, x^(1/2.4) $up, atan2 $ua, atan2 zeros $uz\n")?
+}
+
+/// Every stage of one `blood_scan_ref` directory, on one line. Where the stage
+/// inputs hold odd values, `develop` has its own pair of taps.
+pub fn check_all(dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let line = "$dir:"
+    if !r.flag("scan_film") {
+        let p = spektra.printing.Params.of(r)?
+        let got = spektra.printing.expose(p, r.image("film_density")?)
+        line.push(" expose ${spektra.Diff.of(got.data, r.image("print_log_raw")?.data).show()};")
+        let odd = std.sys.Fs.exists(std.path.join(dir, "develop_in.f32"))?
+        let got = spektra.printing.develop(p, r.image(if odd { "develop_in" } else { "print_log_raw" })?)
+        let want = r.image(if odd { "develop_out" } else { "print_density" })?
+        line.push(" develop ${spektra.Diff.of(got.data, want.data).show()};")
+    }
+    let p = spektra.scanning.Params.of(r)?
+    let got = spektra.scanning.scan(p, r.image(if r.flag("scan_film") { "film_density" } else { "print_density" })?)
+    line.push(" scan ${spektra.Diff.of(got.data, r.image("out")?.data).show()}")
+    std.sys.Stdio.write_out("$line\n")?
+}

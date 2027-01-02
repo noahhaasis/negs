@@ -1,0 +1,275 @@
+/// A batched mixed-radix (4, 2, 3, 5) Stockham FFT on split complex `f64`,
+/// for the diffusion filter's convolution. `LANES` transforms run side by
+/// side: element `k` of lane `l` sits at `k * LANES + l`.
+namespace spektra.diffusion
+
+pub const LANES: u64 = 8
+
+pub struct Fft {
+    n: u64
+    radix: Vec<u64>
+    /// Per stage, for every `q`, the pairs `(cos, sin)` of the `radix - 1` twiddles.
+    tw: Vec<f64>
+}
+
+/// The smallest length `>= target` with no prime factor above 5.
+pub fn fast_len(target: u64) -> u64 {
+    let n = std.num.max(target, 1u64)
+    loop (k: u64 = n) {
+        let m = k
+        while m % 2 == 0 { m /= 2 }
+        while m % 3 == 0 { m /= 3 }
+        while m % 5 == 0 { m /= 5 }
+        if m == 1 { break k }
+        continue(k + 1)
+    }
+}
+
+pub fn Fft.new(n: u64) -> Fft needs { spektra.Cpu } {
+    let radix: Vec<u64> = []
+    let m = n
+    while m % 4 == 0 {
+        radix.push(4)
+        m /= 4
+    }
+    while m % 2 == 0 {
+        radix.push(2)
+        m /= 2
+    }
+    while m % 3 == 0 {
+        radix.push(3)
+        m /= 3
+    }
+    while m % 5 == 0 {
+        radix.push(5)
+        m /= 5
+    }
+    assert m == 1
+    let tw: Vec<f64> = []
+    let s: u64 = 1
+    for p in radix {
+        let q_n = n / (s * p)
+        for q in 0..q_n {
+            for t in 1..p {
+                let angle = -2.0 * 3.141592653589793 * ((q * t * s) % n).to_f64() / n.to_f64()
+                tw.push(spektra.Libm.cos(angle))
+                tw.push(spektra.Libm.sin(angle))
+            }
+        }
+        s *= p
+    }
+    Fft { n, radix, tw }
+}
+
+@inline(always)
+priv fn load(s: [f64], at: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(s, at) }
+
+@inline(always)
+priv fn put(v: simd<f64, 4>, mut d: [f64], at: u64) { std.simd.f64x4.store_slice(v, mut d, at) }
+
+@inline(always)
+priv fn add4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.add(a, b) }
+
+@inline(always)
+priv fn sub4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.sub(a, b) }
+
+@inline(always)
+priv fn mul4(a: simd<f64, 4>, k: f64) -> simd<f64, 4> { std.simd.f64x4.mul(a, std.simd.f64x4.splat(k)) }
+
+/// `(re + i·im)(wr + i·wi)` stored at `at`.
+@inline(always)
+priv fn rotate(re: simd<f64, 4>, im: simd<f64, 4>, wr: f64, wi: f64, mut dr: [f64], mut di: [f64], at: u64) {
+    put(sub4(mul4(re, wr), mul4(im, wi)), mut dr, at)
+    put(add4(mul4(re, wi), mul4(im, wr)), mut di, at)
+}
+
+/// One radix-2 column of butterflies: `len` values from `x0`, `x1` into `y0`, `y1`.
+priv fn butterfly2(xr: [f64], xi: [f64], mut yr: [f64], mut yi: [f64], x0: u64, step: u64, y0: u64, len: u64, w: [f64]) {
+    let i: u64 = 0
+    while i < len {
+        let a = x0 + i
+        let b = a + step
+        let ar = load(xr, a)
+        let ai = load(xi, a)
+        let br = load(xr, b)
+        let bi = load(xi, b)
+        put(add4(ar, br), mut yr, y0 + i)
+        put(add4(ai, bi), mut yi, y0 + i)
+        rotate(sub4(ar, br), sub4(ai, bi), w[0], w[1], mut yr, mut yi, y0 + len + i)
+        i += 4
+    }
+}
+
+priv fn butterfly4(xr: [f64], xi: [f64], mut yr: [f64], mut yi: [f64], x0: u64, step: u64, y0: u64, len: u64, w: [f64]) {
+    let i: u64 = 0
+    while i < len {
+        let a = x0 + i
+        let ar0 = load(xr, a)
+        let ai0 = load(xi, a)
+        let ar1 = load(xr, a + step)
+        let ai1 = load(xi, a + step)
+        let ar2 = load(xr, a + 2 * step)
+        let ai2 = load(xi, a + 2 * step)
+        let ar3 = load(xr, a + 3 * step)
+        let ai3 = load(xi, a + 3 * step)
+        let t0r = add4(ar0, ar2)
+        let t0i = add4(ai0, ai2)
+        let t1r = sub4(ar0, ar2)
+        let t1i = sub4(ai0, ai2)
+        let t2r = add4(ar1, ar3)
+        let t2i = add4(ai1, ai3)
+        // (a1 - a3) · (-i)
+        let t3r = sub4(ai1, ai3)
+        let t3i = sub4(ar3, ar1)
+        put(add4(t0r, t2r), mut yr, y0 + i)
+        put(add4(t0i, t2i), mut yi, y0 + i)
+        rotate(add4(t1r, t3r), add4(t1i, t3i), w[0], w[1], mut yr, mut yi, y0 + len + i)
+        rotate(sub4(t0r, t2r), sub4(t0i, t2i), w[2], w[3], mut yr, mut yi, y0 + 2 * len + i)
+        rotate(sub4(t1r, t3r), sub4(t1i, t3i), w[4], w[5], mut yr, mut yi, y0 + 3 * len + i)
+        i += 4
+    }
+}
+
+priv fn butterfly3(xr: [f64], xi: [f64], mut yr: [f64], mut yi: [f64], x0: u64, step: u64, y0: u64, len: u64, w: [f64]) {
+    let half_root3: f64 = 0.8660254037844386
+    let i: u64 = 0
+    while i < len {
+        let a = x0 + i
+        let ar0 = load(xr, a)
+        let ai0 = load(xi, a)
+        let ar1 = load(xr, a + step)
+        let ai1 = load(xi, a + step)
+        let ar2 = load(xr, a + 2 * step)
+        let ai2 = load(xi, a + 2 * step)
+        let tr = add4(ar1, ar2)
+        let ti = add4(ai1, ai2)
+        let mr = sub4(ar0, mul4(tr, 0.5))
+        let mi = sub4(ai0, mul4(ti, 0.5))
+        let nr = mul4(sub4(ar1, ar2), half_root3)
+        let ni = mul4(sub4(ai1, ai2), half_root3)
+        put(add4(ar0, tr), mut yr, y0 + i)
+        put(add4(ai0, ti), mut yi, y0 + i)
+        // m - i·n and m + i·n
+        rotate(add4(mr, ni), sub4(mi, nr), w[0], w[1], mut yr, mut yi, y0 + len + i)
+        rotate(sub4(mr, ni), add4(mi, nr), w[2], w[3], mut yr, mut yi, y0 + 2 * len + i)
+        i += 4
+    }
+}
+
+priv fn butterfly5(xr: [f64], xi: [f64], mut yr: [f64], mut yi: [f64], x0: u64, step: u64, y0: u64, len: u64, w: [f64]) {
+    let c1: f64 = 0.30901699437494745
+    let c2: f64 = -0.8090169943749475
+    let s1: f64 = 0.9510565162951535
+    let s2: f64 = 0.5877852522924731
+    let i: u64 = 0
+    while i < len {
+        let a = x0 + i
+        let ar0 = load(xr, a)
+        let ai0 = load(xi, a)
+        let ar1 = load(xr, a + step)
+        let ai1 = load(xi, a + step)
+        let ar2 = load(xr, a + 2 * step)
+        let ai2 = load(xi, a + 2 * step)
+        let ar3 = load(xr, a + 3 * step)
+        let ai3 = load(xi, a + 3 * step)
+        let ar4 = load(xr, a + 4 * step)
+        let ai4 = load(xi, a + 4 * step)
+        let t1r = add4(ar1, ar4)
+        let t1i = add4(ai1, ai4)
+        let t2r = add4(ar2, ar3)
+        let t2i = add4(ai2, ai3)
+        let t3r = sub4(ar1, ar4)
+        let t3i = sub4(ai1, ai4)
+        let t4r = sub4(ar2, ar3)
+        let t4i = sub4(ai2, ai3)
+        put(add4(ar0, add4(t1r, t2r)), mut yr, y0 + i)
+        put(add4(ai0, add4(t1i, t2i)), mut yi, y0 + i)
+        let m1r = add4(ar0, add4(mul4(t1r, c1), mul4(t2r, c2)))
+        let m1i = add4(ai0, add4(mul4(t1i, c1), mul4(t2i, c2)))
+        let m2r = add4(ar0, add4(mul4(t1r, c2), mul4(t2r, c1)))
+        let m2i = add4(ai0, add4(mul4(t1i, c2), mul4(t2i, c1)))
+        let n1r = add4(mul4(t3r, s1), mul4(t4r, s2))
+        let n1i = add4(mul4(t3i, s1), mul4(t4i, s2))
+        let n2r = sub4(mul4(t3r, s2), mul4(t4r, s1))
+        let n2i = sub4(mul4(t3i, s2), mul4(t4i, s1))
+        rotate(add4(m1r, n1i), sub4(m1i, n1r), w[0], w[1], mut yr, mut yi, y0 + len + i)
+        rotate(add4(m2r, n2i), sub4(m2i, n2r), w[2], w[3], mut yr, mut yi, y0 + 2 * len + i)
+        rotate(sub4(m2r, n2i), add4(m2i, n2r), w[4], w[5], mut yr, mut yi, y0 + 3 * len + i)
+        rotate(sub4(m1r, n1i), add4(m1i, n1r), w[6], w[7], mut yr, mut yi, y0 + 4 * len + i)
+        i += 4
+    }
+}
+
+priv fn stage(xr: [f64], xi: [f64], mut yr: [f64], mut yi: [f64], p: u64, s: u64, m: u64, tw: [f64]) {
+    let len = s * LANES
+    let step = m * len
+    let per = 2 * (p - 1)
+    for q in 0..m {
+        let w = tw[q * per..(q + 1) * per]
+        let x0 = q * len
+        let y0 = p * q * len
+        if p == 4 {
+            butterfly4(xr, xi, mut yr, mut yi, x0, step, y0, len, w)
+        } else if p == 2 {
+            butterfly2(xr, xi, mut yr, mut yi, x0, step, y0, len, w)
+        } else if p == 3 {
+            butterfly3(xr, xi, mut yr, mut yi, x0, step, y0, len, w)
+        } else {
+            butterfly5(xr, xi, mut yr, mut yi, x0, step, y0, len, w)
+        }
+    }
+}
+
+/// The forward transform of `LANES` sequences in `(ar, ai)`; `(br, bi)` is
+/// scratch of the same size. Returns whether the result ended up in `b`.
+/// Passing `(im, re)` for `(re, im)` gives the unnormalised inverse.
+pub fn Fft.run(f: Fft, mut ar: [f64], mut ai: [f64], mut br: [f64], mut bi: [f64]) -> bool {
+    assert ar.len() == f.n * LANES && ai.len() == ar.len() && br.len() == ar.len() && bi.len() == ar.len()
+    let tw: [f64] = f.tw
+    let s: u64 = 1
+    let at: u64 = 0
+    let in_b = false
+    for p in f.radix {
+        let m = f.n / (s * p)
+        let count = m * 2 * (p - 1)
+        if in_b {
+            stage(br, bi, mut ar, mut ai, p, s, m, tw[at..at + count])
+        } else {
+            stage(ar, ai, mut br, mut bi, p, s, m, tw[at..at + count])
+        }
+        in_b = !in_b
+        at += count
+        s *= p
+    }
+    in_b
+}
+
+/// Four buffers for one task.
+pub struct Work {
+    ar: Vec<f64>
+    ai: Vec<f64>
+    br: Vec<f64>
+    bi: Vec<f64>
+}
+
+pub fn Work.new(n: u64) -> Work {
+    Work { ar: Vec.filled(n * LANES, 0.0), ai: Vec.filled(n * LANES, 0.0), br: Vec.filled(n * LANES, 0.0), bi: Vec.filled(n * LANES, 0.0) }
+}
+
+/// Transforms `ar + i·ai`, leaving the result there.
+pub fn Work.forward(mut w: Work, f: Fft) {
+    let in_b = f.run(mut w.ar, mut w.ai, mut w.br, mut w.bi)
+    if in_b {
+        let _ = std.slice.copy_from(mut w.ar, w.br)
+        let _ = std.slice.copy_from(mut w.ai, w.bi)
+    }
+}
+
+/// The unnormalised inverse of `ar + i·ai`, leaving the result there.
+pub fn Work.inverse(mut w: Work, f: Fft) {
+    let in_b = f.run(mut w.ai, mut w.ar, mut w.bi, mut w.br)
+    if in_b {
+        let _ = std.slice.copy_from(mut w.ar, w.br)
+        let _ = std.slice.copy_from(mut w.ai, w.bi)
+    }
+}

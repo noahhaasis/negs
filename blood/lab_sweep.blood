@@ -1,0 +1,77 @@
+/// The lab scanner's settings lines of `examples/blood_lab.rs`.
+namespace spektra.lab.sweep
+
+priv fn s(v: str) -> f32 fails { std.Malformed } { std.num.parse_f64(v)?.to_f32() }
+
+priv fn channel(parts: [str], at: u64) -> spektra.convert.CastChannel fails { std.Malformed } {
+    spektra.convert.CastChannel {
+        d_mid: std.num.parse_f64(parts[at])?,
+        a: std.num.parse_f64(parts[at + 1])?,
+        b: std.num.parse_f64(parts[at + 2])?,
+        u_lo: std.num.parse_f64(parts[at + 3])?,
+        u_hi: std.num.parse_f64(parts[at + 4])?,
+    }
+}
+
+/// Applies `k=v` to the convert route's settings; false if `k` is none of theirs.
+pub fn convert_setting(mut c: spektra.convert.Settings, k: str, v: str) -> bool fails { std.Malformed } {
+    match k {
+        "route" => c.active = v == "1",
+        "cv_illum" => c.scan_illuminant = v.clone(),
+        "cv_ev" => c.exposure_compensation_ev = std.num.parse_f64(v)?,
+        "cv_cal" => c.calibration = v.clone(),
+        "cv_cast" => c.cast_removal = s(v)?,
+        "cv_fit" => {
+            let parts = v.split(",")
+            if parts.len() != 11 { fail std.Malformed { at: 211 } }
+            c.cast_fit = .Some(spektra.convert.CastFit {
+                confidence: std.num.parse_f64(parts[0])?,
+                r: channel(parts, 1)?,
+                b: channel(parts, 6)?,
+            })
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn triple(v: str) -> [f32; 3] fails { std.Malformed } {
+    let parts = v.split(",")
+    if parts.len() != 3 { fail std.Malformed { at: 210 } }
+    [s(parts[0])?, s(parts[1])?, s(parts[2])?]
+}
+
+/// Applies `k=v` to the lab settings; false if `k` is none of theirs.
+pub fn setting(mut l: spektra.lab.Settings, k: str, v: str) -> bool fails { std.Malformed } {
+    match k {
+        "lab" => l.active = v == "1",
+        "scanner" => l.scanner = v.clone(),
+        "lauto" => l.auto = v.clone(),
+        "kc" => l.key_c = s(v)?,
+        "km" => l.key_m = s(v)?,
+        "ky" => l.key_y = s(v)?,
+        "kd_lab" => l.key_d = s(v)?,
+        "lcontrast" => l.contrast = s(v)?,
+        "lmid" => l.midtone_contrast = s(v)?,
+        "lhi" => l.highlights = s(v)?,
+        "lsh" => l.shadows = s(v)?,
+        "lht" => l.hypertone = .Some(s(v)?),
+        "tgamma" => l.tuning.gamma = .Some(s(v)?),
+        "twhite" => l.tuning.white = .Some(s(v)?),
+        "tblack" => l.tuning.black = .Some(s(v)?),
+        "tshoulder" => l.tuning.shoulder = .Some(s(v)?),
+        "ttoe" => l.tuning.toe = .Some(s(v)?),
+        "tsat" => l.tuning.saturation = .Some(s(v)?),
+        "tdamp" => l.tuning.sat_damping = .Some(s(v)?),
+        "tskin" => l.tuning.skin_protect = .Some(s(v)?),
+        "tblue" => l.tuning.blue_protect = .Some(s(v)?),
+        "tsdesat" => l.tuning.shadow_desat = .Some(s(v)?),
+        "thdesat" => l.tuning.highlight_desat = .Some(s(v)?),
+        "tfilm" => l.tuning.sat_in_film = .Some(v == "1"),
+        "tstint" => l.tuning.shadow_tint = .Some(triple(v)?),
+        "tmtint" => l.tuning.midtone_tint = .Some(triple(v)?),
+        "thtint" => l.tuning.highlight_tint = .Some(triple(v)?),
+        _ => return false,
+    }
+    true
+}

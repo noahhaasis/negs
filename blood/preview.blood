@@ -1,0 +1,174 @@
+/// Pixel lengths and noise strengths in a frame rendered smaller than its
+/// export (`spektrafilm-model/src/preview_scale.rs`).
+namespace spektra.resize.preview
+
+priv const PI: f64 = 3.141592653589793
+/// Frequencies per axis.
+priv const FREQUENCIES: u64 = 512
+
+/// A pixel length of the export in a frame `scale` its size.
+pub fn sigma(sigma: f64, scale: f64) -> f64 {
+    if scale >= 1.0 { sigma } else { sigma * scale }
+}
+
+/// One of the parallel copies of the noise: its weight and the blurs it passes.
+@derive(Copy)
+pub struct Band {
+    weight: f64
+    n: u64
+    blurs: [f64; 2]
+}
+
+/// What per-pixel noise passes through, σ in the export's pixels.
+pub struct Filters {
+    blurs: Vec<f64>
+    /// Unsharp masks `[σ, amount]`.
+    unsharp: Vec<[f64; 2]>
+    bands: Vec<Band>
+}
+
+priv fn frequency(i: u64) -> f64 { (i.to_f64() + 0.5) / 1024.0 }
+
+priv fn response(sigma: f64) -> Vec<f64> needs { spektra.Cpu } {
+    let out: Vec<f64> = Vec.with_capacity(FREQUENCIES)
+    if sigma >= 3.0 {
+        for i in 0..FREQUENCIES {
+            let a = PI * sigma * frequency(i)
+            out.push(spektra.Libm.exp(-2.0 * (a * a)))
+        }
+        return out
+    }
+    let radius: u64 = if sigma > 0.0 { (3.0 * sigma + 0.5).to_u64() } else { 0 }
+    let taps: Vec<f64> = Vec.with_capacity(radius)
+    let sum = 0.0
+    for x in 1..radius + 1 {
+        let k = spektra.Libm.exp(-((x * x).to_f64()) / (2.0 * sigma * sigma))
+        taps.push(k)
+        sum += k
+    }
+    let norm = 1.0 + 2.0 * sum
+    for i in 0..FREQUENCIES {
+        let w = 2.0 * PI * frequency(i)
+        let s = 0.0
+        for x in 0..radius { s += taps[x] * spektra.calib.libm.Am.cos(w * (x + 1).to_f64()) }
+        out.push((1.0 + 2.0 * s) / norm)
+    }
+    out
+}
+
+/// The power response of averaging the export's pixels down to one pixel of a
+/// frame `scale` its size.
+priv fn averaging_power(scale: f64) -> Vec<f64> needs { spektra.Cpu } {
+    let positions = 60.0
+    let width = 1.0 / scale
+    let lags = std.f64.ceil(width).to_u64() + 1
+    let correlation: Vec<f64> = Vec.filled(lags + 1, 0.0)
+    for i in 0..60u64 {
+        let at = i.to_f64() * width
+        let start = at - std.f64.floor(at)
+        let end = start + width
+        let n = std.f64.ceil(end).to_u64()
+        let weights: Vec<f64> = Vec.with_capacity(n)
+        for j in 0..n {
+            let jf = j.to_f64()
+            weights.push(spektra.calib.libm.fmax(spektra.calib.libm.fmin(end, jf + 1.0) - spektra.calib.libm.fmax(start, jf), 0.0) / width)
+        }
+        for lag in 0..lags + 1 {
+            let s = 0.0
+            if lag < n {
+                for k in 0..n - lag { s += weights[k] * weights[k + lag] }
+            }
+            correlation[lag] += s / positions
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity(FREQUENCIES)
+    for i in 0..FREQUENCIES {
+        let w = 2.0 * PI * frequency(i)
+        let s = 0.0
+        for t in 0..lags { s += correlation[t + 1] * spektra.calib.libm.Am.cos(w * (t + 1).to_f64()) }
+        out.push(correlation[0] + 2.0 * s)
+    }
+    out
+}
+
+/// A sum of separable terms: coefficients and, `FREQUENCIES` per term, axes.
+priv struct Terms {
+    c: Vec<f64>
+    t: Vec<f64>
+}
+
+/// Every term times every part.
+priv fn split(terms: Terms, k: [f64], r: [f64]) -> Terms {
+    let c: Vec<f64> = []
+    let t: Vec<f64> = []
+    for i in 0..terms.c.len() {
+        for p in 0..k.len() {
+            c.push(terms.c[i] * k[p])
+            for f in 0..FREQUENCIES { t.push(terms.t[i * FREQUENCIES + f] * r[p * FREQUENCIES + f]) }
+        }
+    }
+    Terms { c, t }
+}
+
+/// Appends the response of `blurs` one after another, times `scale`.
+priv fn through(mut out: Vec<f64>, blurs: [f64], scale: f64) needs { spektra.Cpu } {
+    let start = out.len()
+    for _ in 0..FREQUENCIES { out.push(1.0) }
+    for s in blurs {
+        let r = response(s * scale)
+        for f in 0..FREQUENCIES { out[start + f] *= r[f] }
+    }
+}
+
+/// The variance white noise of variance 1 keeps through `filters`, their
+/// lengths times `scale`, and then `power`.
+priv fn variance(filters: Filters, scale: f64, power: [f64]) -> f64 needs { spektra.Cpu } {
+    let first: Vec<f64> = Vec.with_capacity(FREQUENCIES)
+    for f in 0..FREQUENCIES { first.push(std.f64.sqrt(spektra.calib.libm.fmax(power[f], 0.0))) }
+    for blur in filters.blurs {
+        let r = response(blur * scale)
+        for f in 0..FREQUENCIES { first[f] *= r[f] }
+    }
+    let ones: Vec<f64> = [1.0]
+    let terms = Terms { c: move ones, t: move first }
+    for u in filters.unsharp {
+        let k: [f64; 2] = [1.0 + u[1], -u[1]]
+        let r: Vec<f64> = []
+        let none: [f64; 0] = []
+        let one: [f64; 1] = [u[0]]
+        through(mut r, none, scale)
+        through(mut r, one, scale)
+        terms = split(terms, k, r)
+    }
+    if filters.bands.len() > 0 {
+        let k: Vec<f64> = []
+        let r: Vec<f64> = []
+        for b in filters.bands {
+            k.push(b.weight)
+            let blurs = b.blurs
+            through(mut r, blurs[0..b.n], scale)
+        }
+        terms = split(terms, k, r)
+    }
+    let total = 0.0
+    for i in 0..terms.c.len() {
+        for j in i..terms.c.len() {
+            let s = 0.0
+            for f in 0..FREQUENCIES { s += terms.t[i * FREQUENCIES + f] * terms.t[j * FREQUENCIES + f] }
+            let axis = s / 512.0
+            total += (if i == j { 1.0 } else { 2.0 }) * terms.c[i] * terms.c[j] * axis * axis
+        }
+    }
+    total
+}
+
+/// What to multiply the noise of a frame `scale` its export's size by, before
+/// `filters`, so its RMS after them is the area-averaged export's.
+pub fn noise_gain(filters: Filters, scale: f64) -> f64 needs { spektra.Cpu } {
+    if scale >= 1.0 { return 1.0 }
+    let power = averaging_power(scale)
+    let ones: Vec<f64> = Vec.filled(FREQUENCIES, 1.0)
+    let export = variance(filters, 1.0, power)
+    let frame = variance(filters, scale, ones) * scale * scale
+    if export > 0.0 && frame > 0.0 { std.f64.sqrt(export / frame) } else { 1.0 }
+}

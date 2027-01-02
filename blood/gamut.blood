@@ -1,0 +1,457 @@
+/// Port of `core/src/gamut_compression.rs`: output gamut compression of one
+/// linear RGB pixel (`aces_rgc`, `oklch`, `oklrab`, `cam16ucs`), in `f64`
+/// with libm as Rust. The `C_max(L, h)` table comes baked in the data.
+namespace spektra.gamut
+
+const M1_XYZ_TO_LMS: [f64; 9] = [
+    0.8189330101, 0.3618667424, -0.1288597137,
+    0.0329845436, 0.9293118715, 0.0361456387,
+    0.0482003018, 0.2643662691, 0.633851707,
+]
+const M1_LMS_TO_XYZ: [f64; 9] = [
+    1.2270138511035211, -0.5577999806518222, 0.2812561489664678,
+    -0.0405801784232806, 1.11225686961683, -0.07167667866560119,
+    -0.0763812845057069, -0.4214819784180127, 1.5861632204407947,
+]
+const M2_LMS_TO_LAB: [f64; 9] = [
+    0.2104542553, 0.793617785, -0.0040720468,
+    1.9779984951, -2.428592205, 0.4505937099,
+    0.0259040371, 0.7827717662, -0.808675766,
+]
+const M2_LAB_TO_LMS: [f64; 9] = [
+    0.9999999984505196, 0.3963377921737678, 0.21580375806075877,
+    1.0000000088817607, -0.10556134232365633, -0.0638541747717059,
+    1.0000000546724108, -0.08948418209496574, -1.2914855378640917,
+]
+/// CAT16 and its inverse.
+const M16: [f64; 9] = [
+    0.401288, 0.650173, -0.051461,
+    -0.250268, 1.204414, 0.045854,
+    -0.002079, 0.048952, 0.953127,
+]
+const M16I: [f64; 9] = [
+    1.8620678550872327, -1.0112546305316843, 0.14918677544445175,
+    0.3875265432361372, 0.6214474419314753, -0.008973985167612516,
+    -0.015841498849333863, -0.03412293802851557, 1.0499644368778496,
+]
+
+const N_L: u64 = 64
+const N_H: u64 = 720
+
+const OKLRAB_K1: f64 = 0.206
+const OKLRAB_K2: f64 = 0.03
+const OKLRAB_K3: f64 = (1.0 + 0.206) / (1.0 + 0.03)
+
+const CAM16_F_L: f64 = 0.6839903845696502
+const CAM16_N: f64 = 0.2
+const CAM16_N_BB: f64 = 1.0003040045593807
+const CAM16_N_CB: f64 = 1.0003040045593807
+const CAM16_Z: f64 = 1.9272135954999579
+const CAM16_C: f64 = 0.69
+const CAM16_N_C: f64 = 1.0
+const UCS_C1: f64 = 0.007
+const UCS_C2: f64 = 0.0228
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Off
+    AcesRgc
+    Oklch
+    Oklrab
+    Cam16ucs
+}
+
+pub struct Compress {
+    kind: Kind
+    rgb_to_xyz: [f64; 9]
+    xyz_to_rgb: [f64; 9]
+    /// threshold, limit, power
+    knee: [f64; 3]
+    lightness: bool
+    light: [f64; 3]
+    l_white: f64
+    l_min: f64
+    l_max: f64
+    /// `64 x 720`, row-major; empty for off and `aces_rgc`.
+    cmax: Vec<f64>
+    d_rgb: [f64; 3]
+    a_w: f64
+}
+
+/// The compressor `params.txt` describes (`gamut.*`, the output space's
+/// matrices); `cmax` is the `gamut.cmax` table.
+pub fn Compress.of(r: spektra.Ref, move cmax: Vec<f64>) -> Compress {
+    let mode = r.num("gamut.mode")
+    let kind: Kind = if mode == 0.0 {
+        .AcesRgc
+    } else if mode == 1.0 {
+        .Oklch
+    } else if mode == 2.0 {
+        .Oklrab
+    } else if mode == 3.0 {
+        .Cam16ucs
+    } else {
+        .Off
+    }
+    let perceptual = kind == .Oklch || kind == .Oklrab || kind == .Cam16ucs
+    assert !perceptual || cmax.len() == N_L * N_H
+    let lightness = r.has("gamut.lightness")
+    let range = r.nums("gamut.l_range")
+    Compress {
+        kind,
+        rgb_to_xyz: r.mat3("scan.rgb_to_xyz"),
+        xyz_to_rgb: r.mat3("scan.xyz_to_rgb"),
+        knee: r.vec3("gamut.knee"),
+        lightness,
+        light: if lightness { r.vec3("gamut.lightness") } else { [0.0, 1.0, 1.0] },
+        l_white: range[0],
+        l_min: range[1],
+        l_max: range[2],
+        cmax,
+        d_rgb: r.vec3("gamut.cam16_d_rgb"),
+        a_w: r.num("gamut.cam16_a_w"),
+    }
+}
+
+pub fn Compress.is_active(g: Compress) -> bool { g.kind != .Off }
+
+@inline
+priv fn mat_vec(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
+}
+
+/// Rust's `f64::max`: the other value if one is NaN.
+@inline
+priv fn fmax(a: f64, b: f64) -> f64 {
+    if a != a { b } else if b != b { a } else if a < b { b } else { a }
+}
+
+/// Rust's saturating `as i64`, for values this code produces (NaN is 0).
+@inline
+priv fn as_i64(x: f64) -> i64 { if x == x { x.to_i64() } else { 0 } }
+
+/// [`Compress.apply`] on sixteen pixels in place. The Oklab kinds run in SIMD
+/// lanes: an own cube root and `atan2`, and `a, b` scaled by `C'/C` where Rust
+/// takes `C'·cos h, C'·sin h`.
+pub fn Compress.apply_block(g: Compress, mut d: spektra.spectral.Block) needs { spektra.Cpu } {
+    match g.kind {
+        .Off => {},
+        .Oklch | .Oklrab => ok_block(g, mut d),
+        _ => each_pixel(g, mut d),
+    }
+}
+
+@cold
+priv fn each_pixel(g: Compress, mut d: spektra.spectral.Block) needs { spektra.Cpu } {
+    for i in 0..16 {
+        let v = g.apply([d.a[i], d.b[i], d.c[i]])
+        d.a[i] = v[0]
+        d.b[i] = v[1]
+        d.c[i] = v[2]
+    }
+}
+
+/// `m · (x, y, z)` for sixteen pixels in place.
+@inline(always)
+priv fn mat_block(m: [f64; 9], mut x: [f64; 16], mut y: [f64; 16], mut z: [f64; 16]) {
+    for i in 0..16 {
+        let a = x[i]
+        let b = y[i]
+        let c = z[i]
+        x[i] = m[0] * a + m[1] * b + m[2] * c
+        y[i] = m[3] * a + m[4] * b + m[5] * c
+        z[i] = m[6] * a + m[7] * b + m[8] * c
+    }
+}
+
+/// Signed cube roots; a zero keeps itself.
+@inline(always)
+priv fn cbrt_block(mut v: [f64; 16]) {
+    for i in 0..16 {
+        let x = v[i]
+        let a = std.f64.abs(x)
+        let root = std.f64.copysign(spektra.cbrt_pos(a), x)
+        v[i] = if a > 0.0 { root } else { x }
+    }
+}
+
+/// Whether every value is zero or of a size [`cbrt_block`] takes.
+@inline(always)
+priv fn cbrt_takes(v: [f64; 16]) -> bool {
+    let odd = false
+    for i in 0..16 {
+        let a = std.f64.abs(v[i])
+        odd = odd || !(a <= 1e200) || (a < 1e-200 && a != 0.0)
+    }
+    !odd
+}
+
+priv fn ok_block(g: Compress, mut d: spektra.spectral.Block) needs { spektra.Cpu } {
+    let l = d.a
+    let a = d.b
+    let b = d.c
+    mat_block(g.rgb_to_xyz, mut l, mut a, mut b)
+    mat_block(M1_XYZ_TO_LMS, mut l, mut a, mut b)
+    if !(cbrt_takes(l) && cbrt_takes(a) && cbrt_takes(b)) {
+        each_pixel(g, mut d)
+        return
+    }
+    cbrt_block(mut l)
+    cbrt_block(mut a)
+    cbrt_block(mut b)
+    mat_block(M2_LMS_TO_LAB, mut l, mut a, mut b)
+    if g.lightness {
+        for i in 0..16 {
+            let q = l[i] / g.l_white
+            l[i] = reinhard_knee(q, g.light[0], g.light[1], g.light[2]) * g.l_white
+        }
+    }
+    let c: [f64; 16] = [0.0; 16]
+    let h: [f64; 16] = [0.0; 16]
+    for i in 0..16 {
+        c[i] = std.f64.sqrt(a[i] * a[i] + b[i] * b[i])
+        h[i] = spektra.atan2_finite(b[i], a[i])
+    }
+    for i in 0..16 {
+        let lookup = if g.kind == .Oklrab {
+            let t = OKLRAB_K3 * l[i] - OKLRAB_K1
+            0.5 * (t + std.f64.sqrt(t * t + 4.0 * OKLRAB_K2 * OKLRAB_K3 * l[i]))
+        } else {
+            l[i]
+        }
+        let safe = fmax(c_max_lookup(g, lookup, h[i]), 1e-9)
+        let c_new = reinhard_knee(c[i] / safe, g.knee[0], g.knee[1], g.knee[2]) * safe
+        let scale = if c[i] > 0.0 { c_new / c[i] } else { 1.0 }
+        a[i] *= scale
+        b[i] *= scale
+    }
+    mat_block(M2_LAB_TO_LMS, mut l, mut a, mut b)
+    for i in 0..16 { l[i] = l[i] * l[i] * l[i] }
+    for i in 0..16 { a[i] = a[i] * a[i] * a[i] }
+    for i in 0..16 { b[i] = b[i] * b[i] * b[i] }
+    mat_block(M1_LMS_TO_XYZ, mut l, mut a, mut b)
+    mat_block(g.xyz_to_rgb, mut l, mut a, mut b)
+    d.a = l
+    d.b = a
+    d.c = b
+}
+
+/// Identity below `threshold`, asymptotic at `limit` above it.
+priv fn reinhard_knee(d: f64, threshold: f64, limit: f64, power: f64) -> f64 needs { spektra.Cpu } {
+    if d > threshold {
+        let scale = limit - threshold
+        let x = (d - threshold) / scale
+        let y = x / spektra.Libm.pow(1.0 + spektra.Libm.pow(x, power), 1.0 / power)
+        threshold + scale * y
+    } else {
+        d
+    }
+}
+
+priv fn h_grid(j: u64) -> f64 {
+    -std.f64.PI + (2.0 * std.f64.PI) * j.to_f64() / N_H.to_f64()
+}
+
+/// Bilinear `C_max(L, h)` (L clamped, h wraps).
+priv fn c_max_lookup(g: Compress, l0: f64, h: f64) -> f64 {
+    let l = if l0 < g.l_min { g.l_min } else if l0 > g.l_max { g.l_max } else { l0 }
+    let h_step = h_grid(1) - h_grid(0)
+    let h_idx = (h - h_grid(0)) / h_step
+    let h_floor = std.f64.floor(h_idx)
+    let n_h = N_H.to_i64()
+    let rem = as_i64(h_floor) % n_h
+    let h_lo = (if rem < 0 { rem + n_h } else { rem }).to_u64()
+    let h_hi = (h_lo + 1) % N_H
+    let h_frac = h_idx - h_floor
+
+    let l_idx = (l - g.l_min) / (g.l_max - g.l_min) * (N_L - 1).to_f64()
+    let l_floor = as_i64(std.f64.floor(l_idx))
+    let l_lo = (if l_floor < 0 { 0 } else if l_floor > 62 { 62 } else { l_floor }).to_u64()
+    let l_hi = l_lo + 1
+    let l_frac = l_idx - l_lo.to_f64()
+
+    let t: [f64] = g.cmax
+    let v00 = t[l_lo * N_H + h_lo]
+    let v01 = t[l_lo * N_H + h_hi]
+    let v10 = t[l_hi * N_H + h_lo]
+    let v11 = t[l_hi * N_H + h_hi]
+    v00 * (1.0 - l_frac) * (1.0 - h_frac) + v01 * (1.0 - l_frac) * h_frac + v10 * l_frac * (1.0 - h_frac) + v11 * l_frac * h_frac
+}
+
+priv fn xyz_to_oklab(xyz: [f64; 3]) -> [f64; 3] needs { spektra.Cpu } {
+    let lms = mat_vec(M1_XYZ_TO_LMS, xyz)
+    let lms_: [f64; 3] = [spektra.Libm.cbrt(lms[0]), spektra.Libm.cbrt(lms[1]), spektra.Libm.cbrt(lms[2])]
+    mat_vec(M2_LMS_TO_LAB, lms_)
+}
+
+priv fn oklab_to_xyz(lab: [f64; 3]) -> [f64; 3] {
+    let l = mat_vec(M2_LAB_TO_LMS, lab)
+    let lms: [f64; 3] = [l[0] * l[0] * l[0], l[1] * l[1] * l[1], l[2] * l[2] * l[2]]
+    mat_vec(M1_LMS_TO_XYZ, lms)
+}
+
+/// Compresses one linear output-RGB pixel; identity when off.
+pub fn Compress.apply(g: Compress, rgb: [f64; 3]) -> [f64; 3] needs { spektra.Cpu } {
+    match g.kind {
+        .Off => rgb,
+        .AcesRgc => aces_rgc(g, rgb),
+        _ => perceptual(g, rgb),
+    }
+}
+
+priv fn perceptual(g: Compress, rgb: [f64; 3]) -> [f64; 3] needs { spektra.Cpu } {
+    let xyz = mat_vec(g.rgb_to_xyz, rgb)
+    let lab = if g.kind == .Cam16ucs { xyz_to_cam16ucs(g, xyz) } else { xyz_to_oklab(xyz) }
+    // One-sided lightness compression first, so C_max is looked up at the
+    // corrected L.
+    let l = lab[0]
+    if g.lightness {
+        l = reinhard_knee(l / g.l_white, g.light[0], g.light[1], g.light[2]) * g.l_white
+    }
+    let a = lab[1]
+    let b = lab[2]
+    let c = spektra.Libm.hypot(a, b)
+    let h = spektra.Libm.atan2(b, a)
+    let lookup = if g.kind == .Oklrab {
+        let t = OKLRAB_K3 * l - OKLRAB_K1
+        0.5 * (t + std.f64.sqrt(t * t + 4.0 * OKLRAB_K2 * OKLRAB_K3 * l))
+    } else {
+        l
+    }
+    let c_max = c_max_lookup(g, lookup, h)
+    let safe = fmax(c_max, 1e-9)
+    let d = reinhard_knee(c / safe, g.knee[0], g.knee[1], g.knee[2])
+    let c_new = d * safe
+    let back: [f64; 3] = [l, c_new * spektra.Libm.cos(h), c_new * spektra.Libm.sin(h)]
+    let xyz = if g.kind == .Cam16ucs { cam16ucs_to_xyz(g, back) } else { oklab_to_xyz(back) }
+    mat_vec(g.xyz_to_rgb, xyz)
+}
+
+/// ACES Reference Gamut Compression v1.3: a knee per channel on the distance
+/// from the achromatic axis.
+priv fn aces_rgc(g: Compress, rgb: [f64; 3]) -> [f64; 3] needs { spektra.Cpu } {
+    let ach = fmax(fmax(rgb[0], rgb[1]), rgb[2])
+    if ach <= 1e-12 { return rgb }
+    let out: [f64; 3] = [0.0; 3]
+    for c in 0..3 {
+        let d = (ach - rgb[c]) / ach
+        let dc = reinhard_knee(d, g.knee[0], g.knee[1], g.knee[2])
+        out[c] = ach * (1.0 - dc)
+    }
+    out
+}
+
+/// colour's `spow`, which CIECAM16 uses; NaN stays.
+priv fn spow(a: f64, p: f64) -> f64 needs { spektra.Cpu } {
+    if a != a { return a }
+    let sign = if a > 0.0 { 1.0 } else if a < 0.0 { -1.0 } else { 0.0 }
+    sign * spektra.Libm.pow(std.f64.abs(a), p)
+}
+
+/// Rust's `f64::signum`: NaN stays, a zero keeps its sign.
+priv fn signum(x: f64) -> f64 { if x != x { x } else { std.f64.copysign(1.0, x) } }
+
+priv fn atan2_deg(y: f64, x: f64) -> f64 needs { spektra.Cpu } {
+    let deg = spektra.Libm.atan2(y, x) * (180.0 / std.f64.PI)
+    let r = deg % 360.0
+    if r < 0.0 { r + 360.0 } else { r }
+}
+
+priv fn padc_forward(v: f64) -> f64 needs { spektra.Cpu } {
+    let flr = spektra.Libm.pow(CAM16_F_L * std.f64.abs(v) / 100.0, 0.42)
+    400.0 * signum(v) * flr / (27.13 + flr) + 0.1
+}
+
+priv fn padc_inverse(v: f64) -> f64 needs { spektra.Cpu } {
+    let d = v - 0.1
+    let base = (27.13 * std.f64.abs(d)) / (400.0 - std.f64.abs(d))
+    signum(d) * 100.0 / CAM16_F_L * spow(base, 1.0 / 0.42)
+}
+
+/// XYZ (Y = 1) to CAM16-UCS `(J', a', b')`.
+priv fn xyz_to_cam16ucs(g: Compress, xyz: [f64; 3]) -> [f64; 3] needs { spektra.Cpu } {
+    let xyz100: [f64; 3] = [xyz[0] * 100.0, xyz[1] * 100.0, xyz[2] * 100.0]
+    let rgb = mat_vec(M16, xyz100)
+    let ra = padc_forward(rgb[0] * g.d_rgb[0])
+    let ga = padc_forward(rgb[1] * g.d_rgb[1])
+    let ba = padc_forward(rgb[2] * g.d_rgb[2])
+    let a = ra - 12.0 * ga / 11.0 + ba / 11.0
+    let b = (ra + ga - 2.0 * ba) / 9.0
+    let h = atan2_deg(b, a)
+    let e_t = 0.25 * (spektra.Libm.cos(2.0 + h * std.f64.PI / 180.0) + 3.8)
+    let a_resp = (2.0 * ra + ga + ba / 20.0 - 0.305) * CAM16_N_BB
+    let jj = 100.0 * spow(a_resp / g.a_w, CAM16_C * CAM16_Z)
+    let denom = ra + ga + 21.0 * ba / 20.0
+    let t = if denom != 0.0 {
+        (50000.0 / 13.0) * CAM16_N_C * CAM16_N_CB * (e_t * std.f64.sqrt(a * a + b * b)) / denom
+    } else {
+        0.0
+    }
+    let cc = spow(t, 0.9) * spow(jj / 100.0, 0.5) * spow(1.64 - spektra.Libm.pow(0.29, CAM16_N), 0.73)
+    let m = cc * spektra.Libm.pow(CAM16_F_L, 0.25)
+    let jp = (1.0 + 100.0 * UCS_C1) * jj / (1.0 + UCS_C1 * jj)
+    let mp = (1.0 / UCS_C2) * spektra.Libm.log(1.0 + UCS_C2 * m)
+    let hr = h * std.f64.PI / 180.0
+    [jp, mp * spektra.Libm.cos(hr), mp * spektra.Libm.sin(hr)]
+}
+
+/// `np.nan_to_num(a / b)`.
+priv fn sdiv(a: f64, b: f64) -> f64 {
+    let q = a / b
+    if q != q { 0.0 } else if q > std.f64.MAX { std.f64.MAX } else if q < std.f64.MIN { std.f64.MIN } else { q }
+}
+
+/// CAM16-UCS `(J', a', b')` to XYZ (Y = 1).
+priv fn cam16ucs_to_xyz(g: Compress, jab: [f64; 3]) -> [f64; 3] needs { spektra.Cpu } {
+    let jp = jab[0]
+    let ap = jab[1]
+    let bp = jab[2]
+    let mp = std.f64.sqrt(ap * ap + bp * bp)
+    let h = atan2_deg(bp, ap)
+    let jj = jp / ((1.0 + 100.0 * UCS_C1) - UCS_C1 * jp)
+    let m = (spektra.Libm.exp(UCS_C2 * mp) - 1.0) / UCS_C2
+    let cc = m / spektra.Libm.pow(CAM16_F_L, 0.25)
+    let j_prime = if jj != jj { jj } else { fmax(jj, std.f64.EPSILON) }
+    let t = spow(cc / (std.f64.sqrt(j_prime / 100.0) * spow(1.64 - spektra.Libm.pow(0.29, CAM16_N), 0.73)), 1.0 / 0.9)
+    let e_t = 0.25 * (spektra.Libm.cos(2.0 + h * std.f64.PI / 180.0) + 3.8)
+    let a_resp = g.a_w * spow(jj / 100.0, 1.0 / (CAM16_C * CAM16_Z))
+    let p1 = sdiv((50000.0 / 13.0) * CAM16_N_C * CAM16_N_CB * e_t, t)
+    let p2 = a_resp / CAM16_N_BB + 0.305
+    let p3: f64 = 21.0 / 20.0
+    let (a, b) = opponent_inverse(p1, p2, p3, h)
+    // When t == 0 the hue is undefined and the opponents are zeroed.
+    if t == 0.0 {
+        a = 0.0
+        b = 0.0
+    }
+    let ra = (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0
+    let ga = (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0
+    let ba = (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0
+    let rgb: [f64; 3] = [padc_inverse(ra) / g.d_rgb[0], padc_inverse(ga) / g.d_rgb[1], padc_inverse(ba) / g.d_rgb[2]]
+    let xyz100 = mat_vec(M16I, rgb)
+    [xyz100[0] / 100.0, xyz100[1] / 100.0, xyz100[2] / 100.0]
+}
+
+priv fn opponent_inverse(p1: f64, p2: f64, p3: f64, h: f64) -> (f64, f64) needs { spektra.Cpu } {
+    let hr = h * std.f64.PI / 180.0
+    let s = spektra.Libm.sin(hr)
+    let c = spektra.Libm.cos(hr)
+    let cos_sin = sdiv(c, s)
+    let sin_cos = sdiv(s, c)
+    let nn = p2 * (2.0 + p3) * (460.0 / 1403.0)
+    if std.f64.abs(s) >= std.f64.abs(c) {
+        let p4 = sdiv(p1, s)
+        let b = nn / (p4 + (2.0 + p3) * (220.0 / 1403.0) * cos_sin - (27.0 / 1403.0) + p3 * (6300.0 / 1403.0))
+        (b * cos_sin, b)
+    } else if std.f64.abs(s) < std.f64.abs(c) {
+        let p5 = sdiv(p1, c)
+        let a = nn / (p5 + (2.0 + p3) * (220.0 / 1403.0) - ((27.0 / 1403.0) - p3 * (6300.0 / 1403.0)) * sin_cos)
+        (a, a * sin_cos)
+    } else {
+        (0.0, 0.0)
+    }
+}

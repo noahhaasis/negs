@@ -1,0 +1,297 @@
+/// `profile.rs`: film and paper profiles from JSON, the curves sampled from
+/// their model, and the B&W development-time family resolved.
+namespace spektra.calib.profile
+
+pub struct Profile {
+    stock: str = "?"
+    film_type: str = "negative"
+    support: str = "film"
+    usage: str = "still"
+    antihalation: str = "weak"
+    channel_model: str = "color"
+    reference_illuminant: str = "D55"
+    viewing_illuminant: str = "D50"
+    log_sensitivity: Vec<Vec<f64>> = []
+    window_params: Vec<f64> = []
+    channel_density: Vec<Vec<f64>> = []
+    base_density_rows: Vec<Vec<f64>> = []
+    base_density: Vec<f64> = []
+    log_exposure: Vec<f64> = []
+    density_curves: Vec<Vec<f64>> = []
+    /// `[n_le][n_layers][n_channels]`; empty for a single-layer model.
+    layers: Vec<Vec<Vec<f64>>> = []
+    model_type: str = ""
+    centers: Vec<Vec<f64>> = []
+    amplitudes: Vec<Vec<f64>> = []
+    sigmas: Vec<Vec<f64>> = []
+    development_time: Vec<f64> = []
+    default_development_time: Option<f64> = .None
+}
+
+pub fn Profile.is_positive(p: Profile) -> bool { p.film_type == "positive" }
+pub fn Profile.is_negative(p: Profile) -> bool { p.film_type == "negative" }
+pub fn Profile.is_bw(p: Profile) -> bool { p.channel_model == "bw" }
+pub fn Profile.is_film(p: Profile) -> bool { p.support == "film" }
+
+/// `row.get(c)` or zero, as `density_curves_f64` and `log_sensitivity_f64` read.
+pub fn at_or_zero(row: [f64], c: u64) -> f64 { if c < row.len() { row[c] } else { 0.0 } }
+
+/// Rows of three, missing values zero.
+pub fn rows3(m: Vec<Vec<f64>>) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = Vec.with_capacity(m.len())
+    for i in 0..m.len() { out.push([at_or_zero(m[i], 0), at_or_zero(m[i], 1), at_or_zero(m[i], 2)]) }
+    out
+}
+
+pub fn development_time_index(times: [f64], requested: Option<f64>) -> u64 {
+    if times.len() <= 1 { return 0 }
+    match requested {
+        .Some(t) => {
+            let best: u64 = 0
+            for i in 1..times.len() {
+                if spektra.calib.libm.fabs(times[i] - t) < spektra.calib.libm.fabs(times[best] - t) { best = i }
+            }
+            best
+        },
+        .None => (times.len() - 1) / 2,
+    }
+}
+
+priv fn base_density_column(rows: Vec<Vec<f64>>, idx: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let n = rows[i].len()
+        let c = std.num.min(idx, if n == 0 { 0 } else { n - 1 })
+        out.push(if c < n { rows[i][c] } else { std.f64.NAN })
+    }
+    out
+}
+
+priv fn number(j: spektra.calib.json.Json, null: f64) -> f64 fails { std.Malformed } {
+    match j {
+        .Num(v) => v,
+        .Null => null,
+        _ => fail std.Malformed { at: 1 },
+    }
+}
+
+/// A list of numbers, `null` entries as `null`; a whole `null` is empty.
+pub fn numbers(j: spektra.calib.json.Json, null: f64) -> Vec<f64> fails { std.Malformed } {
+    let out: Vec<f64> = []
+    if j is .Arr(items) {
+        for i in 0..items.len() { out.push(number(items[i], null)?) }
+    }
+    out
+}
+
+pub fn matrix(j: spektra.calib.json.Json, null: f64) -> Vec<Vec<f64>> fails { std.Malformed } {
+    let out: Vec<Vec<f64>> = []
+    if j is .Arr(items) {
+        for i in 0..items.len() { out.push(numbers(items[i], null)?) }
+    }
+    out
+}
+
+priv fn text(j: spektra.calib.json.Json) -> str fails { std.Malformed } {
+    match j {
+        .Str(s) => s.clone(),
+        _ => fail std.Malformed { at: 2 },
+    }
+}
+
+priv fn info(mut p: Profile, j: spektra.calib.json.Json) fails { std.Malformed } {
+    let .Obj(m) = j else { fail std.Malformed { at: 3 } }
+    for i in 0..m.len() {
+        match m[i].key {
+            "stock" => if m[i].value is .Str(s) { p.stock = s.clone() },
+            "type" => p.film_type = text(m[i].value)?,
+            "support" => p.support = text(m[i].value)?,
+            "use" => p.usage = text(m[i].value)?,
+            "antihalation" => p.antihalation = text(m[i].value)?,
+            "channel_model" => p.channel_model = text(m[i].value)?,
+            "reference_illuminant" => p.reference_illuminant = text(m[i].value)?,
+            "viewing_illuminant" => p.viewing_illuminant = text(m[i].value)?,
+            _ => {},
+        }
+    }
+}
+
+priv fn model(mut p: Profile, j: spektra.calib.json.Json) fails { std.Malformed } {
+    let .Obj(m) = j else { return }
+    for i in 0..m.len() {
+        match m[i].key {
+            "model_type" => p.model_type = text(m[i].value)?,
+            "centers" => p.centers = matrix(m[i].value, std.f64.NAN)?,
+            "amplitudes" => p.amplitudes = matrix(m[i].value, std.f64.NAN)?,
+            "sigmas" => p.sigmas = matrix(m[i].value, std.f64.NAN)?,
+            _ => {},
+        }
+    }
+}
+
+priv fn data(mut p: Profile, j: spektra.calib.json.Json) fails { std.Malformed } {
+    let .Obj(m) = j else { fail std.Malformed { at: 4 } }
+    for i in 0..m.len() {
+        match m[i].key {
+            "log_sensitivity" => p.log_sensitivity = matrix(m[i].value, std.f64.NAN)?,
+            "hanatos2025_adaptation_window_params" => p.window_params = numbers(m[i].value, 0.0)?,
+            "channel_density" => p.channel_density = matrix(m[i].value, std.f64.NAN)?,
+            "base_density" => {
+                let rows: Vec<Vec<f64>> = []
+                if m[i].value is .Arr(items) {
+                    for k in 0..items.len() {
+                        if items[k] is .Arr(_) {
+                            rows.push(numbers(items[k], std.f64.NAN)?)
+                        } else {
+                            rows.push([number(items[k], std.f64.NAN)?])
+                        }
+                    }
+                }
+                p.base_density_rows = move rows
+            },
+            "log_exposure" => p.log_exposure = numbers(m[i].value, std.f64.NAN)?,
+            "density_curves_model" => model(mut p, m[i].value)?,
+            "development_time" => p.development_time = numbers(m[i].value, 0.0)?,
+            "default_development_time" => {
+                if m[i].value is .Num(v) { p.default_development_time = .Some(v) }
+            },
+            // `density_curves` and `density_curves_layers` are rebuilt from the model.
+            _ => {},
+        }
+    }
+}
+
+priv fn model_fits(m: Vec<Vec<f64>>, n_ch: u64, n_layers: u64) -> bool {
+    if m.len() != n_ch { return false }
+    for i in 0..n_ch {
+        if m[i].len() != n_layers { return false }
+        for l in 0..n_layers {
+            if !spektra.calib.libm.is_finite(m[i][l]) { return false }
+        }
+    }
+    true
+}
+
+/// `refresh_density_curves_from_model`.
+priv fn refresh(mut p: Profile) fails { std.Malformed } {
+    let n_ch = p.centers.len()
+    let n_layers = if n_ch == 0 { 0 } else { p.centers[0].len() }
+    let known = p.model_type == "cdfs" || p.model_type == "norm_cdfs"
+    if !known || n_ch == 0 || n_layers == 0 || !model_fits(p.centers, n_ch, n_layers)
+        || !model_fits(p.amplitudes, n_ch, n_layers) || !model_fits(p.sigmas, n_ch, n_layers) {
+        fail std.Malformed { at: 5 }
+    }
+    for i in 0..n_ch {
+        for l in 0..n_layers {
+            if p.sigmas[i][l] <= 0.0 { fail std.Malformed { at: 6 } }
+        }
+    }
+    let sign: f64 = if p.film_type == "positive" { -1.0 } else { 1.0 }
+    let curves: Vec<Vec<f64>> = Vec.with_capacity(p.log_exposure.len())
+    let layers: Vec<Vec<Vec<f64>>> = []
+    for i in 0..p.log_exposure.len() {
+        let x = p.log_exposure[i]
+        let row: Vec<f64> = Vec.filled(n_ch, 0.0)
+        let by_layer: Vec<Vec<f64>> = []
+        if n_layers > 1 {
+            for _ in 0..n_layers { by_layer.push(Vec.filled(n_ch, 0.0)) }
+        }
+        for ch in 0..n_ch {
+            for layer in 0..n_layers {
+                let z = sign * (x - p.centers[ch][layer]) / p.sigmas[ch][layer]
+                let density = p.amplitudes[ch][layer] * spektra.calib.morph.norm_cdf(z)
+                row[ch] += density
+                if n_layers > 1 { by_layer[layer][ch] = density }
+            }
+        }
+        curves.push(move row)
+        if n_layers > 1 { layers.push(move by_layer) }
+    }
+    p.density_curves = move curves
+    p.layers = move layers
+}
+
+pub fn load(data_dir: str, stock: str) -> Profile needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(std.path.join(data_dir, "profiles/$stock.json"))?
+    let root = spektra.calib.json.parse(bytes)?
+    let .Obj(top) = root else { fail std.Malformed { at: 7 } }
+    let p = Profile {}
+    for i in 0..top.len() {
+        match top[i].key {
+            "info" => info(mut p, top[i].value)?,
+            "data" => data(mut p, top[i].value)?,
+            _ => {},
+        }
+    }
+    refresh(mut p)?
+    if p.log_exposure.len() == 0 { fail std.Malformed { at: 8 } }
+    let idx = development_time_index(p.development_time, p.default_development_time)
+    p.base_density = base_density_column(p.base_density_rows, idx)
+    p
+}
+
+/// Collapses a B&W family to one development time, on three lanes.
+pub fn resolve_for_render(mut p: Profile, development_time: Option<f64>) {
+    if !(p.channel_model == "bw") { return }
+    let requested: Option<f64> = match development_time { .Some(t) => .Some(t), .None => p.default_development_time }
+    let idx = development_time_index(p.development_time, requested)
+
+    p.base_density = base_density_column(p.base_density_rows, idx)
+    let rows: Vec<Vec<f64>> = Vec.with_capacity(p.base_density.len())
+    for i in 0..p.base_density.len() { rows.push([p.base_density[i]]) }
+    p.base_density_rows = move rows
+
+    let curves: Vec<Vec<f64>> = Vec.with_capacity(p.density_curves.len())
+    for i in 0..p.density_curves.len() {
+        let n = p.density_curves[i].len()
+        let c = std.num.min(idx, if n == 0 { 0 } else { n - 1 })
+        let v = at_or_zero(p.density_curves[i], c)
+        curves.push([v, v, v])
+    }
+    p.density_curves = move curves
+
+    p.centers = picked(p.centers, idx)
+    p.amplitudes = picked(p.amplitudes, idx)
+    p.sigmas = picked(p.sigmas, idx)
+
+    let layers: Vec<Vec<Vec<f64>>> = Vec.with_capacity(p.layers.len())
+    for i in 0..p.layers.len() {
+        let by_layer: Vec<Vec<f64>> = Vec.with_capacity(p.layers[i].len())
+        for l in 0..p.layers[i].len() {
+            let n = p.layers[i][l].len()
+            let c = std.num.min(idx, if n == 0 { 0 } else { n - 1 })
+            let v = at_or_zero(p.layers[i][l], c)
+            by_layer.push([v, v, v])
+        }
+        layers.push(move by_layer)
+    }
+    p.layers = move layers
+
+    if p.development_time.len() > 0 {
+        let c = std.num.min(idx, p.development_time.len() - 1)
+        p.development_time = [p.development_time[c]]
+    }
+
+    let sens: Vec<Vec<f64>> = Vec.with_capacity(p.log_sensitivity.len())
+    for i in 0..p.log_sensitivity.len() {
+        let s = at_or_zero(p.log_sensitivity[i], 0)
+        sens.push([s, s, s])
+    }
+    p.log_sensitivity = move sens
+
+    let dyes: Vec<Vec<f64>> = Vec.with_capacity(p.channel_density.len())
+    for i in 0..p.channel_density.len() {
+        let c = if p.channel_density[i].len() > 0 { p.channel_density[i][0] } else { std.f64.NAN }
+        dyes.push([c, 0.0, 0.0])
+    }
+    p.channel_density = move dyes
+}
+
+/// The chosen development time's model row, for all three lanes.
+priv fn picked(m: Vec<Vec<f64>>, idx: u64) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    if m.len() == 0 { return out }
+    let r = std.num.min(idx, m.len() - 1)
+    for _ in 0..3 { out.push(m[r].clone()) }
+    out
+}

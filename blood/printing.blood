@@ -1,0 +1,232 @@
+/// Port of `stages/printing.rs`: the enlarger's exposure of the paper through
+/// the negative, and the paper's development.
+namespace spektra.printing
+
+/// Values a parallel task takes at once; a whole number of 16-pixel blocks.
+priv const SPAN: u64 = 12288
+const INF: f64 = 1.0 / 0.0
+
+pub struct Params {
+    channel_density: Vec<f64>
+    base_density: Vec<f64>
+    illuminant: Vec<f64>
+    /// `10^log_sensitivity`, NaN as 0.
+    sensitivity: Vec<f64>
+    factor: f64
+    preflash: [f64; 3]
+    print_exposure: f64
+    bw_correction: f64
+    use_lut: bool
+    lut_steps: u64
+    lut_min: [f64; 3]
+    lut_max: [f64; 3]
+    film_format_mm: f32
+    diffusion_active: bool
+    diffusion_family: str
+    /// strength, spatial scale, halo warmth, core intensity and size, halo
+    /// intensity and size, bloom intensity and size.
+    diffusion_values: Vec<f64>
+    log_exposure: Vec<f64>
+    curves: Vec<f64>
+}
+
+pub fn Params.of(r: spektra.Ref) -> Params needs { std.sys.Fs } fails { std.sys.IoError } {
+    Params {
+        channel_density: r.table("film.channel_density")?,
+        base_density: r.table("film.base_density")?,
+        illuminant: r.table("print.illuminant")?,
+        sensitivity: r.table("print.sensitivity")?,
+        factor: r.num("print.exposure_factor"),
+        preflash: r.vec3("print.preflash"),
+        print_exposure: r.num("print.exposure"),
+        bw_correction: r.num("color_ref.printing"),
+        use_lut: r.flag("use_enlarger_lut"),
+        lut_steps: r.num("lut_resolution").to_u64(),
+        lut_min: r.vec3("enlarger_lut.min"),
+        lut_max: r.vec3("enlarger_lut.max"),
+        film_format_mm: r.f32("film_format_mm"),
+        diffusion_active: r.flag("enlarger_diffusion.active"),
+        diffusion_family: r.word("enlarger_diffusion.family"),
+        diffusion_values: r.nums("enlarger_diffusion.values"),
+        log_exposure: r.table("print.log_exposure")?,
+        curves: r.table("print.develop_curves")?,
+    }
+}
+
+/// `log10` of a positive number or of infinity.
+@inline(always)
+priv fn log10_any(x: f64) -> f64 {
+    let l = spektra.log10_pos(x)
+    if x == INF { INF } else { l }
+}
+
+/// `max(v, 0) + 1e-10`, NaN as 0 like Rust's `f64::max`.
+@inline(always)
+priv fn floored(v: f64) -> f64 { (if v > 0.0 { v } else { 0.0 }) + 1e-10 }
+
+/// The spectral integral `raw` of one channel to `log_raw`: normalised, with
+/// preflash, as `log10` narrowed to `f32`.
+@inline(always)
+priv fn first_log(mut v: [f64; 16], factor: f64, preflash: f64) {
+    for i in 0..16 { v[i] = floored(v[i] * factor + preflash) }
+    for i in 0..16 { v[i] = log10_any(v[i]).to_f32().to_f64() }
+}
+
+/// Rust's second pass: back to light, times print exposure and the B&W
+/// correction, and `log10` again (without `final_log`: the linear light,
+/// for the diffusion filter).
+@inline(always)
+priv fn second_log(mut v: [f64; 16], exposure: f64, bw: f64, final_log: bool) {
+    for i in 0..16 {
+        let x = v[i]
+        let light = spektra.exp10(x)
+        v[i] = (if x == INF { INF } else { light }) * exposure * bw
+    }
+    if final_log {
+        for i in 0..16 { v[i] = log10_any(floored(v[i])) }
+    }
+}
+
+/// The paper's exposure of the image dodged and burned, then the preflash,
+/// which no card covers: `second_log` with `light`, one factor per pixel.
+priv fn lit_log(mut v: [f64; 16], light: [f64; 16], preflash: f64, exposure: f64, bw: f64, final_log: bool) {
+    for i in 0..16 {
+        let x = v[i]
+        let raw = spektra.exp10(x)
+        let y = (if x == INF { INF } else { raw }) * light[i] + preflash
+        v[i] = (if y > 0.0 { y } else { 0.0 }) * exposure * bw
+    }
+    if final_log {
+        for i in 0..16 { v[i] = log10_any(floored(v[i])) }
+    }
+}
+
+priv fn store_block(mut px: [f32], d: spektra.spectral.Block) {
+    for i in 0..px.len() / 3 {
+        px[i * 3] = d.a[i].to_f32()
+        px[i * 3 + 1] = d.b[i].to_f32()
+        px[i * 3 + 2] = d.c[i].to_f32()
+    }
+}
+
+/// The second stage of one block; `light` is empty or one factor per pixel.
+priv fn relog(p: Params, mut d: spektra.spectral.Block, light: [f32], final_log: bool) {
+    if light.len() == 0 {
+        second_log(mut d.a, p.print_exposure, p.bw_correction, final_log)
+        second_log(mut d.b, p.print_exposure, p.bw_correction, final_log)
+        second_log(mut d.c, p.print_exposure, p.bw_correction, final_log)
+        return
+    }
+    let l: [f64; 16] = [0.0; 16]
+    for i in 0..light.len() { l[i] = light[i].to_f64() }
+    lit_log(mut d.a, l, p.preflash[0], p.print_exposure, p.bw_correction, final_log)
+    lit_log(mut d.b, l, p.preflash[1], p.print_exposure, p.bw_correction, final_log)
+    lit_log(mut d.c, l, p.preflash[2], p.print_exposure, p.bw_correction, final_log)
+}
+
+/// One chunk of pixels through the spectral integral and both logs.
+priv fn expose_span(p: Params, s: spektra.spectral.Spectral, preflash: [f64; 3], light: [f32], mut px: [f32], final_log: bool) needs { spektra.Cpu } {
+    let t = s.scratch()
+    let at: u64 = 0
+    while at < px.len() {
+        let end = std.num.min(at + 48, px.len())
+        let d = s.integrate(spektra.spectral.Block.load(px[at..end]), mut t)
+        first_log(mut d.a, p.factor, preflash[0])
+        first_log(mut d.b, p.factor, preflash[1])
+        first_log(mut d.c, p.factor, preflash[2])
+        relog(p, mut d, if light.len() > 0 { light[at / 3..end / 3] } else { light }, final_log)
+        store_block(mut px[at..end], d)
+        at = end
+    }
+}
+
+/// The first pass alone over the LUT's grid, as `f32` values widened again.
+priv fn print_lut(p: Params, s: spektra.spectral.Spectral, preflash: [f64; 3]) -> spektra.spectral.Lut needs { spektra.Cpu } {
+    let grid = spektra.spectral.lut_grid(p.lut_steps, p.lut_min, p.lut_max)
+    let px: [f32] = grid.data
+    let table: Vec<f64> = Vec.with_capacity(px.len())
+    let t = s.scratch()
+    let at: u64 = 0
+    while at < px.len() {
+        let end = std.num.min(at + 48, px.len())
+        let d = s.integrate(spektra.spectral.Block.load(px[at..end]), mut t)
+        first_log(mut d.a, p.factor, preflash[0])
+        first_log(mut d.b, p.factor, preflash[1])
+        first_log(mut d.c, p.factor, preflash[2])
+        for i in 0..(end - at) / 3 {
+            table.push(d.a[i])
+            table.push(d.b[i])
+            table.push(d.c[i])
+        }
+        at = end
+    }
+    spektra.spectral.Lut.of(p.lut_steps, p.lut_min, p.lut_max, move table)
+}
+
+priv fn lut_span(p: Params, lut: spektra.spectral.Lut, light: [f32], mut px: [f32], final_log: bool) {
+    let at: u64 = 0
+    while at < px.len() {
+        let end = std.num.min(at + 48, px.len())
+        let d = spektra.spectral.Block.zero()
+        for i in 0..(end - at) / 3 {
+            let v = lut.at(px[at + i * 3].to_f64(), px[at + i * 3 + 1].to_f64(), px[at + i * 3 + 2].to_f64())
+            // The interpolated value passes through an `f32` image in Rust.
+            d.a[i] = v[0].to_f32().to_f64()
+            d.b[i] = v[1].to_f32().to_f64()
+            d.c[i] = v[2].to_f32().to_f64()
+        }
+        relog(p, mut d, if light.len() > 0 { light[at / 3..end / 3] } else { light }, final_log)
+        store_block(mut px[at..end], d)
+        at = end
+    }
+}
+
+/// The paper's `log_raw` for a film density image (`expose_calibrated`).
+pub fn expose(p: Params, move density: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    expose_lit(p, move density, [])
+}
+
+/// `expose` dodged and burned: `light` multiplies each pixel's exposure
+/// (`spektra.dodge.light`); empty changes nothing.
+pub fn expose_lit(p: Params, move density: spektra.Image, light: [f32]) -> spektra.Image needs { spektra.Cpu } {
+    assert light.len() == 0 || light.len() * 3 == density.data.len()
+    // With a light the preflash is added after it.
+    let preflash: [f64; 3] = if light.len() > 0 { [0.0; 3] } else { p.preflash }
+    let s = spektra.spectral.Spectral.new(p.channel_density, p.base_density, p.illuminant, p.sensitivity)
+    let img = density
+    let final_log = !p.diffusion_active
+    if p.use_lut {
+        let lut = print_lut(p, s, preflash)
+        std.tasks.par_for_chunks_mut(mut img.data, SPAN) { n, mut px =>
+            let l = if light.len() > 0 { light[n * SPAN / 3..n * SPAN / 3 + px.len() / 3] } else { light }
+            lut_span(p, lut, l, mut px, final_log)
+        }
+    } else {
+        std.tasks.par_for_chunks_mut(mut img.data, SPAN) { n, mut px =>
+            let l = if light.len() > 0 { light[n * SPAN / 3..n * SPAN / 3 + px.len() / 3] } else { light }
+            expose_span(p, s, preflash, l, mut px, final_log)
+        }
+    }
+    if p.diffusion_active { img = diffuse(p, move img) }
+    img
+}
+
+/// The enlarger's diffusion filter on the linear light, then `log10`.
+priv fn diffuse(p: Params, move img: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    let pixel_um = (p.film_format_mm * 1000.0 / std.num.max(img.w, img.h).to_f32()).to_f64()
+    let v = p.diffusion_values
+    let values: [f64; 9] = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]]
+    let out = spektra.diffusion.apply(img, p.diffusion_family, values, pixel_um)
+    std.tasks.par_for_chunks_mut(mut out.data, SPAN) { _, mut d => floored_log(mut d) }
+    out
+}
+
+/// `log10(max(x, 0) + 1e-10)` through `f32`, NaN as 0.
+priv fn floored_log(mut d: [f32]) {
+    for i in 0..d.len() { d[i] = log10_any(floored(d[i].to_f64())).to_f32() }
+}
+
+/// The paper's density from `log_raw` (`develop`).
+pub fn develop(p: Params, move log_raw: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    spektra.curves.interp_image(move log_raw, p.log_exposure, p.curves)
+}

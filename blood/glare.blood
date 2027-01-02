@@ -1,0 +1,328 @@
+/// Port of `spektrafilm-model/src/glare.rs`'s `compute_random_glare_amount`
+/// with its random stream: `StdRng::seed_from_u64` (ChaCha12), `rand_distr`'s
+/// ziggurat for the standard normal, `exp(mu + sigma·z)`, a Gaussian blur and
+/// a division by 100.
+///
+/// Everything runs in parallel, the ziggurat too, although each of its draws
+/// starts where the last one stopped: a task per chunk of keystream decodes
+/// from the chunk's first word on a guess, and a serial pass decodes each
+/// chunk's start properly until it ends a draw on a word where the task also
+/// did, from where the two are the same stream. The draws are Rust's, one for
+/// one.
+///
+/// Rust's tiled variant (a hash per pixel, for tiled export) isn't ported.
+namespace spektra.glare
+
+/// Keystream words a round decodes.
+priv const ROUND: u64 = 1048576
+/// Words of four ChaCha blocks.
+priv const GROUP: u64 = 32
+/// Words one task takes (256 groups).
+priv const CHUNK: u64 = 8192
+/// A task's list of draws: at most one per word, then their number.
+priv const LIST: u64 = 8193
+/// Values a task copies out at once.
+priv const COPY: u64 = 32768
+const INF: f64 = 1.0 / 0.0
+
+/// `rand_core`'s `seed_from_u64`: a PCG32 stream as the 32 key bytes.
+@overflow(wrap)
+priv fn key_of(seed: u64) -> [u32; 8] {
+    let state = seed
+    let key: [u32; 8] = [0; 8]
+    for i in 0..8 {
+        state = state * 6364136223846793005 + 11634580027462260723
+        let xorshifted = ((((state >> 18) ^ state) >> 27) & 0xffff_ffff).to_u32()
+        let rot = (state >> 59).to_u32()
+        key[i] = xorshifted.rotate_right(rot)
+    }
+    key
+}
+
+@inline(always)
+priv fn quarter(mut s: [simd<u32, 4>; 16], a: u64, b: u64, c: u64, d: u64) {
+    s[a] = std.simd.u32x4.wrapping_add(s[a], s[b])
+    s[d] = std.simd.u32x4.rotate_left(s[d] ^ s[a], 16)
+    s[c] = std.simd.u32x4.wrapping_add(s[c], s[d])
+    s[b] = std.simd.u32x4.rotate_left(s[b] ^ s[c], 12)
+    s[a] = std.simd.u32x4.wrapping_add(s[a], s[b])
+    s[d] = std.simd.u32x4.rotate_left(s[d] ^ s[a], 8)
+    s[c] = std.simd.u32x4.wrapping_add(s[c], s[d])
+    s[b] = std.simd.u32x4.rotate_left(s[b] ^ s[c], 7)
+}
+
+/// The ChaCha12 blocks `counter..counter + 4`, one per SIMD lane, as the 32
+/// `u64`s `next_u64` would return from them.
+@overflow(wrap)
+priv fn chacha4(key: [u32; 8], counter: u64, mut out: [u64]) {
+    let start: [simd<u32, 4>; 16] = [std.simd.u32x4.splat(0); 16]
+    let constants: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+    for i in 0..4 { start[i] = std.simd.u32x4.splat(constants[i]) }
+    for i in 0..8 { start[4 + i] = std.simd.u32x4.splat(key[i]) }
+    let lo: [u32; 4] = [0; 4]
+    let hi: [u32; 4] = [0; 4]
+    for l in 0..4 {
+        let block = counter + l
+        lo[l] = (block & 0xffff_ffff).to_u32()
+        hi[l] = (block >> 32).to_u32()
+    }
+    start[12] = std.simd.u32x4.from_array(lo)
+    start[13] = std.simd.u32x4.from_array(hi)
+    let s = start
+    for _ in 0..6 {
+        quarter(mut s, 0, 4, 8, 12)
+        quarter(mut s, 1, 5, 9, 13)
+        quarter(mut s, 2, 6, 10, 14)
+        quarter(mut s, 3, 7, 11, 15)
+        quarter(mut s, 0, 5, 10, 15)
+        quarter(mut s, 1, 6, 11, 12)
+        quarter(mut s, 2, 7, 8, 13)
+        quarter(mut s, 3, 4, 9, 14)
+    }
+    for j in 0..8 {
+        let a = std.simd.u32x4.to_array(std.simd.u32x4.wrapping_add(s[2 * j], start[2 * j]))
+        let b = std.simd.u32x4.to_array(std.simd.u32x4.wrapping_add(s[2 * j + 1], start[2 * j + 1]))
+        for l in 0..4 { out[l * 8 + j] = a[l].to_u64() | (b[l].to_u64() << 32) }
+    }
+}
+
+/// `rng.sample(Open01)`.
+@inline
+priv fn open01(bits: u64) -> f64 {
+    std.f64.from_bits((bits >> 12) | 0x3ff0_0000_0000_0000) - (1.0 - std.f64.EPSILON / 2.0)
+}
+
+/// The normal's tail beyond `ZIG_NORM_R`, from word `p`; false if the words
+/// run out.
+@cold
+priv fn tail(words: [u64], mut p: u64, u: f64, mut z: f64) -> bool needs { spektra.Cpu } {
+    let x: f64 = 1.0
+    let y: f64 = 0.0
+    while -2.0 * y < x * x {
+        if p + 2 > words.len() { return false }
+        let x1 = open01(words[p])
+        let y1 = open01(words[p + 1])
+        p += 2
+        x = spektra.Libm.log(x1) / ZIG_NORM_R
+        y = spektra.Libm.log(y1)
+    }
+    z = if u < 0.0 { x - ZIG_NORM_R } else { ZIG_NORM_R - x }
+    true
+}
+
+/// `rand_distr`'s `StandardNormal` for `f64` from the `next_u64`s starting at
+/// word `p`, which it advances; false if the words run out.
+@inline(always)
+priv fn normal(words: [u64], mut p: u64, mut z: f64) -> bool needs { spektra.Cpu } {
+    let at = p
+    loop {
+        if at >= words.len() { return false }
+        let bits = words[at]
+        at += 1
+        let i = bits & 0xff
+        // In [2, 4), then down to [-1, 1).
+        let u = std.f64.from_bits((bits >> 12) | 0x4000_0000_0000_0000) - 3.0
+        let x = u * ZIG_NORM_X[i]
+        if std.f64.abs(x) < ZIG_NORM_X[i + 1] {
+            z = x
+            p = at
+            return true
+        }
+        if i == 0 {
+            if !tail(words, mut at, u, mut z) { return false }
+            p = at
+            return true
+        }
+        if at >= words.len() { return false }
+        let r = (words[at] >> 11).to_f64() * (1.0 / 9007199254740992.0)
+        at += 1
+        if ZIG_NORM_F[i + 1] + (ZIG_NORM_F[i] - ZIG_NORM_F[i + 1]) * r < spektra.Libm.exp(-x * x / 2.0) {
+            z = x
+            p = at
+            return true
+        }
+    }
+}
+
+/// `StdRng::seed_from_u64`'s `next_u64` stream from word `first * GROUP` on.
+priv fn keystream(key: [u32; 8], first: u64, mut words: [u64]) needs { spektra.Cpu } {
+    std.tasks.par_for_chunks_mut(mut words, CHUNK) { n, mut chunk =>
+        for g in 0..chunk.len() / GROUP {
+            chacha4(key, (first + n * (CHUNK / GROUP) + g) * 4, mut chunk[g * GROUP..(g + 1) * GROUP])
+        }
+    }
+}
+
+/// A decoded draw: the value made of it and the word after it.
+@derive(Copy)
+struct Draw {
+    value: f32
+    end: u32
+}
+
+/// The draws starting in the [`CHUNK`] words from `from`, decoded as if one
+/// started at `from`; their number goes in `out[CHUNK].end`.
+priv fn guess(words: [u64], from: u64, mu: f64, sigma: f64, mut out: [Draw]) needs { spektra.Cpu } {
+    let p = from
+    let z: f64 = 0.0
+    let count: u64 = 0
+    while p < from + CHUNK && normal(words, mut p, mut z) {
+        out[count] = Draw { value: spektra.Libm.exp(mu + sigma * z).to_f32(), end: p.to_u32() }
+        count += 1
+    }
+    out[CHUNK] = Draw { value: 0.0, end: count.to_u32() }
+}
+
+/// Draws `from..from + len` of the lists, for `out[at..]`.
+@derive(Copy)
+struct Run {
+    at: u64
+    from: u64
+    len: u64
+}
+
+priv fn values(src: [Draw], mut dst: [f32]) {
+    for i in 0..src.len() { dst[i] = src[i].value }
+}
+
+/// Copies every run that falls in `out`, which starts at value `base`.
+priv fn place(runs: [Run], draws: [Draw], base: u64, mut out: [f32]) {
+    let end = base + out.len()
+    for r in 0..runs.len() {
+        let run = runs[r]
+        let lo = std.num.max(run.at, base)
+        let hi = std.num.min(run.at + run.len, end)
+        if lo < hi {
+            let from = run.from + (lo - run.at)
+            values(draws[from..from + (hi - lo)], mut out[lo - base..hi - base])
+        }
+    }
+}
+
+/// The first `out.len()` values `exp(mu + sigma·z)` of the stream.
+priv fn lognormals(seed: u64, mu: f64, sigma: f64, mut out: [f32]) needs { spektra.Cpu } {
+    let key = key_of(seed)
+    let n = out.len()
+    let want = std.num.min(n + n / 32 + 2048, ROUND)
+    let chunks = (want + CHUNK - 1) / CHUNK
+    let words: Vec<u64> = Vec.filled(chunks * CHUNK, 0)
+    let draws: Vec<Draw> = Vec.filled(chunks * LIST, Draw { value: 0.0, end: 0 })
+    let runs: Vec<Run> = Vec.with_capacity(chunks)
+    let done: u64 = 0
+    // The stream word the next draw starts at.
+    let next: u64 = 0
+    while done < n {
+        let first = next / GROUP
+        keystream(key, first, mut words)
+        let w: [u64] = words
+        std.tasks.par_for_chunks_mut(mut draws, LIST) { c, mut d => guess(w, c * CHUNK, mu, sigma, mut d) }
+        let p = next - first * GROUP
+        let z: f64 = 0.0
+        let base = done
+        runs.clear()
+        let more = true
+        let c: u64 = 0
+        while more && done < n && c < chunks {
+            let start = c * CHUNK
+            let list = c * LIST
+            let count = draws[list + CHUNK].end.to_u64()
+            let j: u64 = 0
+            // Decode properly until the guess agrees, then take the rest of it.
+            while done < n && p < start + CHUNK {
+                while j < count && draws[list + j].end.to_u64() < p { j += 1 }
+                let met = j < count && draws[list + j].end.to_u64() == p
+                if met || p == start {
+                    let k = if p == start { 0u64 } else { j + 1 }
+                    j = count
+                    if k < count {
+                        let len = std.num.min(count - k, n - done)
+                        runs.push(Run { at: done, from: list + k, len })
+                        done += len
+                        p = draws[list + k + len - 1].end.to_u64()
+                        continue
+                    }
+                }
+                if !normal(words, mut p, mut z) {
+                    more = false
+                    break
+                }
+                out[done] = spektra.Libm.exp(mu + sigma * z).to_f32()
+                done += 1
+            }
+            c += 1
+        }
+        let rs: [Run] = runs
+        let ds: [Draw] = draws
+        std.tasks.par_for_chunks_mut(mut out[base..done], COPY) { i, mut d => place(rs, ds, base + i * COPY, mut d) }
+        next = first * GROUP + p
+    }
+}
+
+/// The glare each pixel gets, a fraction of the illuminant.
+pub fn amount(w: u64, h: u64, percent: f32, roughness: f32, blur: f32, seed: u64) -> Vec<f32> needs { spektra.Cpu } {
+    let n = w * h
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    if percent <= 0.0 { return out }
+    let m = percent.to_f64()
+    let spread = (roughness * percent).to_f64()
+    let sigma2 = spektra.Libm.log(1.0 + (spread * spread) / (m * m))
+    let sigma = std.f64.sqrt(sigma2)
+    let mu = spektra.Libm.log(m) - sigma2 / 2.0
+    // `LogNormal::new` rejects a sigma that isn't finite, and Rust then takes (0, 1).
+    let (mu, sigma) = if std.f64.is_finite(sigma) { (mu, sigma) } else { (0.0f64, 1.0f64) }
+    lognormals(seed, mu, sigma, mut out)
+    if blur > 0.0 { out = spektra.gaussian_blur_channel(out, w, h, blur) }
+    let inv100 = (1.0f64 / 100.0f64).to_f32()
+    std.tasks.par_for_chunks_mut(mut out, 65536) { _, mut d =>
+        for i in 0..d.len() { d[i] = d[i] * inv100 }
+    }
+    out
+}
+
+@overflow(wrap) @inline
+priv fn mix32(z0: u32) -> u32 {
+    let z = (z0 ^ (z0 >> 16)) * 0x85eb_ca6bu32
+    z = (z ^ (z >> 13)) * 0xc2b2_ae35u32
+    z ^ (z >> 16)
+}
+
+@overflow(wrap) @inline
+priv fn pcg_step(state: u32) -> u32 {
+    let s = state * 747_796_405u32 + 2_891_336_453u32
+    let word = ((s >> ((s >> 28) + 4)) ^ s) * 277_803_737u32
+    (word >> 22) ^ word
+}
+
+priv fn tiled_span(seed_mix: u32, mu: f32, sigma: f32, o: spektra.grain.Origin, from: u64, width: u32, mut d: [f32]) needs { spektra.Cpu } {
+    for i in 0..d.len() {
+        let g = spektra.grain.gidx(o, from + i, width)
+        let rng = seed_mix ^ mix32(g)
+        rng = pcg_step(rng)
+        let u1 = rng.to_f32() * (1.0f32 / 4294967296.0f32)
+        rng = pcg_step(rng)
+        let u2 = rng.to_f32() * (1.0f32 / 4294967296.0f32)
+        let z = std.f32.sqrt(-2.0f32 * spektra.prep.libm.Lm.logf(spektra.prep.libm.fmax(u1, 0.0000001f32))) * spektra.prep.libm.Lm.cosf(6.2831855f32 * u2)
+        d[i] = spektra.Libm.expf(mu + sigma * z)
+    }
+}
+
+/// `compute_random_glare_amount_tiled`: each pixel's draw is hashed from its
+/// place in the full frame.
+pub fn amount_tiled(w: u64, h: u64, percent: f32, roughness: f32, blur: f32, seed: u32, o: spektra.grain.Origin) -> Vec<f32> needs { spektra.Cpu } {
+    let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    if percent <= 0.0f32 { return out }
+    let m = percent.to_f64()
+    let s = (roughness * percent).to_f64()
+    let sigma2 = spektra.Libm.log(1.0 + (s * s) / (m * m))
+    let sigma = std.f64.sqrt(sigma2).to_f32()
+    let mu = (spektra.Libm.log(m) - sigma2 / 2.0).to_f32()
+    let seed_mix = mix32(seed)
+    let width = w.to_u32()
+    std.tasks.par_for_chunks_mut(mut out, 65536) { n, mut d => tiled_span(seed_mix, mu, sigma, o, n * 65536, width, mut d) }
+    if blur > 0.0f32 { out = spektra.gaussian_blur_channel(out, w, h, blur) }
+    let inv100 = (1.0f64 / 100.0f64).to_f32()
+    std.tasks.par_for_chunks_mut(mut out, 65536) { _, mut d =>
+        for i in 0..d.len() { d[i] = d[i] * inv100 }
+    }
+    out
+}

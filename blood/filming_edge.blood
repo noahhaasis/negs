@@ -1,0 +1,143 @@
+/// `check-edge REFDIR EDGEDIR`: the edge-case references of
+/// `examples/blood_filming.rs` (tiny, odd and non-finite images).
+namespace spektra.filming
+
+priv fn note(mut worst: Map<str, str>, mut bad: Map<str, u64>, kind: str, tag: str, d: spektra.Diff) {
+    let n = (try bad.get(kind)).ok() ?? 0
+    if d.differ > 0 {
+        bad.insert(kind.clone(), n + 1)
+        if n == 0 { worst.insert(kind.clone(), "$tag: ${d.show()}") }
+    } else {
+        bad.insert(kind.clone(), n)
+    }
+}
+
+priv fn image_of(dir: str, name: str, w: u64, h: u64) -> spektra.Image needs { std.sys.Fs } fails { std.sys.IoError } {
+    spektra.Image { w, h, data: spektra.read_f32s("$dir/$name.f32")? }
+}
+
+priv fn copy_of(img: spektra.Image) -> spektra.Image {
+    spektra.Image { w: img.w, h: img.h, data: img.data.clone() }
+}
+
+pub fn check_edge(refdir: str, dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(refdir)?
+    let p = Params.of(r)?
+    let up = spektra.upsample.Upsampler.of(r)?
+    let unguarded = spektra.upsample.Upsampler.new(r.table("tc_lut")?, r.num("tc_lut.size").to_u64(), r.mat3("input.rgb_to_xyz"), r.mat3("input.adapt"), false)
+    let hal = spektra.optics.Halation.of(r)
+    let worst: Map<str, str> = Map.new()
+    let bad: Map<str, u64> = Map.new()
+
+    let ramp = spektra.read_f32s("$dir/ramp.f32")?
+    let names: [str; 10] = ["sRGB", "DCI-P3", "Display P3", "Adobe RGB (1998)", "ITU-R BT.2020", "ProPhoto RGB", "ACES2065-1", "ACEScg", "DaVinci Wide Gamut", "V-Gamut"]
+    for i in 0u64..10u64 {
+        let c = spektra.upsample.Cctf.of(names[i])
+        let got: Vec<f32> = []
+        for v in ramp { got.push(spektra.upsample.Cctf.decode(c, v.to_f64()).to_f32()) }
+        note(mut worst, mut bad, "decode", names[i], spektra.Diff.of(got, spektra.read_f32s("$dir/decode$i.f32")?))
+    }
+
+    let evs = std.sys.Fs.read_text("$dir/ev.txt")?
+    let list = std.sys.Fs.read_text("$dir/list.txt")?
+    let sizes: Map<str, (u64, u64)> = Map.new()
+    for l in list.lines() {
+        let parts = l.split(" ")
+        if parts.len() < 3 { continue }
+        sizes.insert(parts[0].clone(), (std.num.parse_u64(parts[1]) ?? 0, std.num.parse_u64(parts[2]) ?? 0))
+    }
+    let methods: [str; 8] = ["average", "median", "center_weighted", "partial", "matrix", "multi_zone", "highlight_weighted", "bogus"]
+    for l in list.lines() {
+        let parts = l.split(" ")
+        if parts.len() < 3 || !parts[0].starts_with("in_") { continue }
+        let tag: str = parts[0][3..]
+        let w = std.num.parse_u64(parts[1]) ?? 0
+        let h = std.num.parse_u64(parts[2]) ?? 0
+        let img = image_of(dir, parts[0], w, h)?
+        let none = spektra.upsample.Scales.none()
+        let raw = up.rgb_to_raw(img, none)
+        note(mut worst, mut bad, "raw_guard", tag, spektra.Diff.of(raw.data, image_of(dir, "raw0_$tag", w, h)?.data))
+        let raw1 = unguarded.rgb_to_raw(img, none)
+        note(mut worst, mut bad, "raw_unguarded", tag, spektra.Diff.of(raw1.data, image_of(dir, "raw1_$tag", w, h)?.data))
+
+        let pv = spektra.meter.preview(img)
+        let (pw, ph) = sizes.get("preview_$tag") ?? (0u64, 0u64)
+        assert pv.w == pw && pv.h == ph
+        note(mut worst, mut bad, "preview", tag, spektra.Diff.of(pv.data, image_of(dir, "preview_$tag", pw, ph)?.data))
+        for m in 0..8 {
+            let ev = spektra.meter.raw_ev(pv, methods[m], 1.0)
+            let key = "$tag ${methods[m]} "
+            let want: f64 = 0.0
+            for line in evs.lines() {
+                if line.starts_with(key) { want = std.num.parse_f64(line[key.len()..]) ?? std.f64.NAN }
+            }
+            let got: Vec<f32> = [if ev.to_bits() == want.to_bits() { 0.0f32 } else { 1.0f32 }]
+            let zero: Vec<f32> = [0.0]
+            note(mut worst, mut bad, "ev_${methods[m]}", "$tag got $ev want $want", spektra.Diff.of(got, zero))
+        }
+
+        let boosts: [(f64, f64, f64); 2] = [(1.5, 0.30000001192092896, 4.0), (2.0, 0.5, -2.0)]
+        for i in 0u64..2u64 {
+            let (ev, range, protect) = boosts[i]
+            let b = spektra.optics.boost_highlights(copy_of(img), ev, range, protect)
+            note(mut worst, mut bad, "boost", "$i $tag", spektra.Diff.of(b.data, image_of(dir, "boost${i}_$tag", w, h)?.data))
+        }
+        let blurs: [(f32, f32); 3] = [(6.0, 2.0), (6.0, 12.0), (6.0, 1.0)]
+        for i in 0u64..3u64 {
+            let (um, px) = blurs[i]
+            let b = spektra.optics.gaussian_blur_um(copy_of(img), um, px)
+            note(mut worst, mut bad, "lens_blur", "$i $tag", spektra.Diff.of(b.data, image_of(dir, "blur${i}_$tag", w, h)?.data))
+        }
+        let usms: [(f32, f32); 4] = [(0.7, 0.7), (4.0, 1.0), (0.0, 1.0), (1.3, 0.0)]
+        for i in 0u64..4u64 {
+            let (sigma, amount) = usms[i]
+            let b = spektra.optics.unsharp_mask(copy_of(img), sigma, amount)
+            note(mut worst, mut bad, "unsharp", "$i $tag", spektra.Diff.of(b.data, image_of(dir, "usm${i}_$tag", w, h)?.data))
+        }
+        let pitches: [f32; 3] = [83.33, 14.583333, 3.0]
+        for i in 0u64..3u64 {
+            let b = spektra.optics.halation_um(copy_of(img), pitches[i], hal)
+            note(mut worst, mut bad, "halation", "$i $tag", spektra.Diff.of(b.data, image_of(dir, "hal${i}_$tag", w, h)?.data))
+        }
+        if std.num.min(w, h) >= 2 {
+            let families: [str; 4] = ["black_pro_mist", "cinebloom", "glimmerglass", "pro_mist"]
+            let px: [f64; 4] = [83.33, 14.0, 40.0, 200.0]
+            let knobs: [[f64; 9]; 4] = [
+                [0.5, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                [1.0, 0.5, 0.5, 2.0, 0.7, 1.0, 1.0, 1.0, 1.0],
+                [2.0, 2.0, -1.0, 1.0, 1.0, 0.5, 1.3, 1.0, 0.8],
+                [0.125, 1.0, 0.2, 0.0, 1.0, 1.0, 1.0, 3.0, 1.0],
+            ]
+            for i in 0u64..4u64 {
+                let b = spektra.diffusion.apply(img, families[i], knobs[i], px[i])
+                let want = image_of(dir, "diff${i}_$tag", w, h)?
+                let d = spektra.Diff.of(b.data, want.data)
+                // FFT round-off may differ: count only what is out of tolerance.
+                let over = out_of_tolerance(b.data, want.data)
+                let flag: Vec<f32> = [over.to_f32()]
+                let zero: Vec<f32> = [0.0]
+                note(mut worst, mut bad, "diffusion_out_of_tolerance", "$i $tag ${d.show()}", spektra.Diff.of(flag, zero))
+                note(mut worst, mut bad, "diffusion_bits", "$i $tag", d)
+            }
+        }
+    }
+    let out = ""
+    for k in bad.keys_view() {
+        out.push("$k: ${bad.get(k) ?? 0} cases differ")
+        if worst.contains(k) { out.push("  first ${worst.get(k) ?? ""}") }
+        out.push("\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Values off by more than 1e-6 and more than 4 ulp, NaN or infinity mismatches included.
+priv fn out_of_tolerance(got: [f32], want: [f32]) -> u64 {
+    let n: u64 = 0
+    for i in 0..got.len() {
+        let a: Vec<f32> = [got[i]]
+        let b: Vec<f32> = [want[i]]
+        let d = spektra.Diff.of(a, b)
+        if d.differ > 0 && !(d.max_abs <= 1e-6 || d.max_ulp <= 4) { n += 1 }
+    }
+    n
+}

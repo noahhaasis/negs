@@ -1,0 +1,583 @@
+/// Port of the lens diffusion filter (`apply_diffusion_filter_um` in
+/// `spektrafilm-model/src/diffusion.rs`): per-channel sums of exponential
+/// PSFs, applied as an exact FFT convolution with numpy-`reflect` edges.
+///
+/// Rust pads the image and transforms `h + 4r` by `w + 4r` complex values.
+/// Here the PSF is centred on the origin, so `h + 2r` by `w + 2r` already
+/// keeps the wrapped part out of the window; the image transform is real
+/// (half spectrum) and the PSF's is real and even. Same convolution, so the
+/// results differ only by FFT round-off.
+namespace spektra.diffusion
+
+priv const AXIS: [f64; 3] = [1.30, 0.15, -1.45]
+priv const PI: f64 = 3.141592653589793
+
+/// Rows one task of the row passes transforms (two rows per lane).
+priv const BATCH: u64 = 16
+
+/// `f64::max`: a NaN loses.
+priv fn larger(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) { b } else if std.f64.is_nan(b) { a } else if a > b { a } else { b }
+}
+
+@derive(Copy)
+struct Group {
+    lambda_um: f64
+    spread: f64
+    n: u64
+    alpha: f64
+}
+
+@derive(Copy)
+struct Shape {
+    core: Group
+    halo: Group
+    bloom: Group
+    w_c: f64
+    w_h: f64
+    w_b: f64
+    warmth: f64
+    gain: f64
+}
+
+priv fn core_of(lambda_um: f64) -> Group { Group { lambda_um, spread: 1.5, n: 2, alpha: 0.0 } }
+
+priv fn halo_of(lambda_um: f64) -> Group { Group { lambda_um, spread: 2.0, n: 3, alpha: 0.0 } }
+
+priv fn shape(family: str) -> Option<Shape> {
+    match family {
+        "glimmerglass" => .Some(Shape {
+            core: core_of(10.0), halo: halo_of(50.0),
+            bloom: Group { lambda_um: 260.0, spread: 2.5, n: 4, alpha: 3.2 },
+            w_c: 0.60, w_h: 0.30, w_b: 0.10, warmth: 0.0, gain: 0.65,
+        }),
+        "black_pro_mist" => .Some(Shape {
+            core: core_of(16.0), halo: halo_of(95.0),
+            bloom: Group { lambda_um: 380.0, spread: 2.5, n: 4, alpha: 3.5 },
+            w_c: 0.40, w_h: 0.47, w_b: 0.13, warmth: 0.65, gain: 0.75,
+        }),
+        "pro_mist" => .Some(Shape {
+            core: core_of(14.0), halo: halo_of(150.0),
+            bloom: Group { lambda_um: 650.0, spread: 2.5, n: 4, alpha: 2.9 },
+            w_c: 0.28, w_h: 0.42, w_b: 0.30, warmth: 0.40, gain: 1.05,
+        }),
+        "cinebloom" => .Some(Shape {
+            core: core_of(20.0), halo: halo_of(200.0),
+            bloom: Group { lambda_um: 1000.0, spread: 2.5, n: 4, alpha: 2.5 },
+            w_c: 0.22, w_h: 0.30, w_b: 0.48, warmth: 0.85, gain: 1.00,
+        }),
+        _ => .None,
+    }
+}
+
+/// The user's knobs, in the order of the `*_diffusion.values` params.
+@derive(Copy)
+pub struct Knobs {
+    strength: f64
+    spatial_scale: f64
+    halo_warmth: f64
+    core_intensity: f64
+    core_size: f64
+    halo_intensity: f64
+    halo_size: f64
+    bloom_intensity: f64
+    bloom_size: f64
+}
+
+pub fn Knobs.of(v: [f64; 9]) -> Knobs {
+    Knobs {
+        strength: v[0], spatial_scale: v[1], halo_warmth: v[2], core_intensity: v[3], core_size: v[4],
+        halo_intensity: v[5], halo_size: v[6], bloom_intensity: v[7], bloom_size: v[8],
+    }
+}
+
+priv fn resolve(s: Shape, k: Knobs) -> Shape {
+    if k.core_intensity == 1.0 && k.halo_intensity == 1.0 && k.bloom_intensity == 1.0 && k.core_size == 1.0 && k.halo_size == 1.0 && k.bloom_size == 1.0 {
+        return s
+    }
+    let w_c = s.w_c * larger(k.core_intensity, 0.0)
+    let w_h = s.w_h * larger(k.halo_intensity, 0.0)
+    let w_b = s.w_b * larger(k.bloom_intensity, 0.0)
+    let total = w_c + w_h + w_b
+    if total <= 0.0 { return s }
+    let out = s
+    out.core.lambda_um *= larger(k.core_size, 1e-6)
+    out.halo.lambda_um *= larger(k.halo_size, 1e-6)
+    out.bloom.lambda_um *= larger(k.bloom_size, 1e-6)
+    out.w_c = w_c / total
+    out.w_h = w_h / total
+    out.w_b = w_b / total
+    out
+}
+
+/// The deflected fraction for a strength: interpolated in log2 over filter stops.
+priv fn scatter_fraction(strength: f64, gain: f64) -> f64 needs { spektra.Cpu } {
+    if strength <= 0.0 { return 0.0 }
+    let x = spektra.Libm.log2(larger(strength, 1e-6))
+    let xs: [f64; 5] = [-3.0, -2.0, -1.0, 0.0, 1.0]
+    let ys: [f64; 5] = [0.10, 0.20, 0.35, 0.55, 0.75]
+    let base = if x <= xs[0] {
+        ys[0]
+    } else if x >= xs[4] {
+        ys[4]
+    } else {
+        let v = ys[4]
+        for i in 1..5 {
+            if x <= xs[i] {
+                let t = (x - xs[i - 1]) / (xs[i] - xs[i - 1])
+                v = ys[i - 1] + t * (ys[i] - ys[i - 1])
+                break
+            }
+        }
+        v
+    }
+    let p = base * gain
+    if p < 0.0 { 0.0 } else if p > 0.99 { 0.99 } else { p }
+}
+
+priv fn linspace(a: f64, b: f64, n: u64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity(n)
+    if n == 1 {
+        v.push(a)
+        return v
+    }
+    for i in 0..n { v.push(a + (b - a) * i.to_f64() / (n - 1).to_f64()) }
+    v
+}
+
+/// Sub-component radii (µm) of a group and their weights, summing to 1.
+struct Terms {
+    lambda: Vec<f64>
+    weight: Vec<f64>
+}
+
+priv fn expand(g: Group, bloom: bool) -> Terms needs { spektra.Cpu } {
+    let n = std.num.max(g.n, 1u64)
+    if n == 1 || g.spread <= 1.0 { return Terms { lambda: [g.lambda_um], weight: [1.0] } }
+    let lo = spektra.Libm.log(g.lambda_um / g.spread)
+    let hi = spektra.Libm.log(g.lambda_um * g.spread)
+    let lambda = linspace(lo, hi, n)
+    for i in 0..n { lambda[i] = spektra.Libm.exp(lambda[i]) }
+    let weight: Vec<f64> = []
+    for i in 0..n { weight.push(if bloom { spektra.Libm.pow(lambda[i], 2.0 - g.alpha) } else { 1.0 }) }
+    let s: f64 = -0.0
+    for i in 0..n { s += weight[i] }
+    for i in 0..n { weight[i] /= s }
+    Terms { lambda, weight }
+}
+
+/// The halo weights of R, G and B: warmth moves light between the sub-components.
+priv fn halo_channels(weights: [f64], warmth: f64) -> Vec<Vec<f64>> {
+    let n = weights.len()
+    let out: Vec<Vec<f64>> = []
+    if n < 2 {
+        for _ in 0..3 { out.push(weights.to_vec()) }
+        return out
+    }
+    let w = if warmth < -1.5 { -1.5 } else if warmth > 1.5 { 1.5 } else { warmth }
+    let g = linspace(-1.0, 1.0, n)
+    let wsum: f64 = -0.0
+    for k in 0..n { wsum += weights[k] }
+    let gw: f64 = -0.0
+    for k in 0..n { gw += g[k] * weights[k] }
+    let mean = gw / wsum
+    for k in 0..n { g[k] -= mean }
+    for c in 0u64..3u64 {
+        let raw: Vec<f64> = []
+        for k in 0..n { raw.push(larger(weights[k] * (1.0 + w * AXIS[c] * g[k]), 0.0)) }
+        let s: f64 = -0.0
+        for k in 0..n { s += raw[k] }
+        if s > 0.0 {
+            for k in 0..n { raw[k] = raw[k] * (wsum / s) }
+            out.push(move raw)
+        } else {
+            out.push(weights.to_vec())
+        }
+    }
+    out
+}
+
+/// One exponential of the PSF: radius in pixels, its weight in each channel
+/// (or the same for all three).
+@derive(Copy)
+struct Exp {
+    lambda_px: f64
+    denom: f64
+    wr: f64
+    wg: f64
+    wb: f64
+}
+
+priv fn exp_of(lambda_um: f64, scale: f64, pixel_um: f64, wr: f64, wg: f64, wb: f64) -> Exp {
+    let l = larger(lambda_um * scale / pixel_um, 1e-6)
+    Exp { lambda_px: l, denom: 2.0 * PI * l * l, wr, wg, wb }
+}
+
+/// The three groups of one filter, in the order Rust sums them.
+struct Filter {
+    core: Vec<Exp>
+    halo: Vec<Exp>
+    bloom: Vec<Exp>
+    w_c: f64
+    w_h: f64
+    w_b: f64
+}
+
+/// The PSF's value at the offset `(dx, dy)`, per channel, before normalising.
+priv fn sample(f: Filter, r: f64, mut out: [f64], at: u64) needs { spektra.Cpu } {
+    let core: f64 = 0.0
+    for e in f.core { core += e.wr * spektra.Libm.exp(-r / e.lambda_px) / e.denom }
+    core *= f.w_c
+    let h0: f64 = 0.0
+    let h1: f64 = 0.0
+    let h2: f64 = 0.0
+    for e in f.halo {
+        let v = spektra.Libm.exp(-r / e.lambda_px)
+        h0 += e.wr * v / e.denom
+        h1 += e.wg * v / e.denom
+        h2 += e.wb * v / e.denom
+    }
+    let bloom: f64 = 0.0
+    for e in f.bloom { bloom += e.wr * spektra.Libm.exp(-r / e.lambda_px) / e.denom }
+    bloom *= f.w_b
+    out[at] = core + h0 * f.w_h + bloom
+    out[at + 1] = core + h1 * f.w_h + bloom
+    out[at + 2] = core + h2 * f.w_h + bloom
+}
+
+priv fn sample_row(f: Filter, dy: u64, mut out: [f64]) needs { spektra.Cpu } {
+    let y = dy.to_f64()
+    for x in 0..out.len() / 3 {
+        let dx = x.to_f64()
+        sample(f, std.f64.sqrt(dx * dx + y * y), mut out, 3 * x)
+    }
+}
+
+/// The normalised PSF quadrant `(r+1) × (r+1)` of each channel, interleaved
+/// (it's symmetric in both axes).
+priv fn quadrant(f: Filter, radius: u64) -> Vec<f64> needs { spektra.Cpu } {
+    let side = radius + 1
+    let q: Vec<f64> = Vec.filled(side * side * 3, 0.0)
+    std.tasks.par_for_chunks_mut(mut q, side * 3) { dy, mut row => sample_row(f, dy, mut row) }
+    // Rust sums the whole (2r+1)² square row by row.
+    let k = 2 * radius + 1
+    let s0: f64 = -0.0
+    let s1: f64 = -0.0
+    let s2: f64 = -0.0
+    for y in 0..k {
+        let ay = if y < radius { radius - y } else { y - radius }
+        for x in 0..k {
+            let ax = if x < radius { radius - x } else { x - radius }
+            let at = (ay * side + ax) * 3
+            s0 += q[at]
+            s1 += q[at + 1]
+            s2 += q[at + 2]
+        }
+    }
+    let s: [f64; 3] = [s0, s1, s2]
+    for i in 0..q.len() {
+        let c = i % 3
+        if s[c] > 0.0 { q[i] /= s[c] }
+    }
+    q
+}
+
+/// The transform sizes of one convolution.
+@derive(Copy)
+struct Grid {
+    h: u64
+    w: u64
+    r: u64
+    fh: u64
+    fw: u64
+    /// Columns of the half spectrum.
+    nc: u64
+}
+
+priv fn Grid.new(h: u64, w: u64, r: u64) -> Grid {
+    let fh = fast_len(h + 2 * r)
+    let fw = loop (n: u64 = fast_len(w + 2 * r)) {
+        if n % 2 == 0 { break n }
+        continue(fast_len(n + 1))
+    }
+    Grid { h, w, r, fh, fw, nc: fw / 2 + 1 }
+}
+
+/// numpy `reflect` source of padded index `p` (`r < n`).
+priv fn mirrored(p: u64, r: u64, n: u64) -> u64 {
+    if p < r { r - p } else if p - r >= n { 2 * (n - 1) - (p - r) } else { p - r }
+}
+
+/// Half spectra (`nc` pairs) of the two real rows held in one complex lane,
+/// into `out`: the first row, then the second if `out` has room for it.
+priv fn split(g: Grid, w: Work, l: u64, mut out: [f64]) {
+    let second = out.len() >= 4 * g.nc
+    for k in 0..g.nc {
+        let m = if k == 0 { 0 } else { g.fw - k }
+        let zr = w.ar[k * LANES + l]
+        let zi = w.ai[k * LANES + l]
+        let yr = w.ar[m * LANES + l]
+        let yi = w.ai[m * LANES + l]
+        out[2 * k] = 0.5 * (zr + yr)
+        out[2 * k + 1] = 0.5 * (zi - yi)
+        if second {
+            out[2 * g.nc + 2 * k] = 0.5 * (zi + yi)
+            out[2 * g.nc + 2 * k + 1] = 0.5 * (yr - zr)
+        }
+    }
+}
+
+/// Row transforms of the padded channel: `h + 2r` rows of `nc` complex values.
+priv fn image_rows(g: Grid, f: Fft, src: [f32], mut out: [f64]) needs { spektra.Cpu } {
+    let stride = 2 * g.nc
+    std.tasks.par_for_chunks_mut(mut out, BATCH * stride) { n, mut o =>
+        let w = Work.new(g.fw)
+        let rows = o.len() / stride
+        for j in 0..rows {
+            let sy = mirrored(n * BATCH + j, g.r, g.h)
+            let line = src[sy * g.w..(sy + 1) * g.w]
+            let l = j / 2
+            for x in 0..g.w + 2 * g.r {
+                let v = line[mirrored(x, g.r, g.w)].to_f64()
+                if j % 2 == 0 { w.ar[x * LANES + l] = v } else { w.ai[x * LANES + l] = v }
+            }
+        }
+        w.forward(f)
+        // Lane `l` holds rows `2l` and `2l + 1`.
+        for l in 0..(rows + 1) / 2 {
+            let to = std.num.min(2 * l + 2, rows)
+            split(g, w, l, mut o[2 * l * stride..to * stride])
+        }
+    }
+}
+
+/// The PSF's spectrum `p[k1][k2]` for `k1` in `0..=fh/2`, `k2` in `0..nc`,
+/// channel `c`, stored by columns (`nc` runs of `fh/2 + 1`).
+priv fn psf_spectrum(g: Grid, frow: Fft, fcol: Fft, q: [f64], c: u64) -> Vec<f64> needs { spektra.Cpu } {
+    let side = g.r + 1
+    let half = g.fh / 2 + 1
+    // Along the rows: each row is even, so its transform is real. Two rows
+    // per lane, one in the real part and one in the imaginary part.
+    let rows: Vec<f64> = Vec.filled(side * g.nc, 0.0)
+    std.tasks.par_for_chunks_mut(mut rows, BATCH * g.nc) { n, mut o =>
+        let w = Work.new(g.fw)
+        let count = o.len() / g.nc
+        for j in 0..count {
+            let dy = n * BATCH + j
+            let l = j / 2
+            for dx in 0..side {
+                let v = q[(dy * side + dx) * 3 + c]
+                let back = if dx == 0 { 0 } else { g.fw - dx }
+                if j % 2 == 0 {
+                    w.ar[dx * LANES + l] = v
+                    w.ar[back * LANES + l] = v
+                } else {
+                    w.ai[dx * LANES + l] = v
+                    w.ai[back * LANES + l] = v
+                }
+            }
+        }
+        w.forward(frow)
+        for j in 0..count {
+            for k in 0..g.nc {
+                o[j * g.nc + k] = if j % 2 == 0 { w.ar[k * LANES + j / 2] } else { w.ai[k * LANES + j / 2] }
+            }
+        }
+    }
+    // Down the columns, the same way.
+    let out: Vec<f64> = Vec.filled(g.nc * half, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, BATCH * half) { n, mut o =>
+        let w = Work.new(g.fh)
+        let count = o.len() / half
+        for j in 0..count {
+            let k2 = n * BATCH + j
+            let l = j / 2
+            for dy in 0..side {
+                let v = rows[dy * g.nc + k2]
+                let back = if dy == 0 { 0 } else { g.fh - dy }
+                if j % 2 == 0 {
+                    w.ar[dy * LANES + l] = v
+                    w.ar[back * LANES + l] = v
+                } else {
+                    w.ai[dy * LANES + l] = v
+                    w.ai[back * LANES + l] = v
+                }
+            }
+        }
+        w.forward(fcol)
+        for j in 0..count {
+            for k in 0..half {
+                o[j * half + k] = if j % 2 == 0 { w.ar[k * LANES + j / 2] } else { w.ai[k * LANES + j / 2] }
+            }
+        }
+    }
+    out
+}
+
+/// Columns `b·LANES ..` of the image spectrum: transform, multiply by the
+/// PSF's, transform back, keep the image's own rows.
+priv fn columns(g: Grid, f: Fft, spec: [f64], psf: [f64], b: u64, mut out: [f64]) {
+    let w = Work.new(g.fh)
+    let half = g.fh / 2 + 1
+    let first = b * LANES
+    let cols = std.num.min(LANES, g.nc - first)
+    for y in 0..g.h + 2 * g.r {
+        for l in 0..cols {
+            let at = 2 * (y * g.nc + first + l)
+            w.ar[y * LANES + l] = spec[at]
+            w.ai[y * LANES + l] = spec[at + 1]
+        }
+    }
+    w.forward(f)
+    for k in 0..g.fh {
+        let e = if k < half { k } else { g.fh - k }
+        for l in 0..cols {
+            let p = psf[(first + l) * half + e]
+            w.ar[k * LANES + l] *= p
+            w.ai[k * LANES + l] *= p
+        }
+    }
+    w.inverse(f)
+    for y in 0..g.h {
+        for l in 0..LANES {
+            let at = 2 * (y * LANES + l)
+            out[at] = w.ar[(y + g.r) * LANES + l]
+            out[at + 1] = w.ai[(y + g.r) * LANES + l]
+        }
+    }
+}
+
+/// The inverse row transforms: two real output rows per lane.
+priv fn output_rows(g: Grid, f: Fft, blocks: [f64], p_s: f64, src: [f32], mut out: [f32]) needs { spektra.Cpu } {
+    let norm = 1.0 / (g.fh * g.fw).to_f64()
+    let block = g.h * LANES * 2
+    std.tasks.par_for_chunks_mut(mut out, BATCH * g.w) { n, mut o =>
+        let w = Work.new(g.fw)
+        let count = o.len() / g.w
+        for j in 0..count {
+            let y = n * BATCH + j
+            let l = j / 2
+            for k in 0..g.nc {
+                let at = (k / LANES) * block + 2 * (y * LANES + k % LANES)
+                let vr = blocks[at]
+                let vi = blocks[at + 1]
+                let m = if k == 0 { 0 } else { g.fw - k }
+                let mirror = k != 0 && m != k
+                if j % 2 == 0 {
+                    w.ar[k * LANES + l] += vr
+                    w.ai[k * LANES + l] += vi
+                    if mirror {
+                        w.ar[m * LANES + l] += vr
+                        w.ai[m * LANES + l] += -vi
+                    }
+                } else {
+                    // Z = A + i·B
+                    w.ar[k * LANES + l] += -vi
+                    w.ai[k * LANES + l] += vr
+                    if mirror {
+                        w.ar[m * LANES + l] += vi
+                        w.ai[m * LANES + l] += vr
+                    }
+                }
+            }
+        }
+        w.inverse(f)
+        for j in 0..count {
+            let y = n * BATCH + j
+            for x in 0..g.w {
+                let at = (x + g.r) * LANES + j / 2
+                let blurred = (if j % 2 == 0 { w.ar[at] } else { w.ai[at] }) * norm
+                o[j * g.w + x] = ((1.0 - p_s) * src[y * g.w + x].to_f64() + p_s * blurred).to_f32()
+            }
+        }
+    }
+}
+
+priv fn finite(d: [f32]) -> bool {
+    for i in 0..d.len() {
+        if !std.f32.is_finite(d[i]) { return false }
+    }
+    true
+}
+
+/// One plane mixed with its convolution by channel `c` of the PSF.
+priv fn convolve(g: Grid, frow: Fft, fcol: Fft, q: [f64], c: u64, p_s: f64, src: [f32]) -> Vec<f32> needs { spektra.Cpu } {
+    let out: Vec<f32> = Vec.filled(g.h * g.w, 0.0)
+    // A NaN or infinity spreads through both transforms to every output.
+    if !finite(src) {
+        std.slice.fill(mut out, std.f32.NAN)
+        return out
+    }
+    let psf = psf_spectrum(g, frow, fcol, q, c)
+    let spec: Vec<f64> = Vec.filled((g.h + 2 * g.r) * g.nc * 2, 0.0)
+    image_rows(g, frow, src, mut spec)
+    let blocks_n = (g.nc + LANES - 1) / LANES
+    let blocks: Vec<f64> = Vec.filled(blocks_n * g.h * LANES * 2, 0.0)
+    let sp: [f64] = spec
+    let pf: [f64] = psf
+    std.tasks.par_for_chunks_mut(mut blocks, g.h * LANES * 2) { b, mut o => columns(g, fcol, sp, pf, b, mut o) }
+    output_rows(g, frow, blocks, p_s, src, mut out)
+    out
+}
+
+/// The kernel radius: 8 of the widest radius, capped by the reflect padding.
+priv fn psf_radius(s: Shape, k: Knobs, pixel_um: f64, w: u64, h: u64) -> u64 {
+    let widest = s.bloom.lambda_um * s.bloom.spread * k.spatial_scale / pixel_um
+    let radius = std.f64.ceil(larger(8.0 * widest, 5.0)).to_u64()
+    let half = std.num.min(h, w) / 2
+    let cap = std.num.max(if half > 0 { half - 1 } else { 0 }, 1u64)
+    std.num.min(radius, cap)
+}
+
+/// The PSF's radius on a `w x h` frame, 0 where the filter does nothing.
+pub fn halo_radius(family: str, k: Knobs, pixel_um: f64, w: u64, h: u64) -> u64 needs { spektra.Cpu } {
+    if k.strength <= 0.0 || k.spatial_scale <= 0.0 { return 0 }
+    let .Some(base) = shape(family) else { return 0 }
+    if scatter_fraction(k.strength, base.gain) <= 0.0 { return 0 }
+    psf_radius(resolve(base, k), k, pixel_um, w, h)
+}
+
+/// Filters three planes in place; does nothing where Rust returns the input.
+pub fn filter_planes(mut planes: Vec<Vec<f32>>, width: u64, height: u64, family: str, k: Knobs, pixel_um: f64) needs { spektra.Cpu } {
+    if k.strength <= 0.0 || k.spatial_scale <= 0.0 { return }
+    let .Some(base) = shape(family) else { return }
+    let p_s = scatter_fraction(k.strength, base.gain)
+    if p_s <= 0.0 { return }
+    let s = resolve(base, k)
+    let w = width
+    let h = height
+    let radius = psf_radius(s, k, pixel_um, w, h)
+    // Rust's convolution refuses a kernel the reflect padding can't supply.
+    assert radius < h && radius < w
+
+    let scale = larger(k.spatial_scale, 1e-6)
+    let core = expand(s.core, false)
+    let halo = expand(s.halo, false)
+    let bloom = expand(s.bloom, true)
+    let per = halo_channels(halo.weight, s.warmth + k.halo_warmth)
+    let f = Filter { core: [], halo: [], bloom: [], w_c: s.w_c, w_h: s.w_h, w_b: s.w_b }
+    for i in 0..core.lambda.len() { f.core.push(exp_of(core.lambda[i], scale, pixel_um, core.weight[i], 0.0, 0.0)) }
+    for i in 0..halo.lambda.len() { f.halo.push(exp_of(halo.lambda[i], scale, pixel_um, per[0][i], per[1][i], per[2][i])) }
+    for i in 0..bloom.lambda.len() { f.bloom.push(exp_of(bloom.lambda[i], scale, pixel_um, bloom.weight[i], 0.0, 0.0)) }
+    let q = quadrant(f, radius)
+
+    let g = Grid.new(h, w, radius)
+    let frow = Fft.new(g.fw)
+    let fcol = Fft.new(g.fh)
+    for c in 0u64..3u64 {
+        planes[c] = convolve(g, frow, fcol, q, c, p_s, planes[c])
+    }
+}
+
+/// The diffusion filter `family` with `values` (the order of the
+/// `*_diffusion.values` params) on an image of `pixel_um` pixels.
+pub fn apply(img: spektra.Image, family: str, values: [f64; 9], pixel_um: f64) -> spektra.Image needs { spektra.Cpu } {
+    let k = Knobs.of(values)
+    if k.strength <= 0.0 || k.spatial_scale <= 0.0 || shape(family) is .None {
+        return spektra.Image { w: img.w, h: img.h, data: img.data.clone() }
+    }
+    let planes: Vec<Vec<f32>> = []
+    for c in 0u64..3u64 { planes.push(spektra.Image.channel(img, c)) }
+    filter_planes(mut planes, img.w, img.h, family, k, pixel_um)
+    spektra.Image.from_channels(img.w, img.h, planes[0], planes[1], planes[2])
+}

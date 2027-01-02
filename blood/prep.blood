@@ -1,0 +1,685 @@
+/// Scene preparation before film exposure (`prep.rs`, and
+/// `stages/filming.rs` `prepare_input`/`prepare_input_from`): exposure,
+/// Highlights (`prep_highlights.blood`) and the recovered Resolve controls,
+/// on scene-linear RGB of the input space. Failures are what Rust returns as
+/// `Err`: `apply` gives the message.
+namespace spektra.prep
+
+const PI32: f32 = 3.14159265358979323846f32
+/// Values one task of a pass over all of them takes.
+priv const SPAN: u64 = 12288
+
+/// `PrepParams`.
+@derive(Copy)
+pub struct Params {
+    exposure_ev: f32 = 0.0f32
+    highlights: f32 = 0.0f32
+    shadows: f32 = 0.0f32
+    contrast: f32 = 0.0f32
+    lift: f32 = 0.0f32
+    gain: f32 = 0.0f32
+    color_boost: f32 = 0.0f32
+    saturation: f32 = 0.0f32
+    midtone_detail: f32 = 0.0f32
+}
+
+/// The nine values in `PrepParams`' order.
+pub fn Params.of(v: [f64]) -> Params {
+    Params {
+        exposure_ev: v[0].to_f32(),
+        highlights: v[1].to_f32(),
+        shadows: v[2].to_f32(),
+        contrast: v[3].to_f32(),
+        lift: v[4].to_f32(),
+        gain: v[5].to_f32(),
+        color_boost: v[6].to_f32(),
+        saturation: v[7].to_f32(),
+        midtone_detail: v[8].to_f32(),
+    }
+}
+
+/// The controls after exposure and Highlights are all zero.
+priv fn Params.no_controls(p: Params) -> bool {
+    p.shadows == 0.0f32 && p.contrast == 0.0f32 && p.lift == 0.0f32 && p.gain == 0.0f32
+        && p.color_boost == 0.0f32 && p.saturation == 0.0f32 && p.midtone_detail == 0.0f32
+}
+
+pub fn Params.is_identity(p: Params) -> bool {
+    p.exposure_ev == 0.0f32 && p.highlights == 0.0f32 && p.no_controls()
+}
+
+/// Only the exposure differs from neutral.
+pub fn Params.is_exposure_only(p: Params) -> bool {
+    p.exposure_ev != 0.0f32 && p.highlights == 0.0f32 && p.no_controls()
+}
+
+priv fn within(v: f32, lo: f32, hi: f32) -> bool { v >= lo && v <= hi }
+
+/// `PrepParams::validate`: the message of the first field out of range.
+pub fn Params.validate(p: Params) -> Option<str> {
+    if !within(p.exposure_ev, -3.0f32, 3.0f32) { return .Some("Invalid Prep exposure_ev; expected a finite value from -3 to 3") }
+    let names: Vec<str> = ["highlights", "shadows", "contrast", "lift", "gain", "color_boost", "saturation", "midtone_detail"]
+    let values: [f32; 8] = [p.highlights, p.shadows, p.contrast, p.lift, p.gain, p.color_boost, p.saturation, p.midtone_detail]
+    for i in 0..8 {
+        let min = if i == 0 { -180.0f32 } else { -100.0f32 }
+        if !within(values[i], min, 100.0f32) {
+            let low: str = if i == 0 { "-180" } else { "-100" }
+            return .Some("Invalid Prep ${names[i]}; expected a finite value from $low to 100")
+        }
+    }
+    .None
+}
+
+/// Exact Rec.709 encoding; negative input follows the linear branch.
+@inline
+priv fn encode709(x: f32) -> f32 needs { spektra.Cpu } {
+    if x <= 0.018f32 { 4.5f32 * x } else { 1.099f32 * spektra.Libm.powf(x, 0.45f32) - 0.099f32 }
+}
+
+@inline
+priv fn decode709(x: f32) -> f32 needs { spektra.Cpu } {
+    if x <= 0.081f32 { x / 4.5f32 } else { spektra.Libm.powf((x + 0.099f32) / 1.099f32, 1.0f32 / 0.45f32) }
+}
+
+@inline
+priv fn luma(r: f32, g: f32, b: f32) -> f32 { r * 0.2126f32 + g * 0.7152f32 + b * 0.0722f32 }
+
+/// Catmull-Rom replacement in a bounded interval of the tone table.
+priv fn smooth_interval(mut lut: [f32], start: u64, step: u64, p0: f32, p1: f32, p2: f32, p3: f32) {
+    let a = std.f32.fma(-0.5f32, p0, 0.5f32 * p2)
+    let b = std.f32.fma(-0.5f32, p3, std.f32.fma(2.0f32, p2, std.f32.fma(-2.5f32, p1, p0)))
+    let c = std.f32.fma(0.5f32, p3, std.f32.fma(-1.5f32, p2, std.f32.fma(-0.5f32, p0, 1.5f32 * p1)))
+    for j in 1..step {
+        let t = j.to_f32() / step.to_f32()
+        lut[start + j] = std.f32.fma(c * t * t, t, std.f32.fma(b * t, t, std.f32.fma(a, t, p1)))
+    }
+}
+
+/// The recovered tone table of 1024 samples.
+pub fn tone_lut(highlights: f32, shadows: f32) -> Vec<f32> needs { spektra.Cpu } {
+    let he = spektra.Libm.exp2f(1.5f32 * (highlights / 100.0f32))
+    let se = spektra.Libm.exp2f(-(shadows / 200.0f32) * 1.5f32)
+    // `0.5f32.powf(se)`, as LLVM compiles it.
+    let denominator = spektra.Libm.exp2f(-se)
+    let lut: Vec<f32> = Vec.with_capacity(1024)
+    let x = 0.0f32
+    let dx: f32 = 1.0f32 / 1023.0f32
+    for _ in 0..1024 {
+        let h = spektra.Libm.powf(1.0f32 - x, he)
+        let s = if x > 0.5f32 { x } else { 0.5f32 * (spektra.Libm.powf(x, se) / denominator) }
+        lut.push(std.f32.fma(s, 1.0f32 - x, x * (1.0f32 - h)))
+        x += dx
+    }
+    let a0 = lut[416]
+    let a1 = lut[480]
+    let a2 = lut[544]
+    let a3 = lut[608]
+    smooth_interval(mut lut[0..1024], 480, 64, a0, a1, a2, a3)
+    let b0 = lut[895]
+    let b1 = lut[959]
+    let b2 = lut[1023]
+    let b3 = lut[1023] + 64.0f32 / 1024.0f32
+    smooth_interval(mut lut[0..1024], 959, 64, b0, b1, b2, b3)
+    lut
+}
+
+/// Linear-filtered, clamp-to-edge texture sample at normalised `x`.
+@inline
+priv fn sample_lut(lut: [f32], x: f32) -> f32 {
+    let coordinate = spektra.prep.libm.clamp(x * 1024.0f32 - 0.5f32, 0.0f32, 1023.0f32)
+    let i = spektra.prep.libm.index_of(coordinate)
+    let j = std.num.min(i + 1, 1023u64)
+    std.f32.fma(lut[j] - lut[i], coordinate - i.to_f32(), lut[i])
+}
+
+@inline
+priv fn tone_sample(lut: [f32], x: f32) -> f32 {
+    if x > 1.0f32 {
+        let y = sample_lut(lut, 1.0f32)
+        y + (y - sample_lut(lut, 0.875f32)) / 0.125f32 * (x - 1.0f32)
+    } else if x < 0.0f32 {
+        let y = sample_lut(lut, 0.0f32)
+        y + (sample_lut(lut, 0.125f32) - y) / 0.125f32 * x
+    } else {
+        sample_lut(lut, x)
+    }
+}
+
+/// Lift and Gain as `out · a + b`.
+@derive(Copy)
+pub struct Affine {
+    a: f32
+    b: f32
+}
+
+pub fn affine(lift_value: f32, gain: f32) -> Affine needs { spektra.Cpu } {
+    let top = 1.0f32 / spektra.prep.libm.fmax(spektra.prep.libm.Lm.exp10f(gain / 100.0f32), std.f32.from_bits(0x3a83_126fu32))
+    let lift = spektra.prep.libm.fmin(2.0f32 * (lift_value / 100.0f32), std.f32.from_bits(0x3f7f_be77u32))
+    let bottom = spektra.prep.libm.fmin(lift / (lift - 1.0f32), top + std.f32.from_bits(0xbba3_d70au32))
+    let span = top - bottom
+    Affine { a: 1.0f32 / span, b: -bottom / span }
+}
+
+/// What the recovered controls read besides the pixel and its base.
+@derive(Copy)
+pub struct Controls {
+    detail: f32
+    /// `c^0.4`'s weight; 0 skips the power.
+    weight: f32
+    /// `1 + saturation / 100`.
+    saturation: f32
+    contrast: f32
+    affine: Affine
+}
+
+pub fn Controls.of(p: Params) -> Controls needs { spektra.Cpu } {
+    let boost = p.color_boost / 100.0f32
+    Controls {
+        detail: p.midtone_detail / 100.0f32,
+        weight: if boost >= 0.0f32 { 0.7f32 * boost } else { boost },
+        saturation: 1.0f32 + p.saturation / 100.0f32,
+        contrast: spektra.Libm.powf(1.5f32, p.contrast / 100.0f32),
+        affine: affine(p.lift, p.gain),
+    }
+}
+
+@inline
+priv fn exponent(v: f32) -> u32 { v.to_bits() & 0x7f80_0000 }
+
+/// `d · gain`; false on a non-finite result.
+priv fn scale_span(gain: f32, mut d: [f32]) -> bool {
+    let top = 0u32
+    for i in 0..d.len() {
+        let v = d[i] * gain
+        d[i] = v
+        top = std.num.max(top, exponent(v))
+    }
+    top != 0x7f80_0000
+}
+
+priv fn finite_span(d: [f32]) -> bool {
+    let top = 0u32
+    for i in 0..d.len() {
+        let e = d[i].to_bits() & 0x7f80_0000
+        top = std.num.max(top, e)
+    }
+    top != 0x7f80_0000
+}
+
+priv fn all_finite(d: [f32]) -> bool needs { spektra.Cpu } {
+    if d.len() == 0 { return true }
+    let parts: Vec<u8> = Vec.filled((d.len() + SPAN - 1) / SPAN, 0u8)
+    std.tasks.par_for_chunks_mut(mut parts, 1) { n, mut p =>
+        let from = n * SPAN
+        p[0] = if finite_span(d[from..std.num.min(from + SPAN, d.len())]) { 1u8 } else { 0u8 }
+    }
+    let ok = true
+    for p in parts { if p == 0u8 { ok = false } }
+    ok
+}
+
+/// The 3×3 matrices between the input space and Rec.709, Bradford-adapted.
+pub struct Bridge {
+    same: bool
+    to709: [f64; 9]
+    from709: [f64; 9]
+}
+
+pub fn Bridge.of(input_color_space: str) -> Bridge {
+    let space = spektra.calib.color.input_space(input_color_space)
+    if space == 0 {
+        let id: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        return Bridge { same: true, to709: id, from709: id }
+    }
+    Bridge { same: false, to709: icc(space, 0), from709: icc(0, space) }
+}
+
+priv fn icc(from: u64, to: u64) -> [f64; 9] {
+    let adapt = spektra.calib.color.bradford(spektra.calib.color.whitepoint_xyz(from), spektra.calib.color.whitepoint_xyz(to))
+    spektra.calib.color.mat_mul(
+        spektra.calib.color.mat_inverse(spektra.calib.color.rgb_to_xyz(to)),
+        spektra.calib.color.mat_mul(adapt, spektra.calib.color.rgb_to_xyz(from)),
+    )
+}
+
+priv fn readings_span(reader: spektra.prep.highlights.Reader, px: [f32], mut out: [f32]) needs { spektra.Cpu } {
+    for i in 0..out.len() { out[i] = reader.reading(px[3 * i], px[3 * i + 1], px[3 * i + 2]) }
+}
+
+/// Encodes linear input pixels to Rec.709, in place of a copy.
+priv fn encode_span(bridge_same: bool, m: [f64; 9], px: [f32], mut out: [f32]) needs { spektra.Cpu } {
+    for i in 0..out.len() / 3 {
+        let r = px[3 * i].to_f64()
+        let g = px[3 * i + 1].to_f64()
+        let b = px[3 * i + 2].to_f64()
+        if !bridge_same {
+            let nr = m[0] * r + m[1] * g + m[2] * b
+            let ng = m[3] * r + m[4] * g + m[5] * b
+            let nb = m[6] * r + m[7] * g + m[8] * b
+            r = nr
+            g = ng
+            b = nb
+        }
+        out[3 * i] = encode709(r.to_f32())
+        out[3 * i + 1] = encode709(g.to_f32())
+        out[3 * i + 2] = encode709(b.to_f32())
+    }
+}
+
+/// Pixels one block of the core works on, a plane per quantity so that the
+/// plain arithmetic vectorises.
+priv const BLOCK: u64 = 64
+
+/// The recovered core on a row of Rec.709-encoded pixels and their guided
+/// bases, decoded and back in the input space. False on a non-finite result.
+priv fn core_row(s: Controls, lut: [f32], same: bool, m: [f64; 9], enc: [f32], base0: [f32], mut out: [f32]) -> bool needs { spektra.Cpu } {
+    let k866: f32 = 0.433012701892219f32
+    let k: f32 = 1.154700538379252f32
+    let y: [f32; 64] = [0.0f32; 64]
+    let c: [f32; 64] = [0.0f32; 64]
+    let u: [f32; 64] = [0.0f32; 64]
+    let v: [f32; 64] = [0.0f32; 64]
+    let base: [f32; 64] = [0.0f32; 64]
+    let detail: [f32; 64] = [0.0f32; 64]
+    let turn: [f32; 64] = [0.0f32; 64]
+    let mapped: [f32; 64] = [0.0f32; 64]
+    let o0: [f32; 64] = [0.0f32; 64]
+    let o1: [f32; 64] = [0.0f32; 64]
+    let o2: [f32; 64] = [0.0f32; 64]
+    let top = 0u32
+    let from: u64 = 0
+    while from < base0.len() {
+        let n = std.num.min(BLOCK, base0.len() - from)
+        let px = enc[from * 3..(from + n) * 3]
+        let b0 = base0[from..from + n]
+        for i in 0..n {
+            let r = px[3 * i] * 0.5f32
+            let g = px[3 * i + 1] * 0.5f32
+            let b = px[3 * i + 2] * 0.5f32
+            let l = luma(r, g, b)
+            let uu = r * 0.5f32 - g * 0.25f32 - b * 0.25f32
+            let vv = g * k866 - b * k866
+            y[i] = l
+            u[i] = uu
+            v[i] = vv
+            c[i] = std.f32.sqrt(uu * uu + vv * vv)
+            base[i] = b0[i] * 0.5f32
+            detail[i] = l - base[i]
+        }
+        for i in 0..n {
+            let hue = spektra.prep.libm.Lm.atan2f(v[i], u[i]) / (2.0f32 * PI32)
+            if hue < 0.0f32 { hue += 1.0f32 }
+            turn[i] = hue * 2.0f32 * PI32
+        }
+        for i in 0..n { mapped[i] = tone_sample(lut, base[i]) }
+        for i in 0..n {
+            let ratio = if std.f32.abs(base[i]) > 0.00001f32 { spektra.prep.libm.clamp(mapped[i] / base[i], 1.0f32, 4.0f32) } else { 1.0f32 }
+            let l = mapped[i] + ratio * detail[i]
+            c[i] *= ratio
+            y[i] = l + detail[i] * s.detail * spektra.prep.libm.fmax(l * (1.0f32 - l), 0.0f32) * 4.0f32
+        }
+        if s.weight != 0.0f32 {
+            for i in 0..n {
+                c[i] = spektra.prep.libm.fmax(c[i] + spektra.Libm.powf(c[i], 0.4f32) * s.weight * 0.25f32, 0.0f32)
+            }
+        }
+        for i in 0..n { c[i] = spektra.prep.libm.fmax(c[i] * s.saturation, 0.0f32) }
+        for i in 0..n {
+            let l = y[i]
+            let r = l
+            let g = l
+            let b = l
+            if c[i] > 0.0f32 {
+                let t = spektra.prep.libm.Lm.sincosf(turn[i])
+                let a = c[i] * t.cos
+                let bb = c[i] * t.sin
+                r = l + a * 4.0f32 / 3.0f32
+                g = l - a * 2.0f32 / 3.0f32 + bb * k
+                b = l - a * 2.0f32 / 3.0f32 - bb * k
+                let correction = l - luma(r, g, b)
+                r += correction
+                g += correction
+                b += correction
+            }
+            o0[i] = r
+            o1[i] = g
+            o2[i] = b
+        }
+        for i in 0..n {
+            o0[i] = ((2.0f32 * o0[i] - 0.5f32) * s.contrast + 0.5f32) * s.affine.a + s.affine.b
+            o1[i] = ((2.0f32 * o1[i] - 0.5f32) * s.contrast + 0.5f32) * s.affine.a + s.affine.b
+            o2[i] = ((2.0f32 * o2[i] - 0.5f32) * s.contrast + 0.5f32) * s.affine.a + s.affine.b
+        }
+        for i in 0..n {
+            o0[i] = decode709(o0[i])
+            o1[i] = decode709(o1[i])
+            o2[i] = decode709(o2[i])
+        }
+        if !same {
+            for i in 0..n {
+                let r = o0[i].to_f64()
+                let g = o1[i].to_f64()
+                let b = o2[i].to_f64()
+                o0[i] = (m[0] * r + m[1] * g + m[2] * b).to_f32()
+                o1[i] = (m[3] * r + m[4] * g + m[5] * b).to_f32()
+                o2[i] = (m[6] * r + m[7] * g + m[8] * b).to_f32()
+            }
+        }
+        for i in 0..n {
+            let at = (from + i) * 3
+            out[at] = o0[i]
+            out[at + 1] = o1[i]
+            out[at + 2] = o2[i]
+            top = std.num.max(top, std.num.max(exponent(o0[i]), std.num.max(exponent(o1[i]), exponent(o2[i]))))
+        }
+        from += n
+    }
+    top != 0x7f80_0000
+}
+
+/// `apply_linear`: Prep on linear pixels of `input_color_space`, in place.
+/// `.Some(message)` where Rust returns `Err`.
+pub fn apply(mut img: spektra.Image, params: Params, input_color_space: str) -> Option<str> needs { spektra.Cpu } {
+    if params.validate() is .Some(e) { return .Some(e) }
+    if params.is_identity() { return .None }
+    let w = img.w
+    let h = img.h
+    if w == 0 || h == 0 || img.data.len() != w * h * 3 { return .Some("Invalid Prep image dimensions") }
+    let n = w * h
+    if params.exposure_ev != 0.0f32 {
+        let gain = spektra.calib.libm.Am.exp2(params.exposure_ev.to_f64()).to_f32()
+        let bad = std.sync.Atomic.new(false)
+        std.tasks.par_for_chunks_mut(mut img.data, SPAN) { _, mut d =>
+            if !scale_span(gain, mut d) { bad.store(true, .Relaxed) }
+        }
+        if bad.load(.Relaxed) { return .Some("Prep exposure produced a non-finite result") }
+    }
+    let bridge = Bridge.of(input_color_space)
+    let same = bridge.same
+    let to709 = bridge.to709
+    let from709 = bridge.from709
+    if spektra.prep.highlights.Shoulder.of(params.highlights) is .Some(shoulder) {
+        let reader = spektra.prep.highlights.Reader { to709, same }
+        let readings: Vec<f32> = Vec.filled(n, 0.0f32)
+        {
+            let src: [f32] = img.data
+            std.tasks.par_for_chunks_mut(mut readings, SPAN) { k, mut out =>
+                readings_span(reader, src[k * SPAN * 3..k * SPAN * 3 + out.len() * 3], mut out)
+            }
+        }
+        let cells = spektra.prep.highlights.gather(readings, w, h)
+        let found = spektra.prep.highlights.guide(move cells, w, h, shoulder)
+        if found is .Some(guide) {
+            guide.apply(readings, mut img.data, w)
+        } else {
+            return .Some("Non-finite Highlights guide input")
+        }
+        if !all_finite(img.data) { return .Some("Prep Highlights produced a non-finite result") }
+    }
+    if params.no_controls() { return .None }
+    let encoded: Vec<f32> = Vec.filled(n * 3, 0.0f32)
+    {
+        let src: [f32] = img.data
+        std.tasks.par_for_chunks_mut(mut encoded, SPAN) { k, mut out =>
+            encode_span(same, to709, src[k * SPAN..k * SPAN + out.len()], mut out)
+        }
+    }
+    let luminance: Vec<f32> = Vec.filled(n, 0.0f32)
+    let enc: [f32] = encoded
+    std.tasks.par_for_chunks_mut(mut luminance, SPAN) { k, mut out =>
+        for i in 0..out.len() {
+            let at = (k * SPAN + i) * 3
+            out[i] = luma(enc[at], enc[at + 1], enc[at + 2])
+        }
+    }
+    let found = spektra.prep.guided.prepare(luminance, w, h)
+    let s = Controls.of(params)
+    // The tone table reads Highlights as 0: they're done above.
+    let lut = tone_lut(0.0f32, params.shadows)
+    if found is .Some(base) {
+        if !finish(mut img, s, lut, same, from709, enc, luminance, base) {
+            return .Some("Prep adjustments produced a non-finite result")
+        }
+    } else {
+        return .Some("Non-finite RAW guided-base input")
+    }
+    .None
+}
+
+/// Rows one task of the last pass takes.
+priv const ROWS: u64 = 8
+
+priv fn finish(mut img: spektra.Image, s: Controls, lut: [f32], same: bool, from709: [f64; 9], enc: [f32], luminance: [f32], base: spektra.prep.guided.Base) -> bool needs { spektra.Cpu } {
+    let w = img.w
+    let bad = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut(mut img.data, w * 3 * ROWS) { band, mut rows =>
+        let line: Vec<f32> = Vec.filled(w, 0.0f32)
+        let cache = base.cache()
+        for j in 0..rows.len() / (w * 3) {
+            let y = band * ROWS + j
+            base.row(y, luminance[y * w..(y + 1) * w], mut cache, mut line)
+            if !core_row(s, lut, same, from709, enc[y * w * 3..(y + 1) * w * 3], line, mut rows[j * w * 3..(j + 1) * w * 3]) {
+                bad.store(true, .Relaxed)
+            }
+        }
+    }
+    !bad.load(.Relaxed)
+}
+
+/// The input decoding and the two exposures of `prepare_input_from`, after
+/// its white-balance matrix if there is one.
+priv fn expose_span(s: spektra.upsample.Scales, matrix: bool, m: [f64; 9], mut px: [f32]) needs { spektra.Cpu } {
+    for i in 0..px.len() / 3 {
+        let r = px[3 * i]
+        let g = px[3 * i + 1]
+        let b = px[3 * i + 2]
+        if matrix {
+            let x = r.to_f64()
+            let y = g.to_f64()
+            let z = b.to_f64()
+            r = (m[0] * x + m[1] * y + m[2] * z).to_f32()
+            g = (m[3] * x + m[4] * y + m[5] * z).to_f32()
+            b = (m[6] * x + m[7] * y + m[8] * z).to_f32()
+        }
+        px[3 * i] = exposed(s, r)
+        px[3 * i + 1] = exposed(s, g)
+        px[3 * i + 2] = exposed(s, b)
+    }
+}
+
+@inline
+priv fn exposed(s: spektra.upsample.Scales, v: f32) -> f32 needs { spektra.Cpu } {
+    let x = v
+    if s.decode { x = spektra.upsample.Cctf.decode(s.cctf, x.to_f64()).to_f32() }
+    if s.meter { x *= s.scale }
+    x * s.comp
+}
+
+/// `apply_wb_image`: the white-balance matrix on every pixel, `f64` to `f32`.
+pub fn white_balance(mut img: spektra.Image, m: [f64; 9]) needs { spektra.Cpu } {
+    std.tasks.par_for_chunks_mut(mut img.data, SPAN) { _, mut px =>
+        for i in 0..px.len() / 3 {
+            let x = px[3 * i].to_f64()
+            let y = px[3 * i + 1].to_f64()
+            let z = px[3 * i + 2].to_f64()
+            px[3 * i] = (m[0] * x + m[1] * y + m[2] * z).to_f32()
+            px[3 * i + 1] = (m[3] * x + m[4] * y + m[5] * z).to_f32()
+            px[3 * i + 2] = (m[6] * x + m[7] * y + m[8] * z).to_f32()
+        }
+    }
+}
+
+/// `prepare_input_from`: the optional white-balance matrix, input decoding and
+/// both exposures of `s`, then Prep. `.Some(message)` where Rust returns `Err`.
+pub fn prepare_input(mut img: spektra.Image, s: spektra.upsample.Scales, matrix: Option<[f64; 9]>, params: Params, input_color_space: str) -> Option<str> needs { spektra.Cpu } {
+    let m: [f64; 9] = matrix ?? [0.0; 9]
+    let with = matrix.is_some()
+    std.tasks.par_for_chunks_mut(mut img.data, SPAN) { _, mut px => expose_span(s, with, m, mut px) }
+    apply(mut img, params, input_color_space)
+}
+
+// `TiledPrep`: Prep of one tile at a time, with the guides of the whole frame.
+
+/// The Recovered controls' guide and tone table.
+pub struct Recovered {
+    base: spektra.prep.guided.Base
+    s: Controls
+    lut: Vec<f32>
+}
+
+pub struct Tiled {
+    s: spektra.upsample.Scales
+    gain: Option<f32>
+    shoulder: Option<spektra.prep.highlights.Guide>
+    reader: spektra.prep.highlights.Reader
+    recovered: Option<Recovered>
+    bridge: Bridge
+}
+
+/// Input decoding, the metered and camera exposures and Prep's own, one
+/// row's pixels in place. False on a non-finite value.
+priv fn tile_expose(s: spektra.upsample.Scales, gain: Option<f32>, mut px: [f32]) -> bool needs { spektra.Cpu } {
+    let ok = true
+    for i in 0..px.len() {
+        let v = exposed(s, px[i])
+        if gain is .Some(g) { v *= g }
+        if !spektra.prep.libm.finite(v) { ok = false }
+        px[i] = v
+    }
+    ok
+}
+
+priv fn luma_row(reader: spektra.prep.highlights.Reader, shoulder: Option<spektra.prep.highlights.Guide>, same: bool, m: [f64; 9], y: u64, mut px: [f32], mut readings: [f32], mut out: [f32]) -> bool needs { spektra.Cpu } {
+    let ok = true
+    if shoulder is .Some(guide) {
+        readings_span(reader, px, mut readings)
+        guide.apply_row(0, y, readings, mut px)
+        for i in 0..px.len() { if !spektra.prep.libm.finite(px[i]) { ok = false } }
+    }
+    for i in 0..out.len() {
+        let r = px[3 * i].to_f64()
+        let g = px[3 * i + 1].to_f64()
+        let b = px[3 * i + 2].to_f64()
+        if !same {
+            let nr = m[0] * r + m[1] * g + m[2] * b
+            let ng = m[3] * r + m[4] * g + m[5] * b
+            let nb = m[6] * r + m[7] * g + m[8] * b
+            r = nr
+            g = ng
+            b = nb
+        }
+        out[i] = luma(encode709(r.to_f32()), encode709(g.to_f32()), encode709(b.to_f32()))
+    }
+    ok
+}
+
+/// `TiledPrep::build` on the whole frame. `s` decodes the input and applies the
+/// metered and the camera exposure; the error is Rust's.
+pub fn Tiled.build(img: spektra.Image, params: Params, input_color_space: str, s: spektra.upsample.Scales) -> (Option<Tiled>, str) needs { spektra.Cpu } {
+    if params.validate() is .Some(e) { return (.None, e) }
+    let w = img.w
+    let h = img.h
+    let bridge = Bridge.of(input_color_space)
+    let same = bridge.same
+    let to709 = bridge.to709
+    let gain: Option<f32> = if params.exposure_ev != 0.0f32 {
+        .Some(spektra.calib.libm.Am.exp2(params.exposure_ev.to_f64()).to_f32())
+    } else {
+        .None
+    }
+    let reader = spektra.prep.highlights.Reader { to709, same }
+    let shoulder = spektra.prep.highlights.Shoulder.of(params.highlights)
+    let controls = Params {
+        exposure_ev: 0.0f32,
+        highlights: 0.0f32,
+        shadows: params.shadows,
+        contrast: params.contrast,
+        lift: params.lift,
+        gain: params.gain,
+        color_boost: params.color_boost,
+        saturation: params.saturation,
+        midtone_detail: params.midtone_detail,
+    }
+    let recover = !controls.no_controls()
+    let guide: Option<spektra.prep.highlights.Guide> = .None
+    let base: Option<spektra.prep.guided.Base> = .None
+    if shoulder.is_some() || recover {
+        let exposed_frame = img.data.clone()
+        let bad = std.sync.Atomic.new(false)
+        std.tasks.par_for_chunks_mut(mut exposed_frame, SPAN * 3) { _, mut d =>
+            if !tile_expose(s, gain, mut d) { bad.store(true, .Relaxed) }
+        }
+        if bad.load(.Relaxed) { return (.None, "Prep exposure produced a non-finite result") }
+        if shoulder is .Some(sh) {
+            let readings: Vec<f32> = Vec.filled(w * h, 0.0f32)
+            {
+                let src: [f32] = exposed_frame
+                std.tasks.par_for_chunks_mut(mut readings, SPAN) { k, mut out =>
+                    readings_span(reader, src[k * SPAN * 3..k * SPAN * 3 + out.len() * 3], mut out)
+                }
+            }
+            let cells = spektra.prep.highlights.gather(readings, w, h)
+            let found = spektra.prep.highlights.guide(move cells, w, h, sh)
+            if found is .None { return (.None, "Non-finite Highlights guide input") }
+            guide = found
+        }
+        if recover {
+            let luminance: Vec<f32> = Vec.filled(w * h, 0.0f32)
+            for y in 0..h {
+                let readings: Vec<f32> = Vec.filled(w, 0.0f32)
+                if !luma_row(reader, guide, same, to709, y, mut exposed_frame[y * w * 3..(y + 1) * w * 3], mut readings, mut luminance[y * w..(y + 1) * w]) {
+                    return (.None, "Prep Highlights produced a non-finite result")
+                }
+            }
+            let sched = spektra.prep.guided.schedule(w, h)
+            let xs = spektra.prep.guided.axis(w, sched.lw)
+            let ys = spektra.prep.guided.axis(h, sched.lh)
+            let small: Vec<f32> = Vec.filled(sched.lw * sched.lh, 0.0f32)
+            {
+                let luma_in: [f32] = luminance
+                let xs_in: [spektra.prep.guided.Axis] = xs
+                let ys_in: [spektra.prep.guided.Axis] = ys
+                std.tasks.par_for_chunks_mut(mut small, sched.lw) { y, mut out =>
+                    for x in 0..out.len() { out[x] = spektra.prep.guided.bilinear(luma_in, w, xs_in[x], ys_in[y]) }
+                }
+            }
+            if !spektra.prep.guided.check_finite(small) { return (.None, "Non-finite RAW guided-base input") }
+            base = .Some(spektra.prep.guided.from_small(small, w, h))
+        }
+    }
+    let recovered: Option<Recovered> = match move base {
+        // The tone table reads Highlights as 0: they're done above.
+        .Some(b) => .Some(Recovered { base: b, s: Controls.of(controls), lut: tone_lut(0.0f32, controls.shadows) }),
+        .None => .None,
+    }
+    (.Some(Tiled { s, gain, shoulder: guide, reader, recovered, bridge }), "")
+}
+
+priv fn tile_row(t: Tiled, x0: u64, y: u64, mut px: [f32]) -> bool needs { spektra.Cpu } {
+    if !tile_expose(t.s, t.gain, mut px) { return false }
+    let n = px.len() / 3
+    if t.shoulder is .Some(guide) {
+        let readings: Vec<f32> = Vec.filled(n, 0.0f32)
+        readings_span(t.reader, px, mut readings)
+        guide.apply_row(x0, y, readings, mut px)
+    }
+    if t.recovered is .Some(r) {
+        let enc: Vec<f32> = Vec.filled(n * 3, 0.0f32)
+        encode_span(t.bridge.same, t.bridge.to709, px, mut enc)
+        let line: Vec<f32> = Vec.filled(n, 0.0f32)
+        for i in 0..n { line[i] = r.base.eval(x0 + i, y, luma(enc[3 * i], enc[3 * i + 1], enc[3 * i + 2])) }
+        return core_row(r.s, r.lut, t.bridge.same, t.bridge.from709, enc, line, mut px)
+    }
+    finite_span(px)
+}
+
+/// Prep on a tile whose origin in the frame is `(ox, oy)`. False where Rust
+/// returns an error.
+pub fn Tiled.apply_tile(t: Tiled, mut tile: spektra.Image, ox: u64, oy: u64) -> bool needs { spektra.Cpu } {
+    let w = tile.w
+    let bad = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut(mut tile.data, w * 3) { ly, mut row =>
+        if !tile_row(t, ox, oy + ly, mut row) { bad.store(true, .Relaxed) }
+    }
+    !bad.load(.Relaxed)
+}

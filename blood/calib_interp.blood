@@ -1,0 +1,83 @@
+/// `interp.rs`: numpy's `interp`, search and all.
+namespace spektra.calib.interp
+
+priv fn search(key: f64, arr: [f64], guess0: i64) -> i64 {
+    let len = arr.len().to_i64()
+    if key > arr[(len - 1).to_u64()] { return len }
+    if key < arr[0] { return -1 }
+    if len <= 4 {
+        let i: i64 = 1
+        loop () {
+            if !(i < len && key >= arr[i.to_u64()]) { break }
+            i += 1
+            continue()
+        }
+        return i - 1
+    }
+    let guess = std.num.max(std.num.min(guess0, len - 3), 1)
+    let imin: i64 = 0
+    let imax: i64 = len
+    if key < arr[guess.to_u64()] {
+        if key < arr[(guess - 1).to_u64()] {
+            imax = guess - 1
+            if guess > 8 && key >= arr[(guess - 8).to_u64()] { imin = guess - 8 }
+        } else {
+            return guess - 1
+        }
+    } else if key < arr[(guess + 1).to_u64()] {
+        return guess
+    } else if key < arr[(guess + 2).to_u64()] {
+        return guess + 1
+    } else {
+        imin = guess + 2
+        if guess < len - 8 - 1 && key < arr[(guess + 8).to_u64()] { imax = guess + 8 }
+    }
+    loop () {
+        if !(imin < imax) { break }
+        let imid = imin + ((imax - imin) >> 1)
+        if key >= arr[imid.to_u64()] { imin = imid + 1 } else { imax = imid }
+        continue()
+    }
+    imin - 1
+}
+
+pub fn np_interp(x: [f64], xp: [f64], fp: [f64]) -> Vec<f64> {
+    assert xp.len() == fp.len() && xp.len() > 0
+    let n = xp.len()
+    let out: Vec<f64> = Vec.with_capacity(x.len())
+    if n == 1 {
+        for i in 0..x.len() { out.push(if std.f64.is_nan(x[i]) { x[i] } else { fp[0] }) }
+        return out
+    }
+    let j: i64 = 0
+    for i in 0..x.len() {
+        let xv = x[i]
+        if std.f64.is_nan(xv) {
+            out.push(xv)
+            continue
+        }
+        j = search(xv, xp, j)
+        if j == -1 {
+            out.push(fp[0])
+            continue
+        }
+        let ju = j.to_u64()
+        if ju == n {
+            out.push(fp[n - 1])
+            continue
+        }
+        if ju == n - 1 || xp[ju] == xv {
+            out.push(fp[ju])
+            continue
+        }
+        // Rust precomputes this when `n <= x.len()`; the same value either way.
+        let slope = (fp[ju + 1] - fp[ju]) / (xp[ju + 1] - xp[ju])
+        let v = slope * (xv - xp[ju]) + fp[ju]
+        if std.f64.is_nan(v) {
+            v = slope * (xv - xp[ju + 1]) + fp[ju + 1]
+            if std.f64.is_nan(v) && fp[ju] == fp[ju + 1] { v = fp[ju] }
+        }
+        out.push(v)
+    }
+    out
+}

@@ -1,0 +1,537 @@
+/// The lab scanner: its settings and the looks they resolve to
+/// (`params.rs` `LabScanParams`, `lab_scan/look.rs`).
+namespace spektra.lab
+
+/// Apple's `tanh`, which Rust's `f64::tanh` calls.
+pub shareable extern service Tanh {
+    fn tanh(x: f64) -> f64 = "tanh"
+}
+
+pub const MIDGRAY: f64 = 0.18
+pub const LOG10_2: f64 = 0.30102999566398119521373889472449303
+
+/// Which film the scanner sees.
+@derive(Copy)
+pub struct Kind {
+    bw: bool
+    /// Slides and B&W reversal film.
+    positive: bool
+}
+
+pub struct Tuning {
+    gamma: Option<f32> = .None
+    white: Option<f32> = .None
+    black: Option<f32> = .None
+    shoulder: Option<f32> = .None
+    toe: Option<f32> = .None
+    saturation: Option<f32> = .None
+    sat_damping: Option<f32> = .None
+    skin_protect: Option<f32> = .None
+    blue_protect: Option<f32> = .None
+    shadow_desat: Option<f32> = .None
+    highlight_desat: Option<f32> = .None
+    sat_in_film: Option<bool> = .None
+    shadow_tint: Option<[f32; 3]> = .None
+    midtone_tint: Option<[f32; 3]> = .None
+    highlight_tint: Option<[f32; 3]> = .None
+}
+
+pub struct Settings {
+    active: bool = false
+    /// "frontier", "noritsu" or "neutral".
+    scanner: str = "frontier"
+    key_c: f32 = 0.0f32
+    key_m: f32 = 0.0f32
+    key_y: f32 = 0.0f32
+    key_d: f32 = 0.0f32
+    contrast: f32 = 0.0f32
+    midtone_contrast: f32 = 0.0f32
+    highlights: f32 = 0.0f32
+    shadows: f32 = 0.0f32
+    hypertone: Option<f32> = .None
+    /// "off", "density" or "color".
+    auto: str = "off"
+    tuning: Tuning = Tuning {}
+}
+
+/// `ScannerLook`: the scanner preset with the operator's adjustments.
+@derive(Copy)
+pub struct Look {
+    gamma: f64
+    midtone_contrast: f64
+    white: f64
+    black: f64
+    p_s: f64
+    p_t: f64
+    matrix: [f64; 9]
+    shadow_tint: [f64; 3]
+    midtone_tint: [f64; 3]
+    highlight_tint: [f64; 3]
+    bw_tint: [f64; 3]
+    subtractive_sat: f64
+    sat_damping: f64
+    skin_protect: f64
+    blue_protect: f64
+    shadow_desat: f64
+    highlight_desat: f64
+    sat_in_film: bool
+    /// The Frontier 350 colour table after the tone curve.
+    frontier_lut: bool
+    is_bw: bool
+    hypertone: f64
+}
+
+priv const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+priv fn normalize_rows(m: [f64; 9]) -> [f64; 9] {
+    let out = m
+    for r in 0..3 {
+        let s = m[3 * r] + m[3 * r + 1] + m[3 * r + 2]
+        if std.f64.abs(s) > 1e-9 {
+            for c in 0..3 { out[3 * r + c] = m[3 * r + c] / s }
+        }
+    }
+    out
+}
+
+/// A look with everything that bends colour switched off.
+priv fn plain(gamma: f64, white: f64, black: f64, p_s: f64, p_t: f64) -> Look {
+    Look {
+        gamma, midtone_contrast: 0.0, white, black, p_s, p_t,
+        matrix: IDENTITY,
+        shadow_tint: [0.0, 0.0, 0.0],
+        midtone_tint: [0.0, 0.0, 0.0],
+        highlight_tint: [0.0, 0.0, 0.0],
+        bw_tint: [0.0, 0.0, 0.0],
+        subtractive_sat: 1.0,
+        sat_damping: 0.0,
+        skin_protect: 0.0,
+        blue_protect: 0.0,
+        shadow_desat: 0.0,
+        highlight_desat: 0.0,
+        sat_in_film: false,
+        frontier_lut: false,
+        is_bw: false,
+        hypertone: 0.0,
+    }
+}
+
+/// `ScannerLook::base`.
+pub fn Look.base(scanner: str, kind: Kind) -> Look {
+    if kind.bw {
+        let l = match scanner {
+            "neutral" => plain(1.30, 0.985, 0.0020, 2.2, 2.2),
+            "noritsu" => {
+                let l = plain(1.20, 0.99, 0.0045, 2.5, 1.5)
+                l.midtone_contrast = 0.03
+                l.hypertone = 0.15
+                l
+            },
+            _ => {
+                let l = plain(1.44, 0.97, 0.0010, 1.6, 3.0)
+                l.midtone_contrast = 0.10
+                l.bw_tint = [-0.01, -0.005, 0.015]
+                l.hypertone = 0.30
+                l
+            },
+        }
+        if kind.positive {
+            l.gamma = 1.0
+            l.midtone_contrast = 0.0
+            l.hypertone = 0.0
+        }
+        l.is_bw = true
+        return l
+    }
+    if kind.positive {
+        return match scanner {
+            "neutral" => plain(1.0, 0.995, 0.001, 3.0, 3.0),
+            "noritsu" => {
+                let l = plain(0.98, 0.995, 0.002, 2.8, 2.2)
+                l.hypertone = 0.05
+                l
+            },
+            _ => {
+                let l = plain(1.06, 0.985, 0.0015, 2.2, 2.8)
+                l.matrix = normalize_rows([1.03, -0.02, -0.01, -0.01, 1.03, -0.02, -0.01, -0.02, 1.03])
+                l.shadow_tint = [-0.015, 0.0, 0.015]
+                l.highlight_tint = [0.01, 0.0, -0.01]
+                l.sat_damping = 0.25
+                l.skin_protect = 0.40
+                l.blue_protect = 0.30
+                l.shadow_desat = 0.10
+                l.highlight_desat = 0.08
+                l.hypertone = 0.15
+                l
+            },
+        }
+    }
+    match scanner {
+        "neutral" => {
+            let l = plain(1.32, 0.98, 0.0020, 2.2, 2.2)
+            l.matrix = normalize_rows([1.05, -0.04, -0.01, -0.03, 1.05, -0.02, -0.01, -0.04, 1.05])
+            l
+        },
+        "noritsu" => {
+            let l = plain(1.24, 0.99, 0.0045, 2.6, 1.45)
+            l.midtone_contrast = 0.04
+            l.matrix = normalize_rows([1.05, -0.04, -0.01, -0.02, 1.03, -0.01, 0.00, -0.04, 1.04])
+            l.shadow_tint = [0.04, 0.01, -0.05]
+            l.highlight_tint = [-0.015, 0.0, 0.015]
+            l.subtractive_sat = 1.10
+            l.sat_damping = 0.35
+            l.skin_protect = 0.65
+            l.blue_protect = 0.35
+            l.shadow_desat = 0.15
+            l.highlight_desat = 0.10
+            l.hypertone = 0.15
+            l
+        },
+        _ => {
+            let l = plain(1.40, 0.988, 0.0030, 1.45, 3.4)
+            l.midtone_contrast = 0.08
+            l.sat_damping = 0.45
+            l.skin_protect = 0.55
+            l.blue_protect = 0.45
+            l.sat_in_film = true
+            l.frontier_lut = true
+            l.hypertone = 0.35
+            l
+        },
+    }
+}
+
+priv fn tuned(v: Option<f32>, into: f64, lo: f64, hi: f64) -> f64 {
+    if v is .Some(x) { return spektra.calib.libm.clamp(x.to_f64(), lo, hi) }
+    into
+}
+
+priv fn tint(v: Option<[f32; 3]>, into: [f64; 3]) -> [f64; 3] {
+    if v is .Some(t) {
+        let out: [f64; 3] = [0.0, 0.0, 0.0]
+        for c in 0..3 { out[c] = spektra.calib.libm.clamp(t[c].to_f64(), -0.3, 0.3) }
+        return out
+    }
+    into
+}
+
+/// `ScannerLook::resolve`.
+pub fn Look.resolve(s: Settings, kind: Kind) -> Look needs { spektra.Libm } {
+    let look = Look.base(s.scanner, kind)
+    let t = s.tuning
+    look.gamma = tuned(t.gamma, look.gamma, 0.4, 2.8)
+    look.white = tuned(t.white, look.white, 0.5, 0.999)
+    look.black = tuned(t.black, look.black, 0.0002, 0.08)
+    look.p_s = tuned(t.shoulder, look.p_s, 0.6, 8.0)
+    look.p_t = tuned(t.toe, look.p_t, 0.6, 8.0)
+    if !kind.bw {
+        look.subtractive_sat = tuned(t.saturation, look.subtractive_sat, 0.0, 2.0)
+        look.sat_damping = tuned(t.sat_damping, look.sat_damping, 0.0, 1.0)
+        look.skin_protect = tuned(t.skin_protect, look.skin_protect, 0.0, 1.0)
+        look.blue_protect = tuned(t.blue_protect, look.blue_protect, 0.0, 1.0)
+        look.shadow_desat = tuned(t.shadow_desat, look.shadow_desat, 0.0, 1.0)
+        look.highlight_desat = tuned(t.highlight_desat, look.highlight_desat, 0.0, 1.0)
+        if t.sat_in_film is .Some(v) { look.sat_in_film = v }
+        look.shadow_tint = tint(t.shadow_tint, look.shadow_tint)
+        look.midtone_tint = tint(t.midtone_tint, look.midtone_tint)
+        look.highlight_tint = tint(t.highlight_tint, look.highlight_tint)
+    }
+    look.gamma = spektra.calib.libm.clamp(look.gamma * spektra.Libm.pow(1.08, s.contrast.to_f64()), 0.3, 3.5)
+    look.midtone_contrast = spektra.calib.libm.clamp(look.midtone_contrast + s.midtone_contrast.to_f64() * 0.06, -0.45, 0.45)
+    look.p_s = spektra.calib.libm.clamp(look.p_s * spektra.Libm.pow(1.25, s.highlights.to_f64()), 0.5, 10.0)
+    look.p_t = spektra.calib.libm.clamp(look.p_t * spektra.Libm.pow(1.25, s.shadows.to_f64()), 0.5, 10.0)
+    if s.hypertone is .Some(h) { look.hypertone = spektra.calib.libm.clamp(h.to_f64(), 0.0, 1.0) }
+    look
+}
+
+@inline
+priv fn smoothstep(lo: f64, hi: f64, x: f64) -> f64 {
+    let t = spektra.calib.libm.clamp((x - lo) / (hi - lo), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+priv fn hue_distance(hue: f64, target: f64) -> f64 {
+    let d = std.f64.rem_euclid(hue - target, 360.0)
+    if d > 180.0 { 360.0 - d } else { d }
+}
+
+/// The weights of the skin and blue protection (`protection_weights`).
+priv struct Protect {
+    skin: f64
+    blue: f64
+}
+
+priv fn protection(r: f64, g: f64, b: f64) -> Protect needs { spektra.Libm } {
+    let l0 = spektra.Libm.cbrt(0.4121764592 * r + 0.5362739743 * g + 0.0514403723 * b)
+    let l1 = spektra.Libm.cbrt(0.2119091996 * r + 0.6807178710 * g + 0.1073998439 * b)
+    let l2 = spektra.Libm.cbrt(0.0883448141 * r + 0.2818539631 * g + 0.6302808688 * b)
+    let l = 0.2104542553 * l0 + 0.7936177850 * l1 + -0.0040720468 * l2
+    let oa = 1.9779984951 * l0 + -2.4285922050 * l1 + 0.4505937099 * l2
+    let ob = 0.0259040371 * l0 + 0.7827717662 * l1 + -0.8086757660 * l2
+    let chroma = spektra.Libm.hypot(oa, ob)
+    if chroma <= 1e-6 { return Protect { skin: 0.0, blue: 0.0 } }
+    let hue = std.f64.rem_euclid(spektra.Libm.atan2(ob, oa) * (180.0 / spektra.calib.libm.PI), 360.0)
+    let noise = smoothstep(0.004, 0.015, chroma)
+    let q = hue_distance(hue, 50.0) / 20.0
+    let skin_hue = spektra.Libm.exp(-0.5 * (q * q))
+    let skin_chroma = noise * (1.0 - smoothstep(0.095, 0.155, chroma))
+    let skin_luma = smoothstep(0.10, 0.25, l) * (1.0 - smoothstep(0.85, 0.98, l))
+    let blue_hue = 1.0 - smoothstep(40.0, 65.0, hue_distance(hue, 245.0))
+    Protect { skin: skin_hue * skin_chroma * skin_luma, blue: blue_hue * noise }
+}
+
+pub fn Look.s_white(k: Look) -> f64 needs { spektra.Libm } {
+    spektra.calib.libm.fmax(spektra.Libm.log2(k.white / MIDGRAY), 0.25)
+}
+
+pub fn Look.s_black(k: Look) -> f64 needs { spektra.Libm } {
+    spektra.calib.libm.fmax(spektra.Libm.log2(MIDGRAY / k.black), 0.5)
+}
+
+/// The tone curve's constants, computed once a render.
+@derive(Copy)
+pub struct Curve {
+    s_white: f64
+    s_black: f64
+    /// `1 / p_s`, `1 / p_t`.
+    inv_s: f64
+    inv_t: f64
+    /// `-log2` of the white ceiling and the black floor.
+    d_white: f64
+    d_black: f64
+}
+
+pub fn Look.curve(k: Look) -> Curve needs { spektra.Libm } {
+    Curve {
+        s_white: k.s_white(),
+        s_black: k.s_black(),
+        inv_s: 1.0 / k.p_s,
+        inv_t: 1.0 / k.p_t,
+        d_white: -spektra.Libm.log2(spektra.calib.libm.fmax(k.white, 1e-6)),
+        d_black: -spektra.Libm.log2(spektra.calib.libm.fmax(k.black, 1e-6)),
+    }
+}
+
+@inline
+priv fn soft_clip(k: Look, cv: Curve, x: f64) -> f64 needs { spektra.Libm } {
+    if !spektra.calib.libm.is_finite(x) { return x }
+    let gx = k.gamma * x
+    if gx >= 0.0 {
+        let r = spektra.Libm.pow(gx / cv.s_white, k.p_s)
+        gx / spektra.Libm.pow(1.0 + r, cv.inv_s)
+    } else {
+        let a = -gx
+        let r = spektra.Libm.pow(a / cv.s_black, k.p_t)
+        -a / spektra.Libm.pow(1.0 + r, cv.inv_t)
+    }
+}
+
+priv fn shoulder_slope(k: Look, cv: Curve, x: f64) -> f64 needs { spektra.Libm } {
+    let gx = k.gamma * x
+    if !spektra.calib.libm.is_finite(gx) { return 0.0 }
+    if gx <= 0.0 { return 1.0 }
+    let u = spektra.calib.libm.fmin(gx / cv.s_white, 100.0)
+    let r = spektra.Libm.pow(u, k.p_s)
+    spektra.Libm.pow(1.0 + r, -(1.0 + 1.0 / k.p_s))
+}
+
+priv fn neg_log2(v: f64) -> f64 needs { spektra.Libm } {
+    -spektra.Libm.log2(spektra.calib.libm.fmax(v, 1e-6))
+}
+
+/// `ScannerLook::apply`: stops around mid-grey to linear Rec.709. `frontier`
+/// is the table of `spektra.lab.frontier`.
+pub fn Look.apply(k: Look, cv: Curve, frontier: spektra.spectral.Lut, e: [f64; 3]) -> [f64; 3] needs { spektra.Libm, spektra.lab.Tanh } {
+    let m = k.matrix
+    let s: [f64; 3] = [
+        m[0] * e[0] + m[1] * e[1] + m[2] * e[2],
+        m[3] * e[0] + m[4] * e[1] + m[5] * e[2],
+        m[6] * e[0] + m[7] * e[1] + m[8] * e[2],
+    ]
+    if k.midtone_contrast != 0.0 {
+        let mc = k.midtone_contrast * 1.5
+        for c in 0..3 { s[c] += mc * spektra.lab.Tanh.tanh(s[c] / 1.5) }
+    }
+    let tint_off = k.bw_tint
+    if !k.is_bw {
+        let luma = 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2]
+        let w_sh = smoothstep(0.0, 2.5, -luma)
+        let w_hl = smoothstep(0.0, 2.5, luma)
+        let w_mid = 1.0 - w_sh - w_hl
+        for c in 0..3 {
+            tint_off[c] += w_sh * k.shadow_tint[c] + w_mid * k.midtone_tint[c] + w_hl * k.highlight_tint[c]
+        }
+    }
+    let f_base: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 { f_base[c] = soft_clip(k, cv, s[c] + tint_off[c]) }
+    let y_base: [f64; 3] = [0.0, 0.0, 0.0]
+    if !k.is_bw && k.frontier_lut {
+        let d: [f64; 3] = [0.0, 0.0, 0.0]
+        for c in 0..3 { d[c] = spektra.calib.libm.fmax((cv.s_white - f_base[c]) * LOG10_2, 0.0) }
+        let rel = spektra.lab.frontier.lookup(frontier, d)
+        for c in 0..3 { y_base[c] = rel[c] * k.white }
+    } else {
+        for c in 0..3 { y_base[c] = MIDGRAY * spektra.Libm.exp2(f_base[c]) }
+    }
+    if k.is_bw { return y_base }
+
+    let need_sat = std.f64.abs(k.subtractive_sat - 1.0) > 1e-6
+    let need_drain = k.shadow_desat > 0.0 || k.highlight_desat > 0.0
+    if !need_sat && !need_drain { return y_base }
+
+    let rec709 = y_base
+    if need_sat {
+        let k_raw = k.subtractive_sat
+        let k_eff = k_raw
+        if k_raw >= 1.0 {
+            let d0 = neg_log2(y_base[0])
+            let d1 = neg_log2(y_base[1])
+            let d2 = neg_log2(y_base[2])
+            let d01 = d0 - d1
+            let d12 = d1 - d2
+            let d02 = d0 - d2
+            let spread = std.f64.sqrt((d01 * d01 + d12 * d12 + d02 * d02) / 3.0)
+            let r = spread / 1.2
+            let damp = 1.0 / (1.0 + k.sat_damping * r * r)
+            let excess = (k_raw - 1.0) * damp
+            if k.skin_protect > 0.0 || k.blue_protect > 0.0 {
+                let w = protection(y_base[0], y_base[1], y_base[2])
+                excess *= 1.0 - k.skin_protect * w.skin
+                excess *= 1.0 - k.blue_protect * w.blue
+            }
+            k_eff = 1.0 + excess
+        }
+        if k_eff > 1.0 {
+            let db: [f64; 3] = [neg_log2(y_base[0]), neg_log2(y_base[1]), neg_log2(y_base[2])]
+            if k.sat_in_film {
+                let d_un: [f64; 3] = [0.0, 0.0, 0.0]
+                for c in 0..3 { d_un[c] = db[c] + (f_base[c] - soft_clip(k, cv, s[c])) }
+                let d_un_min = spektra.calib.libm.fmin(spektra.calib.libm.fmin(d_un[0], d_un[1]), d_un[2])
+                let s_max = spektra.calib.libm.fmax(spektra.calib.libm.fmax(s[0], s[1]), s[2])
+                let excess_hl = (k_eff - 1.0) * shoulder_slope(k, cv, s_max)
+                for c in 0..3 {
+                    let d_sat = spektra.calib.libm.clamp(db[c] + excess_hl * (d_un[c] - d_un_min), cv.d_white, cv.d_black)
+                    rec709[c] = spektra.Libm.exp2(-d_sat)
+                }
+            } else {
+                let d_min = spektra.calib.libm.fmin(spektra.calib.libm.fmin(db[0], db[1]), db[2])
+                for c in 0..3 {
+                    let d_sat = spektra.calib.libm.clamp(d_min + k_eff * (db[c] - d_min), cv.d_white, cv.d_black)
+                    rec709[c] = spektra.Libm.exp2(-d_sat)
+                }
+            }
+        } else if k_eff < 1.0 {
+            let y_lum = 0.2126 * y_base[0] + 0.7152 * y_base[1] + 0.0722 * y_base[2]
+            for c in 0..3 { rec709[c] = y_lum + k_eff * (y_base[c] - y_lum) }
+        }
+    }
+
+    if need_drain {
+        let y_lum = spektra.calib.libm.fmax(0.2126 * rec709[0] + 0.7152 * rec709[1] + 0.0722 * rec709[2], 1e-6)
+        let drain = 0.0
+        if k.highlight_desat > 0.0 {
+            let below = spektra.Libm.log2(spektra.calib.libm.fmax(k.white / y_lum, 1.0))
+            let t = 1.0 - smoothstep(0.0, 1.2, below)
+            drain += k.highlight_desat * t * t
+        }
+        if k.shadow_desat > 0.0 {
+            let below = spektra.Libm.log2(spektra.calib.libm.fmax(MIDGRAY / y_lum, 1.0))
+            let t = smoothstep(2.5, 5.0, below)
+            drain += k.shadow_desat * t * t
+        }
+        drain = spektra.calib.libm.clamp(drain, 0.0, 1.0)
+        if drain > 0.0 {
+            for c in 0..3 {
+                rec709[c] = spektra.calib.libm.clamp(rec709[c] + drain * (y_lum - rec709[c]), k.black, k.white)
+            }
+        }
+    }
+    rec709
+}
+
+pub fn hypertone_phi(d: f64) -> f64 needs { spektra.lab.Tanh } { d - spektra.lab.Tanh.tanh(d) }
+
+priv fn optional(mut nums: Map<str, Vec<f64>>, key: str, v: Option<f32>) {
+    if v is .Some(x) { nums.insert(key.clone(), [x.to_f64()]) }
+}
+
+priv fn triple(mut nums: Map<str, Vec<f64>>, key: str, v: Option<[f32; 3]>) {
+    if v is .Some(x) { nums.insert(key.clone(), [x[0].to_f64(), x[1].to_f64(), x[2].to_f64()]) }
+}
+
+/// The settings as the `lab.*` keys of a `spektra.Ref`.
+pub fn Settings.write(s: Settings, mut nums: Map<str, Vec<f64>>, mut words: Map<str, str>) {
+    nums.insert("lab.active".clone(), [if s.active { 1.0 } else { 0.0 }])
+    words.insert("lab.scanner".clone(), s.scanner.clone())
+    words.insert("lab.auto".clone(), s.auto.clone())
+    nums.insert("lab.keys".clone(), [s.key_c.to_f64(), s.key_m.to_f64(), s.key_y.to_f64(), s.key_d.to_f64()])
+    nums.insert("lab.steps".clone(), [s.contrast.to_f64(), s.midtone_contrast.to_f64(), s.highlights.to_f64(), s.shadows.to_f64()])
+    optional(mut nums, "lab.hypertone", s.hypertone)
+    let t = s.tuning
+    optional(mut nums, "lab.tuning.gamma", t.gamma)
+    optional(mut nums, "lab.tuning.white", t.white)
+    optional(mut nums, "lab.tuning.black", t.black)
+    optional(mut nums, "lab.tuning.shoulder", t.shoulder)
+    optional(mut nums, "lab.tuning.toe", t.toe)
+    optional(mut nums, "lab.tuning.saturation", t.saturation)
+    optional(mut nums, "lab.tuning.sat_damping", t.sat_damping)
+    optional(mut nums, "lab.tuning.skin_protect", t.skin_protect)
+    optional(mut nums, "lab.tuning.blue_protect", t.blue_protect)
+    optional(mut nums, "lab.tuning.shadow_desat", t.shadow_desat)
+    optional(mut nums, "lab.tuning.highlight_desat", t.highlight_desat)
+    if t.sat_in_film is .Some(v) { nums.insert("lab.tuning.sat_in_film".clone(), [if v { 1.0 } else { 0.0 }]) }
+    triple(mut nums, "lab.tuning.shadow_tint", t.shadow_tint)
+    triple(mut nums, "lab.tuning.midtone_tint", t.midtone_tint)
+    triple(mut nums, "lab.tuning.highlight_tint", t.highlight_tint)
+}
+
+priv fn read_optional(r: spektra.Ref, key: str) -> Option<f32> {
+    if r.has(key) { .Some(r.f32(key)) } else { .None }
+}
+
+priv fn read_triple(r: spektra.Ref, key: str) -> Option<[f32; 3]> {
+    if !r.has(key) { return .None }
+    let v = r.nums(key)
+    .Some([v[0].to_f32(), v[1].to_f32(), v[2].to_f32()])
+}
+
+/// Whether `r` renders through the lab scanner.
+pub fn active(r: spektra.Ref) -> bool { r.has("lab.active") && r.flag("lab.active") }
+
+pub fn Settings.of(r: spektra.Ref) -> Settings {
+    let keys = r.nums("lab.keys")
+    let steps = r.nums("lab.steps")
+    let sat_in_film: Option<bool> = if r.has("lab.tuning.sat_in_film") { .Some(r.flag("lab.tuning.sat_in_film")) } else { .None }
+    Settings {
+        active: r.flag("lab.active"),
+        scanner: r.word("lab.scanner"),
+        auto: r.word("lab.auto"),
+        key_c: keys[0].to_f32(),
+        key_m: keys[1].to_f32(),
+        key_y: keys[2].to_f32(),
+        key_d: keys[3].to_f32(),
+        contrast: steps[0].to_f32(),
+        midtone_contrast: steps[1].to_f32(),
+        highlights: steps[2].to_f32(),
+        shadows: steps[3].to_f32(),
+        hypertone: read_optional(r, "lab.hypertone"),
+        tuning: Tuning {
+            gamma: read_optional(r, "lab.tuning.gamma"),
+            white: read_optional(r, "lab.tuning.white"),
+            black: read_optional(r, "lab.tuning.black"),
+            shoulder: read_optional(r, "lab.tuning.shoulder"),
+            toe: read_optional(r, "lab.tuning.toe"),
+            saturation: read_optional(r, "lab.tuning.saturation"),
+            sat_damping: read_optional(r, "lab.tuning.sat_damping"),
+            skin_protect: read_optional(r, "lab.tuning.skin_protect"),
+            blue_protect: read_optional(r, "lab.tuning.blue_protect"),
+            shadow_desat: read_optional(r, "lab.tuning.shadow_desat"),
+            highlight_desat: read_optional(r, "lab.tuning.highlight_desat"),
+            sat_in_film,
+            shadow_tint: read_triple(r, "lab.tuning.shadow_tint"),
+            midtone_tint: read_triple(r, "lab.tuning.midtone_tint"),
+            highlight_tint: read_triple(r, "lab.tuning.highlight_tint"),
+        },
+    }
+}

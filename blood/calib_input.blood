@@ -1,0 +1,139 @@
+/// `input_gamut.rs`: the `tc → raw` table compressed towards the spectral
+/// locus (or its smooth inscribed hull).
+namespace spektra.calib.input
+
+/// The chromaticity locus of the 380–700 nm colour matching functions, closed.
+priv fn locus() -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = Vec.with_capacity(66)
+    for i in 0..65 {
+        let x = spektra.calib.data.CMF_X_F64[i]
+        let y = spektra.calib.data.CMF_Y_F64[i]
+        let z = spektra.calib.data.CMF_Z_F64[i]
+        let total = spektra.calib.libm.fmax(x + y + z, 1e-12)
+        out.push([x / total, y / total])
+    }
+    out.push(out[0])
+    out
+}
+
+priv fn ray_distance(origin: [f64; 2], direction: [f64; 2], polygon: [[f64; 2]]) -> f64 {
+    let t_min = std.f64.INFINITY
+    let dx = direction[0]
+    let dy = direction[1]
+    for i in 0..polygon.len() - 1 {
+        let a = polygon[i]
+        let b = polygon[i + 1]
+        let ex = b[0] - a[0]
+        let ey = b[1] - a[1]
+        let denom = dx * ey - dy * ex
+        if spektra.calib.libm.fabs(denom) <= 1e-12 { continue }
+        let ox = origin[0] - a[0]
+        let oy = origin[1] - a[1]
+        let t = (spektra.calib.libm.fneg(ox) * ey + oy * ex) / denom
+        let s = (spektra.calib.libm.fneg(ox) * dy + oy * dx) / denom
+        if t > 1e-9 && s >= -1e-9 && s <= 1.0 + 1e-9 && t < t_min { t_min = t }
+    }
+    t_min
+}
+
+priv fn inscribed_hull(white: [f64; 2], detail: f64, polygon: [[f64; 2]]) -> Vec<[f64; 2]> needs { spektra.Libm, spektra.calib.libm.Am } {
+    let n: u64 = 1024
+    let directions: Vec<[f64; 2]> = Vec.with_capacity(n)
+    let reach: Vec<f64> = Vec.with_capacity(n)
+    let modes: Vec<[f64; 2]> = Vec.with_capacity(n)
+    for i in 0..n {
+        let theta = i.to_f64() * (spektra.calib.libm.TAU / n.to_f64())
+        let sc = spektra.calib.libm.Am.sincos(theta)
+        let dir: [f64; 2] = [sc.cos, sc.sin]
+        directions.push(dir)
+        let r = ray_distance(white, dir, polygon)
+        reach.push(r)
+        modes.push([r, 0.0])
+    }
+    let spectrum = spektra.calib.fft.fft1024(modes, false)
+    for k in 0..n {
+        let frequency = std.num.min(k, n - k).to_f64()
+        let q = frequency / detail
+        let factor = spektra.Libm.exp(-0.5 * (q * q))
+        spectrum[k][0] *= factor
+        spectrum[k][1] *= factor
+    }
+    let back = spektra.calib.fft.fft1024(spectrum, true)
+    let smoothed: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { smoothed.push(spektra.calib.libm.fmax(back[i][0] / n.to_f64(), 1e-12)) }
+    let scale = std.f64.INFINITY
+    for i in 0..n { scale = spektra.calib.libm.fmin(scale, reach[i] / smoothed[i]) }
+    let hull: Vec<[f64; 2]> = Vec.with_capacity(n + 1)
+    for i in 0..n {
+        let r = smoothed[i]
+        hull.push([white[0] + r * scale * directions[i][0], white[1] + r * scale * directions[i][1]])
+    }
+    hull.push(hull[0])
+    hull
+}
+
+/// `reinhard_knee`: identity up to `t`, then towards `l`.
+pub fn reinhard_knee(d: f64, t: f64, l: f64, p: f64) -> f64 needs { spektra.Libm } {
+    if d > t {
+        let scale = l - t
+        let x = (d - t) / scale
+        let y = x / spektra.Libm.pow(1.0 + spektra.Libm.pow(x, p), 1.0 / p)
+        t + scale * y
+    } else {
+        d
+    }
+}
+
+priv fn compress(xy: [f64; 2], white: [f64; 2], knee: [f64; 3], boundary_poly: [[f64; 2]]) -> [f64; 2] needs { spektra.Libm } {
+    let d0 = xy[0] - white[0]
+    let d1 = xy[1] - white[1]
+    let dist = std.f64.sqrt(d0 * d0 + d1 * d1)
+    if dist < 1e-9 { return xy }
+    let safe = spektra.calib.libm.fmax(dist, 1e-12)
+    let direction: [f64; 2] = [d0 / safe, d1 / safe]
+    let boundary = ray_distance(white, direction, boundary_poly)
+    let d_norm = dist / spektra.calib.libm.fmax(boundary, 1e-12)
+    let scaled = reinhard_knee(d_norm, knee[0], knee[1], knee[2]) * boundary
+    [white[0] + direction[0] * scaled, white[1] + direction[1] * scaled]
+}
+
+/// `InputGamutCompress::remap` for an active `"xy"` compression: `hull_detail`
+/// set for the inscribed hull, else the locus itself.
+pub fn remap(lut: [f64], size: u64, reference: [f64; 2], knee: [f64; 3], hull_detail: Option<f64>) -> Vec<f64> needs { spektra.Cpu, spektra.calib.libm.Am } {
+    let polygon = match hull_detail {
+        .Some(detail) => inscribed_hull(reference, detail, locus()),
+        .None => locus(),
+    }
+    let inv = 1.0 / (size.to_f64() - 1.0)
+    let top = size.to_f64() - 1.0
+    let out: Vec<f64> = Vec.filled(size * size * 3, 0.0)
+    let boundary: [[f64; 2]] = polygon
+    let max_idx = size.to_i64() - 1
+    std.tasks.par_for_chunks_mut(mut out, size * 3) { i, mut row =>
+        for j in 0..row.len() / 3 {
+            let xy = spektra.calib.color.tc_to_xy(i.to_f64() * inv, j.to_f64() * inv)
+            let c = compress([xy.x, xy.y], reference, knee, boundary)
+            let tc = spektra.calib.color.xy_to_tc(c[0], c[1])
+            let ci = tc.x * top
+            let cj = tc.y * top
+            let bi = std.f64.floor(ci)
+            let bj = std.f64.floor(cj)
+            let fi = ci - bi
+            let fj = cj - bj
+            let i0 = clamp_index(bi.to_i64(), max_idx)
+            let i1 = clamp_index(bi.to_i64() + 1, max_idx)
+            let j0 = clamp_index(bj.to_i64(), max_idx)
+            let j1 = clamp_index(bj.to_i64() + 1, max_idx)
+            for ch in 0..3 {
+                let v00 = lut[(i0 * size + j0) * 3 + ch]
+                let v01 = lut[(i0 * size + j1) * 3 + ch]
+                let v10 = lut[(i1 * size + j0) * 3 + ch]
+                let v11 = lut[(i1 * size + j1) * 3 + ch]
+                row[j * 3 + ch] = v00 * (1.0 - fi) * (1.0 - fj) + v01 * (1.0 - fi) * fj + v10 * fi * (1.0 - fj) + v11 * fi * fj
+            }
+        }
+    }
+    out
+}
+
+priv fn clamp_index(v: i64, max: i64) -> u64 { std.num.max(std.num.min(v, max), 0).to_u64() }

@@ -226,6 +226,14 @@ impl Pipeline {
     pub fn tc_lut(&self) -> Option<&TcLut> {
         self.tc_lut.as_ref()
     }
+    pub(crate) fn front_illuminant_name(&self) -> &str {
+        &self.front_illuminant
+    }
+
+    pub(crate) fn output_gamut(&self) -> &crate::gamut_compression::OutputGamutCompress {
+        &self.output_gamut
+    }
+
     /// Accessor for the print exposure factor (parity tests).
     pub fn print_exposure_factor(&self) -> f64 {
         self.print_exposure_factor

@@ -1,0 +1,53 @@
+/// The `f32` libm calls Prep compiles to on the Rust side, and the float
+/// helpers whose NaN behaviour has to match.
+namespace spektra.prep.libm
+
+/// What `__sincosf_stret` returns: LLVM turns Rust's `sin` and `cos` of one
+/// angle into this call.
+@repr(C)
+pub struct SinCos {
+    sin: f32
+    cos: f32
+}
+
+pub shareable extern service Lm {
+    fn sincosf(x: f32) -> SinCos = "__sincosf_stret"
+    fn atan2f(y: f32, x: f32) -> f32 = "atan2f"
+    fn cosf(x: f32) -> f32 = "cosf"
+    fn logf(x: f32) -> f32 = "logf"
+    fn sinf(x: f32) -> f32 = "sinf"
+    /// `10f32.powf(x)`
+    fn exp10f(x: f32) -> f32 = "__exp10f"
+}
+
+/// Rust's `f32::max`: a NaN operand is ignored.
+@inline
+pub fn fmax(a: f32, b: f32) -> f32 {
+    if a != a { return b }
+    if b > a { b } else { a }
+}
+
+/// Rust's `f32::min`.
+@inline
+pub fn fmin(a: f32, b: f32) -> f32 {
+    if a != a { return b }
+    if b < a { b } else { a }
+}
+
+/// Rust's `f32::clamp`: NaN stays.
+@inline
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    let v = x
+    if v < lo { v = lo }
+    if v > hi { v = hi }
+    v
+}
+
+/// Rust's `as usize` of a finite non-negative or NaN value.
+@inline
+pub fn index_of(x: f32) -> u64 {
+    if x > 0.0 { x.to_u64() } else { 0 }
+}
+
+@inline
+pub fn finite(x: f32) -> bool { (x.to_bits() & 0x7f80_0000) != 0x7f80_0000 }

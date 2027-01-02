@@ -1,0 +1,279 @@
+/// JSON with `serde_json`'s number parsing (no `float_roundtrip`): the digits
+/// are gathered into a `u64` and scaled by a power of ten, which isn't always
+/// the correctly rounded value. Rust's profiles are read this way.
+namespace spektra.calib.json
+
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    Arr(Vec<Json>),
+    Obj(Vec<Member>),
+}
+
+pub struct Member {
+    key: str
+    value: Json
+}
+
+priv struct Parser {
+    pos: u64
+    pow10: Vec<f64>
+}
+
+priv const MAX: u64 = 18446744073709551615
+
+pub fn parse(text: [u8]) -> Json fails { std.Malformed } {
+    let pow10: Vec<f64> = Vec.with_capacity(309)
+    for k in 0u64..309 { pow10.push(std.num.parse_f64("1e$k")?) }
+    let p = Parser { pos: 0, pow10 }
+    let v = value(mut p, text, 0)?
+    space(mut p, text)
+    if p.pos != text.len() { fail std.Malformed { at: p.pos } }
+    v
+}
+
+priv fn space(mut p: Parser, t: [u8]) {
+    loop () {
+        if p.pos >= t.len() { break }
+        let c = t[p.pos]
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' { break }
+        p.pos += 1
+        continue()
+    }
+}
+
+priv fn peek(p: Parser, t: [u8]) -> u8 {
+    if p.pos < t.len() { t[p.pos] } else { 0 }
+}
+
+priv fn expect(mut p: Parser, t: [u8], c: u8) fails { std.Malformed } {
+    space(mut p, t)
+    if peek(p, t) != c { fail std.Malformed { at: p.pos } }
+    p.pos += 1
+}
+
+priv fn value(mut p: Parser, t: [u8], depth: u64) -> Json fails { std.Malformed } {
+    if depth > 64 { fail std.Malformed { at: p.pos } }
+    space(mut p, t)
+    let c = peek(p, t)
+    if c == '{' {
+        p.pos += 1
+        let members: Vec<Member> = []
+        space(mut p, t)
+        if peek(p, t) == '}' {
+            p.pos += 1
+            return .Obj(members)
+        }
+        loop () {
+            space(mut p, t)
+            let key = string(mut p, t)?
+            expect(mut p, t, ':')?
+            let v = value(mut p, t, depth + 1)?
+            members.push(Member { key: move key, value: move v })
+            space(mut p, t)
+            let d = peek(p, t)
+            p.pos += 1
+            if d == '}' { break }
+            if d != ',' { fail std.Malformed { at: p.pos } }
+            continue()
+        }
+        return .Obj(members)
+    }
+    if c == '[' {
+        p.pos += 1
+        let items: Vec<Json> = []
+        space(mut p, t)
+        if peek(p, t) == ']' {
+            p.pos += 1
+            return .Arr(items)
+        }
+        loop () {
+            let v = value(mut p, t, depth + 1)?
+            items.push(move v)
+            space(mut p, t)
+            let d = peek(p, t)
+            p.pos += 1
+            if d == ']' { break }
+            if d != ',' { fail std.Malformed { at: p.pos } }
+            continue()
+        }
+        return .Arr(items)
+    }
+    if c == '"' { return .Str(string(mut p, t)?) }
+    if c == 'n' {
+        word(mut p, t, b"null")?
+        return .Null
+    }
+    if c == 't' {
+        word(mut p, t, b"true")?
+        return .Bool(true)
+    }
+    if c == 'f' {
+        word(mut p, t, b"false")?
+        return .Bool(false)
+    }
+    .Num(number(mut p, t)?)
+}
+
+priv fn word(mut p: Parser, t: [u8], w: [u8]) fails { std.Malformed } {
+    for i in 0..w.len() {
+        if peek(p, t) != w[i] { fail std.Malformed { at: p.pos } }
+        p.pos += 1
+    }
+}
+
+priv fn hex(c: u8) -> u32 fails { std.Malformed } {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u32() + 10 }
+    fail std.Malformed { at: c.to_u64() }
+}
+
+priv fn string(mut p: Parser, t: [u8]) -> str fails { std.Malformed } {
+    if peek(p, t) != '"' { fail std.Malformed { at: p.pos } }
+    p.pos += 1
+    let out: str = ""
+    let start = p.pos
+    loop () {
+        if p.pos >= t.len() { fail std.Malformed { at: p.pos } }
+        let c = t[p.pos]
+        if c == '"' { break }
+        if c != '\\' {
+            p.pos += 1
+            continue()
+        }
+        std.text.push_utf8(mut out, t[start..p.pos])?
+        p.pos += 1
+        let e = peek(p, t)
+        p.pos += 1
+        if e == '"' {
+            out.push("\"")
+        } else if e == '\\' {
+            out.push("\\")
+        } else if e == '/' {
+            out.push("/")
+        } else if e == 'n' {
+            out.push("\n")
+        } else if e == 't' {
+            out.push("\t")
+        } else if e == 'r' {
+            out.push("\r")
+        } else if e == 'u' {
+            // Only scalars outside the surrogate range; names need no others.
+            let code: u32 = 0
+            for _ in 0..4 {
+                code = code * 16 + hex(peek(p, t))?
+                p.pos += 1
+            }
+            out.push(std.text.from_scalar(code))
+        } else {
+            fail std.Malformed { at: p.pos }
+        }
+        start = p.pos
+        continue()
+    }
+    std.text.push_utf8(mut out, t[start..p.pos])?
+    p.pos += 1
+    out
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn overflows(sig: u64, digit: u64) -> bool { sig > (MAX - digit) / 10 }
+
+priv fn number(mut p: Parser, t: [u8]) -> f64 fails { std.Malformed } {
+    let negative = peek(p, t) == '-'
+    if negative { p.pos += 1 }
+    if !is_digit(peek(p, t)) { fail std.Malformed { at: p.pos } }
+    let sig: u64 = 0
+    // The power of ten the significand is scaled by.
+    let exp: i64 = 0
+    let full = false
+    loop () {
+        let c = peek(p, t)
+        if !is_digit(c) { break }
+        let d = (c - '0').to_u64()
+        if full || overflows(sig, d) {
+            full = true
+            exp += 1
+        } else {
+            sig = sig * 10 + d
+        }
+        p.pos += 1
+        continue()
+    }
+    if peek(p, t) == '.' {
+        p.pos += 1
+        if !is_digit(peek(p, t)) { fail std.Malformed { at: p.pos } }
+        // `parse_long_integer` hands a full significand to `parse_decimal`,
+        // which keeps a later digit only while it still fits.
+        let dropping = false
+        loop () {
+            let c = peek(p, t)
+            if !is_digit(c) { break }
+            let d = (c - '0').to_u64()
+            if dropping || overflows(sig, d) {
+                dropping = true
+            } else {
+                sig = sig * 10 + d
+                exp -= 1
+            }
+            p.pos += 1
+            continue()
+        }
+    }
+    let c = peek(p, t)
+    if c == 'e' || c == 'E' {
+        p.pos += 1
+        let sign = peek(p, t)
+        if sign == '+' || sign == '-' { p.pos += 1 }
+        if !is_digit(peek(p, t)) { fail std.Malformed { at: p.pos } }
+        let e: i64 = 0
+        loop () {
+            let d = peek(p, t)
+            if !is_digit(d) { break }
+            if e < 100000 { e = e * 10 + (d - '0').to_i64() }
+            p.pos += 1
+            continue()
+        }
+        if sign == '-' { exp -= e } else { exp += e }
+    }
+    let f = from_parts(p, sig, exp)?
+    if negative { std.f64.from_bits(f.to_bits() ^ 0x8000_0000_0000_0000) } else { f }
+}
+
+priv fn from_parts(p: Parser, sig: u64, exp0: i64) -> f64 fails { std.Malformed } {
+    let f = sig.to_f64()
+    let exp = exp0
+    loop () {
+        let mag = (if exp < 0 { 0 - exp } else { exp }).to_u64()
+        if mag < 309 {
+            if exp >= 0 {
+                f *= p.pow10[mag]
+                if f == std.f64.INFINITY { fail std.Malformed { at: p.pos } }
+            } else {
+                f /= p.pow10[mag]
+            }
+            break
+        }
+        if f == 0.0 { break }
+        if exp >= 0 { fail std.Malformed { at: p.pos } }
+        f /= p.pow10[308]
+        exp += 308
+        continue()
+    }
+    f
+}
+
+/// The member named `key`; `serde` keeps the last of duplicates.
+pub fn Json.get(j: Json, key: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    if j is .Obj(members) {
+        for i in 0..members.len() {
+            if members[i].key == key { found = .Some(i) }
+        }
+    }
+    found
+}

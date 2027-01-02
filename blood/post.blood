@@ -1,0 +1,242 @@
+/// Post adjustments on the finished scan (`post.rs`), the display clip before
+/// them (`pipeline::clip_to_display`) and the integer conversion of exports.
+namespace spektra.post
+
+/// sRGB-encoded middle grey (18% reflectance), the contrast pivot.
+priv const PIVOT: f64 = 0.461356
+/// How far Whites and Blacks at ±100 move their end point.
+priv const LEVELS_RANGE: f64 = 0.15
+priv const LUT_SIZE: u64 = 4096
+/// Values one task of a pass over all of them takes.
+priv const SPAN: u64 = 12288
+
+/// `PostParams`, each control from -100 to 100.
+@derive(Copy)
+pub struct Params {
+    brightness: f32 = 0.0f32
+    contrast: f32 = 0.0f32
+    whites: f32 = 0.0f32
+    blacks: f32 = 0.0f32
+    saturation: f32 = 0.0f32
+}
+
+pub fn Params.of(v: [f64]) -> Params {
+    Params { brightness: v[0].to_f32(), contrast: v[1].to_f32(), whites: v[2].to_f32(), blacks: v[3].to_f32(), saturation: v[4].to_f32() }
+}
+
+pub fn Params.is_identity(p: Params) -> bool {
+    p.brightness == 0.0f32 && p.contrast == 0.0f32 && p.whites == 0.0f32 && p.blacks == 0.0f32 && p.saturation == 0.0f32
+}
+
+priv fn srgb_encode(x: f64) -> f64 needs { spektra.Cpu } {
+    if x <= 0.0031308 { 12.92 * x } else { 1.055 * spektra.Libm.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+priv fn srgb_decode(x: f64) -> f64 needs { spektra.Cpu } {
+    if x <= 0.04045 { x / 12.92 } else { spektra.Libm.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+/// The tone curve on encoded luminance, [0, 1] → [0, 1].
+priv fn tone(p: Params, x: f64) -> f64 needs { spektra.Cpu } {
+    let k = spektra.Libm.exp2(1.25 * p.brightness.to_f64() / 100.0)
+    let e = k * x / (1.0 + (k - 1.0) * x)
+    let c = p.contrast.to_f64() / 100.0
+    let a = if c < 0.0 { 0.75 * c } else { c }
+    let s = if e < PIVOT {
+        let r = e / PIVOT
+        PIVOT * (r * r)
+    } else {
+        let r = (1.0 - e) / (1.0 - PIVOT)
+        1.0 - (1.0 - PIVOT) * (r * r)
+    }
+    e += a * (s - e)
+    let black = -LEVELS_RANGE * p.blacks.to_f64() / 100.0
+    let white = 1.0 - LEVELS_RANGE * p.whites.to_f64() / 100.0
+    let v = (e - black) / (white - black)
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+/// Every curve of one setting, tabulated.
+pub struct Prepared {
+    saturation: f32
+    /// The output space's luminance weights.
+    luma: [f32; 3]
+    encoded: bool
+    decode: Vec<f32>
+    encode: Vec<f32>
+    tone: Vec<f32>
+}
+
+/// `PostProcess::new`: `encoded` and `color_space` describe the scan's output.
+pub fn Prepared.of(p: Params, encoded: bool, color_space: str) -> Prepared needs { spektra.Cpu } {
+    let space = spektra.calib.color.output_space(color_space)
+    let cctf = spektra.cctf.Cctf.parse(spektra.calib.data.space_cctf_word(space))
+    let srgb = space == 0
+    let m = spektra.calib.color.rgb_to_xyz(space)
+    let decode: Vec<f32> = Vec.with_capacity(LUT_SIZE)
+    let encode: Vec<f32> = Vec.with_capacity(LUT_SIZE)
+    let curve: Vec<f32> = Vec.with_capacity(LUT_SIZE)
+    for i in 0..LUT_SIZE {
+        let v = i.to_f64() / (LUT_SIZE - 1).to_f64()
+        decode.push((if srgb { srgb_decode(v) } else { cctf.decode(v) }).to_f32())
+        encode.push((if srgb { srgb_encode(v * v) } else { cctf.encode(v * v) }).to_f32())
+        curve.push(srgb_decode(tone(p, srgb_encode(v * v))).to_f32())
+    }
+    Prepared {
+        saturation: p.saturation / 100.0f32,
+        luma: [m[3].to_f32(), m[4].to_f32(), m[5].to_f32()],
+        encoded,
+        decode,
+        encode,
+        tone: curve,
+    }
+}
+
+/// Linear interpolation in a table sampled on [0, 1].
+@inline
+priv fn lookup(table: [f32], x: f32) -> f32 {
+    let t = spektra.prep.libm.clamp(x, 0.0f32, 1.0f32) * (table.len() - 1).to_f32()
+    let i = std.num.min(spektra.prep.libm.index_of(t), table.len() - 2)
+    let f = t - i.to_f32()
+    table[i] + (table[i + 1] - table[i]) * f
+}
+
+@derive(Copy)
+priv struct Mode {
+    saturation: f32
+    luma: [f32; 3]
+    encoded: bool
+}
+
+priv fn apply_span(t: Mode, decode: [f32], encode: [f32], curve: [f32], mut px: [f32]) {
+    for i in 0..px.len() / 3 {
+        let r = px[3 * i]
+        let g = px[3 * i + 1]
+        let b = px[3 * i + 2]
+        if t.encoded {
+            r = lookup(decode, r)
+            g = lookup(decode, g)
+            b = lookup(decode, b)
+        } else {
+            r = spektra.prep.libm.clamp(r, 0.0f32, 1.0f32)
+            g = spektra.prep.libm.clamp(g, 0.0f32, 1.0f32)
+            b = spektra.prep.libm.clamp(b, 0.0f32, 1.0f32)
+        }
+        let y = t.luma[0] * r + t.luma[1] * g + t.luma[2] * b
+        let y2 = lookup(curve, std.f32.sqrt(spektra.prep.libm.fmax(y, 0.0f32)))
+        if y <= 0.000000001f32 {
+            r = y2
+            g = y2
+            b = y2
+        } else {
+            let q = y2 / y
+            r *= q
+            g *= q
+            b *= q
+            // Above white, give up saturation rather than luminance or hue.
+            let max = spektra.prep.libm.fmax(spektra.prep.libm.fmax(r, g), b)
+            if max > 1.0f32 {
+                let k = (1.0f32 - y2) / (max - y2)
+                r = y2 + (r - y2) * k
+                g = y2 + (g - y2) * k
+                b = y2 + (b - y2) * k
+            }
+        }
+        let f = 1.0f32 + t.saturation
+        if f > 1.0f32 {
+            // Stop at the gamut boundary, keeping the hue.
+            f = gamut_limit(f, r - y2, y2)
+            f = gamut_limit(f, g - y2, y2)
+            f = gamut_limit(f, b - y2, y2)
+        }
+        r = spektra.prep.libm.clamp(y2 + (r - y2) * f, 0.0f32, 1.0f32)
+        g = spektra.prep.libm.clamp(y2 + (g - y2) * f, 0.0f32, 1.0f32)
+        b = spektra.prep.libm.clamp(y2 + (b - y2) * f, 0.0f32, 1.0f32)
+        if t.encoded {
+            r = lookup(encode, std.f32.sqrt(r))
+            g = lookup(encode, std.f32.sqrt(g))
+            b = lookup(encode, std.f32.sqrt(b))
+        }
+        px[3 * i] = r
+        px[3 * i + 1] = g
+        px[3 * i + 2] = b
+    }
+}
+
+@inline
+priv fn gamut_limit(f: f32, d: f32, y2: f32) -> f32 {
+    if d > 0.0f32 {
+        spektra.prep.libm.fmin(f, (1.0f32 - y2) / d)
+    } else if d < 0.0f32 {
+        spektra.prep.libm.fmin(f, y2 / -d)
+    } else {
+        f
+    }
+}
+
+/// `PostProcess::apply`, clipping to the display's range first if `clip`.
+priv fn Prepared.run(t: Prepared, mut img: spektra.Image, clip: bool) needs { spektra.Cpu } {
+    let mode = Mode { saturation: t.saturation, luma: t.luma, encoded: t.encoded }
+    let decode: [f32] = t.decode
+    let encode: [f32] = t.encode
+    let curve: [f32] = t.tone
+    let hi = display_top(t.encoded)
+    std.tasks.par_for_chunks_mut(mut img.data, SPAN) { _, mut px =>
+        if clip { clip_span(hi, mut px) }
+        apply_span(mode, decode, encode, curve, mut px)
+    }
+}
+
+/// The largest value an integer file holds, in this encoding.
+priv fn display_top(encoded: bool) -> f32 needs { spektra.Cpu } {
+    if encoded { 1.055f32 * spektra.Libm.powf(1.0f32, 1.0f32 / 2.4f32) - 0.055f32 } else { 1.0f32 }
+}
+
+/// `clip_to_display`: NaN to 0, the rest into what an integer file holds.
+pub fn clip_to_display(mut img: spektra.Image, encoded: bool) needs { spektra.Cpu } {
+    let hi = display_top(encoded)
+    std.tasks.par_for_chunks_mut(mut img.data, SPAN) { _, mut d => clip_span(hi, mut d) }
+}
+
+priv fn clip_span(hi: f32, mut d: [f32]) {
+    for i in 0..d.len() {
+        let v = d[i]
+        d[i] = if v != v { 0.0f32 } else if v < 0.0f32 { 0.0f32 } else if v > hi { hi } else { v }
+    }
+}
+
+/// `pipeline::apply_post`: nothing with neutral settings.
+pub fn apply(mut img: spektra.Image, p: Params, encoded: bool, color_space: str) needs { spektra.Cpu } {
+    if p.is_identity() { return }
+    Prepared.of(p, encoded, color_space).run(mut img, true)
+}
+
+priv fn u8_span(src: [f32], mut out: [u8]) {
+    for i in 0..out.len() {
+        let v = spektra.prep.libm.clamp(src[i], 0.0f32, 1.0f32) * 255.0f32
+        out[i] = if v != v { 0u8 } else { std.f32.round_ties_even(v).to_u32().to_u8() }
+    }
+}
+
+priv fn u16_span(src: [f32], mut out: [u16]) {
+    for i in 0..out.len() {
+        let v = spektra.prep.libm.clamp(src[i], 0.0f32, 1.0f32) * 65535.0f32
+        out[i] = if v != v { 0u16 } else { std.f32.round_ties_even(v).to_u32().to_u16() }
+    }
+}
+
+/// The 8-bit samples of an export.
+pub fn to_u8(img: spektra.Image) -> Vec<u8> needs { spektra.Cpu } {
+    let out: Vec<u8> = Vec.filled(img.data.len(), 0u8)
+    let src: [f32] = img.data
+    std.tasks.par_for_chunks_mut(mut out, SPAN) { k, mut d => u8_span(src[k * SPAN..k * SPAN + d.len()], mut d) }
+    out
+}
+
+/// The 16-bit samples of an export.
+pub fn to_u16(img: spektra.Image) -> Vec<u16> needs { spektra.Cpu } {
+    let out: Vec<u16> = Vec.filled(img.data.len(), 0u16)
+    let src: [f32] = img.data
+    std.tasks.par_for_chunks_mut(mut out, SPAN) { k, mut d => u16_span(src[k * SPAN..k * SPAN + d.len()], mut d) }
+    out
+}

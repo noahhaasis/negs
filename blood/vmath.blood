@@ -1,0 +1,129 @@
+/// `10^x` and `log10` for whole slices, written without branches or tables so
+/// LLVM runs them in SIMD lanes. Within 1 ulp of correctly rounded over the
+/// ranges below; `spektra.probe_pow` measures both against libm.
+namespace spektra
+
+const EXP_SHIFT: f64 = 6755399441055744.0
+const LOG2_10: f64 = 3.321928094887362
+// fdlibm splits: `L2_HI` ends in zero bits, so `k * L2_HI` is exact.
+const L2_HI: f64 = 0.30102999566361177
+const L2_LO: f64 = 3.694239077158931e-13
+const LN10: f64 = 2.302585092994046
+const LN10_LO: f64 = -2.1707562233822494e-16
+const INV_LN10_HI: f64 = 0.4342944818781689
+const INV_LN10_LO: f64 = 2.5082946711645275e-11
+
+/// `10^x` for `-307 <= x <= 308`; anything outside gives the nearest end's
+/// value, and NaN stays NaN.
+@inline(always) @overflow(wrap)
+pub fn exp10(x0: f64) -> f64 {
+    let lo = if x0 < -307.0 { -307.0 } else { x0 }
+    let x = if lo > 308.0 { 308.0 } else { lo }
+    // x = k·log10(2) + r, |r| <= log10(2) / 2, k read off the low mantissa bits.
+    let shifted = x * LOG2_10 + EXP_SHIFT
+    let k = shifted - EXP_SHIFT
+    let r = (x - k * L2_HI) - k * L2_LO
+    // e^y for y = r·ln 10, the product's rounding error added back.
+    let y = r * LN10
+    let e = std.f64.fma(r, LN10, -y) + r * LN10_LO
+    let y2 = y * y
+    let y4 = y2 * y2
+    let y8 = y4 * y4
+    let a0 = std.f64.fma(y, 0.16666666666666666, 0.5)
+    let a1 = std.f64.fma(y, 0.008333333333333333, 0.041666666666666664)
+    let a2 = std.f64.fma(y, 0.0001984126984126984, 0.001388888888888889)
+    let a3 = std.f64.fma(y, 0.0000027557319223985893, 0.0000248015873015873)
+    let a4 = std.f64.fma(y, 2.505210838544172e-8, 2.755731922398589e-7)
+    let a5 = std.f64.fma(y, 1.6059043836821613e-10, 2.08767569878681e-9)
+    let q = std.f64.fma(y8, std.f64.fma(y2, a5, a4), std.f64.fma(y4, std.f64.fma(y2, a3, a2), std.f64.fma(y2, a1, a0)))
+    let m = 1.0 + (y + (e + y2 * q))
+    let bits = shifted.to_bits() << 52
+    std.f64.from_bits(m.to_bits() + bits)
+}
+
+/// `log10 x` for normal positive `x`.
+@inline(always) @overflow(wrap)
+pub fn log10_pos(x: f64) -> f64 {
+    // x = 2^k · m with m in [sqrt(1/2), sqrt(2)).
+    let bits = x.to_bits()
+    let t = bits - 0x3fe6_a09e_667f_3bcd
+    let kbits = t & 0xfff0_0000_0000_0000
+    let m = std.f64.from_bits(bits - kbits)
+    // The exponent as a float: `kbits >> 52`, sign included, through the same shift trick.
+    let k = std.f64.from_bits((((kbits >> 52) ^ 0x800) + 0x4338_0000_0000_0000)) - (EXP_SHIFT + 2048.0)
+    let f = m - 1.0
+    let s = f / (2.0 + f)
+    let z = s * s
+    let w = z * z
+    let t1 = w * std.f64.fma(w, std.f64.fma(w, 0.15313837699209373, 0.22222198432149784), 0.3999999999940942)
+    let t2 = z * std.f64.fma(w, std.f64.fma(w, std.f64.fma(w, 0.14798198605116586, 0.1818357216161805), 0.2857142874366239), 0.6666666666666735)
+    let hfsq = 0.5 * f * f
+    let rr = t1 + t2
+    // ln m = f - hfsq + s·(hfsq + rr), split so its head times 1/ln 10 is exact enough.
+    let head0 = f - hfsq
+    let head = std.f64.from_bits(head0.to_bits() & 0xffff_ffff_0000_0000)
+    let tail = ((f - head) - hfsq) + s * (hfsq + rr)
+    let vh = head * INV_LN10_HI
+    let y2 = k * L2_HI
+    let vl = k * L2_LO + (tail + head) * INV_LN10_LO + tail * INV_LN10_HI
+    let sum = y2 + vh
+    let vl2 = vl + ((y2 - sum) + vh)
+    vl2 + sum
+}
+
+pub fn exp10_slice(mut v: [f64]) {
+    for i in 0..v.len() { v[i] = exp10(v[i]) }
+}
+
+pub fn log10_slice(mut v: [f64]) {
+    for i in 0..v.len() { v[i] = log10_pos(v[i]) }
+}
+
+/// `cbrt z` for `1e-300 <= z <= 1e300`, within 1 ulp, without divisions: two
+/// Newton steps on `z^(-1/3)` from an exponent-divided seed, then one on the
+/// root with the residual taken exactly.
+@inline(always) @overflow(wrap)
+pub fn cbrt_pos(z: f64) -> f64 {
+    let third = ((z.to_bits() >> 32) * 0x5555_5556) >> 32
+    let r0 = std.f64.from_bits((0x553e_f0f0 - third) << 32)
+    let e0 = std.f64.fma(-(z * r0), r0 * r0, 1.0)
+    let r1 = r0 + r0 * (e0 * (0.3333333333333333 + e0 * (0.2222222222222222 + e0 * 0.1728395061728395)))
+    let e1 = std.f64.fma(-(z * r1), r1 * r1, 1.0)
+    let r = r1 + r1 * (e1 * 0.3333333333333333)
+    let inv2 = r * r
+    let y = z * inv2
+    let h = y * y
+    let l = std.f64.fma(y, y, -h)
+    let res = std.f64.fma(-h, y, z) - l * y
+    y + res * inv2 * 0.3333333333333333
+}
+
+const TAN_PI_8: f64 = 0.41421356237309503
+
+/// `atan2(y, x)` for finite arguments, within a few ulp. Signed zeros as libm.
+@inline(always) @overflow(wrap)
+pub fn atan2_finite(y: f64, x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    let ay = std.f64.abs(y)
+    let swap = ay > ax
+    let hi = if swap { ay } else { ax }
+    let lo = if swap { ax } else { ay }
+    let mid = lo > TAN_PI_8 * hi
+    let num = if mid { lo - hi } else { lo }
+    let den = if mid { lo + hi } else { hi }
+    let q = if den > 0.0 { num / den } else { 0.0 }
+    let s = q * q
+    let s2 = s * s
+    let s4 = s2 * s2
+    let a0 = -0.3333333333333312 + s * 0.1999999999994035
+    let a1 = -0.14285714279197312 + s * 0.11111110742286896
+    let a2 = -0.0909089673297879 + s * 0.0769204396500265
+    let a3 = -0.06662936116136517 + s * 0.058467627400560856
+    let a4 = -0.05034575594522044 + s * 0.03795171422296338
+    let p = (a0 + s2 * a1) + s4 * (a2 + s2 * a3) + (s4 * s4) * (a4 + s2 * -0.017790395523288063)
+    let t = q + q * (s * p)
+    let a = if mid { t + 0.7853981633974483 } else { t }
+    let b = if swap { 1.5707963267948966 - a } else { a }
+    let c = if x.to_bits() >> 63 == 1 { 3.141592653589793 - b } else { b }
+    std.f64.copysign(c, y)
+}

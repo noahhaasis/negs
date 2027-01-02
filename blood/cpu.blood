@@ -1,0 +1,34 @@
+/// What the port runs on: a thread pool, and Apple's libm where Rust's
+/// result hangs on its exact rounding.
+namespace spektra
+
+/// The libm Rust's `f32::exp` and friends call. Blood's own (`std.f64.pow`,
+/// within 1 ulp) are inlined and faster, so the per-pixel code uses those;
+/// this is for tables and kernels computed once, and for exactness checks.
+pub shareable extern service Libm {
+    fn expf(x: f32) -> f32 = "expf"
+    fn powf(x: f32, y: f32) -> f32 = "powf"
+    fn log10f(x: f32) -> f32 = "log10f"
+    fn exp(x: f64) -> f64 = "exp"
+    fn pow(x: f64, y: f64) -> f64 = "pow"
+    fn log10(x: f64) -> f64 = "log10"
+    /// What Rust's `f64::ln/log2/exp2/cos/sin/atan2/cbrt/hypot`,
+    /// `10f64.powf` and `f32::exp2/log2` compile to.
+    fn log(x: f64) -> f64 = "log"
+    fn log2(x: f64) -> f64 = "log2"
+    fn exp2(x: f64) -> f64 = "exp2"
+    fn exp10(x: f64) -> f64 = "__exp10"
+    fn cos(x: f64) -> f64 = "cos"
+    fn sin(x: f64) -> f64 = "sin"
+    fn atan2(y: f64, x: f64) -> f64 = "atan2"
+    fn cbrt(x: f64) -> f64 = "cbrt"
+    fn hypot(x: f64, y: f64) -> f64 = "hypot"
+    fn exp2f(x: f32) -> f32 = "exp2f"
+    fn log2f(x: f32) -> f32 = "log2f"
+    fn log1p(x: f64) -> f64 = "log1p"
+    /// Accelerate: `y[i] = base[i] ^ exp[i]`.
+    fn vvpow(@ptr mut y: [f64], @ptr exp: [f64], @ptr base: [f64], mut n: i32) = "vvpow"
+}
+
+/// Every stage `needs { Cpu }`.
+pub layer Cpu = { std.tasks.PoolTasks, Libm, spektra.calib.libm.Am, spektra.prep.libm.Lm, spektra.lab.Tanh }

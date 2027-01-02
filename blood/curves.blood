@@ -1,0 +1,95 @@
+/// Port of `fast_interp_image_f64` (`spektrafilm-math/src/interp.rs`): every
+/// channel of every pixel through its own column of one table, in `f32`.
+namespace spektra.curves
+
+/// Values a parallel task takes at once (a multiple of 3).
+priv const SPAN: u64 = 6144
+
+/// An `n x 3` table over one axis, narrowed to `f32` once.
+pub struct Table {
+    xa: Vec<f32>
+    ya: Vec<f32>
+    /// `1 / (xa[i + 1] - xa[i])`, 0 for a repeated sample.
+    inv: Vec<f32>
+    /// Whether the axis never falls, so that a guess can replace the search.
+    sorted: bool
+    /// `(n - 1) / (xa[n - 1] - xa[0])`: the guess for an evenly spaced axis.
+    scale: f32
+}
+
+pub fn Table.of(x: [f64], rows: [f64]) -> Table {
+    let k = x.len()
+    assert k >= 2
+    assert rows.len() == k * 3
+    let xa: Vec<f32> = Vec.with_capacity(k)
+    for i in 0..k { xa.push(x[i].to_f32()) }
+    let ya: Vec<f32> = Vec.with_capacity(k * 3)
+    for i in 0..k * 3 { ya.push(rows[i].to_f32()) }
+    let inv: Vec<f32> = Vec.with_capacity(k - 1)
+    let sorted = true
+    for i in 0..k - 1 {
+        let dx = xa[i + 1] - xa[i]
+        inv.push(if dx != 0.0 { 1.0 / dx } else { 0.0 })
+        if !(xa[i] <= xa[i + 1]) { sorted = false }
+    }
+    let scale = (k - 1).to_f32() / (xa[k - 1] - xa[0])
+    Table { xa, ya, inv, sorted, scale }
+}
+
+/// `xa.partition_point(|&v| v <= x)`, probe for probe as Rust's binary search
+/// (it matters for an axis that isn't sorted).
+priv fn rust_partition_point(xa: [f32], x: f32) -> u64 {
+    let size = xa.len()
+    let base: u64 = 0
+    while size > 1 {
+        let half = size / 2
+        let mid = base + half
+        if xa[mid] <= x { base = mid }
+        size -= half
+    }
+    base + (if xa[base] <= x { 1u64 } else { 0u64 })
+}
+
+/// The same count on a sorted axis, walked from where an even spacing puts it.
+@inline
+priv fn counted(xa: [f32], x: f32, scale: f32) -> u64 {
+    let k = xa.len()
+    let guess = ((x - xa[0]) * scale).to_u64()
+    let n = if guess < k { guess + 1 } else { k }
+    while n > 0 && !(xa[n - 1] <= x) { n -= 1 }
+    while n < k && xa[n] <= x { n += 1 }
+    n
+}
+
+/// Channel `c` of the table at `x`.
+@inline
+pub fn lookup(xa: [f32], ya: [f32], inv: [f32], sorted: bool, scale: f32, x: f32, c: u64) -> f32 {
+    let k = xa.len()
+    if x <= xa[0] { return ya[c] }
+    if x >= xa[k - 1] { return ya[(k - 1) * 3 + c] }
+    let n = if sorted { counted(xa, x, scale) } else { rust_partition_point(xa, x) }
+    let low = if n > 0 { n - 1 } else { 0 }
+    let t = (x - xa[low]) * inv[low]
+    let y0 = ya[low * 3 + c]
+    y0 + t * (ya[(low + 1) * 3 + c] - y0)
+}
+
+/// Interleaved pixels through the table, in place.
+pub fn apply(t: Table, mut px: [f32]) {
+    let xa: [f32] = t.xa
+    let ya: [f32] = t.ya
+    let inv: [f32] = t.inv
+    for i in 0..px.len() / 3 {
+        px[i * 3] = lookup(xa, ya, inv, t.sorted, t.scale, px[i * 3], 0)
+        px[i * 3 + 1] = lookup(xa, ya, inv, t.sorted, t.scale, px[i * 3 + 1], 1)
+        px[i * 3 + 2] = lookup(xa, ya, inv, t.sorted, t.scale, px[i * 3 + 2], 2)
+    }
+}
+
+/// `rows` is `n x 3` interleaved over the axis `x`; `n >= 2`.
+pub fn interp_image(move img: spektra.Image, x: [f64], rows: [f64]) -> spektra.Image needs { spektra.Cpu } {
+    let t = Table.of(x, rows)
+    let out = img
+    std.tasks.par_for_chunks_mut(mut out.data, SPAN) { _, mut px => apply(t, mut px) }
+    out
+}

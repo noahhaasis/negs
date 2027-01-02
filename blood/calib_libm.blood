@@ -1,0 +1,214 @@
+/// The maths Rust's calibration calls: Apple's libm and BLAS through FFI, the
+/// `libm` crate's `erf`/`erfc` (and the `exp` inside them) ported, and the
+/// float helpers whose NaN behaviour Blood must copy.
+namespace spektra.calib.libm
+
+/// What `__sincos_stret` returns: two doubles in `d0`, `d1`. LLVM turns
+/// Rust's `sin` and `cos` of one angle into this call, and its results are not
+/// always those of `sin` (1 ulp at `125 * TAU / 1024`).
+@repr(C)
+pub struct SinCos {
+    sin: f64
+    cos: f64
+}
+
+/// Apple's libm and Accelerate, by the names Rust's calls compile to.
+pub shareable extern service Am {
+    fn exp10(x: f64) -> f64 = "__exp10"
+    fn exp2(x: f64) -> f64 = "exp2"
+    fn log2(x: f64) -> f64 = "log2"
+    /// `f64::ln`
+    fn ln(x: f64) -> f64 = "log"
+    fn expm1(x: f64) -> f64 = "expm1"
+    fn cbrt(x: f64) -> f64 = "cbrt"
+    fn hypot(x: f64, y: f64) -> f64 = "hypot"
+    fn atan2(y: f64, x: f64) -> f64 = "atan2"
+    fn cos(x: f64) -> f64 = "cos"
+    fn atan(x: f64) -> f64 = "atan"
+    fn sincos(x: f64) -> SinCos = "__sincos_stret"
+    fn dgemm(order: i32, trans_a: i32, trans_b: i32, m: i32, n: i32, k: i32, alpha: f64, @ptr a: [f64], lda: i32, @ptr b: [f64], ldb: i32, beta: f64, @ptr mut c: [f64], ldc: i32) = "cblas_dgemm"
+}
+
+pub const PI: f64 = 3.141592653589793
+pub const TAU: f64 = 6.283185307179586
+pub const SQRT_2: f64 = 1.4142135623730951
+pub const FRAC_1_SQRT_2: f64 = 0.7071067811865476
+
+/// Rust's `f64::max`: a NaN operand is ignored.
+pub fn fmax(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) { return b }
+    if std.f64.is_nan(b) { return a }
+    if a > b { return a }
+    if b > a { return b }
+    // Equal: +0 wins over -0, as `fmaxnm` has it.
+    if a.to_bits() == 0 { a } else { b }
+}
+
+pub fn fmin(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) { return b }
+    if std.f64.is_nan(b) { return a }
+    if a < b { return a }
+    if b < a { return b }
+    if a.to_bits() == 0 { b } else { a }
+}
+
+/// Rust's `f64::clamp`: NaN stays NaN.
+pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+pub fn fmax32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) { return b }
+    if std.f32.is_nan(b) { return a }
+    if a > b { a } else { b }
+}
+
+pub fn fmin32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) { return b }
+    if std.f32.is_nan(b) { return a }
+    if a < b { a } else { b }
+}
+
+pub fn clamp32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+pub fn fabs(x: f64) -> f64 { std.f64.from_bits(x.to_bits() & 0x7fff_ffff_ffff_ffff) }
+
+pub fn fneg(x: f64) -> f64 { std.f64.from_bits(x.to_bits() ^ 0x8000_0000_0000_0000) }
+
+pub fn is_finite(x: f64) -> bool { (x.to_bits() & 0x7ff0_0000_0000_0000) != 0x7ff0_0000_0000_0000 }
+
+// ---- libm 0.2.16: src/math/scalbn.rs, exp.rs, erf.rs ----
+
+priv fn scalbn(x: f64, n0: i64) -> f64 {
+    let y = x
+    let n = n0
+    if n > 1023 {
+        y *= std.f64.from_bits(0x7fe0_0000_0000_0000)
+        n -= 1023
+        if n > 1023 {
+            y *= std.f64.from_bits(0x7fe0_0000_0000_0000)
+            n -= 1023
+            if n > 1023 { n = 1023 }
+        }
+    } else if n < -1022 {
+        // 2^-1022 · 2^53
+        let mul = std.f64.from_bits(0x0010_0000_0000_0000) * std.f64.from_bits(0x4340_0000_0000_0000)
+        y *= mul
+        n += 969
+        if n < -1022 {
+            y *= mul
+            n += 969
+            if n < -1022 { n = -1022 }
+        }
+    }
+    y * std.f64.from_bits((1023 + n).to_u64() << 52)
+}
+
+/// The `libm` crate's `exp`, which its `erfc` uses in place of Apple's.
+priv fn crate_exp(x0: f64) -> f64 {
+    let x = x0
+    let hx = (x.to_bits() >> 32)
+    let sign = hx >> 31
+    let h = hx & 0x7fff_ffff
+    if h >= 0x4086232b {
+        if std.f64.is_nan(x) { return x }
+        if x > 709.782712893383973096 { return x * std.f64.from_bits(0x7fe0_0000_0000_0000) }
+        if x < -745.13321910194110842 { return 0.0 }
+    }
+    let k: i64 = 0
+    let hi: f64 = 0.0
+    let lo: f64 = 0.0
+    if h > 0x3fd62e42 {
+        if h >= 0x3ff0a2b2 {
+            let half: f64 = if sign == 0 { 0.5 } else { -0.5 }
+            k = (spektra.calib.data.LIBM_INVLN2 * x + half).to_i64()
+        } else {
+            k = 1 - sign.to_i64() - sign.to_i64()
+        }
+        hi = x - k.to_f64() * spektra.calib.data.LIBM_LN2HI
+        lo = k.to_f64() * spektra.calib.data.LIBM_LN2LO
+        x = hi - lo
+    } else if h > 0x3e300000 {
+        k = 0
+        hi = x
+        lo = 0.0
+    } else {
+        return 1.0 + x
+    }
+    let xx = x * x
+    let c = x - xx * (spektra.calib.data.LIBM_P1 + xx * (spektra.calib.data.LIBM_P2 + xx * (spektra.calib.data.LIBM_P3 + xx * (spektra.calib.data.LIBM_P4 + xx * spektra.calib.data.LIBM_P5))))
+    let y = 1.0 + (x * c / (2.0 - c) - lo + hi)
+    if k == 0 { y } else { scalbn(y, k) }
+}
+
+priv fn erfc1(x: f64) -> f64 {
+    let s = fabs(x) - 1.0
+    let p = spektra.calib.data.LIBM_PA0 + s * (spektra.calib.data.LIBM_PA1 + s * (spektra.calib.data.LIBM_PA2 + s * (spektra.calib.data.LIBM_PA3 + s * (spektra.calib.data.LIBM_PA4 + s * (spektra.calib.data.LIBM_PA5 + s * spektra.calib.data.LIBM_PA6)))))
+    let q = 1.0 + s * (spektra.calib.data.LIBM_QA1 + s * (spektra.calib.data.LIBM_QA2 + s * (spektra.calib.data.LIBM_QA3 + s * (spektra.calib.data.LIBM_QA4 + s * (spektra.calib.data.LIBM_QA5 + s * spektra.calib.data.LIBM_QA6)))))
+    1.0 - spektra.calib.data.LIBM_ERX - p / q
+}
+
+priv fn erfc2(ix: u64, x0: f64) -> f64 {
+    if ix < 0x3ff40000 { return erfc1(x0) }
+    let x = fabs(x0)
+    let s = 1.0 / (x * x)
+    let r: f64 = 0.0
+    let big: f64 = 0.0
+    if ix < 0x4006db6d {
+        r = spektra.calib.data.LIBM_RA0 + s * (spektra.calib.data.LIBM_RA1 + s * (spektra.calib.data.LIBM_RA2 + s * (spektra.calib.data.LIBM_RA3 + s * (spektra.calib.data.LIBM_RA4 + s * (spektra.calib.data.LIBM_RA5 + s * (spektra.calib.data.LIBM_RA6 + s * spektra.calib.data.LIBM_RA7))))))
+        big = 1.0 + s * (spektra.calib.data.LIBM_SA1 + s * (spektra.calib.data.LIBM_SA2 + s * (spektra.calib.data.LIBM_SA3 + s * (spektra.calib.data.LIBM_SA4 + s * (spektra.calib.data.LIBM_SA5 + s * (spektra.calib.data.LIBM_SA6 + s * (spektra.calib.data.LIBM_SA7 + s * spektra.calib.data.LIBM_SA8)))))))
+    } else {
+        r = spektra.calib.data.LIBM_RB0 + s * (spektra.calib.data.LIBM_RB1 + s * (spektra.calib.data.LIBM_RB2 + s * (spektra.calib.data.LIBM_RB3 + s * (spektra.calib.data.LIBM_RB4 + s * (spektra.calib.data.LIBM_RB5 + s * spektra.calib.data.LIBM_RB6)))))
+        big = 1.0 + s * (spektra.calib.data.LIBM_SB1 + s * (spektra.calib.data.LIBM_SB2 + s * (spektra.calib.data.LIBM_SB3 + s * (spektra.calib.data.LIBM_SB4 + s * (spektra.calib.data.LIBM_SB5 + s * (spektra.calib.data.LIBM_SB6 + s * spektra.calib.data.LIBM_SB7))))))
+    }
+    let z = std.f64.from_bits(x.to_bits() & 0xffff_ffff_0000_0000)
+    crate_exp(-z * z - 0.5625) * crate_exp((z - x) * (z + x) + r / big) / x
+}
+
+pub fn erf(x: f64) -> f64 {
+    let hx = x.to_bits() >> 32
+    let sign = hx >> 31
+    let ix = hx & 0x7fff_ffff
+    if ix >= 0x7ff00000 { return 1.0 - 2.0 * sign.to_f64() + 1.0 / x }
+    if ix < 0x3feb0000 {
+        if ix < 0x3e300000 { return 0.125 * (8.0 * x + spektra.calib.data.LIBM_EFX8 * x) }
+        let z = x * x
+        let r = spektra.calib.data.LIBM_PP0 + z * (spektra.calib.data.LIBM_PP1 + z * (spektra.calib.data.LIBM_PP2 + z * (spektra.calib.data.LIBM_PP3 + z * spektra.calib.data.LIBM_PP4)))
+        let s = 1.0 + z * (spektra.calib.data.LIBM_QQ1 + z * (spektra.calib.data.LIBM_QQ2 + z * (spektra.calib.data.LIBM_QQ3 + z * (spektra.calib.data.LIBM_QQ4 + z * spektra.calib.data.LIBM_QQ5))))
+        let y = r / s
+        return x + x * y
+    }
+    let y: f64 = if ix < 0x40180000 {
+        1.0 - erfc2(ix, x)
+    } else {
+        1.0 - std.f64.from_bits(0x0010_0000_0000_0000)
+    }
+    if sign != 0 { -y } else { y }
+}
+
+pub fn erfc(x: f64) -> f64 {
+    let hx = x.to_bits() >> 32
+    let sign = hx >> 31
+    let ix = hx & 0x7fff_ffff
+    if ix >= 0x7ff00000 { return 2.0 * sign.to_f64() + 1.0 / x }
+    if ix < 0x3feb0000 {
+        if ix < 0x3c700000 { return 1.0 - x }
+        let z = x * x
+        let r = spektra.calib.data.LIBM_PP0 + z * (spektra.calib.data.LIBM_PP1 + z * (spektra.calib.data.LIBM_PP2 + z * (spektra.calib.data.LIBM_PP3 + z * spektra.calib.data.LIBM_PP4)))
+        let s = 1.0 + z * (spektra.calib.data.LIBM_QQ1 + z * (spektra.calib.data.LIBM_QQ2 + z * (spektra.calib.data.LIBM_QQ3 + z * (spektra.calib.data.LIBM_QQ4 + z * spektra.calib.data.LIBM_QQ5))))
+        let y = r / s
+        if sign != 0 || ix < 0x3fd00000 { return 1.0 - (x + x * y) }
+        return 0.5 - (x - 0.5 + x * y)
+    }
+    if ix < 0x403c0000 {
+        return if sign != 0 { 2.0 - erfc2(ix, x) } else { erfc2(ix, x) }
+    }
+    let tiny = std.f64.from_bits(0x0010_0000_0000_0000)
+    if sign != 0 { 2.0 - tiny } else { tiny * tiny }
+}

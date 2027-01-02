@@ -1,0 +1,342 @@
+/// The settings lines `examples/blood_sweep.rs` reads, as `Setup`s.
+namespace spektra.calib.sweep
+
+priv fn f(v: str) -> f64 fails { std.Malformed } { std.num.parse_f64(v)? }
+priv fn s(v: str) -> f32 fails { std.Malformed } { std.num.parse_f64(v)?.to_f32() }
+
+pub fn apply(mut p: spektra.calib.Setup, k: str, v: str) fails { std.Malformed, std.Overflow } {
+    let text = std.text.replace(v, "_", " ")
+    let b = v == "1"
+    match k {
+        "film" => p.film = v.clone(),
+        "paper" => p.paper = v.clone(),
+        "w" | "h" => {},
+        "in" => p.input_color_space = text,
+        "out" => p.output_color_space = text,
+        "scan_film" => p.scan_film = b,
+        "method" => p.rgb_to_raw_method = v.clone(),
+        "window" => p.apply_adaptation_window = b,
+        "cat16" => p.use_cat16 = b,
+        "direct" => p.direct_adaptation = b,
+        "guard" => p.guard = b,
+        "neutral_db" => p.neutral_print_filters_from_database = b,
+        "preview" => p.preview_mode = b,
+        "ig" => p.input_gamut = v.clone(),
+        "boundary" => p.input_boundary = v.clone(),
+        "center" => p.input_center = v.clone(),
+        "detail" => p.input_hull_detail = f(v)?,
+        "iknee" => p.input_knee = [s(v)?, 1.0f32, 1.2f32],
+        "og" => p.output_gamut = std.text.replace(v, "aces", "aces_rgc"),
+        "lightness" => p.output_lightness = .None,
+        "filter" => p.color_filter = v.clone(),
+        "ev" => p.exposure_compensation_ev = s(v)?,
+        "auto" => p.auto_exposure = b,
+        "meter" => p.auto_exposure_method = v.clone(),
+        "format" => p.film_format_mm = s(v)?,
+        "illum" => p.illuminant = v.clone(),
+        "mshift" => p.m_filter_shift = s(v)?,
+        "yshift" => p.y_filter_shift = s(v)?,
+        "cn" => p.c_filter_neutral = s(v)?,
+        "mn" => p.m_filter_neutral = s(v)?,
+        "yn" => p.y_filter_neutral = s(v)?,
+        "preflash" => p.preflash_exposure = s(v)?,
+        "preflash_m" => p.preflash_m_filter_shift = s(v)?,
+        "preflash_y" => p.preflash_y_filter_shift = s(v)?,
+        "comp" => p.print_exposure_compensation = b,
+        "norm" => p.normalize_print_exposure = b,
+        "white" => p.white_correction = b,
+        "black" => p.black_correction = b,
+        "wlevel" => p.white_level = s(v)?,
+        "blevel" => p.black_level = s(v)?,
+        "scan_blur" => p.scanner_lens_blur = s(v)?,
+        "usm" => p.unsharp_mask = [s(v)?, 0.7f32],
+        "chroma" => p.chroma_noise_reduction = s(v)?,
+        "chroma_radius" => p.chroma_noise_radius_um = s(v)?,
+        "grain" => p.grain.amount = f(v)?,
+        "luma" => p.grain.luma_grain = f(v)?,
+        "clump_range" => p.grain.clump_range = f(v)?,
+        "morph" => {
+            p.film_morph.active = true
+            p.film_morph.gamma_factor = f(v)?
+            p.film_morph.gamma_factor_fast = 1.15
+            p.film_morph.gamma_factor_slow = 0.85
+            p.film_morph.gamma_factor_red = 1.05
+            p.film_morph.gamma_factor_blue = 0.9
+        },
+        "exhaust" => {
+            p.film_morph.active = true
+            p.film_morph.developer_exhaustion = f(v)?
+        },
+        "pmorph" => {
+            p.print_morph.active = true
+            p.print_morph.gamma_factor = f(v)?
+            p.print_morph.developer_exhaustion = 0.35
+        },
+        "dev" => p.film_development_time = .Some(f(v)?),
+        "pdev" => p.print_development_time = .Some(f(v)?),
+        "dir_amount" => p.dir.amount = f(v)?,
+        "base_scale" => p.film_base.scale = f(v)?,
+        "tilt" => p.film_base.tilt = f(v)?,
+        "base_cyan" => p.film_base.cyan = f(v)?,
+        "pbase_scale" => p.print_base.scale = f(v)?,
+        "pbase_yellow" => p.print_base.yellow = f(v)?,
+        "cctf_in" => p.input_cctf_decoding = v == "1",
+        "cctf_out" => p.output_cctf_encoding = v == "1",
+        "lens_um" => p.lens_blur_um = s(v)?,
+        "pe" => p.print_exposure = s(v)?,
+        "elut" => p.use_enlarger_lut = v == "1",
+        "slut" => p.use_scanner_lut = v == "1",
+        "lutres" => p.lut_resolution = std.num.parse_u64(v)?.to_u32(),
+        "cdf" => p.camera_diffusion.active = v == "1",
+        "cdf_family" => p.camera_diffusion.family = v.clone(),
+        "cdf_strength" => p.camera_diffusion.strength = s(v)?,
+        "cdf_spatial_scale" => p.camera_diffusion.spatial_scale = s(v)?,
+        "cdf_halo_warmth" => p.camera_diffusion.halo_warmth = s(v)?,
+        "cdf_core_intensity" => p.camera_diffusion.core_intensity = s(v)?,
+        "cdf_core_size" => p.camera_diffusion.core_size = s(v)?,
+        "cdf_halo_intensity" => p.camera_diffusion.halo_intensity = s(v)?,
+        "cdf_halo_size" => p.camera_diffusion.halo_size = s(v)?,
+        "cdf_bloom_intensity" => p.camera_diffusion.bloom_intensity = s(v)?,
+        "cdf_bloom_size" => p.camera_diffusion.bloom_size = s(v)?,
+        "edf" => p.enlarger_diffusion.active = v == "1",
+        "edf_family" => p.enlarger_diffusion.family = v.clone(),
+        "edf_strength" => p.enlarger_diffusion.strength = s(v)?,
+        "edf_spatial_scale" => p.enlarger_diffusion.spatial_scale = s(v)?,
+        "edf_halo_warmth" => p.enlarger_diffusion.halo_warmth = s(v)?,
+        "edf_core_intensity" => p.enlarger_diffusion.core_intensity = s(v)?,
+        "edf_core_size" => p.enlarger_diffusion.core_size = s(v)?,
+        "edf_halo_intensity" => p.enlarger_diffusion.halo_intensity = s(v)?,
+        "edf_halo_size" => p.enlarger_diffusion.halo_size = s(v)?,
+        "edf_bloom_intensity" => p.enlarger_diffusion.bloom_intensity = s(v)?,
+        "edf_bloom_size" => p.enlarger_diffusion.bloom_size = s(v)?,
+        "fg" => p.film_glare.active = v == "1",
+        "fg_percent" => p.film_glare.percent = s(v)?,
+        "fg_roughness" => p.film_glare.roughness = s(v)?,
+        "fg_blur" => p.film_glare.blur = s(v)?,
+        "pg" => p.print_glare.active = v == "1",
+        "pg_percent" => p.print_glare.percent = s(v)?,
+        "pg_roughness" => p.print_glare.roughness = s(v)?,
+        "pg_blur" => p.print_glare.blur = s(v)?,
+        "hal" => p.halation.active = v == "1",
+        "scatter_amount" => p.halation.scatter_amount = f(v)?,
+        "scatter_spatial_scale" => p.halation.scatter_spatial_scale = f(v)?,
+        "halation_amount" => p.halation.halation_amount = f(v)?,
+        "halation_spatial_scale" => p.halation.halation_spatial_scale = f(v)?,
+        "scatter_core_um" => {
+            let parts = v.split(",")
+            p.halation.scatter_core_um = [f(parts[0])?, f(parts[1])?, f(parts[2])?]
+        },
+        "scatter_tail_um" => {
+            let parts = v.split(",")
+            p.halation.scatter_tail_um = [f(parts[0])?, f(parts[1])?, f(parts[2])?]
+        },
+        "scatter_tail_weight" => {
+            let parts = v.split(",")
+            p.halation.scatter_tail_weight = [f(parts[0])?, f(parts[1])?, f(parts[2])?]
+        },
+        "boost_ev" => p.halation.boost_ev = s(v)?,
+        "boost_range" => p.halation.boost_range = s(v)?,
+        "protect_ev" => p.halation.protect_ev = s(v)?,
+        "strength" => {
+            let parts = v.split(",")
+            p.halation.strength = .Some([f(parts[0])?, f(parts[1])?, f(parts[2])?])
+        },
+        "sigma" => {
+            let parts = v.split(",")
+            p.halation.first_sigma_um = .Some([f(parts[0])?, f(parts[1])?, f(parts[2])?])
+        },
+        "bounces" => p.halation.n_bounces = std.num.parse_u64(v)?.to_u32(),
+        "decay" => p.halation.bounce_decay = f(v)?,
+        "renorm" => p.halation.renormalize = v == "1",
+        "dir" => p.dir.active = v == "1",
+        "inhibition_samelayer" => p.dir.inhibition_samelayer = f(v)?,
+        "inhibition_interlayer" => p.dir.inhibition_interlayer = f(v)?,
+        "diffusion_size_um" => p.dir.diffusion_size_um = f(v)?,
+        "diffusion_tail_um" => p.dir.diffusion_tail_um = f(v)?,
+        "diffusion_tail_weight" => p.dir.diffusion_tail_weight = f(v)?,
+        "gsame" => {
+            let parts = v.split(",")
+            p.dir.gamma_samelayer_rgb = .Some([f(parts[0])?, f(parts[1])?, f(parts[2])?])
+        },
+        "gr_to_gb" => {
+            let parts = v.split(",")
+            p.dir.gamma_r_to_gb = .Some([f(parts[0])?, f(parts[1])?])
+        },
+        "gg_to_rb" => {
+            let parts = v.split(",")
+            p.dir.gamma_g_to_rb = .Some([f(parts[0])?, f(parts[1])?])
+        },
+        "gb_to_rg" => {
+            let parts = v.split(",")
+            p.dir.gamma_b_to_rg = .Some([f(parts[0])?, f(parts[1])?])
+        },
+        "kd" => {
+            let parts = v.split(",")
+            p.dir.langmuir_donor_k_rgb = [f(parts[0])?, f(parts[1])?, f(parts[2])?]
+        },
+        "kr" => {
+            let parts = v.split(",")
+            p.dir.langmuir_receiver_k_rgb = [f(parts[0])?, f(parts[1])?, f(parts[2])?]
+        },
+        "gr" => p.grain.active = v == "1",
+        "rms" => {
+            let parts = v.split(",")
+            p.grain.rms_granularity = .Some([f(parts[0])?, f(parts[1])?, f(parts[2])?])
+        },
+        "dmin" => {
+            let parts = v.split(",")
+            p.grain.density_min = .Some([f(parts[0])?, f(parts[1])?, f(parts[2])?])
+        },
+        "unif" => {
+            let parts = v.split(",")
+            p.grain.uniformity = .Some([f(parts[0])?, f(parts[1])?, f(parts[2])?])
+        },
+        "scales" => {
+            let parts = v.split(",")
+            p.grain.particle_scale_sublayers = .Some([f(parts[0])?, f(parts[1])?, f(parts[2])?])
+        },
+        "g_blur" => p.grain.blur = f(v)?,
+        "g_mult_usm_sigma" => p.grain.mult_usm_sigma = f(v)?,
+        "g_mult_usm_amount" => p.grain.mult_usm_amount = f(v)?,
+        "g_blur_dye_clouds_um" => p.grain.blur_dye_clouds_um = f(v)?,
+        "g_clumping" => p.grain.clumping = f(v)?,
+        "g_sparkle" => p.grain.sparkle = f(v)?,
+        "micro" => {
+            let parts = v.split(",")
+            p.grain.micro_structure = [f(parts[0])?, f(parts[1])?]
+        },
+        "base_on" => p.film_base.active = v == "1",
+        "base_magenta" => p.film_base.magenta = f(v)?,
+        "base_yellow" => p.film_base.yellow = f(v)?,
+        "pbase_on" => p.print_base.active = v == "1",
+        "pbase_cyan" => p.print_base.cyan = f(v)?,
+        "pbase_magenta" => p.print_base.magenta = f(v)?,
+        "fm" => p.film_morph.active = v == "1",
+        "fm_gamma_factor" => p.film_morph.gamma_factor = f(v)?,
+        "fm_gamma_factor_fast" => p.film_morph.gamma_factor_fast = f(v)?,
+        "fm_gamma_factor_slow" => p.film_morph.gamma_factor_slow = f(v)?,
+        "fm_gamma_factor_red" => p.film_morph.gamma_factor_red = f(v)?,
+        "fm_gamma_factor_green" => p.film_morph.gamma_factor_green = f(v)?,
+        "fm_gamma_factor_blue" => p.film_morph.gamma_factor_blue = f(v)?,
+        "fm_developer_exhaustion" => p.film_morph.developer_exhaustion = f(v)?,
+        "pm" => p.print_morph.active = v == "1",
+        "pm_gamma_factor" => p.print_morph.gamma_factor = f(v)?,
+        "pm_gamma_factor_fast" => p.print_morph.gamma_factor_fast = f(v)?,
+        "pm_gamma_factor_slow" => p.print_morph.gamma_factor_slow = f(v)?,
+        "pm_gamma_factor_red" => p.print_morph.gamma_factor_red = f(v)?,
+        "pm_gamma_factor_green" => p.print_morph.gamma_factor_green = f(v)?,
+        "pm_gamma_factor_blue" => p.print_morph.gamma_factor_blue = f(v)?,
+        "pm_developer_exhaustion" => p.print_morph.developer_exhaustion = f(v)?,
+        "oknee" => {
+            let parts = v.split(",")
+            p.output_knee = [s(parts[0])?, s(parts[1])?, s(parts[2])?]
+        },
+        "light" => {
+            let parts = v.split(",")
+            p.output_lightness = .Some([s(parts[0])?, s(parts[1])?, s(parts[2])?])
+        },
+        "iknee3" => {
+            let parts = v.split(",")
+            p.input_knee = [s(parts[0])?, s(parts[1])?, s(parts[2])?]
+        },
+        // Prep, Post, Image Size, white balance, reduced previews.
+        "xev" => p.prep.exposure_ev = s(v)?,
+        "hl" => p.prep.highlights = s(v)?,
+        "sh" => p.prep.shadows = s(v)?,
+        "co" => p.prep.contrast = s(v)?,
+        "li" => p.prep.lift = s(v)?,
+        "ga" => p.prep.gain = s(v)?,
+        "cb" => p.prep.color_boost = s(v)?,
+        "sa" => p.prep.saturation = s(v)?,
+        "md" => p.prep.midtone_detail = s(v)?,
+        "pbr" => p.post.brightness = s(v)?,
+        "pco" => p.post.contrast = s(v)?,
+        "pwh" => p.post.whites = s(v)?,
+        "pbl" => p.post.blacks = s(v)?,
+        "psa" => p.post.saturation = s(v)?,
+        "uf" => p.upscale_factor = s(v)?,
+        "long" => p.long_side = .Some(std.num.parse_u64(v)?),
+        "ps" => p.pixel_scale = f(v)?,
+        "dodge" => {
+            for part in v.split(",") { p.dodge.push(f(part)?) }
+        },
+        "wb" => {
+            let parts = v.split(",")
+            let m: [f64; 9] = [0.0; 9]
+            for i in 0..9 { m[i] = f(parts[i])? }
+            p.input_matrix = .Some(m)
+        },
+        "kind" | "img" | "seed" | "scene" | "target" | "halo" | "size" | "ae" | "gain_blurs" | "gain_usm" | "gain_bands" | "spike" | "balance" | "time" | "autobal" | "neg" | "bounds" | "point" => {},
+        _ => if !(spektra.lab.sweep.setting(mut p.lab, k, v)? || spektra.lab.sweep.convert_setting(mut p.convert, k, v)?) {
+            fail std.Malformed { at: 60 }
+        },
+    }
+}
+
+pub fn setup_of(tokens: [str]) -> spektra.calib.Setup fails { std.Malformed, std.Overflow } {
+    let setup = spektra.calib.Setup {}
+    for i in 1..tokens.len() {
+        if tokens[i].len() == 0 { continue }
+        let pair = tokens[i].split("=")
+        if pair.len() != 2 { fail std.Malformed { at: 61 } }
+        apply(mut setup, pair[0], pair[1])?
+    }
+    setup
+}
+
+/// Solves the print balance and compares it with Rust's `balance.txt`.
+priv fn balance(tokens: [str], data: str, dir: str, name: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let got = spektra.balance.solve_neutral_filter_shifts(setup_of(tokens)?, data, spektra.balance.MIDGRAY)?
+    let text = std.sys.Fs.read_text(std.path.join(dir, "balance.txt"))?
+    let parts = std.text.replace(text, "\n", "").split(" ")
+    let m = std.num.parse_f64(parts[0]) ?? std.f64.NAN
+    let y = std.num.parse_f64(parts[1]) ?? std.f64.NAN
+    let worst = std.f64.max(std.f64.abs(got[0] - m), std.f64.abs(got[1] - y))
+    std.sys.Stdio.write_out("BALANCE $name: m ${got[0]} y ${got[1]}, max abs $worst\n")?
+}
+
+priv fn one(tokens: [str], data: str, dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let name = tokens[0].clone()
+    let setup = spektra.calib.Setup {}
+    let w: u64 = 24
+    let h: u64 = 16
+    for i in 1..tokens.len() {
+        if tokens[i].len() == 0 { continue }
+        let pair = tokens[i].split("=")
+        if pair.len() != 2 { fail std.Malformed { at: 61 } }
+        if pair[0] == "w" { w = std.num.parse_u64(pair[1])? }
+        if pair[0] == "h" { h = std.num.parse_u64(pair[1])? }
+        apply(mut setup, pair[0], pair[1])?
+    }
+    let got = spektra.calib.calibrate(setup, data, w, h)?
+    let report: str = ""
+    let t = spektra.calib.check.against(got, std.path.join(dir, name), name, mut report)?
+    for entry in report.lines() {
+        if !std.text.contains(entry, " 0/") { std.sys.Stdio.write_out("$entry\n")? }
+    }
+    std.sys.Stdio.write_out("TOTAL $name: ${t.keys} keys, ${t.values} values, ${t.differ} differ, worst rel ${t.worst}, ${t.problems} problems\n")?
+    let frozen = spektra.Ref.open(std.path.join(dir, name))?
+    let laps: Vec<u64> = []
+    let out = spektra.render.Pipeline.of(got)?.process(frozen.image("in")?, mut laps)
+    let d = spektra.Diff.of(out.data, frozen.image("out")?.data)
+    for i in 1..tokens.len() {
+        if tokens[i] == "balance=1" { balance(tokens, data, std.path.join(dir, name), name)? }
+    }
+    std.sys.Stdio.write_out("RENDER $name: ${d.n} values, ${d.differ} differ, max abs ${d.max_abs}, max ulp ${d.max_ulp}\n")?
+}
+
+/// Runs every line of `list` against `dir/<name>`; prints the keys that differ
+/// and one total per line.
+pub fn run(list: str, data: str, dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    for line in std.sys.Fs.read_text(list)?.lines() {
+        let tokens = line.split(" ")
+        if tokens.len() == 0 || tokens[0].len() == 0 { continue }
+        try {
+            one(tokens, data, dir)?
+        } catch {
+            std.Malformed { at } => std.sys.Stdio.write_out("BLOODERR ${tokens[0]}: malformed $at\n")?,
+            std.sys.IoError => std.sys.Stdio.write_out("BLOODERR ${tokens[0]}: io\n")?,
+            std.Overflow => std.sys.Stdio.write_out("BLOODERR ${tokens[0]}: overflow\n")?,
+        }
+    }
+}

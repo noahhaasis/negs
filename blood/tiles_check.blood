@@ -1,0 +1,258 @@
+/// Timings of dodge and burn on a reference `examples/blood_tiles` wrote.
+namespace spektra.tiles.check
+
+priv fn ms(a: u64) -> f64 { ((std.perf.now_ns() - a) / 100000).to_f64() / 10.0 }
+
+pub fn time(dir: str, reps: u64) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let img = r.image("in")?
+    let p = spektra.render.Pipeline.of(r)?
+    let light = "blood light"
+    let whole = "blood render"
+    for _ in 0..reps {
+        let t = std.perf.now_ns()
+        let l = p.dodge_light(img)
+        light.push(" ${ms(t)}")
+        assert l.len() <= img.w * img.h
+        let copy = spektra.Image { w: img.w, h: img.h, data: img.data.clone() }
+        let laps: Vec<u64> = []
+        let t = std.perf.now_ns()
+        let out = p.process(move copy, mut laps)
+        whole.push(" ${ms(t)}")
+        assert out.data.len() > 0
+    }
+    std.sys.Stdio.write_out("$light\n$whole\n")?
+}
+
+priv fn nums(v: str) -> Vec<f64> fails { std.Malformed } {
+    let out: Vec<f64> = []
+    for part in v.split(",") { out.push(std.num.parse_f64(part)?) }
+    out
+}
+
+/// Runs each line of `list` as `blood_tiles heal` did and compares with its
+/// files in `dir`; with `reps`, prints times instead.
+pub fn heal(list: str, dir: str, reps: u64) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    for line in std.sys.Fs.read_text(list)?.lines() {
+        let tokens = line.split(" ")
+        if tokens.len() == 0 || tokens[0].len() == 0 { continue }
+        let name = tokens[0].clone()
+        let w: u64 = 64
+        let h: u64 = 48
+        let repairs: Vec<f64> = [0.0]
+        let find: Vec<f64> = []
+        for i in 1..tokens.len() {
+            let pair = tokens[i].split("=")
+            if pair.len() != 2 { continue }
+            if pair[0] == "w" { w = std.num.parse_u64(pair[1]) catch { _ => 0 } }
+            if pair[0] == "h" { h = std.num.parse_u64(pair[1]) catch { _ => 0 } }
+            if pair[0] == "repairs" { repairs = nums(pair[1])? }
+            if pair[0] == "find" { find = nums(pair[1])? }
+        }
+        let src = spektra.read_f32s("$dir/$name/in.f32")?
+        let list = spektra.heal.parse(repairs.view_of())
+        let img = spektra.Image { w, h, data: src.clone() }
+        let patches = spektra.heal.apply(mut img, list.view_of())
+        assert patches.len() == list.len()
+        let points: Vec<f64> = []
+        for i in 2..std.num.max(find.len(), 2) { points.push(find[i]) }
+        if reps > 0 {
+            let a = "$name blood apply"
+            let b = "$name blood find"
+            for _ in 0..reps {
+                let copy = spektra.Image { w, h, data: src.clone() }
+                let t = std.perf.now_ns()
+                let p = spektra.heal.apply(mut copy, list.view_of())
+                a.push(" ${ms(t)}")
+                assert p.len() == list.len()
+                if find.len() > 0 {
+                    let t = std.perf.now_ns()
+                    let found = spektra.heal.search.find_sources(img, points.view_of(), find[1], find[0].to_u64())
+                    b.push(" ${ms(t)}")
+                    assert found.len() <= find[0].to_u64()
+                }
+            }
+            std.sys.Stdio.write_out("$a\n$b\n")?
+            continue
+        }
+        let d = spektra.Diff.of(img.data, spektra.read_f32s("$dir/$name/out.f32")?)
+        let changed = spektra.Diff.of(src, img.data)
+        std.sys.Stdio.write_out("HEAL $name: ${d.n} values, ${d.differ} differ, max abs ${d.max_abs}, max ulp ${d.max_ulp}, changed ${changed.differ}\n")?
+        if find.len() > 0 {
+            let found = spektra.heal.search.find_sources(img, points.view_of(), find[1], find[0].to_u64())
+            let want = spektra.read_f64s("$dir/$name/found.f64")?
+            let differ: u64 = 0
+            if want.len() == found.len() * 3 {
+                for i in 0..found.len() {
+                    if found[i].sx.to_bits() != want[3 * i].to_bits() { differ += 1 }
+                    if found[i].sy.to_bits() != want[3 * i + 1].to_bits() { differ += 1 }
+                    if found[i].misfit.to_bits() != want[3 * i + 2].to_bits() { differ += 1 }
+                }
+            } else {
+                differ = 1000000
+            }
+            std.sys.Stdio.write_out("FIND $name: ${found.len()} places, ${want.len() / 3} in Rust, $differ values differ\n")?
+        }
+    }
+}
+
+/// Runs each line of `list` as `blood_tiles tiled` did, on own calibration,
+/// and compares with `out.f32` in `dir`; with `reps`, prints times instead.
+pub fn tiled(list: str, data: str, dir: str, reps: u64) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    for line in std.sys.Fs.read_text(list)?.lines() {
+        let tokens = line.split(" ")
+        if tokens.len() == 0 || tokens[0].len() == 0 { continue }
+        let name = tokens[0].clone()
+        let setup = spektra.calib.Setup {}
+        let w: u64 = 24
+        let h: u64 = 16
+        let target: u64 = 16000000
+        let halo: u64 = 512
+        for i in 1..tokens.len() {
+            let pair = tokens[i].split("=")
+            if pair.len() != 2 { continue }
+            if pair[0] == "w" { w = std.num.parse_u64(pair[1]) ?? 0 }
+            if pair[0] == "h" { h = std.num.parse_u64(pair[1]) ?? 0 }
+            if pair[0] == "target" { target = std.num.parse_u64(pair[1]) ?? 0 }
+            if pair[0] == "halo" { halo = std.num.parse_u64(pair[1]) ?? 0 }
+            spektra.calib.sweep.apply(mut setup, pair[0], pair[1])?
+        }
+        let src = spektra.read_f32s("$dir/$name/in.f32")?
+        let want = spektra.read_f32s("$dir/$name/out.f32")?
+        let got = spektra.calib.calibrate(setup, data, w, h)?
+        let p = spektra.render.Pipeline.of(got)?
+        let reach = spektra.tiles.Reach.of(got)
+        if reps > 0 {
+            let times = "$name blood tiled"
+            for _ in 0..reps {
+                let copy = spektra.Image { w, h, data: src.clone() }
+                let t = std.perf.now_ns()
+                let out = p.render_tiled(reach, move copy, target, halo)
+                times.push(" ${ms(t)}")
+                assert out.data.len() > 0
+            }
+            std.sys.Stdio.write_out("$times\n")?
+        } else {
+            let out = p.render_tiled(reach, spektra.Image { w, h, data: src }, target, halo)
+            let size = p.working_size(w, h) ?? (w, h)
+            let g = p.tile_grid(reach, size.0, size.1, target, halo)
+            std.sys.Stdio.write_out("GRID $name ${g.cols} ${g.rows} halo ${g.halo}\n")?
+            let d = spektra.Diff.of(out.data, want)
+            std.sys.Stdio.write_out("RENDER $name: ${d.n} values, ${d.differ} differ, max abs ${d.max_abs}, max ulp ${d.max_ulp}\n")?
+        }
+    }
+}
+
+/// Runs each line of `list` as `blood_tiles edges` did and compares with its
+/// `found.f64` bit for bit; with `reps`, prints times instead.
+pub fn edges(list: str, dir: str, reps: u64) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    for line in std.sys.Fs.read_text(list)?.lines() {
+        let tokens = line.split(" ")
+        if tokens.len() == 0 || tokens[0].len() == 0 { continue }
+        let name = tokens[0].clone()
+        let w: u64 = 900
+        let h: u64 = 600
+        for i in 1..tokens.len() {
+            let pair = tokens[i].split("=")
+            if pair.len() != 2 { continue }
+            if pair[0] == "w" { w = std.num.parse_u64(pair[1]) ?? 0 }
+            if pair[0] == "h" { h = std.num.parse_u64(pair[1]) ?? 0 }
+        }
+        let img = spektra.Image { w, h, data: spektra.read_f32s("$dir/$name/in.f32")? }
+        if reps > 0 {
+            let times = "$name blood edges"
+            for _ in 0..reps {
+                let t = std.perf.now_ns()
+                let found = spektra.film_edge.find(img)
+                times.push(" ${ms(t)}")
+                assert found.clear_film.is_some() || found.picture.is_none()
+            }
+            std.sys.Stdio.write_out("$times\n")?
+        } else {
+            let got = spektra.film_edge.flatten(spektra.film_edge.find(img))
+            let want = spektra.read_f64s("$dir/$name/found.f64")?
+            let differ: u64 = 0
+            let worst = 0.0
+            for i in 0..std.num.min(got.len(), want.len()) {
+                if got[i].to_bits() != want[i].to_bits() {
+                    differ += 1
+                    worst = spektra.calib.libm.fmax(worst, std.f64.abs(got[i] - want[i]))
+                }
+            }
+            std.sys.Stdio.write_out("EDGES $name: ${got.len()} and ${want.len()} values, $differ differ, max abs $worst\n")?
+        }
+    }
+}
+
+/// Runs each line of `list` as `blood_tiles lut` did and compares with its
+/// `out.f32`; with `reps`, prints times instead.
+pub fn lut(list: str, data: str, dir: str, reps: u64) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    for line in std.sys.Fs.read_text(list)?.lines() {
+        let tokens = line.split(" ")
+        if tokens.len() == 0 || tokens[0].len() == 0 { continue }
+        let name = tokens[0].clone()
+        let size: u64 = 33
+        for i in 1..tokens.len() {
+            let pair = tokens[i].split("=")
+            if pair.len() == 2 && pair[0] == "size" { size = std.num.parse_u64(pair[1]) ?? 0 }
+        }
+        let times = "$name blood lut"
+        for _ in 0..std.num.max(reps, 1u64) {
+            let setup = spektra.calib.Setup {}
+            for i in 1..tokens.len() {
+                let pair = tokens[i].split("=")
+                if pair.len() == 2 { spektra.calib.sweep.apply(mut setup, pair[0], pair[1])? }
+            }
+            let t = std.perf.now_ns()
+            let got = spektra.lut.cube(move setup, data, size)?
+            times.push(" ${ms(t)}")
+            if reps == 0 {
+                if got.0.len() == 0 {
+                    std.sys.Stdio.write_out("BLOODERR $name: ${got.1}\n")?
+                } else {
+                    let d = spektra.Diff.of(got.0, spektra.read_f32s("$dir/$name/out.f32")?)
+                    std.sys.Stdio.write_out("RENDER $name: ${d.n} values, ${d.differ} differ, max abs ${d.max_abs}, max ulp ${d.max_ulp}\n")?
+                }
+            }
+        }
+        if reps > 0 { std.sys.Stdio.write_out("$times\n")? }
+    }
+}
+
+/// `blood_tiles photo` on the same photograph: `args` are `<in.f32> <data-dir>
+/// <reps> <want.f32|-> key=value...`.
+pub fn photo(args: [str]) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let w: u64 = 0
+    let h: u64 = 0
+    let target: u64 = 0
+    let halo: u64 = 512
+    for i in 4..args.len() {
+        let pair = args[i].split("=")
+        if pair.len() != 2 { continue }
+        if pair[0] == "w" { w = std.num.parse_u64(pair[1]) ?? 0 }
+        if pair[0] == "h" { h = std.num.parse_u64(pair[1]) ?? 0 }
+        if pair[0] == "target" { target = std.num.parse_u64(pair[1]) ?? 0 }
+        if pair[0] == "halo" { halo = std.num.parse_u64(pair[1]) ?? 0 }
+    }
+    let src = spektra.read_f32s(args[0])?
+    for _ in 0..std.num.parse_u64(args[2]) ?? 1 {
+        let copy = spektra.Image { w, h, data: src.clone() }
+        let t = std.perf.now_ns()
+        let got = spektra.calib.calibrate(spektra.calib.sweep.setup_of(args[3..args.len()])?, args[1], w, h)?
+        let p = spektra.render.Pipeline.of(got)?
+        let setup = ms(t)
+        let laps: Vec<u64> = []
+        let out = if target > 0 {
+            p.render_tiled(spektra.tiles.Reach.of(got), move copy, target, halo)
+        } else {
+            p.process(move copy, mut laps)
+        }
+        let total = ms(t)
+        let line = ""
+        for i in 1..laps.len() { line.push(" ${(laps[i] - laps[i - 1]) / 100_000}") }
+        std.sys.Stdio.write_out("setup $setup total $total\nlaps/0.1ms$line\n")?
+        if args[3] != "-" {
+            std.sys.Stdio.write_out("against Rust: ${spektra.Diff.of(out.data, spektra.read_f32s(args[3])?).show()}\n")?
+        }
+    }
+}

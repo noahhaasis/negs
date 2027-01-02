@@ -1,0 +1,165 @@
+/// Renders a reference directory of `examples/blood_lab.rs` on Rust's
+/// calibration, and compares the final image and the lab meter.
+namespace spektra.lab.check
+
+priv fn numbers(text: str, key: str) -> Vec<f64> needs { std.sys.Fs } fails { std.Malformed } {
+    let out: Vec<f64> = []
+    for line in text.lines() {
+        let parts = line.split(" ")
+        if parts.len() < 2 || !(parts[0] == key) { continue }
+        for i in 1..parts.len() {
+            out.push(match parts[i] {
+                "inf" => std.f64.INFINITY,
+                "-inf" => std.f64.NEG_INFINITY,
+                "NaN" => std.f64.NAN,
+                _ => std.num.parse_f64(parts[i])?,
+            })
+        }
+    }
+    out
+}
+
+/// The metering of `dir`'s input against Rust's `meter.txt`.
+priv fn meter(r: spektra.Ref, dir: str, img: spektra.Image) -> str needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let path = std.path.join(dir, "meter.txt")
+    let text = std.sys.Fs.read_text(path)?
+    let p = spektra.render.Pipeline.of(r)?
+    let m = spektra.render.meter_of(p, img)
+    let worst = 0.0
+    let d = numbers(text, "density")?
+    let c = numbers(text, "color")?
+    let size = numbers(text, "size")?
+    let guide = numbers(text, "guide")?
+    if m.guide_w.to_f64() != size[0] || m.guide_h.to_f64() != size[1] || m.guide.len() != guide.len() { return "guide size differs" }
+    worst = std.f64.max(worst, std.f64.abs(m.density_stops - d[0]))
+    for i in 0..3 { worst = std.f64.max(worst, std.f64.abs(m.color_stops[i] - c[i])) }
+    let gw = 0.0
+    for i in 0..guide.len() { gw = std.f64.max(gw, std.f64.abs(m.guide[i].to_f64() - guide[i])) }
+    "density ${m.density_stops}, meter max abs $worst, guide max abs $gw"
+}
+
+pub fn check(dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let r = spektra.Ref.open(dir)?
+    let img = r.image("in")?
+    let want = r.image("out")?
+    let line = "$dir:"
+    if spektra.lab.active(r) { line.push(" ${meter(r, dir, img)?};") }
+    let laps: Vec<u64> = []
+    let got = spektra.render.Pipeline.of(r)?.process(move img, mut laps)
+    line.push(" out ${spektra.Diff.of(got.data, want.data).show()}")
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn ms(a: u64, z: u64) -> f64 { (z - a).to_f64() / 1000000.0 }
+
+/// One line per stage of `reps` renders of `dir`'s input with the settings of
+/// the sweep line `line`: own calibration, then `Pipeline::process`.
+pub fn time(data: str, dir: str, line: str, reps: u64) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let frozen = spektra.Ref.open(dir)?
+    let img = frozen.image("in")?
+    let converting = frozen.has("convert.active") && frozen.flag("convert.active")
+    let rows: Vec<str> = []
+    if !converting { rows.push("meter") }
+    if spektra.lab.active(frozen) { rows.push("lab_meter") }
+    if converting {
+        rows.push("convert")
+    } else {
+        rows.push("film_raw+optics")
+        rows.push("develop")
+        rows.push("grain")
+    }
+    if !frozen.flag("scan_film") && !spektra.lab.active(frozen) {
+        rows.push("print_expose")
+        rows.push("print_develop")
+    }
+    rows.push("scan")
+    let stages = rows.len()
+    let cal = "calibrate"
+    let tab = "tables"
+    let total = "total"
+    for _ in 0..reps {
+        let t0 = std.perf.now_ns()
+        let own = spektra.calib.calibrate(spektra.calib.sweep.setup_of(line.split(" "))?, data, img.w, img.h)?
+        cal.push(" ${ms(t0, std.perf.now_ns())}")
+        let copy = spektra.Image { w: img.w, h: img.h, data: img.data.clone() }
+        let laps: Vec<u64> = []
+        let t0 = std.perf.now_ns()
+        let p = spektra.render.Pipeline.of(own)?
+        let t1 = std.perf.now_ns()
+        let out = p.process(move copy, mut laps)
+        let t2 = std.perf.now_ns()
+        assert out.data.len() > 0
+        tab.push(" ${ms(t0, t1)}")
+        total.push(" ${ms(t0, t2)}")
+        for i in 0..stages { rows[i].push(" ${ms(laps[i], laps[i + 1])}") }
+    }
+    std.sys.Stdio.write_out("$cal\n$tab\n")?
+    for r in rows { std.sys.Stdio.write_out("$r\n")? }
+    std.sys.Stdio.write_out("$total\n")?
+}
+
+priv fn token(tokens: [str], k: str, or_else: str) -> str {
+    for t in tokens {
+        let pair = t.split("=")
+        if pair.len() == 2 && pair[0] == k { return pair[1].clone() }
+    }
+    or_else.clone()
+}
+
+priv fn parsed(s: str) -> f64 fails { std.Malformed } { std.num.parse_f64(s)? }
+
+priv fn settings(r: spektra.negative.auto.PrintSettings) -> str { "${bits(r.m_filter_shift)} ${bits(r.y_filter_shift)} ${bits(r.print_exposure)}" }
+
+priv fn bits(x: f64) -> str { "${x.to_bits()}" }
+
+priv fn channel(c: spektra.convert.CastChannel) -> str { "${bits(c.d_mid)} ${bits(c.a)} ${bits(c.b)} ${bits(c.u_lo)} ${bits(c.u_hi)}" }
+
+/// Runs the automatic balance on the frames of `examples/blood_lab.rs` `auto=1`
+/// lines, comparing every number's bits with Rust's `auto.txt`.
+pub fn auto(data: str, list: str, out: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let same: u64 = 0
+    let n: u64 = 0
+    for line in std.sys.Fs.read_text(list)?.lines() {
+        let tokens = line.split(" ")
+        if tokens.len() < 2 { continue }
+        let dir = std.path.join(out, tokens[0])
+        let found: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "auto.txt"))
+        let want = match found {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let frame = spektra.negative.auto.analysis_frame(spektra.Ref.open(dir)?.image("in")?)
+        let b = token(tokens, "bounds", "0.1,0.1,0.9,0.9").split(",")
+        let bounds = spektra.negative.auto.PictureBounds { left: parsed(b[0])?, top: parsed(b[1])?, right: parsed(b[2])?, bottom: parsed(b[3])? }
+        let at = token(tokens, "point", "0.5,0.5").split(",")
+        let px = parsed(at[0])?
+        let py = parsed(at[1])?
+        let got = ""
+        let a = spektra.negative.auto.Reading.of(spektra.calib.sweep.setup_of(tokens)?, data, frame)?
+        let f = a.cast(bounds)
+        got.push("cast ${bits(f.confidence)} ${channel(f.r)} ${channel(f.b)}\n")
+        let v_auto: Option<spektra.negative.auto.PrintSettings> = try a.auto_print(spektra.calib.sweep.setup_of(tokens)?, data, bounds)
+        match v_auto {
+            .Some(v) => got.push("auto ${settings(v)}\n"),
+            .None => got.push("auto error\n"),
+        }
+        let v_exposure: Option<f64> = try a.print_exposure(spektra.calib.sweep.setup_of(tokens)?, data, bounds)
+        match v_exposure {
+            .Some(v) => got.push("exposure ${bits(v)}\n"),
+            .None => got.push("exposure error\n"),
+        }
+        let v_neutral: Option<spektra.negative.auto.PrintSettings> = try spektra.negative.auto.neutral_balance(spektra.calib.sweep.setup_of(tokens)?, data)
+        match v_neutral {
+            .Some(v) => got.push("neutral ${settings(v)}\n"),
+            .None => got.push("neutral error\n"),
+        }
+        let v_point: Option<spektra.negative.auto.PrintSettings> = try spektra.negative.auto.neutral_print(spektra.calib.sweep.setup_of(tokens)?, data, frame, px, py)
+        match v_point {
+            .Some(v) => got.push("point ${settings(v)}\n"),
+            .None => got.push("point error\n"),
+        }
+        n += 1
+        if got == want { same += 1 } else { std.sys.Stdio.write_out("DIFFERS ${tokens[0]}\ngot\n${got}want\n$want")? }
+    }
+    std.sys.Stdio.write_out("AUTO $n frames, $same identical\n")?
+}

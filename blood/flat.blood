@@ -1,0 +1,412 @@
+/// Flat-field correction of a scanned negative (Rust's `flat_field.rs`): each
+/// scan is divided, in linear light, by a shot of the bare light table.
+/// Reading the files and their EXIF stays outside: `Shot` is what it gives.
+namespace spektra.convert.flat
+
+pub const FIELD_SIDE: u64 = 256
+priv const MEDIAN_RADIUS: u64 = 3
+priv const SIGMA: f64 = 3.0
+priv const FLOOR: f64 = 0.125
+priv const APERTURE_TOLERANCE: f64 = 0.01
+priv const SHAPE_TOLERANCE: f64 = 0.01
+
+/// What the two files' EXIF must agree on. An empty name or a zero number is
+/// "not recorded"; `orientation` is 1..8.
+pub struct Shot {
+    camera: str
+    lens: str
+    f_number: f64
+    focal_length: f64
+    orientation: u64
+}
+
+/// The light frame reduced to a smooth field in (0, 1], sensor side up.
+pub struct FlatField {
+    field: spektra.Image
+    shot: Shot
+}
+
+pub enum Failure {
+    TooSmall
+    NotNumbers
+    Black
+}
+
+pub fn Failure.message(f: Failure) -> str {
+    match f {
+        .TooSmall => "The light frame is too small.",
+        .NotNumbers => "The light frame has pixels that aren't numbers.",
+        .Black => "The light frame is black.",
+    }
+}
+
+/// EXIF orientation `tag` (2..8) applied to the pixels.
+pub fn oriented(img: spektra.Image, tag: u64) -> spektra.Image needs { spektra.Cpu } {
+    if tag < 2 || tag > 8 { return spektra.Image { w: img.w, h: img.h, data: img.data.clone() } }
+    let w = img.w
+    let h = img.h
+    let dw = if tag >= 5 { h } else { w }
+    let dh = if tag >= 5 { w } else { h }
+    let data: Vec<f32> = Vec.filled(dw * dh * 3, 0.0)
+    let src: [f32] = img.data
+    if data.len() > 0 {
+        std.tasks.par_for_chunks_mut(mut data, dw * 3) { dy, mut row =>
+            for dx in 0..dw {
+                let sx = match tag {
+                    2 => w - 1 - dx,
+                    3 => w - 1 - dx,
+                    4 => dx,
+                    5 => dy,
+                    6 => dy,
+                    7 => w - 1 - dy,
+                    _ => w - 1 - dy,
+                }
+                let sy = match tag {
+                    2 => dy,
+                    3 => h - 1 - dy,
+                    4 => h - 1 - dy,
+                    5 => dx,
+                    6 => h - 1 - dx,
+                    7 => h - 1 - dx,
+                    _ => dx,
+                }
+                let si = (sy * w + sx) * 3
+                row[dx * 3] = src[si]
+                row[dx * 3 + 1] = src[si + 1]
+                row[dx * 3 + 2] = src[si + 2]
+            }
+        }
+    }
+    spektra.Image { w: dw, h: dh, data }
+}
+
+/// Where output position `i` of `dst` starts in the source, and its weights.
+priv struct Spans {
+    first: Vec<u64>
+    at: Vec<u64>
+    weights: Vec<f32>
+}
+
+priv fn spans(src: u64, dst: u64) -> Spans {
+    let scale = src.to_f64() / dst.to_f64()
+    let first: Vec<u64> = []
+    let at: Vec<u64> = [0]
+    let weights: Vec<f32> = []
+    for i in 0..dst {
+        let a = i.to_f64() * scale
+        let b = std.f64.min((i + 1).to_f64() * scale, src.to_f64())
+        let from = std.f64.floor(a).to_u64()
+        let to = std.num.min(std.f64.ceil(b).to_u64(), src)
+        first.push(from)
+        let j = from
+        while j < to {
+            weights.push(((std.f64.min(b, j.to_f64() + 1.0) - std.f64.max(a, j.to_f64())) / scale).to_f32())
+            j += 1
+        }
+        at.push(weights.len())
+    }
+    Spans { first, at, weights }
+}
+
+/// Rust's `preview::downsample_area`: every source pixel weighted by the area
+/// it covers, summed in `f32`, rows first.
+pub fn downsample_area(img: spektra.Image, dw: u64, dh: u64) -> spektra.Image needs { spektra.Cpu } {
+    let sw = img.w
+    let columns = spans(img.w, dw)
+    let rows = spans(img.h, dh)
+    let data: Vec<f32> = Vec.filled(dw * dh * 3, 0.0)
+    let src: [f32] = img.data
+    let cf: [u64] = columns.first
+    let ca: [u64] = columns.at
+    let cw: [f32] = columns.weights
+    let rf: [u64] = rows.first
+    let ra: [u64] = rows.at
+    let rw: [f32] = rows.weights
+    std.tasks.par_for_chunks_mut(mut data, dw * 3) { y, mut line =>
+        let sum: Vec<f32> = Vec.filled(sw * 3, 0.0)
+        for k in ra[y]..ra[y + 1] {
+            let row = rf[y] + (k - ra[y])
+            add_scaled(mut sum, src[row * sw * 3..(row + 1) * sw * 3], rw[k])
+        }
+        for x in 0..line.len() / 3 {
+            let r: f32 = 0.0
+            let g: f32 = 0.0
+            let b: f32 = 0.0
+            for k in ca[x]..ca[x + 1] {
+                let p = (cf[x] + (k - ca[x])) * 3
+                let w = cw[k]
+                r += w * sum[p]
+                g += w * sum[p + 1]
+                b += w * sum[p + 2]
+            }
+            line[x * 3] = r
+            line[x * 3 + 1] = g
+            line[x * 3 + 2] = b
+        }
+    }
+    spektra.Image { w: dw, h: dh, data }
+}
+
+priv fn add_scaled(mut sum: [f32], row: [f32], w: f32) {
+    let i: u64 = 0
+    let k = std.simd.f32x8.splat(w)
+    while i + 8 <= sum.len() {
+        let v = std.simd.f32x8.load_slice(sum, i) + k * std.simd.f32x8.load_slice(row, i)
+        v.store_slice(mut sum, i)
+        i += 8
+    }
+    while i < sum.len() {
+        sum[i] += w * row[i]
+        i += 1
+    }
+}
+
+/// `data` past its borders by point reflection through the edge value, first
+/// across, then down.
+priv fn reflected(data: [f64], w: u64, h: u64, x: i64, y: i64) -> f64 {
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    if x < 0 {
+        return 2.0 * reflected(data, w, h, 0, y) - reflected(data, w, h, std.num.min(0 - x, wi - 1), y)
+    }
+    if x >= wi {
+        return 2.0 * reflected(data, w, h, wi - 1, y) - reflected(data, w, h, std.num.max(2 * (wi - 1) - x, 0), y)
+    }
+    if y < 0 {
+        return 2.0 * data[x.to_u64()] - reflected(data, w, h, x, std.num.min(0 - y, hi - 1))
+    }
+    if y >= hi {
+        return 2.0 * data[(h - 1) * w + x.to_u64()] - reflected(data, w, h, x, std.num.max(2 * (hi - 1) - y, 0))
+    }
+    data[y.to_u64() * w + x.to_u64()]
+}
+
+/// A key whose integer order is `f64::total_cmp`'s.
+priv fn key(v: f64) -> i64 {
+    let b = v.to_bits()
+    let flipped = if (b >> 63) == 1 { b ^ 0x7fff_ffff_ffff_ffff } else { b }
+    if (flipped >> 63) == 1 {
+        0 - (0xffff_ffff_ffff_ffff - flipped).to_i64() - 1
+    } else {
+        flipped.to_i64()
+    }
+}
+
+priv fn median(data: [f64], w: u64, h: u64) -> Vec<f64> needs { spektra.Cpu } {
+    let out: Vec<f64> = Vec.filled(w * h, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, w) { y, mut row =>
+        let side = 2 * MEDIAN_RADIUS + 1
+        let window: Vec<f64> = Vec.filled(side * side, 0.0)
+        for x in 0..row.len() {
+            for dy in 0..side {
+                for dx in 0..side {
+                    let sx = x.to_i64() + dx.to_i64() - MEDIAN_RADIUS.to_i64()
+                    let sy = y.to_i64() + dy.to_i64() - MEDIAN_RADIUS.to_i64()
+                    window[dy * side + dx] = reflected(data, w, h, sx, sy)
+                }
+            }
+            window.sort_by { a, b => key(a).cmp(key(b)) }
+            row[x] = window[window.len() / 2]
+        }
+    }
+    out
+}
+
+priv fn pass(src: [f64], w: u64, h: u64, kernel: [f64], horizontal: bool) -> Vec<f64> needs { spektra.Cpu } {
+    let out: Vec<f64> = Vec.filled(w * h, 0.0)
+    let r = (kernel.len() / 2).to_i64()
+    std.tasks.par_for_chunks_mut(mut out, w) { y, mut row =>
+        for x in 0..row.len() {
+            let sum = 0.0
+            for k in 0..kernel.len() {
+                let d = k.to_i64() - r
+                let sx = if horizontal { x.to_i64() + d } else { x.to_i64() }
+                let sy = if horizontal { y.to_i64() } else { y.to_i64() + d }
+                sum += kernel[k] * reflected(src, w, h, sx, sy)
+            }
+            row[x] = sum
+        }
+    }
+    out
+}
+
+priv fn gaussian(data: [f64], w: u64, h: u64) -> Vec<f64> needs { spektra.Cpu } {
+    let r = std.f64.ceil(3.0 * SIGMA).to_i64()
+    let kernel: Vec<f64> = []
+    let total = 0.0
+    for i in 0..(2 * r + 1) {
+        let d = i - r
+        let v = spektra.Libm.exp((0 - d * d).to_f64() / (2.0 * SIGMA * SIGMA))
+        kernel.push(v)
+        total += v
+    }
+    for k in 0..kernel.len() { kernel[k] = kernel[k] / total }
+    let across = pass(data, w, h, kernel, true)
+    pass(across, w, h, kernel, false)
+}
+
+/// The field from a decoded (linear) light frame.
+pub fn FlatField.from_light(light: spektra.Image, move shot: Shot) -> FlatField
+    needs { spektra.Cpu } fails { Failure } {
+    if light.w < 2 || light.h < 2 { fail .TooSmall }
+    let tag = match shot.orientation {
+        6 => 8,
+        8 => 6,
+        t => t,
+    }
+    let turned = oriented(light, tag)
+    let long = std.num.max(turned.w, turned.h)
+    let small = if long > FIELD_SIDE {
+        let scale = FIELD_SIDE.to_f64() / long.to_f64()
+        let sw = std.num.max(std.f64.round(turned.w.to_f64() * scale).to_u64(), 1)
+        let sh = std.num.max(std.f64.round(turned.h.to_f64() * scale).to_u64(), 1)
+        downsample_area(turned, sw, sh)
+    } else {
+        turned
+    }
+    let w = small.w
+    let h = small.h
+    let field = spektra.Image.new(w, h)
+    for c in 0u64..3u64 {
+        let channel: Vec<f64> = Vec.filled(w * h, 0.0)
+        let finite = true
+        for i in 0..w * h {
+            channel[i] = small.data[i * 3 + c].to_f64()
+            if !std.f64.is_finite(channel[i]) { finite = false }
+        }
+        if !finite { fail .NotNumbers }
+        let smooth = gaussian(median(channel, w, h), w, h)
+        let brightest = 0.0
+        for v in smooth { brightest = std.f64.max(brightest, v) }
+        if brightest <= 0.0 { fail .Black }
+        for i in 0..w * h { field.data[i * 3 + c] = std.f64.max(smooth[i] / brightest, FLOOR).to_f32() }
+    }
+    FlatField { field, shot }
+}
+
+/// `format_f_number`: one decimal, none when it is a whole number.
+priv fn f_number_text(f: f64) -> str {
+    let tenths = std.f64.round(f * 10.0).to_u64()
+    if tenths % 10 == 0 { "f/${tenths / 10}" } else { "f/${tenths / 10}.${tenths % 10}" }
+}
+
+priv fn differs(a: f64, b: f64) -> bool { std.f64.abs(a / b - 1.0) > APERTURE_TOLERANCE }
+
+/// Why this field doesn't apply to a `w` x `h` scan shot like `scan`; `""`
+/// when it does.
+pub fn FlatField.mismatch(f: FlatField, scan: Shot, w: u64, h: u64) -> str {
+    if f.shot.camera != scan.camera { return "The light frame was shot with a different camera." }
+    if f.shot.lens != scan.lens { return "The light frame was shot with a different lens." }
+    let a = f.shot.f_number
+    let b = scan.f_number
+    if a > 0.0 && b > 0.0 && differs(a, b) {
+        return "The light frame was shot at ${f_number_text(a)}; this frame at ${f_number_text(b)}."
+    }
+    if (a > 0.0) != (b > 0.0) { return "The light frame's aperture can't be compared with this frame's." }
+    let fa = f.shot.focal_length
+    let fb = scan.focal_length
+    if fa > 0.0 && fb > 0.0 && differs(fa, fb) { return "The light frame was shot at a different focal length." }
+    let sw = if scan.orientation >= 5 { h } else { w }
+    let sh = if scan.orientation >= 5 { w } else { h }
+    let rounding = 1.0 / std.num.max(std.num.min(f.field.w, f.field.h), 1).to_f64()
+    let scan_shape = sw.to_f64() / std.num.max(sh, 1).to_f64()
+    let field_shape = f.field.w.to_f64() / std.num.max(f.field.h, 1).to_f64()
+    if std.f64.abs(scan_shape / field_shape - 1.0) > SHAPE_TOLERANCE + rounding {
+        return "The light frame isn't the shape of this frame."
+    }
+    ""
+}
+
+/// The two neighbours and the weight of the second, per output position.
+priv struct Tap {
+    i0: u64
+    i1: u64
+    t: f64
+}
+
+priv fn taps(n: u64, of: u64) -> Vec<Tap> {
+    let out: Vec<Tap> = Vec.with_capacity(n)
+    for i in 0..n {
+        let u = (i.to_f64() + 0.5) * of.to_f64() / n.to_f64() - 0.5
+        let top = (of - 1).to_f64()
+        let c = if u < 0.0 { 0.0 } else if u > top { top } else { u }
+        let i0 = std.f64.floor(c).to_u64()
+        out.push(Tap { i0, i1: std.num.min(i0 + 1, of - 1), t: c - i0.to_f64() })
+    }
+    out
+}
+
+/// Divides an encoded `image` by the field, turned as the scan was. `cctf` is
+/// the input's curve, `.Linear` when it isn't decoded.
+pub fn FlatField.divide(f: FlatField, move image: spektra.Image, orientation: u64, cctf: spektra.cctf.Cctf)
+    -> spektra.Image needs { spektra.Cpu } {
+    let field = oriented(f.field, orientation)
+    let w = image.w
+    let h = image.h
+    let fw = field.w
+    let xs = taps(w, fw)
+    let ys = taps(h, field.h)
+    let linear = match cctf { .Linear => true, _ => false }
+    let src: [f32] = field.data
+    let xv: [Tap] = xs
+    let yv: [Tap] = ys
+    if w == 0 || h == 0 { return image }
+    std.tasks.par_for_chunks_mut(mut image.data, w * 3) { y, mut row =>
+        let y0 = yv[y].i0 * fw * 3
+        let y1 = yv[y].i1 * fw * 3
+        let ty = yv[y].t
+        for x in 0..row.len() / 3 {
+            let x0 = xv[x].i0 * 3
+            let x1 = xv[x].i1 * 3
+            let tx = xv[x].t
+            for c in 0u64..3u64 {
+                let top = src[y0 + x0 + c].to_f64() * (1.0 - tx) + src[y0 + x1 + c].to_f64() * tx
+                let bottom = src[y1 + x0 + c].to_f64() * (1.0 - tx) + src[y1 + x1 + c].to_f64() * tx
+                let gain = top * (1.0 - ty) + bottom * ty
+                let v = row[x * 3 + c].to_f64()
+                let out = if linear { v / gain } else { cctf.encode(cctf.decode(v) / gain) }
+                row[x * 3 + c] = out.to_f32()
+            }
+        }
+    }
+    image
+}
+
+/// Checks a directory of `examples/blood_lab.rs flat`.
+pub fn check(dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let r = spektra.Ref.open(dir)?
+    let ls = r.nums("light_size")
+    let ss = r.nums("scan_size")
+    let light = spektra.Image { w: ls[0].to_u64(), h: ls[1].to_u64(), data: spektra.read_f32s(std.path.join(dir, "light.f32"))? }
+    let scan = spektra.Image { w: ss[0].to_u64(), h: ss[1].to_u64(), data: spektra.read_f32s(std.path.join(dir, "scan.f32"))? }
+    let shot = shot_of(r, "light")
+    let other = shot_of(r, "scan")
+    let cctf = if r.flag("decoding") { spektra.cctf.Cctf.of_space(r.word("space"), .Romm) } else { spektra.cctf.Cctf.Linear }
+    let want_message = std.sys.Fs.read_text(std.path.join(dir, "message.txt"))?
+    match (try FlatField.from_light(light, move shot)) {
+        .Err(e) => {
+            let same = if e.message() == want_message { "same" } else { "DIFFERS" }
+            std.sys.Stdio.write_out("FLAT $dir: error $same\n")?
+        },
+        .Ok(field) => {
+            let message = field.mismatch(other, scan.w, scan.h)
+            let same = if message == want_message { "same" } else { "DIFFERS" }
+            let want_field = spektra.read_f32s(std.path.join(dir, "field.f32"))?
+            let want = spektra.read_f32s(std.path.join(dir, "out.f32"))?
+            let d = spektra.Diff.of(field.field.data, want_field)
+            let got = field.divide(move scan, other.orientation, cctf)
+            let o = spektra.Diff.of(got.data, want)
+            std.sys.Stdio.write_out("FLAT $dir: message $same; field ${d.show()}; out ${o.show()}\n")?
+        },
+    }
+}
+
+priv fn shot_of(r: spektra.Ref, who: str) -> Shot {
+    Shot {
+        camera: r.word("${who}_camera"),
+        lens: r.word("${who}_lens"),
+        f_number: r.num("${who}_f"),
+        focal_length: r.num("${who}_focal"),
+        orientation: r.num("${who}_orientation").to_u64(),
+    }
+}

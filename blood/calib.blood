@@ -1,0 +1,829 @@
+/// The calibration: `Pipeline::new_with_spectral` and the writer in
+/// `blood_ref.rs`, without Rust. `calibrate` returns the parameters and
+/// tables every stage reads.
+namespace spektra.calib
+
+/// `DiffusionFilterParams`.
+pub struct Diffusion {
+    active: bool = false
+    family: str = "black_pro_mist"
+    strength: f32 = 0.5f32
+    spatial_scale: f32 = 1.0f32
+    halo_warmth: f32 = 0.0f32
+    core_intensity: f32 = 1.0f32
+    core_size: f32 = 1.0f32
+    halo_intensity: f32 = 1.0f32
+    halo_size: f32 = 1.0f32
+    bloom_intensity: f32 = 1.0f32
+    bloom_size: f32 = 1.0f32
+}
+
+/// `GlareParams`.
+pub struct Glare {
+    active: bool = true
+    percent: f32 = 0.03f32
+    roughness: f32 = 0.7f32
+    blur: f32 = 0.5f32
+}
+
+/// `RuntimeParams`, as far as the calibration reads it, with its defaults,
+/// and the two stocks.
+pub struct Setup {
+    film: str = "kodak_portra_400"
+    paper: str = "kodak_portra_endura"
+
+    input_color_space: str = "ProPhoto RGB"
+    input_cctf_decoding: bool = false
+    output_color_space: str = "sRGB"
+    output_cctf_encoding: bool = true
+    scan_film: bool = false
+
+    exposure_compensation_ev: f32 = 0.0f32
+    auto_exposure: bool = true
+    auto_exposure_method: str = "center_weighted"
+    lens_blur_um: f32 = 0.0f32
+    film_format_mm: f32 = 35.0f32
+    color_filter: str = "none"
+    camera_diffusion: Diffusion = Diffusion {}
+
+    illuminant: str = "TH-KG3"
+    print_exposure: f32 = 1.0f32
+    print_exposure_compensation: bool = true
+    normalize_print_exposure: bool = true
+    y_filter_shift: f32 = 0.0f32
+    m_filter_shift: f32 = 0.0f32
+    /// Used when the neutral filter database is off.
+    y_filter_neutral: f32 = 55.0f32
+    m_filter_neutral: f32 = 65.0f32
+    c_filter_neutral: f32 = 0.0f32
+    enlarger_diffusion: Diffusion = Diffusion {}
+    preflash_exposure: f32 = 0.0f32
+    preflash_y_filter_shift: f32 = 0.0f32
+    preflash_m_filter_shift: f32 = 0.0f32
+
+    scanner_lens_blur: f32 = 0.0f32
+    white_correction: bool = false
+    black_correction: bool = false
+    white_level: f32 = 0.98f32
+    black_level: f32 = 0.01f32
+    unsharp_mask: [f32; 2] = [0.7f32, 0.7f32]
+    chroma_noise_reduction: f32 = 0.0f32
+    chroma_noise_radius_um: f32 = 40.0f32
+
+    grain: spektra.calib.film.Grain = spektra.calib.film.Grain {}
+    halation: spektra.calib.film.Halation = spektra.calib.film.Halation {}
+    dir: spektra.calib.film.Dir = spektra.calib.film.Dir {}
+    film_base: spektra.calib.bases.FilmBase = spektra.calib.bases.FilmBase {}
+    film_morph: spektra.calib.morph.Morph = spektra.calib.morph.Morph {}
+    film_development_time: Option<f64> = .None
+    film_glare: Glare = Glare {}
+    print_base: spektra.calib.bases.PrintBase = spektra.calib.bases.PrintBase {}
+    print_morph: spektra.calib.morph.Morph = spektra.calib.morph.Morph {}
+    print_development_time: Option<f64> = .None
+    print_glare: Glare = Glare {}
+
+    rgb_to_raw_method: str = "hanatos2025"
+    apply_adaptation_window: bool = true
+    use_enlarger_lut: bool = false
+    use_scanner_lut: bool = false
+    lut_resolution: u32 = 17u32
+    preview_mode: bool = false
+    neutral_print_filters_from_database: bool = true
+    use_cat16: bool = true
+    /// `OutputAdaptation::Direct` instead of `ViaD65`.
+    direct_adaptation: bool = false
+    /// `SpectralBoundary::Guard`
+    guard: bool = true
+
+    input_gamut: str = "xy"
+    input_knee: [f32; 3] = [0.815f32, 1.0f32, 1.2f32]
+    input_boundary: str = "inscribed_hull"
+    input_hull_detail: f64 = 5.0
+    input_center: str = "D65"
+    output_gamut: str = "oklch"
+    output_knee: [f32; 3] = [0.95f32, 1.0f32, 1.6f32]
+    output_lightness: Option<[f32; 3]> = .Some([0.95f32, 1.0f32, 1.6f32])
+
+    /// White balance on the linear input, before everything else.
+    input_matrix: Option<[f64; 9]> = .None
+    /// Image Size: a factor, or the longest side in pixels.
+    upscale_factor: f32 = 1.0f32
+    long_side: Option<u64> = .None
+    /// The frame's size over its export's, for reduced previews.
+    pixel_scale: f64 = 1.0
+    prep: spektra.prep.Params = spektra.prep.Params {}
+    post: spektra.post.Params = spektra.post.Params {}
+    /// The lab scanner, instead of paper or a film scan.
+    lab: spektra.lab.Settings = spektra.lab.Settings {}
+    /// A scanned negative: converted to film density instead of filmed.
+    convert: spektra.convert.Settings = spektra.convert.Settings {}
+    /// Also write the film's grey axis (`axis.density`), which the automatic
+    /// balance reads.
+    neutral_axis: bool = false
+    /// Dodge and burn as `spektra.dodge.parse` reads it.
+    dodge: Vec<f64> = []
+}
+
+/// The six reference cases of `examples/blood_ref.rs`.
+pub fn Setup.case(name: str) -> Setup {
+    let s = Setup {}
+    match name {
+        "bw" => {
+            s.film = "kodak_trix"
+            s.paper = "kodak_2302"
+        },
+        "slide" => {
+            s.film = "fujifilm_provia_100f"
+            s.scan_film = true
+            s.white_correction = true
+            s.black_correction = true
+        },
+        "negscan" => s.scan_film = true,
+        "lut" => {
+            s.use_enlarger_lut = true
+            s.use_scanner_lut = true
+        },
+        "effects" => {
+            s.film = "kodak_vision3_500t"
+            s.paper = "kodak_supra_endura"
+            s.lens_blur_um = 6.0f32
+            s.camera_diffusion.active = true
+            s.exposure_compensation_ev = 0.5f32
+            s.halation.boost_ev = 1.5f32
+            s.grain.luma_grain = 35.0
+            s.grain.clumping = 50.0
+            s.grain.sparkle = 25.0
+            s.grain.amount = 1.3
+            s.enlarger_diffusion.active = true
+            s.print_exposure = 1.1f32
+            s.preflash_exposure = 0.02f32
+            s.scanner_lens_blur = 0.6f32
+            s.chroma_noise_reduction = 60.0f32
+            s.white_correction = true
+            s.black_correction = true
+            s.output_color_space = "Display P3"
+        },
+        _ => {},
+    }
+    s
+}
+
+priv struct Out {
+    nums: Map<str, Vec<f64>>
+    words: Map<str, str>
+    tables: Map<str, Vec<f64>>
+}
+
+priv fn num(mut o: Out, key: str, v: [f64]) { o.nums.insert(key.clone(), v.to_vec()) }
+priv fn one(mut o: Out, key: str, v: f64) { o.nums.insert(key.clone(), [v]) }
+priv fn flag(mut o: Out, key: str, v: bool) { o.nums.insert(key.clone(), [if v { 1.0 } else { 0.0 }]) }
+priv fn word(mut o: Out, key: str, v: str) { o.words.insert(key.clone(), std.text.replace(v, " ", "_")) }
+priv fn table(mut o: Out, key: str, v: [f64]) { o.tables.insert(key.clone(), v.to_vec()) }
+
+priv fn rows(mut o: Out, key: str, v: [[f64; 3]]) {
+    let out: Vec<f64> = Vec.with_capacity(v.len() * 3)
+    for i in 0..v.len() {
+        for c in 0..3 { out.push(v[i][c]) }
+    }
+    o.tables.insert(key.clone(), move out)
+}
+
+priv fn diffusion(mut o: Out, key: str, p: Diffusion) {
+    flag(mut o, "$key.active", p.active)
+    word(mut o, "$key.family", p.family)
+    num(mut o, "$key.values", [
+        p.strength.to_f64(), p.spatial_scale.to_f64(), p.halo_warmth.to_f64(), p.core_intensity.to_f64(),
+        p.core_size.to_f64(), p.halo_intensity.to_f64(), p.halo_size.to_f64(), p.bloom_intensity.to_f64(),
+        p.bloom_size.to_f64(),
+    ])
+}
+
+priv fn channels(m: Vec<Vec<f64>>) -> Vec<[f64; 3]> { spektra.calib.profile.rows3(m) }
+
+/// `10^log_sensitivity`, NaN as zero.
+priv fn linear_sensitivity(m: Vec<Vec<f64>>) -> Vec<[f64; 3]> needs { spektra.calib.libm.Am } {
+    let logs = spektra.calib.profile.rows3(m)
+    let out: Vec<[f64; 3]> = Vec.with_capacity(logs.len())
+    for i in 0..logs.len() {
+        let row: [f64; 3] = [0.0, 0.0, 0.0]
+        for c in 0..3 {
+            let v = spektra.calib.libm.Am.exp10(logs[i][c])
+            row[c] = if std.f64.is_nan(v) { 0.0 } else { v }
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv struct Method {
+    id: str
+    file: str
+    reflectance: bool
+}
+
+priv fn method(name: str) -> Method fails { std.Malformed } {
+    match name {
+        "hanatos2025" => Method { id: "hanatos2025", file: "hanatos2025_irradiance_xy_tc.npy", reflectance: false },
+        "arctic2026beta04" | "arctic2026alpha02" => Method { id: "arctic2026beta04", file: "arctic2026beta04_reflectance_xy_tc.npy", reflectance: true },
+        "mallett2019" => Method { id: "mallett2019", file: "mallett2019_reflectance_xy_tc.npy", reflectance: true },
+        "athanor2027" | "athanor2026beta1" | "athanor2026beta2" | "athanor2026beta2_1" => Method { id: "athanor2027", file: "athanor2027_reflectance_xy_tc.npy", reflectance: true },
+        _ => fail std.Malformed { at: 50 },
+    }
+}
+
+/// Everything `params.txt` and the `*.f64` tables hold for these settings
+/// and a `w`×`h` image, except `autoexposure.ev`, which the image decides.
+pub fn calibrate(s: Setup, data_dir: str, w: u64, h: u64) -> spektra.Ref needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let film = spektra.calib.profile.load(data_dir, s.film)?
+    let paper = spektra.calib.profile.load(data_dir, s.paper)?
+    spektra.calib.profile.resolve_for_render(mut film, s.film_development_time)
+    spektra.calib.profile.resolve_for_render(mut paper, s.print_development_time)
+    // The names the render resolves must exist.
+    let _ = spektra.calib.color.illuminant(film.reference_illuminant)?
+    let _ = spektra.calib.color.illuminant(film.viewing_illuminant)?
+    let _ = spektra.calib.color.illuminant(paper.viewing_illuminant)?
+    let _ = spektra.calib.color.illuminant(s.illuminant)?
+
+    let bw = film.channel_model == "bw"
+    let positive = film.film_type == "positive"
+    let halation = s.halation.clone()
+    let dir = s.dir.clone()
+    let couplers = spektra.calib.presets.load(std.path.join(data_dir, "presets/couplers.toml"))?
+    spektra.calib.film.film_specific(mut halation, mut dir, film, couplers)?
+    let grain_presets = spektra.calib.presets.load(std.path.join(data_dir, "presets/grain.toml"))?
+    let grain = spektra.calib.film.grain_settings(film, s.grain, grain_presets)
+
+    let film_stock = if film.stock == "?" { "" } else { film.stock.clone() }
+    let print_stock = if paper.stock == "?" { "" } else { paper.stock.clone() }
+    let cmy: [f64; 3] = if s.neutral_print_filters_from_database {
+        spektra.calib.filters.neutral(data_dir, print_stock, s.illuminant, film_stock)
+    } else {
+        [s.c_filter_neutral.to_f64(), s.m_filter_neutral.to_f64(), s.y_filter_neutral.to_f64()]
+    }
+
+    let sensitivity = linear_sensitivity(film.log_sensitivity)
+    if spektra.calib.filters.transmittance(data_dir, s.color_filter)? is .Some(t) {
+        for i in 0..std.num.min(sensitivity.len(), t.len()) {
+            for c in 0..3 { sensitivity[i][c] *= t[i] }
+        }
+    }
+
+    let m = method(s.rgb_to_raw_method)?
+    let lut = spektra.calib.spectral.load(std.path.join(data_dir, "luts/spectral_upsampling/${m.file}"))?
+    let active = match s.input_gamut {
+        "off" => false,
+        "xy" => true,
+        _ => fail std.Malformed { at: 51 },
+    }
+    let detail: Option<f64> = match s.input_boundary {
+        "locus" => .None,
+        "inscribed_hull" => .Some(s.input_hull_detail),
+        _ => fail std.Malformed { at: 52 },
+    }
+    let center_d65 = match s.input_center {
+        "reference" => false,
+        "D65" => true,
+        _ => fail std.Malformed { at: 53 },
+    }
+    let knee: [f64; 3] = [s.input_knee[0].to_f64(), s.input_knee[1].to_f64(), s.input_knee[2].to_f64()]
+    // `InputGamutCompress::from_params` refuses these.
+    if !(s.input_hull_detail > 0.0 && s.input_hull_detail < std.f64.INFINITY) { fail std.Malformed { at: 54 } }
+    if !(knee[0] >= 0.0 && knee[0] < 1.0) { fail std.Malformed { at: 55 } }
+    if !(knee[1] > 0.0 && knee[1] < std.f64.INFINITY && knee[2] > 0.0 && knee[2] < std.f64.INFINITY) {
+        fail std.Malformed { at: 56 }
+    }
+
+    let front = if m.reflectance { "D65" } else { film.reference_illuminant.clone() }
+    let tc_lut: Vec<f64> = []
+    if m.reflectance {
+        let light = spektra.calib.color.illuminant(film.reference_illuminant)?
+        let scene = spektra.calib.color.illuminant_xy("D65")?
+        tc_lut = spektra.calib.spectral.tc_lut_reflectance(lut, sensitivity, light, scene)
+    } else if s.apply_adaptation_window && film.window_params.len() >= 4 {
+        let white = spektra.calib.color.illuminant_xy(film.reference_illuminant)?
+        let neutral = spektra.calib.spectral.neutral_spectrum(lut, white)
+        tc_lut = spektra.calib.spectral.tc_lut_windowed(lut, sensitivity, film.window_params, neutral)
+    } else {
+        tc_lut = spektra.calib.spectral.tc_lut_plain(lut, sensitivity)
+    }
+    if active {
+        let reference = if center_d65 {
+            spektra.calib.color.illuminant_xy("D65")?
+        } else {
+            spektra.calib.color.illuminant_xy(front)?
+        }
+        tc_lut = spektra.calib.input.remap(tc_lut, lut.size, [reference.x, reference.y], knee, detail)
+    }
+
+    let print_sensitivity = linear_sensitivity(paper.log_sensitivity)
+    let out_space = spektra.calib.color.output_space(s.output_color_space)
+    let gamut = spektra.calib.gamut.build(s.output_gamut, s.output_knee, s.output_lightness, out_space)
+
+    // The enlarger.
+    let print_illuminant = spektra.calib.enlarger.filtered_illuminant(
+        s.illuminant, cmy[0], cmy[1] + s.m_filter_shift.to_f64(), cmy[2] + s.y_filter_shift.to_f64())?
+    let preflash: [f64; 3] = [0.0, 0.0, 0.0]
+    if !(s.preflash_exposure <= 0.0) {
+        let light = spektra.calib.enlarger.filtered_illuminant(
+            s.illuminant, cmy[0], cmy[1] + s.preflash_m_filter_shift.to_f64(), cmy[2] + s.preflash_y_filter_shift.to_f64())?
+        preflash = spektra.calib.enlarger.preflash_raw(light, film.base_density, print_sensitivity, s.preflash_exposure.to_f64())
+    }
+
+    // The film curves, morph baked in.
+    let film_morph = s.film_morph.clone()
+    if bw {
+        film_morph.gamma_factor_green = film_morph.gamma_factor_red
+        film_morph.gamma_factor_blue = film_morph.gamma_factor_red
+    }
+    let curves: Vec<[f64; 3]> = []
+    let layers: Vec<[f64; 3]> = []
+    let n_layers: u64 = 1
+    if spektra.calib.morph.usable(film) {
+        let morphed = spektra.calib.morph.morph(film, film_morph)
+        for i in 0..morphed.total.len() { curves.push(morphed.total[i]) }
+        if morphed.n_layers > 1 {
+            n_layers = morphed.n_layers
+            for i in 0..morphed.layers.len() { layers.push(morphed.layers[i]) }
+        }
+    } else {
+        curves = spektra.calib.profile.rows3(film.density_curves)
+    }
+    let normalized = spektra.calib.film.normalize(curves)
+    if n_layers == 1 {
+        for i in 0..normalized.len() { layers.push(normalized[i]) }
+    }
+
+    let film_channels = channels(film.channel_density)
+    let film_base = spektra.calib.bases.tuned_film_base(film.base_density, s.film_base)
+    let log_exposure = film.log_exposure.clone()
+
+    // The print exposure that puts a grey card at mid-grey.
+    let midgray = spektra.calib.enlarger.midgray_raw(tc_lut, lut.size, front, s.use_cat16, 1.0)?
+    let autoexposure_scale: f64 = if s.auto_exposure {
+        let field = (midgray[0] + midgray[1] + midgray[2]) / 3.0
+        spektra.calib.libm.Am.exp2(spektra.calib.enlarger.grey_card_ev(field, s.auto_exposure_method))
+    } else {
+        1.0
+    }
+    let factor = card_factor(midgray, autoexposure_scale, log_exposure, curves, film_channels, film_base, print_illuminant, print_sensitivity)
+    let compensated: f64 = if !s.print_exposure_compensation {
+        1.0
+    } else if s.exposure_compensation_ev == 0.0 {
+        factor
+    } else {
+        let scale = spektra.calib.libm.Am.exp2(s.exposure_compensation_ev.to_f64())
+        let raw = spektra.calib.enlarger.midgray_raw(tc_lut, lut.size, front, s.use_cat16, scale)?
+        card_factor(raw, autoexposure_scale, log_exposure, curves, film_channels, film_base, print_illuminant, print_sensitivity)
+    }
+    let exposure_factor: f64 = match (s.normalize_print_exposure, s.print_exposure_compensation) {
+        (true, true) => compensated,
+        (true, false) => factor,
+        (false, true) => compensated / factor,
+        (false, false) => 1.0,
+    }
+
+    let o = Out { nums: Map.new(), words: Map.new(), tables: Map.new() }
+    num(mut o, "size", [w.to_f64(), h.to_f64()])
+    word(mut o, "film.stock", film.stock)
+    word(mut o, "print.stock", paper.stock)
+    flag(mut o, "film.positive", positive)
+    flag(mut o, "print.positive", paper.film_type == "positive")
+    flag(mut o, "film.bw", bw)
+    flag(mut o, "print.bw", paper.channel_model == "bw")
+    // The convert route always prints (or lab scans), never scans the film.
+    let scan_film = s.scan_film && !s.convert.active
+    flag(mut o, "scan_film", scan_film)
+    word(mut o, "input_color_space", s.input_color_space)
+    flag(mut o, "input_cctf_decoding", s.input_cctf_decoding)
+    word(mut o, "output_color_space", s.output_color_space)
+    flag(mut o, "output_cctf_encoding", s.output_cctf_encoding)
+    flag(mut o, "use_enlarger_lut", s.use_enlarger_lut)
+    flag(mut o, "use_scanner_lut", s.use_scanner_lut)
+    one(mut o, "lut_resolution", s.lut_resolution.to_f64())
+
+    let in_space = spektra.calib.color.input_space(s.input_color_space)
+    let source = spektra.calib.color.whitepoint_xyz(in_space)
+    let target = spektra.calib.color.illuminant_xyz(front)?
+    let adapt = if s.use_cat16 { spektra.calib.color.adapt_cat16(source, target) } else { spektra.calib.color.adapt_cat02(source, target) }
+    num(mut o, "input.rgb_to_xyz", spektra.calib.color.rgb_to_xyz(in_space))
+    num(mut o, "input.adapt", adapt)
+    flag(mut o, "input.guard", s.guard)
+    one(mut o, "tc_lut.size", lut.size.to_f64())
+    table(mut o, "tc_lut", tc_lut)
+    flag(mut o, "autoexposure.active", s.auto_exposure)
+    word(mut o, "autoexposure.method", s.auto_exposure_method)
+    one(mut o, "exposure_compensation_ev", s.exposure_compensation_ev.to_f64())
+    one(mut o, "film_format_mm", s.film_format_mm.to_f64())
+    let working = spektra.resize.resolve(w, h, s.upscale_factor, s.long_side) ?? (w, h)
+    let longest = std.num.max(working.0, working.1)
+    around(mut o, s)
+    let pixel_um: f32 = s.film_format_mm * 1000.0f32 / longest.to_f32()
+    one(mut o, "pixel_um", pixel_um.to_f64())
+    one(mut o, "lens_blur_um", s.lens_blur_um.to_f64())
+    diffusion(mut o, "camera_diffusion", s.camera_diffusion)
+    halation_keys(mut o, halation)
+
+    // Development.
+    table(mut o, "film.log_exposure", log_exposure)
+    rows(mut o, "film.density_curves", curves)
+    rows(mut o, "film.norm_curves", normalized)
+    dir_keys(mut o, dir, normalized, log_exposure, positive)
+    flag(mut o, "grain.active", s.grain.active && s.grain.amount > 0.0 && !s.preview_mode)
+    flag(mut o, "grain.monochrome", bw)
+    let working = spektra.resize.resolve(w, h, s.upscale_factor, s.long_side) ?? (w, h)
+    one(mut o, "grain.pixel_um", s.film_format_mm.to_f64() * 1000.0 / std.num.max(working.0, working.1).to_f64())
+    num(mut o, "grain.rms_granularity", grain.rms_granularity)
+    num(mut o, "grain.density_min", grain.density_min)
+    num(mut o, "grain.uniformity", grain.uniformity)
+    num(mut o, "grain.particle_scale_sublayers", grain.particle_scale_sublayers)
+    num(mut o, "grain.micro_structure", s.grain.micro_structure)
+    one(mut o, "grain.blur", s.grain.blur)
+    one(mut o, "grain.mult_usm_sigma", s.grain.mult_usm_sigma)
+    one(mut o, "grain.mult_usm_amount", s.grain.mult_usm_amount)
+    one(mut o, "grain.blur_dye_clouds_um", s.grain.blur_dye_clouds_um)
+    one(mut o, "grain.amount", grain.amount)
+    one(mut o, "grain.luma_grain", grain.luma_grain)
+    one(mut o, "grain.clump_spread", grain.clump_spread)
+    one(mut o, "grain.clump_range", grain.clump_range)
+    one(mut o, "grain.sparkle", grain.sparkle)
+    one(mut o, "grain.scan_blur", spektra.calib.libm.fmax32(s.scanner_lens_blur, 0.0f32).to_f64())
+    let sigma = s.unsharp_mask[0]
+    let amount = s.unsharp_mask[1]
+    if sigma > 0.0 && amount > 0.0 { num(mut o, "grain.scan_usm", [sigma.to_f64(), amount.to_f64()]) }
+    one(mut o, "grain.n_layers", n_layers.to_f64())
+    rows(mut o, "grain.curves_total", normalized)
+    rows(mut o, "grain.curves_layers", layers)
+
+    // Printing.
+    let paper_channels = channels(paper.channel_density)
+    let paper_base = spektra.calib.bases.tuned_print_base(paper.base_density, s.print_base)
+    let paper_curves = spektra.calib.profile.rows3(paper.density_curves)
+    let levels = spektra.calib.print.Levels {
+        white_correction: s.white_correction,
+        black_correction: s.black_correction,
+        white_level: s.white_level,
+        black_level: s.black_level,
+    }
+    let reference = spektra.calib.print.identity()
+    if s.white_correction || s.black_correction {
+        if (s.scan_film || s.lab.active) && positive {
+            let viewing = spektra.calib.color.illuminant(film.viewing_illuminant)?
+            reference = spektra.calib.print.slide(curves, film_channels, film_base, film.base_density, viewing, log_exposure, levels)
+        } else if !s.scan_film && !s.lab.active && paper.film_type == "negative" {
+            let film_side = spektra.calib.print.FilmSide {
+                channels: film_channels.clone(),
+                base: film_base.clone(),
+                density_min: grain.density_min,
+                curves: curves.clone(),
+            }
+            let print_side = spektra.calib.print.PrintSide {
+                channels: paper_channels.clone(),
+                base: paper_base.clone(),
+                profile_base: paper.base_density.clone(),
+                sensitivity: print_sensitivity.clone(),
+                curves: paper_curves.clone(),
+                log_exposure: paper.log_exposure.clone(),
+                viewing: spektra.calib.color.illuminant(paper.viewing_illuminant)?,
+            }
+            reference = spektra.calib.print.printed(film_side, print_side, print_illuminant, exposure_factor, preflash, levels)
+        }
+    }
+    one(mut o, "color_ref.filming", reference.filming)
+    one(mut o, "color_ref.printing", reference.printing)
+    if reference.remap is .Some(r) { num(mut o, "color_ref.remap", r) }
+    rows(mut o, "film.channel_density", film_channels)
+    table(mut o, "film.base_density", film_base)
+    table(mut o, "print.illuminant", print_illuminant)
+    rows(mut o, "print.sensitivity", print_sensitivity)
+    one(mut o, "print.exposure_factor", exposure_factor)
+    num(mut o, "print.preflash", preflash)
+    one(mut o, "print.exposure", s.print_exposure.to_f64())
+    diffusion(mut o, "enlarger_diffusion", s.enlarger_diffusion)
+    let film_max = spektra.calib.print.nanmax(curves)
+    let lo: [f64; 3] = [
+        spektra.calib.libm.fneg(grain.density_min[0]),
+        spektra.calib.libm.fneg(grain.density_min[1]),
+        spektra.calib.libm.fneg(grain.density_min[2]),
+    ]
+    let hi = film_max
+    for c in 0..3 {
+        if !spektra.calib.libm.is_finite(hi[c]) { hi[c] = 1.0 }
+        if hi[c] <= lo[c] { hi[c] = lo[c] + 1.0 }
+    }
+    num(mut o, "enlarger_lut.min", lo)
+    num(mut o, "enlarger_lut.max", hi)
+    table(mut o, "print.log_exposure", paper.log_exposure)
+    if spektra.calib.morph.usable(paper) {
+        let morphed = spektra.calib.morph.morph(paper, s.print_morph)
+        rows(mut o, "print.develop_curves", morphed.total)
+    } else {
+        rows(mut o, "print.develop_curves", paper_curves)
+    }
+
+    // Scanning.
+    let viewing = spektra.calib.color.illuminant(if scan_film { film.viewing_illuminant } else { paper.viewing_illuminant })?
+    let scan_channels = if scan_film { film_channels.clone() } else { paper_channels.clone() }
+    let scan_curves = if scan_film { curves.clone() } else { paper_curves.clone() }
+    rows(mut o, "scan.channel_density", scan_channels)
+    table(mut o, "scan.base_density", if scan_film {
+        film_base
+    } else if s.scan_film {
+        // The CPU's scan stage picks the base tuning, glare and LUT floor by
+        // `scan_film` alone, on the convert route too, where it scans the print.
+        spektra.calib.bases.tuned_film_base(paper.base_density, s.film_base)
+    } else {
+        paper_base
+    })
+    table(mut o, "scan.illuminant", viewing)
+    let cmf: Vec<f64> = []
+    for i in 0..81 {
+        cmf.push(spektra.calib.data.CMF_X_F64[i])
+        cmf.push(spektra.calib.data.CMF_Y_F64[i])
+        cmf.push(spektra.calib.data.CMF_Z_F64[i])
+    }
+    table(mut o, "scan.cmf", cmf)
+    let n_wl = std.num.min(std.num.min(viewing.len(), scan_channels.len()), 81)
+    let normalization: f64 = -0.0
+    for i in 0..n_wl { normalization += viewing[i] * spektra.calib.data.CMF_Y_F64[i] }
+    let xyz: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..n_wl {
+        xyz[0] += viewing[i] * spektra.calib.data.CMF_X_F64[i]
+        xyz[1] += viewing[i] * spektra.calib.data.CMF_Y_F64[i]
+        xyz[2] += viewing[i] * spektra.calib.data.CMF_Z_F64[i]
+    }
+    for c in 0..3 { xyz[c] /= normalization }
+    let total = xyz[0] + xyz[1] + xyz[2]
+    let white = spektra.calib.color.xy_to_xyz(xyz[0] / total, xyz[1] / total)
+    one(mut o, "scan.normalization", normalization)
+    num(mut o, "scan.adapt", spektra.calib.print.output_adaptation(white, out_space, s.direct_adaptation))
+    num(mut o, "scan.xyz_to_rgb", spektra.calib.color.xyz_to_rgb(out_space))
+    num(mut o, "scan.rgb_to_xyz", spektra.calib.color.rgb_to_xyz(out_space))
+    num(mut o, "scan.rgb_to_rgb_self", spektra.calib.color.rgb_to_rgb_self(out_space))
+    word(mut o, "scan.cctf", spektra.calib.data.space_cctf_word(out_space))
+
+    let low: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let high = spektra.calib.print.nanmax(scan_curves)
+    for i in 0..scan_curves.len() {
+        for c in 0..3 {
+            if !std.f64.is_nan(scan_curves[i][c]) && scan_curves[i][c] < low[c] { low[c] = scan_curves[i][c] }
+        }
+    }
+    if scan_film {
+        // The film's own density floor, which the grain model adds.
+        low = lo
+    } else if s.scan_film {
+        let floor = spektra.calib.film.grain_settings(paper, s.grain, spektra.calib.presets.load(std.path.join(data_dir, "presets/grain.toml"))?).density_min
+        for c in 0..3 { low[c] = spektra.calib.libm.fneg(floor[c]) }
+    }
+    for c in 0..3 {
+        if !spektra.calib.libm.is_finite(low[c]) { low[c] = 0.0 }
+        if !spektra.calib.libm.is_finite(high[c]) { high[c] = 1.0 }
+        if high[c] <= low[c] { high[c] = low[c] + 1.0 }
+    }
+    num(mut o, "scanner_lut.min", low)
+    num(mut o, "scanner_lut.max", high)
+    let glare = if s.scan_film { s.film_glare } else { s.print_glare }
+    flag(mut o, "glare.active", glare.active)
+    num(mut o, "glare.values", [glare.percent.to_f64(), glare.roughness.to_f64(), glare.blur.to_f64()])
+    one(mut o, "gamut.mode", gamut.mode)
+    num(mut o, "gamut.knee", gamut.knee)
+    if gamut.lightness is .Some(l) { num(mut o, "gamut.lightness", l) }
+    num(mut o, "gamut.l_range", gamut.l_range)
+    num(mut o, "gamut.table_size", [64.0, 720.0])
+    table(mut o, "gamut.cmax", gamut.cmax)
+    num(mut o, "gamut.cam16_d_rgb", spektra.calib.color.cam16_d_rgb(out_space))
+    one(mut o, "gamut.cam16_a_w", spektra.calib.color.cam16_a_w(out_space))
+    one(mut o, "scanner.lens_blur", s.scanner_lens_blur.to_f64())
+    num(mut o, "scanner.unsharp", [sigma.to_f64(), amount.to_f64()])
+    chroma(mut o, s, pixel_um, out_space)
+
+    if s.lab.active { lab_keys(mut o, s, data_dir, film, film_channels, bw, positive, out_space)? }
+    if s.convert.active { convert_keys(mut o, s.convert, film, in_space)? }
+    if s.neutral_axis || (s.lab.active && !positive) {
+        neutral_axis(mut o, s, film, couplers, normalized, log_exposure, positive)?
+    }
+
+    let nums = std.mem.replace(mut o.nums, Map.new())
+    let words = std.mem.replace(mut o.words, Map.new())
+    let tables = std.mem.replace(mut o.tables, Map.new())
+    spektra.Ref { dir: "", nums, words, tables }
+}
+
+/// The settings of what `render.blood` does around the film simulation; only
+/// what differs from neutral is written.
+priv fn around(mut o: Out, s: Setup) {
+    if s.input_matrix is .Some(m) { num(mut o, "input_matrix", m) }
+    if s.upscale_factor != 1.0f32 { one(mut o, "size.upscale_factor", s.upscale_factor.to_f64()) }
+    if s.long_side is .Some(px) { one(mut o, "size.long_side", px.to_f64()) }
+    // `Pipeline::with_pixel_scale`.
+    let scale = if std.f64.abs(s.pixel_scale) < std.f64.INFINITY && s.pixel_scale > 0.0 {
+        spektra.calib.libm.fmin(s.pixel_scale, 1.0)
+    } else {
+        1.0
+    }
+    if scale < 1.0 { one(mut o, "pixel_scale", scale) }
+    let p = s.prep
+    if !p.is_identity() { num(mut o, "prep.values", [p.exposure_ev.to_f64(), p.highlights.to_f64(), p.shadows.to_f64(), p.contrast.to_f64(), p.lift.to_f64(), p.gain.to_f64(), p.color_boost.to_f64(), p.saturation.to_f64(), p.midtone_detail.to_f64()]) }
+    let q = s.post
+    if !q.is_identity() { num(mut o, "post.values", [q.brightness.to_f64(), q.contrast.to_f64(), q.whites.to_f64(), q.blacks.to_f64(), q.saturation.to_f64()]) }
+    if s.dodge.len() > 0 { num(mut o, "dodge.values", s.dodge.view_of()) }
+}
+
+priv fn halation_keys(mut o: Out, halation: spektra.calib.film.Halation) needs { spektra.Libm, spektra.calib.libm.Am } {
+    flag(mut o, "halation.active", halation.active)
+    num(mut o, "halation.boost", [halation.boost_ev.to_f64(), halation.boost_range.to_f64(), halation.protect_ev.to_f64()])
+    num(mut o, "halation.scatter", [halation.scatter_amount, halation.scatter_spatial_scale])
+    num(mut o, "halation.scatter_core_um", halation.scatter_core_um)
+    num(mut o, "halation.scatter_tail_um", halation.scatter_tail_um)
+    num(mut o, "halation.scatter_tail_weight", halation.scatter_tail_weight)
+    num(mut o, "halation.halation", [halation.halation_amount, halation.halation_spatial_scale])
+    num(mut o, "halation.strength", spektra.calib.film.strength(halation))
+    num(mut o, "halation.first_sigma_um", spektra.calib.film.first_sigma(halation))
+    num(mut o, "halation.bounces", [halation.n_bounces.to_f64(), halation.bounce_decay])
+    flag(mut o, "halation.renormalize", halation.renormalize)
+}
+
+priv fn dir_keys(mut o: Out, dir: spektra.calib.film.Dir, normalized: [[f64; 3]], log_exposure: [f64], positive: bool) needs { spektra.Libm, spektra.calib.libm.Am } {
+    o.nums.remove("dir.donor.k")
+    o.nums.remove("dir.donor.x_ref")
+    o.nums.remove("dir.receiver.k")
+    o.nums.remove("dir.receiver.x_ref")
+    flag(mut o, "dir.active", dir.active)
+    num(mut o, "dir.diffusion", [dir.diffusion_size_um, dir.diffusion_tail_um, dir.diffusion_tail_weight])
+    let dm = spektra.calib.film.dir_model(dir, normalized, log_exposure, positive)
+    num(mut o, "dir.matrix", dm.matrix)
+    num(mut o, "dir.density_max", dm.density_max)
+    if dm.donor is .Some(l) {
+        num(mut o, "dir.donor.k", l.k)
+        num(mut o, "dir.donor.x_ref", l.x_ref)
+    }
+    if dm.receiver is .Some(l) {
+        num(mut o, "dir.receiver.k", l.k)
+        num(mut o, "dir.receiver.x_ref", l.x_ref)
+    }
+    rows(mut o, "dir.curves_0", dm.curves_0)
+}
+
+/// What only the lab scanner reads.
+priv fn lab_keys(
+    mut o: Out,
+    s: Setup,
+    data_dir: str,
+    film: spektra.calib.profile.Profile,
+    film_channels: [[f64; 3]],
+    bw: bool,
+    positive: bool,
+    out_space: u64,
+) needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    s.lab.write(mut o.nums, mut o.words)
+    let kind = spektra.lab.Kind { bw, positive }
+    if !bw && spektra.lab.Look.resolve(s.lab, kind).frontier_lut {
+        o.tables.insert("lab.frontier".clone(), spektra.lab.frontier.load(data_dir)?)
+    }
+    let srgb = spektra.calib.color.output_space("sRGB")
+    let identity: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let to_output = if out_space == srgb {
+        identity
+    } else {
+        let adapt = spektra.calib.color.bradford(spektra.calib.color.whitepoint_xyz(srgb), spektra.calib.color.whitepoint_xyz(out_space))
+        spektra.calib.color.mat_mul(
+            spektra.calib.color.mat_inverse(spektra.calib.color.rgb_to_xyz(out_space)),
+            spektra.calib.color.mat_mul(adapt, spektra.calib.color.rgb_to_xyz(srgb)))
+    }
+    num(mut o, "lab.to_output", to_output)
+    if !positive {
+        o.tables.insert("lab.status_m".clone(), spektra.lab.status.load(data_dir)?)
+        return
+    }
+    let viewing = spektra.calib.color.illuminant(film.viewing_illuminant)?
+    let n_wl = std.num.min(std.num.min(viewing.len(), film_channels.len()), 81)
+    let normalization: f64 = -0.0
+    for i in 0..n_wl { normalization += viewing[i] * spektra.calib.data.CMF_Y_F64[i] }
+    let xyz: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..n_wl {
+        xyz[0] += viewing[i] * spektra.calib.data.CMF_X_F64[i]
+        xyz[1] += viewing[i] * spektra.calib.data.CMF_Y_F64[i]
+        xyz[2] += viewing[i] * spektra.calib.data.CMF_Z_F64[i]
+    }
+    for c in 0..3 { xyz[c] /= normalization }
+    let total = xyz[0] + xyz[1] + xyz[2]
+    let white = spektra.calib.color.xy_to_xyz(xyz[0] / total, xyz[1] / total)
+    table(mut o, "lab.slide.illuminant", viewing)
+    one(mut o, "lab.slide.normalization", normalization)
+    num(mut o, "lab.slide.adapt", spektra.calib.print.output_adaptation(white, srgb, s.direct_adaptation))
+    num(mut o, "lab.slide.xyz_to_rgb", spektra.calib.color.xyz_to_rgb(srgb))
+}
+
+/// What only the convert route reads (`FilmConverter::new`).
+priv fn convert_keys(
+    mut o: Out,
+    cv: spektra.convert.Settings,
+    film: spektra.calib.profile.Profile,
+    in_space: u64,
+) needs { spektra.Libm, spektra.calib.libm.Am } fails { std.Malformed } {
+    let light = spektra.calib.color.illuminant(cv.scan_illuminant)?
+    let n = std.num.min(std.num.min(light.len(), film.channel_density.len()), 81)
+    let norm: f64 = 0.0
+    for w in 0..n { norm += light[w] * spektra.calib.data.CMF_Y_F64[w] }
+    let white: [f64; 3] = [0.0, 0.0, 0.0]
+    for w in 0..n {
+        white[0] += light[w] * spektra.calib.data.CMF_X_F64[w]
+        white[1] += light[w] * spektra.calib.data.CMF_Y_F64[w]
+        white[2] += light[w] * spektra.calib.data.CMF_Z_F64[w]
+    }
+    for c in 0..3 { white[c] /= norm }
+    let sum = white[0] + white[1] + white[2]
+    let from = spektra.calib.color.xy_to_xyz(white[0] / sum, white[1] / sum)
+    let cat = spektra.calib.color.adapt_cat02(from, spektra.calib.color.whitepoint_xyz(in_space))
+    let dye: Vec<f64> = []
+    for w in 0..n {
+        let row = film.channel_density[w].clone()
+        for c in 0..3 { dye.push(if c < row.len() { row[c] } else { std.f64.NAN }) }
+    }
+    flag(mut o, "convert.active", true)
+    table(mut o, "convert.illuminant", light)
+    table(mut o, "convert.dye", dye)
+    one(mut o, "convert.norm", norm)
+    num(mut o, "convert.matrix", spektra.calib.color.mat_mul(spektra.calib.color.xyz_to_rgb(in_space), cat))
+    one(mut o, "convert.gain", spektra.calib.libm.Am.exp2(cv.exposure_compensation_ev))
+    num(mut o, "convert.calibration", spektra.convert.parse_calibration(cv.calibration))
+    let scale = 0.0
+    let fit = spektra.convert.CastFit.none()
+    if cv.cast_fit is .Some(f) {
+        if spektra.calib.libm.is_finite(f.confidence) && f.confidence > 0.0 {
+            scale = spektra.calib.libm.clamp(cv.cast_removal.to_f64(), 0.0, 1.0) * spektra.calib.libm.clamp(f.confidence, 0.0, 1.0)
+            fit = f
+        }
+    }
+    one(mut o, "convert.cast_scale", scale)
+    num(mut o, "convert.cast", [
+        fit.r.d_mid, fit.r.a, fit.r.b, fit.r.u_lo, fit.r.u_hi,
+        fit.b.d_mid, fit.b.a, fit.b.b, fit.b.u_lo, fit.b.u_hi,
+    ])
+}
+
+/// `NeutralAxis::new`: greys filmed with no camera and the film's own
+/// couplers and halation, whatever the settings say about them.
+priv fn neutral_axis(
+    mut o: Out,
+    s: Setup,
+    film: spektra.calib.profile.Profile,
+    couplers: spektra.calib.presets.Presets,
+    normalized: [[f64; 3]],
+    log_exposure: [f64],
+    positive: bool,
+) needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let halation = spektra.calib.film.Halation {}
+    let dir = spektra.calib.film.Dir {}
+    spektra.calib.film.film_specific(mut halation, mut dir, film, couplers)?
+    let a = Out { nums: o.nums.clone(), words: o.words.clone(), tables: o.tables.clone() }
+    flag(mut a, "autoexposure.active", false)
+    one(mut a, "exposure_compensation_ev", 0.0)
+    flag(mut a, "input_cctf_decoding", false)
+    let pixel_um: f32 = s.film_format_mm * 1000.0f32 / 2.0f32
+    one(mut a, "pixel_um", pixel_um.to_f64())
+    halation_keys(mut a, halation)
+    dir_keys(mut a, dir, normalized, log_exposure, positive)
+    let nums = std.mem.replace(mut a.nums, Map.new())
+    let words = std.mem.replace(mut a.words, Map.new())
+    let tables = std.mem.replace(mut a.tables, Map.new())
+    let r = spektra.Ref { dir: "", nums, words, tables }
+    let filming = spektra.filming.Params.of(r)?
+    let develop = spektra.develop.Params.of(r)?
+    table(mut o, "axis.density", spektra.negative.axis_densities(filming, develop))
+}
+
+priv fn card_factor(
+    raw: [f64; 3],
+    scale: f64,
+    log_exposure: [f64],
+    curves: [[f64; 3]],
+    channel_density: [[f64; 3]],
+    base: [f64],
+    illuminant: [f64],
+    sensitivity: [[f64; 3]],
+) -> f64 needs { spektra.Libm, spektra.calib.libm.Am } {
+    let scaled: [f64; 3] = [raw[0] * scale, raw[1] * scale, raw[2] * scale]
+    let density = spektra.calib.enlarger.midgray_density(scaled, log_exposure, curves, channel_density, base)
+    spektra.calib.enlarger.exposure_factor(density, illuminant, sensitivity)
+}
+
+/// `ChromaDenoiseParams::new`.
+priv fn chroma(mut o: Out, s: Setup, pixel_um: f32, out_space: u64) {
+    let amount = s.chroma_noise_reduction
+    let radius_px = s.chroma_noise_radius_um / pixel_um
+    if std.f32.is_nan(amount) || amount <= 0.0 || std.f32.is_nan(radius_px) || radius_px <= 0.0 { return }
+    if !spektra.calib.libm.is_finite(radius_px.to_f64()) { return }
+    let radius = spektra.calib.libm.fmax32(radius_px, 2.0f32)
+    let cells = std.f32.ceil(radius / 3.0f32).to_u64()
+    let factor = std.num.max(std.num.min(cells, 64), 2)
+    let radius_cells = radius / factor.to_f32()
+    let k: f32 = 0.5f32 / (0.1f32 * 0.1f32)
+    let strength = spektra.calib.libm.fmin32(amount / 100.0f32, 1.0f32)
+    num(mut o, "chroma", [
+        strength.to_f64(), factor.to_f64(), radius_cells.to_f64(), std.f32.ceil(radius_cells).to_f64(),
+        k.to_f64(), k.to_f64(),
+    ])
+    let m = spektra.calib.color.rgb_to_xyz(out_space)
+    num(mut o, "chroma.luma", [m[3].to_f32().to_f64(), m[4].to_f32().to_f64(), m[5].to_f32().to_f64()])
+}

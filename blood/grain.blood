@@ -1,0 +1,940 @@
+/// Port of the CPU grain (`spektrafilm-model/src/grain.rs`), with the stage's
+/// inputs as `develop_tiled` resolves them. In a frame smaller than its export
+/// (`pixel_scale` below 1) the lengths shrink and the particle counts change
+/// (`preview.blood`).
+///
+/// Every sub-layer of every channel draws one Poisson count per pixel from
+/// that pixel's own random stream, so whole frames, tiles and the GPU draw the
+/// same grain.
+namespace spektra.grain
+
+const PI: f64 = 3.141592653589793
+/// Pixels a parallel task takes at once.
+priv const SPAN: u64 = 4096
+/// Values per term of Rust's `deterministic_sum`.
+priv const SUM_CHUNK: u64 = 16384
+/// σ_D × 1000 through a 48 µm aperture: its area in µm².
+priv const RMS_APERTURE_AREA_UM2: f64 = PI * 24.0 * 24.0
+
+pub struct Params {
+    active: bool
+    monochrome: bool
+    positive: bool
+    pixel_um: f64
+    rms_granularity: [f64; 3]
+    density_min: [f64; 3]
+    uniformity: [f64; 3]
+    particle_scales: [f64; 3]
+    blur: f64
+    usm_sigma: f64
+    usm_amount: f64
+    dye_cloud_um: f64
+    micro_structure: [f64; 2]
+    amount: f64
+    luma_grain: f64
+    clump_spread: f64
+    clump_range: f64
+    sparkle: f64
+    scan_usm: [f64; 2]
+    scan_blur: f64
+    pixel_scale: f64
+    n_layers: u64
+    /// Normalized total curves, `n x 3`.
+    total: Vec<f64>
+    /// Sub-layer curves, `n x n_layers x 3`.
+    layers: Vec<f64>
+}
+
+pub fn Params.of(r: spektra.Ref) -> Params needs { std.sys.Fs } fails { std.sys.IoError } {
+    let micro = r.nums("grain.micro_structure")
+    let scan_usm: [f64; 2] = [0.0; 2]
+    if r.has("grain.scan_usm") {
+        let u = r.nums("grain.scan_usm")
+        scan_usm = [u[0], u[1]]
+    }
+    Params {
+        active: r.flag("grain.active"),
+        monochrome: r.flag("grain.monochrome"),
+        positive: r.flag("film.positive"),
+        pixel_um: r.num("grain.pixel_um"),
+        rms_granularity: r.vec3("grain.rms_granularity"),
+        density_min: r.vec3("grain.density_min"),
+        uniformity: r.vec3("grain.uniformity"),
+        particle_scales: r.vec3("grain.particle_scale_sublayers"),
+        blur: r.num("grain.blur"),
+        usm_sigma: r.num("grain.mult_usm_sigma"),
+        usm_amount: r.num("grain.mult_usm_amount"),
+        dye_cloud_um: r.num("grain.blur_dye_clouds_um"),
+        micro_structure: [micro[0], micro[1]],
+        amount: r.num("grain.amount"),
+        luma_grain: r.num("grain.luma_grain"),
+        clump_spread: r.num("grain.clump_spread"),
+        clump_range: r.num("grain.clump_range"),
+        sparkle: r.num("grain.sparkle"),
+        scan_usm,
+        scan_blur: if r.has("grain.scan_blur") { r.num("grain.scan_blur") } else { 0.0 },
+        pixel_scale: if r.has("pixel_scale") { r.num("pixel_scale") } else { 1.0 },
+        n_layers: r.num("grain.n_layers").to_u64(),
+        total: r.table("grain.curves_total")?,
+        layers: r.table("grain.curves_layers")?,
+    }
+}
+
+/// Rust's `f64::clamp`: NaN stays.
+@inline
+priv fn clamped(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn finite(x: f64) -> bool { std.f64.abs(x) < std.f64.INFINITY }
+
+priv fn nan_to_num(v: f64) -> f64 {
+    if v != v {
+        0.0
+    } else if v == std.f64.INFINITY {
+        std.f64.MAX
+    } else if v == std.f64.NEG_INFINITY {
+        std.f64.MIN
+    } else {
+        v
+    }
+}
+
+/// Upstream `_layer_grain_params`: per (sub-layer, channel), `layer · 3 + ch`.
+pub struct Layers {
+    density_min: Vec<f64>
+    density_max: Vec<f64>
+    /// Grains per pixel; infinite when the channel's RMS granularity is 0.
+    particles: Vec<f64>
+    /// In a reduced frame, what `particles` was multiplied by; empty at 1.
+    preview: Vec<f64>
+}
+
+pub fn Layers.of(p: Params) -> Layers needs { spektra.Cpu } {
+    let n = p.n_layers
+    let samples = p.total.len() / 3
+    let curve_max: Vec<f64> = Vec.filled(n * 3, std.f64.NEG_INFINITY)
+    for k in 0..samples {
+        for l in 0..n {
+            for ch in 0..3 {
+                let v = p.layers[(k * n + l) * 3 + ch]
+                if v > curve_max[l * 3 + ch] { curve_max[l * 3 + ch] = v }
+            }
+        }
+    }
+    let total: [f64; 3] = [0.0; 3]
+    for l in 0..n {
+        for ch in 0..3 { total[ch] += curve_max[l * 3 + ch] }
+    }
+    let fraction: Vec<f64> = Vec.with_capacity(n * 3)
+    let density_min: Vec<f64> = Vec.with_capacity(n * 3)
+    let density_max: Vec<f64> = Vec.with_capacity(n * 3)
+    for i in 0..n * 3 {
+        let ch = i % 3
+        let f = curve_max[i] / total[ch]
+        fraction.push(f)
+        density_min.push(f * p.density_min[ch])
+        density_max.push(curve_max[i] + f * p.density_min[ch])
+    }
+
+    // The coarsest sub-layer's particle area, for which the peak RMS over the
+    // curves equals `rms_granularity`.
+    let coarsest: [f64; 3] = [0.0; 3]
+    for ch in 0..3 {
+        let peak = std.f64.NEG_INFINITY
+        for k in 0..samples {
+            let s = 0.0
+            for l in 0..n {
+                let at = l * 3 + ch
+                if fraction[at] == 0.0 { continue }
+                let d_abs = nan_to_num(p.layers[(k * n + l) * 3 + ch]) + density_min[at]
+                let weight = p.particle_scales[std.num.min(l, 2)] / fraction[at]
+                s += weight * d_abs * (density_max[at] - p.uniformity[ch] * d_abs)
+            }
+            if s > peak { peak = s }
+        }
+        let sigma_in = p.rms_granularity[ch] / 1000.0
+        coarsest[ch] = sigma_in * sigma_in * RMS_APERTURE_AREA_UM2 / std.f64.max(peak, 1e-9)
+    }
+    let pixel_area = p.pixel_um * p.pixel_um
+    let particles: Vec<f64> = Vec.with_capacity(n * 3)
+    for i in 0..n * 3 {
+        let ch = i % 3
+        particles.push(pixel_area * fraction[i] / (coarsest[ch] * p.particle_scales[std.num.min(i / 3, 2)]))
+    }
+    let preview: Vec<f64> = []
+    let lp = Layers { density_min, density_max, particles, preview }
+    if p.pixel_scale < 1.0 {
+        let factor = preview_particles(p, lp)
+        for i in 0..n * 3 { lp.particles[i] *= factor[i] }
+        lp.preview = move factor
+    }
+    lp
+}
+
+/// The particle counts of a reduced frame over its film area's, `1 / gain²`.
+priv fn preview_particles(p: Params, lp: Layers) -> Vec<f64> needs { spektra.Cpu } {
+    let clump = Clump.export(p, lp)
+    let out: Vec<f64> = Vec.with_capacity(p.n_layers * 3)
+    for i in 0..p.n_layers * 3 {
+        let ch = i % 3
+        let blurs: Vec<f64> = [lp.dye_sigma_export(p, i), std.f64.max(p.blur, 0.0), p.scan_blur]
+        let unsharp: Vec<[f64; 2]> = []
+        if p.usm_amount > 0.0 && p.usm_sigma > 0.0 { unsharp.push([p.usm_sigma, p.usm_amount]) }
+        if p.scan_usm[0] > 0.0 && p.scan_usm[1] > 0.0 { unsharp.push(p.scan_usm) }
+        let bands: Vec<spektra.resize.preview.Band> = []
+        if clump.on {
+            bands.push(spektra.resize.preview.Band { weight: clump.weights[ch * 3], n: 0, blurs: [0.0, 0.0] })
+            bands.push(spektra.resize.preview.Band { weight: clump.weights[ch * 3 + 1], n: 1, blurs: [clump.medium, 0.0] })
+            bands.push(spektra.resize.preview.Band { weight: clump.weights[ch * 3 + 2], n: 2, blurs: [clump.medium, clump.step] })
+        }
+        let filters = spektra.resize.preview.Filters { blurs, unsharp, bands }
+        let gain = spektra.resize.preview.noise_gain(filters, p.pixel_scale)
+        out.push(1.0 / (gain * gain))
+    }
+    out
+}
+
+/// Optical density of one grain, `Dmax / N`.
+priv fn Layers.od_particle(lp: Layers, at: u64) -> f64 {
+    let npp = lp.particles[at]
+    if finite(npp) && npp > 0.0 { lp.density_max[at] / npp } else { 0.0 }
+}
+
+/// Dye-cloud blur σ in this frame's pixels.
+priv fn Layers.dye_sigma(lp: Layers, p: Params, at: u64) -> f64 {
+    let factor = if lp.preview.len() > 0 { lp.preview[at] } else { 1.0 }
+    p.dye_cloud_um * std.f64.sqrt(lp.od_particle(at) * factor)
+}
+
+/// The same in the export's pixels.
+priv fn Layers.dye_sigma_export(lp: Layers, p: Params, at: u64) -> f64 {
+    let s = lp.dye_sigma(p, at)
+    if p.pixel_scale < 1.0 { s / p.pixel_scale } else { s }
+}
+
+/// Maps a channel's density onto its sub-layer densities: from the total
+/// curve (negated for positives, so it rises) to each sub-layer curve.
+struct CurveAxis {
+    xs: Vec<f64>
+    inv_dx: Vec<f64>
+    sign: f64
+    /// For a rising axis, `starts[b]..starts[b + 1]` are the samples of bucket
+    /// `b` of its range, so the search looks at those alone; empty otherwise.
+    starts: Vec<u32>
+    scale: f64
+}
+
+/// Buckets of the curve search.
+priv const BUCKETS: u64 = 1024
+
+/// Never falls as `x` rises, so every sample of an earlier bucket is below `x`
+/// and every sample of a later one above it.
+@inline
+priv fn bucket(x: f64, first: f64, scale: f64) -> u64 {
+    let t = (x - first) * scale
+    if t >= 1023.0 { 1023 } else if t > 0.0 { t.to_u64() } else { 0 }
+}
+
+priv fn CurveAxis.of(p: Params, ch: u64) -> CurveAxis {
+    let sign = if p.positive { -1.0 } else { 1.0 }
+    let k = p.total.len() / 3
+    let xs: Vec<f64> = Vec.with_capacity(k)
+    for i in 0..k { xs.push(sign * p.total[i * 3 + ch]) }
+    let inv_dx: Vec<f64> = Vec.with_capacity(k - 1)
+    for i in 0..k - 1 {
+        let dx = xs[i + 1] - xs[i]
+        inv_dx.push(if dx != 0.0 { 1.0 / dx } else { 0.0 })
+    }
+    let scale = BUCKETS.to_f64() / (xs[k - 1] - xs[0])
+    let starts: Vec<u32> = []
+    let rises = true
+    for i in 0..k - 1 { if !(xs[i] <= xs[i + 1]) { rises = false } }
+    if rises {
+        let at: u64 = 0
+        for b in 0..BUCKETS + 1 {
+            while at < k && bucket(xs[at], xs[0], scale) < b { at += 1 }
+            starts.push(at.to_u32())
+        }
+    }
+    CurveAxis { xs, inv_dx, sign, starts, scale }
+}
+
+/// Where a density falls on the total curve: between samples `low` and `high`
+/// at `t`, or on one end (`low == high`).
+@derive(Copy)
+struct Pos {
+    low: u64
+    high: u64
+    t: f64
+}
+
+/// A NaN density traps, as Rust panics on it.
+@inline
+priv fn locate(xs: [f64], inv_dx: [f64], starts: [u32], scale: f64, sign: f64, density: f64) -> Pos {
+    let x = sign * density
+    let k = xs.len()
+    if x <= xs[0] { return Pos { low: 0, high: 0, t: 0.0 } }
+    if x >= xs[k - 1] { return Pos { low: k - 1, high: k - 1, t: 0.0 } }
+    // `partition_point(|v| v <= x) - 1`, probe for probe as Rust's search.
+    let size = k
+    let base: u64 = 0
+    if starts.len() > 0 {
+        let b = bucket(x, xs[0], scale)
+        base = starts[b].to_u64()
+        size = starts[b + 1].to_u64() - base
+        // Every sample of the bucket is above `x`, or it has none.
+        if size == 0 || !(xs[base] <= x) {
+            return Pos { low: base - 1, high: base, t: (x - xs[base - 1]) * inv_dx[base - 1] }
+        }
+    }
+    while size > 1 {
+        let half = size / 2
+        let mid = base + half
+        if xs[mid] <= x { base = mid }
+        size -= half
+    }
+    let low = base + (if xs[base] <= x { 1u64 } else { 0u64 }) - 1
+    Pos { low, high: low + 1, t: (x - xs[low]) * inv_dx[low] }
+}
+
+/// The curve of sub-layer `l`, channel `ch`, at a located position.
+@inline
+priv fn layer_density(layers: [f64], n_layers: u64, at: Pos, l: u64, ch: u64) -> f64 {
+    let y0 = layers[(at.low * n_layers + l) * 3 + ch]
+    if at.low == at.high { return y0 }
+    let y1 = layers[(at.high * n_layers + l) * 3 + ch]
+    y0 + at.t * (y1 - y0)
+}
+
+/// SplitMix32's finalizer.
+@overflow(wrap) @inline
+priv fn splitmix32(z0: u32) -> u32 {
+    let z = (z0 ^ (z0 >> 16)) * 0x85eb_ca6bu32
+    z = (z ^ (z >> 13)) * 0xc2b2_ae35u32
+    z ^ (z >> 16)
+}
+
+/// A hashed uniform strictly in (0, 1).
+@inline
+pub fn hash_uniform(index: u32, key: u32) -> f64 {
+    let raw = ((splitmix32(index ^ splitmix32(key)) >> 8).to_f32() + 0.5) * (1.0f32 / 16777216.0f32)
+    std.f32.min(raw, 0.99999994f32).to_f64()
+}
+
+/// Acklam's approximation of the standard normal's inverse CDF.
+priv fn norm_inv_cdf(p0: f64) -> f64 needs { spektra.Cpu } {
+    let p = clamped(p0, 1e-7, 1.0 - 1e-7)
+    if p < 0.02425 {
+        let q = std.f64.sqrt(-2.0 * spektra.Libm.log(p))
+        tail_ratio(q)
+    } else if p <= 1.0 - 0.02425 {
+        let q = p - 0.5
+        let r = q * q
+        (((((-3.969683028665376e1 * r + 2.209460984245205e2) * r + -2.759285104469687e2) * r + 1.383577518672690e2) * r + -3.066479806614716e1) * r + 2.506628277459239e0) * q / (((((-5.447609879822406e1 * r + 1.615858368580409e2) * r + -1.556989798598866e2) * r + 6.680131188771972e1) * r + -1.328068155288572e1) * r + 1.0)
+    } else {
+        let q = std.f64.sqrt(-2.0 * spektra.Libm.log(1.0 - p))
+        -tail_ratio(q)
+    }
+}
+
+priv fn tail_ratio(q: f64) -> f64 {
+    (((((-7.784894002430293e-3 * q + -3.223964580411365e-1) * q + -2.400758277161838e0) * q + -2.549732539343734e0) * q + 4.374664141464968e0) * q + 2.938163982698783e0) / ((((7.784695709041462e-3 * q + 3.224671290700398e-1) * q + 2.445134137142996e0) * q + 3.754408661907416e0) * q + 1.0)
+}
+
+/// Comonotonic inverse-CDF Poisson: the CDF walked below λ = 30,
+/// Cornish-Fisher from there on.
+pub fn poisson_icdf(u0: f64, lam: f64) -> f64 needs { spektra.Cpu } {
+    if lam <= 0.0 { return 0.0 }
+    let u = clamped(u0, 1e-7, 0.99999994)
+    if lam < 30.0 {
+        let p = spektra.Libm.exp(-lam)
+        let cdf = p
+        let k = 0.0
+        let max_k = std.f64.ceil(lam + 6.0 * std.f64.sqrt(lam) + 10.0)
+        while cdf < u && k < max_k {
+            k += 1.0
+            p *= lam / k
+            cdf += p
+            if k >= lam && p < cdf * 6e-8 { break }
+        }
+        return k
+    }
+    let z = norm_inv_cdf(u)
+    let slam = std.f64.sqrt(lam)
+    let z2 = z * z
+    let cf = lam + slam * z + (z2 - 1.0) / 6.0 + (z - z * z2) / (72.0 * slam)
+    std.f64.max(std.f64.floor(cf + 0.5), 0.0)
+}
+
+/// `fast_gaussian_filter` on one plane; σ <= 0 leaves it.
+priv fn blur_plane(move plane: Vec<f32>, w: u64, h: u64, sigma: f64) -> Vec<f32> needs { spektra.Cpu } {
+    if sigma > 0.0 { spektra.gaussian_blur_channel(plane, w, h, sigma.to_f32()) } else { plane }
+}
+
+/// A true Gaussian kernel at every σ, in steps of at most σ = 16.
+priv fn blur_exact(move plane: Vec<f32>, w: u64, h: u64, sigma: f32) -> Vec<f32> needs { spektra.Cpu } {
+    if sigma < 3.0 {
+        if sigma <= 0.0 { return plane }
+        return spektra.gaussian_blur_channel(plane, w, h, sigma)
+    }
+    let s = sigma.to_f64()
+    let steps = std.f64.max(std.f64.ceil((s / 16.0) * (s / 16.0)), 1.0)
+    let step = (s / std.f64.sqrt(steps)).to_f32()
+    let chan = plane
+    let tmp: Vec<f32> = Vec.filled(w * h, 0.0)
+    for _ in 0..steps.to_u64() {
+        spektra.fir_rows(chan, mut tmp, w, step)
+        // `fir_cols` adds into its destination.
+        for i in 0..chan.len() { chan[i] = 0.0 }
+        spektra.fir_cols(tmp, mut chan, w, h, step)
+    }
+    chan
+}
+
+priv fn clump_mix_var(c: [f64; 12], x: [f64; 12]) -> f64 {
+    let v = 0.0
+    for i in 0..12 {
+        let xi2 = x[i] * x[i]
+        for j in 0..12 { v += c[i] * c[j] * 2.0 / (xi2 + x[j] * x[j]) }
+    }
+    v
+}
+
+/// `[fine, medium, coarse]` clump weights that keep the RMS through the grain
+/// blur and both unsharp masks. `spread` is above 0.
+pub fn clump_weights(spread0: f64, clump_range: f64, blur_sigma: f64, clump_sigma: f64, dye_sigma: f64, usm_grain: [f64; 2], usm_scan: [f64; 2]) -> [f64; 3] {
+    let spread = clamped(spread0, 0.0, 1.0)
+    if spread <= 0.0 { return [1.0, 0.0, 0.0] }
+    let range = clamped(clump_range, 1.5, 16.0)
+    let s0sq = 1.0 / (4.0 * PI) + dye_sigma * dye_sigma + blur_sigma * blur_sigma
+    let ms = std.f64.sqrt(range) * clump_sigma
+    let cs = range * clump_sigma
+    let sd: [f64; 3] = [std.f64.sqrt(s0sq), std.f64.sqrt(s0sq + ms * ms), std.f64.sqrt(s0sq + cs * cs)]
+    let share: [f64; 3] = [1.0 - spread * 2.0 / 3.0, spread / 3.0, spread / 3.0]
+    let w: [f64; 3] = [
+        std.f64.sqrt(share[0]) * sd[0] / sd[0],
+        std.f64.sqrt(share[1]) * sd[1] / sd[0],
+        std.f64.sqrt(share[2]) * sd[2] / sd[0],
+    ]
+    // An inactive mask counts as `(0, 0)`.
+    let on_a = usm_grain[0] > 0.0 && usm_grain[1] > 0.0
+    let a = if on_a { usm_grain[1] } else { 0.0 }
+    let u2 = if on_a { usm_grain[0] * usm_grain[0] } else { 0.0 }
+    let on_b = usm_scan[0] > 0.0 && usm_scan[1] > 0.0
+    let b = if on_b { usm_scan[1] } else { 0.0 }
+    let v2 = if on_b { usm_scan[0] * usm_scan[0] } else { 0.0 }
+    let c: [f64; 12] = [0.0; 12]
+    let x: [f64; 12] = [0.0; 12]
+    let c_ref: [f64; 12] = [0.0; 12]
+    for i in 0..3 {
+        let s2 = sd[i] * sd[i]
+        let cf: [f64; 4] = [(1.0 + a) * (1.0 + b), -a * (1.0 + b), -(1.0 + a) * b, a * b]
+        let xf: [f64; 4] = [sd[i], std.f64.sqrt(s2 + u2), std.f64.sqrt(s2 + v2), std.f64.sqrt(s2 + u2 + v2)]
+        for t in 0..4 {
+            x[4 * i + t] = xf[t]
+            c[4 * i + t] = w[i] * cf[t]
+            c_ref[4 * i + t] = if i == 0 { cf[t] } else { 0.0 }
+        }
+    }
+    let norm = std.f64.sqrt(clump_mix_var(c_ref, x) / std.f64.max(clump_mix_var(c, x), 1e-20))
+    [norm * w[0], norm * w[1], norm * w[2]]
+}
+
+/// The clumping cascade: the medium blur's σ, the coarse step's, and the
+/// weights `ch · 3 + band`.
+@derive(Copy)
+struct Clump {
+    on: bool
+    medium: f64
+    step: f64
+    weights: [f64; 9]
+}
+
+/// The cascade in this frame's pixels; the weights stay the export's.
+priv fn Clump.of(p: Params, lp: Layers) -> Clump {
+    let c = Clump.export(p, lp)
+    if c.on {
+        c.medium = spektra.resize.preview.sigma(c.medium, p.pixel_scale)
+        c.step = spektra.resize.preview.sigma(c.step, p.pixel_scale)
+    }
+    c
+}
+
+priv fn Clump.export(p: Params, lp: Layers) -> Clump {
+    let off = Clump { on: false, medium: 0.0, step: 0.0, weights: [0.0; 9] }
+    if !finite(p.clump_spread) || p.clump_spread <= 0.0 { return off }
+    let spread = clamped(p.clump_spread, 0.0, 1.0)
+    let range = if finite(p.clump_range) { clamped(p.clump_range, 1.5, 16.0) } else { 4.0 }
+    let blur_sigma = std.f64.max(p.blur, 0.0)
+    let clump_sigma = std.f64.max(blur_sigma, 0.0445)
+    let ms = std.f64.sqrt(range) * clump_sigma
+    let cs = range * clump_sigma
+    let step = std.f64.sqrt(cs * cs - ms * ms)
+    let usm_grain: [f64; 2] = if p.usm_amount > 0.0 && p.usm_sigma > 0.0 { [p.usm_sigma, p.usm_amount] } else { [0.0, 0.0] }
+    let weights: [f64; 9] = [0.0; 9]
+    for ch in 0..3 {
+        let w = clump_weights(spread, range, blur_sigma, clump_sigma, lp.dye_sigma_export(p, ch), usm_grain, p.scan_usm)
+        for k in 0..3 { weights[ch * 3 + k] = w[k] }
+    }
+    Clump { on: true, medium: ms, step, weights }
+}
+
+/// What the grain mods read at every pixel.
+@derive(Copy)
+struct Mods {
+    ch: u64
+    n_layers: u64
+    sign: f64
+    dmin: f64
+    amount: f64
+    sparkle: f64
+    lam: f64
+    inv_std: f64
+    speck_sign: f64
+    keep: f64
+    k0: f64
+    uniformity: f64
+}
+
+/// Sparkle, amount and the fine clump weight on one pixel's grain `g`, whose
+/// density is `d`: the new value and the zero-mean residual.
+@inline
+priv fn modded(m: Mods, xs: [f64], inv: [f64], starts: [u32], scale: f64, curves: [f64], lp: Layers, dye_share: [f64], index: u64, d: f32, g: f32) -> (f32, f64) needs { spektra.Cpu } {
+    let at = locate(xs, inv, starts, scale, m.sign, d.to_f64())
+    let layer_sum = 0.0
+    let variance = 0.0
+    for l in 0..m.n_layers {
+        let dl = layer_density(curves, m.n_layers, at, l, m.ch)
+        layer_sum += dl
+        if m.sparkle > 0.0 {
+            let j = l * 3 + m.ch
+            let npp = lp.particles[j]
+            if finite(npp) && npp > 0.0 {
+                let dmax = lp.density_max[j]
+                let d_abs = dl + lp.density_min[j]
+                let p = clamped(d_abs / dmax, 1e-6, 1.0 - 1e-6)
+                let od = dmax / npp
+                let sat = 1.0 - p * m.uniformity * (1.0 - 1e-6)
+                variance += p * dmax * od * sat * dye_share[l]
+            }
+        }
+    }
+    let clean = layer_sum + m.dmin
+    let delta = g.to_f64() - clean
+    if m.sparkle > 0.0 {
+        let k = poisson_icdf(hash_uniform((index & 0xffff_ffff).to_u32(), 700), m.lam)
+        let x = (k - m.lam) * m.inv_std
+        delta = m.keep * delta + m.speck_sign * std.f64.sqrt(m.sparkle * variance) * x
+    }
+    delta *= m.amount
+    ((clean + m.k0 * delta).to_f32(), delta)
+}
+
+/// Sparkle, strength and clumping on one channel's raw grain.
+priv fn grain_mods(p: Params, lp: Layers, density: [f32], w: u64, h: u64, ch: u64, clump: Clump, o: Origin, mut grain: Vec<f32>) needs { spektra.Cpu } {
+    let width = w.to_u32()
+    let amount = if finite(p.amount) { clamped(p.amount, 0.0, 2.0) } else { 1.0 }
+    let sparkle = if finite(p.sparkle) { clamped(p.sparkle, 0.0, 1.0) } else { 0.0 }
+    if sparkle <= 0.0 && amount == 1.0 && !clump.on { return }
+    let lam = std.f64.max(0.003 * p.pixel_um * p.pixel_um, 0.01)
+    let s0 = 1.0 / (4.0 * PI)
+    let dye_share: Vec<f64> = Vec.with_capacity(p.n_layers)
+    for l in 0..p.n_layers {
+        let ds = lp.dye_sigma(p, l * 3 + ch)
+        dye_share.push(s0 / (s0 + ds * ds))
+    }
+    let axis = CurveAxis.of(p, ch)
+    let m = Mods {
+        ch,
+        n_layers: p.n_layers,
+        sign: axis.sign,
+        dmin: p.density_min[ch],
+        amount,
+        sparkle,
+        lam,
+        inv_std: 1.0 / std.f64.sqrt(lam),
+        speck_sign: if p.positive { -1.0 } else { 1.0 },
+        keep: std.f64.sqrt(1.0 - sparkle),
+        k0: if clump.on { clump.weights[ch * 3] } else { 1.0 },
+        uniformity: p.uniformity[ch],
+    }
+    let xs: [f64] = axis.xs
+    let inv: [f64] = axis.inv_dx
+    let starts: [u32] = axis.starts
+    let scale = axis.scale
+    let curves: [f64] = p.layers
+    let share: [f64] = dye_share
+    if !clump.on {
+        std.tasks.par_for_chunks_mut(mut grain, SPAN) { n, mut g =>
+            for i in 0..g.len() {
+                let at = n * SPAN + i
+                g[i] = modded(m, xs, inv, starts, scale, curves, lp, share, gidx(o, at, width).to_u64(), density[at * 3 + ch], g[i]).0
+            }
+        }
+        return
+    }
+    // Each pixel's new grain, and the residual the clumps blur.
+    let both: Vec<[f32; 2]> = Vec.filled(w * h, [0.0f32; 2])
+    let raw: [f32] = grain
+    std.tasks.par_for_chunks_mut(mut both, SPAN) { n, mut out =>
+        for i in 0..out.len() {
+            let at = n * SPAN + i
+            let got = modded(m, xs, inv, starts, scale, curves, lp, share, gidx(o, at, width).to_u64(), density[at * 3 + ch], raw[at])
+            out[i] = [got.0, got.1.to_f32()]
+        }
+    }
+    let band: Vec<f32> = Vec.with_capacity(w * h)
+    for i in 0..w * h {
+        grain[i] = both[i][0]
+        band.push(both[i][1])
+    }
+    let k1 = clump.weights[ch * 3 + 1].to_f32()
+    let k2 = clump.weights[ch * 3 + 2].to_f32()
+    band = blur_exact(move band, w, h, clump.medium.to_f32())
+    spektra.add_scaled(mut grain, band, k1)
+    band = blur_exact(move band, w, h, clump.step.to_f32())
+    spektra.add_scaled(mut grain, band, k2)
+}
+
+/// A sum whose rounding doesn't depend on the split: fixed chunks, then their
+/// sums in order.
+priv fn deterministic_sum(v: [f32]) -> f64 needs { spektra.Cpu } {
+    let chunks = (v.len() + SUM_CHUNK - 1) / SUM_CHUNK
+    let sums: Vec<f64> = Vec.filled(chunks, 0.0)
+    std.tasks.par_for_chunks_mut(mut sums, 1) { c, mut out =>
+        let from = c * SUM_CHUNK
+        let s = 0.0
+        for x in v[from..std.num.min(from + SUM_CHUNK, v.len())] { s += x.to_f64() }
+        out[0] = s
+    }
+    let total = 0.0
+    for s in sums { total += s }
+    total
+}
+
+/// Where a tile sits in the full frame.
+@derive(Copy)
+pub struct Origin {
+    ox: u32
+    oy: u32
+    full_w: u32
+}
+
+/// `(ly + oy) * full_w + lx + ox` of pixel `at` in a tile `w` wide.
+@overflow(wrap) @inline
+pub fn gidx(o: Origin, at: u64, w: u32) -> u32 {
+    let i = (at & 0xffff_ffff).to_u32()
+    (i / w + o.oy) * o.full_w + i % w + o.ox
+}
+
+/// `grain.wgsl`'s per-pixel PCG32.
+pub struct Pcg {
+    state: u32
+    inc: u32
+}
+
+@overflow(wrap)
+pub fn Pcg.new(layer_seed: u32, g: u32) -> Pcg {
+    Pcg { state: splitmix32(layer_seed) ^ splitmix32(g), inc: (splitmix32(g ^ 0x9e37_79b9u32) << 1) | 1 }
+}
+
+@overflow(wrap) @inline
+priv fn Pcg.next_u32(mut r: Pcg) -> u32 {
+    let s = r.state
+    r.state = s * 747_796_405u32 + r.inc
+    let word = ((s >> ((s >> 28) + 4)) ^ s) * 277_803_737u32
+    (word >> 22) ^ word
+}
+
+@inline
+priv fn Pcg.uniform(mut r: Pcg) -> f64 {
+    let u = (((r.next_u32() >> 8).to_f32() + 0.5f32) * (1.0f32 / 16777216.0f32)).to_f64()
+    if u < 0.99999994 { u } else { 0.99999994 }
+}
+
+priv fn log_factorial(k: f64) -> f64 needs { spektra.Cpu } {
+    if k < 8.0 {
+        let r = 1.0
+        let i = 2.0
+        while i <= k {
+            r *= i
+            i += 1.0
+        }
+        return spektra.Libm.log(r)
+    }
+    let x = k + 1.0
+    (x - 0.5) * spektra.Libm.log(x) - x + 0.9189385332046727 + 1.0 / (12.0 * x) - 1.0 / (360.0 * x * x * x)
+}
+
+/// `Poisson(lam)`: multiplication of uniforms below λ = 10, Hörmann's PTRS
+/// transformed rejection from 10 on. 0 at a rate that is not finite.
+pub fn pcg_poisson(lam: f64, mut rng: Pcg) -> f64 needs { spektra.Cpu } {
+    if !finite(lam) || lam <= 0.0 { return 0.0 }
+    if lam < 10.0 {
+        let enlam = spektra.Libm.exp(-lam)
+        let x: f64 = 0.0
+        let prod = 1.0
+        loop {
+            prod *= rng.uniform()
+            if prod > enlam { x += 1.0 } else { return x }
+        }
+    }
+    let slam = std.f64.sqrt(lam)
+    let loglam = spektra.Libm.log(lam)
+    let b = 0.931 + 2.53 * slam
+    let a = -0.059 + 0.02483 * b
+    let invalpha = 1.1239 + 1.1328 / (b - 3.4)
+    let vr = 0.9277 - 3.6224 / (b - 2.0)
+    loop {
+        let u = rng.uniform() - 0.5
+        let v = rng.uniform()
+        let us = 0.5 - std.f64.abs(u)
+        let k = std.f64.floor((2.0 * a / us + b) * u + lam + 0.43)
+        if us >= 0.07 && v <= vr { return k }
+        if k < 0.0 || (us < 0.013 && v > us) { continue }
+        let lhs = spektra.Libm.log(v) + spektra.Libm.log(invalpha) - spektra.Libm.log(a / (us * us) + b)
+        let rhs = -lam + k * loglam - log_factorial(k)
+        if lhs <= rhs { return k }
+    }
+}
+
+/// One channel of a tile up to and including the grain blur: the sub-layers'
+/// draws and dye clouds summed, the mods, the micro-structure.
+priv fn tile_channel(p: Params, lp: Layers, density: [f32], w: u64, h: u64, ch: u64, coupling: f64, clump: Clump, o: Origin) -> Vec<f32> needs { spektra.Cpu } {
+    let axis = CurveAxis.of(p, ch)
+    let xs: [f64] = axis.xs
+    let inv: [f64] = axis.inv_dx
+    let starts: [u32] = axis.starts
+    let scale = axis.scale
+    let curves: [f64] = p.layers
+    let sign = axis.sign
+    let n_layers = p.n_layers
+    let width = w.to_u32()
+    let grain: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    for l in 0..n_layers {
+        let at = l * 3 + ch
+        let dmin = lp.density_min[at]
+        let dmax = lp.density_max[at]
+        let npp = lp.particles[at]
+        let gu = p.uniformity[ch]
+        let seed_ch: u64 = if p.monochrome { 0 } else { ch }
+        let layer_seed = (seed_ch + l * 10).to_u32()
+        let mask_key = (500 + l * 10).to_u32()
+        let shared_key = (300 + l * 10).to_u32()
+        let layer: Vec<f32> = Vec.filled(w * h, 0.0f32)
+        std.tasks.par_for_chunks_mut(mut layer, SPAN) { n, mut out =>
+            for i in 0..out.len() {
+                let idx = n * SPAN + i
+                let pos = locate(xs, inv, starts, scale, sign, density[idx * 3 + ch].to_f64())
+                let d = layer_density(curves, n_layers, pos, l, ch) + dmin
+                let pr = clamped(d / dmax, 1e-6, 1.0 - 1e-6)
+                if !(finite(npp) && npp > 0.0) {
+                    out[i] = (pr * dmax).to_f32()
+                } else {
+                    let sat = 1.0 - pr * gu * (1.0 - 1e-6)
+                    let g = gidx(o, idx, width)
+                    // `Binomial(Poisson(npp / sat), pr)` is distributed as this.
+                    let rate = npp * pr / sat
+                    let developed = if coupling > 0.0 && hash_uniform(g, mask_key) < coupling {
+                        poisson_icdf(hash_uniform(g, shared_key), rate)
+                    } else {
+                        let rng = Pcg.new(layer_seed, g)
+                        pcg_poisson(rate, mut rng)
+                    }
+                    out[i] = (developed * (dmax / npp) * sat).to_f32()
+                }
+            }
+        }
+        layer = blur_plane(move layer, w, h, lp.dye_sigma(p, at))
+        spektra.add_scaled(mut grain, layer, 1.0)
+    }
+    grain_mods(p, lp, density, w, h, ch, clump, o, mut grain)
+    tile_micro(p, w, h, ch, o, mut grain)
+    blur_plane(move grain, w, h, spektra.resize.preview.sigma(p.blur, p.pixel_scale))
+}
+
+/// Upstream `add_micro_structure`: lognormal clumping with mean 1, when the
+/// clumps are at least 5 % of a pixel.
+priv fn tile_micro(p: Params, w: u64, h: u64, ch: u64, o: Origin, mut grain: Vec<f32>) needs { spektra.Cpu } {
+    let blur_px = p.micro_structure[0] / p.pixel_um
+    let sigma = p.micro_structure[1] * 0.001 / p.pixel_um
+    if !(sigma > 0.05) { return }
+    let sigma2 = spektra.Libm.log1p(sigma * sigma)
+    let s = std.f64.sqrt(sigma2)
+    let lane: u32 = if p.monochrome { 0u32 } else { ch.to_u32() }
+    let key = 1000u32 + lane * 2u32
+    let width = w.to_u32()
+    let clumps: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut clumps, SPAN) { n, mut out =>
+        for i in 0..out.len() {
+            let g = gidx(o, n * SPAN + i, width)
+            let u1 = hash_uniform(g, key)
+            let u2 = hash_uniform(g, key + 1u32)
+            let z = std.f64.sqrt(-2.0 * spektra.Libm.log(u1)) * spektra.Libm.cos(spektra.calib.libm.TAU * u2)
+            out[i] = spektra.Libm.exp(z * s - 0.5 * sigma2).to_f32()
+        }
+    }
+    if blur_px > 0.4 { clumps = blur_plane(move clumps, w, h, blur_px) }
+    for i in 0..grain.len() { grain[i] *= clumps[i] }
+}
+
+priv fn floor_zero(mut plane: Vec<f32>) needs { spektra.Cpu } {
+    std.tasks.par_for_chunks_mut(mut plane, SPAN) { _, mut d =>
+        for i in 0..d.len() { d[i] = spektra.prep.libm.fmax(d[i], 0.0f32) }
+    }
+}
+
+/// The multiplicative unsharp mask of a plane that is not negative.
+priv fn tile_usm(p: Params, plane: [f32], mut blur: Vec<f32>) needs { spektra.Cpu } {
+    let eps_wide: f64 = 1e-6
+    let eps = eps_wide.to_f32()
+    let a = p.usm_amount.to_f32()
+    let a1 = (1.0 + p.usm_amount).to_f32()
+    std.tasks.par_for_chunks_mut(mut blur, SPAN) { n, mut g =>
+        for i in 0..g.len() {
+            let d = plane[n * SPAN + i]
+            g[i] = if d <= 0.0f32 {
+                0.0f32
+            } else {
+                spektra.Libm.powf(spektra.prep.libm.fmax(d, eps), a1) / spektra.Libm.powf(spektra.prep.libm.fmax(g[i], eps), a)
+            }
+        }
+    }
+}
+
+priv fn coupling_of(p: Params) -> f64 {
+    if p.monochrome || !finite(p.luma_grain) { 0.0 } else { clamped(p.luma_grain, 0.0, 1.0) }
+}
+
+/// Grain on a normalized density image.
+pub fn apply(p: Params, move density: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    let o = Origin { ox: 0, oy: 0, full_w: density.w.to_u32() }
+    apply_tiled(p, move density, o, .None)
+}
+
+/// `apply_grain_tiled`: grain on a tile of density. `sums` are the whole
+/// frame's unsharp-mask mass sums from `usm_sums_tiled`.
+pub fn apply_tiled(p: Params, move density: spektra.Image, o: Origin, sums: Option<[f32; 6]>) -> spektra.Image needs { spektra.Cpu } {
+    let out = density
+    if !p.active { return out }
+    let w = out.w
+    let h = out.h
+    let lp = Layers.of(p)
+    let coupling = coupling_of(p)
+    let clump = Clump.of(p, lp)
+    let channels: u64 = if p.monochrome { 1 } else { 3 }
+    let which: Vec<u64> = []
+    for c in 0..channels { which.push(c) }
+    let src: [f32] = out.data
+    let planes = std.tasks.par_map_dynamic(which, 1) { ch =>
+        let g = tile_channel(p, lp, src, w, h, ch, coupling, clump, o)
+        if p.usm_amount > 0.0 && p.usm_sigma > 0.0 {
+            floor_zero(mut g)
+            let copy = g.clone()
+            let blur = blur_plane(move copy, w, h, spektra.resize.preview.sigma(p.usm_sigma, p.pixel_scale))
+            tile_usm(p, g, mut blur)
+            let ratio = match sums {
+                .Some(s) => if s[3 + ch] > 0.0f32 { (s[ch] / s[3 + ch]).to_f64() } else { 1.0 },
+                .None => {
+                    let mass = deterministic_sum(g)
+                    let sharpened = deterministic_sum(blur)
+                    if sharpened > 0.0 { mass / sharpened } else { 1.0 }
+                },
+            }
+            let scale = ratio.to_f32()
+            std.tasks.par_for_chunks_mut(mut blur, SPAN) { _, mut d =>
+                for i in 0..d.len() { d[i] *= scale }
+            }
+            g = blur
+        }
+        let dmin = p.density_min[ch].to_f32()
+        std.tasks.par_for_chunks_mut(mut g, SPAN) { _, mut v =>
+            for i in 0..v.len() { v[i] -= dmin }
+        }
+        g
+    }
+    std.tasks.par_for_chunks_mut(mut out.data, SPAN * 3) { n, mut px =>
+        for c in 0..3 {
+            let plane: [f32] = planes[std.num.min(c, channels - 1)]
+            for i in 0..px.len() / 3 { px[i * 3 + c] = plane[n * SPAN + i] }
+        }
+    }
+    out
+}
+
+/// A value in fixed point, scale `2^16`; 0 for NaN.
+@inline
+priv fn to_fixed(v: f32) -> u64 {
+    std.f64.round_ties_even(clamped(v.to_f64(), 0.0, 65535.0) * 65536.0).to_u64()
+}
+
+/// `grain_usm_sums_tiled`: `[before rgb, after rgb]` over the crop of a tile.
+pub fn usm_sums_tiled(p: Params, density: spektra.Image, o: Origin, cx: u64, cy: u64, cw: u64, chh: u64) -> [u64; 6] needs { spektra.Cpu } {
+    let w = density.w
+    let h = density.h
+    let lp = Layers.of(p)
+    let coupling = coupling_of(p)
+    let clump = Clump.of(p, lp)
+    let channels: u64 = if p.monochrome { 1 } else { 3 }
+    let sums: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    for ch in 0..channels {
+        let g = tile_channel(p, lp, density.data, w, h, ch, coupling, clump, o)
+        floor_zero(mut g)
+        let copy = g.clone()
+        let blur = blur_plane(move copy, w, h, spektra.resize.preview.sigma(p.usm_sigma, p.pixel_scale))
+        tile_usm(p, g, mut blur)
+        let before: u64 = 0
+        let after: u64 = 0
+        for row in cy..cy + chh {
+            let base = row * w + cx
+            for col in 0..cw {
+                before = before.wrapping_add(to_fixed(g[base + col]))
+                after = after.wrapping_add(to_fixed(blur[base + col]))
+            }
+        }
+        sums[ch] = before
+        sums[3 + ch] = after
+    }
+    if p.monochrome {
+        sums[1] = sums[0]
+        sums[2] = sums[0]
+        sums[4] = sums[3]
+        sums[5] = sums[3]
+    }
+    sums
+}
+
+/// Whether the grain ends in an unsharp mask that needs whole-frame sums.
+pub fn Params.wants_sums(p: Params) -> bool { p.active && p.usm_amount > 0.0 && p.usm_sigma > 0.0 }
+
+/// `halo` widened by how far the grain's blurs reach (`required_halo`'s grain
+/// part, term by term in Rust's order).
+pub fn Params.reach(p: Params, before: f64) -> f64 needs { spektra.Cpu } {
+    if !p.active { return before }
+    let lp = Layers.of(p)
+    let dye = 0.0
+    for l in 0..p.n_layers {
+        for ch in 0..3 {
+            dye = spektra.calib.libm.fmax(dye, spektra.tiles.gauss_radius(lp.dye_sigma(p, l * 3 + ch).to_f32().to_f64()))
+        }
+    }
+    let halo = before
+    halo += dye
+    let blur_px = p.micro_structure[0] / p.pixel_um
+    let sigma = p.micro_structure[1] * 0.001 / p.pixel_um
+    if sigma > 0.05 {
+        let b: f32 = if blur_px > 0.4 { blur_px.to_f32() } else { 0.0f32 }
+        halo += spektra.tiles.gauss_radius(b.to_f64())
+    }
+    let clump = Clump.of(p, lp)
+    if clump.on {
+        halo += spektra.tiles.exact_radius(clump.medium.to_f32().to_f64()) + spektra.tiles.exact_radius(clump.step.to_f32().to_f64())
+    }
+    let blur = spektra.calib.libm.fmax(spektra.resize.preview.sigma(p.blur, p.pixel_scale), 0.0)
+    halo += spektra.tiles.gauss_radius(blur.to_f32().to_f64())
+    if p.usm_amount > 0.0 && p.usm_sigma > 0.0 {
+        halo += spektra.tiles.gauss_radius(spektra.resize.preview.sigma(p.usm_sigma, p.pixel_scale).to_f32().to_f64())
+    }
+    halo
+}

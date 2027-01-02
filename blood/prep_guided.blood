@@ -1,0 +1,297 @@
+/// The self-guided luminance base of Prep's recovered controls
+/// (`prep/guided.rs`): a box filter with `f64` running sums, on a grid
+/// subsampled by up to 4.
+namespace spektra.prep.guided
+
+/// Columns one task of the vertical box pass keeps running sums for.
+priv const STRIP: u64 = 64
+priv const BLOCK: u64 = 16384
+
+/// The subsampled grid and the box radius.
+@derive(Copy)
+pub struct Schedule {
+    lw: u64
+    lh: u64
+    radius: u64
+}
+
+pub fn schedule(w: u64, h: u64) -> Schedule {
+    let scaled: f32 = std.num.max(w, h).to_f32() * 0.02f32
+    let radius = std.f32.ceil(scaled * 0.5f32).to_u64()
+    let sub = std.num.max(std.num.min(w / 320, 4u64), 1u64)
+    if sub > radius || h < sub { sub = 1 }
+    Schedule { lw: w / sub, lh: h / sub, radius: std.num.max(radius / sub, 1u64) }
+}
+
+/// `(y + r + 1).min(h - 1)` and `y.saturating_sub(r)`.
+@inline
+priv fn sat(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn box_row(src: [f32], mut out: [f32], r: u64, divisor: f64) {
+    let w = src.len()
+    let sum = src[0].to_f64() * (r + 1).to_f64()
+    let part: f64 = -0.0
+    for i in 1..std.num.min(r, w - 1) + 1 { part += src[i].to_f64() }
+    sum += part
+    sum += src[w - 1].to_f64() * sat(r, w - 1).to_f64()
+    for x in 0..w {
+        out[x] = (sum / divisor).to_f32()
+        sum += src[std.num.min(x + r + 1, w - 1)].to_f64() - src[sat(x, r)].to_f64()
+    }
+}
+
+/// The columns `x0..x0 + out.len() / h` of the vertical pass, row by row.
+priv fn box_strip(hor: [f32], w: u64, h: u64, x0: u64, sw: u64, r: u64, divisor: f64, mut out: [f32]) {
+    let sums: [f64; 64] = [0.0; 64]
+    let tail = sat(r, h - 1).to_f64()
+    for i in 0..sw {
+        let x = x0 + i
+        sums[i] = hor[x].to_f64() * (r + 1).to_f64() + hor[(h - 1) * w + x].to_f64() * tail
+    }
+    for y in 1..std.num.min(r, h - 1) + 1 {
+        for i in 0..sw { sums[i] += hor[y * w + x0 + i].to_f64() }
+    }
+    for y in 0..h {
+        let incoming = std.num.min(y + r + 1, h - 1) * w + x0
+        let outgoing = sat(y, r) * w + x0
+        for i in 0..sw {
+            out[y * sw + i] = (sums[i] / divisor).to_f32()
+            sums[i] += hor[incoming + i].to_f64() - hor[outgoing + i].to_f64()
+        }
+    }
+}
+
+/// The mean over a `(2r + 1)²` box, edges replicated, in two separable passes.
+pub fn box_mean(src: [f32], w: u64, h: u64, r: u64) -> Vec<f32> needs { spektra.Cpu } {
+    let divisor = (2 * r + 1).to_f64()
+    let hor: Vec<f32> = Vec.filled(src.len(), 0.0f32)
+    std.tasks.par_for_chunks_mut(mut hor, w) { y, mut out => box_row(src[y * w..(y + 1) * w], mut out, r, divisor) }
+    let strips: Vec<u64> = []
+    for s in 0..(w + STRIP - 1) / STRIP { strips.push(s) }
+    let h_in: [f32] = hor
+    let done = std.tasks.par_map(strips) { s =>
+        let x0 = s * STRIP
+        let sw = std.num.min(STRIP, w - x0)
+        let out: Vec<f32> = Vec.filled(sw * h, 0.0f32)
+        box_strip(h_in, w, h, x0, sw, r, divisor, mut out)
+        out
+    }
+    let output: Vec<f32> = Vec.filled(src.len(), 0.0f32)
+    std.tasks.par_for_chunks_mut(mut output, w) { y, mut row => gather(done, y, mut row) }
+    output
+}
+
+priv fn gather(strips: [Vec<f32>], y: u64, mut row: [f32]) {
+    let w = row.len()
+    for s in 0..strips.len() {
+        let x0 = s * STRIP
+        let sw = std.num.min(STRIP, w - x0)
+        let part: [f32] = strips[s]
+        for i in 0..sw { row[x0 + i] = part[y * sw + i] }
+    }
+}
+
+/// A bilinear sample position along one axis.
+@derive(Copy)
+pub struct Axis {
+    lo: u64
+    hi: u64
+    t: f32
+}
+
+/// Pixel-centre positions of `dst` samples in `src`, in `f32`.
+pub fn axis(src: u64, dst: u64) -> Vec<Axis> {
+    let out: Vec<Axis> = Vec.with_capacity(dst)
+    if dst == 0 { return out }
+    let scale: f32 = 1.0f32 / dst.to_f32()
+    let last = (src - 1).to_f32()
+    for i in 0..dst {
+        let c = spektra.prep.libm.clamp((i.to_f32() * scale + 0.5f32 * scale) * src.to_f32() - 0.5f32, 0.0f32, last)
+        let lo = std.f32.floor(c).to_u64()
+        out.push(Axis { lo, hi: std.num.min(lo + 1, src - 1), t: c - lo.to_f32() })
+    }
+    out
+}
+
+@inline
+pub fn bilinear(src: [f32], w: u64, x: Axis, y: Axis) -> f32 {
+    let a = src[y.lo * w + x.lo]
+    let b = src[y.lo * w + x.hi]
+    let c = src[y.hi * w + x.lo]
+    let d = src[y.hi * w + x.hi]
+    let top = a + (b - a) * x.t
+    let bottom = c + (d - c) * x.t
+    top + (bottom - top) * y.t
+}
+
+/// The averaged guided-filter coefficients on the subsampled grid: the base of
+/// pixel `(x, y)` of luminance `l` is `a(x, y) · l + b(x, y)`.
+pub struct Base {
+    w: u64
+    h: u64
+    lw: u64
+    lh: u64
+    mean_a: Vec<f32>
+    mean_b: Vec<f32>
+    /// Empty when the grid is the frame.
+    xs: Vec<Axis>
+    ys: Vec<Axis>
+}
+
+/// Every value and its square finite.
+priv fn all_square_finite(v: [f32]) -> bool {
+    let ok = true
+    for i in 0..v.len() {
+        let x = v[i]
+        if !spektra.prep.libm.finite(x) || !spektra.prep.libm.finite(x * x) { ok = false }
+    }
+    ok
+}
+
+pub fn check_finite(v: [f32]) -> bool needs { spektra.Cpu } {
+    if v.len() == 0 { return true }
+    let parts: Vec<u8> = Vec.filled((v.len() + BLOCK - 1) / BLOCK, 0u8)
+    std.tasks.par_for_chunks_mut(mut parts, 1) { n, mut p =>
+        let from = n * BLOCK
+        p[0] = if all_square_finite(v[from..std.num.min(from + BLOCK, v.len())]) { 1u8 } else { 0u8 }
+    }
+    let ok = true
+    for p in parts { if p == 0u8 { ok = false } }
+    ok
+}
+
+/// The coefficients from the already subsampled luminance.
+pub fn from_small(small: [f32], w: u64, h: u64) -> Base needs { spektra.Cpu } {
+    let s = schedule(w, h)
+    let square: Vec<f32> = Vec.filled(small.len(), 0.0f32)
+    std.tasks.par_for_chunks_mut(mut square, BLOCK) { n, mut out =>
+        for i in 0..out.len() { out[i] = small[n * BLOCK + i] * small[n * BLOCK + i] }
+    }
+    let mean = box_mean(small, s.lw, s.lh, s.radius)
+    let a = box_mean(square, s.lw, s.lh, s.radius)
+    let blocks = (a.len() + BLOCK - 1) / BLOCK
+    let pairs: Vec<[f32; 2]> = Vec.filled(a.len(), [0.0f32; 2])
+    let sq_mean: [f32] = a
+    let mean_in: [f32] = mean
+    std.tasks.par_for_chunks_mut(mut pairs, BLOCK) { n, mut out =>
+        for i in 0..out.len() {
+            let m = mean_in[n * BLOCK + i]
+            let variance = spektra.prep.libm.fmax(sq_mean[n * BLOCK + i] - m * m, 0.0f32)
+            let k = variance / spektra.prep.libm.fmax(variance + 0.01f32, 0.0001f32)
+            out[i] = [k, m - k * m]
+        }
+    }
+    let ka: Vec<f32> = Vec.with_capacity(pairs.len())
+    let kb: Vec<f32> = Vec.with_capacity(pairs.len())
+    for i in 0..pairs.len() {
+        ka.push(pairs[i][0])
+        kb.push(pairs[i][1])
+    }
+    let mean_a = box_mean(ka, s.lw, s.lh, s.radius)
+    let mean_b = box_mean(kb, s.lw, s.lh, s.radius)
+    let same = s.lw == w && s.lh == h
+    let xs: Vec<Axis> = if same { [] } else { axis(s.lw, w) }
+    let ys: Vec<Axis> = if same { [] } else { axis(s.lh, h) }
+    Base { w, h, lw: s.lw, lh: s.lh, mean_a, mean_b, xs, ys }
+}
+
+/// The base of the whole frame's luminance, `.None` on a non-finite value.
+pub fn prepare(luma: [f32], w: u64, h: u64) -> Option<Base> needs { spektra.Cpu } {
+    if !check_finite(luma) { return .None }
+    let s = schedule(w, h)
+    if s.lw == w && s.lh == h { return .Some(from_small(luma, w, h)) }
+    let xs = axis(w, s.lw)
+    let ys = axis(h, s.lh)
+    let small: Vec<f32> = Vec.filled(s.lw * s.lh, 0.0f32)
+    let xs_in: [Axis] = xs
+    let ys_in: [Axis] = ys
+    std.tasks.par_for_chunks_mut(mut small, s.lw) { y, mut out =>
+        for x in 0..out.len() { out[x] = bilinear(luma, w, xs_in[x], ys_in[y]) }
+    }
+    .Some(from_small(small, w, h))
+}
+
+/// The small grid's two rows around the last output row, already sampled
+/// across to the frame's width: `a` and `b`, upper and lower.
+pub struct Cache {
+    lo: u64
+    hi: u64
+    a0: Vec<f32>
+    a1: Vec<f32>
+    b0: Vec<f32>
+    b1: Vec<f32>
+}
+
+pub fn Base.cache(g: Base) -> Cache {
+    let n = if g.lw == g.w && g.lh == g.h { 0u64 } else { g.w }
+    Cache {
+        lo: std.u64.MAX,
+        hi: std.u64.MAX,
+        a0: Vec.filled(n, 0.0f32),
+        a1: Vec.filled(n, 0.0f32),
+        b0: Vec.filled(n, 0.0f32),
+        b1: Vec.filled(n, 0.0f32),
+    }
+}
+
+priv fn sample_row(row: [f32], xs: [Axis], mut out: [f32]) {
+    for x in 0..out.len() {
+        let at = xs[x]
+        let a = row[at.lo]
+        out[x] = a + (row[at.hi] - a) * at.t
+    }
+}
+
+/// `(top + (bottom - top) · ty)` of both coefficients, times `l`.
+priv fn blend(a0: [f32], a1: [f32], b0: [f32], b1: [f32], t: f32, l: [f32], mut out: [f32]) {
+    let n = out.len()
+    let x0 = a0[0..n]
+    let x1 = a1[0..n]
+    let y0 = b0[0..n]
+    let y1 = b1[0..n]
+    let lum = l[0..n]
+    for x in 0..n {
+        let a = x0[x] + (x1[x] - x0[x]) * t
+        let b = y0[x] + (y1[x] - y0[x]) * t
+        out[x] = a * lum[x] + b
+    }
+}
+
+/// The base along row `y` for the row's luminance `l`, into `out`.
+pub fn Base.row(g: Base, y: u64, l: [f32], mut cache: Cache, mut out: [f32]) {
+    if g.lw == g.w && g.lh == g.h {
+        let a: [f32] = g.mean_a
+        let b: [f32] = g.mean_b
+        let at = y * g.w
+        for x in 0..out.len() { out[x] = a[at + x] * l[x] + b[at + x] }
+        return
+    }
+    let p = g.ys[y]
+    let a: [f32] = g.mean_a
+    let b: [f32] = g.mean_b
+    let lw = g.lw
+    if p.lo != cache.lo {
+        sample_row(a[p.lo * lw..(p.lo + 1) * lw], g.xs, mut cache.a0)
+        sample_row(b[p.lo * lw..(p.lo + 1) * lw], g.xs, mut cache.b0)
+        cache.lo = p.lo
+    }
+    if p.hi != cache.hi {
+        sample_row(a[p.hi * lw..(p.hi + 1) * lw], g.xs, mut cache.a1)
+        sample_row(b[p.hi * lw..(p.hi + 1) * lw], g.xs, mut cache.b1)
+        cache.hi = p.hi
+    }
+    blend(cache.a0, cache.a1, cache.b0, cache.b1, p.t, l, mut out)
+}
+
+/// The base of pixel `(x, y)` of the frame, for its luminance `l`.
+pub fn Base.eval(g: Base, x0: u64, y0: u64, l: f32) -> f32 {
+    let x = std.num.min(x0, g.w - 1)
+    let y = std.num.min(y0, g.h - 1)
+    let a: [f32] = g.mean_a
+    let b: [f32] = g.mean_b
+    if g.lw == g.w && g.lh == g.h {
+        let at = y * g.w + x
+        return a[at] * l + b[at]
+    }
+    bilinear(a, g.lw, g.xs[x], g.ys[y]) * l + bilinear(b, g.lw, g.xs[x], g.ys[y])
+}

@@ -1,0 +1,235 @@
+/// The lab scanner's render (`lab_scan/mod.rs`): developed film, or a slide's
+/// linear Rec.709 scan, to the finished picture without paper.
+namespace spektra.lab.scan
+
+pub struct Params {
+    settings: spektra.lab.Settings
+    kind: spektra.lab.Kind
+    look: spektra.lab.Look
+    curve: spektra.lab.Curve
+    frontier: spektra.spectral.Lut
+    /// The exposure table of a negative; slides have none.
+    exposure: Option<spektra.spectral.Lut>
+    /// The linear Rec.709 scan of a slide.
+    slide: Option<spektra.scanning.Params>
+    /// The operator's keys in stops.
+    keys: [f64; 3]
+    /// Linear Rec.709 to the output's linear RGB.
+    to_output: [f64; 9]
+    gamut: spektra.gamut.Compress
+    lens_blur: f32
+    unsharp_sigma: f32
+    unsharp_amount: f32
+    /// The frame's size over the export's.
+    pixel_scale: f64
+    chroma: Option<spektra.chroma.Params>
+    encode: bool
+    rgb_to_rgb_self: [f64; 9]
+    cctf: spektra.cctf.Cctf
+}
+
+/// The slide's scan: `scan_film_linear_rec709`, on the scan stage's loop with
+/// no glare, gamut, blur or encoding.
+priv fn slide_scan(r: spektra.Ref) -> spektra.scanning.Params needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = spektra.scanning.Params.of(r)?
+    p.channel_density = r.table("film.channel_density")?
+    p.base_density = r.table("film.base_density")?
+    p.illuminant = r.table("lab.slide.illuminant")?
+    p.normalization = r.num("lab.slide.normalization")
+    p.adapt = r.mat3("lab.slide.adapt")
+    p.xyz_to_rgb = r.mat3("lab.slide.xyz_to_rgb")
+    p.encode = false
+    p.use_lut = false
+    p.glare_active = false
+    p.lens_blur = 0.0f32
+    p.unsharp_sigma = 0.0f32
+    p.unsharp_amount = 0.0f32
+    p.chroma = .None
+    p.gamut.kind = .Off
+    // On the convert route only the metering scans, and it takes no colour
+    // reference there.
+    if r.has("convert.active") && r.flag("convert.active") { p.remap = false }
+    p
+}
+
+pub fn Params.of(r: spektra.Ref) -> Params needs { std.sys.Fs, spektra.Cpu } fails { std.sys.IoError } {
+    let settings = spektra.lab.Settings.of(r)
+    let kind = spektra.lab.Kind { bw: r.flag("film.bw"), positive: r.flag("film.positive") }
+    let look = spektra.lab.Look.resolve(settings, kind)
+    let curve = look.curve()
+    let frontier = if !look.is_bw && look.frontier_lut {
+        spektra.lab.frontier.of(r.table("lab.frontier")?)
+    } else {
+        spektra.lab.frontier.none()
+    }
+    let exposure: Option<spektra.spectral.Lut> = .None
+    let slide: Option<spektra.scanning.Params> = .None
+    if kind.positive {
+        slide = .Some(slide_scan(r)?)
+    } else {
+        exposure = .Some(spektra.lab.lut.build(r)?)
+    }
+    let d = settings.key_d.to_f64() * (1.0 / 6.0)
+    let step = 1.0 / 12.0
+    let unsharp = r.nums("scanner.unsharp")
+    Params {
+        kind,
+        look,
+        curve,
+        frontier,
+        exposure,
+        slide,
+        keys: [d + settings.key_c.to_f64() * step, d + settings.key_m.to_f64() * step, d + settings.key_y.to_f64() * step],
+        settings,
+        to_output: r.mat3("lab.to_output"),
+        gamut: spektra.gamut.Compress.of(r, r.table("gamut.cmax")?),
+        lens_blur: r.f32("scanner.lens_blur"),
+        unsharp_sigma: unsharp[0].to_f32(),
+        unsharp_amount: unsharp[1].to_f32(),
+        pixel_scale: if r.has("pixel_scale") { r.num("pixel_scale") } else { 1.0 },
+        chroma: spektra.chroma.Params.of(r),
+        encode: r.flag("output_cctf_encoding"),
+        rgb_to_rgb_self: r.mat3("scan.rgb_to_rgb_self"),
+        cctf: spektra.cctf.Cctf.parse(r.word("scan.cctf")),
+    }
+}
+
+/// What the scanner reads of the developed film: a slide's linear Rec.709
+/// scan, a negative's densities.
+pub fn Params.input(p: Params, move filmed: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    match p.slide {
+        .Some(s) => spektra.scanning.scan(s, move filmed),
+        .None => filmed,
+    }
+}
+
+priv const STOPS_SPAN: u64 = 1536
+
+priv fn lut_stops(lut: spektra.spectral.Lut, mut px: [f32]) {
+    for i in 0..px.len() / 3 {
+        let s = lut.at(px[3 * i].to_f64(), px[3 * i + 1].to_f64(), px[3 * i + 2].to_f64())
+        px[3 * i] = s[0].to_f32()
+        px[3 * i + 1] = s[1].to_f32()
+        px[3 * i + 2] = s[2].to_f32()
+    }
+}
+
+priv fn log_stops(mut px: [f32]) needs { spektra.Libm } {
+    for i in 0..px.len() {
+        let v = spektra.calib.libm.fmax(px[i].to_f64(), 1e-6)
+        px[i] = spektra.Libm.log2(v / 0.18).to_f32()
+    }
+}
+
+/// `to_stops_image`: `input` (from `Params.input`) as exposure stops.
+pub fn Params.stops(p: Params, move input: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    let img = input
+    match p.exposure {
+        .Some(lut) => std.tasks.par_for_chunks_mut(mut img.data, STOPS_SPAN * 3) { _, mut d => lut_stops(lut, mut d) },
+        .None => std.tasks.par_for_chunks_mut(mut img.data, STOPS_SPAN * 3) { _, mut d => log_stops(mut d) },
+    }
+    img
+}
+
+/// What a row's pixels need of the frame.
+@derive(Copy)
+priv struct Frame {
+    w: u64
+    inv_w: f64
+    inv_h: f64
+    ox: u64
+    oy: u64
+    offset: [f64; 3]
+    use_ht: bool
+    guide_mid: f64
+}
+
+/// The rows from `first` on (`scan_pixel` and the gamut).
+priv fn scan_rows(p: Params, m: spektra.lab.meter.Meter, f: Frame, first: u64, light: [f32], mut d: [f32]) needs { spektra.Cpu, spektra.lab.Tanh } {
+    let compress = p.gamut.is_active()
+    let look = p.look
+    let cv = p.curve
+    let k = p.to_output
+    for row in 0..d.len() / (3 * f.w) {
+        let v = (first + row + f.oy).to_f64() * f.inv_h + 0.5 * f.inv_h
+        for x in 0..f.w {
+            let at = (row * f.w + x) * 3
+            let gd = 0.0
+            if f.use_ht {
+                let u = (x + f.ox).to_f64() * f.inv_w + 0.5 * f.inv_w
+                gd = m.sample_guide(u, v) - f.guide_mid
+            }
+            let input: [f64; 3] = [d[at].to_f64(), d[at + 1].to_f64(), d[at + 2].to_f64()]
+            let raw: [f64; 3] = [0.0, 0.0, 0.0]
+            match p.exposure {
+                .Some(lut) => raw = lut.at(input[0], input[1], input[2]),
+                .None => for c in 0..3 { raw[c] = spektra.Libm.log2(spektra.calib.libm.fmax(input[c], 1e-6) / 0.18) },
+            }
+            let ht = if look.hypertone > 0.0 { look.hypertone * 0.35 * spektra.lab.hypertone_phi(gd) } else { 0.0 }
+            let e: [f64; 3] = [raw[0] - f.offset[0] - ht, raw[1] - f.offset[1] - ht, raw[2] - f.offset[2] - ht]
+            let r = look.apply(cv, p.frontier, e)
+            let out: [f64; 3] = [
+                k[0] * r[0] + k[1] * r[1] + k[2] * r[2],
+                k[3] * r[0] + k[4] * r[1] + k[5] * r[2],
+                k[6] * r[0] + k[7] * r[1] + k[8] * r[2],
+            ]
+            // Dodging and burning, with no paper: the scan's linear light.
+            if light.len() > 0 {
+                let m = light[(first + row) * f.w + x].to_f64()
+                for c in 0..3 { out[c] *= m }
+            }
+            if compress {
+                out = p.gamut.apply(out)
+            } else {
+                for c in 0..3 { out[c] = spektra.calib.libm.clamp(out[c], 0.0, 1.0) }
+            }
+            d[at] = out[0].to_f32()
+            d[at + 1] = out[1].to_f32()
+            d[at + 2] = out[2].to_f32()
+        }
+    }
+}
+
+/// Where a tile lies in the frame, which the metering's guide covers.
+@derive(Copy)
+pub struct Place {
+    ox: u64
+    oy: u64
+    full_w: u64
+    full_h: u64
+}
+
+/// `process_cpu`: `input` (from `Params.input`) to the finished picture.
+/// `light` is one factor per pixel, or empty.
+pub fn Params.process(p: Params, move input: spektra.Image, m: spektra.lab.meter.Meter, light: [f32], tile: Option<Place>) -> spektra.Image needs { spektra.Cpu, spektra.lab.Tanh } {
+    let img = input
+    let w = img.w
+    let h = img.h
+    if w == 0 || h == 0 { return img }
+    let place = tile ?? Place { ox: 0, oy: 0, full_w: w, full_h: h }
+    let bal = m.effective_balance(p.settings.auto, p.kind.bw, p.kind.positive)
+    let frame = Frame {
+        w,
+        inv_w: 1.0 / place.full_w.to_f64(),
+        inv_h: 1.0 / place.full_h.to_f64(),
+        ox: place.ox,
+        oy: place.oy,
+        offset: [bal[0] + p.keys[0], bal[1] + p.keys[1], bal[2] + p.keys[2]],
+        use_ht: p.look.hypertone > 0.0,
+        guide_mid: m.guide_mid.to_f64(),
+    }
+    let rows = std.num.max(2048 / w, 1)
+    std.tasks.par_for_chunks_mut(mut img.data, rows * w * 3) { n, mut d =>
+        scan_rows(p, m, frame, n * rows, light, mut d)
+    }
+    if p.lens_blur > 0.0 {
+        let data = spektra.gaussian_blur_rgb(img.data, w, h, spektra.scanning.sigma_px(p.pixel_scale, p.lens_blur))
+        img = spektra.Image { w, h, data }
+    }
+    if p.chroma is .Some(c) { img = spektra.chroma.apply(move img, c) }
+    if p.unsharp_sigma > 0.0 && p.unsharp_amount > 0.0 { img = spektra.optics.unsharp_mask(move img, spektra.scanning.sigma_px(p.pixel_scale, p.unsharp_sigma), p.unsharp_amount) }
+    if p.encode {
+        std.tasks.par_for_chunks_mut(mut img.data, 12288) { _, mut px => spektra.scanning.encode_span(p.rgb_to_rgb_self, p.cctf, mut px) }
+    }
+    img
+}

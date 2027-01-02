@@ -1,0 +1,28 @@
+/// Checks and timings of the grain against the reference directories.
+namespace spektra.grain
+
+pub fn check(dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let p = Params.of(r)?
+    let t0 = std.perf.now_ns()
+    let got = apply(p, r.image("film_pre_grain")?)
+    let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    let want = r.image("film_density")?
+    std.sys.Stdio.write_out("grain $dir: ${spektra.Diff.of(got.data, want.data).show()} (${ms} ms)\n")?
+}
+
+pub fn time(dir: str) needs { std.sys.Fs, std.sys.Stdio, spektra.Cpu } fails { std.sys.IoError, std.Malformed } {
+    let r = spektra.Ref.open(dir)?
+    let p = Params.of(r)?
+    let input = r.image("film_pre_grain")?
+    let line = "grain ms"
+    for _ in 0..7 {
+        let image = spektra.Image { w: input.w, h: input.h, data: input.data.clone() }
+        let t0 = std.perf.now_ns()
+        let out = apply(p, image)
+        let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        assert out.w == input.w
+        line.push(" ${ms}")
+    }
+    std.sys.Stdio.write_out("$line\n")?
+}

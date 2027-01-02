@@ -1,0 +1,101 @@
+/// `bases.rs`: the film and print base densities with their tuning.
+namespace spektra.calib.bases
+
+/// `FilmBaseParams`.
+pub struct FilmBase {
+    active: bool = true
+    scale: f64 = 1.0
+    tilt: f64 = 0.0
+    cyan: f64 = 1.0
+    magenta: f64 = 1.0
+    yellow: f64 = 1.0
+}
+
+/// `PrintBaseParams`.
+pub struct PrintBase {
+    active: bool = true
+    scale: f64 = 1.0
+    cyan: f64 = 1.0
+    magenta: f64 = 1.0
+    yellow: f64 = 1.0
+}
+
+priv fn wavelengths(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..n { out.push(380.0 + i.to_f64() * 5.0) }
+    out
+}
+
+priv fn gaussian(x: [f64], sigma: f64) -> Vec<f64> needs { spektra.Libm } {
+    let radius = (4.0 * sigma + 0.5).to_i64()
+    let factor = -0.5 / (sigma * sigma)
+    let phi: Vec<f64> = []
+    for i in 0..(2 * radius + 1).to_u64() {
+        let k = i.to_i64() - radius
+        phi.push(spektra.Libm.exp(factor * (k * k).to_f64()))
+    }
+    let sum: f64 = -0.0
+    for i in 0..phi.len() { sum += phi[i] }
+    let w: Vec<f64> = []
+    for i in 0..phi.len() { w.push(phi[i] / sum) }
+    let n = x.len().to_i64()
+    let period = 2 * n
+    let r = radius.to_u64()
+    let out: Vec<f64> = []
+    for i in 0..x.len() {
+        let acc = x[i] * w[r]
+        for d in 0..r {
+            let j = d.to_i64() - radius
+            let a = reflected(i.to_i64() + j, n, period)
+            let b = reflected(i.to_i64() - j, n, period)
+            acc += (x[a] + x[b]) * w[d]
+        }
+        out.push(acc)
+    }
+    out
+}
+
+priv fn reflected(i0: i64, n: i64, period: i64) -> u64 {
+    let m = i0 % period
+    let i = if m < 0 { m + period } else { m }
+    (if i >= n { period - 1 - i } else { i }).to_u64()
+}
+
+pub fn tuned_film_base(base: [f64], p: FilmBase) -> Vec<f64> needs { spektra.Libm } {
+    if !p.active { return base.to_vec() }
+    let neutral = p.cyan == 1.0 && p.magenta == 1.0 && p.yellow == 1.0 && p.tilt == 0.0
+    let out: Vec<f64> = []
+    if neutral {
+        for i in 0..base.len() { out.push(base[i] * p.scale) }
+        return out
+    }
+    let wl = wavelengths(base.len())
+    let sigma: f64 = 35.0 / 5.0
+    let shift = spektra.calib.interp.np_interp(wl, [460.0, 555.0, 650.0], [p.yellow, p.magenta, p.cyan])
+    let density_scale = gaussian(shift, sigma)
+    let slope = p.tilt / (650.0 - 555.0)
+    let tilt: Vec<f64> = []
+    for i in 0..wl.len() { tilt.push(spektra.calib.libm.fmax(slope * (wl[i] - 555.0) + 1.0, 0.0)) }
+    let density_tilt = gaussian(tilt, sigma)
+    // Tuning scales, and the caller scales again, as Rust does.
+    for i in 0..base.len() { out.push((base[i] * p.scale * density_scale[i] * density_tilt[i]) * p.scale) }
+    out
+}
+
+pub fn tuned_print_base(base: [f64], p: PrintBase) -> Vec<f64> needs { spektra.Libm } {
+    if !p.active { return base.to_vec() }
+    let neutral = p.cyan == 1.0 && p.magenta == 1.0 && p.yellow == 1.0
+    let out: Vec<f64> = []
+    if neutral {
+        for i in 0..base.len() { out.push(base[i] * p.scale) }
+        return out
+    }
+    let wl = wavelengths(base.len())
+    let peaks: [f64; 3] = [445.0, 530.0, 610.0]
+    let at = spektra.calib.interp.np_interp(peaks, wl, base)
+    let channels: [f64; 3] = [at[0] * p.yellow, at[1] * p.magenta, at[2] * p.cyan]
+    let low = spektra.calib.interp.np_interp(wl, peaks, channels)
+    let smooth = gaussian(low, 20.0 / 5.0)
+    for i in 0..smooth.len() { out.push(smooth[i] * p.scale) }
+    out
+}

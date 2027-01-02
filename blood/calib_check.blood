@@ -1,0 +1,113 @@
+/// Compares `calibrate` with a reference `blood_ref` wrote, key by key.
+namespace spektra.calib.check
+
+pub struct Tally {
+    keys: u64 = 0
+    values: u64 = 0
+    differ: u64 = 0
+    worst: f64 = 0.0
+    problems: u64 = 0
+}
+
+priv struct Line {
+    differ: u64
+    n: u64
+    rel: f64
+}
+
+priv fn compare(got: [f64], want: [f64]) -> Line {
+    let differ: u64 = 0
+    let rel: f64 = 0.0
+    for i in 0..std.num.min(got.len(), want.len()) {
+        let a = got[i]
+        let b = want[i]
+        if a.to_bits() == b.to_bits() || (std.f64.is_nan(a) && std.f64.is_nan(b)) { continue }
+        differ += 1
+        let d = std.f64.abs(a - b)
+        let r = if b != 0.0 { d / std.f64.abs(b) } else { d }
+        if !(r <= rel) { rel = r }
+    }
+    Line { differ, n: want.len(), rel }
+}
+
+/// The table names `blood_ref` writes.
+priv fn table_names() -> Vec<str> {
+    [
+        "tc_lut", "film.log_exposure", "film.density_curves", "film.norm_curves", "dir.curves_0",
+        "grain.curves_total", "grain.curves_layers", "film.channel_density", "film.base_density",
+        "print.illuminant", "print.sensitivity", "print.log_exposure", "print.develop_curves",
+        "scan.channel_density", "scan.base_density", "scan.illuminant", "scan.cmf", "gamut.cmax",
+    ]
+}
+
+/// Writes one line per key and table to `report`, and returns the totals.
+pub fn against(got: spektra.Ref, dir: str, label: str, mut report: str) -> Tally needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let want = spektra.Ref.open(dir)?
+    let text = std.sys.Fs.read_text(std.path.join(dir, "params.txt"))?
+    let t = Tally {}
+    let words: u64 = 0
+    let numbers: u64 = 0
+    for line in text.lines() {
+        let parts = line.split(" ")
+        if parts.len() < 2 { continue }
+        let key = parts[0].clone()
+        if key == "autoexposure.ev" { continue }
+        if want.words.lookup(key) is .Some(w) {
+            words += 1
+            t.keys += 1
+            t.values += 1
+            let mine = got.words.lookup(key) ?? "<missing>"
+            if mine != w {
+                t.problems += 1
+                report.push("$label $key WORD got $mine want $w\n")
+            } else {
+                report.push("$label $key 0/1 rel 0\n")
+            }
+            continue
+        }
+        numbers += 1
+        let .Some(w) = want.nums.lookup(key) else { continue }
+        let .Some(g) = got.nums.lookup(key) else {
+            t.problems += 1
+            report.push("$label $key MISSING\n")
+            continue
+        }
+        if g.len() != w.len() {
+            t.problems += 1
+            report.push("$label $key LENGTH got ${g.len()} want ${w.len()}\n")
+            continue
+        }
+        add(mut t, mut report, label, key, compare(g, w))
+    }
+    if got.nums.len() != numbers {
+        t.problems += 1
+        report.push("$label EXTRA numeric keys: ${got.nums.len()} against $numbers\n")
+    }
+    if got.words.len() != words {
+        t.problems += 1
+        report.push("$label EXTRA word keys: ${got.words.len()} against $words\n")
+    }
+    for name in table_names() {
+        let w = spektra.read_f64s(std.path.join(dir, "$name.f64"))?
+        let .Some(g) = got.tables.lookup(name) else {
+            t.problems += 1
+            report.push("$label $name.f64 MISSING\n")
+            continue
+        }
+        if g.len() != w.len() {
+            t.problems += 1
+            report.push("$label $name.f64 LENGTH got ${g.len()} want ${w.len()}\n")
+            continue
+        }
+        add(mut t, mut report, label, "$name.f64", compare(g, w))
+    }
+    t
+}
+
+priv fn add(mut t: Tally, mut report: str, label: str, key: str, l: Line) {
+    t.keys += 1
+    t.values += l.n
+    t.differ += l.differ
+    if !(l.rel <= t.worst) { t.worst = l.rel }
+    report.push("$label $key ${l.differ}/${l.n} rel ${l.rel}\n")
+}

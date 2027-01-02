@@ -1,0 +1,10 @@
+Package {
+    name: "spektra"
+    version: "0.1.0"
+    entry: "spektra.main"
+    toolchain: "0.0.28"
+    ffi: Ffi {
+        symbols: ["expf", "powf", "log10f", "pow", "log10", "exp", "vvpow", "log", "log2", "exp2", "__exp10", "cos", "sin", "atan2", "cbrt", "hypot", "exp2f", "log2f", "log1p", "expm1", "__sincos_stret", "cblas_dgemm", "atan", "atan2f", "cosf", "sinf", "__exp10f", "__sincosf_stret", "tanh", "logf"]
+        macos: Link { frameworks: ["Accelerate"] }
+    }
+}

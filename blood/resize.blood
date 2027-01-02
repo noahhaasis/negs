@@ -1,0 +1,158 @@
+/// Image Size: the working size asked for (`spektrafilm-io` `image_size.rs`
+/// `resolve`) and the Catmull–Rom resampling before the film
+/// (`resize.rs` `catmull_rom`).
+namespace spektra.resize
+
+/// The largest working frame an enlargement may request.
+priv const MAX_WORKING_PIXELS: f64 = 128000000.0
+
+/// The working size of a `w0`×`h0` source for `upscale_factor` and the
+/// optional longest side; `.None` where Rust returns a `SizeError`.
+pub fn resolve(w0: u64, h0: u64, factor: f32, long_side: Option<u64>) -> Option<(u64, u64)> {
+    if w0 == 0 || h0 == 0 { return .None }
+    if !spektra.prep.libm.finite(factor) || factor <= 0.0f32 { return .None }
+    let ws = w0.to_f64()
+    let hs = h0.to_f64()
+    let width = ws
+    let height = hs
+    if long_side is .Some(target) {
+        if target < 16 || target > 65535 { return .None }
+        if std.f32.abs(factor - 1.0f32) >= 0.000001f32 { return .None }
+        let scale = target.to_f64() / spektra.calib.libm.fmax(ws, hs)
+        width = spektra.calib.libm.fmax(std.f64.round(ws * scale), 1.0)
+        height = spektra.calib.libm.fmax(std.f64.round(hs * scale), 1.0)
+    } else if !(std.f32.abs(factor - 1.0f32) < 0.000001f32) {
+        width = spektra.prep.libm.fmax(std.f32.round(w0.to_u32().to_f32() * factor), 1.0f32).to_f64()
+        height = spektra.prep.libm.fmax(std.f32.round(h0.to_u32().to_f32() * factor), 1.0f32).to_f64()
+    }
+    let enlarges = width * height > ws * hs
+    if !(std.f64.abs(width) < std.f64.INFINITY && std.f64.abs(height) < std.f64.INFINITY)
+        || width > 4294967295.0
+        || height > 4294967295.0
+        || (enlarges && width * height > MAX_WORKING_PIXELS)
+    {
+        return .None
+    }
+    .Some((width.to_u64(), height.to_u64()))
+}
+
+/// Mitchell–Netravali with B = 0, C = 0.5.
+priv fn bc_cubic(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    let k = if a < 1.0f32 {
+        9.0f32 * (a * a * a) + -15.0f32 * (a * a) + 6.0f32
+    } else if a < 2.0f32 {
+        -3.0f32 * (a * a * a) + 15.0f32 * (a * a) + -24.0f32 * a + 12.0f32
+    } else {
+        0.0f32
+    }
+    k / 6.0f32
+}
+
+/// Per output pixel along an axis: the first source pixel it reads, and
+/// where its weights start in `weights` (`from[i] .. from[i + 1]`).
+struct Taps {
+    first: Vec<u64>
+    from: Vec<u64>
+    weights: Vec<f32>
+}
+
+priv fn Taps.of(src: u64, dst: u64) -> Taps {
+    let ratio = src.to_u32().to_f32() / dst.to_u32().to_f32()
+    let sratio = if ratio < 1.0f32 { 1.0f32 } else { ratio }
+    let support = 2.0f32 * sratio
+    let first: Vec<u64> = Vec.with_capacity(dst)
+    let from: Vec<u64> = Vec.with_capacity(dst + 1)
+    let weights: Vec<f32> = []
+    let last = src.to_i64() - 1
+    from.push(0)
+    for out in 0..dst {
+        let input = (out.to_u32().to_f32() + 0.5f32) * ratio
+        let left = std.num.min(std.num.max(std.f32.floor(input - support).to_i64(), 0i64), last)
+        let right = std.num.min(std.num.max(std.f32.ceil(input + support).to_i64(), left + 1), src.to_i64())
+        let centre = input - 0.5f32
+        let start = weights.len()
+        let sum = 0.0f32
+        for i in left.to_u64()..right.to_u64() {
+            let w = bc_cubic((i.to_u32().to_f32() - centre) / sratio)
+            weights.push(w)
+            sum += w
+        }
+        for k in start..weights.len() { weights[k] = weights[k] / sum }
+        first.push(left.to_u64())
+        from.push(weights.len())
+    }
+    Taps { first, from, weights }
+}
+
+/// Adds `row · w` into `down`.
+priv fn down_row(mut down: [f32], row: [f32], w: f32) {
+    let n = down.len()
+    let i: u64 = 0
+    let k = std.simd.f32x4.splat(w)
+    while i + 4 <= n {
+        let a = std.simd.f32x4.load_slice(down, i)
+        let b = std.simd.f32x4.load_slice(row, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(a, std.simd.f32x4.mul(b, k)), mut down, i)
+        i += 4
+    }
+    while i < n {
+        down[i] += row[i] * w
+        i += 1
+    }
+}
+
+priv fn across(down: [f32], mut line: [f32], first: [u64], from: [u64], weights: [f32]) {
+    for x in 0..first.len() {
+        let r = 0.0f32
+        let g = 0.0f32
+        let b = 0.0f32
+        let at = first[x] * 3
+        for w in weights[from[x]..from[x + 1]] {
+            r += down[at] * w
+            g += down[at + 1] * w
+            b += down[at + 2] * w
+            at += 3
+        }
+        line[3 * x] = r
+        line[3 * x + 1] = g
+        line[3 * x + 2] = b
+    }
+}
+
+/// Output rows one task takes.
+priv const ROWS: u64 = 8
+
+priv fn band(src: [f32], sw: u64, mut lines: [f32], y0: u64, first: [u64], from: [u64], weights: [f32], cfirst: [u64], cfrom: [u64], cweights: [f32]) {
+    let dw = cfirst.len()
+    let down: Vec<f32> = Vec.filled(sw * 3, 0.0f32)
+    for j in 0..lines.len() / (dw * 3) {
+        let y = y0 + j
+        for i in 0..down.len() { down[i] = 0.0f32 }
+        for k in 0..from[y + 1] - from[y] {
+            let row = (first[y] + k) * sw * 3
+            down_row(mut down[0..sw * 3], src[row..row + sw * 3], weights[from[y] + k])
+        }
+        across(down, mut lines[j * dw * 3..(j + 1) * dw * 3], cfirst, cfrom, cweights)
+    }
+}
+
+/// `img` resampled to `w` × `h`, both at least 1.
+pub fn catmull_rom(img: spektra.Image, w: u64, h: u64) -> spektra.Image needs { spektra.Cpu } {
+    assert img.w > 0 && img.h > 0 && w > 0 && h > 0
+    let columns = Taps.of(img.w, w)
+    let rows = Taps.of(img.h, h)
+    let out = spektra.Image.new(w, h)
+    let src: [f32] = img.data
+    let sw = img.w
+    let first: [u64] = rows.first
+    let from: [u64] = rows.from
+    let weights: [f32] = rows.weights
+    let cfirst: [u64] = columns.first
+    let cfrom: [u64] = columns.from
+    let cweights: [f32] = columns.weights
+    std.tasks.par_for_chunks_mut(mut out.data, w * 3 * ROWS) { n, mut lines =>
+        band(src, sw, mut lines, n * ROWS, first, from, weights, cfirst, cfrom, cweights)
+    }
+    out
+}

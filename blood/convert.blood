@@ -1,0 +1,374 @@
+/// The convert route (`convert.rs`): a scan of a real negative read back to the
+/// film's dye densities by inverting a model of the scan, pixel by pixel.
+namespace spektra.convert
+
+pub const LN10: f64 = 2.302585092994045684017991454684364207601
+
+@derive(Copy)
+pub struct CastChannel {
+    d_mid: f64
+    a: f64
+    b: f64
+    u_lo: f64
+    u_hi: f64
+}
+
+@derive(Copy)
+pub struct CastFit {
+    confidence: f64
+    r: CastChannel
+    b: CastChannel
+}
+
+pub fn CastFit.none() -> CastFit {
+    let z = CastChannel { d_mid: 0.0, a: 0.0, b: 0.0, u_lo: 0.0, u_hi: 0.0 }
+    CastFit { confidence: 0.0, r: z, b: z }
+}
+
+/// `ConvertFilmParams`, and whether the route is taken.
+pub struct Settings {
+    active: bool = false
+    scan_illuminant: str = "D55"
+    exposure_compensation_ev: f64 = 0.0
+    base_percentile: f64 = 99.0
+    calibration: str = "1 0 0  0 1 0  0 0 1"
+    cast_removal: f32 = 0.5f32
+    cast_fit: Option<CastFit> = .None
+}
+
+/// `parse_calibration_matrix`: nine finite numbers, else the identity.
+pub fn parse_calibration(text: str) -> [f64; 9] {
+    let flat = text.clone()
+    for c in [",", ";", "[", "]", "(", ")", "\t", "\n", "\r"] { flat = std.text.replace(flat, c, " ") }
+    let out: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let numbers: Vec<f64> = []
+    for part in flat.split(" ") {
+        if part.len() == 0 { continue }
+        match (try std.num.parse_f64(part)) {
+            .Ok(v) => numbers.push(v),
+            .Err(_) => return out,
+        }
+    }
+    if numbers.len() != 9 { return out }
+    for i in 0..9 { if !spektra.calib.libm.is_finite(numbers[i]) { return out } }
+    for i in 0..9 { out[i] = numbers[i] }
+    out
+}
+
+/// `apply_cast_channel`: a quadratic correction of one channel's density
+/// inside the measured range, continued straight outside it.
+pub fn cast_channel(d: f64, ch: CastChannel, scale: f64, x_hi: f64) -> f64 {
+    if !(scale > 0.0) || !(d > 0.0) || !(ch.d_mid > 1e-4) || !spektra.calib.libm.is_finite(d) { return d }
+    let d_lo = spektra.calib.libm.fmax(ch.d_mid + ch.u_lo, 1e-4)
+    let d_hi = spektra.calib.libm.fmax(ch.d_mid + ch.u_hi, d_lo + 1e-4)
+    let u_lo = d_lo - ch.d_mid
+    let u_hi = d_hi - ch.d_mid
+    let out = 0.0
+    if d < d_lo {
+        let y_lo = d_lo + scale * (ch.a * u_lo + ch.b * u_lo * u_lo)
+        let slope = spektra.calib.libm.clamp(1.0 + scale * (ch.a + 2.0 * ch.b * u_lo), 0.35, 2.50)
+        let y0 = y_lo - slope * d_lo
+        let min_bridge = spektra.calib.libm.fmin(0.06, d_lo)
+        let bridge = if y0 > 1e-9 && slope < 2.50 {
+            spektra.calib.libm.clamp(2.0 * y0 / (2.50 - slope), min_bridge, d_lo)
+        } else if y0 < -1e-9 && slope > 0.35 {
+            spektra.calib.libm.clamp(-2.0 * y0 / (slope - 0.35), min_bridge, d_lo)
+        } else {
+            min_bridge
+        }
+        if d < bridge {
+            let y_b = spektra.calib.libm.clamp(y0 + slope * bridge, 0.35 * bridge, 2.50 * bridge)
+            let m0 = 2.0 * (y_b / bridge) - slope
+            out = if m0 >= 0.35 && m0 <= 2.50 { d * (m0 + 0.5 * (slope - m0) * (d / bridge)) } else { d * (y_b / bridge) }
+        } else {
+            out = y0 + slope * d
+        }
+    } else if d <= d_hi {
+        let u = d - ch.d_mid
+        out = d + scale * (ch.a * u + ch.b * u * u)
+    } else {
+        let y_hi = d_hi + scale * (ch.a * u_hi + ch.b * u_hi * u_hi)
+        let slope = spektra.calib.libm.clamp(1.0 + scale * (ch.a + 2.0 * ch.b * u_hi), 0.35, 2.50)
+        out = y_hi + slope * (d - d_hi)
+    }
+    spektra.calib.libm.clamp(out, 0.0, x_hi)
+}
+
+/// `FilmConverter`: the scan model at this film's base, and the seed of the
+/// inversion.
+pub struct Converter {
+    /// Wavelengths with a finite dye spectrum.
+    n: u64
+    illum: Vec<f64>
+    base: Vec<f64>
+    cmf: Vec<f64>
+    dye: Vec<f64>
+    norm: f64
+    /// The model's XYZ to the input's RGB.
+    m: [f64; 9]
+    x_hi: [f64; 3]
+    gain: f64
+    calibration: [f64; 9]
+    cmy0: [f64; 3]
+    logrgb0: [f64; 3]
+    ginv: [f64; 9]
+    cast_scale: f64
+    fit: CastFit
+    decoding: bool
+    cctf: spektra.cctf.Cctf
+}
+
+priv const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+@inline
+priv fn mat_vec(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
+}
+
+/// The inverse, or `false`.
+priv fn invert3(m: [f64; 9], mut out: [f64; 9]) -> bool {
+    let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
+        + m[2] * (m[3] * m[7] - m[4] * m[6])
+    if !spektra.calib.libm.is_finite(det) || std.f64.abs(det) < 1e-300 { return false }
+    let inv = 1.0 / det
+    out[0] = (m[4] * m[8] - m[5] * m[7]) * inv
+    out[1] = (m[2] * m[7] - m[1] * m[8]) * inv
+    out[2] = (m[1] * m[5] - m[2] * m[4]) * inv
+    out[3] = (m[5] * m[6] - m[3] * m[8]) * inv
+    out[4] = (m[0] * m[8] - m[2] * m[6]) * inv
+    out[5] = (m[2] * m[3] - m[0] * m[5]) * inv
+    out[6] = (m[3] * m[7] - m[4] * m[6]) * inv
+    out[7] = (m[1] * m[6] - m[0] * m[7]) * inv
+    out[8] = (m[0] * m[4] - m[1] * m[3]) * inv
+    true
+}
+
+priv struct Forward {
+    rgb: [f64; 3]
+    j: [f64; 9]
+}
+
+/// The scan of dye densities `cmy`, and its derivative (`forward_jac`).
+priv fn forward(c: Converter, cmy: [f64; 3]) -> Forward needs { spektra.Libm } {
+    let xyz: [f64; 3] = [0.0, 0.0, 0.0]
+    let dxyz: [f64; 9] = [0.0; 9]
+    let illum: [f64] = c.illum
+    let base: [f64] = c.base
+    let cmf: [f64] = c.cmf
+    let dye: [f64] = c.dye
+    for i in 0..c.n {
+        let y0 = dye[3 * i]
+        let y1 = dye[3 * i + 1]
+        let y2 = dye[3 * i + 2]
+        let d = base[i] + cmy[0] * y0 + cmy[1] * y1 + cmy[2] * y2
+        let light = illum[i] * spektra.Libm.exp(-LN10 * d)
+        if !spektra.calib.libm.is_finite(light) { light = if std.f64.is_nan(light) { 0.0 } else { 1e12 } }
+        for k in 0..3 {
+            let lk = light * cmf[3 * i + k]
+            xyz[k] += lk
+            dxyz[3 * k] += lk * y0
+            dxyz[3 * k + 1] += lk * y1
+            dxyz[3 * k + 2] += lk * y2
+        }
+    }
+    for k in 0..3 { xyz[k] /= c.norm }
+    let m = c.m
+    let rgb = mat_vec(m, xyz)
+    let scale = -LN10 / c.norm
+    let j: [f64; 9] = [0.0; 9]
+    for i in 0..3 {
+        for k in 0..3 {
+            j[3 * i + k] = scale * (m[3 * i] * dxyz[k] + m[3 * i + 1] * dxyz[3 + k] + m[3 * i + 2] * dxyz[6 + k])
+        }
+    }
+    Forward { rgb, j }
+}
+
+priv fn log10_floored(v: f64) -> f64 needs { spektra.Libm } {
+    spektra.Libm.log10(spektra.calib.libm.fmax(v, 1e-12))
+}
+
+/// `FilmConverter::invert`: a Newton step from the linear seed, then
+/// Levenberg-Marquardt to 1e-6.
+priv fn invert(c: Converter, y: [f64; 3]) -> [f64; 3] needs { spektra.Libm } {
+    let d: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0..3 { d[k] = c.logrgb0[k] - log10_floored(y[k]) }
+    let x: [f64; 3] = [0.0, 0.0, 0.0]
+    let g = c.ginv
+    for i in 0..3 {
+        let v = c.cmy0[i] + g[3 * i] * d[0] + g[3 * i + 1] * d[1] + g[3 * i + 2] * d[2]
+        x[i] = spektra.calib.libm.clamp(v, 0.0, c.x_hi[i])
+    }
+    for _ in 0..8 {
+        let f = forward(c, x)
+        let r: [f64; 3] = [f.rgb[0] - y[0], f.rgb[1] - y[1], f.rgb[2] - y[2]]
+        let close = std.f64.abs(r[0]) < 1e-6 && std.f64.abs(r[1]) < 1e-6 && std.f64.abs(r[2]) < 1e-6
+        let odd = !(spektra.calib.libm.is_finite(r[0]) && spektra.calib.libm.is_finite(r[1]) && spektra.calib.libm.is_finite(r[2]))
+        if close || odd { break }
+        let j = f.j
+        let jtj: [f64; 9] = [0.0; 9]
+        let grad: [f64; 3] = [0.0, 0.0, 0.0]
+        for a in 0..3 {
+            for k in 0..3 { jtj[3 * a + k] = j[a] * j[k] + j[3 + a] * j[3 + k] + j[6 + a] * j[6 + k] }
+            jtj[3 * a + a] += 1e-7
+            grad[a] = j[a] * r[0] + j[3 + a] * r[1] + j[6 + a] * r[2]
+        }
+        let inverse: [f64; 9] = [0.0; 9]
+        if !invert3(jtj, mut inverse) { break }
+        let dx = mat_vec(inverse, grad)
+        for a in 0..3 { x[a] = spektra.calib.libm.clamp(x[a] - dx[a], 0.0, c.x_hi[a]) }
+    }
+    x
+}
+
+/// The light the scan gave `rgb`: through the calibration matrix, with the gain.
+priv fn pretransform(c: Converter, rgb: [f64; 3]) -> [f64; 3] {
+    let k = c.calibration
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for j in 0..3 { out[j] = (rgb[0] * k[j] + rgb[1] * k[3 + j] + rgb[2] * k[6 + j]) * c.gain }
+    out
+}
+
+/// `apply_cast(convert(rgb))`.
+pub fn Converter.density(c: Converter, rgb: [f64; 3]) -> [f64; 3] needs { spektra.Libm } {
+    let cmy = invert(c, pretransform(c, rgb))
+    if c.cast_scale > 0.0 {
+        cmy[0] = cast_channel(cmy[0], c.fit.r, c.cast_scale, c.x_hi[0])
+        cmy[2] = cast_channel(cmy[2], c.fit.b, c.cast_scale, c.x_hi[2])
+    }
+    cmy
+}
+
+pub fn Converter.density_range(c: Converter) -> [f64; 3] { c.x_hi }
+
+pub fn Converter.removes_cast(c: Converter) -> bool { c.cast_scale > 0.0 }
+
+pub fn Converter.apply_cast(c: Converter, cmy: [f64; 3]) -> [f64; 3] needs { spektra.Libm } {
+    let out: [f64; 3] = cmy
+    if c.cast_scale > 0.0 {
+        out[0] = cast_channel(cmy[0], c.fit.r, c.cast_scale, c.x_hi[0])
+        out[2] = cast_channel(cmy[2], c.fit.b, c.cast_scale, c.x_hi[2])
+    }
+    out
+}
+
+/// The span of each dye's curve, 3 where it has none.
+priv fn curve_range(curves: [f64]) -> [f64; 3] {
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        for i in 0..curves.len() / 3 {
+            let v = curves[3 * i + c]
+            if !spektra.calib.libm.is_finite(v) { continue }
+            lo = spektra.calib.libm.fmin(lo, v)
+            hi = spektra.calib.libm.fmax(hi, v)
+        }
+        out[c] = if hi > lo { hi - lo } else { 3.0 }
+    }
+    out
+}
+
+/// The converter of the render's `convert.*` keys (`FilmConverter::new`).
+pub fn Converter.of(r: spektra.Ref) -> Converter needs { std.sys.Fs, spektra.Libm } fails { std.sys.IoError } {
+    let light = r.table("convert.illuminant")?
+    let spectra = r.table("convert.dye")?
+    let tuned = r.table("film.base_density")?
+    let cmf_all = r.table("scan.cmf")?
+    let n = std.num.min(std.num.min(light.len(), spectra.len() / 3), 81)
+    let illum: Vec<f64> = []
+    let base: Vec<f64> = []
+    let cmf: Vec<f64> = []
+    let dye: Vec<f64> = []
+    for w in 0..n {
+        if !(spektra.calib.libm.is_finite(spectra[3 * w])
+            && spektra.calib.libm.is_finite(spectra[3 * w + 1])
+            && spektra.calib.libm.is_finite(spectra[3 * w + 2])) { continue }
+        // Where the base has no value, no light gets through.
+        let known = w < tuned.len() && spektra.calib.libm.is_finite(tuned[w])
+        illum.push(if known { light[w] } else { 0.0 })
+        base.push(if known { tuned[w] } else { 0.0 })
+        for k in 0..3 {
+            cmf.push(cmf_all[3 * w + k])
+            dye.push(spectra[3 * w + k])
+        }
+    }
+    let cast = r.nums("convert.cast")
+    let fit = CastFit {
+        confidence: 0.0,
+        r: CastChannel { d_mid: cast[0], a: cast[1], b: cast[2], u_lo: cast[3], u_hi: cast[4] },
+        b: CastChannel { d_mid: cast[5], a: cast[6], b: cast[7], u_lo: cast[8], u_hi: cast[9] },
+    }
+    let c = Converter {
+        n: illum.len(),
+        illum,
+        base,
+        cmf,
+        dye,
+        norm: r.num("convert.norm"),
+        m: r.mat3("convert.matrix"),
+        x_hi: curve_range(r.table("film.density_curves")?),
+        gain: r.num("convert.gain"),
+        calibration: r.mat3("convert.calibration"),
+        cmy0: [0.0, 0.0, 0.0],
+        logrgb0: [0.0, 0.0, 0.0],
+        ginv: IDENTITY,
+        cast_scale: r.num("convert.cast_scale"),
+        fit,
+        decoding: r.flag("input_cctf_decoding"),
+        cctf: spektra.cctf.Cctf.of_space(r.word("input_color_space"), .Romm),
+    }
+    c.refresh_seed()
+    c
+}
+
+priv fn Converter.refresh_seed(mut c: Converter) needs { spektra.Libm } {
+    for i in 0..3 { c.cmy0[i] = 0.5 * c.x_hi[i] }
+    let f = forward(c, c.cmy0)
+    let g: [f64; 9] = [0.0; 9]
+    for i in 0..3 {
+        let clipped = spektra.calib.libm.fmax(f.rgb[i], 1e-12)
+        c.logrgb0[i] = spektra.Libm.log10(clipped)
+        for k in 0..3 { g[3 * i + k] = -(f.j[3 * i + k] / (clipped * LN10)) }
+    }
+    let inverse: [f64; 9] = [0.0; 9]
+    c.ginv = if invert3(g, mut inverse) { inverse } else { IDENTITY }
+}
+
+priv const SPAN: u64 = 64
+
+priv fn convert_span(c: Converter, mut px: [f32]) needs { spektra.Cpu } {
+    let decode = c.decoding && match c.cctf {
+        .Linear => false,
+        _ => true,
+    }
+    for i in 0..px.len() / 3 {
+        if decode {
+            for k in 0..3 { px[3 * i + k] = c.cctf.decode(px[3 * i + k].to_f64()).to_f32() }
+        }
+        let cmy = c.density([px[3 * i].to_f64(), px[3 * i + 1].to_f64(), px[3 * i + 2].to_f64()])
+        for k in 0..3 { px[3 * i + k] = cmy[k].to_f32() }
+    }
+}
+
+/// `convert_film`: the input decoded and converted to film density.
+pub fn Converter.convert(c: Converter, move img: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    let out = img
+    std.tasks.par_for_chunks_mut(mut out.data, SPAN * 3) { _, mut px => convert_span(c, mut px) }
+    out
+}
+
+/// `negative::picture_density`: film and picture, neither clear nor too dense.
+pub fn picture_density(cmy: [f64; 3], range: [f64; 3]) -> bool {
+    let any = false
+    for c in 0..3 {
+        if !spektra.calib.libm.is_finite(cmy[c]) { return false }
+        if cmy[c] > 0.06 { any = true }
+    }
+    for c in 0..3 { if !(cmy[c] < range[c] - 0.02) { return false } }
+    any
+}

@@ -1,0 +1,202 @@
+/// `gamut_compression.rs`: the output gamut compressor's largest-chroma table.
+namespace spektra.calib.gamut
+
+priv const N_L: u64 = 64
+priv const N_H: u64 = 720
+priv const K1: f64 = 0.206
+priv const K2: f64 = 0.03
+priv const C1: f64 = 0.007
+priv const C2: f64 = 0.0228
+
+priv struct Space {
+    /// 1 OKLCh, 2 OKLrab, 3 CAM16-UCS
+    mode: u64
+    xyz_to_rgb: [f64; 9]
+    d_rgb: [f64; 3]
+    a_w: f64
+}
+
+priv fn row9(t: [f64]) -> [f64; 9] { [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]] }
+
+priv fn oklab_to_xyz(lab: [f64; 3]) -> [f64; 3] {
+    let l = spektra.calib.color.mat_vec(row9(spektra.calib.data.M2_LAB_TO_LMS), lab)
+    let lms: [f64; 3] = [l[0] * l[0] * l[0], l[1] * l[1] * l[1], l[2] * l[2] * l[2]]
+    spektra.calib.color.mat_vec(row9(spektra.calib.data.M1_LMS_TO_XYZ), lms)
+}
+
+priv fn lr_to_l(lr: f64) -> f64 {
+    let k3: f64 = (1.0 + K1) / (1.0 + K2)
+    (lr * (lr + K1)) / (k3 * (lr + K2))
+}
+
+priv fn spow(a: f64, p: f64) -> f64 needs { spektra.Libm } {
+    if std.f64.is_nan(a) { return a }
+    let sign: f64 = if a > 0.0 { 1.0 } else if a < 0.0 { -1.0 } else { 0.0 }
+    sign * spektra.Libm.pow(spektra.calib.libm.fabs(a), p)
+}
+
+priv fn signum(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if (x.to_bits() >> 63) == 0 { 1.0 } else { -1.0 }
+}
+
+priv fn atan2_deg(y: f64, x: f64) -> f64 needs { spektra.calib.libm.Am } {
+    let d = spektra.calib.libm.Am.atan2(y, x) * (180.0 / spektra.calib.libm.PI)
+    let r = d % 360.0
+    if r < 0.0 { r + 360.0 } else { r }
+}
+
+priv fn padc_forward(x: f64) -> f64 needs { spektra.Libm } {
+    let flr = spektra.Libm.pow(spektra.calib.data.CAM16_F_L * spektra.calib.libm.fabs(x) / 100.0, 0.42)
+    400.0 * signum(x) * flr / (27.13 + flr) + 0.1
+}
+
+priv fn padc_inverse(x: f64) -> f64 needs { spektra.Libm } {
+    let d = x - 0.1
+    let base = (27.13 * spektra.calib.libm.fabs(d)) / (400.0 - spektra.calib.libm.fabs(d))
+    signum(d) * 100.0 / spektra.calib.data.CAM16_F_L * spow(base, 1.0 / 0.42)
+}
+
+/// The J' of CAM16-UCS, which is all the white needs.
+priv fn lightness_ucs(cs: u64, xyz: [f64; 3]) -> f64 needs { spektra.Libm } {
+    let d = spektra.calib.color.cam16_d_rgb(cs)
+    let a_w = spektra.calib.color.cam16_a_w(cs)
+    let rgb = spektra.calib.color.mat_vec(spektra.calib.color.cat16(), [xyz[0] * 100.0, xyz[1] * 100.0, xyz[2] * 100.0])
+    let ra = padc_forward(rgb[0] * d[0])
+    let ga = padc_forward(rgb[1] * d[1])
+    let ba = padc_forward(rgb[2] * d[2])
+    let a_resp = (2.0 * ra + ga + ba / 20.0 - 0.305) * spektra.calib.data.CAM16_N_BB
+    let jj = 100.0 * spow(a_resp / a_w, spektra.calib.data.CAM16_C * spektra.calib.data.CAM16_Z)
+    (1.0 + 100.0 * C1) * jj / (1.0 + C1 * jj)
+}
+
+priv fn sdiv(a: f64, b: f64) -> f64 {
+    let q = a / b
+    if std.f64.is_nan(q) { return 0.0 }
+    spektra.calib.libm.clamp(q, -1.7976931348623157e308, 1.7976931348623157e308)
+}
+
+priv fn cam16ucs_to_xyz(s: Space, jab: [f64; 3]) -> [f64; 3] needs { spektra.Libm, spektra.calib.libm.Am } {
+    let jp = jab[0]
+    let ap = jab[1]
+    let bp = jab[2]
+    let mp = std.f64.sqrt(ap * ap + bp * bp)
+    let h = atan2_deg(bp, ap)
+    let jj = jp / ((1.0 + 100.0 * C1) - C1 * jp)
+    let m = (spektra.Libm.exp(C2 * mp) - 1.0) / C2
+    let cc = m / spektra.Libm.pow(spektra.calib.data.CAM16_F_L, 0.25)
+    let j_prime = if std.f64.is_nan(jj) { jj } else { spektra.calib.libm.fmax(jj, 2.220446049250313e-16) }
+    let t = spow(
+        cc / (std.f64.sqrt(j_prime / 100.0) * spow(1.64 - spektra.Libm.pow(0.29, spektra.calib.data.CAM16_N), 0.73)),
+        1.0 / 0.9,
+    )
+    let e_t = 0.25 * (spektra.calib.libm.Am.cos(2.0 + h * spektra.calib.libm.PI / 180.0) + 3.8)
+    let a_resp = s.a_w * spow(jj / 100.0, 1.0 / (spektra.calib.data.CAM16_C * spektra.calib.data.CAM16_Z))
+    let p1 = sdiv((50000.0 / 13.0) * spektra.calib.data.CAM16_N_C * spektra.calib.data.CAM16_N_CB * e_t, t)
+    let p2 = a_resp / spektra.calib.data.CAM16_N_BB + 0.305
+    let p3: f64 = 21.0 / 20.0
+    // The opponent inverse.
+    let hr = h * spektra.calib.libm.PI / 180.0
+    let sc = spektra.calib.libm.Am.sincos(hr)
+    let sn = sc.sin
+    let cs = sc.cos
+    let cos_sin = sdiv(cs, sn)
+    let sin_cos = sdiv(sn, cs)
+    let nn = p2 * (2.0 + p3) * (460.0 / 1403.0)
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    if spektra.calib.libm.fabs(sn) >= spektra.calib.libm.fabs(cs) {
+        let p4 = sdiv(p1, sn)
+        b = nn / (p4 + (2.0 + p3) * (220.0 / 1403.0) * cos_sin - (27.0 / 1403.0) + p3 * (6300.0 / 1403.0))
+        a = b * cos_sin
+    } else if spektra.calib.libm.fabs(sn) < spektra.calib.libm.fabs(cs) {
+        let p5 = sdiv(p1, cs)
+        a = nn / (p5 + (2.0 + p3) * (220.0 / 1403.0) - ((27.0 / 1403.0) - p3 * (6300.0 / 1403.0)) * sin_cos)
+        b = a * sin_cos
+    }
+    if t == 0.0 {
+        a = 0.0
+        b = 0.0
+    }
+    let ra = (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0
+    let ga = (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0
+    let ba = (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0
+    let rgb: [f64; 3] = [padc_inverse(ra) / s.d_rgb[0], padc_inverse(ga) / s.d_rgb[1], padc_inverse(ba) / s.d_rgb[2]]
+    let xyz = spektra.calib.color.mat_vec(spektra.calib.color.cat16_inverse(), rgb)
+    [xyz[0] / 100.0, xyz[1] / 100.0, xyz[2] / 100.0]
+}
+
+priv fn in_gamut(s: Space, lab: [f64; 3]) -> bool needs { spektra.Libm, spektra.calib.libm.Am } {
+    let xyz = if s.mode == 3 { cam16ucs_to_xyz(s, lab) } else { oklab_to_xyz(lab) }
+    let rgb = spektra.calib.color.mat_vec(s.xyz_to_rgb, xyz)
+    for i in 0..3 {
+        if !(rgb[i] >= -1e-6 && rgb[i] <= 1.0 + 1e-6) { return false }
+    }
+    true
+}
+
+/// What `OutputGamutCompress` holds: mode -1 off, 0 ACES, 1 OKLCh, 2 OKLrab,
+/// 3 CAM16-UCS.
+pub struct Gamut {
+    mode: f64
+    knee: [f64; 3]
+    lightness: Option<[f64; 3]>
+    l_range: [f64; 3]
+    cmax: Vec<f64>
+}
+
+priv fn wide(v: [f32; 3]) -> [f64; 3] { [v[0].to_f64(), v[1].to_f64(), v[2].to_f64()] }
+
+pub fn build(algorithm: str, knee: [f32; 3], lightness: Option<[f32; 3]>, output: u64) -> Gamut needs { spektra.Cpu, spektra.calib.libm.Am } {
+    if algorithm == "aces_rgc" {
+        return Gamut { mode: 0.0, knee: wide(knee), lightness: .None, l_range: [1.0, 0.0, 1.0], cmax: [] }
+    }
+    let mode: u64 = match algorithm {
+        "oklch" => 1,
+        "oklrab" => 2,
+        "cam16ucs" => 3,
+        _ => 0,
+    }
+    if mode == 0 {
+        return Gamut { mode: -1.0, knee: [0.0, 1.0, 1.0], lightness: .None, l_range: [1.0, 0.0, 1.0], cmax: [] }
+    }
+    let s = Space {
+        mode,
+        xyz_to_rgb: spektra.calib.color.xyz_to_rgb(output),
+        d_rgb: spektra.calib.color.cam16_d_rgb(output),
+        a_w: spektra.calib.color.cam16_a_w(output),
+    }
+    let l_white = if mode == 3 { lightness_ucs(output, spektra.calib.color.whitepoint_xyz_unit_y(output)) } else { 1.0 }
+    let l_min: f64 = if mode == 3 { 1.0 } else { 0.02 }
+    let l_max: f64 = if mode == 3 { 110.0 } else { 1.0 }
+    let upper: f64 = if mode == 3 { 150.0 } else { 0.5 }
+    let cos_h: Vec<f64> = []
+    let sin_h: Vec<f64> = []
+    for j in 0..N_H {
+        let h = spektra.calib.libm.fneg(spektra.calib.libm.PI) + (2.0 * spektra.calib.libm.PI) * j.to_f64() / N_H.to_f64()
+        let sc = spektra.calib.libm.Am.sincos(h)
+        cos_h.push(sc.cos)
+        sin_h.push(sc.sin)
+    }
+    let cmax: Vec<f64> = Vec.filled(N_L * N_H, 0.0)
+    let cosines: [f64] = cos_h
+    let sines: [f64] = sin_h
+    std.tasks.par_for_chunks_mut(mut cmax, N_H) { i, mut row =>
+        let lookup = l_min + (l_max - l_min) * i.to_f64() / (N_L - 1).to_f64()
+        let l = if s.mode == 2 { lr_to_l(lookup) } else { lookup }
+        for j in 0..row.len() {
+            let lo: f64 = 0.0
+            let hi = upper
+            for _ in 0..18 {
+                let mid = (lo + hi) * 0.5
+                if in_gamut(s, [l, mid * cosines[j], mid * sines[j]]) { lo = mid } else { hi = mid }
+            }
+            row[j] = lo
+        }
+    }
+    let squeeze: Option<[f64; 3]> = match lightness {
+        .Some(v) => .Some(wide(v)),
+        .None => .None,
+    }
+    Gamut { mode: mode.to_f64(), knee: wide(knee), lightness: squeeze, l_range: [l_white, l_min, l_max], cmax }
+}

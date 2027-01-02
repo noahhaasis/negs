@@ -1,0 +1,93 @@
+/// ISO 5-3 Status M transmission densitometer (`lab_scan/status_m.rs`).
+namespace spektra.lab.status
+
+priv struct Row {
+    start: f64
+    step: f64
+    log_product: Vec<f64>
+    below: f64
+    above: f64
+}
+
+priv fn num(j: spektra.calib.json.Json) -> f64 fails { std.Malformed } {
+    match j {
+        .Num(v) => v,
+        _ => fail std.Malformed { at: 202 },
+    }
+}
+
+priv fn row(j: spektra.calib.json.Json) -> Row fails { std.Malformed } {
+    let r = Row { start: 0.0, step: 1.0, log_product: [], below: 0.0, above: 0.0 }
+    let .Obj(m) = j else { fail std.Malformed { at: 203 } }
+    for i in 0..m.len() {
+        match m[i].key {
+            "start_nm" => r.start = num(m[i].value)?,
+            "step_nm" => r.step = num(m[i].value)?,
+            "log_product" => r.log_product = spektra.calib.profile.numbers(m[i].value, 0.0)?,
+            "slope_below" => r.below = num(m[i].value)?,
+            "slope_above" => r.above = num(m[i].value)?,
+            _ => {},
+        }
+    }
+    if r.log_product.len() < 2 { fail std.Malformed { at: 204 } }
+    r
+}
+
+priv fn log_at(r: Row, nm: f64) -> f64 {
+    let last = r.log_product.len() - 1
+    let end = r.start + r.step * last.to_f64()
+    if nm <= r.start {
+        r.log_product[0] + r.below * (nm - r.start)
+    } else if nm >= end {
+        r.log_product[last] + r.above * (nm - end)
+    } else {
+        let t = (nm - r.start) / r.step
+        let i = std.num.min(std.f64.floor(t).to_u64(), last - 1)
+        let f = t - i.to_f64()
+        r.log_product[i] * (1.0 - f) + r.log_product[i + 1] * f
+    }
+}
+
+priv fn weights(r: Row, mut out: Vec<f64>) needs { spektra.Libm } {
+    let w: Vec<f64> = []
+    for i in 0..81 { w.push(spektra.Libm.exp10(log_at(r, 380.0 + 5.0 * i.to_f64()))) }
+    let sum = 0.0
+    for i in 0..81 { sum += w[i] }
+    for i in 0..81 { out.push(w[i] / sum) }
+}
+
+/// The normalized weights of red, green and blue, 81 each.
+pub fn load(data_dir: str) -> Vec<f64> needs { std.sys.Fs, spektra.Libm } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(std.path.join(data_dir, "scanners/status_m.json"))?
+    let root = spektra.calib.json.parse(bytes)?
+    let .Obj(top) = root else { fail std.Malformed { at: 205 } }
+    let out: Vec<f64> = Vec.with_capacity(243)
+    for name in ["red", "green", "blue"] {
+        let found = false
+        for i in 0..top.len() {
+            if top[i].key == name {
+                weights(row(top[i].value)?, mut out)
+                found = true
+            }
+        }
+        if !found { fail std.Malformed { at: 206 } }
+    }
+    out
+}
+
+/// `StatusM::density`: `channels` is three dye densities a wavelength.
+pub fn density(w: [f64], cmy: [f64; 3], channels: [f64], base: [f64]) -> [f64; 3] needs { spektra.Libm } {
+    let n = std.num.min(std.num.min(channels.len() / 3, base.len()), 81)
+    let signal: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..n {
+        let d = cmy[0] * channels[3 * i] + cmy[1] * channels[3 * i + 1] + cmy[2] * channels[3 * i + 2] + base[i]
+        let t = spektra.Libm.exp10(-d)
+        if !spektra.calib.libm.is_finite(t) { t = 0.0 }
+        signal[0] += t * w[i]
+        signal[1] += t * w[81 + i]
+        signal[2] += t * w[162 + i]
+    }
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 { out[c] = -spektra.Libm.log10(spektra.calib.libm.fmax(signal[c], 1e-12)) }
+    out
+}

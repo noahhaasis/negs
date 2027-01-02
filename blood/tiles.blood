@@ -1,0 +1,230 @@
+/// Port of `tiled_export.rs`'s planning: how far the effects reach
+/// (`required_halo`), the tile grid, and the grain's whole-frame sums.
+namespace spektra.tiles
+
+/// The settings the halo is read from, as `Pipeline::params` holds them.
+pub struct Reach {
+    film_format_mm: f32
+    /// Off for a converted negative: nothing on the film side blurs.
+    film_effects: bool
+    scan_film: bool
+    camera_diffusion: bool
+    camera_family: str
+    camera_knobs: spektra.diffusion.Knobs
+    lens_blur_um: f32
+    halation_active: bool
+    halation: spektra.optics.Halation
+    dir_active: bool
+    dir_diffusion: [f64; 3]
+    enlarger_diffusion: bool
+    enlarger_family: str
+    enlarger_knobs: spektra.diffusion.Knobs
+    glare_active: bool
+    glare_percent: f32
+    glare_blur: f32
+    scanner_lens_blur: f32
+    chroma: Option<spektra.chroma.Params>
+    usm_sigma: f32
+    usm_amount: f32
+}
+
+priv fn nine(v: [f64]) -> [f64; 9] {
+    let out: [f64; 9] = [0.0; 9]
+    for i in 0..9 { out[i] = v[i] }
+    out
+}
+
+pub fn Reach.of(r: spektra.Ref) -> Reach {
+    let glare = r.nums("glare.values")
+    let unsharp = r.nums("scanner.unsharp")
+    let converting = r.has("convert.active") && r.flag("convert.active")
+    Reach {
+        film_effects: !converting,
+        film_format_mm: r.f32("film_format_mm"),
+        scan_film: r.flag("scan_film"),
+        camera_diffusion: r.flag("camera_diffusion.active"),
+        camera_family: r.word("camera_diffusion.family"),
+        camera_knobs: spektra.diffusion.Knobs.of(nine(r.nums("camera_diffusion.values"))),
+        lens_blur_um: r.f32("lens_blur_um"),
+        halation_active: r.flag("halation.active"),
+        halation: spektra.optics.Halation.of(r),
+        dir_active: r.flag("dir.active"),
+        dir_diffusion: r.vec3("dir.diffusion"),
+        enlarger_diffusion: r.flag("enlarger_diffusion.active"),
+        enlarger_family: r.word("enlarger_diffusion.family"),
+        enlarger_knobs: spektra.diffusion.Knobs.of(nine(r.nums("enlarger_diffusion.values"))),
+        glare_active: r.flag("glare.active"),
+        glare_percent: glare[0].to_f32(),
+        glare_blur: glare[2].to_f32(),
+        scanner_lens_blur: r.f32("scanner.lens_blur"),
+        chroma: spektra.chroma.Params.of(r),
+        usm_sigma: unsharp[0].to_f32(),
+        usm_amount: unsharp[1].to_f32(),
+    }
+}
+
+/// FIR Gaussian below σ = 3, IIR from there on.
+pub fn gauss_radius(sigma: f64) -> f64 {
+    if sigma <= 0.0 {
+        0.0
+    } else if sigma < 3.0 {
+        std.f64.floor(3.0 * sigma + 0.5)
+    } else {
+        5.5 * sigma
+    }
+}
+
+/// The clumps' blur, FIR at every σ.
+pub fn exact_radius(sigma: f64) -> f64 {
+    let ratio = sigma / 16.0
+    let steps = spektra.calib.libm.fmax(std.f64.ceil(ratio * ratio), 1.0)
+    let step_sigma = sigma / std.f64.sqrt(steps)
+    steps.to_u64().to_f64() * std.f64.floor(3.0 * step_sigma + 0.5)
+}
+
+/// `required_halo` of a `full_w x full_h` frame.
+pub fn required_halo(t: Reach, grain: spektra.grain.Params, full_w: u64, full_h: u64, max_halo: u64) -> u64 needs { spektra.Cpu } {
+    let pix = (t.film_format_mm * 1000.0f32 / std.num.max(full_w, full_h).to_u32().to_f32()).to_f64()
+    let halo = 0.0
+    if t.film_effects && t.camera_diffusion {
+        halo += spektra.diffusion.halo_radius(t.camera_family, t.camera_knobs, pix, full_w, full_h).to_f64()
+    }
+    if t.film_effects && t.lens_blur_um > 0.0f32 {
+        halo += gauss_radius(t.lens_blur_um.to_f64() / pix)
+    }
+    if t.film_effects && t.halation_active {
+        let h = t.halation
+        if h.scatter_amount > 0.0 {
+            let s_rad = 0.0
+            for c in 0..3 {
+                let core = h.core_um[c] * h.scatter_scale / pix
+                let tail_max = 2.7684 * h.tail_um[c] * h.scatter_scale / pix
+                s_rad = spektra.calib.libm.fmax(spektra.calib.libm.fmax(s_rad, gauss_radius(core)), gauss_radius(tail_max))
+            }
+            halo += s_rad
+        }
+        if h.amount > 0.0 && h.bounces > 0 {
+            let max_first = 0.0
+            for c in 0..3 { max_first = spektra.calib.libm.fmax(max_first, h.first_sigma_um[c]) }
+            let max_sigma = max_first * h.scale / pix * std.f64.sqrt(h.bounces.to_f64())
+            halo += gauss_radius(max_sigma)
+        }
+    }
+    if t.film_effects && t.dir_active {
+        let core = t.dir_diffusion[0] / pix
+        let tail_max = 2.7684 * t.dir_diffusion[1] / pix
+        halo += spektra.calib.libm.fmax(gauss_radius(core), gauss_radius(tail_max))
+    }
+    if t.film_effects { halo = grain.reach(halo) }
+    if !t.scan_film && t.enlarger_diffusion {
+        halo += spektra.diffusion.halo_radius(t.enlarger_family, t.enlarger_knobs, pix, full_w, full_h).to_f64()
+    }
+    if t.glare_active && t.glare_percent > 0.0f32 && t.glare_blur > 0.0f32 {
+        halo += gauss_radius(t.glare_blur.to_f64())
+    }
+    if t.scanner_lens_blur > 0.0f32 {
+        halo += gauss_radius(t.scanner_lens_blur.to_f64())
+    }
+    if t.chroma is .Some(c) {
+        halo += (c.factor * (c.radius + 2)).to_f64()
+    }
+    if t.usm_sigma > 0.0f32 && t.usm_amount > 0.0f32 {
+        halo += gauss_radius(t.usm_sigma.to_f64())
+    }
+    std.num.min(std.f64.ceil(halo).to_u32().to_u64(), max_halo)
+}
+
+/// `TileGrid`: every tile is `padded_w x padded_h` and lies inside the frame.
+@derive(Copy)
+pub struct Grid {
+    full_w: u64
+    full_h: u64
+    step_w: u64
+    step_h: u64
+    padded_w: u64
+    padded_h: u64
+    cols: u64
+    rows: u64
+    halo: u64
+    align: u64
+}
+
+@derive(Copy)
+pub struct Tile {
+    ox: u64
+    oy: u64
+    ix0: u64
+    iy0: u64
+    src_dx: u64
+    src_dy: u64
+    copy_w: u64
+    copy_h: u64
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// One axis: the step between tiles and the padded side.
+priv fn align_pad(raw: u64, full: u64, halo: u64, align: u64) -> (u64, u64) {
+    if raw >= full { return (full, full) }
+    let step = std.num.min(std.num.max(sat_sub(raw, 2 * halo), 256u64), full)
+    let padded = std.num.min(step + 2 * halo, full)
+    if align > 1 && padded < full {
+        let rem = (full - padded) % align
+        if rem != 0 { padded = std.num.min(padded + rem, full) }
+    }
+    (std.num.min(std.num.max(sat_sub(padded, 2 * halo), 256u64), full), padded)
+}
+
+/// `TileGrid::plan_with_min_halo`.
+pub fn Grid.plan(t: Reach, grain: spektra.grain.Params, full_w: u64, full_h: u64, target_pixels: u64, max_halo: u64, min_halo: u64) -> Grid needs { spektra.Cpu } {
+    if full_w * full_h <= target_pixels {
+        return Grid { full_w, full_h, step_w: full_w, step_h: full_h, padded_w: full_w, padded_h: full_h, cols: 1, rows: 1, halo: 0, align: 1 }
+    }
+    let align: u64 = if t.chroma is .Some(c) { std.num.max(c.factor, 1u64) } else { 1 }
+    let side = std.f64.floor(std.f64.sqrt(target_pixels.to_f64())).to_u32().to_u64()
+    let raw_pw = std.num.max(std.num.min(side, full_w), 1u64)
+    let raw_ph = std.num.max(std.num.min(target_pixels / raw_pw, full_h), 1u64)
+    let effective_max = std.num.min(max_halo, std.num.max(std.num.min(raw_pw, raw_ph) / 3, min_halo))
+    let halo = std.num.max(required_halo(t, grain, full_w, full_h, effective_max), min_halo)
+    let x = align_pad(raw_pw, full_w, halo, align)
+    let y = align_pad(raw_ph, full_h, halo, align)
+    Grid {
+        full_w,
+        full_h,
+        step_w: x.0,
+        step_h: y.0,
+        padded_w: x.1,
+        padded_h: y.1,
+        cols: (full_w + x.0 - 1) / x.0,
+        rows: (full_h + y.0 - 1) / y.0,
+        halo,
+        align,
+    }
+}
+
+pub fn Grid.total(g: Grid) -> u64 { g.cols * g.rows }
+
+pub fn Grid.tile(g: Grid, index: u64) -> Tile {
+    let ix0 = index % g.cols * g.step_w
+    let iy0 = index / g.cols * g.step_h
+    let ix1 = std.num.min(ix0 + g.step_w, g.full_w)
+    let iy1 = std.num.min(iy0 + g.step_h, g.full_h)
+    let ox = std.num.min(sat_sub(ix0, g.halo), g.full_w - g.padded_w)
+    let oy = std.num.min(sat_sub(iy0, g.halo), g.full_h - g.padded_h)
+    if g.align > 1 {
+        ox = ox / g.align * g.align
+        oy = oy / g.align * g.align
+    }
+    Tile { ox, oy, ix0, iy0, src_dx: ix0 - ox, src_dy: iy0 - oy, copy_w: ix1 - ix0, copy_h: iy1 - iy0 }
+}
+
+/// `usm_totals_to_f32`: the pass-1 sums as the finalize pass reads them.
+pub fn usm_totals(totals: [u64; 6]) -> [f32; 6] {
+    let out: [f32; 6] = [0.0f32; 6]
+    for c in 0..6 {
+        let hi = (totals[c] >> 32).to_u32().to_f32()
+        let lo = (totals[c] & 0xffff_ffff).to_u32().to_f32()
+        out[c] = (hi * 4294967296.0f32 + lo) * (1.0f32 / 65536.0f32)
+    }
+    out
+}

@@ -1,0 +1,370 @@
+/// Auto exposure as `Pipeline::frame_autoexposure_ev` computes it: the small
+/// metering preview (`metering_preview`), its film raw through the same
+/// upsampler, and `measure_raw_autoexposure_ev` (`stages/filming.rs`).
+namespace spektra.meter
+
+const MAX_SIZE: f64 = 256.0
+const PI: f64 = 3.141592653589793
+
+/// `scipy.ndimage` mirror (`d c b | a b c d | c b a`).
+priv fn mirror(i: i64, dim: u64) -> u64 {
+    if dim == 1 { return 0 }
+    let period = 2 * (dim.to_i64() - 1)
+    let r = i % period
+    let k = if r < 0 { r + period } else { r }
+    (if k >= dim.to_i64() { period - k } else { k }).to_u64()
+}
+
+/// `_gaussian_kernel1d` at radius `int(4σ + 0.5)`; the identity for σ <= 1e-15.
+priv fn kernel_of(sigma: f64) -> Vec<f64> needs { spektra.Cpu } {
+    let out: Vec<f64> = []
+    if sigma <= 1e-15 {
+        out.push(1.0)
+        return out
+    }
+    let radius = (4.0 * sigma + 0.5).to_i64()
+    let factor = -0.5 / (sigma * sigma)
+    let x = 0 - radius
+    while x <= radius {
+        out.push(spektra.Libm.exp(factor * (x * x).to_f64()))
+        x += 1
+    }
+    let sum: f64 = -0.0
+    for i in 0..out.len() { sum += out[i] }
+    for i in 0..out.len() { out[i] /= sum }
+    out
+}
+
+/// The output length along one axis and, for each output sample, its source.
+priv fn out_dim(scale: f64, dim: u64) -> u64 {
+    let n = std.f64.round_ties_even(scale * dim.to_f64()).to_u64()
+    if n > 1 { n } else { 1 }
+}
+
+priv fn sources(out: u64, dim: u64) -> Vec<u64> {
+    let zoom = dim.to_f64() / out.to_f64()
+    let v: Vec<u64> = Vec.with_capacity(out)
+    for o in 0..out {
+        let cc = (o.to_f64() + 0.5) * zoom - 0.5
+        v.push(mirror(std.f64.floor(cc + 0.5).to_i64(), dim))
+    }
+    v
+}
+
+priv fn axis_kernel(out: u64, dim: u64) -> Vec<f64> needs { spektra.Cpu } {
+    let zoom = dim.to_f64() / out.to_f64()
+    kernel_of(std.f64.max((zoom - 1.0) / 2.0, 0.0))
+}
+
+/// Four values widened to `f64`.
+@inline(always)
+priv fn wide(s: [f32], at: u64) -> simd<f64, 4> {
+    let q = std.simd.f32x4.load_slice(s, at).to_array()
+    std.simd.f64x4.from_array([q[0].to_f64(), q[1].to_f64(), q[2].to_f64(), q[3].to_f64()])
+}
+
+/// `acc = row · k`.
+priv fn scale_row(mut acc: [f64], src: [f32], k: f64) {
+    for i in 0..acc.len() { acc[i] = src[i].to_f64() * k }
+}
+
+/// `acc += (lo + hi) · k`.
+priv fn add_pair(mut acc: [f64], lo: [f32], hi: [f32], k: f64) {
+    let n = acc.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let sum = std.simd.f64x4.add(wide(lo, i), wide(hi, i))
+        let v = std.simd.f64x4.add(std.simd.f64x4.load_slice(acc, i), std.simd.f64x4.mul(sum, std.simd.f64x4.splat(k)))
+        std.simd.f64x4.store_slice(v, mut acc, i)
+        i += 4
+    }
+    while i < n {
+        acc[i] += (lo[i].to_f64() + hi[i].to_f64()) * k
+        i += 1
+    }
+}
+
+/// Smallest and largest value, NaN ignored.
+@derive(Copy)
+struct Range {
+    lo: f64
+    hi: f64
+}
+
+priv fn range_of(data: [f32]) -> Range {
+    // `min(v, lo)` keeps `lo` for a NaN `v`, as `f64::min` does. (The sign of a
+    // zero bound can't show: a positive-weight mean never leaves a zero bound.)
+    let l8 = std.simd.f32x8.splat(std.f32.INFINITY)
+    let h8 = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let i: u64 = 0
+    while i + 8 <= data.len() {
+        let v = std.simd.f32x8.load_slice(data, i)
+        l8 = std.simd.f32x8.min(v, l8)
+        h8 = std.simd.f32x8.max(v, h8)
+        i += 8
+    }
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    let ls = std.simd.f32x8.to_array(l8)
+    let hs = std.simd.f32x8.to_array(h8)
+    for k in 0..8 {
+        lo = std.f64.min(lo, ls[k].to_f64())
+        hi = std.f64.max(hi, hs[k].to_f64())
+    }
+    while i < data.len() {
+        let v = data[i].to_f64()
+        lo = std.f64.min(lo, v)
+        hi = std.f64.max(hi, v)
+        i += 1
+    }
+    Range { lo, hi }
+}
+
+/// The metering frame: a Gaussian prefilter and nearest-neighbour resize to a
+/// long edge of 256, clipped to the input's range. Small images are copied.
+pub fn preview(img: spektra.Image) -> spektra.Image needs { spektra.Cpu } {
+    let w = img.w
+    let h = img.h
+    let max_dim = std.num.max(w, h)
+    if max_dim.to_f64() <= MAX_SIZE { return spektra.Image { w, h, data: img.data.clone() } }
+    let scale = MAX_SIZE / max_dim.to_f64()
+    let ow = out_dim(scale, w)
+    let oh = out_dim(scale, h)
+    let rows = sources(oh, h)
+    let cols = sources(ow, w)
+    let rk = axis_kernel(oh, h)
+    let ck = axis_kernel(ow, w)
+    let src: [f32] = img.data
+    // Axis 0 at the sampled rows, every column.
+    let filtered: Vec<f64> = Vec.filled(oh * w * 3, 0.0)
+    let r = rk.len() / 2
+    let rows_v: [u64] = rows
+    let rk_v: [f64] = rk
+    std.tasks.par_for_chunks_mut(mut filtered, w * 3) { n, mut acc =>
+        let y = rows_v[n]
+        scale_row(mut acc, src[y * w * 3..(y + 1) * w * 3], rk_v[r])
+        for t in 0..r {
+            let j = (r - t).to_i64()
+            let lo = mirror(y.to_i64() - j, h)
+            let hi = mirror(y.to_i64() + j, h)
+            add_pair(mut acc, src[lo * w * 3..(lo + 1) * w * 3], src[hi * w * 3..(hi + 1) * w * 3], rk_v[r - (r - t)])
+        }
+    }
+    // The input's range.
+    let step: u64 = 65536
+    let parts: Vec<Range> = Vec.filled((src.len() + step - 1) / step, Range { lo: 0.0, hi: 0.0 })
+    std.tasks.par_for_chunks_mut(mut parts, 1) { n, mut p =>
+        let from = n * step
+        p[0] = range_of(src[from..std.num.min(from + step, src.len())])
+    }
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for p in parts {
+        lo = std.f64.min(lo, p.lo)
+        hi = std.f64.max(hi, p.hi)
+    }
+    // Rust's `clamp` panics on an empty range (an all-NaN image).
+    assert lo <= hi
+    // Axis 1 at the sampled columns: the centre tap, then the pairs from the
+    // outermost in. Their sources are the same for every row.
+    let cr = ck.len() / 2
+    let taps = 2 * cr + 1
+    let at: Vec<u64> = Vec.with_capacity(ow * taps)
+    for x in cols {
+        at.push(x * 3)
+        for t in 0..cr {
+            let j = (cr - t).to_i64()
+            at.push(mirror(x.to_i64() - j, w) * 3)
+            at.push(mirror(x.to_i64() + j, w) * 3)
+        }
+    }
+    let data: Vec<f32> = Vec.filled(ow * oh * 3, 0.0)
+    let fl: [f64] = filtered
+    let at_v: [u64] = at
+    let ck_v: [f64] = ck
+    std.tasks.par_for_chunks_mut(mut data, ow * 3) { y, mut out =>
+        across(fl[y * w * 3..(y + 1) * w * 3], mut out, at_v, ck_v, lo, hi)
+    }
+    spektra.Image { w: ow, h: oh, data }
+}
+
+/// The column filter of one row at the sampled columns, clipped to the range.
+priv fn across(row: [f64], mut out: [f32], at: [u64], ck: [f64], lo: f64, hi: f64) {
+    let cr = ck.len() / 2
+    let taps = 2 * cr + 1
+    for i in 0..out.len() / 3 {
+        let src = at[i * taps..(i + 1) * taps]
+        for c in 0u64..3u64 {
+            let acc = row[src[0] + c] * ck[cr]
+            for t in 0..cr { acc += (row[src[2 * t + 1] + c] + row[src[2 * t + 2] + c]) * ck[t] }
+            let v = if acc < lo { lo } else if acc > hi { hi } else { acc }
+            out[3 * i + c] = v.to_f32()
+        }
+    }
+}
+
+/// `(i / dim - 0.5) · (dim / maxdim)`.
+priv fn norm_coord(i: u64, dim: u64, max_dim: u64) -> f64 {
+    (i.to_f64() / dim.to_f64() - 0.5) * (dim.to_f64() / max_dim.to_f64())
+}
+
+priv fn mean(lum: [f64]) -> f64 {
+    let s: f64 = -0.0
+    for i in 0..lum.len() { s += lum[i] }
+    s / lum.len().to_f64()
+}
+
+/// Sorted by `f64::total_cmp`.
+priv fn median(lum: [f64]) -> f64 {
+    let top: u64 = 0x8000_0000_0000_0000
+    let keys: Vec<u64> = Vec.with_capacity(lum.len())
+    for i in 0..lum.len() {
+        let b = lum[i].to_bits()
+        keys.push(if b >= top { ~b } else { b | top })
+    }
+    keys.sort()
+    let n = keys.len()
+    let at: Vec<f64> = []
+    for k in [(if n % 2 == 1 { n / 2 } else { n / 2 - 1 }), n / 2] {
+        let v = keys[k]
+        at.push(std.f64.from_bits(if v >= top { v & ~top } else { ~v }))
+    }
+    if n % 2 == 1 { at[1] } else { 0.5 * (at[0] + at[1]) }
+}
+
+priv fn center_weighted(lum: [f64], sw: u64, sh: u64) -> f64 needs { spektra.Cpu } {
+    let max_dim = std.num.max(sw, sh)
+    let sigma: f64 = 0.2
+    let inv = 1.0 / (2.0 * sigma * sigma)
+    let weighted: f64 = 0.0
+    let total: f64 = 0.0
+    for y in 0..sh {
+        let ny = norm_coord(y, sh, max_dim)
+        let ny2 = ny * ny
+        for x in 0..sw {
+            let nx = norm_coord(x, sw, max_dim)
+            let w = spektra.Libm.exp(-(nx * nx + ny2) * inv)
+            weighted += lum[y * sw + x] * w
+            total += w
+        }
+    }
+    weighted / total
+}
+
+priv fn partial(lum: [f64], sw: u64, sh: u64) -> f64 {
+    let max_dim = std.num.max(sw, sh)
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for y in 0..sh {
+        let ny = norm_coord(y, sh, max_dim)
+        for x in 0..sw {
+            let nx = norm_coord(x, sw, max_dim)
+            if std.f64.sqrt(nx * nx + ny * ny) < 0.15 {
+                sum += lum[y * sw + x]
+                count += 1
+            }
+        }
+    }
+    if count == 0 { mean(lum) } else { sum / count.to_f64() }
+}
+
+/// A 5×5 grid, each cell weighted by a raised cosine of its distance from the centre.
+priv fn zones(lum: [f64], sw: u64, sh: u64) -> f64 needs { spektra.Cpu } {
+    let cell_h = sh / 5
+    let cell_w = sw / 5
+    let means: Vec<f64> = []
+    let weights: Vec<f64> = []
+    for r in 0u64..5u64 {
+        for c in 0u64..5u64 {
+            if cell_h == 0 || cell_w == 0 { continue }
+            let sum: f64 = 0.0
+            for yy in r * cell_h..(r + 1) * cell_h {
+                for xx in c * cell_w..(c + 1) * cell_w { sum += lum[yy * sw + xx] }
+            }
+            means.push(sum / (cell_h * cell_w).to_f64())
+            let dy = (r.to_f64() - 2.0) / 2.0
+            let dx = (c.to_f64() - 2.0) / 2.0
+            let dist = std.f64.sqrt(dx * dx + dy * dy) / std.f64.sqrt(2.0)
+            weights.push(0.5 * (1.0 + spektra.Libm.cos(PI * dist)))
+        }
+    }
+    let wsum: f64 = -0.0
+    for w in weights { wsum += w }
+    let out: f64 = -0.0
+    for i in 0..means.len() { out += means[i] * weights[i] / wsum }
+    out
+}
+
+/// Three concentric rings weighted 50/30/20.
+priv fn rings(lum: [f64], sw: u64, sh: u64) -> f64 {
+    let max_dim = std.num.max(sw, sh)
+    let table: [(f64, f64, f64); 3] = [(0.00, 0.05, 0.50), (0.05, 0.25, 0.30), (0.25, 0.50, 0.20)]
+    let weighted: f64 = 0.0
+    let total: f64 = 0.0
+    for k in 0..3 {
+        let ring = table[k]
+        let sum: f64 = 0.0
+        let count: u64 = 0
+        for y in 0..sh {
+            let ny = norm_coord(y, sh, max_dim)
+            for x in 0..sw {
+                let nx = norm_coord(x, sw, max_dim)
+                let radius = std.f64.sqrt(nx * nx + ny * ny)
+                if radius >= ring.0 && radius < ring.1 {
+                    sum += lum[y * sw + x]
+                    count += 1
+                }
+            }
+        }
+        if count == 0 { continue }
+        weighted += ring.2 * (sum / count.to_f64())
+        total += ring.2
+    }
+    if total > 0.0 { weighted / total } else { mean(lum) }
+}
+
+priv fn highlights(lum: [f64]) -> f64 {
+    let weighted: f64 = 0.0
+    let total: f64 = 0.0
+    for i in 0..lum.len() {
+        let y = lum[i]
+        let w = y * y
+        weighted += y * w
+        total += w
+    }
+    if total < 1e-12 { mean(lum) } else { weighted / total }
+}
+
+/// `measure_field_autoexposure_ev`: 0 for an unknown method or a reading that
+/// isn't positive and finite.
+pub fn field_ev(field: [f64], w: u64, h: u64, method: str, target: f64) -> f64 needs { spektra.Cpu } {
+    assert field.len() == w * h
+    let metered = match method {
+        "average" => mean(field),
+        "median" => median(field),
+        "center_weighted" => center_weighted(field, w, h),
+        "partial" => partial(field, w, h),
+        "matrix" => zones(field, w, h),
+        "multi_zone" => rings(field, w, h),
+        "highlight_weighted" => highlights(field),
+        _ => return 0.0,
+    }
+    let ev = -spektra.Libm.log2(metered / target)
+    if std.f64.is_finite(ev) { ev } else { 0.0 }
+}
+
+/// `measure_raw_autoexposure_ev`: the field is the mean of the raw channels.
+pub fn raw_ev(raw: spektra.Image, method: str, target: f64) -> f64 needs { spektra.Cpu } {
+    let field: Vec<f64> = Vec.with_capacity(raw.w * raw.h)
+    for i in 0..raw.w * raw.h {
+        field.push((raw.data[3 * i].to_f64() + raw.data[3 * i + 1].to_f64() + raw.data[3 * i + 2].to_f64()) / 3.0)
+    }
+    field_ev(field, raw.w, raw.h, method, target)
+}
+
+/// The EV `process` applies to `img` (0 with auto exposure off).
+pub fn ev(img: spektra.Image, u: spektra.upsample.Upsampler, decoding: spektra.upsample.Scales, method: str) -> f64 needs { spektra.Cpu } {
+    let p = preview(img)
+    let raw = u.rgb_to_raw(p, decoding)
+    raw_ev(raw, method, 1.0)
+}

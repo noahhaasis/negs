@@ -1,0 +1,225 @@
+/// `enlarger.rs` and `Pipeline::compute_print_exposure_factor`: the filtered
+/// lamp, the preflash and the mid-grey exposure normalisation.
+namespace spektra.calib.enlarger
+
+/// The dichroic cyan, magenta and yellow filters' transmittance.
+priv fn dichroic(wl: f64) -> [f64; 3] {
+    let yellow = spektra.calib.libm.erf((wl - 516.0) / 12.0) / 2.0 + 0.5
+    let magenta = if wl <= 550.0 {
+        spektra.calib.libm.fneg(spektra.calib.libm.erf((wl - 500.0) / 8.0)) / 2.0 + 0.5
+    } else {
+        spektra.calib.libm.erf((wl - 610.0) / 8.0) / 2.0 + 0.5
+    }
+    let cyan = spektra.calib.libm.fneg(spektra.calib.libm.erf((wl - 607.0) / 8.0)) / 2.0 + 0.5
+    [cyan, magenta, yellow]
+}
+
+/// `enlarger_filtered_illuminant_f64`.
+pub fn filtered_illuminant(name: str, c: f64, m: f64, y: f64) -> Vec<f64> needs { spektra.Libm, spektra.calib.libm.Am } fails { std.Malformed } {
+    if name == "TH-KG3" && spektra.calib.libm.fabs(c - 0.0) < 0.01 && spektra.calib.libm.fabs(m - 65.0) < 0.01
+        && spektra.calib.libm.fabs(y - 55.0) < 0.01 {
+        return spektra.calib.data.ILLUMINANT_TH_KG3_DEFAULT_FILTERS_F64[..].to_vec()
+    }
+    let light = spektra.calib.color.illuminant(name)?
+    let cc: [f64; 3] = [c, m, y]
+    let through: [f64; 3] = [
+        spektra.calib.libm.Am.exp10(spektra.calib.libm.fneg(cc[0]) / 100.0),
+        spektra.calib.libm.Am.exp10(spektra.calib.libm.fneg(cc[1]) / 100.0),
+        spektra.calib.libm.Am.exp10(spektra.calib.libm.fneg(cc[2]) / 100.0),
+    ]
+    let out: Vec<f64> = []
+    for i in 0..81 {
+        let d = dichroic(380.0 + i.to_f64() * 5.0)
+        let total: f64 = 1.0
+        for f in 0..3 {
+            total *= 1.0 - (1.0 - d[f]) * (1.0 - through[f])
+        }
+        out.push(light[i] * total)
+    }
+    out
+}
+
+/// `10^-d` as `10f64.powf` compiles: `__exp10`.
+pub fn transmitted(d: f64, light: f64) -> f64 needs { spektra.calib.libm.Am } {
+    let t = spektra.calib.libm.Am.exp10(spektra.calib.libm.fneg(d)) * light
+    if std.f64.is_nan(t) { 0.0 } else { t }
+}
+
+pub fn preflash_raw(illuminant: [f64], base: [f64], sens: [[f64; 3]], exposure: f64) -> [f64; 3] needs { spektra.calib.libm.Am } {
+    let n = std.num.min(std.num.min(illuminant.len(), base.len()), sens.len())
+    let raw: [f64; 3] = [0.0, 0.0, 0.0]
+    for wl in 0..n {
+        let light = transmitted(base[wl], illuminant[wl])
+        for c in 0..3 { raw[c] += light * sens[wl][c] }
+    }
+    [raw[0] * exposure, raw[1] * exposure, raw[2] * exposure]
+}
+
+/// The LUT's raw for a grey `0.184 * scale` in sRGB, narrowed to `f32` and
+/// widened again, as `midgray_raw_hanatos` returns it.
+pub fn midgray_raw(tc_lut: [f64], size: u64, front: str, cat16: bool, scale: f64) -> [f64; 3] needs { spektra.Libm, spektra.calib.libm.Am } fails { std.Malformed } {
+    let gray = (0.184 * scale).to_f32().to_f64()
+    let m = spektra.calib.color.rgb_to_xyz(0)
+    let src = spektra.calib.color.whitepoint_xyz(0)
+    let dst = spektra.calib.color.illuminant_xyz(front)?
+    let adapt = if cat16 { spektra.calib.color.adapt_cat16(src, dst) } else { spektra.calib.color.adapt_cat02(src, dst) }
+    let white = spektra.calib.color.mat_vec(adapt, spektra.calib.color.matrix_white(m))
+    let xyz = spektra.calib.color.mat_vec(adapt, spektra.calib.color.mat_vec(m, [gray, gray, gray]))
+    let b = xyz[0] + xyz[1] + xyz[2]
+    let finite = spektra.calib.libm.is_finite(b) && spektra.calib.libm.is_finite(xyz[0])
+        && spektra.calib.libm.is_finite(xyz[1]) && spektra.calib.libm.is_finite(xyz[2])
+    let brightness = b
+    let tc = spektra.calib.color.Xy { x: 0.0, y: 0.0 }
+    if !finite || b <= 0.0 {
+        let ws = white[0] + white[1] + white[2]
+        tc = spektra.calib.color.xy_to_tc(white[0] / ws, white[1] / ws)
+        brightness = 0.0
+    } else if xyz[0] >= 0.0 && xyz[1] >= 0.0 && xyz[2] >= 0.0 {
+        let d = spektra.calib.libm.fmax(b, 1e-10)
+        tc = spektra.calib.color.xy_to_tc(xyz[0] / d, xyz[1] / d)
+    } else {
+        let ws = white[0] + white[1] + white[2]
+        let w: [f64; 3] = [white[0] / ws, white[1] / ws, white[2] / ws]
+        let c: [f64; 3] = [xyz[0] / b, xyz[1] / b, xyz[2] / b]
+        let t: f64 = 1.0
+        for i in 0..3 {
+            if c[i] < 0.0 { t = spektra.calib.libm.fmin(t, w[i] / (w[i] - c[i])) }
+        }
+        tc = spektra.calib.color.xy_to_tc(w[0] + t * (c[0] - w[0]), w[1] + t * (c[1] - w[1]))
+    }
+    let top = (size - 1).to_f64()
+    let v = bicubic3(tc_lut, size, tc.x * top, tc.y * top)
+    [
+        (v[0] * brightness).to_f32().to_f64(),
+        (v[1] * brightness).to_f32().to_f64(),
+        (v[2] * brightness).to_f32().to_f64(),
+    ]
+}
+
+/// `bicubic_2d_f64_rgb`, through the shared widened sampler's arithmetic.
+priv fn bicubic3(lut: [f64], dim: u64, x: f64, y: f64) -> [f64; 3] {
+    let max = (dim - 1).to_f64()
+    let xf = spektra.calib.libm.clamp(x, 0.0, max)
+    let yf = spektra.calib.libm.clamp(y, 0.0, max)
+    let xi = if xf >= max { dim - 2 } else { xf.to_u64() }
+    let yi = if yf >= max { dim - 2 } else { yf.to_u64() }
+    let fx = xf - xi.to_f64()
+    let fy = yf - yi.to_f64()
+    let wx: [f64; 4] = [mitchell(fx + 1.0), mitchell(fx), mitchell(fx - 1.0), mitchell(fx - 2.0)]
+    let wy: [f64; 4] = [mitchell(fy + 1.0), mitchell(fy), mitchell(fy - 1.0), mitchell(fy - 2.0)]
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    let weight_sum: f64 = 0.0
+    for i in 0..4 {
+        let xs = reflect(xi.to_i64() + i.to_i64() - 1, dim.to_i64())
+        for j in 0..4 {
+            let ys = reflect(yi.to_i64() + j.to_i64() - 1, dim.to_i64())
+            let weight = wx[i] * wy[j]
+            weight_sum += weight
+            let base = (xs * dim + ys) * 3
+            for c in 0..3 { out[c] += weight * lut[base + c] }
+        }
+    }
+    if weight_sum != 0.0 {
+        for c in 0..3 { out[c] /= weight_sum }
+    }
+    out
+}
+
+priv fn mitchell(t: f64) -> f64 {
+    let b: f64 = 1.0 / 3.0
+    let c: f64 = 1.0 / 3.0
+    let x = spektra.calib.libm.fabs(t)
+    // Rust multiplies left to right: ((k·x)·x)·x, not k·x³.
+    if x < 1.0 {
+        (1.0 / 6.0) * ((12.0 - 9.0 * b - 6.0 * c) * x * x * x + (-18.0 + 12.0 * b + 6.0 * c) * x * x + (6.0 - 2.0 * b))
+    } else if x < 2.0 {
+        (1.0 / 6.0) * ((-b - 6.0 * c) * x * x * x + (6.0 * b + 30.0 * c) * x * x + (-12.0 * b - 48.0 * c) * x + (8.0 * b + 24.0 * c))
+    } else {
+        0.0
+    }
+}
+
+priv fn reflect(idx: i64, len: i64) -> u64 {
+    if idx < 0 { return (0 - idx).to_u64() }
+    if idx >= len { return (2 * (len - 1) - idx).to_u64() }
+    idx.to_u64()
+}
+
+/// `meter_field` on the 1×1 field of the grey card, then its EV towards 1.
+pub fn grey_card_ev(value: f64, method: str) -> f64 needs { spektra.Libm, spektra.calib.libm.Am } {
+    let metered = match method {
+        "average" | "median" | "partial" | "multi_zone" => -0.0 + value,
+        "center_weighted" => {
+            let sigma: f64 = 0.2
+            let inv = 1.0 / (2.0 * sigma * sigma)
+            let n: f64 = -0.5
+            let w = spektra.Libm.exp(spektra.calib.libm.fneg(n * n + n * n) * inv)
+            (0.0 + value * w) / (0.0 + w)
+        },
+        // The 5×5 grid has no cell on one pixel: an empty sum.
+        "matrix" => -0.0,
+        "highlight_weighted" => {
+            let w = value * value
+            let total = 0.0 + w
+            if total < 1e-12 { -0.0 + value } else { (0.0 + value * w) / total }
+        },
+        _ => return 0.0,
+    }
+    let ev = spektra.calib.libm.fneg(spektra.calib.libm.Am.log2(metered / 1.0))
+    if spektra.calib.libm.is_finite(ev) { ev } else { 0.0 }
+}
+
+/// Spectral density of the developed grey card.
+pub fn midgray_density(raw: [f64; 3], log_exposure: [f64], curves: [[f64; 3]], channel_density: [[f64; 3]], base: [f64]) -> Vec<f64> needs { spektra.Libm } {
+    let log_raw: [f64; 3] = [
+        spektra.Libm.log10(raw[0] + 1e-10),
+        spektra.Libm.log10(raw[1] + 1e-10),
+        spektra.Libm.log10(raw[2] + 1e-10),
+    ]
+    let n = log_exposure.len()
+    let d: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let xq = log_raw[c]
+        if xq <= log_exposure[0] / 1.0 {
+            d[c] = curves[0][c]
+        } else if xq >= log_exposure[n - 1] / 1.0 {
+            d[c] = curves[n - 1][c]
+        } else {
+            let low: u64 = 0
+            let hi: u64 = n
+            loop () {
+                if low >= hi { break }
+                let mid = low + (hi - low) / 2
+                if log_exposure[mid] <= xq { low = mid + 1 } else { hi = mid }
+                continue()
+            }
+            let at = low - 1
+            let dx = log_exposure[at + 1] - log_exposure[at]
+            let frac = if dx != 0.0 { (xq - log_exposure[at]) / dx } else { 0.0 }
+            d[c] = curves[at][c] + frac * (curves[at + 1][c] - curves[at][c])
+        }
+    }
+    let out: Vec<f64> = []
+    for wl in 0..channel_density.len() {
+        let cd = channel_density[wl]
+        let s = d[0] * cd[0] + d[1] * cd[1] + d[2] * cd[2]
+        let bd = if wl < base.len() { base[wl] } else { 0.0 }
+        out.push(s + bd)
+    }
+    out
+}
+
+pub fn exposure_factor(density: [f64], illuminant: [f64], sens: [[f64; 3]]) -> f64 needs { spektra.Libm, spektra.calib.libm.Am } {
+    let n = std.num.min(std.num.min(density.len(), illuminant.len()), sens.len())
+    let light: Vec<f64> = []
+    for wl in 0..n { light.push(transmitted(density[wl], illuminant[wl])) }
+    let raw: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let per: Vec<f64> = []
+        for wl in 0..n { per.push(light[wl] * sens[wl][c]) }
+        raw[c] = spektra.calib.spectral.pairwise_sum(per)
+    }
+    let log_sum: f64 = -0.0
+    for c in 0..3 { log_sum += spektra.calib.libm.Am.ln(spektra.calib.libm.fmax(raw[c], 1e-10)) }
+    1.0 / spektra.Libm.exp(log_sum / 3.0)
+}

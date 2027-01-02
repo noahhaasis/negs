@@ -1,0 +1,234 @@
+/// `colorspace.rs`, `illuminants.rs` and the colour parts of `spectral.rs`.
+/// 3×3 matrices are row-major `[f64; 9]`.
+namespace spektra.calib.color
+
+pub struct Xy {
+    x: f64
+    y: f64
+}
+
+pub fn space_count() -> u64 { 10 }
+
+/// A colourspace by name or alias; unknown input names are ProPhoto.
+pub fn input_space(name: str) -> u64 {
+    let i = spektra.calib.data.space_index(std.text.ascii_lower_str(name))
+    if i < 10 { i } else { 5 }
+}
+
+/// Unknown output names are sRGB.
+pub fn output_space(name: str) -> u64 {
+    let i = spektra.calib.data.space_index(std.text.ascii_lower_str(name))
+    if i < 10 { i } else { 0 }
+}
+
+priv fn row3(t: [f64], i: u64) -> [f64; 3] { [t[i * 3], t[i * 3 + 1], t[i * 3 + 2]] }
+
+priv fn row9(t: [f64], i: u64) -> [f64; 9] {
+    let b = i * 9
+    [t[b], t[b + 1], t[b + 2], t[b + 3], t[b + 4], t[b + 5], t[b + 6], t[b + 7], t[b + 8]]
+}
+
+pub fn whitepoint_xyz(i: u64) -> [f64; 3] { row3(spektra.calib.data.CS_WHITEPOINT_XYZ, i) }
+pub fn whitepoint_xyz_unit_y(i: u64) -> [f64; 3] { row3(spektra.calib.data.CS_WHITEPOINT_XYZ_UNIT_Y, i) }
+pub fn rgb_to_xyz(i: u64) -> [f64; 9] { row9(spektra.calib.data.CS_RGB_TO_XYZ, i) }
+pub fn xyz_to_rgb(i: u64) -> [f64; 9] { row9(spektra.calib.data.CS_XYZ_TO_RGB, i) }
+pub fn rgb_to_rgb_self(i: u64) -> [f64; 9] { row9(spektra.calib.data.CS_RGB_TO_RGB_SELF, i) }
+pub fn cam16_d_rgb(i: u64) -> [f64; 3] { row3(spektra.calib.data.CS_CAM16_D_RGB, i) }
+pub fn cam16_a_w(i: u64) -> f64 { spektra.calib.data.CS_CAM16_A_W[i] }
+
+pub fn cat02() -> [f64; 9] { row9(spektra.calib.data.CAT02, 0) }
+pub fn cat02_inverse() -> [f64; 9] { row9(spektra.calib.data.CAT02_INVERSE, 0) }
+pub fn cat16() -> [f64; 9] { row9(spektra.calib.data.CAT16, 0) }
+pub fn cat16_inverse() -> [f64; 9] { row9(spektra.calib.data.CAT16_INVERSE, 0) }
+
+pub fn mat_vec(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
+}
+
+pub fn mat_mul(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let out: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j]
+        }
+    }
+    out
+}
+
+/// Row sums; `f64` sums start from -0.0.
+pub fn matrix_white(m: [f64; 9]) -> [f64; 3] {
+    [
+        -0.0 + m[0] + m[1] + m[2],
+        -0.0 + m[3] + m[4] + m[5],
+        -0.0 + m[6] + m[7] + m[8],
+    ]
+}
+
+pub fn von_kries(src: [f64; 3], dst: [f64; 3], fwd: [f64; 9], inv: [f64; 9]) -> [f64; 9] {
+    let src_lms = mat_vec(fwd, src)
+    let dst_lms = mat_vec(fwd, dst)
+    let g0 = dst_lms[0] / src_lms[0]
+    let g1 = dst_lms[1] / src_lms[1]
+    let g2 = dst_lms[2] / src_lms[2]
+    let out: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i * 3 + j] = inv[i * 3] * g0 * fwd[j] + inv[i * 3 + 1] * g1 * fwd[3 + j] + inv[i * 3 + 2] * g2 * fwd[6 + j]
+        }
+    }
+    out
+}
+
+pub fn adapt_cat02(src: [f64; 3], dst: [f64; 3]) -> [f64; 9] { von_kries(src, dst, cat02(), cat02_inverse()) }
+pub fn adapt_cat16(src: [f64; 3], dst: [f64; 3]) -> [f64; 9] { von_kries(src, dst, cat16(), cat16_inverse()) }
+
+priv fn cofactor(m: [f64; 9], r: u64, k: u64) -> f64 {
+    let r1 = (r + 1) % 3
+    let r2 = (r + 2) % 3
+    let k1 = (k + 1) % 3
+    let k2 = (k + 2) % 3
+    m[r1 * 3 + k1] * m[r2 * 3 + k2] - m[r1 * 3 + k2] * m[r2 * 3 + k1]
+}
+
+pub fn mat_inverse(m: [f64; 9]) -> [f64; 9] {
+    let det = m[0] * cofactor(m, 0, 0) + m[1] * cofactor(m, 0, 1) + m[2] * cofactor(m, 0, 2)
+    let out: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..3 {
+        for j in 0..3 { out[i * 3 + j] = cofactor(m, j, i) / det }
+    }
+    out
+}
+
+pub fn bradford(src: [f64; 3], dst: [f64; 3]) -> [f64; 9] {
+    let b = row9(spektra.calib.data.BRADFORD, 0)
+    von_kries(src, dst, b, mat_inverse(b))
+}
+
+pub fn xy_to_xyz(x: f64, y: f64) -> [f64; 3] {
+    if y <= 0.0 { return [0.0, 1.0, 0.0] }
+    let yy = 1.0 / y
+    [x * yy, 1.0, (1.0 - (x + y)) * yy]
+}
+
+pub fn xyz_to_xy(xyz: [f64; 3]) -> Xy {
+    let sum = xyz[0] + xyz[1] + xyz[2]
+    if sum <= 0.0 { return Xy { x: 0.3127, y: 0.329 } }
+    Xy { x: xyz[0] / sum, y: xyz[1] / sum }
+}
+
+pub fn xy_to_tc(x: f64, y: f64) -> Xy {
+    let tx = (1.0 - x) * (1.0 - x)
+    let ty = y / spektra.calib.libm.fmax(1.0 - x, 1e-10)
+    Xy { x: spektra.calib.libm.clamp(tx, 0.0, 1.0), y: spektra.calib.libm.clamp(ty, 0.0, 1.0) }
+}
+
+pub fn tc_to_xy(tx: f64, ty: f64) -> Xy {
+    let sq = std.f64.sqrt(spektra.calib.libm.fmax(tx, 0.0))
+    Xy { x: 1.0 - sq, y: ty * sq }
+}
+
+// ---- illuminants ----
+
+/// `np.sum` of fewer than 129 values: eight partial sums, then the rest.
+priv fn numpy_sum(xs: [f64]) -> f64 {
+    let r: [f64; 8] = [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7]]
+    let blocks = xs.len() - xs.len() % 8
+    let at: u64 = 8
+    loop () {
+        if at >= blocks { break }
+        for k in 0..8 { r[k] += xs[at + k] }
+        at += 8
+        continue()
+    }
+    let sum = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]))
+    for i in blocks..xs.len() { sum += xs[i] }
+    sum
+}
+
+priv fn black_body(temperature: f64) -> Vec<f64> needs { spektra.Libm, spektra.calib.libm.Am } {
+    let c1: f64 = 3.741771e-16
+    let c2: f64 = 1.4388e-2
+    let values: Vec<f64> = Vec.with_capacity(81)
+    for i in 0..81 {
+        let wl = (380.0 + i.to_f64() * 5.0) * 1e-9
+        let d = 1.0 / spektra.calib.libm.Am.expm1(c2 / (wl * temperature))
+        values.push((c1 * spektra.Libm.pow(wl, -5.0) / spektra.calib.libm.PI) * d)
+    }
+    let normalization = numpy_sum(values) / 81.0
+    for i in 0..81 { values[i] = values[i] / normalization }
+    values
+}
+
+/// A light source's spectrum by name; fails on an unknown one.
+pub fn illuminant(name: str) -> Vec<f64> needs { spektra.Libm, spektra.calib.libm.Am } fails { std.Malformed } {
+    match name {
+        "D50" => spektra.calib.data.ILLUMINANT_D50_F64[..].to_vec(),
+        "D55" => spektra.calib.data.ILLUMINANT_D55_F64[..].to_vec(),
+        "D65" => spektra.calib.data.ILLUMINANT_D65_F64[..].to_vec(),
+        "T" => spektra.calib.data.ILLUMINANT_T_F64[..].to_vec(),
+        "K75P" => spektra.calib.data.ILLUMINANT_K75P_F64[..].to_vec(),
+        "TH-KG3" => spektra.calib.data.ILLUMINANT_TH_KG3_F64[..].to_vec(),
+        "TH-KG3-L" => spektra.calib.data.ILLUMINANT_TH_KG3_L_F64[..].to_vec(),
+        _ => {
+            if !std.text.starts_with(name, "BB") { fail std.Malformed { at: 9 } }
+            let t = std.num.parse_f64(std.text.replace(name, "BB", ""))?
+            if !(spektra.calib.libm.is_finite(t) && t > 0.0) { fail std.Malformed { at: 9 } }
+            black_body(t)
+        },
+    }
+}
+
+/// The `f32` form: the baked tables where Rust has them.
+pub fn illuminant_f32(name: str) -> Vec<f32> needs { spektra.Libm, spektra.calib.libm.Am } fails { std.Malformed } {
+    match name {
+        "D50" => spektra.calib.data.ILLUMINANT_D50_F32[..].to_vec(),
+        "D55" => spektra.calib.data.ILLUMINANT_D55_F32[..].to_vec(),
+        "D65" => spektra.calib.data.ILLUMINANT_D65_F32[..].to_vec(),
+        "T" => spektra.calib.data.ILLUMINANT_T_F32[..].to_vec(),
+        "K75P" => spektra.calib.data.ILLUMINANT_K75P_F32[..].to_vec(),
+        "TH-KG3" => spektra.calib.data.ILLUMINANT_TH_KG3_F32[..].to_vec(),
+        "TH-KG3-L" => spektra.calib.data.ILLUMINANT_TH_KG3_L_F32[..].to_vec(),
+        _ => {
+            let wide = illuminant(name)?
+            let out: Vec<f32> = Vec.with_capacity(wide.len())
+            for i in 0..wide.len() { out.push(wide[i].to_f32()) }
+            out
+        },
+    }
+}
+
+/// `illuminant_xyz_f64` of a named source's `f32` spectrum: Python's exact
+/// white for the baked ones, else integrated.
+pub fn illuminant_xyz(name: str) -> [f64; 3] needs { spektra.Libm, spektra.calib.libm.Am } fails { std.Malformed } {
+    match name {
+        "D50" => row3(spektra.calib.data.XYZ_D50_F64, 0),
+        "D55" => row3(spektra.calib.data.XYZ_D55_F64, 0),
+        "D65" => row3(spektra.calib.data.XYZ_D65_F64, 0),
+        "T" => row3(spektra.calib.data.XYZ_T_F64, 0),
+        "K75P" => row3(spektra.calib.data.XYZ_K75P_F64, 0),
+        _ => {
+            let s = illuminant_f32(name)?
+            let n = std.num.min(s.len(), 81)
+            let xyz: [f64; 3] = [0.0, 0.0, 0.0]
+            for i in 0..n {
+                xyz[0] += s[i].to_f64() * spektra.calib.data.CMF_X_F64[i]
+                xyz[1] += s[i].to_f64() * spektra.calib.data.CMF_Y_F64[i]
+                xyz[2] += s[i].to_f64() * spektra.calib.data.CMF_Z_F64[i]
+            }
+            let sum = xyz[0] + xyz[1] + xyz[2]
+            if sum <= 0.0 { return [1.0, 1.0, 1.0] }
+            let x = xyz[0] / sum
+            let y = xyz[1] / sum
+            if y <= 0.0 { return [1.0, 1.0, 1.0] }
+            xy_to_xyz(x, y)
+        },
+    }
+}
+
+pub fn illuminant_xy(name: str) -> Xy needs { spektra.Libm, spektra.calib.libm.Am } fails { std.Malformed } {
+    xyz_to_xy(illuminant_xyz(name)?)
+}

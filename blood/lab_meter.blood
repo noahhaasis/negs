@@ -1,0 +1,268 @@
+/// One frame's metering for the lab scanner (`lab_scan/meter.rs`): density,
+/// colour cast and the HyperTone guide, from an image of exposure stops.
+namespace spektra.lab.meter
+
+pub struct Meter {
+    density_stops: f64
+    color_stops: [f64; 3]
+    guide_w: u64
+    guide_h: u64
+    guide: Vec<f32>
+    guide_mid: f32
+}
+
+pub fn Meter.identity() -> Meter {
+    Meter { density_stops: 0.0, color_stops: [0.0, 0.0, 0.0], guide_w: 1, guide_h: 1, guide: [0.0f32], guide_mid: 0.0f32 }
+}
+
+/// The balance per channel, in stops, of `auto` ("off", "density", "color").
+pub fn Meter.effective_balance(m: Meter, auto: str, is_bw: bool, is_positive: bool) -> [f64; 3] {
+    let d = if is_positive { 0.0 } else { 0.75 * m.density_stops }
+    match auto {
+        "density" => [d, d, d],
+        "color" => if is_bw {
+            [d, d, d]
+        } else {
+            [d + m.color_stops[0], d + m.color_stops[1], d + m.color_stops[2]]
+        },
+        _ => [0.0, 0.0, 0.0],
+    }
+}
+
+/// The guide, bilinear at `(u, v)` of the frame.
+@inline
+pub fn Meter.sample_guide(m: Meter, u: f64, v: f64) -> f64 {
+    if m.guide.len() == 0 || m.guide_w == 0 || m.guide_h == 0 { return m.guide_mid.to_f64() }
+    let gw = m.guide_w.to_f64()
+    let gh = m.guide_h.to_f64()
+    let x = spektra.calib.libm.clamp(u * gw - 0.5, 0.0, spektra.calib.libm.fmax(gw - 1.0, 0.0))
+    let y = spektra.calib.libm.clamp(v * gh - 0.5, 0.0, spektra.calib.libm.fmax(gh - 1.0, 0.0))
+    let x0 = if x == x { std.f64.floor(x).to_u64() } else { 0u64 }
+    let y0 = if y == y { std.f64.floor(y).to_u64() } else { 0u64 }
+    let x1 = std.num.min(x0 + 1, m.guide_w - 1)
+    let y1 = std.num.min(y0 + 1, m.guide_h - 1)
+    let fx = x - x0.to_f64()
+    let fy = y - y0.to_f64()
+    let w = m.guide_w
+    let g00 = m.guide[y0 * w + x0].to_f64()
+    let g10 = m.guide[y0 * w + x1].to_f64()
+    let g01 = m.guide[y1 * w + x0].to_f64()
+    let g11 = m.guide[y1 * w + x1].to_f64()
+    let top = g00 * (1.0 - fx) + g10 * fx
+    let bot = g01 * (1.0 - fx) + g11 * fx
+    top * (1.0 - fy) + bot * fy
+}
+
+priv struct Sample {
+    /// Orders like `f64::total_cmp`.
+    key: u64
+    v: f64
+    w: f64
+}
+
+priv fn total_key(v: f64) -> u64 {
+    let b = v.to_bits()
+    if (b >> 63) != 0 { b ^ 0xffff_ffff_ffff_ffff } else { b | 0x8000_0000_0000_0000 }
+}
+
+priv fn exp2_clamped(v: f64) -> f64 needs { spektra.Libm } {
+    spektra.Libm.exp2(spektra.calib.libm.clamp(v, -12.0, 14.0))
+}
+
+priv fn trimmed_linear_stops(mut samples: Vec<Sample>) -> f64 needs { spektra.Libm } {
+    if samples.len() == 0 { return 0.0 }
+    samples.sort_by { a, b => a.key.cmp(b.key) }
+    let total = 0.0
+    for i in 0..samples.len() { total += samples[i].w }
+    if total <= 0.0 { return 0.0 }
+    let lo = total * 0.05
+    let hi = total * 0.95
+    let acc = 0.0
+    let sum = 0.0
+    let kept = 0.0
+    for i in 0..samples.len() {
+        let v = samples[i].v
+        let next = acc + samples[i].w
+        let start = spektra.calib.libm.fmax(acc, lo)
+        let end = spektra.calib.libm.fmin(next, hi)
+        if end > start {
+            let take = end - start
+            sum += exp2_clamped(v) * take
+            kept += take
+        }
+        acc = next
+    }
+    if kept > 0.0 { spektra.Libm.log2(spektra.calib.libm.fmax(sum / kept, 1e-12)) } else { 0.0 }
+}
+
+/// The zero-mean colour cast of the near-neutral midtones.
+priv fn color_cast(stops: [f32], luma: [f64], mid: f64) -> [f64; 3] needs { spektra.Libm } {
+    let n = luma.len()
+    let est: [f64; 3] = [0.0, 0.0, 0.0]
+    if n == 0 { return est }
+    for iter in 0..2 {
+        let sum: [f64; 3] = [0.0, 0.0, 0.0]
+        let total = 0.0
+        let valid: u64 = 0
+        let sigma = if iter == 0 { 0.85 } else { 0.45 }
+        for i in 0..std.num.min(stops.len() / 3, n) {
+            let y = luma[i]
+            if std.f64.is_nan(y) || std.f64.abs(y - mid) > 2.8 { continue }
+            let r = stops[3 * i].to_f64()
+            let g = stops[3 * i + 1].to_f64()
+            let b = stops[3 * i + 2].to_f64()
+            if !(spektra.calib.libm.is_finite(r) && spektra.calib.libm.is_finite(g) && spektra.calib.libm.is_finite(b)) { continue }
+            valid += 1
+            let mean = (r + g + b) / 3.0
+            let d: [f64; 3] = [r - mean, g - mean, b - mean]
+            let res: [f64; 3] = [d[0] - est[0], d[1] - est[1], d[2] - est[2]]
+            let chroma = std.f64.sqrt(res[0] * res[0] + res[1] * res[1] + res[2] * res[2])
+            let rg = res[0] - res[1]
+            let by = res[2] - 0.5 * (res[0] + res[1])
+            let hue = spektra.Libm.atan2(by, rg) * (180.0 / spektra.calib.libm.PI)
+            let foliage = hue >= -170.0 && hue <= -55.0 && chroma > 0.14
+            let sky = hue >= 65.0 && hue <= 165.0 && chroma > 0.22
+            if foliage || sky { continue }
+            let qc = chroma / sigma
+            let w_chroma = 1.0 / (1.0 + qc * qc)
+            let ql = (y - mid) / 1.8
+            let w_luma = 1.0 / (1.0 + ql * ql)
+            let w = w_chroma * w_luma
+            sum[0] += d[0] * w
+            sum[1] += d[1] * w
+            sum[2] += d[2] * w
+            total += w
+        }
+        if valid == 0 || total < 0.10 * valid.to_f64() * 0.25 { return [0.0, 0.0, 0.0] }
+        let next: [f64; 3] = [sum[0] / total, sum[1] / total, sum[2] / total]
+        let m = (next[0] + next[1] + next[2]) / 3.0
+        for c in 0..3 { next[c] = spektra.calib.libm.clamp(next[c] - m, -1.2, 1.2) }
+        est = next
+    }
+    est
+}
+
+priv struct Plane {
+    w: u64
+    h: u64
+    data: Vec<f64>
+}
+
+/// A box average down to a long edge of 192.
+priv fn downsample(luma: [f64], w: u64, h: u64) -> Plane {
+    let long = std.num.max(w, h)
+    if long <= 192 { return Plane { w, h, data: luma.to_vec() } }
+    let scale = 192.0 / long.to_f64()
+    let dw = std.num.max(std.f64.round(w.to_f64() * scale).to_u64(), 1)
+    let dh = std.num.max(std.f64.round(h.to_f64() * scale).to_u64(), 1)
+    let out: Vec<f64> = Vec.filled(dw * dh, 0.0)
+    for y in 0..dh {
+        let y0 = (y * h) / dh
+        let y1 = std.num.min(std.num.max(((y + 1) * h) / dh, y0 + 1), h)
+        for x in 0..dw {
+            let x0 = (x * w) / dw
+            let x1 = std.num.min(std.num.max(((x + 1) * w) / dw, x0 + 1), w)
+            let sum = 0.0
+            let cnt: u64 = 0
+            for sy in y0..y1 {
+                let row = sy * w
+                for sx in x0..x1 {
+                    sum += luma[row + sx]
+                    cnt += 1
+                }
+            }
+            out[y * dw + x] = if cnt > 0 { sum / cnt.to_f64() } else { 0.0 }
+        }
+    }
+    Plane { w: dw, h: dh, data: out }
+}
+
+/// A separable Gaussian with clamped edges.
+priv fn blur(mut p: Plane, sigma: f64) needs { spektra.Libm } {
+    let radius = spektra.calib.libm.fmax(std.f64.ceil(sigma * 3.0), 1.0).to_u64()
+    let kernel: Vec<f64> = []
+    let inv = 1.0 / (2.0 * sigma * sigma)
+    let total = 0.0
+    for n in 0..2 * radius + 1 {
+        let a = if n >= radius { n - radius } else { radius - n }
+        let v = spektra.Libm.exp(if a == 0 { 0.0 } else { -((a * a).to_f64()) } * inv)
+        kernel.push(v)
+        total += v
+    }
+    for i in 0..kernel.len() { kernel[i] /= total }
+    let w = p.w
+    let h = p.h
+    let tmp: Vec<f64> = Vec.filled(w * h, 0.0)
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let acc = 0.0
+            for ki in 0..kernel.len() {
+                let at = x + ki
+                let sx = if at < radius { 0u64 } else { std.num.min(at - radius, w - 1) }
+                acc += p.data[row + sx] * kernel[ki]
+            }
+            tmp[row + x] = acc
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let acc = 0.0
+            for ki in 0..kernel.len() {
+                let at = y + ki
+                let sy = if at < radius { 0u64 } else { std.num.min(at - radius, h - 1) }
+                acc += tmp[sy * w + x] * kernel[ki]
+            }
+            p.data[y * w + x] = acc
+        }
+    }
+}
+
+/// `LabMeter::from_stops_image`. Pixels that aren't finite are no part of the
+/// picture.
+pub fn from_stops(stops: spektra.Image, is_bw: bool) -> Meter needs { spektra.Cpu } {
+    let w = stops.w
+    let h = stops.h
+    if w == 0 || h == 0 { return Meter.identity() }
+    let px: [f32] = stops.data
+
+    let luma: Vec<f64> = Vec.filled(w * h, 0.0)
+    for i in 0..w * h {
+        let r = px[3 * i].to_f64()
+        let g = px[3 * i + 1].to_f64()
+        let b = px[3 * i + 2].to_f64()
+        if spektra.calib.libm.is_finite(r) && spektra.calib.libm.is_finite(g) && spektra.calib.libm.is_finite(b) {
+            let y = 0.2126 * exp2_clamped(r) + 0.7152 * exp2_clamped(g) + 0.0722 * exp2_clamped(b)
+            luma[i] = spektra.Libm.log2(spektra.calib.libm.fmax(y, 1e-12))
+        } else {
+            luma[i] = std.f64.NAN
+        }
+    }
+
+    let max_dim = std.num.max(w, h).to_f64()
+    let inv = 1.0 / (2.0 * 0.30 * 0.30)
+    let samples: Vec<Sample> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let ny = ((y.to_f64() + 0.5) / h.to_f64() - 0.5) * (h.to_f64() / max_dim)
+        let ny2 = ny * ny
+        for x in 0..w {
+            let v = luma[y * w + x]
+            if std.f64.is_nan(v) { continue }
+            let nx = ((x.to_f64() + 0.5) / w.to_f64() - 0.5) * (w.to_f64() / max_dim)
+            let weight = 0.40 + (1.0 - 0.40) * spektra.Libm.exp(-(nx * nx + ny2) * inv)
+            samples.push(Sample { key: total_key(v), v, w: weight })
+        }
+    }
+    let density = spektra.calib.libm.clamp(trimmed_linear_stops(mut samples), -5.0, 5.0)
+    let color: [f64; 3] = if is_bw { [0.0, 0.0, 0.0] } else { color_cast(px, luma, density) }
+
+    for i in 0..w * h {
+        if std.f64.is_nan(luma[i]) { luma[i] = density }
+    }
+    let small = downsample(luma, w, h)
+    let sigma = spektra.calib.libm.fmax(std.num.min(small.w, small.h).to_f64() * 0.08, 1.0)
+    blur(mut small, sigma)
+    let guide: Vec<f32> = Vec.with_capacity(small.data.len())
+    for i in 0..small.data.len() { guide.push(small.data[i].to_f32()) }
+    Meter { density_stops: density, color_stops: color, guide_w: small.w, guide_h: small.h, guide, guide_mid: density.to_f32() }
+}
