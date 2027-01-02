@@ -9,6 +9,11 @@ model_aliases = [
   ["Hasselblad X2D 100C", "X2D 100C"],
   ["Hasselblad CFV 100C", "CFV 100C"],
   ["CFV 100C/907X", "CFV 100C"],
+  ["X2D II 100C", "X2D II 100C"],
+  ["Hasselblad X2D II 100C", "X2D II 100C"],
+  ["Hasselblad X2D 100C II", "X2D II 100C"],
+  ["907X & CFV 100C", "CFV 100C"],
+  ["Hasselblad 907X & CFV 100C", "CFV 100C"],
 ]
 
 [cameras.color_matrix]

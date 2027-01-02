@@ -1028,4 +1028,179 @@ mod tests {
             "unsupported image format: .jpg (supported: tiff, png, raw)"
         );
     }
+
+    mod hasselblad_3fr {
+        use super::*;
+        use rawler::formats::tiff::Value;
+        use rawler::imgop::xyz::Illuminant;
+        use rawler::rawsource::RawSource;
+
+        struct TiffBuilder {
+            buf: Vec<u8>,
+        }
+
+        impl TiffBuilder {
+            fn new() -> Self {
+                let mut buf = Vec::new();
+                buf.extend_from_slice(b"II");
+                buf.extend_from_slice(&42u16.to_le_bytes());
+                buf.extend_from_slice(&8u32.to_le_bytes());
+                Self { buf }
+            }
+
+            fn append(&mut self, data: &[u8]) -> u32 {
+                if self.buf.len() % 2 == 1 {
+                    self.buf.push(0);
+                }
+                let off = self.buf.len() as u32;
+                self.buf.extend_from_slice(data);
+                off
+            }
+
+            fn write_ifd(&mut self, mut entries: Vec<(u16, u16, u32, [u8; 4])>) -> u32 {
+                entries.sort_by_key(|e| e.0);
+                if self.buf.len() % 2 == 1 {
+                    self.buf.push(0);
+                }
+                let off = self.buf.len() as u32;
+                self.buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+                for (tag, typ, count, val) in entries {
+                    self.buf.extend_from_slice(&tag.to_le_bytes());
+                    self.buf.extend_from_slice(&typ.to_le_bytes());
+                    self.buf.extend_from_slice(&count.to_le_bytes());
+                    self.buf.extend_from_slice(&val);
+                }
+                self.buf.extend_from_slice(&0u32.to_le_bytes());
+                off
+            }
+
+            fn patch_ifd0(&mut self, off: u32) {
+                self.buf[4..8].copy_from_slice(&off.to_le_bytes());
+            }
+        }
+
+        fn build_synthetic_3fr(include_wb: bool, four_channel_black: bool, orientation: u16) -> Vec<u8> {
+            let mut tb = TiffBuilder::new();
+            let make_off = tb.append(b"Hasselblad\0");
+            let model_off = tb.append(b"Hasselblad X1D\0");
+            // Embedded ColorMatrix1 distinct from x1d.toml's [0.5002, -0.0878, ...].
+            let cm1: [(i32, i32); 9] = [
+                (4932, 10000), (-835, 10000), (141, 10000),
+                (-4878, 10000), (11868, 10000), (3437, 10000),
+                (-1138, 10000), (1961, 10000), (7067, 10000),
+            ];
+            let mut cm1_bytes = Vec::new();
+            for (n, d) in cm1 {
+                cm1_bytes.extend_from_slice(&n.to_le_bytes());
+                cm1_bytes.extend_from_slice(&d.to_le_bytes());
+            }
+            let cm1_off = tb.append(&cm1_bytes);
+            let wb_bytes: Vec<u8> = [(4645u32, 10000u32), (10000, 10000), (6173, 10000)]
+                .iter()
+                .flat_map(|(n, d)| [n.to_le_bytes(), d.to_le_bytes()].concat())
+                .collect();
+            let wb_off = tb.append(&wb_bytes);
+
+            // 8x6 RGB8 uncompressed preview in IFD0.
+            let preview_bytes = vec![128u8; 8 * 6 * 3];
+            let preview_off = tb.append(&preview_bytes);
+            let bps_off = tb.append(&[8, 0, 8, 0, 8, 0]);
+
+            // Sensor raw data: 120x120 u16 (exceeds x1d.toml active_area [46, 96, 58, 0] -> wait, use 200x200).
+            let (raw_w, raw_h) = (200u32, 200u32);
+            let mut raw_bytes = Vec::with_capacity((raw_w * raw_h * 2) as usize);
+            for y in 0..raw_h {
+                for x in 0..raw_w {
+                    let val: u16 = 256 + (((x * 13 + y * 7) % 4096) as u16);
+                    raw_bytes.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+            let raw_off = tb.append(&raw_bytes);
+
+            let (bl_count, bl_bytes) = if four_channel_black {
+                let mut b = Vec::new();
+                for n in [256u32, 257, 258, 259] {
+                    b.extend_from_slice(&n.to_le_bytes());
+                    b.extend_from_slice(&1u32.to_le_bytes());
+                }
+                (4u32, b)
+            } else {
+                let mut b = Vec::new();
+                b.extend_from_slice(&256u32.to_le_bytes());
+                b.extend_from_slice(&1u32.to_le_bytes());
+                (1u32, b)
+            };
+            let bl_off = tb.append(&bl_bytes);
+            let crop_origin_off = tb.append(&[50u32.to_le_bytes(), 100u32.to_le_bytes()].concat());
+            let crop_size_off = tb.append(&[64u32.to_le_bytes(), 48u32.to_le_bytes()].concat());
+
+            let sub_ifd = tb.write_ifd(vec![
+                (254, 4, 1, 0u32.to_le_bytes()),
+                (256, 4, 1, raw_w.to_le_bytes()),
+                (257, 4, 1, raw_h.to_le_bytes()),
+                (258, 3, 1, [16, 0, 0, 0]),
+                (259, 3, 1, [1, 0, 0, 0]),
+                (262, 3, 1, [32803u16 as u8, (32803u16 >> 8) as u8, 0, 0]),
+                (273, 4, 1, raw_off.to_le_bytes()),
+                (277, 3, 1, [1, 0, 0, 0]),
+                (279, 4, 1, ((raw_w * raw_h * 2) as u32).to_le_bytes()),
+                (50714, 5, bl_count, bl_off.to_le_bytes()),
+                (50717, 4, 1, 65535u32.to_le_bytes()),
+                (50719, 4, 2, crop_origin_off.to_le_bytes()),
+                (50720, 4, 2, crop_size_off.to_le_bytes()),
+            ]);
+
+            let mut ifd0_entries = vec![
+                (254, 4, 1, 1u32.to_le_bytes()),
+                (256, 3, 1, [8, 0, 0, 0]),
+                (257, 3, 1, [6, 0, 0, 0]),
+                (258, 3, 3, bps_off.to_le_bytes()),
+                (259, 3, 1, [1, 0, 0, 0]),
+                (262, 3, 1, [2, 0, 0, 0]),
+                (271, 2, 11, make_off.to_le_bytes()),
+                (272, 2, 15, model_off.to_le_bytes()),
+                (273, 4, 1, preview_off.to_le_bytes()),
+                (274, 3, 1, [orientation as u8, 0, 0, 0]),
+                (277, 3, 1, [3, 0, 0, 0]),
+                (279, 4, 1, (preview_bytes.len() as u32).to_le_bytes()),
+                (330, 4, 1, sub_ifd.to_le_bytes()),
+                (50721, 10, 9, cm1_off.to_le_bytes()),
+            ];
+            if include_wb {
+                ifd0_entries.push((50728, 5, 3, wb_off.to_le_bytes()));
+            }
+            let ifd0 = tb.write_ifd(ifd0_entries);
+            tb.patch_ifd0(ifd0);
+            tb.buf
+        }
+
+        #[test]
+        fn decodes_3fr_with_embedded_matrix_rational_black_crop_and_preview() {
+            let bytes = build_synthetic_3fr(true, true, 8);
+            let src = RawSource::new_from_slice(&bytes);
+            let raw = rawler::decode(&src, &rawler::decoders::RawDecodeParams::default()).expect("3FR decode");
+            assert_eq!((raw.width, raw.height), (200, 200));
+            assert_eq!(raw.blacklevel.as_vec(), vec![256.0, 257.0, 258.0, 259.0]);
+            let crop = raw.crop_area.expect("crop area");
+            assert_eq!((crop.p.x, crop.p.y, crop.d.w, crop.d.h), (50, 100, 64, 48));
+            let d65 = raw.color_matrix.get(&Illuminant::D65).expect("embedded D65 matrix");
+            assert!((d65[0] - 0.4932).abs() < 1e-4, "expected embedded matrix, got {:?}", d65);
+            assert!(raw.dng_tags.contains_key(&50721));
+            assert!(matches!(raw.dng_tags.get(&50728), Some(Value::Rational(_))));
+            assert_eq!(raw_exif_orientation(&src, &Default::default()), 8);
+
+            let dec = rawler::get_decoder(&src).expect("decoder");
+            let preview = dec.preview_image(&src, &Default::default()).expect("preview ok").expect("preview some");
+            assert_eq!((preview.width(), preview.height()), (8, 6));
+        }
+
+        #[test]
+        fn missing_as_shot_neutral_does_not_panic() {
+            let bytes = build_synthetic_3fr(false, false, 1);
+            let src = RawSource::new_from_slice(&bytes);
+            let raw = rawler::decode(&src, &rawler::decoders::RawDecodeParams::default()).expect("3FR decode without WB");
+            assert!(raw.wb_coeffs.iter().all(|v| v.is_nan()));
+            assert_eq!(raw.blacklevel.as_vec(), vec![256.0]);
+        }
+    }
 }

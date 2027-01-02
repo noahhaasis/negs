@@ -8,6 +8,7 @@ use crate::decompressors::packed::decompress_16le;
 use crate::exif::Exif;
 use crate::formats::tiff::reader::TiffReader;
 use crate::formats::tiff::{Entry, GenericTiffReader, Rational, Value};
+use crate::imgop::xyz::{FlatColorMatrix, Illuminant};
 use crate::imgop::{Dim2, Rect};
 use crate::lens::{LensDescription, LensResolver};
 use crate::pixarray::PixU16;
@@ -58,9 +59,18 @@ impl<'a> Decoder for TfrDecoder<'a> {
       .get_entry(TiffCommonTag::WhiteLevel)
       .map(|tag| WhiteLevel::new(vec![tag.force_u16(0) as u32]));
 
-    let blacklevel = raw
-      .get_entry(TiffCommonTag::BlackLevels)
-      .map(|tag| BlackLevel::new(&[tag.force_u16(0)], 1, 1, 1));
+    let blacklevel = raw.get_entry(TiffCommonTag::BlackLevels).and_then(|tag| {
+      let count = tag.count();
+      if count >= 4 {
+        let vals = [tag.force_f32(0), tag.force_f32(1), tag.force_f32(2), tag.force_f32(3)];
+        vals.iter().all(|v| v.is_finite()).then(|| BlackLevel::new(&vals, 2, 2, 1))
+      } else if count >= 1 {
+        let v = tag.force_f32(0);
+        v.is_finite().then(|| BlackLevel::new(&[v], 1, 1, 1))
+      } else {
+        None
+      }
+    });
 
     let width = fetch_tiff_tag!(raw, TiffCommonTag::ImageWidth).force_usize(0);
     let height = fetch_tiff_tag!(raw, TiffCommonTag::ImageLength).force_usize(0);
@@ -68,10 +78,11 @@ impl<'a> Decoder for TfrDecoder<'a> {
 
     let src = file.subview_until_eof(offset as u64)?;
 
-    let image = if self.camera.find_hint("uncompressed") {
-      decompress_16le(src, width, height, dummy)?
-    } else {
-      self.decode_compressed(src, width, height, dummy)?
+    let image = match raw.get_entry(TiffCommonTag::Compression).map(|t| t.force_usize(0)) {
+      Some(1) => decompress_16le(src, width, height, dummy)?,
+      Some(_) => self.decode_compressed(src, width, height, dummy)?,
+      None if self.camera.find_hint("uncompressed") => decompress_16le(src, width, height, dummy)?,
+      None => self.decode_compressed(src, width, height, dummy)?,
     };
 
     let crop = Rect::from_tiff(raw).or_else(|| self.camera.crop_area.map(|area| Rect::new_with_borders(Dim2::new(width, height), &area)));
@@ -83,6 +94,47 @@ impl<'a> Decoder for TfrDecoder<'a> {
     let mut img = RawImage::new(self.camera.clone(), image, cpp, self.get_wb()?, photometric, blacklevel, whitelevel, dummy);
 
     img.crop_area = crop;
+
+    // Preserve embedded DNG/TIFF calibration tags (root IFD, falling back to raw SubIFD).
+    let root = self.tiff.root_ifd();
+    let get_tag = |tag: DngTag| root.get_entry(tag).or_else(|| raw.get_entry(tag));
+    for tag in [
+      DngTag::ColorMatrix1,
+      DngTag::ColorMatrix2,
+      DngTag::CalibrationIlluminant1,
+      DngTag::CalibrationIlluminant2,
+      DngTag::CameraCalibration1,
+      DngTag::CameraCalibration2,
+      DngTag::ForwardMatrix1,
+      DngTag::ForwardMatrix2,
+      DngTag::AnalogBalance,
+      DngTag::AsShotNeutral,
+      DngTag::BaselineExposure,
+    ] {
+      if let Some(entry) = get_tag(tag) {
+        img.add_dng_tag(tag, entry.value.clone());
+      }
+    }
+
+    // Prefer per-file embedded ColorMatrix1/2 over the generic camera TOML matrix
+    // when valid (9 or 12 finite, non-all-zero entries).
+    let mut apply_embedded_matrix = |cal_tag: DngTag, mat_tag: DngTag| {
+      if let Some(entry) = get_tag(mat_tag) {
+        let count = entry.count() as usize;
+        if count == 9 || count == 12 {
+          let matrix: FlatColorMatrix = (0..count).map(|i| entry.force_f32(i)).collect();
+          if matrix.iter().all(|v| v.is_finite()) && matrix.iter().any(|&v| v != 0.0) {
+            let illuminant = get_tag(cal_tag)
+              .and_then(|e| Illuminant::try_from(e.force_u16(0)).ok())
+              .filter(|&ill| ill != Illuminant::Unknown)
+              .unwrap_or(Illuminant::D65);
+            img.color_matrix.insert(illuminant, matrix);
+          }
+        }
+      }
+    };
+    apply_embedded_matrix(DngTag::CalibrationIlluminant1, DngTag::ColorMatrix1);
+    apply_embedded_matrix(DngTag::CalibrationIlluminant2, DngTag::ColorMatrix2);
 
     Ok(img)
   }
@@ -163,9 +215,16 @@ impl<'a> TfrDecoder<'a> {
   }
 
   fn get_wb(&self) -> Result<[f32; 4]> {
-    let levels = fetch_tiff_tag!(self.tiff, TiffCommonTag::AsShotNeutral);
-    assert_eq!(levels.count(), 3);
-    Ok([1.0 / levels.force_f32(0), 1.0 / levels.force_f32(1), 1.0 / levels.force_f32(2), f32::NAN])
+    let Some(levels) = self.tiff.get_entry(TiffCommonTag::AsShotNeutral) else {
+      return Ok([f32::NAN; 4]);
+    };
+    if levels.count() >= 3 {
+      let (r, g, b) = (levels.force_f32(0), levels.force_f32(1), levels.force_f32(2));
+      if [r, g, b].iter().all(|v| v.is_finite() && *v > 0.0) {
+        return Ok([1.0 / r, 1.0 / g, 1.0 / b, f32::NAN]);
+      }
+    }
+    Ok([f32::NAN; 4])
   }
 
   fn decode_compressed(&self, src: &[u8], width: usize, height: usize, dummy: bool) -> Result<PixU16> {

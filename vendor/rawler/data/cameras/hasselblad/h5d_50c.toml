@@ -8,5 +8,12 @@ color_pattern = "RGGB"
 active_area = [0, 0, 0, 0]
 crop_area = [4, 4, 4, 4]
 
+model_aliases = [
+  ["Hasselblad H6D-50c", "H6D-50c"],
+  ["H6D-50c", "H6D-50c"],
+  ["Hasselblad CFV-50c", "CFV-50c"],
+  ["CFV-50c", "CFV-50c"],
+]
+
 [cameras.color_matrix]
 D65 = [0.5002, -0.0878, 0.0111, -0.4856, 1.1929, 0.3338, -0.1183, 0.2041, 0.7022]
