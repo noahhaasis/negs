@@ -429,6 +429,16 @@ pub fn paint_caption(p: &mut Painter, canvas: Rect, print: Rect, portrait: bool,
     paint_caption_with_margin(p, canvas, print, portrait, MARGIN, words, ink);
 }
 
+/// While cropping, a waiting tool's prompt in the caption's place, in
+/// `accent` as Prep's is: the dial is under the print, where Prep's goes.
+pub fn paint_crop_prompt(p: &mut Painter, canvas: Rect, print: Rect, portrait: bool, prompt: &str, ink: &SheetInk) {
+    let (left, right, _) = caption_span_with_margin(canvas, print, portrait, MARGIN);
+    let m = p.measure(prompt, &KIND);
+    let baseline = print.y - 10.0 - (m.height - m.baseline);
+    let x = if portrait { (print.mid_x() - m.width / 2.0).clamp(left, (right - m.width).max(left)) } else { left };
+    p.word(prompt, KIND, hex(ink.accent), x, baseline);
+}
+
 /// The pencil under a name whose tray is open (`StockName`'s underline);
 /// Light table's highlighter, lifted behind the name's foot (`L3`).
 pub fn open_mark(p: &mut Painter, x: f64, foot: f64, width: f64, ink: &SheetInk) {

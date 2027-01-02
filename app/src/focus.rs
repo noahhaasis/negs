@@ -73,6 +73,8 @@ pub enum Stop {
     CropOrient(u8),
     /// Crop: the Angle slider.
     CropAngle,
+    /// Crop: Straighten by line.
+    CropRuler,
     /// Crop: Flip left to right.
     CropFlip,
     /// Retouch: one of its controls (`retouch_view::SIZE`, …).
@@ -225,6 +227,7 @@ fn stop_id(stop: Stop) -> usize {
         Stop::CropSaved => (20, 0, 0),
         Stop::CropSaveRatio => (21, 0, 0),
         Stop::CropEdit(i) => (22, 0, usize::from(i)),
+        Stop::CropRuler => (23, 0, 0),
     };
     (a << 16) | (b << 5) | kind
 }
@@ -368,7 +371,7 @@ fn reveal_in_app(app: &NegsApp, stop: Stop) {
     match stop {
         Stop::Row(_) | Stop::Part(..) | Stop::Retouch(_) => reveal(&app.inspector.scroll_handle, b),
         Stop::Preset(_) => reveal(&app.presets.scroll, b),
-        Stop::CropAspect(_) | Stop::CropRatio(_) | Stop::CropSaved | Stop::CropSaveRatio | Stop::CropEdit(_) | Stop::CropOrient(_) | Stop::CropAngle | Stop::CropFlip => {
+        Stop::CropAspect(_) | Stop::CropRatio(_) | Stop::CropSaved | Stop::CropSaveRatio | Stop::CropEdit(_) | Stop::CropOrient(_) | Stop::CropAngle | Stop::CropRuler | Stop::CropFlip => {
             reveal(&app.crop_panel.scroll, b)
         }
         _ => {}
@@ -621,6 +624,7 @@ fn activate(app: &mut NegsApp, stop: Stop, window: &mut Window, cx: &mut Context
         | Stop::CropEdit(_)
         | Stop::CropOrient(_)
         | Stop::CropAngle
+        | Stop::CropRuler
         | Stop::CropFlip => crate::crop_view::activate(app, stop, window, cx),
         Stop::Retouch(part) => crate::retouch_view::activate(app, part, window, cx),
         Stop::SettingsTab(_) | Stop::Setting(..) | Stop::Welcome(_) => {}
@@ -708,6 +712,9 @@ mod tests {
             Stop::CropAspect(1),
             Stop::CropSaved,
             Stop::CropEdit(1),
+            Stop::CropAngle,
+            Stop::CropRuler,
+            Stop::CropFlip,
             Stop::Swatch(1),
         ];
         let ids: std::collections::HashSet<usize> = stops.iter().map(|s| stop_id(*s)).collect();

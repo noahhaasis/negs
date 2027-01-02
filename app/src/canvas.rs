@@ -2582,7 +2582,7 @@ fn mouse_down(this: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, c
         }
         let canvas = rect_of(this.canvas.last_canvas_bounds);
         if let Some(session) = this.model.crop_session.as_mut()
-            && let Some(drag) = crop_view::press(canvas, session, p, event.click_count >= 2)
+            && let Some(drag) = crop_view::press(canvas, session, p, event.click_count >= 2, event.modifiers.secondary(cx))
         {
             this.canvas.crop_drag = drag;
             this.model.crop_changed();
@@ -2676,7 +2676,7 @@ fn hover(this: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<NegsApp>) 
     let hot = print::hit(&this.canvas.targets, p);
     let over = this.canvas.print_rect.is_some_and(|r| r.contains(p));
     let crop_hover = match (&this.model.crop_session, this.canvas.crop_drag) {
-        (Some(session), None) => crop_view::target_at(rect_of(this.canvas.last_canvas_bounds), session, p),
+        (Some(session), None) => crop_view::target_at(rect_of(this.canvas.last_canvas_bounds), session, p, event.modifiers.secondary(cx)),
         _ => this.canvas.crop_hover,
     };
     if (hot, over, crop_hover) != (this.canvas.hot, this.canvas.over_print, this.canvas.crop_hover) {
