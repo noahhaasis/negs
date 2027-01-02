@@ -228,3 +228,5 @@ scripts/parity/        Python ↔ Rust comparison harness (spektra_compare.py, e
 docs/upstream-sync.md  verified Python references, parity results, porting backlog
 ```
 
+External RAW developer plugins are documented in [developer-plugins.md](developer-plugins.md).
+

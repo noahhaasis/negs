@@ -8,7 +8,6 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::ensure;
 use serde_json::{Value, json};
 
 use crate::engine::{self, ExportHandle};
@@ -293,6 +292,9 @@ impl Model {
                 return;
             }
         };
+        if command_name == "reload_catalog" {
+            client.clear_catalog_cache();
+        }
         self.plugins.set_catalog_loading(plugin_id, true);
         let id = plugin_id.to_string();
         client.request(json!({"command": command_name}), Duration::from_secs(60), move |result| {
@@ -306,6 +308,7 @@ impl Model {
                         // The same profile id can now refer to different pixels.
                         model.invalidate_external_preview_cache();
                         model.invalidate_external_thumbnails();
+                        model.compare.stop_external_pool();
                         model.refresh_compared_plugin(&id);
                     }
                     if model.take_pending_plugin(&id) {
@@ -610,14 +613,12 @@ impl Model {
             }
         };
 
-        let buffer = client.directory().join("preview.rgba");
         let mut command = json!({
             "command": "render",
             "input": source,
             "source_generation": generation,
             "profile": key.profile,
             "params": key.params,
-            "output_path": buffer,
             "max_long_side": key.max_long_side,
             "quality": key.quality,
             "bit_depth": 8,
@@ -636,16 +637,12 @@ impl Model {
         let wanted = move || current.load(std::sync::atomic::Ordering::Relaxed) == generation;
 
         std::thread::spawn(move || {
-            client.request_while(command, Duration::from_secs(10 * 60), wanted, move |result| {
-                let rendered = result.and_then(|(id, mut result)| {
+            client.request_frame_while(command, Duration::from_secs(10 * 60), wanted, move |result| {
+                let rendered = result.and_then(|(id, mut result, raw)| {
                     let w = json::number(&result["width"]) as u32;
                     let h = json::number(&result["height"]) as u32;
-                    ensure!(
-                        w > 0 && h > 0 && w <= crate::picture::MAX_PREVIEW && h <= crate::picture::MAX_PREVIEW,
-                        "Invalid plugin preview dimensions"
-                    );
-                    let pixels = std::fs::read(&buffer)?;
-                    ensure!(pixels.len() == w as usize * h as usize * 4, "Invalid plugin preview buffer");
+                    let channels = result["channels"].as_u64().unwrap_or(3) as usize;
+                    let pixels = plugin::decode_rgba8(raw, w, h, channels)?;
 
                     // Fill in standard result fields expected by `Model::present`.
                     let src_w = json::number(&result["source_width"]).max(w as f64);

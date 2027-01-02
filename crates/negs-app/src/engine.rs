@@ -121,6 +121,8 @@ impl ScratchSpace {
     }
 
     pub fn in_root(root: &Path) -> Result<Self> {
+        static CREATE_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::fs::create_dir_all(root).context("Could not create temporary files")?;
         Self::sweep(root);
         let id = unique_id();
@@ -626,6 +628,16 @@ pub struct ExportHandle {
 }
 
 impl ExportHandle {
+    pub(crate) fn set_pid(&self, pid: Option<u32>) {
+        let mut slot = self.child.lock().unwrap();
+        *slot = pid;
+        if self.cancelled.load(Ordering::Relaxed)
+            && let Some(pid) = pid
+        {
+            kill_pid(pid);
+        }
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
         if let Some(pid) = *self.child.lock().unwrap() {

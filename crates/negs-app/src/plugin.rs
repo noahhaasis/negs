@@ -2,14 +2,15 @@
 //!
 //! A plugin is an external executable (discovered via `plugin.json` under the
 //! user's `plugins/` folder or `NEGS_PLUGINS_DIR`) that develops camera RAW
-//! files into unturned RGBA8/RGB16 buffers over the same newline-delimited
-//! JSON-lines protocol as `spektrafilm-native`. Negs remains completely
-//! agnostic to any vendor SDK: it renders the inspector from the plugin's
-//! declarative `catalog` response and finishes previews and exports with its
-//! own `spektrafilm-io` crop, vignette, border, resize, EXIF and ICC pipeline.
+//! files into unturned RGB8/RGB16 (or legacy RGBA8) buffers streamed directly
+//! over `stdout` after each newline-delimited JSON reply. Negs remains
+//! completely agnostic to any vendor SDK: it renders the inspector from the
+//! plugin's declarative `catalog` response and finishes previews and exports
+//! with its own `spektrafilm-io` crop, vignette, border, resize, EXIF and ICC
+//! pipeline.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,6 +40,39 @@ use crate::tray_rules::{Entry, Section};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const PLUGIN_STOPPED: &str = "The developer plugin stopped unexpectedly. Try again to restart it.";
+/// Maximum raw pixel payload accepted in a single plugin frame reply (1.5 GiB).
+pub const MAX_FRAME_BYTES: u64 = 256 * 1024 * 1024 * 6;
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(250);
+const STDOUT_BUF_CAPACITY: usize = 256 * 1024;
+
+/// Converts a raw 8-bit plugin frame (`RGB8` or `RGBA8`) into `RGBA8`,
+/// validating dimensions and exact byte count.
+pub(crate) fn decode_rgba8(raw: Vec<u8>, width: u32, height: u32, channels: usize) -> Result<Vec<u8>> {
+    ensure!(
+        width > 0 && height > 0 && width <= crate::picture::MAX_PREVIEW && height <= crate::picture::MAX_PREVIEW,
+        "Invalid plugin preview dimensions"
+    );
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("Invalid plugin preview dimensions"))?;
+    match channels {
+        3 => {
+            let expected = pixels.checked_mul(3).ok_or_else(|| anyhow!("Invalid plugin preview dimensions"))?;
+            ensure!(raw.len() == expected, "Invalid plugin preview buffer (expected {expected}, got {})", raw.len());
+            let mut rgba = Vec::with_capacity(pixels * 4);
+            for rgb in raw.chunks_exact(3) {
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            Ok(rgba)
+        }
+        4 => {
+            let expected = pixels.checked_mul(4).ok_or_else(|| anyhow!("Invalid plugin preview dimensions"))?;
+            ensure!(raw.len() == expected, "Invalid plugin preview buffer (expected {expected}, got {})", raw.len());
+            Ok(raw)
+        }
+        other => bail!("Developer plugin returned unsupported channel count {other}"),
+    }
+}
 
 fn default_protocol() -> u32 {
     PROTOCOL_VERSION
@@ -392,20 +426,27 @@ impl PluginCatalog {
     }
 }
 
-// MARK: Out-of-process JSON-lines worker client (mirrors `EngineClient`)
+// MARK: Out-of-process JSON + binary-frame worker client (mirrors `EngineClient`)
 
 type Reply = Box<dyn FnOnce(Result<(u64, Value)>) + Send>;
+type FrameReply = Box<dyn FnOnce(Result<(u64, Value, Vec<u8>)>) + Send>;
 type Wanted = Box<dyn Fn() -> bool + Send>;
 
 enum Message {
-    Request { command: Value, timeout: Duration, wanted: Option<Wanted>, reply: Reply },
+    Request {
+        command: Value,
+        timeout: Duration,
+        wanted: Option<Wanted>,
+        cancel: Option<ExportHandle>,
+        reply: FrameReply,
+    },
     Stop,
 }
 
 struct Helper {
     child: Child,
-    stdin: ChildStdin,
-    lines: Receiver<String>,
+    stdin: Option<ChildStdin>,
+    replies: Receiver<Result<(Value, Vec<u8>)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -414,14 +455,34 @@ enum Priority {
     Thumbnails,
 }
 
-/// Long-lived JSON-lines client for one external developer plugin process.
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct PidGuard<'a>(Option<&'a ExportHandle>);
+
+impl Drop for PidGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0 {
+            handle.set_pid(None);
+        }
+    }
+}
+
+/// Long-lived binary-framed client for one external developer plugin process.
 pub struct PluginClient {
     pub plugin: InstalledPlugin,
     pub scratch: Arc<ScratchSpace>,
     sender: Sender<Message>,
     child: Arc<Mutex<Option<u32>>>,
+    busy: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
+    catalog_cache: Arc<Mutex<Option<(u64, PluginCatalog)>>>,
 }
 
 impl PluginClient {
@@ -437,14 +498,17 @@ impl PluginClient {
         let scratch = Arc::new(ScratchSpace::new()?);
         let (sender, receiver) = mpsc::channel::<Message>();
         let child = Arc::new(Mutex::new(None));
+        let busy = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
         let epoch = Arc::new(AtomicU64::new(0));
+        let catalog_cache = Arc::new(Mutex::new(None));
         let worker = Worker {
             plugin: plugin.clone(),
             scratch: scratch.clone(),
             helper: None,
             sequence: 0,
             pid: child.clone(),
+            busy: busy.clone(),
             epoch: epoch.clone(),
             priority,
             stopped: stopped.clone(),
@@ -452,11 +516,11 @@ impl PluginClient {
         std::thread::Builder::new()
             .name(format!("plugin-{}", plugin.id()))
             .spawn(move || worker.run(receiver))?;
-        Ok(Self { plugin, scratch, sender, child, stopped, epoch })
+        Ok(Self { plugin, scratch, sender, child, busy, stopped, epoch, catalog_cache })
     }
 
     pub fn request(&self, command: Value, timeout: Duration, reply: impl FnOnce(Result<(u64, Value)>) + Send + 'static) {
-        self.send(command, timeout, None, reply);
+        self.send_json(command, timeout, None, reply);
     }
 
     pub fn request_while(
@@ -466,20 +530,96 @@ impl PluginClient {
         wanted: impl Fn() -> bool + Send + 'static,
         reply: impl FnOnce(Result<(u64, Value)>) + Send + 'static,
     ) {
-        self.send(command, timeout, Some(Box::new(wanted)), reply);
+        self.send_json(command, timeout, Some(Box::new(wanted)), reply);
     }
 
-    /// Blocking convenience call for background export threads and tests.
+    pub fn request_frame(
+        &self,
+        command: Value,
+        timeout: Duration,
+        reply: impl FnOnce(Result<(u64, Value, Vec<u8>)>) + Send + 'static,
+    ) {
+        self.send_frame(command, timeout, None, None, reply);
+    }
+
+    pub fn request_frame_while(
+        &self,
+        command: Value,
+        timeout: Duration,
+        wanted: impl Fn() -> bool + Send + 'static,
+        reply: impl FnOnce(Result<(u64, Value, Vec<u8>)>) + Send + 'static,
+    ) {
+        self.send_frame(command, timeout, Some(Box::new(wanted)), None, reply);
+    }
+
+    /// Blocking JSON-only call for background threads and tests.
     pub fn call(&self, command: Value, timeout: Duration) -> Result<(u64, Value)> {
+        let (id, val, _) = self.call_frame(command, timeout)?;
+        Ok((id, val))
+    }
+
+    /// Blocking frame call returning `(id, result, raw_bytes)`.
+    pub fn call_frame(&self, command: Value, timeout: Duration) -> Result<(u64, Value, Vec<u8>)> {
+        self.call_frame_with_cancel(command, timeout, None)
+    }
+
+    fn call_frame_with_cancel(
+        &self,
+        command: Value,
+        timeout: Duration,
+        cancel: Option<ExportHandle>,
+    ) -> Result<(u64, Value, Vec<u8>)> {
         let (tx, rx) = mpsc::channel();
-        self.request(command, timeout, move |r| {
+        self.send_frame(command, timeout, None, cancel, move |r| {
             let _ = tx.send(r);
         });
         rx.recv().map_err(|_| anyhow!(PLUGIN_STOPPED))?
     }
 
-    fn send(&self, command: Value, timeout: Duration, wanted: Option<Wanted>, reply: impl FnOnce(Result<(u64, Value)>) + Send + 'static) {
-        let message = Message::Request { command, timeout, wanted, reply: Box::new(reply) };
+    /// Returns the validated catalog for the current helper epoch, querying
+    /// `"catalog"` only once per spawned worker process.
+    pub fn validated_catalog(&self) -> Result<PluginCatalog> {
+        self.validated_catalog_with_cancel(None)
+    }
+
+    pub(crate) fn validated_catalog_with_cancel(&self, handle: Option<&ExportHandle>) -> Result<PluginCatalog> {
+        let epoch = self.helper_epoch();
+        if let Some((cached_epoch, catalog)) = self.catalog_cache.lock().unwrap().as_ref()
+            && *cached_epoch == epoch
+        {
+            return Ok(catalog.clone());
+        }
+        let (_, value, _) = self.call_frame_with_cancel(
+            json!({"command": "catalog"}),
+            Duration::from_secs(60),
+            handle.cloned(),
+        )?;
+        let actual_epoch = self.helper_epoch();
+        let catalog = PluginCatalog::parse(self.plugin.id(), value)?;
+        *self.catalog_cache.lock().unwrap() = Some((actual_epoch, catalog.clone()));
+        Ok(catalog)
+    }
+
+    pub(crate) fn clear_catalog_cache(&self) {
+        *self.catalog_cache.lock().unwrap() = None;
+    }
+
+    fn send_json(&self, command: Value, timeout: Duration, wanted: Option<Wanted>, reply: impl FnOnce(Result<(u64, Value)>) + Send + 'static) {
+        let reply: Reply = Box::new(reply);
+        self.send_frame(command, timeout, wanted, None, move |res| {
+            reply(res.map(|(id, val, _)| (id, val)));
+        });
+    }
+
+    fn send_frame(
+        &self,
+        command: Value,
+        timeout: Duration,
+        wanted: Option<Wanted>,
+        cancel: Option<ExportHandle>,
+        reply: impl FnOnce(Result<(u64, Value, Vec<u8>)>) + Send + 'static,
+    ) {
+        let message = Message::Request { command, timeout, wanted, cancel, reply: Box::new(reply) };
         let rejected = {
             // Serialize submission with stop, releasing the PID lock before
             // invoking a callback that may itself call back into the client.
@@ -507,10 +647,65 @@ impl PluginClient {
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
-        if let Some(pid) = *self.child.lock().unwrap() {
+        if self.busy.load(Ordering::SeqCst)
+            && let Some(pid) = *self.child.lock().unwrap()
+        {
             platform::kill_pid(pid);
         }
         let _ = self.sender.send(Message::Stop);
+    }
+}
+
+/// Thread-safe pool of warm plugin worker clients, keyed by plugin id.
+pub struct PluginPool {
+    priority: Priority,
+    clients: Mutex<HashMap<String, Arc<PluginClient>>>,
+}
+
+impl Default for PluginPool {
+    fn default() -> Self {
+        Self::open()
+    }
+}
+
+impl PluginPool {
+    pub fn open() -> Self {
+        Self { priority: Priority::Open, clients: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn thumbnails() -> Self {
+        Self { priority: Priority::Thumbnails, clients: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn client(&self, plugin: &InstalledPlugin) -> Result<Arc<PluginClient>> {
+        let mut map = self.clients.lock().unwrap();
+        if let Some(existing) = map.get(plugin.id())
+            && !existing.stopped.load(Ordering::Relaxed)
+        {
+            return Ok(existing.clone());
+        }
+        let client = Arc::new(PluginClient::start_at(plugin.clone(), self.priority)?);
+        map.insert(plugin.id().to_string(), client.clone());
+        Ok(client)
+    }
+
+    pub fn stop_plugin(&self, id: &str) {
+        if let Some(client) = self.clients.lock().unwrap().remove(id) {
+            client.stop();
+        }
+    }
+
+    pub fn stop_all(&self) {
+        let clients: Vec<_> = self.clients.lock().unwrap().drain().map(|(_, c)| c).collect();
+        for client in clients {
+            client.stop();
+        }
+    }
+}
+
+impl Drop for PluginPool {
+    fn drop(&mut self) {
+        self.stop_all();
     }
 }
 
@@ -520,31 +715,101 @@ struct Worker {
     helper: Option<Helper>,
     sequence: u64,
     pid: Arc<Mutex<Option<u32>>>,
+    busy: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     priority: Priority,
     stopped: Arc<AtomicBool>,
+}
+
+fn read_stdout_packets(stdout: std::process::ChildStdout, sender: Sender<Result<(Value, Vec<u8>)>>) {
+    let mut reader = BufReader::with_capacity(STDOUT_BUF_CAPACITY, stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Err(_) => {
+                let _ = sender.send(Err(anyhow!(PLUGIN_STOPPED)));
+                break;
+            }
+            Ok(_) => {}
+        }
+        let reply: Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = sender.send(Err(anyhow!("The developer plugin sent an invalid response: {error}")));
+                break;
+            }
+        };
+        let has_error = reply["error"].as_str().is_some_and(|e| !e.is_empty());
+        let byte_len = if has_error {
+            0u64
+        } else {
+            match reply.get("result").and_then(|r| r.get("bytes")) {
+                None | Some(Value::Null) => 0u64,
+                Some(v) => match v.as_u64() {
+                    Some(n) => n,
+                    None => {
+                        let _ = sender.send(Err(anyhow!("Developer plugin declared an invalid frame byte length.")));
+                        break;
+                    }
+                },
+            }
+        };
+        if byte_len > MAX_FRAME_BYTES {
+            let _ = sender.send(Err(anyhow!("Developer plugin frame exceeds maximum size ({byte_len} bytes).")));
+            break;
+        }
+        let mut pixels = Vec::new();
+        if byte_len > 0 {
+            let Ok(len) = usize::try_from(byte_len) else {
+                let _ = sender.send(Err(anyhow!("Developer plugin frame exceeds maximum size ({byte_len} bytes).")));
+                break;
+            };
+            if pixels.try_reserve_exact(len).is_err() {
+                let _ = sender.send(Err(anyhow!("Developer plugin frame exceeds available memory ({byte_len} bytes).")));
+                break;
+            }
+            pixels.resize(len, 0);
+            if reader.read_exact(&mut pixels).is_err() {
+                let _ = sender.send(Err(anyhow!(PLUGIN_STOPPED)));
+                break;
+            }
+        }
+        if !reader.buffer().is_empty() {
+            let _ = sender.send(Err(anyhow!("Developer plugin wrote more bytes than declared.")));
+            break;
+        }
+        if sender.send(Ok((reply, pixels))).is_err() {
+            break;
+        }
+    }
 }
 
 impl Worker {
     fn run(mut self, receiver: Receiver<Message>) {
         while let Ok(message) = receiver.recv() {
             match message {
-                Message::Request { command, timeout, wanted, reply } => {
+                Message::Request { command, timeout, wanted, cancel, reply } => {
                     if self.stopped.load(Ordering::Relaxed) {
                         reply(Err(anyhow!(PLUGIN_STOPPED)));
+                        continue;
+                    }
+                    if cancel.as_ref().is_some_and(ExportHandle::cancelled) {
+                        reply(Err(Cancelled.into()));
                         continue;
                     }
                     if wanted.is_some_and(|wanted| !wanted()) {
                         reply(Err(anyhow!(Superseded)));
                         continue;
                     }
-                    let result = self.exchange(command, timeout);
+                    let result = self.exchange(command, timeout, cancel.as_ref());
                     reply(result);
                 }
                 Message::Stop => break,
             }
         }
-        self.close();
+        self.close_gracefully();
         self.scratch.remove();
     }
 
@@ -552,7 +817,7 @@ impl Worker {
         if self.helper.as_mut().is_some_and(|h| matches!(h.child.try_wait(), Ok(None))) {
             return Ok(self.helper.as_mut().unwrap());
         }
-        self.close();
+        self.kill_now();
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -566,6 +831,7 @@ impl Worker {
         cmd.args(&self.plugin.manifest.args)
             .current_dir(&self.plugin.dir)
             .env("NEGS_PLUGIN_DIR", &self.plugin.dir)
+            .env("NEGS_SCRATCH_DIR", &self.scratch.directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(log));
@@ -593,33 +859,59 @@ impl Worker {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
-        let (sender, lines) = mpsc::channel();
+        let (sender, replies) = mpsc::channel();
         let reader_name = format!("plugin-reader-{}", self.plugin.id());
         if let Err(error) = std::thread::Builder::new().name(reader_name).spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
+            read_stdout_packets(stdout, sender);
         }) {
             let _ = child.kill();
             let _ = child.wait();
             *self.pid.lock().unwrap() = None;
             return Err(error.into());
         }
-        Ok(self.helper.insert(Helper { child, stdin, lines }))
+        Ok(self.helper.insert(Helper { child, stdin: Some(stdin), replies }))
     }
 
-    fn close(&mut self) {
+    fn close_gracefully(&mut self) {
         if let Some(mut helper) = self.helper.take() {
+            drop(helper.stdin.take());
+            let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
+            loop {
+                match helper.child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => {
+                        let _ = helper.child.kill();
+                        let _ = helper.child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+        *self.pid.lock().unwrap() = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(mut helper) = self.helper.take() {
+            drop(helper.stdin.take());
             let _ = helper.child.kill();
             let _ = helper.child.wait();
         }
         *self.pid.lock().unwrap() = None;
     }
 
-    fn exchange(&mut self, mut command: Value, timeout: Duration) -> Result<(u64, Value)> {
+    fn exchange(
+        &mut self,
+        mut command: Value,
+        timeout: Duration,
+        cancel: Option<&ExportHandle>,
+    ) -> Result<(u64, Value, Vec<u8>)> {
+        self.busy.store(true, Ordering::SeqCst);
+        let _busy = BusyGuard(self.busy.clone());
+        let _pid_guard = PidGuard(cancel);
+
         self.sequence += 1;
         let id = self.sequence;
         command["id"] = json!(id);
@@ -627,14 +919,21 @@ impl Worker {
         line.push(b'\n');
         let plugin_id = self.plugin.id().to_string();
         let plugin_name = self.plugin.name().to_string();
+        if cancel.is_some_and(ExportHandle::cancelled) {
+            return Err(Cancelled.into());
+        }
         let helper = self.start()?;
+        if let Some(handle) = cancel {
+            handle.set_pid(Some(helper.child.id()));
+        }
         let started = crate::trace::enabled().then(Instant::now);
         crate::trace::event("plugin_send", || json!({"plugin": plugin_id, "request": id, "command": command["command"]}));
-        let reply = (|| -> Result<String> {
-            helper.stdin.write_all(&line).map_err(|_| anyhow!(PLUGIN_STOPPED))?;
-            helper.stdin.flush().map_err(|_| anyhow!(PLUGIN_STOPPED))?;
-            match helper.lines.recv_timeout(timeout) {
-                Ok(line) => Ok(line),
+        let packet = (|| -> Result<(Value, Vec<u8>)> {
+            let stdin = helper.stdin.as_mut().ok_or_else(|| anyhow!(PLUGIN_STOPPED))?;
+            stdin.write_all(&line).map_err(|_| anyhow!(PLUGIN_STOPPED))?;
+            stdin.flush().map_err(|_| anyhow!(PLUGIN_STOPPED))?;
+            match helper.replies.recv_timeout(timeout) {
+                Ok(packet) => packet,
                 Err(RecvTimeoutError::Disconnected) => bail!(PLUGIN_STOPPED),
                 Err(RecvTimeoutError::Timeout) => bail!(
                     "The {plugin_name} developer plugin stopped responding after {} s and was restarted.",
@@ -643,24 +942,23 @@ impl Worker {
             }
         })();
         crate::trace::event("plugin_reply", || {
-            json!({"plugin": self.plugin.id(), "request": id, "command": command["command"], "ok": reply.is_ok(), "ms": started.map(engine::elapsed_ms)})
+            json!({"plugin": self.plugin.id(), "request": id, "command": command["command"], "ok": packet.is_ok(), "ms": started.map(engine::elapsed_ms)})
         });
-        let reply = match reply {
-            Ok(reply) => reply,
+        let (reply, pixels) = match packet {
+            Ok(packet) => packet,
             Err(error) => {
-                self.close();
+                self.kill_now();
                 return Err(error);
             }
         };
-        let reply: Value = serde_json::from_str(&reply).context("The developer plugin sent an invalid response.")?;
         if reply["id"].as_u64() != Some(id) {
-            self.close();
+            self.kill_now();
             bail!("Developer plugin response is out of sequence.");
         }
         if let Some(error) = reply["error"].as_str().filter(|e| !e.is_empty()) {
             bail!("{error}");
         }
-        Ok((id, reply["result"].clone()))
+        Ok((id, reply["result"].clone(), pixels))
     }
 }
 
@@ -677,8 +975,29 @@ pub struct PluginManager {
     thumb_clients: [Option<Arc<PluginClient>>; THUMBNAIL_WORKERS],
 }
 
+#[cfg(unix)]
+fn sweep_legacy_nikon_swap() {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| {
+        let Ok(entries) = std::fs::read_dir("/tmp") else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(pid_str) = name.strip_prefix("negs_nikon_vm_").and_then(|s| s.strip_suffix(".tmp")) else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else { continue };
+            if !platform::pid_running(pid) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
+}
+
 impl PluginManager {
     pub fn discover() -> Self {
+        #[cfg(unix)]
+        sweep_legacy_nikon_swap();
         Self::from_installed(discover())
     }
 
@@ -808,9 +1127,14 @@ impl PluginManager {
 }
 
 impl ExternalJob {
-    fn request(&self, client: &PluginClient, mut command: Value, timeout: Duration) -> Result<Value> {
-        let (_, catalog) = client.call(json!({"command": "catalog"}), Duration::from_secs(60))?;
-        let catalog = PluginCatalog::parse(&self.dev.plugin, catalog)?;
+    fn request(
+        &self,
+        client: &PluginClient,
+        mut command: Value,
+        timeout: Duration,
+        cancel: Option<&ExportHandle>,
+    ) -> Result<(Value, Vec<u8>)> {
+        let catalog = client.validated_catalog_with_cancel(cancel)?;
         let profile = catalog.saved_profile(&self.dev.profile)?;
         ensure!(self.revision.as_ref().is_none_or(|rev| *rev == profile.revision),
                 "Profile “{}” changed on disk. Reload profiles before continuing.", profile.name);
@@ -820,33 +1144,41 @@ impl ExternalJob {
             command["profile_revision"] = json!(profile.revision);
         }
         command["params"] = catalog.resolved_params(&self.dev.params);
-        Ok(client.call(command, timeout)?.1)
+        let (_, result, raw) = client.call_frame_with_cancel(command, timeout, cancel.cloned())?;
+        Ok((result, raw))
     }
 
     pub fn preview(&self, generation: u64, long_side: u32, space: &str) -> Result<(Vec<u8>, u32, u32, bool)> {
-        self.frame(generation, long_side, space, false)
+        let pool = PluginPool::thumbnails();
+        self.preview_with(&pool, generation, long_side, space)
+    }
+
+    pub fn preview_with(&self, pool: &PluginPool, generation: u64, long_side: u32, space: &str) -> Result<(Vec<u8>, u32, u32, bool)> {
+        self.frame_with(pool, generation, long_side, space, false)
     }
 
     pub fn thumbnail(&self, generation: u64, long_side: u32) -> Result<(Vec<u8>, u32, u32, bool)> {
-        self.frame(generation, long_side, "sRGB", true)
+        let pool = PluginPool::thumbnails();
+        self.thumbnail_with(&pool, generation, long_side)
     }
 
-    fn frame(&self, generation: u64, side: u32, space: &str, thumbnail: bool) -> Result<(Vec<u8>, u32, u32, bool)> {
-        let client = PluginClient::start_thumbnails(self.plugin.clone())?;
-        let path = client.directory().join("frame.rgba");
+    pub fn thumbnail_with(&self, pool: &PluginPool, generation: u64, long_side: u32) -> Result<(Vec<u8>, u32, u32, bool)> {
+        self.frame_with(pool, generation, long_side, "sRGB", true)
+    }
+
+    fn frame_with(&self, pool: &PluginPool, generation: u64, side: u32, space: &str, thumbnail: bool) -> Result<(Vec<u8>, u32, u32, bool)> {
+        let client = pool.client(&self.plugin)?;
         let (mut command, timeout) = if thumbnail {
             (json!({"command":"thumbnail", "long_side":side}), engine::timeout_for("thumbnail"))
         } else {
             (json!({"command":"render", "max_long_side":side, "bit_depth":8, "quality":"high"}), engine::timeout_for("render"))
         };
         command["source_generation"] = json!(generation);
-        command["output_path"] = json!(path);
         command["color_space"] = json!(space);
-        let result = self.request(&client, command, timeout)?;
+        let (result, raw) = self.request(&client, command, timeout, None)?;
         let (w, h) = (json::number(&result["width"]) as u32, json::number(&result["height"]) as u32);
-        ensure!(w > 0 && h > 0 && w.max(h) <= crate::picture::MAX_PREVIEW, "Invalid plugin frame dimensions");
-        let rgba = std::fs::read(path)?;
-        ensure!(rgba.len() == w as usize * h as usize * 4, "Invalid plugin frame buffer");
+        let channels = result["channels"].as_u64().unwrap_or(3) as usize;
+        let rgba = decode_rgba8(raw, w, h, channels)?;
         Ok((rgba, w, h, crate::picture::is_wide(json::string(&result["display_color_space"]))))
     }
 }
@@ -867,10 +1199,20 @@ pub struct ExternalExportRequest {
     pub rating: Option<i32>,
 }
 
+/// Runs a full-resolution external developer export using a dedicated worker.
+pub fn run_external_export(request: &ExternalExportRequest, handle: &ExportHandle) -> Result<()> {
+    run_external_export_with(request, handle, None)
+}
+
 /// Runs a full-resolution external developer export and finishes it with
 /// Negs's `spektrafilm-io` crop, vignette, flip/rotate, border, resize, EXIF,
-/// ICC and XMP pipeline. Runs on a worker thread.
-pub fn run_external_export(request: &ExternalExportRequest, handle: &ExportHandle) -> Result<()> {
+/// ICC and XMP pipeline. When `pool` is `Some`, reuses its warm worker across
+/// items in a batch. Runs on a worker thread.
+pub fn run_external_export_with(
+    request: &ExternalExportRequest,
+    handle: &ExportHandle,
+    pool: Option<&PluginPool>,
+) -> Result<()> {
     if handle.cancelled() {
         return Err(Cancelled.into());
     }
@@ -885,34 +1227,47 @@ pub fn run_external_export(request: &ExternalExportRequest, handle: &ExportHandl
     let bit_depth = save_opts.resolved_bit_depth(&request.destination)?;
     let color_space = request.save.space_name();
 
-    // Start a dedicated one-shot or short-lived worker so export can be
-    // cancelled cleanly without disrupting the interactive preview worker.
-    let client = PluginClient::start(request.job.plugin.clone())?;
-    let buffer_path = client.directory().join(if bit_depth == 16 { "export.rgb16" } else { "export.rgba" });
+    let owned_client;
+    let client = match pool {
+        Some(pool) => pool.client(&request.job.plugin)?,
+        None => {
+            owned_client = Arc::new(PluginClient::start(request.job.plugin.clone())?);
+            owned_client.clone()
+        }
+    };
     let command = json!({
         "command": "render",
         "source_generation": 1,
-        "output_path": buffer_path,
         "bit_depth": bit_depth,
         "color_space": color_space,
     });
-    let result = request.job.request(&client, command, Duration::from_secs(20 * 60))?;
+    let outcome = request.job.request(&client, command, Duration::from_secs(20 * 60), Some(handle));
+    if pool.is_none() {
+        client.stop();
+    }
+    let (result, raw) = match outcome {
+        Ok(pair) => pair,
+        Err(_) if handle.cancelled() => return Err(Cancelled.into()),
+        Err(error) => return Err(error),
+    };
     if handle.cancelled() {
         return Err(Cancelled.into());
     }
 
     let width = json::number(&result["width"]) as u32;
     let height = json::number(&result["height"]) as u32;
-    let channels = result["channels"].as_u64().unwrap_or(if bit_depth == 16 { 3 } else { 4 }) as usize;
+    let channels = result["channels"].as_u64().unwrap_or(3) as usize;
     let actual_space = result["color_space"].as_str().unwrap_or(color_space);
     ensure!(width > 0 && height > 0, "Developer plugin returned invalid dimensions");
     ensure!(channels == 3 || channels == 4, "Developer plugin returned unsupported channel count {channels}");
 
-    let raw = std::fs::read(&buffer_path).context("Could not read developer plugin export buffer")?;
-    // Stopping the worker also removes its scratch directory.
-    client.stop();
-    let pixels = width as usize * height as usize;
-    let expected_bytes = pixels * channels * if bit_depth == 16 { 2 } else { 1 };
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("Developer plugin returned invalid dimensions"))?;
+    let expected_bytes = pixels
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul(if bit_depth == 16 { 2 } else { 1 }))
+        .ok_or_else(|| anyhow!("Developer plugin returned invalid dimensions"))?;
     ensure!(raw.len() == expected_bytes, "Developer plugin export buffer size mismatch (expected {expected_bytes}, got {})", raw.len());
 
     let metadata = spektrafilm_io::read_metadata(&request.job.source);
@@ -1161,73 +1516,71 @@ mod tests {
         assert_eq!(filtered[0].stocks[0].id, "np3:gold");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn client_roundtrips_json_lines_and_export_finishes_image() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("negs-plugin-roundtrip-{}", engine::unique_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("mock_worker.py");
-        std::fs::write(
-            &script,
-            r#"#!/usr/bin/env python3
-import json, sys
+    fn find_python() -> PathBuf {
+        for candidate in ["python3", "python"] {
+            let mut cmd = Command::new(candidate);
+            cmd.arg("--version").stdout(Stdio::null()).stderr(Stdio::null());
+            platform::configure_command_no_window(&mut cmd);
+            if cmd.status().is_ok_and(|s| s.success()) {
+                return PathBuf::from(candidate);
+            }
+        }
+        panic!("python3 or python is required on PATH for plugin framing tests");
+    }
 
-for line in sys.stdin:
-    req = json.loads(line)
+    fn write_python_plugin(dir: &Path, id: &str, script_body: &str) -> InstalledPlugin {
+        std::fs::create_dir_all(dir).unwrap();
+        let script = dir.join("mock_worker.py");
+        std::fs::write(&script, script_body).unwrap();
+        let python = find_python();
+        InstalledPlugin {
+            manifest: PluginManifest {
+                id: id.into(),
+                name: "Mock".into(),
+                executable: python.clone(),
+                args: vec!["mock_worker.py".into()],
+                extensions: vec!["nef".into()],
+                protocol: PROTOCOL_VERSION,
+            },
+            dir: dir.to_path_buf(),
+            executable: python,
+        }
+    }
+
+    #[test]
+    fn client_roundtrips_stdout_frames_and_export_finishes_image() {
+        let dir = std::env::temp_dir().join(format!("negs-plugin-roundtrip-{}", engine::unique_id()));
+        let installed = write_python_plugin(
+            &dir,
+            "mock",
+            r#"import json, struct, sys
+
+out = sys.stdout.buffer
+def send(obj, payload=b""):
+    out.write((json.dumps(obj) + "\n").encode("utf-8"))
+    if payload:
+        out.write(payload)
+    out.flush()
+
+for line in sys.stdin.buffer:
+    req = json.loads(line.decode("utf-8"))
+    assert "output_path" not in req and "preview_path" not in req
     cmd = req.get("command")
     rid = req.get("id")
     if cmd == "catalog":
-        res = {"id": "mock", "name": "Mock", "default_profile": "std", "profiles": [{"id": "std", "name": "Standard", "group": "Built-in"}], "controls": [], "defaults": {}}
+        send({"id": rid, "result": {"id": "mock", "name": "Mock", "default_profile": "std", "profiles": [{"id": "std", "name": "Standard", "group": "Built-in"}], "controls": [], "defaults": {}}})
     elif cmd == "render":
         w, h = 8, 6
-        out = req["output_path"]
         depth = req.get("bit_depth", 8)
         if depth == 16:
-            import struct
             buf = struct.pack(f"<{w*h*3}H", *([32768, 16384, 8192] * (w * h)))
-            ch = 3
         else:
-            buf = bytes([128, 64, 32, 255] * (w * h))
-            ch = 4
-        with open(out, "wb") as f:
-            f.write(buf)
-        res = {"width": w, "height": h, "photo_width": w, "photo_height": h, "source_width": w, "source_height": h, "channels": ch, "color_space": "sRGB", "display_color_space": "sRGB"}
+            buf = bytes([128, 64, 32] * (w * h))
+        send({"id": rid, "result": {"width": w, "height": h, "photo_width": w, "photo_height": h, "source_width": w, "source_height": h, "channels": 3, "bytes": len(buf), "color_space": "sRGB", "display_color_space": "sRGB"}}, buf)
     else:
-        print(json.dumps({"id": rid, "error": f"unknown {cmd}"}), flush=True)
-        continue
-    print(json.dumps({"id": rid, "result": res}), flush=True)
+        send({"id": rid, "error": f"unknown {cmd}"})
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(
-            dir.join("plugin.json"),
-            serde_json::to_vec(&json!({
-                "id": "mock",
-                "name": "Mock",
-                "executable": "mock_worker.py",
-                "extensions": ["nef"]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let installed = discover_in(&dir.parent().unwrap_or(&dir))
-            .into_iter()
-            .find(|p| p.dir == dir)
-            .unwrap_or_else(|| InstalledPlugin {
-                manifest: PluginManifest {
-                    id: "mock".into(),
-                    name: "Mock".into(),
-                    executable: PathBuf::from("mock_worker.py"),
-                    args: vec![],
-                    extensions: vec!["nef".into()],
-                    protocol: 1,
-                },
-                dir: dir.clone(),
-                executable: script.clone(),
-            });
+        );
 
         let client = PluginClient::start(installed.clone()).unwrap();
         let (_, cat_val) = client.call(json!({"command": "catalog"}), Duration::from_secs(10)).unwrap();
@@ -1259,8 +1612,7 @@ for line in sys.stdin:
         let saved = image::open(&dst).unwrap();
         assert_eq!((saved.width(), saved.height()), (6, 8));
 
-        // This legacy mock accepts arbitrary ids. The host must refuse a
-        // missing profile before replacing an existing file.
+        // The host must refuse a missing profile before replacing an existing file.
         let original = std::fs::read(&dst).unwrap();
         let mut req = req;
         req.job.dev.profile = "gone".into();
@@ -1270,6 +1622,381 @@ for line in sys.stdin:
         req.job.revision = Some("old".into());
         assert!(req.job.preview(1, 320, "sRGB").unwrap_err().to_string().contains("changed"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adversarial_error_keeps_same_worker_pid_alive() {
+        let dir = std::env::temp_dir().join(format!("negs-plugin-adv-err-{}", engine::unique_id()));
+        let installed = write_python_plugin(
+            &dir,
+            "adv-err",
+            r#"import json, os, sys
+out = sys.stdout.buffer
+for line in sys.stdin.buffer:
+    req = json.loads(line.decode("utf-8"))
+    rid = req["id"]
+    if req.get("fail"):
+        out.write((json.dumps({"id": rid, "error": "bad params"}) + "\n").encode("utf-8"))
+        out.flush()
+    else:
+        buf = bytes([10, 20, 30] * 4)
+        res = {"width": 2, "height": 2, "channels": 3, "bytes": len(buf), "pid": os.getpid()}
+        out.write((json.dumps({"id": rid, "result": res}) + "\n").encode("utf-8"))
+        out.write(buf)
+        out.flush()
+"#,
+        );
+        let client = PluginClient::start(installed).unwrap();
+        let (_, r1, b1) = client.call_frame(json!({"command": "render"}), Duration::from_secs(10)).unwrap();
+        assert_eq!(b1.len(), 12);
+        let err = client.call_frame(json!({"command": "render", "fail": true}), Duration::from_secs(10)).unwrap_err();
+        assert!(err.to_string().contains("bad params"));
+        let (_, r2, b2) = client.call_frame(json!({"command": "render"}), Duration::from_secs(10)).unwrap();
+        assert_eq!(r1["pid"], r2["pid"], "JSON error must keep aligned worker alive");
+        assert_eq!(b2.len(), 12);
+        client.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adversarial_mid_frame_death_restarts_worker() {
+        let dir = std::env::temp_dir().join(format!("negs-plugin-adv-die-{}", engine::unique_id()));
+        let installed = write_python_plugin(
+            &dir,
+            "adv-die",
+            r#"import json, os, sys
+out = sys.stdout.buffer
+for line in sys.stdin.buffer:
+    req = json.loads(line.decode("utf-8"))
+    rid = req["id"]
+    if req.get("die"):
+        res = {"width": 4, "height": 4, "channels": 3, "bytes": 48}
+        out.write((json.dumps({"id": rid, "result": res}) + "\n").encode("utf-8"))
+        out.write(b"12345")
+        out.flush()
+        os._exit(2)
+    buf = bytes([1, 2, 3] * 12)
+    res = {"width": 2, "height": 2, "channels": 3, "bytes": 12, "pid": os.getpid()}
+    out.write((json.dumps({"id": rid, "result": res}) + "\n").encode("utf-8"))
+    out.write(buf[:12])
+    out.flush()
+"#,
+        );
+        let client = PluginClient::start(installed).unwrap();
+        let (_, r1, _) = client.call_frame(json!({"command": "render"}), Duration::from_secs(10)).unwrap();
+        let err = client.call_frame(json!({"command": "render", "die": true}), Duration::from_secs(10)).unwrap_err();
+        assert!(err.to_string().contains(PLUGIN_STOPPED), "{err}");
+        let (_, r2, b2) = client.call_frame(json!({"command": "render"}), Duration::from_secs(10)).unwrap();
+        assert_ne!(r1["pid"], r2["pid"]);
+        assert_eq!(b2.len(), 12);
+        client.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adversarial_hang_mid_frame_times_out_and_restarts() {
+        let dir = std::env::temp_dir().join(format!("negs-plugin-adv-hang-{}", engine::unique_id()));
+        let installed = write_python_plugin(
+            &dir,
+            "adv-hang",
+            r#"import json, os, sys, time
+out = sys.stdout.buffer
+for line in sys.stdin.buffer:
+    req = json.loads(line.decode("utf-8"))
+    rid = req["id"]
+    if req.get("hang"):
+        res = {"width": 4, "height": 4, "channels": 3, "bytes": 48}
+        out.write((json.dumps({"id": rid, "result": res}) + "\n").encode("utf-8"))
+        out.write(b"123")
+        out.flush()
+        time.sleep(30)
+    buf = bytes([7, 8, 9] * 4)
+    res = {"width": 2, "height": 2, "channels": 3, "bytes": len(buf), "pid": os.getpid()}
+    out.write((json.dumps({"id": rid, "result": res}) + "\n").encode("utf-8"))
+    out.write(buf)
+    out.flush()
+"#,
+        );
+        let client = PluginClient::start(installed).unwrap();
+        let (_, r1, _) = client.call_frame(json!({"command": "render"}), Duration::from_secs(10)).unwrap();
+        let start = Instant::now();
+        let err = client.call_frame(json!({"command": "render", "hang": true}), Duration::from_millis(400)).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(err.to_string().contains("stopped responding"), "{err}");
+        let (_, r2, b2) = client.call_frame(json!({"command": "render"}), Duration::from_secs(10)).unwrap();
+        assert_ne!(r1["pid"], r2["pid"]);
+        assert_eq!(b2.len(), 12);
+        client.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adversarial_short_and_truncated_frames_error_without_hanging() {
+        let dir = std::env::temp_dir().join(format!("negs-plugin-adv-short-{}", engine::unique_id()));
+        let installed = write_python_plugin(
+            &dir,
+            "adv-short",
+            r#"import json, sys
+out = sys.stdout.buffer
+for line in sys.stdin.buffer:
+    req = json.loads(line.decode("utf-8"))
+    rid = req["id"]
+    mode = req["mode"]
+    if mode == "short_decl":
+        buf = bytes([1, 2, 3, 4])
+        res = {"width": 2, "height": 2, "channels": 3, "bytes": len(buf)}
+        out.write((json.dumps({"id": rid, "result": res}) + "\n").encode("utf-8"))
+        out.write(buf)
+        out.flush()
+    elif mode == "eof_early":
+        res = {"width": 2, "height": 2, "channels": 3, "bytes": 12}
+        out.write((json.dumps({"id": rid, "result": res}) + "\n").encode("utf-8"))
+        out.write(b"1234")
+        out.flush()
+        sys.exit(0)
+"#,
+        );
+        let client = PluginClient::start(installed).unwrap();
+        let (_, res, raw) = client.call_frame(json!({"command": "render", "mode": "short_decl"}), Duration::from_secs(10)).unwrap();
+        let err = decode_rgba8(raw, res["width"].as_u64().unwrap() as u32, res["height"].as_u64().unwrap() as u32, 3).unwrap_err();
+        assert!(err.to_string().contains("Invalid plugin preview buffer"), "{err}");
+        let err = client.call_frame(json!({"command": "render", "mode": "eof_early"}), Duration::from_secs(10)).unwrap_err();
+        assert!(err.to_string().contains(PLUGIN_STOPPED), "{err}");
+        client.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adversarial_oversized_and_trailing_bytes_rejected_and_restarted() {
+        let dir = std::env::temp_dir().join(format!("negs-plugin-adv-big-{}", engine::unique_id()));
+        let installed = write_python_plugin(
+            &dir,
+            "adv-big",
+            &format!(
+                r#"import json, os, sys
+out = sys.stdout.buffer
+for line in sys.stdin.buffer:
+    req = json.loads(line.decode("utf-8"))
+    rid = req["id"]
+    mode = req["mode"]
+    if mode == "too_big_dims":
+        buf = bytes([0] * 20)
+        res = {{"width": 2, "height": 2, "channels": 3, "bytes": len(buf)}}
+        out.write((json.dumps({{"id": rid, "result": res}}) + "\n").encode("utf-8"))
+        out.write(buf)
+        out.flush()
+    elif mode == "too_big_max":
+        res = {{"width": 2, "height": 2, "channels": 3, "bytes": {too_big}}}
+        out.write((json.dumps({{"id": rid, "result": res}}) + "\n").encode("utf-8"))
+        out.flush()
+    elif mode == "trailing":
+        buf = bytes([1, 2, 3] * 4) + b"EXTRA"
+        res = {{"width": 2, "height": 2, "channels": 3, "bytes": 12}}
+        out.write((json.dumps({{"id": rid, "result": res}}) + "\n").encode("utf-8"))
+        out.write(buf)
+        out.flush()
+    elif mode == "ok":
+        buf = bytes([5, 6, 7] * 4)
+        res = {{"width": 2, "height": 2, "channels": 3, "bytes": 12, "pid": os.getpid()}}
+        out.write((json.dumps({{"id": rid, "result": res}}) + "\n").encode("utf-8"))
+        out.write(buf)
+        out.flush()
+"#,
+                too_big = MAX_FRAME_BYTES + 1
+            ),
+        );
+        let client = PluginClient::start(installed).unwrap();
+
+        let (_, res, raw) = client.call_frame(json!({"command": "render", "mode": "too_big_dims"}), Duration::from_secs(10)).unwrap();
+        assert!(decode_rgba8(raw, res["width"].as_u64().unwrap() as u32, res["height"].as_u64().unwrap() as u32, 3).is_err());
+
+        let err = client.call_frame(json!({"command": "render", "mode": "too_big_max"}), Duration::from_secs(10)).unwrap_err();
+        assert!(err.to_string().contains("maximum size"), "{err}");
+
+        let (_, r1, _) = client.call_frame(json!({"command": "render", "mode": "ok"}), Duration::from_secs(10)).unwrap();
+        let err = client.call_frame(json!({"command": "render", "mode": "trailing"}), Duration::from_secs(10)).unwrap_err();
+        assert!(err.to_string().contains("more bytes than declared"), "{err}");
+        let (_, r2, b2) = client.call_frame(json!({"command": "render", "mode": "ok"}), Duration::from_secs(10)).unwrap();
+        assert_ne!(r1["pid"], r2["pid"], "desynced worker must be restarted");
+        assert_eq!(b2.len(), 12);
+
+        client.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adversarial_superseded_request_skipped_and_inflight_drained() {
+        let dir = std::env::temp_dir().join(format!("negs-plugin-adv-sup-{}", engine::unique_id()));
+        let installed = write_python_plugin(
+            &dir,
+            "adv-sup",
+            r#"import json, os, sys, time
+out = sys.stdout.buffer
+for line in sys.stdin.buffer:
+    req = json.loads(line.decode("utf-8"))
+    rid = req["id"]
+    if req.get("slow"):
+        time.sleep(0.15)
+    buf = bytes([req.get("tag", 1)] * 12)
+    res = {"width": 2, "height": 2, "channels": 3, "bytes": 12, "pid": os.getpid()}
+    out.write((json.dumps({"id": rid, "result": res}) + "\n").encode("utf-8"))
+    out.write(buf)
+    out.flush()
+"#,
+        );
+        let client = PluginClient::start(installed).unwrap();
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let (tx3, rx3) = mpsc::channel();
+
+        let keep_first = Arc::new(AtomicBool::new(true));
+        let k1 = keep_first.clone();
+        client.request_frame_while(json!({"command": "render", "slow": true, "tag": 1}), Duration::from_secs(10), move || k1.load(Ordering::SeqCst), move |r| { let _ = tx1.send(r); });
+        // Queued second request becomes unwanted before its turn.
+        client.request_frame_while(json!({"command": "render", "tag": 2}), Duration::from_secs(10), || false, move |r| { let _ = tx2.send(r); });
+        client.request_frame(json!({"command": "render", "tag": 3}), Duration::from_secs(10), move |r| { let _ = tx3.send(r); });
+        // Flip wanted=false after first was sent; in-flight frame must still drain cleanly.
+        std::thread::sleep(Duration::from_millis(30));
+        keep_first.store(false, Ordering::SeqCst);
+
+        let (_, r1, b1) = rx1.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(b1[0], 1);
+        let e2 = rx2.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err();
+        assert!(e2.is::<Superseded>(), "{e2}");
+        let (_, r3, b3) = rx3.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(b3[0], 3);
+        assert_eq!(r1["pid"], r3["pid"], "worker stays alive after draining in-flight frame");
+
+        client.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_pool_reuses_worker_and_stops_gracefully_on_stdin_eof() {
+        let dir = std::env::temp_dir().join(format!("negs-plugin-pool-{}", engine::unique_id()));
+        let marker = dir.join("cleanup.ok");
+        let pid_log = dir.join("pids.log");
+        let cat_log = dir.join("catalogs.log");
+        let installed = write_python_plugin(
+            &dir,
+            "adv-pool",
+            &format!(
+                r#"import json, os, pathlib, sys
+scratch = os.environ.get("NEGS_SCRATCH_DIR", "")
+assert scratch and pathlib.Path(scratch).is_dir()
+swap = pathlib.Path(scratch) / f"negs_nikon_vm_{{os.getpid()}}.tmp"
+swap.write_bytes(b"swap")
+with open({pid_log:?}, "a") as f:
+    f.write(f"{{os.getpid()}}\n")
+out = sys.stdout.buffer
+for line in sys.stdin.buffer:
+    req = json.loads(line.decode("utf-8"))
+    rid = req["id"]
+    if req["command"] == "catalog":
+        with open({cat_log:?}, "a") as f:
+            f.write("1\n")
+        res = {{"id": "adv-pool", "name": "Mock", "default_profile": "std", "profiles": [{{"id": "std", "name": "Standard", "group": "Test"}}], "controls": [], "defaults": {{}}}}
+        out.write((json.dumps({{"id": rid, "result": res}}) + "\n").encode("utf-8"))
+        out.flush()
+    else:
+        buf = bytes([9, 8, 7] * 4)
+        res = {{"width": 2, "height": 2, "channels": 3, "bytes": 12, "display_color_space": "sRGB"}}
+        out.write((json.dumps({{"id": rid, "result": res}}) + "\n").encode("utf-8"))
+        out.write(buf)
+        out.flush()
+# Clean stdin EOF exit path (must run without SIGKILL).
+swap.unlink(missing_ok=True)
+pathlib.Path({marker:?}).write_text("clean")
+"#,
+                pid_log = pid_log.to_string_lossy(),
+                cat_log = cat_log.to_string_lossy(),
+                marker = marker.to_string_lossy(),
+            ),
+        );
+        let src = dir.join("fake.nef");
+        std::fs::write(&src, b"x").unwrap();
+        let manager = PluginManager::from_installed(vec![installed]);
+        let job = manager.job(&src, &crate::state::Developer {
+            plugin: "adv-pool".into(), profile: "std".into(), params: json!({}),
+        }).unwrap();
+        let pool = PluginPool::open();
+        let (p1, w1, h1, _) = job.preview_with(&pool, 1, 320, "sRGB").unwrap();
+        let (p2, w2, h2, _) = job.preview_with(&pool, 2, 320, "sRGB").unwrap();
+        assert_eq!((w1, h1, p1.len()), (2, 2, 16));
+        assert_eq!((w2, h2, p2.len()), (2, 2, 16));
+        assert_eq!(std::fs::read_to_string(&pid_log).unwrap().lines().count(), 1, "two renders must share one PID");
+        assert_eq!(std::fs::read_to_string(&cat_log).unwrap().lines().count(), 1, "two renders must share one catalog call");
+        pool.stop_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "worker must exit gracefully on stdin EOF and clean up its swap marker");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_cancel_kills_inflight_worker_promptly_and_preserves_destination() {
+        let dir = std::env::temp_dir().join(format!("negs-plugin-adv-cancel-{}", engine::unique_id()));
+        let started = dir.join("started");
+        let installed = write_python_plugin(
+            &dir,
+            "adv-cancel",
+            &format!(
+                r#"import json, pathlib, sys, time
+out = sys.stdout.buffer
+for line in sys.stdin.buffer:
+    req = json.loads(line.decode("utf-8"))
+    rid = req["id"]
+    if req["command"] == "catalog":
+        res = {{"id": "adv-cancel", "name": "Mock", "default_profile": "std", "profiles": [{{"id": "std", "name": "Standard", "group": "Test"}}], "controls": [], "defaults": {{}}}}
+        out.write((json.dumps({{"id": rid, "result": res}}) + "\n").encode("utf-8"))
+        out.flush()
+    else:
+        pathlib.Path({started:?}).write_text("1")
+        time.sleep(10)
+"#,
+                started = started.to_string_lossy(),
+            ),
+        );
+        let src = dir.join("fake.nef");
+        std::fs::write(&src, b"x").unwrap();
+        let dst = dir.join("keep.jpg");
+        std::fs::write(&dst, b"original-bytes").unwrap();
+        let job = PluginManager::from_installed(vec![installed]).job(&src, &crate::state::Developer {
+            plugin: "adv-cancel".into(), profile: "std".into(), params: json!({}),
+        }).unwrap();
+        let req = ExternalExportRequest {
+            job,
+            destination: dst.clone(),
+            crop: None,
+            rotation: 0,
+            flip: false,
+            vignette: VignetteParams::default(),
+            border: None,
+            data_dir: None,
+            size: ExportSize::FULL,
+            save: SaveSettings { bit_depth: 8, color_space: 0, jpeg_quality: 95 },
+            rating: None,
+        };
+        let handle = ExportHandle::default();
+        let h_cancel = handle.clone();
+        let canceller = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !started.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let t0 = Instant::now();
+            h_cancel.cancel();
+            t0
+        });
+        let err = run_external_export(&req, &handle).unwrap_err();
+        let cancelled_at = canceller.join().unwrap();
+        let elapsed = cancelled_at.elapsed();
+        assert!(err.is::<Cancelled>(), "expected Cancelled, got {err}");
+        assert!(elapsed < Duration::from_millis(500), "cancel took {elapsed:?}");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original-bytes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
