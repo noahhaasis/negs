@@ -176,18 +176,9 @@ pub fn encode_jpeg_rgb8(
     let icc = crate::icc::profile(space, options.linear);
     let metadata = if options.copy_metadata { metadata } else { None };
     let mut out = Vec::with_capacity(((width as usize * height as usize) / 6).max(64 * 1024));
-    {
-        let mut writer = JfifDensityWriter::new(&mut out, EXPORT_DPI as u16);
-        let mut enc =
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, options.jpeg_quality);
-        enc.set_exif_metadata(exif_blob_dims(width, height, metadata)?)
-            .map_err(|e| anyhow!("JPEG EXIF: {e}"))?;
-        enc.set_icc_profile(icc)
-            .map_err(|e| anyhow!("JPEG ICC profile: {e}"))?;
-        enc.write_image(rgb, width, height, image::ExtendedColorType::Rgb8)
-            .context("encoding JPEG")?;
-        writer.finish().context("encoding JPEG")?;
-    }
+    let exif = exif_blob_dims(width, height, metadata)?;
+    crate::jpeg::write_rgb8(&mut out, rgb, width, height, options.jpeg_quality, EXPORT_DPI as u16, &exif, &icc)
+        .context("encoding JPEG")?;
     Ok(out)
 }
 
@@ -299,90 +290,10 @@ fn write_jpeg_bytes(
     icc: Vec<u8>,
 ) -> Result<()> {
     let mut file = create(path)?;
-    {
-        let mut writer = JfifDensityWriter::new(&mut file, EXPORT_DPI as u16);
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality);
-        enc.set_exif_metadata(exif_blob_dims(width, height, metadata)?)
-            .map_err(|e| anyhow!("JPEG EXIF: {e}"))?;
-        enc.set_icc_profile(icc)
-            .map_err(|e| anyhow!("JPEG ICC profile: {e}"))?;
-        enc.write_image(data, width, height, image::ExtendedColorType::Rgb8)
-            .with_context(|| format!("saving JPEG: {}", path.display()))?;
-        writer
-            .finish()
-            .with_context(|| format!("saving JPEG: {}", path.display()))?;
-    }
-    file.flush()
-        .with_context(|| format!("saving JPEG: {}", path.display()))?;
-    Ok(())
-}
-
-/// Patches the JFIF `APP0` density emitted by `image::codecs::jpeg::JpegEncoder`
-/// (which defaults to `units=0, 1×1`) to `units=1` (pixels per inch) at `dpi`
-/// without buffering the encoded image.
-struct JfifDensityWriter<W: Write> {
-    inner: W,
-    dpi: u16,
-    head: [u8; 20],
-    head_len: usize,
-    done: bool,
-}
-
-impl<W: Write> JfifDensityWriter<W> {
-    fn new(inner: W, dpi: u16) -> Self {
-        Self {
-            inner,
-            dpi,
-            head: [0; 20],
-            head_len: 0,
-            done: false,
-        }
-    }
-
-    fn flush_head(&mut self) -> std::io::Result<()> {
-        if self.done {
-            return Ok(());
-        }
-        self.done = true;
-        if self.head_len >= 18
-            && self.head[0..4] == [0xFF, 0xD8, 0xFF, 0xE0]
-            && u16::from_be_bytes([self.head[4], self.head[5]]) >= 16
-            && &self.head[6..11] == b"JFIF\0"
-        {
-            self.head[13] = 1; // pixels per inch
-            let d = self.dpi.to_be_bytes();
-            self.head[14..16].copy_from_slice(&d);
-            self.head[16..18].copy_from_slice(&d);
-        }
-        self.inner.write_all(&self.head[..self.head_len])
-    }
-
-    fn finish(mut self) -> std::io::Result<()> {
-        self.flush_head()
-    }
-}
-
-impl<W: Write> Write for JfifDensityWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.done {
-            return self.inner.write(buf);
-        }
-        let need = self.head.len() - self.head_len;
-        let take = buf.len().min(need);
-        self.head[self.head_len..self.head_len + take].copy_from_slice(&buf[..take]);
-        self.head_len += take;
-        if self.head_len == self.head.len() {
-            self.flush_head()?;
-            if take < buf.len() {
-                self.inner.write_all(&buf[take..])?;
-            }
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
+    let exif = exif_blob_dims(width, height, metadata)?;
+    crate::jpeg::write_rgb8(&mut file, data, width, height, quality, EXPORT_DPI as u16, &exif, &icc)
+        .and_then(|()| Ok(file.flush()?))
+        .with_context(|| format!("saving JPEG: {}", path.display()))
 }
 
 /// Inserts a PNG `pHYs` chunk (pixels per meter for `dpi`) immediately after

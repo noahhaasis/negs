@@ -28,6 +28,7 @@ use crate::color_display::{
     oriented_cropped_dimensions, prepare_exact_fit, prepare_exact_fit_region, prepare_zoomed_tile,
 };
 use crate::crop_view::{self, CropDrag, CropImages, CropTarget};
+use crate::guides::{self, Guide};
 use crate::print::{self, PrintWords, Target};
 use crate::sheet::{self, SheetInk, ViewerSheet};
 use crate::theme_gpui::{hex, hex_alpha};
@@ -1434,13 +1435,17 @@ pub fn print_words(app: &NegsApp) -> PrintWords {
     let model = &app.model;
     let Some(source) = model.source.clone() else { return PrintWords::default() };
     let decimal = negs_app::host::decimal_separator();
-    let lab_scan = model.lab_scan_active();
+    let lab_scan = !model.uses_external_developer() && model.lab_scan_active();
+    let (film, output) = model.development_label(&model.state);
+    let file = model.shelf.library.as_ref()
+        .and_then(|library| library.open_item().filter(|item| item.photo == source).map(|item| library.name(item)))
+        .unwrap_or_else(|| negs_app::model::file_name(&source));
     PrintWords {
         facts: app.facts.get(&source).map(|f| f.items(decimal)).unwrap_or_default(),
-        file: negs_app::model::file_name(&source),
-        film: model.film_name(),
-        paper: if lab_scan { model.lab_scanner_label() } else { model.paper_name() },
-        scanning: !lab_scan && negs_app::json::boolean(model.value("io.scan_film")),
+        file,
+        film,
+        paper: output.unwrap_or_default(),
+        scanning: !model.uses_external_developer() && !lab_scan && negs_app::json::boolean(model.value("io.scan_film")),
         lab_scan,
         original: model.holding_original && model.original.is_some(),
         keep_paper: model.prefs.keep_paper,
@@ -1471,6 +1476,7 @@ struct Scene {
     over_print: bool,
     shown_crop: CropSettings,
     cursor: CursorStyle,
+    guide: Guide,
 }
 
 /// Renders either the darkroom empty state or the live color-managed photo canvas.
@@ -1548,6 +1554,7 @@ pub fn render_canvas(
         over_print: app.canvas.over_print,
         shown_crop: app.model.shown_crop(),
         cursor,
+        guide: Guide::from_key(&app.model.prefs.guides),
     };
     let whole = app.model.negative_pick() == Some(negs_app::negative::Pick::Base);
 
@@ -1587,7 +1594,7 @@ pub fn render_canvas(
                     let mut images = std::mem::take(&mut entity.update(cx, |this, _| std::mem::take(&mut this.canvas.crop_images)));
                     let targets = {
                         let mut p = print::Painter { window, cx, serif: scene.serif.clone(), plain: scene.plain };
-                        crop_view::paint(&mut images, &mut p, canvas_rect, developed, session, &scene.words, &scene.ink, scene.theme_paper, &profile, scene.hot)
+                        crop_view::paint(&mut images, &mut p, canvas_rect, developed, session, &scene.words, &scene.ink, scene.theme_paper, &profile, scene.hot, scene.guide)
                     };
                     entity.update(cx, |this, _| {
                         this.canvas.crop_images = images;
@@ -2134,6 +2141,13 @@ pub fn render_canvas(
                         }
                     };
 
+                    // Under Split's divider and a film border's rebate.
+                    let paint_guide = |window: &mut Window| {
+                        if !hide_photo && !scene.failed {
+                            guides::paint(window, image_rect, scene.guide);
+                        }
+                    };
+
                     if frame_border.is_some() && !hide_photo {
                         window.paint_quad(fill(photo_bounds, gpui::black()));
                     }
@@ -2158,6 +2172,7 @@ pub fn render_canvas(
                                 },
                             );
                         }
+                        paint_guide(window);
                         // Crisp vertical divider line + center grip handle.
                         let line_bounds = Bounds {
                             origin: point(div_x - px(1.0), photo_bounds.origin.y),
@@ -2191,6 +2206,9 @@ pub fn render_canvas(
                         }
                     } else {
                         paint_slot(window, &primary_slot, primary_view);
+                    }
+                    if !split_mode {
+                        paint_guide(window);
                     }
                     // The film border over the photograph, stretched to the
                     // document while a sharper one is built.

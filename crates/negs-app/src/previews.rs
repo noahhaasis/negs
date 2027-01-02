@@ -4,7 +4,7 @@
 //! holds the pure rules, the tiles' state and the pixels they draw.
 //! See docs/stock-previews.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -375,7 +375,11 @@ pub struct Previews {
     pub tray: Option<TrayVisit>,
     pub trial: Option<Trial>,
     thumbs: HashMap<Target, Thumb>,
-    /// A thumbnail request is with the helper.
+    external_tiles: HashSet<Target>,
+    pub(crate) external_context: Option<(String, i32, bool)>,
+    pub(crate) external_epoch: u64,
+    pub(crate) external_in_flight: [Option<Target>; crate::plugin::THUMBNAIL_WORKERS],
+    /// A thumbnail request is with the Film helper.
     pub busy: bool,
     /// The canvas monitor's profile, which the thumbnails are drawn through.
     pub color: Option<Arc<Transform>>,
@@ -400,6 +404,28 @@ impl Previews {
         self.thumbs.entry(target.clone()).or_default()
     }
 
+    pub(crate) fn external_thumb_mut(&mut self, target: &Target) -> &mut Thumb {
+        if self.external_tiles.insert(target.clone()) {
+            self.thumbs.remove(target);
+        }
+        self.thumb_mut(target)
+    }
+
+    pub(crate) fn clear_external(&mut self) {
+        self.external_epoch += 1;
+        for target in self.external_tiles.drain() {
+            self.thumbs.remove(&target);
+        }
+        // Keep slots occupied until their callbacks arrive, even after invalidation.
+    }
+
+    pub(crate) fn external_slot(&self, target: &Target) -> Option<usize> {
+        if self.external_in_flight.iter().flatten().any(|running| running == target) {
+            return None;
+        }
+        self.external_in_flight.iter().position(Option::is_none)
+    }
+
     /// Keeps only the presets still listed.
     pub fn retain_presets(&mut self, listed: &[PathBuf]) {
         self.thumbs.retain(|target, _| match target {
@@ -419,6 +445,7 @@ impl Previews {
     pub fn clear(&mut self) -> bool {
         let had = self.thumbs.values_mut().fold(false, |had, thumb| thumb.clear() | had);
         self.thumbs.clear();
+        self.clear_external();
         had
     }
 }
@@ -559,6 +586,27 @@ mod tests {
         // Nothing known of the preset: every setting counts.
         let key = |state: &EditState| preset_key(&preset_command("{}", state, photo, 1), &Replaced::default(), 1);
         assert_ne!(key(&edited), key(&edit()));
+    }
+
+    #[test]
+    fn external_slots_are_bounded_and_survive_cache_invalidation_until_completion() {
+        let mut previews = Previews::default();
+        let tile = |id: &str| Target::Stock { id: id.into(), paper: false };
+        let (a, b, c) = (tile("a"), tile("b"), tile("c"));
+        assert_eq!(previews.external_slot(&a), Some(0));
+        previews.external_in_flight[0] = Some(a.clone());
+        assert_eq!(previews.external_slot(&a), None);
+        assert_eq!(previews.external_slot(&b), Some(1));
+        previews.external_in_flight[1] = Some(b);
+        previews.external_thumb_mut(&a);
+        let film = tile("film");
+        previews.thumb_mut(&film);
+        previews.clear_external();
+        assert!(previews.thumb(&a).is_none());
+        assert!(previews.thumb(&film).is_some());
+        assert_eq!(previews.external_slot(&c), None);
+        previews.external_in_flight[1] = None;
+        assert_eq!(previews.external_slot(&c), Some(1));
     }
 
     #[test]

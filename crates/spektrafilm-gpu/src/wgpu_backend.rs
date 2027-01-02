@@ -42,8 +42,28 @@ fn write_input_f32(
                 out.copy_from_slice(&rgb);
             });
     } else {
-        dst.copy_from_slice(&scalars_to_f32(src));
+        dst.par_chunks_mut(COPY_CHUNK)
+            .zip(src.par_chunks(COPY_CHUNK))
+            .for_each(|(out, values)| out.copy_from_slice(&scalars_to_f32(values)));
     }
+}
+
+/// Values one thread copies at a time.
+const COPY_CHUNK: usize = 1 << 18;
+
+/// `src` in a new `Vec`, copied by all threads: most of the time goes to the
+/// new memory's page faults, 65 ms for a 24 MP image on one thread.
+#[cfg(feature = "wgpu-backend")]
+fn parallel_to_vec<T: Copy + Default + Send + Sync>(src: &[T]) -> Vec<T> {
+    use rayon::prelude::*;
+    if src.len() <= COPY_CHUNK {
+        return src.to_vec();
+    }
+    let mut out = vec![T::default(); src.len()];
+    out.par_chunks_mut(COPY_CHUNK)
+        .zip(src.par_chunks(COPY_CHUNK))
+        .for_each(|(out, values)| out.copy_from_slice(values));
+    out
 }
 
 /// Convert `src` (`Scalar` RGB) to `f32`, optionally applying `matrix`.
@@ -126,7 +146,10 @@ fn linear_dispatch_grid_capped(n_threads: u32, workgroup_size: u32, max_per_dim:
 
 /// Shaders built without naga's loop bounding, which makes every loop
 /// iteration touch a volatile local; it cost the blurs about a fifth of
-/// their time. Their loops all have finite bounds.
+/// their time. Their loops all have finite bounds, whatever the image holds.
+///
+/// Not `print_spectral.wgsl` and `scan_spectral.wgsl`: without it Metal adds
+/// up their wavelengths in another order, which changes the last bits.
 #[cfg(feature = "wgpu-backend")]
 fn relaxed_loop_bounding(shader_source: &str) -> bool {
     [
@@ -135,6 +158,9 @@ fn relaxed_loop_bounding(shader_source: &str) -> bool {
         include_str!("../../spektrafilm-shaders/wgsl/ref_blur_fir_wide.wgsl"),
         include_str!("../../spektrafilm-shaders/wgsl/ref_blur_iir_rows.wgsl"),
         include_str!("../../spektrafilm-shaders/wgsl/ref_blur_iir_cols.wgsl"),
+        include_str!("../../spektrafilm-shaders/wgsl/density_curve_interp.wgsl"),
+        include_str!("../../spektrafilm-shaders/wgsl/density_interp.wgsl"),
+        include_str!("../../spektrafilm-shaders/wgsl/grain.wgsl"),
     ]
     .iter()
     .any(|s| std::ptr::eq(s.as_ptr(), shader_source.as_ptr()))
@@ -175,6 +201,18 @@ mod metal_threadgroups {
         unsafe {
             device.as_hal::<wgpu::hal::api::Metal, _, _>(|d| d.map(|d| d.raw_device().lock().clone()))
         }
+    }
+
+    /// A buffer like wgpu's `MAP_WRITE` ones, or `None` without the memory.
+    pub(super) fn shared_buffer(device: &wgpu::Device, label: &str, size: u64) -> Option<metal::Buffer> {
+        let options = metal::MTLResourceOptions::StorageModeShared
+            | metal::MTLResourceOptions::CPUCacheModeWriteCombined;
+        let buffer = raw_device(device)?.new_buffer(size, options);
+        if buffer.contents().is_null() {
+            return None;
+        }
+        buffer.set_label(label);
+        Some(buffer)
     }
 
     /// Apple-designed GPUs; Intel and AMD GPUs in Macs are only `Mac2`.
@@ -1324,6 +1362,41 @@ impl WgpuBackend {
             .collect()
     }
 
+    /// A storage buffer of `len` `f32`s in memory the CPU and GPU share, filled
+    /// by `write`. Needs `MAPPABLE_PRIMARY_BUFFERS`.
+    fn mapped_input(&self, label: &str, len: usize, write: impl FnOnce(&mut [f32])) -> wgpu::Buffer {
+        let desc = wgpu::BufferDescriptor {
+            label: Some(label),
+            size: len as u64 * 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation: true,
+        };
+        // wgpu zeroes a mapped buffer on one thread before it hands it out,
+        // 50 ms for a 24 MP image. A Metal buffer made here is written once.
+        #[cfg(target_os = "macos")]
+        if let Some(raw) = metal_threadgroups::shared_buffer(&self.device, label, desc.size) {
+            // SAFETY: the buffer holds `len` zeroed floats that nothing else
+            // refers to yet.
+            write(unsafe { std::slice::from_raw_parts_mut(raw.contents().cast::<f32>(), len) });
+            // SAFETY: `raw` belongs to this device, has `desc`'s size and the
+            // storage and cache modes wgpu gives a `MAP_WRITE` buffer, and its
+            // contents are initialized.
+            return unsafe {
+                self.device.create_buffer_from_hal::<wgpu::hal::api::Metal>(
+                    wgpu::hal::metal::Device::buffer_from_raw(raw, desc.size),
+                    &wgpu::BufferDescriptor { mapped_at_creation: false, ..desc },
+                )
+            };
+        }
+        let buffer = self.device.create_buffer(&desc);
+        write(bytemuck::cast_slice_mut(&mut buffer.slice(..).get_mapped_range_mut()));
+        buffer.unmap();
+        buffer
+    }
+
     /// The grain passes alone on a density image (the film chain's step 3c),
     /// for tests that check the GPU grain's statistics against the CPU's.
     pub fn run_grain(&self, density: &ImageBuf, gp: &crate::GrainGpuParams) -> ImageBuf {
@@ -1462,25 +1535,9 @@ impl WgpuBackend {
             // A kept film side needs no input.
             make_img_buf("img_a")
         } else if mappable {
-            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("img_a"),
-                size: img_bytes as u64,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::MAP_WRITE,
-                mapped_at_creation: true,
-            });
-            {
-                let mut mapped = buf.slice(..).get_mapped_range_mut();
-                write_input_f32(
-                    bytemuck::cast_slice_mut(&mut mapped),
-                    &image.data,
-                    p.input_matrix,
-                );
-            }
-            buf.unmap();
-            buf
+            self.mapped_input("img_a", image.data.len(), |values| {
+                write_input_f32(values, &image.data, p.input_matrix)
+            })
         } else if let Some(key) = p.image_key {
             resident_input = Some(self.resident_input(key, img_bytes as u64, || input_f32()));
             make_img_buf("img_a")
@@ -2567,7 +2624,7 @@ impl WgpuBackend {
         // Everything since function entry: CPU-side param prep, buffer
         // creation/uploads, and command encoding.
         let cpu_setup_ms = t_start.elapsed().as_secs_f32() * 1000.0;
-        self.queue.submit(Some(encoder.finish()));
+        let submission = self.queue.submit(Some(encoder.finish()));
         self.release_transient();
         if let Some(entry) = film_store {
             self.film_cache.lock().unwrap().push(entry);
@@ -2597,6 +2654,7 @@ impl WgpuBackend {
         FilmChainReadback {
             device: self.device.clone(),
             device_lost: self.device_lost.clone(),
+            submission,
             buffer,
             output,
             mapped: rx,
@@ -3755,6 +3813,9 @@ impl WgpuBackend {
 pub struct FilmChainReadback {
     device: wgpu::Device,
     device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Only Android waits by polling instead.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    submission: wgpu::SubmissionIndex,
     buffer: wgpu::Buffer,
     output: crate::ChainOutput,
     mapped: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
@@ -3807,7 +3868,9 @@ impl FilmChainReadback {
         };
         #[cfg(not(target_os = "android"))]
         let map_result = {
-            self.device.poll(wgpu::Maintain::Wait);
+            // This chain only: later ones may still be running (the brightness
+            // match's trials).
+            self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(self.submission));
             self.mapped.recv().map_err(|_| {
                 self.device_lost.store(true, std::sync::atomic::Ordering::Release);
                 "GPU readback channel disconnected".to_string()
@@ -3821,10 +3884,10 @@ impl FilmChainReadback {
         let data = buffer.slice(..).get_mapped_range();
         let out = match self.output {
             crate::ChainOutput::Scan => {
-                let out_f32: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
+                let out_f32: Vec<f32> = parallel_to_vec(bytemuck::cast_slice(&data));
                 crate::ChainResult::Scan(ImageBuf::from_data(width, height, f32_to_scalars(out_f32)))
             }
-            crate::ChainOutput::Rgba8 { .. } => crate::ChainResult::Rgba8 { width, height, rgba: data.to_vec() },
+            crate::ChainOutput::Rgba8 { .. } => crate::ChainResult::Rgba8 { width, height, rgba: parallel_to_vec(&data) },
             crate::ChainOutput::Present { .. } => crate::ChainResult::Presented { width, height },
             crate::ChainOutput::GrainUsmSums { .. } => {
                 let vals: &[u32] = bytemuck::cast_slice(&data);
@@ -7384,6 +7447,48 @@ struct GrainState {
     sums_buf: Option<wgpu::Buffer>,
 }
 
+/// Buckets of `grain.wgsl`'s curve search per channel.
+#[cfg(feature = "wgpu-backend")]
+const GRAIN_BUCKETS: usize = 1024;
+
+/// What `grain.wgsl` appends to its curves to search them quickly: each
+/// channel's buckets per unit of density, then per bucket and channel the
+/// samples `low` and `high` its search starts from (as numbers: a GPU may
+/// flush integer bits that look like a denormal float).
+///
+/// `low` is at or below everything in the bucket and `high` above it, both
+/// with a quarter bucket to spare for the shader's rounding, so the search
+/// ends at the sample it would find in the whole curve. An axis that does not
+/// rise is searched whole.
+#[cfg(feature = "wgpu-backend")]
+fn grain_search_table(xs: &[[f32; 3]]) -> Vec<f32> {
+    let last = xs.len() - 1;
+    let mut table = vec![0.0; 3 + 6 * GRAIN_BUCKETS];
+    for ch in 0..3 {
+        let x0 = xs[0][ch];
+        let scale = GRAIN_BUCKETS as f32 / (xs[last][ch] - x0);
+        let rising = scale.is_finite() && scale > 0.0 && xs.windows(2).all(|w| w[0][ch] <= w[1][ch]);
+        table[ch] = if rising { scale } else { 0.0 };
+        for b in 0..GRAIN_BUCKETS {
+            let (mut low, mut high) = (0, last);
+            if rising {
+                let position = |i: usize| (xs[i][ch] as f64 - x0 as f64) * scale as f64;
+                let edge = b as f64;
+                while low + 1 < last && position(low + 1) <= edge - 0.25 {
+                    low += 1;
+                }
+                while high > low + 1 && position(high - 1) >= edge + 1.25 {
+                    high -= 1;
+                }
+            }
+            let at = 3 + (b * 3 + ch) * 2;
+            table[at] = low as f32;
+            table[at + 1] = high as f32;
+        }
+    }
+    table
+}
+
 #[cfg(feature = "wgpu-backend")]
 enum GrainPass {
     /// A per-pixel dispatch over `n` threads at the pipeline's group size.
@@ -7444,6 +7549,7 @@ fn build_grain_state(
     curves.extend(gp.interp_x.iter().flatten());
     curves.extend(gp.interp_inv_dx.iter().flatten());
     curves.extend(gp.curves_layers.iter().flatten());
+    curves.extend(grain_search_table(&gp.interp_x));
     let curves_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("grain_curves"),
         contents: bytemuck::cast_slice(&curves),
@@ -7849,6 +7955,43 @@ fn is_uniform(xs: &[f64]) -> bool {
 mod grain_tests {
     use super::*;
     use wgpu::util::DeviceExt;
+
+    /// `grain.wgsl`'s bucketed search finds the sample a search of the whole
+    /// curve finds, also when the shader rounds a density into a neighbouring
+    /// bucket, on curves with flat parts and steep ones.
+    #[test]
+    fn grain_search_table_brackets_every_density() {
+        let curve = |i: usize| {
+            let t = i as f32 / 255.0;
+            [2.5 * t, (t * 40.0 - 20.0).tanh() * 1.5, (t * 12.0).floor() / 4.0]
+        };
+        let rising: Vec<[f32; 3]> = (0..256).map(curve).collect();
+        let mut dented = rising.clone();
+        dented[100][0] = 0.1;
+        for xs in [rising, dented] {
+            let table = super::grain_search_table(&xs);
+            for ch in 0..3 {
+                let (first, last) = (xs[0][ch], xs[255][ch]);
+                let samples = xs.iter().flat_map(|x| [x[ch].next_down(), x[ch], x[ch].next_up()]);
+                let even = (0..20_000).map(|i| first + (last - first) * i as f32 / 20_000.0);
+                for x in samples.chain(even).filter(|&x| x > first && x < last) {
+                    let search = |mut lo: usize, mut hi: usize| {
+                        while hi - lo > 1 {
+                            let mid = (lo + hi) / 2;
+                            if xs[mid][ch] <= x { lo = mid } else { hi = mid }
+                        }
+                        lo
+                    };
+                    for slack in [-0.1, 0.0, 0.1] {
+                        let bucket = (((x - first) * table[ch] + slack).max(0.0) as usize).min(super::GRAIN_BUCKETS - 1);
+                        let at = 3 + (bucket * 3 + ch) * 2;
+                        let found = search(table[at] as usize, table[at + 1] as usize);
+                        assert_eq!(found, search(0, 255), "channel {ch}, density {x}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn image_pool_preserves_small_reuse_but_evicts_before_oversized_renders() {
@@ -8675,13 +8818,12 @@ mod grain_tests {
         out
     }
 
-    /// Poisson(λ) thinned by Binomial(·, p) is Poisson(λp), so on a flat
-    /// density the GPU grain has a known mean and variance. The three
-    /// channels exercise every sampler branch: Poisson multiplication (λ < 10)
-    /// and PTRS, binomial inversion, BTPE, and the p > 0.5 mirror. Catches
-    /// samplers that are wrong or a dispatch the driver silently drops.
+    /// On a flat density the GPU grain has a known mean and variance. The rates
+    /// exercise every branch of the sampler: multiplication (λ < 10), PTRS and
+    /// its form for high rates. Catches a sampler that is wrong or a dispatch
+    /// the driver silently drops.
     #[test]
-    fn grain_matches_poisson_binomial_moments() {
+    fn grain_matches_poisson_moments() {
         let Some(backend) = WgpuBackend::new() else {
             eprintln!("no GPU adapter; skipping");
             return;
@@ -8691,57 +8833,59 @@ mod grain_tests {
         let density = [0.3f32, 1.8, 1.0];
         let density_min = [0.03f32; 3];
         let density_max = [2.5f32 + 0.03; 3];
-        let npp = [4.0f32, 40.0, 400.0];
         let uniformity = [0.97f32, 0.99, 0.97];
-        // One sub-layer whose curve is the total, so it sees the density as is.
-        let gp = crate::GrainGpuParams {
-            interp_x: vec![[0.0; 3], [3.0; 3]],
-            positive: false,
-            interp_inv_dx: vec![[1.0 / 3.0; 3], [0.0; 3]],
-            curves_layers: vec![[0.0; 3], [3.0; 3]],
-            density_min_layers: vec![density_min],
-            density_max_layers: vec![density_max],
-            n_particles_per_pixel: vec![npp],
-            dye_cloud_sigma_px: vec![[0.0; 3]],
-            grain_uniformity: uniformity,
-            density_min,
-            micro_structure: None,
-            blur_px: 0.0,
-            mult_usm: None,
-            mult_usm_sums_override: None,
-            base_seed: 0,
-            monochrome: false,
-            amount: 1.0,
-            luma_grain: 0.0,
-            sparkle: 0.0,
-            sparkle_lam: 0.1,
-            clump: None,
-        };
-        let data: Vec<f32> = (0..n).flat_map(|_| density).collect();
-        let out = backend.run_grain(&ImageBuf::from_data(width, height, f32_to_scalars(data)), &gp);
-        let out: Vec<f32> = out.data.iter().map(|&v| v as f32).collect();
+        // Up to the rates of a fine-grained film in a drag preview (λ ≈ 500 000).
+        for npp in [[4.0f32, 40.0, 400.0], [3_000.0, 200_000.0, 400_000.0]] {
+            // One sub-layer whose curve is the total, so it sees the density as is.
+            let gp = crate::GrainGpuParams {
+                interp_x: vec![[0.0; 3], [3.0; 3]],
+                positive: false,
+                interp_inv_dx: vec![[1.0 / 3.0; 3], [0.0; 3]],
+                curves_layers: vec![[0.0; 3], [3.0; 3]],
+                density_min_layers: vec![density_min],
+                density_max_layers: vec![density_max],
+                n_particles_per_pixel: vec![npp],
+                dye_cloud_sigma_px: vec![[0.0; 3]],
+                grain_uniformity: uniformity,
+                density_min,
+                micro_structure: None,
+                blur_px: 0.0,
+                mult_usm: None,
+                mult_usm_sums_override: None,
+                base_seed: 0,
+                monochrome: false,
+                amount: 1.0,
+                luma_grain: 0.0,
+                sparkle: 0.0,
+                sparkle_lam: 0.1,
+                clump: None,
+            };
+            let data: Vec<f32> = (0..n).flat_map(|_| density).collect();
+            let out = backend.run_grain(&ImageBuf::from_data(width, height, f32_to_scalars(data)), &gp);
+            let out: Vec<f32> = out.data.iter().map(|&v| v as f32).collect();
 
-        for c in 0..3 {
-            let d_in = (density[c] + density_min[c]) as f64;
-            let dmax = density_max[c] as f64;
-            let p = (d_in / dmax).clamp(1e-6, 1.0 - 1e-6);
-            let sat = 1.0 - p * uniformity[c] as f64 * (1.0 - 1e-6);
-            let lambda = npp[c] as f64 / sat;
-            let od = dmax / npp[c] as f64;
-            let expected_mean = lambda * p * od * sat - density_min[c] as f64;
-            let expected_var = lambda * p * (od * sat).powi(2);
-            let values: Vec<f64> = out.iter().skip(c).step_by(3).map(|&v| v as f64).collect();
-            let mean = values.iter().sum::<f64>() / n as f64;
-            let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
-            let mean_tol = 5.0 * (expected_var / n as f64).sqrt() + 1e-5;
-            assert!(
-                (mean - expected_mean).abs() < mean_tol,
-                "channel {c}: mean {mean} vs expected {expected_mean}"
-            );
-            assert!(
-                (var / expected_var - 1.0).abs() < 0.02,
-                "channel {c}: variance {var} vs expected {expected_var}"
-            );
+            for c in 0..3 {
+                let d_in = (density[c] + density_min[c]) as f64;
+                let dmax = density_max[c] as f64;
+                let p = (d_in / dmax).clamp(1e-6, 1.0 - 1e-6);
+                let sat = 1.0 - p * uniformity[c] as f64 * (1.0 - 1e-6);
+                let lambda = npp[c] as f64 / sat;
+                let od = dmax / npp[c] as f64;
+                let expected_mean = lambda * p * od * sat - density_min[c] as f64;
+                let expected_var = lambda * p * (od * sat).powi(2);
+                let values: Vec<f64> = out.iter().skip(c).step_by(3).map(|&v| v as f64).collect();
+                let mean = values.iter().sum::<f64>() / n as f64;
+                let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+                let mean_tol = 5.0 * (expected_var / n as f64).sqrt() + 1e-5;
+                assert!(
+                    (mean - expected_mean).abs() < mean_tol,
+                    "channel {c}: mean {mean} vs expected {expected_mean}"
+                );
+                assert!(
+                    (var / expected_var - 1.0).abs() < 0.02,
+                    "channel {c}: variance {var} vs expected {expected_var}"
+                );
+            }
         }
     }
 }

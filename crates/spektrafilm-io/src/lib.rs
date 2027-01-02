@@ -21,10 +21,12 @@ pub mod crop;
 pub mod encoding;
 pub mod film120;
 pub mod film35;
+pub mod frame_buffer;
 mod gain_map;
 mod highlights;
 pub mod icc;
 pub mod image_size;
+mod jpeg;
 pub mod lens;
 #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
 mod libraw;
@@ -920,6 +922,8 @@ fn flatten_rgb(pixels: Vec<[f32; 3]>) -> Vec<f32> {
 
 #[cfg(test)]
 mod wb_tests;
+#[cfg(test)]
+mod dng_tests;
 
 #[cfg(test)]
 mod tests {

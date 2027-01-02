@@ -366,6 +366,8 @@ pub fn want(model: &Model, item: &Item, unedited: Option<&str>) -> Want {
     let Some(library) = &model.shelf.library else { return none };
     let Some(file) = library.file(item) else { return none };
     let Some(look) = library.look(item).or(unedited) else { return none };
+    let Some(stamped) = model.cache_look(item, look) else { return none };
+    let look = stamped.as_ref();
     let engine = edited_store::thumbnails().engine();
     KEYS.with(|keys| {
         let mut keys = keys.borrow_mut();
@@ -551,6 +553,8 @@ pub struct Thumbs {
     /// developed again (`emptyThumbnailCache`).
     redo: HashSet<String>,
     helpers: Vec<Arc<EngineClient>>,
+    plugin_pool: Arc<negs_app::plugin::PluginPool>,
+    plugin_idle: Arc<PluginIdle>,
     busy: usize,
     /// Last `(on_screen, open, low_power)` snapshot where every candidate
     /// within `DEVELOP_REACH` was already developed, skipped or failed, so
@@ -611,6 +615,8 @@ impl Default for Thumbs {
             edited_headers_asked: HashSet::new(),
             redo: HashSet::new(),
             helpers: vec![],
+            plugin_pool: Arc::new(negs_app::plugin::PluginPool::thumbnails()),
+            plugin_idle: Arc::new(PluginIdle::default()),
             busy: 0,
             pump_exhausted: None,
             generation: Arc::default(),
@@ -1322,19 +1328,21 @@ impl Thumbs {
                 continue;
             };
             while self.helpers.len() < target {
-                match EngineClient::start_background(paths.clone()) {
+                match EngineClient::start_thumbnails(paths.clone()) {
                     Ok(engine) => self.helpers.push(Arc::new(engine)),
                     Err(_) => return,
                 }
             }
             let engine = self.helpers[self.busy % self.helpers.len()].clone();
+            let plugin_pool = self.plugin_pool.clone();
+            let plugin_idle = self.plugin_idle.clone();
             self.busy += 1;
             self.developing.insert(key);
             if open == Some(index) {
                 open_pending = false;
             }
             let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1_000_000;
-            let _ = std::thread::Builder::new().name("negs-develop".into()).spawn(move || run_develop(engine, job, generation));
+            let _ = std::thread::Builder::new().name("negs-develop".into()).spawn(move || run_develop(engine, plugin_pool, plugin_idle, job, generation));
         }
         if !hit_target && !open_pending && self.busy == 0 && !cells.is_empty() && (!on_screen.is_empty() || open.is_some()) {
             self.pump_exhausted = Some((on_screen, open, low_power));
@@ -1345,11 +1353,81 @@ impl Thumbs {
         }
     }
 
-    /// Stops the developing helpers (at quit).
+    /// Stops the developing helpers and external plugin thumbnail pool (at quit).
     pub fn shutdown(&mut self) {
         for helper in self.helpers.drain(..) {
             helper.stop();
         }
+        self.plugin_pool.stop_all();
+    }
+}
+
+/// Idle reaper matching `ahead::IDLE` (20 s): shuts down warm external plugin
+/// thumbnail workers after 20 seconds without any external thumbnail running.
+const PLUGIN_IDLE: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct PluginIdle {
+    active: AtomicUsize,
+    reaper_running: std::sync::atomic::AtomicBool,
+    deadline: Mutex<Option<std::time::Instant>>,
+}
+
+impl PluginIdle {
+    fn begin(&self) {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn end(self: &Arc<Self>, pool: &Arc<negs_app::plugin::PluginPool>) {
+        if self.active.fetch_sub(1, Ordering::SeqCst) > 1 {
+            return;
+        }
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + PLUGIN_IDLE);
+        if self.reaper_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let idle = self.clone();
+        let pool = pool.clone();
+        let _ = std::thread::Builder::new().name("negs-plugin-idle".into()).spawn(move || {
+            loop {
+                let wait = {
+                    let deadline = *idle.deadline.lock().unwrap_or_else(|e| e.into_inner());
+                    match deadline {
+                        Some(at) if idle.active.load(Ordering::SeqCst) == 0 => {
+                            let now = std::time::Instant::now();
+                            if now >= at {
+                                None
+                            } else {
+                                Some(at - now)
+                            }
+                        }
+                        _ => {
+                            idle.reaper_running.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                };
+                match wait {
+                    Some(dur) => std::thread::sleep(dur),
+                    None => {
+                        if idle.active.load(Ordering::SeqCst) == 0 {
+                            let still_due = idle
+                                .deadline
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_some_and(|at| std::time::Instant::now() >= at);
+                            if still_due {
+                                *idle.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                pool.stop_all();
+                                idle.reaper_running.store(false, Ordering::SeqCst);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -1366,6 +1444,8 @@ struct DevelopJob {
     raw: bool,
     /// Turned and bordered as the edit view shows it.
     finish: negs_app::thumb_compose::Finish,
+    /// Present when the photograph uses an external developer plugin.
+    external: Option<(negs_app::plugin::ExternalJob, negs_app::crop::CropSettings)>,
 }
 
 fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
@@ -1375,12 +1455,37 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
     if state.undeveloped {
         return None;
     }
+    let source = want.item.photo.clone();
+    let finish = negs_app::thumb_compose::Finish::of(
+        &state,
+        model.engine_paths().map(|p| p.data.clone()),
+        spektrafilm_io::film120::seed_from_path(&source),
+    );
+    if let state::Development::External(dev) = state.development() {
+        let job = model.external_job(&source, dev).ok()?;
+        return Some(DevelopJob {
+            item: want.item.clone(),
+            key,
+            loose: want.loose.clone(),
+            source,
+            command: Value::Null,
+            solve: None,
+            raw: true,
+            finish,
+            external: Some((job, state.crop)),
+        });
+    }
     js::set(&mut state.params, "io.output_color_space", Value::String("sRGB".into()));
+    // A scanner's Auto balance leaves nothing to solve.
+    let rested = (!solved).then(|| negs_app::batch::rested(&state)).flatten();
+    let solved = solved || rested.is_some();
+    if let Some(rested) = rested {
+        state = rested;
+    }
     let solve = (state.brightness_match.is_some() && !solved).then(|| {
         let ev = state.brightness_match.as_ref().and_then(|m| m.ev).unwrap_or(0.0);
         js::number(state.value(state::PREP_EXPOSURE)) - ev
     });
-    let source = want.item.photo.clone();
     let mut command = json!({
         "command": "thumbnail", "input": source, "film": state.film, "paper": state.paper,
         "params": state.params, "long_side": rules::EDITED_LONG_SIDE, "reduced_decode": true,
@@ -1390,15 +1495,16 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
         let r = state.crop.rect;
         command["crop"] = json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height, "angle": state.crop.angle});
     }
-    let finish = negs_app::thumb_compose::Finish::of(
-        &state,
-        model.engine_paths().map(|p| p.data.clone()),
-        spektrafilm_io::film120::seed_from_path(&source),
-    );
-    Some(DevelopJob { item: want.item.clone(), key, loose: want.loose.clone(), source: source.clone(), command, solve, raw: negs_app::model::is_raw(&source), finish })
+    Some(DevelopJob { item: want.item.clone(), key, loose: want.loose.clone(), source: source.clone(), command, solve, raw: negs_app::model::is_raw(&source), finish, external: None })
 }
 
-fn run_develop(engine: Arc<EngineClient>, mut job: DevelopJob, generation: u64) {
+fn run_develop(
+    engine: Arc<EngineClient>,
+    plugin_pool: Arc<negs_app::plugin::PluginPool>,
+    plugin_idle: Arc<PluginIdle>,
+    mut job: DevelopJob,
+    generation: u64,
+) {
     let store = edited_store::thumbnails();
     let key = job.key.clone();
     let item = job.item.clone();
@@ -1410,10 +1516,25 @@ fn run_develop(engine: Arc<EngineClient>, mut job: DevelopJob, generation: u64) 
     if negs_app::platform::is_cloud_placeholder(&job.source) {
         return deliver(Arrived::CloudSkipped { path: job.source, key: job.key });
     }
+    if let Some((plugin, crop)) = job.external {
+        plugin_idle.begin();
+        let developed = (|| -> anyhow::Result<Arc<Thumb>> {
+            let (rgba, w, h, wide) = plugin.thumbnail_with(&plugin_pool, generation, rules::EDITED_LONG_SIDE)?;
+            let image = negs_app::thumb_compose::from_preview(&rgba, w, h, wide, &crop, &job.finish, rules::EDITED_LONG_SIDE)
+                .ok_or_else(|| anyhow::anyhow!("short buffer"))?;
+            let (w, h) = image.dimensions();
+            let jpeg = edited_store::jpeg(image.as_raw(), w, h, rules::EDITED_LONG_SIDE).ok_or_else(|| anyhow::anyhow!("encode"))?;
+            let _ = store.save(&jpeg, &job.key, job.loose.as_deref());
+            let (bgra, w, h) = edited_store::decode(&jpeg).ok_or_else(|| anyhow::anyhow!("decode"))?;
+            make_thumb(bgra, w, h, false, cm.as_deref()).ok_or_else(|| anyhow::anyhow!("empty"))
+        })();
+        plugin_idle.end(&plugin_pool);
+        return finish(developed.ok(), false);
+    }
     job.command["source_generation"] = json!(generation);
     // Every request names it, the decode and the solve's too.
-    let buffer = engine.directory().join(format!("thumbnail-{generation}.rgba"));
-    job.command["preview_path"] = json!(buffer);
+    let buffer = spektrafilm_io::frame_buffer::FrameBuffer::new(engine.directory(), &format!("thumbnail-{generation}.rgba"));
+    job.command["preview_path"] = json!(buffer.path());
     let ask = |command: Value| -> anyhow::Result<Value> {
         let (tx, rx) = std::sync::mpsc::channel();
         let timeout = engine::timeout_for("thumbnail");
@@ -1451,8 +1572,7 @@ fn run_develop(engine: Arc<EngineClient>, mut job: DevelopJob, generation: u64) 
             }
         }
         let result = ask(job.command.clone());
-        let rgba = std::fs::read(&buffer);
-        let _ = std::fs::remove_file(&buffer);
+        let rgba = buffer.take();
         let result = result?;
         let (w, h) = (js::number(&result["width"]) as u32, js::number(&result["height"]) as u32);
         let image = image::RgbaImage::from_raw(w, h, rgba?).ok_or_else(|| anyhow::anyhow!("short buffer"))?;
@@ -1489,8 +1609,9 @@ fn start_readers() -> Arc<Queue> {
                             break Ok(jobs.remove(0));
                         }
                         // One reader: the others stay free for what's asked.
+                        // In Low Power Mode too: once a photograph, and
+                        // scrolling reads the photographs themselves without.
                         if n == 0
-                            && !machine::low_power()
                             && let Some(path) = queue.ahead.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
                         {
                             break Err(path);
@@ -1762,17 +1883,9 @@ pub mod machine {
         unsafe { GetSystemPowerStatus(&mut status) != 0 && status.SystemStatusFlag == 1 }
     }
 
-    /// macOS Low Power Mode needs `NSProcessInfo` (Phase 7b). Never Low
-    /// Power there for now.
+    /// Low Power Mode is on.
     #[cfg(target_os = "macos")]
     pub fn low_power() -> bool {
-        false
-    }
-
-    /// Whether photographs shouldn't be developed ahead of being opened to
-    /// save power. (`low_power` leaves the Mac's thumbnails as they are.)
-    #[cfg(target_os = "macos")]
-    pub fn saves_power() -> bool {
         use objc::runtime::{BOOL, NO, Object};
         use objc::{class, msg_send, sel, sel_impl};
         unsafe {
@@ -1782,9 +1895,35 @@ pub mod machine {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub fn saves_power() -> bool {
-        low_power()
+    /// Calls `changed`, on any thread, whenever Low Power Mode turns on or
+    /// off. Without it, thumbnails left for later would wait for the next
+    /// click after it's off (a Mac turns it off by itself once charged).
+    /// Call it once.
+    #[cfg(target_os = "macos")]
+    pub fn on_low_power_change(changed: fn()) {
+        use objc::declare::ClassDecl;
+        use objc::runtime::{Object, Sel};
+        use objc::{class, msg_send, sel, sel_impl};
+
+        static CHANGED: OnceLock<fn()> = OnceLock::new();
+        extern "C" fn power_state_changed(_: &Object, _: Sel, _notification: *mut Object) {
+            if let Some(changed) = CHANGED.get() {
+                changed();
+            }
+        }
+        if CHANGED.set(changed).is_err() {
+            return;
+        }
+        let Some(mut decl) = ClassDecl::new("NegsPowerObserver", class!(NSObject)) else { return };
+        unsafe {
+            decl.add_method(sel!(powerStateChanged:), power_state_changed as extern "C" fn(&Object, Sel, *mut Object));
+            // The centre doesn't keep its observers: this one is never released.
+            let observer: *mut Object = msg_send![decl.register(), new];
+            let name: *mut Object = msg_send![class!(NSString), stringWithUTF8String: c"NSProcessInfoPowerStateDidChangeNotification".as_ptr()];
+            let centre: *mut Object = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let nil: *mut Object = std::ptr::null_mut();
+            let _: () = msg_send![centre, addObserver: observer selector: sel!(powerStateChanged:) name: name object: nil];
+        }
     }
 
     /// The power saver profile (`powerprofilesctl`, a laptop's Fn key): the
@@ -2246,6 +2385,26 @@ mod tests {
     fn machine_reports_something_sane() {
         assert!(machine::cores() >= 1);
         assert!(machine::memory() >= 1 << 30);
+    }
+
+    /// Stands in for the system's notification, which only the setting posts.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn low_power_changes_are_heard() {
+        use objc::runtime::Object;
+        use objc::{class, msg_send, sel, sel_impl};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static HEARD: AtomicUsize = AtomicUsize::new(0);
+        machine::on_low_power_change(|| {
+            HEARD.fetch_add(1, Ordering::SeqCst);
+        });
+        unsafe {
+            let name: *mut Object = msg_send![class!(NSString), stringWithUTF8String: c"NSProcessInfoPowerStateDidChangeNotification".as_ptr()];
+            let centre: *mut Object = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let nil: *mut Object = std::ptr::null_mut();
+            let _: () = msg_send![centre, postNotificationName: name object: nil];
+        }
+        assert_eq!(HEARD.load(Ordering::SeqCst), 1);
     }
 
     #[test]

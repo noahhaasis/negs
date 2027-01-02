@@ -58,7 +58,11 @@ pub fn render(app: &NegsApp, active: bool, window: &Window, cx: &mut Context<Neg
     let theme = app.theme.clone();
     let open = app.model.pane();
     let retouch = app.model.can_heal() || !app.model.has_catalog();
-    let tabs = PANES.into_iter().enumerate().filter(|(_, pane)| *pane != Pane::Retouch || retouch).map(|(i, pane)| {
+    let tabs = PANES.into_iter().enumerate().filter(|(_, pane)| match pane {
+        Pane::Adjustments => true,
+        Pane::Presets => !app.model.uses_external_developer(),
+        Pane::Retouch => retouch,
+    }).map(|(i, pane)| {
         let count = if pane == Pane::Retouch { app.model.repairs().len() + app.model.adjustments().len() } else { 0 };
         // Retouching waits for a film.
         let waits = active && pane == Pane::Retouch && app.model.state.undeveloped;

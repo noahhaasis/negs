@@ -1,13 +1,12 @@
 // One emulsion sub-layer of upstream experimental's multilayer grain.
 //
-// CPU equivalent: `spektrafilm_model::grain::apply_grain` → the sub-layer
-// interpolation (`LayerInterp`) and `layer_particle_model`. Poisson and
-// binomial draws use the same exact algorithms as the CPU's numpy port
-// (`spektrafilm_math::numpy_rng`): multiplication / PTRS for Poisson,
-// inversion / BTPE for binomial. Only the uniform source differs: a per-pixel
-// PCG32 stream instead of one MT19937, so the pattern differs from the CPU but
-// its statistics do not. Same `base_seed` + same image dimensions reproduce
-// the same noise.
+// CPU equivalent: `spektrafilm_model::grain`'s `Field::sub_layer`, which draws
+// from the same per-pixel PCG32 streams with the same Poisson sampler
+// (multiplication of uniforms / PTRS, as numpy), so both draw the same grain
+// up to rounding. Same `base_seed` + same image dimensions reproduce it.
+//
+// Upstream draws `Binomial(Poisson(npp / sat), p)`, which is distributed
+// exactly as `Poisson(npp * p / sat)` (Poisson thinning): one draw.
 //
 // The host dispatches it once per sub-layer. Each pixel locates its density
 // on the total curve, reads the sub-layer's density there, adds the
@@ -46,6 +45,7 @@ struct Params {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> density_cmy: array<f32>;
 // [x (n_samples × 3)] [1/dx (n_samples × 3)] [layers (n_samples × n_layers × 3)]
+// [buckets per density (3)] [low, high (BUCKETS × 3 × 2)]
 @group(0) @binding(2) var<storage, read> curves: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
@@ -72,9 +72,10 @@ fn next_u32(rng: ptr<function, Rng>) -> u32 {
     return (word >> 22u) ^ word;
 }
 
-// Uniform in (0, 1) with 24 bits, never exactly 0 (logs stay finite).
+// Uniform strictly in (0, 1), so logs and the division by the distance to the
+// ends stay finite: the largest value would round to 1 (see `hash_uniform`).
 fn uniform01(rng: ptr<function, Rng>) -> f32 {
-    return (f32(next_u32(rng) >> 8u) + 0.5) * (1.0 / 16777216.0);
+    return min((f32(next_u32(rng) >> 8u) + 0.5) * (1.0 / 16777216.0), 0.99999994);
 }
 
 // Stateless hashed uniform strictly in (0, 1), clamped at 1 - 2^-24
@@ -158,17 +159,33 @@ fn log_factorial(k: f32) -> f32 {
     return (x - 0.5) * log(x) - x + 0.91893853320467274 + 1.0 / (12.0 * x) - 1.0 / (360.0 * x * x * x);
 }
 
+// ln(λ^k e^-λ / k!). Its terms grow with λ ln λ and cancel to a few units, which
+// f32 loses above λ ≈ 50 000 (grain up to 2 % too weak); the high rates use
+// Stirling's series around k = λ, with no cancellation.
+fn log_poisson(k: f32, lam: f32, loglam: f32) -> f32 {
+    let x = (k - lam) / lam;
+    if lam >= 2000.0 && abs(x) < 0.2 {
+        // (1 + x) ln(1 + x) - x
+        let h = x * x * (1.0 / 2.0 - x * (1.0 / 6.0 - x * (1.0 / 12.0 - x * (1.0 / 20.0
+            - x * (1.0 / 30.0 - x * (1.0 / 42.0 - x * (1.0 / 56.0)))))));
+        return -lam * h - 0.5 * log(k) - 0.91893853320467274 - 1.0 / (12.0 * k);
+    }
+    return -lam + k * loglam - log_factorial(k);
+}
+
 // numpy `rk_poisson`: multiplication of uniforms below λ = 10, Hörmann's PTRS
-// transformed rejection from 10 on.
+// transformed rejection from 10 on. It accepts about nine of ten proposals. The
+// limits only end the loops for a rate that is not a number: the host builds
+// this shader without naga's own limit (`relaxed_loop_bounding`).
 fn sample_poisson(lam: f32, rng: ptr<function, Rng>) -> f32 {
-    if lam <= 0.0 {
+    if !(lam > 0.0) {
         return 0.0;
     }
     if lam < 10.0 {
         let enlam = exp(-lam);
         var x = 0.0;
         var prod = 1.0;
-        loop {
+        for (var draws = 0u; draws < 1000u; draws += 1u) {
             prod *= uniform01(rng);
             if prod > enlam {
                 x += 1.0;
@@ -176,6 +193,7 @@ fn sample_poisson(lam: f32, rng: ptr<function, Rng>) -> f32 {
                 return x;
             }
         }
+        return x;
     }
     let slam = sqrt(lam);
     let loglam = log(lam);
@@ -183,7 +201,7 @@ fn sample_poisson(lam: f32, rng: ptr<function, Rng>) -> f32 {
     let a = -0.059 + 0.02483 * b;
     let invalpha = 1.1239 + 1.1328 / (b - 3.4);
     let vr = 0.9277 - 3.6224 / (b - 2.0);
-    loop {
+    for (var tries = 0u; tries < 1000u; tries += 1u) {
         let u = uniform01(rng) - 0.5;
         let v = uniform01(rng);
         let us = 0.5 - abs(u);
@@ -195,150 +213,19 @@ fn sample_poisson(lam: f32, rng: ptr<function, Rng>) -> f32 {
             continue;
         }
         let lhs = log(v) + log(invalpha) - log(a / (us * us) + b);
-        let rhs = -lam + k * loglam - log_factorial(k);
-        if lhs <= rhs {
+        if lhs <= log_poisson(k, lam, loglam) {
             return k;
         }
     }
     return 0.0;
 }
 
-// numpy `rk_binomial_inversion` (n·p ≤ 30, p ≤ 0.5).
-fn binomial_inversion(n: f32, p: f32, rng: ptr<function, Rng>) -> f32 {
-    let q = 1.0 - p;
-    let qn = exp(n * log(q));
-    let np = n * p;
-    let bound = floor(min(n, np + 10.0 * sqrt(np * q + 1.0)));
-    var x = 0.0;
-    var px = qn;
-    var u = uniform01(rng);
-    while u > px {
-        x += 1.0;
-        if x > bound {
-            x = 0.0;
-            px = qn;
-            u = uniform01(rng);
-        } else {
-            u -= px;
-            px = ((n - x + 1.0) * p * px) / (x * q);
-        }
-    }
-    return x;
-}
-
-fn stirling_correction(x: f32) -> f32 {
-    let x2 = x * x;
-    return (13680.0 - (462.0 - (132.0 - (99.0 - 140.0 / x2) / x2) / x2) / x2) / x / 166320.0;
-}
-
-// numpy `rk_binomial_btpe` (Kachitvichyanukul & Schmeiser) for n·p > 30,
-// p ≤ 0.5.
-fn binomial_btpe(n: f32, p: f32, rng: ptr<function, Rng>) -> f32 {
-    let r = p;
-    let q = 1.0 - r;
-    let fm = n * r + r;
-    let m = floor(fm);
-    let p1 = floor(2.195 * sqrt(n * r * q) - 4.6 * q) + 0.5;
-    let xm = m + 0.5;
-    let xl = xm - p1;
-    let xr = xm + p1;
-    let c = 0.134 + 20.5 / (15.3 + m);
-    let a1 = (fm - xl) / (fm - xl * r);
-    let laml = a1 * (1.0 + a1 / 2.0);
-    let a2 = (xr - fm) / (xr * q);
-    let lamr = a2 * (1.0 + a2 / 2.0);
-    let p2 = p1 * (1.0 + 2.0 * c);
-    let p3 = p2 + c / laml;
-    let p4 = p3 + c / lamr;
-    let nrq = n * r * q;
-    loop {
-        let u = uniform01(rng) * p4;
-        var v = uniform01(rng);
-        var y: f32;
-        if u <= p1 {
-            return floor(xm - p1 * v + u);
-        } else if u <= p2 {
-            let x = xl + (u - p1) / c;
-            v = v * c + 1.0 - abs(m - x + 0.5) / p1;
-            if v > 1.0 {
-                continue;
-            }
-            y = floor(x);
-        } else if u <= p3 {
-            y = floor(xl + log(v) / laml);
-            if y < 0.0 {
-                continue;
-            }
-            v *= (u - p2) * laml;
-        } else {
-            y = floor(xr - log(v) / lamr);
-            if y > n {
-                continue;
-            }
-            v *= (u - p3) * lamr;
-        }
-        let k = abs(y - m);
-        if k <= 20.0 || k >= nrq / 2.0 - 1.0 {
-            let s = r / q;
-            let a = s * (n + 1.0);
-            var f = 1.0;
-            if m < y {
-                for (var i = m + 1.0; i <= y; i += 1.0) {
-                    f *= a / i - s;
-                }
-            } else if m > y {
-                for (var i = y + 1.0; i <= m; i += 1.0) {
-                    f /= a / i - s;
-                }
-            }
-            if v > f {
-                continue;
-            }
-            return y;
-        }
-        let rho = (k / nrq) * ((k * (k / 3.0 + 0.625) + 0.16666666666666666) / nrq + 0.5);
-        let t = -k * k / (2.0 * nrq);
-        let a_log = log(v);
-        if a_log < t - rho {
-            return y;
-        }
-        if a_log > t + rho {
-            continue;
-        }
-        let x1 = y + 1.0;
-        let f1 = m + 1.0;
-        let z = n - m + 1.0;
-        let w = n - y + 1.0;
-        let bound = xm * log(f1 / x1) + (n - m + 0.5) * log(z / w) + (y - m) * log(w * r / (x1 * q))
-            + stirling_correction(f1) + stirling_correction(z) + stirling_correction(x1) + stirling_correction(w);
-        if a_log > bound {
-            continue;
-        }
-        return y;
-    }
-    return 0.0;
-}
-
-// numpy `rk_binomial`: work on the smaller of p and 1 − p.
-fn sample_binomial(n: f32, p: f32, rng: ptr<function, Rng>) -> f32 {
-    if n <= 0.0 {
-        return 0.0;
-    }
-    if p <= 0.5 {
-        if p * n <= 30.0 {
-            return binomial_inversion(n, p, rng);
-        }
-        return binomial_btpe(n, p, rng);
-    }
-    let q = 1.0 - p;
-    if q * n <= 30.0 {
-        return n - binomial_inversion(n, q, rng);
-    }
-    return n - binomial_btpe(n, q, rng);
-}
+// The host's `GRAIN_BUCKETS`.
+const BUCKETS: u32 = 1024u;
 
 // Upstream `fast_interp`: the end samples outside the curve, else a binary
-// search for the last sample at or below `x` (`searchsorted(side='right')`).
+// search for the last sample at or below `x` (`searchsorted(side='right')`),
+// between the samples the host found for `x`'s bucket (`grain_search_table`).
 fn layer_density(x: f32, ch: u32) -> f32 {
     let k = params.n_samples;
     let layers_base = 6u * k;
@@ -350,8 +237,11 @@ fn layer_density(x: f32, ch: u32) -> f32 {
     if x >= curves[(k - 1u) * 3u + ch] {
         return curves[layers_base + (k - 1u) * stride + off];
     }
-    var lo = 0u;
-    var hi = k - 1u;
+    let table = layers_base + k * stride;
+    let bucket = min(u32(max((x - curves[ch]) * curves[table + ch], 0.0)), BUCKETS - 1u);
+    let range = table + 3u + (bucket * 3u + ch) * 2u;
+    var lo = u32(curves[range]);
+    var hi = u32(curves[range + 1u]);
     while hi - lo > 1u {
         let mid = (lo + hi) / 2u;
         if curves[mid * 3u + ch] <= x {
@@ -407,30 +297,29 @@ fn main(
         if npp <= 0.0 {
             // Noise-free limit: infinitely many grains develop the mean.
             value = p * dmax;
-        } else if use_shared {
-            // Coupled pixel: exact Poisson thinning (`Binomial(Poisson(npp/sat), p)
-            // == Poisson(npp*p/sat)`) via comonotonic inverse-CDF so all three
-            // channels correlate across differing lambdas. Uncoupled pixels fall
-            // through to the standard PCG draw so moving 0% -> 1% only changes ~1%.
-            let od_particle = dmax / npp;
-            let saturation = 1.0 - p * gu * (1.0 - 1e-6);
-            let developed = poisson_icdf(u_shared, npp * p / saturation);
-            value = developed * od_particle * saturation;
         } else {
             let od_particle = dmax / npp;
             let saturation = 1.0 - p * gu * (1.0 - 1e-6);
-            let lambda = npp / saturation;
-            // The CPU's stream split, seed = ch + 10·sub-layer, mixed with the
-            // pixel index; SplitMix decorrelates the small integers before they
-            // are combined. Monochrome (B&W) shares channel 0's stream.
-            var seed_ch = ch;
-            if params.monochrome != 0u {
-                seed_ch = 0u;
+            let rate = npp * p / saturation;
+            var developed: f32;
+            if use_shared {
+                // Coupled pixel: the inverse CDF of one uniform, so all three
+                // channels correlate across differing rates. The other pixels
+                // keep their own draws, so moving 0% -> 1% only changes ~1%.
+                developed = poisson_icdf(u_shared, rate);
+            } else {
+                // The CPU's stream split, seed = ch + 10·sub-layer, mixed with
+                // the pixel index; SplitMix decorrelates the small integers
+                // before they are combined. Monochrome (B&W) shares channel
+                // 0's stream.
+                var seed_ch = ch;
+                if params.monochrome != 0u {
+                    seed_ch = 0u;
+                }
+                let layer_seed = seed_ch + params.layer * 10u + params.base_seed;
+                var rng = Rng(splitmix32(layer_seed) ^ splitmix32(gidx), (splitmix32(gidx ^ 0x9e3779b9u) << 1u) | 1u);
+                developed = sample_poisson(rate, &rng);
             }
-            let layer_seed = seed_ch + params.layer * 10u + params.base_seed;
-            var rng = Rng(splitmix32(layer_seed) ^ splitmix32(gidx), (splitmix32(gidx ^ 0x9e3779b9u) << 1u) | 1u);
-            let n_seeds = sample_poisson(lambda, &rng);
-            let developed = sample_binomial(n_seeds, p, &rng);
             value = developed * od_particle * saturation;
         }
         if params.accumulate != 0u {

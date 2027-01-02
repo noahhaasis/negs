@@ -203,7 +203,7 @@ impl Model {
             .iter()
             .flat_map(|file| {
                 let items = std::iter::once(Item::photo(&file.path)).chain(library.duplicates(&file.path).iter().map(|id| Item::duplicate(&file.path, id.as_str())));
-                items.filter_map(|item| Some(Kept { look: library.look(&item)?.to_string(), item, file: file.clone() }))
+                items.filter_map(|item| Some(Kept { look: self.cache_look(&item, library.look(&item)?)?.into_owned(), item, file: file.clone() }))
             })
             .collect()
     }

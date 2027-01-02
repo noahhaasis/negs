@@ -1,6 +1,9 @@
 use crate::precision::{Scalar, ZERO};
 use rayon::prelude::*;
 
+/// Pixels one task of a channel split or merge takes.
+const PIXELS: usize = 16_384;
+
 /// Contiguous HxWx3 image buffer, row-major, channel-interleaved.
 ///
 /// Pixel type is `Scalar` — f32 by default, f64 with `--features precision-f64`.
@@ -109,15 +112,61 @@ impl ImageBuf {
 
     pub fn extract_channel(&self, c: usize) -> Vec<Scalar> {
         assert!(c < 3);
-        self.data.iter().skip(c).step_by(3).copied().collect()
+        let mut chan = vec![ZERO; self.pixel_count()];
+        chan.par_chunks_mut(PIXELS)
+            .zip(self.data.par_chunks(3 * PIXELS))
+            .for_each(|(chan, rgb)| {
+                for (v, px) in chan.iter_mut().zip(rgb.chunks_exact(3)) {
+                    *v = px[c];
+                }
+            });
+        chan
     }
 
     pub fn write_channel(&mut self, c: usize, chan: &[Scalar]) {
         assert!(c < 3);
         assert_eq!(chan.len(), self.pixel_count());
-        for (i, &v) in chan.iter().enumerate() {
-            self.data[i * 3 + c] = v;
-        }
+        self.data
+            .par_chunks_mut(3 * PIXELS)
+            .zip(chan.par_chunks(PIXELS))
+            .for_each(|(rgb, chan)| {
+                for (px, &v) in rgb.chunks_exact_mut(3).zip(chan) {
+                    px[c] = v;
+                }
+            });
+    }
+
+    /// The three channels as planes, split in one pass.
+    pub fn to_planes(&self) -> [Vec<Scalar>; 3] {
+        let n = self.pixel_count();
+        let [mut r, mut g, mut b] = std::array::from_fn(|_| vec![ZERO; n]);
+        r.par_chunks_mut(PIXELS)
+            .zip(g.par_chunks_mut(PIXELS))
+            .zip(b.par_chunks_mut(PIXELS))
+            .zip(self.data.par_chunks(3 * PIXELS))
+            .for_each(|(((r, g), b), rgb)| {
+                for (((r, g), b), px) in r.iter_mut().zip(g).zip(b).zip(rgb.chunks_exact(3)) {
+                    [*r, *g, *b] = [px[0], px[1], px[2]];
+                }
+            });
+        [r, g, b]
+    }
+
+    /// Interleave `planes` into the image, in one pass.
+    pub fn set_planes(&mut self, planes: &[Vec<Scalar>; 3]) {
+        let [r, g, b] = planes;
+        let n = self.pixel_count();
+        assert!(r.len() == n && g.len() == n && b.len() == n);
+        self.data
+            .par_chunks_mut(3 * PIXELS)
+            .zip(r.par_chunks(PIXELS))
+            .zip(g.par_chunks(PIXELS))
+            .zip(b.par_chunks(PIXELS))
+            .for_each(|(((rgb, r), g), b)| {
+                for (((px, &r), &g), &b) in rgb.chunks_exact_mut(3).zip(r).zip(g).zip(b) {
+                    px.copy_from_slice(&[r, g, b]);
+                }
+            });
     }
 
     /// Apply an EXIF/TIFF orientation tag (1..=8), returning an image
@@ -378,6 +427,9 @@ mod tests {
         let g = img.extract_channel(1);
         assert_eq!(g, vec![from_f64(2.0), from_f64(5.0)]);
         img.write_channel(1, &[from_f64(10.0), from_f64(20.0)]);
+        let mut merged = ImageBuf::new(2, 1);
+        merged.set_planes(&img.to_planes());
+        assert_eq!(merged.data, img.data);
         assert_eq!(
             img.get(0, 0),
             [from_f64(1.0), from_f64(10.0), from_f64(3.0)]

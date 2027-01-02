@@ -96,8 +96,7 @@ pub(crate) struct Highlights {
 
 enum Kind {
     /// A 2×2 Bayer or 6×6 X-Trans RGB mosaic; `area` is where it is scaled
-    /// and developed (the active area, within rawler's scaled even rows and
-    /// columns).
+    /// and developed (the active area).
     Cfa { cfa: CFA, area: Rect },
     /// Three channels a pixel (linear DNG); `area` is the default crop.
     Linear { area: Rect },
@@ -161,7 +160,7 @@ impl Highlights {
         }
         let shared = clip_level(&all);
         for c in 0..3 {
-            hl.clip[c] = clip_level(&hist[c]).or(shared).unwrap_or(CLIP).min(CLIP * limit);
+            hl.clip[c] = clip_level(&hist[c]).or(shared).unwrap_or(CLIP).min(limit);
         }
         // Fuji's rotated SuperCCD mosaic is not a 3×3 neighbourhood away from
         // its edges: balanced only.
@@ -360,7 +359,7 @@ impl Highlights {
                     Kind::Cfa { cfa, .. } => {
                         // One more row each side for the window.
                         let ly0 = y0.saturating_sub(2);
-                        let ly1 = (y1 + 2).min(raw.height & !1);
+                        let ly1 = (y1 + 2).min(raw.height);
                         let mut data = scaled_rows(raw, &self.kind, ly0, ly1);
                         let active = crate::gain_map::active_rect(raw);
                         let clipped = self.clipped_cfa(cfa, &data, raw.width, ly0);
@@ -476,10 +475,8 @@ fn kind(raw: &RawImage) -> Kind {
                 && matches!(config.sensor, SensorType::Bayer | SensorType::Xtrans)
                 && data_len(raw) == raw.width * raw.height =>
         {
-            // rawler scales row pairs and column pairs: an odd last row or
-            // column stays unscaled.
-            let scaled = Rect::new(Point::new(0, 0), Dim2::new(raw.width & !1, raw.height & !1));
-            Kind::Cfa { cfa: config.cfa.clone(), area: intersect(crate::gain_map::active_rect(raw), scaled) }
+            let sensor = Rect::new(Point::new(0, 0), raw.dim());
+            Kind::Cfa { cfa: config.cfa.clone(), area: intersect(crate::gain_map::active_rect(raw), sensor) }
         }
         RawPhotometricInterpretation::LinearRaw if raw.cpp == 3 && data_len(raw) == raw.width * raw.height * 3 => {
             let sensor = Rect::new(Point::new(0, 0), raw.dim());
@@ -504,14 +501,11 @@ fn intersect(a: Rect, b: Rect) -> Rect {
     Rect::new(Point::new(x0, y0), Dim2::new(x1 - x0, y1 - y0))
 }
 
-/// Strips of the area's rows; a mosaic's start and end on even rows (rawler
-/// scales row pairs; the area lies within its scaled even rows).
+/// Strips of the area's rows; a mosaic's start on even rows (rawler scales
+/// row pairs).
 fn strips(kind: &Kind, area: Rect) -> Vec<(usize, usize)> {
     let (start, end) = (area.p.y, area.p.y + area.d.h);
-    let (start, end) = match kind {
-        Kind::Cfa { .. } => (start & !1, end + (end & 1)),
-        _ => (start, end),
-    };
+    let start = if matches!(kind, Kind::Cfa { .. }) { start & !1 } else { start };
     (start..end).step_by(STRIP).map(|y| (y, (y + STRIP).min(end))).collect()
 }
 
@@ -577,12 +571,15 @@ fn clip_level(hist: &[u32; HIST_BINS]) -> Option<f32> {
     Some((CLIP * saturation).min(HIST_FROM + low as f32 * width))
 }
 
-/// A DNG's LinearResponseLimit (white level 1), unbounded without one.
+/// A DNG's LinearResponseLimit: the part of the range (white level 1) above
+/// which its sensor may not be linear, and so the colours not right.
+/// Unbounded without one, at 1 (the default) and where Adobe's DNG SDK takes
+/// it for invalid.
 fn linear_response_limit(raw: &RawImage) -> f32 {
     raw.dng_tags
         .get(&LINEAR_RESPONSE_LIMIT)
         .and_then(|v| v.get_f32(0).ok().flatten())
-        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+        .filter(|v| (0.5..1.0).contains(v))
         .unwrap_or(f32::INFINITY)
 }
 
@@ -601,26 +598,29 @@ fn correction(raw: &RawImage, settings: RawWhiteBalance) -> [f32; 3] {
     if correction.iter().all(|v| v.is_finite() && *v > 0.0) { correction } else { [1.0; 3] }
 }
 
-/// darktable's dilation of the clipped superpixels: 7×7 without its corners.
+/// darktable's dilation of the clipped superpixels: 7×7 without its corners,
+/// which is five rows of seven and one of five above and below.
 fn dilate(mask: &[u8], mw: usize, mh: usize) -> Vec<u8> {
     let mut out = vec![0u8; mask.len()];
-    out.par_chunks_exact_mut(mw.max(1)).enumerate().for_each(|(y, row)| {
-        for (x, o) in row.iter_mut().enumerate() {
-            let mut m = 0;
-            for dy in -3i64..=3 {
-                let yy = y as i64 + dy;
-                if yy < 0 || yy >= mh as i64 {
-                    continue;
-                }
-                for dx in -3i64..=3 {
-                    let xx = x as i64 + dx;
-                    if (dy.abs() == 3 && dx.abs() == 3) || xx < 0 || xx >= mw as i64 {
-                        continue;
-                    }
-                    m |= mask[yy as usize * mw + xx as usize];
-                }
+    if mw == 0 {
+        return out;
+    }
+    let or = |to: &mut [u8], from: &[u8]| to.iter_mut().zip(from).for_each(|(a, b)| *a |= b);
+    let across = |reach: usize| {
+        let mut wide = mask.to_vec();
+        wide.par_chunks_exact_mut(mw).zip(mask.par_chunks_exact(mw)).for_each(|(wide, row)| {
+            for d in 1..=reach.min(mw - 1) {
+                or(&mut wide[d..], row);
+                or(wide, &row[d..]);
             }
-            *o = m;
+        });
+        wide
+    };
+    let (five, seven) = (across(2), across(3));
+    out.par_chunks_exact_mut(mw).enumerate().for_each(|(y, row)| {
+        for yy in y.saturating_sub(3)..(y + 4).min(mh) {
+            let wide = if yy.abs_diff(y) == 3 { &five } else { &seven };
+            or(row, &wide[yy * mw..(yy + 1) * mw]);
         }
     });
     out

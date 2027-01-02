@@ -1,5 +1,5 @@
 // Fixed-input probes for the cross-platform golden test: the platform math
-// functions the engine calls, and the numpy-compatible grain samplers.
+// functions the engine calls, and the grain sampler.
 //
 // Usage:
 //   golden_probes <out_dir>
@@ -7,16 +7,14 @@
 // Writes one little-endian binary file per probe (`math_*.f64`, `math_*.f32`,
 // `grain_*.u64`) whose bytes must be identical on every platform. A
 // difference in a `math_*` file names the platform function that differs; a
-// difference in a `grain_*` file shows where a sampler took another branch or
-// consumed a different number of random draws. Each grain file ends with one
-// extra raw draw, so a change in draw consumption shows up even if the
-// samples agree.
+// difference in a `grain_*` file shows where the sampler took another branch or
+// consumed a different number of random draws: every sample is followed by
+// its stream's next raw draw.
 
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use rand_mt::Mt;
-use spektrafilm_math::numpy_rng::{rk_binomial, rk_poisson};
+use spektrafilm_model::grain::{PixelRng, sample_poisson};
 
 // `vforce` declares `vvpow` but leaves linking Accelerate to the BLAS
 // crates, which this binary does not pull in.
@@ -86,22 +84,7 @@ fn main() -> Result<()> {
         x = f64::from_bits(x.to_bits() + 1);
     }
     lambdas.extend((0..N).map(|_| rnd.uniform() * 50.0));
-    poisson(out, "grain_poisson", 0, &lambdas)?;
-
-    // Binomial: inversion for n·p ≤ 30, BTPE above, both sides of p = 0.5.
-    let mut cases: Vec<(u64, f64)> = Vec::new();
-    for (n, p) in [(60u64, 0.5f64), (100, 0.3), (61, 0.5), (200, 0.15)] {
-        let mut q = p;
-        for _ in 0..64 {
-            q = f64::from_bits(q.to_bits() - 1);
-        }
-        for _ in 0..128 {
-            cases.push((n, q));
-            q = f64::from_bits(q.to_bits() + 1);
-        }
-    }
-    cases.extend((0..N).map(|_| ((rnd.uniform() * 400.0) as u64, rnd.uniform())));
-    binomial(out, "grain_binomial", 0, &cases)?;
+    poisson(out, "grain_poisson", &lambdas)?;
     Ok(())
 }
 
@@ -116,18 +99,12 @@ impl XorShift {
     }
 }
 
-fn poisson(out: &Path, name: &str, seed: u32, lambdas: &[f64]) -> Result<()> {
-    let mut rng = Mt::new(seed);
-    let mut v: Vec<u64> = lambdas.iter().map(|&l| rk_poisson(&mut rng, l)).collect();
-    v.push(rng.next_u32() as u64);
-    write(out, &format!("{name}.u64"), v.iter().flat_map(|x| x.to_le_bytes()))
-}
-
-fn binomial(out: &Path, name: &str, seed: u32, cases: &[(u64, f64)]) -> Result<()> {
-    let mut rng = Mt::new(seed);
-    let mut v: Vec<u64> = cases.iter().map(|&(n, p)| rk_binomial(&mut rng, n, p)).collect();
-    v.push(rng.next_u32() as u64);
-    write(out, &format!("{name}.u64"), v.iter().flat_map(|x| x.to_le_bytes()))
+fn poisson(out: &Path, name: &str, lambdas: &[f64]) -> Result<()> {
+    let draws = lambdas.iter().enumerate().flat_map(|(i, &l)| {
+        let mut rng = PixelRng::new(0, i as u32);
+        [sample_poisson(l, &mut rng) as u64, rng.next_u32() as u64]
+    });
+    write(out, &format!("{name}.u64"), draws.flat_map(u64::to_le_bytes))
 }
 
 fn write(out: &Path, name: &str, bytes: impl Iterator<Item = u8>) -> Result<()> {

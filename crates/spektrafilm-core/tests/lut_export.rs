@@ -1,6 +1,11 @@
 use std::path::Path;
 
-use spektrafilm_core::{lut_export, params::RuntimeParams, pipeline::Pipeline, profile};
+use spektrafilm_core::{
+    lut_export,
+    params::{LabAutoBalance, LabScannerModel, RuntimeParams},
+    pipeline::Pipeline,
+    profile,
+};
 use spektrafilm_gpu::cpu_backend::CpuBackend;
 use spektrafilm_math::{image::ImageBuf, precision::from_f64};
 
@@ -135,4 +140,37 @@ fn explicit_dir_gammas_reach_the_cube() {
     cooked.film_render.dir_couplers.gamma_samelayer_rgb = Some([0.52, 0.51, 0.26]);
     cooked.film_render.dir_couplers.gamma_interlayer_r_to_gb = Some([0.16, 0.2]);
     assert_ne!(rows(&lut_export::cube(&data, film, paper, cooked, 5).unwrap()), rows(&unset));
+}
+
+/// A lab scanner's Auto balance and HyperTone meter the frame, which in a
+/// LUT is the colour grid: a colour in two sizes of LUT came out differently.
+#[test]
+fn a_lab_scanners_cube_does_not_depend_on_its_size() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let paper = "kodak_portra_endura";
+    for (film, scan_film) in [("kodak_portra_400", false), ("fujifilm_velvia_100", true)] {
+        for auto in [LabAutoBalance::Off, LabAutoBalance::Color] {
+            let mut params = RuntimeParams::default();
+            params.lab_scan.active = true;
+            params.lab_scan.scanner = LabScannerModel::Frontier;
+            params.lab_scan.auto = auto;
+            params.io.scan_film = scan_film;
+            let small = lut_export::cube(&data, film, paper, params.clone(), 17).unwrap();
+            let large = lut_export::cube(&data, film, paper, params, 33).unwrap();
+            assert!(small.contains(&format!("TITLE \"Negs {film} - Frontier\"\n")), "{film}");
+            assert!(small.contains("Auto balance and HyperTone"));
+            let (small, large) = (rows(&small), rows(&large));
+            for (i, colour) in small.iter().enumerate() {
+                let at = [i % 17, (i / 17) % 17, i / (17 * 17)].map(|c| c * 2);
+                let same = large[at[0] + at[1] * 33 + at[2] * 33 * 33];
+                for c in 0..3 {
+                    let difference = (colour[c] - same[c]).abs();
+                    assert!(difference < 1e-6, "{film} {auto:?}: point {i} differs by {difference}");
+                }
+            }
+        }
+    }
+    let printed = lut_export::cube(&data, "kodak_portra_400", paper, RuntimeParams::default(), 2).unwrap();
+    assert!(printed.contains(&format!("TITLE \"Negs kodak_portra_400 - {paper}\"\n")));
+    assert!(!printed.contains("lab scanner"));
 }

@@ -54,7 +54,7 @@ fn true_sensor_borders_odd_trailing_scaling_and_float_mosaics_match() {
             for float in [false, true] {
                 let mut raw = fixture(w, h, pattern);
                 // No active/default crop: include the actual last odd row and
-                // column, whose unscaled values are legacy rawler behavior.
+                // column.
                 raw.active_area = None;
                 raw.crop_area = None;
                 if float {
@@ -304,6 +304,33 @@ fn xtrans_sensor_banded_and_tiled_demosaic_matches_full_develop() {
             y += step;
         }
         assert!(worst < 1e-4, "X-Trans tiled demosaic orient={orientation} diverged: worst={worst}");
+    }
+}
+
+/// Tiles of every width and phase, cut at the picture's edges too: an odd
+/// width once swapped the demosaic's horizontal and vertical estimates.
+#[test]
+fn xtrans_tiles_of_any_size_are_the_whole_picture() {
+    const XTRANS: &str = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG";
+    let mut raw = fixture(150, 140, XTRANS);
+    // Noise: every direction is as good as the next, so a wrong one shows.
+    let mut n = 1u32;
+    let noise = (0..150 * 140).map(|_| {
+        n = n.wrapping_mul(1664525).wrapping_add(1013904223);
+        (n >> 17) as u16 + 1000
+    });
+    raw.data = RawImageData::Integer(noise.collect());
+    raw.active_area = Some(Rect::new(Point::new(3, 2), Dim2::new(146, 137)));
+    let wb = RawWhiteBalance::default();
+    let full = crate::develop_decoded(raw.clone(), wb).unwrap();
+    let sensor = BayerSensor::from_decoded(raw, wb, 0, 1, Vec::new()).unwrap().unwrap();
+    for (x, y, w, h) in [(0, 0, 41, 37), (30, 25, 32, 40), (31, 40, 33, 33), (60, 50, 86, 87), (99, 70, 20, 21), (0, 60, 146, 9)] {
+        let tile = sensor.demosaic_upright_rect(x, y, w, h).unwrap();
+        for ly in 0..h {
+            for lx in 0..w {
+                assert_eq!(tile.get(lx, ly), full.get(x + lx, y + ly), "tile ({x},{y}) {w}x{h} at ({lx},{ly})");
+            }
+        }
     }
 }
 

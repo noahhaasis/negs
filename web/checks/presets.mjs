@@ -65,15 +65,19 @@ export default async ({ evaluate, openTab }) => {
     choose(gamut.querySelector("select"), "cam16ucs");
     const after = negs.state().params.io.output_gamut_compress;
     gamut.querySelector(".reset").click();
+    const cat = [...document.querySelectorAll(".ctl.row")].find((r) => r.querySelector("label span")?.textContent === "CAT16 adaptation");
+    const sw = cat?.querySelector("input"), catDefault = sw?.checked;
+    sw?.click(); const catOff = negs.state().params.settings.use_cat16;
+    cat?.querySelector(".reset").click(); const catReset = negs.state().params.settings.use_cat16;
     return { portra, options, set, reset, defaults, keptKnee: JSON.stringify(after.knee) === JSON.stringify(before.knee), algo: after.algorithm,
-      resetAlgo: negs.state().params.io.output_gamut_compress.algorithm, cat16: !!ctl("CAT16 adaptation"),
+      resetAlgo: negs.state().params.io.output_gamut_compress.algorithm, cat16: [catDefault, catOff, catReset],
       spectralOptions: [...spectral.querySelectorAll("option")].map((o) => o.value), paperRow: $("paper-time-row").hidden };`);
   check("development picker hidden for a single-time stock", controls.portra && controls.paperRow);
   check("development picker: Profile default and each time in minutes", JSON.stringify(controls.options) === JSON.stringify(["Profile default", "4 min", "5 min", "6.5 min", "9 min", "12 min"]), controls.options);
   check("development picker sets the time; a film change unsets it", controls.set === 6.5 && controls.reset === null, controls);
   check("Color Management choices with engine defaults", controls.defaults.every(Boolean) && controls.defaults[2] === "hanatos2025", controls.defaults);
   check("gamut algorithm change keeps the hidden knee; reset restores", controls.algo === "cam16ucs" && controls.keptKnee && controls.resetAlgo === controls.defaults[0], controls);
-  check("no CAT16 control; four spectral methods", !controls.cat16 && controls.spectralOptions.join() === "hanatos2025,arctic2026beta04,mallett2019,athanor2027", controls);
+  check("CAT16 is on, switches off and resets; four spectral methods", controls.cat16.join() === "true,false,true" && controls.spectralOptions.join() === "hanatos2025,arctic2026beta04,mallett2019,athanor2027", controls);
 
   // A preset file with stocks, hidden values, Infinity and a RAW WB.
   const PRESET = JSON.stringify({
@@ -217,8 +221,9 @@ export default async ({ evaluate, openTab }) => {
     return { reason, closed: !$("incoming-dialog").open };`);
   check("broken link gives a reason and continues", /damaged|incomplete/.test(broken.reason) && broken.closed, broken);
 
-  // A preset's lab scanner gives way to a chosen paper or Scan film directly,
-  // as on desktop; a film change keeps it, and the paper.
+  // A preset's lab scanner gives way to a chosen paper, Raw negative or, on a
+  // slide, Scan film directly, as on desktop; a film change keeps it, and the
+  // paper.
   const lab = await ev(`
     const PORTRA = "kodak_portra_400", ENDURA = "kodak_portra_endura", SUPRA = "kodak_supra_endura";
     const scanned = (film, paper) => JSON.stringify({ simulation: { film_stock: film, print_paper: paper }, lab_scan: { active: true, scanner: "frontier" } });
@@ -252,22 +257,30 @@ export default async ({ evaluate, openTab }) => {
     choose($("film"), "kodak_ektar_100");
     r.film = now();
     const ektarScanned = await pixels();
-    $("scan-film").click();
-    r.raw = { ...now(), switch: $("scan-film").checked, changed: (await pixels()) !== ektarScanned, paperHidden: fold.hidden && $("paper-row").hidden };
+    const switchShown = () => !$("scan-film").closest("label").hidden;
+    r.film.switchShown = switchShown();
+    choose($("paper"), "negs.scanner.raw"); await settle();
+    r.raw = { ...now(), menu: menu(), switchShown: switchShown(), changed: (await pixels()) !== ektarScanned, paperHidden: fold.hidden && $("paper-row").hidden };
     await scan("fujifilm_provia_100f");
-    r.slide = { ...now(), switch: $("scan-film").checked, menu: menu(), paperHidden: fold.hidden && $("paper-row").hidden };
+    r.slide = { ...now(), switch: $("scan-film").checked, switchShown: switchShown(), menu: menu(), paperHidden: fold.hidden && $("paper-row").hidden };
+    $("scan-film").click(); await settle();
+    r.slideDirect = { ...now(), switch: $("scan-film").checked, menu: menu() };
+    await scan("fujifilm_provia_100f");
     choose($("paper"), SUPRA); await settle();
     r.slidePaper = { ...now(), menu: menu() };
     return r;`);
   const printedOn = (r, paper) => r.lab === false && r.scan === false && r.paper === paper;
-  check("a preset's lab scanner is named by the Paper menu and grid, no paper marked",
-    lab.on.lab && lab.on.menu === "Frontier" && lab.on.heading === "Frontier" && lab.on.marked === 0 && !lab.on.paperHidden && lab.on.menuShown, lab.on);
+  check("a preset's lab scanner is named by the Paper menu and grid, its tile marked and no paper's",
+    lab.on.lab && lab.on.menu === "Frontier" && lab.on.heading === "Frontier" && lab.on.marked === 1 && !lab.on.paperHidden && lab.on.menuShown, lab.on);
   check("choosing the paper from before the lab scanner prints on it", printedOn(lab.same, "kodak_portra_endura") && lab.same.prints && lab.same.differs
     && /Portra Endura/.test(lab.same.menu) && lab.same.marked > 0, lab.same);
   check("a paper's tile prints on it too", printedOn(lab.tile, "kodak_supra_endura") && lab.tile.prints && /Supra/.test(lab.tile.heading), lab.tile);
   check("a film change keeps the lab scanner and the paper", lab.film.film === "kodak_ektar_100" && lab.film.lab && lab.film.paper === "kodak_supra_endura", lab.film);
-  check("Scan film directly takes over from the lab scanner", !lab.raw.lab && lab.raw.scan && lab.raw.switch && lab.raw.changed && lab.raw.paperHidden, lab.raw);
-  check("a slide under a lab scanner: switch off, paper choosable", lab.slide.lab && !lab.slide.switch && lab.slide.menu === "Frontier" && !lab.slide.paperHidden
+  check("Raw negative takes over from the lab scanner, with no switch for a negative",
+    !lab.film.switchShown && !lab.raw.lab && lab.raw.scan && lab.raw.menu === "Raw negative" && !lab.raw.switchShown && lab.raw.changed && !lab.raw.paperHidden, lab.raw);
+  check("on a slide, Scan film directly takes over from the lab scanner",
+    lab.slideDirect.switch && !lab.slideDirect.lab && lab.slideDirect.scan && lab.slideDirect.menu === "Direct slide scan", lab.slideDirect);
+  check("a slide under a lab scanner: switch off, paper choosable", lab.slide.lab && !lab.slide.switch && lab.slide.switchShown && lab.slide.menu === "Frontier" && !lab.slide.paperHidden
     && printedOn(lab.slidePaper, "kodak_supra_endura") && /Supra/.test(lab.slidePaper.menu), [lab.slide, lab.slidePaper]);
 
   // Fresh tab arriving with a link: the modal, no sample request until Try, which opens Sample 1.

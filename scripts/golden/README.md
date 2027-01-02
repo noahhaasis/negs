@@ -351,6 +351,14 @@ Running `compare` needs both dump folders on one machine. The dumps are float
 noise and the repo is public: transfer them directly, never through git or a
 release.
 
+## Grain since 2026-12-30
+
+Every engine draws grain with one Poisson(λp) per emulsion layer from a stream
+per pixel, so the shared-MT19937 divergence above (FAIL-GRAIN on the f32 CPU)
+is gone: a flipped count changes one grain. All goldens with grain on must be
+regenerated from the first commit with this change, on every platform. The
+probes test `sample_poisson` instead of the numpy samplers.
+
 ## Watch next
 
 - **Linux after the port: done** at a22437e (see "Results on 2026-10-26:

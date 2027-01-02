@@ -27,10 +27,19 @@ class MainActivity : ComponentActivity() {
         opened(intent)
     }
 
-    /** "Open with" and "Share to" Negs: a photograph, preset files, or a preset link. */
+    /** A tapped preset link, or "Open with" and "Share to" Negs: a photograph, preset files, or a preset link. */
     @Suppress("DEPRECATION")
     private fun opened(intent: Intent?) {
         intent ?: return
+        // Reopened from recents, the task can start again with the intent that
+        // first started it: its link was added then.
+        val again = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        val link = intent.data?.takeIf { intent.action == Intent.ACTION_VIEW && it.scheme == "https" && it.host == "getnegs.com" }
+        if (link != null) {
+            // Without a preset in it, it only opens the app.
+            if (!again) editor.importPresetLink(link.toString())
+            return
+        }
         val uris: List<Uri> = when (intent.action) {
             Intent.ACTION_VIEW, Intent.ACTION_EDIT -> listOfNotNull(intent.data)
             Intent.ACTION_SEND -> listOfNotNull(intent.getParcelableExtra(Intent.EXTRA_STREAM))
@@ -42,7 +51,7 @@ class MainActivity : ComponentActivity() {
         when {
             presets.isNotEmpty() -> editor.importPresets(presets)
             uris.isNotEmpty() -> editor.open(uris.first())
-            intent.action == Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.let { text ->
+            intent.action == Intent.ACTION_SEND && !again -> intent.getStringExtra(Intent.EXTRA_TEXT)?.let { text ->
                 if (!editor.importPresetLink(text)) editor.notify(tr("There’s no preset link in what was shared."))
             }
         }

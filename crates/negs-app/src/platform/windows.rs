@@ -281,6 +281,11 @@ pub fn configure_command_below_normal(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
 }
 
+/// The Mac's utility QoS; here `apply_background_qos` does it.
+pub fn utility_command(_program: &Path) -> Option<Command> {
+    None
+}
+
 /// Applies Windows 11 Efficiency Mode (EcoQoS) to a background helper so it
 /// prefers efficiency cores and low clocks instead of turbo-boosting while the
 /// user is idle. Best effort: ignored on Windows versions without EcoQoS.

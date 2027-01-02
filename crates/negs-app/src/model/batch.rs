@@ -1,14 +1,15 @@
 //! Running a batch export (the Mac's `exportBatch` and `runBatch`): each
 //! photograph of the grid's selection with its edits as they were when
-//! Export was chosen, one after another, on a worker thread. A photograph
+//! Export was chosen, one after another, on a worker thread (a contact
+//! sheet's two at once, where the machine can: `workers`). A photograph
 //! whose Match camera brightness isn't solved for its edits is solved just
 //! before it exports, in the batch's own helper, as opening it would solve
 //! it (the match cache too), and the match is stored with its edits. The
 //! journal keeps an unfinished batch for the next launch.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -25,7 +26,8 @@ use crate::json as js;
 pub struct Control {
     cancelled: AtomicBool,
     closing: AtomicBool,
-    export: Mutex<Option<ExportHandle>>,
+    /// The exporters running now.
+    exports: Mutex<Vec<ExportHandle>>,
 }
 
 impl Control {
@@ -38,15 +40,27 @@ impl Control {
         } else {
             self.cancelled.store(true, Ordering::SeqCst);
         }
-        if let Some(handle) = &*self.export.lock().unwrap() {
+        for handle in &*self.exports.lock().unwrap() {
             handle.cancel();
         }
+    }
+    /// Runs `export` with a handle that `stop` cancels meanwhile.
+    fn exporting<T>(&self, export: impl FnOnce(&ExportHandle) -> T) -> T {
+        let handle = ExportHandle::default();
+        self.exports.lock().unwrap().push(handle.clone());
+        if self.stopped() {
+            handle.cancel();
+        }
+        let outcome = export(&handle);
+        self.exports.lock().unwrap().retain(|h| !h.is(&handle));
+        outcome
     }
 }
 
 /// What a batch photograph's match is solved with, from the open editor.
 #[derive(Clone)]
 struct Setup {
+    plugins: Arc<crate::plugin::PluginManager>,
     paths: EnginePaths,
     scratch: PathBuf,
     /// The defaults' Prep and print exposure: the solve's own exposure.
@@ -231,7 +245,7 @@ impl Model {
                     item.needs_match = !stored.match_solved && matchable(&item.state);
                     item.stores_match = true;
                     item.look = Some(stored.look);
-                    if !stored.missing.is_empty() {
+                    if item.state.developer.is_none() && !stored.missing.is_empty() {
                         item.status = Status::Failed;
                         item.reason = Some(format!("Edited with {}, which this version of Negs doesn’t have.", stored.missing.join(" and ")));
                     }
@@ -243,9 +257,13 @@ impl Model {
                     }
                     item.needs_match = matchable(&item.state);
                 }
-                item.file_name = options.file_name(&batch::batch_name(&target.photo, &title), &item.state.film);
+                if item.state.developer.is_some() {
+                    item.needs_match = false;
+                    item.stores_match = false;
+                }
+                item.file_name = options.file_name(&batch::batch_name(&target.photo, &title), &self.development_filename(&item.state));
                 if options.sheet.is_some() {
-                    let film = self.stocks.iter().find(|s| !s.paper && s.id == item.state.film).map_or_else(|| item.state.film.clone(), |s| s.name.clone());
+                    let film = self.development_label(&item.state).0;
                     item.marks = Some(SheetMarks::of(&library.summary(target), film));
                 }
                 item
@@ -313,6 +331,7 @@ impl Model {
         let control = Arc::new(Control::default());
         self.batch_control = Some(control.clone());
         let setup = Setup {
+            plugins: Arc::new(self.plugins.snapshot()),
             paths,
             scratch: engine.directory().to_path_buf(),
             prep: js::get(&self.defaults, "prep").clone(),
@@ -491,28 +510,60 @@ fn store_match(model: &mut Model, item: &Item) {
     }
 }
 
-/// The worker: what's waiting, one photograph at a time.
-fn run_batch(journal: Journal, setup: Setup, control: Arc<Control>) {
-    let mut helper: Option<EngineClient> = None;
-    let generation = AtomicU64::new(0);
-    let mut items = journal.items.clone();
-    for (index, item) in journal.items.iter().enumerate() {
-        if control.stopped() {
-            break;
-        }
-        if item.status != Status::Waiting {
-            continue;
-        }
-        host::post(move |model: &mut Model| model.batch_progress(index, None));
-        let done = export_item(item.clone(), &journal, &setup, &control, &mut helper, &generation);
-        // Cancelled, or quitting: it stays waiting.
-        if done.status == Status::Waiting {
-            break;
-        }
-        items[index] = done.clone();
-        host::post(move |model: &mut Model| model.batch_progress(index, Some(done)));
+/// A photograph whose file is at least this large develops alone: reading
+/// it takes most of a frame's memory (a second exporter adds about 1.1 GB at
+/// 24 MP), so two of 100 MP could fill a 16 GB machine.
+const DEVELOPS_ALONE: u64 = 80 << 20;
+
+/// How many photographs develop at once: a contact sheet's two where the
+/// shell says the machine can (a third gains nothing), any other batch's
+/// one, whose exports are the size of the photograph.
+fn workers(options: &Options, waiting: usize) -> usize {
+    if options.sheet.is_none() || options.low_memory {
+        return 1;
     }
-    if let Some(helper) = helper {
+    host::sheet_developers().clamp(1, 2).min(waiting.max(1))
+}
+
+/// The worker: what's waiting, in order.
+fn run_batch(journal: Journal, setup: Setup, control: Arc<Control>) {
+    let helper: Mutex<Option<EngineClient>> = Mutex::new(None);
+    let generation = AtomicU64::new(0);
+    let items = Mutex::new(journal.items.clone());
+    let waiting: Vec<usize> = journal.items.iter().enumerate().filter(|(_, i)| i.status == Status::Waiting).map(|(index, _)| index).collect();
+    let next = AtomicUsize::new(0);
+    // Held shared by a photograph, whole by one that develops alone.
+    let room = RwLock::new(());
+    let work = || {
+        let plugin_pool = crate::plugin::PluginPool::open();
+        while !control.stopped() {
+            let Some(&index) = waiting.get(next.fetch_add(1, Ordering::SeqCst)) else { break };
+            let item = journal.items[index].clone();
+            let large = std::fs::metadata(&item.photo).is_ok_and(|m| m.len() >= DEVELOPS_ALONE);
+            let _alone = large.then(|| room.write().unwrap());
+            let _beside = (!large).then(|| room.read().unwrap());
+            if control.stopped() {
+                break;
+            }
+            host::post(move |model: &mut Model| model.batch_progress(index, None));
+            let done = export_item(item, &journal, &setup, &control, &helper, &generation, &plugin_pool);
+            // Cancelled, or quitting: it stays waiting.
+            if done.status == Status::Waiting {
+                break;
+            }
+            items.lock().unwrap()[index] = done.clone();
+            host::post(move |model: &mut Model| model.batch_progress(index, Some(done)));
+        }
+        plugin_pool.stop_all();
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers(&journal.options, waiting.len()) {
+            scope.spawn(work);
+        }
+        work();
+    });
+    let items = items.into_inner().unwrap();
+    if let Some(helper) = helper.into_inner().unwrap() {
         helper.stop();
     }
     if let Some(sheet) = &journal.options.sheet {
@@ -563,7 +614,7 @@ fn make_sheet(sheet: &batch::Sheet, items: &[Item], control: &Control) -> Result
         let jpeg = std::fs::read(path)?;
         let (width, height) = image::ImageReader::new(std::io::Cursor::new(&jpeg)).with_guessed_format()?.into_dimensions()?;
         let marks = item.marks.clone().unwrap_or_default();
-        let (edge, ink, cine) = sheet_edge(&item.state.film);
+        let (edge, ink, cine) = sheet_edge(if item.state.developer.is_some() { "" } else { &item.state.film });
         frames.push(negs_sheet::Frame {
             name: item.title.clone(),
             film_name: marks.film_name,
@@ -603,7 +654,15 @@ fn make_sheet(sheet: &batch::Sheet, items: &[Item], control: &Control) -> Result
 
 /// One photograph: its match solved if it needs one, then the exporter.
 /// Still waiting if it was cancelled.
-fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Control, helper: &mut Option<EngineClient>, generation: &AtomicU64) -> Item {
+fn export_item(
+    mut item: Item,
+    journal: &Journal,
+    setup: &Setup,
+    control: &Control,
+    helper: &Mutex<Option<EngineClient>>,
+    generation: &AtomicU64,
+    plugin_pool: &crate::plugin::PluginPool,
+) -> Item {
     let failed = |mut item: Item, reason: String| {
         item.status = Status::Failed;
         item.reason = Some(reason);
@@ -636,10 +695,50 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
         return failed(item, "It would replace the photograph’s own file.".into());
     }
     let mut state = item.state.clone();
+    if let state::Development::External(dev) = state.development() {
+        let job = match setup.plugins.job(&item.photo, dev) {
+            Ok(job) => job,
+            Err(error) => return failed(item, error.to_string()),
+        };
+        let photo = state.crop.size_of(item.size.map_or(crate::crop::Size::ZERO, |(w, h)| crate::crop::Size { width: w, height: h }));
+        let request = crate::plugin::ExternalExportRequest {
+            job,
+            destination: destination.clone(),
+            crop: state.crop.cropped().then_some(state.crop),
+            rotation: state.rotation(),
+            flip: state.flip(),
+            vignette: state.vignette(),
+            border: if options.sheet.is_some() { None } else { state.border.exported(photo.width as u32, photo.height as u32) },
+            data_dir: Some(setup.paths.data.clone()),
+            size: options.size(),
+            save: options.save(),
+            rating: item.rating,
+        };
+        let outcome = control.exporting(|handle| crate::plugin::run_external_export_with(&request, handle, Some(plugin_pool)));
+        return match outcome {
+            Ok(()) => {
+                item.state = state;
+                item.status = Status::Done;
+                item.written = Some(destination);
+                item.reason = None;
+                item
+            }
+            Err(error) if error.is::<engine::Cancelled>() || control.stopped() => item,
+            Err(error) => failed(item, format!("{error:#}")),
+        };
+    }
     let mut size = item.size;
     let border = state.border;
     let needs_size = size.is_none() && border.enabled && border.export && border.style == crate::border::BorderStyle::Film35;
-    if item.needs_match || needs_size {
+    // A scanner's Auto balance leaves nothing to solve, and needs no helper.
+    let rested = item.needs_match.then(|| batch::rested(&state)).flatten();
+    let solve = item.needs_match && rested.is_none();
+    if let Some(rested) = rested {
+        state = rested;
+    }
+    if solve || needs_size {
+        // One solve at a time: they share the helper and its files' names.
+        let mut helper = helper.lock().unwrap();
         if helper.is_none() {
             match EngineClient::start(setup.paths.clone()) {
                 Ok(started) => *helper = Some(started),
@@ -649,7 +748,7 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
         }
         if let Some(engine) = helper.as_ref() {
             let id = generation.fetch_add(1, Ordering::SeqCst) + 1;
-            match solve_match(engine, &item.photo, &item.state, item.needs_match, &setup.solving(), id, "batch", None) {
+            match solve_match(engine, &item.photo, &state, solve, &setup.solving(), id, "batch", None) {
                 Ok((solved, decoded)) => {
                     state = solved;
                     size = Some((decoded.0 as f64, decoded.1 as f64));
@@ -686,19 +785,13 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
         crop: state.crop.cropped().then_some(state.crop),
         // A sheet draws the film round its frames itself.
         border: if options.sheet.is_some() { None } else { state.border.exported(photo.width as u32, photo.height as u32) },
-        size_arguments: options.size().arguments(),
+        size_arguments: options.size_arguments(),
         save_arguments: options.save().arguments(),
     };
-    let handle = ExportHandle::default();
-    *control.export.lock().unwrap() = Some(handle.clone());
-    if control.stopped() {
-        handle.cancel();
-    }
-    let outcome = engine::run_export(&request, &handle).and_then(|done| match item.rating {
+    let outcome = control.exporting(|handle| engine::run_export(&request, handle)).and_then(|done| match item.rating {
         Some(rating) => negs_library::xmp::embed_in_file(&destination, rating).map(|_| done).map_err(anyhow::Error::from),
         None => Ok(done),
     });
-    *control.export.lock().unwrap() = None;
     match outcome {
         Ok(_) => {
             item.state = state;
@@ -760,6 +853,9 @@ pub(super) fn solve_match(
     if first_view.is_some_and(|asked| asked.whole_beside) {
         decode["whole_beside"] = json!(true);
     }
+    // A scanner's Auto balance: the match is applied, not solved.
+    let rested = needs_match.then(|| batch::rested(edits)).flatten();
+    let needs_match = needs_match && rested.is_none();
     let raw_named = is_raw(source);
     let (decoded, preview) = std::thread::scope(|scope| {
         let preview = (raw_named && needs_match).then(|| scope.spawn(|| crate::brightness::read_camera_preview(source)));
@@ -773,7 +869,7 @@ pub(super) fn solve_match(
     };
     let size = (js::number(&decoded["source_width"]) as u32, js::number(&decoded["source_height"]) as u32);
     if !needs_match {
-        return Ok((edits.clone(), size));
+        return Ok((rested.unwrap_or_else(|| edits.clone()), size));
     }
     let key = setup.stamp.as_ref().and_then(|stamp| crate::match_cache::key(source, &request, stamp));
     let kept = key.as_ref().and_then(|key| crate::match_cache::shared().solved(key));

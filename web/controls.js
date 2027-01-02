@@ -8,6 +8,11 @@
 const slider = (label, path, min, max, step) => ({ kind: "slider", label, path, min, max, step });
 const toggle = (label, path) => ({ kind: "toggle", label, path });
 const choice = (label, path, options) => ({ kind: "choice", label, path, options });
+// A lab scanner setting that stays null until changed, showing the chosen
+// scanner's own value for the film (lab-scan.js `lookDefault`, under `look`).
+const scannerSlider = (label, path, look, min, max, step) => ({ ...slider(label, path, min, max, step), look });
+const tuning = (label, name, min, max, step, more) => ({ ...scannerSlider(label, `lab_scan.tuning.${name}`, name, min, max, step), ...more });
+const key = (label, lane) => slider(label, `lab_scan.keys.${lane}`, -24, 24, 1);
 // A command rather than a value: app.js runs `action`.
 const action = (label, action, help) => ({ kind: "action", label, action, help });
 // A border width (macOS borderSlider): a fraction of the photograph's long
@@ -112,13 +117,15 @@ export const SECTIONS = [
       slider("Spatial scale", "camera.diffusion_filter.spatial_scale", 0.1, 3, 0.01),
       slider("Halo warmth", "camera.diffusion_filter.halo_warmth", -1.5, 1.5, 0.01),
       slider("Core intensity", "camera.diffusion_filter.core_intensity", 0, 2, 0.01),
+      slider("Core size", "camera.diffusion_filter.core_size", 0.1, 4, 0.05),
       slider("Halo intensity", "camera.diffusion_filter.halo_intensity", 0, 2, 0.01),
       slider("Bloom intensity", "camera.diffusion_filter.bloom_intensity", 0, 2, 0.01),
       slider("Halo size", "camera.diffusion_filter.halo_size", 0.1, 3, 0.01),
       slider("Bloom size", "camera.diffusion_filter.bloom_size", 0.1, 3, 0.01),
     ] },
   ] },
-  { title: "Film", groups: [
+  // `labFooter` shows while a lab scanner skips one of its groups.
+  { title: "Film", labFooter: "The lab scanner reads density above the film base, as a real one does, so Film Base doesn’t change the scan.", groups: [
     { title: "Film Curves", basic: 1, enable: "film_render.density_curves_morph.active", controls: curves("film_render.density_curves_morph") },
     { title: "Grain", basic: 3, enable: "film_render.grain.active", controls: [
       slider("Amount", "film_render.grain.amount", 0, 2, 0.01),
@@ -156,7 +163,8 @@ export const SECTIONS = [
       slider("Tail (µm)", "film_render.dir_couplers.diffusion_tail_um", 0, 400, 1),
       slider("Tail weight", "film_render.dir_couplers.diffusion_tail_weight", 0, 1, 0.01),
     ] },
-    { title: "Film Base", basic: 1, enable: "film_render.base.active", controls: [
+    // A lab scanner reads density above the film base (desktop's LAB_SCAN_SKIPS).
+    { title: "Film Base", basic: 1, enable: "film_render.base.active", labSkips: true, controls: [
       slider("Density", "film_render.base.scale", 0, 2, 0.01),
       slider("Tilt", "film_render.base.tilt", -1, 1, 0.01),
       slider("Cyan", "film_render.base.cyan", 0, 2, 0.01),
@@ -164,7 +172,7 @@ export const SECTIONS = [
       slider("Yellow", "film_render.base.yellow", 0, 2, 0.01),
     ] },
   ] },
-  { title: "Print", print: true, footer: "Printing is skipped while scanning film directly.", groups: [
+  { title: "Print", print: true, footer: "Skipped while scanning: the film isn’t printed. Choose a paper to print it.", groups: [
     { title: "Enlarger", open: true, basic: 4, controls: [
       slider("Print exposure", "enlarger.print_exposure", 0.1, 5, 0.01),
       slider("Magenta shift", "enlarger.m_filter_shift", -50, 50, 0.1),
@@ -200,6 +208,32 @@ export const SECTIONS = [
       slider("Blur (px)", "print_render.glare.blur", 0, 5, 0.01),
     ] },
   ] },
+  // Shown while a lab scanner is chosen, in the paper list (app.js).
+  { title: "Lab Scanner", tab: "Scan", labScan: true, controls: [
+    choice("Scanner", "lab_scan.scanner", ["frontier", "noritsu", "neutral"]),
+    choice("Auto balance", "lab_scan.auto", ["off", "density", "color"]),
+    key("Cyan key", "c"), key("Magenta key", "m"), key("Yellow key", "y"), key("Density key", "d"),
+    slider("Contrast", "lab_scan.contrast", -5, 5, 1),
+    slider("Midtone contrast", "lab_scan.midtone_contrast", -5, 5, 1),
+    scannerSlider("HyperTone", "lab_scan.hypertone", "hypertone", 0, 1, 0.01),
+  ], groups: [
+    // All of it is basic: the group is folded until wanted.
+    { title: "Tone & Tuning", basic: Infinity, controls: [
+      slider("Highlights", "lab_scan.highlights", -4, 4, 1),
+      slider("Shadows", "lab_scan.shadows", -4, 4, 1),
+      tuning("Gamma", "gamma", 0.6, 2.2, 0.02),
+      tuning("Shoulder", "shoulder", 0.8, 5, 0.05),
+      tuning("Toe", "toe", 0.8, 5, 0.05),
+      tuning("Saturation", "saturation", 0, 2, 0.02, { colorOnly: true }),
+      tuning("Vibrance damping", "sat_damping", 0, 1, 0.02, { colorOnly: true, needsSaturation: true }),
+      tuning("Skin protection", "skin_protect", 0, 1, 0.02, { colorOnly: true, needsSaturation: true }),
+      tuning("Blue protection", "blue_protect", 0, 1, 0.02, { colorOnly: true, needsSaturation: true }),
+      tuning("Shadow desat", "shadow_desat", 0, 1, 0.02, { colorOnly: true }),
+      tuning("Highlight desat", "highlight_desat", 0, 1, 0.02, { colorOnly: true }),
+      tuning("White ceiling", "white", 0.85, 0.999, 0.005),
+      tuning("Black floor", "black", 0.0005, 0.04, 0.0005),
+    ] },
+  ] },
   { title: "Scan & Color", tab: "Scan", groups: [
     { title: "Scanner", controls: [
       slider("Lens blur (px)", "scanner.lens_blur", 0, 5, 0.01),
@@ -211,11 +245,12 @@ export const SECTIONS = [
       toggle("Black correction", "scanner.black_correction"),
       slider("Black level", "scanner.black_level", 0, 0.5, 0.01),
     ] },
-    // Desktop's Color Management, less CAT16 (a preset can still set it).
+    // Desktop's Color Management.
     // Only the algorithms: their other settings stay as they are.
     { title: "Color Management", controls: [
       choice("Output gamut", "io.output_gamut_compress.algorithm", ["off", "oklch", "oklrab", "cam16ucs", "aces_rgc"]),
       choice("Input gamut", "io.input_gamut_compress.algorithm", ["off", "xy"]),
+      toggle("CAT16 adaptation", "settings.use_cat16"),
       choice("Spectral upsampling", "settings.rgb_to_raw_method", ["hanatos2025", "arctic2026beta04", "mallett2019", "athanor2027"]),
     ] },
   ] },
@@ -258,6 +293,7 @@ export const TITLES = {
   as_shot: "As Shot", daylight: "Daylight", tungsten: "Tungsten (2850 K)", custom: "Custom",
   black_pro_mist: "Black Pro-Mist", glimmerglass: "Glimmerglass", pro_mist: "Pro-Mist", cinebloom: "CineBloom",
   off: "Off", oklch: "OKLCh", oklrab: "OKLrab", cam16ucs: "CAM16-UCS", aces_rgc: "ACES RGC", xy: "xy Chromaticity",
+  frontier: "Frontier", noritsu: "Noritsu", neutral: "Neutral", density: "Density only", color: "Density + Colour",
   hanatos2025: "Hanatos 2025", arctic2026beta04: "Arctic 2026 (Beta 04)", mallett2019: "Mallett 2019", athanor2027: "Athanor 2027",
 };
 export const optionTitle = (option) => TITLES[option] ?? option.replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());

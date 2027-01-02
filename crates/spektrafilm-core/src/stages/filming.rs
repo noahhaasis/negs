@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::colorspace::{self, RgbColourspace};
 use spektrafilm_math::image::ImageBuf;
-use spektrafilm_math::precision::{from_f32, from_f64, to_f32, to_f64};
+use spektrafilm_math::precision::{Scalar, from_f32, from_f64, to_f32, to_f64};
 use spektrafilm_math::spectral::TcLut;
 use web_time::Instant;
 
@@ -90,18 +90,6 @@ pub fn metering_preview_with_matrix(image: &ImageBuf, matrix: Option<[[f64; 3]; 
     };
     let (rows, row_kernel) = axis(out_h, h);
     let (cols, col_kernel) = axis(out_w, w);
-    // scipy `correlate1d` with a symmetric kernel: the centre tap, then the
-    // pairs from the outermost in.
-    let correlate = |kernel: &[f64], at: usize, dim: usize, sample: &dyn Fn(usize) -> f64| {
-        let r = kernel.len() / 2;
-        let mut acc = sample(at) * kernel[r];
-        for j in (1..=r).rev() {
-            let lo = mirror_index(at as isize - j as isize, dim);
-            let hi = mirror_index(at as isize + j as isize, dim);
-            acc += (sample(lo) + sample(hi)) * kernel[r - j];
-        }
-        acc
-    };
     // Axis 0 (rows) at the sampled rows, every column, accumulated row-major
     // for sequential memory access while preserving the exact per-channel
     // floating-point addition order (`center * k[r]`, then `j = r..=1` pairs).
@@ -210,20 +198,7 @@ pub fn metering_preview_with_matrix(image: &ImageBuf, matrix: Option<[[f64; 3]; 
             .par_chunks_exact_mut(w * 3)
             .zip(rows.par_iter())
             .for_each(|(acc, &y)| {
-                let center = &image.data[y * w * 3..(y + 1) * w * 3];
-                for (a, &v) in acc.iter_mut().zip(center) {
-                    *a = to_f64(v) * kr;
-                }
-                for j in (1..=r).rev() {
-                    let lo_y = mirror_index(y as isize - j as isize, h);
-                    let hi_y = mirror_index(y as isize + j as isize, h);
-                    let lo_row = &image.data[lo_y * w * 3..(lo_y + 1) * w * 3];
-                    let hi_row = &image.data[hi_y * w * 3..(hi_y + 1) * w * 3];
-                    let kw = row_kernel[r - j];
-                    for ((a, &lv), &hv) in acc.iter_mut().zip(lo_row).zip(hi_row) {
-                        *a += (to_f64(lv) + to_f64(hv)) * kw;
-                    }
-                }
+                filter_rows(acc, y, h, &row_kernel, |yy| &image.data[yy * w * 3..(yy + 1) * w * 3]);
             });
         let (lo, hi) = image
             .data
@@ -240,17 +215,63 @@ pub fn metering_preview_with_matrix(image: &ImageBuf, matrix: Option<[[f64; 3]; 
             );
         (filtered_rows, lo, hi)
     };
-    let mut data = Vec::with_capacity(out_w * out_h * 3);
-    for r in 0..out_h {
-        let row = &filtered_rows[r * w * 3..(r + 1) * w * 3];
-        for &x in &cols {
-            for c in 0..3 {
-                let v = correlate(&col_kernel, x, w, &|xx| row[xx * 3 + c]);
-                data.push(from_f64(v.clamp(lo, hi)));
+    // Axis 1 at the sampled columns.
+    let taps = column_taps(&cols, col_kernel.len() / 2, w);
+    let mut data = vec![from_f64(0.0); out_w * out_h * 3];
+    data.par_chunks_exact_mut(out_w * 3)
+        .zip(filtered_rows.par_chunks_exact(w * 3))
+        .for_each(|(out, row)| {
+            for (out, v) in out.iter_mut().zip(filter_columns(row, &taps, &col_kernel)) {
+                *out = from_f64(v.clamp(lo, hi));
             }
+        });
+    ImageBuf::from_data(out_w as u32, out_h as u32, data)
+}
+
+/// One output row of the metering filter along axis 0: `scipy.ndimage`
+/// `correlate1d` with a symmetric kernel, the centre tap, then the pairs from
+/// the outermost in. `row(y)` is row `y` of the source, `h` rows high.
+fn filter_rows<'a>(acc: &mut [f64], y: usize, h: usize, kernel: &[f64], row: impl Fn(usize) -> &'a [Scalar]) {
+    let r = kernel.len() / 2;
+    for (a, &v) in acc.iter_mut().zip(row(y)) {
+        *a = to_f64(v) * kernel[r];
+    }
+    for j in (1..=r).rev() {
+        let lo = row(mirror_index(y as isize - j as isize, h));
+        let hi = row(mirror_index(y as isize + j as isize, h));
+        let k = kernel[r - j];
+        for ((a, &lo), &hi) in acc.iter_mut().zip(lo).zip(hi) {
+            *a += (to_f64(lo) + to_f64(hi)) * k;
         }
     }
-    ImageBuf::from_data(out_w as u32, out_h as u32, data)
+}
+
+/// Where each sampled column of a `w`-wide row is read from: `2·radius + 1`
+/// offsets per column, the centre, then the pairs from the outermost in.
+fn column_taps(cols: &[usize], radius: usize, w: usize) -> Vec<usize> {
+    let mut taps = Vec::with_capacity(cols.len() * (2 * radius + 1));
+    for &x in cols {
+        taps.push(x * 3);
+        for j in (1..=radius).rev() {
+            taps.push(mirror_index(x as isize - j as isize, w) * 3);
+            taps.push(mirror_index(x as isize + j as isize, w) * 3);
+        }
+    }
+    taps
+}
+
+/// The metering filter along axis 1 on one row, at the sampled columns.
+fn filter_columns<'a>(row: &'a [f64], taps: &'a [usize], kernel: &'a [f64]) -> impl Iterator<Item = f64> + 'a {
+    let r = kernel.len() / 2;
+    taps.chunks_exact(kernel.len()).flat_map(move |taps| {
+        std::array::from_fn::<f64, 3, _>(|c| {
+            let mut acc = row[taps[0] + c] * kernel[r];
+            for (pair, &k) in taps[1..].chunks_exact(2).zip(kernel) {
+                acc += (row[pair[0] + c] + row[pair[1] + c]) * k;
+            }
+            acc
+        })
+    })
 }
 
 /// Streaming, memory-bounded version of [`metering_preview`] that produces
@@ -313,17 +334,7 @@ pub fn metering_preview_streaming<E>(
         suffix_min[i] = suffix_min[i + 1].min(row_spans[i].0);
     }
 
-    let correlate = |kernel: &[f64], at: usize, dim: usize, sample: &dyn Fn(usize) -> f64| {
-        let r = kernel.len() / 2;
-        let mut acc = sample(at) * kernel[r];
-        for j in (1..=r).rev() {
-            let lo = mirror_index(at as isize - j as isize, dim);
-            let hi = mirror_index(at as isize + j as isize, dim);
-            acc += (sample(lo) + sample(hi)) * kernel[r - j];
-        }
-        acc
-    };
-
+    let taps = column_taps(&cols, col_kernel.len() / 2, w_us);
     let mut window: std::collections::VecDeque<(usize, ImageBuf)> = std::collections::VecDeque::new();
     let mut unclamped = vec![0.0f64; out_h * out_w * 3];
     let mut next_out = 0usize;
@@ -350,31 +361,21 @@ pub fn metering_preview_streaming<E>(
         if next_out > ready_start {
             // Snapshot references into the rolling window for parallel row work.
             let strips: Vec<(usize, &ImageBuf)> = window.iter().map(|(y0, b)| (*y0, b)).collect();
-            let pixel = |yy: usize, x: usize, c: usize| -> f64 {
-                for &(y0, buf) in &strips {
-                    if yy >= y0 && yy < y0 + buf.height as usize {
-                        return to_f64(buf.data[((yy - y0) * w_us + x) * 3 + c]);
-                    }
-                }
-                unreachable!("row {yy} missing from metering window")
+            let source = |yy: usize| -> &[Scalar] {
+                let (y0, buf) = strips
+                    .iter()
+                    .find(|(y0, buf)| yy >= *y0 && yy < y0 + buf.height as usize)
+                    .unwrap_or_else(|| panic!("row {yy} missing from metering window"));
+                &buf.data[(yy - y0) * w_us * 3..][..w_us * 3]
             };
             unclamped[ready_start * out_w * 3..next_out * out_w * 3]
                 .par_chunks_exact_mut(out_w * 3)
                 .enumerate()
                 .for_each(|(di, out_row)| {
-                    let y = rows[ready_start + di];
                     let mut filtered_row = vec![0.0f64; w_us * 3];
-                    for x in 0..w_us {
-                        for c in 0..3 {
-                            filtered_row[x * 3 + c] =
-                                correlate(&row_kernel, y, h_us, &|yy| pixel(yy, x, c));
-                        }
-                    }
-                    for (ox, &x) in cols.iter().enumerate() {
-                        for c in 0..3 {
-                            out_row[ox * 3 + c] =
-                                correlate(&col_kernel, x, w_us, &|xx| filtered_row[xx * 3 + c]);
-                        }
+                    filter_rows(&mut filtered_row, rows[ready_start + di], h_us, &row_kernel, source);
+                    for (out, v) in out_row.iter_mut().zip(filter_columns(&filtered_row, &taps, &col_kernel)) {
+                        *out = v;
                     }
                 });
         }
@@ -389,7 +390,7 @@ pub fn metering_preview_streaming<E>(
         }
     }
 
-    let data: Vec<spektrafilm_math::precision::Scalar> =
+    let data: Vec<Scalar> =
         unclamped.into_iter().map(|v| from_f64(v.clamp(lo, hi))).collect();
     Ok(ImageBuf::from_data(out_w as u32, out_h as u32, data))
 }
@@ -678,19 +679,32 @@ pub(crate) fn prepare_input(
     Ok(rgb)
 }
 
+/// What [`prepare_input`] does to each value before Prep: the input decoding,
+/// the auto-exposure scale and the exposure compensation, each rounded in that
+/// order.
+fn input_value(params: &RuntimeParams, autoexposure_ev: f64) -> impl Fn(Scalar) -> Scalar + Sync + use<> {
+    let cctf = RgbColourspace::input(&params.io.input_color_space).cctf;
+    let decode = params.io.input_cctf_decoding && cctf != colorspace::Cctf::Linear;
+    let scale = (autoexposure_ev != 0.0).then(|| from_f64(autoexposure_ev.exp2()));
+    let exp_comp = from_f32(exp2_f32(params.camera.exposure_compensation_ev));
+    move |v| {
+        let mut v = if decode { from_f64(cctf.decode(to_f64(v))) } else { v };
+        if let Some(scale) = scale {
+            v *= scale;
+        }
+        v * exp_comp
+    }
+}
+
 /// [`prepare_input`] of a borrowed frame: the input decoding and both
-/// exposures in one pass into a new buffer, each value rounded in the same
-/// order, then Prep.
+/// exposures in one pass into a new buffer, then Prep.
 pub(crate) fn prepare_input_from(
     image: &ImageBuf,
     params: &RuntimeParams,
     autoexposure_ev: f64,
     input_matrix: Option<[[f64; 3]; 3]>,
 ) -> Result<ImageBuf, String> {
-    let cctf = RgbColourspace::input(&params.io.input_color_space).cctf;
-    let decode = params.io.input_cctf_decoding && cctf != colorspace::Cctf::Linear;
-    let scale = (autoexposure_ev != 0.0).then(|| from_f64(autoexposure_ev.exp2()));
-    let exp_comp = from_f32(exp2_f32(params.camera.exposure_compensation_ev));
+    let value = input_value(params, autoexposure_ev);
     let data = if let Some(m) = input_matrix {
         let mut out = vec![from_f32(0.0); image.data.len()];
         out.par_chunks_exact_mut(3)
@@ -698,29 +712,12 @@ pub(crate) fn prepare_input_from(
             .for_each(|(dst, px)| {
                 let rgb = spektrafilm_io::apply_wb_pixel(&m, [to_f32(px[0]), to_f32(px[1]), to_f32(px[2])]);
                 for c in 0..3 {
-                    let mut v = from_f32(rgb[c]);
-                    if decode {
-                        v = from_f64(cctf.decode(to_f64(v)));
-                    }
-                    if let Some(scale) = scale {
-                        v *= scale;
-                    }
-                    dst[c] = v * exp_comp;
+                    dst[c] = value(from_f32(rgb[c]));
                 }
             });
         out
     } else {
-        image
-            .data
-            .par_iter()
-            .map(|&v| {
-                let mut v = if decode { from_f64(cctf.decode(to_f64(v))) } else { v };
-                if let Some(scale) = scale {
-                    v *= scale;
-                }
-                v * exp_comp
-            })
-            .collect()
+        image.data.par_iter().map(|&v| value(v)).collect()
     };
     let mut rgb = ImageBuf::from_data(image.width, image.height, data);
     crate::prep::apply_linear(&mut rgb, &params.prep, &params.io.input_color_space)?;
@@ -774,19 +771,33 @@ pub(crate) fn expose_tiled(
     let (phys_w, phys_h) = phys_size.unwrap_or((image.width, image.height));
     let pix_um = pixel_size_um(params.camera.film_format_mm, phys_w, phys_h);
 
-    let mut raw = {
-        // Consume the input so optical scratch does not overlap an RGB copy.
-        let rgb = if prep_applied {
-            image
-        } else {
-            prepare_input(image, params, autoexposure_ev)
-                .expect("Invalid Prep settings or pixels")
-        };
+    // On the CPU with a neutral Prep, the input preparation and the upsampling
+    // are one pass over the image, in its own buffer.
+    let prep_neutral = params.prep.validate().is_ok() && params.prep.is_identity();
+    let mut raw = match tc_lut {
+        Some(lut) if !prep_applied && prep_neutral && !backend.is_gpu() => {
+            spektrafilm_math::spectral::hanatos2025_prepared_rgb_to_raw(
+                image,
+                lut,
+                &params.io.input_color_space,
+                front_illuminant,
+                params.settings.use_cat16,
+                params.settings.spectral_boundary == crate::params::SpectralBoundary::Guard,
+                input_value(params, autoexposure_ev),
+            )
+        }
+        _ => {
+            // Consume the input so optical scratch does not overlap an RGB copy.
+            let rgb = if prep_applied {
+                image
+            } else {
+                prepare_input(image, params, autoexposure_ev).expect("Invalid Prep settings or pixels")
+            };
 
-        // RGB → film raw exposure; the simplified fallback treats RGB values
-        // as proportional to raw exposure.
-        rgb_to_film_raw(&rgb, params, backend, tc_lut, front_illuminant)
-            .unwrap_or(rgb)
+            // RGB → film raw exposure; the simplified fallback treats RGB
+            // values as proportional to raw exposure.
+            rgb_to_film_raw(&rgb, params, backend, tc_lut, front_illuminant).unwrap_or(rgb)
+        }
     };
     crate::pipeline::dump_if_env("SPEKTRAFILM_DUMP_FILM_RAW", &raw);
 

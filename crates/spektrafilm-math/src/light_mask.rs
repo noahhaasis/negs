@@ -216,8 +216,11 @@ impl Grid {
     }
 }
 
-/// GLSL's smoothstep.
+/// GLSL's smoothstep, and a step where the two edges are one.
 fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    if e0 >= e1 {
+        return if x < e0 { 0.0 } else { 1.0 };
+    }
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -400,6 +403,22 @@ mod tests {
             return 0.0;
         }
         c.values[((y - ry) * rw + (x - rx)) as usize]
+    }
+
+    /// With no softness the fade has no width, and a pixel centre exactly on
+    /// the outline divided 0 by 0.
+    #[test]
+    fn a_hard_oval_covers_every_pixel_with_a_number() {
+        for (size, centre, radii) in [
+            ((6000, 4000), [0.335758, 0.480875], [0.306992, 0.140189]),
+            ((4000, 6000), [0.294625, 0.183939], [0.202584, 0.443311]),
+        ] {
+            for outside in [false, true] {
+                let shape = Shape::Ellipse { centre, radii, angle: 0.0, softness: 0.0, outside };
+                let c = shape.coverage(&Grid::whole(size.0, size.1)).unwrap();
+                assert!(c.values.iter().all(|v| *v == 0.0 || *v == 1.0), "{size:?}");
+            }
+        }
     }
 
     #[test]

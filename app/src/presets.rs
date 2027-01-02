@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    Bounds, ContentMask, Context, Corners, DragMoveEvent, ExternalPaths, FocusHandle,
+    App, Bounds, ClipboardItem, ContentMask, Context, Corners, DragMoveEvent, ExternalPaths, FocusHandle,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathPromptOptions, Pixels, Point, SharedString, Window, canvas, div, fill, prelude::*, px,
 };
 use negs_app::border::{BorderSettings, BorderStyle};
-use negs_app::model::Model;
+use negs_app::model::{Model, Pane};
 use negs_app::preset_sheet::{self, Holds};
 use negs_app::presets::{Library, PresetFile, Status as PresetStatus, name as preset_name};
 use negs_app::previews::{Bitmap, Target};
@@ -461,6 +461,28 @@ impl PresetsState {
         .detach();
     }
 
+    /// Whether Paste means a preset link: the Presets pane is up and the
+    /// clipboard holds one.
+    pub fn pastes_link(app: &NegsApp, cx: &App) -> bool {
+        let shown = !app.grid.covers() && !app.canvas.image_only && !app.model.cropping() && app.model.inspector_visible && app.model.pane() == Pane::Presets;
+        shown && app.model.can_change_presets() && clipboard_text(cx).is_some_and(|text| negs_app::preset_link::find(&text).is_some())
+    }
+
+    /// Paste preset link: imports the preset in the clipboard's link.
+    pub fn paste_link(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
+        let text = clipboard_text(cx);
+        app.model.paste_preset_link(text.as_deref());
+        app.after_model_update(cx);
+        cx.notify();
+    }
+
+    /// Copy link: puts the link that holds `file` on the clipboard.
+    pub fn copy_link(app: &mut NegsApp, file: &PresetFile, cx: &mut Context<NegsApp>) {
+        if let Some(link) = app.model.preset_link(file) {
+            cx.write_to_clipboard(ClipboardItem::new_string(link));
+        }
+    }
+
     /// Prompts the user for a destination `.json` path and exports `file` byte-for-byte.
     pub fn prompt_export_preset(
         file: PresetFile,
@@ -522,6 +544,10 @@ impl PresetsState {
             rename.revalidate();
         }
     }
+}
+
+fn clipboard_text(cx: &App) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
 }
 
 /// Renders the Presets sidebar contents (tiles grid or empty state, footer bar,

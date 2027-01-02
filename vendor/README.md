@@ -5,7 +5,7 @@
 [rawler](https://github.com/dnglab/dnglab) (LGPL-2.1, see `rawler/LICENSE`)
 from crates.io, patched in through `[patch.crates-io]` in the workspace
 `Cargo.toml`, `app/Cargo.toml` and `crates/negs-app/Cargo.toml` (the app's
-own workspaces build `spektrafilm-io` too). Seven changes:
+own workspaces build `spektrafilm-io` too). Fourteen changes:
 
 - `std::time::Instant` is `web_time::Instant` in
   `imgop/sensor/bayer/ppg.rs`, `imgop/sensor/xtrans/{bilinear,markesteijn}.rs`,
@@ -56,6 +56,48 @@ own workspaces build `spektrafilm-io` too). Seven changes:
   reject short or too-narrow streams instead of leaving black/sheared rows).
   `dynamic_image_from_ifd` decodes single-strip 8-bit lossy JPEG previews
   directly without widening to `u16` and copying back.
+
+- `TiffAscii::new_from_raw` (`formats/tiff/value.rs`) reads text that isn't
+  UTF-8 as Latin-1 instead of replacing it with `!!!INVALID UTF8!!!`, which
+  exports carried over as the photographer's name or copyright.
+
+- The Markesteijn demosaic (`imgop/sensor/xtrans/markesteijn.rs`) no longer
+  takes its horizontal and vertical estimates for each other in a tile of odd
+  width, which only the right edge of an odd-width region has. Tiled exports
+  demosaic such regions all over the picture. Even widths, which every X-Trans
+  camera in rawler's list has, are bit-identical.
+
+- `RawImage::apply_scaling` (`rawimage.rs`) converts and scales with all
+  threads, and `develop_intermediate_owned` keeps a three-channel image in its
+  buffer instead of copying it. The pixels are bit-identical; a 24 MP linear
+  DNG opens about 75 ms sooner and needs 290 MB less at that point.
+
+- The DNG decoder (`decoders/dng.rs`):
+  - moves the CFA pattern back from the active area's corner the right way.
+    Only X-Trans DNGs whose active area begins at a row or column that isn't a
+    multiple of 3 had wrong colours;
+  - scales a linear or monochrome image whose black levels repeat over several
+    pixels (BlackLevelRepeatDim), or aren't as many as its white levels, while
+    decoding (`RawImage::apply_scaling`, `rawimage.rs`); rawler skipped them.
+    What it returns then has black 0 and white 1;
+  - keeps LinearResponseLimit in `dng_tags`, for `spektrafilm-io`'s highlight
+    reconstruction.
+
+- `correct_blacklevel_cfa` (`imgop/raw.rs`) also scales the last row and
+  column of a mosaic of odd height or width, which kept their raw values.
+  Even sizes are bit-identical and as fast.
+
+- `RawDevelop` (`imgop/develop.rs`) moves the default crop by the active
+  area's corner only after a demosaic, the only step that crops to the active
+  area. Linear and monochrome DNGs with such a corner were cropped too far up
+  and to the left.
+
+- Damaged DNGs are errors instead of enormous allocations, infinite pixels or
+  endless loops: a white level not above black (also in Adobe's DNG SDK), more
+  than 2^31 samples, uncompressed images and tags larger than the file, tiles
+  of no size (`decoders/{dng,mod}.rs`, `formats/tiff/{entry,reader}.rs`), and
+  mosaics under 6 pixels a side (`imgop/sensor/bayer/ppg.rs`). An active area
+  past the image's edges ends there.
 
 Tests, benches and `data/testdata` are left out. Remove this directory and
 the patches once upstream rawler takes these changes.

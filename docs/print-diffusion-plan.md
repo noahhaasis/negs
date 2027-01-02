@@ -3,7 +3,8 @@
 Prepared 2026-10-28 against Negs `def3716`; reviewed adversarially the same
 day against `167602b` (see [Review notes](#review-notes)).
 
-**Status:** ready for implementation. Nothing below has been implemented yet.
+**Status:** implemented in the web app, on Android and in the GPUI desktop app.
+The rest is the plan as written for the earlier native apps.
 
 ## Objective
 

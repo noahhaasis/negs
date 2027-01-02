@@ -215,3 +215,26 @@ fn a_sky_blown_in_two_channels_turns_neutral() {
     let out: Vec<f32> = (0..3).map(|c| if c == 0 { p[0] } else { linear_estimate(p, c, 0b110, recon) }).collect();
     assert!(out.iter().all(|&v| (v - 1.6).abs() < 1e-6), "{out:?}");
 }
+
+#[test]
+fn dilation_reaches_a_7x7_neighbourhood_without_its_corners() {
+    let mut n = 1u32;
+    for (w, h) in [(1, 1), (1, 9), (2, 3), (4, 4), (9, 1), (7, 7), (31, 23)] {
+        let mask: Vec<u8> = (0..w * h)
+            .map(|_| {
+                n = n.wrapping_mul(1664525).wrapping_add(1013904223);
+                if n >> 28 == 0 { (n >> 20) as u8 & 7 } else { 0 }
+            })
+            .collect();
+        let expected: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let near = |j: &usize| {
+                    let (dx, dy) = ((j % w).abs_diff(i % w), (j / w).abs_diff(i / w));
+                    dx <= 3 && dy <= 3 && dx + dy < 6
+                };
+                (0..w * h).filter(near).fold(0, |m, j| m | mask[j])
+            })
+            .collect();
+        assert_eq!(dilate(&mask, w, h), expected, "{w}x{h}");
+    }
+}

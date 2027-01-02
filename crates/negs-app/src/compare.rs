@@ -116,11 +116,16 @@ pub fn word(selected: &[Item], number: &dyn Fn(&Item) -> String, can_compare: bo
 /// names them.
 pub const PARTS: [&str; 5] = ["camera", "ISO", "shutter", "aperture", "focal length"];
 
+pub enum Development<'a> {
+    Film(&'a str, Option<&'a str>),
+    External(&'a str, &'a str),
+}
+
 /// What two photographs differ in, as the status line says it after
 /// "Comparing 3 and 7 · differ in": "shutter", "film and paper", "ISO,
 /// shutter and film" (`CompareDifferences`). The facts (`PhotoFacts::parts`)
 /// count where either has them; nothing while either's are unknown.
-pub fn differences(a: Option<&[Option<String>; 5]>, b: Option<&[Option<String>; 5]>, film: (&str, &str), paper: (Option<&str>, Option<&str>)) -> String {
+pub fn differences(a: Option<&[Option<String>; 5]>, b: Option<&[Option<String>; 5]>, development: [Development<'_>; 2]) -> String {
     let mut names: Vec<&str> = vec![];
     if let (Some(a), Some(b)) = (a, b) {
         for (i, name) in PARTS.into_iter().enumerate() {
@@ -129,11 +134,21 @@ pub fn differences(a: Option<&[Option<String>; 5]>, b: Option<&[Option<String>; 
             }
         }
     }
-    if film.0 != film.1 {
-        names.push("film");
-    }
-    if paper.0 != paper.1 {
-        names.push("paper");
+    match development {
+        [Development::Film(film_a, paper_a), Development::Film(film_b, paper_b)] => {
+            if film_a != film_b {
+                names.push("film");
+            }
+            if paper_a != paper_b {
+                names.push("paper");
+            }
+        }
+        [Development::External(plugin_a, profile_a), Development::External(plugin_b, profile_b)] if plugin_a == plugin_b => {
+            if profile_a != profile_b {
+                names.push("profile");
+            }
+        }
+        _ => names.push("developer"),
     }
     match names.split_last() {
         None => String::new(),
@@ -344,19 +359,30 @@ mod tests {
 
     #[test]
     fn the_status_line_says_what_differs() {
+        use Development::Film;
         let facts = |iso: &str, shutter: &str, aperture: &str, focal: Option<&str>| {
             [Some("Nikon D750".to_string()), Some(iso.to_string()), Some(shutter.to_string()), Some(aperture.to_string()), focal.map(String::from)]
         };
         let a = facts("ISO 400", "1/160", "f/4", None);
         let b = facts("ISO 400", "1/250", "f/5.6", None);
-        assert_eq!(differences(Some(&a), Some(&b), ("Portra", "Portra"), (Some("Endura"), Some("Endura"))), "shutter and aperture");
-        assert_eq!(differences(Some(&a), Some(&a), ("Portra", "Gold"), (Some("Endura"), None)), "film and paper");
+        assert_eq!(differences(Some(&a), Some(&b), [Film("Portra", Some("Endura")), Film("Portra", Some("Endura"))]), "shutter and aperture");
+        assert_eq!(differences(Some(&a), Some(&a), [Film("Portra", Some("Endura")), Film("Gold", None)]), "film and paper");
         let c = facts("ISO 800", "1/250", "f/5.6", None);
-        assert_eq!(differences(Some(&a), Some(&c), ("Portra", "Gold"), (None, None)), "ISO, shutter, aperture and film");
+        assert_eq!(differences(Some(&a), Some(&c), [Film("Portra", None), Film("Gold", None)]), "ISO, shutter, aperture and film");
         // A part only one has differs; unknown facts don't, yet.
         let d = facts("ISO 400", "1/160", "f/4", Some("50 mm"));
-        assert_eq!(differences(Some(&a), Some(&d), ("P", "P"), (None, None)), "focal length");
-        assert_eq!(differences(Some(&a), None, ("P", "P"), (None, None)), "");
+        assert_eq!(differences(Some(&a), Some(&d), [Film("P", None), Film("P", None)]), "focal length");
+        assert_eq!(differences(Some(&a), None, [Film("P", None), Film("P", None)]), "");
+    }
+
+    #[test]
+    fn the_status_line_compares_developers_and_profiles() {
+        use Development::{External, Film};
+        assert_eq!(differences(None, None, [Film("P", Some("Q")), External("P", "Q")]), "developer");
+        assert_eq!(differences(None, None, [External("P", "Q"), Film("P", Some("Q"))]), "developer");
+        assert_eq!(differences(None, None, [External("a", "x"), External("b", "x")]), "developer");
+        assert_eq!(differences(None, None, [External("a", "x"), External("a", "y")]), "profile");
+        assert_eq!(differences(None, None, [External("a", "x"), External("a", "x")]), "");
     }
 
     #[test]

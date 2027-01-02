@@ -44,6 +44,49 @@ pub struct EditState {
     /// `film` and `paper` hold a place until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undeveloped: bool,
+    /// Optional external developer plugin overriding the built-in film pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer: Option<Developer>,
+}
+
+/// How to develop a selected input. The source path (including any future
+/// RAW/JPEG companion choice) is independent of this decision. Film settings
+/// remain in the sidecar while dormant, so switching back is lossless.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Development<'a> {
+    Original,
+    Film,
+    External(&'a Developer),
+}
+
+impl EditState {
+    pub fn development(&self) -> Development<'_> {
+        match &self.developer {
+            Some(dev) => Development::External(dev),
+            None if self.undeveloped => Development::Original,
+            None => Development::Film,
+        }
+    }
+}
+
+/// An external developer plugin chosen instead of the built-in film pipeline.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Developer {
+    pub plugin: String,
+    pub profile: String,
+    #[serde(default = "default_object")]
+    pub params: Value,
+}
+
+fn default_object() -> Value {
+    Value::Object(Map::new())
+}
+
+impl PartialEq for Developer {
+    fn eq(&self, other: &Self) -> bool {
+        self.plugin == other.plugin && self.profile == other.profile && json::same(&self.params, &other.params)
+    }
 }
 
 /// A darkroom roll (§9.2, `NegativeRoll`): frames printed alike, as a
@@ -95,6 +138,7 @@ impl Default for EditState {
             repairs: vec![],
             dodge_burn: vec![],
             undeveloped: false,
+            developer: None,
         }
     }
 }
@@ -113,6 +157,7 @@ impl PartialEq for EditState {
             && self.repairs == other.repairs
             && self.dodge_burn == other.dodge_burn
             && self.undeveloped == other.undeveloped
+            && self.developer == other.developer
     }
 }
 
@@ -744,6 +789,13 @@ pub fn lab_scan_active(params: &Value) -> bool {
     json::boolean(json::get(params, "lab_scan.active"))
 }
 
+/// A lab scanner whose Auto balance sets the brightness. Match camera
+/// brightness rests then: solved on top of it, matches came out at −1.8 to
+/// −2.9 EV.
+pub fn lab_auto_balanced(params: &Value) -> bool {
+    lab_scan_active(params) && matches!(json::string(json::get(params, "lab_scan.auto")), "density" | "color")
+}
+
 /// Active lab scanner id (`"frontier"`, `"noritsu"`, `"neutral"`).
 pub fn lab_scanner_id(params: &Value) -> &str {
     match json::string(json::get(params, "lab_scan.scanner")) {
@@ -1083,6 +1135,7 @@ pub const ADJUSTMENT_GROUPS: &[AdjustmentGroup] = &[
             slider("Spatial scale", "camera.diffusion_filter.spatial_scale", 0.1, 3.0, 0.01),
             slider("Halo warmth", "camera.diffusion_filter.halo_warmth", -1.5, 1.5, 0.01),
             slider("Core intensity", "camera.diffusion_filter.core_intensity", 0.0, 2.0, 0.01),
+            slider("Core size", "camera.diffusion_filter.core_size", 0.1, 4.0, 0.05),
             slider("Halo intensity", "camera.diffusion_filter.halo_intensity", 0.0, 2.0, 0.01),
             slider("Bloom intensity", "camera.diffusion_filter.bloom_intensity", 0.0, 2.0, 0.01),
             slider("Halo size", "camera.diffusion_filter.halo_size", 0.1, 3.0, 0.01),
@@ -1195,6 +1248,24 @@ pub const ADJUSTMENT_GROUPS: &[AdjustmentGroup] = &[
             slider("Preflash exposure", "enlarger.preflash_exposure", 0.0, 0.5, 0.01),
             slider("Preflash magenta", "enlarger.preflash_m_filter_shift", -50.0, 50.0, 0.1),
             slider("Preflash yellow", "enlarger.preflash_y_filter_shift", -50.0, 50.0, 0.1),
+        ],
+    },
+    AdjustmentGroup {
+        title: "Print Diffusion",
+        section: Section::Print,
+        enable: Some("enlarger.diffusion_filter.active"),
+        basic: 2,
+        controls: &[
+            choice("Filter", "enlarger.diffusion_filter.filter_family", &["black_pro_mist", "glimmerglass", "pro_mist", "cinebloom"]),
+            slider("Strength", "enlarger.diffusion_filter.strength", 0.0, 2.0, 0.01),
+            slider("Spatial scale", "enlarger.diffusion_filter.spatial_scale", 0.1, 3.0, 0.01),
+            slider("Halo warmth", "enlarger.diffusion_filter.halo_warmth", -1.5, 1.5, 0.01),
+            slider("Core intensity", "enlarger.diffusion_filter.core_intensity", 0.0, 4.0, 0.05),
+            slider("Core size", "enlarger.diffusion_filter.core_size", 0.1, 4.0, 0.05),
+            slider("Halo intensity", "enlarger.diffusion_filter.halo_intensity", 0.0, 4.0, 0.05),
+            slider("Halo size", "enlarger.diffusion_filter.halo_size", 0.1, 4.0, 0.05),
+            slider("Bloom intensity", "enlarger.diffusion_filter.bloom_intensity", 0.0, 4.0, 0.05),
+            slider("Bloom size", "enlarger.diffusion_filter.bloom_size", 0.1, 4.0, 0.05),
         ],
     },
     AdjustmentGroup {

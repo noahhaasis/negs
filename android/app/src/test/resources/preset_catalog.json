@@ -227,7 +227,13 @@
      "mode": "auto"
     },
     "lens_correction": {
-     "enabled": false
+     "aperture": 0.0,
+     "database": false,
+     "distortion": 100.0,
+     "enabled": false,
+     "focal": 0.0,
+     "lens": "",
+     "vignetting": 100.0
     },
     "output_cctf_encoding": true,
     "output_color_space": "sRGB",
@@ -598,7 +604,13 @@
      "mode": "auto"
     },
     "lens_correction": {
-     "enabled": false
+     "aperture": 0.0,
+     "database": false,
+     "distortion": 100.0,
+     "enabled": false,
+     "focal": 0.0,
+     "lens": "",
+     "vignetting": 100.0
     },
     "output_cctf_encoding": true,
     "output_color_space": "sRGB",
@@ -965,7 +977,13 @@
     "mode": "auto"
    },
    "lens_correction": {
-    "enabled": false
+    "aperture": 0.0,
+    "database": false,
+    "distortion": 100.0,
+    "enabled": false,
+    "focal": 0.0,
+    "lens": "",
+    "vignetting": 100.0
    },
    "output_cctf_encoding": true,
    "output_color_space": "sRGB",
@@ -1401,6 +1419,50 @@
     ]
    },
    "id": "kodak_portra_400",
+   "lab_scan": {
+    "frontier": {
+     "black": 0.003,
+     "blue_protect": 0.45,
+     "gamma": 1.4,
+     "highlight_desat": 0.0,
+     "hypertone": 0.35,
+     "sat_damping": 0.45,
+     "saturation": 1.0,
+     "shadow_desat": 0.0,
+     "shoulder": 1.45,
+     "skin_protect": 0.55,
+     "toe": 3.4,
+     "white": 0.988
+    },
+    "neutral": {
+     "black": 0.002,
+     "blue_protect": 0.0,
+     "gamma": 1.32,
+     "highlight_desat": 0.0,
+     "hypertone": 0.0,
+     "sat_damping": 0.0,
+     "saturation": 1.0,
+     "shadow_desat": 0.0,
+     "shoulder": 2.2,
+     "skin_protect": 0.0,
+     "toe": 2.2,
+     "white": 0.98
+    },
+    "noritsu": {
+     "black": 0.0045,
+     "blue_protect": 0.35,
+     "gamma": 1.24,
+     "highlight_desat": 0.1,
+     "hypertone": 0.15,
+     "sat_damping": 0.35,
+     "saturation": 1.1,
+     "shadow_desat": 0.15,
+     "shoulder": 2.6,
+     "skin_protect": 0.65,
+     "toe": 1.45,
+     "white": 0.99
+    }
+   },
    "manufacturer_data": true,
    "name": "Kodak Portra 400",
    "negs_built": false,
@@ -1469,6 +1531,50 @@
     ]
    },
    "id": "kodak_ektachrome_100",
+   "lab_scan": {
+    "frontier": {
+     "black": 0.0015,
+     "blue_protect": 0.3,
+     "gamma": 1.06,
+     "highlight_desat": 0.08,
+     "hypertone": 0.15,
+     "sat_damping": 0.25,
+     "saturation": 1.0,
+     "shadow_desat": 0.1,
+     "shoulder": 2.2,
+     "skin_protect": 0.4,
+     "toe": 2.8,
+     "white": 0.985
+    },
+    "neutral": {
+     "black": 0.001,
+     "blue_protect": 0.0,
+     "gamma": 1.0,
+     "highlight_desat": 0.0,
+     "hypertone": 0.0,
+     "sat_damping": 0.0,
+     "saturation": 1.0,
+     "shadow_desat": 0.0,
+     "shoulder": 3.0,
+     "skin_protect": 0.0,
+     "toe": 3.0,
+     "white": 0.995
+    },
+    "noritsu": {
+     "black": 0.002,
+     "blue_protect": 0.0,
+     "gamma": 0.98,
+     "highlight_desat": 0.0,
+     "hypertone": 0.05,
+     "sat_damping": 0.0,
+     "saturation": 1.0,
+     "shadow_desat": 0.0,
+     "shoulder": 2.8,
+     "skin_protect": 0.0,
+     "toe": 2.2,
+     "white": 0.995
+    }
+   },
    "manufacturer_data": true,
    "name": "Kodak Ektachrome 100",
    "negs_built": false,
@@ -1547,6 +1653,50 @@
     ]
    },
    "id": "ilford_hp5_plus",
+   "lab_scan": {
+    "frontier": {
+     "black": 0.001,
+     "blue_protect": 0.0,
+     "gamma": 1.44,
+     "highlight_desat": 0.0,
+     "hypertone": 0.3,
+     "sat_damping": 0.0,
+     "saturation": 1.0,
+     "shadow_desat": 0.0,
+     "shoulder": 1.6,
+     "skin_protect": 0.0,
+     "toe": 3.0,
+     "white": 0.97
+    },
+    "neutral": {
+     "black": 0.002,
+     "blue_protect": 0.0,
+     "gamma": 1.3,
+     "highlight_desat": 0.0,
+     "hypertone": 0.0,
+     "sat_damping": 0.0,
+     "saturation": 1.0,
+     "shadow_desat": 0.0,
+     "shoulder": 2.2,
+     "skin_protect": 0.0,
+     "toe": 2.2,
+     "white": 0.985
+    },
+    "noritsu": {
+     "black": 0.0045,
+     "blue_protect": 0.0,
+     "gamma": 1.2,
+     "highlight_desat": 0.0,
+     "hypertone": 0.15,
+     "sat_damping": 0.0,
+     "saturation": 1.0,
+     "shadow_desat": 0.0,
+     "shoulder": 2.5,
+     "skin_protect": 0.0,
+     "toe": 1.5,
+     "white": 0.99
+    }
+   },
    "manufacturer_data": true,
    "name": "Ilford HP5 Plus",
    "negs_built": false,

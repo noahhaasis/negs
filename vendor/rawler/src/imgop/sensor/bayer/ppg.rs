@@ -40,6 +40,10 @@ impl Demosaic<f32, 3> for PPGDemosaic {
     if !cfa.is_rgb() {
       panic!("CFA pattern '{}' is not a RGB pattern, can not demosaic with PPG", cfa);
     }
+    // Negs: the borders are 3 wide; without two of them, the loops never end.
+    if roi.d.w < 6 || roi.d.h < 6 {
+      panic!("{}x{} pixels are too few to demosaic with PPG", roi.d.w, roi.d.h);
+    }
     // Measure time
     let now = Instant::now();
 

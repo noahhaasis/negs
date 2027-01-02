@@ -1,5 +1,6 @@
 // The inspector's wiring: dragging, the reset buttons, typing values, grain
-// lanes and B&W films, group switches, scanning and Reset Adjustments.
+// lanes and B&W films, group switches, scanning (a slide's switch, the lab
+// scanners) and Reset Adjustments.
 //   node web/cdp.mjs 'http://localhost:8137/?image=results/card.jpg&max=1200&runs=1&name=x' web/checks/inspector.js 6000
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const settle = async (n) => { for (let i = 0; i < 400 && (negs.renders.length <= n || !negs.idle()); i++) await wait(25); await wait(30); };
@@ -57,13 +58,31 @@ out.bwLanes = lanes();
 pick("film", "kodak_portra_400");
 out.colourLanes = lanes().length;
 // Group switch disables its controls; scanning disables the print section.
+// Scan film directly is a slide's; the paper list stays, with the scanners.
 const lens = [...document.querySelectorAll("details")].find((d) => d.querySelector("summary span").textContent === "Lens Diffusion");
 out.lensDisabled = lens.querySelector("fieldset").disabled;
 lens.querySelector("summary .switch").click();
 out.lensEnabled = !lens.querySelector("fieldset").disabled && g("camera.diffusion_filter.active");
+const section = (title) => [...document.querySelectorAll("fieldset.section")].find((f) => f.querySelector("h2").textContent === title);
+const print = section("Print"), lab = section("Lab Scanner");
+const scanning = () => ({ toggle: !document.getElementById("scan-film").closest("label").hidden, on: document.getElementById("scan-film").checked,
+  paper: document.getElementById("paper").value, shown: document.getElementById("paper").selectedOptions[0]?.textContent,
+  raw: !!document.querySelector('#paper option[value="negs.scanner.raw"]'), printDisabled: print.disabled, footer: !print.querySelector(".footer").hidden,
+  lab: !lab.classList.contains("tucked"), scan: g("io.scan_film"), active: g("lab_scan.active") });
+out.negative = scanning();
+pick("film", "fujifilm_velvia_50");
+out.slide = scanning();
 document.getElementById("scan-film").click();
-const print = [...document.querySelectorAll("fieldset.section")].find((f) => f.querySelector("h2").textContent === "Print");
-out.scanning = { printDisabled: print.disabled, footer: !print.querySelector(".footer").hidden, paperHidden: document.getElementById("paper-row").hidden };
+out.slidePrinted = scanning();
+document.getElementById("scan-film").click();
+pick("paper", "negs.scanner.noritsu");
+out.slideScanner = scanning();
+pick("film", "kodak_portra_400");
+out.scannerKept = scanning();
+pick("paper", "negs.scanner.raw");
+out.rawNegative = scanning();
+pick("paper", "kodak_portra_endura");
+out.printed = scanning();
 // Reset Adjustments keeps the film and paper, restores scan for the film.
 pick("film", "kodak_vision3_250d");
 rowOf("Negative exposure (EV)").querySelector(".value").click();

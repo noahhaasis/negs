@@ -419,6 +419,7 @@ impl Model {
         library.set_defaults(self.library_defaults(&library));
         let folder = library.folder().map(Path::to_owned);
         self.shelf.library = Some(library);
+        self.load_saved_developer_catalogs();
         self.read_lens_names();
         self.shelf.selection = Selection::default();
         self.shelf.generation += 1;
@@ -542,6 +543,21 @@ impl Model {
         }
         self.install_library(library);
         true
+    }
+
+    /// Batch names, sheet captions and cache keys also need the catalogs
+    /// of saved edits that have never been opened in this session.
+    fn load_saved_developer_catalogs(&mut self) {
+        let Some(library) = &self.shelf.library else { return };
+        let pending: Vec<_> = self.plugins.installed().iter().filter(|plugin| {
+            let id = plugin.id();
+            self.plugins.catalog(id).is_none() && !self.plugins.catalog_loading(id)
+                && self.plugins.catalog_error(id).is_none()
+                && library.stored_developers().any(|(item, saved)| saved == id && plugin.supports_path(&item.photo))
+        }).map(|plugin| plugin.id().to_owned()).collect();
+        for id in pending {
+            self.ensure_plugin_catalog(&id);
+        }
     }
 
     /// What the library measures edits from: the catalog's defaults, films
@@ -755,6 +771,7 @@ impl Model {
 
     fn refreshed(&mut self, outcome: Outcome) {
         self.library_outcome(outcome, None);
+        self.load_saved_developer_catalogs();
         self.read_facts(false);
         self.read_dates();
         self.read_lens_names();
@@ -837,6 +854,7 @@ impl Model {
         self.shelf.save_due = None;
         if let Some(library) = self.shelf.library.as_mut() {
             library.set_sidecars(on);
+            self.load_saved_developer_catalogs();
             self.mark(dirty::STRIP | dirty::CHROME);
         }
     }
@@ -888,6 +906,7 @@ impl Model {
                 None => self.close_photograph(),
             }
         }
+        self.leave_stale_compare();
         self.mark(dirty::STRIP | dirty::CHROME);
     }
 
@@ -1072,13 +1091,36 @@ impl Model {
     }
 
     pub fn paste_edits(&mut self) {
-        let targets = self.edit_targets();
-        self.library_action(|library| library.paste_edits(&targets), None);
+        self.paste_development(false);
     }
 
     pub fn paste_from_previous(&mut self) {
-        let targets = self.edit_targets();
-        self.library_action(|library| library.paste_from_previous(&targets), None);
+        self.paste_development(true);
+    }
+
+    /// Keep a mixed selection safe: a developer copied with Film and Paper
+    /// can only be pasted onto files it actually accepts.
+    fn paste_development(&mut self, previous: bool) {
+        let Some(library) = &self.shelf.library else { return };
+        let source = if previous {
+            library.previous_edits()
+        } else {
+            library.copied().filter(|c| c.groups.contains(&EditGroup::FilmAndPaper)).map(|c| &c.state)
+        };
+        let mut targets = self.edit_targets();
+        let count = targets.len();
+        if let Some(dev) = source.and_then(|s| s.developer.as_ref()) {
+            targets.retain(|item| self.plugins.resolve(&item.photo, &dev.plugin).is_ok());
+        }
+        let skipped = count - targets.len();
+        self.library_action(|library| {
+            let mut outcome = if previous { library.paste_from_previous(&targets) } else { library.paste_edits(&targets) };
+            if skipped > 0 {
+                let note = outcome.note.get_or_insert_with(|| Note { text: "No edits pasted".into(), detail: None, count: 0 });
+                note.detail.get_or_insert_with(|| format!("Skipped {skipped} without a compatible developer"));
+            }
+            outcome
+        }, None);
     }
 
     /// A quarter turn of every photograph selected in the grid, unopened.

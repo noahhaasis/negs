@@ -186,6 +186,12 @@ The approximation fails when particles per pixel are few:
 - large particles (blue layer, high-ISO stocks, the grain size slider),
 - or few developed grains (slide highlights, `p` near 0).
 
+*Superseded:* the GPU got exact samplers on 19 October (below), and since
+30 December 2026 the CPU and the GPU draw the same grain from the same
+per-pixel streams, with one Poisson(λp) draw per emulsion layer instead of
+Binomial(Poisson(λ), p). At 2000 px they differ by 0.2–0.3 of 255 (rms), as
+much as with grain off.
+
 ## Viewing glare: matches
 
 Print glare on minus off, DSC_4990 / Portra 400. ΔL* mean in the shadows is

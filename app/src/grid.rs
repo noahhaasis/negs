@@ -689,6 +689,9 @@ pub fn open(app: &mut NegsApp) {
         return;
     }
     app.close_menu();
+    // Compare ends here, however the grid is opened: under it, it would be
+    // back over the next photograph opened.
+    app.model.leave_compare();
     // The grid shows the open photograph as edited.
     if let Some(key) = app.model.file_open_thumbnail() {
         app.thumbs.note_filing(key);
