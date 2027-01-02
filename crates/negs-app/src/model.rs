@@ -3283,7 +3283,7 @@ impl Model {
         context: &(String, i32, bool),
         target: Target,
         key: previews::Key,
-        mut command: Value,
+        command: Value,
     ) -> bool {
         let (plugin, rotation, flip) = context.clone();
         let client = match self.plugins.thumb_client(slot, &plugin) {
@@ -3296,19 +3296,17 @@ impl Model {
         };
         self.previews.external_in_flight[slot] = Some(target.clone());
         self.previews.requests += 1;
-        let buffer = client.directory().join(format!("thumbnail-{}.rgba", self.previews.requests));
-        command["output_path"] = json!(buffer);
         let color = self.previews.color.clone();
         let epoch = self.previews.external_epoch;
-        client.request(command, engine::timeout_for("thumbnail"), move |result| {
-            let bitmap = result.and_then(|(_, response)| {
-                let rgba = std::fs::read(&buffer)?;
+        client.request_frame(command, engine::timeout_for("thumbnail"), move |result| {
+            let bitmap = result.and_then(|(_, response, raw)| {
                 let wide = crate::picture::is_wide(json::string(&response["display_color_space"]));
                 let (width, height) = (json::number(&response["width"]) as u32, json::number(&response["height"]) as u32);
+                let channels = response["channels"].as_u64().unwrap_or(3) as usize;
+                let rgba = crate::plugin::decode_rgba8(raw, width, height, channels)?;
                 let bitmap = previews::Bitmap::from_rgba(&rgba, width, height, wide, color.as_deref(), rotation, flip)?;
                 Ok(bitmap.keeping(rgba, width, height, wide))
             });
-            let _ = std::fs::remove_file(&buffer);
             host::post(move |model: &mut Model| {
                 model.previews.external_in_flight[slot] = None;
                 if model.closing || !model.prefs.previews {
@@ -4969,6 +4967,7 @@ impl Model {
         if let Some(engine) = &self.engine {
             engine.stop();
         }
+        self.compare.stop_external_pool();
         self.plugins.stop_all();
         self.preview_cache.flush();
         crate::match_cache::shared().flush();

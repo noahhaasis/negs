@@ -223,6 +223,16 @@ pub struct Memory {
     developing: bool,
     /// Compare's own helper, so the open photograph's decode stays.
     engine: Option<Arc<EngineClient>>,
+    /// Compare's warm pool of external plugin workers.
+    external: Option<Arc<crate::plugin::PluginPool>>,
+}
+
+impl Memory {
+    pub(super) fn stop_external_pool(&mut self) {
+        if let Some(pool) = self.external.take() {
+            std::thread::spawn(move || pool.stop_all());
+        }
+    }
 }
 
 /// Whose stand-in is being read: the other photograph's, for its request,
@@ -630,13 +640,14 @@ impl Model {
         if let Some(dev) = &state.developer {
             let job = self.external_job(&item.photo, dev);
             let space = self.preview_space().to_string();
+            let pool = self.compare.external.get_or_insert_with(|| Arc::new(crate::plugin::PluginPool::open())).clone();
             self.compare.developing = true;
             #[cfg(test)]
             let background = host::testing::background();
             std::thread::spawn(move || {
                 #[cfg(test)]
                 let _background = background;
-                let result = job.and_then(|job| job.preview(2_000_000_000 + request, MAX_SHOWN, &space));
+                let result = job.and_then(|job| job.preview_with(&pool, 2_000_000_000 + request, MAX_SHOWN, &space));
                 crate::trace::event("compare_external_developed", || json!({"request": request, "error": result.as_ref().err().map(|error| format!("{error:#}"))}));
                 let shown = result.ok().and_then(|(rgba, w, h, wide)| {
                     let crop = state.crop;
@@ -736,12 +747,13 @@ impl Model {
         self.compare.engine.as_ref().map_or_else(Vec::new, |e| e.commands.lock().unwrap().iter().map(|c| json::string(&c["command"]).to_string()).collect())
     }
 
-    /// Compare's helper, once compare is left.
+    /// Compare's helpers, once compare is left.
     fn stop_compare_engine(&mut self) {
         self.compare.waiting = None;
         if let Some(engine) = self.compare.engine.take() {
             std::thread::spawn(move || engine.stop());
         }
+        self.compare.stop_external_pool();
     }
 
     /// Keeps a frame the canvas would show now for the open photograph's
@@ -1155,13 +1167,16 @@ for line in sys.stdin:
         if version != '3':
             profiles += [dict(id='saved', name='Look ' + version, group='Test', revision=version)]
         result = dict(id='mock', name='Mock', default_profile='default', profiles=profiles)
+        sys.stdout.buffer.write((json.dumps(dict(id=request['id'], result=result)) + '\n').encode('utf-8'))
+        sys.stdout.buffer.flush()
     else:
         assert request['command'] == 'render' and request['profile'] == 'saved', request
         assert request['profile_revision'] == version, request
-        pixel = [10 * int(version), 0, 0, 255]
-        pathlib.Path(request['output_path']).write_bytes(bytes(pixel * 6))
-        result = dict(width=3, height=2, display_color_space='sRGB')
-    print(json.dumps(dict(id=request['id'], result=result)), flush=True)
+        frame = bytes([10 * int(version), 0, 0] * 6)
+        result = dict(width=3, height=2, channels=3, bytes=len(frame), display_color_space='sRGB')
+        sys.stdout.buffer.write((json.dumps(dict(id=request['id'], result=result)) + '\n').encode('utf-8'))
+        sys.stdout.buffer.write(frame)
+        sys.stdout.buffer.flush()
 "#).unwrap();
             let version = plugin.join("version");
             std::fs::write(&version, "1").unwrap();

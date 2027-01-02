@@ -495,6 +495,8 @@ pub struct Thumbs {
     /// developed again (`emptyThumbnailCache`).
     redo: HashSet<String>,
     helpers: Vec<Arc<EngineClient>>,
+    plugin_pool: Arc<negs_app::plugin::PluginPool>,
+    plugin_idle: Arc<PluginIdle>,
     busy: usize,
     /// Last `(on_screen, open, low_power)` snapshot where every candidate
     /// within `DEVELOP_REACH` was already developed, skipped or failed, so
@@ -551,6 +553,8 @@ impl Default for Thumbs {
             edited_headers_asked: HashSet::new(),
             redo: HashSet::new(),
             helpers: vec![],
+            plugin_pool: Arc::new(negs_app::plugin::PluginPool::thumbnails()),
+            plugin_idle: Arc::new(PluginIdle::default()),
             busy: 0,
             pump_exhausted: None,
             generation: Arc::default(),
@@ -1178,13 +1182,15 @@ impl Thumbs {
                 }
             }
             let engine = self.helpers[self.busy % self.helpers.len()].clone();
+            let plugin_pool = self.plugin_pool.clone();
+            let plugin_idle = self.plugin_idle.clone();
             self.busy += 1;
             self.developing.insert(key);
             if open == Some(index) {
                 open_pending = false;
             }
             let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1_000_000;
-            let _ = std::thread::Builder::new().name("negs-develop".into()).spawn(move || run_develop(engine, job, generation));
+            let _ = std::thread::Builder::new().name("negs-develop".into()).spawn(move || run_develop(engine, plugin_pool, plugin_idle, job, generation));
         }
         if !hit_target && !open_pending && self.busy == 0 && !cells.is_empty() && (!on_screen.is_empty() || open.is_some()) {
             self.pump_exhausted = Some((on_screen, open, low_power));
@@ -1195,11 +1201,81 @@ impl Thumbs {
         }
     }
 
-    /// Stops the developing helpers (at quit).
+    /// Stops the developing helpers and external plugin thumbnail pool (at quit).
     pub fn shutdown(&mut self) {
         for helper in self.helpers.drain(..) {
             helper.stop();
         }
+        self.plugin_pool.stop_all();
+    }
+}
+
+/// Idle reaper matching `ahead::IDLE` (20 s): shuts down warm external plugin
+/// thumbnail workers after 20 seconds without any external thumbnail running.
+const PLUGIN_IDLE: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct PluginIdle {
+    active: AtomicUsize,
+    reaper_running: std::sync::atomic::AtomicBool,
+    deadline: Mutex<Option<std::time::Instant>>,
+}
+
+impl PluginIdle {
+    fn begin(&self) {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn end(self: &Arc<Self>, pool: &Arc<negs_app::plugin::PluginPool>) {
+        if self.active.fetch_sub(1, Ordering::SeqCst) > 1 {
+            return;
+        }
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + PLUGIN_IDLE);
+        if self.reaper_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let idle = self.clone();
+        let pool = pool.clone();
+        let _ = std::thread::Builder::new().name("negs-plugin-idle".into()).spawn(move || {
+            loop {
+                let wait = {
+                    let deadline = *idle.deadline.lock().unwrap_or_else(|e| e.into_inner());
+                    match deadline {
+                        Some(at) if idle.active.load(Ordering::SeqCst) == 0 => {
+                            let now = std::time::Instant::now();
+                            if now >= at {
+                                None
+                            } else {
+                                Some(at - now)
+                            }
+                        }
+                        _ => {
+                            idle.reaper_running.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                };
+                match wait {
+                    Some(dur) => std::thread::sleep(dur),
+                    None => {
+                        if idle.active.load(Ordering::SeqCst) == 0 {
+                            let still_due = idle
+                                .deadline
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_some_and(|at| std::time::Instant::now() >= at);
+                            if still_due {
+                                *idle.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                pool.stop_all();
+                                idle.reaper_running.store(false, Ordering::SeqCst);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -1270,7 +1346,13 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
     Some(DevelopJob { item: want.item.clone(), key, loose: want.loose.clone(), source: source.clone(), command, solve, raw: negs_app::model::is_raw(&source), finish, external: None })
 }
 
-fn run_develop(engine: Arc<EngineClient>, mut job: DevelopJob, generation: u64) {
+fn run_develop(
+    engine: Arc<EngineClient>,
+    plugin_pool: Arc<negs_app::plugin::PluginPool>,
+    plugin_idle: Arc<PluginIdle>,
+    mut job: DevelopJob,
+    generation: u64,
+) {
     let store = edited_store::thumbnails();
     let key = job.key.clone();
     let item = job.item.clone();
@@ -1283,8 +1365,9 @@ fn run_develop(engine: Arc<EngineClient>, mut job: DevelopJob, generation: u64) 
         return deliver(Arrived::CloudSkipped { path: job.source, key: job.key });
     }
     if let Some((plugin, crop)) = job.external {
+        plugin_idle.begin();
         let developed = (|| -> anyhow::Result<Arc<Thumb>> {
-            let (rgba, w, h, wide) = plugin.thumbnail(generation, rules::EDITED_LONG_SIDE)?;
+            let (rgba, w, h, wide) = plugin.thumbnail_with(&plugin_pool, generation, rules::EDITED_LONG_SIDE)?;
             let image = negs_app::thumb_compose::from_preview(&rgba, w, h, wide, &crop, &job.finish, rules::EDITED_LONG_SIDE)
                 .ok_or_else(|| anyhow::anyhow!("short buffer"))?;
             let (w, h) = image.dimensions();
@@ -1293,6 +1376,7 @@ fn run_develop(engine: Arc<EngineClient>, mut job: DevelopJob, generation: u64) 
             let (bgra, w, h) = edited_store::decode(&jpeg).ok_or_else(|| anyhow::anyhow!("decode"))?;
             make_thumb(bgra, w, h, false, cm.as_deref()).ok_or_else(|| anyhow::anyhow!("empty"))
         })();
+        plugin_idle.end(&plugin_pool);
         return finish(developed.ok(), false);
     }
     job.command["source_generation"] = json!(generation);

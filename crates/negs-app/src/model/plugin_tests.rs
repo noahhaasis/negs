@@ -28,13 +28,16 @@ for line in sys.stdin:
     if r["command"] in ("catalog", "reload_catalog"):
         out = dict(id="mock", name="Mock", default_profile="a",
                    profiles=[dict(id=p, name=p, group="Test") for p in "abcd"])
+        sys.stdout.buffer.write((json.dumps(dict(id=r["id"], result=out)) + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
     else:
         with open("requests", "a") as log:
             print(r["command"], r["profile"], r.get("quality"), file=log)
-        with open(r["output_path"], "wb") as f:
-            f.write(bytes([ord(r["profile"]), 0, 0, 255]) * 48)
-        out = dict(width=8, height=6, photo_width=6000, photo_height=4000)
-    print(json.dumps(dict(id=r["id"], result=out)), flush=True)
+        frame = bytes([ord(r["profile"]), 0, 0] * 48)
+        out = dict(width=8, height=6, channels=3, bytes=len(frame), photo_width=6000, photo_height=4000)
+        sys.stdout.buffer.write((json.dumps(dict(id=r["id"], result=out)) + "\n").encode("utf-8"))
+        sys.stdout.buffer.write(frame)
+        sys.stdout.buffer.flush()
 "#).unwrap();
         testing::clear();
         testing::set_fixed_scale(Some(0.25));
@@ -128,13 +131,16 @@ for line in sys.stdin:
         out = dict(id="mock", name="Mock", version="1", default_profile="a",
                    profiles=[dict(id="a", name="Amber", group="Test", revision="123")],
                    defaults={"exposure":0})
+        sys.stdout.buffer.write((json.dumps(dict(id=r["id"], result=out)) + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
     else:
         assert r["input"].endswith("a.png") and r["profile"] == "a"
         assert r["profile_revision"] == "123" and r["params"]["exposure"] == 0
-        with open(r["output_path"], "wb") as f:
-            f.write(bytes([221, 12, 31, 255]) * 48)
-        out = dict(width=8, height=6)
-    print(json.dumps(dict(id=r["id"], result=out)), flush=True)
+        frame = bytes([221, 12, 31] * 48)
+        out = dict(width=8, height=6, channels=3, bytes=len(frame))
+        sys.stdout.buffer.write((json.dumps(dict(id=r["id"], result=out)) + "\n").encode("utf-8"))
+        sys.stdout.buffer.write(frame)
+        sys.stdout.buffer.flush()
 "#).unwrap();
 
         let Some(mut h) = harness::Harness::start(harness::prefs(false)) else { return };

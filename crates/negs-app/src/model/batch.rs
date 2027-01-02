@@ -534,6 +534,7 @@ fn run_batch(journal: Journal, setup: Setup, control: Arc<Control>) {
     // Held shared by a photograph, whole by one that develops alone.
     let room = RwLock::new(());
     let work = || {
+        let plugin_pool = crate::plugin::PluginPool::open();
         while !control.stopped() {
             let Some(&index) = waiting.get(next.fetch_add(1, Ordering::SeqCst)) else { break };
             let item = journal.items[index].clone();
@@ -544,7 +545,7 @@ fn run_batch(journal: Journal, setup: Setup, control: Arc<Control>) {
                 break;
             }
             host::post(move |model: &mut Model| model.batch_progress(index, None));
-            let done = export_item(item, &journal, &setup, &control, &helper, &generation);
+            let done = export_item(item, &journal, &setup, &control, &helper, &generation, &plugin_pool);
             // Cancelled, or quitting: it stays waiting.
             if done.status == Status::Waiting {
                 break;
@@ -552,6 +553,7 @@ fn run_batch(journal: Journal, setup: Setup, control: Arc<Control>) {
             items.lock().unwrap()[index] = done.clone();
             host::post(move |model: &mut Model| model.batch_progress(index, Some(done)));
         }
+        plugin_pool.stop_all();
     };
     std::thread::scope(|scope| {
         for _ in 1..workers(&journal.options, waiting.len()) {
@@ -651,7 +653,15 @@ fn make_sheet(sheet: &batch::Sheet, items: &[Item], control: &Control) -> Result
 
 /// One photograph: its match solved if it needs one, then the exporter.
 /// Still waiting if it was cancelled.
-fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Control, helper: &Mutex<Option<EngineClient>>, generation: &AtomicU64) -> Item {
+fn export_item(
+    mut item: Item,
+    journal: &Journal,
+    setup: &Setup,
+    control: &Control,
+    helper: &Mutex<Option<EngineClient>>,
+    generation: &AtomicU64,
+    plugin_pool: &crate::plugin::PluginPool,
+) -> Item {
     let failed = |mut item: Item, reason: String| {
         item.status = Status::Failed;
         item.reason = Some(reason);
@@ -703,7 +713,7 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
             save: options.save(),
             rating: item.rating,
         };
-        let outcome = control.exporting(|handle| crate::plugin::run_external_export(&request, handle));
+        let outcome = control.exporting(|handle| crate::plugin::run_external_export_with(&request, handle, Some(plugin_pool)));
         return match outcome {
             Ok(()) => {
                 item.state = state;
