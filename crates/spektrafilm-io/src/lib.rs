@@ -21,6 +21,7 @@ pub mod crop;
 pub mod encoding;
 pub mod film120;
 pub mod film35;
+pub mod frame_buffer;
 mod gain_map;
 mod highlights;
 pub mod icc;

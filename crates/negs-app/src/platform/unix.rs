@@ -379,40 +379,236 @@ pub fn monitor_icc_macos(display_id: Option<u32>) -> Option<(Vec<u8>, PathBuf)> 
 
 // MARK: FolderWatch
 
-struct WatchStop {
-    stopped: Mutex<bool>,
+/// What the watcher's thread waits on.
+#[derive(Default)]
+struct WatchState {
+    flags: Mutex<WatchFlags>,
     condvar: Condvar,
 }
 
+#[derive(Clone, Copy, Default)]
+struct WatchFlags {
+    stopped: bool,
+    /// The system said something changed.
+    changed: bool,
+    /// The folder itself was moved, removed or unmounted.
+    lost: bool,
+}
+
+impl WatchState {
+    fn set(&self, change: impl FnOnce(&mut WatchFlags)) {
+        change(&mut self.flags.lock().unwrap());
+        self.condvar.notify_all();
+    }
+
+    /// Waits until something is set or `time` passes, and takes what was set.
+    fn wait(&self, time: Duration) -> WatchFlags {
+        let flags = self.flags.lock().unwrap();
+        let (mut flags, _) = self.condvar.wait_timeout_while(flags, time, |f| !(f.stopped || f.changed || f.lost)).unwrap();
+        let taken = *flags;
+        (flags.changed, flags.lost) = (false, false);
+        taken
+    }
+}
+
+/// How often a folder whose changes the system doesn't report is listed: any
+/// folder on Linux, one on a network volume on the Mac.
+const POLL: Duration = Duration::from_millis(if cfg!(target_os = "macos") { 2000 } else { 500 });
+/// And one whose changes it does report, in case one was missed.
+const BACKSTOP: Duration = Duration::from_secs(30);
+
 /// Lightweight folder watcher for POSIX platforms (notifies immediately on start,
 /// then whenever directory contents or mtimes change).
-pub struct FolderWatch(Arc<WatchStop>);
+///
+/// On the Mac, FSEvents says when to look. Listing the folder twice a second
+/// instead was a tenth of the app's CPU time.
+pub struct FolderWatch(Arc<WatchState>);
 
 impl FolderWatch {
     pub fn start(folder: &Path, mut changed: impl FnMut() + Send + 'static) -> std::io::Result<Self> {
-        let stop = Arc::new(WatchStop { stopped: Mutex::new(false), condvar: Condvar::new() });
-        let worker_stop = stop.clone();
+        let state = Arc::new(WatchState::default());
+        let worker_state = state.clone();
         let folder = folder.to_path_buf();
         std::thread::Builder::new().name("filmstrip-folder".into()).spawn(move || {
+            // Before the first listing, so nothing falls between the two.
+            let mut events = FolderEvents::start(&folder, &worker_state);
             let mut last = snapshot(&folder);
             changed();
-            let mut guard = worker_stop.stopped.lock().unwrap();
-            while !*guard {
-                let (g, _) = worker_stop.condvar.wait_timeout(guard, Duration::from_millis(500)).unwrap();
-                guard = g;
-                if *guard {
+            loop {
+                let flags = worker_state.wait(if events.is_some() { BACKSTOP } else { POLL });
+                if flags.stopped {
                     break;
+                }
+                if flags.lost || !folder.is_dir() {
+                    events = None;
+                }
+                if events.is_none() {
+                    events = FolderEvents::start(&folder, &worker_state);
                 }
                 let next = snapshot(&folder);
                 if next != last {
                     last = next;
-                    drop(guard);
                     changed();
-                    guard = worker_stop.stopped.lock().unwrap();
                 }
             }
         })?;
-        Ok(Self(stop))
+        Ok(Self(state))
+    }
+}
+
+/// Linux has inotify for this; until Negs uses it, the folder is polled.
+#[cfg(not(target_os = "macos"))]
+struct FolderEvents;
+
+#[cfg(not(target_os = "macos"))]
+impl FolderEvents {
+    fn start(_: &Path, _: &Arc<WatchState>) -> Option<Self> {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+use fsevents::FolderEvents;
+
+#[cfg(target_os = "macos")]
+mod fsevents {
+    use super::{Arc, Path, WatchState};
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    type Callback = extern "C" fn(*const c_void, *mut c_void, usize, *const *const c_char, *const u32, *const u64);
+
+    #[repr(C)]
+    struct Context {
+        version: isize,
+        info: *const c_void,
+        retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<extern "C" fn(*const c_void)>,
+        describe: *const c_void,
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn FSEventStreamCreate(allocator: *const c_void, callback: Callback, context: *const Context, paths: *const c_void, since: u64, latency: f64, flags: u32) -> *mut c_void;
+        fn FSEventStreamSetDispatchQueue(stream: *mut c_void, queue: *mut c_void);
+        fn FSEventStreamStart(stream: *mut c_void) -> u8;
+        fn FSEventStreamStop(stream: *mut c_void);
+        fn FSEventStreamInvalidate(stream: *mut c_void);
+        fn FSEventStreamRelease(stream: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: c_void;
+        fn CFStringCreateWithFileSystemRepresentation(allocator: *const c_void, path: *const c_char) -> *const c_void;
+        fn CFArrayCreate(allocator: *const c_void, values: *const *const c_void, count: isize, callbacks: *const c_void) -> *const c_void;
+        fn CFRelease(object: *const c_void);
+    }
+
+    unsafe extern "C" {
+        fn dispatch_queue_create(label: *const c_char, attributes: *const c_void) -> *mut c_void;
+        fn dispatch_release(queue: *mut c_void);
+    }
+
+    const SINCE_NOW: u64 = u64::MAX;
+    const WATCH_ROOT: u32 = 0x4;
+    /// Events come together when they come this close, in seconds.
+    const LATENCY: f64 = 0.3;
+    const ROOT_CHANGED: u32 = 0x20;
+    const UNMOUNTED: u32 = 0x80;
+
+    /// The system's word on changes in one folder. Dropping it stops it.
+    pub struct FolderEvents {
+        stream: *mut c_void,
+        queue: *mut c_void,
+    }
+
+    /// Lives as long as the stream, which retains and releases it.
+    struct Info {
+        state: Arc<WatchState>,
+        /// Folders in the watched folder's path.
+        depth: usize,
+    }
+
+    fn depth(path: &[u8]) -> usize {
+        path.split(|&b| b == b'/').filter(|part| !part.is_empty()).count()
+    }
+
+    extern "C" fn retain(info: *const c_void) -> *const c_void {
+        unsafe { Arc::increment_strong_count(info.cast::<Info>()) };
+        info
+    }
+
+    extern "C" fn release(info: *const c_void) {
+        unsafe { Arc::decrement_strong_count(info.cast::<Info>()) };
+    }
+
+    extern "C" fn happened(_: *const c_void, info: *mut c_void, count: usize, paths: *const *const c_char, flags: *const u32, _: *const u64) {
+        let info = unsafe { &*info.cast::<Info>() };
+        let (mut changed, mut lost) = (false, false);
+        for i in 0..count {
+            let (path, flags) = unsafe { (CStr::from_ptr(*paths.add(i)), *flags.add(i)) };
+            lost |= flags & (ROOT_CHANGED | UNMOUNTED) != 0;
+            // An event names the folder it happened in. Those below the
+            // watched one don't count; their depth says so whatever the
+            // path's capitals or Unicode form.
+            changed |= depth(path.to_bytes()) <= info.depth;
+        }
+        if changed || lost {
+            info.state.set(|f| {
+                f.changed |= changed;
+                f.lost |= lost;
+            });
+        }
+    }
+
+    impl FolderEvents {
+        /// None when the folder isn't there or is on a network volume, whose
+        /// changes from other computers the system doesn't report.
+        pub fn start(folder: &Path, state: &Arc<WatchState>) -> Option<Self> {
+            let path = folder.canonicalize().ok()?;
+            let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+            let mut volume: libc::statfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statfs(c_path.as_ptr(), &mut volume) } != 0 || volume.f_flags & libc::MNT_LOCAL as u32 == 0 {
+                return None;
+            }
+            let info = Arc::new(Info { state: state.clone(), depth: depth(c_path.as_bytes()) });
+            let context = Context { version: 0, info: Arc::as_ptr(&info).cast(), retain: Some(retain), release: Some(release), describe: std::ptr::null() };
+            unsafe {
+                let string = CFStringCreateWithFileSystemRepresentation(std::ptr::null(), c_path.as_ptr());
+                if string.is_null() {
+                    return None;
+                }
+                let paths = CFArrayCreate(std::ptr::null(), &string, 1, &raw const kCFTypeArrayCallBacks);
+                CFRelease(string);
+                if paths.is_null() {
+                    return None;
+                }
+                let stream = FSEventStreamCreate(std::ptr::null(), happened, &context, paths, SINCE_NOW, LATENCY, WATCH_ROOT);
+                CFRelease(paths);
+                if stream.is_null() {
+                    return None;
+                }
+                let queue = dispatch_queue_create(c"dev.negs.folder-watch".as_ptr(), std::ptr::null());
+                FSEventStreamSetDispatchQueue(stream, queue);
+                let events = Self { stream, queue };
+                if FSEventStreamStart(stream) == 0 {
+                    return None;
+                }
+                Some(events)
+            }
+        }
+    }
+
+    impl Drop for FolderEvents {
+        fn drop(&mut self) {
+            unsafe {
+                FSEventStreamStop(self.stream);
+                FSEventStreamInvalidate(self.stream);
+                FSEventStreamRelease(self.stream);
+                dispatch_release(self.queue);
+            }
+        }
     }
 }
 
@@ -431,9 +627,7 @@ fn snapshot(folder: &Path) -> Vec<(String, u64, Option<SystemTime>)> {
 
 impl Drop for FolderWatch {
     fn drop(&mut self) {
-        let mut stopped = self.0.stopped.lock().unwrap();
-        *stopped = true;
-        self.0.condvar.notify_all();
+        self.0.set(|f| f.stopped = true);
     }
 }
 
@@ -495,4 +689,91 @@ pub fn file_uri(path: &Path) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Well under [`BACKSTOP`], so only the system's events (or, on Linux,
+    /// the poll) can be what's seen.
+    const SOON: Duration = Duration::from_secs(5);
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("negs-watch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn watch(folder: &Path) -> (FolderWatch, mpsc::Receiver<()>) {
+        let (sender, receiver) = mpsc::channel();
+        let watch = FolderWatch::start(folder, move || {
+            let _ = sender.send(());
+        })
+        .unwrap();
+        receiver.recv_timeout(SOON).expect("told once at the start");
+        (watch, receiver)
+    }
+
+    /// Something was noticed, and nothing more follows.
+    fn noticed(receiver: &mpsc::Receiver<()>, what: &str) {
+        receiver.recv_timeout(SOON).unwrap_or_else(|_| panic!("{what} wasn't noticed"));
+        while receiver.recv_timeout(Duration::from_millis(900)).is_ok() {}
+    }
+
+    #[test]
+    fn a_folder_watch_notices_every_kind_of_change() {
+        // Accents and capitals: the system may spell the path its own way.
+        let folder = folder("Café Été");
+        let (watch, receiver) = watch(&folder);
+        let photo = folder.join("a.dng");
+        std::fs::write(&photo, b"1234").unwrap();
+        noticed(&receiver, "a new file");
+        // In place, the same size: only its date tells.
+        {
+            use std::io::Write;
+            std::fs::OpenOptions::new().write(true).open(&photo).unwrap().write_all(b"5678").unwrap();
+        }
+        noticed(&receiver, "a file changed in place");
+        std::fs::rename(&photo, folder.join("b.dng")).unwrap();
+        noticed(&receiver, "a renamed file");
+        std::fs::remove_file(folder.join("b.dng")).unwrap();
+        noticed(&receiver, "a removed file");
+        drop(watch);
+        std::fs::write(&photo, b"1").unwrap();
+        // The watcher's thread ends, and with it the sender.
+        assert_eq!(receiver.recv_timeout(SOON), Err(mpsc::RecvTimeoutError::Disconnected), "a dropped watch is silent");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_folder_watch_follows_a_folder_that_goes_and_returns() {
+        let folder = folder("returns");
+        std::fs::write(folder.join("a.dng"), b"1").unwrap();
+        let (_watch, receiver) = watch(&folder);
+        let away = folder.with_extension("away");
+        let _ = std::fs::remove_dir_all(&away);
+        std::fs::rename(&folder, &away).unwrap();
+        noticed(&receiver, "a folder that went");
+        std::fs::rename(&away, &folder).unwrap();
+        noticed(&receiver, "a folder that returned");
+        std::fs::write(folder.join("b.dng"), b"1").unwrap();
+        noticed(&receiver, "a new file in the folder that returned");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_folder_watch_ignores_its_subfolders_files() {
+        let folder = folder("below");
+        std::fs::create_dir(folder.join("exports")).unwrap();
+        let (_watch, receiver) = watch(&folder);
+        std::fs::create_dir(folder.join("exports/more")).unwrap();
+        // Its own date changes with what's in it, as before.
+        while receiver.recv_timeout(Duration::from_secs(1)).is_ok() {}
+        std::fs::write(folder.join("exports/more/a.jpg"), b"1").unwrap();
+        assert!(receiver.recv_timeout(Duration::from_millis(1500)).is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }

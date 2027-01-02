@@ -57,6 +57,8 @@ old version needs its own source tree (`git worktree add --detach`): another
 | A contact sheet, time and memory | `NEGS_SHEET_BENCH=<folder of copies> cargo test --release sheet_bench -- --nocapture` (negs-app); `NEGS_SHEET_DEVELOPERS=1` or `2` |
 | Stepping through photographs | `scripts/browse_bench.py` (40 or more RAWs) |
 | UI thread, strip, grid | `scripts/prerelease_bench.py`; the counting tests in `app/src/thumbs.rs` catch the known causes cheaply |
+| What the last days' use cost | `sudo spindump -microstackshots` (CPU) and `-microstackshots_io` (disk): macOS samples every process and keeps about 5 days. Keep a dev build's binary, or its samples have no names |
+| Disk writes | `ri_diskio_byteswritten` from `proc_pid_rusage`, a few seconds after the work |
 | Memory | `/usr/bin/time -l`, `footprint -p`, `vmmap -summary`, `scripts/profile_memory.py` |
 
 Use copies of `web/sample/*.dng` or made-up pictures, never Noah's own
@@ -133,6 +135,13 @@ grain. Halation and DIR are blurs. CPU render: ~4 s, from 13.5 s.
 - **Two workers, not many.** A third exporter gained nothing: they share one
   GPU and one decoder. Allow two only with 8 cores, 16 GB and no Low Power Mode
   (`sheet_rules::helpers`); a very large file goes alone.
+
+- **Don't pass pixels through files.** On the Mac a file is written to the SSD in
+  full even when it is deleted right after it was read: 98 MB a develop at
+  24 MP. `spektrafilm_io::frame_buffer` is shared memory there: 0 MB, no slower
+  (2027-01-02).
+- **Let the system say when a folder changes** (`FolderWatch`). Listing it twice
+  a second was about a tenth of the app's CPU time over five days of use.
 
 ## 6. Memory
 

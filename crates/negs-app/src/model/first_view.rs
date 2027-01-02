@@ -102,7 +102,7 @@ impl Model {
                     // Unmatched, as it would open.
                     Err(_) => state,
                 };
-                let buffer = engine.directory().join("first-view.rgba");
+                let buffer = spektrafilm_io::frame_buffer::FrameBuffer::new(engine.directory(), "first-view.rgba");
                 ahead::develop_screen(&engine, &source, &state, &space, generation, buffer, &asked.cancelled, true)
             })();
             crate::trace::event("first_view_done", || json!({
