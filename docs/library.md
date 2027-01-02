@@ -303,16 +303,20 @@ none. Picks have no standard field. Adding it never changes the pixels.
 A RAW and the JPEG the camera wrote beside it are one photograph in the grid.
 It exports as one of them, or as both:
 
-| Kept | Thumbnail | Exports |
+| Kept | Lit in the badge | Exports |
 | --- | --- | --- |
 | RAW | RAW | The RAW, developed |
 | JPEG | JPG | The camera's JPEG, without a film |
-| Both | RAW+JPG | Both |
+| Both | RAW and JPG | Both |
+
+A photograph with both files has a badge in two halves, RAW and JPG. Click the
+half you want to keep, or the lit one for the other. In a folder that mixes
+them, a photograph with one file says RAW or JPG, and there is nothing to click.
 
 Until you choose, a pair is its JPEG, and its RAW once you edit it. Turn off
 Settings › Photographs › *Use the JPEG until a photo is edited* to keep the RAW
-from the start. Choose with RAW · JPEG · Both over the grid or in Loupe, for the
-whole selection, or in the Photo menu; J switches between the two. Editing a
+from the start. To choose for the whole selection, use RAW · JPEG · Both over
+the grid or in Loupe, or the Photo menu; J switches between the two. Editing a
 photograph kept as its JPEG makes it the RAW again. The choice is kept in its
 `.negs` file, and ⌘Z takes it back.
 

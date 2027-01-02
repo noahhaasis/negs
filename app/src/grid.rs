@@ -31,6 +31,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, Font, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
@@ -38,7 +39,7 @@ use gpui::{
 };
 use negs_app::model::dirty;
 use negs_app::sheet_rules::{self as rules, Part, Rect, SheetLayout, ThumbSize};
-use negs_library::{Filter, Flag, Item, Selection};
+use negs_library::{Filter, Flag, Item, Selection, Version};
 
 use crate::NegsApp;
 use crate::library_view::TOOLBAR_HEIGHT;
@@ -235,6 +236,8 @@ pub struct GridState {
     /// When the grid last scrolled: the scroll bar fades a second after.
     scrolled_at: Option<Instant>,
     bar_hover: bool,
+    /// The pointer is on a pair's badge.
+    on_badge: bool,
     /// Dragging the knob: where in it the pointer took it.
     bar_drag: Option<f64>,
     /// The photograph open when the grid opened.
@@ -291,6 +294,7 @@ impl Default for GridState {
             ticked: None,
             scrolled_at: None,
             bar_hover: false,
+            on_badge: false,
             bar_drag: None,
             opened_from: None,
             wake: None,
@@ -387,6 +391,15 @@ impl GridState {
     fn cell_at(&self, x: f64, y: f64) -> Option<usize> {
         let (x, y) = (x - self.left(), y - TOP);
         (y >= rules::SENTENCE && y < rules::SENTENCE + self.viewport()).then(|| self.layout.hit(x, y - rules::SENTENCE + self.scroll)).flatten()
+    }
+
+    /// The pair whose badge is under a window point, and which half.
+    fn badge_at(&self, x: f64, y: f64) -> Option<(usize, Version)> {
+        let index = self.cell_at(x, y)?;
+        let r = self.layout.frames[index];
+        let (left, top) = (self.left() + r.x, TOP + rules::SENTENCE + r.y - self.scroll);
+        let picture = Bounds { origin: point(px(left as f32), px(top as f32)), size: size(px(r.w as f32), px(r.h as f32)) };
+        Some((index, strip::badge_at(&self.cells[index], picture, point(px(x as f32), px(y as f32)), false)?))
     }
 
     fn act_at(&self, x: f64, y: f64) -> Option<Act> {
@@ -1678,6 +1691,7 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
             .overflow_hidden()
             .occlude()
             .on_mouse_down(MouseButton::Left, cx.listener(mouse_down))
+            .when(app.grid.on_badge, |d| d.cursor_pointer())
             .on_mouse_down(MouseButton::Right, cx.listener(right_down))
             .on_mouse_move(cx.listener(mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(mouse_up))
@@ -1741,6 +1755,12 @@ fn mouse_down(app: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx
         }
         Some(Act::Folders) => return crate::folders::toggle(app, window, cx),
         None => {}
+    }
+    if let Some((index, half)) = grid.badge_at(x, y).filter(|_| !event.modifiers.modified()) {
+        let item = grid.cells[index].want.item.clone();
+        app.model.pick_version(&item, half);
+        app.after_model_update(cx);
+        return cx.notify();
     }
     match grid.cell_at(x, y) {
         Some(index) => {
@@ -1838,6 +1858,11 @@ fn mouse_move(app: &mut NegsApp, event: &MouseMoveEvent, _window: &mut Window, c
         grid.scrolled_at = Some(Instant::now());
         cx.notify();
     }
+    let on_badge = grid.dragging.is_none() && !hover && grid.badge_at(x, y).is_some();
+    if on_badge != grid.on_badge {
+        grid.on_badge = on_badge;
+        cx.notify();
+    }
     let Some((start, _, base)) = grid.dragging.take() else { return crate::drag::moved(app, event, cx) };
     let now = (x - grid.left(), y - TOP - rules::SENTENCE + grid.scroll);
     band_select(&mut app.model.shelf.selection, &grid.layout, &grid.cells, start, now, &base);
@@ -1908,7 +1933,7 @@ mod tests {
         let items: Vec<Item> = (0..n).map(|i| Item::photo(format!("/roll/DSC_{i:04}.NEF"))).collect();
         let cells = items
             .iter()
-            .map(|item| Cell { want: Want { item: item.clone(), key: None, loose: None }, name: String::new(), summary: Default::default(), open: false, pair: false, version: None })
+            .map(|item| Cell { want: Want { item: item.clone(), key: None, loose: None }, name: String::new(), summary: Default::default(), open: false, pair: false, version: None, lone: None })
             .collect();
         (items, cells)
     }

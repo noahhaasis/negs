@@ -19,6 +19,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, Font, FontWeight, Hsla, InteractiveElement, IntoElement, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, ScrollDelta,
@@ -55,8 +56,10 @@ pub struct Cell {
     pub open: bool,
     /// A RAW with its camera's file: the "+J" badge.
     pub pair: bool,
-    /// Which is kept of a RAW and its camera JPEG: the badge says so.
+    /// Which is kept of a RAW and its camera JPEG: lit in the badge.
     pub version: Option<Version>,
+    /// The one file there is, among photographs that have both or the other.
+    pub lone: Option<&'static str>,
 }
 
 enum Glide {
@@ -87,6 +90,8 @@ pub struct StripState {
     /// When the strip last scrolled: the overlay scroll bar fades a second after.
     scrolled_at: Option<Instant>,
     bar_hover: bool,
+    /// The pointer is on a pair's badge.
+    on_badge: bool,
     /// Dragging the overlay scroll bar's knob: grab offset from the knob's left edge (DIPs).
     bar_drag: Option<f64>,
     /// A wake-up timer already scheduled for the bar's fade.
@@ -126,6 +131,7 @@ impl Default for StripState {
             glide: None,
             scrolled_at: None,
             bar_hover: false,
+            on_badge: false,
             bar_drag: None,
             wake: None,
             hover: None,
@@ -310,7 +316,7 @@ pub fn cells(model: &Model, files: &[PathBuf]) -> Vec<Cell> {
     match &model.shelf.library {
         Some(library) => {
             let open = library.open_item().cloned();
-            model
+            let mut cells: Vec<Cell> = model
                 .shown_items()
                 .into_iter()
                 .map(|item| Cell {
@@ -320,8 +326,11 @@ pub fn cells(model: &Model, files: &[PathBuf]) -> Vec<Cell> {
                     open: open.as_ref() == Some(&item),
                     pair: library.companion(&item.photo).is_some(),
                     version: library.version(&item),
+                    lone: None,
                 })
-                .collect()
+                .collect();
+            name_lone_files(&mut cells);
+            cells
         }
         None => files
             .iter()
@@ -332,8 +341,22 @@ pub fn cells(model: &Model, files: &[PathBuf]) -> Vec<Cell> {
                 open: model.source.as_ref().is_some_and(|s| negs_app::session::same_path(s, path)),
                 pair: false,
                 version: None,
+                lone: None,
             })
             .collect(),
+    }
+}
+
+/// Says RAW or JPG of the photographs with one file, where others have both or
+/// the other: in a folder of one kind it says nothing new.
+fn name_lone_files(cells: &mut [Cell]) {
+    let jpeg = |c: &Cell| c.want.item.photo.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    let raw = |c: &Cell| negs_app::model::is_raw(&c.want.item.photo);
+    if !cells.iter().any(|c| c.pair) && !(cells.iter().any(jpeg) && cells.iter().any(raw)) {
+        return;
+    }
+    for cell in cells.iter_mut().filter(|c| !c.pair) {
+        cell.lone = if jpeg(cell) { Some("JPG") } else { raw(cell).then_some("RAW") };
     }
 }
 
@@ -744,6 +767,7 @@ pub struct FramePaint {
     pub edited: bool,
     pub pair: bool,
     pub version: Option<Version>,
+    pub lone: Option<&'static str>,
     pub open: bool,
     pub selected: bool,
     pub sprites: FrameSprites,
@@ -760,6 +784,7 @@ impl FramePaint {
             edited: cell.summary.edited,
             pair: cell.pair,
             version: cell.version,
+            lone: cell.lone,
             open: cell.open,
             selected,
             sprites: FrameSprites::default(),
@@ -812,8 +837,29 @@ pub fn paint_picture(window: &mut Window, thumb: Option<&Arc<Thumb>>, r: Bounds<
     }
 }
 
+/// The two halves of a pair's badge in the picture `r`, the RAW's and the
+/// JPEG's, and whether only their initials fit.
+fn badge(r: Bounds<Pixels>, in_strip: bool) -> ([Bounds<Pixels>; 2], bool) {
+    let small = r.size.width < px(100.0);
+    let half = size(px(if small { 15.0 } else { 30.0 }), px(15.0));
+    let inset = px(if in_strip { 5.0 } else { 7.0 });
+    let (right, top) = (r.origin.x + r.size.width - inset, r.origin.y + r.size.height - inset - half.height);
+    ([2.0, 1.0].map(|n| Bounds { origin: point(right - half.width * n, top), size: half }), small)
+}
+
+/// The half of a pair's badge at a point of the picture `r`, with a little
+/// room around it.
+pub fn badge_at(cell: &Cell, r: Bounds<Pixels>, at: Point<Pixels>, in_strip: bool) -> Option<Version> {
+    cell.version?;
+    let ([raw, jpeg], _) = badge(r, in_strip);
+    if !raw.union(&jpeg).dilate(px(4.0)).contains(&at) {
+        return None;
+    }
+    Some(if at.x < jpeg.origin.x { Version::Raw } else { Version::Jpeg })
+}
+
 /// `PhotoMarks`: the reject's cross over the picture, the stars at its foot
-/// with their halo, the edited dot, and the "+J" badge. Plain: a small
+/// with their halo, the edited dot, and the RAW and JPG badge. Plain: a small
 /// round cross badge, and filled stars on a dark pill.
 pub fn paint_marks(window: &mut Window, cx: &mut App, f: &FramePaint, r: Bounds<Pixels>, inks: &Inks, ui: &SharedString, in_strip: bool) {
     let (x, y, w, h) = (f32::from(r.origin.x), f32::from(r.origin.y), f32::from(r.size.width), f32::from(r.size.height));
@@ -844,29 +890,35 @@ pub fn paint_marks(window: &mut Window, cx: &mut App, f: &FramePaint, r: Bounds<
     if f.edited {
         paint_dot(window, point(px(x + w - 11.0 - 3.5), px(y + 11.0 + 3.5)), 3.5, inks.accent);
     }
-    if f.pair {
-        let word = SharedString::from(match f.version {
-            Some(Version::Raw) => "RAW",
-            Some(Version::Jpeg) => "JPG",
-            Some(Version::Both) if in_strip => "R+J",
-            Some(Version::Both) => "RAW+JPG",
-            None if in_strip => "+J",
-            None => "+JPG",
-        });
+    // RAW and JPG, what's kept of them lit; or the one file there is.
+    let words = f.version.is_some() || f.lone.is_some() || f.pair;
+    let ([raw, jpeg], small) = badge(r, in_strip);
+    if words {
+        let ground = if f.version.is_some() { raw.union(&jpeg) } else { jpeg };
+        window.paint_quad(fill(ground, gpui::black().opacity(0.6)).corner_radii(px(3.0)));
+    }
+    let mut part = |word: &'static str, r: Bounds<Pixels>, lit: bool, quiet: bool| {
+        let color = if lit { inks.film } else { inks.paper.opacity(if quiet { 0.6 } else { 0.9 }) };
         let run = TextRun {
             len: word.len(),
             font: Font { weight: FontWeight::SEMIBOLD, ..font(ui.clone()) },
-            color: inks.paper,
+            color,
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        let line = window.text_system().shape_line(word, px(10.0), &[run], None);
-        let tw = f32::from(line.width);
-        let inset = if in_strip { 5.0 } else { 7.0 };
-        let badge = Bounds { origin: point(px(x + w - inset - tw - 8.0), px(y + h - inset - 15.0)), size: size(px(tw + 8.0), px(15.0)) };
-        window.paint_quad(fill(badge, gpui::black().opacity(0.6)).corner_radii(px(3.0)));
-        let _ = line.paint(point(badge.origin.x + px(4.0), badge.origin.y + px(1.5)), px(12.0), gpui::TextAlign::Left, None, window, cx);
+        let line = window.text_system().shape_line(word.into(), px(10.0), &[run], None);
+        if lit {
+            window.paint_quad(fill(r, inks.paper).corner_radii(px(3.0)));
+        }
+        let left = r.origin.x + (r.size.width - line.width) / 2.0;
+        let _ = line.paint(point(left, r.origin.y + px(1.5)), px(12.0), gpui::TextAlign::Left, None, window, cx);
+    };
+    if let Some(version) = f.version {
+        part(if small { "R" } else { "RAW" }, raw, version.raw(), true);
+        part(if small { "J" } else { "JPG" }, jpeg, version.jpeg(), true);
+    } else if let Some(word) = f.lone.or(f.pair.then_some(if in_strip { "+J" } else { "+JPG" })) {
+        part(word, jpeg, false, false);
     }
 }
 
@@ -1165,6 +1217,7 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .h(px(rules::STRIP as f32))
             .flex_shrink_0()
             .bg(app.theme.film)
+            .when(app.strip.on_badge, |d| d.cursor_pointer())
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
                 if this.strip.bar_dragging() {
                     return;
@@ -1177,6 +1230,11 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                     changed = true;
                 }
                 let hover = if bar_hover { None } else { index_at(&this.strip, event.position) };
+                let on_badge = hover.is_some() && strip_badge(&this.strip, event.position).is_some();
+                if this.strip.on_badge != on_badge {
+                    this.strip.on_badge = on_badge;
+                    changed = true;
+                }
                 if this.strip.hover != hover {
                     this.strip.hover = hover;
                     changed = true;
@@ -1187,7 +1245,7 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             }))
             .on_hover(cx.listener(|this, hovering: &bool, _window, cx| {
                 if !*hovering {
-                    let mut changed = false;
+                    let mut changed = std::mem::take(&mut this.strip.on_badge);
                     if this.strip.hover.take().is_some() || this.strip.pressed.take().is_some() {
                         changed = true;
                     }
@@ -1242,7 +1300,9 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
                     cx.notify();
                     let Some(index) = pressed.filter(|&i| index_at(&this.strip, event.position) == Some(i)) else { return };
                     let cell = this.strip.cells[index].clone();
-                    if this.model.shelf.library.is_some() {
+                    if let Some((_, half)) = strip_badge(&this.strip, event.position).filter(|_| !event.modifiers.modified()) {
+                        this.model.pick_version(&cell.want.item, half);
+                    } else if this.model.shelf.library.is_some() {
                         click(&mut this.model, &cell.want.item, &event.modifiers, !cell.open);
                     } else if !cell.open {
                         this.model.open(&cell.want.item.photo);
@@ -1278,6 +1338,14 @@ pub fn render_strip(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Neg
             .child(picture)
             .into_any_element(),
     )
+}
+
+/// The pair whose badge is under a window point, and which half.
+fn strip_badge(strip: &StripState, at: Point<Pixels>) -> Option<(usize, Version)> {
+    let index = index_at(strip, at)?;
+    let origin = strip.bounds.get().origin + point(px((strip.layout.xs[index] - strip.scroll) as f32), px(rules::STRIP_TOP as f32));
+    let picture = Bounds { origin, size: size(px(strip.layout.widths[index] as f32), px(rules::PICTURE as f32)) };
+    Some((index, badge_at(&strip.cells[index], picture, at, true)?))
 }
 
 /// The frame under a window point, if it's on a picture.
@@ -1327,6 +1395,38 @@ mod tests {
         let mut names = vec!["IMG_10.jpg", "img_2.JPG", "IMG_1.jpg", "DSC_0100.NEF", "DSC_099.NEF", "a.jpg"];
         names.sort_by(|a, b| natural_order(a, b));
         assert_eq!(names, vec!["a.jpg", "DSC_099.NEF", "DSC_0100.NEF", "IMG_1.jpg", "img_2.JPG", "IMG_10.jpg"]);
+    }
+
+    #[test]
+    fn the_badge_says_which_files_there_are_and_picks_one() {
+        let cell = |name: &str, pair: bool| Cell {
+            want: Want { item: Item::photo(name), key: None, loose: None },
+            name: name.into(),
+            summary: Summary::default(),
+            open: false,
+            pair,
+            version: pair.then_some(Version::Jpeg),
+            lone: None,
+        };
+        let words = |cells: &[(&str, bool)]| {
+            let mut cells: Vec<Cell> = cells.iter().map(|(name, pair)| cell(name, *pair)).collect();
+            name_lone_files(&mut cells);
+            cells.iter().map(|c| c.lone).collect::<Vec<_>>()
+        };
+        assert_eq!(words(&[("/a.DNG", true), ("/b.DNG", false), ("/c.JPG", false), ("/d.tif", false)]), [None, Some("RAW"), Some("JPG"), None]);
+        assert_eq!(words(&[("/b.DNG", false), ("/c.jpeg", false)]), [Some("RAW"), Some("JPG")]);
+        assert_eq!(words(&[("/a.jpg", false), ("/b.jpg", false)]), [None, None], "one kind: nothing to tell apart");
+
+        for (width, in_strip) in [(240.0, false), (60.0, true)] {
+            let r = Bounds { origin: point(px(10.0), px(20.0)), size: size(px(width), px(100.0)) };
+            let ([raw, jpeg], _) = badge(r, in_strip);
+            assert!(r.contains(&raw.origin) && r.contains(&jpeg.center()), "inside the picture");
+            let pair = cell("/a.DNG", true);
+            assert_eq!(badge_at(&pair, r, raw.center(), in_strip), Some(Version::Raw));
+            assert_eq!(badge_at(&pair, r, jpeg.center(), in_strip), Some(Version::Jpeg));
+            assert_eq!(badge_at(&pair, r, r.origin, in_strip), None);
+            assert_eq!(badge_at(&cell("/b.DNG", false), r, jpeg.center(), in_strip), None, "one file: nothing to pick");
+        }
     }
 
     #[test]
@@ -1406,6 +1506,7 @@ mod tests {
                 open: i == 5,
                 pair: false,
                 version: None,
+                lone: None,
             })
             .collect();
         strip.layout = StripLayout::new(vec![180.0; 10]);

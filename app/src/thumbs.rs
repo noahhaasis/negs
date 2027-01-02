@@ -3104,6 +3104,7 @@ mod tests {
             open: false,
             pair: false,
             version: None,
+            lone: None,
         };
 
         let mut thumbs = Thumbs::default();

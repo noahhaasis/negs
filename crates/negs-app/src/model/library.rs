@@ -874,6 +874,20 @@ impl Model {
         }
     }
 
+    /// A click on `half` of one pair's badge: keeps that one, or the other if
+    /// it was kept already.
+    pub fn pick_version(&mut self, item: &Item, half: Version) {
+        self.library_save();
+        let Some(kept) = self.version(item) else { return };
+        let version = match half {
+            _ if kept != half => half,
+            Version::Jpeg => Version::Raw,
+            _ => Version::Jpeg,
+        };
+        let target = [item.clone()];
+        self.library_action(|library| library.set_version(&target, version), None);
+    }
+
     /// J: from the RAW to the JPEG and back.
     pub fn toggle_version(&mut self) {
         // An edit just made counts.
