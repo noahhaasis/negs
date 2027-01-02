@@ -45,6 +45,7 @@ pub mod lens;
 mod library;
 pub mod lightroom;
 pub mod library_map;
+mod plugin;
 mod recycle_bin;
 mod transfer;
 pub use camera_picture::NO_FILM;
@@ -624,6 +625,7 @@ pub struct Model {
     /// `source_generation` for the engine's thread and the readers', which
     /// skip what a photograph already left was waiting for.
     open_generation: Arc<std::sync::atomic::AtomicU64>,
+    external_preview_cache: plugin::ExternalPreviewCache,
     render_id: u64,
     /// The last render is at export size: saving it gives the same file as a
     /// Fast export, byte for byte.
@@ -742,6 +744,9 @@ pub struct Model {
     quick_step: Option<(u64, u64)>,
     /// The shown frame is the quick frame of this edit.
     quick_frame: Option<(u64, u64)>,
+    /// While browsing external profiles, leave the foreground worker free
+    /// briefly after presenting a quick preview. Tagged like quick_step.
+    deferred_profile: Option<(u64, u64)>,
     /// The helper's kept output when it is a settled render: the epoch of the
     /// helper that made it (`EngineClient::helper_epoch`) and the request's
     /// `reuse_key`. A request with the same key is a post-only edit, which the
@@ -753,6 +758,12 @@ pub struct Model {
     pub shown_frame: Option<FrameTag>,
     /// The open photograph's folder as a library (`library.rs`).
     pub shelf: Shelf,
+    /// Discovered external developer plugins, their catalogs, and workers.
+    pub plugins: crate::plugin::PluginManager,
+    /// Last-used external developer state per plugin on the open photograph,
+    /// so toggling between Film and a plugin preserves edits on both sides.
+    remembered_developers: HashMap<String, state::Developer>,
+    pending_plugin: Option<(String, u64, u64)>,
     /// Every render request sent, in order (tests only).
     #[cfg(test)]
     pub render_log: Vec<RenderRequest>,
@@ -902,6 +913,7 @@ impl Model {
             revision: 0,
             source_generation: 0,
             open_generation: Arc::default(),
+            external_preview_cache: plugin::ExternalPreviewCache::default(),
             render_id: 0,
             render_at_export_size: false,
             render_on_gpu: false,
@@ -957,9 +969,13 @@ impl Model {
             held: None,
             quick_step: None,
             quick_frame: None,
+            deferred_profile: None,
             helper_output: None,
             shown_frame: None,
             shelf: Shelf::default(),
+            plugins: crate::plugin::PluginManager::discover(),
+            remembered_developers: HashMap::new(),
+            pending_plugin: None,
             #[cfg(test)]
             render_log: vec![],
             #[cfg(test)]
@@ -1134,10 +1150,10 @@ impl Model {
         self.source.is_some() && !self.state.undeveloped && self.ready && !self.exporting && !self.saving && !self.cropping() && !self.moving() && !self.browsing()
     }
     pub fn can_export_lut(&self) -> bool {
-        self.has_catalog() && self.engine.is_some() && !self.state.undeveloped && !self.saving && !self.exporting && !self.cropping() && !self.moving() && !self.browsing()
+        !self.uses_external_developer() && self.has_catalog() && self.engine.is_some() && !self.state.undeveloped && !self.saving && !self.exporting && !self.cropping() && !self.moving() && !self.browsing()
     }
     pub fn can_balance_print(&self) -> bool {
-        self.has_catalog() && self.engine.is_some() && !self.state.undeveloped && !self.balancing_print && !self.cropping() && !self.browsing() && !(self.is_negative() && self.negative_busy()) && !json::boolean(self.value("io.scan_film"))
+        !self.uses_external_developer() && self.has_catalog() && self.engine.is_some() && !self.state.undeveloped && !self.balancing_print && !self.cropping() && !self.browsing() && !(self.is_negative() && self.negative_busy()) && !json::boolean(self.value("io.scan_film"))
     }
     pub fn can_show_original(&self) -> bool {
         self.image.is_some() && !self.cropping() && !self.browsing()
@@ -1790,7 +1806,9 @@ impl Model {
     fn replace_state(&mut self, next: EditState) {
         let next = self.with_preferences(next);
         let render = next.rendered() != self.state.rendered();
-        let structure = self.structure_key(&next) != self.structure_key(&self.state);
+        let structure = self.structure_key(&next) != self.structure_key(&self.state)
+            || next.developer.as_ref().map(|d| &d.plugin) != self.state.developer.as_ref().map(|d| &d.plugin);
+        self.pending_plugin = None;
         let crop_changed = next.crop != self.state.crop;
         let rotation_changed = next.orientation() != self.state.orientation();
         let vignette_changed = !json::same(next.value("vignette"), self.state.value("vignette"));
@@ -1977,9 +1995,8 @@ impl Model {
 
     pub fn pane(&self) -> Pane {
         let pane = [Pane::Presets, Pane::Retouch].into_iter().find(|p| self.prefs.inspector_pane == p.key()).unwrap_or(Pane::Adjustments);
-        // Retouching waits for a film; its panel is back with the next
-        // photograph that has one.
-        if pane == Pane::Retouch && self.state.undeveloped { Pane::Adjustments } else { pane }
+        // Film presets and retouching do not operate on a plugin's pixels.
+        if self.uses_external_developer() || (pane == Pane::Retouch && self.state.undeveloped) { Pane::Adjustments } else { pane }
     }
 
     /// The toolbar's Adjustments and Presets buttons: show that panel, or
@@ -2007,7 +2024,7 @@ impl Model {
     /// Shows a panel, remembered across launches. Opening Presets lists the
     /// folder again, so files copied in by hand appear.
     pub fn show_pane(&mut self, pane: Pane) {
-        if pane == Pane::Retouch && self.state.undeveloped {
+        if (pane != Pane::Adjustments && self.uses_external_developer()) || (pane == Pane::Retouch && self.state.undeveloped) {
             return;
         }
         let opening = !self.inspector_visible || self.pane() != pane;
@@ -2026,7 +2043,7 @@ impl Model {
     }
 
     pub fn can_change_presets(&self) -> bool {
-        self.has_catalog() && !self.cropping() && self.engine.is_some()
+        !self.uses_external_developer() && self.has_catalog() && !self.cropping() && self.engine.is_some()
     }
 
     /// Lists the folder again and asks the engine about files it hasn't seen.
@@ -2529,6 +2546,8 @@ impl Model {
         self.late_placeholder = None;
         self.placeholder_exact = false;
         self.stand_in = None;
+        self.remembered_developers.clear();
+        self.pending_plugin = None;
         let path = path.as_path();
         self.source = Some(path.to_path_buf());
         self.image = None;
@@ -2626,6 +2645,7 @@ impl Model {
             self.state.dodge_burn.clear();
             self.state.brightness_match = self.new_match();
             self.state.undeveloped = self.new_photos_without_film();
+            self.state.developer = None;
             if !self.prefs.fresh_edits {
                 let (low, high) = state::PREP_EXPOSURE_RANGE;
                 json::set(&mut self.state.params, state::PREP_EXPOSURE, json::num(previous_offset.clamp(low, high)));
@@ -2633,6 +2653,9 @@ impl Model {
             self.state = self.with_preferences(self.state.clone());
         }
         self.is_raw = is_raw(path);
+        if let Some(plugin_id) = self.active_plugin().map(|p| p.id().to_owned()) {
+            self.ensure_plugin_catalog(&plugin_id);
+        }
         self.open_lens();
         // Changes to several photographs (Paste Edits, Duplicate) stay undoable.
         library_map::drop_editor_steps(&mut self.undo.undo);
@@ -2702,7 +2725,7 @@ impl Model {
         // another would wait behind the last one's save.
         if self.state.undeveloped {
             self.load_camera_picture(camera_picture::PIXELS);
-        } else if at_launch && let Some(paths) = self.paths.clone() {
+        } else if at_launch && !self.uses_external_developer() && let Some(paths) = self.paths.clone() {
             let expected = state.rendered();
             self.preview_cache.load(self.source.clone().unwrap(), state, paths, move |frame| {
                 if let Some(frame) = frame {
@@ -2753,6 +2776,9 @@ impl Model {
     fn next_generation(&mut self) {
         self.drop_first_view();
         self.source_generation += 1;
+        self.deferred_profile = None;
+        self.previews.trial = None;
+        self.external_preview_cache.clear();
         self.open_generation.store(self.source_generation, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -2810,8 +2836,14 @@ impl Model {
             }
             None => return None,
         };
-        let key = crate::edited_store::thumbnails().key(file, &item, look)?;
-        let loose = crate::edited_store::Store::loose_key(file, &item, look);
+        // An external image without saved edits must never overwrite the
+        // cache for the default Film look (e.g. sidecars turned off).
+        if self.uses_external_developer() && library.stored_developer(&item).is_none() {
+            return None;
+        }
+        let look = self.cache_look(&item, look)?;
+        let key = crate::edited_store::thumbnails().key(file, &item, &look)?;
+        let loose = crate::edited_store::Store::loose_key(file, &item, &look);
         let finish = crate::thumb_compose::Finish::of(
             &self.state,
             self.engine_paths().map(|p| p.data.clone()),
@@ -2832,8 +2864,9 @@ impl Model {
         let file = library.file(item)?;
         // Without edits and without a film there's no develop to file.
         let look = library.look(item).or(library.unedited_look_of(&item.photo))?;
-        let key = store.key(file, item, look)?;
-        Some((key, crate::edited_store::Store::loose_key(file, item, look)))
+        let look = self.cache_look(item, look)?;
+        let key = store.key(file, item, &look)?;
+        Some((key, crate::edited_store::Store::loose_key(file, item, &look)))
     }
 
     fn show_stand_in(&mut self, picture: Picture, generation: u64) {
@@ -3049,7 +3082,7 @@ impl Model {
             && !self.pending_render
             && !self.interacting()
             && self.image.is_some()
-            && (self.preview_current || self.render_failed)
+            && (self.preview_current || self.render_failed || self.deferred_profile == Some((self.revision, self.source_generation)))
     }
 
     /// The thumbnails on screen, in the order they're made, with their keys
@@ -3066,6 +3099,13 @@ impl Model {
             let mut listed: Vec<String> = vec![];
             for entry in self.tray_sections().into_iter().flat_map(|s| s.stocks) {
                 if listed.contains(&entry.id) {
+                    continue;
+                }
+                if self.state.developer.is_some() && !paper {
+                    if let Some(command) = self.external_tile_command(&entry.id, source, generation) {
+                        wanted.push((Target::Stock { id: entry.id.clone(), paper: false }, previews::Key::new(generation, &command), command));
+                        listed.push(entry.id);
+                    }
                     continue;
                 }
                 if paper && crate::tray_rules::is_scanner_tile(&entry.id) {
@@ -3147,30 +3187,75 @@ impl Model {
         previews::Replaced { params, film: film_brought, paper: paper_brought }
     }
 
-    /// Dims or blanks out-of-date thumbnails, and asks the engine for the
-    /// next one on screen: one request at a time, and only while the main
-    /// preview has nothing to do. True when a tile's look changed.
+    /// Updates thumbnails and schedules the next Film or preset tile.
     pub fn pump_previews(&mut self) -> bool {
+        self.pump_previews_with_visible_profiles(None)
+    }
+
+    /// The tray supplies its current viewport before dispatching external work.
+    pub fn pump_tray_previews(&mut self, visible_profiles: &[&str]) -> bool {
+        self.pump_previews_with_visible_profiles(Some(visible_profiles))
+    }
+
+    /// Stops thumbnail clients and invalidates their tiles after a catalog reload.
+    pub fn invalidate_external_thumbnails(&mut self) {
+        self.plugins.clear_thumbnail_clients();
+        self.previews.clear_external();
+        if self.uses_external_developer() && self.previews.trial.take().is_some() {
+            self.mark(dirty::CANVAS);
+        }
+        self.mark(dirty::PREVIEWS);
+    }
+
+    fn external_thumbnail_context(&self) -> Option<(String, i32, bool)> {
+        self.active_developer().map(|dev| (dev.plugin.clone(), self.rotation(), self.state.flip()))
+    }
+
+    fn pump_previews_with_visible_profiles(&mut self, visible_profiles: Option<&[&str]>) -> bool {
         if !self.prefs.previews {
             return false;
         }
-        // The films shown are matched to the camera's brightness first.
         if self.state.undeveloped {
             self.reconcile_brightness_match();
         }
-        let mut changed = false;
+        let context = self.external_thumbnail_context();
+        let mut changed = self.previews.external_context != context;
+        if changed {
+            self.previews.clear_external();
+            self.previews.external_context = context.clone();
+        }
         let mut next = None;
+        let mut external = vec![];
         for (target, key, command) in self.wanted_previews() {
-            let (needs, look) = self.previews.thumb_mut(&target).mark(&key);
+            let profile = context.is_some() && matches!(target, Target::Stock { paper: false, .. });
+            let thumb = if profile { self.previews.external_thumb_mut(&target) } else { self.previews.thumb_mut(&target) };
+            let (needs, look) = thumb.mark(&key);
             changed |= look;
-            if needs && next.is_none() {
+            if needs && profile {
+                external.push((target, key, command));
+            } else if needs && next.is_none() {
                 next = Some((target, key, command));
             }
         }
-        if self.previews.busy || !self.previews_may_render() {
+        if !self.previews_may_render() {
             return changed;
         }
-        let (Some((target, key, mut command)), Some(engine)) = (next, self.engine.clone()) else { return changed };
+        if let (Some(visible), Some(context)) = (visible_profiles, context) {
+            // Stable partition: keep tray order within the visible and offscreen groups.
+            external.sort_by_key(|(target, ..)| {
+                !matches!(target, Target::Stock { id, .. } if visible.contains(&id.as_str()))
+            });
+            for (target, key, command) in external {
+                if let Some(slot) = self.previews.external_slot(&target) {
+                    changed |= self.request_external_thumbnail(slot, &context, target, key, command);
+                }
+            }
+        }
+        if self.previews.busy {
+            return changed;
+        }
+        let Some((target, key, mut command)) = next else { return changed };
+        let Some(engine) = self.engine.clone() else { return changed };
         self.previews.busy = true;
         self.previews.requests += 1;
         let buffer = engine.directory().join(format!("thumbnail-{}.rgba", self.previews.requests));
@@ -3190,6 +3275,70 @@ impl Model {
             host::post(move |model: &mut Model| model.thumbnail_finished(target, key, color_epoch, bitmap));
         });
         changed
+    }
+
+    fn request_external_thumbnail(
+        &mut self,
+        slot: usize,
+        context: &(String, i32, bool),
+        target: Target,
+        key: previews::Key,
+        mut command: Value,
+    ) -> bool {
+        let (plugin, rotation, flip) = context.clone();
+        let client = match self.plugins.thumb_client(slot, &plugin) {
+            Ok(client) => client,
+            Err(error) => {
+                eprintln!("thumbnail {target:?}: {error:#}");
+                self.previews.external_thumb_mut(&target).show(None, key);
+                return true;
+            }
+        };
+        self.previews.external_in_flight[slot] = Some(target.clone());
+        self.previews.requests += 1;
+        let buffer = client.directory().join(format!("thumbnail-{}.rgba", self.previews.requests));
+        command["output_path"] = json!(buffer);
+        let color = self.previews.color.clone();
+        let epoch = self.previews.external_epoch;
+        client.request(command, engine::timeout_for("thumbnail"), move |result| {
+            let bitmap = result.and_then(|(_, response)| {
+                let rgba = std::fs::read(&buffer)?;
+                let wide = crate::picture::is_wide(json::string(&response["display_color_space"]));
+                let (width, height) = (json::number(&response["width"]) as u32, json::number(&response["height"]) as u32);
+                let bitmap = previews::Bitmap::from_rgba(&rgba, width, height, wide, color.as_deref(), rotation, flip)?;
+                Ok(bitmap.keeping(rgba, width, height, wide))
+            });
+            let _ = std::fs::remove_file(&buffer);
+            host::post(move |model: &mut Model| {
+                model.previews.external_in_flight[slot] = None;
+                if model.closing || !model.prefs.previews {
+                    return;
+                }
+                let context = (plugin, rotation, flip);
+                if epoch == model.previews.external_epoch
+                    && model.external_thumbnail_context().as_ref() == Some(&context)
+                    && model.external_thumbnail_key(&target).as_ref() == Some(&key)
+                {
+                    let image = match bitmap {
+                        Ok(bitmap) => Some(Arc::new(bitmap)),
+                        Err(error) => {
+                            eprintln!("thumbnail {target:?}: {error:#}");
+                            None
+                        }
+                    };
+                    model.previews.external_thumb_mut(&target).show(image, key);
+                }
+                model.mark(dirty::PREVIEWS);
+            });
+        });
+        false
+    }
+
+    fn external_thumbnail_key(&self, target: &Target) -> Option<previews::Key> {
+        let Target::Stock { id, paper: false } = target else { return None };
+        let generation = self.source_generation;
+        let command = self.external_tile_command(id, self.source.as_deref()?, generation)?;
+        Some(previews::Key::new(generation, &command))
     }
 
     fn thumbnail_finished(&mut self, target: Target, key: previews::Key, color_epoch: u64, bitmap: Result<previews::Bitmap>) {
@@ -3270,6 +3419,8 @@ impl Model {
     }
 
     fn changed_with_cache(&mut self, invalidate: bool) {
+        self.deferred_profile = None;
+        self.previews.trial = None;
         // Every edit, undo, redo and new photograph comes here: a held frame
         // is of an older state, and the render scheduled below replaces it.
         self.drop_held("edit");
@@ -3310,9 +3461,15 @@ impl Model {
     }
 
     fn render(&mut self) {
-        // Without a film there's nothing to develop.
-        if self.state.undeveloped {
-            return;
+        match self.state.development() {
+            state::Development::Original => return,
+            state::Development::External(_) => {
+                if !self.rendering && !self.closing && self.develop_hold.is_none() {
+                    self.render_external();
+                }
+                return;
+            }
+            state::Development::Film => {}
         }
         // Before the revision is read: it may move the exposure.
         self.rest_brightness_match();
@@ -3487,7 +3644,7 @@ impl Model {
     /// match leaves the render as it is; an edit drops it. Anything else is
     /// presented now.
     ///
-    /// A quick frame (ticket 28) is accepted whenever its photograph is still
+    /// A Film quick frame (ticket 28) is accepted whenever its photograph is still
     /// open, so a quick frame of an earlier edit shows while edits keep coming
     /// (Ctrl+Z held, fast clicks); the current edit renders next. It is held
     /// like a settled frame, and the match can start from it. It settles only
@@ -3506,7 +3663,9 @@ impl Model {
             }
         }
         let showable = match kind {
-            FrameKind::Quick => !self.closing && generation == self.source_generation,
+            // A stale quick frame mustn't replace the profile the user just
+            // picked (its tile may already be standing in on the canvas).
+            FrameKind::Quick if !self.uses_external_developer() => !self.closing && generation == self.source_generation,
             _ => self.should_show(revision, generation),
         };
         let accepted = rendered.is_ok() && showable;
@@ -3551,6 +3710,7 @@ impl Model {
                     self.hide_activity();
                     self.status.clear();
                     self.mark(dirty::CANVAS | dirty::STATUS | dirty::CHROME | dirty::STRIP);
+                    self.pump_compared();
                 }
             }
         }
@@ -3573,9 +3733,10 @@ impl Model {
     /// exposure is a new edit, with its own quick frame), no slider held.
     /// Called wherever one of these can clear: a render's or a solve's end,
     /// a held frame shown, and the end of an interaction. Does nothing until
-    /// all hold. No delay: a 400 ms debounce was tried on the Mac and dropped.
+    /// all hold. Only an external profile tray defers refinement.
     fn settle_quick_frame(&mut self) {
         if self.quick_step != Some((self.revision, self.source_generation))
+            || self.deferred_profile == self.quick_step
             || self.preview_current
             || self.render_failed
             || self.interacting()
@@ -3616,6 +3777,17 @@ impl Model {
         #[cfg(test)]
         self.frame_log.extend(self.shown_frame);
         self.quick_frame = (kind == FrameKind::Quick).then_some((revision, generation));
+        if revision == self.revision {
+            self.previews.trial = None;
+        }
+        if kind == FrameKind::Quick
+            && revision == self.revision
+            && self.uses_external_developer()
+            && self.tray_shown() == Some(false)
+            && self.waiting_output.is_none()
+        {
+            self.defer_profile_refinement();
+        }
         let result = &rendered.result;
         self.image_size = Size::new(json::number(&result["photo_width"]), json::number(&result["photo_height"]));
         self.working_size = Size::new(json::number(&result["working_width"]), json::number(&result["working_height"]));
@@ -3667,6 +3839,18 @@ impl Model {
                     generation,
                 });
                 self.preview_cache.save(key, frame);
+            } else if self.uses_external_developer() && let Some(pixels) = rendered.live {
+                self.compare.live = None;
+                self.kept = Some(KeptDevelop {
+                    picture: picture.0,
+                    pixels: Arc::new(pixels),
+                    width: picture.1,
+                    height: picture.2,
+                    photo: (self.image_size.width, self.image_size.height),
+                    space: json::string(&result["display_color_space"]).to_owned(),
+                    revision,
+                    generation,
+                });
             } else {
                 self.compare_live_frame(picture, rendered.live, rendered.interactive);
             }
@@ -3916,7 +4100,7 @@ impl Model {
     /// The default file name: `<photo name>_<film id>.<ext>`.
     pub fn default_name(&self, format: OutputFormat) -> String {
         let stem = self.source.as_ref().and_then(|s| s.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        format!("{stem}_{}.{}", self.state.film, format.extension())
+        format!("{stem}_{}.{}", self.development_filename(&self.state), format.extension())
     }
 
     /// The message under the save dialog's options: what the engine does,
@@ -4013,6 +4197,9 @@ impl Model {
 
     /// On and not yet solved for the current settings. Save and Export wait.
     pub fn brightness_match_pending(&self) -> bool {
+        if self.uses_external_developer() {
+            return false;
+        }
         self.brightness().pending()
     }
 
@@ -4492,6 +4679,7 @@ impl Model {
             return action(self);
         }
         self.waiting_output = Some((Instant::now(), output, Box::new(action)));
+        self.resume_profile_refinement();
         // It doesn't wait for the photographs developed ahead as well.
         if self.develop_hold.is_some() {
             self.release_develop();
@@ -4620,6 +4808,10 @@ impl Model {
     }
 
     fn save_preview_now(&mut self, destination: PathBuf, size: ExportSize, save: SaveSettings) {
+        if self.uses_external_developer() {
+            self.export_external(destination, size, save);
+            return;
+        }
         if !self.can_save() || !self.check_destination(&destination) {
             return;
         }
@@ -4652,6 +4844,10 @@ impl Model {
     }
 
     fn export_now(&mut self, destination: PathBuf, engine_choice: ExportEngine, size: ExportSize, save: SaveSettings) {
+        if self.uses_external_developer() {
+            self.export_external(destination, size, save);
+            return;
+        }
         if !self.check_destination(&destination) || self.exporting || self.saving {
             return;
         }
@@ -4773,6 +4969,7 @@ impl Model {
         if let Some(engine) = &self.engine {
             engine.stop();
         }
+        self.plugins.stop_all();
         self.preview_cache.flush();
         crate::match_cache::shared().flush();
     }
@@ -4782,6 +4979,7 @@ impl Model {
     pub fn release_film_cache(&mut self, reason: crate::film_cache_release::Reason) {
         if reason == crate::film_cache_release::Reason::MemoryPressure {
             self.release_ahead();
+            self.external_preview_cache.clear();
         }
         if let Some(engine) = &self.engine
             && !self.closing
@@ -5746,6 +5944,8 @@ pub mod retouch;
 pub mod harness;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(all(test, unix))]
+mod plugin_tests;
 
 /// Presets through the real helper (`target\release`, built from this
 /// checkout); skipped without it. `NEGS_PRESETS_TEST_DIR` (or

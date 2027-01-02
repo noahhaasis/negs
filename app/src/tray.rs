@@ -383,8 +383,6 @@ pub fn render_stock_list(
         return Some(column_tracker.into_any_element());
     };
 
-    // Pictures develop while the list is open.
-    let _ = app.model.pump_previews();
     if app.tray.step_glide(Instant::now()) {
         window.request_animation_frame();
     }
@@ -420,6 +418,15 @@ pub fn render_stock_list(
 
     app.tray.tile_cache.begin_frame();
     let visible = list::visible_tiles(&sections, scroll, viewport);
+    if !paper && app.model.uses_external_developer() {
+        let visible_profiles: Vec<&str> = visible.iter()
+            .filter(|&&(_, _, _, y)| y + list::TILE_HEIGHT > 0.0 && y < viewport)
+            .map(|&(section, index, _, _)| sections[section].stocks[index].id.as_str())
+            .collect();
+        let _ = app.model.pump_tray_previews(&visible_profiles);
+    } else {
+        let _ = app.model.pump_previews();
+    }
     let mut tile_elements: Vec<AnyElement> = Vec::with_capacity(visible.len() + sections.len());
     let mut rings = vec![];
 

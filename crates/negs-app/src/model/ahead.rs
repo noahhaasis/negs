@@ -107,11 +107,14 @@ impl Ahead {
 
 /// The photographs to have ready with `open` open, most wanted first: ahead
 /// in the direction stepped, then behind.
-fn neighbours(count: usize, open: usize, direction: isize, reach: host::Reach) -> Vec<usize> {
-    let step = if direction < 0 { -1 } else { 1 };
-    let ahead = (1..=reach.ahead as isize).map(|n| n * step);
-    let behind = (1..=reach.behind as isize).map(|n| -n * step);
-    ahead.chain(behind).filter_map(|by| open.checked_add_signed(by)).filter(|i| *i < count).collect()
+fn neighbours(count: usize, open: usize, direction: isize, reach: host::Reach, eligible: impl Fn(usize) -> bool) -> Vec<usize> {
+    let following = (open + 1..count).filter(|&i| eligible(i));
+    let preceding = (0..open).rev().filter(|&i| eligible(i));
+    if direction < 0 {
+        preceding.take(reach.ahead).chain(following.take(reach.behind)).collect()
+    } else {
+        following.take(reach.ahead).chain(preceding.take(reach.behind)).collect()
+    }
 }
 
 /// Develops `photo` with the edits `state`, solved already, at screen size
@@ -205,7 +208,7 @@ impl Model {
             return;
         }
         let Some(paths) = self.engine_paths().cloned() else { return };
-        let mut wanted = self.wanted_ahead(reach);
+        let wanted = self.wanted_ahead(reach);
         if let Some(job) = &self.ahead.busy {
             // One passed meanwhile stops at its next step.
             if !wanted.iter().any(|(_, key, _)| *key == job.key) {
@@ -213,21 +216,38 @@ impl Model {
             }
             return;
         }
-        if self.develop_hold.is_some() {
-            wanted.truncate(1);
-        }
-        match wanted.into_iter().find(|(_, key, _)| !self.ready_ahead(key)) {
-            Some((item, key, loose)) => self.develop_ahead(paths, item, key, loose),
+        match self.next_ahead(wanted) {
+            Some((item, key, loose, state, needs_match)) => self.develop_ahead(paths, item, key, loose, state, needs_match),
             None => self.idle_ahead(),
         }
     }
 
+    fn next_ahead(&self, wanted: Vec<(Item, String, Option<String>)>) -> Option<(Item, String, Option<String>, EditState, bool)> {
+        for (item, key, loose) in wanted {
+            if self.ready_ahead(&key) {
+                if self.develop_hold.is_some() {
+                    break;
+                }
+                continue;
+            }
+            // This helper only develops Film. Keep looking even if the
+            // closest photograph uses an external developer.
+            if let Some((state, needs_match)) = self.compared_state(&item)
+                && state.developer.is_none()
+            {
+                return Some((item, key, loose, state, needs_match));
+            }
+        }
+        None
+    }
+
     /// The photographs to have ready and their `kept_key`s.
     fn wanted_ahead(&self, reach: host::Reach) -> Vec<(Item, String, Option<String>)> {
-        let Some(open) = self.library_item() else { return vec![] };
+        let Some(library) = &self.shelf.library else { return vec![] };
+        let Some(open) = library.open_item() else { return vec![] };
         let order = self.shown_items();
-        let Some(at) = order.iter().position(|i| *i == open) else { return vec![] };
-        neighbours(order.len(), at, self.ahead.direction, reach)
+        let Some(at) = order.iter().position(|i| i == open) else { return vec![] };
+        neighbours(order.len(), at, self.ahead.direction, reach, |i| library.stored_developer(&order[i]).is_none())
             .into_iter()
             .filter_map(|i| self.kept_key(&order[i]).map(|(key, loose)| (order[i].clone(), key, loose)))
             .collect()
@@ -238,9 +258,8 @@ impl Model {
         self.ahead.screens.contains(key) || self.ahead.failed.contains(key)
     }
 
-    fn develop_ahead(&mut self, paths: crate::engine::EnginePaths, item: Item, key: String, loose: Option<String>) {
+    fn develop_ahead(&mut self, paths: crate::engine::EnginePaths, item: Item, key: String, loose: Option<String>, state: EditState, needs_match: bool) {
         let on_disk = crate::edited_store::renders().contains(&key);
-        let Some((state, needs_match)) = self.compared_state(&item) else { return };
         let engine = match &self.ahead.engine {
             Some(engine) => Some(engine.clone()),
             None if on_disk => None,
@@ -494,11 +513,49 @@ mod tests {
     #[test]
     fn the_next_photographs_come_before_the_last_one() {
         let reach = host::Reach { ahead: 2, behind: 1, bytes: 0 };
-        assert_eq!(neighbours(10, 4, 1, reach), [5, 6, 3]);
-        assert_eq!(neighbours(10, 4, -1, reach), [3, 2, 5]);
-        assert_eq!(neighbours(10, 9, 1, reach), [8]);
-        assert_eq!(neighbours(10, 0, -1, reach), [1]);
-        assert_eq!(neighbours(1, 0, 1, reach), [0usize; 0]);
-        assert_eq!(neighbours(10, 4, 1, host::Reach::default()), [0usize; 0]);
+        let all = |_| true;
+        assert_eq!(neighbours(10, 4, 1, reach, all), [5, 6, 3]);
+        assert_eq!(neighbours(10, 4, -1, reach, all), [3, 2, 5]);
+        assert_eq!(neighbours(10, 9, 1, reach, all), [8]);
+        assert_eq!(neighbours(10, 0, -1, reach, all), [1]);
+        assert_eq!(neighbours(1, 0, 1, reach, all), [0usize; 0]);
+        assert_eq!(neighbours(10, 4, 1, host::Reach::default(), all), [0usize; 0]);
+        assert_eq!(neighbours(10, 4, 1, reach, |i| i != 5), [6, 7, 3]);
+    }
+
+    #[test]
+    fn a_held_open_develop_skips_an_external_neighbour_and_warms_film() {
+        let dir = std::env::temp_dir().join(format!("negs-ahead-external-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photos = dir.join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        let external = Item::photo(photos.join("external.jpg"));
+        let film = Item::photo(photos.join("film.jpg"));
+        for item in [&external, &film] {
+            std::fs::write(&item.photo, b"jpg").unwrap();
+        }
+        let mut library = negs_library::Library::new(photos, negs_library::Config {
+            data: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+            app: "test".into(),
+            bin: Box::new(negs_library::FolderBin::new(dir.join("bin"))),
+            pairing: true,
+            sidecars: true,
+            id_seed: Some(11),
+        }).unwrap();
+        let mut edits = library.open(&external).state;
+        edits.developer = Some(negs_library::Developer { plugin: "mock".into(), profile: "test".into(), params: negs_library::Json::Null });
+        library.edit(edits);
+        library.save().unwrap();
+        library.open(&film);
+
+        let mut model = Model::new(crate::session::Preferences::default());
+        model.shelf.library = Some(library);
+        model.develop_hold = Some((0, Instant::now()));
+        let external = (external, "external".into(), None);
+        let film = (film, "film".into(), None);
+        assert!(model.next_ahead(vec![external.clone()]).is_none());
+        let Some((item, _, _, _, _)) = model.next_ahead(vec![external, film.clone()]) else { panic!("the Film neighbour was skipped") };
+        assert_eq!(item, film.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

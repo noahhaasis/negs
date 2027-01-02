@@ -2,8 +2,8 @@
 //! `windows/src/ui/compare.rs`): it takes the canvas's place while
 //! comparing. Side by side, each photograph in its own frame: over it its
 //! number in a ring (the edited one's in pencil) and what the camera wrote
-//! down, the facts that differ underlined; under it its film, printed on its
-//! paper. As a slider, one frame with the first left of a line that drags,
+//! down, the facts that differ underlined; under it its development label.
+//! As a slider, one frame with the first left of a line that drags,
 //! the first's words on the left and the second's on the right. A click on
 //! the other photograph edits it. The tools (Side by side · Slider, Swap,
 //! Fit · 100%, Done) are in the status line; keys S, ← →, Esc, C, ⌘/Ctrl 0
@@ -54,8 +54,9 @@ pub struct Words {
     pub number: String,
     /// The camera's facts, once read.
     pub facts: Option<negs_app::photo_facts::PhotoFacts>,
-    pub film: String,
-    pub paper: Option<String>,
+    pub primary: String,
+    pub secondary: Option<String>,
+    pub external: bool,
     pub lab_scan: bool,
     /// The open photograph's: its names open the tray, as the print label's.
     pub opens: Option<Opens>,
@@ -136,6 +137,7 @@ struct Press {
 #[derive(Default)]
 pub struct CompareView {
     /// What each side shows now, and its pictures (fitted, whole).
+    sides: [Option<Side>; 2],
     shown: [Option<Shown>; 2],
     fitted: [Option<Picture>; 2],
     whole: [Option<Picture>; 2],
@@ -181,14 +183,19 @@ impl CompareView {
         }
     }
 
+    fn clear_pictures(&mut self, side: usize) {
+        let (f, w) = (self.fitted[side].take(), self.whole[side].take());
+        self.drop_picture(f);
+        self.drop_picture(w);
+        self.making[side].clear();
+    }
+
     /// Out of compare: every picture goes.
     pub fn clear(&mut self) {
         for i in 0..2 {
-            let (f, w) = (self.fitted[i].take(), self.whole[i].take());
-            self.drop_picture(f);
-            self.drop_picture(w);
-            self.making[i].clear();
+            self.clear_pictures(i);
         }
+        self.sides = [None, None];
         self.shown = [None, None];
         self.press = None;
         self.loading = None;
@@ -307,39 +314,52 @@ pub fn on_knob(frame: Rect, split: f64, p: Point) -> bool {
 /// frame while comparing, before painting.
 pub fn sync(app: &mut NegsApp) {
     let Some(comparison) = app.model.comparison().cloned() else {
-        if app.compare.shown.iter().any(Option::is_some) {
+        if app.compare.sides.iter().any(Option::is_some) {
             app.compare.clear();
         }
         return;
     };
-    app.compare.take_made();
+    app.model.pump_compared();
+    if app.compare.sides[0].as_ref() == Some(&comparison.second) && app.compare.sides[1].as_ref() == Some(&comparison.first) {
+        // The textures belong to the items and can stand in at their new sizes.
+        app.compare.sides.swap(0, 1);
+        app.compare.fitted.swap(0, 1);
+        app.compare.whole.swap(0, 1);
+        app.compare.making.iter_mut().for_each(Vec::clear);
+    }
     let mut aspects = [1.5; 2];
     for (i, side) in [&comparison.first, &comparison.second].into_iter().enumerate() {
         let shown = app.model.compared_side(side);
         if let Some(s) = &shown {
             aspects[i] = s.aspect();
         }
+        if app.compare.sides[i].as_ref() != Some(side) || shown.is_none() {
+            app.compare.clear_pictures(i);
+            app.compare.sides[i] = Some(side.clone());
+        }
         app.compare.shown[i] = shown;
         let item = side.item().clone();
         app.compare.words[i] = match side {
-            Side::Original(_) => Words { number: String::new(), facts: app.facts.get(&item.photo), film: app.model.original_word().to_string(), paper: None, lab_scan: false, opens: None },
+            Side::Original(_) => Words { facts: app.facts.get(&item.photo), primary: app.model.original_word().to_string(), ..Words::default() },
             Side::Photo(_) => {
-                let (mut film, paper) = app.model.compared_stocks(&item);
-                let lab_scan = app.model.compared_is_lab_scan(&item);
                 let model = &app.model;
-                let opens = (model.library_item().as_ref() == Some(&item)).then(|| {
+                let development = model.compared_development(&item);
+                let external = development.external.is_some();
+                let (mut primary, secondary) = development.label;
+                let opens = (!external && model.library_item().as_ref() == Some(&item)).then(|| {
                     let read_as = model.tray().is_some_and(|t| t.read_as);
                     Opens {
                         keep_paper: model.prefs.keep_paper,
-                        read_as: model.is_negative().then(|| std::mem::replace(&mut film, negs_app::negative::NAME.to_string())),
+                        read_as: model.is_negative().then(|| std::mem::replace(&mut primary, negs_app::negative::NAME.to_string())),
                         tray: model.tray_shown().filter(|_| !read_as),
                         read_as_open: model.tray_shown() == Some(false) && read_as,
                     }
                 });
-                Words { number: app.model.frame_number(&item), facts: app.facts.get(&item.photo), film, paper, lab_scan, opens }
+                Words { number: model.frame_number(&item), facts: app.facts.get(&item.photo), primary, secondary, external, lab_scan: development.lab_scan, opens }
             }
         };
     }
+    app.compare.take_made();
     // The original's side, until its picture is in: the photograph's shape,
     // and Loading original over the slider.
     let mut loading = None;
@@ -372,15 +392,17 @@ pub fn sync(app: &mut NegsApp) {
     }
 }
 
-/// What the two differ in, for the status line ("shutter and aperture"):
-/// nothing against the original, or while either's facts are unknown.
+/// What the two photographs differ in, for the status line.
 pub fn differences(app: &NegsApp) -> String {
     let Some(c) = app.model.comparison() else { return String::new() };
     let (Side::Photo(a), Side::Photo(b)) = (&c.first, &c.second) else { return String::new() };
     let (fa, fb) = (app.facts.get(&a.photo), app.facts.get(&b.photo));
-    let (sa, sb) = (app.model.compared_stocks(a), app.model.compared_stocks(b));
+    let development = [app.model.compared_development(a), app.model.compared_development(b)];
     let (pa, pb) = (fa.map(|f| f.parts('.')), fb.map(|f| f.parts('.')));
-    rules::differences(pa.as_ref(), pb.as_ref(), (&sa.0, &sb.0), (sa.1.as_deref(), sb.1.as_deref()))
+    rules::differences(pa.as_ref(), pb.as_ref(), development.each_ref().map(|dev| match &dev.external {
+        Some((plugin, profile)) => rules::Development::External(plugin, profile),
+        None => rules::Development::Film(&dev.label.0, dev.label.1.as_deref()),
+    }))
 }
 
 /// The panel's note: "Editing ③ the left one", or the original's.
@@ -513,11 +535,10 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
         let middle = f.y - 20.0;
         caption(p, ink, &words[0], &words[1], f.x, middle, false, edited(0), false, f.width / 2.0 - 12.0);
         caption(p, ink, &words[1], &words[0], f.max_x(), middle, true, edited(1), false, f.width / 2.0 - 12.0);
-        // The first's paper after its film when that clears the second's
-        // film, else on the next line, as the second's. The open one's
-        // first, so it always has its paper; the other's only if it fits.
+        // Place the left label's second part on the same line if there is
+        // room. Give the open Film photograph priority for its paper controls.
         let top = f.max_y() + 8.0;
-        let second = p.measure(&words[1].film, &FILM).width;
+        let second = p.measure(&words[1].primary, &FILM).width;
         let first_room = |other: Option<(f64, f64)>| Room { inline: Some(f.max_x() - second - 24.0), row: other.map_or(w - 12.0, |(x, _)| x - 24.0) };
         let second_room = |other: Option<(f64, f64)>| Room { inline: None, row: other.map_or(f.x, |(_, end)| end + 24.0) };
         if words[1].opens.is_some() {
@@ -548,7 +569,7 @@ pub fn paint(app_entity: &gpui::Entity<NegsApp>, p: &mut Painter, canvas: Rect, 
             }
         }
     } else if app_entity.read(p.cx).compare.column {
-        // Stacked: one line over each, the film and paper on its right.
+        // Stacked: one line over each, with the development label on its right.
         for i in 0..2 {
             let f = frames[i];
             let middle = f.y - rules::STACKED_CAPTION / 2.0;
@@ -658,27 +679,32 @@ fn stocks(p: &mut Painter, ink: &SheetInk, words: &Words, other: &Words, edge: f
     use print::{CARET, INNER};
     const GAP: f64 = 6.0;
     if words.number.is_empty() {
-        let m = p.measure(&words.film, &FACT);
-        centred(p, &words.film, FACT, hex(ink.dim), (edge - m.width).max(start), middle);
+        let m = p.measure(&words.primary, &FACT);
+        centred(p, &words.primary, FACT, hex(ink.dim), (edge - m.width).max(start), middle);
         return (m.width, vec![]);
     }
     let opens = words.opens.as_ref();
     let caret = if opens.is_some() { INNER + CARET.0 + 1.0 } else { 0.0 };
     let lit = |t: Target| hex(if hot == Some(t) { ink.paper } else { ink.dim });
     let compared = !other.number.is_empty();
-    let film_marked = compared && words.film != other.film;
-    let paper_marked = compared && words.paper.is_some() && other.paper.is_some() && words.paper != other.paper;
+    let primary_marked = compared && (words.external != other.external || words.primary != other.primary);
+    let secondary_marked = compared && words.external == other.external && words.secondary.is_some() && other.secondary.is_some() && words.secondary != other.secondary;
     let name_ink = |marked: bool| hex(if opens.is_some() || marked { ink.paper } else { ink.label });
-    let kind = if words.paper.is_some() { "on" } else { "scanned" };
-    let fm = p.measure(&words.film, &STACKED_FILM);
-    let km = p.measure(kind, &STACKED_KIND);
-    let pm = words.paper.as_ref().map(|paper| p.measure(paper, &STACKED_PAPER));
-    let width = fm.width + caret + GAP + km.width + pm.map_or(0.0, |m| GAP + m.width + caret);
+    let kind = match (words.external, words.secondary.is_some()) {
+        (true, false) => None,
+        (true, true) => Some("·"),
+        (false, true) => Some("on"),
+        (false, false) => Some("scanned"),
+    };
+    let fm = p.measure(&words.primary, &STACKED_FILM);
+    let km = kind.map(|kind| p.measure(kind, &STACKED_KIND));
+    let pm = words.secondary.as_ref().map(|name| p.measure(name, &STACKED_PAPER));
+    let width = fm.width + caret + km.map_or(0.0, |m| GAP + m.width) + pm.map_or(0.0, |m| GAP + m.width + caret);
     let baseline = middle - fm.height / 2.0 + fm.baseline;
     let mut targets = vec![];
     let mut x = (edge - width).max(start);
-    p.word(&words.film, STACKED_FILM, name_ink(film_marked), x, baseline);
-    if film_marked || opens.is_some_and(|o| o.tray == Some(false)) {
+    p.word(&words.primary, STACKED_FILM, name_ink(primary_marked), x, baseline);
+    if primary_marked || opens.is_some_and(|o| o.tray == Some(false)) {
         print::open_mark(p, x, baseline + 3.0, fm.width, ink);
     }
     if opens.is_some() {
@@ -686,11 +712,13 @@ fn stocks(p: &mut Painter, ink: &SheetInk, words: &Words, other: &Words, edge: f
         targets.push((Target::Film, Rect::new(x, baseline - fm.baseline, fm.width + caret, fm.height + 5.0)));
     }
     x += fm.width + caret + GAP;
-    p.word(kind, STACKED_KIND, hex(ink.dim), x, baseline);
-    x += km.width + GAP;
-    if let (Some(paper), Some(pm)) = (&words.paper, pm) {
-        p.word(paper, STACKED_PAPER, name_ink(paper_marked), x, baseline);
-        if paper_marked || opens.is_some_and(|o| o.tray == Some(true)) {
+    if let (Some(kind), Some(km)) = (kind, km) {
+        p.word(kind, STACKED_KIND, hex(ink.dim), x, baseline);
+        x += km.width + GAP;
+    }
+    if let (Some(name), Some(pm)) = (&words.secondary, pm) {
+        p.word(name, STACKED_PAPER, name_ink(secondary_marked), x, baseline);
+        if secondary_marked || opens.is_some_and(|o| o.tray == Some(true)) {
             print::open_mark(p, x, baseline + 3.0, pm.width, ink);
         }
         if opens.is_some() {
@@ -731,13 +759,13 @@ fn label(p: &mut Painter, ink: &SheetInk, words: &Words, edge: f64, top: f64, ri
     let opens = words.opens.as_ref();
     let caret = if opens.is_some() { INNER + CARET.0 + 1.0 } else { 0.0 };
     let lit = |t: Target, base: u32| hex(if hot == Some(t) { ink.paper } else { base });
-    let fm = p.measure(&words.film, &FILM);
+    let fm = p.measure(&words.primary, &FILM);
     let read_as = opens.and_then(|o| o.read_as.as_deref());
     let (km_read, rm) = (p.measure("read as", &KIND), p.measure(read_as.unwrap_or(""), &PAPER));
     let read_width = if read_as.is_some() { INNER + km_read.width + INNER + rm.width + caret } else { 0.0 };
     let fx = if right { edge - fm.width - caret - read_width } else { edge };
     let baseline = top + fm.baseline;
-    p.word(&words.film, FILM, hex(ink.paper), fx, baseline);
+    p.word(&words.primary, FILM, hex(ink.paper), fx, baseline);
     if let Some(o) = opens {
         print::paint_caret(p.window, fx + fm.width + INNER + 1.0, baseline - 6.0, lit(Target::Film, ink.dim));
         targets.push((Target::Film, Rect::new(fx, top, fm.width + caret, fm.height + 5.0)));
@@ -756,18 +784,20 @@ fn label(p: &mut Painter, ink: &SheetInk, words: &Words, edge: f64, top: f64, ri
             }
         }
     }
-    let Some(paper) = words.paper.as_ref() else { return Drawn { targets, row: None } };
-    let kind = match (words.lab_scan, opens.is_some_and(|o| o.keep_paper)) {
-        (true, true) => "always scanned on",
-        (true, false) => "scanned on",
-        (false, true) => "always printed on",
-        (false, false) => "printed on",
+    let Some(name) = words.secondary.as_ref() else { return Drawn { targets, row: None } };
+    let kind = match (words.external, words.lab_scan, opens.is_some_and(|o| o.keep_paper)) {
+        (true, _, _) => "",
+        (_, true, true) => "always scanned on",
+        (_, true, false) => "scanned on",
+        (_, false, true) => "always printed on",
+        (_, false, false) => "printed on",
     };
     let lock = if opens.is_some() { LOCK.0 + 5.0 } else { 0.0 };
+    let gap = if kind.is_empty() { 0.0 } else { 8.0 };
     let km = p.measure(kind, &KIND);
-    let pm = p.measure(paper, &PAPER);
+    let pm = p.measure(name, &PAPER);
     let film_end = fx + fm.width + caret;
-    let width = lock + km.width + 8.0 + pm.width + caret;
+    let width = lock + km.width + gap + pm.width + caret;
     // After the film (from the left only, and not after "read as").
     let inline = !right && read_as.is_none() && room.inline.is_some_and(|limit| film_end + 14.0 + width <= limit);
     let row_x = if right { edge - width } else { edge };
@@ -786,12 +816,14 @@ fn label(p: &mut Painter, ink: &SheetInk, words: &Words, edge: f64, top: f64, ri
             x + lock
         }
         None => {
-            p.word(kind, KIND, hex(ink.dim), x, baseline);
+            if !kind.is_empty() {
+                p.word(kind, KIND, hex(ink.dim), x, baseline);
+            }
             x
         }
     };
-    let px_ = x + km.width + 8.0;
-    p.word(paper, PAPER, hex(ink.paper), px_, baseline);
+    let px_ = x + km.width + gap;
+    p.word(name, PAPER, hex(ink.paper), px_, baseline);
     if let Some(o) = opens {
         print::paint_caret(p.window, px_ + pm.width + INNER + 1.0, baseline - 6.0, lit(Target::Paper, ink.dim));
         targets.push((Target::Paper, Rect::new(px_, baseline - pm.baseline, pm.width + caret, pm.height + 5.0)));

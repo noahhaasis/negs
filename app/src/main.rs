@@ -33,6 +33,7 @@ mod marks_raster;
 mod motion;
 mod pinch;
 mod place;
+mod plugin_inspector;
 mod gpui_os;
 mod preset_sheet_view;
 mod presets;
@@ -1574,7 +1575,11 @@ impl gpui::Render for NegsApp {
         thumbs::flush_drops(window);
         // None over an open menu or alert either.
         tooltip::set_state(
-            self.inspector.active_slider_drag.is_some() || self.menu.is_some() || self.alerts.showing() || welcome::showing(self),
+            self.inspector.active_slider_drag.is_some()
+                || self.inspector.plugin.has_active_drag()
+                || self.menu.is_some()
+                || self.alerts.showing()
+                || welcome::showing(self),
             self.export_card.is_some() || self.model.preset_sheet.is_some(),
         );
         self.windows_chrome(window, cx);

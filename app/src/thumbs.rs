@@ -322,6 +322,8 @@ pub fn want(model: &Model, item: &Item, unedited: Option<&str>) -> Want {
     let Some(library) = &model.shelf.library else { return none };
     let Some(file) = library.file(item) else { return none };
     let Some(look) = library.look(item).or(unedited) else { return none };
+    let Some(stamped) = model.cache_look(item, look) else { return none };
+    let look = stamped.as_ref();
     let engine = edited_store::thumbnails().engine();
     KEYS.with(|keys| {
         let mut keys = keys.borrow_mut();
@@ -1214,6 +1216,8 @@ struct DevelopJob {
     raw: bool,
     /// Turned and bordered as the edit view shows it.
     finish: negs_app::thumb_compose::Finish,
+    /// Present when the photograph uses an external developer plugin.
+    external: Option<(negs_app::plugin::ExternalJob, negs_app::crop::CropSettings)>,
 }
 
 fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
@@ -1222,6 +1226,26 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
     let mut state = negs_app::model::library_map::from_library(&stored, false).ok()?;
     if state.undeveloped {
         return None;
+    }
+    let source = want.item.photo.clone();
+    let finish = negs_app::thumb_compose::Finish::of(
+        &state,
+        model.engine_paths().map(|p| p.data.clone()),
+        spektrafilm_io::film120::seed_from_path(&source),
+    );
+    if let state::Development::External(dev) = state.development() {
+        let job = model.external_job(&source, dev).ok()?;
+        return Some(DevelopJob {
+            item: want.item.clone(),
+            key,
+            loose: want.loose.clone(),
+            source,
+            command: Value::Null,
+            solve: None,
+            raw: true,
+            finish,
+            external: Some((job, state.crop)),
+        });
     }
     js::set(&mut state.params, "io.output_color_space", Value::String("sRGB".into()));
     // A scanner's Auto balance leaves nothing to solve.
@@ -1234,7 +1258,6 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
         let ev = state.brightness_match.as_ref().and_then(|m| m.ev).unwrap_or(0.0);
         js::number(state.value(state::PREP_EXPOSURE)) - ev
     });
-    let source = want.item.photo.clone();
     let mut command = json!({
         "command": "thumbnail", "input": source, "film": state.film, "paper": state.paper,
         "params": state.params, "long_side": rules::EDITED_LONG_SIDE, "reduced_decode": true,
@@ -1244,12 +1267,7 @@ fn develop_job(model: &Model, want: &Want, key: String) -> Option<DevelopJob> {
         let r = state.crop.rect;
         command["crop"] = json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height, "angle": state.crop.angle});
     }
-    let finish = negs_app::thumb_compose::Finish::of(
-        &state,
-        model.engine_paths().map(|p| p.data.clone()),
-        spektrafilm_io::film120::seed_from_path(&source),
-    );
-    Some(DevelopJob { item: want.item.clone(), key, loose: want.loose.clone(), source: source.clone(), command, solve, raw: negs_app::model::is_raw(&source), finish })
+    Some(DevelopJob { item: want.item.clone(), key, loose: want.loose.clone(), source: source.clone(), command, solve, raw: negs_app::model::is_raw(&source), finish, external: None })
 }
 
 fn run_develop(engine: Arc<EngineClient>, mut job: DevelopJob, generation: u64) {
@@ -1263,6 +1281,19 @@ fn run_develop(engine: Arc<EngineClient>, mut job: DevelopJob, generation: u64) 
     }
     if negs_app::platform::is_cloud_placeholder(&job.source) {
         return deliver(Arrived::CloudSkipped { path: job.source, key: job.key });
+    }
+    if let Some((plugin, crop)) = job.external {
+        let developed = (|| -> anyhow::Result<Arc<Thumb>> {
+            let (rgba, w, h, wide) = plugin.thumbnail(generation, rules::EDITED_LONG_SIDE)?;
+            let image = negs_app::thumb_compose::from_preview(&rgba, w, h, wide, &crop, &job.finish, rules::EDITED_LONG_SIDE)
+                .ok_or_else(|| anyhow::anyhow!("short buffer"))?;
+            let (w, h) = image.dimensions();
+            let jpeg = edited_store::jpeg(image.as_raw(), w, h, rules::EDITED_LONG_SIDE).ok_or_else(|| anyhow::anyhow!("encode"))?;
+            let _ = store.save(&jpeg, &job.key, job.loose.as_deref());
+            let (bgra, w, h) = edited_store::decode(&jpeg).ok_or_else(|| anyhow::anyhow!("decode"))?;
+            make_thumb(bgra, w, h, false, cm.as_deref()).ok_or_else(|| anyhow::anyhow!("empty"))
+        })();
+        return finish(developed.ok(), false);
     }
     job.command["source_generation"] = json!(generation);
     // Every request names it, the decode and the solve's too.

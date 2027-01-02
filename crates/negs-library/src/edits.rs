@@ -33,6 +33,14 @@ pub struct Roll {
     pub paper: Option<String>,
 }
 
+/// An external developer plugin chosen instead of the built-in film pipeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Developer {
+    pub plugin: String,
+    pub profile: String,
+    pub params: Json,
+}
+
 /// Everything a photograph shows: `EditState` without the preview limit,
 /// which is a preference. `crop` and `border` are the defaults table's
 /// shapes, whole; `params` is the engine's parameters, whole.
@@ -59,6 +67,8 @@ pub struct EditState {
     /// only hold a place. Never stored: a photograph is edited by choosing
     /// its film, and one without a film has no edits.
     pub undeveloped: bool,
+    /// Optional external developer plugin overriding the built-in film pipeline.
+    pub developer: Option<Developer>,
 }
 
 impl EditState {
@@ -75,6 +85,7 @@ impl EditState {
             repairs: Vec::new(),
             dodge_burn: Vec::new(),
             undeveloped: false,
+            developer: None,
         }
     }
 
@@ -92,6 +103,7 @@ impl EditState {
             repairs: Vec::new(),
             dodge_burn: Vec::new(),
             undeveloped: false,
+            developer: None,
         }
     }
 
@@ -281,6 +293,16 @@ pub fn encode_edits(state: &EditState, match_solved: bool, table: &DefaultsTable
     if !state.dodge_burn.is_empty() {
         edits.insert("dodgeBurn".into(), Json::Array(state.dodge_burn.clone()));
     }
+    if let Some(dev) = &state.developer {
+        let mut stored = BTreeMap::from([
+            ("plugin".to_string(), Json::string(&dev.plugin)),
+            ("profile".to_string(), Json::string(&dev.profile)),
+        ]);
+        if dev.params.as_object().is_some_and(|o| !o.is_empty()) {
+            stored.insert("params".into(), dev.params.clone());
+        }
+        edits.insert("developer".into(), Json::Object(stored));
+    }
     Json::Object(edits)
 }
 
@@ -337,7 +359,21 @@ pub fn decode_edits(edits: &Json, table: &DefaultsTable) -> Result<SavedEdits, P
         Some(Json::Array(items)) if items.iter().all(is_adjustment) => items.clone(),
         Some(_) => return Err(unreadable("dodging and burning")),
     };
-    let state = EditState { film, paper, params, crop, border, brightness_match, roll, repairs, dodge_burn, undeveloped: false };
+    let mut developer = None;
+    if let Some(stored) = fields.get("developer") {
+        let Json::Object(obj) = stored else { return Err(unreadable("developer")) };
+        let plugin = obj.get("plugin").and_then(Json::as_str).filter(|s| !s.is_empty()).ok_or_else(|| unreadable("developer"))?;
+        // The first preview build could autosave an empty profile while
+        // loading. Keep the edit readable until its catalog supplies a default.
+        let profile = obj.get("profile").and_then(Json::as_str).ok_or_else(|| unreadable("developer"))?;
+        let params = match obj.get("params") {
+            None => Json::object(),
+            Some(p @ Json::Object(_)) => p.clone(),
+            Some(_) => return Err(unreadable("developer")),
+        };
+        developer = Some(Developer { plugin: plugin.to_string(), profile: profile.to_string(), params });
+    }
+    let state = EditState { film, paper, params, crop, border, brightness_match, roll, repairs, dodge_burn, undeveloped: false, developer };
     if !validate(&state) {
         return Err(unreadable("edits out of range"));
     }
@@ -441,6 +477,7 @@ impl EditGroup {
             merged.paper = source.paper.clone();
             merged.roll = source.roll.clone();
             merged.undeveloped = source.undeveloped;
+            merged.developer = source.developer.clone();
         }
         if groups.contains(&EditGroup::Border) {
             merged.border = source.border.clone();
@@ -617,6 +654,7 @@ impl EditDefaults {
         next.repairs = Vec::new();
         next.dodge_burn = Vec::new();
         next.undeveloped = self.without_film;
+        next.developer = None;
         next
     }
 
@@ -754,6 +792,21 @@ mod tests {
         let target = EditState::from_table(&table);
         assert!(EditGroup::merge(&EditGroup::ALL.into_iter().filter(|g| *g != EditGroup::DodgeBurn).collect(), &state, &target).dodge_burn.is_empty());
         assert_eq!(EditGroup::merge(&BTreeSet::from([EditGroup::DodgeBurn]), &state, &target).dodge_burn, state.dodge_burn);
+    }
+
+    #[test]
+    fn developer_edits_preserve_legacy_defaults_and_reject_malformed_data() {
+        let table = table();
+        let mut state = EditState::from_table(&table);
+        for id in ["", "custom:amber"] {
+            state.developer = Some(Developer {
+                plugin: "mock".into(), profile: id.into(), params: Json::parse(br#"{"ev":1.5}"#).unwrap(),
+            });
+            let mut stored = encode_edits(&state, false, &table);
+            assert_eq!(decode_edits(&stored, &table).unwrap().state, state);
+            stored.set_at("developer.profile", Json::Bool(false));
+            assert!(decode_edits(&stored, &table).is_err());
+        }
     }
 
     #[test]

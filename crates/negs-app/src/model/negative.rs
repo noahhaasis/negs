@@ -261,7 +261,7 @@ fn read_roll_frame(
 
 impl Model {
     pub fn is_negative(&self) -> bool {
-        neg::is_negative(&self.state)
+        !self.uses_external_developer() && neg::is_negative(&self.state)
     }
 
     /// The film a negative is read as: the current one if it's a colour
@@ -697,7 +697,7 @@ impl Model {
     /// Entering also crops to the picture, as a step of its own.
     pub(super) fn follow_negative(&mut self, old: &EditState, undoing: bool) {
         // Opening isn't an edit: what's saved is what shows.
-        if self.negative.opening {
+        if self.negative.opening || self.uses_external_developer() {
             return;
         }
         let Some(key) = neg::key(&self.state) else {
@@ -875,7 +875,7 @@ impl Model {
     /// The helper found the photograph looks like a colour negative: the
     /// film tray opens on Scan. False while that isn't known yet.
     pub fn looks_like_a_negative(&self) -> bool {
-        self.negative.looks.is_some_and(|(generation, looks)| generation == self.source_generation && looks)
+        !self.uses_external_developer() && self.negative.looks.is_some_and(|(generation, looks)| generation == self.source_generation && looks)
     }
 
     /// Asks whether the photograph looks like a colour negative, read as the
@@ -884,7 +884,7 @@ impl Model {
     /// develop has decoded the source; an open film tray moves to Scan on a yes.
     pub(super) fn check_looks_negative(&mut self) {
         let generation = self.source_generation;
-        if self.negative.looks.is_some_and(|(g, _)| g == generation) || self.negative.checking == Some(generation) || !self.has_developed_frame() {
+        if self.uses_external_developer() || self.negative.looks.is_some_and(|(g, _)| g == generation) || self.negative.checking == Some(generation) || !self.has_developed_frame() {
             return;
         }
         let (Some(engine), Some(source), Some(film)) = (self.engine.clone(), self.source.clone(), self.negative_film(&self.state)) else { return };

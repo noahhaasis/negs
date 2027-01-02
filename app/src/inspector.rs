@@ -134,6 +134,8 @@ pub struct InspectorState {
     pub focus: crate::focus::Ring,
     /// Where the tab bar was drawn: the stock cards over it grow and shrink.
     pub tab_bar_place: crate::stock_cards::Place,
+    /// State for declarative external developer controls.
+    pub plugin: crate::plugin_inspector::PluginInspectorState,
 }
 
 impl InspectorState {
@@ -157,6 +159,7 @@ impl InspectorState {
             open_color_picker: None,
             focus: crate::focus::Ring::default(),
             tab_bar_place: Default::default(),
+            plugin: crate::plugin_inspector::PluginInspectorState::default(),
         }
     }
 
@@ -164,12 +167,14 @@ impl InspectorState {
         self.active_slider_drag.is_some()
             || self.active_scope_drag.is_some()
             || self.tone_graph.is_dragging()
+            || self.plugin.has_active_drag()
     }
 
     pub fn close_popovers(&mut self) {
         self.open_choice = None;
         self.open_tab_edits = None;
         self.open_color_picker = None;
+        self.plugin.close_popovers();
     }
 
     pub fn set_track_bounds(&mut self, row_id: RowId, bounds: Bounds<Pixels>) {
@@ -414,6 +419,10 @@ pub fn handle_root_mouse_move(
     window: &mut Window,
     cx: &mut Context<NegsApp>,
 ) -> bool {
+    if crate::plugin_inspector::handle_mouse_move(app, event, cx) {
+        return true;
+    }
+
     if let Some(drag) = app.inspector.active_slider_drag.as_mut() {
         if let Some((_, pos)) = drag.move_to(f32::from(event.position.x))
             && drag.last_position != Some(pos)
@@ -456,6 +465,10 @@ pub fn handle_root_mouse_up(
     window: &mut Window,
     cx: &mut Context<NegsApp>,
 ) -> bool {
+    if crate::plugin_inspector::handle_mouse_up(app, cx) {
+        return true;
+    }
+
     if let Some(drag) = app.inspector.active_slider_drag.take() {
         if let Some(pos) = drag.last_position {
             dispatch_row(app, drag.row_id, RowAction::Track(pos, Track::End), window, cx);
@@ -2246,11 +2259,24 @@ pub fn render_inspector_column(
                 .into_any_element();
         }
         let cards = crate::stock_cards::render(app, &theme, window, cx);
-        let tab_bar = render_tab_bar(app, &view, &theme, window, cx);
-        let no_film = app.model.state.undeveloped;
+        // An unavailable saved developer is a recovery state, not an
+        // invitation to edit dormant Film settings or run the wrong worker.
+        if app.model.unavailable_developer().is_some() {
+            break 'body div().flex_1().w_full().flex().flex_col().child(scopes).child(cards).into_any_element();
+        }
+        let external = app.model.active_plugin().is_some();
+        let tab_bar = if external {
+            crate::plugin_inspector::render_external_tab_bar(app, &view, &theme, window, cx)
+        } else {
+            render_tab_bar(app, &view, &theme, window, cx)
+        };
+        let no_film = app.model.state.undeveloped && !external;
 
         // Render visible rows, grouping consecutive revealed sub-rows into `RevealedRows` (`L21`).
         let mut visible_elements: Vec<AnyElement> = Vec::new();
+        if external && view.tab != Tab::Output {
+            visible_elements = crate::plugin_inspector::render_external_develop_rows(app, &theme, window, cx);
+        } else {
         let mut revealed_batch: Vec<AnyElement> = Vec::new();
         let mut prev_visible_kind: Option<Kind> = None;
         let flush_revealed = |batch: &mut Vec<AnyElement>, out: &mut Vec<AnyElement>, track: gpui::Hsla| {
@@ -2320,6 +2346,7 @@ pub fn render_inspector_column(
                     .into_any_element(),
             );
         }
+        }
 
         let scroll_area = div()
             .id("inspector-rows-scroll")
@@ -2361,13 +2388,19 @@ pub fn render_inspector_column(
         .open_choice
         .as_ref()
         .and_then(|open| render_choice_popover(open, &view, &app.inspector.focus, &theme, window, cx));
+    let ext_choice_popover = app
+        .inspector
+        .plugin
+        .open_choice
+        .as_ref()
+        .and_then(|open| crate::plugin_inspector::render_external_choice_popover(app, open, &theme, cx));
     let color_popover = app
         .inspector
         .open_color_picker
         .as_ref()
         .map(|picker| render_color_picker_popover(app, picker, &theme, window, cx));
     let any_popover =
-        tab_edits_popover.is_some() || choice_popover.is_some() || color_popover.is_some();
+        tab_edits_popover.is_some() || choice_popover.is_some() || ext_choice_popover.is_some() || color_popover.is_some();
 
     Some(
         div()
@@ -2387,6 +2420,7 @@ pub fn render_inspector_column(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
                     if this.inspector.open_choice.is_some()
+                        || this.inspector.plugin.open_choice.is_some()
                         || this.inspector.open_tab_edits.is_some()
                         || this.inspector.open_color_picker.is_some()
                     {
@@ -2418,6 +2452,7 @@ pub fn render_inspector_column(
             })
             .when_some(tab_edits_popover, |el, pop| el.child(pop))
             .when_some(choice_popover, |el, pop| el.child(pop))
+            .when_some(ext_choice_popover, |el, pop| el.child(pop))
             .when_some(color_popover, |el, pop| el.child(pop))
             .into_any_element(),
     )

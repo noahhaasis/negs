@@ -42,6 +42,8 @@ pub struct Summary {
     pub rating: u8,
     pub flag: Option<Flag>,
     pub edited: bool,
+    /// Plugin and profile ids, so cache lookups need no sidecar I/O.
+    pub developer: Option<Box<(String, String)>>,
     /// Why its sidecar isn't used (unreadable, from a newer Negs): the
     /// message to show.
     pub problem: Option<String>,
@@ -49,7 +51,11 @@ pub struct Summary {
 
 impl Summary {
     pub fn of(variant: &Variant) -> Summary {
-        Summary { rating: variant.rating, flag: variant.flag, edited: variant.edits.is_some(), problem: None }
+        let developer = variant.edits.as_ref().and_then(|edits| {
+            let dev = edits.get("developer");
+            Some(Box::new((dev.get("plugin").as_str()?.to_owned(), dev.get("profile").as_str()?.to_owned())))
+        });
+        Summary { rating: variant.rating, flag: variant.flag, edited: variant.edits.is_some(), developer, problem: None }
     }
 }
 

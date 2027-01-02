@@ -37,6 +37,7 @@ pub mod photo_facts;
 pub mod picture;
 pub mod platform;
 pub mod preset_link;
+pub mod plugin;
 pub mod preset_sheet;
 pub mod presets;
 pub mod previews;

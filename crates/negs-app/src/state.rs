@@ -44,6 +44,49 @@ pub struct EditState {
     /// `film` and `paper` hold a place until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undeveloped: bool,
+    /// Optional external developer plugin overriding the built-in film pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer: Option<Developer>,
+}
+
+/// How to develop a selected input. The source path (including any future
+/// RAW/JPEG companion choice) is independent of this decision. Film settings
+/// remain in the sidecar while dormant, so switching back is lossless.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Development<'a> {
+    Original,
+    Film,
+    External(&'a Developer),
+}
+
+impl EditState {
+    pub fn development(&self) -> Development<'_> {
+        match &self.developer {
+            Some(dev) => Development::External(dev),
+            None if self.undeveloped => Development::Original,
+            None => Development::Film,
+        }
+    }
+}
+
+/// An external developer plugin chosen instead of the built-in film pipeline.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Developer {
+    pub plugin: String,
+    pub profile: String,
+    #[serde(default = "default_object")]
+    pub params: Value,
+}
+
+fn default_object() -> Value {
+    Value::Object(Map::new())
+}
+
+impl PartialEq for Developer {
+    fn eq(&self, other: &Self) -> bool {
+        self.plugin == other.plugin && self.profile == other.profile && json::same(&self.params, &other.params)
+    }
 }
 
 /// A darkroom roll (§9.2, `NegativeRoll`): frames printed alike, as a
@@ -95,6 +138,7 @@ impl Default for EditState {
             repairs: vec![],
             dodge_burn: vec![],
             undeveloped: false,
+            developer: None,
         }
     }
 }
@@ -113,6 +157,7 @@ impl PartialEq for EditState {
             && self.repairs == other.repairs
             && self.dodge_burn == other.dodge_burn
             && self.undeveloped == other.undeveloped
+            && self.developer == other.developer
     }
 }
 

@@ -320,6 +320,16 @@ pub fn folder_entries(path: &std::path::Path, pinned: bool) -> Vec<Entry> {
 /// `stock_entries`): the favourites, starred, then each group's heading
 /// (None: can't be chosen) and stocks. Read as lists the colour negatives.
 pub fn stock_entries(model: &negs_app::model::Model, paper: bool, read_as: bool) -> Vec<(String, Option<(String, bool)>)> {
+    if model.uses_external_developer() {
+        let mut entries = Vec::new();
+        if !paper && !read_as && let Some(catalog) = model.active_plugin_catalog() {
+            for section in catalog.profile_sections("") {
+                entries.push((section.title, None));
+                entries.extend(section.stocks.into_iter().map(|p| (p.name, Some((p.id, false)))));
+            }
+        }
+        return entries;
+    }
     let (films, papers) = (model.listed_films(), model.listed_papers());
     let groups = if paper { negs_app::state::paper_groups(&papers) } else { negs_app::state::film_groups(&films, &model.papers()) };
     let mut entries: Vec<(String, Option<(String, bool)>)> = Vec::new();
@@ -359,7 +369,7 @@ pub fn stock_menu(model: &negs_app::model::Model, paper: bool, read_as: bool) ->
             }
         })
         .collect();
-    if !paper && !read_as {
+    if !paper && !read_as && !model.uses_external_developer() {
         out.push(rule());
         out.push(entry(negs_app::negative::NAME, None, true, model.is_negative(), Command::Negative));
     }
@@ -579,7 +589,9 @@ impl NegsApp {
             Command::Negative => model.choose_negative(),
             Command::Stock { paper, read_as, index } => {
                 if let Some(Some((id, _))) = stock_entries(model, paper, read_as).get(index).map(|(_, e)| e.clone()) {
-                    if paper {
+                    if model.uses_external_developer() {
+                        model.set_developer_profile(&id);
+                    } else if paper {
                         if let Some(scanner) = negs_app::tray_rules::scanner_model_for_tile(&id) {
                             model.choose_lab_scanner(scanner);
                         } else if id == negs_app::tray_rules::SCANNER_RAW {

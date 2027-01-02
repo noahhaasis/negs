@@ -60,6 +60,7 @@ impl Control {
 /// What a batch photograph's match is solved with, from the open editor.
 #[derive(Clone)]
 struct Setup {
+    plugins: Arc<crate::plugin::PluginManager>,
     paths: EnginePaths,
     scratch: PathBuf,
     /// The defaults' Prep and print exposure: the solve's own exposure.
@@ -243,7 +244,7 @@ impl Model {
                     item.needs_match = !stored.match_solved && matchable(&item.state);
                     item.stores_match = true;
                     item.look = Some(stored.look);
-                    if !stored.missing.is_empty() {
+                    if item.state.developer.is_none() && !stored.missing.is_empty() {
                         item.status = Status::Failed;
                         item.reason = Some(format!("Edited with {}, which this version of Negs doesn’t have.", stored.missing.join(" and ")));
                     }
@@ -255,9 +256,13 @@ impl Model {
                     }
                     item.needs_match = matchable(&item.state);
                 }
-                item.file_name = options.file_name(&batch::batch_name(&target.photo, &title), &item.state.film);
+                if item.state.developer.is_some() {
+                    item.needs_match = false;
+                    item.stores_match = false;
+                }
+                item.file_name = options.file_name(&batch::batch_name(&target.photo, &title), &self.development_filename(&item.state));
                 if options.sheet.is_some() {
-                    let film = self.stocks.iter().find(|s| !s.paper && s.id == item.state.film).map_or_else(|| item.state.film.clone(), |s| s.name.clone());
+                    let film = self.development_label(&item.state).0;
                     item.marks = Some(SheetMarks::of(&library.summary(target), film));
                 }
                 item
@@ -325,6 +330,7 @@ impl Model {
         let control = Arc::new(Control::default());
         self.batch_control = Some(control.clone());
         let setup = Setup {
+            plugins: Arc::new(self.plugins.snapshot()),
             paths,
             scratch: engine.directory().to_path_buf(),
             prep: js::get(&self.defaults, "prep").clone(),
@@ -605,7 +611,7 @@ fn make_sheet(sheet: &batch::Sheet, items: &[Item], control: &Control) -> Result
         let jpeg = std::fs::read(path)?;
         let (width, height) = image::ImageReader::new(std::io::Cursor::new(&jpeg)).with_guessed_format()?.into_dimensions()?;
         let marks = item.marks.clone().unwrap_or_default();
-        let (edge, ink, cine) = sheet_edge(&item.state.film);
+        let (edge, ink, cine) = sheet_edge(if item.state.developer.is_some() { "" } else { &item.state.film });
         frames.push(negs_sheet::Frame {
             name: item.title.clone(),
             film_name: marks.film_name,
@@ -678,6 +684,38 @@ fn export_item(mut item: Item, journal: &Journal, setup: &Setup, control: &Contr
         return failed(item, "It would replace the photograph’s own file.".into());
     }
     let mut state = item.state.clone();
+    if let state::Development::External(dev) = state.development() {
+        let job = match setup.plugins.job(&item.photo, dev) {
+            Ok(job) => job,
+            Err(error) => return failed(item, error.to_string()),
+        };
+        let photo = state.crop.size_of(item.size.map_or(crate::crop::Size::ZERO, |(w, h)| crate::crop::Size { width: w, height: h }));
+        let request = crate::plugin::ExternalExportRequest {
+            job,
+            destination: destination.clone(),
+            crop: state.crop.cropped().then_some(state.crop),
+            rotation: state.rotation(),
+            flip: state.flip(),
+            vignette: state.vignette(),
+            border: if options.sheet.is_some() { None } else { state.border.exported(photo.width as u32, photo.height as u32) },
+            data_dir: Some(setup.paths.data.clone()),
+            size: options.size(),
+            save: options.save(),
+            rating: item.rating,
+        };
+        let outcome = control.exporting(|handle| crate::plugin::run_external_export(&request, handle));
+        return match outcome {
+            Ok(()) => {
+                item.state = state;
+                item.status = Status::Done;
+                item.written = Some(destination);
+                item.reason = None;
+                item
+            }
+            Err(error) if error.is::<engine::Cancelled>() || control.stopped() => item,
+            Err(error) => failed(item, format!("{error:#}")),
+        };
+    }
     let mut size = item.size;
     let border = state.border;
     let needs_size = size.is_none() && border.enabled && border.export && border.style == crate::border::BorderStyle::Film35;

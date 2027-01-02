@@ -13,6 +13,13 @@ use negs_library::Item;
 /// generation, the frame (`Picture::id`), and the crop and turn.
 pub type OpenKey = (u64, u64, String);
 
+#[derive(Default)]
+pub struct ComparedDevelopment {
+    pub label: (String, Option<String>),
+    pub external: Option<(String, String)>,
+    pub lab_scan: bool,
+}
+
 /// The longest side a picture in the view keeps.
 const MAX_SHOWN: u32 = 3072;
 
@@ -188,6 +195,8 @@ pub struct Memory {
     /// The photograph that isn't open (or isn't the original), and its
     /// develop once in.
     other: Option<(Item, Option<Shown>)>,
+    /// Never label an embedded preview as a successful external develop.
+    other_failed: bool,
     /// Counts the other's develops: a late one for another is dropped.
     request: u64,
     /// The open photograph as last shown, kept for the side it moves to
@@ -211,6 +220,7 @@ pub struct Memory {
     offered: Option<rules::Offer>,
     /// The other photograph's develop, once the edited one has settled.
     waiting: Option<Waiting>,
+    developing: bool,
     /// Compare's own helper, so the open photograph's decode stays.
     engine: Option<Arc<EngineClient>>,
 }
@@ -423,8 +433,9 @@ impl Model {
         // again once the photograph opened now has settled (`prepare_compared`).
         let open = self.library_item();
         let settled = self.preview_current && self.kept.as_ref().is_some_and(|k| k.revision == self.revision && k.generation == self.source_generation);
-        let shown = self.compared_open_now();
+        let shown = if self.state.developer.is_none() || settled { self.compared_open_now() } else { None };
         let other = self.compare.other.take();
+        self.compare.kept = None;
         if let (Some(open), Some(shown)) = (open, shown) {
             self.compare.kept = Some((open.clone(), shown.clone()));
             if settled {
@@ -469,19 +480,37 @@ impl Model {
         }
         let kept = self.compare.kept.as_ref().filter(|(i, _)| *i == item).map(|(_, s)| s.clone());
         self.compare.other = Some((item.clone(), kept.clone()));
+        self.compare.other_failed = false;
         self.compare.request += 1;
         let request = self.compare.request;
+        self.compare.waiting = None;
         let Some((state, needs_match)) = self.compared_state(&item) else { return };
+        if let Some(dev) = &state.developer
+            && self.plugins.resolve(&item.photo, &dev.plugin).is_ok()
+            && self.plugins.catalog_error(&dev.plugin).is_none()
+        {
+            self.ensure_plugin_catalog(&dev.plugin);
+        }
         if kept.is_none() {
             self.load_compared_stand_in(&item, &state, StandInFor::Other(request));
         }
         // Without a film the camera's picture is what there is of it.
-        if state.undeveloped {
-            self.compare.waiting = None;
+        if state.undeveloped && state.developer.is_none() {
             return;
         }
         self.compare.waiting = Some(Waiting { item, state, needs_match, request });
         self.pump_compared();
+    }
+
+    /// A reloaded catalog can change the pixels of a profile with the same id.
+    pub(super) fn refresh_compared_plugin(&mut self, plugin_id: &str) {
+        let Some((item, _)) = &self.compare.other else { return };
+        if self.compared_state(item).and_then(|(state, _)| state.developer).is_some_and(|dev| dev.plugin == plugin_id) {
+            self.compare.other = None;
+            self.compare.kept = None;
+            self.prepare_compared();
+            self.mark(dirty::COMPARE);
+        }
     }
 
     /// `item`'s edits as opening it would restore them, or a new
@@ -503,7 +532,7 @@ impl Model {
         let mut state = library_map::from_library(&stored, limit).ok()?;
         state.params = self.restored_session_params(&state.params);
         let state = self.with_preferences(state);
-        let needs = !solved && matchable(&state);
+        let needs = state.developer.is_none() && !solved && matchable(&state);
         Some((state, needs))
     }
 
@@ -525,7 +554,13 @@ impl Model {
     /// (`load(_ other:)`): its last develop if kept, else its developed
     /// thumbnail, else the camera's preview.
     fn load_compared_stand_in(&self, item: &Item, state: &EditState, target: StandInFor) {
-        let (kept, thumbnail) = (self.kept_key(item), self.filed_key(crate::edited_store::thumbnails(), item));
+        // A saved external profile can change outside the app. Its camera
+        // preview stands in until that developer has produced a new frame.
+        let (kept, thumbnail) = if state.developer.is_some() {
+            (None, None)
+        } else {
+            (self.kept_key(item), self.filed_key(crate::edited_store::thumbnails(), item))
+        };
         let (crop, orientation, vignette, photo, item) = (state.crop, state.orientation(), state.vignette(), item.photo.clone(), item.clone());
         // Pictures leave the CPU once on the GPU: these are read as pixels.
         let as_shown = move |(rgba, width, height): (Vec<u8>, u32, u32), wide: bool| {
@@ -581,15 +616,41 @@ impl Model {
     }
 
     /// Develops the other photograph once the edited one has settled, never
-    /// two develops at once (`scheduleCompareDevelop`): in a helper of its
-    /// own, the match solved first as opening it would (the match cache
-    /// first), then a full preview `render` as the photo view's.
-    pub(super) fn pump_compared(&mut self) {
-        if self.compare.comparison.is_none() || !self.preview_current || self.matching_brightness || self.compare.waiting.is_none() {
+    /// two develops at once (`scheduleCompareDevelop`). Each side uses its
+    /// own developer. Film solves the match first, as opening it would.
+    pub fn pump_compared(&mut self) {
+        let open_settled = self.preview_current || self.render_failed || self.state.undeveloped;
+        if self.compare.comparison.is_none() || !open_settled || self.matching_brightness || self.compare.developing {
             return;
         }
         let Some(Waiting { item, state, needs_match, request }) = self.compare.waiting.take() else { return };
         if request != self.compare.request {
+            return;
+        }
+        if let Some(dev) = &state.developer {
+            let job = self.external_job(&item.photo, dev);
+            let space = self.preview_space().to_string();
+            self.compare.developing = true;
+            #[cfg(test)]
+            let background = host::testing::background();
+            std::thread::spawn(move || {
+                #[cfg(test)]
+                let _background = background;
+                let result = job.and_then(|job| job.preview(2_000_000_000 + request, MAX_SHOWN, &space));
+                crate::trace::event("compare_external_developed", || json!({"request": request, "error": result.as_ref().err().map(|error| format!("{error:#}"))}));
+                let shown = result.ok().and_then(|(rgba, w, h, wide)| {
+                    let crop = state.crop;
+                    let pixels = crop.cropped().then(|| (crop.pixels(Size::new(w as f64, h as f64)), crop.angle));
+                    Shown::of(&rgba, w, h, pixels, state.orientation(), state.vignette(), wide)
+                });
+                host::post(move |model: &mut Model| {
+                    if request == model.compare.request && shown.is_none() {
+                        model.compare.other_failed = true;
+                        model.mark(dirty::COMPARE);
+                    }
+                    model.compared_developed(request, item, shown);
+                });
+            });
             return;
         }
         let Some(paths) = self.engine_paths().cloned() else { return };
@@ -607,6 +668,7 @@ impl Model {
         let solving = self.solving();
         let space = self.preview_space().to_string();
         crate::trace::event("compare_develop", || json!({"item": item.photo, "request": request, "match": needs_match}));
+        self.compare.developing = true;
         #[cfg(test)]
         let background = host::testing::background();
         std::thread::spawn(move || {
@@ -655,6 +717,7 @@ impl Model {
     }
 
     fn compared_developed(&mut self, request: u64, item: Item, shown: Option<Shown>) {
+        self.compare.developing = false;
         if request != self.compare.request {
             return self.pump_compared();
         }
@@ -883,7 +946,7 @@ impl Model {
         match side {
             Side::Original(_) => self.compared_original(),
             Side::Photo(item) if self.library_item().as_ref() == Some(item) => self.compared_open(),
-            Side::Photo(_) => self.compared_other(),
+            Side::Photo(item) => self.compare.other.as_ref().filter(|(other, _)| other == item).and_then(|(_, shown)| shown.clone()),
         }
     }
 
@@ -946,49 +1009,55 @@ impl Model {
         self.compare_with_original(layout);
     }
 
-    /// A photograph's film and paper or lab scanner ("Kodak Gold 200",
-    /// "Kodak Professional Portra Endura" or "Frontier"), from its sidecar
-    /// unless it's open; no paper when the raw film is scanned.
-    pub fn compared_stocks(&self, item: &Item) -> (String, Option<String>) {
-        if !self.has_film(item) {
-            return (NO_FILM.into(), None);
-        }
-        let name = |id: &str, paper: bool| self.stocks.iter().find(|s| s.paper == paper && s.id == id).map_or_else(|| id.to_string(), |s| s.name.clone());
-        let (film, paper, scanning, lab_active, lab_scanner) = if self.library_item().as_ref() == Some(item) {
-            (
-                self.state.film.clone(),
-                self.state.paper.clone(),
-                json::boolean(self.value("io.scan_film")),
-                json::boolean(self.value("lab_scan.active")),
-                json::string(self.value("lab_scan.scanner")).to_string(),
-            )
+    /// What developed the photograph, from its sidecar unless it's open.
+    pub fn compared_development(&self, item: &Item) -> ComparedDevelopment {
+        let stored;
+        let state = if self.library_item().as_ref() == Some(item) {
+            &self.state
         } else {
             let Some(library) = &self.shelf.library else { return Default::default() };
-            let (stored, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state_of(&item.photo), false));
-            let Ok(state) = library_map::from_library(&stored, false) else { return Default::default() };
-            let scanning = json::boolean(state.value("io.scan_film"));
-            let lab_active = json::boolean(state.value("lab_scan.active"));
-            let lab_scanner = json::string(state.value("lab_scan.scanner")).to_string();
-            (state.film, state.paper, scanning, lab_active, lab_scanner)
+            let (edits, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state_of(&item.photo), false));
+            let Ok(state) = library_map::from_library(&edits, false) else { return Default::default() };
+            stored = state;
+            &stored
         };
-        let output = if lab_active {
-            Some(state::lab_scanner_name(&lab_scanner).to_string())
-        } else if !scanning {
-            Some(name(&paper, true))
-        } else {
-            None
-        };
-        (name(&film, false), output)
+        let external = state.developer.as_ref().map(|dev| {
+            let profile = if dev.profile.is_empty() {
+                self.plugins.catalog(&dev.plugin).map_or("", |catalog| catalog.default_profile.as_str())
+            } else {
+                &dev.profile
+            };
+            (dev.plugin.clone(), profile.to_string())
+        });
+        let lab_scan = external.is_none() && json::boolean(state.value("lab_scan.active"));
+        let mut label = self.development_label(state);
+        if let Some((plugin, _)) = &external {
+            let failed = if self.library_item().as_ref() == Some(item) {
+                self.render_failed
+            } else {
+                self.compare.other_failed && self.compare.other.as_ref().is_some_and(|(other, _)| other == item)
+            };
+            label.1 = Some(if failed {
+                "Preview unavailable".to_string()
+            } else {
+                self.plugins.get(plugin).map_or_else(|| plugin.clone(), |installed| installed.name().to_owned())
+            });
+        }
+        ComparedDevelopment { label, external, lab_scan }
+    }
+
+    /// The profile alone for an external developer, or the Film stock pair.
+    pub fn compared_stocks(&self, item: &Item) -> (String, Option<String>) {
+        let ComparedDevelopment { mut label, external, .. } = self.compared_development(item);
+        if external.is_some() {
+            label.1 = None;
+        }
+        label
     }
 
     /// True when `item` is developed in Lab Scanner mode (for "scanned on" wording).
     pub fn compared_is_lab_scan(&self, item: &Item) -> bool {
-        if self.library_item().as_ref() == Some(item) {
-            return json::boolean(self.value("lab_scan.active"));
-        }
-        let Some(library) = &self.shelf.library else { return false };
-        let (stored, _) = library.thumbnail_state(item).unwrap_or_else(|| (library.unedited_state_of(&item.photo), false));
-        library_map::from_library(&stored, false).is_ok_and(|s| json::boolean(s.value("lab_scan.active")))
+        self.compared_development(item).lab_scan
     }
 
     /// The context menu's Compare for a right-click on `item`: the selection
@@ -1024,7 +1093,8 @@ impl Model {
     pub fn compare_title(&self) -> Option<String> {
         let c = self.comparison()?;
         let (Side::Photo(a), Side::Photo(b)) = (&c.first, &c.second) else { return None };
-        Some(format!("{} and {}", super::file_name(&a.photo), super::file_name(&b.photo)))
+        let library = self.shelf.library.as_ref()?;
+        Some(format!("{} and {}", library.name(a), library.name(b)))
     }
 
     /// The status line's words in compare: the two, by number and stock.
@@ -1064,6 +1134,102 @@ pub fn over_frame(rgba: &[u8], width: u32, height: u32, frame: (u32, u32)) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    super::super::harness::lifecycle_test! {
+        fn compared_duplicate_uses_its_external_profile_and_refreshes_with_its_catalog() {
+            let dir = crate::session::settings_dir();
+            let plugins = dir.join("test-plugins");
+            let plugin = plugins.join("mock");
+            std::fs::create_dir_all(&plugin).unwrap();
+            std::fs::write(plugin.join("plugin.json"), br#"{
+                "id":"mock", "name":"Mock", "executable":"/usr/bin/env",
+                "args":["python3","worker.py"], "extensions":["png"]
+            }"#).unwrap();
+            std::fs::write(plugin.join("worker.py"), r#"
+import json, pathlib, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    version = pathlib.Path('version').read_text()
+    if request['command'] in ('catalog', 'reload_catalog'):
+        profiles = [dict(id='default', name='Default', group='Test')]
+        if version != '3':
+            profiles += [dict(id='saved', name='Look ' + version, group='Test', revision=version)]
+        result = dict(id='mock', name='Mock', default_profile='default', profiles=profiles)
+    else:
+        assert request['command'] == 'render' and request['profile'] == 'saved', request
+        assert request['profile_revision'] == version, request
+        pixel = [10 * int(version), 0, 0, 255]
+        pathlib.Path(request['output_path']).write_bytes(bytes(pixel * 6))
+        result = dict(width=3, height=2, display_color_space='sRGB')
+    print(json.dumps(dict(id=request['id'], result=result)), flush=True)
+"#).unwrap();
+            let version = plugin.join("version");
+            std::fs::write(&version, "1").unwrap();
+
+            let photos = dir.join("compare-photos");
+            std::fs::create_dir_all(&photos).unwrap();
+            let base = Item::photo(photos.join("same.png"));
+            image::RgbaImage::from_pixel(5, 4, image::Rgba([1, 0, 0, 255])).save(&base.photo).unwrap();
+            let config = negs_library::Config {
+                data: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+                app: "test".into(),
+                bin: Box::new(negs_library::FolderBin::new(dir.join("bin"))),
+                pairing: true,
+                sidecars: true,
+                id_seed: Some(42),
+            };
+            let mut library = negs_library::Library::new(photos, config).unwrap();
+            let duplicate = library.duplicate(&[base.clone()]).select.pop().unwrap();
+            let mut edits = library.open(&duplicate).state;
+            edits.developer = Some(negs_library::Developer { plugin: "mock".into(), profile: "saved".into(), params: negs_library::Json::Object(Default::default()) });
+            library.edit(edits);
+            library.save().unwrap();
+            let state = library.open(&base).state;
+
+            host::testing::clear();
+            let mut model = Model::new(crate::session::Preferences::default());
+            model.plugins = crate::plugin::PluginManager::from_installed(crate::plugin::discover_in(&plugins));
+            model.state = library_map::from_library(&state, false).unwrap();
+            model.source = Some(base.photo.clone());
+            model.shelf.library = Some(library);
+            model.preview_current = true;
+            model.compare.comparison = Some(Comparison::new(Side::Photo(base.clone()), Side::Photo(duplicate.clone()), true, Origin::Photo));
+            assert!(model.plugins.catalog("mock").is_none());
+            assert!(model.compared_development(&base).external.is_none());
+            assert_eq!(model.compared_development(&duplicate).label, ("saved".into(), Some("Mock".into())));
+            model.prepare_compared();
+            let wait = |model: &mut Model, profile: &str, width: u32, red: Option<u8>| {
+                let until = Instant::now() + Duration::from_secs(10);
+                while model.compare.developing
+                    || model.compared_development(&duplicate).label.0 != profile
+                    || model.compared_other().is_none_or(|shown| shown.width != width || red.is_some_and(|red| shown.rgba[0] != red))
+                {
+                    assert!(Instant::now() < until, "timed out waiting for {profile}");
+                    if !host::testing::run_posted(model) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            };
+            wait(&mut model, "Look 1", 3, Some(10));
+            assert_eq!(model.compare_title().as_deref(), Some("same.png and same.png (2)"));
+            model.swap_compared();
+            assert_eq!(model.compare_title().as_deref(), Some("same.png (2) and same.png"));
+            assert_eq!(model.comparison().unwrap().edited(), &base);
+            assert_eq!(model.compared_side(&Side::Photo(duplicate.clone())).unwrap().rgba[0], 10);
+
+            std::fs::write(&version, "2").unwrap();
+            model.reload_plugin_catalog("mock");
+            wait(&mut model, "Look 2", 3, Some(20));
+            std::fs::write(&version, "3").unwrap();
+            model.reload_plugin_catalog("mock");
+            wait(&mut model, "saved (unavailable)", 5, None);
+            assert_eq!(model.compared_development(&duplicate).label.1.as_deref(), Some("Preview unavailable"));
+            assert!(model.compare_commands().is_empty());
+            assert_eq!(model.compared_development(&duplicate).external, Some(("mock".into(), "saved".into())));
+            model.leave_compare();
+        }
+    }
 
     /// The open side's crop is straightened as the canvas shows it: a half
     /// turn about the photograph's centre reads the opposite corner.
