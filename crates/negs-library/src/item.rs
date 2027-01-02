@@ -1,6 +1,7 @@
 //! What the film strip and grid show: photographs and their duplicates
 //! (`Library.swift`: the `#variant=` URLs, `LibrarySummary`).
 
+use crate::json::Json;
 use crate::sidecar::{Flag, Sidecar, Variant};
 use std::path::{Path, PathBuf};
 
@@ -42,6 +43,10 @@ pub struct Summary {
     pub rating: u8,
     pub flag: Option<Flag>,
     pub edited: bool,
+    /// Its edits mirror it, then turn it this many quarters clockwise: for
+    /// showing the camera's picture until it's developed.
+    pub flip: bool,
+    pub turns: u8,
     /// Plugin and profile ids, so cache lookups need no sidecar I/O.
     pub developer: Option<Box<(String, String)>>,
     /// Why its sidecar isn't used (unreadable, from a newer Negs): the
@@ -55,7 +60,16 @@ impl Summary {
             let dev = edits.get("developer");
             Some(Box::new((dev.get("plugin").as_str()?.to_owned(), dev.get("profile").as_str()?.to_owned())))
         });
-        Summary { rating: variant.rating, flag: variant.flag, edited: variant.edits.is_some(), developer, problem: None }
+        let io = |key| variant.edits.as_ref().map_or(&Json::Null, |edits| edits.at(key));
+        Summary {
+            rating: variant.rating,
+            flag: variant.flag,
+            edited: variant.edits.is_some(),
+            flip: io("params.io.flip") == &Json::Bool(true),
+            turns: io("params.io.rotate_cw").as_integer().map_or(0, |n| n.rem_euclid(4) as u8),
+            developer,
+            problem: None,
+        }
     }
 }
 

@@ -3759,6 +3759,14 @@ extern "C" fn step(view: *mut c_void) {
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
 
+    // Negs: the display link can tick faster than the display shows frames:
+    // 120 Hz for a ProMotion display that Low Power Mode holds at 60. Drawing
+    // at each tick then waits for a drawable on the main thread, which has no
+    // time left for the events: a trackpad's come late and all at once.
+    if lock.renderer.display_is_behind() {
+        return;
+    }
+
     if let Some(mut callback) = lock.request_frame_callback.take() {
         let signal = match &lock.frame_source {
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.take_signal(),
@@ -3786,6 +3794,10 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         return;
     };
     let frames = frames.clone();
+    // Negs: as in `step`. The link goes on ticking, so the frame isn't lost.
+    if lock.renderer.display_is_behind() {
+        return;
+    }
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };

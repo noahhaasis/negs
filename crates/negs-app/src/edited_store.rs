@@ -12,6 +12,9 @@
 //!   uncropped, as it was left: it stands in when the photograph next
 //!   opens, sharper than its embedded preview, until the develop arrives.
 //!   The photograph's size and display space ride after the JPEG's end.
+//! - `Previews`: the camera's picture of each photograph, 768 px and
+//!   upright. A large JPEG takes a tenth of a second to read, this a few
+//!   milliseconds; 1 GB.
 //!
 //! Nothing here writes into a photograph's folder: Windows' own thumbnail
 //! cache wrote `Thumbs.db` into network folders.
@@ -24,6 +27,7 @@ use std::time::{Duration, SystemTime};
 use negs_library::{Item, PhotoFile, thumbnail};
 
 use crate::engine::EnginePaths;
+use crate::sheet_rules::{PREVIEW_LONG_SIDE, PREVIEWS_LIMIT};
 
 /// The developed thumbnails.
 pub fn thumbnails() -> &'static Store {
@@ -35,6 +39,50 @@ pub fn thumbnails() -> &'static Store {
 pub fn renders() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
     STORE.get_or_init(|| Store::new(crate::session::cache_dir().join("Renders"), crate::sheet_rules::RENDERS_LIMIT))
+}
+
+/// The camera's pictures. They don't depend on the engine.
+pub fn previews() -> &'static Store {
+    static STORE: OnceLock<Store> = OnceLock::new();
+    STORE.get_or_init(|| Store::new(crate::session::cache_dir().join("Previews"), PREVIEWS_LIMIT))
+}
+
+fn preview_key(photo: &Path) -> Option<String> {
+    let file = PhotoFile::new(photo.to_path_buf(), Some(&std::fs::metadata(photo).ok()?));
+    Store::loose_key(&file, &Item::photo(photo), "camera")
+}
+
+/// `thumbnail::read` up to `PREVIEW_LONG_SIDE`, from the kept picture once
+/// there is one.
+pub fn preview(photo: &Path, pixels: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let key = preview_key(photo);
+    if let Some(key) = &key
+        && let Ok(jpeg) = std::fs::read(previews().path(key))
+        && let Some(found) = crate::thumbnail::read_jpeg(&jpeg, pixels)
+    {
+        previews().touch(key);
+        return Some(found);
+    }
+    // No date to name it by (some network folders): read each time.
+    let Some(key) = key else { return crate::thumbnail::read(photo, pixels) };
+    crate::thumbnail::read_jpeg(&make_preview(photo, &key)?, pixels)
+}
+
+/// Makes `photo`'s ahead of being asked for it, unless it's kept already.
+pub fn keep_preview(photo: &Path) {
+    if let Some(key) = preview_key(photo).filter(|key| !previews().contains(key)) {
+        make_preview(photo, &key);
+    }
+}
+
+fn make_preview(photo: &Path, key: &str) -> Option<Vec<u8>> {
+    let (mut pixels, width, height) = crate::thumbnail::read(photo, PREVIEW_LONG_SIDE)?;
+    // BGRA to RGBA.
+    pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    let jpeg = jpeg(&pixels, width, height, PREVIEW_LONG_SIDE)?;
+    // A full disk only makes it slower.
+    let _ = previews().save(&jpeg, key, None);
+    Some(jpeg)
 }
 
 /// Reads the engine's stamp once, on a thread, for both stores; `done` on
@@ -123,7 +171,9 @@ impl Store {
     /// and points `loose` at it.
     pub fn save(&self, jpeg: &[u8], key: &str, loose: Option<&str>) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.directory)?;
-        let temporary = self.directory.join(format!(".{key}-{}.tmp", std::process::id()));
+        // Its own name: two readers may make the same preview at once.
+        let write = self.writes.fetch_add(1, Ordering::Relaxed);
+        let temporary = self.directory.join(format!(".{key}-{}-{write}.tmp", std::process::id()));
         std::fs::write(&temporary, jpeg)?;
         if let Err(error) = std::fs::rename(&temporary, self.path(key)) {
             let _ = std::fs::remove_file(&temporary);
@@ -135,7 +185,7 @@ impl Store {
                 let _ = std::fs::remove_file(&temporary);
             }
         }
-        if self.writes.fetch_add(1, Ordering::Relaxed) % 200 == 199 {
+        if write % 200 == 199 {
             self.prune();
         }
         Ok(())
@@ -282,6 +332,29 @@ pub fn jpeg(rgba: &[u8], width: u32, height: u32, longest: u32) -> Option<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_camera_picture_is_read_from_the_photograph_once() {
+        let dir = std::env::temp_dir().join(format!("negs-previews-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("a.png");
+        image::RgbImage::from_fn(1200, 800, |x, _| image::Rgb(if x < 600 { [200, 40, 20] } else { [20, 40, 200] })).save(&photo).unwrap();
+        let (bgra, w, h) = preview(&photo, 384).unwrap();
+        assert_eq!((w, h), (384, 256));
+        assert!(bgra[2] > 180 && bgra[0] < 40, "red on the left");
+        let key = preview_key(&photo).unwrap();
+        assert!(previews().contains(&key));
+        // The same file by its size and time, though it can't be read now.
+        let (size, time) = std::fs::metadata(&photo).map(|m| (m.len(), m.modified().unwrap())).unwrap();
+        std::fs::write(&photo, vec![0; size as usize]).unwrap();
+        std::fs::File::options().append(true).open(&photo).unwrap().set_modified(time).unwrap();
+        assert_eq!(preview(&photo, 768).map(|p| (p.1, p.2)), Some((768, 512)));
+        // Changed: the kept one is no longer its picture.
+        std::fs::write(&photo, b"new").unwrap();
+        assert!(preview(&photo, 768).is_none());
+        let _ = std::fs::remove_file(previews().path(&key));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_store_measures_and_empties_its_folder() {

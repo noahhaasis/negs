@@ -36,7 +36,18 @@ use parking_lot::Mutex;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::{
+    cell::Cell,
+    mem,
+    mem::MaybeUninit,
+    ops::Range,
+    ptr, slice,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -45,6 +56,52 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+
+/// Negs: the frames that may wait for the display. A frame takes two to three
+/// refreshes to show, so fewer would leave some refreshes without one.
+const MAX_FRAMES_WAITING: usize = 3;
+
+/// Negs: the frames handed to the display that it hasn't shown yet.
+struct FramesWaiting {
+    count: Arc<AtomicUsize>,
+    since: Instant,
+}
+
+impl FramesWaiting {
+    /// After this long the display isn't showing them (a covered window):
+    /// they no longer count.
+    const FORGOTTEN: Duration = Duration::from_millis(100);
+
+    fn new() -> Self {
+        Self {
+            count: Arc::new(AtomicUsize::new(0)),
+            since: Instant::now(),
+        }
+    }
+
+    fn is_full(&mut self) -> bool {
+        if self.count.load(Ordering::Acquire) < MAX_FRAMES_WAITING {
+            return false;
+        }
+        if self.since.elapsed() < Self::FORGOTTEN {
+            return true;
+        }
+        *self = Self::new();
+        false
+    }
+
+    /// Counts `drawable` until it's shown, or dropped.
+    fn add(&mut self, drawable: &ProtocolObject<dyn CAMetalDrawable>) {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        self.since = Instant::now();
+        let count = self.count.clone();
+        let shown = RcBlock::new(move |_: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+            count.fetch_sub(1, Ordering::AcqRel);
+        });
+        // SAFETY: Metal copies the live block and calls it once.
+        unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&shown)) };
+    }
+}
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -123,6 +180,7 @@ pub struct MetalRenderer {
     is_apple_gpu: bool,
     is_unified_memory: bool,
     presents_with_transaction: bool,
+    frames_waiting: FramesWaiting,
     /// For headless rendering, tracks whether output should be opaque
     opaque: bool,
     /// Whether the last scene drawn to the layer let native views show through it.
@@ -394,6 +452,7 @@ impl MetalRenderer {
             device,
             layer,
             presents_with_transaction: false,
+            frames_waiting: FramesWaiting::new(),
             is_apple_gpu,
             is_unified_memory,
             opaque,
@@ -462,6 +521,12 @@ impl MetalRenderer {
         // nothing to do
     }
 
+    /// Negs: whether enough frames wait for the display. Another would only
+    /// wait longer, and `draw` with it for a drawable.
+    pub fn display_is_behind(&mut self) -> bool {
+        self.frames_waiting.is_full()
+    }
+
     pub fn draw(&mut self, scene: &Scene) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
@@ -501,6 +566,8 @@ impl MetalRenderer {
                 return;
             }
         };
+
+        self.frames_waiting.add(&drawable);
 
         if self.presents_with_transaction {
             command_buffer.commit();

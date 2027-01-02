@@ -26,14 +26,14 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, Font, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
     ScrollDelta, ScrollEvent, SharedString, Styled, TextRun, Window, canvas, div, fill, font, point, px, size,
 };
 use negs_app::model::dirty;
@@ -41,9 +41,13 @@ use negs_app::sheet_rules::{self as rules, Part, Rect, SheetLayout, ThumbSize};
 use negs_library::{Filter, Flag, Item, Selection};
 
 use crate::NegsApp;
+use crate::library_view::TOOLBAR_HEIGHT;
+use crate::theme_gpui::scale;
+use crate::widgets::controls::GUTTER;
 use crate::marks_gpui::{BoxInk, paint_highlighter, paint_pencil};
+use crate::marks_raster::{Icon, paint_icon};
 use crate::strip::{self, Cell, FramePaint, Inks};
-use crate::thumbs::{Thumb, Want};
+use crate::thumbs::{Thumb, Thumbs, Want};
 use crate::tile_cache::cover_bounds;
 use crate::titlebar::TITLEBAR_HEIGHT;
 
@@ -58,6 +62,7 @@ const FOLD_FADE: f64 = 180.0;
 const MASK_REACH: f64 = 0.25;
 /// The Size slider's track at the foot's right.
 const SLIDER: f64 = 96.0;
+pub const SIZE_SPACE: f32 = SLIDER as f32 + 3. * GUTTER;
 
 fn ease(p: f64) -> f64 {
     rules::cubic_bezier(0.22, 0.8, 0.24, 1.0, p)
@@ -239,6 +244,8 @@ pub struct GridState {
     pub flight: Option<Flight>,
     /// True when the library's shown list, marks, open photo, or keys changed.
     pub list_dirty: bool,
+    /// Goes up when `cells` is rebuilt (Loupe's strip lays out from it).
+    pub list_revision: u64,
     /// `Thumbs::ratio_revision` when `layout` was last built.
     pub ratio_synced: u64,
     /// Where the grid was scrolled at the last request, which way it had
@@ -289,6 +296,7 @@ impl Default for GridState {
             wake: None,
             flight: None,
             list_dirty: true,
+            list_revision: 0,
             ratio_synced: u64::MAX,
             requested_at: 0.0,
             way: 0,
@@ -314,7 +322,7 @@ struct Pinching {
 
 impl GridState {
     /// The sheet's width: the window's beside the folder panel.
-    fn width(&self) -> f64 {
+    pub fn width(&self) -> f64 {
         (self.window.0 - self.panel).max(0.0)
     }
 
@@ -327,7 +335,7 @@ impl GridState {
     }
 
     pub fn viewport(&self) -> f64 {
-        (self.window.1 - TOP - rules::SENTENCE - rules::FOOT).max(0.0)
+        (self.window.1 - TOP - rules::SENTENCE - TOOLBAR_HEIGHT as f64).max(0.0)
     }
 
     /// A cell's rect in the window (DIPs).
@@ -506,7 +514,7 @@ impl GridState {
 fn sync_cells_and_layout(app: &mut NegsApp) {
     let cells = strip::cells(&app.model, &[]);
     // Another folder: from its top, not the last one's place.
-    let folder = app.model.shelf.library.as_ref().map(|l| l.folder().to_path_buf());
+    let folder = app.model.shelf.library.as_ref().and_then(|l| l.folder()).map(Path::to_path_buf);
     if app.grid.folder != folder {
         if app.grid.folder.is_some() && !app.grid.cells.is_empty() {
             app.grid.cells.clear();
@@ -529,7 +537,12 @@ fn sync_cells_and_layout(app: &mut NegsApp) {
         Some(std::mem::replace(&mut app.grid.cells, cells))
     };
     app.grid.list_dirty = false;
+    app.grid.list_revision += 1;
     app.thumbs.reset_pump();
+    // A folder's photographs are developed instead (`pump`).
+    if app.model.browsing_imports() {
+        app.thumbs.keep_previews(app.grid.cells.iter().map(|c| &c.want.item.photo));
+    }
     // The same photographs in another order, as when their dates were read:
     // a sheet at its top stays there, and the open photograph in view.
     let turned = old_cells.as_ref().is_some_and(|old| old.len() == app.grid.cells.len()) && app.model.library_order().by_date();
@@ -583,7 +596,9 @@ pub fn pump_now(app: &mut NegsApp) {
     }
     let range = app.grid.on_screen();
     let open = app.grid.cells.iter().position(|c| c.open);
-    app.thumbs.pump(&mut app.model, &app.grid.cells, range, open);
+    if app.model.source.is_some() && !app.library_view.loupe.shown {
+        app.thumbs.pump(&mut app.model, &app.grid.cells, range, open);
+    }
 }
 
 /// Packs the rows anew; true if they moved. The photograph a third of the
@@ -594,7 +609,7 @@ fn relayout(app: &mut NegsApp) -> bool {
 
 fn relayout_with(app: &mut NegsApp, old_cells: Option<&[Cell]>) -> bool {
     let size = app.model.prefs.grid_size;
-    app.grid.panel = rules::panel_width(app.model.prefs.folders_shown, app.model.prefs.folders_width, app.grid.window.0);
+    app.grid.panel = crate::library_view::width(app, app.grid.window.0);
     let ratios: Vec<f64> = app.grid.cells.iter().map(|c| app.thumbs.ratio(&c.want).unwrap_or(rules::FALLBACK_RATIO)).collect();
     let width = app.grid.width();
     if width <= 0.0 {
@@ -624,30 +639,48 @@ fn request(app: &mut NegsApp) {
     let range = grid.on_screen();
     let shown: Vec<usize> = range.clone().collect();
     let open = grid.cells.iter().position(|c| c.open);
-    let size = ThumbSize::for_rows(app.model.prefs.grid_size, grid.scale.max(1.0));
-    let order = if shown.is_empty() { rules::prefetch_order(grid.cells.len(), &shown, open) } else { rules::read_order(grid.cells.len(), range.clone(), way, size.screens().0) };
-    let wants: Vec<&Want> = order.iter().map(|&i| &grid.cells[i].want).collect();
-    app.thumbs.make_room(size, shown.len());
+    // Under Loupe its own strip asks for what it shows.
+    let loupe = app.library_view.loupe.shown;
     let middle = rules::thumbnail_centre(&shown, open);
+    let size = ThumbSize::for_rows(app.model.prefs.grid_size, grid.scale.max(1.0));
     // A screen on, where the scroll will be once they're read.
     let coming = middle.saturating_add_signed(way as isize * shown.len() as isize);
-    app.thumbs.headers_from(coming);
-    let wants = if way != 0 && app.thumbs.headers_first() { &wants[..0] } else { &wants[..] };
-    app.thumbs.read(wants, size);
+    if !loupe {
+        let order = if shown.is_empty() { rules::prefetch_order(grid.cells.len(), &shown, open) } else { rules::read_order(grid.cells.len(), range.clone(), way, size.screens().0) };
+        let wants: Vec<&Want> = order.iter().map(|&i| &grid.cells[i].want).collect();
+        app.thumbs.make_room(size, shown.len());
+        app.thumbs.headers_from(coming);
+        let wants = if way != 0 && app.thumbs.headers_first() { &wants[..0] } else { &wants[..] };
+        app.thumbs.read(wants, size);
+    }
     if !grid.cells.is_empty() && grid.headers_asked_gen != Some(app.thumbs.folder_generation) {
         let centre = rules::thumbnail_centre(&shown, open);
         app.thumbs.read_headers(&grid.cells, centre);
         app.grid.headers_asked_gen = Some(app.thumbs.folder_generation);
     }
-    app.thumbs.read_small(&app.grid.cells, coming);
+    if !loupe {
+        app.thumbs.read_small(&app.grid.cells, coming);
+    }
     app.grid.pump_waits = way != 0;
-    if way == 0 {
+    if way == 0 && !loupe && app.model.source.is_some() {
         app.thumbs.pump(&mut app.model, &app.grid.cells, range, open);
     }
     app.grid.request_synced = app.thumbs.request_revision;
 }
 
 // MARK: Showing and hiding
+
+/// Landing on the Library has no strip to fly from.
+pub fn show_library(app: &mut NegsApp) {
+    app.grid.flight = None;
+    app.thumbs.held = false;
+    app.library_view.loupe = Default::default();
+    app.grid.shown = app.model.shelf.library.as_ref().is_some_and(|l| !l.files().is_empty());
+    app.model.shelf.in_grid = app.grid.shown;
+    app.grid.set_scroll(0.0);
+    app.grid.list_dirty = true;
+    app.model.dirty |= dirty::STRIP | dirty::CHROME;
+}
 
 /// G: the grid, opening out of the strip.
 pub fn open(app: &mut NegsApp) {
@@ -694,23 +727,28 @@ pub fn open(app: &mut NegsApp) {
     start_flight(app, true);
 }
 
-/// E, Enter, Esc, a double click: back to the photograph, folding into the
+/// Enter or Photo: back to the photograph, folding into the
 /// strip. `open_anchor`: the selection's current photograph opens first.
 pub fn close(app: &mut NegsApp, open_anchor: bool) {
-    if !app.grid.shown || app.grid.flight.as_ref().is_some_and(|f| !f.opening) {
+    if !app.grid.shown || app.model.shelf.moving_files || app.grid.flight.as_ref().is_some_and(|f| !f.opening) {
         return;
     }
     app.close_menu();
     // From an empty folder back to the photograph: nothing to fold, and its
     // own folder is the grid's again.
     let empty = app.model.browsing();
+    let outside = !empty && app.model.shelf.library.as_ref().is_some_and(|l| !l.open_in_scope());
     app.model.stop_browsing();
-    if open_anchor {
+    if open_anchor || outside {
         let current = app.model.shelf.selection.current().cloned();
+        if outside && current.is_none() {
+            return;
+        }
         if let Some(item) = current.filter(|i| app.model.library_item().as_ref() != Some(i)) {
             app.model.open_item(item);
         }
     }
+    app.library_view.loupe = Default::default();
     app.model.shelf.in_grid = false;
     app.model.dirty |= dirty::STRIP | dirty::CHROME;
     // The strip on the photograph opened, laid out under the folding sheet.
@@ -954,7 +992,7 @@ fn pinch_elsewhere(state: &mut bool, event: &crate::pinch::Pinch, over_panel: bo
 
 fn slide(app: &mut NegsApp, x: f64) {
     // The track, 5 inside the slider at each end.
-    let left = app.grid.left() + app.grid.width() - 18.0 - SLIDER + 5.0;
+    let left = app.grid.left() + app.grid.width() - GUTTER as f64 - SLIDER + 5.0;
     set_size(app, rules::size_at((x - left) / (SLIDER - 10.0)));
 }
 
@@ -985,7 +1023,7 @@ fn wheel(app: &mut NegsApp, step: f64, notch: bool) {
 }
 
 /// Scrolls `index` into view, with room for its box.
-fn reveal(app: &mut NegsApp, index: usize) {
+pub(super) fn reveal(app: &mut NegsApp, index: usize) {
     let grid = &mut app.grid;
     grid.glide = None;
     grid.scroll = grid.layout.reveal(index, grid.scroll, grid.viewport());
@@ -1077,10 +1115,6 @@ pub fn key_down(app: &mut NegsApp, event: &KeyDownEvent) -> bool {
             close(app, keystroke.key == "enter");
             return true;
         }
-        "e" if !command && !m.alt && !m.control => {
-            close(app, true);
-            return true;
-        }
         "a" if command => {
             let order: Vec<Item> = app.grid.cells.iter().map(|c| c.want.item.clone()).collect();
             app.model.shelf.selection.select_all(&order);
@@ -1166,10 +1200,13 @@ struct SheetPaint {
     /// The sheet's width: less than its bounds while the panel slides.
     width: f64,
     cells: Vec<CellPaint>,
+    /// Pictures just out of view, handed over before they're scrolled to.
+    ahead: Vec<Arc<Thumb>>,
     parts: Vec<Part>,
-    foot: String,
     /// What a folder without photographs says, in their place.
     empty: Option<(String, Option<String>)>,
+    panel: Hsla,
+    line: Hsla,
     size: f64,
     bar: (f32, bool),
     scroll: f64,
@@ -1208,15 +1245,6 @@ fn paint_text(window: &mut Window, cx: &mut App, line: &gpui::ShapedLine, x: f32
     let _ = line.paint(point(px(x), px(baseline - ascent)), px(ascent + descent), gpui::TextAlign::Left, None, window, cx);
 }
 
-fn stroke_line(window: &mut Window, a: (f32, f32), b: (f32, f32), width: f32, color: Hsla) {
-    let mut builder = PathBuilder::stroke(px(width));
-    builder.move_to(point(px(a.0), px(a.1)));
-    builder.line_to(point(px(b.0), px(b.1)));
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
-}
-
 impl SheetPaint {
     fn paint(self, b: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let (ox, oy) = (f32::from(b.origin.x), f32::from(b.origin.y));
@@ -1237,6 +1265,11 @@ impl SheetPaint {
                     let halo = Bounds { origin: point(r.origin.x - px(4.0), r.origin.y - px(4.0)), size: size(r.size.width + px(8.0), r.size.height + px(8.0)) };
                     window.paint_quad(fill(halo, self.ground.opacity(1.0 - c.alpha.0)));
                 }
+            }
+            for thumb in &self.ahead {
+                // Drawn where nothing shows: GPUI hands a picture over then.
+                let away = Bounds { origin: point(px(-9.0), px(-9.0)), size: size(px(1.0), px(1.0)) };
+                let _ = window.paint_image(away, away, Default::default(), thumb.image().clone(), 0, false);
             }
             // The boxes reach past their pictures, over the gaps and the
             // thumbnails beside them: all the pick boxes, then the selection's.
@@ -1273,13 +1306,13 @@ impl SheetPaint {
         // filtered, each with its ⌄; the × to clear.
         let baseline = oy + 29.0;
         let mut x = ox + 22.0;
-        let room = self.width - 34.0;
+        let room = (w - GUTTER - crate::library_view::RATING_BAR) as f64;
         let parts = rules::fit_sentence(self.parts, room, |part| {
             f32::from(match part {
                 Part::Words(words) => shape_font(window, words, &self.italic, self.dim).width,
                 Part::Folder(name) => shape_font(window, name, &self.upright, self.paper).width,
                 Part::Filter { word, .. } | Part::Order(word) => shape_font(window, word, &self.upright, self.paper).width + px(11.0),
-                Part::Clear => shape(window, "  ×", &self.ui, false, 16.0, self.dim).width + px(6.0),
+                Part::Clear => px(GUTTER),
             }) as f64
         });
         for part in &parts {
@@ -1309,8 +1342,7 @@ impl SheetPaint {
                     // The ⌄ (UI 12, dim, 4 after the word, raised 2), drawn:
                     // 7 × 3.5.
                     let (cx_, cy) = (x + tw + 4.0 + 3.5, baseline - 3.5);
-                    stroke_line(window, (cx_ - 3.0, cy - 1.5), (cx_, cy + 1.5), 1.1, self.dim);
-                    stroke_line(window, (cx_, cy + 1.5), (cx_ + 3.0, cy - 1.5), 1.1, self.dim);
+                    paint_icon(window, Icon::Chevron, point(px(cx_), px(cy)), self.dim);
                     places.push((Rect::new((x - ox) as f64 - 4.0, 0.0, tw as f64 + 20.0, rules::SENTENCE), act));
                     x += tw + 11.0;
                 }
@@ -1323,11 +1355,12 @@ impl SheetPaint {
                     x += tw;
                 }
                 Part::Clear => {
-                    // In the UI face: the subsetted serif has no ×.
-                    let line = shape(window, "  ×", &self.ui, false, 16.0, self.dim);
-                    paint_text(window, cx, &line, x, baseline);
-                    places.push((Rect::new((x - ox) as f64, 0.0, f32::from(line.width) as f64 + 6.0, rules::SENTENCE), Act::Clear));
-                    x += f32::from(line.width);
+                    let side = scale::ROW_LABEL;
+                    let centre = point(px(x + side), px(oy + rules::SENTENCE as f32 / 2.));
+                    let frame = Bounds::centered_at(centre, size(px(side), px(side)));
+                    crate::marks_gpui::paint_cross(window, frame, "Clear", self.dim, false);
+                    places.push((Rect::new((x - ox) as f64, 0.0, GUTTER as f64, rules::SENTENCE), Act::Clear));
+                    x += GUTTER;
                 }
             }
         }
@@ -1343,45 +1376,75 @@ impl SheetPaint {
                 line(second, middle + 20.0, self.dim);
             }
         }
-        // The foot (`SheetFoot`, UI 11 dim, 18 in): the count at the left,
-        // Size and its 96-wide InkSlider at the right.
-        let foot_h = rules::FOOT as f32;
-        let foot_y = oy + h - foot_h;
-        let foot_base = foot_y + (foot_h / 2.0 + 11.0 * 0.36).round();
-        let slider_x = (w - 18.0) as f64 - SLIDER;
-        // The words have the room left of "Size"; in a narrow sheet the
-        // label goes, then the slider (⌘+ and ⌘− size the grid too).
-        let width_of = |window: &mut Window, t: &str| f32::from(shape(window, t, &self.ui, false, 11.0, self.dim).width) as f64;
-        let wanted = width_of(window, &self.foot);
-        let size_label = width_of(window, "Size");
-        let labelled = wanted <= slider_x - 14.0 - size_label - 14.0 - 18.0;
-        let slider = labelled || slider_x - 12.0 - 18.0 >= 90.0;
-        let room = match (labelled, slider) {
-            (true, _) => wanted,
-            (false, true) => slider_x - 12.0 - 18.0,
-            (false, false) => self.width - 36.0,
-        };
-        let foot = rules::fit_words(&self.foot, room, |t| width_of(window, t));
-        let count = shape(window, &foot, &self.ui, false, 11.0, self.dim);
-        paint_text(window, cx, &count, ox + 18.0, foot_base);
-        if !slider {
-            *self.places.borrow_mut() = places;
-            return;
-        }
+        // The GPUI controls occupy the rest of this same row (`filter_bar`).
+        let foot_y = oy + h - TOOLBAR_HEIGHT;
+        let foot_base = foot_y + (TOOLBAR_HEIGHT / 2. + scale::STATUS * 0.36).round();
+        let origin = point(px(ox), px(foot_y));
+        window.paint_quad(fill(Bounds { origin, size: size(b.size.width, px(TOOLBAR_HEIGHT)) }, self.panel));
+        window.paint_quad(fill(Bounds { origin, size: size(b.size.width, px(1.)) }, self.line));
+        let slider_x = (w - GUTTER) as f64 - SLIDER;
         // The track inside the slider's 5 each side, so the knob never clips.
-        let track = Rect::new(slider_x + 5.0, (foot_y - oy + foot_h / 2.0).round() as f64 - 0.5, SLIDER - 10.0, 1.0);
+        let track = Rect::new(slider_x + 5.0, (foot_y - oy + TOOLBAR_HEIGHT / 2.0).round() as f64 - 0.5, SLIDER - 10.0, 1.0);
         window.paint_quad(fill(at(&track), self.track));
         let knob = (ox as f64 + track.x + track.w * rules::size_fraction(self.size)) as f32;
         let ky = oy + track.y as f32 + 0.5;
         let kb = Bounds { origin: point(px(knob - 4.5), px(ky - 4.5)), size: size(px(9.0), px(9.0)) };
         window.paint_quad(gpui::quad(kb, px(4.5), self.ground, px(1.5), self.label, Default::default()));
-        if labelled {
-            let label = shape(window, "Size", &self.ui, false, 11.0, self.dim);
-            paint_text(window, cx, &label, ox + slider_x as f32 - 14.0 - f32::from(label.width), foot_base);
-        }
-        places.push((Rect::new(track.x - 6.0, (foot_y - oy) as f64, track.w + 12.0, rules::FOOT), Act::Size));
+        let label = shape(window, "Size", &self.ui, false, scale::STATUS, self.dim);
+        paint_text(window, cx, &label, ox + slider_x as f32 - 14.0 - f32::from(label.width), foot_base);
+        places.push((Rect::new(track.x - 6.0, (foot_y - oy) as f64, track.w + 12.0, TOOLBAR_HEIGHT as f64), Act::Size));
         *self.places.borrow_mut() = places;
     }
+}
+
+/// Hands the graphics card `UPLOAD_BYTES` of new pictures a frame, so that
+/// scrolling onto several rows of them never holds a frame up: those in view
+/// first, then the margin's, then (returned) those up to a view away. The rest
+/// of `cells` show what's there already until their turn, in the next frames.
+fn ration(grid: &GridState, thumbs: &Thumbs, size: ThumbSize, range: std::ops::Range<usize>, cells: &mut [CellPaint], window: &mut Window) -> Vec<Arc<Thumb>> {
+    let mut left = rules::UPLOAD_BYTES as isize;
+    let mut goes = |thumb: &Thumb| {
+        if !thumb.sent() && left > 0 {
+            left -= thumb.bytes() as isize;
+            thumb.mark_sent();
+        }
+        thumb.sent()
+    };
+    let mut waiting = false;
+    let shown = grid.on_screen();
+    for in_view in [true, false] {
+        for (i, cell) in range.clone().zip(cells.iter_mut()).filter(|(i, _)| shown.contains(i) == in_view) {
+            let Some(thumb) = &cell.frame.thumb else { continue };
+            // A stand-in is too small to count.
+            if thumb.width.max(thumb.height) <= rules::STAND_IN_LONG_SIDE || goes(thumb) {
+                continue;
+            }
+            waiting = true;
+            let meanwhile = thumbs.meanwhile(&grid.cells[i].want);
+            // Late rather than grey.
+            if meanwhile.is_some() || !in_view {
+                cell.frame.thumb = meanwhile;
+            }
+        }
+    }
+    let mut ahead = vec![];
+    if !waiting && !range.is_empty() {
+        let reach = grid.viewport();
+        let far = grid.layout.indices(grid.scroll - reach, grid.scroll + 2.0 * reach);
+        let (before, after) = ((far.start..range.start).rev(), range.end..far.end.max(range.end));
+        for i in after.chain(before) {
+            let Some(thumb) = thumbs.picture(&grid.cells[i].want, size).filter(|t| !t.sent()) else { continue };
+            if !goes(&thumb) {
+                waiting = true;
+                break;
+            }
+            ahead.push(thumb);
+        }
+    }
+    if waiting {
+        window.request_animation_frame();
+    }
+    ahead
 }
 
 pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>) -> Option<AnyElement> {
@@ -1424,20 +1487,19 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
     }
     let left = app.grid.left();
     let beside = app.grid.width();
-    // The panel, at the sheet's left edge, its right edge against it.
+    // The column, at the sheet's left edge, its right edge against it.
     let panel_width = if left > 0.0 { rules::panel_width(true, app.model.prefs.folders_width, win.0) } else { 0.0 };
-    let panel = (panel_width > 0.0).then(|| crate::folders::render(app, panel_width, (win.1 - TOP).max(0.0), window, cx));
+    let panel = (panel_width > 0.0).then(|| crate::library_view::column(app, panel_width, (win.1 - TOP).max(0.0), window, cx));
     let inks = Inks::of(&app.theme);
     let theme = app.theme.clone();
     let model = &app.model;
     let filter = model.library_filter();
     // An empty folder over the library shows none of it.
     let total = if model.browsing() { 0 } else { model.shelf.library.as_ref().map_or(0, |l| l.item_count()) };
-    let selected = model.shelf.selection.selected().len();
-    let folder = model.browsed().map(|b| b.folder.clone()).or_else(|| model.shelf.library.as_ref().map(|l| l.folder().to_path_buf()));
-    let folder_name = folder.map(|f| negs_app::folder_tree::folder_name(&f));
+    // The Library's photographs come from several.
+    let folder = model.browsed().map(|b| b.folder.clone()).or_else(|| model.shelf.library.as_ref().and_then(|l| l.folder()).map(Path::to_path_buf));
+    let folder_name = folder.as_deref().map(negs_app::folder_tree::folder_name);
     let NegsApp { grid, thumbs, sprites, folders, .. } = app;
-    let note = model.transfer_line().or_else(|| folders.note.as_ref().map(|n| n.0.clone()));
     let e = grid.flight.as_ref().map(|f| f.elapsed());
     let viewport = grid.viewport();
     let thumb_size = ThumbSize::for_rows(model.prefs.grid_size, scale.max(1.0));
@@ -1446,8 +1508,10 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
     } else {
         0..0
     };
+    thumbs.age_stand_ins();
     let painted = range.clone();
-    let cells: Vec<CellPaint> = range
+    let mut cells: Vec<CellPaint> = range
+        .clone()
         .map(|i| {
             let f = grid.layout.frames[i];
             let cell = &grid.cells[i];
@@ -1466,23 +1530,24 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
             }
         })
         .collect();
+    let ahead = if grid.flight.is_none() { ration(grid, thumbs, thumb_size, range, &mut cells, window) } else { vec![] };
     if crate::bench::counting() {
         let on_screen = grid.on_screen();
         crate::bench::note_pictures(painted.zip(&cells).filter(|(i, _)| on_screen.contains(i)).map(|(i, c)| (i, c.frame.thumb.as_ref().map(|t| t.width.max(t.height)))));
     }
     let paint = SheetPaint {
         cells,
+        ahead,
         width: beside,
         // Not while it flies: the photographs may still be on their way.
-        empty: match (&grid.flight, model.browsed()) {
-            (None, Some(b)) => Some(rules::empty_folder(&negs_app::folder_tree::folder_name(&b.folder), b.folders)),
-            (None, None) if total == 0 => {
-                model.shelf.library.as_ref().map(|l| rules::empty_folder(&negs_app::folder_tree::folder_name(l.folder()), folders.held(l.folder())))
-            }
+        empty: match (&grid.flight, model.browsed(), &folder) {
+            (None, Some(b), _) => Some(rules::empty_folder(&negs_app::folder_tree::folder_name(&b.folder), b.folders)),
+            (None, None, Some(folder)) if total == 0 => Some(rules::empty_folder(&negs_app::folder_tree::folder_name(folder), folders.held(folder))),
             _ => None,
         },
         parts: rules::sentence(&filter, model.library_order(), grid.cells.len(), total, folder_name.as_deref()),
-        foot: note.unwrap_or_else(|| rules::foot(grid.cells.len(), total, selected, filter.active())),
+        panel: theme.panel,
+        line: theme.line,
         size: model.prefs.grid_size,
         bar: grid.bar_look(),
         scroll: grid.scroll,
@@ -1614,6 +1679,13 @@ pub fn render_grid(app: &mut NegsApp, window: &mut Window, cx: &mut Context<Negs
             .on_mouse_up(MouseButton::Left, cx.listener(mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(mouse_up))
             .on_scroll(cx.listener(scroll_wheel))
+            .on_drop(cx.listener(|app, paths: &gpui::ExternalPaths, _, cx| {
+                if app.model.prefs.use_library {
+                    crate::library_view::import(app, paths.paths().to_vec(), cx);
+                } else {
+                    app.open_dropped_paths(paths.paths(), cx);
+                }
+            }))
             .child(masked)
             .children(lifted)
             .into_any_element(),
@@ -1671,7 +1743,7 @@ fn mouse_down(app: &mut NegsApp, event: &MouseDownEvent, window: &mut Window, cx
             let item = grid.cells[index].want.item.clone();
             if event.click_count >= 2 {
                 app.model.shelf.selection.select(&item);
-                close(app, true);
+                crate::loupe::show(app);
             } else {
                 let want = &grid.cells[index].want;
                 let thumb = app.thumbs.shown(want, ThumbSize::Strip).or_else(|| app.thumbs.shown(want, ThumbSize::for_rows(app.model.prefs.grid_size, 1.0)));
@@ -1706,6 +1778,27 @@ fn right_down(app: &mut NegsApp, event: &MouseDownEvent, _window: &mut Window, c
     let Some(index) = app.grid.cell_at(x, y) else { return };
     let item = app.grid.cells[index].want.item.clone();
     app.open_library_menu(item, event.position, cx);
+}
+
+/// A quarter turn of the selection. Those in view turn at once, the rest
+/// once they're developed.
+pub fn rotate(app: &mut NegsApp, clockwise: bool, cx: &mut Context<NegsApp>) {
+    if !app.model.can_change_library() {
+        return;
+    }
+    let targets: HashSet<Item> = app.model.rating_targets().into_iter().collect();
+    let current = app.model.shelf.selection.current();
+    let shown: Vec<_> = app.grid.on_screen().filter_map(|i| app.grid.cells.get(i)).filter(|c| targets.contains(&c.want.item))
+        .chain(app.grid.cells.iter().filter(|c| Some(&c.want.item) == current && targets.contains(&c.want.item)))
+        .filter_map(|c| Some((c.want.item.clone(), app.thumbs.shown(&c.want, ThumbSize::Large)?)))
+        .collect();
+    app.model.rotate_photos(clockwise);
+    for (item, was) in shown {
+        let want = crate::thumbs::want(&app.model, &item, crate::thumbs::unedited_look(&app.model, &item.photo));
+        app.thumbs.rotated(&want, &was, clockwise);
+    }
+    app.after_model_update(cx);
+    cx.notify();
 }
 
 fn mouse_move(app: &mut NegsApp, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<NegsApp>) {
@@ -1814,6 +1907,27 @@ mod tests {
             .map(|item| Cell { want: Want { item: item.clone(), key: None, loose: None }, name: String::new(), summary: Default::default(), open: false, pair: false })
             .collect();
         (items, cells)
+    }
+
+    #[test]
+    fn a_click_in_the_scrolled_grid_accounts_for_the_library_sidebar() {
+        // Include the minimum window and both sides of the filter bar's wrap point.
+        for width in [640., 870., 871., 960., 1400.] {
+            let mut grid = GridState { window: (width, 720.), panel: rules::PANEL_DEFAULT, ..Default::default() };
+            grid.layout = SheetLayout::new(&[1.5; 40], grid.width(), 130.);
+            grid.set_scroll(180.);
+            let filter_y = TOP + rules::SENTENCE + grid.viewport();
+            assert!(grid.cell_at(grid.left() + rules::GRID_SIDE + 10., filter_y + 1.).is_none());
+            for i in grid.on_screen() {
+                let frame = grid.cell_in_window(i);
+                assert!(frame.x >= grid.left());
+                let centre = gpui::point(px((frame.x + frame.w / 2.) as f32), px((frame.y + frame.h / 2.) as f32));
+                let (x, y) = xy(centre);
+                if grid.viewport_rect().contains(frame.x + frame.w / 2., y) {
+                    assert_eq!(grid.cell_at(x, y), Some(i));
+                }
+            }
+        }
     }
 
     #[test]

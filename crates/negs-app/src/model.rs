@@ -1868,7 +1868,7 @@ impl Model {
     }
 
     pub fn perform_undo(&mut self) {
-        if self.cropping() {
+        if self.cropping() || self.shelf.moving_files {
             return;
         }
         if self.undo_pending_stroke() {
@@ -1898,7 +1898,7 @@ impl Model {
     }
 
     pub fn perform_redo(&mut self) {
-        if self.cropping() || (self.browsing() && !matches!(self.undo.redo.last(), Some((Step::Moved(_), _)))) {
+        if self.cropping() || self.shelf.moving_files || (self.browsing() && !matches!(self.undo.redo.last(), Some((Step::Moved(_), _)))) {
             return;
         }
         self.end_lens_list(true);
@@ -2854,7 +2854,7 @@ impl Model {
     }
 
     /// The name `item`'s kept develop is filed under, with its edits as saved.
-    fn kept_key(&self, item: &negs_library::Item) -> Option<(String, Option<String>)> {
+    pub fn kept_key(&self, item: &negs_library::Item) -> Option<(String, Option<String>)> {
         self.filed_key(crate::edited_store::renders(), item)
     }
 

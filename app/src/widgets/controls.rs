@@ -191,6 +191,37 @@ pub fn word_button_nudge(size_pt: f32, drop: f32, theme: &GpuiTheme, cx: &gpui::
     drop - baseline_drop(cx.text_system(), &font, size) + 1.0
 }
 
+/// Shared primary action at the edge of the Library and Output panels.
+pub(crate) fn primary_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    theme: &GpuiTheme,
+    cx: &gpui::App,
+) -> gpui::Stateful<gpui::Div> {
+    let (font, size) = theme.serif_spec(scale::EXPORT_BUTTON, 700.0, false);
+    let nudge = caps_nudge(cx.text_system(), &font, size);
+    div()
+        .id(id)
+        .w_full()
+        .h(px(36.0))
+        .rounded(px(3.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(theme.fill)
+        .font(font)
+        .text_size(px(size))
+        .text_color(theme.on_fill)
+        .when(!enabled, |el| el.opacity(DISABLED_OPACITY as f32))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.opacity(0.94))
+                .active(|s| s.opacity(0.84).mt(px(1.0)))
+        })
+        .child(div().relative().top(px(nudge)).child(label.into()))
+}
+
 /// Capsule outlined button (`OutlinedButtonStyle`, `L24`): `23 px` tall, full
 /// pill, `1 px` `track` border (`dim` on hover), `paper @ 0.04/0.09` hover/press
 /// fill, Newsreader `13.5 pt` `500` in `paper`.

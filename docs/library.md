@@ -1,12 +1,125 @@
-# Rating, filtering and the grid (macOS)
+# Library, ratings and the grid
 
-The folder of the photograph you open is your library: there is nothing to
-import. Each photograph remembers its own rating, flag and edits in a small
+## With or without the Library
+
+**Settings › Photographs › Use the Library** is on at first. Turned off, Negs
+opens one folder at a time: the empty screen opens a photograph or a folder,
+the column beside the grid lists only the disks' folders, and there is no
+import. The grid, Loupe, sorting, filters, ratings and flags work the same.
+
+Turning it off shows the selected photograph in its own folder. No file is
+moved, and Negs remembers what was imported for when it's turned on again.
+The setting waits for an import, a move or a crop to finish.
+
+## Import photographs
+
+Choose **Import…** in the Library sidebar, then **Choose Folders…** or
+**Choose Files…**. Drop folders or several files to review them here. On
+the empty screen, dropping one photograph opens it in the editor.
+
+- **Include subfolders** searches the whole folder tree.
+- **New** shows available files. **All** also shows duplicates, dimmed.
+  Paths already in the Library are always skipped. **Skip likely duplicates**
+  also checks the file name, byte count and modification time. Photographs
+  that Negs renamed are compared by the name they had on their card.
+- Hidden files and system folders on a card or drive are left out.
+- Click to toggle a file. Shift-click checks or unchecks a range. Use the
+  arrow keys to move, Space to toggle, Return to confirm and Esc to cancel.
+- **Add** leaves the photographs in place. **Copy** puts them in the chosen
+  folder, optionally under `YYYY/YYYY-MM-DD`. The date comes from EXIF
+  where available, otherwise from the file modification time.
+- Copy checks file sizes and adds a number to avoid existing names.
+  A RAW and its checked camera JPEG share a base name. Their `.negs`
+  files go with them. Cancel finishes the current group and keeps the
+  completed photographs in the Library.
+- With sidecars enabled, **Apply During Import** sets a rating, flag or
+  preset on the new photographs. **Last Import** shows that batch.
+
+**File Naming** in Copy accepts `{name}`, `{date}`, `{seq}` and `{text}`, and
+the parts of the date and time: `{YYYY}`, `{MM}`, `{DD}`, `{hh}`, `{mm}` and
+`{ss}`. `{MM}` is the month and `{mm}` the minutes. The **i** lists them all.
+For example, `{text}-{seq}` with *Day*, a start of 7 and three digits gives
+`Day-007.DNG`. The extension is appended automatically. Click **Extension**
+to change its case. Characters and names that Windows refuses, such as `:`
+or `NUL`, are refused on every system. **Next** cycles through saved
+templates. The next import remembers the settings.
+
+## Remove, locate and rename
+
+Negs remembers paths in `imports.json` in the settings folder. At launch it
+returns to the last grid and folder selection or the photograph being edited.
+
+- Right-click a selection and choose **Remove from Library…** (Shift-Delete).
+  To remove a folder tree or the latest batch, right-click it in the
+  sidebar. The files and their edits stay on disk. **Move to Trash** also
+  removes the files.
+- A folder whose drive is disconnected stays in the sidebar, dimmed. If the
+  drive has another name or letter, or the folder moved, right-click it and
+  choose **Locate Folder…**. Negs matches every missing photograph in it and
+  its subfolders by relative path, and says how many it found. Ratings and
+  edits come along in the `.negs` files.
+- When single originals are missing from a folder that is there, the
+  sidebar lists them. **Locate…** points to a file's new place, **Remove…**
+  forgets it and **Next** goes to the next one.
+- **Rename Photographs…** (F2) changes the selected originals on disk.
+  It uses the Copy naming controls. On volumes without hard links, Negs
+  requests an exclusive rename. If the volume also lacks that operation,
+  Negs creates and verifies a copy before removing the old name. This
+  requires enough free space for the selection and its sidecars.
+  Use **Undo Rename** in the sidebar before the next Library membership
+  change or quitting.
+
+## Move photographs to another folder
+
+Drag the selected photographs onto a folder in the **Library** tab, or
+right-click them and choose **Move to Folder…** for a folder that isn't there
+yet. The
+originals move on disk, with their `.negs` files and the other half of a
+RAW+JPEG pair. A name already taken in the folder gets a number. To another
+drive, Negs copies each file, checks the copy byte for byte and only then
+removes the originals. **Cancel** in the sidebar, or quitting, puts
+everything back. Ratings and edits wait until the move is done.
+**Undo Move** works as Undo Rename does.
+
+## Choose folders and filter
+
+The column beside the grid has two tabs. **Library** lists the folders of the
+photographs you imported. **Folders** lists the folders on your disks: one
+opens there on its own, without importing it. Drag the column's edge to
+change its width; ⇧F switches tabs, or hides the column in a folder opened on
+its own.
+
+Click a folder to see its photographs and those in its subfolders.
+⌘-click (Ctrl-click on Windows and Linux) to add or remove a folder,
+or Shift-click to select a range. Selecting a parent and its child shows
+each photograph once. Folder counts include available originals, with
+paired RAW and JPEG files counted together. The arrow folds a branch.
+
+The filter bar below the grid applies to the selected folders. Choose a
+flag, a minimum star rating or **Unrated**, and **Edited** or **Unedited**.
+Click an active choice again to turn it off. **Reset** clears the filters
+and keeps the folders selected. **All Photographs** widens the search to
+the whole Library with the current filters still in effect. The bar, menu
+and film strip share one filter.
+
+**Search** at the top of the sidebar (⌘F, Ctrl+F) finds photographs by file
+name, folder name, camera, lens and date (`2026-12`). Every word has to match.
+Click the underlined word in **Showing all** above the grid to filter by
+**Camera** or **Lens**.
+
+Cameras and lenses are read from the files the first time
+they're needed, in the background, and kept in the cache folder.
+
+**File › Open** still browses a single folder directly. In the grid, choose
+**Import this folder…** to add it, or **All Photographs** to return to a
+saved Library. **Move to Trash** acts on the files themselves.
+
+## Ratings and edits
+
+Each photograph remembers its own rating, flag and edits in a small
 file beside it, `IMG_0412.CR3.negs`, written only once you rate, flag or edit
 it ([format](sidecar-format.md)). Turn this off in Settings with *Save ratings
 and edits next to photos*.
-
-## Rating and flagging
 
 Stars (0–5) and flags (pick, reject) are independent: a photograph can be a
 four-star reject. The keys work as in Lightroom and Capture One, and never
@@ -23,6 +136,7 @@ while you're typing in a field.
 
 In the edit view a key rates the photograph you're editing, and a brief note
 over it says what changed. In the grid it rates every selected photograph.
+The stars and flags at the top right of the grid do the same.
 Photo › Advance After Rating moves on to the next photograph after each key.
 
 Thumbnails show the stars at the bottom, a flag or ✕ at the top left, and a
@@ -53,6 +167,12 @@ halation: 17–92 KB, 72 KB for nine in ten), so 1 GB holds about 21,000 and a
 folder of 1,000 takes about 50 MB. Past the limit the cache is cut to three
 quarters, about 16,000. After a new default film the old unedited thumbnails are
 never shown again, so they're the first to go.
+
+The Library doesn't develop photographs to show them. It keeps the camera's picture
+of each, 768 px, in `Previews` beside them (some 70 KB each, up to 1 GB of its own,
+emptied by the same button): a large JPEG takes a tenth of a second to read, its
+preview a few milliseconds. They're made in the background as the Library opens, with
+a tiny stand-in in memory for scrolling faster than previews are read.
 
 ### Without a film
 
@@ -190,10 +310,12 @@ run of photographs never makes the selection jump.
 
 ## Sorting
 
-The film strip and the grid show a folder by name, or by the date each
-photograph was taken, oldest or newest first. Click the word after the folder's
-name in the sentence over the grid ("by name", "oldest first"), or use View ›
-Sort By. The order is kept for every folder.
+The film strip and the grid show photographs by name, by the date each was
+taken or by rating, from either end; in the Library also folder by folder,
+which is how it starts. Click the word for it in the sentence over the grid
+("by name", "oldest first"), or use View › Sort By. The order is kept for
+every folder. Rating a photograph doesn't move it: choose the rating order
+again to sort by the new ratings.
 
 The date is the camera's (EXIF), read from the first kilobytes of each file. A
 photograph without one, such as most scans, goes by the date its file was last
@@ -201,18 +323,31 @@ changed. Photographs taken at the same time go by name.
 
 ## The grid
 
-The Photo | Grid switch in the toolbar, or these keys, change between editing
-one photograph and seeing the whole folder:
+Use **Library** and **Photo** in the toolbar to switch between the grid and
+the editor. The shortcuts below are for macOS.
 
 | Action | Key |
 | --- | --- |
 | Show the grid | G, Esc, or double-click the photograph; a zoomed-in one fits the window first (not while cropping) |
-| Edit the current photograph | E, Return, G, Esc, or double-click it |
+| Loupe | Space, E or double-click a thumbnail |
+| Zoom at the pointer, in Loupe | Space, Z or click |
+| Look around while zoomed in | Drag, or scroll |
+| Search | ⌘F |
+| Rotate the selected photographs | ⌘R, ⌥⌘R counterclockwise |
+| Compare two selected photographs | C |
+| Return to the grid from Loupe | G or Esc |
+| Edit the current photograph | Return or **Photo** |
 | Larger / smaller thumbnails | ⌘+ / ⌘−, or the Size slider |
 | Move | Arrow keys |
 
-The grid opens on the photograph you were editing. Moving around it never
-develops a RAW; only leaving it opens the current photograph.
+Loupe is the large view of the grid, switched with the two icons at the
+bottom left. Under the photograph, a strip shows the ones before and after
+it. Click one to show it, or scroll the strip to look further. The arrow
+keys follow the filtered grid, and F6 (⌥⌘F on the Mac) hides the strip.
+Loupe uses a cached develop or an embedded preview. Ratings (0–5), flags (P, X, U) and **Advance After Rating**
+work as in the grid. Photographs are read as large as the window shows them;
+zooming in reads the current one whole, up to 8192 pixels on its long side,
+and zooming out lets it go. Zoom is limited to the available preview pixels.
 
 ## Large folders
 

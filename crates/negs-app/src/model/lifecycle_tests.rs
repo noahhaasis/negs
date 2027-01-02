@@ -2851,6 +2851,183 @@ lifecycle_test! {
     }
 }
 
+lifecycle_test! {
+    fn imported_photos_keep_their_order_and_selection_across_folders() {
+        use negs_library::{Item, Library};
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = crate::session::settings_dir().join("photos");
+        std::fs::create_dir_all(dir.join("second")).unwrap();
+        let a = dir.join("a.png");
+        let b = dir.join("second/a.png");
+        let small = image::open(&h.photo).unwrap().resize_exact(120, 80, image::imageops::FilterType::Triangle);
+        for path in [&a, &b, &dir.join("other.png")] {
+            small.save(path).unwrap();
+        }
+        let m = h.model();
+        m.shelf.enabled = true;
+        let library = Library::from_photos([a.clone(), b.clone()].into(), m.library_config().unwrap()).unwrap();
+        h.edit(|m| {
+            m.open_imports(library);
+            assert!(m.source.is_none());
+            assert_eq!(m.rating_targets(), [Item::photo(&a)]);
+            m.library_key(super::library_map::LibraryKey::Rate(3));
+            assert_eq!(m.shelf.library.as_ref().unwrap().summary(&Item::photo(&a)).rating, 3);
+            m.prefs.library.advance_after_rating = true;
+            m.library_key(super::library_map::LibraryKey::Pick);
+            assert_eq!(m.rating_targets(), [Item::photo(&b)]);
+            assert!(m.source.is_none());
+            m.prefs.library.advance_after_rating = false;
+            assert!(m.library_refresh());
+            assert!(!m.library_refresh());
+        });
+        h.idle();
+        assert!(!h.model().library_refresh());
+        let imports = crate::imports::Imports { roots: [dir.clone()].into(), photos: [a.clone(),b.clone()].into(), last:[b.clone()].into(), ..Default::default() };
+        let file = crate::imports::Imports::path();
+        imports.save(&file).unwrap();
+        let mut removed = Default::default();
+        crate::imports::Imports::trashed(std::slice::from_ref(&b),&[],&mut removed).unwrap();
+        let saved = crate::imports::Imports::load(&file).unwrap();
+        assert!(!saved.photos.contains(&b) && saved.last.is_empty());
+        crate::imports::Imports::trashed(&[],std::slice::from_ref(&b),&mut removed).unwrap();
+        assert!(crate::imports::Imports::load(&file).unwrap() == imports);
+        h.edit(|m| m.resume_editor(Item::photo(&a), None));
+        h.idle();
+        h.edit(|m| m.step_photo(1));
+        h.idle();
+        assert_eq!(h.model().source.as_ref(), Some(&b));
+        assert_eq!(h.model().shown_items(), [Item::photo(&a), Item::photo(&b)]);
+        h.edit(|m| m.step_photo(-1));
+        h.idle();
+        h.edit(|m| {
+            m.shelf.in_grid = true;
+            m.shelf.selection.select_all(&m.shown_items());
+            m.library_key(super::library_map::LibraryKey::Rate(4));
+            m.browse_folders([dir.join("second")].into());
+            assert_eq!(m.rating_targets(), [Item::photo(&b)]);
+            assert_eq!(m.shown_items(), [Item::photo(&b)]);
+            // Reset must leave a usable selection in this folder, even
+            // though the photograph still open in the editor is elsewhere.
+            m.set_library_filter(negs_library::Filter { rating: negs_library::RatingFilter::AtLeast(5), ..Default::default() });
+            assert!(m.shown_items().is_empty());
+            m.set_library_filter(Default::default());
+            assert_eq!(m.shown_items(), [Item::photo(&b)]);
+            assert_eq!(m.rating_targets(), [Item::photo(&b)]);
+            m.browse_folders(Default::default());
+            assert_eq!(m.shown_items().len(), 2);
+            assert!(m.shown_items().iter().all(|i| m.shelf.library.as_ref().unwrap().summary(i).rating == 4));
+        });
+        h.idle();
+        assert!(!negs_library::sidecar::sidecar_path(&dir.join("other.png")).exists());
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
+    /// Settings › Use the Library off: the selected photograph shows in its
+    /// own folder, with what the Library saved beside it.
+    fn leaving_the_library_opens_the_selected_photographs_folder() {
+        use negs_library::{Filter, Item, Library, RatingFilter};
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = crate::session::settings_dir().join("leaving");
+        std::fs::create_dir_all(dir.join("second")).unwrap();
+        let [a, b, beside] = ["a.png", "second/b.png", "second/c.png"].map(|n| dir.join(n));
+        let small = image::open(&h.photo).unwrap().resize_exact(120, 80, image::imageops::FilterType::Triangle);
+        for path in [&a, &b, &beside] {
+            small.save(path).unwrap();
+        }
+        let m = h.model();
+        m.shelf.enabled = true;
+        let photos: std::collections::BTreeSet<_> = [a.clone(), b.clone()].into();
+        let library = Library::from_photos(photos.clone(), m.library_config().unwrap()).unwrap();
+        h.edit(|m| {
+            m.open_imports(library);
+            m.shelf.selection.select(&Item::photo(&b));
+            m.library_key(super::library_map::LibraryKey::Rate(4));
+            m.set_library_filter(Filter { rating: RatingFilter::AtLeast(4), ..Default::default() });
+            assert_eq!(m.leave_imports(), Ok(true));
+            assert!(!m.browsing_imports() && m.shelf.in_grid);
+        });
+        h.idle();
+        let m = h.model();
+        assert_eq!(m.source.as_ref(), Some(&b));
+        assert_eq!(m.shown_items(), [Item::photo(&b), Item::photo(&beside)], "the whole folder, unfiltered");
+        assert_eq!(m.shelf.library.as_ref().unwrap().summary(&Item::photo(&b)).rating, 4);
+        // With its file gone there is nothing to show.
+        let library = Library::from_photos(photos, m.library_config().unwrap()).unwrap();
+        h.edit(|m| {
+            m.open_imports(library);
+            m.shelf.selection.select(&Item::photo(&a));
+        });
+        std::fs::remove_file(&a).unwrap();
+        h.edit(|m| {
+            assert_eq!(m.leave_imports(), Ok(false));
+            assert!(m.shelf.library.is_none() && m.source.is_none() && !m.shelf.in_grid);
+        });
+        h.idle();
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
+    fn the_grid_sorts_and_searches_by_what_the_files_say() {
+        use negs_library::{Filter, Item, Library, Order};
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = crate::session::settings_dir().join("facts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let [raw, first, last] = ["b.dng", "a.png", "c.png"].map(|n| dir.join(n));
+        std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/sample/DSC_2498.dng"), &raw).unwrap();
+        for (path, hours) in [(&first, 1), (&last, 2)] {
+            std::fs::copy(&h.photo, path).unwrap();
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600 * hours);
+            std::fs::File::options().append(true).open(path).unwrap().set_modified(later).unwrap();
+        }
+        let m = h.model();
+        m.shelf.enabled = true;
+        let library = Library::from_photos([&raw, &first, &last].map(Clone::clone).into(), m.library_config().unwrap()).unwrap();
+        h.edit(|m| {
+            m.open_imports(library);
+            assert!(!m.reading_facts(), "nothing needs them yet");
+            m.set_library_order(Order::NewestFirst);
+        });
+        let dated = |m: &crate::model::Model| m.shelf.library.as_ref().is_some_and(|l| l.undated().is_empty());
+        h.run_until("the dates", dated);
+        let items = [&last, &first, &raw].map(Item::photo);
+        assert_eq!(h.model().shown_items(), items);
+        h.edit(|m| {
+            m.set_library_filter(Filter { text: "nikon".into(), ..Default::default() });
+            assert!(m.reading_facts());
+        });
+        h.run_until("the facts", |m| !m.reading_facts());
+        h.edit(|m| {
+            assert_eq!(m.shown_items(), [Item::photo(&raw)]);
+            assert_eq!(m.rating_targets(), [Item::photo(&raw)]);
+            // Turned from the grid, unopened, as one step to undo.
+            m.rotate_photos(true);
+            assert_eq!(m.shelf.library.as_ref().unwrap().summary(&items[2]).turns, 1);
+            assert!(m.source.is_none() && m.undo_title().is_some());
+            // Its file is on the move: nothing is written beside it.
+            m.shelf.moving_files = true;
+            assert!(m.transfer_refusal(negs_library::transfer::Kind::Move).is_some());
+            m.rotate_photos(true);
+            m.library_key(crate::model::LibraryKey::Rate(3));
+            m.perform_undo();
+            let summary = m.shelf.library.as_ref().unwrap().summary(&items[2]);
+            assert_eq!((summary.turns, summary.rating), (1, 0));
+            m.shelf.moving_files = false;
+            m.perform_undo();
+            assert_eq!(m.shelf.library.as_ref().unwrap().summary(&items[2]).turns, 0);
+            m.set_library_filter(Default::default());
+        });
+        // The next library opens in the same order.
+        let library = Library::from_photos([&raw, &first].map(Clone::clone).into(), h.model().library_config().unwrap()).unwrap();
+        h.edit(|m| m.open_imports(library));
+        h.run_until("the dates again", dated);
+        assert_eq!(h.model().shown_items(), items[1..]);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
 // MARK: Order
 
 lifecycle_test! {
@@ -3993,6 +4170,10 @@ lifecycle_test! {
         std::fs::copy(&h.photo, &a).unwrap();
         std::fs::copy(&h.photo, &b).unwrap();
         h.model().shelf.enabled = true;
+        // The first is in the Library too, and stays in it.
+        let imported = crate::imports::Imports { roots: [from.clone()].into(), photos: [a.clone()].into(), last: [a.clone()].into(), ..Default::default() };
+        imported.save(&crate::imports::Imports::path()).unwrap();
+        let in_library = || crate::imports::Imports::load(&crate::imports::Imports::path()).unwrap().photos;
         h.open(&a);
         h.edit(|m| m.library_key(super::library_map::LibraryKey::Rate(3)));
         // An edit still waiting for its save goes along.
@@ -4010,6 +4191,7 @@ lifecycle_test! {
         assert!(String::from_utf8_lossy(&sidecar).contains(&film));
         assert_eq!(h.model().shown_items().len(), 1);
         assert_eq!(h.model().undo_title(), Some("Move"));
+        assert_eq!(in_library(), [moved.clone()].into());
 
         h.edit(|m| m.perform_undo());
         h.drain_until("the undo", |m| !m.moving());
@@ -4017,6 +4199,7 @@ lifecycle_test! {
         assert!(a.exists() && !moved.exists());
         assert_eq!(std::fs::read(negs_library::sidecar::sidecar_path(&a)).unwrap(), sidecar);
         assert_eq!(h.model().shown_items().len(), 2);
+        assert!(in_library() == imported.photos);
         h.edit(|m| m.perform_redo());
         h.drain_until("the redo", |m| !m.moving());
         h.idle();

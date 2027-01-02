@@ -8,7 +8,8 @@
 //! TIFF-based RAWs (CR2, NEF, ARW, DNG, ORF, RW2, PEF and the like): the
 //! JPEGs named by `JPEGInterchangeFormat`, by a single strip with JPEG
 //! compression, or by RW2's `JpgFromRaw`, in IFD0, the IFDs chained after
-//! it and their SubIFDs. Fuji RAF: the JPEG its header points at. Canon
+//! it and their SubIFDs. Olympus and OM SYSTEM ORF keep their big preview
+//! in the maker note's camera settings instead. Fuji RAF: the JPEG its header points at. Canon
 //! CR3 (ISO BMFF): `THMB`, `PRVW`, the preview `trak` in `mdat`, and EXIF
 //! orientation from `CMT1`. Anything else (a lossless-JPEG raw strip, a
 //! tiled preview, a PQ HEIF preview) finds nothing, and the caller decodes
@@ -609,6 +610,7 @@ impl Walk {
         let (mut strip, mut strip_length, mut compression) = (None, None, None);
         let mut subs = vec![];
         let mut exif = None;
+        let mut note = None;
         for entry in table[..count * 12].chunks_exact(12) {
             let (tag, kind, n) = (e.u16(&entry[0..2]), e.u16(&entry[2..4]), e.u32(&entry[4..8]));
             let value = &entry[8..12];
@@ -644,6 +646,7 @@ impl Walk {
                     }
                 }
                 0x8769 if depth < 3 => exif = first(),
+                0x927c if kind == 7 && n > 16 => note = Some(u64::from(e.u32(value))),
                 _ => {}
             }
         }
@@ -658,8 +661,9 @@ impl Walk {
         for sub in subs {
             self.chain(at, sub, depth + 1);
         }
+        self.jpegs.extend(note.and_then(|note| olympus_preview(at, note, e)));
         if let Some(exif) = exif {
-            // Only its orientation, when IFD0 has none.
+            // Its orientation, when IFD0 has none, and an Olympus' maker note.
             if !self.visited.contains(&exif) && self.visited.len() < MAX_IFDS {
                 self.visited.push(exif);
                 let _ = self.ifd(at, exif, depth + 1, false);
@@ -667,6 +671,38 @@ impl Walk {
         }
         Some(u64::from(e.u32(&table[count * 12..])))
     }
+}
+
+/// Where the preview of an Olympus or OM SYSTEM photograph is, whose maker
+/// note is at `note`: `PreviewImageStart` and `PreviewImageLength` in its
+/// CameraSettings directory. Another maker's note gives `None`.
+fn olympus_preview(at: &mut impl At, note: u64, e: Endian) -> Option<(u64, u64)> {
+    let head = at.read(note, 16)?;
+    // The directory follows the name and, but in the oldest, a byte order.
+    // Offsets count from the note, in the oldest from the file.
+    let (ifd, base, e) = if head.starts_with(b"OLYMPUS\0") {
+        (note + 12, note, Endian(&head[8..10] == b"II"))
+    } else if head.starts_with(b"OM SYSTEM\0") {
+        (note + 16, note, Endian(&head[12..14] == b"II"))
+    } else if head.starts_with(b"OLYMP\0") {
+        (note + 8, 0, e)
+    } else {
+        return None;
+    };
+    // Named by its offset, or held as the entry's bytes, which are there too.
+    let settings = base.checked_add(value_of(at, e, ifd, 0x2020, &[4, 7, 13])?)?;
+    let start = value_of(at, e, settings, 0x0101, &[4])?;
+    let length = value_of(at, e, settings, 0x0102, &[4])?;
+    Some((base.checked_add(start)?, length))
+}
+
+/// The four bytes `tag` holds in the directory at `ifd`, if it's of one of
+/// `kinds`.
+fn value_of(at: &mut impl At, e: Endian, ifd: u64, tag: u16, kinds: &[u16]) -> Option<u64> {
+    let count = usize::from(e.u16(&at.read(ifd, 2)?)).min(MAX_ENTRIES);
+    let table = at.read(ifd.checked_add(2)?, count * 12)?;
+    let entry = table.chunks_exact(12).find(|entry| e.u16(&entry[0..2]) == tag)?;
+    kinds.contains(&e.u16(&entry[2..4])).then(|| u64::from(e.u32(&entry[8..12])))
 }
 
 /// A baseline or progressive JPEG at `offset`: its stored size from its
@@ -788,6 +824,60 @@ mod tests {
         assert_eq!(previews.largest().unwrap().width, 6000);
         // Turned a quarter: 4000 wide, 6000 high.
         assert!((previews.ratio().unwrap() - 4000.0 / 6000.0).abs() < 1e-9);
+    }
+
+    /// An ORF: IFD0 with an orientation and the EXIF, whose maker note, `head`
+    /// first, has the preview's place in its camera settings.
+    fn orf(head: &[u8], from_note: bool, settings_kind: u16) -> Vec<u8> {
+        fn ifd(entries: &[(u16, u16, u32, u32)]) -> Vec<u8> {
+            let mut out = (entries.len() as u16).to_le_bytes().to_vec();
+            for &(tag, kind, n, value) in entries {
+                out.extend(tag.to_le_bytes());
+                out.extend(kind.to_le_bytes());
+                out.extend(n.to_le_bytes());
+                out.extend(value.to_le_bytes());
+            }
+            out.extend(0u32.to_le_bytes());
+            out
+        }
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 8];
+        jpeg.extend(2400u16.to_be_bytes());
+        jpeg.extend(3200u16.to_be_bytes());
+        jpeg.resize(200, 0);
+        let exif = 8 + 2 + 2 * 12 + 4;
+        let note = exif + 2 + 12 + 4;
+        let settings = note + head.len() as u32 + 2 + 12 + 4;
+        let preview = settings + 2 + 2 * 12 + 4;
+        let base = if from_note { note } else { 0 };
+        let mut f = b"IIRO".to_vec();
+        f.extend(8u32.to_le_bytes());
+        f.extend(ifd(&[(0x0112, 3, 1, 8), (0x8769, 4, 1, exif)]));
+        f.extend(ifd(&[(0x927c, 7, preview - note, note)]));
+        f.extend(head);
+        f.extend(ifd(&[(0x2020, settings_kind, if settings_kind == 7 { 30 } else { 1 }, settings - base)]));
+        f.extend(ifd(&[(0x0101, 4, 1, preview - base), (0x0102, 4, 1, 200)]));
+        assert_eq!(f.len() as u32, preview, "layout");
+        f.extend(jpeg);
+        f
+    }
+
+    #[test]
+    fn finds_the_preview_in_an_olympus_maker_note() {
+        for (head, from_note) in [(&b"OLYMPUS\0II\x03\0"[..], true), (b"OM SYSTEM\0\0\0II\x04\0", true), (b"OLYMP\0\x01\0", false)] {
+            for kind in [13, 4, 7] {
+                let file = orf(head, from_note, kind);
+                let previews = find_in(&mut file.as_slice()).unwrap();
+                assert_eq!(previews.jpegs.iter().map(|j| (j.width, j.height)).collect::<Vec<_>>(), [(3200, 2400)], "{head:?}, {kind}");
+                assert_eq!(previews.orientation, Some(8));
+                // Cut anywhere, it finds nothing and doesn't fail.
+                for end in 0..file.len() - 200 {
+                    assert!(find_in(&mut &file[..end]).is_none_or(|p| p.jpegs.is_empty()));
+                }
+            }
+        }
+        // Another maker's note is left alone.
+        let file = orf(b"Panasonic\0\0\0", true, 13);
+        assert!(find_in(&mut file.as_slice()).unwrap().jpegs.is_empty());
     }
 
     #[test]

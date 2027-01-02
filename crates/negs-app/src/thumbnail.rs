@@ -873,6 +873,11 @@ pub fn read(path: &Path, pixels: u32) -> Option<(Vec<u8>, u32, u32)> {
     Some((to_bgra(decoded.rgba), decoded.width, decoded.height))
 }
 
+/// The same of an upright JPEG in memory (`edited_store::preview`).
+pub fn read_jpeg(jpeg: &[u8], pixels: u32) -> Option<(Vec<u8>, u32, u32)> {
+    decode_jpeg(jpeg, pixels, Some(1)).ok().map(|d| (to_bgra(d.rgba), d.width, d.height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

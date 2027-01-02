@@ -48,8 +48,10 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, cx: &App) -> O
         };
     }
     if is!(UndoAction) {
-        let title = model.undo_title().map_or_else(|| "&Undo".to_string(), |t| format!("&Undo {t}"));
-        return Some(State { enabled: model.undo_title().is_some() && !cropping, checked: false, title: Some(title) });
+        // A rename or move in the Library is undone once nothing else is left to.
+        let moved = crate::library_view::undo_title(app).filter(|_| model.undo_title().is_none());
+        let title = moved.map(|t| format!("&{t}")).unwrap_or_else(|| model.undo_title().map_or_else(|| "&Undo".to_string(), |t| format!("&Undo {t}")));
+        return Some(State { enabled: (model.undo_title().is_some() || moved.is_some()) && !cropping, checked: false, title: Some(title) });
     }
     if is!(RedoAction) {
         let title = model.redo_title().map_or_else(|| "&Redo".to_string(), |t| format!("&Redo {t}"));
@@ -152,13 +154,23 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, cx: &App) -> O
     if is!(ClearFilter) {
         return on(model.library_filter().active());
     }
-    for (order, hit) in [(Order::Name, is!(OrderByName)), (Order::OldestFirst, is!(OrderOldestFirst)), (Order::NewestFirst, is!(OrderNewestFirst))] {
+    for (order, hit) in [
+        (Order::Folder, is!(OrderByFolder)),
+        (Order::Name, is!(OrderByName)),
+        (Order::NameReversed, is!(OrderByNameReversed)),
+        (Order::OldestFirst, is!(OrderOldestFirst)),
+        (Order::NewestFirst, is!(OrderNewestFirst)),
+        (Order::HighestRated, is!(OrderHighestRated)),
+        (Order::LowestRated, is!(OrderLowestRated)),
+    ] {
         if hit {
-            return tick(library.is_some(), model.library_order() == order);
+            // A folder's photographs are all in one.
+            let possible = order != Order::Folder || model.browsing_imports();
+            return tick(library.is_some() && possible, model.library_order() == order);
         }
     }
     if is!(ToggleFolders) {
-        return tick(app.grid.covers(), model.prefs.folders_shown);
+        return tick(app.grid.covers(), crate::library_view::side(app) == Some(crate::library_view::Side::Folders));
     }
     if is!(ToggleFilmstrip) {
         return tick(true, model.prefs.filmstrip_visible);
@@ -197,8 +209,17 @@ pub fn state(app: &NegsApp, action: &dyn Action, window: &Window, cx: &App) -> O
     if is!(ZoomIn) || is!(ZoomOut) {
         return on(app.grid.covers() || (photo && !cropping));
     }
+    if is!(ToggleZoomFit) && app.grid.covers() {
+        return on(app.library_view.loupe.shown);
+    }
     if is!(ZoomFit) || is!(ZoomActual) || is!(ToggleZoomFit) {
         return on(photo && !cropping);
+    }
+    if is!(FindPhotos) {
+        return on(crate::library_view::can_find(app));
+    }
+    if (is!(RotatePhoto) || is!(RotateCounterclockwise)) && app.grid.covers() {
+        return on(has_rating);
     }
     if is!(RotatePhoto) || is!(RotateCounterclockwise) || is!(FlipPhoto) {
         return on(model.image.is_some() && !model.browsing());

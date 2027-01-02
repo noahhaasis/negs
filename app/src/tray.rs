@@ -29,7 +29,7 @@ use crate::print;
 use crate::stock_cards::Place;
 use crate::theme_gpui::{GpuiTheme, hex};
 use crate::tile_cache::{TileImageCache, cover_bounds};
-use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextPlace, edited_text, text_pointer};
+use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextPlace, altgr, edited_text, text_pointer};
 
 /// Maps a GPUI keystroke key name to `negs_app::tray_rules::Key`.
 pub fn map_key_name(key: &str) -> Key {
@@ -279,9 +279,8 @@ impl TrayState {
             return false;
         }
         let typing = self.is_search_focused(window);
-        let command = event.keystroke.modifiers.control
-            || event.keystroke.modifiers.platform
-            || event.keystroke.modifiers.alt;
+        let modifiers = &event.keystroke.modifiers;
+        let command = (modifiers.control || modifiers.platform || modifiers.alt) && !altgr(event);
         let key = event.keystroke.key.as_str();
         if let Some(down) = row_key(key, command, typing) {
             model.step_tray_row(down);
@@ -1097,7 +1096,7 @@ fn render_search_box(
     let f = theme.tokens.film;
     let (film_paper, film_dim, film_line) = (hex(f.paper), hex(f.dim), hex(f.line));
     let (font, size) = theme.serif_spec(15.0, 400.0, true);
-    let typed = edited_text(&app.tray.search.buffer, film_paper.opacity(0.22), px(0.0), film_paper, 1.0, size + 1.0);
+    let typed = edited_text(&app.tray.search, false, film_paper.opacity(0.22), px(0.0), film_paper, 1.0, size + 1.0);
     let pointer = text_pointer(&app.tray.search, TextPlace::default(), font.clone(), size, cx, |this: &mut NegsApp| Some(&mut this.tray.search));
     let placeholder = if paper { "Search papers" } else if read_as { "Search negatives" } else { "Search films" };
 

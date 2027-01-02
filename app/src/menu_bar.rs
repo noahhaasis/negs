@@ -50,6 +50,26 @@ pub struct AltState {
     pub armed: bool,
 }
 
+impl AltState {
+    /// The state once `modifiers` are held, and whether Alt was just pressed
+    /// and released on its own. AltGr is Ctrl and Alt on Windows, which lets
+    /// go of Ctrl first: Alt held a moment longer isn't a press of its own.
+    fn changed(self, modifiers: &gpui::Modifiers) -> (Self, bool) {
+        if !modifiers.alt {
+            return (Self::default(), self.down && self.armed);
+        }
+        let alone = !modifiers.control && !modifiers.shift && !modifiers.platform;
+        (Self { down: true, armed: alone && (self.armed || !self.down) }, false)
+    }
+
+    /// The state once the window came to the front (`active`) or went to the
+    /// back. Alt+Tab's Alt is let go in another window, or as this one comes
+    /// back: neither is a press of its own.
+    fn window_changed(self, active: bool) -> Self {
+        Self { down: active && self.down, armed: false }
+    }
+}
+
 pub enum Act {
     Action(Box<dyn Action>),
     Command(Command),
@@ -202,10 +222,18 @@ pub fn close(app: &mut NegsApp) -> bool {
     app.menu_bar.take().is_some()
 }
 
+/// The window came to the front or went to the back, where the bar closes.
+pub fn window_changed(app: &mut NegsApp, active: bool) {
+    app.alt = app.alt.window_changed(active);
+    if !active {
+        close(app);
+    }
+}
+
 /// True when a modal or context menu owns the window, so the inline menu bar
 /// must stay quiet (neither mouse clicks nor Alt/F10 may steal focus).
 fn blocked(app: &NegsApp) -> bool {
-    app.export_card.is_some() || app.alerts.showing() || app.menu.is_some() || app.model.preset_sheet.is_some() || crate::welcome::showing(app)
+    app.export_card.is_some() || app.library_view.card.is_some() || app.alerts.showing() || app.menu.is_some() || app.model.preset_sheet.is_some() || crate::welcome::showing(app)
 }
 
 fn is_text_edit_action(action: &dyn Action) -> bool {
@@ -261,19 +289,13 @@ pub fn modifiers_changed(app: &mut NegsApp, modifiers: &gpui::Modifiers, window:
         }
         return;
     }
-    let alt_only = modifiers.alt && !modifiers.control && !modifiers.shift && !modifiers.platform;
-    if alt_only && !app.alt.down {
-        app.alt = AltState { down: true, armed: true };
+    let (alt, tapped) = app.alt.changed(modifiers);
+    if (alt.down, alt.armed) != (app.alt.down, app.alt.armed) {
+        app.alt = alt;
         cx.notify();
-    } else if !modifiers.alt && app.alt.down {
-        let armed = app.alt.armed;
-        app.alt = AltState::default();
-        if armed {
-            toggle_focus(app, window, cx);
-        }
-        cx.notify();
-    } else if !alt_only {
-        app.alt.armed = false;
+    }
+    if tapped {
+        toggle_focus(app, window, cx);
     }
 }
 
@@ -721,6 +743,36 @@ mod tests {
         assert_eq!(hint("]"), "]");
         assert_eq!(hint("p"), "P");
         assert_eq!(hint("shift-delete"), "Shift+Del");
+    }
+
+    #[test]
+    fn altgr_let_go_doesnt_open_the_menu_bar() {
+        let alt = gpui::Modifiers { alt: true, ..Default::default() };
+        let altgr = gpui::Modifiers { control: true, alt: true, ..Default::default() };
+        let taps = |held: &[gpui::Modifiers]| {
+            held.iter().fold((AltState::default(), false), |(state, tapped), m| {
+                let (state, now) = state.changed(m);
+                (state, tapped || now)
+            }).1
+        };
+        let none = gpui::Modifiers::default();
+        assert!(taps(&[alt, none]), "Alt on its own");
+        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        assert!(!taps(&[ctrl, altgr, alt, none]), "AltGr, Ctrl let go first");
+        assert!(!taps(&[alt, altgr, alt, none]), "Ctrl pressed while Alt is held");
+        assert!(taps(&[ctrl, altgr, alt, none, alt, none]), "and Alt again after it");
+    }
+
+    #[test]
+    fn alt_tab_doesnt_open_the_menu_bar() {
+        let (none, alt) = (gpui::Modifiers::default(), gpui::Modifiers { alt: true, ..Default::default() });
+        let away = || AltState::default().changed(&alt).0.window_changed(false);
+        // Windows says what is held as the window comes back.
+        assert!(!away().changed(&none).1, "let go in another window");
+        let (back, tapped) = away().changed(&alt);
+        assert!(!tapped && !back.window_changed(true).changed(&none).1, "let go once it's back");
+        let (back, _) = away().changed(&none);
+        assert!(back.window_changed(true).changed(&alt).0.changed(&none).1, "Alt on its own after that");
     }
 
     #[test]

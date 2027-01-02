@@ -347,7 +347,7 @@ fn render_header(app: &NegsApp, visit: &negs_app::model::lens::LensVisit, theme:
     let (tab_font, tab_size) = theme.serif_spec(14.0, 400.0, true);
     let search = &app.lens_view.search;
     let focused = search.is_focused(window);
-    let typed = edited_text(&search.buffer, film_paper.opacity(0.22), px(0.0), film_paper, 1.0, size + 1.0);
+    let typed = edited_text(search, false, film_paper.opacity(0.22), px(0.0), film_paper, 1.0, size + 1.0);
     let pointer = text_pointer(search, TextPlace::default(), font.clone(), size, cx, |this: &mut NegsApp| Some(&mut this.lens_view.search));
     let placeholder = visit.lenses.as_ref().map_or_else(|| "Search lenses".to_string(), |l| format!("Search {} lenses", l.all.len()));
     let query = visit.query.clone();

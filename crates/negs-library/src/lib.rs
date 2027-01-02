@@ -1,5 +1,6 @@
 pub mod delete;
 pub mod edits;
+pub mod facts;
 pub mod filter;
 pub mod folder;
 pub mod item;
@@ -15,11 +16,12 @@ pub mod xmp;
 
 pub use delete::{Bin, DeletePlan, FolderBin, Question};
 pub use edits::{BrightnessMatch, Developer, EditDefaults, EditGroup, EditState, LensNames, RememberedLenses, Roll, SavedEdits};
+pub use facts::Facts;
 pub use filter::{EditsFilter, Filter, FlagFilter, RatingFilter};
 pub use folder::{Listing, PhotoFile};
 pub use item::{Item, Summary};
 pub use json::Json;
-pub use library::{Config, CopiedEdits, ExportEdits, Library, Note, Opened, Outcome};
+pub use library::{Config, CopiedEdits, ExportEdits, Library, Note, Opened, Outcome, Source};
 pub use order::{Order, Taken};
 pub use selection::Selection;
 pub use sidecar::{DefaultsTable, Flag, Patch, Problem, Sidecar, Tables};
