@@ -932,7 +932,7 @@ fn render_preset_tile(
         let focus = app.presets.rename_focus.clone();
         let (field_font, field_size) = theme.serif_spec(15.0, 400.0, false);
         let (warn_font, warn_size) = theme.serif_spec(12.5, 400.0, true);
-        let typed = edited_text(&rename.field.buffer, paper.opacity(0.22), px(0.0), paper, 1.0, field_size + 1.0);
+        let typed = edited_text(&rename.field, false, paper.opacity(0.22), px(0.0), paper, 1.0, field_size + 1.0);
         let pointer = text_pointer(&rename.field, TextPlace::default(), field_font.clone(), field_size, cx, |this: &mut NegsApp| {
             this.presets.renaming.as_mut().map(|r| &mut r.field)
         });

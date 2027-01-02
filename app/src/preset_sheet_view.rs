@@ -15,7 +15,7 @@ use crate::NegsApp;
 use crate::focus::focus_box;
 use crate::theme_gpui::GpuiTheme;
 use crate::widgets::controls::{render_mixed_box, render_outlined_button, render_tick_box, render_word_button};
-use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextInputStyle, render_text_input};
+use crate::widgets::text_input::{InlineTextState, TextInputOutcome, TextInputStyle, altgr, render_text_input};
 
 /// The list's height, less in a short window.
 const LIST_HEIGHT: f32 = 318.0;
@@ -139,7 +139,7 @@ pub fn key(app: &mut NegsApp, event: &KeyDownEvent, window: &mut Window, cx: &mu
     let Some(view) = app.preset_sheet.view.as_mut() else { return true };
     let (at, keystroke) = (view.focus, &event.keystroke);
     let (key, shift) = (keystroke.key.as_str(), keystroke.modifiers.shift);
-    let command = keystroke.modifiers.platform || keystroke.modifiers.control;
+    let command = (keystroke.modifiers.platform || keystroke.modifiers.control) && !altgr(event);
     match key {
         "escape" => cancel(app, cx),
         "enter" => match at {

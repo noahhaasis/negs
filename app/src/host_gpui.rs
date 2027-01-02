@@ -26,12 +26,14 @@ thread_local! {
 pub struct HostChannels {
     pub tasks: async_channel::Receiver<ModelTask>,
     pub timers: async_channel::Receiver<Instant>,
+    pub scans: async_channel::Receiver<Box<dyn FnOnce() + Send>>,
 }
 
 /// Shared GPUI `Host` registered once at startup before `Model::launch()`.
 pub struct GpuiHost {
     task_tx: async_channel::Sender<ModelTask>,
     timer_tx: async_channel::Sender<Instant>,
+    scan_tx: async_channel::Sender<Box<dyn FnOnce() + Send>>,
     /// Physical screen pixels per photo pixel, stored as `f64::to_bits` (`0` = unknown).
     canvas_scale_bits: AtomicU64,
     /// Native owner window handle (`HWND` on Windows, `0` elsewhere).
@@ -42,13 +44,15 @@ impl GpuiHost {
     pub fn new() -> (Arc<Self>, HostChannels) {
         let (task_tx, tasks) = async_channel::unbounded();
         let (timer_tx, timers) = async_channel::unbounded();
+        let (scan_tx, scans) = async_channel::unbounded();
         let host = Arc::new(Self {
+            scan_tx,
             task_tx,
             timer_tx,
             canvas_scale_bits: AtomicU64::new(0),
             owner_hwnd: AtomicIsize::new(0),
         });
-        (host, HostChannels { tasks, timers })
+        (host, HostChannels { tasks, timers, scans })
     }
 
     /// Updates the live canvas scale (`viewport_physical / photo_dims * zoom`)
@@ -100,6 +104,10 @@ impl Host for GpuiHost {
         let due = Instant::now() + delay;
         TIMED_TASKS.with(|cell| cell.borrow_mut().push((due, task)));
         let _ = self.timer_tx.try_send(due);
+    }
+
+    fn scan_library(&self, scan: Box<dyn FnOnce() + Send>) {
+        let _ = self.scan_tx.try_send(scan);
     }
 
     fn thumbnail_filed(&self, item: negs_library::Item, key: String, bgra: Vec<u8>, width: u32, height: u32) {

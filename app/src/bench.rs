@@ -24,6 +24,11 @@
 //! numbers: long syncs and a busy idle UI thread are what made the window
 //! sluggish and the CPU busy when nothing happened.
 //!
+//! `NEGS_BENCH_TOUR=library` starts without a photograph, on the saved Library
+//! (`imports.json` in the profile): it flings the grid, then scrolls it down
+//! and back up at a steady pace, twice, and adds how many of the photographs on
+//! screen were still grey (`blank_cells_percent`).
+//!
 //! `NEGS_BENCH_TOUR=scroll` opens the grid at the photograph given and
 //! scrolls up from it and back down, slowly, fast and flung. Per phase it
 //! counts the frames with a photograph on screen that had no picture yet
@@ -107,6 +112,13 @@ enum Step {
     Theme(ThemeName),
     /// Flings the open grid for `secs`, measured as `phase`.
     GridFling(f64, &'static str),
+    /// Touchpad swipes down the open grid and back for `secs`, as `phase`:
+    /// scroll events at the touchpad's pace, and only the frames they ask for.
+    Swipes(f64, &'static str),
+    /// The open grid down for half of `secs`, then back up, as `phase`.
+    GridPass(f64, &'static str),
+    /// Until the saved Library shows.
+    WaitLibrary,
     /// Scrolls the open grid by DIP/s (up is negative) for `secs`, as `phase`.
     GridScroll(f64, f64, &'static str),
     /// No frames asked for `secs`: the UI thread's own work, as `phase`.
@@ -227,6 +239,13 @@ enum Pointer {
     /// Down with ⌥ (Alt) held.
     AltDown,
     Up,
+}
+
+/// DIP a second: a steady drag of two fingers.
+const PASS_SPEED: f64 = 1500.0;
+
+pub fn library_tour() -> bool {
+    std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "library")
 }
 
 pub struct Bench {
@@ -751,6 +770,10 @@ impl Bench {
             }
             return Some(Bench::with_steps(out, shots, steps));
         }
+        if library_tour() {
+            let steps = vec![WaitLibrary, GridFling(6.0, "library_fling"), GridPass(12.0, "library_first"), GridPass(12.0, "library_again"), Swipes(9.0, "library_swipes"), Idle(3.0, "library_idle"), Write];
+            return Some(Bench::with_steps(out, shots, steps));
+        }
         if std::env::var("NEGS_BENCH_TOUR").is_ok_and(|t| t == "guides") {
             use negs_app::compare::Layout;
             let mut steps = vec![WaitLoaded, WaitDeveloped, Hold(600)];
@@ -945,7 +968,7 @@ impl Bench {
         }
         let in_step = self.step_started.elapsed();
         let Some(step) = self.steps.get(self.at).cloned() else { return };
-        if !matches!(step, Step::Idle(..)) {
+        if !matches!(step, Step::Idle(..) | Step::Swipes(..)) {
             window.request_animation_frame();
         }
         if self.step_frames % 120 == 1 {
@@ -1112,6 +1135,56 @@ impl Bench {
                 self.theme_before.get_or_insert(app.theme.name);
                 app.theme = crate::theme_gpui::GpuiTheme::from_name(name);
                 self.next();
+            }
+            Step::WaitLibrary => {
+                if app.model.browsing_imports() && app.grid.shown && !app.grid.cells.is_empty() {
+                    self.notes.push(format!("library in {:.1} s, {} photographs", self.started.elapsed().as_secs_f64(), app.grid.cells.len()));
+                    self.next();
+                }
+            }
+            Step::Swipes(secs, phase) => {
+                if self.step_frames == 1 {
+                    self.measure(Some(phase));
+                    let started = Instant::now();
+                    let position = gpui::point(window.viewport_size().width * 0.6, window.viewport_size().height * 0.5);
+                    cx.spawn_in(window, async move |this, cx| {
+                        let mut last = 0.0;
+                        loop {
+                            cx.background_executor().timer(Duration::from_millis(8)).await;
+                            let t = started.elapsed().as_secs_f64();
+                            let y = flung(t, f64::MAX);
+                            let delta = gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px((last - y) as f32)));
+                            last = y;
+                            let sent = cx.update(|window, cx| {
+                                window.dispatch_event(gpui::PlatformInput::Scroll(gpui::ScrollEvent { position, delta, ..Default::default() }), cx);
+                            });
+                            if t >= secs || sent.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = this.update_in(cx, |app, window, _| {
+                            if let Some(bench) = app.bench.as_mut() {
+                                bench.measure(None);
+                                bench.next();
+                            }
+                            window.refresh();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            Step::GridPass(secs, phase) => {
+                if self.step_frames == 1 {
+                    self.measure(Some(phase));
+                }
+                let t = in_step.as_secs_f64();
+                let max = (app.grid.layout.height - app.grid.viewport()).max(0.0);
+                app.grid.set_scroll((PASS_SPEED * t.min(secs - t)).clamp(0.0, max));
+                grid::request_now(app);
+                if t >= secs {
+                    self.measure(None);
+                    self.next();
+                }
             }
             Step::GridFling(secs, phase) => {
                 if self.step_frames == 1 {

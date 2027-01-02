@@ -18,6 +18,7 @@ use negs_library::Item;
 use negs_library::transfer::Kind;
 
 use crate::NegsApp;
+use crate::library_view::Side;
 use crate::thumbs::Thumb;
 
 /// How far the pointer goes before a press is a drag.
@@ -95,7 +96,7 @@ pub fn moved(app: &mut NegsApp, event: &MouseMoveEvent, cx: &mut Context<NegsApp
     }
     if app.drag.drag.is_none() {
         let far = app.drag.press.as_ref().is_some_and(|p| (at.0 - p.at.0).hypot(at.1 - p.at.1) > THRESHOLD);
-        if far && app.model.prefs.folders_shown && app.grid.covers() {
+        if far && crate::library_view::side(app).is_some() && app.grid.covers() && !app.library_view.busy {
             start(app, at);
             cx.notify();
         }
@@ -134,11 +135,16 @@ fn start(app: &mut NegsApp, at: (f64, f64)) {
 fn aim(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     let Some(drag) = &app.drag.drag else { return };
     let at = drag.at;
-    let row = crate::folders::row_at(app, at.0, at.1);
-    let over = row.as_ref().map(|r| (r.section, r.path.clone()));
+    let library = crate::library_view::side(app) == Some(Side::Library);
+    let (over, failed) = if library {
+        (crate::library_view::folder_at(app, at).map(|path| (Section::Places, path)), false)
+    } else {
+        let row = crate::folders::row_at(app, at.0, at.1);
+        (row.as_ref().map(|r| (r.section, r.path.clone())), row.is_some_and(|r| r.failed))
+    };
     // The folder the grid shows takes nothing.
-    let open = app.model.browsed().map(|b| b.folder.clone()).or_else(|| app.model.shelf.library.as_ref().map(|l| l.folder().to_path_buf()));
-    let takes = row.as_ref().is_some_and(|r| !r.failed && open.as_deref().is_some_and(|o| !same_path(o, &r.path)));
+    let open = app.model.browsed().map(|b| b.folder.clone()).or_else(|| app.model.shelf.library.as_ref().and_then(|l| l.folder()).map(PathBuf::from));
+    let takes = !failed && over.as_ref().is_some_and(|(_, path)| open.as_deref().is_none_or(|o| !same_path(o, path)));
     let changed = app.drag.drag.as_ref().is_some_and(|d| d.over != over);
     if let Some(drag) = &mut app.drag.drag {
         drag.over = over.clone();
@@ -188,7 +194,11 @@ fn unfold_later(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
                 return;
             }
             let Some((section, path)) = app.drag.drag.as_ref().and_then(|d| d.over.clone()) else { return };
-            app.folders.tree.expand(section, &path);
+            if crate::library_view::side(app) == Some(Side::Library) {
+                app.library_view.unfold(&path);
+            } else {
+                app.folders.tree.expand(section, &path);
+            }
             cx.notify();
         });
     })
@@ -255,10 +265,15 @@ pub fn release(app: &mut NegsApp, cx: &mut Context<NegsApp>) {
     if let (true, Some((_, folder)), true) = (drag.takes, &drag.over, app.grid.covers())
         && !app.folders.tree.is_gone(folder)
     {
-        let kind = kind_for(&drag, folder);
-        app.folders.tree.enter(folder);
-        app.model.transfer_photos(&drag.photos, folder.clone(), kind);
-        app.after_model_update(cx);
+        if app.model.browsing_imports() {
+            // Their places in the Library change with them.
+            crate::library_view::ask_to_move(app, drag.photos.into_iter().collect(), folder.clone(), cx);
+        } else {
+            let kind = kind_for(&drag, folder);
+            app.folders.tree.enter(folder);
+            app.model.transfer_photos(&drag.photos, folder.clone(), kind);
+            app.after_model_update(cx);
+        }
     }
     cx.notify();
 }
@@ -295,7 +310,7 @@ pub fn render(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
     let words = match &drag.over {
         Some((_, folder)) if app.folders.tree.is_gone(folder) => Some(crate::folders::no_longer_there(folder)),
         Some((_, folder)) if drag.takes => {
-            let kind = kind_for(drag, folder);
+            let kind = if app.model.browsing_imports() { Kind::Move } else { kind_for(drag, folder) };
             let refused = app.model.transfer_refusal(kind);
             Some(refused.map(str::to_string).unwrap_or_else(|| label(kind, drag.photos.len(), &folder_tree::folder_name(folder), drag.with_duplicates)))
         }

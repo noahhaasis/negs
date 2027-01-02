@@ -1,6 +1,6 @@
 //! Quiet darkroom title band (`L6`–`L11`): `38 px` tall in `bg`, showing the
 //! inline menu bar off the Mac, the middle-truncated filename in Newsreader
-//! 15 pt 600, bare italic Newsreader 17 pt `Grid · Photo · Compare` view
+//! 15 pt 600, bare italic Newsreader 17 pt `Library · Photo · Compare` view
 //! switch with grease-pencil underline or Light Table highlighter, and custom
 //! vector window caption buttons off the Mac.
 
@@ -149,7 +149,7 @@ pub fn title_room(
         MENU_INSET + menu_bar_width + NAME_GAP
     };
     // With a photograph, the folders' icon stands before the name.
-    let view_switch_w = if has_photo { 196.0 + 18.0 + FOLDERS_WIDTH + FOLDERS_GAP } else { 0.0 };
+    let view_switch_w = if has_photo { 220.0 + 18.0 + FOLDERS_WIDTH + FOLDERS_GAP } else { 0.0 };
     let captions_w = captions as f32 * CAPTION_BUTTON_WIDTH;
     let right_gap = 16.0;
     (viewport_w - left_used - view_switch_w - captions_w - right_gap).max(0.0)
@@ -243,7 +243,7 @@ fn folders_button(app: &NegsApp, cx: &mut Context<NegsApp>) -> AnyElement {
     // The model's word, not the sheet's: the title bar draws before the
     // grid ends its flight.
     let in_grid = app.model.shelf.in_grid && app.model.comparison().is_none();
-    let open = in_grid && app.model.prefs.folders_shown;
+    let open = in_grid && crate::library_view::side(app) == Some(crate::library_view::Side::Folders);
     let (color, bright) = (if open { theme.paper } else { theme.dim }, theme.paper);
     let tip = match (in_grid, cfg!(target_os = "macos")) {
         (true, true) => "Folders (⇧F)",
@@ -297,13 +297,13 @@ pub fn render_titlebar(
     let active = window.is_window_active();
     let is_mac = cfg!(target_os = "macos");
     let fullscreen = window.is_fullscreen();
-    let has_photo = app.model.source.is_some();
+    let has_photo = app.model.source.is_some() || app.grid.covers();
 
     let in_grid = app.model.shelf.in_grid;
     let can_grid = app.model.shelf.library.is_some() && has_photo && !app.model.cropping();
-    let comparing = app.model.comparison().is_some();
+    let comparing = app.model.comparison().is_some() || app.library_view.loupe.comparing();
     let compare_word = (!comparing && has_photo).then(|| app.model.compare_word());
-    let can_compare = comparing || compare_word.as_ref().is_some_and(|(can, _)| *can);
+    let can_compare = comparing || (in_grid && crate::loupe::can_compare(app)) || compare_word.as_ref().is_some_and(|(can, _)| *can);
     let in_grid = in_grid && !comparing;
 
     let left_pad = if is_mac {
@@ -385,20 +385,22 @@ pub fn render_titlebar(
                 .h_full()
                 .map(drag_area),
         )
-        // Right: bare italic Newsreader `Grid · Photo · Compare` (only when a photo is open, `L10`).
+        // Right: bare italic Newsreader `Library · Photo · Compare` (only when a photo is open, `L10`).
         .when(has_photo, |d| {
-            let grid_tip = if comparing {
-                "Stop comparing and show all photographs (G)".to_string()
-            } else {
-                "All Photographs (G)".to_string()
+            let library = app.model.prefs.use_library;
+            let grid_tip = match (comparing, library) {
+                (true, true) => "Stop comparing and return to Library (G)".to_string(),
+                (true, false) => "Stop comparing and show all photographs (G)".to_string(),
+                (false, true) => "Library (G)".to_string(),
+                (false, false) => "All Photographs (G)".to_string(),
             };
             let photo_tip = if comparing {
                 "Stop comparing and edit the photograph".to_string()
             } else {
-                "Edit Photograph (E)".to_string()
+                "Edit Photograph (Enter)".to_string()
             };
             let compare_tip = if comparing {
-                "Comparing two photographs (C to leave)".to_string()
+                if app.library_view.loupe.comparing_versions() { "Comparing the RAW and its JPEG (C to leave)" } else { "Comparing two photographs (C to leave)" }.to_string()
             } else {
                 compare_word.map_or_else(String::new, |(_, tip)| tip)
             };
@@ -412,7 +414,7 @@ pub fn render_titlebar(
                     .h_full()
                     .child(view_switch_word(
                         "tb-grid",
-                        "Grid",
+                        if library { "Library" } else { "Grid" },
                         in_grid,
                         !can_grid,
                         grid_tip,
@@ -423,6 +425,9 @@ pub fn render_titlebar(
                                 crate::grid::open(this);
                                 this.after_model_update(cx);
                                 cx.notify();
+                            } else if this.library_view.loupe.shown {
+                                crate::loupe::hide(this);
+                                cx.notify();
                             } else if !this.model.shelf.in_grid {
                                 this.toggle_grid(window, cx);
                             }
@@ -432,7 +437,7 @@ pub fn render_titlebar(
                         "tb-photo",
                         "Photo",
                         !in_grid && !comparing,
-                        false,
+                        in_grid && app.model.shelf.selection.current().is_none(),
                         photo_tip,
                         theme,
                         cx.listener(|this, _, window, cx| {
@@ -454,7 +459,7 @@ pub fn render_titlebar(
                         theme,
                         cx.listener(|this, _, _window, cx| {
                             if this.model.comparison().is_none() {
-                                crate::compare_view::toggle(this);
+                                if !crate::loupe::compare(this) { crate::compare_view::toggle(this); }
                                 this.after_model_update(cx);
                                 cx.notify();
                             }

@@ -1190,6 +1190,7 @@ for line in sys.stdin:
                 app: "test".into(),
                 bin: Box::new(negs_library::FolderBin::new(dir.join("bin"))),
                 pairing: true,
+                jpeg_until_edited: true,
                 sidecars: true,
                 id_seed: Some(42),
             };
@@ -1309,6 +1310,7 @@ for line in sys.stdin:
             app: "test".into(),
             bin: Box::new(negs_library::FolderBin::new(dir.join("bin"))),
             pairing: true,
+            jpeg_until_edited: true,
             sidecars: true,
             id_seed: Some(9),
         };

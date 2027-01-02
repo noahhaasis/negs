@@ -20,6 +20,7 @@ use crate::batch::{self, Existing, Item, Journal, Options, Run, SheetMarks, Stat
 use crate::engine::{self, EngineClient, EnginePaths, ExportHandle, ExportRequest};
 use crate::state::{self, EditState};
 use crate::json as js;
+use negs_library::Version;
 
 /// What the UI thread holds of a running batch's worker.
 #[derive(Default)]
@@ -101,9 +102,36 @@ impl Model {
     }
 
     /// What Export acts on: the grid's selection, else the open photograph.
-    /// Those without a film stay out (`export_left_out`).
+    /// Those without a film stay out (`export_left_out`), unless it's their
+    /// camera JPEG that is exported.
     pub fn export_targets(&self) -> Vec<negs_library::Item> {
+        self.exportable(self.rating_targets())
+    }
+
+    /// What Open in Lightroom acts on: it always gets them developed.
+    pub fn develop_targets(&self) -> Vec<negs_library::Item> {
         self.with_film(self.rating_targets())
+    }
+
+    pub fn develop_left_out(&self) -> usize {
+        self.rating_targets().len() - self.develop_targets().len()
+    }
+
+    fn exportable(&self, mut items: Vec<negs_library::Item>) -> Vec<negs_library::Item> {
+        items.retain(|i| self.has_film(i) || self.exports_jpeg(i));
+        items
+    }
+
+    /// The version kept of `item` includes its camera JPEG.
+    fn exports_jpeg(&self, item: &negs_library::Item) -> bool {
+        self.version(item).is_some_and(Version::jpeg)
+    }
+
+    /// How many of `targets` an export develops, and how many camera JPEGs
+    /// it writes.
+    pub fn export_counts(&self, targets: &[negs_library::Item]) -> (usize, usize) {
+        let raws = targets.iter().filter(|i| self.has_film(i) && self.version(i).is_none_or(Version::raw)).count();
+        (raws, targets.iter().filter(|i| self.exports_jpeg(i)).count())
     }
 
     fn with_film(&self, mut items: Vec<negs_library::Item>) -> Vec<negs_library::Item> {
@@ -113,7 +141,7 @@ impl Model {
 
     /// How many of what Export acts on stay out, for want of a film.
     pub fn export_left_out(&self) -> usize {
-        self.rating_targets().iter().filter(|i| !self.has_film(i)).count()
+        self.rating_targets().len() - self.export_targets().len()
     }
 
     /// The same of the contact sheet.
@@ -122,12 +150,12 @@ impl Model {
     }
 
     /// Export is a single export: the edit view's photograph, or the open
-    /// one alone selected in the grid.
+    /// one alone selected in the grid, unless its camera JPEG goes too.
     pub fn exports_single(&self) -> bool {
         if self.acting_on_others() {
             return false;
         }
-        !self.shelf.in_grid || self.library_item().is_some_and(|open| self.export_targets() == [open])
+        !self.shelf.in_grid || self.library_item().is_some_and(|open| !self.exports_jpeg(&open) && self.export_targets() == [open])
     }
 
     pub fn batch_running(&self) -> bool {
@@ -169,9 +197,10 @@ impl Model {
         self.can_start_batch() && !self.sheet_targets().is_empty()
     }
 
-    /// The sheet's heading: the folder's name.
+    /// Use the selected folder's name, or the whole Library.
     pub fn sheet_heading(&self) -> String {
-        let folder = self.shelf.library.as_ref().map(|l| l.folder().to_path_buf()).unwrap_or_default();
+        let Some(library) = &self.shelf.library else { return String::new() };
+        let Some(folder) = library.single_folder() else { return "Library".into() };
         folder.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
@@ -200,15 +229,18 @@ impl Model {
         self.export_batch(targets, folder, options, None);
     }
 
-    /// Each target's edits as they are now, and the name it gets.
+    /// Each target's edits as they are now, and the name it gets. A RAW with
+    /// its camera JPEG gives the version kept, or both, one after the other.
     pub fn batch_items(&self, targets: &[negs_library::Item], options: &Options) -> Vec<Item> {
         let Some(library) = &self.shelf.library else { return vec![] };
         let open = self.library_item().filter(|_| self.source.is_some());
         let limit = self.prefs.limits_preview();
         let previous = library.state().cloned().unwrap_or_else(negs_library::EditState::empty);
+        // A sheet and Lightroom get every photograph developed.
+        let plain = options.sheet.is_none() && options.lightroom.is_none();
         let mut items: Vec<Item> = targets
             .iter()
-            .map(|target| {
+            .flat_map(|target| {
                 let raw = is_raw(&target.photo);
                 let title = library.name(target);
                 let mut item = Item {
@@ -225,6 +257,7 @@ impl Model {
                     status: Status::Waiting,
                     reason: None,
                     written: None,
+                    camera_jpeg: None,
                     marks: None,
                 };
                 let matchable =
@@ -265,7 +298,10 @@ impl Model {
                     let film = self.development_label(&item.state).0;
                     item.marks = Some(SheetMarks::of(&library.summary(target), film));
                 }
-                item
+                let jpeg = library.camera_jpeg(&target.photo).filter(|_| plain && self.exports_jpeg(target));
+                let raw = jpeg.is_none() || (self.has_film(target) && self.version(target).is_some_and(Version::raw));
+                let jpeg = jpeg.map(|jpeg| camera_item(&item, jpeg, raw, options));
+                raw.then_some(item).into_iter().chain(jpeg)
             })
             .collect();
         if options.sheet.is_some() {
@@ -287,7 +323,9 @@ impl Model {
     /// now, once the open photograph's match has settled if it is one of
     /// them. `named` names a batch of one.
     pub fn export_batch(&mut self, targets: Vec<negs_library::Item>, folder: PathBuf, options: Options, named: Option<String>) {
-        let open_is_target = self.library_item().is_some_and(|open| targets.contains(&open));
+        // Its camera JPEG alone doesn't wait for the develop.
+        let plain = options.sheet.is_none() && options.lightroom.is_none();
+        let open_is_target = self.library_item().is_some_and(|open| targets.contains(&open) && !(plain && self.version(&open) == Some(Version::Jpeg)));
         let start = move |model: &mut Model| {
             model.start_export_batch(&targets, folder, options, named);
         };
@@ -295,7 +333,10 @@ impl Model {
     }
 
     fn start_export_batch(&mut self, targets: &[negs_library::Item], folder: PathBuf, options: Options, named: Option<String>) -> bool {
-        let targets = self.with_film(targets.to_vec());
+        let developed = options.sheet.is_some() || options.lightroom.is_some();
+        // An edit just made decides the version.
+        self.library_save();
+        let targets = if developed { self.with_film(targets.to_vec()) } else { self.exportable(targets.to_vec()) };
         if !self.can_start_batch() || targets.is_empty() {
             return false;
         }
@@ -304,7 +345,7 @@ impl Model {
             item.file_name = named;
         }
         // Replacing a photograph's own file is refused, as for a single export.
-        if options.existing == Existing::Replace && items.iter().any(|i| crate::platform::same_file(&folder.join(&i.file_name), &i.photo)) {
+        if options.existing == Existing::Replace && items.iter().any(|i| i.is_own_file(&folder.join(&i.file_name))) {
             self.error = Some("Choose a different folder or file name to preserve the original photographs.".into());
             self.mark(dirty::ERROR);
             return false;
@@ -499,6 +540,29 @@ impl Model {
     }
 }
 
+/// The camera's JPEG of `raw`, exported beside it (`both`) or instead.
+fn camera_item(raw: &Item, jpeg: &std::path::Path, both: bool, options: &Options) -> Item {
+    let name = batch::batch_name(&raw.photo, &raw.title);
+    let title = jpeg.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() + raw.title.strip_prefix(&super::file_name(&raw.photo)).unwrap_or_default();
+    let mut file_name = options.file_name(&name, batch::CAMERA);
+    // A name without `{film}` says nothing of which is which.
+    if both && file_name == options.file_name(&name, &raw.state.film) {
+        file_name = options.file_name(&format!("{name}_{}", batch::CAMERA), batch::CAMERA);
+    }
+    Item {
+        title,
+        file_name,
+        camera_jpeg: Some(jpeg.to_path_buf()),
+        needs_match: false,
+        stores_match: false,
+        size: None,
+        look: None,
+        status: Status::Waiting,
+        reason: None,
+        ..raw.clone()
+    }
+}
+
 /// Stores a batch photograph's solved match with its edits, if they're
 /// still the ones it was solved for (`store_solved_match`).
 fn store_match(model: &mut Model, item: &Item) {
@@ -673,7 +737,7 @@ fn export_item(
         let name = folder.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         return failed(item, format!("The folder “{name}” is missing."));
     }
-    if !item.photo.exists() {
+    if !item.source().exists() {
         return failed(item, "The photograph is missing.".into());
     }
     let mut name = item.file_name.clone();
@@ -690,8 +754,14 @@ fn export_item(
         }
     }
     let destination = folder.join(&name);
-    if crate::platform::same_file(&destination, &item.photo) {
+    if item.is_own_file(&destination) {
         return failed(item, "It would replace the photograph’s own file.".into());
+    }
+    if let Some(jpeg) = &item.camera_jpeg {
+        return match crate::camera_jpeg::export(jpeg, &destination, options, item.state.orientation(), item.rating) {
+            Ok(()) => Item { status: Status::Done, written: Some(destination), reason: None, ..item },
+            Err(error) => failed(item, format!("{error:#}")),
+        };
     }
     let mut state = item.state.clone();
     if let state::Development::External(dev) = state.development() {

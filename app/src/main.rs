@@ -26,6 +26,9 @@ mod guides;
 mod host_gpui;
 mod inspector;
 mod library_menu;
+mod library_view;
+mod loupe;
+mod import_card;
 #[cfg(target_os = "macos")]
 mod mac_defaults;
 mod marks_gpui;
@@ -80,7 +83,7 @@ use negs_app::model::{LibraryKey, Model, Pane};
 use negs_app::platform;
 use negs_app::session::{Preferences, SessionStore};
 use negs_app::theme::ThemeName;
-use negs_library::Flag;
+use negs_library::{Flag, Version};
 
 use crate::canvas::{CanvasState, render_canvas};
 use crate::color_display::active_display_profile;
@@ -137,9 +140,13 @@ actions!(
         TrashRejected,
         ToggleAdvance,
         ClearFilter,
+        OrderByFolder,
         OrderByName,
+        OrderByNameReversed,
         OrderOldestFirst,
         OrderNewestFirst,
+        OrderHighestRated,
+        OrderLowestRated,
         RaiseRating,
         LowerRating,
         OpenInLightroom,
@@ -185,6 +192,10 @@ actions!(
         FlagPick,
         FlagReject,
         FlagUnflag,
+        ToggleVersion,
+        KeepRaw,
+        KeepJpeg,
+        KeepBoth,
         CycleTheme,
         ToggleInspector,
         ShowAdjustments,
@@ -198,6 +209,7 @@ actions!(
         ToggleCrop,
         RotatePhoto,
         RotateCounterclockwise,
+        FindPhotos,
         FlipPhoto,
         ToggleImageOnly,
         ToggleCompare,
@@ -316,6 +328,7 @@ pub struct NegsApp {
     pub thumbs: Thumbs,
     pub strip: StripState,
     pub grid: GridState,
+    library_view: library_view::LibraryView,
     pub folders: folders::FoldersState,
     pub drag: drag::DragState,
     pub sprites: MarkSprites,
@@ -342,6 +355,7 @@ pub struct NegsApp {
     /// The Lightroom kinds File lists.
     menu_lightroom: Vec<negs_app::lightroom::Kind>,
     menu_recent: Vec<PathBuf>,
+    menu_library: bool,
     pub settings_window: Option<gpui::WindowHandle<settings_window::SettingsView>>,
     /// The library's context or filter menu, when open.
     pub menu: Option<MenuState>,
@@ -419,19 +433,27 @@ impl NegsApp {
         model.set_preview_color(display_profile.transform.clone());
         model.launch();
 
+        let library_view = library_view::LibraryView::new(cli_path.is_none(), &model.prefs, cx.focus_handle());
         if let Some(path) = cli_path {
             if path.is_dir() {
                 model.open_folder(&path);
             } else {
                 model.open(&path);
             }
-        } else {
+        } else if library_view.resume.is_none() {
             model.expect_restoration();
             std::thread::spawn(move || {
                 let loaded = SessionStore::default().load();
                 host::post(move |m| m.restoration_loaded(loaded));
             });
         }
+
+        // Focus changes and the folder watcher share a single reader.
+        cx.background_executor().spawn(async move {
+            while let Ok(scan) = channels.scans.recv().await {
+                scan();
+            }
+        }).detach();
 
         // Spawn foreground task draining `Host::post` model callbacks.
         let task_rx = channels.tasks;
@@ -501,6 +523,7 @@ impl NegsApp {
             if !window.is_window_active() && this.close_menu() {
                 cx.notify();
             }
+            menu_bar::window_changed(this, window.is_window_active());
             // A key let go in another window never comes back: held keys end.
             if !window.is_window_active() {
                 if this.original_key.take().is_some() {
@@ -517,7 +540,7 @@ impl NegsApp {
             if window.is_window_active() {
                 this.recheck_display_profile(window, cx);
             }
-            if window.is_window_active() && this.model.first_render_shown {
+            if window.is_window_active() && (this.model.first_render_shown || this.grid.covers()) {
                 folders::refresh(this);
                 this.model.library_refresh();
                 if this.model.lightroom_detected() {
@@ -550,6 +573,7 @@ impl NegsApp {
             thumbs,
             strip: StripState::default(),
             grid: GridState::default(),
+            library_view,
             folders: folders::FoldersState::new(cx),
             drag: Default::default(),
             sprites: MarkSprites::default(),
@@ -568,6 +592,7 @@ impl NegsApp {
             resume_offer: false,
             menu_lightroom: Vec::new(),
             menu_recent: Vec::new(),
+            menu_library: true,
             menu: None,
             alerts: alert::Alerts::default(),
             welcome: None,
@@ -690,13 +715,16 @@ impl NegsApp {
     }
 
     pub fn after_model_update(&mut self, cx: &mut Context<Self>) {
+        library_view::sync(self, cx);
         self.model.ensure_edge_mask();
         self.keep_ticking(cx);
         // File's Lightroom items follow what's installed.
         // File's Lightroom items and Open Recent follow the model.
         let kinds = self.model.lightroom_kinds();
-        if kinds != self.menu_lightroom || self.model.prefs.recent_files != self.menu_recent {
-            cx.set_menus(menus(&kinds, &self.model.prefs.recent_files));
+        let library = self.model.prefs.use_library;
+        if kinds != self.menu_lightroom || self.model.prefs.recent_files != self.menu_recent || library != self.menu_library {
+            cx.set_menus(menus(&kinds, &self.model.prefs.recent_files, library));
+            self.menu_library = library;
             self.menu_lightroom = kinds;
             self.menu_recent = self.model.prefs.recent_files.clone();
         }
@@ -775,10 +803,11 @@ impl NegsApp {
             .detach();
         }
         // A downloaded update waits for an export or a save.
-        updates::set_busy(self.model.exporting || self.model.saving || self.model.batch_running());
+        updates::set_busy(self.app_data_busy());
 
         // Thumbnails that arrived; the strip and grid follow the model.
-        let folder = self.model.source.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        // No single-folder guard on thumbnail arrivals in a multi-folder library.
+        let folder = self.model.shelf.library.as_ref().and_then(|l| l.folder()).map(std::path::Path::to_path_buf);
         self.thumbs.set_folder(folder);
         let arrived = self.thumbs.drain();
         let dirty_bits = self.model.dirty;
@@ -789,6 +818,7 @@ impl NegsApp {
             self.thumbs.reset_pump();
         }
         let covered = self.grid.covers();
+        loupe::sync(self, cx);
         let strip_active = strip::shown(self) && !covered;
         let strip_needs_list = strip_active && (self.strip.list_dirty || self.strip.needs_scan(&self.model));
         let strip_needs_layout = strip_active && self.strip.ratio_synced != self.thumbs.ratio_revision;
@@ -1205,6 +1235,7 @@ impl NegsApp {
             return;
         }
         self.shut_down = true;
+        self.library_view.settle();
         // Quitting with the welcome card open: it was seen.
         welcome::close_on_quit(self);
         // The tray's trial put back, and the edits written before the session.
@@ -1215,12 +1246,13 @@ impl NegsApp {
         if let Some(session) = self.model.session() {
             let _ = SessionStore::default().save(&session);
         }
+        library_view::remember(self);
         if let Some((bounds, scale)) = self.window_place {
             let (window, pixels) = place::to_prefs(bounds, scale);
             self.model.prefs.window = Some(window);
             self.model.prefs.window_pixels = Some(pixels);
-            self.model.prefs.save();
         }
+        self.model.prefs.save();
         updates::stop();
         self.thumbs.shutdown();
         self.model.shutdown();
@@ -1228,7 +1260,7 @@ impl NegsApp {
 
     /// Settings › App data waits while a save, an export or a batch runs.
     pub fn app_data_busy(&self) -> bool {
-        self.model.saving || self.model.exporting || self.model.batch_running()
+        self.model.saving || self.model.exporting || self.model.batch_running() || self.library_view.busy
     }
 
     /// Remove All App Data and Quit… (`removeAllAppData`): asks, stops
@@ -1341,6 +1373,12 @@ impl NegsApp {
     }
 
     /// A rating or flag key: the photograph, or the grid's selection.
+    fn keep_version(&mut self, version: Version, cx: &mut Context<Self>) {
+        self.model.set_version(version);
+        self.after_model_update(cx);
+        cx.notify();
+    }
+
     fn library_key(&mut self, key: LibraryKey, cx: &mut Context<Self>) {
         self.model.library_key(key);
         self.after_model_update(cx);
@@ -1351,7 +1389,7 @@ impl NegsApp {
     /// →, Delete. Not while typing in a field.
     fn root_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let typing = window.context_stack().iter().any(|c| c.contains("TextInput"));
-        if typing {
+        if typing || self.library_view.card.is_some() {
             return false;
         }
         // The export card is modal: Esc and Return are its, the rest wait.
@@ -1470,6 +1508,20 @@ impl NegsApp {
             }
             return true;
         }
+        if plain && self.grid.covers() && loupe::key(self, event, window) {
+            self.after_model_update(cx);
+            cx.notify();
+            return true;
+        }
+        if self.grid.covers() && self.model.browsing_imports() && event.keystroke.key == "f2" {
+            import_card::rename(self, cx);
+            return true;
+        }
+        if self.grid.covers() && self.model.browsing_imports() && event.keystroke.modifiers.shift
+            && matches!(event.keystroke.key.as_str(), "backspace" | "delete") {
+            library_view::remove(self, library_view::selected_paths(self), cx);
+            return true;
+        }
         if grid::key_down(self, event) {
             self.after_model_update(cx);
             cx.notify();
@@ -1518,6 +1570,7 @@ impl NegsApp {
             self.dodge_burn.value_field(),
             Some(&mut self.tray.search),
             Some(&mut self.lens_view.search),
+            self.library_view.search.as_mut(),
         ]
         .into_iter()
         .flatten()
@@ -1548,6 +1601,9 @@ impl NegsApp {
             }
             if self.lens_view.is_search_focused(window) {
                 lens_view::search_changed(self, window, cx);
+            }
+            if self.library_view.search.as_ref().is_some_and(|f| f.is_focused(window)) {
+                library_view::searched(self, cx);
             }
         }
         true
@@ -1600,9 +1656,16 @@ impl gpui::Render for NegsApp {
         let titlebar_el = render_titlebar(self, window, cx).into_any_element();
         // The grid first: a flight that ends shows the photograph view again.
         let grid_el = grid::render_grid(self, window, cx);
+        loupe::fit(self, window, cx);
+        let loupe_el = loupe::render(self, window, cx);
+        let library_el = library_view::home(self, window, cx);
+        let ratings_el = library_view::rating_bar(self, cx);
+        let filter_el = library_view::filter_bar(self, window, cx);
+        let import_el = import_card::render(self, window, cx);
         // Under the open grid the photograph view isn't drawn (its size is
         // kept, so the strip under it stays laid out for the fold).
         let covered = self.grid.covers();
+        let home = library_view::at_home(self);
         self.canvas.hide_photo = self.grid.flight.as_ref().is_some_and(|f| f.canvas_flyer.is_some());
         compare_view::sync(self);
         let canvas_el = if covered {
@@ -1615,7 +1678,9 @@ impl gpui::Render for NegsApp {
         // The rail's tabs, before the panel beside them: Tab starts there.
         let rail_el = ((self.model.inspector_visible || self.model.cropping()) && !image_only)
             .then(|| rail::render(self, !covered && !self.model.cropping(), window, cx));
-        let inspector_el = if covered && self.model.inspector_visible {
+        let inspector_el = if home {
+            None
+        } else if covered && self.model.inspector_visible {
             Some(div().w(px(self.inspector_width)).h_full().flex_shrink_0().bg(self.theme.panel).border_t_1().border_l_1().border_color(self.theme.line).into_any_element())
         } else if self.model.cropping() {
             crop_view::render_panel(self, window, cx)
@@ -1648,7 +1713,7 @@ impl gpui::Render for NegsApp {
         // The film or paper list, over the canvas column beside its card.
         let list_el = if image_only { None } else { render_stock_list(self, window, cx) };
         let lens_list_el = if image_only { None } else { lens_view::render_lens_list(self, window, cx) };
-        let show_status = !image_only;
+        let show_status = !image_only && !home;
         let status_el = if show_status { render_status_bar(self, cx) } else { None };
         let strip_leader_el = strip::render_strip_leader(self, cx);
         let sample_card_el = if show_status { sampler_view::render_card(self, cx) } else { None };
@@ -1664,7 +1729,7 @@ impl gpui::Render for NegsApp {
         div()
             .id("negs-app-root")
             .track_focus(&self.focus_handle)
-            .key_context(if self.export_card.is_some() || self.alerts.showing() || self.menu.is_some() || welcome::showing(self) || self.model.preset_sheet.is_some() {
+            .key_context(if self.library_view.card.is_some() || self.export_card.is_some() || self.alerts.showing() || self.menu.is_some() || welcome::showing(self) || self.model.preset_sheet.is_some() {
                 "NegsApp Modal"
             } else if self.menu_bar.is_some() {
                 "NegsApp MenuBar"
@@ -1694,6 +1759,10 @@ impl gpui::Render for NegsApp {
                     cx.stop_propagation();
                     return;
                 }
+                if import_card::key(this, event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if menu_bar::key(this, event, window, cx) {
                     cx.stop_propagation();
                 }
@@ -1720,6 +1789,8 @@ impl gpui::Render for NegsApp {
             // Any press hides the focus box; a control that had the keys gives them back.
             .capture_any_mouse_down(cx.listener(|this, _event: &gpui::MouseDownEvent, window, cx| {
                 let root = this.focus_handle.clone();
+                // Alt held for a click isn't for the menu bar.
+                this.alt.armed = false;
                 this.inspector.focus.mouse_down(&root, window, cx);
                 welcome::mouse_down(this, window, cx);
             }))
@@ -1871,7 +1942,11 @@ impl gpui::Render for NegsApp {
                 this.after_model_update(cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &FindPhotos, window, cx| library_view::find(this, window, cx)))
             .on_action(cx.listener(|this, _: &RotatePhoto, _window, cx| {
+                if this.grid.covers() {
+                    return grid::rotate(this, true, cx);
+                }
                 // As on the Mac: rotating starts cropping, where the turn is kept or undone.
                 if this.model.image.is_some() {
                     if !this.model.cropping() {
@@ -1883,6 +1958,9 @@ impl gpui::Render for NegsApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &RotateCounterclockwise, _window, cx| {
+                if this.grid.covers() {
+                    return grid::rotate(this, false, cx);
+                }
                 if this.model.image.is_some() {
                     if !this.model.cropping() {
                         this.model.begin_crop();
@@ -1920,7 +1998,9 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &ThemePlain, _window, cx| this.set_theme(ThemeName::Plain, cx)))
             .on_action(cx.listener(|this, _: &ThemePlainDark, _window, cx| this.set_theme(ThemeName::PlainDark, cx)))
             .on_action(cx.listener(|this, _: &ToggleCompare, _window, cx| {
-                compare_view::toggle(this);
+                if !loupe::compare(this) {
+                    compare_view::toggle(this);
+                }
                 this.after_model_update(cx);
                 cx.notify();
             }))
@@ -1965,6 +2045,9 @@ impl gpui::Render for NegsApp {
             }))
             .on_action(cx.listener(|this, _: &UndoAction, _window, cx| {
                 this.close_menu();
+                if this.model.undo_title().is_none() && library_view::undo_files(this, cx) {
+                    return;
+                }
                 this.model.perform_undo();
                 this.after_model_update(cx);
                 cx.notify();
@@ -1983,8 +2066,13 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &ToggleSample, _window, cx| {
                 sampler_view::toggle(this, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleZoomFit, _window, cx| {
-                this.toggle_zoom_fit(None, cx);
+            .on_action(cx.listener(|this, _: &ToggleZoomFit, window, cx| {
+                if this.library_view.loupe.shown && this.grid.covers() {
+                    loupe::zoom(this, window.mouse_position(), window.scale_factor());
+                    cx.notify();
+                } else {
+                    this.toggle_zoom_fit(None, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, _window, cx| {
                 if this.grid.covers() {
@@ -2040,6 +2128,14 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &FlagUnflag, _window, cx| {
                 this.library_key(LibraryKey::Unflag, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleVersion, _window, cx| {
+                this.model.toggle_version();
+                this.after_model_update(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &KeepRaw, _window, cx| this.keep_version(Version::Raw, cx)))
+            .on_action(cx.listener(|this, _: &KeepJpeg, _window, cx| this.keep_version(Version::Jpeg, cx)))
+            .on_action(cx.listener(|this, _: &KeepBoth, _window, cx| this.keep_version(Version::Both, cx)))
             .on_action(cx.listener(|this, _: &CycleTheme, _window, cx| {
                 this.cycle_theme(cx);
             }))
@@ -2064,7 +2160,12 @@ impl gpui::Render for NegsApp {
                 this.retouch_tool(negs_app::model::retouch::RetouchTab::DodgeBurn, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleGrid, window, cx| {
-                this.toggle_grid(window, cx);
+                if this.library_view.loupe.shown {
+                    loupe::hide(this);
+                    cx.notify();
+                } else if !this.grid.shown {
+                    this.toggle_grid(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleFolders, window, cx| {
                 folders::toggle(this, window, cx);
@@ -2133,6 +2234,18 @@ impl gpui::Render for NegsApp {
             }))
             .on_action(cx.listener(|this, _: &ClearFilter, window, cx| {
                 this.run_command(library_menu::Command::ClearFilter, None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderByFolder, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::Folder), None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderByNameReversed, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::NameReversed), None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderHighestRated, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::HighestRated), None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OrderLowestRated, window, cx| {
+                this.run_command(library_menu::Command::Order(negs_library::Order::LowestRated), None, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OrderByName, window, cx| {
                 this.run_command(library_menu::Command::Order(negs_library::Order::Name), None, window, cx);
@@ -2240,6 +2353,7 @@ impl gpui::Render for NegsApp {
                     .min_h_0()
                     .flex()
                     .flex_row()
+                    .when(home, |d| d.pl(px(library_view::width(self, viewport_w as f64) as f32)))
                     .child(
                         div()
                             .relative()
@@ -2304,6 +2418,11 @@ impl gpui::Render for NegsApp {
                     }),
             )
             .when_some(grid_el, |el, grid| el.child(grid))
+            .children(loupe_el)
+            .children(library_el)
+            .children(ratings_el)
+            .children(filter_el)
+            .children(import_el)
             .when_some(menu_el, |el, menu| el.child(menu))
             .when_some(drag_el, |el, drag| el.child(drag))
             .when_some(menu_scrim, |el, scrim| el.child(scrim))
@@ -2411,8 +2530,10 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("p", FlagPick, non_text),
         KeyBinding::new("x", FlagReject, non_text),
         KeyBinding::new("u", FlagUnflag, non_text),
+        KeyBinding::new("j", ToggleVersion, non_text),
         KeyBinding::new(keys(format!("{modifier}-k")), ToggleCrop, non_modal),
         KeyBinding::new(keys(format!("{modifier}-r")), RotatePhoto, non_modal),
+        KeyBinding::new(keys(format!("{modifier}-f")), FindPhotos, non_modal),
         KeyBinding::new("f", ToggleImageOnly, non_text),
         KeyBinding::new("c", ToggleCompare, non_text),
         KeyBinding::new(keys(format!("{modifier}-1")), ZoomActual, non_modal),
@@ -2462,12 +2583,12 @@ fn bind_shortcuts(cx: &mut App) {
 }
 
 fn install_menus(cx: &mut App) {
-    cx.set_menus(menus(&[], &[]));
+    cx.set_menus(menus(&[], &[], true));
 }
 
 /// The menus: the Mac's menu bar, and the in-window menu bar elsewhere
 /// (`menu_bar.rs`), in the Windows app's order (`build_menu`).
-fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Menu> {
+fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf], library: bool) -> Vec<Menu> {
     let mac = cfg!(target_os = "macos");
     let trash = if mac { "Move to Trash…" } else if cfg!(target_os = "windows") { "&Move to Recycle Bin…" } else { "&Move to Trash…" };
     let recent_actions: [Box<dyn gpui::Action>; 10] = [Box::new(Recent0), Box::new(Recent1), Box::new(Recent2), Box::new(Recent3), Box::new(Recent4), Box::new(Recent5), Box::new(Recent6), Box::new(Recent7), Box::new(Recent8), Box::new(Recent9)];
@@ -2536,6 +2657,8 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::action("Delete", EditDelete),
             MenuItem::os_action("Select All", EditSelectAll, gpui::OsAction::SelectAll),
             MenuItem::action("Deselect All", DeselectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find", FindPhotos),
         ]
     } else {
         vec![
@@ -2548,6 +2671,8 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::action("De&lete", EditDelete),
             MenuItem::separator(),
             MenuItem::action("Select &All", EditSelectAll),
+            MenuItem::separator(),
+            MenuItem::action("&Find", FindPhotos),
         ]
     };
     out.push(Menu { name: "&Edit".into(), disabled: false, items: edit_items });
@@ -2577,6 +2702,17 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
                 name: "&Flag".into(),
                 disabled: false,
                 items: vec![MenuItem::action("&Pick", FlagPick), MenuItem::action("&Reject", FlagReject), MenuItem::action("&Unflagged", FlagUnflag)],
+            }),
+            MenuItem::submenu(Menu {
+                name: "RAW + &JPEG".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("&RAW", KeepRaw),
+                    MenuItem::action("&Camera JPEG", KeepJpeg),
+                    MenuItem::action("&Both", KeepBoth),
+                    MenuItem::separator(),
+                    MenuItem::action("&Switch RAW and JPEG", ToggleVersion),
+                ],
             }),
             MenuItem::separator(),
             MenuItem::action("&Copy Edits", CopyEdits),
@@ -2608,14 +2744,18 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf]) -> Vec<Men
             MenuItem::action("I&nspector", ToggleInspector),
             MenuItem::action("&Image Only", ToggleImageOnly),
             MenuItem::action("F&ull Screen", ToggleFullScreen),
-            MenuItem::action("&Grid", ToggleGrid),
+            MenuItem::action(if library { "&Library" } else { "&Grid" }, ToggleGrid),
             MenuItem::submenu(Menu {
                 name: "Sort &By".into(),
                 disabled: false,
                 items: vec![
+                    MenuItem::action("&Folder", OrderByFolder),
                     MenuItem::action("&Name", OrderByName),
+                    MenuItem::action("Name, &Z to A", OrderByNameReversed),
                     MenuItem::action("Date Taken, &Oldest First", OrderOldestFirst),
                     MenuItem::action("Date Taken, Ne&west First", OrderNewestFirst),
+                    MenuItem::action("&Highest Rated First", OrderHighestRated),
+                    MenuItem::action("&Lowest Rated First", OrderLowestRated),
                 ],
             }),
             MenuItem::action("C&ompare", ToggleCompare),

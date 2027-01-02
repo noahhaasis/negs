@@ -178,6 +178,12 @@ given to the app, where a view under it (the menu words, a caption button)
 would take it and the window wouldn't resize. 0.3.0 hit-tests that strip
 before the title bar's areas, but still offers the app the press.
 
+`gpui_platform_macos/src/window.rs` and `gpui_platform_apple/src/metal_renderer.rs`:
+a display tick is skipped while three frames wait to be shown. The display link
+can tick at 120 Hz on a ProMotion display that Low Power Mode holds at 60; each
+tick then waited for a drawable on the main thread, and a trackpad's events
+came late and all at once.
+
 Dropped with 0.3.0, which does the same itself: the Windows top-edge hit-test
 order, a title bar press counting as the app's only when propagation stops,
 and `DispatchEventResult` being public. Also dropped: the `xattr` patch

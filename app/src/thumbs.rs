@@ -31,9 +31,10 @@
 //!   closed, the display changed) the image is queued and released from
 //!   GPUI's sprite atlas with `window.drop_image` before the next paint.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -46,7 +47,7 @@ use negs_app::model::{Model, dirty};
 use negs_app::sheet_rules::{self as rules, Lru, ThumbSize};
 use negs_app::thumbnail::Small;
 use negs_app::{json as js, state};
-use negs_library::Item;
+use negs_library::{Item, Version};
 use serde_json::{Value, json};
 
 use crate::color_display::bgra_to_render_image;
@@ -62,9 +63,20 @@ pub struct Thumb {
     pub stale: bool,
     /// Its image is another's (the canvas's): not released when it goes.
     borrowed: bool,
+    /// The graphics card has it: drawing it again costs nothing.
+    sent: AtomicBool,
 }
 
 impl Thumb {
+    pub fn sent(&self) -> bool {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// It's being drawn, which hands it over.
+    pub fn mark_sent(&self) {
+        self.sent.store(true, Ordering::Relaxed);
+    }
+
     pub fn image(&self) -> &Arc<RenderImage> {
         self.image.as_ref().expect("a thumb keeps its image until dropped")
     }
@@ -82,7 +94,7 @@ impl Thumb {
     /// An image made elsewhere (the canvas's), to fly as a thumbnail. Its
     /// owner releases it: this one doesn't queue it on drop.
     pub fn wrap(image: Arc<RenderImage>, width: u32, height: u32) -> Thumb {
-        Thumb { image: Some(image), width, height, stale: false, borrowed: true }
+        Thumb { image: Some(image), width, height, stale: false, borrowed: true, sent: AtomicBool::new(true) }
     }
 }
 
@@ -90,7 +102,7 @@ impl Thumb {
 impl Thumb {
     /// A black thumbnail of `w` × `h`.
     pub fn blank_for_tests(w: u32, h: u32) -> Thumb {
-        Thumb { image: Some(crate::color_display::bgra_to_render_image(vec![0; (w * h * 4) as usize], w, h)), width: w, height: h, stale: false, borrowed: false }
+        Thumb { image: Some(crate::color_display::bgra_to_render_image(vec![0; (w * h * 4) as usize], w, h)), width: w, height: h, stale: false, borrowed: false, sent: AtomicBool::new(false) }
     }
 }
 
@@ -211,20 +223,52 @@ pub fn manage(bgra: &mut [u8], cm: Option<&icc::Transform>) {
 }
 
 /// sRGB BGRA8 → a display-managed `Thumb` for the display of `epoch`.
-fn make_thumb(mut bgra: Vec<u8>, width: u32, height: u32, stale: bool, cm: Option<&icc::Transform>) -> Option<Arc<Thumb>> {
+pub(crate) fn make_thumb(mut bgra: Vec<u8>, width: u32, height: u32, stale: bool, cm: Option<&icc::Transform>) -> Option<Arc<Thumb>> {
     if width == 0 || height == 0 || bgra.len() != width as usize * height as usize * 4 {
         return None;
     }
     manage(&mut bgra, cm);
     let image = bgra_to_render_image(bgra, width, height);
-    Some(Arc::new(Thumb { image: Some(image), width, height, stale, borrowed: false }))
+    Some(Arc::new(Thumb { image: Some(image), width, height, stale, borrowed: false, sent: AtomicBool::new(false) }))
+}
+
+/// The camera's picture as its edits show it: mirrored if `flip`, then
+/// turned clockwise by quarters (`crop::Orientation`).
+pub(crate) fn turn(bgra: &[u8], width: u32, height: u32, flip: bool, turns: u8) -> (Vec<u8>, u32, u32) {
+    let (w, h) = (width as usize, height as usize);
+    let (wide, high) = if turns % 2 == 0 { (w, h) } else { (h, w) };
+    let mut out = Vec::with_capacity(bgra.len());
+    for y in 0..high {
+        for x in 0..wide {
+            let (from, row) = match turns % 4 {
+                0 => (x, y),
+                1 => (y, h - 1 - x),
+                2 => (w - 1 - x, h - 1 - y),
+                _ => (w - 1 - y, x),
+            };
+            let from = if flip { w - 1 - from } else { from };
+            let at = (row * w + from) * 4;
+            out.extend_from_slice(&bgra[at..at + 4]);
+        }
+    }
+    (out, wide as u32, high as u32)
 }
 
 // MARK: Arrivals
 
+/// A tiny picture, BGRA. Not a `Thumb` till it's drawn: hundreds on the
+/// graphics card would each hold on to the texture they share.
+struct StandIn {
+    bgra: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
 enum Arrived {
     Edited { item: Item, key: String, thumb: Arc<Thumb>, read: Option<(PathBuf, ThumbSize)>, epoch: u64 },
     Embedded { path: PathBuf, size: ThumbSize, thumb: Option<Arc<Thumb>>, epoch: u64 },
+    /// A Library photograph's stand-in (`keep_previews`).
+    StandIn { path: PathBuf, picture: StandIn },
     Headers { ratios: Vec<(PathBuf, f64)>, edited_ratios: Vec<(Item, String, f64)>, cloud_placeholders: Vec<PathBuf>, smalls: Vec<(PathBuf, Small)> },
     Small { path: PathBuf, thumb: Option<Arc<Thumb>>, epoch: u64 },
     Developed { item: Item, key: String, thumb: Option<Arc<Thumb>>, found: bool, epoch: u64 },
@@ -317,7 +361,17 @@ pub struct Want {
 
 /// The key and loose key of `item`'s developed thumbnail with its stored
 /// edits, else its unedited look (`unedited`).
+///
+/// A RAW kept as its camera's JPEG shows the camera's picture instead.
 pub fn want(model: &Model, item: &Item, unedited: Option<&str>) -> Want {
+    if model.version(item) == Some(Version::Jpeg) {
+        return Want { item: item.clone(), key: None, loose: None };
+    }
+    developed_want(model, item, unedited)
+}
+
+/// `want`, developed whichever version is kept.
+pub fn developed_want(model: &Model, item: &Item, unedited: Option<&str>) -> Want {
     let none = Want { item: item.clone(), key: None, loose: None };
     let Some(library) = &model.shelf.library else { return none };
     let Some(file) = library.file(item) else { return none };
@@ -375,6 +429,8 @@ pub fn unedited_look<'a>(model: &'a Model, photo: &Path) -> Option<&'a str> {
 
 struct Job {
     item: Item,
+    /// What its picture is read from: a RAW's camera JPEG, if it has one.
+    file: PathBuf,
     size: ThumbSize,
     /// Only the developed thumbnail on disk: the embedded one's shown.
     edited_only: bool,
@@ -386,6 +442,10 @@ struct Job {
 struct Queue {
     jobs: Mutex<Vec<Job>>,
     ready: Condvar,
+    /// Photographs whose previews are made ahead, while there are no jobs.
+    /// Locked after `jobs`.
+    /// Each with the file to read, as a `Job`.
+    ahead: Mutex<VecDeque<(PathBuf, PathBuf)>>,
 }
 
 /// A photograph whose header is to be read.
@@ -439,7 +499,7 @@ pub struct Stats {
 }
 
 pub struct Thumbs {
-    embedded: [Lru<PathBuf, Arc<Thumb>>; 3],
+    embedded: [Lru<PathBuf, Arc<Thumb>>; ThumbSize::ALL.len()],
     edited: Lru<String, Arc<Thumb>>,
     /// The cameras' small thumbnails: every RAW's as its JPEG, and those
     /// around the view decoded, or being decoded.
@@ -452,6 +512,9 @@ pub struct Thumbs {
     /// until the new key's thumbnail arrives so cropped/rotated/negative frames
     /// never flash back to the raw embedded preview or jump in width.
     last_edited: Lru<Item, Arc<Thumb>>,
+    /// What was on screen, turned with its photograph (`rotated`), until the
+    /// new key's thumbnail is developed. By that key, so undoing drops it.
+    turned: HashMap<String, Arc<Thumb>>,
     /// Each photograph's shape as its embedded preview has it.
     ratios: HashMap<PathBuf, f64>,
     /// Each photograph's shape from its header, read before its thumbnail
@@ -482,6 +545,16 @@ pub struct Thumbs {
     /// Cloud placeholders detected off the UI thread by `negs-headers`, so
     /// `pump` skips them immediately without spawning helpers or develop jobs.
     header_cloud: HashSet<PathBuf>,
+    /// The Library's, tiny, for scrolling faster than pictures are read. They
+    /// outlast a change of display: shown for a moment, their colours may be
+    /// the last one's.
+    stand_ins: Lru<PathBuf, StandIn>,
+    /// Those being drawn, and whether since `age_stand_ins`.
+    drawn_stand_ins: RefCell<HashMap<PathBuf, (Arc<Thumb>, bool)>>,
+    /// The camera JPEGs beside RAWs (`follow_jpegs`).
+    jpegs: HashMap<PathBuf, PathBuf>,
+    /// Whose previews were asked for ahead (`keep_previews`).
+    previews_asked: HashSet<PathBuf>,
     /// Remembered aspect ratios of developed thumbnails by key and by item,
     /// kept across pixel LRU evictions and display profile changes so scrolling
     /// never flips cropped/rotated/bordered photos back to their uncropped
@@ -495,6 +568,8 @@ pub struct Thumbs {
     /// developed again (`emptyThumbnailCache`).
     redo: HashSet<String>,
     helpers: Vec<Arc<EngineClient>>,
+    /// Loupe's own (`develop_large`): someone waits for what it develops.
+    large: Option<Arc<EngineClient>>,
     plugin_pool: Arc<negs_app::plugin::PluginPool>,
     plugin_idle: Arc<PluginIdle>,
     busy: usize,
@@ -526,7 +601,7 @@ impl Default for Thumbs {
             Lru::new(bytes, count)
         };
         Self {
-            embedded: [lru(ThumbSize::Strip), lru(ThumbSize::Medium), lru(ThumbSize::Large)],
+            embedded: ThumbSize::ALL.map(lru),
             edited: Lru::new(EDITED_ROOM.0, EDITED_ROOM.1),
             smalls: HashMap::new(),
             smalls_bytes: 0,
@@ -534,9 +609,14 @@ impl Default for Thumbs {
             small_asked: HashSet::new(),
             small_queue: None,
             last_edited: Lru::new(EDITED_ROOM.0, EDITED_ROOM.1),
+            turned: HashMap::new(),
             ratios: HashMap::new(),
             header_ratios: HashMap::new(),
             headers_asked: HashSet::new(),
+            jpegs: HashMap::new(),
+            previews_asked: HashSet::new(),
+            stand_ins: Lru::new(rules::STAND_INS_BYTES, usize::MAX),
+            drawn_stand_ins: RefCell::default(),
             header_passes: vec![],
             reading: HashSet::new(),
             looked_up: HashSet::new(),
@@ -553,6 +633,7 @@ impl Default for Thumbs {
             edited_headers_asked: HashSet::new(),
             redo: HashSet::new(),
             helpers: vec![],
+            large: None,
             plugin_pool: Arc::new(negs_app::plugin::PluginPool::thumbnails()),
             plugin_idle: Arc::new(PluginIdle::default()),
             busy: 0,
@@ -582,7 +663,7 @@ impl Thumbs {
     /// its new key is being filed or developed.
     fn edited_for(&self, want: &Want) -> Option<&Arc<Thumb>> {
         let key = want.key.as_ref()?;
-        self.edited.peek(key).or_else(|| self.last_edited.peek(&want.item))
+        self.edited.peek(key).or_else(|| self.turned.get(key)).or_else(|| self.last_edited.peek(&want.item))
     }
 
     fn edited_ratio_for(&self, item: &Item, key: &String) -> Option<f64> {
@@ -590,6 +671,7 @@ impl Thumbs {
             .peek(key)
             .map(|t| t.ratio())
             .or_else(|| self.edited_ratios.get(key).copied())
+            .or_else(|| self.turned.get(key).map(|t| t.ratio()))
             .or_else(|| self.last_edited.peek(item).map(|t| t.ratio()))
             .or_else(|| self.last_edited_ratios.get(item).copied())
     }
@@ -606,6 +688,7 @@ impl Thumbs {
         self.edited_ratios.insert(key.clone(), thumb_ratio);
         self.last_edited_ratios.insert(item.clone(), thumb_ratio);
         let bytes = thumb.bytes();
+        self.turned.remove(&key);
         self.edited.insert(key, thumb.clone(), bytes);
         self.last_edited.insert(item, thumb, bytes);
         old != Some(new)
@@ -616,11 +699,42 @@ impl Thumbs {
     /// else its embedded preview at this size or another, else the camera's
     /// small thumbnail.
     pub fn shown(&self, want: &Want, size: ThumbSize) -> Option<Arc<Thumb>> {
+        self.picture(want, size).or_else(|| self.stand_in(want))
+    }
+
+    /// `shown`, but no stand-in.
+    pub fn picture(&self, want: &Want, size: ThumbSize) -> Option<Arc<Thumb>> {
         if let Some(t) = self.edited_for(want) {
             return Some(t.clone());
         }
         let path = &want.item.photo;
         std::iter::once(size).chain(ThumbSize::ALL).find_map(|s| self.embedded[slot(s)].peek(path)).or_else(|| self.small.peek(path)).cloned()
+    }
+
+    /// What can be drawn of `want` at no cost while its picture waits to be
+    /// handed to the graphics card: another size already there, or its
+    /// stand-in.
+    pub fn meanwhile(&self, want: &Want) -> Option<Arc<Thumb>> {
+        let path = &want.item.photo;
+        self.embedded.iter().rev().filter_map(|lru| lru.peek(path)).find(|t| t.sent()).cloned().or_else(|| self.stand_in(want))
+    }
+
+    fn stand_in(&self, want: &Want) -> Option<Arc<Thumb>> {
+        let path = &want.item.photo;
+        let mut drawn = self.drawn_stand_ins.borrow_mut();
+        if let Some((thumb, used)) = drawn.get_mut(path) {
+            *used = true;
+            return Some(thumb.clone());
+        }
+        let picture = self.stand_ins.peek(path)?;
+        let thumb = make_thumb(picture.bgra.clone(), picture.width, picture.height, false, None)?;
+        drawn.insert(path.clone(), (thumb.clone(), true));
+        Some(thumb)
+    }
+
+    /// Lets go of the stand-ins not drawn since the last call (each frame).
+    pub fn age_stand_ins(&mut self) {
+        self.drawn_stand_ins.get_mut().retain(|_, (_, used)| std::mem::take(used));
     }
 
     /// The photograph's shape as shown: its developed thumbnail's (cropped
@@ -633,6 +747,19 @@ impl Thumbs {
         match want.key.as_ref().and_then(|k| self.edited_ratio_for(&want.item, k)) {
             Some(r) => Some(rules::kept_ratio(known, r)),
             None => known,
+        }
+    }
+
+    /// `want`'s photograph was turned a quarter: `was`, what it showed, turns
+    /// with it at once.
+    pub fn rotated(&mut self, want: &Want, was: &Thumb, clockwise: bool) {
+        let Some(key) = want.key.clone().filter(|k| !self.edited.contains(k)) else { return };
+        let Some(bgra) = was.image().as_bytes(0) else { return };
+        let (bgra, width, height) = turn(bgra, was.width, was.height, false, if clockwise { 1 } else { 3 });
+        if let Some(thumb) = make_thumb(bgra, width, height, true, None) {
+            self.turned.insert(key, thumb);
+            self.ratio_revision += 1;
+            self.revision += 1;
         }
     }
 
@@ -656,6 +783,7 @@ impl Thumbs {
         }
         self.edited.clear();
         self.last_edited.clear();
+        self.turned.clear();
         self.small.clear();
         self.small_asked.clear();
         if let Some(queue) = &self.small_queue {
@@ -683,6 +811,7 @@ impl Thumbs {
         self.filing.clear();
         self.redo = self.edited.keys().cloned().collect();
         self.pump_exhausted = None;
+        self.previews_asked.clear();
         self.request_revision += 1;
         self.revision += 1;
     }
@@ -718,6 +847,12 @@ impl Thumbs {
             self.unreadable.clear();
             self.cloud_skipped.clear();
             self.header_cloud.clear();
+            self.previews_asked.clear();
+            self.stand_ins.clear();
+            self.drawn_stand_ins.take();
+            if let Some(queue) = &self.queue {
+                queue.ahead.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
             self.ratio_revision += 1;
             self.folder_generation += 1;
         }
@@ -779,6 +914,13 @@ impl Thumbs {
                     }
                 }
                 (changed, false)
+            }
+            Arrived::StandIn { path, picture } => {
+                if self.in_folder(&path) {
+                    let bytes = picture.bgra.len();
+                    self.stand_ins.insert(path, picture, bytes);
+                }
+                (false, false)
             }
             Arrived::Edited { item, key, thumb, read, epoch } => {
                 let filed = read.is_none();
@@ -1014,9 +1156,21 @@ impl Thumbs {
         self.last_edited.set_limits(bytes, count);
     }
 
+    /// What's asked for outlives everything else in the caches.
+    fn keep(&mut self, wants: &[&Want]) {
+        // At every size: another stands in until this one's read (`shown`).
+        for lru in &mut self.embedded {
+            lru.keep(wants.iter().map(|w| &w.item.photo));
+        }
+        let keys: Vec<&String> = wants.iter().filter_map(|w| w.key.as_ref()).collect();
+        self.edited.keep(keys.into_iter());
+        self.last_edited.keep(wants.iter().map(|w| &w.item));
+    }
+
     /// Asks for `wants` at `size`, most wanted first (replacing what was
     /// asked before at this size but what's already being read).
     pub fn read(&mut self, wants: &[&Want], size: ThumbSize) {
+        self.keep(wants);
         let queue = self.queue.get_or_insert_with(start_readers).clone();
         let mut queued = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let mut kept = Vec::with_capacity(queued.len());
@@ -1067,8 +1221,49 @@ impl Thumbs {
             if let Some(key) = &want.key {
                 self.looked_up.insert(key.clone());
             }
-            queued.push(Job { item: want.item.clone(), size, edited_only, key: want.key.clone(), loose: want.loose.clone() });
+            let file = self.jpegs.get(path).unwrap_or(path).clone();
+            queued.push(Job { item: want.item.clone(), file, size, edited_only, key: want.key.clone(), loose: want.loose.clone() });
         }
+        queue.ready.notify_all();
+    }
+
+    /// A RAW with its camera JPEG shows that file, not the RAW's own preview:
+    /// the two can differ.
+    pub fn follow_jpegs<'a>(&mut self, model: &Model, photos: impl Iterator<Item = &'a PathBuf>) {
+        let Some(library) = &model.shelf.library else { return };
+        for photo in photos {
+            let jpeg = library.camera_jpeg(photo);
+            if self.jpegs.get(photo).map(PathBuf::as_path) == jpeg {
+                continue;
+            }
+            match jpeg {
+                Some(jpeg) => self.jpegs.insert(photo.clone(), jpeg.to_owned()),
+                None => self.jpegs.remove(photo),
+            };
+            for lru in &mut self.embedded {
+                lru.remove(photo);
+            }
+            self.previews_asked.remove(photo);
+        }
+    }
+
+    /// Keeps a preview of each of `photos` on disk, and a stand-in in memory,
+    /// in their order, whenever the readers have nothing else to do:
+    /// scrolling to them then reads those and not the photographs. As many
+    /// as the store holds.
+    pub fn keep_previews<'a>(&mut self, photos: impl Iterator<Item = &'a PathBuf>) {
+        let room = (rules::PREVIEWS_LIMIT / rules::PREVIEW_BYTES) as usize;
+        let new: Vec<PathBuf> = photos.take(room).filter(|p| !self.previews_asked.contains(*p)).cloned().collect();
+        if new.is_empty() {
+            return;
+        }
+        self.previews_asked.extend(new.iter().cloned());
+        let queue = self.queue.get_or_insert_with(start_readers);
+        let _jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        queue.ahead.lock().unwrap_or_else(|e| e.into_inner()).extend(new.into_iter().map(|p| {
+            let file = self.jpegs.get(&p).unwrap_or(&p).clone();
+            (p, file)
+        }));
         queue.ready.notify_all();
     }
 
@@ -1201,11 +1396,58 @@ impl Thumbs {
         }
     }
 
+    /// Develops `item` as it is now, `long_side` large, for Loupe: to be run
+    /// on a thread of its own. It files the thumbnail too. None while there's
+    /// no engine, or without a film.
+    pub fn develop_large(&mut self, model: &Model, item: &Item, long_side: u32) -> Option<impl FnOnce() -> Option<Arc<Thumb>> + Send + use<>> {
+        let paths = model.engine_paths()?.clone();
+        let want = developed_want(model, item, unedited_look(model, &item.photo));
+        if want.key.is_none() {
+            edited_store::read_stamp(paths.clone(), |model| model.dirty |= dirty::STRIP);
+        }
+        let mut job = develop_job(model, &want, want.key.clone().unwrap_or_default())?;
+        if job.external.is_none() {
+            job.command["long_side"] = json!(long_side);
+        }
+        if self.large.is_none() {
+            self.large = Some(Arc::new(EngineClient::start_ahead(paths).ok()?));
+        }
+        let engine = self.large.clone()?;
+        let (pool, idle) = (self.plugin_pool.clone(), self.plugin_idle.clone());
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1_000_000;
+        Some(move || {
+            if negs_app::platform::is_cloud_placeholder(&job.source) {
+                return None;
+            }
+            let image = develop(&engine, (&pool, &idle), &mut job, generation, long_side).ok()?;
+            let (w, h) = image.dimensions();
+            if !job.key.is_empty()
+                && !edited_store::thumbnails().contains(&job.key)
+                && let Some(jpeg) = edited_store::jpeg(image.as_raw(), w, h, rules::EDITED_LONG_SIDE)
+                && edited_store::thumbnails().save(&jpeg, &job.key, job.loose.as_deref()).is_ok()
+                && let Some((bgra, w, h)) = edited_store::decode(&jpeg)
+            {
+                filed_from_host(job.item, job.key, bgra, w, h);
+            }
+            let mut bgra = image.into_raw();
+            bgra.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            make_thumb(bgra, w, h, false, display().1.as_deref())
+        })
+    }
+
+    /// Loupe closed: its helper's memory goes.
+    pub fn end_large(&mut self) {
+        if let Some(helper) = self.large.take() {
+            helper.stop();
+        }
+    }
+
     /// Stops the developing helpers and external plugin thumbnail pool (at quit).
     pub fn shutdown(&mut self) {
         for helper in self.helpers.drain(..) {
             helper.stop();
         }
+        self.end_large();
         self.plugin_pool.stop_all();
     }
 }
@@ -1364,20 +1606,37 @@ fn run_develop(
     if negs_app::platform::is_cloud_placeholder(&job.source) {
         return deliver(Arrived::CloudSkipped { path: job.source, key: job.key });
     }
-    if let Some((plugin, crop)) = job.external {
-        plugin_idle.begin();
-        let developed = (|| -> anyhow::Result<Arc<Thumb>> {
-            let (rgba, w, h, wide) = plugin.thumbnail_with(&plugin_pool, generation, rules::EDITED_LONG_SIDE)?;
-            let image = negs_app::thumb_compose::from_preview(&rgba, w, h, wide, &crop, &job.finish, rules::EDITED_LONG_SIDE)
-                .ok_or_else(|| anyhow::anyhow!("short buffer"))?;
-            let (w, h) = image.dimensions();
-            let jpeg = edited_store::jpeg(image.as_raw(), w, h, rules::EDITED_LONG_SIDE).ok_or_else(|| anyhow::anyhow!("encode"))?;
-            let _ = store.save(&jpeg, &job.key, job.loose.as_deref());
-            let (bgra, w, h) = edited_store::decode(&jpeg).ok_or_else(|| anyhow::anyhow!("decode"))?;
-            make_thumb(bgra, w, h, false, cm.as_deref()).ok_or_else(|| anyhow::anyhow!("empty"))
-        })();
-        plugin_idle.end(&plugin_pool);
-        return finish(developed.ok(), false);
+    let developed = develop(&engine, (&plugin_pool, &plugin_idle), &mut job, generation, rules::EDITED_LONG_SIDE).and_then(|image| {
+        let (w, h) = image.dimensions();
+        let jpeg = edited_store::jpeg(image.as_raw(), w, h, rules::EDITED_LONG_SIDE).ok_or_else(|| anyhow::anyhow!("encode"))?;
+        let _ = store.save(&jpeg, &job.key, job.loose.as_deref());
+        let (bgra, w, h) = edited_store::decode(&jpeg).ok_or_else(|| anyhow::anyhow!("decode"))?;
+        make_thumb(bgra, w, h, false, cm.as_deref()).ok_or_else(|| anyhow::anyhow!("empty"))
+    });
+    negs_app::trace::event("thumbnail_developed", || match &developed {
+        Ok(t) => json!({"key": job.key, "width": t.width, "height": t.height}),
+        Err(error) => json!({"key": job.key, "error": format!("{error:#}")}),
+    });
+    match developed {
+        Ok(thumb) => finish(Some(thumb), false),
+        Err(_) => finish(None, false),
+    }
+}
+
+/// Develops `job`, solving its brightness match first if it needs one.
+fn develop(
+    engine: &EngineClient,
+    (pool, idle): (&Arc<negs_app::plugin::PluginPool>, &Arc<PluginIdle>),
+    job: &mut DevelopJob,
+    generation: u64,
+    long_side: u32,
+) -> anyhow::Result<image::RgbaImage> {
+    if let Some((plugin, crop)) = &job.external {
+        idle.begin();
+        let developed = plugin.thumbnail_with(pool, generation, long_side);
+        idle.end(pool);
+        let (rgba, w, h, wide) = developed?;
+        return negs_app::thumb_compose::from_preview(&rgba, w, h, wide, crop, &job.finish, long_side).ok_or_else(|| anyhow::anyhow!("short buffer"));
     }
     job.command["source_generation"] = json!(generation);
     // Every request names it, the decode and the solve's too.
@@ -1391,54 +1650,39 @@ fn run_develop(
         });
         rx.recv()?
     };
-    let developed = (|| -> anyhow::Result<Arc<Thumb>> {
-        if let Some(offset) = job.solve {
-            // As opening solves it: the decoded source, the camera's preview
-            // (or the file) as the reference, then the exposure.
-            let mut decode = job.command.clone();
-            decode["decode_only"] = json!(true);
-            let (decoded, preview) = std::thread::scope(|scope| {
-                let preview = job.raw.then(|| scope.spawn(|| negs_app::brightness::read_camera_preview(&job.source)));
-                let decoded = ask(decode);
-                (decoded, preview.map(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("The camera preview couldn’t be read.")))))
-            });
-            let decoded = decoded?;
-            let size = (js::number(&decoded["source_width"]) as u32, js::number(&decoded["source_height"]) as u32);
-            if let Ok(png) = negs_app::brightness::reference(&job.source, job.raw, preview, size) {
-                let reference = engine.directory().join(format!("thumbnail-reference-{generation}.png"));
-                std::fs::write(&reference, png)?;
-                let mut place = job.command.clone();
-                place["command"] = json!("place_exposure");
-                place["reference_path"] = json!(reference);
-                js::set(&mut place["params"], state::PREP_EXPOSURE, json!(0.0));
-                let placed = ask(place);
-                let _ = std::fs::remove_file(&reference);
-                if let Some(ev) = placed.ok().and_then(|r| r["exposure_ev"].as_f64()).filter(|ev| ev.is_finite()) {
-                    let (low, high) = state::PREP_EXPOSURE_RANGE;
-                    js::set(&mut job.command["params"], state::PREP_EXPOSURE, json!((ev + offset).clamp(low, high)));
-                }
+    if let Some(offset) = job.solve {
+        // As opening solves it: the decoded source, the camera's preview
+        // (or the file) as the reference, then the exposure.
+        let mut decode = job.command.clone();
+        decode["decode_only"] = json!(true);
+        let (decoded, preview) = std::thread::scope(|scope| {
+            let preview = job.raw.then(|| scope.spawn(|| negs_app::brightness::read_camera_preview(&job.source)));
+            let decoded = ask(decode);
+            (decoded, preview.map(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("The camera preview couldn’t be read.")))))
+        });
+        let decoded = decoded?;
+        let size = (js::number(&decoded["source_width"]) as u32, js::number(&decoded["source_height"]) as u32);
+        if let Ok(png) = negs_app::brightness::reference(&job.source, job.raw, preview, size) {
+            let reference = engine.directory().join(format!("thumbnail-reference-{generation}.png"));
+            std::fs::write(&reference, png)?;
+            let mut place = job.command.clone();
+            place["command"] = json!("place_exposure");
+            place["reference_path"] = json!(reference);
+            js::set(&mut place["params"], state::PREP_EXPOSURE, json!(0.0));
+            let placed = ask(place);
+            let _ = std::fs::remove_file(&reference);
+            if let Some(ev) = placed.ok().and_then(|r| r["exposure_ev"].as_f64()).filter(|ev| ev.is_finite()) {
+                let (low, high) = state::PREP_EXPOSURE_RANGE;
+                js::set(&mut job.command["params"], state::PREP_EXPOSURE, json!((ev + offset).clamp(low, high)));
             }
         }
-        let result = ask(job.command.clone());
-        let rgba = buffer.take();
-        let result = result?;
-        let (w, h) = (js::number(&result["width"]) as u32, js::number(&result["height"]) as u32);
-        let image = image::RgbaImage::from_raw(w, h, rgba?).ok_or_else(|| anyhow::anyhow!("short buffer"))?;
-        let image = negs_app::thumb_compose::finish(image, &job.finish);
-        let (w, h) = image.dimensions();
-        let jpeg = edited_store::jpeg(image.as_raw(), w, h, rules::EDITED_LONG_SIDE).ok_or_else(|| anyhow::anyhow!("encode"))?;
-        let _ = store.save(&jpeg, &job.key, job.loose.as_deref());
-        let (bgra, w, h) = edited_store::decode(&jpeg).ok_or_else(|| anyhow::anyhow!("decode"))?;
-        make_thumb(bgra, w, h, false, cm.as_deref()).ok_or_else(|| anyhow::anyhow!("empty"))
-    })();
-    negs_app::trace::event("thumbnail_developed", || match &developed {
-        Ok(t) => json!({"key": job.key, "width": t.width, "height": t.height}),
-        Err(error) => json!({"key": job.key, "error": format!("{error:#}")}),
-    });
-    match developed {
-        Ok(thumb) => finish(Some(thumb), false),
-        Err(_) => finish(None, false),
     }
+    let result = ask(job.command.clone());
+    let rgba = buffer.take();
+    let result = result?;
+    let (w, h) = (js::number(&result["width"]) as u32, js::number(&result["height"]) as u32);
+    let image = image::RgbaImage::from_raw(w, h, rgba?).ok_or_else(|| anyhow::anyhow!("short buffer"))?;
+    Ok(negs_app::thumb_compose::finish(image, &job.finish))
 }
 
 // MARK: Reading
@@ -1452,10 +1696,35 @@ fn start_readers() -> Arc<Queue> {
             loop {
                 let job = {
                     let mut jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                    while jobs.is_empty() {
+                    loop {
+                        if !jobs.is_empty() {
+                            break Ok(jobs.remove(0));
+                        }
+                        // One reader: the others stay free for what's asked.
+                        // In Low Power Mode too: once a photograph, and
+                        // scrolling reads the photographs themselves without.
+                        if n == 0
+                            && let Some(ahead) = queue.ahead.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+                        {
+                            break Err(ahead);
+                        }
                         jobs = queue.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
                     }
-                    jobs.remove(0)
+                };
+                let job = match job {
+                    Ok(job) => job,
+                    Err((path, file)) => {
+                        if !negs_app::platform::is_cloud_placeholder(&file) {
+                            edited_store::keep_preview(&file);
+                            let (_, cm) = display();
+                            let tiny = edited_store::preview(&file, rules::STAND_IN_LONG_SIDE);
+                            if let Some((mut bgra, width, height)) = tiny {
+                                manage(&mut bgra, cm.as_deref());
+                                deliver(Arrived::StandIn { path, picture: StandIn { bgra, width, height } });
+                            }
+                        }
+                        continue;
+                    }
                 };
                 deliver(read_one(job));
             }
@@ -1512,10 +1781,10 @@ fn read_one(job: Job) -> Arrived {
     if job.edited_only {
         return Arrived::Missed { path, size: job.size };
     }
-    if negs_app::platform::is_cloud_placeholder(&path) {
+    if negs_app::platform::is_cloud_placeholder(&job.file) {
         return Arrived::Embedded { path, size: job.size, thumb: None, epoch };
     }
-    let thumb = negs_app::thumbnail::read(&path, job.size.pixels()).and_then(|(bgra, w, h)| make_thumb(bgra, w, h, false, cm.as_deref()));
+    let thumb = edited_store::preview(&job.file, job.size.pixels()).and_then(|(bgra, w, h)| make_thumb(bgra, w, h, false, cm.as_deref()));
     Arrived::Embedded { path, size: job.size, thumb, epoch }
 }
 
@@ -1797,6 +2066,7 @@ mod tests {
                 app: "test".into(),
                 bin: Box::new(negs_library::FolderBin::new(self.0.join("bin"))),
                 pairing: true,
+                jpeg_until_edited: true,
                 sidecars: true,
                 id_seed: Some(7),
             };
@@ -1812,9 +2082,181 @@ mod tests {
         }
     }
 
+    /// A RAW beside a JPEG of another shape, so it shows which was read.
+    #[test]
+    fn a_pair_shows_its_jpeg_and_develops_as_large_as_loupe() {
+        let _serial = serial();
+        negs_app::host::register(Arc::new(FilingTestHost));
+        let folder = Folder::new("pair", 0);
+        let photos = folder.0.join("photos");
+        let raw = photos.join("DSC_2498.dng");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/sample/DSC_2498.dng"), &raw).unwrap();
+        image::RgbImage::from_pixel(1200, 400, image::Rgb([200, 40, 40])).save(photos.join("DSC_2498.JPG")).unwrap();
+        let mut model = folder.model();
+        let want = Want { item: Item::photo(&raw), key: None, loose: None };
+        let mut thumbs = Thumbs::default();
+        thumbs.follow_jpegs(&model, std::iter::once(&raw));
+        thumbs.read(&[&want], ThumbSize::Medium);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while thumbs.outstanding() > 0 && std::time::Instant::now() < deadline {
+            thumbs.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let shown = thumbs.shown(&want, ThumbSize::Medium).expect("read");
+        assert!(shown.width > 2 * shown.height, "{} × {}", shown.width, shown.height);
+
+        // Larger than any thumbnail of the grid's.
+        model.shelf.enabled = true;
+        model.launch();
+        if model.engine_paths().is_none() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !model.has_catalog() && std::time::Instant::now() < deadline {
+            if !negs_app::host::testing::run_posted(&mut model) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // Reading the engine's own stamp would turn the store of renders on
+        // for the tests after this one.
+        let store = edited_store::thumbnails();
+        let old_engine = store.engine();
+        store.set_engine(Some(format!("pair-test-{}", std::process::id())));
+        let key = developed_want(&model, &want.item, unedited_look(&model, &raw)).key.expect("a key");
+        let develop = thumbs.develop_large(&model, &want.item, 1600).expect("a film");
+        let large = develop().expect("developed");
+        // Its thumbnail was filed too: taken here, not by the next test.
+        thumbs.drain();
+        assert_eq!(thumbs.stats.filed, 1);
+        let _ = std::fs::remove_file(store.path(&key));
+        store.set_engine(old_engine);
+        assert_eq!(large.width.max(large.height), 1600);
+        thumbs.shutdown();
+        model.shutdown();
+        while negs_app::host::testing::run_posted(&mut model) {}
+    }
+
     /// Issue #24: every strip and grid sync asks every cell's keys. A large
     /// folder's are hashed once, and again only when what they're made of
     /// changes (here the engine), not once per sync.
+    #[test]
+    fn a_picture_turns_as_its_edits_do() {
+        // One value a pixel: 0 1 2 / 3 4 5.
+        let picture: Vec<u8> = (0..6).flat_map(|v| [v; 4]).collect();
+        let turned = |flip, turns| {
+            let (out, w, h) = turn(&picture, 3, 2, flip, turns);
+            (out.chunks(4).map(|p| p[0]).collect::<Vec<_>>(), w, h)
+        };
+        assert_eq!(turned(false, 0), (vec![0, 1, 2, 3, 4, 5], 3, 2));
+        assert_eq!(turned(false, 1), (vec![3, 0, 4, 1, 5, 2], 2, 3), "the left edge goes on top");
+        assert_eq!(turned(false, 2), (vec![5, 4, 3, 2, 1, 0], 3, 2));
+        assert_eq!(turned(false, 3), (vec![2, 5, 1, 4, 0, 3], 2, 3));
+        assert_eq!(turned(true, 0), (vec![2, 1, 0, 5, 4, 3], 3, 2));
+        // As the editor turns a point.
+        for (flip, turns) in [(false, 1), (true, 1), (true, 2), (true, 3)] {
+            let o = negs_app::crop::Orientation::new(turns, flip);
+            let (out, w, h) = turned(flip, turns as u8);
+            let p = o.shown(negs_app::crop::Point { x: 0.5 / 3., y: 0.25 });
+            assert_eq!(out[(p.y * h as f64) as usize * w as usize + (p.x * w as f64) as usize], 0, "{flip} {turns}");
+        }
+    }
+
+    /// Scrolls a Library of `count` slowly, with nothing developed: whatever
+    /// arrives, a photograph on screen that was shown stays shown.
+    fn scroll_slowly(count: usize, visible: usize, developed: bool) {
+        let wants: Vec<Want> = (0..count)
+            .map(|i| Want { item: Item::photo(format!("/roll/{i}.dng")), key: developed.then(|| format!("key {i}")), loose: None })
+            .collect();
+        // No readers: the test takes the jobs.
+        let queue = Arc::new(Queue::default());
+        let mut thumbs = Thumbs { queue: Some(queue.clone()), ..Thumbs::default() };
+        let mut seen = HashSet::new();
+        for first in (0..count - visible).chain((0..count - visible).rev()) {
+            let shown: Vec<usize> = (first..first + visible).collect();
+            let ahead = rules::prefetch_order(count, &shown, None);
+            let asked: Vec<&Want> = shown.iter().chain(&ahead).map(|&i| &wants[i]).collect();
+            thumbs.read(&asked, ThumbSize::Large);
+            let jobs = std::mem::take(&mut *queue.jobs.lock().unwrap());
+            for job in jobs {
+                let epoch = display_epoch();
+                thumbs.arrived(match job.key {
+                    Some(key) => {
+                        let thumb = Arc::new(Thumb::blank_for_tests(512, 512));
+                        Arrived::Edited { read: Some((job.item.photo.clone(), job.size)), item: job.item, key, thumb, epoch }
+                    }
+                    None => Arrived::Embedded { path: job.item.photo, size: job.size, thumb: Some(Arc::new(Thumb::blank_for_tests(768, 512))), epoch },
+                });
+                for &i in &shown {
+                    if thumbs.shown(&wants[i], ThumbSize::Large).is_some() {
+                        seen.insert(i);
+                    } else {
+                        assert!(!seen.contains(&i), "{i} went grey while on screen from {first}");
+                    }
+                }
+            }
+            seen = shown.iter().copied().filter(|&i| thumbs.shown(&wants[i], ThumbSize::Large).is_some()).collect();
+            assert_eq!(seen.len(), visible, "all read, from {first}");
+            // Settled: asking again reads nothing, or it would never stop.
+            thumbs.read(&asked, ThumbSize::Large);
+            assert!(queue.jobs.lock().unwrap().is_empty(), "read again, from {first}");
+        }
+    }
+
+    #[test]
+    fn photographs_on_screen_never_go_grey_while_scrolling() {
+        let _serial = serial();
+        scroll_slowly(150, 24, false);
+        // A large window of small pictures: more than the cache's usual share.
+        scroll_slowly(150, 110, false);
+        scroll_slowly(300, 200, true);
+    }
+
+    #[test]
+    fn a_library_has_a_stand_in_for_each_photograph() {
+        let _serial = serial();
+        let dir = std::env::temp_dir().join(format!("negs-gpui-stand-ins-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let photos: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("{i}.jpg"))).collect();
+        for photo in &photos {
+            image::RgbImage::from_pixel(900, 600, image::Rgb([90, 120, 60])).save(photo).unwrap();
+        }
+        let mut thumbs = Thumbs::default();
+        thumbs.keep_previews(photos.iter());
+        let wants: Vec<Want> = photos.iter().map(|p| Want { item: Item::photo(p), key: None, loose: None }).collect();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while wants.iter().any(|w| thumbs.shown(w, ThumbSize::Large).is_none()) && std::time::Instant::now() < deadline {
+            thumbs.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for want in &wants {
+            assert_eq!(thumbs.shown(want, ThumbSize::Large).expect("a stand-in").width, rules::STAND_IN_LONG_SIDE);
+        }
+        // The picture itself takes its place.
+        let thumb = Some(Arc::new(Thumb::blank_for_tests(768, 512)));
+        thumbs.arrived(Arrived::Embedded { path: photos[0].clone(), size: ThumbSize::Large, thumb, epoch: display_epoch() });
+        assert_eq!(thumbs.shown(&wants[0], ThumbSize::Large).unwrap().width, 768);
+        // Another folder: none of them stays.
+        thumbs.set_folder(Some(dir.join("other")));
+        assert!(thumbs.shown(&wants[1], ThumbSize::Large).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_turned_photograph_shows_turned_until_developed() {
+        let item = Item::photo("/roll/a.dng");
+        let want = |key: &str| Want { item: item.clone(), key: Some(key.into()), loose: None };
+        let mut thumbs = Thumbs::default();
+        thumbs.insert_edited(item.clone(), "old".into(), Arc::new(Thumb::blank_for_tests(30, 20)));
+        let was = thumbs.shown(&want("old"), ThumbSize::Medium).unwrap();
+        thumbs.rotated(&want("new"), &was, true);
+        assert_eq!(thumbs.shown(&want("new"), ThumbSize::Medium).unwrap().width, 20);
+        assert!(thumbs.ratio(&want("new")).unwrap() < 1.);
+        assert_eq!(thumbs.shown(&want("old"), ThumbSize::Medium).unwrap().width, 30, "undone");
+        thumbs.insert_edited(item.clone(), "new".into(), Arc::new(Thumb::blank_for_tests(40, 60)));
+        assert_eq!(thumbs.shown(&want("new"), ThumbSize::Medium).unwrap().width, 40);
+        assert!(thumbs.turned.is_empty());
+    }
+
     #[test]
     fn a_large_folders_keys_are_made_once_not_per_sync() {
         let _serial = serial();
@@ -2661,6 +3103,8 @@ mod tests {
             summary: negs_library::Summary { edited: true, ..Default::default() },
             open: false,
             pair: false,
+            version: None,
+            lone: None,
         };
 
         let mut thumbs = Thumbs::default();

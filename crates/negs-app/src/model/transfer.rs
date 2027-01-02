@@ -80,7 +80,7 @@ impl Model {
     /// A move is under way: nothing else may change the library or read the
     /// files that are leaving.
     pub fn moving(&self) -> bool {
-        self.shelf.transfers.running.as_ref().is_some_and(|r| r.kind == Kind::Move)
+        self.shelf.moving_files || self.shelf.transfers.running.as_ref().is_some_and(|r| r.kind == Kind::Move)
     }
 
     pub(super) fn leaving(&self, photo: &Path) -> bool {
@@ -97,7 +97,7 @@ impl Model {
         if self.closing || self.shelf.library.is_none() {
             return Some("No folder is open.");
         }
-        if self.shelf.transfers.running.is_some() {
+        if self.shelf.transfers.running.is_some() || self.shelf.moving_files {
             return Some("Wait for the last move or copy to finish.");
         }
         if self.cropping() {
@@ -138,7 +138,7 @@ impl Model {
             self.say_transfer("Nothing was moved: the open photograph’s edits couldn’t be saved.".into());
             return false;
         }
-        if library.folder() == destination {
+        if library.folder() == Some(&destination) {
             return false;
         }
         let wanted: HashSet<&Path> = photos.iter().map(PathBuf::as_path).collect();
@@ -269,7 +269,13 @@ impl Model {
     fn transferred(&mut self, report: Report, kind: Kind, way: Way, total: usize, destination: &str) {
         self.shelf.transfers.running = None;
         self.shelf.transfers.finished += 1;
-        self.library_refresh();
+        if kind == Kind::Move
+            && let Err(e) = crate::imports::Imports::moved(report.arrived.iter().flat_map(|a| &a.files))
+        {
+            self.error = Some(format!("Could not save Library membership. {e}"));
+            self.mark(dirty::ERROR);
+        }
+        self.refresh_now();
         // Everything left and some stayed behind after all.
         if self.source.is_none()
             && let Some(first) = self.shown_items().into_iter().next()

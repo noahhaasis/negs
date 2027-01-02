@@ -22,6 +22,7 @@ use negs_app::sheet_rules as rules;
 use negs_library::folder::Contents;
 
 use crate::NegsApp;
+use crate::library_view::Side;
 use crate::library_menu::MenuState;
 use crate::marks_gpui::{paint_highlighter, paint_pencil};
 
@@ -140,7 +141,7 @@ fn pairing(app: &NegsApp) -> bool {
 
 /// The panel is on screen, so it may read.
 fn showing(app: &NegsApp) -> bool {
-    app.grid.shown && app.model.shelf.in_grid && app.model.prefs.folders_shown
+    app.grid.shown && app.model.shelf.in_grid && crate::library_view::side(app) == Some(Side::Folders)
 }
 
 /// Reads `path` on a thread of its own: a drive that hangs holds only that.
@@ -252,7 +253,7 @@ pub fn open(app: &mut NegsApp, section: Section, path: PathBuf, cx: &mut Context
         say(app, no_longer_there(&path), cx);
     }
     // The folder behind the grid, with photographs: they come back as they are.
-    if !app.folders.tree.is_gone(&path) && app.model.shelf.library.as_ref().is_some_and(|l| same_path(l.folder(), &path) && l.item_count() > 0) {
+    if !app.folders.tree.is_gone(&path) && app.model.shelf.library.as_ref().is_some_and(|l| l.folder().is_some_and(|f| same_path(f, &path)) && l.item_count() > 0) {
         app.folders.opening = None;
         app.folders.note = None;
         app.model.stop_browsing();
@@ -286,11 +287,19 @@ pub fn toggle(app: &mut NegsApp, window: &mut Window, cx: &mut Context<NegsApp>)
     if !app.grid.covers() {
         return;
     }
+    let folders = crate::library_view::side(app) != Some(Side::Folders);
+    // The Library's own list takes the folders' place while it's browsed.
+    show(app, if folders { Some(Side::Folders) } else { app.model.browsing_library().then_some(Side::Library) }, window, cx);
+}
+
+/// The column beside the grid shows `side`, or folds away.
+pub fn show(app: &mut NegsApp, side: Option<Side>, window: &mut Window, cx: &mut Context<NegsApp>) {
     app.close_menu();
     let from = app.grid.left();
-    app.model.prefs.folders_shown = !app.model.prefs.folders_shown;
+    app.library_view.tab = side;
+    app.model.prefs.folders_shown = side == Some(Side::Folders);
     app.model.prefs.save();
-    if app.model.prefs.folders_shown {
+    if side == Some(Side::Folders) {
         app.folders.tree.refresh();
         app.folders.reveal = true;
     } else {
@@ -370,7 +379,7 @@ fn follow(app: &mut NegsApp, height: f64, cx: &mut Context<NegsApp>) -> Rc<Vec<R
     let pairing = pairing(app);
     let open = match app.model.browsed() {
         Some(browsed) => Some((browsed.folder.clone(), 0)),
-        None => app.model.shelf.library.as_ref().map(|l| (l.folder().to_path_buf(), l.item_count())),
+        None => app.model.shelf.library.as_ref().and_then(|l| Some((l.folder()?.to_path_buf(), l.item_count()))),
     };
     // Photographs went somewhere: every count may have changed.
     let finished = app.model.transfers_finished();
@@ -423,8 +432,10 @@ pub fn text_width(window: &Window, text: &str, font: gpui::Font, size: f32) -> f
     f32::from(window.text_system().shape_line(text.into(), px(size), &[run], None).width) as f64
 }
 
-/// The panel's top: under the title bar.
-const TOP: f64 = crate::titlebar::TITLEBAR_HEIGHT as f64;
+/// The panel's top: under the title bar and the column's tabs.
+fn top(app: &NegsApp) -> f64 {
+    (crate::titlebar::TITLEBAR_HEIGHT + crate::library_view::tabs_height(app)) as f64
+}
 
 /// The chevron: pointing right, or down when open.
 fn chevron(open: bool, color: gpui::Hsla) -> impl IntoElement {
@@ -556,7 +567,7 @@ fn pencil(plain: bool, accent: gpui::Hsla) -> impl IntoElement {
 pub fn bounds_at(app: &NegsApp, x: f64) -> Option<(f64, f64)> {
     let left = app.grid.left();
     let height = app.folders.viewport;
-    (showing(app) && app.grid.covers() && x >= 0.0 && x < left - 4.0).then(|| (TOP, TOP + height))
+    (showing(app) && app.grid.covers() && x >= 0.0 && x < left - 4.0).then(|| (top(app), top(app) + height))
 }
 
 /// The folder row at a point in the window.
