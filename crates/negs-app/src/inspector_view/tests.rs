@@ -921,3 +921,41 @@ fn the_files_own_lens_has_amounts() {
     f.set(lens::DISTORTION, js::num(50.0));
     assert_eq!(lens_edits(&f), [("Distortion".into(), "50%".into())]);
 }
+
+/// A preset with Print Diffusion on shows its module switched on, counts it,
+/// and each of its settings can go back alone. Scanning the film skips it.
+#[test]
+fn print_diffusion_shows_counts_and_resets() {
+    const ACTIVE: &str = "enlarger.diffusion_filter.active";
+    const CORE: &str = "enlarger.diffusion_filter.core_size";
+    let mut f = full();
+    js::set(&mut f.defaults, ACTIVE, json!(false));
+    js::set(&mut f.defaults, CORE, json!(1.0));
+    f.state.params = f.defaults.clone();
+    f.tab = Tab::Lab;
+    f.all_open = true;
+    let header = |f: &Fixture| row_of(&f.view(), group("Print Diffusion"));
+    assert!(header(&f).off && !header(&f).changed);
+    assert!(!shows(&f, slider(CORE)), "not a basic control");
+
+    f.set(ACTIVE, json!(true));
+    f.set(CORE, json!(1.5));
+    let view = f.view();
+    assert!(!header(&f).off);
+    assert!(header(&f).changed);
+    assert!(row_of(&view, slider(CORE)).changed);
+    let listed = |f: &Fixture| edits::edits(Tab::Lab, &f.facts(), '.').into_iter().map(|e| (e.title, e.value)).collect::<Vec<_>>();
+    let edit = |title: &str, value: &str| (title.to_string(), value.to_string());
+    assert_eq!(listed(&f), [edit("Print Diffusion", "On"), edit("Print Diffusion · Core size", "1.5")]);
+    assert_eq!(edits::count(Tab::Lab, &f.facts()), 2);
+
+    let effects = dispatch(&f.facts(), &f.ui(), id_of(slider(CORE)), RowAction::Reset { double_click: false });
+    apply(&mut f, effects);
+    assert_eq!(listed(&f), [edit("Print Diffusion", "On")]);
+    let effects = dispatch(&f.facts(), &f.ui(), id_of(group("Print Diffusion")), RowAction::Check(false));
+    apply(&mut f, effects);
+    assert!(listed(&f).is_empty());
+
+    f.set("io.scan_film", json!(true));
+    assert!(header(&f).skipped);
+}

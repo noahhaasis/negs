@@ -585,6 +585,17 @@ impl Library {
         self.summaries.get(item).cloned().unwrap_or_default()
     }
 
+    pub fn stored_developer(&self, item: &Item) -> Option<&(String, String)> {
+        self.summaries.get(item)?.developer.as_deref()
+    }
+
+    /// Saved developer choices already indexed while reading the folder.
+    pub fn stored_developers(&self) -> impl Iterator<Item = (&Item, &str)> {
+        self.summaries.iter().filter_map(|(item, summary)| {
+            Some((item, summary.developer.as_deref()?.0.as_str()))
+        })
+    }
+
     /// The look of an item's stored edits, which names its edited
     /// thumbnail; `None` without edits (it develops as a new photograph).
     pub fn look(&self, item: &Item) -> Option<&str> {
@@ -1261,6 +1272,8 @@ impl Library {
             flag: restore.flag,
             version: restore.version,
             edited: restore.edits.is_some(),
+            developer: restore.edits.as_ref().and_then(|e| e.state.developer.as_ref())
+                .map(|dev| Box::new((dev.plugin.clone(), dev.profile.clone()))),
             problem: restore.problem.clone(),
             ..Summary::default()
         });

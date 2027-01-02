@@ -229,8 +229,11 @@ pub fn fast_interp_image(img: &ImageBuf, x_axis: &[f32], y_vals: &[[f32; 3]]) ->
 }
 
 /// f64 variant of fast_interp_image — accepts f64 axes/curves directly
-/// to preserve precision (no f32 truncation at the JSON boundary).
+/// to preserve precision (no f32 truncation at the JSON boundary). Film and
+/// print development both go through it.
 pub fn fast_interp_image_f64(img: &ImageBuf, x_axis: &[f64], y_vals: &[[f64; 3]]) -> ImageBuf {
+    /// Values one task interpolates: whole pixels.
+    const SPAN: usize = 3 * 4096;
     let k = x_axis.len();
     assert_eq!(y_vals.len(), k);
 
@@ -246,21 +249,41 @@ pub fn fast_interp_image_f64(img: &ImageBuf, x_axis: &[f64], y_vals: &[[f64; 3]]
             if dx != 0.0 { 1.0 / dx } else { 0.0 }
         })
         .collect();
+    // How many samples are `<= x`. On a rising axis it's walked to from where
+    // even spacing would put it, which on the profiles' log-exposure grids is
+    // a step at most.
+    let rising = xa.windows(2).all(|w| w[0] <= w[1]);
+    let scale = (k - 1) as Scalar / (xa[k - 1] - xa[0]);
+    let count_le = |x: Scalar| {
+        if !rising {
+            return xa.partition_point(|&v| v <= x);
+        }
+        let mut n = (((x - xa[0]) * scale) as usize).min(k - 1) + 1;
+        // A NaN ends on sample 0 either way.
+        while n > 0 && xa[n - 1] > x {
+            n -= 1;
+        }
+        while n < k && xa[n] <= x {
+            n += 1;
+        }
+        n
+    };
 
-    let mut out = img.clone();
-    out.par_pixels_mut().for_each(|px| {
-        for c in 0..3 {
-            let x = px[c];
-            if x <= xa[0] {
-                px[c] = ya[0][c];
-            } else if x >= xa[k - 1] {
-                px[c] = ya[k - 1][c];
-            } else {
-                // Match numpy's searchsorted(side='right') - 1: include equal values on the left side.
-                let idx = xa.partition_point(|&v| v <= x);
-                let low = if idx > 0 { idx - 1 } else { 0 };
-                let t = (x - xa[low]) * inv_dx[low];
-                px[c] = ya[low][c] + t * (ya[low + 1][c] - ya[low][c]);
+    let mut out = ImageBuf::new(img.width, img.height);
+    out.data.par_chunks_mut(SPAN).zip(img.data.par_chunks(SPAN)).for_each(|(out, src)| {
+        for (out, px) in out.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+            for c in 0..3 {
+                let x = px[c];
+                out[c] = if x <= xa[0] {
+                    ya[0][c]
+                } else if x >= xa[k - 1] {
+                    ya[k - 1][c]
+                } else {
+                    // Match numpy's searchsorted(side='right') - 1: include equal values on the left side.
+                    let low = count_le(x).saturating_sub(1);
+                    let t = (x - xa[low]) * inv_dx[low];
+                    ya[low][c] + t * (ya[low + 1][c] - ya[low][c])
+                };
             }
         }
     });
@@ -496,6 +519,41 @@ mod tests {
         assert!((v[0] - 5.0).abs() < 1e-6);
         assert!((v[1] - 10.0).abs() < 1e-6);
         assert!((v[2] - 15.0).abs() < 1e-6);
+    }
+
+    /// The walk finds the sample numpy's search finds, on uneven and flat
+    /// axes too.
+    #[test]
+    fn interp_f64_matches_a_binary_search() {
+        let even: Vec<f64> = (0..64).map(|i| -3.0 + 0.1 * i as f64).collect();
+        let uneven: Vec<f64> = (0..64).map(|i| (i as f64 / 9.0).powi(3)).collect();
+        let flat: Vec<f64> = (0..64).map(|i| (i / 7) as f64).collect();
+        let bumpy: Vec<f64> = (0..64).map(|i| (i ^ 3) as f64).collect();
+        for axis in [even, uneven, flat, bumpy] {
+            let ys: Vec<[f64; 3]> = (0..64).map(|i| [i as f64, (i * i) as f64, -(i as f64)]).collect();
+            let xa: Vec<Scalar> = axis.iter().map(|&v| from_f64(v)).collect();
+            let mut xs: Vec<Scalar> = xa.iter().flat_map(|&v| [v, v.next_down(), v.next_up()]).collect();
+            xs.extend((0..999).map(|i| xa[0] + (xa[63] - xa[0]) * i as Scalar / 998.0));
+            xs.extend([Scalar::NAN, Scalar::INFINITY, Scalar::NEG_INFINITY]);
+            xs.resize(xs.len().next_multiple_of(3), 0.0);
+            let img = ImageBuf::from_data((xs.len() / 3) as u32, 1, xs.clone());
+            let out = fast_interp_image_f64(&img, &axis, &ys);
+            for (i, (&x, &got)) in xs.iter().zip(&out.data).enumerate() {
+                let c = i % 3;
+                let y = |n: usize| from_f64(ys[n][c]);
+                let want = if x <= xa[0] {
+                    y(0)
+                } else if x >= xa[63] {
+                    y(63)
+                } else {
+                    let low = xa.partition_point(|&v| v <= x).saturating_sub(1);
+                    let dx = xa[low + 1] - xa[low];
+                    let inv = if dx != 0.0 { 1.0 / dx } else { 0.0 };
+                    y(low) + (x - xa[low]) * inv * (y(low + 1) - y(low))
+                };
+                assert!(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(), "x {x}: {got} {want}");
+            }
+        }
     }
 
     #[test]

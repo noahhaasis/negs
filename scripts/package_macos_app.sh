@@ -223,7 +223,7 @@ README
 # Snapshot the actual working source, including uncommitted port changes.
 # Exclude build products and local files unrelated to reproducing the app.
 if [[ $DEV != 1 ]]; then
-    COPYFILE_DISABLE=1 tar --exclude='.DS_Store' --exclude='__pycache__' --exclude='app/target' \
+    COPYFILE_DISABLE=1 tar --exclude='.DS_Store' --exclude='__pycache__' --exclude='app/target' --exclude='docs/handoff-nikon-picture-controls.md' \
         -czf "$DIST_DIR/SOURCE.tar.gz" Cargo.toml Cargo.lock rust-toolchain.toml LICENSE README.md \
         app crates vendor data assets scripts docs .github release
 fi

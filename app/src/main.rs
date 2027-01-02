@@ -22,6 +22,7 @@ mod focus;
 mod drag;
 mod folders;
 mod grid;
+mod guides;
 mod host_gpui;
 mod inspector;
 mod library_menu;
@@ -35,6 +36,7 @@ mod marks_raster;
 mod motion;
 mod pinch;
 mod place;
+mod plugin_inspector;
 mod gpui_os;
 mod preset_sheet_view;
 mod presets;
@@ -151,6 +153,7 @@ actions!(
         OpenInLightroomClassic,
         NewPreset,
         ImportPresets,
+        PastePresetLink,
         ShowPresetsFolder,
         ToggleFullScreen,
         Recent0,
@@ -219,6 +222,12 @@ actions!(
         SheetMiddleGrey,
         SheetLightGrey,
         SheetPaper,
+        GuideNone,
+        GuideThirds,
+        GuideGolden,
+        GuideCentre,
+        GuideDiagonals,
+        GuideSquares,
         ThemeDarkroom,
         ThemeContactSheet,
         ThemeLightTable,
@@ -890,6 +899,14 @@ impl NegsApp {
     /// View › Viewer Sheet: the sheet behind the photograph, remembered.
     pub fn choose_sheet(&mut self, sheet: sheet::ViewerSheet, cx: &mut Context<Self>) {
         self.model.prefs.viewer_sheet = sheet.key().into();
+        self.model.prefs.save();
+        self.model.dirty |= negs_app::model::dirty::CANVAS;
+        cx.notify();
+    }
+
+    /// View › Guides: the lines over the photograph, remembered.
+    pub fn choose_guide(&mut self, guide: guides::Guide, cx: &mut Context<Self>) {
+        self.model.prefs.guides = guide.key().into();
         self.model.prefs.save();
         self.model.dirty |= negs_app::model::dirty::CANVAS;
         cx.notify();
@@ -1614,7 +1631,11 @@ impl gpui::Render for NegsApp {
         thumbs::flush_drops(window);
         // None over an open menu or alert either.
         tooltip::set_state(
-            self.inspector.active_slider_drag.is_some() || self.menu.is_some() || self.alerts.showing() || welcome::showing(self),
+            self.inspector.active_slider_drag.is_some()
+                || self.inspector.plugin.has_active_drag()
+                || self.menu.is_some()
+                || self.alerts.showing()
+                || welcome::showing(self),
             self.export_card.is_some() || self.model.preset_sheet.is_some(),
         );
         self.windows_chrome(window, cx);
@@ -1757,7 +1778,9 @@ impl gpui::Render for NegsApp {
                 menu_bar::modifiers_changed(this, &event.modifiers, window, cx);
             }))
             // A touchpad pinch sizes the grid's rows, or zooms the photograph.
-            .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _window, cx| {
+            // Captured: `on_pinch` hears none over the grid, which occludes
+            // this element, nor after a key until the pointer moves.
+            .capture_pinch(cx.listener(|this, event: &gpui::PinchEvent, _window, cx| {
                 let pinch = pinch::Pinch::from_event(event);
                 if grid::pinch(this, pinch) | canvas::pinch(this, pinch) {
                     cx.notify();
@@ -1962,6 +1985,12 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &SheetMiddleGrey, _window, cx| this.choose_sheet(sheet::ViewerSheet::MiddleGrey, cx)))
             .on_action(cx.listener(|this, _: &SheetLightGrey, _window, cx| this.choose_sheet(sheet::ViewerSheet::LightGrey, cx)))
             .on_action(cx.listener(|this, _: &SheetPaper, _window, cx| this.choose_sheet(sheet::ViewerSheet::Paper, cx)))
+            .on_action(cx.listener(|this, _: &GuideNone, _window, cx| this.choose_guide(guides::Guide::None, cx)))
+            .on_action(cx.listener(|this, _: &GuideThirds, _window, cx| this.choose_guide(guides::Guide::Thirds, cx)))
+            .on_action(cx.listener(|this, _: &GuideGolden, _window, cx| this.choose_guide(guides::Guide::Golden, cx)))
+            .on_action(cx.listener(|this, _: &GuideCentre, _window, cx| this.choose_guide(guides::Guide::Centre, cx)))
+            .on_action(cx.listener(|this, _: &GuideDiagonals, _window, cx| this.choose_guide(guides::Guide::Diagonals, cx)))
+            .on_action(cx.listener(|this, _: &GuideSquares, _window, cx| this.choose_guide(guides::Guide::Squares, cx)))
             .on_action(cx.listener(|this, _: &ThemeDarkroom, _window, cx| this.set_theme(ThemeName::Darkroom, cx)))
             .on_action(cx.listener(|this, _: &ThemeContactSheet, _window, cx| this.set_theme(ThemeName::ContactSheet, cx)))
             .on_action(cx.listener(|this, _: &ThemeLightTable, _window, cx| this.set_theme(ThemeName::LightTable, cx)))
@@ -2168,8 +2197,13 @@ impl gpui::Render for NegsApp {
             .on_action(cx.listener(|this, _: &EditPaste, window, cx| {
                 if this.dispatch_text_edit(TextEditOp::Paste, window, cx) {
                     cx.notify();
-                } else if !window.context_stack().iter().any(|c| c.contains("TextInput")) && this.model.can_paste_edits() {
-                    this.run_command(library_menu::Command::PasteEdits, None, window, cx);
+                } else if !window.context_stack().iter().any(|c| c.contains("TextInput")) {
+                    // With the Presets pane up, a copied preset link is what Paste means.
+                    if presets::PresetsState::pastes_link(this, cx) {
+                        presets::PresetsState::paste_link(this, cx);
+                    } else if this.model.can_paste_edits() {
+                        this.run_command(library_menu::Command::PasteEdits, None, window, cx);
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &EditDelete, window, cx| {
@@ -2257,6 +2291,9 @@ impl gpui::Render for NegsApp {
             }))
             .on_action(cx.listener(|_this, _: &ImportPresets, window, cx| {
                 presets::PresetsState::prompt_import_presets(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PastePresetLink, _window, cx| {
+                presets::PresetsState::paste_link(this, cx);
             }))
             .on_action(cx.listener(|_this, _: &ShowPresetsFolder, _window, _cx| {
                 presets::PresetsState::show_presets_folder(None);
@@ -2589,7 +2626,7 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf], library: b
             negs_app::lightroom::Kind::Classic => MenuItem::action(title, OpenInLightroomClassic),
         });
     }
-    file.extend([MenuItem::separator(), MenuItem::action("&New Preset", NewPreset), MenuItem::action("&Import Presets…", ImportPresets), MenuItem::action("Show Presets &Folder", ShowPresetsFolder)]);
+    file.extend([MenuItem::separator(), MenuItem::action("&New Preset", NewPreset), MenuItem::action("&Import Presets…", ImportPresets), MenuItem::action("Paste Preset Lin&k", PastePresetLink), MenuItem::action("Show Presets &Folder", ShowPresetsFolder)]);
     if !mac {
         file.extend([MenuItem::separator(), MenuItem::action("Se&ttings…", OpenSettings), MenuItem::separator(), MenuItem::action("E&xit", QuitApp)]);
     }
@@ -2724,6 +2761,19 @@ fn menus(lightroom: &[negs_app::lightroom::Kind], recent: &[PathBuf], library: b
             MenuItem::action("C&ompare", ToggleCompare),
             MenuItem::action("S&plit Before/After", ToggleSplit),
             MenuItem::action("Sample Co&lour", ToggleSample),
+            MenuItem::submenu(Menu {
+                name: "Gui&des".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("&None", GuideNone),
+                    MenuItem::separator(),
+                    MenuItem::action("Rule of &Thirds", GuideThirds),
+                    MenuItem::action("&Golden Ratio", GuideGolden),
+                    MenuItem::action("&Centre Lines", GuideCentre),
+                    MenuItem::action("&Diagonals", GuideDiagonals),
+                    MenuItem::action("&Square Grid", GuideSquares),
+                ],
+            }),
             MenuItem::action("Show A&ll Controls", ToggleAllControls),
             MenuItem::separator(),
             MenuItem::action("Fi&t Photograph", ZoomFit),
@@ -2922,9 +2972,14 @@ fn main() {
         // (and fontconfig), whose coloured edges tint the words around the
         // photograph.
         cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
+        #[cfg(not(any(target_os = "macos", windows)))]
+        theme_gpui::warm_fonts(cx);
         bind_shortcuts(cx);
         install_menus(cx);
         cx.activate(true);
+        // The thumbnails left for later while it was on follow at once.
+        #[cfg(target_os = "macos")]
+        thumbs::machine::on_low_power_change(|| host::post(|model| model.dirty |= negs_app::model::dirty::STRIP));
 
         // Where it was last time, if that's still on a display.
         let saved = Preferences::load();

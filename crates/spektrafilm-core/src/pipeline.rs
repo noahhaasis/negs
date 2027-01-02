@@ -386,11 +386,10 @@ impl Pipeline {
         };
 
         let stops = if kind.is_positive() {
-            let rgb = stages::scanning::scan_film_linear_rec709(
+            let rgb = stages::scanning::meter_film_linear_rec709(
                 filmed,
                 &meter_pipe.film,
                 &meter_pipe.params,
-                &CPU,
                 &color_ref,
             );
             crate::lab_scan::to_stops_image(&rgb, None)
@@ -2086,8 +2085,7 @@ impl Pipeline {
         });
 
         // Grain in the resident chain — the same multilayer model, inputs and
-        // exact Poisson/binomial algorithms as `apply_grain`; only the random
-        // stream differs.
+        // random streams as `apply_grain`.
         let grain = (film_effects && crate::grain::grain_active(&self.params)).then(|| {
             let mut gp = spektrafilm_model::grain::gpu_params(
                 &crate::grain::grain_curves(&self.film),

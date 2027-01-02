@@ -20,45 +20,60 @@ fn idx(size: usize, i: usize, j: usize, k: usize, c: usize) -> usize {
 
 /// Interpolate one point of a `size³ × 3` LUT. `r`, `g`, `b` are LUT-axis
 /// coordinates in `[0, size-1]` (clamped, as Python clamps them).
-#[inline]
+#[inline(always)]
 pub fn tetrahedral_interp(lut: &[f64], size: usize, r: f64, g: f64, b: f64) -> [f64; 3] {
     let (i, fr) = crate::pchip3d::cubic_base_fraction(r, size);
     let (j, fg) = crate::pchip3d::cubic_base_fraction(g, size);
     let (k, fb) = crate::pchip3d::cubic_base_fraction(b, size);
-    let at = |di: usize, dj: usize, dk: usize, c: usize| lut[idx(size, i + di, j + dj, k + dk, c)];
-    let mut out = [0.0f64; 3];
-    for (c, o) in out.iter_mut().enumerate() {
-        let c000 = at(0, 0, 0, c);
-        let c111 = at(1, 1, 1, c);
-        *o = if fr > fg {
-            if fg > fb {
-                // fr >= fg >= fb
-                let (c100, c110) = (at(1, 0, 0, c), at(1, 1, 0, c));
-                c000 + fr * (c100 - c000) + fg * (c110 - c100) + fb * (c111 - c110)
-            } else if fr > fb {
-                // fr >= fb >= fg
-                let (c100, c101) = (at(1, 0, 0, c), at(1, 0, 1, c));
-                c000 + fr * (c100 - c000) + fb * (c101 - c100) + fg * (c111 - c101)
-            } else {
-                // fb >= fr >= fg
-                let (c001, c101) = (at(0, 0, 1, c), at(1, 0, 1, c));
-                c000 + fb * (c001 - c000) + fr * (c101 - c001) + fg * (c111 - c101)
-            }
-        } else if fb > fg {
-            // fb >= fg >= fr
-            let (c001, c011) = (at(0, 0, 1, c), at(0, 1, 1, c));
-            c000 + fb * (c001 - c000) + fg * (c011 - c001) + fr * (c111 - c011)
-        } else if fb > fr {
-            // fg >= fb >= fr
-            let (c010, c011) = (at(0, 1, 0, c), at(0, 1, 1, c));
-            c000 + fg * (c010 - c000) + fb * (c011 - c010) + fr * (c111 - c011)
+    let (dr, dg, db) = (size * size * 3, size * 3, 3);
+    // The tetrahedron: the fractions from largest to smallest, and the two
+    // corners between `c000` and `c111` that walking those axes passes.
+    let (f, first, second) = if fr > fg {
+        if fg > fb {
+            ([fr, fg, fb], dr, dr + dg)
+        } else if fr > fb {
+            ([fr, fb, fg], dr, dr + db)
         } else {
-            // fg >= fr >= fb
-            let (c010, c110) = (at(0, 1, 0, c), at(1, 1, 0, c));
-            c000 + fg * (c010 - c000) + fr * (c110 - c010) + fb * (c111 - c110)
-        };
+            ([fb, fr, fg], db, dr + db)
+        }
+    } else if fb > fg {
+        ([fb, fg, fr], db, dg + db)
+    } else if fb > fr {
+        ([fg, fb, fr], dg, dg + db)
+    } else {
+        ([fg, fr, fb], dg, dr + dg)
+    };
+    let base = idx(size, i, j, k, 0);
+    let corner = |offset: usize| -> [f64; 3] { lut[base + offset..base + offset + 3].try_into().unwrap() };
+    let (c000, c1, c2, c111) = (corner(0), corner(first), corner(second), corner(dr + dg + db));
+    std::array::from_fn(|c| c000[c] + f[0] * (c1[c] - c000[c]) + f[1] * (c2[c] - c1[c]) + f[2] * (c111[c] - c2[c]))
+}
+
+/// A `size³ × 3` LUT over a box of input values: the enlarger's and the
+/// scanner's, over film or print densities.
+pub struct BoxLut {
+    table: Vec<f64>,
+    size: usize,
+    min: [f64; 3],
+    /// LUT cells per unit of input.
+    inv: [f64; 3],
+}
+
+impl BoxLut {
+    /// `table` holds the values at `size` evenly spaced inputs from `min` to
+    /// `max` per axis.
+    pub fn new(table: Vec<f64>, size: usize, min: [f64; 3], max: [f64; 3]) -> Self {
+        let scale = (size - 1) as f64;
+        let inv = std::array::from_fn(|c| scale / (max[c] - min[c]));
+        Self { table, size, min, inv }
     }
-    out
+
+    /// The table at the input `v`.
+    #[inline(always)]
+    pub fn at(&self, v: [f64; 3]) -> [f64; 3] {
+        let [r, g, b] = std::array::from_fn(|c| (v[c] - self.min[c]) * self.inv[c]);
+        tetrahedral_interp(&self.table, self.size, r, g, b)
+    }
 }
 
 #[cfg(test)]

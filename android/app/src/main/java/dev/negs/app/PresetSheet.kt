@@ -187,12 +187,8 @@ data class PresetSheet(
             val film = catalog.stock(edit.film)?.name ?: edit.film
             // What the film is shown on: a lab scanner, a paper or neither.
             val shownOn = when {
-                edit.params.at("lab_scan.active").bool() == true -> when (edit.params.at("lab_scan.scanner").text()) {
-                    "noritsu" -> "Noritsu"
-                    "neutral" -> tr("Neutral")
-                    else -> "Frontier"
-                }
-                edit.params.at("io.scan_film").bool() == true -> null
+                edit.labScanActive -> LabScan.name(edit.labScanner)
+                edit.scansFilm -> null
                 else -> catalog.stock(edit.paper)?.name ?: edit.paper
             }
             val groups = PresetSection.entries.map { section ->

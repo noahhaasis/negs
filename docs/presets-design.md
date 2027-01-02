@@ -414,6 +414,19 @@ starts renaming it at the bottom of the list; Escape removes it again, Return or
 elsewhere keeps it. (The GPUI app, which replaced these, asks for the name in
 [the sheet](#choosing-what-a-preset-saves).) Files the engine refuses are listed greyed, with the reason.
 
+### Links
+
+A preset as a link, the same on the web (`web/presets.js`), Android
+(`PresetLink`) and desktop (`crates/negs-app/src/preset_link.rs`):
+`https://getnegs.com/try/#preset=` then base64url of a version byte (1) and the raw DEFLATE of
+the UTF-8 JSON `{"name": …, "preset": the file's text}`. At most 16,384 characters from the `#`;
+the decompressed JSON at most 1 MiB + 4 KiB.
+
+On desktop, a preset's menu has Copy Link. Paste link (the panel header, and File › Paste Preset
+Link) imports the link on the clipboard as a file is imported: same checks, names and
+messages. With the Presets pane up, ⌘V / Ctrl+V does the same when the clipboard holds a preset
+link; otherwise it pastes edits as elsewhere.
+
 Out of scope: per-film defaults (later, possibly "Use as Default for <film>" on a preset),
 thumbnails, the matching-preset checkmark, darktable `.dtpreset` / `.dtstyle`
 import (later), Finder double-click (Negs can't claim `.json`).

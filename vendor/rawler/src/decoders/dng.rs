@@ -76,6 +76,22 @@ impl<'a> Decoder for DngDecoder<'a> {
     if let Some(balance) = self.tiff.get_entry(DngTag::AnalogBalance) {
       image.add_dng_tag(DngTag::AnalogBalance, balance.value.clone());
     }
+    // Negs: and LinearResponseLimit, from which on highlights can't be trusted.
+    if let Some(limit) = self.tiff.get_entry(DngTag::LinearResponseLimit) {
+      image.add_dng_tag(DngTag::LinearResponseLimit, limit.value.clone());
+    }
+    // Negs: nothing lies between equal levels; as Adobe's DNG SDK, don't
+    // divide by it.
+    if !image.levels_are_apart() {
+      return Err(RawlerError::DecoderFailed(format!(
+        "DNG: white level {:?} is not above the black level {:?}",
+        image.whitelevel.0, image.blacklevel
+      )));
+    }
+    // Negs: one level per channel is all that is known further on.
+    if image.photometric == RawPhotometricInterpretation::LinearRaw && image.levels_repeat() && !dummy {
+      image.apply_scaling()?;
+    }
     Ok(image)
   }
 
@@ -361,7 +377,11 @@ impl<'a> DngDecoder<'a> {
     if let Some(active_area) = self.get_active_area_borders(raw) {
       let top = active_area[0];
       let left = active_area[1];
-      Ok(cfa.shift(left % cfa.width, top % cfa.height))
+      // Negs: back from the active area's corner to (0, 0). Shifting by the
+      // offset itself went the other way, which only 2x2 patterns (and
+      // X-Trans offsets that are multiples of 3) don't notice.
+      let back = |offset: usize, period: usize| (period - offset % period) % period;
+      Ok(cfa.shift(back(left, cfa.width), back(top, cfa.height)))
     } else {
       Ok(cfa)
     }
@@ -378,11 +398,10 @@ impl<'a> DngDecoder<'a> {
   }
 
   fn get_active_area(&self, raw: &IFD, width: usize, height: usize) -> Option<[usize; 4]> {
-    if let Some(rect) = self.get_active_area_borders(raw) {
-      Some(Rect::new_with_dng(&rect).as_ltrb_offsets(width, height))
-    } else {
-      None
-    }
+    // Negs: only as much of it as the image has, none where that is nothing.
+    let [top, left, bottom, right] = self.get_active_area_borders(raw)?;
+    let (bottom, right) = (bottom.min(height), right.min(width));
+    (top < bottom && left < right).then(|| Rect::new_with_dng(&[top, left, bottom, right]).as_ltrb_offsets(width, height))
   }
 
   fn get_crop(&self, raw: &IFD) -> Option<Rect> {

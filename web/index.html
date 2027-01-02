@@ -196,6 +196,8 @@
   summary .switch { margin-left: auto; }
   .controls { display: grid; gap: 12px; padding: 4px 14px 14px 32px; }
   .controls:disabled .ctl { opacity: .45; }
+  /* A group the lab scanner skips (app.js). */
+  details.skipped > summary { opacity: .45; }
   .ctl[hidden] { display: none; }
   .ctl .head, .ctl > label { display: flex; flex: 1; align-items: center; gap: 6px; color: var(--muted); }
   .ctl .head .label, .ctl > label > span { margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -527,7 +529,7 @@
         <div class="menu" id="preset-menu" role="menu" aria-label="Presets and LUT" hidden>
           <button type="button" role="menuitem" id="import-preset" tabindex="-1">Import preset…</button>
           <button type="button" role="menuitem" id="export-preset" tabindex="-1">Export preset…</button>
-          <button type="button" role="menuitem" id="export-lut" tabindex="-1" title="A 33 × 33 × 33 CUBE file, sRGB in and out, with the current film and paper color settings. Excludes auto exposure, print filter shifts, preflash, grain, halation, glare, diffusion, blur, sharpening, RAW development and Post edits.">Export LUT…</button>
+          <button type="button" role="menuitem" id="export-lut" tabindex="-1" title="A 33 × 33 × 33 CUBE file, sRGB in and out, with the current film and paper color settings. Excludes auto exposure, print filter shifts, preflash, grain, halation, glare, diffusion, blur, sharpening, RAW development and Post edits. A lab scanner’s Auto balance and HyperTone are left out too.">Export LUT…</button>
         </div>
       </div>
       <button class="btn" id="crop-cancel" hidden>Cancel</button>

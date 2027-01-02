@@ -9,8 +9,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Context, MouseButton, MouseDownEvent, Pixels, Window, canvas, div,
-    prelude::*, px,
+    AnyElement, Bounds, Context, FontWeight, MouseButton, MouseDownEvent, Pixels, SharedString,
+    Window, canvas, div, prelude::*, px,
 };
 use negs_app::model::Model;
 
@@ -84,6 +84,68 @@ pub fn render(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Contex
     let film_open = open_list == Some(false) && !read_as_open;
     let paper_open = open_list == Some(true);
     let enabled = app.model.source.is_some() && !app.model.cropping();
+    let available_plugins = app.model.available_plugins();
+    let active_dev = app.model.active_developer();
+    let show_switcher = !available_plugins.is_empty();
+
+    let switcher = show_switcher.then(|| {
+        let is_film = active_dev.is_none();
+        let active_plugin_id = active_dev.map(|d| d.plugin.as_str());
+        let pill = |id: SharedString, label: String, selected: bool, target_plugin: Option<String>| {
+            let font = theme.ui_font(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL });
+            div()
+                .id(id)
+                .flex_1()
+                .py(px(4.5))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font(font)
+                .text_size(px(12.0))
+                .text_color(if selected { theme.paper } else { theme.dim })
+                .when(selected, |d| d.bg(theme.canvas).border_1().border_color(theme.accent))
+                .when(!selected && enabled, |d| d.cursor_pointer().hover(|s| s.text_color(theme.paper)))
+                .when(enabled, |d| {
+                    d.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.inspector.close_popovers();
+                            this.model.select_developer_plugin(target_plugin.as_deref());
+                            this.after_model_update(cx);
+                            cx.notify();
+                        }),
+                    )
+                })
+                .child(label)
+        };
+        let mut bar = div()
+            .id("developer-mode-switcher")
+            .w_full()
+            .p(px(2.5))
+            .rounded(px(8.0))
+            .bg(theme.panel)
+            .border_1()
+            .border_color(theme.track)
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .child(pill("dev-mode-film".into(), "Film".into(), is_film, None));
+        for plugin in &available_plugins {
+            let pid = plugin.id().to_string();
+            let selected = active_plugin_id == Some(pid.as_str());
+            let pending = app.model.pending_developer() == Some(pid.as_str());
+            bar = bar.child(pill(
+                SharedString::from(format!("dev-mode-{pid}")),
+                if pending { format!("{}…", plugin.name()) } else { plugin.name().to_owned() },
+                selected,
+                Some(pid),
+            ));
+        }
+        bar
+    });
 
     let (sub_font, sub_size) = theme.serif_spec(14.0, 400.0, true);
     let caret = |color: gpui::Hsla| {
@@ -213,7 +275,7 @@ pub fn render(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Contex
             )
         });
 
-    div()
+    let container = div()
         .id("stock-cards")
         .w_full()
         .flex()
@@ -226,9 +288,80 @@ pub fn render(app: &NegsApp, theme: &GpuiTheme, window: &Window, cx: &mut Contex
         .border_t_1()
         .border_color(theme.line)
         .when(!enabled, |d| d.opacity(0.5))
-        .child(film)
-        .child(paper)
-        .into_any_element()
+        .when_some(switcher, |d, bar| d.child(bar));
+
+    if let Some(reason) = app.model.unavailable_developer() {
+        return container
+            .child(div().px(px(6.0)).text_size(px(13.0)).text_color(theme.dim)
+                .child(format!("{reason} Saved edits are preserved.")))
+            .child(div().id("developer-use-film").px(px(6.0)).text_size(px(13.0)).text_color(theme.paper)
+                .cursor_pointer().child("Switch to Film")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.inspector.close_popovers();
+                    this.model.select_developer_plugin(None);
+                    this.after_model_update(cx);
+                    cx.notify();
+                })))
+            .into_any_element();
+    }
+
+    if let Some(dev) = active_dev {
+        let plugin_title = app
+            .model
+            .active_plugin()
+            .map(|p| p.name().to_string())
+            .unwrap_or_else(|| dev.plugin.clone());
+        let profile_name = app.model.active_developer_profile_name();
+        let can_pick = enabled && app.model.active_plugin_catalog().is_some();
+        let plugin_id_reload = dev.plugin.clone();
+        let profile_card = card("stock-card-external-profile", film_open, can_pick)
+            .tooltip(crate::tooltip::tip("Choose Picture Control or custom profile", theme))
+            .child(tracker(app.tray.card_places[0].clone()))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(tracked_section_title(format!("{plugin_title} Profile"), false, theme, window))
+                    .when(enabled && app.model.active_plugin().is_some(), |d| {
+                        d.child(
+                            div()
+                                .id("stock-card-external-reload")
+                                .tooltip(crate::tooltip::tip("Reload custom profiles from disk", theme))
+                                .px(px(4.0))
+                                .font(theme.ui_font(FontWeight::NORMAL))
+                                .text_size(px(12.0))
+                                .text_color(theme.dim)
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(theme.paper))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.model.reload_plugin_catalog(&plugin_id_reload);
+                                        this.after_model_update(cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("↻"),
+                        )
+                    }),
+            )
+            .child(name(&profile_name, 22.0, theme.paper))
+            .when(can_pick, |d| {
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        open(this, false, false, event.position, cx);
+                    }),
+                )
+            });
+        return container.child(profile_card).into_any_element();
+    }
+
+    container.child(film).child(paper).into_any_element()
 }
 
 #[cfg(test)]

@@ -129,8 +129,18 @@ impl Brightness<'_> {
         self.params.state.brightness_match.is_some()
     }
 
+    /// A lab scanner's Auto balance sets the brightness: there's nothing to
+    /// solve, and the match is 0 EV.
+    pub fn auto_balanced(&self) -> bool {
+        state::lab_auto_balanced(&self.params.state.params)
+    }
+
     /// Why matching can't run for this photograph, or None.
     pub fn unavailable(&self) -> Option<String> {
+        // Nothing is read or solved, so nothing can stand in the way.
+        if self.auto_balanced() {
+            return None;
+        }
         if let Some((generation, None, message)) = self.failure
             && *generation == self.generation
         {
@@ -166,6 +176,11 @@ impl Brightness<'_> {
     pub fn note(&self) -> Option<String> {
         if !self.matches() {
             return None;
+        }
+        // A match solved before Auto balance rested it stays, and is named below.
+        let stored = self.params.state.brightness_match.as_ref().and_then(|m| m.ev).unwrap_or(0.0);
+        if self.auto_balanced() && (stored == 0.0 || self.pending()) {
+            return Some("The scanner\u{2019}s Auto balance sets the brightness.".into());
         }
         if let Some(unavailable) = self.unavailable() {
             return Some(unavailable);

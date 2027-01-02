@@ -288,3 +288,7 @@ The web app in [`web/`](web/) runs the same Rust film engine compiled to WebAsse
 
 The Linux app is the cross-platform GPUI app in `app/`, on the same Rust film engine. To build and run it, or to build an Arch package, see the [Linux build and installation details](docs/linux-app.md) and the [AUR/Omarchy release checklist](docs/linux-release.md).
 
+## For Nikon shooters
+
+The optional [Nikon plugin for macOS and Windows x64](https://github.com/noahhaasis/negs-nikon-releases#readme) adds Nikon Picture Controls and custom NP3 recipes for NEF and NRW files. Use a desktop build from `main` for now. Negs v0.23.0 predates plugin support.
+

@@ -1,7 +1,6 @@
 // The inspector's tooltips, behind each control's (i): the desktop app's
 // texts (crates/negs-app/src/help.rs), keyed by parameter path and group title (checks/help.test.mjs keeps
-// them equal), then the web's own: Print Diffusion, which the Mac hasn't
-// shipped, and the controls the Mac describes in place.
+// them equal), then the web's own: the controls the Mac describes in place.
 
 export const FILM = "The film the photograph is shot on: its colour response, contrast, grain and halation, from the stock’s measured data.";
 // The Mac's text, less its Keep paper setting, which the web doesn't have.
@@ -137,6 +136,26 @@ export const PATHS = {
   "scanner.black_correction": "Sets the scan’s darkest tone to Black level. Off, the shadows stay where the paper puts them. Mostly for slides.",
   "scanner.black_level": "The darkest tone with Black correction on. 0 is true black; higher lifts and fades the blacks.",
 
+  // Lab Scanner
+  "lab_scan.scanner": "Which virtual minilab scanner renders the developed film: Frontier (punchy mids, creamy highlights), Noritsu (airy open shadows, natural colour), or Neutral (clean reference).",
+  "lab_scan.auto": "Automatic per-frame metering on the scanner: Off keeps your exposure as-is, Density balances frame brightness, Color also trims overall colour cast. A real negative starts on Color.",
+  "lab_scan.contrast": "Overall midtone slope of the scanner curve, in clicks.",
+  "lab_scan.midtone_contrast": "Variable-gamma midtone punch pinned at middle grey: adds snap to midtones without crushing blacks or blowing highlights.",
+  "lab_scan.hypertone": "Local dynamic-range compression: softly pulls blocked shadows and hot highlights back toward mid-grey without haloing.",
+  "lab_scan.highlights": "Highlight shoulder hardness: softer rolls highlights off into creamy pastels; harder stays crisp longer.",
+  "lab_scan.shadows": "Shadow toe hardness: softer opens shadow detail; harder drops into firmer blacks.",
+  "lab_scan.tuning.gamma": "Override the scanner’s base midtone slope.",
+  "lab_scan.tuning.shoulder": "Override the scanner’s highlight shoulder exponent.",
+  "lab_scan.tuning.toe": "Override the scanner’s shadow toe exponent.",
+  "lab_scan.tuning.saturation": "Subtractive dye saturation: above 1 deepens colour density like richer film dyes; below 1 desaturates at constant brightness.",
+  "lab_scan.tuning.sat_damping": "Vibrance damping: tapers saturation boost on already-vivid colours while keeping muted colours rich. Applies when Saturation is above 1.",
+  "lab_scan.tuning.skin_protect": "Protects natural skin tones from over-saturating when Saturation is above 1.",
+  "lab_scan.tuning.blue_protect": "Protects blues and violets from over-saturating and clipping out of gamut when Saturation is above 1.",
+  "lab_scan.tuning.shadow_desat": "Gently drains colour cast toward neutral in the deepest shadows.",
+  "lab_scan.tuning.highlight_desat": "Gently drains colour cast toward neutral right below white.",
+  "lab_scan.tuning.white": "Upper linear brightness ceiling of the scanner curve.",
+  "lab_scan.tuning.black": "Lower linear black floor of the scanner curve.",
+
   // Color Management
   "io.output_gamut_compress.algorithm": "Rolls colours the output colour space can’t hold back inside it, leaving colours within it untouched. ACES RGC is the industry standard; OKLCh, OKLrab and CAM16-UCS keep hue more evenly. Off clips them.",
   "io.input_gamut_compress.algorithm": "Pulls the photograph’s colours that lie outside what eyes can see (possible in wide-gamut RAWs) inside, before they become spectra. Off passes them as they are.",
@@ -144,6 +163,7 @@ export const PATHS = {
   "settings.rgb_to_raw_method": "How each colour is turned into the spectrum of light the film is exposed to. Hanatos 2025 covers every visible colour; Mallett 2019 only sRGB, clipping the rest; Arctic 2026 is a newer method in testing; Athanor 2027 is built from measured colour charts and skin.",
 
   // The web's own, from here.
+  "camera.diffusion_filter.core_size": "The core’s radius. 1 is the filter’s own.",
   // Print Diffusion (docs/print-diffusion-plan.md)
   "enlarger.diffusion_filter.filter_family": "The filter under the enlarger lens. Glimmerglass is the subtlest and tightest; Black Pro-Mist a concentrated, warm halo; Pro-Mist a wider glow; CineBloom the widest, warmest bloom. On a print the glow spreads from the dark areas, the negative’s brightest.",
   "enlarger.diffusion_filter.strength": "The filter’s grade, as sold: 1/8, 1/4, 1/2, 1 and 2. More spreads more light into the halo, which softens the print and lowers its contrast.",
@@ -161,6 +181,12 @@ export const PATHS = {
   "io.scan_film": "Skip printing and scan the developed film, as for slides.",
   "film_render.development_time": "How long the film develops, from the times the stock was measured at. Longer gives more density and contrast.",
   "print_render.development_time": "How long the paper develops, from the times it was measured at. Longer gives deeper blacks and more contrast.",
+
+  // The desktop app has a minilab's keypad instead.
+  "lab_scan.keys.c": "Adds cyan to the scan (right) or takes it away (left), in a minilab’s steps of 1/12 stop.",
+  "lab_scan.keys.m": "Adds magenta to the scan (right) or takes it away (left), in a minilab’s steps of 1/12 stop.",
+  "lab_scan.keys.y": "Adds yellow to the scan (right) or takes it away (left), in a minilab’s steps of 1/12 stop.",
+  "lab_scan.keys.d": "Darkens (right) or lightens (left) the whole scan, in a minilab’s steps of 1/6 stop.",
 };
 
 export const GROUPS = {
@@ -182,4 +208,5 @@ export const GROUPS = {
 
   // The web's own.
   "Print Diffusion": "A diffusion filter on the enlarger lens: the print glows softly around its shadows.",
+  "Tone & Tuning": "The scan’s highlights and shadows, and the scanner’s own settings, which follow the chosen scanner until changed.",
 };

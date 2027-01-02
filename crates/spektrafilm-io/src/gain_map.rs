@@ -412,23 +412,23 @@ pub(crate) fn apply_cfa_strip(
             continue;
         }
 
-        // DNG 1.6 §7 / Adobe DNG SDK `dng_gain_map_interpolator`: normalized
-        // coordinates relative to the opcode's rectangle `[top..bottom, left..right]`.
-        let inv_h = 1.0 / (bottom - top) as f64;
-        let inv_w = 1.0 / (right - left) as f64;
+        // The map's coordinates are relative to the image being modified, not
+        // to the opcode's rectangle (DNG 1.7.1 on opcode 9, and `mapBounds`
+        // in Adobe's DNG SDK).
+        let (inv_h, inv_w) = (1.0 / active.d.h as f64, 1.0 / active.d.w as f64);
         let mp = map.map_planes;
 
         for row in (first_row..row_hi).step_by(map.row_pitch) {
             let local_y = active.p.y + row - strip_y0;
             let row_slice = &mut strip[local_y * sensor_width..(local_y + 1) * sensor_width];
-            let v = ((row - top) as f64 + 0.5) * inv_h;
+            let v = (row as f64 + 0.5) * inv_h;
             let (r0, r1, fr) = axis_index(v, map.origin_v, map.spacing_v, map.points_v);
             let row0_base = r0 * map.points_h * mp;
             let row1_base = r1 * map.points_h * mp;
             let one_minus_fr = 1.0 - fr;
 
             for col in (first_col..col_hi).step_by(map.col_pitch) {
-                let h = ((col - left) as f64 + 0.5) * inv_w;
+                let h = (col as f64 + 0.5) * inv_w;
                 let (c0, c1, fc) = axis_index(h, map.origin_h, map.spacing_h, map.points_h);
                 let one_minus_fc = 1.0 - fc;
                 let top_g =
@@ -511,20 +511,19 @@ pub(crate) fn apply_cfa_post_demosaic(
             continue;
         }
 
-        let inv_h = 1.0 / (bottom - top) as f64;
-        let inv_w = 1.0 / (right - left) as f64;
+        let (inv_h, inv_w) = (1.0 / active.d.h as f64, 1.0 / active.d.w as f64);
         let c_start = map.plane;
         let c_end = (map.plane + map.planes).min(3);
 
         for row in (first_row..row_hi).step_by(map.row_pitch) {
             let local_y = active.p.y + row - rect_y0;
             let row_base = local_y * rect_w;
-            let v = ((row - top) as f64 + 0.5) * inv_h;
+            let v = (row as f64 + 0.5) * inv_h;
             let (r0, r1, fr) = axis_index(v, map.origin_v, map.spacing_v, map.points_v);
 
             for col in (first_col..col_hi).step_by(map.col_pitch) {
                 let local_x = active.p.x + col - rect_x0;
-                let h = ((col - left) as f64 + 0.5) * inv_w;
+                let h = (col as f64 + 0.5) * inv_w;
                 let (c0, c1, fc) = axis_index(h, map.origin_h, map.spacing_h, map.points_h);
                 let px = &mut rgb.data[row_base + local_x];
                 for c in c_start..c_end {
@@ -594,20 +593,19 @@ fn apply_rgb_rect_filtered(
             continue;
         }
 
-        let inv_h = 1.0 / (bottom - top) as f64;
-        let inv_w = 1.0 / (right - left) as f64;
+        let (inv_h, inv_w) = (1.0 / active.d.h as f64, 1.0 / active.d.w as f64);
         let c_start = map.plane;
         let c_end = (map.plane + map.planes).min(3);
 
         for row in (first_row..row_hi).step_by(map.row_pitch) {
             let local_y = active.p.y + row - rect_y0;
             let row_slice = &mut buf[local_y * rect_w * 3..(local_y + 1) * rect_w * 3];
-            let v = ((row - top) as f64 + 0.5) * inv_h;
+            let v = (row as f64 + 0.5) * inv_h;
             let (r0, r1, fr) = axis_index(v, map.origin_v, map.spacing_v, map.points_v);
 
             for col in (first_col..col_hi).step_by(map.col_pitch) {
                 let local_x = active.p.x + col - rect_x0;
-                let h = ((col - left) as f64 + 0.5) * inv_w;
+                let h = (col as f64 + 0.5) * inv_w;
                 let (c0, c1, fc) = axis_index(h, map.origin_h, map.spacing_h, map.points_h);
                 let base = local_x * 3;
                 for c in c_start..c_end {
@@ -652,8 +650,8 @@ pub(crate) fn apply_rgb_pixel(
         {
             continue;
         }
-        let v = ((row - top) as f64 + 0.5) * (1.0 / (bottom - top) as f64);
-        let h = ((col - left) as f64 + 0.5) * (1.0 / (right - left) as f64);
+        let v = (row as f64 + 0.5) * (1.0 / active.d.h as f64);
+        let h = (col as f64 + 0.5) * (1.0 / active.d.w as f64);
         let (r0, r1, fr) = axis_index(v, map.origin_v, map.spacing_v, map.points_v);
         let (c0, c1, fc) = axis_index(h, map.origin_h, map.spacing_h, map.points_h);
         let c_start = map.plane;
@@ -870,18 +868,28 @@ mod tests {
         let active = Rect::new(Point::new(2, 2), Dim2::new(4, 4));
         apply_cfa_strip(&maps, &mut data, 6, 0, 6, 0, 6, active);
         // Sub-rect maps active rows 1..3, cols 1..3 -> sensor rows 3..5, cols 3..5.
-        // At col=1 (first col of sub-rect): h = 0.5 / 2 = 0.25 -> gain = 2.0 + 0.25 * 2.0 = 2.5
-        // At col=2 (second col of sub-rect): h = 1.5 / 2 = 0.75 -> gain = 2.0 + 0.75 * 2.0 = 3.5
+        // The map spans the active area, whatever part of it the opcode changes:
+        // At col=1: h = 1.5 / 4 = 0.375 -> gain = 2.0 + 0.375 * 2.0 = 2.75
+        // At col=2: h = 2.5 / 4 = 0.625 -> gain = 2.0 + 0.625 * 2.0 = 3.25
         for sy in 0..6 {
             for sx in 0..6 {
                 let got = data[sy * 6 + sx];
                 let want = match (sy, sx) {
-                    (3 | 4, 3) => 2.5,
-                    (3 | 4, 4) => 3.5,
+                    (3 | 4, 3) => 2.75,
+                    (3 | 4, 4) => 3.25,
                     _ => 1.0,
                 };
                 assert!((got - want).abs() < 1e-6, "at ({sx},{sy}): got {got}, want {want}");
             }
+        }
+        // The same map after the demosaic, and on linear pixels.
+        let maps = parse_stage(&encode_opcode_list(&[(OPCODE_GAIN_MAP, &b)]), OpcodeStage::List3);
+        let mut flat = vec![1.0f32; 36 * 3];
+        apply_rgb_rect(&maps, &mut flat, 0, 0, 6, 6, active);
+        let mut rgb = Color2D::new_with(vec![[1.0f32; 3]; 36], 6, 6);
+        apply_cfa_post_demosaic(&maps, &mut rgb, 0, 0, active);
+        for (i, &want) in data.iter().enumerate() {
+            assert_eq!([flat[i * 3], rgb.data[i][0], gain_rgb(&maps, i % 6, i / 6, active)[0]], [want; 3], "pixel {i}");
         }
     }
 

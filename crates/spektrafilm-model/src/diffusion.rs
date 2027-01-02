@@ -1,6 +1,8 @@
 // Halation, optical diffusion, and blur effects.
 
+use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
+use spektrafilm_math::gaussian::{add_blurs_channel, scatter_channel};
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{Scalar, ZERO, from_f32, from_f64};
 
@@ -17,9 +19,15 @@ pub fn apply_unsharp_mask(
     }
     let blurred = backend.gaussian_blur(&image, sigma);
     let amount_s = from_f32(amount);
-    for (o, b) in image.data.iter_mut().zip(blurred.data.iter()) {
-        *o = *o + amount_s * (*o - b);
-    }
+    image
+        .data
+        .par_chunks_mut(16_384)
+        .zip(blurred.data.par_chunks(16_384))
+        .for_each(|(o, b)| {
+            for (o, b) in o.iter_mut().zip(b) {
+                *o = *o + amount_s * (*o - b);
+            }
+        });
     image
 }
 
@@ -63,30 +71,12 @@ pub fn apply_halation_um(
     halation_renormalize: bool,
     _backend: &dyn ComputeBackend,
 ) -> ImageBuf {
-    // Per-channel implementation matching Python's `apply_halation_um`.
-    // The `_backend` argument is retained for API compat with the GPU
-    // resident path; on the CPU export path we operate channel-by-
-    // channel using `gaussian_blur_channel` and
-    // `exponential_filter_channel` so that:
-    //   * scatter blur σ is per-channel (Python passes a length-3
-    //     `sigma_c_px` array to `fast_gaussian_filter`).
-    //   * scatter tail is the proper exponential filter (3-Gaussian
-    //     mixture, matching Python `fast_exponential_filter`).
-    //   * halation σ is per-channel.
-    //   * halation strength is per-channel.
-    //   * tail weight is per-channel.
-    // i.e. every place Python takes a length-3 array, we treat it as a
-    // length-3 array, not as `(sum / 3.0)`.
-    use spektrafilm_math::gaussian::{exponential_filter_channel, gaussian_blur_channel};
-
-    let w = raw.width;
-    let h = raw.height;
-    let n_pix = (w as usize) * (h as usize);
-    let mut channels: [Vec<Scalar>; 3] = [
-        raw.extract_channel(0),
-        raw.extract_channel(1),
-        raw.extract_channel(2),
-    ];
+    // Every place Python takes a length-3 array (core σ, tail λ, tail weight,
+    // bounce σ, strength) is applied per channel, not as its mean, so this
+    // works on planes. `_backend` stays for API compatibility with the GPU
+    // resident path.
+    let (w, h) = (raw.width, raw.height);
+    let mut channels = raw.to_planes();
 
     // 1. Scatter pass — per-channel core gaussian + tail exponential.
     // f64 sigmas/lambdas — Python casts these via
@@ -94,25 +84,21 @@ pub fn apply_halation_um(
     let pix_um_f64 = pixel_size_um as f64;
     if scatter_amount > 0.0 {
         for c in 0..3 {
-            let sigma_c_px_f64 = scatter_core_um[c] * scatter_spatial_scale / pix_um_f64;
-            let lambda_t_px_f64 = scatter_tail_um[c] * scatter_spatial_scale / pix_um_f64;
-            if sigma_c_px_f64 <= 0.0 && lambda_t_px_f64 <= 0.0 {
+            let sigma_c_px = scatter_core_um[c] * scatter_spatial_scale / pix_um_f64;
+            let lambda_t_px = scatter_tail_um[c] * scatter_spatial_scale / pix_um_f64;
+            if sigma_c_px <= 0.0 && lambda_t_px <= 0.0 {
                 continue;
             }
-            // gaussian_blur/exponential_filter take f32 sigma — narrow at the
-            // boundary (the kernel itself produces the same bits for any
-            // f32-representable sigma, this is just so we don't break the API).
-            let sigma_c_px = sigma_c_px_f64.max(1e-6) as f32;
-            let lambda_t_px = lambda_t_px_f64.max(1e-6) as f32;
-            let core = gaussian_blur_channel(&channels[c], w, h, sigma_c_px);
-            let tail = exponential_filter_channel(&channels[c], w, h, lambda_t_px);
-            let one = from_f64(1.0);
-            let wt = from_f64(scatter_tail_weight[c]);
-            let sa = from_f64(scatter_amount);
-            for i in 0..n_pix {
-                let scattered = (one - wt) * core[i] + wt * tail[i];
-                channels[c][i] = (one - sa) * channels[c][i] + sa * scattered;
-            }
+            // The blurs take f32: narrow at the boundary.
+            channels[c] = scatter_channel(
+                &channels[c],
+                w,
+                h,
+                sigma_c_px.max(1e-6) as f32,
+                lambda_t_px.max(1e-6) as f32,
+                from_f64(scatter_tail_weight[c]),
+                from_f64(scatter_amount),
+            );
         }
     }
 
@@ -124,58 +110,44 @@ pub fn apply_halation_um(
     ];
 
     if halation_n_bounces >= 1 && (a_tot[0] > 0.0 || a_tot[1] > 0.0 || a_tot[2] > 0.0) {
-        let n_bounces = halation_n_bounces as usize;
         // Decay computed in f64 to match Python's `rho ** (k - 1)` and
         // subsequent normalize-by-sum at full f64 precision.
-        let mut decay = vec![0.0f64; n_bounces];
-        for (k, slot) in decay.iter_mut().enumerate() {
-            *slot = halation_bounce_decay.powi(k as i32);
-        }
+        let mut decay: Vec<f64> = (0..halation_n_bounces)
+            .map(|k| halation_bounce_decay.powi(k as i32))
+            .collect();
         let decay_sum: f64 = decay.iter().sum();
         for d in &mut decay {
             *d /= decay_sum;
         }
 
         for c in 0..3 {
-            if a_tot[c] == 0.0 {
+            let denom = if halation_renormalize {
+                from_f64(1.0) + from_f64(a_tot[c])
+            } else {
+                from_f64(1.0)
+            };
+            let sigma_first_px = halation_first_sigma_um[c] * halation_spatial_scale / pix_um_f64;
+            if a_tot[c] == 0.0 || sigma_first_px <= 0.0 {
+                if denom != from_f64(1.0) {
+                    channels[c].par_iter_mut().with_min_len(16_384).for_each(|v| *v /= denom);
+                }
                 continue;
             }
-            let sigma_first_px_f64 =
-                halation_first_sigma_um[c] * halation_spatial_scale / pix_um_f64;
-            if sigma_first_px_f64 <= 0.0 {
-                continue;
-            }
-            let mut hb = vec![ZERO; n_pix];
-            for (k, &wk) in decay.iter().enumerate() {
-                let sigma_k = (sigma_first_px_f64 * ((k as f64) + 1.0).sqrt()).max(1e-6) as f32;
-                let blurred = gaussian_blur_channel(&channels[c], w, h, sigma_k);
-                let wk_s = from_f64(wk);
-                for i in 0..n_pix {
-                    hb[i] += wk_s * blurred[i];
-                }
-            }
-            let a_c = from_f64(a_tot[c]);
-            for i in 0..n_pix {
-                channels[c][i] += a_c * hb[i];
-            }
-        }
-
-        if halation_renormalize {
-            let one = from_f64(1.0);
-            for c in 0..3 {
-                let denom = one + from_f64(a_tot[c]);
-                for v in channels[c].iter_mut() {
-                    *v /= denom;
-                }
-            }
+            let bounces: Vec<(f32, Scalar)> = decay
+                .iter()
+                .enumerate()
+                .map(|(k, &wk)| {
+                    let sigma = (sigma_first_px * ((k as f64) + 1.0).sqrt()).max(1e-6) as f32;
+                    (sigma, from_f64(wk))
+                })
+                .collect();
+            add_blurs_channel(&mut channels[c], w, h, &bounces, from_f64(a_tot[c]), denom);
         }
     }
 
     // Pack channels back into a single interleaved ImageBuf.
     let mut out = ImageBuf::new(w, h);
-    for c in 0..3 {
-        out.write_channel(c, &channels[c]);
-    }
+    out.set_planes(&channels);
     out
 }
 
@@ -189,11 +161,11 @@ pub fn apply_halation_um(
 // effect is the energy-conserving convex combination
 //     E_out = (1 - p_s) * E_in + p_s * (K_s * E_in)
 // with p_s the deflected-photon fraction from strength+family. Applied via
-// FFT convolution (`fft_conv::convolve2d_reflect`) to reproduce Python's
+// FFT convolution (`fft_conv`) to reproduce Python's
 // reflect-pad + fftconvolve('same') exactly.
 // ===========================================================================
 
-use spektrafilm_math::fft_conv::convolve2d_reflect;
+use spektrafilm_math::fft_conv::convolve2d_reflect_quadrant;
 
 #[derive(Clone, Copy)]
 struct GroupCfg {
@@ -477,95 +449,91 @@ fn halo_channel_weights(weights: &[f64], warmth: f64) -> [Vec<f64>; 3] {
     out
 }
 
-/// Σ_k weight_k · exp(-r/λ_k) / (2π λ_k²) over a radius grid.
-fn exp_sum(r: &[f64], lambdas_px: &[f64], weights: &[f64]) -> Vec<f64> {
-    let mut total = vec![0.0f64; r.len()];
-    for (&wk, &lk0) in weights.iter().zip(lambdas_px) {
-        let lk = lk0.max(1e-6);
-        let denom = 2.0 * std::f64::consts::PI * lk * lk;
-        for (t, &ri) in total.iter_mut().zip(r) {
-            *t += wk * (-ri / lk).exp() / denom;
-        }
-    }
-    total
+/// One exponential of the PSF: its radius in pixels, `2π λ²` and its weight
+/// in each channel.
+struct Term {
+    lambda_px: f64,
+    denom: f64,
+    weight: [f64; 3],
 }
 
-/// Core / per-channel halo / bloom radial contributions (family weights
-/// folded in). Mirrors `_radial_components`. `halo_warmth` is the effective
-/// warmth (family base already added by the caller).
-fn radial_components(
-    r: &[f64],
-    cfg: &FamilyShape,
-    spatial_scale: f64,
-    pixel_size_um: f64,
-    halo_warmth: f64,
-) -> (Vec<f64>, [Vec<f64>; 3], Vec<f64>) {
-    let spatial_scale = spatial_scale.max(1e-6);
-    let (core_l, core_w) = expand_group(&cfg.core, false);
-    let (halo_l, halo_w) = expand_group(&cfg.halo, false);
-    let (bloom_l, bloom_w) = expand_group(&cfg.bloom, true);
-    let halo_per_ch = halo_channel_weights(&halo_w, halo_warmth);
-
-    let to_px = |ls: &[f64]| -> Vec<f64> {
-        ls.iter()
-            .map(|&l| l * spatial_scale / pixel_size_um)
-            .collect()
-    };
-    let core_px = to_px(&core_l);
-    let halo_px = to_px(&halo_l);
-    let bloom_px = to_px(&bloom_l);
-
-    let mut core = exp_sum(r, &core_px, &core_w);
-    for v in &mut core {
-        *v *= cfg.w_c;
-    }
-    let mut bloom = exp_sum(r, &bloom_px, &bloom_w);
-    for v in &mut bloom {
-        *v *= cfg.w_b;
-    }
-    let halo = std::array::from_fn(|c| {
-        let mut h = exp_sum(r, &halo_px, &halo_per_ch[c]);
-        for v in &mut h {
-            *v *= cfg.w_h;
-        }
-        h
-    });
-    (core, halo, bloom)
+/// A group's exponentials, `λ` scaled to pixels.
+fn terms(group: (Vec<f64>, [Vec<f64>; 3]), spatial_scale: f64, pixel_size_um: f64) -> Vec<Term> {
+    let (lambdas_um, weights) = group;
+    lambdas_um
+        .iter()
+        .enumerate()
+        .map(|(k, &l)| {
+            let lambda_px = (l * spatial_scale / pixel_size_um).max(1e-6);
+            Term {
+                lambda_px,
+                denom: 2.0 * std::f64::consts::PI * lambda_px * lambda_px,
+                weight: std::array::from_fn(|c| weights[c][k]),
+            }
+        })
+        .collect()
 }
 
-/// Per-channel 2D PSF (k×k each), sum-normalised per channel. Mirrors
-/// `diffusion_filter_psf`; `halo_warmth` is the user knob (family base added here).
+/// Per-channel 2D PSF, sum-normalised per channel: the `(radius+1)²` quadrant
+/// from its centre, which is all of it since it only depends on the distance.
+/// Mirrors `diffusion_filter_psf`; `halo_warmth` is the user knob (family base
+/// added here).
 fn diffusion_filter_psf(
-    k: usize,
+    radius: usize,
     cfg: &FamilyShape,
     spatial_scale: f64,
     pixel_size_um: f64,
     halo_warmth: f64,
 ) -> [Vec<f64>; 3] {
-    let center = (k / 2) as f64;
-    let mut r = vec![0.0f64; k * k];
-    for y in 0..k {
-        for x in 0..k {
-            let dx = x as f64 - center;
-            let dy = y as f64 - center;
-            r[y * k + x] = (dx * dx + dy * dy).sqrt();
+    let spatial_scale = spatial_scale.max(1e-6);
+    let grey = |g: &GroupCfg, is_bloom: bool| {
+        let (lambdas, weights) = expand_group(g, is_bloom);
+        (lambdas, [weights.clone(), weights.clone(), weights])
+    };
+    let (halo_l, halo_w) = expand_group(&cfg.halo, false);
+    let halo_per_ch = halo_channel_weights(&halo_w, cfg.halo_warmth_base + halo_warmth);
+    let core = terms(grey(&cfg.core, false), spatial_scale, pixel_size_um);
+    let halo = terms((halo_l, halo_per_ch), spatial_scale, pixel_size_um);
+    let bloom = terms(grey(&cfg.bloom, true), spatial_scale, pixel_size_um);
+
+    // Core / per-channel halo / bloom radial contributions, family weights
+    // folded in (upstream `_radial_components`).
+    let sample = |r: f64| -> [f64; 3] {
+        let group = |terms: &[Term]| {
+            terms.iter().fold([0.0; 3], |mut total, t| {
+                let e = (-r / t.lambda_px).exp();
+                for (total, weight) in total.iter_mut().zip(t.weight) {
+                    *total += weight * e / t.denom;
+                }
+                total
+            })
+        };
+        let (core, halo, bloom) = (group(&core), group(&halo), group(&bloom));
+        std::array::from_fn(|c| core[c] * cfg.w_c + halo[c] * cfg.w_h + bloom[c] * cfg.w_b)
+    };
+
+    let side = radius + 1;
+    let mut samples = vec![[0.0f64; 3]; side * side];
+    samples.par_chunks_mut(side).enumerate().for_each(|(dy, row)| {
+        for (dx, v) in row.iter_mut().enumerate() {
+            let (dx, dy) = (dx as f64, dy as f64);
+            *v = sample((dx * dx + dy * dy).sqrt());
         }
-    }
-    let effective_warmth = cfg.halo_warmth_base + halo_warmth;
-    let (core, halo, bloom) =
-        radial_components(&r, cfg, spatial_scale, pixel_size_um, effective_warmth);
+    });
 
     std::array::from_fn(|c| {
-        let mut psf: Vec<f64> = (0..k * k)
-            .map(|p| core[p] + halo[c][p] + bloom[p])
-            .collect();
-        let s: f64 = psf.iter().sum();
-        if s > 0.0 {
-            for v in &mut psf {
-                *v /= s;
+        // The sum of the whole `(2·radius+1)²` square, row by row.
+        let mut sum = 0.0;
+        for y in 0..2 * radius + 1 {
+            let row = &samples[y.abs_diff(radius) * side..][..side];
+            for x in 0..2 * radius + 1 {
+                sum += row[x.abs_diff(radius)][c];
             }
         }
-        psf
+        samples
+            .iter()
+            .map(|v| if sum > 0.0 { v[c] / sum } else { v[c] })
+            .collect()
     })
 }
 
@@ -594,19 +562,23 @@ pub fn apply_diffusion_filter_um(
     let h = image.height as usize;
 
     let radius = psf_radius(&cfg, df, pixel_size_um, w, h);
-    let k = 2 * radius + 1;
-
-    let psf = diffusion_filter_psf(k, &cfg, df.spatial_scale, pixel_size_um, df.halo_warmth);
+    let psf = diffusion_filter_psf(radius, &cfg, df.spatial_scale, pixel_size_um, df.halo_warmth);
 
     let mut out = ImageBuf::new(image.width, image.height);
     for c in 0..3 {
-        let chan_s = image.extract_channel(c);
-        let chan: Vec<f64> = chan_s.iter().map(|&v| v as f64).collect();
-        let blurred = convolve2d_reflect(&chan, h, w, &psf[c], k);
-        let mixed: Vec<Scalar> = (0..h * w)
-            .map(|i| from_f64((1.0 - p_s) * chan[i] + p_s * blurred[i]))
+        let chan: Vec<f64> = image
+            .data
+            .par_chunks_exact(3)
+            .with_min_len(16_384)
+            .map(|px| px[c] as f64)
             .collect();
-        out.write_channel(c, &mixed);
+        let blurred = convolve2d_reflect_quadrant(&chan, h, w, &psf[c], radius);
+        out.data
+            .par_chunks_exact_mut(3)
+            .with_min_len(16_384)
+            .zip(&chan)
+            .zip(&blurred)
+            .for_each(|((px, &v), &blurred)| px[c] = from_f64((1.0 - p_s) * v + p_s * blurred));
     }
     out
 }
@@ -682,16 +654,15 @@ pub fn boost_highlights(
     boost_range: f64,
     protect_ev: f64,
 ) -> ImageBuf {
-    use rayon::prelude::*;
     const MIDGRAY: f64 = 0.184;
     if boost_ev == 0.0 {
         return image.clone();
     }
     let max_raw = image
         .data
-        .iter()
-        .map(|&v| v as f64)
-        .fold(f64::NEG_INFINITY, f64::max);
+        .par_chunks(16_384)
+        .map(|chunk| chunk.iter().map(|&v| v as f64).fold(f64::NEG_INFINITY, f64::max))
+        .reduce(|| f64::NEG_INFINITY, f64::max);
     if max_raw == 0.0 {
         return ImageBuf::new(image.width, image.height);
     }
@@ -725,7 +696,6 @@ pub fn boost_highlights(
 
 /// Downsample an image by an integer factor via box (area) averaging.
 fn downsample_area(img: &ImageBuf, d: usize) -> ImageBuf {
-    use rayon::prelude::*;
     let w = img.width as usize;
     let h = img.height as usize;
     let sw = w.div_ceil(d);
@@ -765,7 +735,6 @@ fn upsample_bilinear(
     out_h: usize,
     d: usize,
 ) -> Vec<f64> {
-    use rayon::prelude::*;
     let sample = |sx: usize, sy: usize, c: usize| small[(sy * sw + sx) * 3 + c];
     let mut out = vec![0.0f64; out_w * out_h * 3];
     out.par_chunks_mut(out_w * 3)
@@ -903,7 +872,6 @@ pub fn apply_diffusion_filter_blur(
     pixel_size_um: f64,
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
-    use rayon::prelude::*;
     if df.strength <= 0.0 || df.spatial_scale <= 0.0 {
         return image.clone();
     }
@@ -986,7 +954,7 @@ mod psf_spec_tests {
             let cfg = resolve_family_cfg(family_shape(family).unwrap(), &df);
             assert_eq!(spec.radius, psf_radius(&cfg, &df, pix, w as usize, h as usize));
             let k = 2 * spec.radius + 1;
-            let psf = diffusion_filter_psf(k, &cfg, df.spatial_scale, pix, df.halo_warmth);
+            let psf = diffusion_filter_psf(spec.radius, &cfg, df.spatial_scale, pix, df.halo_warmth);
             for c in 0..3 {
                 let raw: Vec<f64> = (0..k * k)
                     .map(|p| {
@@ -996,7 +964,11 @@ mod psf_spec_tests {
                     })
                     .collect();
                 let sum: f64 = raw.iter().sum();
-                let err = raw.iter().zip(&psf[c]).map(|(a, b)| (a / sum - b).abs()).fold(0.0, f64::max);
+                // The offsets `0..=radius` of both axes are the quadrant.
+                let side = spec.radius + 1;
+                let err = (0..side * side)
+                    .map(|p| (raw[(spec.radius + p / side) * k + spec.radius + p % side] / sum - psf[c][p]).abs())
+                    .fold(0.0, f64::max);
                 assert!(err < 1e-12 * psf[c].iter().cloned().fold(0.0, f64::max).max(1.0), "{family} channel {c}: {err}");
             }
         }

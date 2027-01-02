@@ -20,6 +20,9 @@ impl Model {
     /// output tray alongside papers).
     /// The output waits for a film.
     pub fn can_open_tray(&self, paper: bool) -> bool {
+        if self.state.developer.is_some() {
+            return self.prefs.previews && !paper && self.source.is_some() && self.active_plugin_catalog().is_some() && !self.cropping();
+        }
         self.prefs.previews && !(paper && self.state.undeveloped) && self.source.is_some() && self.has_catalog() && !self.cropping()
     }
 
@@ -56,6 +59,9 @@ impl Model {
     /// read as one, else the film (or the film it's read as). None ("")
     /// before there's a film.
     pub fn tray_current(&self, paper: bool, read_as: bool) -> String {
+        if let Some(dev) = &self.state.developer {
+            return if paper { String::new() } else { dev.profile.clone() };
+        }
         if paper {
             if state::lab_scan_active(&self.state.params) {
                 rules::tile_for_scanner(state::lab_scanner_id(&self.state.params)).into()
@@ -105,6 +111,37 @@ impl Model {
     pub fn try_stock(&mut self, id: &str) {
         let Some((paper, read_as)) = self.tray().map(|t| (t.paper, t.read_as)) else { return };
         let Some(source) = self.source.clone() else { return };
+        if self.state.developer.is_some() && !paper {
+            let mut next = self.state.clone();
+            let Some(dev) = next.developer.as_mut() else { return };
+            if dev.profile == id || self.active_plugin_catalog().and_then(|c| c.profile(id)).is_none() {
+                return;
+            }
+            dev.profile = id.to_owned();
+            let generation = self.source_generation;
+            let key = self.external_tile_command(id, &source, generation).map(|cmd| previews::Key::new(generation, &cmd));
+            self.replace_state(next);
+            self.mark(dirty::TRAY | dirty::INSPECTOR);
+            if self.preview_current {
+                return;
+            }
+            if let Some(picture) = self.cached_profile_picture() {
+                self.previews.trial = Some(Trial { picture, revision: self.revision, generation });
+                self.mark(dirty::CANVAS);
+            } else if let Some(key) = key {
+                let target = Target::Stock { id: id.to_owned(), paper: false };
+                let picture = self.previews.thumb(&target).filter(|t| t.shows(&key)).and_then(|t| t.image.as_ref()).and_then(|b| b.source.as_ref()).map(|s| {
+                    let mut picture = crate::picture::Picture::new(s.rgba.clone(), s.width, s.height);
+                    picture.wide = s.wide;
+                    picture
+                });
+                if let Some(picture) = picture {
+                    self.previews.trial = Some(Trial { picture, revision: self.revision, generation });
+                    self.mark(dirty::CANVAS);
+                }
+            }
+            return;
+        }
         if id == crate::negative::STOCK_ID && !paper && !read_as {
             return self.try_negative();
         }
@@ -211,12 +248,36 @@ impl Model {
         self.try_stock(id);
     }
 
+    /// A vendor develop can occupy the worker for seconds. Give the user a
+    /// chance to pick another look once they can actually see this one.
+    pub(super) fn defer_profile_refinement(&mut self) {
+        let frame = (self.revision, self.source_generation);
+        self.deferred_profile = Some(frame);
+        host::after(Duration::from_millis(600), move |model| {
+            if model.deferred_profile == Some(frame) {
+                model.resume_profile_refinement();
+            }
+        });
+    }
+
+    pub(super) fn resume_profile_refinement(&mut self) {
+        if self.deferred_profile.take() == Some((self.revision, self.source_generation)) {
+            self.settle_quick_frame();
+        }
+    }
+
     /// Return, Done, a click outside, a command or another edit keep the
     /// stock being tried, as one undo step from the stock before the tray
     /// opened; Esc puts that one back (§5.1). Either closes the tray.
     pub fn end_tray(&mut self, keep: bool) {
         self.end_lens_list(keep);
         let Some(tray) = self.previews.tray.take() else { return };
+        if self.uses_external_developer() {
+            // A warm SDK session can hold hundreds of MB per process. Keep
+            // completed tiles, but ignore cancellations from the retired workers.
+            self.previews.external_epoch += 1;
+            self.plugins.clear_thumbnail_clients();
+        }
         let before = self.with_preferences(tray.before.clone());
         match rules::ending(keep, before, &self.state, tray.action()) {
             Ending::Nothing => {}
@@ -228,6 +289,7 @@ impl Model {
             Ending::Restore(before) => self.replace_state(before),
         }
         self.negative_tray_ended();
+        self.resume_profile_refinement();
         self.mark(dirty::TRAY | dirty::LAYOUT | dirty::PREVIEWS | dirty::CANVAS | dirty::INSPECTOR | dirty::CHROME);
     }
 
@@ -235,6 +297,16 @@ impl Model {
     /// first, then each group; while searching only the matches.
     pub fn tray_sections(&self) -> Vec<Section> {
         let Some(tray) = self.tray() else { return vec![] };
+        if let Some(catalog) = self.active_plugin_catalog() {
+            let matched = catalog.profile_sections(&tray.query);
+            let favourites: Vec<Entry> = catalog
+                .profiles
+                .iter()
+                .filter(|p| self.prefs.is_favorite(&p.id, false))
+                .map(|p| Entry::new(p.id.clone(), p.name.clone()))
+                .collect();
+            return rules::sections(matched, favourites, &tray.query);
+        }
         let (paper, read_as) = (tray.paper, tray.read_as);
         let (mut films, papers) = (self.listed_films(), self.listed_papers());
         // Reading a negative: the colour negatives only.
@@ -256,6 +328,9 @@ impl Model {
     pub fn tray_before_name(&self) -> Option<String> {
         let tray = self.tray()?;
         let current = self.tray_current(tray.paper, tray.read_as);
+        if let Some(catalog) = self.active_plugin_catalog() {
+            return tray.tried(&current).then(|| catalog.profile_name(&tray.before_id));
+        }
         if tray.before_id == crate::negative::STOCK_ID {
             return tray.tried(&current).then(|| crate::negative::NAME.into());
         }

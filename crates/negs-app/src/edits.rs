@@ -152,11 +152,6 @@ fn module(parent: &str) -> Option<&'static str> {
 /// control; for one the list never shows, its module and its path's last
 /// part, as the web names it.
 pub fn title(path: &str) -> String {
-    // No Print Diffusion module here yet: its settings are named as Lens
-    // Diffusion's, as the web's controls name them.
-    if let Some(rest) = path.strip_prefix("enlarger.diffusion_filter.") {
-        return title(&format!("camera.diffusion_filter.{rest}")).replacen("Lens Diffusion", "Print Diffusion", 1);
-    }
     let named = |control: &Adjustment| match *control {
         Adjustment::Slider { title, path: p, .. } | Adjustment::Toggle { title, path: p } | Adjustment::Choice { title, path: p, .. } => {
             (p == path).then_some(title)

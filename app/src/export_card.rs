@@ -717,11 +717,19 @@ pub fn sheet_destination(chosen: PathBuf, format: negs_sheet::Format) -> PathBuf
     }
 }
 
-/// The LUT's suggested name: film and paper, or "direct_scan" when the
-/// film is scanned (Win32's `export_lut`).
+/// The LUT's suggested name: film and paper, the lab scanner's id under a lab
+/// scan, or "direct_scan" when the film is scanned (Win32's `export_lut`; the
+/// web's `lutName`).
 pub fn lut_name(state: &negs_app::state::EditState) -> String {
     let scanned = negs_app::json::boolean(&state.params["io"]["scan_film"]);
-    format!("{}_{}.cube", state.film, if scanned { "direct_scan" } else { state.paper.as_str() })
+    let output = if negs_app::state::lab_scan_active(&state.params) {
+        negs_app::state::lab_scanner_id(&state.params)
+    } else if scanned {
+        "direct_scan"
+    } else {
+        &state.paper
+    };
+    format!("{}_{output}.cube", state.film)
 }
 
 /// File › Export LUT…: a 33³ `.cube` of the film and paper as set.
@@ -1001,6 +1009,20 @@ mod tests {
 
     fn prefs() -> Preferences {
         Preferences::default()
+    }
+
+    #[test]
+    fn a_luts_name_says_paper_scan_or_lab_scanner() {
+        let mut state = negs_app::state::EditState { film: "kodak_gold_200".into(), paper: "kodak_portra_endura".into(), ..Default::default() };
+        let name = |state: &negs_app::state::EditState| lut_name(state);
+        negs_app::json::set(&mut state.params, "io.scan_film", serde_json::Value::Bool(false));
+        assert_eq!(name(&state), "kodak_gold_200_kodak_portra_endura.cube");
+        negs_app::json::set(&mut state.params, "io.scan_film", serde_json::Value::Bool(true));
+        assert_eq!(name(&state), "kodak_gold_200_direct_scan.cube");
+        // A lab scanner reads the film whatever else is chosen.
+        negs_app::json::set(&mut state.params, "lab_scan.active", serde_json::Value::Bool(true));
+        negs_app::json::set(&mut state.params, "lab_scan.scanner", "noritsu".into());
+        assert_eq!(name(&state), "kodak_gold_200_noritsu.cube");
     }
 
     #[test]

@@ -644,7 +644,9 @@ fn solve<R: Read>(repair: &Repair, reader: &R, width: u32, height: u32) -> Resul
                     let source = mix(&TO_MATCHING, there.at(lx, ly));
                     let clean = mix(&from_matching, std::array::from_fn(|c| source[c] * light[c]));
                     let old = pixel(&here.data, (ly * here.width as usize + lx) * 3);
-                    let new: [f64; 3] = std::array::from_fn(|c| old[c] + (clean[c] - old[c]) * cover);
+                    // A dead pixel of a floating-point file has nothing to fade from.
+                    let new: [f64; 3] =
+                        std::array::from_fn(|c| if old[c].is_finite() { old[c] + (clean[c] - old[c]) * cover } else { clean[c] });
                     if run.is_none() {
                         patch.runs.push((y as u32, x as u32, 0, patch.data.len()));
                         run = Some(x as u32);

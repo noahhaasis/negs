@@ -3,9 +3,13 @@
 /// Uses the pre-computed enlarger illuminant and exposure normalization factor.
 use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
+use spektrafilm_gpu::cpu_backend::{Block, LANES, SPAN, SpectralIntegral, load_block, print_log_block, store_block};
 use spektrafilm_math::image::ImageBuf;
-use spektrafilm_math::tetra3d::tetrahedral_interp;
-use spektrafilm_math::precision::from_f64;
+use spektrafilm_math::precision::{Scalar, from_f64, to_f64};
+use spektrafilm_math::simd::Madd;
+use spektrafilm_math::simd_kernel;
+use spektrafilm_math::tetra3d::BoxLut;
+use spektrafilm_math::vmath::{exp10_lanes, log10_lanes};
 
 use crate::params::RuntimeParams;
 use crate::profile::Profile;
@@ -40,14 +44,11 @@ fn build_lut_grid(steps: usize, data_min: [f64; 3], data_max: [f64; 3]) -> Image
     grid
 }
 
-/// Run `print_spectral` on a `steps³` grid of CMY inputs spanning
-/// `[data_min, data_max]` per channel, then interpolate the full image
-/// tetrahedrally against that LUT. Bit-parity with Python's
-/// `_lut_service.spectral_compute_enlarger(use_lut=True)` path
-/// (experimental's default `apply_lut_3d(method='tetrahedral')`).
+/// The enlarger LUT (Python's `use_enlarger_lut`): the spectral pass on a
+/// `steps³` grid of film densities, looked up tetrahedrally per pixel
+/// (`apply_lut_3d(method='tetrahedral')`).
 #[allow(clippy::too_many_arguments)]
-fn print_spectral_via_lut(
-    cmy_film: ImageBuf,
+fn enlarger_lut(
     channel_density: &[[f64; 3]],
     base_density: &[f64],
     print_illuminant: &[f64],
@@ -58,7 +59,7 @@ fn print_spectral_via_lut(
     data_min: [f64; 3],
     data_max: [f64; 3],
     steps: usize,
-) -> ImageBuf {
+) -> BoxLut {
     let grid = build_lut_grid(steps, data_min, data_max);
     let lut_image = backend.print_spectral(
         &grid,
@@ -69,41 +70,9 @@ fn print_spectral_via_lut(
         exposure_factor,
         preflash,
     );
-    // Convert Scalar storage to f64 — no-op cast in precision-f64 mode,
-    // a widening in f32 mode. The interpolation runs in f64 regardless to
-    // match Python's f64 LUT type.
-    let lut_f64: Vec<f64> = lut_image.data.iter().map(|&v| v as f64).collect();
-    apply_lut(cmy_film, &lut_f64, steps, data_min, data_max)
-}
-
-/// Apply a `steps³` LUT to every pixel. Mirrors Python's
-/// `compute_with_lut` normalisation (`(x - xmin) / (xmax - xmin)`)
-/// followed by `_apply_lut_tetrahedral_3d` (which multiplies by
-/// `size - 1` and interpolates). Rayon-parallel per pixel.
-fn apply_lut(
-    image: ImageBuf,
-    lut: &[f64],
-    steps: usize,
-    data_min: [f64; 3],
-    data_max: [f64; 3],
-) -> ImageBuf {
-    let scale = (steps - 1) as f64;
-    let inv = [
-        scale / (data_max[0] - data_min[0]),
-        scale / (data_max[1] - data_min[1]),
-        scale / (data_max[2] - data_min[2]),
-    ];
-    let mut out = image;
-    out.data.par_chunks_exact_mut(3).for_each(|dst| {
-        let r = (dst[0] as f64 - data_min[0]) * inv[0];
-        let g = (dst[1] as f64 - data_min[1]) * inv[1];
-        let b = (dst[2] as f64 - data_min[2]) * inv[2];
-        let v = tetrahedral_interp(lut, steps, r, g, b);
-        dst[0] = from_f64(v[0]);
-        dst[1] = from_f64(v[1]);
-        dst[2] = from_f64(v[2]);
-    });
-    out
+    // The interpolation runs in f64 to match Python's f64 LUT.
+    let table = lut_image.data.iter().map(|&v| to_f64(v)).collect();
+    BoxLut::new(table, steps, data_min, data_max)
 }
 
 /// Bounds for the enlarger LUT: `data_min = -grain.density_min` and
@@ -196,18 +165,16 @@ pub fn expose_calibrated(
         })
         .collect();
 
-    // Stage 1: spectral integration → `log_raw_print` (Python parity).
-    // print_spectral applies factor_midgray (exposure_factor) and the
-    // inner log10(max(., 0) + 1e-10).
+    // Stage 1: spectral integration → `log_raw_print`, with factor_midgray
+    // (exposure_factor) and the inner log10(max(., 0) + 1e-10).
     //
-    // If `use_enlarger_lut` is set, evaluate the spectral function on
-    // a `lut_resolution³` grid of cmy values (4913 nodes at the
-    // default resolution=17) and interpolate tetrahedrally per pixel.
-    // Matches Python's `_lut_service.spectral_compute_enlarger`.
-    let mut log_raw_print = if params.settings.use_enlarger_lut {
+    // If `use_enlarger_lut` is set, the spectral function is evaluated on a
+    // `lut_resolution³` grid of cmy values (4913 nodes at the default
+    // resolution=17) and interpolated per pixel, as Python's
+    // `_lut_service.spectral_compute_enlarger` does.
+    let lut = params.settings.use_enlarger_lut.then(|| {
         let (data_min, data_max) = enlarger_lut_bounds(film, params);
-        print_spectral_via_lut(
-            cmy_film,
+        enlarger_lut(
             &channel_density,
             &base_density,
             print_illuminant,
@@ -219,112 +186,182 @@ pub fn expose_calibrated(
             data_max,
             params.settings.lut_resolution as usize,
         )
-    } else {
-        let log_raw = backend.print_spectral(
-            &cmy_film,
-            &channel_density,
-            &base_density,
-            print_illuminant,
-            &print_sensitivity,
-            exposure_factor,
-            spectral_preflash,
-        );
-        drop(cmy_film);
-        log_raw
+    });
+    // On the CPU both stages run pixel block by pixel block, in the image's
+    // own buffer. A GPU backend integrates first.
+    let integral;
+    let (mut image, from) = match &lut {
+        Some(lut) => (cmy_film, LogRaw::Lut(lut)),
+        None if !backend.is_gpu() => {
+            integral = SpectralIntegral::new(&channel_density, &base_density, print_illuminant, &print_sensitivity);
+            (cmy_film, LogRaw::Film { integral: &integral, factor: exposure_factor, preflash: spectral_preflash })
+        }
+        None => {
+            let log_raw = backend.print_spectral(
+                &cmy_film,
+                &channel_density,
+                &base_density,
+                print_illuminant,
+                &print_sensitivity,
+                exposure_factor,
+                spectral_preflash,
+            );
+            drop(cmy_film);
+            (log_raw, LogRaw::Given)
+        }
     };
 
-    // Stage 2: 10^log_raw_print, scale by print_exposure × bw, then
-    // the outer log10. With print_exposure=1 and bw=1 the operations
-    // still matter because of the floor-and-add roundtrip noise.
+    // Stage 2: 10^log_raw_print, scale by print_exposure × bw, then the outer
+    // log10. With print_exposure=1 and bw=1 the operations still matter
+    // because of the floor-and-add roundtrip noise.
     //
-    // vForce path: bulk `10^x` into a chunk-local f64 buffer, then
-    // walk it once to multiply, floor and log10. The scalar
-    // `f64::powf` per element was the dominant export bottleneck
-    // (~38s of a 60s run on a 20MP image) — Accelerate's vvexp10
-    // is what numpy invokes for the same expression, so this path
-    // closes the perf gap without changing the math (vForce wraps
-    // the same IEEE 754 pow algorithm as libm).
-    const BLOCK: usize = 1 << 16;
-    let print_exposure = params.enlarger.print_exposure as f64;
-    // B&W/print scanner exposure correction — Python applies it as a second
-    // in-place multiply after print_exposure, so we keep the two multiplies
-    // separate (left-to-right) rather than pre-combining the scalars. 1.0 = no-op.
-    let bw = bw_print_correction;
-
-    // Enlarger diffusion filter operates on the *linear* print raw (Python:
-    // raw = 10^log_raw_print * print_exposure * bw; raw = diffusion(raw); log10).
-    // When active we materialise that linear buffer, diffuse, then log10;
-    // otherwise the 10^x → ×exposure → log10 collapse into one pass.
+    // The enlarger diffusion filter operates on the *linear* print raw
+    // (Python: raw = 10^log_raw_print * print_exposure * bw; raw =
+    // diffusion(raw); log10), so when it's active stage 2 stops there.
     let edf = &params.enlarger.diffusion_filter;
+    let then = Relog {
+        print_exposure: params.enlarger.print_exposure as f64,
+        // B&W/print scanner exposure correction. Python applies it as a
+        // second multiply after print_exposure, so the two stay separate
+        // (left-to-right). 1.0 = no-op.
+        bw: bw_print_correction,
+        light,
+        preflash,
+        linear: edf.active,
+    };
+    image.data.par_chunks_mut(SPAN).enumerate().for_each(|(n, px)| {
+        expose_span(px, n * SPAN / 3, &from, &then);
+    });
+
     if edf.active {
-        let mut lin = log_raw_print;
-        lin.data.par_chunks_mut(BLOCK).enumerate().for_each(|(n, chunk)| {
-            let mut tmp: Vec<f64> = chunk.iter().map(|&v| v as f64).collect();
-            spektrafilm_math::vforce::exp10_inplace(&mut tmp);
-            match light {
-                None => {
-                    for (out, &raw) in chunk.iter_mut().zip(tmp.iter()) {
-                        *out = spektrafilm_math::precision::from_f64(raw * print_exposure * bw);
-                    }
-                }
-                Some(light) => {
-                    for (k, (out, &raw)) in chunk.iter_mut().zip(tmp.iter()).enumerate() {
-                        let raw = lit(raw, n * BLOCK + k, light, preflash);
-                        *out = spektrafilm_math::precision::from_f64(raw * print_exposure * bw);
-                    }
-                }
-            }
-        });
         let pix_um = crate::stages::filming::pixel_size_um(
             params.camera.film_format_mm,
-            lin.width,
-            lin.height,
+            image.width,
+            image.height,
         );
         let dm = edf.to_model();
-        lin = if backend.is_gpu() {
+        image = if backend.is_gpu() {
             spektrafilm_model::diffusion::apply_diffusion_filter_blur(
-                &lin,
+                &image,
                 &dm,
                 pix_um as f64,
                 backend,
             )
         } else {
-            spektrafilm_model::diffusion::apply_diffusion_filter_um(&lin, &dm, pix_um as f64)
+            spektrafilm_model::diffusion::apply_diffusion_filter_um(&image, &dm, pix_um as f64)
         };
-        lin.data.par_iter_mut().for_each(|v| {
-            let x = *v as f64;
-            *v = spektrafilm_math::precision::from_f64((x.max(0.0) + 1e-10).log10());
-        });
-        return lin;
+        image.data.par_chunks_mut(SPAN).for_each(floored_log_span);
     }
+    image
+}
 
-    log_raw_print.data.par_chunks_mut(BLOCK).enumerate().for_each(|(n, chunk)| {
-        let mut tmp: Vec<f64> = chunk.iter().map(|&v| v as f64).collect();
-        spektrafilm_math::vforce::exp10_inplace(&mut tmp);
-        match light {
-            None => {
-                for (out, &raw) in chunk.iter_mut().zip(tmp.iter()) {
-                    let v = raw * print_exposure * bw;
-                    *out = spektrafilm_math::precision::from_f64((v.max(0.0) + 1e-10).log10());
-                }
-            }
-            Some(light) => {
-                for (k, (out, &raw)) in chunk.iter_mut().zip(tmp.iter()).enumerate() {
-                    let v = lit(raw, n * BLOCK + k, light, preflash) * print_exposure * bw;
-                    *out = spektrafilm_math::precision::from_f64((v.max(0.0) + 1e-10).log10());
-                }
+/// Where stage 2 takes `log_raw_print` from.
+enum LogRaw<'a> {
+    /// The integral of the film densities the image holds.
+    Film { integral: &'a SpectralIntegral, factor: f64, preflash: [f64; 3] },
+    /// The enlarger LUT at the film densities the image holds.
+    Lut(&'a BoxLut),
+    /// The image itself: a GPU backend integrated.
+    Given,
+}
+
+/// Stage 2 of [`expose_calibrated`].
+struct Relog<'a> {
+    print_exposure: f64,
+    bw: f64,
+    /// Dodging and burning: one factor per pixel, and the preflash to add.
+    light: Option<&'a [f32]>,
+    preflash: [f64; 3],
+    /// Stop at the linear light, for the diffusion filter.
+    linear: bool,
+}
+
+impl Relog<'_> {
+    /// `d` holds the `log_raw_print` of the pixels from `first` on.
+    #[inline(always)]
+    fn apply<M: Madd>(&self, d: &mut Block, first: usize) {
+        // The paper's exposure of the image (`10^log_raw_print` without the
+        // preflash) goes through the dodging and burning, then the preflash,
+        // which no card covers.
+        let mut light = [0.0; LANES];
+        if let Some(all) = self.light {
+            for (lane, &value) in light.iter_mut().zip(&all[first..]) {
+                *lane = f64::from(value);
             }
         }
-    });
-    log_raw_print
+        for (v, preflash) in d.iter_mut().zip(self.preflash) {
+            exp10_lanes::<M, LANES>(v);
+            if self.light.is_some() {
+                for i in 0..LANES {
+                    v[i] = (v[i] * light[i] + preflash).max(0.0);
+                }
+            }
+            for x in v.iter_mut() {
+                *x = *x * self.print_exposure * self.bw;
+            }
+            if !self.linear {
+                floored_log::<M>(v);
+            }
+        }
+    }
 }
 
-/// The paper's exposure at value `index` of the image (three to a pixel):
-/// the image's light `raw` (`10^log_raw_print` without the preflash) through
-/// the dodging and burning, then the preflash, which no card covers.
-fn lit(raw: f64, index: usize, light: &[f32], preflash: [f64; 3]) -> f64 {
-    (raw * f64::from(light[index / 3]) + preflash[index % 3]).max(0.0)
+/// `log10(max(v, 0) + 1e-10)`, NaN as 0.
+#[inline(always)]
+fn floored_log<M: Madd>(v: &mut [f64; LANES]) {
+    for x in v.iter_mut() {
+        *x = x.max(0.0) + 1e-10;
+    }
+    log10_lanes::<M, LANES>(v);
 }
+
+/// Both stages over a run of pixels, the first of them `first`.
+#[inline(always)]
+fn expose_body<M: Madd>(px: &mut [Scalar], first: usize, from: &LogRaw, then: &Relog) {
+    let mut scratch = match from {
+        LogRaw::Film { integral, .. } => integral.scratch(),
+        _ => Vec::new(),
+    };
+    for (n, px) in px.chunks_mut(3 * LANES).enumerate() {
+        let mut d = load_block(px);
+        match *from {
+            LogRaw::Film { integral, factor, preflash } => {
+                d = integral.integrate::<M>(&d, &mut scratch);
+                print_log_block::<M>(&mut d, factor, preflash);
+            }
+            LogRaw::Lut(lut) => {
+                let [c, m, y] = &mut d;
+                for ((c, m), y) in c.iter_mut().zip(m).zip(y).take(px.len() / 3) {
+                    [*c, *m, *y] = lut.at([*c, *m, *y]);
+                }
+            }
+            LogRaw::Given => {}
+        }
+        // `log_raw_print` passes through an image in Python and here before
+        // the second stage.
+        for x in d.as_flattened_mut() {
+            *x = to_f64(from_f64(*x));
+        }
+        then.apply::<M>(&mut d, first + n * LANES);
+        store_block(px, &d);
+    }
+}
+simd_kernel!(fn expose_span(px: &mut [Scalar], first: usize, from: &LogRaw, then: &Relog) = expose_body);
+
+#[inline(always)]
+fn floored_log_body<M: Madd>(px: &mut [Scalar]) {
+    for px in px.chunks_mut(LANES) {
+        let mut v = [0.0; LANES];
+        for (v, &x) in v.iter_mut().zip(px.iter()) {
+            *v = to_f64(x);
+        }
+        floored_log::<M>(&mut v);
+        for (x, &v) in px.iter_mut().zip(&v) {
+            *x = from_f64(v);
+        }
+    }
+}
+simd_kernel!(fn floored_log_span(px: &mut [Scalar]) = floored_log_body);
 
 pub fn develop(
     log_raw_print: &ImageBuf,

@@ -1,8 +1,7 @@
 # Android app
 
 A native Android app (Kotlin, Jetpack Compose) with the web app's
-one-photo workflow: open a photo, develop it, export it. Branch
-`android-app`, folder `android/`.
+one-photo workflow: open a photo, develop it, export it. Folder `android/`.
 
 ## How it fits together
 
@@ -12,6 +11,7 @@ Compose UI (android/app/src/main/java/dev/negs/app)
                   match, LUT export, favourites, presets (web/app.js)
   Presets.kt      preset names, the presets folder, web preset links
   Controls.kt     the inspector's controls (web/controls.js)
+  LabScan.kt      the lab scanners: choosing one, its defaults and names
   Crop.kt         crop geometry and the crop session (web/crop.js)
   Border.kt       border settings and layout (web/border.js)
   ui/             photo view, crop editor, sheet with tabs, stock grid
@@ -84,6 +84,9 @@ The emulator must be 35.x or newer for the API 35 image (31.2 boot-looped).
 - Borders: solid, keyline, the 120 film frame and the 35mm strip (with the
   film's edge print, turned for portrait) preview as they export; a
   6384 × 5880 35mm export matched the preview.
+- Border colours: desktop's White, Black, Warm and Cream, the app's Paper white
+  and Grey, and Custom (hex and RGB sliders; one undo step); a preset's other
+  colour shows as Custom.
 - Match camera brightness on the sample DNG: −0.33 EV, solved in ≈1–2 s
   (`brightness_reference`, then `place_exposure`); Exposure is the offset
   above it; turning it off keeps the brightness; an export waits for a
@@ -103,7 +106,35 @@ The emulator must be 35.x or newer for the API 35 image (31.2 boot-looped).
   Rename, Move earlier/later, Delete, Share… (the file plus a web link; the
   link decodes with web/presets.js), a web link shared to Negs, a preset
   file shared to Negs ("name 2" on a clash), applying with no photo open,
-  Save as file… (byte-identical to the imported file).
+  Save as file… (byte-identical to the imported file), a tapped `/try` link
+  (app closed and open; added once across a turn, process death and a return
+  from recents; without a preset it only opens the app; emulator, with the
+  link allowed by hand).
+- Lab scanners: each on a colour negative, a black-and-white film and a
+  slide, Raw negative and back to paper; undo and redo; restart; a preset
+  saved with a tuned Noritsu and applied after Reset adjustments. With Auto
+  balance on Density + Colour, a full-size tiled TIFF export matched the
+  preview (mean difference 0.2 of 255 over a 16 × 12 grid, no visible seams).
+  Phone and tablet (1280 × 800 dp) layouts.
+
+## Lab scanners
+
+As desktop. The paper list starts with the Lab Scanners
+group (Frontier, Noritsu, Neutral and, for negatives, Raw negative), with
+tiles rendered on the photograph. A scanner stays chosen through a film
+change and the remembered paper comes back with any paper tile. Scan film
+directly is offered for slide films only.
+
+While a scanner is on, the Scan tab starts with the Lab Scanner section
+(Controls.kt); sliders the edit leaves at `null` show the film's own value for
+that scanner, from the catalog's `lab_scan`, and Reset returns them to
+`null`. The Print tab and Film Base show as skipped, and the scanner is named
+where the paper would be: the Stock header, presets and LUT file names.
+
+With Auto balance on Density only or Density + Colour, the scanner sets the
+brightness, so Match camera brightness isn't solved: a match of 0 EV is applied
+(the Exposure offset stays, exports don't wait), and the note under Exposure
+says so. Turning Auto balance off or choosing a paper solves again.
 
 ## Presets
 
@@ -127,10 +158,36 @@ The preset's border, else the photograph's, is drawn over that picture in
 Compose (`drawPresented`), so a border change renders nothing.
 
 Incoming: preset files opened with or shared to Negs are added to the
-presets, and so is a web `#preset=` link shared as text. Tapping a
-getnegs.com link doesn't open the app: that needs App Links (an
-`assetlinks.json` on the site). Share… sends the file with the link as
-text; Save as file… writes a copy through the system's save dialog.
+presets, and so is a `#preset=` link, shared as text or tapped
+(`https://getnegs.com/try`, with or without the slash). A tapped link without
+a preset only opens the app. Share… sends the file with the link as text;
+Save as file… writes a copy through the system's save dialog.
+
+Android opens tapped links in Negs by itself only once the site serves
+`https://getnegs.com/.well-known/assetlinks.json` (as `application/json`,
+without a redirect):
+
+```json
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "dev.negs.app",
+      "sha256_cert_fingerprints": [
+        "9A:CC:FC:99:26:D6:71:EF:F4:24:31:0A:65:86:B7:C1:AC:88:2B:B0:DA:A0:6F:DE:7A:0B:4F:7A:41:3E:B9:8A"
+      ]
+    }
+  }
+]
+```
+
+The package is `applicationId` in `android/app/build.gradle.kts`. The
+fingerprint is the release certificate's (`CN=Negs`), read from a published
+APK with `apksigner verify --print-certs`; a new signing key needs a new one.
+Until the file is there the links open in the browser, unless allowed by hand
+(app info › Open by default). A debug build has another certificate:
+`adb shell pm set-app-links-user-selection --user 0 --package dev.negs.app true getnegs.com`.
 
 Desktop sorts by dragging; here the tile menu has Move earlier/later.
 

@@ -2377,6 +2377,60 @@ lifecycle_test! {
 }
 
 lifecycle_test! {
+    /// A comparison ends when a photograph outside it opens, or one of its
+    /// two is deleted; clicking or stepping within it doesn't end it.
+    fn a_comparison_ends_with_its_photographs() {
+        use crate::compare::Origin;
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-compare-ends-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(480, 320, image::imageops::FilterType::Triangle);
+        for name in ["a", "b", "c", "d"] {
+            small.save(dir.join(format!("{name}.png"))).unwrap();
+        }
+        h.model().shelf.enabled = true;
+        h.open(&dir.join("a.png"));
+        h.idle();
+        let items = h.model().shown_items();
+        assert_eq!(items.len(), 4);
+        h.edit(|m| m.compare(items[0].clone(), items[1].clone(), Origin::Grid));
+        h.idle();
+        h.edit(|m| m.activate_compared(false));
+        h.idle();
+        assert!(h.model().comparison().is_some() && h.model().library_item().as_ref() == Some(&items[1]));
+        h.edit(|m| m.step_compared(1));
+        h.idle();
+        assert!(h.model().comparison().is_some() && h.model().library_item().as_ref() == Some(&items[2]));
+        // Another photograph opened.
+        h.edit(|m| m.open_item(items[3].clone()));
+        h.idle();
+        assert!(h.model().comparison().is_none(), "D isn't in it");
+        assert_eq!(h.model().library_item().as_ref(), Some(&items[3]));
+        // The one that isn't open deleted, then the open one.
+        for gone in [1, 0] {
+            h.edit(|m| m.compare(items[gone].clone(), items[3].clone(), Origin::Photo));
+            h.idle();
+            assert!(h.model().comparison().is_some());
+            if gone == 0 {
+                h.edit(|m| m.activate_compared(true));
+                h.idle();
+            }
+            h.edit(|m| {
+                let (plan, ..) = m.delete_question(&[items[gone].clone()]).expect("a plan");
+                m.delete_photos(plan);
+            });
+            h.idle();
+            assert!(!h.model().shown_items().contains(&items[gone]), "deleted: {:?}", h.errors);
+            assert!(h.model().comparison().is_none(), "one of the two is gone");
+        }
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
     /// Noah's stale pair: A and B compared, then C and D, and one side
     /// showed A until C developed. Each side shows only its own photograph,
     /// from the first moment (its stand-in) to its develop, and the edited
@@ -3319,6 +3373,51 @@ lifecycle_test! {
 // MARK: Batch export
 
 lifecycle_test! {
+    /// An edit under a lab scanner's Auto balance whose match isn't solved
+    /// (pasted, or never opened since) exports at 0 EV without a solve, and
+    /// that match is stored with it.
+    fn a_batch_rests_the_match_under_a_scanners_auto_balance() {
+        use crate::batch::{Options, Status};
+        let Some(mut h) = Harness::start(harness::prefs(true)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-auto-balance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (photos, out) = (dir.join("photos"), dir.join("out"));
+        for folder in [&photos, &out] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let small = image::open(&h.photo).unwrap().resize_exact(480, 320, image::imageops::FilterType::Triangle);
+        let (a, b) = (photos.join("a.png"), photos.join("b.png"));
+        for photo in [&a, &b] {
+            small.save(photo).unwrap();
+        }
+        let sidecar = r#"{"negs": 1, "defaultsVersion": 1, "variants": [{"id": "b1", "edits": {"film": "kodak_portra_400", "paper": "kodak_portra_endura", "params": {"prep": {"exposure_ev": 0.25}, "lab_scan": {"active": true, "auto": "color"}}, "brightnessMatch": {"highlightLimited": false}}}]}"#;
+        std::fs::write(negs_library::sidecar::sidecar_path(&b), sidecar).unwrap();
+        h.model().batch_journal = dir.join("journal").join("active-export.json");
+        h.model().shelf.enabled = true;
+        h.open(&a);
+        h.idle();
+        h.edit(|m| {
+            m.shelf.in_grid = true;
+            let shown = m.shown_items();
+            m.shelf.selection.select_all(&shown);
+        });
+        let targets = h.model().export_targets();
+        let options = Options { format: "png".into(), ..Options::default() };
+        h.edit(|m| m.export_batch(targets, out.clone(), options, None));
+        h.run_until("the batch", |m| !m.batch_running());
+        h.idle();
+        assert!(h.model().batch.is_none(), "{:?}", h.model().batch.as_ref().map(|r| r.journal.items.iter().map(|i| (i.status, i.reason.clone())).collect::<Vec<(Status, _)>>()));
+        let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(negs_library::sidecar::sidecar_path(&b)).unwrap()).unwrap();
+        let edits = &stored["variants"][0]["edits"];
+        assert_eq!(edits["brightnessMatch"]["ev"].as_f64(), Some(0.0), "{edits}");
+        assert_eq!(edits["brightnessMatch"].get("solved"), None, "{edits}");
+        assert_eq!(edits["params"]["prep"]["exposure_ev"].as_f64(), Some(0.25), "{edits}");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+    }
+}
+
+lifecycle_test! {
     /// The Mac's `testBatchExportsEachPhotographWithItsOwnEdits`: the grid's
     /// three photographs export with their own edits, names and ratings; an
     /// edited one whose match isn't solved for its edits is solved and the
@@ -3574,6 +3673,57 @@ lifecycle_test! {
         assert_eq!(h.model().status, "Contact sheet saved as “sheet.jpg”");
         let image = image::open(&jpeg).unwrap();
         assert_eq!((image.width(), image.height()), (2480, 3508));
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+lifecycle_test! {
+    /// Two photographs develop at once: Cancel stops both exporters, no
+    /// sheet is written and the frames go; the same sheet then develops
+    /// whole, its frames in order.
+    fn a_cancelled_contact_sheet_stops_both_exporters() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let dir = std::env::temp_dir().join(format!("negs-harness-sheet-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photos = dir.join("Roll");
+        std::fs::create_dir_all(&photos).unwrap();
+        let small = image::open(&h.photo).unwrap().resize_exact(480, 320, image::imageops::FilterType::Triangle);
+        for (n, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            small.crop_imm(0, 0, 480 - 20 * n as u32, 320).save(photos.join(format!("{name}.png"))).unwrap();
+        }
+        h.model().batch_journal = dir.join("journal").join("active-export.json");
+        h.model().shelf.enabled = true;
+        h.open(&photos.join("a.png"));
+        h.idle();
+        h.edit(|m| m.shelf.in_grid = true);
+        let targets = h.model().sheet_targets();
+        assert_eq!(targets.len(), 5);
+        let pdf = dir.join("sheet.pdf");
+        h.edit(|m| m.export_sheet(targets.clone(), pdf.clone(), negs_sheet::Options::default()));
+        h.run_until("the second photograph", |m| m.batch.as_ref().is_some_and(|b| b.current == Some(1)));
+        h.edit(|m| m.cancel_batch());
+        h.run_until("the cancel", |m| !m.batch_running());
+        h.idle();
+        let run = h.model().batch.as_ref().expect("to look at");
+        assert!(run.cancelled && run.journal.remaining() >= 3 && run.failures().is_empty(), "{run:?}");
+        assert!(!pdf.exists());
+        assert!(!super::batch::sheet_frames_folder().exists(), "the frames go");
+
+        h.edit(|m| m.clear_batch());
+        h.edit(|m| m.export_sheet(targets, pdf.clone(), negs_sheet::Options::default()));
+        // Each photograph is 20 px narrower than the one before it.
+        let sizes = std::cell::RefCell::new(vec![]);
+        h.run_until("the sheet", |m| {
+            if let Some(run) = m.batch.as_ref().filter(|b| b.running && b.journal.remaining() == 0) {
+                *sizes.borrow_mut() = run.journal.items.iter().map(|i| image::image_dimensions(i.written.as_ref().unwrap()).unwrap()).collect();
+            }
+            !m.batch_running()
+        });
+        h.idle();
+        assert_eq!(h.model().status, "Contact sheet saved as “sheet.pdf”");
+        assert_eq!(sizes.into_inner(), [(480, 320), (460, 320), (440, 320), (420, 320), (400, 320)]);
         assert!(h.errors.is_empty(), "{:?}", h.errors);
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4287,6 +4437,50 @@ lifecycle_test! {
         let Some(mut h) = Harness::start(prefs) else { return };
         h.idle();
         assert_eq!(h.model().presets.iter().map(|p| p.name()).collect::<Vec<_>>(), ["Kept"]);
+    }
+}
+
+lifecycle_test! {
+    /// A pasted preset link goes through the importer a file does: the same
+    /// checks, names and messages. Copy link makes such a link.
+    fn a_pasted_preset_link_is_imported_as_a_file_is() {
+        let Some(mut h) = Harness::start(harness::prefs(false)) else { return };
+        let text = r#"{"simulation": {"film_stock": "kodak_portra_400", "print_paper": "kodak_portra_endura"},
+            "couplers": {"langmuir_donor_k_rgb": [Infinity, 1.0, 1.0]}}"#;
+        let link = crate::preset_link::encode("Warm: roll", text).unwrap();
+        for _ in 0..2 {
+            h.edit(|m| m.paste_preset_link(Some(&format!("Try this {link} today"))));
+            h.idle();
+        }
+        let names: Vec<String> = h.model().presets.iter().map(|p| p.name()).collect();
+        assert_eq!(names, ["Warm roll", "Warm roll 2"]);
+        assert_eq!(h.model().status, "Imported 1 preset");
+        assert_eq!(h.model().pane(), crate::model::Pane::Presets);
+        assert!(h.model().notice.is_none(), "{:?}", h.model().notice);
+        let first = h.model().presets[0].clone();
+        assert_eq!(std::fs::read_to_string(&first.path).unwrap(), text);
+
+        // Copy link holds the file as it is, under its name.
+        let copied = h.edit(|m| m.preset_link(&first)).unwrap();
+        let (name, held) = crate::preset_link::decode(crate::preset_link::find(&copied).unwrap()).unwrap();
+        assert_eq!((name.as_str(), held.as_str()), ("Warm roll", text));
+        assert_eq!(h.model().status, "Copied link to “Warm roll”");
+
+        // What the engine refuses, a bad link and no link add nothing.
+        let refused = crate::preset_link::encode("Not one", "[]").unwrap();
+        h.edit(|m| m.paste_preset_link(Some(&refused)));
+        h.idle();
+        let (lead, why) = h.model().notice.take().expect("a notice");
+        assert_eq!(lead, "No presets were imported.");
+        assert!(why.starts_with("Not one: "), "{why}");
+        h.edit(|m| m.paste_preset_link(Some("https://getnegs.com/try/#preset=AQ")));
+        assert_eq!(h.model().notice.take().expect("a notice").1, "This preset link is damaged or incomplete.");
+        for clipboard in [None, Some("some text")] {
+            h.edit(|m| m.paste_preset_link(clipboard));
+            assert_eq!(h.model().notice.take().expect("a notice").0, "There’s no preset link on the clipboard.");
+        }
+        assert_eq!(h.model().presets.len(), 2);
+        assert!(h.errors.is_empty(), "{:?}", h.errors);
     }
 }
 

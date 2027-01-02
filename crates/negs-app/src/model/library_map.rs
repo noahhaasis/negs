@@ -68,6 +68,11 @@ pub fn to_library(win: &EditState) -> negs_library::EditState {
         repairs: win.repairs.iter().map(|r| to_json(&serde_json::to_value(r).unwrap_or(Value::Null))).collect(),
         dodge_burn: win.dodge_burn.iter().map(|a| to_json(&serde_json::to_value(a).unwrap_or(Value::Null))).collect(),
         undeveloped: win.undeveloped,
+        developer: win.developer.as_ref().map(|d| negs_library::Developer {
+            plugin: d.plugin.clone(),
+            profile: d.profile.clone(),
+            params: to_json(&d.params),
+        }),
     }
 }
 
@@ -91,6 +96,11 @@ pub fn from_library(edits: &negs_library::EditState, limit_preview: bool) -> Res
         repairs,
         dodge_burn,
         undeveloped: edits.undeveloped,
+        developer: edits.developer.as_ref().map(|d| state::Developer {
+            plugin: d.plugin.clone(),
+            profile: d.profile.clone(),
+            params: to_value(&d.params),
+        }),
     };
     if let Some(found) = &edits.brightness_match {
         let inputs = (found.solved && found.ev.is_some()).then(|| state::match_inputs(&win));

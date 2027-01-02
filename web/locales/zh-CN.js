@@ -30,8 +30,8 @@ window.NEGS_I18N.dict = {
   "Import preset…": "导入预设…",
   "Export preset…": "导出预设…",
   "Export LUT…": "导出 LUT…",
-  "A 33 × 33 × 33 CUBE file, sRGB in and out, with the current film and paper color settings. Excludes auto exposure, print filter shifts, preflash, grain, halation, glare, diffusion, blur, sharpening, RAW development and Post edits.":
-    "33 × 33 × 33 的 CUBE 文件，sRGB 输入输出，包含当前胶片与相纸的色彩设置。不包含自动曝光、放印滤镜偏移、预闪、颗粒、光晕、眩光、柔光、模糊、锐化、RAW 显影以及后期编辑",
+  "A 33 × 33 × 33 CUBE file, sRGB in and out, with the current film and paper color settings. Excludes auto exposure, print filter shifts, preflash, grain, halation, glare, diffusion, blur, sharpening, RAW development and Post edits. A lab scanner’s Auto balance and HyperTone are left out too.":
+    "33 × 33 × 33 的 CUBE 文件，sRGB 输入输出，包含当前胶片与相纸的色彩设置。不包含自动曝光、放印滤镜偏移、预闪、颗粒、光晕、眩光、柔光、模糊、锐化、RAW 显影以及后期编辑。冲印扫描仪的自动平衡和 HyperTone 也不包含在内。",
   "Cancel": "取消",
   "Done": "完成",
   "Crop": "裁剪",
@@ -111,7 +111,6 @@ window.NEGS_I18N.dict = {
   "Contrast": "对比度",
   "Lift": "提升",
   "Gain": "增益",
-  "Color": "色彩",
   "Color Boost": "色彩增强",
   "Saturation": "饱和度",
   "Detail": "细节",
@@ -190,7 +189,7 @@ window.NEGS_I18N.dict = {
   // ---- 暗房（Lab）：放印与扫描 ----------------------------------------------------
 
   "Print": "放印",
-  "Printing is skipped while scanning film directly.": "直接扫描胶片时跳过放印",
+  "Skipped while scanning: the film isn’t printed. Choose a paper to print it.": "扫描时跳过：胶片不放印。选择一种相纸即可放印。",
   "Enlarger": "放大机",
   "Print exposure": "放印曝光",
   "Magenta shift": "品红色校色",
@@ -262,7 +261,6 @@ window.NEGS_I18N.dict = {
   "Drag to resize, or tap": "拖动调整大小，或点击",
   "Original": "原比例",
   "Freeform": "自由",
-  "Square · 6×6": "正方形 · 6×6",
   "Custom ratio width": "自定义比例宽度",
   "Custom ratio height": "自定义比例高度",
   "Crop orientation": "裁剪方向",
@@ -515,6 +513,7 @@ window.NEGS_I18N.dict = {
   "Exports here develop {width} × {height}; enable Full-resolution export in Settings to export all of them": "此处导出以 {width} × {height} 显影，可在设置中开启全分辨率导出以导出全部像素",
   "Exports develop all of them": "导出会显影全部像素",
   "Matching…": "匹配中…",
+  "The scanner’s Auto balance sets the brightness.": "亮度由扫描仪的自动平衡决定。",
   "Starts at {value} EV to match the camera.": "为匹配相机亮度，起始曝光为 {value} EV。",
   "Starts at {value} EV to match the camera, held back to protect highlights.": "为匹配相机亮度，起始曝光为 {value} EV（为保护高光有所收敛）。",
   "Starts at {value} EV to match the original.": "为匹配原图亮度，起始曝光为 {value} EV。",
@@ -652,8 +651,6 @@ window.NEGS_I18N.dict = {
   "Softness of the taking lens, measured on the film. 0 is a perfect lens.": "拍摄镜头的柔和程度，以胶片上的尺度衡量。0 为理想镜头。",
   "The filter in front of the lens. Glimmerglass is the subtlest and tightest; Black Pro-Mist a concentrated, warm halo that also lifts the shadows; Pro-Mist a wider glow; CineBloom the widest, warmest bloom.":
     "镜头前的柔光镜。Glimmerglass 最轻最收敛；Black Pro-Mist 是集中而偏暖的光晕，同时略微提亮阴影；Pro-Mist 光晕更宽；CineBloom 最宽、暖调最重。",
-  "The filter’s grade, as sold: 1/8, 1/4, 1/2, 1 and 2. More spreads more light into the halo, which also lifts shadows and lowers contrast.":
-    "滤镜的市售规格：1/8、1/4、1/2、1 和 2。数值越大散入光晕的光越多，同时提亮阴影、降低对比。",
   "How far the halo spreads from each highlight, without changing how much light it takes.":
     "光晕从每个高光向外散布的距离，不改变它分走的光量。",
   "Warms (right) or cools (left) the halo, on top of the filter’s own tint. 0 keeps the filter’s.":
@@ -863,4 +860,43 @@ window.NEGS_I18N.dict = {
     "相对匹配亮度的增减，以挡为单位。随胶片、相纸或预设改变匹配时，它会保留。",
   "Brightens or darkens the scene before the film, in stops. Unlike Negative exposure, the print doesn’t make up for it.":
     "在胶片之前提亮或压暗场景，以挡为单位。与负片曝光不同，放印不会将其补偿回来。",
+
+  // ---- 冲印扫描仪的控件 --------------------------------------------------------
+
+  "Lab Scanners": "冲印扫描仪",
+  "Lab Scanner": "冲印扫描仪",
+  "Direct slide scan": "反转片直接扫描",
+  "{scanner}, tuned": "{scanner}（已调整）",
+  "Raw negative": "原始负片",
+  "The lab scanner reads density above the film base, as a real one does, so Film Base doesn’t change the scan.": "冲印扫描仪与真机一样读取片基之上的密度，所以片基设置不改变扫描结果。",
+  "Tone & Tuning": "影调与微调",
+  "Shoulder": "肩部",
+  "Toe": "趾部",
+  "White ceiling": "白场上限",
+  "Black floor": "黑场下限",
+  "Density only": "仅密度",
+  "Density + Colour": "密度与色彩",
+  "Which virtual minilab scanner renders the developed film: Frontier (punchy mids, creamy highlights), Noritsu (airy open shadows, natural colour), or Neutral (clean reference).": "用哪台虚拟冲印扫描仪呈现冲好的胶片：Frontier（中间调有力，高光柔润）、Noritsu（阴影通透开阔，色彩自然）或中性（干净的参照）。",
+  "Automatic per-frame metering on the scanner: Off keeps your exposure as-is, Density balances frame brightness, Color also trims overall colour cast. A real negative starts on Color.": "扫描仪逐张自动测光：关闭时保持你的曝光不变，密度模式平衡画面亮度，色彩模式还会修正整体偏色。真实负片默认使用色彩模式。",
+  "Overall midtone slope of the scanner curve, in clicks.": "扫描仪曲线中间调的整体斜率，按档调节。",
+  "Variable-gamma midtone punch pinned at middle grey: adds snap to midtones without crushing blacks or blowing highlights.": "以中灰为支点的可变伽马中间调力度：让中间调更利落，又不压死黑位或冲掉高光。",
+  "Local dynamic-range compression: softly pulls blocked shadows and hot highlights back toward mid-grey without haloing.": "局部动态范围压缩：把堵死的阴影和过亮的高光柔和地拉回中灰，不产生光晕。",
+  "Highlight shoulder hardness: softer rolls highlights off into creamy pastels; harder stays crisp longer.": "高光肩部的硬度：较柔时高光缓缓过渡为奶油般的淡彩；较硬时清晰的过渡保持得更久。",
+  "Shadow toe hardness: softer opens shadow detail; harder drops into firmer blacks.": "阴影趾部的硬度：较柔时打开暗部细节；较硬时沉入更扎实的黑。",
+  "Override the scanner’s base midtone slope.": "覆盖扫描仪的基础中间调斜率。",
+  "Override the scanner’s highlight shoulder exponent.": "覆盖扫描仪的高光肩部指数。",
+  "Override the scanner’s shadow toe exponent.": "覆盖扫描仪的阴影趾部指数。",
+  "Subtractive dye saturation: above 1 deepens colour density like richer film dyes; below 1 desaturates at constant brightness.": "减色法染料饱和度：大于 1 时像更浓的胶片染料那样加深色彩密度；小于 1 时在亮度不变的情况下降低饱和度。",
+  "Vibrance damping: tapers saturation boost on already-vivid colours while keeping muted colours rich. Applies when Saturation is above 1.": "鲜艳度抑制：减弱对本已鲜艳色彩的饱和度提升，同时保持较淡色彩的浓郁。饱和度大于 1 时生效。",
+  "Protects natural skin tones from over-saturating when Saturation is above 1.": "饱和度大于 1 时，避免自然肤色过度饱和。",
+  "Protects blues and violets from over-saturating and clipping out of gamut when Saturation is above 1.": "饱和度大于 1 时，避免蓝色和紫色过度饱和并超出色域而削波。",
+  "Gently drains colour cast toward neutral in the deepest shadows.": "在最深的阴影中轻柔地把偏色拉向中性。",
+  "Gently drains colour cast toward neutral right below white.": "在紧挨白场之下轻柔地把偏色拉向中性。",
+  "Upper linear brightness ceiling of the scanner curve.": "扫描仪曲线的线性亮度上限。",
+  "Lower linear black floor of the scanner curve.": "扫描仪曲线的线性黑场下限。",
+  "Adds cyan to the scan (right) or takes it away (left), in a minilab’s steps of 1/12 stop.": "给扫描结果增加青色（向右）或减少青色（向左），按冲印机的步长，每档 1/12 挡。",
+  "Adds magenta to the scan (right) or takes it away (left), in a minilab’s steps of 1/12 stop.": "给扫描结果增加品红（向右）或减少品红（向左），按冲印机的步长，每档 1/12 挡。",
+  "Adds yellow to the scan (right) or takes it away (left), in a minilab’s steps of 1/12 stop.": "给扫描结果增加黄色（向右）或减少黄色（向左），按冲印机的步长，每档 1/12 挡。",
+  "Darkens (right) or lightens (left) the whole scan, in a minilab’s steps of 1/6 stop.": "把整个扫描结果调暗（向右）或调亮（向左），按冲印机的步长，每档 1/6 挡。",
+  "The scan’s highlights and shadows, and the scanner’s own settings, which follow the chosen scanner until changed.": "扫描结果的高光与阴影，以及扫描仪自身的参数；改动之前，这些参数随所选扫描仪而定。",
 };

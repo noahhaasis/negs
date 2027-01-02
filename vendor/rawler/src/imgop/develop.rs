@@ -159,6 +159,23 @@ impl Default for RawDevelop {
   }
 }
 
+/// Negs: interleaved channels as pixels, in the same buffer where it is one
+/// of whole pixels.
+fn rgb_pixels(data: RawImageData) -> Vec<[f32; 3]> {
+  let data = match data {
+    RawImageData::Float(data) => data,
+    integer => integer.as_f32().into_owned(),
+  };
+  if data.len() % 3 != 0 || data.capacity() % 3 != 0 {
+    return data.chunks_exact(3).map(|x| [x[0], x[1], x[2]]).collect();
+  }
+  let mut data = std::mem::ManuallyDrop::new(data);
+  let (ptr, len, capacity) = (data.as_mut_ptr(), data.len(), data.capacity());
+  // SAFETY: [f32; 3] has f32's alignment and three times its size, so this is
+  // the same allocation, `len / 3` pixels of it initialised.
+  unsafe { Vec::from_raw_parts(ptr.cast::<[f32; 3]>(), len / 3, capacity / 3) }
+}
+
 impl RawDevelop {
   pub fn new_with(steps: &[ProcessingStep]) -> Self {
     Self {
@@ -205,7 +222,7 @@ impl RawDevelop {
         Intermediate::Monochrome(PixF32::new_with(data, rawimage.width, rawimage.height))
       }
       3 => Intermediate::ThreeColor(Color2D::<f32, 3>::new_with(
-        rawimage.data.as_f32().chunks_exact(3).map(|x| [x[0], x[1], x[2]]).collect(),
+        rgb_pixels(std::mem::replace(&mut rawimage.data, RawImageData::Float(Vec::new()))),
         rawimage.width,
         rawimage.height,
       )),
@@ -324,7 +341,10 @@ impl RawDevelop {
       log::debug!("Crop: {:?}", rawimage.crop_area);
       log::debug!("active_area: {:?}", rawimage.active_area);
       if let Some(mut crop) = rawimage.crop_area.or(rawimage.active_area) {
-        if self.steps.contains(&ProcessingStep::Demosaic) && self.steps.contains(&ProcessingStep::CropActiveArea) {
+        // Negs: only the demosaic crops to the active area; an image without
+        // a mosaic is still the whole sensor here.
+        let demosaiced = matches!(rawimage.photometric, RawPhotometricInterpretation::Cfa(_));
+        if demosaiced && self.steps.contains(&ProcessingStep::Demosaic) && self.steps.contains(&ProcessingStep::CropActiveArea) {
           // If active area crop was already applied during demosaic, we need to
           // adapt default crop to active area crop.
           if let Some(active_area) = &rawimage.active_area {

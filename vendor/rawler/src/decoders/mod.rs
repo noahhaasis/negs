@@ -667,6 +667,12 @@ pub fn plain_image_from_ifd(ifd: &IFD, rawsource: &RawSource) -> Result<RawImage
     endian,
   );
 
+  // Negs: values stored as they are have to be in the file.
+  let bytes = [tiff_height, cpp, bits as usize].iter().fold(tiff_width as u64, |n, &m| n.saturating_mul(m as u64)) / 8;
+  if compression == CompressionMethod::None && bytes > rawsource.buf().len() as u64 {
+    return Err(RawlerError::DecoderFailed(format!("{tiff_width}x{tiff_height} pixels need {bytes} bytes, more than the file")));
+  }
+
   match sample_format {
     SampleFormat::Uint => {
       let mut pixbuf = match (compression, ifd.data_mode()?) {
@@ -751,6 +757,18 @@ pub fn plain_image_from_ifd(ifd: &IFD, rawsource: &RawSource) -> Result<RawImage
   }
 }
 
+/// Negs: refuses sizes only a damaged file has, before they are allocated.
+/// The largest pictures are Lightroom's panoramas, 512 megapixels of three
+/// channels.
+fn check_samples(width: usize, height: usize, cpp: usize) -> Result<()> {
+  const MOST: u64 = 1 << 31;
+  let samples = [height, cpp].iter().try_fold(width as u64, |n, &m| n.checked_mul(m as u64));
+  if samples.is_none_or(|n| n > MOST) {
+    return Err(format_args!("DNG: {width}x{height} pixels of {cpp} samples are too many").into());
+  }
+  Ok(())
+}
+
 /// Decodes a strip-organised raw image into a flat pixel buffer.
 ///
 /// Reads strip offsets and byte counts from `raw` (TIFF tags `StripOffsets`,
@@ -779,6 +797,7 @@ where
   if width == 0 || height == 0 || cpp == 0 {
     return Err(format_args!("DNG: invalid strip geometry ({width}x{height}, cpp={cpp})").into());
   }
+  check_samples(width, height, cpp)?;
   let line_width = width * cpp;
   // If we have a continous buffer, we can optimize decompression of multiple strips.
   if let Some(src) = cont
@@ -840,7 +859,11 @@ where
   let twidth = fetch_tiff_tag!(raw, TiffCommonTag::TileWidth).force_usize(0); // * cpp;
   let tlength = fetch_tiff_tag!(raw, TiffCommonTag::TileLength).force_usize(0);
 
-  let (decode_width, decode_height) = (((width - 1) / twidth + 1) * twidth, ((height - 1) / tlength + 1) * tlength);
+  if [width, height, cpp, twidth, tlength].contains(&0) {
+    return Err(format_args!("DNG: invalid tile geometry ({width}x{height}, cpp={cpp}, tiles of {twidth}x{tlength})").into());
+  }
+  let (decode_width, decode_height) = (width.div_ceil(twidth) * twidth, height.div_ceil(tlength) * tlength);
+  check_samples(decode_width, decode_height, cpp)?;
 
   let coltiles = (width - 1) / twidth + 1;
   let rowtiles = (height - 1) / tlength + 1;

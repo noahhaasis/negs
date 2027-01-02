@@ -16,7 +16,6 @@ spektrafilm-gpu.workspace = true
 rayon.workspace = true
 rand.workspace = true
 rand_distr.workspace = true
-rand_mt = "5"
 thiserror.workspace = true
 tracing.workspace = true
 web-time.workspace = true

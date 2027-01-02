@@ -6,7 +6,7 @@ Build instructions, the CLI, numerical parity with the Python reference, perform
 
 The same spectral integration the original Python project does (RGB → film dye density → enlarger illuminant → print paper → scanner RGB), reimplemented in Rust with a GPU preview and a CPU export targeting numerical parity with a pinned Python reference at f64 precision.
 
-- **Spectral pipeline.** Hanatos2025 RGB→raw spectral upsampling, full 81-wavelength film/print/scanner spectral integration, density-curve interpolation, halation, DIR couplers, grain (bit-exact numpy `MT19937` port), glare, output CCTF encoding.
+- **Spectral pipeline.** Hanatos2025 RGB→raw spectral upsampling, full 81-wavelength film/print/scanner spectral integration, density-curve interpolation, halation, DIR couplers, grain (the same Poisson model, from a per-pixel random stream), glare, output CCTF encoding.
 - **Live interactive preview** on the GPU (wgpu / Metal on macOS) — slider drags update at 60 fps on a 6 MP working image.
 - **Reference-quality export** on the CPU at f64 — deterministic print-chain comparisons against Python main pass within `1e-6`; see [scope and measured results](upstream-sync.md).
 - **Decoupled preview + export.** GUI uses f32 GPU for iteration, then shells out to a CLI for the final write: the f32 GPU binary (Fast, the default in the macOS app), which [measures within ΔE00 0.02 of the reference](gpu-vs-cpu-quality.md), or the f64 CPU binary (Reference). The export runs in a worker thread with a cancel button and proper child-process lifecycle.
@@ -92,7 +92,7 @@ resolution. The export panel's **Engine** pop-up chooses **Fast (GPU)**, the
 default, which renders like the preview and is several times quicker (Q3 60 MP:
 about 6 s instead of 33 s), or **Reference (CPU, 64-bit)**. Fast matches the
 reference within ΔE00 0.02 at default settings, at most one 8-bit step; grain is
-statistically the same but drawn from different random numbers. The choice is
+the same pattern, up to rounding. The choice is
 remembered. When the preview is already at export size (not limited to 12 MP),
 a Fast export saves it directly instead of developing the photograph again,
 which is the same file byte for byte. If no GPU is available, Fast falls back to the 32-bit CPU engine and
@@ -179,7 +179,7 @@ Historical measurements from the initial port against Python v0.3.2 (bare chain,
 | Print density CMY | **3.1 × 10⁻¹⁵** | 3.0 × 10⁻¹⁶ | — |
 | Final PNG (8-bit) | **1 / 255** | 0.00004 / 255 | **99.9962 %** |
 
-With grain on, the binomial sampler's rejection step is sensitive to upstream ULP shifts and the rendered grain texture diverges per pixel — this is by design (matches numpy's behaviour) and produces the same average tone with a different grain pattern.
+With grain on, the pattern is Negs' own: Python draws Binomial(Poisson(λ), p) from one numpy stream for the whole image, Negs draws Poisson(λp), the same distribution, from a stream per pixel. That gives the CPU, the GPU and tiled exports the same pattern, and one flipped count no longer changes the rest of the image. `grain_statistics.rs` checks the statistics against Python.
 
 The LUT path (`use_enlarger_lut` + `use_scanner_lut`, the typical export config) uses a bit-exact port of Python's PCHIP 3D interpolation (`crates/spektrafilm-math/src/pchip3d.rs` ↔ `spektrafilm/utils/fast_interp_lut.py`). Parity numbers above hold for both the LUT and non-LUT paths.
 
@@ -227,4 +227,6 @@ data/
 scripts/parity/        Python ↔ Rust comparison harness (spektra_compare.py, etc.)
 docs/upstream-sync.md  verified Python references, parity results, porting backlog
 ```
+
+External RAW developer plugins are documented in [developer-plugins.md](developer-plugins.md).
 

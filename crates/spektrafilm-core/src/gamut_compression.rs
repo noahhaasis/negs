@@ -17,11 +17,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use spektrafilm_math::colorspace::RgbColourspace;
+use spektrafilm_math::colorspace::{RgbColourspace, mat3_mul_lanes};
 use spektrafilm_math::colorspace_data::{
     CAM16_C, CAM16_F_L, CAM16_N, CAM16_N_BB, CAM16_N_C, CAM16_N_CB, CAM16_Z, CAT16 as CAM16_M16,
     CAT16_INVERSE as CAM16_M16I,
 };
+use spektrafilm_math::simd::Madd;
+use spektrafilm_math::vmath::{atan2_lanes, cbrt_lanes};
 
 use crate::params::OutputGamutCompressParams;
 
@@ -338,7 +340,7 @@ impl OutputGamutCompress {
     }
 
     /// Bilinear `C_max(L, h)` lookup (L clamped, h wraps).
-    #[inline]
+    #[inline(always)]
     fn c_max_lookup(&self, l: f64, h: f64) -> f64 {
         let l = l.clamp(self.l_min, self.l_max);
         let h_step = h_grid(1) - h_grid(0);
@@ -390,6 +392,64 @@ impl OutputGamutCompress {
         let d_comp = reinhard_knee(c / safe, self.knee.0, self.knee.1, self.knee.2);
         let c_new = d_comp * safe;
         space.to_rgb(self.output, [l, c_new * h.cos(), c_new * h.sin()])
+    }
+
+    /// [`Self::compress`] on `N` pixels in place, held channel by channel, for
+    /// use inside a [`simd_kernel!`](spektrafilm_math::simd_kernel).
+    ///
+    /// The OkLab kinds run in SIMD lanes, scaling `a, b` by `C'/C` where
+    /// `compress` takes `C'·cos h, C'·sin h`: the same to the last bit or two.
+    #[inline(always)]
+    pub(crate) fn compress_lanes<M: Madd, const N: usize>(&self, d: &mut [[f64; N]; 3]) {
+        let space = match self.kind {
+            Kind::Off => return,
+            Kind::Perceptual(space @ (Space::Oklch | Space::Oklrab)) => Some(space),
+            _ => None,
+        };
+        let mut plain = space.is_some();
+        for v in d.as_flattened() {
+            plain &= v.abs() < 1e100;
+        }
+        let Some(space) = space.filter(|_| plain) else {
+            let [r, g, b] = d;
+            for ((r, g), b) in r.iter_mut().zip(g).zip(b) {
+                [*r, *g, *b] = self.compress([*r, *g, *b]);
+            }
+            return;
+        };
+        mat3_mul_lanes(&self.output.rgb_to_xyz, d);
+        mat3_mul_lanes(&M1_XYZ_TO_LMS, d);
+        d.iter_mut().for_each(cbrt_lanes::<M, N>);
+        mat3_mul_lanes(&M2_LMS_TO_LAB, d);
+        let [l, a, b] = d;
+        if let Some((t, lim, p)) = self.lightness {
+            for l in l.iter_mut() {
+                *l = reinhard_knee(*l / self.l_white, t, lim, p) * self.l_white;
+            }
+        }
+        let mut chroma = [0.0; N];
+        for i in 0..N {
+            chroma[i] = (a[i] * a[i] + b[i] * b[i]).sqrt();
+        }
+        let hue = atan2_lanes(b, a);
+        for i in 0..N {
+            let c_max = self.c_max_lookup(space.lookup_lightness(l[i]), hue[i]);
+            let safe = c_max.max(1e-9);
+            let c_new = reinhard_knee(chroma[i] / safe, self.knee.0, self.knee.1, self.knee.2) * safe;
+            if chroma[i] > 0.0 {
+                let scale = c_new / chroma[i];
+                a[i] *= scale;
+                b[i] *= scale;
+            } else {
+                (a[i], b[i]) = (c_new * hue[i].cos(), c_new * hue[i].sin());
+            }
+        }
+        mat3_mul_lanes(&M2_LAB_TO_LMS, d);
+        for v in d.as_flattened_mut() {
+            *v = *v * *v * *v;
+        }
+        mat3_mul_lanes(&M1_LMS_TO_XYZ, d);
+        mat3_mul_lanes(&self.output.xyz_to_rgb, d);
     }
 
     /// ACES Reference Gamut Compression v1.3: per-channel Reinhard knee on the
@@ -778,5 +838,39 @@ mod tests {
         let comp = OutputGamutCompress::build(&params, "sRGB");
         assert!(!comp.is_active());
         assert_eq!(comp.compress([1.7, 0.0, 0.3]), [1.7, 0.0, 0.3]);
+    }
+
+    #[test]
+    fn compress_lanes_is_compress() {
+        use spektrafilm_math::simd::{Fused, Unfused};
+        let colours = [
+            [0.18, 0.18, 0.18], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.7, 0.0, 0.3], [-0.2, 0.5, 1.4],
+            [0.9, -0.1, -0.05], [8.0, 7.5, 7.0], [1e-9, 2e-9, 0.0], [0.2, 1.3, 0.1], [-1.0, -1.0, -1.0],
+            [1e120, 0.0, 0.0], [f64::NAN, 0.2, 0.3], [f64::INFINITY, 0.2, 0.3], [0.5, 0.4, 0.3], [0.0, 0.0, 2.0],
+        ];
+        for algorithm in ["off", "aces_rgc", "oklch", "oklrab", "cam16ucs"] {
+            let params = OutputGamutCompressParams { algorithm: algorithm.into(), ..Default::default() };
+            let comp = OutputGamutCompress::build(&params, "Display P3");
+            // One set of lanes with only ordinary values, one with the rest.
+            for set in [&colours[..10], &colours[..]] {
+                let mut fused = [[0.25; 16]; 3];
+                for (i, rgb) in set.iter().enumerate() {
+                    for c in 0..3 {
+                        fused[c][i] = rgb[c];
+                    }
+                }
+                let mut unfused = fused;
+                comp.compress_lanes::<Fused, 16>(&mut fused);
+                comp.compress_lanes::<Unfused, 16>(&mut unfused);
+                for (i, rgb) in set.iter().enumerate() {
+                    let want = comp.compress(*rgb);
+                    for (c, got) in [(0, &fused), (1, &fused), (2, &fused), (0, &unfused), (1, &unfused), (2, &unfused)] {
+                        let (a, b) = (got[c][i], want[c]);
+                        let same = a == b || (a.is_nan() && b.is_nan()) || (a - b).abs() <= 1e-12 * b.abs().max(1.0);
+                        assert!(same, "{algorithm} {rgb:?}[{c}]: {a:e} != {b:e}");
+                    }
+                }
+            }
+        }
     }
 }

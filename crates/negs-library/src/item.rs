@@ -49,6 +49,8 @@ pub struct Summary {
     /// showing the camera's picture until it's developed.
     pub flip: bool,
     pub turns: u8,
+    /// Plugin and profile ids, so cache lookups need no sidecar I/O.
+    pub developer: Option<Box<(String, String)>>,
     /// Why its sidecar isn't used (unreadable, from a newer Negs): the
     /// message to show.
     pub problem: Option<String>,
@@ -56,6 +58,10 @@ pub struct Summary {
 
 impl Summary {
     pub fn of(variant: &Variant) -> Summary {
+        let developer = variant.edits.as_ref().and_then(|edits| {
+            let dev = edits.get("developer");
+            Some(Box::new((dev.get("plugin").as_str()?.to_owned(), dev.get("profile").as_str()?.to_owned())))
+        });
         let io = |key| variant.edits.as_ref().map_or(&Json::Null, |edits| edits.at(key));
         Summary {
             rating: variant.rating,
@@ -64,6 +70,7 @@ impl Summary {
             edited: variant.edits.is_some(),
             flip: io("params.io.flip") == &Json::Bool(true),
             turns: io("params.io.rotate_cw").as_integer().map_or(0, |n| n.rem_euclid(4) as u8),
+            developer,
             problem: None,
         }
     }

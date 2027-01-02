@@ -52,11 +52,10 @@ pub struct Picture {
 }
 
 impl Picture {
-    /// Reads the helper's RGBA buffer (alpha ignored), kept in memory
-    /// after the upload (`kept`): the original.
-    pub fn read_kept(path: &Path, width: u32, height: u32) -> Result<Picture> {
+    /// The helper's RGBA buffer (alpha ignored), kept in memory after the
+    /// upload (`kept`): the original.
+    pub fn from_kept(bytes: Vec<u8>, width: u32, height: u32) -> Result<Picture> {
         ensure!(width > 0 && height > 0 && width <= MAX_PREVIEW && height <= MAX_PREVIEW, "Invalid preview dimensions");
-        let bytes = std::fs::read(path)?;
         ensure!(bytes.len() == width as usize * height as usize * 4, "The image engine returned an invalid preview buffer.");
         Ok(Picture::kept(bytes, width, height))
     }

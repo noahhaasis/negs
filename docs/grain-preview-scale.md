@@ -2,8 +2,8 @@
 
 The grain's blur, unsharp mask and clumps, the glare's blur and the scanner's
 blur and unsharp mask are set in pixels of the export. A reduced frame (a
-slider's, the quick frame after an edit, the limited preview, every web frame
-below 100 %) used to take those numbers as its own pixels. Now it predicts the
+slider's, the quick frame after an edit, the limited preview, a contact sheet's
+(`--develop-edge`), every web frame below 100 %) used to take those numbers as its own pixels. Now it predicts the
 export area-averaged to its size: `Pipeline::with_pixel_scale(s)`, `s` the
 frame's long side over the export's, at most 1. At 1 nothing is multiplied and
 every byte is as before.

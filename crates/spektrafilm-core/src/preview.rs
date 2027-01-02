@@ -38,7 +38,7 @@ mod diffusion_memory_tests {
         params.camera.diffusion_filter.active = true;
         params.camera.diffusion_filter.spatial_scale = 3.0;
         params.camera.diffusion_filter.bloom_size = 3.0;
-        assert_eq!(cpu_diffusion_fft_buffer_bytes(&params, 6240, 4160), 2_916_000_000);
+        assert_eq!(cpu_diffusion_fft_buffer_bytes(&params, 6240, 4160), 718_808_288);
         assert!(cpu_diffusion_fft_buffer_bytes(&params, 1512, 1008) < 512 * 1024 * 1024);
         params.camera.diffusion_filter.strength = 0.0;
         assert_eq!(cpu_diffusion_fft_buffer_bytes(&params, 6240, 4160), 0);

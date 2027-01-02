@@ -535,9 +535,8 @@ fn develop_bands_cfa(
         let start_y = (crop.p.y + rows[first].0).saturating_sub(halo).max(active.p.y);
         let end_y = (crop.p.y + last.0 + last.1.len() + halo).min(active.p.y + active.d.h);
         // Scale full sensor-width row PAIRS, anchored to the original even
-        // row. This reuses rawler's kernel exactly, including its untouched
-        // odd trailing column/row. Cropping before scaling would change both
-        // black-level phase and that legacy odd-dimension behavior.
+        // row. This reuses rawler's kernel exactly; cropping before scaling
+        // would change the black-level phase.
         // One more row each side for the highlight reconstruction's window.
         let scale_start = start_y.saturating_sub(1) & !1;
         let scale_end = ((end_y + 2) & !1).min(raw.height);

@@ -2,24 +2,26 @@
 //
 // Port of `spektrafilm/model/grain.py` (`apply_grain` and its helpers) and
 // `apply_multiplicative_unsharp_mask` (`model/diffusion.py`) at experimental
-// 28bf883. Every emulsion sub-layer of every channel draws a compound
-// Poisson-binomial grain field from its own density, blurred by its dye
-// clouds; the layers sum to the channel's density. The sum then gets the
-// lognormal micro-structure, the pixel blur and the mass-conserving
-// multiplicative unsharp mask, and the density floor is removed. A
-// single-layer density model is the one-sub-layer case.
+// 28bf883. Every emulsion sub-layer of every channel draws a grain field from
+// its own density, blurred by its dye clouds; the layers sum to the channel's
+// density. The sum then gets the lognormal micro-structure, the pixel blur and
+// the mass-conserving multiplicative unsharp mask, and the density floor is
+// removed. A single-layer density model is the one-sub-layer case.
 //
-// Grain is random, so Rust can't match Python pixel for pixel: experimental
-// draws from numba's per-thread RNG (`use_fast_stats=True`). The samplers here
-// are numpy's exact `rk_poisson` / `rk_binomial` on MT19937 streams seeded
-// `ch + 10·sub-layer`, as Python's `use_fast_stats=False` path seeds them.
-// `tests/grain_statistics.rs` (spektrafilm-core) checks the statistics against
-// Python.
+// Upstream draws a pixel's grains twice: `Poisson(N / sat)` sensitised grains,
+// each developed with probability `p = D / Dmax`. The developed ones alone are
+// distributed exactly as one `Poisson(N·p / sat)` (Poisson thinning), and
+// nothing else reads the first count, so Negs draws that.
+//
+// Every draw comes from a stream of its own, keyed by the pixel's place in the
+// whole picture, the channel and the sub-layer, as in `grain.wgsl`: a tile, a
+// whole frame, the CPU and the GPU all draw the same grain, up to rounding.
+// Python's own draws differ from run to run, so
+// `tests/grain_statistics.rs` (spektrafilm-core) compares the statistics.
 
 use rayon::prelude::*;
 use spektrafilm_math::gaussian;
 use spektrafilm_math::image::ImageBuf;
-use spektrafilm_math::numpy_rng::{GaussRng, rk_binomial, rk_poisson};
 use spektrafilm_math::precision::{Scalar, ZERO, from_f64, to_f64};
 use web_time::Instant;
 
@@ -349,7 +351,15 @@ pub struct LayerInterp {
     xs: Vec<f64>,
     inv_dx: Vec<f64>,
     sign: f64,
+    /// For a rising axis, `starts[b]..starts[b + 1]` are the samples of
+    /// bucket `b` of its range, so the search looks at those alone; empty
+    /// otherwise.
+    starts: Vec<u32>,
+    scale: f64,
 }
+
+/// Buckets of [`LayerInterp`]'s search.
+const BUCKETS: usize = 1024;
 
 /// Where a density falls on the total curve.
 #[derive(Clone, Copy)]
@@ -370,7 +380,21 @@ impl LayerInterp {
                 if dx != 0.0 { 1.0 / dx } else { 0.0 }
             })
             .collect();
-        Self { xs, inv_dx, sign }
+        let scale = BUCKETS as f64 / (xs[xs.len() - 1] - xs[0]);
+        let mut interp = Self { xs, inv_dx, sign, starts: Vec::new(), scale };
+        if interp.xs.windows(2).all(|w| w[0] <= w[1]) {
+            interp.starts = (0..=BUCKETS)
+                .map(|b| interp.xs.partition_point(|&v| interp.bucket(v) < b) as u32)
+                .collect();
+        }
+        interp
+    }
+
+    /// Never falls as `x` rises, so every sample of an earlier bucket is below
+    /// `x` and every sample of a later one above it.
+    #[inline(always)]
+    fn bucket(&self, x: f64) -> usize {
+        (((x - self.xs[0]) * self.scale) as usize).min(BUCKETS - 1)
     }
 
     pub fn locate(&self, density: f64) -> CurvePosition {
@@ -382,7 +406,13 @@ impl LayerInterp {
             CurvePosition::Last
         } else {
             // np.searchsorted(xs, x, side='right') - 1
-            let low = self.xs.partition_point(|&v| v <= x) - 1;
+            let (from, to) = if self.starts.is_empty() {
+                (0, k)
+            } else {
+                let b = self.bucket(x);
+                (self.starts[b] as usize, self.starts[b + 1] as usize)
+            };
+            let low = from + self.xs[from..to].partition_point(|&v| v <= x) - 1;
             CurvePosition::Between(low, (x - self.xs[low]) * self.inv_dx[low])
         }
     }
@@ -413,128 +443,6 @@ fn blur_plane(plane: &mut Vec<Scalar>, width: u32, height: u32, sigma: f64) {
     }
 }
 
-/// One sub-layer's grain from its absolute (floor-inclusive) density, in
-/// place: upstream `layer_particle_model`, then the dye-cloud blur.
-///
-/// The compound Poisson-binomial draw: N_s ~ Poisson(N / sat) sensitised
-/// grains, each developed with probability D / Dmax, scaled back by the
-/// grain's optical density and the saturation factor. Like numpy, every
-/// Poisson count of the plane is drawn before any binomial count.
-#[allow(clippy::too_many_arguments)]
-pub fn layer_particle_model(
-    density: Vec<Scalar>,
-    width: u32,
-    height: u32,
-    density_max: f64,
-    n_particles_per_pixel: f64,
-    grain_uniformity: f64,
-    seed: u32,
-    dye_cloud_sigma_px: f64,
-) -> Vec<Scalar> {
-    layer_particle_model_coupled(
-        density,
-        width,
-        height,
-        density_max,
-        n_particles_per_pixel,
-        grain_uniformity,
-        seed,
-        dye_cloud_sigma_px,
-        0.0,
-        0,
-        0,
-    )
-}
-
-/// [`layer_particle_model`] with optional cross-channel luma coupling:
-/// uncoupled pixels keep the exact MT19937 Poisson-binomial draw (so nudging
-/// luma grain from 0% to 1% only changes ~1% of pixels), while masked pixels
-/// (`hash_uniform(idx, base_seed + 500 + 10·layer) < coupling`) draw from a
-/// shared uniform via comonotonic inverse-CDF Poisson thinning.
-#[allow(clippy::too_many_arguments)]
-fn layer_particle_model_coupled(
-    mut density: Vec<Scalar>,
-    width: u32,
-    height: u32,
-    density_max: f64,
-    n_particles_per_pixel: f64,
-    grain_uniformity: f64,
-    seed: u32,
-    dye_cloud_sigma_px: f64,
-    coupling: f64,
-    layer_idx: u32,
-    base_seed: u32,
-) -> Vec<Scalar> {
-    let dmax = density_max;
-    let npp = n_particles_per_pixel;
-    let probability_and_saturation = |d: Scalar| {
-        let p = (to_f64(d) / dmax).clamp(1e-6, 1.0 - 1e-6);
-        (p, 1.0 - p * grain_uniformity * (1.0 - 1e-6))
-    };
-    if !(npp.is_finite() && npp > 0.0) {
-        // RMS granularity 0: infinitely many grains develop the mean exactly.
-        for d in &mut density {
-            *d = from_f64(probability_and_saturation(*d).0 * dmax);
-        }
-        return density;
-    }
-    let od_particle = dmax / npp;
-    let mut rng = rand_mt::Mt::new(seed);
-    let mask_key = base_seed.wrapping_add(500 + layer_idx * 10);
-    let shared_key = base_seed.wrapping_add(300 + layer_idx * 10);
-    // Counts stay far below u32::MAX (λ is at most a few thousand).
-    let seeds: Vec<u32> = density
-        .iter()
-        .map(|&d| {
-            let (_, sat) = probability_and_saturation(d);
-            rk_poisson(&mut rng, npp / sat).min(u32::MAX as u64) as u32
-        })
-        .collect();
-    for (idx, (d, &n)) in density.iter_mut().zip(&seeds).enumerate() {
-        let (p, sat) = probability_and_saturation(*d);
-        // Always advance the MT stream so uncoupled pixels never shift when
-        // coupling moves off 0.
-        let developed = rk_binomial(&mut rng, n as u64, p);
-        if coupling > 0.0 && hash_uniform(idx as u32, mask_key) < coupling {
-            let u = hash_uniform(idx as u32, shared_key);
-            let coupled = poisson_icdf(u, npp * p / sat);
-            *d = from_f64(coupled * od_particle * sat);
-        } else {
-            *d = from_f64((developed as f64) * od_particle * sat);
-        }
-    }
-    drop(seeds);
-    blur_plane(&mut density, width, height, dye_cloud_sigma_px);
-    density
-}
-
-/// Upstream `add_micro_structure` on one channel: multiplicative lognormal
-/// clumping with mean 1, when the clumps are at least 5 % of a pixel.
-fn add_micro_structure(
-    plane: &mut [Scalar],
-    width: u32,
-    height: u32,
-    micro_structure: [f64; 2],
-    pixel_size_um: f64,
-    seed: u32,
-) {
-    let Some((sigma, blur_px)) = micro_structure_on(micro_structure, pixel_size_um) else {
-        return;
-    };
-    let sigma2 = (sigma * sigma).ln_1p();
-    let s = sigma2.sqrt();
-    let mut rng = GaussRng::new(seed);
-    let mut clumping: Vec<Scalar> = (0..plane.len())
-        .map(|_| from_f64((rng.gauss() * s - 0.5 * sigma2).exp()))
-        .collect();
-    if blur_px > 0.4 {
-        blur_plane(&mut clumping, width, height, blur_px);
-    }
-    for (v, c) in plane.iter_mut().zip(&clumping) {
-        *v *= *c;
-    }
-}
-
 /// A parallel f64 sum whose rounding doesn't depend on rayon's work
 /// splitting: fixed chunks, then their sums in order. (A plain `par_iter().sum()`
 /// regroups the additions from run to run.)
@@ -556,23 +464,212 @@ pub fn multiplicative_unsharp_mask(
     if sigma <= 0.0 || amount <= 0.0 {
         return;
     }
-    const EPS: f64 = 1e-6;
-    for v in plane.iter_mut() {
-        *v = v.max(ZERO);
+    let sharpened = sharpen(plane, width, height, sigma, amount);
+    let (mass, sharp_mass) = (deterministic_sum(plane), deterministic_sum(&sharpened));
+    *plane = sharpened;
+    if sharp_mass > 0.0 {
+        scale(plane, mass / sharp_mass);
     }
-    let mut blur = plane.clone();
-    blur_plane(&mut blur, width, height, sigma);
-    let mass = deterministic_sum(plane);
-    let (eps, a, a1) = (from_f64(EPS), from_f64(amount), from_f64(1.0 + amount));
-    blur.par_iter_mut().zip(plane.par_iter()).for_each(|(g, &d)| {
+}
+
+fn scale(plane: &mut [Scalar], by: f64) {
+    let by = from_f64(by);
+    plane.par_iter_mut().for_each(|v| *v *= by);
+}
+
+/// Clamps `plane` at 0 and returns `D · (D / G_σ*D)^amount` of it, before the
+/// renormalization.
+fn sharpen(plane: &mut [Scalar], width: u32, height: u32, sigma: f64, amount: f64) -> Vec<Scalar> {
+    plane.par_iter_mut().for_each(|v| *v = v.max(ZERO));
+    let mut out = gaussian::gaussian_blur_channel(plane, width, height, sigma as f32);
+    let (eps, a, a1) = (from_f64(1e-6), from_f64(amount), from_f64(1.0 + amount));
+    out.par_iter_mut().zip(plane.par_iter()).for_each(|(g, &d)| {
         *g = if d <= ZERO { ZERO } else { d.max(eps).powf(a1) / g.max(eps).powf(a) };
     });
-    let sharpened = deterministic_sum(&blur);
-    if sharpened > 0.0 {
-        let scale = from_f64(mass / sharpened);
-        blur.par_iter_mut().for_each(|v| *v *= scale);
+    out
+}
+
+/// One frame's density on its way to grain.
+struct Field<'a> {
+    density_cmy: &'a ImageBuf,
+    pixel_size_um: f64,
+    settings: &'a GrainSettings,
+    curves: &'a GrainCurves,
+    positive: bool,
+    monochrome: bool,
+    /// The frame's place in the whole picture `(x, y)` and that picture's width.
+    origin: (u32, u32, u32),
+    lp: LayerGrainParams,
+    interps: Vec<LayerInterp>,
+    /// Share of pixels whose channels draw from one uniform.
+    coupling: f64,
+    clump: Option<(f64, f64, [[f64; 3]; 3])>,
+}
+
+impl<'a> Field<'a> {
+    fn new(
+        density_cmy: &'a ImageBuf,
+        pixel_size_um: f64,
+        settings: &'a GrainSettings,
+        curves: &'a GrainCurves,
+        positive: bool,
+        monochrome: bool,
+        origin: (u32, u32, u32),
+    ) -> Self {
+        let lp = layer_grain_params(curves, settings, pixel_size_um);
+        let clump = clump_plan(settings, &lp);
+        Self {
+            density_cmy,
+            pixel_size_um,
+            settings,
+            curves,
+            positive,
+            monochrome,
+            origin,
+            interps: (0..3).map(|ch| LayerInterp::new(curves, ch, positive)).collect(),
+            coupling: if monochrome || !settings.luma_grain.is_finite() { 0.0 } else { settings.luma_grain.clamp(0.0, 1.0) },
+            lp,
+            clump,
+        }
     }
-    *plane = blur;
+
+    /// B&W film has one emulsion: channel 0 is grained for all three.
+    fn channels(&self) -> &'static [usize] {
+        if self.monochrome { &[0] } else { &[0, 1, 2] }
+    }
+
+    /// The pixel's index in the whole picture.
+    #[inline(always)]
+    fn global_index(&self, idx: usize) -> u32 {
+        let (ox, oy, full_w) = self.origin;
+        let (x, y) = (idx as u32 % self.density_cmy.width, idx as u32 / self.density_cmy.width);
+        (y + oy).wrapping_mul(full_w).wrapping_add(x + ox)
+    }
+
+    /// Draws sub-layer `l` of channel `ch`: `Poisson(N·p / sat)` developed
+    /// grains per pixel, scaled back by one grain's optical density and the
+    /// saturation factor, then the dye-cloud blur.
+    fn sub_layer(&self, ch: usize, l: usize) -> Vec<Scalar> {
+        let (curves, interp) = (self.curves, &self.interps[ch]);
+        let dmin = self.lp.density_min_layers[l][ch];
+        let dmax = self.lp.density_max_layers[l][ch];
+        let npp = self.lp.n_particles_per_pixel[l][ch];
+        let uniformity = self.settings.uniformity[ch];
+        // The keys of `grain.wgsl`.
+        let key = l as u32 * 10;
+        let (seed, mask_key, shared_key) = (ch as u32 + key, 500 + key, 300 + key);
+        let mut grain: Vec<Scalar> = self
+            .density_cmy
+            .data
+            .par_chunks_exact(3)
+            .with_min_len(1024)
+            .enumerate()
+            .map(|(idx, px)| {
+                let d = layer_density(curves, interp.locate(to_f64(px[ch])), l, ch) + dmin;
+                let p = (d / dmax).clamp(1e-6, 1.0 - 1e-6);
+                if !(npp.is_finite() && npp > 0.0) {
+                    // RMS granularity 0: infinitely many grains develop the mean exactly.
+                    return from_f64(p * dmax);
+                }
+                let sat = 1.0 - p * uniformity * (1.0 - 1e-6);
+                let rate = npp * p / sat;
+                let gidx = self.global_index(idx);
+                let developed = if self.coupling > 0.0 && hash_uniform(gidx, mask_key) < self.coupling {
+                    poisson_icdf(hash_uniform(gidx, shared_key), rate)
+                } else {
+                    sample_poisson(rate, &mut PixelRng::new(seed, gidx))
+                };
+                from_f64(developed * (dmax / npp) * sat)
+            })
+            .collect();
+        let (w, h) = (self.density_cmy.width, self.density_cmy.height);
+        blur_plane(&mut grain, w, h, self.lp.dye_cloud_sigma(self.settings.blur_dye_clouds_um, l, ch));
+        grain
+    }
+
+    /// Channel `ch` up to the pixel blur: the sub-layers' sum (in order, so its
+    /// rounding never changes), Sparkle, strength and clumping, and the
+    /// micro-structure.
+    fn channel(&self, ch: usize) -> Vec<Scalar> {
+        let stage_timings = stage_timings_enabled();
+        let (w, h) = (self.density_cmy.width, self.density_cmy.height);
+        let t = Instant::now();
+        let mut grain = self.sub_layer(ch, 0);
+        for l in 1..self.lp.n_layers() {
+            let layer = self.sub_layer(ch, l);
+            grain.par_iter_mut().with_min_len(4096).zip(&layer).for_each(|(s, v)| *s += *v);
+        }
+        print_stage_timing(stage_timings, "grain.sub_layers", t);
+        apply_grain_mods_channel(
+            &mut grain,
+            self.density_cmy,
+            self.curves,
+            &self.interps[ch],
+            &self.lp,
+            self.settings,
+            self.pixel_size_um,
+            self.positive,
+            ch,
+            self.origin,
+            self.clump,
+        );
+        self.add_micro_structure(&mut grain, ch);
+        blur_plane(&mut grain, w, h, self.settings.blur_px());
+        grain
+    }
+
+    /// Upstream `add_micro_structure`: multiplicative lognormal clumping with
+    /// mean 1, when the clumps are at least 5 % of a pixel.
+    fn add_micro_structure(&self, grain: &mut [Scalar], ch: usize) {
+        let Some((sigma, blur_px)) = micro_structure_on(self.settings.micro_structure, self.pixel_size_um) else {
+            return;
+        };
+        let sigma2 = (sigma * sigma).ln_1p();
+        let s = sigma2.sqrt();
+        // The key of `grain_micro.wgsl`.
+        let key = 1000 + ch as u32 * 2;
+        let mut clumping: Vec<Scalar> = (0..grain.len())
+            .into_par_iter()
+            .with_min_len(1024)
+            .map(|idx| {
+                let gidx = self.global_index(idx);
+                let (u1, u2) = (hash_uniform(gidx, key), hash_uniform(gidx, key + 1));
+                let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+                from_f64((z * s - 0.5 * sigma2).exp())
+            })
+            .collect();
+        if blur_px > 0.4 {
+            blur_plane(&mut clumping, self.density_cmy.width, self.density_cmy.height, blur_px);
+        }
+        grain.par_iter_mut().with_min_len(4096).zip(&clumping).for_each(|(v, c)| *v *= *c);
+    }
+
+    fn sharpens(&self) -> bool {
+        self.settings.mult_usm_amount > 0.0 && self.settings.mult_usm_sigma > 0.0
+    }
+
+    /// [`Self::channel`], sharpened and with the density floor removed.
+    fn finished_channel(&self, ch: usize, usm_sums: Option<[f32; 6]>) -> Vec<Scalar> {
+        let mut grain = self.channel(ch);
+        let t = Instant::now();
+        if self.sharpens() {
+            let (w, h) = (self.density_cmy.width, self.density_cmy.height);
+            let (sigma, amount) = (self.settings.mult_usm_px(), self.settings.mult_usm_amount);
+            match usm_sums {
+                None => multiplicative_unsharp_mask(&mut grain, w, h, sigma, amount),
+                Some(sums) => {
+                    grain = sharpen(&mut grain, w, h, sigma, amount);
+                    if sums[3 + ch] > 0.0 {
+                        scale(&mut grain, (sums[ch] / sums[3 + ch]) as f64);
+                    }
+                }
+            }
+        }
+        let dmin = from_f64(self.settings.density_min[ch]);
+        grain.par_iter_mut().for_each(|v| *v -= dmin);
+        print_stage_timing(stage_timings_enabled(), "grain.finalize", t);
+        grain
+    }
 }
 
 /// Apply experimental's grain to a normalized density image (upstream
@@ -581,10 +678,8 @@ pub fn multiplicative_unsharp_mask(
 /// `curves` are the film's total and per-sub-layer curves; `positive`
 /// reverses the interpolation axis. `monochrome` (B&W, upstream's
 /// single-channel emulsion) grains channel 0 and copies it to all three
-/// lanes. Every sub-layer of every channel draws from its own MT19937
-/// stream, so they all run at once; `serial_channels` instead grains one
-/// sub-layer at a time, holding only a channel's running sum and the
-/// current sub-layer, to lower peak memory. The result is identical.
+/// lanes. `serial_channels` grains one channel after the other instead of all
+/// at once, to lower peak memory. The result is identical.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_grain(
     density_cmy: ImageBuf,
@@ -595,144 +690,78 @@ pub fn apply_grain(
     monochrome: bool,
     serial_channels: bool,
 ) -> ImageBuf {
-    let stage_timings = stage_timings_enabled();
-    let (w, h) = (density_cmy.width, density_cmy.height);
-    let lp = layer_grain_params(curves, settings, pixel_size_um);
-    let interps: Vec<LayerInterp> =
-        (0..3).map(|ch| LayerInterp::new(curves, ch, positive)).collect();
-
-    let coupling = if monochrome || !settings.luma_grain.is_finite() {
-        0.0
+    let origin = (0, 0, density_cmy.width);
+    let field = Field::new(&density_cmy, pixel_size_um, settings, curves, positive, monochrome, origin);
+    let planes: Vec<Vec<Scalar>> = if serial_channels {
+        field.channels().iter().map(|&ch| field.finished_channel(ch, None)).collect()
     } else {
-        settings.luma_grain.clamp(0.0, 1.0)
+        field.channels().par_iter().map(|&ch| field.finished_channel(ch, None)).collect()
     };
-    let clump = clump_plan(settings, &lp);
+    write_channels(density_cmy, &planes)
+}
 
-    let sub_layer = |ch: usize, l: usize| -> Vec<Scalar> {
-        let t = Instant::now();
-        // Sub-layer density offset by its floor, built straight from the
-        // shared image so no copy of the channel is held.
-        let interp = &interps[ch];
-        let dmin_l = from_f64(lp.density_min_layers[l][ch]);
-        let layer: Vec<Scalar> = density_cmy
-            .data
-            .par_chunks_exact(3)
-            .map(|px| {
-                let pos = interp.locate(to_f64(px[ch]));
-                from_f64(layer_density(curves, pos, l, ch)) + dmin_l
-            })
-            .collect();
-        let g = layer_particle_model_coupled(
-            layer,
-            w,
-            h,
-            lp.density_max_layers[l][ch],
-            lp.n_particles_per_pixel[l][ch],
-            settings.uniformity[ch],
-            (ch + 10 * l) as u32,
-            lp.dye_cloud_sigma(settings.blur_dye_clouds_um, l, ch),
-            coupling,
-            l as u32,
-            0,
-        );
-        print_stage_timing(stage_timings, "grain.layer_particle_model", t);
-        g
-    };
+/// [`apply_grain`] on a tile whose top left pixel is `(x, y)` in a picture
+/// `width` wide (`tile_origin`), so tiles are seamless. `mult_usm_sums_override`
+/// is the whole picture's `[Σbefore_rgb, Σafter_rgb]` from
+/// [`grain_usm_sums_tiled`], used instead of the tile's own.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_grain_tiled(
+    density_cmy: ImageBuf,
+    pixel_size_um: f64,
+    settings: &GrainSettings,
+    curves: &GrainCurves,
+    positive: bool,
+    monochrome: bool,
+    tile_origin: (u32, u32, u32),
+    mult_usm_sums_override: Option<[f32; 6]>,
+) -> ImageBuf {
+    let field = Field::new(&density_cmy, pixel_size_um, settings, curves, positive, monochrome, tile_origin);
+    let planes: Vec<Vec<Scalar>> =
+        field.channels().iter().map(|&ch| field.finished_channel(ch, mult_usm_sums_override)).collect();
+    write_channels(density_cmy, &planes)
+}
 
-    // The sub-layers sum in order, so the rounding is the same whichever
-    // way they were scheduled.
-    let finalize_channel = |ch: usize, layers: &mut dyn Iterator<Item = Vec<Scalar>>| -> Vec<Scalar> {
-        let mut grain = layers.next().expect("at least one sub-layer");
-        for g in layers {
-            grain.iter_mut().zip(&g).for_each(|(s, v)| *s += *v);
-        }
-
-        // Sparkle, strength scaling, and multi-scale clumping operate on the
-        // raw grain residual before `_finalize_grain` (micro-structure, pixel
-        // blur, multiplicative USM).
-        let t = Instant::now();
-        apply_grain_mods_channel(
-            &mut grain,
-            &density_cmy,
-            curves,
-            &interps[ch],
-            &lp,
-            settings,
-            pixel_size_um,
-            positive,
-            ch,
-            (0, 0, w),
-            clump,
-        );
-        add_micro_structure(
-            &mut grain,
-            w,
-            h,
-            settings.micro_structure,
-            pixel_size_um,
-            100 + ch as u32,
-        );
-        blur_plane(&mut grain, w, h, settings.blur_px());
-        if settings.mult_usm_amount > 0.0 && settings.mult_usm_sigma > 0.0 {
-            multiplicative_unsharp_mask(
-                &mut grain,
-                w,
-                h,
-                settings.mult_usm_px(),
-                settings.mult_usm_amount,
-            );
-        }
-        let dmin = from_f64(settings.density_min[ch]);
-        grain.par_iter_mut().for_each(|v| *v -= dmin);
-        print_stage_timing(stage_timings, "grain.finalize", t);
-        grain
-    };
-
-    let channels: Vec<usize> = if monochrome { vec![0] } else { vec![0, 1, 2] };
-    let n_layers = lp.n_layers();
-    // wasm can't spawn the parallel path's OS threads (the browser's CPU
-    // engine panicked on any grain); the paths are bit-identical.
-    let mut out_planes: Vec<(usize, Vec<Scalar>)> = if serial_channels || cfg!(target_arch = "wasm32") {
-        channels
-            .iter()
-            .map(|&ch| (ch, finalize_channel(ch, &mut (0..n_layers).map(|l| sub_layer(ch, l)))))
-            .collect()
-    } else {
-        // One OS thread per stream, not a rayon task: a rayon worker waiting
-        // on a stream's inner parallel work steals whole other streams and
-        // can't resume its own until they finish, which doubled the slowest.
-        let sub_layer = &sub_layer;
-        let mut layers: Vec<Vec<Scalar>> = std::thread::scope(|scope| {
-            let streams: Vec<_> = channels
-                .iter()
-                .flat_map(|&ch| (0..n_layers).map(move |l| scope.spawn(move || sub_layer(ch, l))))
-                .collect();
-            streams.into_iter().map(|s| s.join().expect("grain sub-layer")).collect()
-        });
-        let mut per_channel: Vec<Vec<Vec<Scalar>>> = Vec::with_capacity(channels.len());
-        while !layers.is_empty() {
-            let rest = layers.split_off(n_layers);
-            per_channel.push(std::mem::replace(&mut layers, rest));
-        }
-        channels
-            .par_iter()
-            .zip(per_channel)
-            .map(|(&ch, ch_layers)| (ch, finalize_channel(ch, &mut ch_layers.into_iter())))
-            .collect()
-    };
-    // Every channel worker has finished reading the density; reuse it.
-    let mut out = density_cmy;
-    if monochrome {
-        let (_, plane) = out_planes.pop().expect("channel 0");
-        for ch in 0..3 {
-            out.write_channel(ch, &plane);
-        }
-    } else {
-        for (ch, plane) in out_planes {
-            out.write_channel(ch, &plane);
-        }
+/// `planes` in the channels of `out`; a single one fills all three.
+fn write_channels(mut out: ImageBuf, planes: &[Vec<Scalar>]) -> ImageBuf {
+    for ch in 0..3 {
+        out.write_channel(ch, &planes[ch.min(planes.len() - 1)]);
     }
     out
+}
+
+/// Pass-1 CPU counterpart of `ChainOutput::GrainUsmSums`: runs tiled CPU grain
+/// through USM combine and returns the exact 64-bit fixed-point (scale 2^16)
+/// `[Σbefore_rgb, Σafter_rgb]` over `crop = (crop_x, crop_y, crop_w, crop_h)`.
+#[allow(clippy::too_many_arguments)]
+pub fn grain_usm_sums_tiled(
+    density_cmy: &ImageBuf,
+    pixel_size_um: f64,
+    settings: &GrainSettings,
+    curves: &GrainCurves,
+    positive: bool,
+    monochrome: bool,
+    tile_origin: (u32, u32, u32),
+    crop: (u32, u32, u32, u32),
+) -> [u64; 6] {
+    let field = Field::new(density_cmy, pixel_size_um, settings, curves, positive, monochrome, tile_origin);
+    let (w, h) = (density_cmy.width, density_cmy.height);
+    let (x, y, crop_w, crop_h) = crop;
+    let total = |plane: &[Scalar]| -> u64 {
+        (y..y + crop_h)
+            .flat_map(|row| &plane[(row * w + x) as usize..][..crop_w as usize])
+            .map(|&v| (to_f64(v).clamp(0.0, 65535.0) * 65536.0).round_ties_even() as u64)
+            .fold(0, u64::wrapping_add)
+    };
+    let mut sums = [0u64; 6];
+    for &ch in field.channels() {
+        let mut grain = field.channel(ch);
+        let sharpened = sharpen(&mut grain, w, h, settings.mult_usm_px(), settings.mult_usm_amount);
+        (sums[ch], sums[3 + ch]) = (total(&grain), total(&sharpened));
+    }
+    if monochrome {
+        sums = [sums[0], sums[0], sums[0], sums[3], sums[3], sums[3]];
+    }
+    sums
 }
 
 /// SplitMix32 finalizer matching `grain.wgsl` / `grain_micro.wgsl`.
@@ -1061,14 +1090,14 @@ fn apply_grain_mods_channel(
 }
 
 /// Per-pixel PCG32 matching `grain.wgsl`.
-struct PixelPcg32 {
+pub struct PixelRng {
     state: u32,
     inc: u32,
 }
 
-impl PixelPcg32 {
+impl PixelRng {
     #[inline]
-    fn new(layer_seed: u32, gidx: u32) -> Self {
+    pub fn new(layer_seed: u32, gidx: u32) -> Self {
         Self {
             state: splitmix32(layer_seed) ^ splitmix32(gidx),
             inc: (splitmix32(gidx ^ 0x9e37_79b9) << 1) | 1,
@@ -1076,7 +1105,7 @@ impl PixelPcg32 {
     }
 
     #[inline]
-    fn next_u32(&mut self) -> u32 {
+    pub fn next_u32(&mut self) -> u32 {
         let s = self.state;
         self.state = s.wrapping_mul(747_796_405).wrapping_add(self.inc);
         let word = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277_803_737);
@@ -1085,7 +1114,7 @@ impl PixelPcg32 {
 
     #[inline]
     fn uniform01(&mut self) -> f64 {
-        (((self.next_u32() >> 8) as f32 + 0.5) * (1.0 / 16_777_216.0)) as f64
+        ((((self.next_u32() >> 8) as f32 + 0.5) * (1.0 / 16_777_216.0)) as f64).min(0.999_999_94)
     }
 }
 
@@ -1103,8 +1132,11 @@ fn log_factorial_f64(k: f64) -> f64 {
     (x - 0.5) * x.ln() - x + 0.918_938_533_204_672_7 + 1.0 / (12.0 * x) - 1.0 / (360.0 * x * x * x)
 }
 
-fn pcg_poisson(lam: f64, rng: &mut PixelPcg32) -> f64 {
-    if lam <= 0.0 {
+/// `Poisson(lam)` as `grain.wgsl` draws it: multiplication of uniforms below
+/// λ = 10, Hörmann's PTRS transformed rejection from 10 on (numpy's algorithms).
+/// 0 at a rate that is not finite, which would never be accepted.
+pub fn sample_poisson(lam: f64, rng: &mut PixelRng) -> f64 {
+    if !lam.is_finite() || lam <= 0.0 {
         return 0.0;
     }
     if lam < 10.0 {
@@ -1143,413 +1175,6 @@ fn pcg_poisson(lam: f64, rng: &mut PixelPcg32) -> f64 {
             return k;
         }
     }
-}
-
-fn pcg_binomial_inversion(n: f64, p: f64, rng: &mut PixelPcg32) -> f64 {
-    let q = 1.0 - p;
-    let qn = (n * q.ln()).exp();
-    let np = n * p;
-    let bound = n.min(np + 10.0 * (np * q + 1.0).sqrt()).floor();
-    let mut x = 0.0;
-    let mut px = qn;
-    let mut u = rng.uniform01();
-    while u > px {
-        x += 1.0;
-        if x > bound {
-            x = 0.0;
-            px = qn;
-            u = rng.uniform01();
-        } else {
-            u -= px;
-            px = ((n - x + 1.0) * p * px) / (x * q);
-        }
-    }
-    x
-}
-
-fn stirling_corr(x: f64) -> f64 {
-    let x2 = x * x;
-    (13680.0 - (462.0 - (132.0 - (99.0 - 140.0 / x2) / x2) / x2) / x2) / x / 166320.0
-}
-
-fn pcg_binomial_btpe(n: f64, p: f64, rng: &mut PixelPcg32) -> f64 {
-    let r = p;
-    let q = 1.0 - r;
-    let fm = n * r + r;
-    let m = fm.floor();
-    let p1 = (2.195 * (n * r * q).sqrt() - 4.6 * q).floor() + 0.5;
-    let xm = m + 0.5;
-    let xl = xm - p1;
-    let xr = xm + p1;
-    let c = 0.134 + 20.5 / (15.3 + m);
-    let a1 = (fm - xl) / (fm - xl * r);
-    let laml = a1 * (1.0 + a1 / 2.0);
-    let a2 = (xr - fm) / (xr * q);
-    let lamr = a2 * (1.0 + a2 / 2.0);
-    let p2 = p1 * (1.0 + 2.0 * c);
-    let p3 = p2 + c / laml;
-    let p4 = p3 + c / lamr;
-    let nrq = n * r * q;
-    loop {
-        let u = rng.uniform01() * p4;
-        let mut v = rng.uniform01();
-        let y = if u <= p1 {
-            return (xm - p1 * v + u).floor();
-        } else if u <= p2 {
-            let x = xl + (u - p1) / c;
-            v = v * c + 1.0 - (m - x + 0.5).abs() / p1;
-            if v > 1.0 { continue; }
-            x.floor()
-        } else if u <= p3 {
-            let yy = (xl + v.ln() / laml).floor();
-            if yy < 0.0 { continue; }
-            v *= (u - p2) * laml;
-            yy
-        } else {
-            let yy = (xr - v.ln() / lamr).floor();
-            if yy > n { continue; }
-            v *= (u - p3) * lamr;
-            yy
-        };
-        let k = (y - m).abs();
-        if k <= 20.0 || k >= nrq / 2.0 - 1.0 {
-            let s = r / q;
-            let a = s * (n + 1.0);
-            let mut f = 1.0;
-            if m < y {
-                let mut i = m + 1.0;
-                while i <= y { f *= a / i - s; i += 1.0; }
-            } else if m > y {
-                let mut i = y + 1.0;
-                while i <= m { f /= a / i - s; i += 1.0; }
-            }
-            if v > f { continue; }
-            return y;
-        }
-        let rho = (k / nrq) * ((k * (k / 3.0 + 0.625) + 1.0 / 6.0) / nrq + 0.5);
-        let t = -k * k / (2.0 * nrq);
-        let a_log = v.ln();
-        if a_log < t - rho { return y; }
-        if a_log > t + rho { continue; }
-        let (x1, f1, z, w) = (y + 1.0, m + 1.0, n - m + 1.0, n - y + 1.0);
-        let bound = xm * (f1 / x1).ln() + (n - m + 0.5) * (z / w).ln() + (y - m) * (w * r / (x1 * q)).ln()
-            + stirling_corr(f1) + stirling_corr(z) + stirling_corr(x1) + stirling_corr(w);
-        if a_log > bound { continue; }
-        return y;
-    }
-}
-
-fn pcg_binomial(n: f64, p: f64, rng: &mut PixelPcg32) -> f64 {
-    if n <= 0.0 {
-        return 0.0;
-    }
-    if p <= 0.5 {
-        if p * n <= 30.0 { pcg_binomial_inversion(n, p, rng) } else { pcg_binomial_btpe(n, p, rng) }
-    } else {
-        let q = 1.0 - p;
-        if q * n <= 30.0 { n - pcg_binomial_inversion(n, q, rng) } else { n - pcg_binomial_btpe(n, q, rng) }
-    }
-}
-
-/// Tiled CPU grain using per-pixel PCG32 streams indexed by global coordinates
-/// `(ox + lx, oy + ly)` (matching `grain.wgsl` and `grain_micro.wgsl`) so CPU
-/// fallback tiles are seamless across tile boundaries. When
-/// `mult_usm_sums_override` is `Some([Σbefore_rgb, Σafter_rgb])`, applies that
-/// global renormalization ratio instead of a tile-local ratio.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_grain_tiled(
-    density_cmy: ImageBuf,
-    pixel_size_um: f64,
-    settings: &GrainSettings,
-    curves: &GrainCurves,
-    positive: bool,
-    monochrome: bool,
-    tile_origin: (u32, u32, u32),
-    mult_usm_sums_override: Option<[f32; 6]>,
-) -> ImageBuf {
-    let (w, h) = (density_cmy.width, density_cmy.height);
-    let (ox, oy, full_w) = tile_origin;
-    let lp = layer_grain_params(curves, settings, pixel_size_um);
-    let interps: Vec<LayerInterp> =
-        (0..3).map(|ch| LayerInterp::new(curves, ch, positive)).collect();
-    let n_layers = lp.n_layers();
-    let channels: Vec<usize> = if monochrome { vec![0] } else { vec![0, 1, 2] };
-    let coupling = if monochrome || !settings.luma_grain.is_finite() {
-        0.0
-    } else {
-        settings.luma_grain.clamp(0.0, 1.0)
-    };
-    let clump = clump_plan(settings, &lp);
-
-    let run_channel = |ch: usize| -> Vec<Scalar> {
-        let interp = &interps[ch];
-        let mut grain = vec![ZERO; (w as usize) * (h as usize)];
-        for l in 0..n_layers {
-            let dmin_l = lp.density_min_layers[l][ch];
-            let dmax = lp.density_max_layers[l][ch];
-            let npp = lp.n_particles_per_pixel[l][ch];
-            let gu = settings.uniformity[ch];
-            let seed_ch = if monochrome { 0 } else { ch };
-            let layer_seed = (seed_ch + l * 10) as u32;
-            let mask_key = 500u32 + (l as u32) * 10;
-            let shared_key = 300u32 + (l as u32) * 10;
-            let mut layer: Vec<Scalar> = density_cmy
-                .data
-                .par_chunks_exact(3)
-                .enumerate()
-                .map(|(idx, px)| {
-                    let pos = interp.locate(to_f64(px[ch]));
-                    let d = layer_density(curves, pos, l, ch) + dmin_l;
-                    let p = (d / dmax).clamp(1e-6, 1.0 - 1e-6);
-                    if !(npp.is_finite() && npp > 0.0) {
-                        return from_f64(p * dmax);
-                    }
-                    let sat = 1.0 - p * gu * (1.0 - 1e-6);
-                    let lx = (idx as u32) % w;
-                    let ly = (idx as u32) / w;
-                    let gidx = (ly + oy).wrapping_mul(full_w).wrapping_add(lx + ox);
-                    let developed = if coupling > 0.0 && hash_uniform(gidx, mask_key) < coupling {
-                        poisson_icdf(hash_uniform(gidx, shared_key), npp * p / sat)
-                    } else {
-                        let mut rng = PixelPcg32::new(layer_seed, gidx);
-                        let n_seeds = pcg_poisson(npp / sat, &mut rng);
-                        pcg_binomial(n_seeds, p, &mut rng)
-                    };
-                    from_f64(developed * (dmax / npp) * sat)
-                })
-                .collect();
-            blur_plane(&mut layer, w, h, lp.dye_cloud_sigma(settings.blur_dye_clouds_um, l, ch));
-            for (s, v) in grain.iter_mut().zip(&layer) {
-                *s += *v;
-            }
-        }
-
-        apply_grain_mods_channel(
-            &mut grain,
-            &density_cmy,
-            curves,
-            interp,
-            &lp,
-            settings,
-            pixel_size_um,
-            positive,
-            ch,
-            tile_origin,
-            clump,
-        );
-
-        // Micro-structure (matching `grain_micro.wgsl`).
-        if let Some((sigma, blur_px)) = micro_structure_on(settings.micro_structure, pixel_size_um) {
-            let sigma2 = (sigma * sigma).ln_1p();
-            let s = sigma2.sqrt();
-            let lane = if monochrome { 0u32 } else { ch as u32 };
-            let key = 1000u32 + lane * 2;
-            let mut clumping: Vec<Scalar> = (0..(w as usize) * (h as usize))
-                .into_par_iter()
-                .map(|idx| {
-                    let lx = (idx as u32) % w;
-                    let ly = (idx as u32) / w;
-                    let gidx = (ly + oy).wrapping_mul(full_w).wrapping_add(lx + ox);
-                    let u1 = hash_uniform(gidx, key);
-                    let u2 = hash_uniform(gidx, key + 1);
-                    let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-                    from_f64((z * s - 0.5 * sigma2).exp())
-                })
-                .collect();
-            if blur_px > 0.4 {
-                blur_plane(&mut clumping, w, h, blur_px);
-            }
-            for (v, c) in grain.iter_mut().zip(&clumping) {
-                *v *= *c;
-            }
-        }
-
-        blur_plane(&mut grain, w, h, settings.blur_px());
-
-        if settings.mult_usm_amount > 0.0 && settings.mult_usm_sigma > 0.0 {
-            const EPS: f64 = 1e-6;
-            for v in grain.iter_mut() {
-                *v = v.max(ZERO);
-            }
-            let mut blur = grain.clone();
-            blur_plane(&mut blur, w, h, settings.mult_usm_px());
-            let (eps, a, a1) = (from_f64(EPS), from_f64(settings.mult_usm_amount), from_f64(1.0 + settings.mult_usm_amount));
-            blur.par_iter_mut().zip(grain.par_iter()).for_each(|(g, &d)| {
-                *g = if d <= ZERO { ZERO } else { d.max(eps).powf(a1) / g.max(eps).powf(a) };
-            });
-            let ratio = match mult_usm_sums_override {
-                Some(sums) if sums[3 + ch] > 0.0 => (sums[ch] / sums[3 + ch]) as f64,
-                Some(_) => 1.0,
-                None => {
-                    let mass = deterministic_sum(&grain);
-                    let sharpened = deterministic_sum(&blur);
-                    if sharpened > 0.0 { mass / sharpened } else { 1.0 }
-                }
-            };
-            let scale = from_f64(ratio);
-            blur.par_iter_mut().for_each(|v| *v *= scale);
-            grain = blur;
-        }
-
-        let dmin = from_f64(settings.density_min[ch]);
-        grain.par_iter_mut().for_each(|v| *v -= dmin);
-        grain
-    };
-
-    let mut out_planes: Vec<(usize, Vec<Scalar>)> = channels.iter().map(|&ch| (ch, run_channel(ch))).collect();
-    let mut out = density_cmy;
-    if monochrome {
-        let (_, plane) = out_planes.pop().expect("channel 0");
-        for ch in 0..3 {
-            out.write_channel(ch, &plane);
-        }
-    } else {
-        for (ch, plane) in out_planes {
-            out.write_channel(ch, &plane);
-        }
-    }
-    out
-}
-
-/// Pass-1 CPU counterpart of `ChainOutput::GrainUsmSums`: runs tiled CPU grain
-/// through USM combine and returns the exact 64-bit fixed-point (scale 2^16)
-/// `[Σbefore_rgb, Σafter_rgb]` over `crop = (crop_x, crop_y, crop_w, crop_h)`.
-#[allow(clippy::too_many_arguments)]
-pub fn grain_usm_sums_tiled(
-    density_cmy: &ImageBuf,
-    pixel_size_um: f64,
-    settings: &GrainSettings,
-    curves: &GrainCurves,
-    positive: bool,
-    monochrome: bool,
-    tile_origin: (u32, u32, u32),
-    crop: (u32, u32, u32, u32),
-) -> [u64; 6] {
-    let (w, h) = (density_cmy.width, density_cmy.height);
-    let (ox, oy, full_w) = tile_origin;
-    let (cx, cy, cw, ch_h) = crop;
-    let lp = layer_grain_params(curves, settings, pixel_size_um);
-    let interps: Vec<LayerInterp> =
-        (0..3).map(|ch| LayerInterp::new(curves, ch, positive)).collect();
-    let n_layers = lp.n_layers();
-    let channels: Vec<usize> = if monochrome { vec![0] } else { vec![0, 1, 2] };
-    let coupling = if monochrome || !settings.luma_grain.is_finite() {
-        0.0
-    } else {
-        settings.luma_grain.clamp(0.0, 1.0)
-    };
-    let clump = clump_plan(settings, &lp);
-    let mut sums = [0u64; 6];
-    let to_fixed = |v: f64| -> u64 { (v.clamp(0.0, 65535.0) * 65536.0).round_ties_even() as u64 };
-
-    for &ch in &channels {
-        let interp = &interps[ch];
-        let mut grain = vec![ZERO; (w as usize) * (h as usize)];
-        for l in 0..n_layers {
-            let dmin_l = lp.density_min_layers[l][ch];
-            let dmax = lp.density_max_layers[l][ch];
-            let npp = lp.n_particles_per_pixel[l][ch];
-            let gu = settings.uniformity[ch];
-            let seed_ch = if monochrome { 0 } else { ch };
-            let layer_seed = (seed_ch + l * 10) as u32;
-            let mask_key = 500u32 + (l as u32) * 10;
-            let shared_key = 300u32 + (l as u32) * 10;
-            let mut layer: Vec<Scalar> = density_cmy
-                .data
-                .par_chunks_exact(3)
-                .enumerate()
-                .map(|(idx, px)| {
-                    let pos = interp.locate(to_f64(px[ch]));
-                    let d = layer_density(curves, pos, l, ch) + dmin_l;
-                    let p = (d / dmax).clamp(1e-6, 1.0 - 1e-6);
-                    if !(npp.is_finite() && npp > 0.0) {
-                        return from_f64(p * dmax);
-                    }
-                    let sat = 1.0 - p * gu * (1.0 - 1e-6);
-                    let lx = (idx as u32) % w;
-                    let ly = (idx as u32) / w;
-                    let gidx = (ly + oy).wrapping_mul(full_w).wrapping_add(lx + ox);
-                    let developed = if coupling > 0.0 && hash_uniform(gidx, mask_key) < coupling {
-                        poisson_icdf(hash_uniform(gidx, shared_key), npp * p / sat)
-                    } else {
-                        let mut rng = PixelPcg32::new(layer_seed, gidx);
-                        let n_seeds = pcg_poisson(npp / sat, &mut rng);
-                        pcg_binomial(n_seeds, p, &mut rng)
-                    };
-                    from_f64(developed * (dmax / npp) * sat)
-                })
-                .collect();
-            blur_plane(&mut layer, w, h, lp.dye_cloud_sigma(settings.blur_dye_clouds_um, l, ch));
-            for (s, v) in grain.iter_mut().zip(&layer) {
-                *s += *v;
-            }
-        }
-        apply_grain_mods_channel(
-            &mut grain,
-            density_cmy,
-            curves,
-            interp,
-            &lp,
-            settings,
-            pixel_size_um,
-            positive,
-            ch,
-            tile_origin,
-            clump,
-        );
-        if let Some((sigma, blur_px)) = micro_structure_on(settings.micro_structure, pixel_size_um) {
-            let sigma2 = (sigma * sigma).ln_1p();
-            let s = sigma2.sqrt();
-            let lane = if monochrome { 0u32 } else { ch as u32 };
-            let key = 1000u32 + lane * 2;
-            let mut clumping: Vec<Scalar> = (0..(w as usize) * (h as usize))
-                .into_par_iter()
-                .map(|idx| {
-                    let lx = (idx as u32) % w;
-                    let ly = (idx as u32) / w;
-                    let gidx = (ly + oy).wrapping_mul(full_w).wrapping_add(lx + ox);
-                    let u1 = hash_uniform(gidx, key);
-                    let u2 = hash_uniform(gidx, key + 1);
-                    let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-                    from_f64((z * s - 0.5 * sigma2).exp())
-                })
-                .collect();
-            if blur_px > 0.4 {
-                blur_plane(&mut clumping, w, h, blur_px);
-            }
-            for (v, c) in grain.iter_mut().zip(&clumping) {
-                *v *= *c;
-            }
-        }
-        blur_plane(&mut grain, w, h, settings.blur_px());
-        for v in grain.iter_mut() {
-            *v = v.max(ZERO);
-        }
-        let mut blur = grain.clone();
-        blur_plane(&mut blur, w, h, settings.mult_usm_px());
-        let (eps, a, a1) = (from_f64(1e-6), from_f64(settings.mult_usm_amount), from_f64(1.0 + settings.mult_usm_amount));
-        blur.par_iter_mut().zip(grain.par_iter()).for_each(|(g, &d)| {
-            *g = if d <= ZERO { ZERO } else { d.max(eps).powf(a1) / g.max(eps).powf(a) };
-        });
-        let mut sa = 0u64;
-        let mut sb = 0u64;
-        for row in cy..(cy + ch_h) {
-            let base = (row * w + cx) as usize;
-            for col in 0..cw as usize {
-                sa = sa.wrapping_add(to_fixed(to_f64(grain[base + col])));
-                sb = sb.wrapping_add(to_fixed(to_f64(blur[base + col])));
-            }
-        }
-        sums[ch] = sa;
-        sums[3 + ch] = sb;
-    }
-    if monochrome {
-        sums[1] = sums[0];
-        sums[2] = sums[0];
-        sums[4] = sums[3];
-        sums[5] = sums[3];
-    }
-    sums
 }
 
 /// The micro-structure as `add_micro_structure` applies it: `(lognormal
@@ -1752,10 +1377,99 @@ mod tests {
     }
 
     #[test]
+    fn bucketed_search_finds_what_the_plain_search_finds() {
+        // Flat stretches and crowded samples, as at a curve's toe and shoulder.
+        let total: Vec<[f64; 3]> = (0..256)
+            .map(|i| {
+                let t = (i as f64 - 128.0) / 20.0;
+                [2.0 / (1.0 + (-t).exp()), (i / 40) as f64, i as f64 * 0.01]
+            })
+            .collect();
+        for (ch, positive) in [(0, false), (1, false), (2, false), (0, true)] {
+            let mut rows = total.clone();
+            if positive {
+                rows.reverse();
+            }
+            let interp = LayerInterp::new(&GrainCurves::single_layer(rows), ch, positive);
+            assert!(!interp.starts.is_empty());
+            let xs = &interp.xs;
+            let near = xs.iter().flat_map(|&v| [v, v.next_down(), v.next_up()]);
+            let spread = (0..5000).map(|i| xs[0] + (xs[255] - xs[0]) * i as f64 / 4999.0);
+            for x in near.chain(spread).filter(|&x| x > xs[0] && x < xs[255]) {
+                let low = xs.partition_point(|&v| v <= x) - 1;
+                match interp.locate(interp.sign * x) {
+                    CurvePosition::Between(got, _) => assert_eq!(got, low, "ch {ch}, x {x}"),
+                    _ => panic!("{x} is inside the axis"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn noise_free_limit_develops_the_mean() {
-        let plane = vec![from_f64(0.5); 16];
-        let out = layer_particle_model(plane, 4, 4, 2.0, f64::INFINITY, 0.97, 0, 0.0);
-        assert!(out.iter().all(|&v| (to_f64(v) - 0.5).abs() < 1e-6));
+        let settings = GrainSettings { rms_granularity: [0.0; 3], micro_structure: [0.0; 2], ..settings() };
+        let density = ImageBuf::from_data(4, 4, vec![from_f64(0.9); 48]);
+        let out = apply_grain(density, 6.0, &settings, &curves(), false, false, false);
+        assert!(out.data.iter().all(|&v| (to_f64(v) - 0.9).abs() < 1e-5), "{:?}", &out.data[..3]);
+    }
+
+    /// Each rate's counts against the exact probabilities, by chi-square:
+    /// both samplers, the switch between them, and rates as rare as the
+    /// thinnest and as common as the densest film gives.
+    #[test]
+    fn the_sampler_draws_poisson_counts() {
+        const DRAWS: usize = 400_000;
+        for (r, rate) in [0.0004, 0.03, 0.7, 3.0, 9.99, 10.0, 14.0, 60.0, 900.0f64].into_iter().enumerate() {
+            let mut seen = std::collections::HashMap::<u64, f64>::new();
+            for i in 0..DRAWS {
+                let k = sample_poisson(rate, &mut PixelRng::new(r as u32, i as u32));
+                *seen.entry(k as u64).or_default() += 1.0;
+            }
+            let n = DRAWS as f64;
+            let (mut chi2, mut cells) = (0.0, 0.0);
+            // Counts expected fewer than 10 times share a cell.
+            let (mut want, mut got, mut left, mut left_seen) = (0.0, 0.0, n, n);
+            for k in 0..(rate + 12.0 * rate.sqrt() + 12.0) as u64 {
+                want += n * (k as f64 * rate.ln() - rate - log_factorial_f64(k as f64)).exp();
+                got += seen.get(&k).copied().unwrap_or(0.0);
+                if want >= 10.0 && left - want >= 10.0 {
+                    chi2 += (got - want).powi(2) / want;
+                    cells += 1.0;
+                    (left, left_seen) = (left - want, left_seen - got);
+                    (want, got) = (0.0, 0.0);
+                }
+            }
+            chi2 += (left_seen - left).powi(2) / left;
+            // Chi-square with `cells` degrees of freedom, within 5 σ.
+            let z = (chi2 - cells) / (2.0 * cells.max(1.0)).sqrt();
+            assert!(z.abs() < 5.0, "rate {rate}: chi-square {chi2:.1} over {cells} cells");
+        }
+        assert_eq!(sample_poisson(f64::NAN, &mut PixelRng::new(0, 0)), 0.0);
+        assert_eq!(sample_poisson(f64::INFINITY, &mut PixelRng::new(0, 0)), 0.0);
+        assert_eq!(sample_poisson(0.0, &mut PixelRng::new(0, 0)), 0.0);
+    }
+
+    /// Tiles put together are the whole frame, up to the blurs' edges.
+    #[test]
+    fn tiles_and_whole_frames_draw_the_same_grain() {
+        let settings = GrainSettings { blur: 0.0, blur_dye_clouds_um: 0.0, mult_usm_amount: 0.0, ..settings() };
+        let mut frame = ImageBuf::new(40, 24);
+        for (i, v) in frame.data.iter_mut().enumerate() {
+            *v = from_f64((i % 37) as f64 * 0.05);
+        }
+        let (x0, y0, w, h) = (13, 7, 20, 11);
+        let mut tile = ImageBuf::new(w, h);
+        let place = |x: u32, y: u32, c: u32| (((y + y0) * 40 + x + x0) * 3 + c) as usize;
+        let each = || (0..h).flat_map(move |y| (0..w).flat_map(move |x| (0..3).map(move |c| (x, y, c))));
+        for (i, (x, y, c)) in each().enumerate() {
+            tile.data[i] = frame.data[place(x, y, c)];
+        }
+        let curves = curves();
+        let whole = apply_grain(frame, 6.0, &settings, &curves, false, false, false);
+        let tile = apply_grain_tiled(tile, 6.0, &settings, &curves, false, false, (x0, y0, 40), None);
+        for (i, (x, y, c)) in each().enumerate() {
+            assert_eq!(tile.data[i], whole.data[place(x, y, c)], "{x} {y} {c}");
+        }
     }
 
     #[test]

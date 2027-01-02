@@ -19,12 +19,13 @@ data class EditSnapshot(
 /**
  * This with the match solved as [ev]: the total moves with the match, keeping
  * the user's Exposure above it; under 0.05 EV the values stay and are only
- * marked current. The match must be on.
+ * marked current, but 0 (a scanner's Auto balance) is always reached. The
+ * match must be on.
  */
 fun EditSnapshot.matched(ev: Double, limited: Boolean, inputs: String): EditSnapshot {
     val m = match ?: return this
     val solved = m.copy(inputs = inputs, limited = limited)
-    if (m.ev != null && abs(ev - m.ev) < 0.05) return copy(match = solved)
+    if (m.ev != null && ev != 0.0 && abs(ev - m.ev) < 0.05) return copy(match = solved)
     val offset = (edit.params.at("prep.exposure_ev").number() ?: 0.0) - (m.ev ?: 0.0)
     val total = (if (abs(offset) < 1e-9) ev else ev + offset).coerceIn(-3.0, 3.0)
     return copy(edit = edit.copy(params = edit.params.with("prep.exposure_ev", total.json())), match = solved.copy(ev = ev))

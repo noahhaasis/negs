@@ -15,7 +15,7 @@ pub mod transfer;
 pub mod xmp;
 
 pub use delete::{Bin, DeletePlan, FolderBin, Question};
-pub use edits::{BrightnessMatch, EditDefaults, EditGroup, EditState, LensNames, RememberedLenses, Roll, SavedEdits};
+pub use edits::{BrightnessMatch, Developer, EditDefaults, EditGroup, EditState, LensNames, RememberedLenses, Roll, SavedEdits};
 pub use facts::Facts;
 pub use filter::{EditsFilter, Filter, FlagFilter, RatingFilter};
 pub use folder::{Listing, PhotoFile};

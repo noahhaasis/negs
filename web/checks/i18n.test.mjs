@@ -14,7 +14,7 @@ import { STYLES } from "../border.js";
 import { ASPECTS } from "../crop.js";
 
 const read = (name) => readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
-const sources = ["app.js", "i18n.js", "stocks.js", "tutorial.js", "samples.js", "preset-ui.js", "preset-edits.js", "presets.js", "crop-editor.js"].map(read).join("\n");
+const sources = ["app.js", "i18n.js", "stocks.js", "tutorial.js", "samples.js", "preset-ui.js", "preset-edits.js", "presets.js", "crop-editor.js", "lab-scan.js"].map(read).join("\n");
 
 // The strings a page can show, in English: what tr() is called with.
 function english() {
@@ -51,6 +51,7 @@ function english() {
     strings.add(section.title);
     if (section.tab) strings.add(section.tab);
     if (section.footer) strings.add(section.footer);
+    if (section.labFooter) strings.add(section.labFooter);
     for (const c of section.controls ?? []) for (const label of [c.label, c.bw, c.help, c.fileLabel, c.fileHelp, c.databaseHelp]) if (label) strings.add(label);
     for (const group of section.groups ?? []) {
       strings.add(group.title);
@@ -95,7 +96,7 @@ function dictionary(name) {
 
 const locales = () => readdirSync(new URL("../locales", import.meta.url)).filter((f) => f.endsWith(".js"));
 const notTranslated = new Set([ // brand, model and ratio names, shown as they are
-  "WebGPU", "CPU", "English", "简体中文", "negs", "35mm", "16:9", "3:2 · 35mm", "4:3 · 645",
+  "WebGPU", "CPU", "English", "简体中文", "negs", "Frontier", "Noritsu", "35mm", "16:9", "3:2 · 35mm", "4:3 · 645",
   "5:4 · 4×5", "7:5 · 5×7", "OKLCh", "OKLrab", "CAM16-UCS", "ACES RGC", "xy Chromaticity",
   "Black Pro-Mist", "Glimmerglass", "Pro-Mist", "CineBloom", "Hanatos 2025",
   "Arctic 2026 (Beta 04)", "Mallett 2019", "Athanor 2027",

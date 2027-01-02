@@ -31,7 +31,7 @@ choice is in `web/preset-edits.js`.
 - **Groups start closed.** An open group lists the settings changed on this photograph, each
   with a tick. All groups but Film and paper and Border end in "Everything else, at its
   default".
-- **Settings without a web control** (the lab scanner's, CAT16 and others a preset file can
+- **Settings without a web control** (a scanner's tints and others a preset file can
   set) are listed too when changed. So none is saved unseen.
 - **Never saved:** crop, rotation, flip, image size, retouching, Prep's Exposure, the
   brightness match, lens corrections, how the file is read, and output colour space and
@@ -235,10 +235,10 @@ field having UI.
   installs film/paper/params atomically; stock-change handlers must not erase the
   imported development times or other overrides.
 
-The desktop CAT16 toggle is also absent in the web inspector. It was not a
-preset-carried setting when this was written; since 2026-12-24 a preset file may
-set it (`input_image.use_cat16`). It was not required by this task. Do not expand this into unrelated output/input
-colour-space UI or advanced controls hidden on desktop as well.
+The desktop CAT16 toggle was also absent in the web inspector when this was
+written; since 2026-12-31 it is in Color Management, as on desktop. Do not expand
+this into unrelated output/input colour-space UI or advanced controls hidden on
+desktop as well.
 
 ### Preset-carried values hidden in both the current web and macOS inspector
 

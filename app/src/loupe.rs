@@ -168,6 +168,7 @@ pub fn show(app: &mut NegsApp) {
 /// The grid asks for its own thumbnails again.
 fn leave(app: &mut NegsApp) {
     app.library_view.loupe = Loupe::default();
+    app.thumbs.end_large();
     app.grid.request_synced = u64::MAX;
 }
 

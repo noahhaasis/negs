@@ -283,6 +283,44 @@ object HelpTexts {
         "scanner.black_level" to
             "The darkest tone with Black correction on. 0 is true black; higher lifts and fades the blacks.",
 
+        // Lab Scanner
+        "lab_scan.scanner" to
+            "Which virtual minilab scanner renders the developed film: Frontier (punchy mids, creamy highlights), Noritsu (airy open shadows, natural colour), or Neutral (clean reference).",
+        "lab_scan.auto" to
+            "Automatic per-frame metering on the scanner: Off keeps your exposure as-is, Density balances frame brightness, Color also trims overall colour cast. A real negative starts on Color.",
+        "lab_scan.contrast" to
+            "Overall midtone slope of the scanner curve, in clicks.",
+        "lab_scan.midtone_contrast" to
+            "Variable-gamma midtone punch pinned at middle grey: adds snap to midtones without crushing blacks or blowing highlights.",
+        "lab_scan.hypertone" to
+            "Local dynamic-range compression: softly pulls blocked shadows and hot highlights back toward mid-grey without haloing.",
+        "lab_scan.highlights" to
+            "Highlight shoulder hardness: softer rolls highlights off into creamy pastels; harder stays crisp longer.",
+        "lab_scan.shadows" to
+            "Shadow toe hardness: softer opens shadow detail; harder drops into firmer blacks.",
+        "lab_scan.tuning.gamma" to
+            "Override the scanner’s base midtone slope.",
+        "lab_scan.tuning.shoulder" to
+            "Override the scanner’s highlight shoulder exponent.",
+        "lab_scan.tuning.toe" to
+            "Override the scanner’s shadow toe exponent.",
+        "lab_scan.tuning.saturation" to
+            "Subtractive dye saturation: above 1 deepens colour density like richer film dyes; below 1 desaturates at constant brightness.",
+        "lab_scan.tuning.sat_damping" to
+            "Vibrance damping: tapers saturation boost on already-vivid colours while keeping muted colours rich. Applies when Saturation is above 1.",
+        "lab_scan.tuning.skin_protect" to
+            "Protects natural skin tones from over-saturating when Saturation is above 1.",
+        "lab_scan.tuning.blue_protect" to
+            "Protects blues and violets from over-saturating and clipping out of gamut when Saturation is above 1.",
+        "lab_scan.tuning.shadow_desat" to
+            "Gently drains colour cast toward neutral in the deepest shadows.",
+        "lab_scan.tuning.highlight_desat" to
+            "Gently drains colour cast toward neutral right below white.",
+        "lab_scan.tuning.white" to
+            "Upper linear brightness ceiling of the scanner curve.",
+        "lab_scan.tuning.black" to
+            "Lower linear black floor of the scanner curve.",
+
         // Color Management
         "io.output_gamut_compress.algorithm" to
             "Rolls colours the output colour space can’t hold back inside it, leaving colours within it untouched. ACES RGC is the industry standard; OKLCh, OKLrab and CAM16-UCS keep hue more evenly. Off clips them.",
