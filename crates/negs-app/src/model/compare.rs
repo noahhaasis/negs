@@ -683,11 +683,11 @@ impl Model {
             };
             let mut rendered = state.clone();
             json::set(&mut rendered.params, "io.output_color_space", json!(space));
-            let buffer = engine.directory().join(format!("compare-{request}.rgba"));
+            let buffer = spektrafilm_io::frame_buffer::FrameBuffer::new(engine.directory(), &format!("compare-{request}.rgba"));
             let mut command = json!({
                 "command": "render", "input": item.photo, "source_generation": generation,
                 "film": rendered.film, "paper": rendered.paper, "params": rendered.params,
-                "limit_preview": rendered.limit_preview, "preview_path": buffer,
+                "limit_preview": rendered.limit_preview, "preview_path": buffer.path(),
             });
             rendered.add_retouching(&mut command);
             let crop = state.crop;
@@ -706,12 +706,11 @@ impl Model {
                 Err(error) => json!({"request": request, "error": format!("{error:#}")}),
             });
             let shown = result.ok().and_then(|(_, r)| {
-                let rgba = std::fs::read(&buffer).ok()?;
+                let rgba = buffer.take().ok()?;
                 let (w, h) = (json::number(&r["width"]) as u32, json::number(&r["height"]) as u32);
                 let pixels = crop.cropped().then(|| (crop.pixels(Size::new(w as f64, h as f64)), crop.angle));
                 Shown::of(&rgba, w, h, pixels, state.orientation(), state.vignette(), crate::picture::is_wide(json::string(&r["display_color_space"])))
             });
-            let _ = std::fs::remove_file(&buffer);
             host::post(move |model: &mut Model| model.compared_developed(request, item, shown));
         });
     }

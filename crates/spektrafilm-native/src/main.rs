@@ -2475,7 +2475,7 @@ impl Session {
                 };
 
                 if let Some((width, height, rgba, used_backend)) = gpu_rgba8 {
-                    std::fs::write(preview_path.as_ref().unwrap(), &rgba)
+                    spektrafilm_io::frame_buffer::write(preview_path.as_ref().unwrap(), &rgba)
                         .context("Writing preview buffer")?;
                     self.output = None;
                     return Ok(json!({
@@ -2625,7 +2625,7 @@ fn write_display(
     let post = (!post.is_identity()).then(|| PostProcess::new(post, encoding.encoded, encoding.space.name));
     let (width, height, bytes) =
         display_rgba_with_post(image, DISPLAY_MAX_DIM, encoding, post.as_ref());
-    std::fs::write(path, bytes).context("Writing preview buffer")?;
+    spektrafilm_io::frame_buffer::write(path, &bytes).context("Writing preview buffer")?;
     Ok((width, height))
 }
 
@@ -2762,6 +2762,8 @@ fn main() -> Result<()> {
         writeln!(stdout)?;
         stdout.flush()?;
     }
+    // The app closed the pipe, or is gone.
+    spektrafilm_io::frame_buffer::remove_written();
     Ok(())
 }
 

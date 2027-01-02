@@ -1,9 +1,15 @@
 //! One lossless startup frame. A serial worker orders saves and invalidations;
 //! a single atomic file contains its identity, geometry and exact RGBA pixels.
+//!
+//! Only the next launch reads it, so a saved frame waits in memory and is
+//! written once, by [`RenderedPreviewCache::flush`] as Negs quits. Writing
+//! every settled develop wore the SSD: 98 MB each at 24 MP.
+//! After a crash the next launch develops the photograph instead.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 
 use anyhow::{Result, ensure};
@@ -38,8 +44,9 @@ pub struct Frame {
     /// Which of them come in the amounts set.
     #[serde(default)]
     pub lens_correction_parts: (bool, bool),
+    /// Shared with the model's `KeptDevelop`, so waiting costs no memory.
     #[serde(skip)]
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<Vec<u8>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,7 +56,27 @@ struct Header {
     checksum: u64,
 }
 
-type Work = Box<dyn FnOnce(&Path) + Send>;
+/// The file, and what it doesn't hold yet.
+struct Disk {
+    file: PathBuf,
+    /// The last frame saved, until it's written.
+    waiting: Option<(String, Frame)>,
+    /// The key of the frame in the file, if this launch read or wrote it.
+    holds: Option<String>,
+}
+
+impl Disk {
+    fn write_waiting(&mut self) {
+        let Some((key, frame)) = self.waiting.take() else { return };
+        // Opened and not edited: the file has this frame already.
+        if self.holds.as_ref() == Some(&key) && self.file.exists() {
+            return;
+        }
+        self.holds = write(&self.file, &key, frame).is_ok().then_some(key);
+    }
+}
+
+type Work = Box<dyn FnOnce(&mut Disk) + Send>;
 
 pub struct RenderedPreviewCache {
     sender: Sender<Work>,
@@ -65,24 +92,35 @@ impl RenderedPreviewCache {
     pub fn new(file: PathBuf) -> Self {
         let (sender, receiver) = mpsc::channel::<Work>();
         std::thread::spawn(move || {
+            let mut disk = Disk { file, waiting: None, holds: None };
             for work in receiver {
-                work(&file);
+                work(&mut disk);
             }
         });
         Self { sender }
     }
 
     pub fn invalidate(&self) {
-        let _ = self.sender.send(Box::new(|file| {
-            let _ = std::fs::remove_file(file);
+        let _ = self.sender.send(Box::new(|disk| {
+            disk.waiting = None;
+            disk.holds = None;
+            let _ = std::fs::remove_file(&disk.file);
         }));
     }
 
+    /// Writes the waiting frame without waiting for it, which frees its
+    /// memory: memory is low.
+    pub fn write_soon(&self) {
+        let _ = self.sender.send(Box::new(Disk::write_waiting));
+    }
+
+    /// Writes the waiting frame, and returns once it's on disk.
     pub fn flush(&self) {
         let (tx, rx) = mpsc::channel();
         if self
             .sender
-            .send(Box::new(move |_| {
+            .send(Box::new(move |disk| {
+                disk.write_waiting();
                 let _ = tx.send(());
             }))
             .is_ok()
@@ -92,16 +130,17 @@ impl RenderedPreviewCache {
     }
 
     pub fn load(&self, source: PathBuf, state: EditState, paths: EnginePaths, done: impl FnOnce(Option<Frame>) + Send + 'static) {
-        let _ = self.sender.send(Box::new(move |file| {
-            let frame = key(&source, &state, &paths).and_then(|key| read(file, &key).ok());
+        let _ = self.sender.send(Box::new(move |disk| {
+            let found = key(&source, &state, &paths).and_then(|key| Some((read(&disk.file, &key).ok()?, key)));
+            let (frame, key) = found.unzip();
+            disk.holds = key;
             done(frame);
         }));
     }
 
+    /// Keeps `frame` as the one to write, in place of the last.
     pub fn save(&self, key: String, frame: Frame) {
-        let _ = self.sender.send(Box::new(move |file| {
-            let _ = write(file, key, frame);
-        }));
+        let _ = self.sender.send(Box::new(move |disk| disk.waiting = Some((key, frame))));
     }
 }
 
@@ -153,14 +192,14 @@ fn read(file: &Path, key: &str) -> Result<Frame> {
     );
     let pixels = &bytes[end + 1..];
     ensure!(pixels.len() == frame.width as usize * frame.height as usize * 4 && checksum(pixels) == expected, "Invalid cached preview pixels");
-    frame.pixels = pixels.to_vec();
+    frame.pixels = Arc::new(pixels.to_vec());
     Ok(frame)
 }
 
-fn write(file: &Path, key: String, mut frame: Frame) -> Result<()> {
+fn write(file: &Path, key: &str, mut frame: Frame) -> Result<()> {
     use std::io::Write;
     let pixels = std::mem::take(&mut frame.pixels);
-    let mut bytes = serde_json::to_vec(&Header { key, frame, checksum: checksum(&pixels) })?;
+    let mut bytes = serde_json::to_vec(&Header { key: key.to_string(), frame, checksum: checksum(&pixels) })?;
     bytes.push(b'\n');
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
@@ -190,13 +229,13 @@ mod tests {
         let frame = Frame {
             width: 2, height: 1, photo_width: 4000.0, photo_height: 2000.0, source_width: 2000.0, source_height: 1000.0,
             working_width: 8000.0, working_height: 4000.0, raw: true,
-            display_space: crate::picture::WIDE_DISPLAY_SPACE.into(), lens_correction_supported: true, lens_correction_lens: Some("Nikkor Z 28mm f/2.8".into()), lens_correction_parts: (true, false), pixels: pixels.clone(),
+            display_space: crate::picture::WIDE_DISPLAY_SPACE.into(), lens_correction_supported: true, lens_correction_lens: Some("Nikkor Z 28mm f/2.8".into()), lens_correction_parts: (true, false), pixels: Arc::new(pixels.clone()),
         };
         let cache = RenderedPreviewCache::new(file.clone());
         cache.save("settings".into(), frame);
         cache.flush();
         let loaded = read(&file, "settings").unwrap();
-        assert_eq!(loaded.pixels, pixels);
+        assert_eq!(*loaded.pixels, pixels);
         assert_eq!(loaded.photo_width, 4000.0);
         assert_eq!((loaded.source_width, loaded.working_width), (2000.0, 8000.0));
         assert!(loaded.raw && loaded.lens_correction_supported);
@@ -212,6 +251,52 @@ mod tests {
         cache.invalidate();
         cache.flush();
         assert!(!file.exists(), "An earlier save cannot resurrect an invalidated frame");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn frame(value: u8) -> Frame {
+        Frame {
+            width: 1, height: 1, photo_width: 1.0, photo_height: 1.0, source_width: 1.0, source_height: 1.0, working_width: 1.0, working_height: 1.0,
+            raw: false, display_space: String::new(), lens_correction_supported: false, lens_correction_lens: None, lens_correction_parts: (false, false),
+            pixels: Arc::new(vec![value, value, value, 255]),
+        }
+    }
+
+    /// Every settled develop used to write the file, which only the next
+    /// launch reads.
+    #[test]
+    fn frames_wait_in_memory_and_only_the_last_is_written() {
+        let dir = std::env::temp_dir().join(format!("negs-preview-waits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("frame.cache");
+        let cache = RenderedPreviewCache::new(file.clone());
+        let settle = || {
+            let (tx, rx) = mpsc::channel();
+            cache.sender.send(Box::new(move |_| tx.send(()).unwrap())).unwrap();
+            rx.recv().unwrap();
+        };
+        for value in 0..20 {
+            cache.save(format!("edit {value}"), frame(value));
+        }
+        settle();
+        assert!(!file.exists() && !file.with_extension("tmp").exists(), "nothing is written while editing");
+        cache.flush();
+        assert_eq!(read(&file, "edit 19").unwrap().pixels[0], 19);
+        // The same develop again: the file stays as it is.
+        let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+        cache.save("edit 19".into(), frame(19));
+        cache.flush();
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), written);
+        // Unless it's gone.
+        std::fs::remove_file(&file).unwrap();
+        cache.save("edit 19".into(), frame(19));
+        cache.write_soon();
+        settle();
+        assert!(file.exists());
+        cache.save("edit 20".into(), frame(20));
+        cache.invalidate();
+        cache.flush();
+        assert!(!file.exists(), "an edit drops the frame that waits");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

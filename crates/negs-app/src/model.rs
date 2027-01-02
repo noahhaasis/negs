@@ -25,6 +25,7 @@ use crate::presets::{self, PresetFile, Status as PresetStatus};
 use crate::previews::{self, Previews, Target};
 use crate::session::{CatalogCache, EditorSession, Preferences};
 use crate::rendered_preview::{self, Frame, RenderedPreviewCache};
+use spektrafilm_io::frame_buffer::FrameBuffer;
 use crate::state::{self, EditState, Stock};
 use crate::tone_graph::{self, Controls, Curve, FilmHistogram};
 use spektrafilm_io::image_size::PHOTO_LONG_SIDE_RANGE;
@@ -2735,7 +2736,7 @@ impl Model {
                     let scale = (frame.width as f64 / frame.working_width).min(1.0);
                     let (raw, lens_supported, database_lens) = (frame.raw, frame.lens_correction_supported, frame.lens_correction_lens);
                     let parts = frame.lens_correction_parts;
-                    let picture = Picture::new(frame.pixels, frame.width, frame.height).in_display_space(&frame.display_space);
+                    let picture = Picture::new(Arc::unwrap_or_clone(frame.pixels), frame.width, frame.height).in_display_space(&frame.display_space);
                     host::post(move |model: &mut Model| {
                         if generation != model.source_generation || model.image.is_some() || model.closing { return; }
                         if model.render_state().rendered() != expected { std::thread::spawn(fallback); return; }
@@ -3007,15 +3008,15 @@ impl Model {
         } else if self.is_raw {
             // RAW: the helper decodes it with no film, framed like the engine.
             let Some(engine) = self.engine.clone() else { return };
-            let buffer = engine.directory().join("original.rgba");
+            let buffer = FrameBuffer::new(engine.directory(), "original.rgba");
             let command = json!({
                 "command": "original", "input": source.clone(), "source_generation": generation,
                 "params": self.render_state().params, "limit_preview": self.state.limit_preview,
-                "preview_path": buffer,
+                "preview_path": buffer.path(),
             });
             engine.request(command, engine::timeout_for("original"), move |result| {
                 let picture = result.and_then(|(_, r)| {
-                    Picture::read_kept(&buffer, json::number(&r["width"]) as u32, json::number(&r["height"]) as u32)
+                    Picture::from_kept(buffer.take()?, json::number(&r["width"]) as u32, json::number(&r["height"]) as u32)
                         .map(|p| p.in_display_space(json::string(&r["display_color_space"])))
                 });
                 host::post(move |model| finish(model, picture));
@@ -3258,20 +3259,19 @@ impl Model {
         let Some(engine) = self.engine.clone() else { return changed };
         self.previews.busy = true;
         self.previews.requests += 1;
-        let buffer = engine.directory().join(format!("thumbnail-{}.rgba", self.previews.requests));
-        command["preview_path"] = json!(buffer);
+        let buffer = FrameBuffer::new(engine.directory(), &format!("thumbnail-{}.rgba", self.previews.requests));
+        command["preview_path"] = json!(buffer.path());
         let (color, color_epoch, rotation, flip) = (self.previews.color.clone(), self.previews.color_epoch, self.rotation(), self.state.flip());
         // A stock's tile can stand in for its develop when tried (`try_stock`).
         let stand_in = matches!(target, Target::Stock { .. });
         engine.request(command, engine::timeout_for("thumbnail"), move |result| {
             let bitmap = result.and_then(|(_, r)| {
-                let rgba = std::fs::read(&buffer)?;
+                let rgba = buffer.take()?;
                 let wide = crate::picture::is_wide(json::string(&r["display_color_space"]));
                 let (width, height) = (json::number(&r["width"]) as u32, json::number(&r["height"]) as u32);
                 let bitmap = previews::Bitmap::from_rgba(&rgba, width, height, wide, color.as_deref(), rotation, flip)?;
                 Ok(if stand_in { bitmap.keeping(rgba, width, height, wide) } else { bitmap })
             });
-            let _ = std::fs::remove_file(&buffer);
             host::post(move |model: &mut Model| model.thumbnail_finished(target, key, color_epoch, bitmap));
         });
         changed
@@ -3507,12 +3507,12 @@ impl Model {
                 return;
             }
         }
-        let buffer = engine.directory().join("preview.rgba");
+        let buffer = FrameBuffer::new(engine.directory(), "preview.rgba");
         let state = self.render_state();
         let mut command = json!({
             "command": "render", "input": source, "source_generation": generation,
             "film": state.film, "paper": state.paper, "params": state.params,
-            "limit_preview": self.state.limit_preview, "preview_path": buffer,
+            "limit_preview": self.state.limit_preview, "preview_path": buffer.path(),
         });
         state.add_retouching(&mut command);
         // The target describes the cropped photograph; the helper sizes the frame from the crop.
@@ -3596,7 +3596,7 @@ impl Model {
                 let rendered = result.and_then(|(id, result)| {
                     let (w, h) = (json::number(&result["width"]) as u32, json::number(&result["height"]) as u32);
                     ensure!(w > 0 && h > 0 && w <= crate::picture::MAX_PREVIEW && h <= crate::picture::MAX_PREVIEW, "Invalid preview dimensions");
-                    let pixels = std::fs::read(&buffer)?;
+                    let pixels = buffer.take()?;
                     ensure!(pixels.len() == w as usize * h as usize * 4, "Invalid preview buffer");
                     let cached = cache_key.map(|key| (key, Frame {
                         width: w, height: h, photo_width: json::number(&result["photo_width"]), photo_height: json::number(&result["photo_height"]),
@@ -3606,7 +3606,7 @@ impl Model {
                         lens_correction_supported: json::boolean(&result["lens_correction_supported"]),
                         lens_correction_lens: result["lens_correction_lens"].as_str().map(str::to_string),
                         lens_correction_parts: (json::boolean(&result["lens_correction_distortion"]), json::boolean(&result["lens_correction_vignetting"])),
-                        pixels: pixels.clone(),
+                        pixels: Arc::new(pixels.clone()),
                     }));
                     let live = (comparing && cached.is_none()).then(|| pixels.clone());
                     let picture = Picture::new(pixels, w, h).in_display_space(json::string(&result["display_color_space"]));
@@ -3830,7 +3830,7 @@ impl Model {
                 self.compare.live = None;
                 self.kept = Some(KeptDevelop {
                     picture: picture.0,
-                    pixels: Arc::new(frame.pixels.clone()),
+                    pixels: frame.pixels.clone(),
                     width: frame.width,
                     height: frame.height,
                     photo: (frame.photo_width, frame.photo_height),
@@ -3858,7 +3858,7 @@ impl Model {
             // Compare's other photograph develops once this one has settled.
             self.pump_compared();
         } else {
-            let pixels = rendered.live.or(rendered.cached.map(|(_, frame)| frame.pixels));
+            let pixels = rendered.live.or(rendered.cached.map(|(_, frame)| Arc::unwrap_or_clone(frame.pixels)));
             self.compare_live_frame(picture, pixels, rendered.interactive);
         }
         let seconds = json::number(&result["elapsed_ms"]) / 1000.0;
@@ -4980,6 +4980,7 @@ impl Model {
         if reason == crate::film_cache_release::Reason::MemoryPressure {
             self.release_ahead();
             self.external_preview_cache.clear();
+            self.preview_cache.write_soon();
         }
         if let Some(engine) = &self.engine
             && !self.closing

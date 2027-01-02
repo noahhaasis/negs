@@ -128,7 +128,7 @@ pub(super) fn develop_screen(
     state: &EditState,
     space: &str,
     generation: u64,
-    buffer: PathBuf,
+    buffer: FrameBuffer,
     cancelled: &Arc<AtomicBool>,
     first_view: bool,
 ) -> Result<KeptDevelop> {
@@ -137,7 +137,7 @@ pub(super) fn develop_screen(
     let mut command = json!({
         "command": "render", "input": photo, "source_generation": generation,
         "film": rendered.film, "paper": rendered.paper, "params": rendered.params,
-        "limit_preview": rendered.limit_preview, "preview_path": buffer, "screen_side": RENDER_LONG_SIDE,
+        "limit_preview": rendered.limit_preview, "preview_path": buffer.path(), "screen_side": RENDER_LONG_SIDE,
     });
     if first_view {
         command["first_view"] = json!(true);
@@ -154,8 +154,7 @@ pub(super) fn develop_screen(
         let _ = sender.send(result);
     });
     let result = receiver.recv().map_err(|_| anyhow!("The helper stopped")).and_then(|r| r);
-    let pixels = std::fs::read(&buffer);
-    let _ = std::fs::remove_file(&buffer);
+    let pixels = buffer.take();
     let (_, r) = result?;
     let (width, height) = (json::number(&r["width"]) as u32, json::number(&r["height"]) as u32);
     let pixels = pixels?;
@@ -297,7 +296,7 @@ impl Model {
                     Err(_) => state,
                 };
                 ensure!(!cancelled.load(Ordering::Relaxed), crate::engine::Superseded);
-                let buffer = engine.directory().join(format!("ahead-{sequence}.rgba"));
+                let buffer = FrameBuffer::new(engine.directory(), &format!("ahead-{sequence}.rgba"));
                 let kept = develop_screen(&engine, &item.photo, &state, &space, generation, buffer, &cancelled, false)?;
                 let (crop, width, height) = (state.crop, kept.width, kept.height);
                 // Its strip and grid thumbnail too, as an open photograph's.
